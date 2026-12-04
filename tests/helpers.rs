@@ -257,14 +257,15 @@ fn the_copy_refuses_an_uncovered_proxy_with_a_non_zero_exit() {
 }
 
 #[test]
-fn the_copy_without_a_token_file_answers_bearer_invalid_at_once_and_creates_nothing() {
-    let _q = QUIET.read().unwrap_or_else(|e| e.into_inner());
+fn the_copy_without_a_token_file_waits_eight_seconds_then_answers_bearer_invalid_and_creates_nothing() {
+    let _q = QUIET.write().unwrap_or_else(|e| e.into_inner());
     let h = TestHome::new(false);
     let copies = Copies::new();
     let copy = copy_for(&copies, h.port);
     let o = run_short(copies.launched(h.path(), &copy, &[]));
     assert_eq!((o.code, json_of(&o)), (Some(0), invalid()));
-    assert!(o.elapsed < Duration::from_secs(3), "{:?}", o.elapsed);
+    // the upper bound is Codex's 10-second helper limit (U25)
+    assert!(o.elapsed >= Duration::from_millis(7900) && o.elapsed < Duration::from_secs(10), "{:?}", o.elapsed);
     assert!(!h.path().join("token").exists());
     assert_eq!(h.lock(), LockState::Free);
     assert_last_log(&h.log(), "codex", "mcp-headers", "token");
@@ -312,20 +313,46 @@ fn the_copy_waits_for_a_daemon_that_starts_two_seconds_later() {
 }
 
 #[test]
-fn with_no_daemon_the_copy_gives_up_after_eight_to_nine_seconds() {
+fn the_copy_waits_for_a_token_and_daemon_that_appear_two_seconds_later() {
+    // C8, C9: Codex ran the copy before the session-start hook had written the token
+    let _q = QUIET.read().unwrap_or_else(|e| e.into_inner());
+    let h = TestHome::new(false);
+    let g = Guard::new(h.path());
+    let copies = Copies::new();
+    let copy = copy_for(&copies, h.port);
+    let home = h.path().to_path_buf();
+    let starter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        std::fs::write(home.join("token"), TOKEN).unwrap();
+        let mut c = membaton(&home);
+        c.args(["daemon", "run"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.spawn().unwrap()
+    });
+    g.mark();
+    let o = run_short(copies.launched(h.path(), &copy, &[]));
+    let mut daemon_child = starter.join().unwrap();
+    let v = json_of(&o);
+    assert!(v["Authorization"].as_str().unwrap().starts_with("Bearer mcp1."), "{v} {}", h.log());
+    assert!(o.elapsed >= Duration::from_millis(1900) && o.elapsed < Duration::from_secs(8), "{:?}", o.elapsed);
+    let _ = daemon_child.kill();
+    let _ = daemon_child.wait();
+}
+
+#[test]
+fn with_no_daemon_the_copy_gives_up_after_eight_seconds_within_codexs_ten() {
     let _q = QUIET.write().unwrap_or_else(|e| e.into_inner());
     let h = TestHome::new(true);
     let copies = Copies::new();
     let copy = copy_for(&copies, h.port);
     let o = run_short(copies.launched(h.path(), &copy, &[]));
     assert_eq!((o.code, json_of(&o)), (Some(0), invalid()));
-    assert!(o.elapsed >= Duration::from_millis(7900) && o.elapsed < Duration::from_secs(9), "{:?}", o.elapsed);
+    assert!(o.elapsed >= Duration::from_millis(7900) && o.elapsed < Duration::from_secs(10), "{:?}", o.elapsed);
     assert_last_log(&h.log(), "codex", "mcp-headers", "gave up");
     assert_eq!(h.lock(), LockState::Free);
 }
 
 #[test]
-fn a_stalling_listener_cannot_hold_the_copy_past_nine_seconds() {
+fn a_stalling_listener_cannot_hold_the_copy_past_codexs_ten_seconds() {
     let _q = QUIET.write().unwrap_or_else(|e| e.into_inner());
     let fake = Listener::start(Mode::Stall);
     let h = TestHome::on_port(fake.port, true);
@@ -333,6 +360,6 @@ fn a_stalling_listener_cannot_hold_the_copy_past_nine_seconds() {
     let copy = copy_for(&copies, fake.port);
     let o = run_short(copies.launched(h.path(), &copy, &[]));
     assert_eq!((o.code, json_of(&o)), (Some(0), invalid()));
-    assert!(o.elapsed < Duration::from_secs(9), "{:?}", o.elapsed);
+    assert!(o.elapsed < Duration::from_secs(10), "{:?}", o.elapsed);
     fake.assert_no_token_sent();
 }

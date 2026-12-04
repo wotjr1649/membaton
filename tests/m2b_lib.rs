@@ -198,3 +198,43 @@ fn the_nonce_comes_from_the_os_generator() {
     let block = membaton::sanitize::data_block("body");
     assert!(block.starts_with("<membaton-data nonce="));
 }
+
+#[test]
+fn hooks_run_git_without_the_connection_and_no_more_than_needed() {
+    // U25: a new session's session-start runs four git commands, a Stop two, none with the connection held
+    use membaton::core::Core;
+    use membaton::hook::HookRequest;
+    use membaton::scope::Host;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new("hookgit");
+    let repo = dir.path().join("r");
+    new_repo(&repo);
+    let (log, slow, db_dir) = (dir.path().join("git.log"), dir.path().join("slowgit.cmd"), dir.path().join("db"));
+    std::fs::create_dir_all(&db_dir).unwrap();
+    // each git call takes about two seconds longer
+    std::fs::write(&slow, format!("@echo %* >> \"{}\"\r\n@ping -n 3 127.0.0.1 >nul\r\n@\"{}\" %*\r\n", log.display(), real_git().display())).unwrap();
+    let git = Git { path: slow, timeout: Duration::from_secs(10) };
+    let core = Arc::new(Core::open(&db_dir, "t".repeat(64), Default::default(), git, dir.path().join("home")).unwrap());
+    let req = |event: &str| HookRequest { host: "codex".into(), event: event.into(), session_id: "s1".into(), cwd: repo.to_string_lossy().into_owned(), ..Default::default() };
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| l.split(" -C ").nth(1).unwrap_or(l).split_once(' ').map_or("", |x| x.1).trim().replace('"', "")).collect::<Vec<_>>();
+    let run = |event: &'static str| {
+        let (c, r) = (core.clone(), req(event));
+        let t = std::thread::spawn(move || c.hook(Host::Codex, &r));
+        let mut worst = Duration::ZERO;
+        while !t.is_finished() {
+            let t0 = Instant::now();
+            drop(core.conn());
+            worst = worst.max(t0.elapsed());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(worst < Duration::from_millis(1000), "{event}: the connection was held {worst:?}");
+        t.join().unwrap()
+    };
+    run("session-start");
+    assert_eq!(calls(), ["rev-parse --path-format=absolute --show-toplevel --git-common-dir", "rev-parse HEAD", "symbolic-ref --short -q HEAD", "status --porcelain=v1 -z"]);
+    std::fs::write(repo.join("new.txt"), "work").unwrap();
+    let stop = run("stop");
+    assert!(stop.output.contains("block"), "{stop:?}");
+    assert_eq!(calls()[4..], ["rev-parse HEAD", "status --porcelain=v1 -z"]);
+}

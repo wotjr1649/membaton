@@ -79,6 +79,8 @@ pub fn claude(home: &Home, exe: &Path, port_arg: &str) -> String {
 
 /// The Codex helper (also the copy): `Err` is a non-zero exit with no output. It never creates the token
 /// and never stops or starts the daemon; everything ends within 9 seconds.
+// reading (U25): it also waits, within the same 8 seconds, for a token file that the session-start hook has
+// not written yet (C8, C9: the copy ran before the hook made the token and answered Bearer invalid).
 pub fn codex(home: &Home, port_arg: &str) -> Result<String, String> {
     let t0 = Instant::now();
     let fail = |cause: String| {
@@ -101,10 +103,16 @@ pub fn codex(home: &Home, port_arg: &str) -> Result<String, String> {
         return invalid(e);
     }
     let port = effective.unwrap_or_default();
-    let Ok(token) = auth::read_token(&home.dir) else {
-        return invalid("the token file is missing or invalid".into());
-    };
     let until = t0 + CODEX_WAIT;
+    let token = loop {
+        match auth::read_token(&home.dir) {
+            Ok(t) => break t,
+            Err(_) if Instant::now() >= until => {
+                return invalid(format!("the token file is missing or invalid; gave up after {} seconds", CODEX_WAIT.as_secs()));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100).min(until.saturating_duration_since(Instant::now()))),
+        }
+    };
     loop {
         match client::probe(port, Some(&token), (Instant::now() + Duration::from_secs(1)).min(until)) {
             Probe::Ok(h) if h.api == daemon::API => return Ok(json!({"Authorization": format!("Bearer {}", credential(&token, auth::now_ms()))}).to_string()),
