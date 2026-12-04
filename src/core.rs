@@ -1,7 +1,8 @@
 //! The daemon's state and the hook logic (spec sections 3, 4 and 8): one database connection behind
 //! a mutex, scope identification, the merge-base cache, and session binding for MCP calls.
-// reading: one connection behind a mutex, used from spawn_blocking; git runs while it is held.
-// Concurrency limits are tested in M3.
+// reading: one connection behind a mutex, used from spawn_blocking. MCP writes read git state before they
+// take it, one read per worktree at a time (M3: git under the lock queued 20 writers for up to 138 s, and 20
+// concurrent git runs passed the 2-second git limit and stored no HEAD); hooks still run git while holding it.
 
 use crate::git::MergeBaseCache;
 use crate::hook::{HookRequest, HookResponse};
@@ -10,8 +11,13 @@ use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError
 use crate::settings::Settings;
 use crate::{db, policy, proc};
 use rusqlite::{Connection, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+/// One worktree's last known git state and when its read started.
+type GitSlot = Arc<Mutex<Option<(Instant, GitState)>>>;
 
 pub struct Core {
     conn: Mutex<Connection>,
@@ -21,6 +27,8 @@ pub struct Core {
     pub merge: MergeBaseCache,
     /// The daemon's own token, passed to the write-path redaction.
     pub token: String,
+    /// Per worktree path; see `git_state`.
+    git_states: Mutex<HashMap<String, GitSlot>>,
 }
 
 const NUDGE: &str = "Before you stop: this session changed the repository (HEAD or the working tree) but saved no handoff. \
@@ -31,16 +39,30 @@ impl Core {
     pub fn open(dir: &Path, token: String, settings: Settings, git: Git, user_home: PathBuf) -> Result<Core, String> {
         let mut conn = db::open(&dir.join("membaton.db")).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, merge: MergeBaseCache::default(), token })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, merge: MergeBaseCache::default(), token, git_states: Mutex::default() })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Current branch and HEAD of a bound session's worktree.
-    pub fn git_state(&self, conn: &Connection, ses: &Session) -> rusqlite::Result<GitState> {
-        Ok(scope::worktree_path(conn, &ses.worktree_id)?.map_or_else(GitState::unknown, |p| self.scoper.state(&p)))
+    /// Current branch and HEAD of a bound session's worktree, read without the connection held. One git
+    /// read per worktree runs at a time; a caller reuses a read that started after it asked.
+    pub fn git_state(&self, ses: &Session) -> rusqlite::Result<GitState> {
+        let asked = Instant::now();
+        let Some(p) = scope::worktree_path(&self.conn(), &ses.worktree_id)? else {
+            return Ok(GitState::unknown());
+        };
+        let slot = self.git_states.lock().unwrap_or_else(|e| e.into_inner()).entry(p.clone()).or_default().clone();
+        let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = last.as_ref().filter(|(t, _)| *t >= asked) {
+            return Ok(s.clone());
+        }
+        let t = Instant::now();
+        let s = self.scoper.state(&p);
+        // a failed read is shared only with callers already waiting; later callers read again
+        *last = Some((t, s.clone()));
+        Ok(s)
     }
 
     // ---- hooks ----
