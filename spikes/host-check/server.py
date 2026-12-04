@@ -5,7 +5,11 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 PORT = int(sys.argv[1])
 LOG = sys.argv[2]
 DELAY = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
+LIFETIME = float(os.environ.get("MBSPIKE_LIFETIME", "0"))  # seconds; the server exits by itself
 TOKEN = os.environ.get("MBSPIKE_TOKEN", "m0-spike-token")
+TOK = [TOKEN]
+# MBSPIKE_ROTATE=1: after the first successful tools/call only TOKEN + "-2" is accepted (an expiring credential mid-session).
+ROTATE = os.environ.get("MBSPIKE_ROTATE") == "1"
 SUPPORTED = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
 stops = {}
 STATEFUL = os.environ.get("MBSPIKE_STATEFUL") == "1"
@@ -72,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         headers = {k: v for k, v in self.headers.items() if k.lower() != "authorization"}
         a = self.headers.get("Authorization")
-        auth_ok = a == "Bearer " + TOKEN
+        auth_ok = a == "Bearer " + TOK[0]
         auth_kind = "missing" if a is None else "ok" if auth_ok else "empty" if a.strip() in ("", "Bearer") else "placeholder" if "$" in a else "other"
         try:
             msg = json.loads(raw)
@@ -94,6 +98,8 @@ class Handler(BaseHTTPRequestHandler):
         if mid is None:
             return self._send(202)
         params = msg.get("params") or {}
+        if ROTATE and method == "tools/call" and TOK[0] == TOKEN:
+            TOK[0] = TOKEN + "-2"
         sid = self.headers.get("Mcp-Session-Id")
         if STATEFUL and method != "initialize" and sid not in sessions:
             return self._send(404, {"error": "unknown session"})
@@ -119,6 +125,8 @@ class Handler(BaseHTTPRequestHandler):
             threading.Timer(0.3, lambda: os._exit(0)).start()
 
 if __name__ == "__main__":
+    if LIFETIME:
+        threading.Timer(LIFETIME, lambda: os._exit(0)).start()
     if DELAY:
         time.sleep(DELAY)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
