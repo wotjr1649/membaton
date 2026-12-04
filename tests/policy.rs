@@ -1,0 +1,465 @@
+mod common;
+use common::*;
+use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, RestoreOutcome, Target, Trust};
+use membaton::scope::GitState;
+use membaton::settings::{Loaded, Settings};
+use rusqlite::Connection;
+
+fn st() -> Settings {
+    Settings::default()
+}
+
+fn loaded(settings: Settings) -> Loaded {
+    Loaded { settings, errors: vec![], warnings: vec![] }
+}
+
+fn agent_dec(c: &mut Connection, topic: &str, title: &str, git: &GitState, w: i64) -> Outcome {
+    policy::write_decision(c, &origin(Trust::Agent, "s1", git), &dec(topic, title), &st(), w).unwrap()
+}
+
+fn agent_cp(c: &mut Connection, goal: &str, src: &[i64], s: &Settings, w: i64) -> i64 {
+    written(policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &gs("main", Some('a'))), &cp(goal, src), s, w).unwrap()).0
+}
+
+fn forget(c: &mut Connection, t: Target, trust: Trust, w: i64) -> ForgetOutcome {
+    policy::forget(c, "p", t, trust, &st(), w).unwrap()
+}
+
+fn state(c: &Connection, id: i64) -> String {
+    row(c, id).state
+}
+
+fn sources(c: &Connection, id: i64) -> Vec<(i64, String)> {
+    let mut s = c.prepare("SELECT source_id, source_title FROM memory_source WHERE memory_id=?1 ORDER BY source_id").unwrap();
+    s.query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+// ---- Lifetime ----
+
+#[test]
+fn supersede_gives_revision_plus_one_and_a_new_seq() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (a, r1) = written(agent_dec(&mut d.conn, "auth", "use tokens", &g, T0));
+    let (b, r2) = written(agent_dec(&mut d.conn, "auth", "use sessions", &g, T0 + H));
+    assert_eq!((r1, r2), (1, 2));
+    assert!(row(&d.conn, b).seq > row(&d.conn, a).seq);
+    assert_eq!(state(&d.conn, a), "superseded");
+    assert_eq!(row(&d.conn, a).state_changed_ms, Some(T0 + H));
+    assert_eq!(state(&d.conn, b), "active");
+}
+
+#[test]
+fn rewrite_without_reverification_keeps_expiry() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (a, _) = written(agent_dec(&mut d.conn, "auth", "v1", &g, T0));
+    walk(&d.conn, T0 + 20 * D);
+    let (b, _) = written(agent_dec(&mut d.conn, "auth", "v2", &g, T0 + 20 * D));
+    let (ra, rb) = (row(&d.conn, a), row(&d.conn, b));
+    assert_eq!(rb.verified_ms, ra.verified_ms);
+    assert_eq!(rb.expires_ms, ra.expires_ms);
+    assert_eq!(rb.expires_ms, T0 + 90 * D);
+    // evidence from an agent does not extend expiry either
+    let ev = serde_json::json!({"test": "cargo test passed"});
+    let mut input = dec("auth", "v3");
+    input.evidence = Some(&ev);
+    let o = policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &input, &st(), T0 + 20 * D).unwrap();
+    assert_eq!(row(&d.conn, written(o).0).expires_ms, T0 + 90 * D);
+}
+
+#[test]
+fn decision_chain_has_a_365_day_absolute_limit() {
+    let mut d = db();
+    let mut last = 0;
+    for (i, c) in ['a', 'b', 'c', 'd', 'e'].into_iter().enumerate() {
+        let t = T0 + i as i64 * 80 * D;
+        walk(&d.conn, t);
+        last = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some(c)), t)).0;
+    }
+    let r = row(&d.conn, last);
+    assert_eq!(r.chain_created_ms, T0);
+    assert_eq!(r.verified_ms, T0 + 320 * D);
+    assert_eq!(r.expires_ms, T0 + 365 * D); // not 320 + 90
+}
+
+#[test]
+fn checkpoint_expiry_is_independent_of_its_sources() {
+    let mut d = db();
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+    walk(&d.conn, T0 + 80 * D);
+    let c = agent_cp(&mut d.conn, "handoff", &[dec_id], &st(), T0 + 80 * D);
+    assert_eq!(row(&d.conn, c).expires_ms, T0 + 110 * D);
+    walk(&d.conn, T0 + 100 * D);
+    assert!(!visible(&d.conn, dec_id, T0 + 100 * D));
+    assert!(visible(&d.conn, c, T0 + 100 * D));
+}
+
+#[test]
+fn a_source_that_is_not_live_or_from_another_project_is_rejected() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let other = policy::Origin { project_id: "q", ..origin(Trust::Agent, "s9", &g) };
+    let (foreign, _) = written(policy::write_decision(&mut d.conn, &other, &dec("auth", "q rule"), &st(), T0).unwrap());
+    let (gone, _) = written(agent_dec(&mut d.conn, "old", "forgotten", &g, T0));
+    forget(&mut d.conn, Target::Id(gone), Trust::Agent, T0);
+    let (old, _) = written(agent_dec(&mut d.conn, "exp", "expires", &g, T0));
+    walk(&d.conn, T0 + 91 * D);
+    let (ok, _) = written(agent_dec(&mut d.conn, "new", "fine", &g, T0 + 91 * D));
+    for bad in [foreign, gone, old, 999_999] {
+        let o = policy::write_checkpoint(&mut d.conn, &origin(Trust::Agent, "s1", &g), &cp("x", &[ok, bad]), &st(), T0 + 91 * D).unwrap();
+        assert!(matches!(&o, Outcome::Rejected(m) if m.contains(&bad.to_string())), "{bad}: {o:?}");
+    }
+    agent_cp(&mut d.conn, "x", &[ok], &st(), T0 + 91 * D);
+    // a foreign id is "not found" for lookups too
+    assert!(policy::get(&d.conn, "p", foreign, T0 + 91 * D).unwrap().is_none());
+}
+
+#[test]
+fn forget_cascades_and_restore_recovers() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &g, T0));
+    let c1 = agent_cp(&mut d.conn, "used the rule", &[dec_id], &st(), T0);
+    let unrelated = agent_cp(&mut d.conn, "unrelated", &[], &st(), T0);
+    let out = forget(&mut d.conn, Target::Topic("AUTH"), Trust::Agent, T0 + H);
+    let ForgetOutcome::Done { root_id, forgotten, cascade } = out else { panic!("{out:?}") };
+    assert_eq!(root_id, dec_id);
+    assert_eq!(forgotten, vec![dec_id]);
+    assert_eq!(cascade, vec![(c1, "used the rule".to_string())]);
+    assert!(!visible(&d.conn, dec_id, T0 + H) && !visible(&d.conn, c1, T0 + H));
+    assert!(visible(&d.conn, unrelated, T0 + H));
+    let r = row(&d.conn, c1);
+    assert_eq!((r.forgotten_from.as_deref(), r.forget_root_id), (Some("active"), Some(dec_id)));
+    // restore within the grace period: back to active, tombstone gone
+    assert_eq!(policy::restore(&mut d.conn, root_id, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![dec_id, c1]));
+    assert!(visible(&d.conn, dec_id, T0 + 2 * H) && visible(&d.conn, c1, T0 + 2 * H));
+    written(agent_dec(&mut d.conn, "auth", "rule 2", &g, T0 + 3 * H));
+}
+
+#[test]
+fn restore_after_the_grace_period_is_refused() {
+    let mut d = db();
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+    forget(&mut d.conn, Target::Id(dec_id), Trust::Agent, T0);
+    walk(&d.conn, T0 + 8 * D);
+    assert_eq!(policy::restore(&mut d.conn, dec_id, &st(), T0 + 8 * D).unwrap(), RestoreOutcome::GraceOver);
+}
+
+#[test]
+fn supersede_does_not_cascade() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (v1, _) = written(agent_dec(&mut d.conn, "auth", "v1", &g, T0));
+    let c = agent_cp(&mut d.conn, "based on v1", &[v1], &st(), T0);
+    written(agent_dec(&mut d.conn, "auth", "v2", &g, T0 + H));
+    assert_eq!(state(&d.conn, c), "active");
+}
+
+#[test]
+fn tombstone_blocks_event_retransmission_and_agent_topic_writes() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let mut input = dec("auth", "rule");
+    input.event_id = Some("evt-1");
+    let (id, _) = written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &input, &st(), T0).unwrap());
+    forget(&mut d.conn, Target::Id(id), Trust::Agent, T0);
+    // the row is purged so only the tombstone remains
+    policy::purge(&mut d.conn, "p", Target::Id(id), &st(), T0).unwrap().unwrap();
+    let mut again = dec("other-topic", "different");
+    again.event_id = Some("evt-1");
+    assert_eq!(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &again, &st(), T0 + H).unwrap(), Outcome::Forgotten);
+    assert_eq!(agent_dec(&mut d.conn, "auth", "again", &g, T0 + H), Outcome::Rejected(policy::FORGOTTEN_TOPIC.into()));
+    // a person (CLI) may write the topic; after the grace period the agent may too
+    written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &g), &dec("auth", "by hand"), &st(), T0 + H).unwrap());
+    walk(&d.conn, T0 + 8 * D);
+    let o = policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &dec("other", "x"), &st(), T0 + 8 * D).unwrap();
+    written(o);
+}
+
+#[test]
+fn ids_and_seqs_are_not_reused_after_deletion() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (a, _) = written(agent_dec(&mut d.conn, "auth", "rule", &g, T0));
+    let seq_a = row(&d.conn, a).seq;
+    policy::purge(&mut d.conn, "p", Target::Id(a), &st(), T0).unwrap().unwrap();
+    let (b, _) = written(agent_dec(&mut d.conn, "other", "rule", &g, T0));
+    assert!(b > a && row(&d.conn, b).seq > seq_a);
+    // after prune deletes the newest row as well
+    let c = agent_cp(&mut d.conn, "cp", &[], &st(), T0);
+    walk(&d.conn, T0 + 400 * D);
+    assert!(matches!(policy::prune(&mut d.conn, &loaded(st()), T0 + 400 * D, false).unwrap(), PruneOutcome::Done { deleted: 2, .. }));
+    let e = agent_cp(&mut d.conn, "cp2", &[], &st(), T0 + 400 * D);
+    assert!(e > c && row(&d.conn, e).seq > seq_a + 2);
+}
+
+#[test]
+fn an_agent_cannot_supersede_or_forget_a_user_decision() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (u, _) = written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &g), &dec("auth", "by hand"), &st(), T0).unwrap());
+    assert_eq!(agent_dec(&mut d.conn, "auth", "agent", &g, T0), Outcome::Rejected(policy::USER_DECISION.into()));
+    assert_eq!(forget(&mut d.conn, Target::Id(u), Trust::Agent, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
+    assert_eq!(forget(&mut d.conn, Target::Topic("auth"), Trust::Agent, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
+    // a chain with one user row is protected even when an agent wrote the head after expiry
+    assert_eq!(state(&d.conn, u), "active");
+    assert!(matches!(forget(&mut d.conn, Target::Id(u), Trust::User, T0), ForgetOutcome::Done { .. }));
+}
+
+// ---- Lifetime 2 ----
+
+#[test]
+fn source_closure_keeps_the_cascade_after_an_intermediate_checkpoint_is_deleted() {
+    for purge in [false, true] {
+        let mut d = db();
+        let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+        let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &st(), T0);
+        walk(&d.conn, T0 + 29 * D);
+        let c2 = agent_cp(&mut d.conn, "c2", &[c1], &st(), T0 + 29 * D);
+        assert_eq!(sources(&d.conn, c2), vec![(dec_id, "rule".to_string()), (c1, "c1".to_string())]);
+        walk(&d.conn, T0 + 38 * D);
+        policy::prune(&mut d.conn, &loaded(st()), T0 + 38 * D, false).unwrap();
+        assert!(!exists(&d.conn, c1), "c1 expired at day 30 and its grace ended at day 37");
+        assert!(exists(&d.conn, c2) && exists(&d.conn, dec_id));
+        if purge {
+            let p = policy::purge(&mut d.conn, "p", Target::Topic("auth"), &st(), T0 + 38 * D).unwrap().unwrap();
+            assert_eq!(p.deleted, vec![dec_id, c2]);
+            assert!(!exists(&d.conn, c2));
+        } else {
+            let o = forget(&mut d.conn, Target::Topic("auth"), Trust::Agent, T0 + 38 * D);
+            assert!(matches!(&o, ForgetOutcome::Done { cascade, .. } if cascade == &vec![(c2, "c2".to_string())]), "{o:?}");
+        }
+    }
+}
+
+#[test]
+fn overlapping_sources_are_accepted() {
+    let mut d = db();
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+    let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &st(), T0);
+    let c2 = agent_cp(&mut d.conn, "c2", &[dec_id, c1, dec_id], &st(), T0);
+    assert_eq!(sources(&d.conn, c2), vec![(dec_id, "rule".to_string()), (c1, "c1".to_string())]);
+}
+
+#[test]
+fn a_write_after_an_expired_head_starts_a_new_chain() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (a, _) = written(agent_dec(&mut d.conn, "auth", "v1", &g, T0));
+    walk(&d.conn, T0 + 100 * D);
+    let mut input = dec("auth", "v2");
+    input.expected_revision = Some(0); // the expired head counts as absent
+    let o = policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &input, &st(), T0 + 100 * D).unwrap();
+    let (b, rev) = written(o);
+    assert_eq!(rev, 2); // only the revision number continues
+    let r = row(&d.conn, b);
+    assert_eq!((r.chain_created_ms, r.verified_ms, r.expires_ms), (T0 + 100 * D, T0 + 100 * D, T0 + 190 * D));
+    assert_eq!(state(&d.conn, a), "superseded");
+}
+
+#[test]
+fn verified_branch_and_head_come_from_git_at_write_time() {
+    let t = TempDir::new("pol-git");
+    let repo = t.path().join("r");
+    new_repo(&repo);
+    let g = membaton::scope::Git::new("git");
+    let mut d = db();
+    let s1 = g.state(&repo);
+    let (a, _) = written(agent_dec(&mut d.conn, "auth", "v1", &s1, T0));
+    let ra = row(&d.conn, a);
+    assert_eq!(ra.verified_ms, ra.occurred_ms);
+    assert_eq!((ra.branch.as_deref(), ra.head_sha.clone()), (Some("main"), s1.head_sha.clone()));
+    // same HEAD later: expiry unchanged
+    walk(&d.conn, T0 + 10 * D);
+    let (b, _) = written(agent_dec(&mut d.conn, "auth", "v2", &g.state(&repo), T0 + 10 * D));
+    assert_eq!(row(&d.conn, b).expires_ms, ra.expires_ms);
+    // git switch -c and a commit within the turn
+    git(&repo, &["switch", "-q", "-c", "feat"]);
+    commit(&repo, "second");
+    let s2 = g.state(&repo);
+    let (c, _) = written(agent_dec(&mut d.conn, "auth", "v3", &s2, T0 + 10 * D));
+    let rc = row(&d.conn, c);
+    assert_eq!((rc.branch.as_deref(), rc.head_sha.clone()), (Some("feat"), s2.head_sha.clone()));
+    assert_ne!(s2.head_sha, s1.head_sha);
+    assert_eq!((rc.verified_ms, rc.expires_ms), (T0 + 10 * D, T0 + 100 * D));
+}
+
+#[test]
+fn copied_source_title_remains_after_the_source_is_pruned() {
+    let mut d = db();
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "the rule", &gs("main", Some('a')), T0));
+    walk(&d.conn, T0 + 80 * D);
+    let c = agent_cp(&mut d.conn, "cp", &[dec_id], &st(), T0 + 80 * D);
+    walk(&d.conn, T0 + 98 * D);
+    policy::prune(&mut d.conn, &loaded(st()), T0 + 98 * D, false).unwrap();
+    assert!(!exists(&d.conn, dec_id));
+    let (_, titles) = policy::get(&d.conn, "p", c, T0 + 98 * D).unwrap().unwrap();
+    assert_eq!(titles, vec!["the rule".to_string()]);
+}
+
+#[test]
+fn restore_follows_forgotten_from_and_refuses_over_a_new_active() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (v1, _) = written(agent_dec(&mut d.conn, "auth", "v1", &g, T0));
+    let (v2, _) = written(agent_dec(&mut d.conn, "auth", "v2", &g, T0));
+    let ForgetOutcome::Done { root_id, .. } = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0) else { panic!() };
+    assert_eq!(root_id, v2);
+    assert_eq!(row(&d.conn, v1).forgotten_from.as_deref(), Some("superseded"));
+    assert!(matches!(policy::restore(&mut d.conn, root_id, &st(), T0 + H).unwrap(), RestoreOutcome::Restored(_)));
+    assert_eq!((state(&d.conn, v1), state(&d.conn, v2)), ("superseded".into(), "active".into()));
+    // forget again; a person writes the topic anew during the grace period
+    let ForgetOutcome::Done { root_id, .. } = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0 + H) else { panic!() };
+    written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &g), &dec("auth", "new"), &st(), T0 + 2 * H).unwrap());
+    assert!(matches!(policy::restore(&mut d.conn, root_id, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::ActiveExists(_)));
+    assert_eq!(state(&d.conn, v2), "forgotten");
+    // a limit eviction (root NULL) is never restored
+    assert_eq!(policy::restore(&mut d.conn, 424_242, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::NotFound);
+}
+
+#[test]
+fn a_tombstone_blocks_a_rewrite_even_after_purge() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let mut input = dec("auth", "secret-ish");
+    input.event_id = Some("e:1");
+    let (id, _) = written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &input, &st(), T0).unwrap());
+    policy::purge(&mut d.conn, "p", Target::Id(id), &st(), T0).unwrap().unwrap();
+    assert!(!exists(&d.conn, id));
+    assert_eq!(agent_dec(&mut d.conn, "auth", "again", &g, T0 + H), Outcome::Rejected(policy::FORGOTTEN_TOPIC.into()));
+    assert_eq!(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &input, &st(), T0 + H).unwrap(), Outcome::Forgotten);
+}
+
+#[test]
+fn purge_removes_forgotten_and_evicted_dependents_with_their_copied_titles() {
+    let mut d = db();
+    let s = Settings { checkpoints_per_worktree: 2, ..st() };
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "zebrasecret rule", &gs("main", Some('a')), T0));
+    let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &s, T0);
+    let c2 = agent_cp(&mut d.conn, "c2", &[dec_id], &s, T0);
+    forget(&mut d.conn, Target::Id(c1), Trust::Agent, T0);
+    let c3 = agent_cp(&mut d.conn, "c3", &[], &s, T0);
+    let c4 = agent_cp(&mut d.conn, "c4", &[], &s, T0);
+    let r2 = row(&d.conn, c2);
+    assert_eq!((r2.state.as_str(), r2.forget_root_id), ("forgotten", None), "c2 evicted by the limit");
+    let p = policy::purge(&mut d.conn, "p", Target::Topic("auth"), &st(), T0).unwrap().unwrap();
+    assert_eq!(p.deleted, vec![dec_id, c1, c2]);
+    assert!(p.complete);
+    assert!(exists(&d.conn, c3) && exists(&d.conn, c4));
+    let n: i64 = d.conn.query_row("SELECT count(*) FROM memory_source WHERE source_title LIKE '%zebrasecret%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+    let hits: i64 = d.conn.query_row("SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'zebrasecret'", [], |r| r.get(0)).unwrap();
+    assert_eq!(hits, 0);
+}
+
+#[test]
+fn forget_cascade_passes_through_an_evicted_intermediate_row() {
+    let mut d = db();
+    let s = Settings { checkpoints_per_worktree: 1, ..st() };
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+    let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &s, T0);
+    let c2 = agent_cp(&mut d.conn, "c2", &[c1], &s, T0);
+    assert_eq!(row(&d.conn, c1).state, "forgotten");
+    let o = forget(&mut d.conn, Target::Id(dec_id), Trust::Agent, T0);
+    assert!(matches!(&o, ForgetOutcome::Done { cascade, .. } if cascade == &vec![(c2, "c2".to_string())]), "{o:?}");
+}
+
+#[test]
+fn a_second_forget_finishes_without_a_tombstone_conflict() {
+    let mut d = db();
+    let (id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+    assert!(matches!(forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0), ForgetOutcome::Done { .. }));
+    let o = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0 + D);
+    assert_eq!(o, ForgetOutcome::Done { root_id: id, forgotten: vec![], cascade: vec![] });
+    let until: i64 = d.conn.query_row("SELECT until_ms FROM tombstone WHERE key_type='topic'", [], |r| r.get(0)).unwrap();
+    assert_eq!(until, T0 + 8 * D); // extended
+}
+
+#[test]
+fn event_id_retransmission_is_checked_before_expected_revision() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let o = origin(Trust::Agent, "s1", &g);
+    let mut input = dec("auth", "rule");
+    input.event_id = Some("evt-7");
+    input.expected_revision = Some(0);
+    let first = policy::write_decision(&mut d.conn, &o, &input, &st(), T0).unwrap();
+    let Outcome::Written { id, revision, seq, .. } = first else { panic!() };
+    // the retransmission carries the now-stale expected_revision 0, yet gets the first result
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &input, &st(), T0 + H).unwrap(), Outcome::Written { id, revision, seq, replayed: true });
+    // a fresh write with the stale revision is a conflict
+    let mut stale = dec("auth", "other");
+    stale.expected_revision = Some(0);
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &stale, &st(), T0 + H).unwrap(), Outcome::Conflict { current_revision: 1 });
+    // the same event_id with different content
+    let mut changed = dec("auth", "changed");
+    changed.event_id = Some("evt-7");
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &changed, &st(), T0 + H).unwrap(), Outcome::EventConflict);
+    // a forgotten event_id
+    forget(&mut d.conn, Target::Id(id), Trust::Agent, T0 + H);
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &input, &st(), T0 + H).unwrap(), Outcome::Forgotten);
+}
+
+// ---- Redaction row: head_sha ----
+
+#[test]
+fn head_sha_null_on_one_side_only_is_not_reverification() {
+    let t1 = T0 + 10 * D;
+    for (first, second, moves) in [(Some('a'), None, false), (None, Some('b'), false), (None, None, false), (Some('a'), Some('a'), false), (Some('a'), Some('b'), true)] {
+        let mut d = db();
+        let (a, _) = written(agent_dec(&mut d.conn, "auth", "v1", &gs("main", first), T0));
+        walk(&d.conn, t1);
+        let (b, _) = written(agent_dec(&mut d.conn, "auth", "v2", &gs("main", second), t1));
+        let (ra, rb) = (row(&d.conn, a), row(&d.conn, b));
+        assert_eq!(rb.verified_ms != ra.verified_ms, moves, "{first:?} -> {second:?}");
+        assert_eq!(rb.expires_ms != ra.expires_ms, moves);
+    }
+}
+
+// ---- keys and inputs ----
+
+#[test]
+fn topic_key_and_event_id_rules() {
+    let n = policy::normalize_topic_key;
+    assert_eq!(n("  Auth_Token..Flow / v2 ").as_deref(), Some("auth-token-flow-v2"));
+    assert_eq!(n("인증 흐름").as_deref(), Some("인증-흐름"));
+    assert_eq!(n("-_./x").as_deref(), Some("x"));
+    for bad in ["", " - ", "a:b", "a!b", &"x".repeat(65)] {
+        assert_eq!(n(bad), None, "{bad}");
+    }
+    assert_eq!(n(&"x".repeat(64)).map(|s| s.len()), Some(64));
+    assert!(policy::valid_event_id("a.b_c:d-1"));
+    for bad in ["", "a b", "é", &"x".repeat(65)] {
+        assert!(!policy::valid_event_id(bad), "{bad}");
+    }
+    let mut d = db();
+    let mut input = dec("auth", "t");
+    input.event_id = Some("bad id");
+    assert!(matches!(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s", &gs("main", None)), &input, &st(), T0).unwrap(), Outcome::Rejected(_)));
+}
+
+#[test]
+fn over_limit_fields_are_rejected_with_the_excess() {
+    let mut d = db();
+    let g = gs("main", None);
+    let long = "가".repeat(81);
+    let o = agent_dec(&mut d.conn, "auth", &long, &g, T0);
+    assert!(matches!(&o, Outcome::TooLong(e) if e[0].field == "title" && e[0].actual == 81), "{o:?}");
+    let goal = "x".repeat(121);
+    let o = policy::write_checkpoint(&mut d.conn, &origin(Trust::Agent, "s", &g), &cp(&goal, &[]), &st(), T0).unwrap();
+    assert!(matches!(&o, Outcome::TooLong(e) if e[0].field == "goal"), "{o:?}");
+}
+
+#[test]
+fn agent_decision_limit_counts_only_agent_rows() {
+    let mut d = db();
+    let g = gs("main", None);
+    let s = Settings { decisions_per_project: 2, ..st() };
+    let w = |c: &mut Connection, t: Trust, topic: &str| policy::write_decision(c, &origin(t, "s", &g), &dec(topic, "x"), &s, T0).unwrap();
+    written(w(&mut d.conn, Trust::Agent, "a"));
+    written(w(&mut d.conn, Trust::Agent, "b"));
+    written(w(&mut d.conn, Trust::User, "u"));
+    assert!(matches!(w(&mut d.conn, Trust::Agent, "c"), Outcome::Rejected(_)));
+    written(w(&mut d.conn, Trust::Agent, "a")); // an existing topic is not a new topic
+}

@@ -1,0 +1,933 @@
+//! Lifetime rules (spec sections 5-7): the clock rule, decision and checkpoint writes,
+//! supersede, `event_id` retransmission, forget and restore, purge, tombstones, prune and eviction.
+//! Every time is integer UTC milliseconds; the caller passes the wall clock `w`, so tests inject it.
+
+use crate::redact::{self, Opts};
+use crate::sanitize::{self, CheckpointFields, Excess};
+use crate::scope::{GitState, sha256_hex};
+use crate::settings::{Loaded, Settings};
+use crate::{db, search};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const HOUR: i64 = 3_600_000;
+pub const DAY: i64 = 24 * HOUR;
+/// The fixed absolute limit of a decision chain.
+pub const DECISION_ABS_LIMIT: i64 = 365 * DAY;
+/// `metrics` and `session` rows older than this are pruned.
+pub const AUX_RETENTION: i64 = 30 * DAY;
+pub const USER_DECISION: &str = "This decision was entered through the CLI; change it with the CLI.";
+pub const FORGOTTEN_TOPIC: &str = "forgotten topic";
+
+pub fn ms(d: Duration) -> i64 {
+    d.as_millis() as i64
+}
+
+/// The real wall clock (`w` of the clock rule).
+pub fn wall_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+// ---- seq ----
+
+/// Issues the next value of `meta.next_seq` (memory rows and `session.hook_seq`). Never decreases.
+pub fn next_seq(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "UPDATE meta SET v = CAST(v AS INTEGER) + 1 WHERE k='next_seq' RETURNING CAST(v AS INTEGER) - 1",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// The largest seq issued so far.
+pub fn max_seq(conn: &Connection) -> rusqlite::Result<i64> {
+    Ok(meta_i64(conn, "next_seq")?.unwrap_or(1) - 1)
+}
+
+// ---- clock rule (section 6 item 7) ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    /// The `:now` of reads and writes.
+    pub now: i64,
+    /// `high_water_ms` after this call. While a forward jump is pending it stays behind `now`, and
+    /// the rejection checks judge user heads and tombstones against it.
+    pub hw: i64,
+    /// A jump is pending (not accepted yet): physical deletion waits.
+    pub jump: bool,
+}
+
+fn meta_i64(conn: &Connection, k: &str) -> rusqlite::Result<Option<i64>> {
+    Ok(db::meta_get(conn, k)?.and_then(|v| v.parse().ok()))
+}
+
+fn meta_put(conn: &Connection, k: &str, v: Option<i64>) -> rusqlite::Result<()> {
+    match v {
+        Some(v) => conn.execute(
+            "INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![k, v.to_string()],
+        )?,
+        None => conn.execute("DELETE FROM meta WHERE k=?1", [k])?,
+    };
+    Ok(())
+}
+
+/// Obtains `:now` from the wall clock `w` and records the clock state. Called on every read,
+/// write and prune.
+pub fn clock(conn: &Connection, w: i64) -> rusqlite::Result<Now> {
+    clock_rule(conn, w, false)
+}
+
+/// `membaton prune`: like `clock`, but a pending jump is accepted at once (with the same hold).
+pub fn accept_jump(conn: &Connection, w: i64) -> rusqlite::Result<Now> {
+    clock_rule(conn, w, true)
+}
+
+fn clock_rule(conn: &Connection, w: i64, force: bool) -> rusqlite::Result<Now> {
+    let mut hw = meta_i64(conn, "high_water_ms")?.unwrap_or(w);
+    let mut since = meta_i64(conn, "jump_since_ms")?;
+    let mut last = meta_i64(conn, "jump_last_w_ms")?;
+    let mut now;
+    if (w - hw).abs() <= DAY {
+        // normal: a small backward step does not revive expired items; a jump state clears
+        hw = hw.max(w);
+        now = hw;
+        (since, last) = (None, None);
+    } else {
+        now = w.max(hw); // forward: w; backward: hw
+        let restart = match (since, last) {
+            (Some(_), Some(l)) => w - l > DAY || w < l - HOUR,
+            _ => true,
+        };
+        if restart {
+            since = Some(w);
+        }
+        last = Some(w);
+        if force || since.is_some_and(|s| w - s >= HOUR) {
+            hw = w;
+            now = w;
+            (since, last) = (None, None);
+            meta_put(conn, "prune_hold_until_ms", Some(w + DAY))?;
+        }
+    }
+    meta_put(conn, "high_water_ms", Some(hw))?;
+    meta_put(conn, "jump_since_ms", since)?;
+    meta_put(conn, "jump_last_w_ms", last)?;
+    Ok(Now { now, hw, jump: since.is_some() })
+}
+
+// ---- rows and the one recall path ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Entered through the CLI.
+    User,
+    /// Arrived through MCP.
+    Agent,
+}
+
+impl Trust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Trust::User => "user",
+            Trust::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub id: i64,
+    pub seq: i64,
+    pub project_id: String,
+    pub worktree_id: Option<String>,
+    pub kind: String,
+    pub topic_key: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub trust: String,
+    pub state: String,
+    pub forgotten_from: Option<String>,
+    pub forget_root_id: Option<i64>,
+    pub revision: i64,
+    pub chain_created_ms: i64,
+    pub host: String,
+    pub session_id: Option<String>,
+    pub event_id: Option<String>,
+    pub payload_sha: Option<String>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub evidence: Option<String>,
+    pub occurred_ms: i64,
+    pub verified_ms: i64,
+    pub created_ms: i64,
+    pub expires_ms: i64,
+    pub state_changed_ms: Option<i64>,
+}
+
+const COLS: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, m.body, m.trust, m.state,
+  m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
+  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms";
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+    Ok(Row {
+        id: r.get(0)?,
+        seq: r.get(1)?,
+        project_id: r.get(2)?,
+        worktree_id: r.get(3)?,
+        kind: r.get(4)?,
+        topic_key: r.get(5)?,
+        title: r.get(6)?,
+        body: r.get(7)?,
+        trust: r.get(8)?,
+        state: r.get(9)?,
+        forgotten_from: r.get(10)?,
+        forget_root_id: r.get(11)?,
+        revision: r.get(12)?,
+        chain_created_ms: r.get(13)?,
+        host: r.get(14)?,
+        session_id: r.get(15)?,
+        event_id: r.get(16)?,
+        payload_sha: r.get(17)?,
+        branch: r.get(18)?,
+        head_sha: r.get(19)?,
+        evidence: r.get(20)?,
+        occurred_ms: r.get(21)?,
+        verified_ms: r.get(22)?,
+        created_ms: r.get(23)?,
+        expires_ms: r.get(24)?,
+        state_changed_ms: r.get(25)?,
+    })
+}
+
+fn rows(conn: &Connection, where_: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Row>> {
+    let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE {where_} ORDER BY m.seq"))?;
+    st.query_map(args, row)?.collect()
+}
+
+/// The one recall path (section 6 item 1): id lookup, injection, delta and the checkpoint source
+/// check all read through here. `cond` adds conditions with parameters from `?3`. Ascending `seq`.
+pub fn live(conn: &Connection, project: &str, now: i64, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Row>> {
+    let mut all: Vec<&dyn ToSql> = vec![&now, &project];
+    all.extend_from_slice(args);
+    rows(conn, &format!("m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND ({cond})"), &all)
+}
+
+/// Any row of the project regardless of state: CLI management paths only.
+pub fn row_any(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
+    Ok(rows(conn, "m.project_id = ?1 AND m.id = ?2", &[&project, &id])?.pop())
+}
+
+/// `memory_get`: a live row of the bound project and its copied source titles.
+pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<(Row, Vec<String>)>> {
+    let now = clock(conn, w)?.now;
+    let Some(r) = live(conn, project, now, "m.id = ?3", &[&id])?.pop() else { return Ok(None) };
+    let mut st = conn.prepare("SELECT source_title FROM memory_source WHERE memory_id=?1 ORDER BY source_id")?;
+    let titles = st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(Some((r, titles)))
+}
+
+// ---- keys ----
+
+/// `topic_key` normalization (section 5): sanitization, NFC, lowercase, each run of whitespace,
+/// `_`, `-`, `.`, `/` becomes one `-`, outer `-` removed, at most 64 characters, starting with a
+/// letter or digit. None means rejected.
+/// Reading: "anything else is rejected" also rejects characters other than letters, digits and `-`.
+pub fn normalize_topic_key(s: &str) -> Option<String> {
+    let s = search::bigram::normalize(&sanitize::sanitize(s, false));
+    let (mut out, mut sep) = (String::new(), false);
+    for c in s.chars() {
+        if c.is_whitespace() || matches!(c, '_' | '-' | '.' | '/') {
+            sep = true;
+            continue;
+        }
+        if sep && !out.is_empty() {
+            out.push('-');
+        }
+        sep = false;
+        out.push(c);
+    }
+    let ok = out.chars().next().is_some_and(char::is_alphanumeric)
+        && out.chars().count() <= 64
+        && out.chars().all(|c| c.is_alphanumeric() || c == '-');
+    ok.then_some(out)
+}
+
+/// `^[A-Za-z0-9._:-]{1,64}$`
+pub fn valid_event_id(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+fn stored_topic(s: &str) -> Option<String> {
+    normalize_topic_key(s).map(|t| redact::redact(&t, &Opts::KEY))
+}
+
+fn map_strings(v: &Value, f: &dyn Fn(&str) -> String) -> Value {
+    match v {
+        Value::String(s) => Value::String(f(s)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| map_strings(x, f)).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (f(k), map_strings(x, f))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn red(s: &str) -> String {
+    redact::redact(s, &Opts::TEXT)
+}
+
+// ---- writes ----
+
+/// Where a write comes from. `trust` is decided by the path (CLI or MCP), never by the model.
+pub struct Origin<'a> {
+    pub project_id: &'a str,
+    /// The bound worktree: the target of a checkpoint.
+    pub worktree_id: &'a str,
+    /// "claude", "codex" or "cli".
+    pub host: &'a str,
+    pub session_id: Option<&'a str>,
+    pub trust: Trust,
+    /// Branch and HEAD of the bound worktree, obtained with git before the transaction.
+    pub git: &'a GitState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// `replayed`: the same `event_id` with the same content; the first result is returned.
+    Written { id: i64, revision: i64, seq: i64, replayed: bool },
+    /// `expected_revision` differs from the head (0 when there is no live head).
+    Conflict { current_revision: i64 },
+    /// The same `event_id` with different content.
+    EventConflict,
+    /// The `event_id` is tombstoned or its row is forgotten.
+    Forgotten,
+    Rejected(String),
+    /// Fields over their limits; nothing was stored.
+    TooLong(Vec<Excess>),
+}
+
+pub struct DecisionInput<'a> {
+    pub topic_key: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub evidence: Option<&'a Value>,
+    pub expected_revision: Option<i64>,
+    pub event_id: Option<&'a str>,
+}
+
+/// The checkpoint fields of section 7, as given by the caller.
+pub struct CheckpointInput<'a> {
+    pub goal: &'a str,
+    pub changed: &'a [&'a str],
+    pub why: &'a str,
+    pub verified: &'a [&'a str],
+    pub open: &'a [&'a str],
+    pub next: &'a [&'a str],
+    pub source_ids: &'a [i64],
+    pub event_id: Option<&'a str>,
+}
+
+/// A stored checkpoint: `title` is the goal, `body` holds the other fields as JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub goal: String,
+    pub changed: Vec<String>,
+    pub why: String,
+    pub verified: Vec<String>,
+    pub open: Vec<String>,
+    pub next: Vec<String>,
+}
+
+impl Checkpoint {
+    pub fn from_row(r: &Row) -> Checkpoint {
+        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        let list = |k: &str| -> Vec<String> {
+            v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+        };
+        Checkpoint {
+            goal: r.title.clone(),
+            changed: list("changed"),
+            why: v["why"].as_str().unwrap_or("").to_string(),
+            verified: list("verified"),
+            open: list("open"),
+            next: list("next"),
+        }
+    }
+    fn body(&self) -> String {
+        json!({"changed": self.changed, "why": self.why, "verified": self.verified, "open": self.open, "next": self.next})
+            .to_string()
+    }
+    /// Plain text of the fields other than the goal, for the search index.
+    fn text(&self) -> String {
+        [self.changed.join("\n"), self.why.clone(), self.verified.join("\n"), self.open.join("\n"), self.next.join("\n")]
+            .join("\n")
+    }
+}
+
+struct NewRow<'a> {
+    kind: &'a str,
+    worktree_id: Option<&'a str>,
+    topic: Option<&'a str>,
+    title: &'a str,
+    body: &'a str,
+    index_body: &'a str,
+    evidence: Option<&'a str>,
+    revision: i64,
+    chain_created_ms: i64,
+    verified_ms: i64,
+    expires_ms: i64,
+    event_id: Option<&'a str>,
+    payload_sha: &'a str,
+}
+
+fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Result<(i64, i64)> {
+    let seq = next_seq(tx)?;
+    let (norm, fts) = search::index_row(r.title, r.index_body);
+    tx.execute(
+        "INSERT INTO memory(seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust,
+           revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence,
+           occurred_ms, verified_ms, created_ms, expires_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, ?22)",
+        params![
+            seq,
+            o.project_id,
+            r.worktree_id,
+            r.kind,
+            r.topic,
+            r.title,
+            r.body,
+            norm,
+            fts,
+            o.trust.as_str(),
+            r.revision,
+            r.chain_created_ms,
+            o.host,
+            o.session_id,
+            r.event_id,
+            r.payload_sha,
+            o.git.branch,
+            o.git.head_sha,
+            r.evidence,
+            now,
+            r.verified_ms,
+            r.expires_ms
+        ],
+    )?;
+    Ok((tx.last_insert_rowid(), seq))
+}
+
+fn tombstone_live(tx: &Connection, project: &str, key_type: &str, key: &str, at: i64) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tombstone WHERE project_id=?1 AND key_type=?2 AND key=?3 AND until_ms > ?4)",
+        params![project, key_type, key, at],
+        |r| r.get(0),
+    )
+}
+
+/// The retransmission check, done before every other check. `guard` is `hw` (section 6 item 3.2).
+fn replay(tx: &Transaction, project: &str, event_id: Option<&str>, payload: &str, guard: i64) -> rusqlite::Result<Option<Outcome>> {
+    let Some(e) = event_id else { return Ok(None) };
+    if tombstone_live(tx, project, "event", e, guard)? {
+        return Ok(Some(Outcome::Forgotten));
+    }
+    let found = tx
+        .query_row(
+            "SELECT id, revision, seq, state, payload_sha FROM memory WHERE project_id=?1 AND event_id=?2",
+            params![project, e],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)),
+        )
+        .optional()?;
+    // Reading: a superseded or expired row with the same event_id follows the section 5 rule too,
+    // since UNIQUE(project_id, event_id) forbids a second row.
+    Ok(found.map(|(id, revision, seq, state, sha)| {
+        if state == "forgotten" {
+            Outcome::Forgotten
+        } else if sha.as_deref() == Some(payload) {
+            Outcome::Written { id, revision, seq, replayed: true }
+        } else {
+            Outcome::EventConflict
+        }
+    }))
+}
+
+fn bad_event_id(e: Option<&str>) -> Option<Outcome> {
+    e.filter(|e| !valid_event_id(e))
+        .map(|_| Outcome::Rejected("event_id must match ^[A-Za-z0-9._:-]{1,64}$".into()))
+}
+
+/// Section 6 item 3: decision write (supersede) in one transaction, after git ran.
+pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    let Some(topic) = stored_topic(d.topic_key) else {
+        return Ok(Outcome::Rejected("invalid topic_key".into()));
+    };
+    if let Some(r) = bad_event_id(d.event_id) {
+        return Ok(r);
+    }
+    let title = sanitize::sanitize(d.title, false);
+    let body = sanitize::sanitize(d.body, true);
+    let evidence = d.evidence.map(|v| map_strings(v, &|x| sanitize::sanitize(x, true)));
+    let ev_text = evidence.as_ref().map(Value::to_string);
+    let excess: Vec<Excess> = [
+        sanitize::check_len("title", &title, sanitize::DECISION_TITLE_MAX),
+        sanitize::check_len("body", &body, sanitize::DECISION_BODY_MAX),
+        ev_text.as_deref().map_or(Ok(()), |e| sanitize::check_len("evidence", e, sanitize::EVIDENCE_MAX)),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    if !excess.is_empty() {
+        return Ok(Outcome::TooLong(excess));
+    }
+    let (title, body) = (red(&title), red(&body));
+    let evidence = evidence.map(|v| map_strings(&v, &red).to_string());
+    // Reading: payload_sha hashes the stored (sanitized, then redacted) content, so no secret is hashed.
+    let payload = sha256_hex(json!(["decision", topic, title, body, evidence]).to_string().as_bytes());
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = clock(&tx, w)?;
+    let out = (|| -> rusqlite::Result<Outcome> {
+        if let Some(r) = replay(&tx, o.project_id, d.event_id, &payload, n.hw)? {
+            return Ok(r);
+        }
+        let head = rows(
+            &tx,
+            "m.project_id = ?1 AND m.topic_key = ?2 AND m.kind = 'decision' AND m.state = 'active'",
+            &[&o.project_id, &topic],
+        )?
+        .pop();
+        let live_head = head.as_ref().filter(|h| h.expires_ms > n.now);
+        if o.trust == Trust::Agent {
+            if head.as_ref().is_some_and(|h| h.trust == "user" && h.expires_ms > n.hw) {
+                return Ok(Outcome::Rejected(USER_DECISION.into()));
+            }
+            if tombstone_live(&tx, o.project_id, "topic", &topic, n.hw)? {
+                return Ok(Outcome::Rejected(FORGOTTEN_TOPIC.into()));
+            }
+        }
+        let current = live_head.map_or(0, |h| h.revision);
+        // Reading: without expected_revision there is no revision check (plain upsert).
+        if d.expected_revision.is_some_and(|e| e != current) {
+            return Ok(Outcome::Conflict { current_revision: current });
+        }
+        if o.trust == Trust::Agent && live_head.is_none() {
+            // Reading: "active" counts live rows; an expired row awaiting prune no longer counts.
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND trust='agent'
+                   AND state='active' AND expires_ms > ?2",
+                params![o.project_id, n.now],
+                |r| r.get(0),
+            )?;
+            if count >= i64::from(s.decisions_per_project) {
+                return Ok(Outcome::Rejected(format!(
+                    "agent decision limit reached ({}); forget or supersede an existing topic",
+                    s.decisions_per_project
+                )));
+            }
+        }
+        if let Some(h) = &head {
+            tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2 WHERE id=?1", params![h.id, n.now])?;
+        }
+        let revision = head.as_ref().map_or(1, |h| h.revision + 1);
+        let chain = live_head.map_or(n.now, |h| h.chain_created_ms);
+        let verified = match live_head {
+            None => n.now, // first row of a chain: occurred_ms
+            Some(h) => {
+                // NULL on either side is unknown, not a reverification
+                let moved = matches!((&o.git.head_sha, &h.head_sha), (Some(a), Some(b)) if a != b);
+                if o.trust == Trust::User || moved { n.now } else { h.verified_ms }
+            }
+        };
+        let expires = (verified + ms(s.retention_decision)).min(chain + DECISION_ABS_LIMIT);
+        let new = NewRow {
+            kind: "decision",
+            worktree_id: None,
+            topic: Some(&topic),
+            title: &title,
+            body: &body,
+            index_body: &body,
+            evidence: evidence.as_deref(),
+            revision,
+            chain_created_ms: chain,
+            verified_ms: verified,
+            expires_ms: expires,
+            event_id: d.event_id,
+            payload_sha: &payload,
+        };
+        let (id, seq) = insert(&tx, o, &new, n.now)?;
+        Ok(Outcome::Written { id, revision, seq, replayed: false })
+    })()?;
+    tx.commit()?; // also keeps the clock state of a rejected call
+    Ok(out)
+}
+
+/// Section 6 item 4 and section 7: checkpoint write, with the source closure and the limit eviction.
+pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    if let Some(r) = bad_event_id(c.event_id) {
+        return Ok(r);
+    }
+    let multi = |v: &[&str]| -> Vec<String> { v.iter().map(|x| sanitize::sanitize(x, true)).collect() };
+    let mut cp = Checkpoint {
+        goal: sanitize::sanitize(c.goal, false),
+        changed: multi(c.changed),
+        why: sanitize::sanitize(c.why, true),
+        verified: multi(c.verified),
+        open: multi(c.open),
+        next: multi(c.next),
+    };
+    fn refs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    let (ch, ve, op, ne) = (refs(&cp.changed), refs(&cp.verified), refs(&cp.open), refs(&cp.next));
+    let excess = sanitize::check_checkpoint(&CheckpointFields {
+        goal: &cp.goal,
+        changed: &ch,
+        why: &cp.why,
+        verified: &ve,
+        open: &op,
+        next: &ne,
+    });
+    if !excess.is_empty() {
+        return Ok(Outcome::TooLong(excess));
+    }
+    let redl = |v: &mut Vec<String>| v.iter_mut().for_each(|x| *x = red(x));
+    cp.goal = red(&cp.goal);
+    cp.why = red(&cp.why);
+    redl(&mut cp.changed);
+    redl(&mut cp.verified);
+    redl(&mut cp.open);
+    redl(&mut cp.next);
+    let mut sources = c.source_ids.to_vec();
+    sources.sort_unstable();
+    sources.dedup();
+    let body = cp.body();
+    let payload = sha256_hex(json!(["checkpoint", cp.goal, body, sources]).to_string().as_bytes());
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = clock(&tx, w)?;
+    let out = (|| -> rusqlite::Result<Outcome> {
+        if let Some(r) = replay(&tx, o.project_id, c.event_id, &payload, n.hw)? {
+            return Ok(r);
+        }
+        let mut src = Vec::new();
+        for id in &sources {
+            match live(&tx, o.project_id, n.now, "m.id = ?3", &[id])?.pop() {
+                Some(r) => src.push(r),
+                None => return Ok(Outcome::Rejected(format!("source {id} is not a live item of this project"))),
+            }
+        }
+        let new = NewRow {
+            kind: "checkpoint",
+            worktree_id: Some(o.worktree_id),
+            topic: None,
+            title: &cp.goal,
+            body: &body,
+            index_body: &cp.text(),
+            evidence: None,
+            revision: 1,
+            chain_created_ms: n.now,
+            verified_ms: n.now,
+            expires_ms: n.now + ms(s.retention_checkpoint),
+            event_id: c.event_id,
+            payload_sha: &payload,
+        };
+        let (id, seq) = insert(&tx, o, &new, n.now)?;
+        // direct sources first (they keep their current title), then the sources' own closure
+        for r in &src {
+            tx.execute(
+                "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(memory_id, source_id) DO NOTHING",
+                params![id, r.id, r.topic_key, r.title],
+            )?;
+        }
+        for r in &src {
+            tx.execute(
+                "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
+                 SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id = ?2
+                 ON CONFLICT(memory_id, source_id) DO NOTHING",
+                params![id, r.id],
+            )?;
+        }
+        evict(&tx, o, s, n.now)?;
+        Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
+    })()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Section 6 item 8: over the limit, the oldest (smallest seq) live checkpoints of the worktree
+/// become forgotten with `forget_root_id` NULL. The new checkpoint is never rejected.
+fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64) -> rusqlite::Result<()> {
+    let ids: Vec<i64> = {
+        let mut st = tx.prepare(
+            "SELECT id FROM memory WHERE project_id=?1 AND worktree_id=?2 AND kind='checkpoint'
+               AND state='active' AND expires_ms > ?3 ORDER BY seq",
+        )?;
+        st.query_map(params![o.project_id, o.worktree_id, now], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let over = ids.len().saturating_sub(s.checkpoints_per_worktree as usize);
+    for id in &ids[..over] {
+        tx.execute(
+            "UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?2 WHERE id=?1",
+            params![id, now],
+        )?;
+    }
+    Ok(())
+}
+
+// ---- forget, restore, purge ----
+
+pub enum Target<'a> {
+    Id(i64),
+    Topic(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgetOutcome {
+    /// `forgotten`: chain rows changed now; `cascade`: dependent checkpoints forgotten (id, title).
+    Done { root_id: i64, forgotten: Vec<i64>, cascade: Vec<(i64, String)> },
+    NotFound,
+    NotAllowed(String),
+}
+
+struct Found {
+    root: i64,
+    chain: Vec<Row>,
+    topic: Option<String>,
+}
+
+/// The target and its chain (for a decision, every row of the topic). The agent path sees only
+/// live rows (id lookup goes through `live`); the CLI sees every row of the project.
+fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: i64) -> rusqlite::Result<Option<Found>> {
+    let (topic, root) = match target {
+        Target::Id(id) => {
+            let r = match trust {
+                Trust::Agent => live(tx, project, now, "m.id = ?3", &[id])?.pop(),
+                Trust::User => row_any(tx, project, *id)?,
+            };
+            let Some(r) = r else { return Ok(None) };
+            match r.topic_key.clone() {
+                Some(t) => (t, Some(r.id)),
+                None => return Ok(Some(Found { root: r.id, chain: vec![r], topic: None })),
+            }
+        }
+        Target::Topic(t) => match stored_topic(t) {
+            Some(t) => (t, None),
+            None => return Ok(None),
+        },
+    };
+    let chain = rows(tx, "m.project_id = ?1 AND m.kind = 'decision' AND m.topic_key = ?2", &[&project, &topic])?;
+    if chain.is_empty() || (trust == Trust::Agent && !chain.iter().any(|r| r.state == "active" && r.expires_ms > now)) {
+        return Ok(None);
+    }
+    let root = root.unwrap_or(chain.last().unwrap().id);
+    Ok(Some(Found { root, chain, topic: Some(topic) }))
+}
+
+fn id_list(ids: &[i64]) -> String {
+    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// Checkpoints whose stored source closure points at the chain (by id) or its topic, in any state.
+fn dependents(tx: &Transaction, project: &str, f: &Found) -> rusqlite::Result<Vec<Row>> {
+    let ids: Vec<i64> = f.chain.iter().map(|r| r.id).collect();
+    rows(
+        tx,
+        &format!(
+            "m.project_id = ?1 AND m.kind = 'checkpoint' AND m.id IN (SELECT memory_id FROM memory_source
+               WHERE source_id IN ({}) OR (?2 IS NOT NULL AND source_topic = ?2))",
+            id_list(&ids)
+        ),
+        &[&project, &f.topic],
+    )
+}
+
+fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64, until: i64) -> rusqlite::Result<()> {
+    let put = |kind: &str, key: &str| {
+        tx.execute(
+            "INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(project_id, key_type, key) DO UPDATE SET until_ms = max(until_ms, excluded.until_ms)",
+            params![project, kind, key, now, until],
+        )
+    };
+    if let Some(t) = &f.topic {
+        put("topic", t)?;
+    }
+    for e in f.chain.iter().chain(deps).filter_map(|r| r.event_id.as_deref()) {
+        put("event", e)?;
+    }
+    Ok(())
+}
+
+/// Section 6 item 5. An agent may forget only a chain whose every row has `trust='agent'`.
+pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock(&tx, w)?.now;
+    let out = (|| -> rusqlite::Result<ForgetOutcome> {
+        let Some(f) = resolve(&tx, project, &target, trust, now)? else { return Ok(ForgetOutcome::NotFound) };
+        if trust == Trust::Agent && f.chain.iter().any(|r| r.trust == "user") {
+            return Ok(ForgetOutcome::NotAllowed(USER_DECISION.into()));
+        }
+        let deps = dependents(&tx, project, &f)?;
+        let mark = |r: &Row| {
+            tx.execute(
+                "UPDATE memory SET forgotten_from=state, state='forgotten', forget_root_id=?2, state_changed_ms=?3 WHERE id=?1",
+                params![r.id, f.root, now],
+            )
+        };
+        let mut forgotten = Vec::new();
+        for r in f.chain.iter().filter(|r| r.state != "forgotten") {
+            mark(r)?;
+            forgotten.push(r.id);
+        }
+        let mut cascade = Vec::new();
+        for r in deps.iter().filter(|r| r.state == "active") {
+            mark(r)?;
+            cascade.push((r.id, r.title.clone()));
+        }
+        tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
+        Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade })
+    })()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored(Vec<i64>),
+    /// No forgotten rows with this root (a limit eviction has root NULL and is never restored).
+    NotFound,
+    GraceOver,
+    /// A new active decision exists for this topic; nothing was restored.
+    ActiveExists(String),
+}
+
+/// `membaton restore <forget_root_id>` (CLI, within the grace period).
+pub fn restore(conn: &mut Connection, root_id: i64, s: &Settings, w: i64) -> rusqlite::Result<RestoreOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock(&tx, w)?.now;
+    let out = (|| -> rusqlite::Result<RestoreOutcome> {
+        let rs = rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten'", &[&root_id])?;
+        if rs.is_empty() {
+            return Ok(RestoreOutcome::NotFound);
+        }
+        if rs.iter().any(|r| r.state_changed_ms.unwrap_or(0) + ms(s.retention_grace) <= now) {
+            return Ok(RestoreOutcome::GraceOver);
+        }
+        for r in rs.iter().filter(|r| r.kind == "decision" && r.forgotten_from.as_deref() == Some("active")) {
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory WHERE project_id=?1 AND topic_key=?2 AND kind='decision' AND state='active')",
+                params![r.project_id, r.topic_key],
+                |x| x.get(0),
+            )?;
+            if taken {
+                return Ok(RestoreOutcome::ActiveExists(format!(
+                    "a new decision was written to topic {} during the grace period; not restored",
+                    r.topic_key.as_deref().unwrap_or("")
+                )));
+            }
+        }
+        for r in &rs {
+            tx.execute(
+                "UPDATE memory SET state=forgotten_from, forgotten_from=NULL, forget_root_id=NULL, state_changed_ms=?2 WHERE id=?1",
+                params![r.id, now],
+            )?;
+            let mut keys: Vec<(&str, &str)> = r.event_id.as_deref().map(|e| ("event", e)).into_iter().collect();
+            keys.extend(r.topic_key.as_deref().map(|t| ("topic", t)));
+            for (kind, key) in keys {
+                tx.execute(
+                    "DELETE FROM tombstone WHERE project_id=?1 AND key_type=?2 AND key=?3",
+                    params![r.project_id, kind, key],
+                )?;
+            }
+        }
+        Ok(RestoreOutcome::Restored(rs.iter().map(|r| r.id).collect()))
+    })()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Purged {
+    pub deleted: Vec<i64>,
+    /// False: FTS optimize or `wal_checkpoint(TRUNCATE)` could not finish (another program has the
+    /// DB open), so data may remain in the .db and -wal files.
+    pub complete: bool,
+}
+
+pub const PURGE_INCOMPLETE: &str = "Data may remain in the DB files (.db, -wal). Close other programs that have the DB open and run `membaton prune`.";
+
+/// Section 6 item 6, `forget --purge` (CLI only): physically deletes the chain and every dependent
+/// checkpoint regardless of state, and the `memory_source` rows pointing at them; leaves tombstones.
+/// Stopping the daemon's own read connections is the caller's part.
+pub fn purge(conn: &mut Connection, project: &str, target: Target, s: &Settings, w: i64) -> rusqlite::Result<Option<Purged>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock(&tx, w)?.now;
+    let Some(f) = resolve(&tx, project, &target, Trust::User, now)? else {
+        tx.commit()?;
+        return Ok(None);
+    };
+    let deps = dependents(&tx, project, &f)?;
+    let ids: Vec<i64> = f.chain.iter().chain(&deps).map(|r| r.id).collect();
+    tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
+    tx.execute(
+        &format!(
+            "DELETE FROM memory_source WHERE memory_id IN (SELECT id FROM memory WHERE project_id = ?1)
+               AND (source_id IN ({0}) OR (?2 IS NOT NULL AND source_topic = ?2))",
+            id_list(&ids)
+        ),
+        params![project, f.topic],
+    )?;
+    tx.execute(&format!("DELETE FROM memory WHERE id IN ({})", id_list(&ids)), [])?;
+    tx.commit()?;
+    Ok(Some(Purged { deleted: ids, complete: finish_delete(conn)? }))
+}
+
+/// FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` after a physical deletion; false when the
+/// checkpoint was blocked.
+fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    Ok(busy == 0)
+}
+
+// ---- prune ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PruneOutcome {
+    /// The settings file is broken or has a wrong value (section 10).
+    Stopped,
+    /// A jump is pending, or the hold after an accepted jump has not passed: nothing is deleted.
+    Held(Now),
+    Done { deleted: usize, complete: bool },
+}
+
+/// Section 6 item 7. `accept` is `membaton prune` from the CLI: a pending jump is accepted first.
+pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> rusqlite::Result<PruneOutcome> {
+    if !loaded.prune_allowed() {
+        return Ok(PruneOutcome::Stopped);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = if accept { accept_jump(&tx, w)? } else { clock(&tx, w)? };
+    if n.jump || meta_i64(&tx, "prune_hold_until_ms")?.is_some_and(|h| n.now < h) {
+        tx.commit()?;
+        return Ok(PruneOutcome::Held(n));
+    }
+    let grace = ms(loaded.settings.retention_grace);
+    let deleted = tx.execute(
+        "DELETE FROM memory WHERE expires_ms + ?1 <= ?2
+           OR (state <> 'active' AND coalesce(state_changed_ms, created_ms) + ?1 <= ?2)",
+        params![grace, n.now],
+    )?;
+    tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
+    tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
+    tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
+    tx.execute(
+        "DELETE FROM scope WHERE id NOT IN (SELECT project_id FROM memory UNION SELECT worktree_id FROM memory
+           WHERE worktree_id IS NOT NULL UNION SELECT project_id FROM session UNION SELECT worktree_id FROM session)",
+        [],
+    )?;
+    meta_put(&tx, "last_prune_ms", Some(n.now))?;
+    tx.commit()?;
+    let complete = if deleted > 0 { finish_delete(conn)? } else { true };
+    Ok(PruneOutcome::Done { deleted, complete })
+}
