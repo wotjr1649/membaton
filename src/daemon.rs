@@ -1,14 +1,17 @@
 //! The daemon (spec sections 1 and 2): home, single-instance lock, port, and the HTTP server
 //! with `/health`, `/admin/shutdown` and stateless MCP on `/mcp`.
 
-use crate::{auth, port, settings};
-use axum::extract::{Query, Request, State};
+use crate::core::Core;
+use crate::hook::{self, HookRequest};
+use crate::mcp::Mcp;
+use crate::scope::Host;
+use crate::{auth, git, port, settings};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use rmcp::ServerHandler;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::json;
@@ -206,16 +209,20 @@ fn bind_with_retry(port: u16) -> io::Result<std::net::TcpListener> {
 /// `membaton daemon run`: blocks until `/admin/shutdown`.
 pub fn run(home: &Home) -> Result<(), String> {
     let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
-    let port = effective_port(home, &settings::load_from_env(&home.dir).settings)?;
+    let settings = settings::load_from_env(&home.dir).settings;
+    let port = effective_port(home, &settings)?;
     let lock = acquire(&home.dir)
         .map_err(|e| format!("cannot open {}: {e}", lock_path(&home.dir).display()))?
         .ok_or_else(|| format!("another MemBaton daemon is running for {}", home.dir.display()))?;
+    // reading: with neither the registry nor git.path, the daemon still starts and Git scopes are unavailable.
+    let git = git::daemon_git(settings.git_path.as_deref());
+    let core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?)?;
     let listener = bind_with_retry(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     lock.publish(std::process::id(), port).map_err(|e| format!("cannot write daemon.lock: {e}"))?;
     eprintln!("membaton daemon {VERSION} listening on 127.0.0.1:{port}");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let served = rt.block_on(serve(listener, token, port));
+    let served = rt.block_on(serve(listener, token, port, Arc::new(core)));
     drop(lock);
     served
 }
@@ -224,30 +231,27 @@ struct App {
     token: String,
     port: u16,
     stop: tokio::sync::Notify,
+    core: Arc<Core>,
 }
 
-#[derive(Clone)]
-struct Mcp;
-
-impl ServerHandler for Mcp {
-    fn get_info(&self) -> ServerConfig {
-        // Tools come in M2b; the tools capability is on, so tools/list answers with an empty list.
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(Implementation::new("membaton", VERSION))
-    }
-}
-
-async fn serve(listener: std::net::TcpListener, token: String, port: u16) -> Result<(), String> {
+async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: Arc<Core>) -> Result<(), String> {
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_stateless_protocol_metadata_required(false);
     let mcp_stop = config.cancellation_token.clone();
-    let mcp = StreamableHttpService::new(|| Ok(Mcp), Arc::new(LocalSessionManager::default()), config);
-    let app = Arc::new(App { token, port, stop: tokio::sync::Notify::new() });
+    let mcp_core = core.clone();
+    let mcp = StreamableHttpService::new(move || Ok(Mcp::new(mcp_core.clone())), Arc::new(LocalSessionManager::default()), config);
+    let app = Arc::new(App { token, port, stop: tokio::sync::Notify::new(), core });
     let router = axum::Router::new()
         .route("/health", get(health))
         .route("/admin/shutdown", post(shutdown))
+        .route("/hook/session-start", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "session-start", b)))
+        .route("/hook/prompt", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "prompt", b)))
+        .route("/hook/stop", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "stop", b)))
+        .route("/hook/ack", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "ack", b)))
+        .layer(DefaultBodyLimit::max(hook::MAX_BODY))
         .route_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -296,6 +300,31 @@ async fn health(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, Str
             Json(json!({"ok": true, "version": VERSION, "api": API, "proof": auth::health_proof(&app.token, c)})).into_response()
         }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "c must be 32 hex characters"}))).into_response(),
+    }
+}
+
+fn bad_request(msg: impl std::fmt::Display) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": msg.to_string()}))).into_response()
+}
+
+/// `/hook/<event>`: 400 for malformed JSON, a missing required field, an unknown host or event, or
+/// an event that is not the route's; 413 comes from the body limit; everything else is 200.
+async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
+    let req: HookRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(e),
+    };
+    if !hook::EVENTS.contains(&req.event.as_str()) || req.event != event {
+        return bad_request(format!("event must be {event}"));
+    }
+    let Some(host) = Host::parse(&req.host) else { return bad_request("unknown host") };
+    if event == "ack" && req.seq.is_none() {
+        return bad_request("ack needs seq");
+    }
+    let core = app.core.clone();
+    match tokio::task::spawn_blocking(move || core.hook(host, &req)).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 

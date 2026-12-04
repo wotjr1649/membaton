@@ -1,10 +1,15 @@
 pub mod auth;
 pub mod client;
+pub mod core;
 pub mod daemon;
+pub mod git;
 pub mod db;
+pub mod hook;
 pub mod inject;
+pub mod mcp;
 pub mod policy;
 pub mod port;
+pub mod proc;
 pub mod redact;
 pub mod sanitize;
 pub mod scope;

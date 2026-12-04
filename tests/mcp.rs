@@ -1,0 +1,341 @@
+//! The MCP tools over real HTTP (M2b): session binding for both host rules and both protocol eras,
+//! the tool behavior, project isolation, the schemas and the description budget.
+// MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
+#![cfg(debug_assertions)]
+mod common;
+
+use common::harness::*;
+use common::*;
+use membaton::{inject, proc};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const ERAS: [Era; 2] = [Era::Init, Era::Discover];
+
+fn repo(tag: &str) -> (TempDir, PathBuf) {
+    let t = TempDir::new(tag);
+    let p = t.path().join("repo");
+    new_repo(&p);
+    (t, p)
+}
+
+fn codex(env: &Env, sid: &str, r: &Path) {
+    env.hook_ok("session-start", &hreq("codex", "session-start", sid, r));
+}
+
+fn writer_of(env: &Env, id: &Value) -> String {
+    env.db().query_row("SELECT session_id FROM memory WHERE id=?1", [id["id"].as_i64().unwrap()], |r| r.get(0)).unwrap()
+}
+
+/// A checkpoint through the given identity; the writing session's id.
+fn checkpoint_by(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
+    let id = env.call_ok(era, "work_checkpoint", json!({"goal": "binding probe"}), header, session);
+    writer_of(env, &id)
+}
+
+fn rejected(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
+    let (err, text) = env.call(era, "work_checkpoint", json!({"goal": "binding probe"}), header, session);
+    assert!(err, "expected an error: {text}");
+    assert!(text.starts_with("session_not_registered"), "{text}");
+    text
+}
+
+#[test]
+fn codex_rule_binds_by_meta_session_id() {
+    let env = Env::start();
+    let (_t, r) = repo("m1");
+    for era in ERAS {
+        let text = rejected(&env, era, None, Some("unregistered"));
+        assert!(text.contains("/hooks"), "the Codex hint: {text}");
+    }
+    codex(&env, "cx", &r);
+    for era in ERAS {
+        assert_eq!(checkpoint_by(&env, era, None, Some("cx")), "cx");
+    }
+    // another project's session id is just another registered session; a Claude session id is not a Codex one
+    let p = Fake::start();
+    env.hook_ok("session-start", &claude_start("cl", &r, &p));
+    let text = rejected(&env, Era::Init, None, Some("cl"));
+    assert!(text.contains("/hooks"));
+}
+
+#[test]
+fn a_call_without_identity_is_rejected_and_a_bad_header_is_session_not_registered() {
+    let env = Env::start();
+    let (_t, r) = repo("m2");
+    let p = Fake::start();
+    env.hook_ok("session-start", &claude_start("c1", &r, &p));
+    for era in ERAS {
+        let text = rejected(&env, era, None, None);
+        assert!(!text.contains("/hooks"), "no Codex hint without _meta.sessionId: {text}");
+        // malformed headers
+        for bad in ["abc", "1.2;x", "", "12.", ".5", "1.2;;3.4", "a.b"] {
+            rejected(&env, era, Some(bad), None);
+        }
+        // the header selects the Claude rule even when _meta.sessionId is there
+        let text = rejected(&env, era, Some("abc"), Some("c1"));
+        assert!(!text.contains("/hooks"), "{text}");
+        // at most 8 pairs: 8 bind, 9 do not (the first pair is the live process in both)
+        let rest = ["99999999.1"; 7].join(";");
+        assert_eq!(checkpoint_by(&env, era, Some(&format!("{};{rest}", p.pair())), None), "c1");
+        rejected(&env, era, Some(&format!("{};{rest};99999999.1", p.pair())), None);
+    }
+}
+
+#[test]
+fn claude_rule_nearest_ancestor_wins_and_the_highest_hook_seq_is_selected() {
+    let env = Env::start();
+    let (_t, r) = repo("m3");
+    let (child, parent) = (Fake::start(), Fake::start());
+    env.hook_ok("session-start", &claude_start("on-child", &r, &child));
+    env.hook_ok("session-start", &claude_start("on-parent", &r, &parent));
+    for era in ERAS {
+        let both = format!("{};{}", child.pair(), parent.pair());
+        assert_eq!(checkpoint_by(&env, era, Some(&both), None), "on-child", "nearest first");
+        let swapped = format!("{};{}", parent.pair(), child.pair());
+        assert_eq!(checkpoint_by(&env, era, Some(&swapped), None), "on-parent");
+        // a nearer pair that no hook registered is skipped
+        let skip = format!("99999999.1;{}", parent.pair());
+        assert_eq!(checkpoint_by(&env, era, Some(&skip), None), "on-parent");
+        // a key that does not match is rejected: right pid with another creation time
+        rejected(&env, era, Some(&format!("{}.{}", child.pid(), child.ctime() + 1)), None);
+        rejected(&env, era, Some("99999999.1"), None);
+    }
+    // /clear: a second session id in the same process; the one with the highest hook_seq is bound
+    let h = child.pair();
+    env.hook_ok("session-start", &claude_start("after-clear", &r, &child));
+    assert_eq!(checkpoint_by(&env, Era::Init, Some(&h), None), "after-clear");
+    let mut prompt = claude_start("on-child", &r, &child);
+    prompt["event"] = json!("prompt");
+    env.hook_ok("prompt", &prompt);
+    assert_eq!(checkpoint_by(&env, Era::Discover, Some(&h), None), "on-child", "a later hook raises hook_seq");
+}
+
+#[test]
+fn a_claude_process_that_ended_or_whose_pid_was_reused_is_rejected() {
+    let env = Env::start();
+    let (_t, r) = repo("m4");
+    let mut p = Fake::start();
+    env.hook_ok("session-start", &claude_start("live", &r, &p));
+    let header = p.pair();
+    assert_eq!(checkpoint_by(&env, Era::Init, Some(&header), None), "live");
+    // proc: the same pid with another creation time is not the process
+    assert!(proc::is_alive(p.pid(), p.ctime()));
+    assert!(!proc::is_alive(p.pid(), p.ctime() + 1));
+    // end it, keeping the std handle open: an open handle to an ended process must not count as alive
+    p.0.kill().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while p.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "the child did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!proc::is_alive(p.pid(), p.ctime()), "ended, handle still held by the test");
+    for era in ERAS {
+        rejected(&env, era, Some(&header), None);
+    }
+    // a hook registered with a creation time that a live pid does not have (pid reuse)
+    let q = Fake::start();
+    let mut b = claude_start("reused", &r, &q);
+    b["host_ctime"] = json!(q.ctime() + 12_345);
+    env.hook_ok("session-start", &b);
+    for era in ERAS {
+        rejected(&env, era, Some(&format!("{}.{}", q.pid(), q.ctime() + 12_345)), None);
+        rejected(&env, era, Some(&q.pair()), None);
+    }
+}
+
+#[test]
+fn writes_are_agent_trust_with_branch_and_head_and_the_daemon_token_is_redacted() {
+    let env = Env::start();
+    let (_t, r) = repo("m5");
+    codex(&env, "w", &r);
+    let head = git(&r, &["rev-parse", "HEAD"]);
+    let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "Auth Flow", "title": "token ".to_string() + TOKEN, "body": format!("secret {TOKEN} end"),
+        "evidence": {"note": TOKEN}}), None, Some("w"));
+    let c = env.call_ok(Era::Discover, "work_checkpoint", json!({"goal": "cp", "why": TOKEN, "next": [format!("use {TOKEN}")]}), None, Some("w"));
+    let db = env.db();
+    for id in [d["id"].as_i64().unwrap(), c["id"].as_i64().unwrap()] {
+        let (trust, host, sid, branch, sha, title, body, evidence): (String, String, String, String, String, String, String, Option<String>) = db
+            .query_row("SELECT trust, host, session_id, branch, head_sha, title, body, evidence FROM memory WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })
+            .unwrap();
+        assert_eq!((trust.as_str(), host.as_str(), sid.as_str(), branch.as_str(), sha.as_str()), ("agent", "codex", "w", "main", head.as_str()));
+        let all = format!("{title} {body} {}", evidence.unwrap_or_default());
+        assert!(!all.contains(TOKEN) && all.contains("[REDACTED]"), "{all}");
+    }
+    assert_eq!(d["revision"], 1);
+    // the same write again with an expected_revision of the head: revision 2
+    let d2 = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "auth-flow", "title": "second", "body": "b", "expected_revision": 1}), None, Some("w"));
+    assert_eq!(d2["revision"], 2);
+    let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "auth-flow", "title": "third", "body": "b", "expected_revision": 1}), None, Some("w"));
+    assert!(err && text.contains("conflict") && text.contains('2'), "{text}");
+    // too long: the response names the excess
+    let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "long", "title": "x".repeat(81), "body": "b"}), None, Some("w"));
+    assert!(err && text.contains("title: cut 1 characters"), "{text}");
+    // an agent cannot take over a CLI decision, and memory_get shows sources and evidence
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
+    assert_eq!((g["title"].as_str(), g["body"].as_str(), g["revision"].as_i64()), (Some("second"), Some("b"), Some(2)));
+    let c2 = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "built on it", "source_ids": [d2["id"]]}), None, Some("w"));
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": c2["id"]}), None, Some("w"));
+    assert_eq!(g["sources"], json!(["second"]));
+    assert_eq!(g["body"]["goal"], "built on it");
+    // forget with the cascade list
+    let f = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow"}), None, Some("w"));
+    assert_eq!(f["cascade"], json!([{"id": c2["id"], "title": "built on it"}]), "{f}");
+    let (err, _) = env.call(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
+    assert!(err);
+    let (err, _) = env.call(Era::Init, "memory_forget", json!({}), None, Some("w"));
+    assert!(err, "needs an id or a topic_key");
+}
+
+#[test]
+fn a_51st_source_id_is_rejected_over_http() {
+    let env = Env::start();
+    let (_t, r) = repo("m6");
+    codex(&env, "s", &r);
+    let ids: Vec<i64> = (1..=51).collect();
+    let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "many", "source_ids": ids}), None, Some("s"));
+    assert!(err && text.contains("at most 50"), "{text}");
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0);
+}
+
+#[test]
+fn another_projects_ids_and_source_ids_behave_as_not_found() {
+    let env = Env::start();
+    let (_t1, r1) = repo("m7a");
+    let (_t2, r2) = repo("m7b");
+    codex(&env, "one", &r1);
+    codex(&env, "two", &r2);
+    let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "private", "title": "project one only", "body": "needle"}), None, Some("one"));
+    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "one checkpoint"}), None, Some("one"));
+    let (id, cid) = (d["id"].clone(), c["id"].clone());
+    let (e_missing, t_missing) = env.call(Era::Init, "memory_get", json!({"id": 99999}), None, Some("two"));
+    for target in [&id, &cid] {
+        let (err, text) = env.call(Era::Init, "memory_get", json!({"id": target}), None, Some("two"));
+        assert!(err && e_missing, "{text}");
+        assert_eq!(text.replace(&target.to_string(), "N"), t_missing.replace("99999", "N"), "the same answer as for a missing id");
+        let (err, text) = env.call(Era::Init, "memory_forget", json!({"id": target}), None, Some("two"));
+        assert!(err && text == "not found", "{text}");
+        let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "x", "source_ids": [target]}), None, Some("two"));
+        assert!(err && text.contains("not a live item of this project"), "{text}");
+    }
+    let (err, _) = env.call(Era::Init, "memory_forget", json!({"topic_key": "private"}), None, Some("two"));
+    assert!(err);
+    assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({"query": "needle"}), None, Some("two")), json!([]));
+    assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({}), None, Some("two")), json!([]));
+    // nothing of project one changed
+    assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({"query": "needle"}), None, Some("one")).as_array().unwrap().len(), 1);
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2);
+}
+
+fn utc(ms: i64) -> String {
+    let (s, days) = (ms.div_euclid(1000), ms.div_euclid(86_400_000));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let sod = s.rem_euclid(86_400);
+    format!("{:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", yoe + era * 400 + i64::from(m <= 2), sod / 3600, sod % 3600 / 60, sod % 60)
+}
+
+fn titles(v: &Value) -> Vec<String> {
+    v.as_array().unwrap().iter().map(|h| h["title"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn recall_lists_checkpoints_since_newest_first_and_filters() {
+    let env = Env::start();
+    let (t, r) = repo("m8");
+    codex(&env, "p", &r);
+    let linked = t.path().join("linked");
+    git(&r, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
+    env.hook_ok("session-start", &hreq("codex", "session-start", "q", &linked));
+    let call = |tool: &str, args: Value, sid: &str| env.call_ok(Era::Init, tool, args, None, Some(sid));
+    call("work_checkpoint", json!({"goal": "cp1 before"}), "p");
+    // a whole-second boundary that cp1 is before and cp2, cp3 are after
+    let since_ms = (membaton::auth::now_ms() / 1000 + 1) * 1000;
+    while membaton::auth::now_ms() < since_ms + 20 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    call("work_checkpoint", json!({"goal": "cp2 first after", "changed": ["alpha"]}), "p");
+    call("work_checkpoint", json!({"goal": "cp3 second after"}), "p");
+    call("work_checkpoint", json!({"goal": "cp4 other worktree"}), "q");
+    call("decision_upsert", json!({"topic_key": "dec", "title": "a decision", "body": "d".repeat(300)}), "p");
+    let since = utc(since_ms);
+    let recall = |args: Value| call("memory_recall", args, "p");
+    // the period view: checkpoints at or after since, newest first, no decision
+    let v = recall(json!({"kinds": ["checkpoint"], "since": since}));
+    assert_eq!(titles(&v), ["cp4 other worktree", "cp3 second after", "cp2 first after"], "{v}");
+    assert_eq!(v[2]["preview"], "alpha", "a checkpoint previews its fields");
+    assert_eq!(titles(&recall(json!({"kinds": ["checkpoint"], "since": since[..10]}))).len(), 4, "a date alone is the UTC start of the day");
+    assert_eq!(titles(&recall(json!({"kinds": ["checkpoint"], "since": utc(since_ms + 3_600_000)}))), Vec::<String>::new());
+    assert_eq!(titles(&recall(json!({"since": "2999-12-31"}))).len(), 0);
+    // scope=worktree: this worktree's checkpoints and the decisions; scope=project (default): all
+    let w = recall(json!({"kinds": ["checkpoint"], "scope": "worktree"}));
+    assert_eq!(titles(&w), ["cp3 second after", "cp2 first after", "cp1 before"]);
+    assert_eq!(recall(json!({"scope": "worktree"})).as_array().unwrap().len(), 4);
+    assert_eq!(recall(json!({"scope": "project", "limit": 10})).as_array().unwrap().len(), 5);
+    assert_eq!(titles(&recall(json!({"limit": 2}))), ["a decision", "cp4 other worktree"]);
+    let d = recall(json!({"kinds": ["decision"]}));
+    assert_eq!(d[0]["preview"].as_str().unwrap().chars().count(), 200);
+    assert!(d[0]["id"].is_i64() && d[0]["kind"] == "decision");
+    // with a query the filters still apply
+    assert_eq!(titles(&recall(json!({"query": "alpha", "kinds": ["checkpoint"], "since": since}))), ["cp2 first after"]);
+    assert_eq!(titles(&recall(json!({"query": "alpha", "kinds": ["decision"]}))), Vec::<String>::new());
+    assert_eq!(titles(&recall(json!({"query": "alpha", "since": utc(since_ms + 3_600_000)}))), Vec::<String>::new());
+    // bad arguments are tool errors
+    for bad in [json!({"limit": 0}), json!({"limit": 11}), json!({"since": "yesterday"}), json!({"since": "2026-02-30"}), json!({"since": "2026-01-01T00:00:00"}), json!({"since": "2026-01-01T24:00:00Z"})] {
+        let (err, text) = env.call(Era::Init, "memory_recall", bad.clone(), None, Some("p"));
+        assert!(err && (text.contains("limit") || text.contains("since")), "{bad}: {text}");
+    }
+}
+
+#[test]
+fn since_parsing() {
+    use membaton::mcp::parse_since;
+    assert_eq!(parse_since("1970-01-01"), Some(0));
+    assert_eq!(parse_since("1970-01-02T00:00:01Z"), Some(86_401_000));
+    assert_eq!(parse_since("2000-02-29"), Some(951_782_400_000));
+    assert_eq!(parse_since("2024-03-01T12:30:45Z"), Some(1_709_296_245_000));
+    for bad in ["", "2024-3-1", "2024-02-30", "1900-02-29", "2024-01-01T00:00:00", "2024-01-01 00:00:00Z", "2024-01-01T24:00:00Z", "2024-13-01", "20240101"] {
+        assert_eq!(parse_since(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn schemas_name_no_scope_and_the_description_budget_holds() {
+    let env = Env::start();
+    let v = env.rpc(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+    let instructions = v["result"]["instructions"].as_str().unwrap().to_string();
+    let v = env.rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+    let banned = ["project", "project_id", "worktree", "worktree_id", "path", "cwd", "dir", "project_dir", "trust", "session", "session_id", "host"];
+    let mut text = instructions.clone();
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        text.push('\n');
+        text.push_str(t["description"].as_str().unwrap());
+        let props: Vec<&str> = t["inputSchema"]["properties"].as_object().map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
+        for p in &props {
+            assert!(!banned.contains(p), "{name} takes {p}");
+            // the only `scope` is memory_recall's filter within the bound project
+            assert!(*p != "scope" || name == "memory_recall", "{name} takes scope");
+        }
+        if name == "memory_recall" {
+            let scope = &t["inputSchema"]["properties"]["scope"];
+            assert!(scope.to_string().contains("worktree") && scope.to_string().contains("project"), "{scope}");
+        }
+    }
+    println!("instructions and descriptions: {} estimated tokens", inject::est_tokens(&text));
+    assert!(inject::est_tokens(&text) <= 500, "{} tokens", inject::est_tokens(&text));
+    assert_eq!(inject::est_tokens(&text), membaton::mcp::description_tokens());
+    assert!(instructions.contains("Korean") && instructions.contains("English") && instructions.contains("separately"), "{instructions}");
+}

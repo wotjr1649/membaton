@@ -261,6 +261,7 @@ fn writes_from_two_claude_sessions_of_one_project_do_not_mix() {
             session_id: Some(&ses.session_id),
             trust: Trust::Agent,
             git: &state,
+            daemon_token: None,
         };
         let out = policy::write_checkpoint(&mut f.db.conn, &o, &cp(goal, &[]), &Default::default(), T0).unwrap();
         let Outcome::Written { id, .. } = out else { panic!("{out:?}") };

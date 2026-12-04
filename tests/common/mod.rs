@@ -37,6 +37,8 @@ pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, 
     conn.last_insert_rowid()
 }
 
+pub mod harness;
+
 // ---- part 2 helpers ----
 
 use membaton::policy::{self, CheckpointInput, DecisionInput, Origin, Outcome, Row, Trust};
@@ -78,7 +80,7 @@ pub fn gs(branch: &str, c: Option<char>) -> GitState {
 
 pub fn origin<'a>(trust: Trust, session: &'a str, git: &'a GitState) -> Origin<'a> {
     let host = if trust == Trust::User { "cli" } else { "codex" };
-    Origin { project_id: "p", worktree_id: "w", host, session_id: Some(session), trust, git }
+    Origin { project_id: "p", worktree_id: "w", host, session_id: Some(session), trust, git, daemon_token: None }
 }
 
 pub fn dec<'a>(topic: &'a str, title: &'a str) -> DecisionInput<'a> {

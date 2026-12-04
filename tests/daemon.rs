@@ -1,5 +1,7 @@
 //! The daemon over real HTTP (M2a): each test starts `membaton daemon run` with
 //! MEMBATON_TEST_HOME set to its own temporary home and a free `daemon.port`.
+// MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
+#![cfg(debug_assertions)]
 mod common;
 
 use common::TempDir;
@@ -134,6 +136,12 @@ fn tools_list() -> Value {
     json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
 }
 
+fn tool_names(v: &Value) -> Vec<String> {
+    let mut n: Vec<String> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    n.sort();
+    n
+}
+
 /// A stateless JSON response: 200, application/json, no session id.
 fn assert_stateless_json(r: &client::Response) -> Value {
     assert_eq!(r.status, 200, "{}", r.text());
@@ -173,7 +181,8 @@ fn mcp_contract_initialize_2025_11_25_and_2025_06_18() {
         // No session id and no per-request _meta (Codex's 2025-06-18 form): the plan's stateless
         // settings, including stateless_protocol_metadata_required = false.
         let v = assert_stateless_json(&mcp(h.port, &c, Some(version), &tools_list(), &[]));
-        assert_eq!(v["result"]["tools"], json!([]), "{v}");
+        // M2b: the five tools of spec section 9 (M2a answered with an empty list).
+        assert_eq!(tool_names(&v), ["decision_upsert", "memory_forget", "memory_get", "memory_recall", "work_checkpoint"], "{v}");
     }
 }
 
@@ -282,7 +291,7 @@ fn request_succeeds_after_a_daemon_restart() {
     let _d2 = Daemon::start(&h);
     // Same credential, no session id, a new connection: no session error.
     let v = assert_stateless_json(&mcp(h.port, &c, Some("2025-11-25"), &tools_list(), &[]));
-    assert_eq!(v["result"]["tools"], json!([]));
+    assert_eq!(tool_names(&v).len(), 5, "{v}");
 }
 
 #[test]

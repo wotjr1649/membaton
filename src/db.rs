@@ -107,22 +107,22 @@ pub fn meta_get(conn: &Connection, k: &str) -> rusqlite::Result<Option<String>> 
         .optional()
 }
 
-/// Rebuilds `fts_text` and the index when `meta.tokenizer_version` differs from this build's.
-/// Returns whether a reindex ran. The update trigger keeps the FTS index in step.
+/// Rebuilds `norm_text` and `fts_text` exactly as a write does (a checkpoint indexes its goal and the
+/// plain text of its fields, not the JSON body), and the index, when `meta.tokenizer_version` differs
+/// from this build's. Returns whether a reindex ran. The update trigger keeps the FTS index in step.
 pub fn reindex_if_stale(conn: &mut Connection) -> rusqlite::Result<bool> {
     if meta_get(conn, "tokenizer_version")?.as_deref() == Some(TOKENIZER_VERSION) {
         return Ok(false);
     }
     let tx = conn.transaction()?;
-    let rows: Vec<(i64, String)> = {
-        let mut st = tx.prepare("SELECT id, title || char(10) || body FROM memory")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    let rows: Vec<(i64, String, String, String)> = {
+        let mut st = tx.prepare("SELECT id, kind, title, body FROM memory")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
     };
-    for (id, text) in rows {
-        tx.execute(
-            "UPDATE memory SET fts_text=?1 WHERE id=?2",
-            params![crate::search::bigram::index_text(&text), id],
-        )?;
+    for (id, kind, title, body) in rows {
+        let indexed = if kind == "checkpoint" { crate::policy::Checkpoint::from_parts(&title, &body).text() } else { body };
+        let (norm, fts) = crate::search::index_row(&title, &indexed);
+        tx.execute("UPDATE memory SET norm_text=?1, fts_text=?2 WHERE id=?3", params![norm, fts, id])?;
     }
     tx.execute(
         "INSERT INTO meta(k, v) VALUES ('tokenizer_version', ?1)
