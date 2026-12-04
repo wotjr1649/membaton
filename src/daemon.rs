@@ -1,0 +1,305 @@
+//! The daemon (spec sections 1 and 2): home, single-instance lock, port, and the HTTP server
+//! with `/health`, `/admin/shutdown` and stateless MCP on `/mcp`.
+
+use crate::{auth, port, settings};
+use axum::extract::{Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post};
+use rmcp::ServerHandler;
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The daemon API level reported by `/health`; `ensure` replaces a daemon whose `api` differs.
+pub const API: u64 = 1;
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const TEST_HOME_VAR: &str = "MEMBATON_TEST_HOME";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Home {
+    pub dir: PathBuf,
+    /// A test home (`--home` or `MEMBATON_TEST_HOME`, debug builds only).
+    pub test: bool,
+}
+
+/// `--home` (a debug-only argument), else `MEMBATON_TEST_HOME` in debug builds, else
+/// `<Known Folder Profile>\.membaton`.
+pub fn resolve_home(arg: Option<PathBuf>) -> Result<Home, String> {
+    if let Some(dir) = arg {
+        return Ok(Home { dir, test: true });
+    }
+    if cfg!(debug_assertions)
+        && let Some(dir) = std::env::var_os(TEST_HOME_VAR).filter(|v| !v.is_empty())
+    {
+        return Ok(Home { dir: dir.into(), test: true });
+    }
+    Ok(Home { dir: profile_dir()?.join(".membaton"), test: false })
+}
+
+/// The user profile folder through `SHGetKnownFolderPath(FOLDERID_Profile)`.
+pub fn profile_dir() -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the returned string is read up to its terminator and freed with CoTaskMemFree.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut p);
+        if hr < 0 {
+            CoTaskMemFree(p as *const _);
+            return Err(format!("SHGetKnownFolderPath(Profile) failed: {hr:#x}"));
+        }
+        let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+        let path = std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n));
+        CoTaskMemFree(p as *const _);
+        Ok(path.into())
+    }
+}
+
+/// The stored `daemon.port`, else the per-user port; a test home without `daemon.port` is refused,
+/// because the per-user port can be the real daemon's.
+pub fn effective_port(home: &Home, s: &settings::Settings) -> Result<u16, String> {
+    match s.daemon_port {
+        Some(p) => Ok(p),
+        None if home.test => Err(format!(
+            "the test home {} has no daemon.port in settings.json; refusing to use the per-user port",
+            home.dir.display()
+        )),
+        None => Ok(port::per_user_port(&port::user_sid().map_err(|e| format!("cannot read the user SID: {e}"))?)),
+    }
+}
+
+// ---- single instance: daemon.lock ----
+
+const LOCK_OFFSET: u32 = 4096;
+
+pub fn lock_path(home: &Path) -> PathBuf {
+    home.join("daemon.lock")
+}
+
+/// Exclusive lock on the one byte at offset 4096, failing at once when another handle holds it.
+fn try_lock(f: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    // SAFETY: a valid file handle and a zeroed OVERLAPPED carrying the offset.
+    unsafe {
+        let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = std::mem::zeroed();
+        ov.Anonymous.Anonymous.Offset = LOCK_OFFSET;
+        LockFileEx(f.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ov) != 0
+    }
+}
+
+fn unlock(f: &File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    // SAFETY: as in try_lock.
+    unsafe {
+        let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = std::mem::zeroed();
+        ov.Anonymous.Anonymous.Offset = LOCK_OFFSET;
+        UnlockFileEx(f.as_raw_handle(), 0, 1, 0, &mut ov);
+    }
+}
+
+/// The held lock; it is released when this is dropped or the process ends.
+pub struct DaemonLock(File);
+
+/// Takes the lock and truncates the file; `None` when another process holds it.
+pub fn acquire(home: &Path) -> io::Result<Option<DaemonLock>> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(home))?;
+    if !try_lock(&f) {
+        return Ok(None);
+    }
+    f.set_len(0)?;
+    Ok(Some(DaemonLock(f)))
+}
+
+impl DaemonLock {
+    /// Writes `<pid>\n<port>\n` in ASCII from offset 0 in one write.
+    pub fn publish(&self, pid: u32, port: u16) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let text = format!("{pid}\n{port}\n");
+        let n = self.0.seek_write(text.as_bytes(), 0)?;
+        if n != text.len() {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short write to daemon.lock"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// No daemon holds the lock; any content is stale.
+    Free,
+    /// The lock is held but the content is not complete yet.
+    Starting,
+    Running { pid: u32, port: u16 },
+}
+
+/// `<pid>\n<port>\n`; anything else (empty, no final newline, a missing port line) is `None`,
+/// which a reader treats as a daemon still starting.
+// reading: complete but malformed content also reads as starting; callers retry with a deadline.
+pub fn parse_lock(content: &[u8]) -> Option<(u32, u16)> {
+    let text = std::str::from_utf8(content).ok()?.strip_suffix('\n')?;
+    let (pid, port) = text.split_once('\n')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(port)).then_some(())?;
+    Some((pid.parse().ok()?, port.parse().ok()?))
+}
+
+/// Tests the lock byte; only while it is held are the pid and port trusted.
+pub fn read_lock(home: &Path) -> io::Result<LockState> {
+    use std::io::Read;
+    let mut f = match File::open(lock_path(home)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LockState::Free),
+        Err(e) => return Err(e),
+    };
+    if try_lock(&f) {
+        unlock(&f);
+        return Ok(LockState::Free);
+    }
+    let mut buf = [0u8; 64]; // fewer than 4096 bytes, so the read never reaches the locked byte
+    let mut len = 0;
+    while len < buf.len() {
+        match f.read(&mut buf[len..])? {
+            0 => break,
+            n => len += n,
+        }
+    }
+    Ok(parse_lock(&buf[..len]).map_or(LockState::Starting, |(pid, port)| LockState::Running { pid, port }))
+}
+
+/// `read_lock`, retried while the daemon is starting, up to `wait`.
+pub fn wait_lock(home: &Path, wait: Duration) -> Result<LockState, String> {
+    let until = Instant::now() + wait;
+    loop {
+        match read_lock(home).map_err(|e| format!("cannot read {}: {e}", lock_path(home).display()))? {
+            LockState::Starting if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            state => return Ok(state),
+        }
+    }
+}
+
+// ---- the server ----
+
+/// Exclusive bind, retried for up to 1 second.
+fn bind_with_retry(port: u16) -> io::Result<std::net::TcpListener> {
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        match port::bind_exclusive(port) {
+            Ok(l) => return Ok(l),
+            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `membaton daemon run`: blocks until `/admin/shutdown`.
+pub fn run(home: &Home) -> Result<(), String> {
+    let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
+    let port = effective_port(home, &settings::load_from_env(&home.dir).settings)?;
+    let lock = acquire(&home.dir)
+        .map_err(|e| format!("cannot open {}: {e}", lock_path(&home.dir).display()))?
+        .ok_or_else(|| format!("another MemBaton daemon is running for {}", home.dir.display()))?;
+    let listener = bind_with_retry(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    lock.publish(std::process::id(), port).map_err(|e| format!("cannot write daemon.lock: {e}"))?;
+    eprintln!("membaton daemon {VERSION} listening on 127.0.0.1:{port}");
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let served = rt.block_on(serve(listener, token, port));
+    drop(lock);
+    served
+}
+
+struct App {
+    token: String,
+    port: u16,
+    stop: tokio::sync::Notify,
+}
+
+#[derive(Clone)]
+struct Mcp;
+
+impl ServerHandler for Mcp {
+    fn get_info(&self) -> ServerConfig {
+        // Tools come in M2b; the tools capability is on, so tools/list answers with an empty list.
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(Implementation::new("membaton", VERSION))
+    }
+}
+
+async fn serve(listener: std::net::TcpListener, token: String, port: u16) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_stateless_protocol_metadata_required(false);
+    let mcp_stop = config.cancellation_token.clone();
+    let mcp = StreamableHttpService::new(|| Ok(Mcp), Arc::new(LocalSessionManager::default()), config);
+    let app = Arc::new(App { token, port, stop: tokio::sync::Notify::new() });
+    let router = axum::Router::new()
+        .route("/health", get(health))
+        .route("/admin/shutdown", post(shutdown))
+        .route_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app.clone());
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(async move { app.stop.notified().await })
+        .await
+        .map_err(|e| e.to_string());
+    mcp_stop.cancel();
+    served
+}
+
+fn host_ok(host: &str, port: u16) -> bool {
+    // reading: the host name part is compared without regard to ASCII case.
+    [format!("127.0.0.1:{port}"), format!("localhost:{port}")].iter().any(|h| host.eq_ignore_ascii_case(h))
+}
+
+/// Origin, Host and authentication, checked before any route (spec section 2).
+async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    if h.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !h.get(header::HOST).and_then(|v| v.to_str().ok()).is_some_and(|v| host_ok(v, app.port)) {
+        // reading: a wrong or missing Host is rejected with 403, like Origin.
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let path = req.uri().path();
+    if path != "/health" {
+        let bearer = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        let ok = match bearer {
+            None => false,
+            // /mcp accepts only the derived credential, every other path only the master token.
+            Some(b) if path == "/mcp" => auth::check_derived(&app.token, b, auth::now_ms()),
+            Some(b) => auth::check_master(&app.token, b),
+        };
+        if !ok {
+            return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn health(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    match q.get("c") {
+        Some(c) if auth::is_hex(c, 32) => {
+            Json(json!({"ok": true, "version": VERSION, "api": API, "proof": auth::health_proof(&app.token, c)})).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "c must be 32 hex characters"}))).into_response(),
+    }
+}
+
+async fn shutdown(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    app.stop.notify_one();
+    Json(json!({"ok": true}))
+}

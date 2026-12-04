@@ -1,0 +1,157 @@
+//! Ports (spec section 2): the per-user port, netsh parsing, the setup port choice and the
+//! exclusive bind on 127.0.0.1.
+
+use sha2::{Digest, Sha256};
+use std::io;
+use std::net::TcpListener;
+
+pub const FIRST: u16 = 41000;
+pub const LAST: u16 = 48999;
+const SPAN: u32 = (LAST - FIRST + 1) as u32;
+
+/// `41000 + (N mod 8000)`, N the first 2 bytes (big-endian) of SHA-256 of the SID string in UTF-8.
+pub fn per_user_port(sid: &str) -> u16 {
+    let h = Sha256::digest(sid.as_bytes());
+    FIRST + (u16::from_be_bytes([h[0], h[1]]) as u32 % SPAN) as u16
+}
+
+/// The current user's SID string (process token, `TokenUser`, `ConvertSidToStringSidW`).
+pub fn user_sid() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: each call gets valid pointers and sizes; the token handle and the SID string are freed.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)]; // u64 keeps TOKEN_USER aligned
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len);
+        let err = io::Error::last_os_error();
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(err);
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s.cast());
+        Ok(out)
+    }
+}
+
+/// `netsh int ipv4 show excludedportrange protocol=tcp`: every line holding exactly two numbers is
+/// a (start, end) pair. Only numbers are read, so localized output parses.
+pub fn parse_excluded(text: &str) -> Vec<(u16, u16)> {
+    text.lines()
+        .filter_map(|line| {
+            let nums: Vec<u16> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            (nums.len() == 2).then(|| (nums[0], nums[1]))
+        })
+        .collect()
+}
+
+/// `netsh int ipv4 show dynamicport tcp`: the numbers after `:`, in order, are the start port and
+/// the number of ports.
+pub fn parse_dynamic(text: &str) -> Option<(u16, u32)> {
+    let mut nums = text.lines().filter_map(|l| l.rsplit_once(':')?.1.trim().parse::<u32>().ok());
+    let start = u16::try_from(nums.next()?).ok()?;
+    Some((start, nums.next()?))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub port: u16,
+    /// Why the port moved, or a warning about a kept port.
+    pub notes: Vec<String>,
+}
+
+/// setup's port choice (spec section 2). `test_bind` is the exclusive test bind, `daemon_holds`
+/// whether the running MemBaton daemon answers on the port with a correct proof.
+pub fn choose_port(
+    stored: Option<u16>,
+    per_user: u16,
+    excluded: &[(u16, u16)],
+    dynamic: (u16, u32),
+    test_bind: &dyn Fn(u16) -> bool,
+    daemon_holds: &dyn Fn(u16) -> bool,
+) -> Result<Choice, String> {
+    let reserved = |p: u16| -> Option<String> {
+        if let Some((a, b)) = excluded.iter().find(|(a, b)| (*a..=*b).contains(&p)) {
+            return Some(format!("port {p} is in an excluded port range ({a}-{b})"));
+        }
+        let (start, count) = (dynamic.0 as u32, dynamic.1);
+        ((start..start + count).contains(&(p as u32)))
+            .then(|| format!("port {p} is in the dynamic port range ({start}-{})", start + count - 1))
+    };
+    let usable = |p: u16| test_bind(p) || daemon_holds(p);
+    let mut notes = Vec::new();
+    if let Some(p) = stored {
+        if usable(p) {
+            notes.extend(reserved(p).map(|r| format!("warning: the stored daemon.port is kept, but {r}")));
+            return Ok(Choice { port: p, notes });
+        }
+        notes.push(format!("the stored daemon.port {p} is in use by another program"));
+    }
+    assert!((FIRST..=LAST).contains(&per_user), "per-user port out of range");
+    let mut first_reason = None;
+    for i in 0..SPAN {
+        let p = FIRST + ((per_user - FIRST) as u32 + i).rem_euclid(SPAN) as u16;
+        match reserved(p).or_else(|| (!usable(p)).then(|| format!("port {p} is in use by another program"))) {
+            None => {
+                if let Some(r) = first_reason {
+                    notes.push(format!("the per-user port {per_user} was not used: {r}; chose {p}"));
+                }
+                return Ok(Choice { port: p, notes });
+            }
+            Some(r) if i == 0 => first_reason = Some(r),
+            Some(_) => {}
+        }
+    }
+    Err(format!("no port in {FIRST}-{LAST} passes the checks; set daemon.port to a free port"))
+}
+
+/// A listening socket on `127.0.0.1:port` with `SO_EXCLUSIVEADDRUSE` set before bind.
+pub fn bind_exclusive(port: u16) -> io::Result<TcpListener> {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::*;
+    let last = || io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+    // SAFETY: plain Winsock calls with valid pointers; the socket is owned by the TcpListener at once.
+    unsafe {
+        let mut data: WSADATA = std::mem::zeroed();
+        WSAStartup(0x0202, &mut data); // reference counted; std would start Winsock lazily otherwise
+        let s = WSASocketW(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP, std::ptr::null(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if s == INVALID_SOCKET {
+            return Err(last());
+        }
+        let listener = TcpListener::from_raw_socket(s as _);
+        let one: i32 = 1;
+        if setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&one as *const i32).cast(), 4) != 0 {
+            return Err(last());
+        }
+        let mut addr: SOCKADDR_IN = std::mem::zeroed();
+        addr.sin_family = AF_INET;
+        addr.sin_port = port.to_be();
+        addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        if bind(s, (&addr as *const SOCKADDR_IN).cast(), std::mem::size_of::<SOCKADDR_IN>() as i32) != 0 {
+            return Err(last());
+        }
+        if listen(s, SOMAXCONN as i32) != 0 {
+            return Err(last());
+        }
+        Ok(listener)
+    }
+}
+
+/// The exclusive test bind; the socket is closed at once. The error carries the Winsock code.
+pub fn test_bind(port: u16) -> io::Result<()> {
+    bind_exclusive(port).map(drop)
+}
