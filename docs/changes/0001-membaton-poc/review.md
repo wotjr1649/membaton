@@ -13,11 +13,12 @@
 - M2a was built on revision 10 (U21). The user upgraded Codex and decided U21-U23; M0c C7 checked the Codex helper as an `.exe` with forwarded variables.
 - Cycle 9 (revision 11: U22 Codex helper copy, section 15 readings, M2 slices): pass 1 REVISE (three major: the copy could run through `cmd.exe` without the variables; a stale copy could stop the new daemon; section 13 and the plan's test assignment lagged); pass 2 thirteen minor, applied and their diff checked, so PASS under U15. The 50-id `source_ids` limit is a revision 11 design choice, not a user decision.
 - M2b was built on revision 11: its build brief passed in a second audit cycle (the first ended HOLD on a contradiction about an ignored `cwd`), and a code review accepted the build with minor findings, four of them fixed.
+- Before M3 the user decided U24: a runner for the ignored breakaway tests, host-check set c8 on Codex now (evidence.md C8), and the Claude set c8 run by the user.
 - M2c was built on revision 11: its build brief passed in one audit cycle (pass 1 REVISE on an untested ancestor walk, an inherited hook pipe and leaked test daemons); a code review asked for one fix (the client trusted response sizes from an unproven peer), made together with three minor ones.
 
 ## Open risks
 
-- Codex cold start: with the 8-second helper wait (U17), a first Codex session lacks MemBaton tools if the daemon starts in more than about 4 seconds or the helper's wait runs out (spec section 1). M4 measures the real start time; over 3 seconds reopens U17.
+- Codex cold start: with the 8-second helper wait (U17), a first Codex session lacks MemBaton tools if the daemon starts in more than about 4 seconds or the helper's wait runs out (spec section 1). M4 measures the real start time; over 3 seconds reopens U17. In C8 the copy ran before the session-start hook created the token and returned `Bearer invalid` at once (it waits for the daemon, not the token); Codex still offered the tools later in that turn. A copy that also waits for the token within its 8 seconds is a candidate for the next revision.
 - Proxy (U18, U22 in revision 11): both helpers fail closed; Claude's first MCP request still reaches the proxy with `Bearer invalid`. A Codex configuration layer above the user's that clears the variable list hides the proxy from the Codex copy. A Windows system proxy is only warned about by doctor.
 - Host updates can change a confirmed host contract (helper shell, ancestor-process binding, `CLAUDE_PROJECT_DIR`, hook order, proxy handling). Rerun `spikes/host-check/` after Claude Code or Codex updates.
 - Clock rule: in the first hour after a real long gap, some agent writes are rejected until `membaton prune`; a machine off for more than a day before every session defers physical deletion (spec section 6).
@@ -27,7 +28,7 @@
 ## Unverified
 
 - Codex cold start: 3 of 3 `codex exec` runs with a 1-second server delay; the TUI second turn and the real daemon's start time are unmeasured (M4).
-- From Codex source only, not run: a non-zero helper exit aborts the request, and an entry without `http_headers_helper_env_vars` runs the helper through `%COMSPEC%` (an entry with `[]` runs it directly without proxy variables, which only doctor's check of the four variables catches).
-- The real breakaway start and the daemon keeping no hook pipe run only in five `#[ignore]` tests started outside Cargo, whose job refuses breakaway (evidence.md); rerun them after changes to `ensure` or the hook CLI. The session-start JSON with `hookSpecificOutput.additionalContext` is unverified on Codex (M4).
-- C7 ran with a test shim, not the membaton copy, without `ALL_PROXY` or lowercase names set and without an uncovered setting (M4 covers the real copy).
+- A non-zero exit of the copy left the tools unavailable with no MCP request at the proxy (C8). From Codex source only, not run: an entry without `http_headers_helper_env_vars` runs the helper through `%COMSPEC%` (an entry with `[]` runs it directly without proxy variables, which only doctor's check of the four variables catches).
+- The real breakaway start and the daemon keeping no hook pipe run only in five `#[ignore]` tests that `scripts/run_breakaway_tests.py` starts outside Cargo (AGENTS.md); they lose `#[ignore]` when the toolchain's Cargo allows breakaway (U24). Codex delivered the combined session-start JSON's context (C8), but whether the TUI shows its `systemMessage` warning is unchecked (`codex exec --json` shows no item for it; M4). The Claude set c8 awaits the user's run.
+- C7 ran with a test shim; C8 ran the real copy with only `HTTP_PROXY` uncovered. `ALL_PROXY` and lowercase names are unrun with the copy (M4).
 - `NO_PROXY` forms other than `127.0.0.1` (counted as uncovered), `HTTP_PROXY` alone, and whether Codex's MCP client applies a Windows system proxy to `127.0.0.1`; the helper shell under non-default host settings.

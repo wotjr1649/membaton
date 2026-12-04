@@ -7,7 +7,8 @@
 # Manual parts, not covered by the run: that interactive check, and the local-marketplace plugin install (evidence.md B1 (5)).
 # -Set m0c runs the plan M0c checks C1, C4 and C5 instead of the M0b runs (the C3 /compact check uses -Prepare);
 # -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1.
-param([string]$Model = 'haiku', [switch]$Prepare, [ValidateSet('m0b', 'm0c', 'c4x', 'c4n')][string]$Set = 'm0b')
+# -Set c8 runs the real membaton debug build (cargo build) with hooks and headersHelper against a test daemon in the result folder.
+param([string]$Model = 'haiku', [switch]$Prepare, [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c8')][string]$Set = 'm0b')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
@@ -58,7 +59,7 @@ function Run-Claude($tag, $settings, $mcp, $prompt) {
   $t0 = Get-Date
   Push-Location $work
   try {
-    $prompt | & claude -p --no-session-persistence --model $Model --setting-sources project --strict-mcp-config --mcp-config $mf --settings $sf --output-format stream-json --verbose --debug-file (Join-Path $out "$tag-debug.log") --allowedTools 'mcp__mbbash' 'mcp__mbpwsh' 'mcp__mbcmd' 'mcp__mbspike' 'Bash(sleep:*)' > (Join-Path $out "$tag-stream.jsonl")
+    $prompt | & claude -p --no-session-persistence --model $Model --setting-sources project --strict-mcp-config --mcp-config $mf --settings $sf --output-format stream-json --verbose --debug-file (Join-Path $out "$tag-debug.log") --allowedTools 'mcp__mbbash' 'mcp__mbpwsh' 'mcp__mbcmd' 'mcp__mbspike' 'mcp__membaton' 'Bash(sleep:*)' > (Join-Path $out "$tag-stream.jsonl")
     $code = $LASTEXITCODE
   } finally { Pop-Location }
   $r = [pscustomobject]@{ tag = $tag; exit = $code; seconds = [int]((Get-Date) - $t0).TotalSeconds; tEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000 }
@@ -131,6 +132,40 @@ try {
     $sc = @{ hooks = @{ SessionStart = @(@{ hooks = @(ExecHook 'C4') }) } }
     $runs += Run-Claude 'c4s' $sc @{ mcpServers = @{ mbspike = @{ type = 'http'; url = $url; headersHelper = (Helper 'cmd' '' 'cmdspaced') } } } 'Harness test. Call the mbspike ping tool once and print its exact result, then reply DONE.'
     Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:NO_PROXY
+  }
+  if ($Set -eq 'c8') {
+    # C8: the real membaton debug build with Claude hooks (exec form) and headersHelper (cmd form), in a MEMBATON_TEST_HOME
+    # under the result folder. c8-write saves a decision with a Hangul codeword; c8-read states it from the session-start
+    # injection; c8-proxy sets HTTP_PROXY without NO_PROXY: the notice and the injection still come, the helper sends Bearer invalid.
+    $repo = [IO.Path]::GetFullPath((Join-Path $here '..\..'))
+    & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $mb = Join-Path $repo 'target\debug\membaton.exe'
+    $mbHome = Join-Path $out 'mbhome'
+    $mbPort = FreePort
+    New-Item -ItemType Directory -Force $mbHome | Out-Null
+    (@{ daemon = @{ port = $mbPort } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+    git -C $work init -q
+    git -C $work -c user.name=membaton-test -c user.email=test@invalid commit -q --allow-empty -m c8
+    $code = '파란우산-' + (Get-Random -Minimum 10000 -Maximum 99999)
+    $code | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'c8-codeword.txt')
+    function MbHook($name, $t) { @{ type = 'command'; command = $mb; args = @('hook', 'claude', $name); timeout = $t } }
+    $set8 = @{ hooks = @{ SessionStart = @(@{ matcher = 'startup|resume|clear|compact'; hooks = @(MbHook 'session-start' 10) }); UserPromptSubmit = @(@{ hooks = @(MbHook 'prompt' 5) }); Stop = @(@{ hooks = @(MbHook 'stop' 5) }) } }
+    $mcp8 = @{ mcpServers = @{ membaton = @{ type = 'http'; url = "http://127.0.0.1:$mbPort/mcp"; headersHelper = "`"$mb`" mcp-headers --host claude --port $mbPort" } } }
+    $env:MEMBATON_TEST_HOME = $mbHome
+    try {
+      $runs += Run-Claude 'c8-write' $set8 $mcp8 "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE."
+      $runs += Run-Claude 'c8-read' $set8 $mcp8 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
+      $pport = FreePort
+      $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
+      Start-Sleep 1
+      $env:HTTP_PROXY = "http://127.0.0.1:$pport"
+      $runs += Run-Claude 'c8-proxy' $set8 $mcp8 'Harness test. 1) Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE. 2) Call the membaton memory_recall tool once with query codeword and print its exact result or exact error. Reply DONE.'
+    } finally {
+      Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
+      & $mb daemon stop | Out-Host
+      Remove-Item Env:MEMBATON_TEST_HOME
+    }
   }
   if ($Set -eq 'c4n') {
     # C4: whether NO_PROXY=127.0.0.1 bypasses HTTPS_PROXY alone and ALL_PROXY alone.
