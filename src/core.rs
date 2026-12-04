@@ -1,8 +1,8 @@
 //! The daemon's state and the hook logic (spec sections 3, 4 and 8): one database connection behind
 //! a mutex, scope identification, the merge-base cache, and session binding for MCP calls.
-// reading: one connection behind a mutex, used from spawn_blocking. MCP writes read git state before they
-// take it, one read per worktree at a time (M3: git under the lock queued 20 writers for up to 138 s, and 20
-// concurrent git runs passed the 2-second git limit and stored no HEAD); hooks still run git while holding it.
+// reading: one connection behind a mutex, used from spawn_blocking. git runs without it held: MCP writes read
+// git state first, one read per worktree at a time (M3: git under the lock queued 20 writers for up to 138 s,
+// and 20 concurrent git runs passed the 2-second git limit and stored no HEAD), and hooks likewise (U25).
 
 use crate::git::MergeBaseCache;
 use crate::hook::{HookRequest, HookResponse};
@@ -82,21 +82,23 @@ impl Core {
 
     fn hook_inner(&self, host: Host, r: &HookRequest) -> Result<HookResponse, HookFail> {
         let w = policy::wall_ms();
-        let mut conn = self.conn();
         if r.event == "ack" {
             // ack changes nothing but the cursor
             let ack = r.seq.ok_or_else(|| HookFail::Log("ack without seq".into()))?;
-            return match inject::ack(&conn, host, &r.session_id, ack)? {
+            return match inject::ack(&self.conn(), host, &r.session_id, ack)? {
                 Some(_) => Ok(HookResponse::default()),
                 None => Err(HookFail::Log("ack for an unknown session".into())),
             };
         }
-        if r.event == "stop" && scope::load_session(&conn, host, &r.session_id)?.is_none() {
+        let known = scope::load_session(&self.conn(), host, &r.session_id)?.is_some();
+        if r.event == "stop" && !known {
             return Err(HookFail::Log("stop for an unknown session; not registered".into()));
         }
         let parent = (host == Host::Claude).then(|| r.host_pid.zip(r.host_ctime)).flatten();
         let call = HookCall { host, session_id: &r.session_id, cwd: &r.cwd, claude_project_dir: r.claude_project_dir.as_deref(), parent };
-        let reg = scope::register(&mut conn, &self.scoper, &call, w).map_err(|e| match e {
+        // reading (U25): every hook git runs without the connection held, as for MCP writes
+        let pre = scope::prepare(&self.scoper, &call, !known);
+        let reg = scope::register_prepared(&mut self.conn(), &self.scoper, &call, pre, w).map_err(|e| match e {
             RegisterError::NoProjectDir => HookFail::Log("CLAUDE_PROJECT_DIR is not set; session not registered".into()),
             RegisterError::NoScope => HookFail::Log("no scope for the project path (no Git repository, no .membaton marker, or the home folder); session not registered".into()),
             RegisterError::BadSessionId => HookFail::Log("bad session_id".into()),
@@ -106,40 +108,69 @@ impl Core {
         let ses = &reg.session;
         let (output, seq) = match r.event.as_str() {
             "session-start" => {
-                let wt = scope::worktree_path(&conn, &ses.worktree_id)?;
-                let git = wt.as_deref().map_or_else(GitState::unknown, |p| self.scoper.state(p));
-                let anc = |sha: &str, head: &str| {
-                    wt.as_deref().is_some_and(|p| self.merge.is_ancestor(&self.scoper.git, Path::new(p), sha, head))
+                // a new session reuses the branch and HEAD read for its start values
+                let git = match reg.start_git.clone() {
+                    Some(g) => g,
+                    None => self.git_state(ses)?,
                 };
-                let cx = StartCtx { session: ses, git: &git, settings: &self.settings, is_ancestor: &anc };
-                (inject::session_start(&mut conn, &cx, w)?, None)
+                (self.session_start(ses, &git, w)?, None)
             }
-            "prompt" => match inject::prompt_delta(&mut conn, ses, &self.settings, w)? {
+            "prompt" => match inject::prompt_delta(&mut self.conn(), ses, &self.settings, w)? {
                 Some(d) => (d.text, Some(d.served_seq)),
                 None => (String::new(), None),
             },
-            _ => (self.nudge(&conn, ses, r.stop_hook_active.unwrap_or(false))?.unwrap_or_default(), None),
+            _ => (self.nudge(ses, r.stop_hook_active.unwrap_or(false))?.unwrap_or_default(), None),
         };
         Ok(HookResponse { output, seq, log })
     }
 
+    /// The session-start injection. The ancestor checks its decision lines need run first, without the
+    /// connection: a dry assembly lists the (sha, HEAD) pairs not yet cached, git answers them, and the
+    /// real injection then finds them all in the cache.
+    fn session_start(&self, ses: &Session, git: &GitState, w: i64) -> rusqlite::Result<String> {
+        let wt = scope::worktree_path(&self.conn(), &ses.worktree_id)?;
+        if let (Some(p), Some(head)) = (wt.as_deref(), git.head_sha.as_deref()) {
+            let missing = std::cell::RefCell::new(Vec::new());
+            let probe = |sha: &str, h: &str| {
+                self.merge.cached(sha, h).unwrap_or_else(|| {
+                    missing.borrow_mut().push(sha.to_string());
+                    true
+                })
+            };
+            let cx = StartCtx { session: ses, git, settings: &self.settings, is_ancestor: &probe };
+            inject::assemble(&self.conn(), &cx, w)?;
+            for sha in missing.into_inner() {
+                self.merge.is_ancestor(&self.scoper.git, Path::new(p), &sha, head);
+            }
+        }
+        // cache only: a pair git did not answer counts as not an ancestor ([reverify]), as before
+        let anc = |sha: &str, head: &str| self.merge.cached(sha, head).unwrap_or(false);
+        let cx = StartCtx { session: ses, git, settings: &self.settings, is_ancestor: &anc };
+        inject::session_start(&mut self.conn(), &cx, w)
+    }
+
     /// The Stop nudge (section 8): at most once per session, only while `stop_hook_active` is false,
     /// HEAD or the working-tree hash differs from the start, and this session wrote no checkpoint.
-    fn nudge(&self, conn: &Connection, ses: &Session, stop_hook_active: bool) -> rusqlite::Result<Option<String>> {
+    /// git runs between two short holds of the connection.
+    fn nudge(&self, ses: &Session, stop_hook_active: bool) -> rusqlite::Result<Option<String>> {
         if ses.nudged || stop_hook_active {
             return Ok(None);
         }
-        let wrote: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory WHERE kind='checkpoint' AND host=?1 AND session_id=?2)",
-            params![ses.host.as_str(), ses.session_id],
-            |r| r.get(0),
-        )?;
-        let Some(path) = scope::worktree_path(conn, &ses.worktree_id)?.filter(|_| !wrote) else { return Ok(None) };
+        let path = {
+            let conn = self.conn();
+            let wrote: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory WHERE kind='checkpoint' AND host=?1 AND session_id=?2)",
+                params![ses.host.as_str(), ses.session_id],
+                |r| r.get(0),
+            )?;
+            scope::worktree_path(&conn, &ses.worktree_id)?.filter(|_| !wrote)
+        };
+        let Some(path) = path else { return Ok(None) };
         if !self.scoper.identify(&path).is_some_and(|s| s.git) {
             return Ok(None);
         }
         let p = Path::new(&path);
-        let head = self.scoper.git.state(p).head_sha;
+        let head = self.scoper.git.head(p);
         let status = self.scoper.git.status_hash(p);
         // reading: a HEAD unknown at either end (git failed, or an empty repository: both NULL, section 5
         // item 6) is no change; the status hash still sees work.
@@ -152,7 +183,7 @@ impl Core {
             return Ok(None);
         }
         // the conditional update makes "once" hold even for two Stop hooks at the same time
-        let n = conn.execute(
+        let n = self.conn().execute(
             "UPDATE session SET nudged=1 WHERE host=?1 AND session_id=?2 AND nudged=0",
             params![ses.host.as_str(), ses.session_id],
         )?;

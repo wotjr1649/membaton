@@ -142,17 +142,19 @@ impl Git {
 
     /// Branch and HEAD; `(unknown)` and NULL on any failure (timeout, empty repository, safe.directory).
     pub fn state(&self, worktree: &Path) -> GitState {
-        let Some(head) = self.ok(worktree, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()) else {
+        let Some(head) = self.head(worktree) else {
             return GitState::unknown();
         };
-        if !sanitize::valid_head_sha(&head) {
-            return GitState::unknown();
-        }
         match self.run(worktree, &["symbolic-ref", "--short", "-q", "HEAD"]) {
             Some((true, b)) if !b.trim().is_empty() => GitState::new(b.trim(), Some(head)),
             Some((false, _)) => GitState::new(&format!("(detached@{})", &head[..7]), Some(head)),
             _ => GitState::unknown(),
         }
+    }
+
+    /// HEAD as a full hexadecimal sha; None on any failure.
+    pub fn head(&self, worktree: &Path) -> Option<String> {
+        self.ok(worktree, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()).filter(|h| sanitize::valid_head_sha(h))
     }
 
     /// SHA-256 of `git status --porcelain=v1 -z`, None on failure.
@@ -213,7 +215,10 @@ impl Scoper {
         if self.refused(&scope.worktree_path) {
             return None;
         }
-        self.cache.lock().unwrap().insert(path.to_string(), scope.clone());
+        // also under the worktree's display path, which later lookups (the Stop nudge) use
+        let mut c = self.cache.lock().unwrap();
+        c.insert(scope.worktree_path.clone(), scope.clone());
+        c.insert(path.to_string(), scope.clone());
         Some(scope)
     }
 
@@ -348,6 +353,8 @@ pub struct Registered {
     pub new: bool,
     /// A later hook's `cwd` that is in another project or has no scope: ignored, to be logged.
     pub ignored_cwd: Option<String>,
+    /// A new session in a Git scope: the branch and HEAD read for its start values.
+    pub start_git: Option<GitState>,
 }
 
 fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> {
@@ -364,12 +371,52 @@ fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> 
 /// Registers a session (session-start, or a prompt hook for an unknown session) or refreshes a
 /// known one. `project_id` is fixed at registration; a later `cwd` in another worktree of the same
 /// project moves only `worktree_id`. git runs before the transaction.
+/// The registration anchor: `CLAUDE_PROJECT_DIR` for Claude, the hook's `cwd` for Codex.
+fn anchor<'a>(call: &HookCall<'a>) -> Result<&'a str, RegisterError> {
+    match call.host {
+        Host::Claude => call.claude_project_dir.filter(|d| !d.is_empty()).ok_or(RegisterError::NoProjectDir),
+        Host::Codex => Ok(call.cwd),
+    }
+}
+
+/// What `register_prepared` needs from git, obtained without the connection.
+pub struct Prepared {
+    cwd_scope: Option<Scope>,
+    /// For a new session: the anchor's scope, or why there is none.
+    base: Option<Result<Scope, RegisterError>>,
+    /// For a new session in a Git scope: branch and HEAD, and the status hash.
+    start: Option<(GitState, Option<String>)>,
+}
+
+/// The scope lookups (cached per path) and, when `new`, the start values: HEAD, branch and the
+/// status hash of the worktree the session will take.
+pub fn prepare(scoper: &Scoper, call: &HookCall, new: bool) -> Prepared {
+    let cwd_scope = scoper.identify(call.cwd);
+    if !new {
+        return Prepared { cwd_scope, base: None, start: None };
+    }
+    let base = anchor(call).and_then(|a| scoper.identify(a).ok_or(RegisterError::NoScope));
+    let start = base.as_ref().ok().map(|b| cwd_scope.as_ref().filter(|c| c.project_id == b.project_id).unwrap_or(b)).filter(|s| s.git).map(|s| {
+        let p = Path::new(&s.worktree_path);
+        (scoper.git.state(p), scoper.git.status_hash(p))
+    });
+    Prepared { cwd_scope, base: Some(base), start }
+}
+
 pub fn register(conn: &mut Connection, scoper: &Scoper, call: &HookCall, w: i64) -> Result<Registered, RegisterError> {
+    register_prepared(conn, scoper, call, prepare(scoper, call, true), w)
+}
+
+/// `register` with the scope lookups and start values from `prepare`, which runs before the
+/// connection is taken. A session that was missing at `prepare` but registered meanwhile is updated;
+/// one that disappeared meanwhile is prepared again here.
+pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall, pre: Prepared, w: i64) -> Result<Registered, RegisterError> {
     if !valid_session_id(call.session_id) {
         return Err(RegisterError::BadSessionId);
     }
     let existing = load_session(conn, call.host, call.session_id)?;
-    let cwd_scope = scoper.identify(call.cwd);
+    let pre = if existing.is_none() && pre.base.is_none() { prepare(scoper, call, true) } else { pre };
+    let cwd_scope = pre.cwd_scope;
     match existing {
         Some(s) => {
             let moved = cwd_scope.as_ref().filter(|c| c.project_id == s.project_id);
@@ -397,23 +444,16 @@ pub fn register(conn: &mut Connection, scoper: &Scoper, call: &HookCall, w: i64)
             )?;
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
-            Ok(Registered { session, new: false, ignored_cwd })
+            Ok(Registered { session, new: false, ignored_cwd, start_git: None })
         }
         None => {
-            let anchor = match call.host {
-                Host::Claude => call.claude_project_dir.filter(|d| !d.is_empty()).ok_or(RegisterError::NoProjectDir)?,
-                Host::Codex => call.cwd,
-            };
-            let base = scoper.identify(anchor).ok_or(RegisterError::NoScope)?;
+            let anchor = anchor(call)?;
+            let base = pre.base.expect("prepared for a new session")?;
             let same = cwd_scope.filter(|c| c.project_id == base.project_id);
             let ignored_cwd = same.is_none().then(|| call.cwd.to_string());
             let scope = same.unwrap_or(base);
-            let (head, status) = if scope.git {
-                let p = Path::new(&scope.worktree_path);
-                (scoper.git.state(p).head_sha, scoper.git.status_hash(p))
-            } else {
-                (None, None)
-            };
+            let (git, status) = pre.start.unwrap_or_else(|| (GitState::no_git(), None));
+            let head = git.head_sha.clone();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = policy::clock(&tx, w)?.now;
             let cursor = policy::max_seq(&tx)?;
@@ -440,7 +480,7 @@ pub fn register(conn: &mut Connection, scoper: &Scoper, call: &HookCall, w: i64)
             )?;
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
-            Ok(Registered { session, new: true, ignored_cwd })
+            Ok(Registered { session, new: true, ignored_cwd, start_git: scope.git.then_some(git) })
         }
     }
 }

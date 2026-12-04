@@ -57,6 +57,11 @@ impl MergeBaseCache {
     /// Any exit code is an answer (128 for a sha not in the repository included) and is cached; only
     /// a start failure or timeout (`None`) goes uncached, and counts as not an ancestor.
     // reading: an unanswered call shows [reverify], the cautious label.
+    /// The cached answer for a pair, without running git.
+    pub fn cached(&self, sha: &str, head: &str) -> Option<bool> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&(sha.to_string(), head.to_string())).copied()
+    }
+
     pub fn is_ancestor(&self, git: &Git, worktree: &Path, sha: &str, head: &str) -> bool {
         let key = (sha.to_string(), head.to_string());
         if let Some(&v) = self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
