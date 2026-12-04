@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Byte-exact archive: scripts/verify_archive.py checks raw-byte SHA-256 hashes.
+docs/shared-chat/** -text
