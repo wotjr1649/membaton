@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Intent
 
-- Status: decisions current for revision 10. Audit state: [review.md](review.md).
+- Status: decisions current for revision 11. Audit state: [review.md](review.md).
 - Basis: [shared chat analysis](../../shared-chat/analysis.md), [host and library evidence](evidence.md), [spec](spec.md), [plan](plan.md)
 - M0-M6 in this document are MemBaton implementation stage numbers. They are unrelated to devflow's execution modes M0-M3.
 
@@ -81,6 +81,9 @@ The user chose these in multiple-choice questions. U1, U2 and U5 replace the cor
 | U18 | Proxy: when a proxy variable applies to `http://127.0.0.1` and `NO_PROXY` has no entry confirmed to bypass it, the header helper emits `Bearer invalid` instead of a credential, and session-start shows how to set `NO_PROXY`. MemBaton tools stay unavailable until it is fixed |
 | U19 | Order: M1 starts on revision 9, whose M1 scope is unchanged. The M0c host checks run alongside it, and revision 10 (U16-U18, the port corrections and the M0c results) must PASS its audit cycle before M2 starts |
 | U20 | Terminal: the user starts Claude Code and Codex only from Windows Terminal (and herdr panes); VS Code terminals are out of scope, so checks of how the hosts are launched cover these two only |
+| U21 | Order after revision 10: the work so far is committed locally (no push). M2a (transport, authentication, single instance, port) is built on revision 10 now; the Codex re-check and the revision 11 audit run alongside it; M2b and M2c start after revision 11 PASS |
+| U22 | Codex header helper: the user upgrades Codex to the release that added `http_headers_helper_env_vars` (version in evidence.md), and the host check reruns on it. If it confirms the setting, the Codex helper runs as an absolute `.exe` path with the proxy variables forwarded and checks them itself, as Claude's helper does; the per-session proxy flag (hook reports, injection stop, call refusal) is removed, and that Codex release or a later one is required (setup and doctor say so) |
+| U23 | Revision 11 scope: U22; the M1 readings that change behaviour, stated in the spec; stage assignments for M1 items no stage names (Stop nudge, merge-base cache, process liveness and registry git path to M2b, `retention apply` to M4, pausing read connections during purge to M5). The survey of similar tools is not recorded |
 
 ## Out of scope
 
