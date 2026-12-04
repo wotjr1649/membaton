@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Intent
 
-- Status: decisions current for revision 8. Audit state: [review.md](review.md).
+- Status: decisions current for revision 10. Audit state: [review.md](review.md).
 - Basis: [shared chat analysis](../../shared-chat/analysis.md), [host and library evidence](evidence.md), [spec](spec.md), [plan](plan.md)
 - M0-M6 in this document are MemBaton implementation stage numbers. They are unrelated to devflow's execution modes M0-M3.
 
@@ -72,6 +72,15 @@ The user chose these in multiple-choice questions. U1, U2 and U5 replace the cor
 | U9 | After M0b, only the probes that check host contracts the design relies on stay, merged into one re-runnable host check that is rerun after Claude Code or Codex updates. One-off probes are deleted once their results are recorded |
 | U10 | `briefs/` keeps only the current audit cycle's briefs and diffs. After PASS they are deleted and review.md is reduced to the verdict, open risks and unverified items. The Korean records up to revision 6 stay in git history |
 | U11 | Product output (injection labels and text, notices, error and status values) is in English. Korean stays only as search and redaction data |
+| U12 | claude-mem stays in use alongside MemBaton until MemBaton is verified; it is off only in the verification project (D12). MemBaton replaces it per project only after the M6 metrics meet their criteria (stale decision reappearance 0, cross-project leakage 0, handoff accuracy at its criterion) and two weeks of real use pass without incidents |
+| U13 | Codex test runs that need hooks use a separate test-only `CODEX_HOME` outside the repository that holds only test hooks and config; the user logs in there once. The user's real Codex home and its claude-mem hooks are not touched |
+| U14 | M0b runs before the next audit cycle, and that cycle audits the open review findings together with the spec changes M0b requires |
+| U15 | An audit pass 2 that finds no blocker or major, and only minor defects each with a stated smallest correction, ends in PASS once those corrections are applied and their diff is checked. A blocker or major still means HOLD |
+| U16 | Port: setup uses the per-user port when it is usable; otherwise it picks the next port in 41000-48999 that is outside the reserved ranges and the machine's actual dynamic port range and has no listener, stores it as `daemon.port` and writes it into the host snippets. The port never changes on its own afterwards. A bind failure names its cause (reserved or denied, or in use) in the start-failure notice and doctor, with setup as the fix |
+| U17 | Codex cold start: measure the Codex header helper time limit, then rerun the cold start with a Codex helper wait of about 8 seconds (inside Codex's 10-second header helper limit). Adopt the longer wait if MemBaton tools are available in the first turn; otherwise ask the user again. No Task Scheduler registration without a new decision |
+| U18 | Proxy: when a proxy variable applies to `http://127.0.0.1` and `NO_PROXY` has no entry confirmed to bypass it, the header helper emits `Bearer invalid` instead of a credential, and session-start shows how to set `NO_PROXY`. MemBaton tools stay unavailable until it is fixed |
+| U19 | Order: M1 starts on revision 9, whose M1 scope is unchanged. The M0c host checks run alongside it, and revision 10 (U16-U18, the port corrections and the M0c results) must PASS its audit cycle before M2 starts |
+| U20 | Terminal: the user starts Claude Code and Codex only from Windows Terminal (and herdr panes); VS Code terminals are out of scope, so checks of how the hosts are launched cover these two only |
 
 ## Out of scope
 
@@ -84,8 +93,6 @@ The user chose these in multiple-choice questions. U1, U2 and U5 replace the cor
 
 - Target numbers for performance and handoff metrics are set after the M6 baseline measurement.
 - Lindera is built and compared in M5 only if bigram falls short of the criterion set in advance (U2).
-- How Codex test runs that need hooks keep the user's own hooks and their claude-mem writes out (for example a separate `CODEX_HOME` the user logs in to, or turning claude-mem off for the run). The user decides before M0b; until then such runs are user-run scripts.
-
 ## Rationale
 
 Facts behind the decisions above. Host and library behavior observed with specific versions is in [evidence.md](evidence.md).
@@ -131,7 +138,7 @@ Library behavior behind the bigram and Lindera comparison, including the draft e
 - Recommended hooks: Claude uses the exec form (`command` + `args`) `membaton.exe hook claude <event>`; Codex uses `membaton.exe hook codex <event>`.
 - Tool approval: Claude needs `mcp__membaton__*` in `permissions.allow`. Codex needs `default_tools_approval_mode="approve"` when `approval_policy="never"`, or tools do not work.
 - Token: when the environment variable is missing, Claude sends the literal `${VAR}` text, so a header helper or a hook that reads a file is safe. Codex uses `bearer_token_env_var` or a header helper.
-- How each host connects and runs hooks, and how Codex identifies sessions, was observed in M0; Claude session identification is still pending (Q8, M0b B1). See [evidence.md](evidence.md).
+- How each host connects and runs hooks and how each identifies sessions was observed in M0 and M0b (Claude through the header helper's ancestor processes, B1). See [evidence.md](evidence.md).
 
 ### How other tools use an LLM (D18)
 

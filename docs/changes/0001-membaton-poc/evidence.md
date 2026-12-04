@@ -1,22 +1,23 @@
 # 0001 MemBaton PoC: host and library evidence
 
-- Status: the Codex side (Q1-Q7, Q9) is finished. On the Claude side (Q8, Q9), the items that need a model response are waiting for a user run.
+- Status: M0 (Q1-Q10), M0b (B0-B5) and M0c (C1-C6; C4 for the values listed there) are finished; B6 moved to the M2 tests. The re-runnable host check is `spikes/host-check/`.
 - Question list: Q1-Q10 in [plan.md](plan.md#m0-host-contract-spike).
 - This document is the evidence for the decisions in [intent.md](intent.md); the contract is set by [spec.md](spec.md). Facts were collected by subagents and direct checks, and external facts give their source.
 
 ## Tools
 
-Observed with: files in this repository.
+Observed with: files in this repository. The M0 runs used the same files under `spikes/m0/` (commit `57dfa85`), since merged into `spikes/host-check/`.
 
 | File | Role |
 | --- | --- |
-| `spikes/m0/server.py` | Streamable HTTP MCP server using only the standard library. Logs requests as JSONL. Does not log Authorization values, only the kind (ok, missing, empty, placeholder, other). Has a `crash` tool, a `MBSPIKE_STATEFUL=1` session mode, and `/hook/prompt` and `/hook/stop` http hook paths |
-| `spikes/m0/한글 경로/probe.py` | Run as a hook; records the parent process, argv and stdin, and prints a Hangul codeword in UTF-8 |
-| `spikes/m0/spawn_probe.py`, `heartbeat.py` | Record the hook process's job-object membership and limit flags, and launch the heartbeat process detached with breakaway |
-| `spikes/m0/loop.py` | Restarts the server at 3-second intervals to imitate a daemon restart |
-| `spikes/m0/claude-check.ps1` | Claude-side check. The user runs it in an ordinary terminal |
+| `spikes/host-check/server.py` | Streamable HTTP MCP server using only the standard library. Logs requests as JSONL. Does not log Authorization values, only the kind (ok, missing, empty, placeholder, other). Has a `crash` tool, a `MBSPIKE_STATEFUL=1` session mode, `MBSPIKE_ROTATE=1` (after the first `tools/call` only a rotated token is accepted), and `/hook/prompt` and `/hook/stop` http hook paths |
+| `spikes/host-check/probe.py` | Run as a hook or as an MCP header helper; records input, working directory, `CLAUDE_PROJECT_DIR`, and parent and ancestor processes with creation times; returns Hangul codewords, a `systemMessage`, a one-time Stop block, or a header value that is wrong on the first run (`bad`) or rotated after it (`rotate`); with `spawn` the helper starts the heartbeat probe on its first run. The run scripts copy it into a folder whose name has a space and Hangul |
+| `spikes/host-check/spawn_probe.py`, `heartbeat.py` | Record the hook process's job-object membership and limit flags, and launch the heartbeat process detached with breakaway |
+| `spikes/host-check/loop.py`, `proxy.py` | Restart the server at 3-second intervals to imitate a daemon restart; a logging HTTP proxy that records only method and target |
+| `spikes/host-check/claude-check.ps1`, `codex-check.ps1` | Claude and Codex run scripts (M0 and M0b; `-Set m0c` for M0c). Claude: a terminal where it is logged in. Codex: the test-only `CODEX_HOME` |
+| `spikes/host-check/job_check.py` | Prints whether the process is in a job object and the job's limit flags (M0c C6) |
 
-Common form of a Codex run:
+Common form of an M0 Codex run (the host-check scripts use `-s workspace-write` with `windows.sandbox="unelevated"` and the test-only `CODEX_HOME` instead of `--ignore-user-config`):
 
 ```
 codex exec --ignore-user-config --dangerously-bypass-hook-trust --skip-git-repo-check --ephemeral --json \
@@ -51,24 +52,38 @@ Hook input (stdin) fields:
 - UserPromptSubmit: the fields above plus `turn_id, prompt`, without `source`
 - The `input` template values `${session_id}`, `${cwd}`, `${turn_id}`, `${stop_hook_active}` of an `mcp_tool` hook were all replaced with real values
 
-## Claude Code results (partial)
+## Claude Code results
 
-Observed with: Claude Code 2.1.336, Windows 11 Pro 26200, 2026-12-04.
+Observed with: Claude Code 2.1.336, Python 3.14, Windows 11 Pro 26200, 2026-12-04.
 
-A `pwsh -Command` call meant to check the syntax of `claude-check.ps1` joined the file path as a command, so the script actually ran in the Bash of this work session (2026-12-04 11:41 KST). Claude ended without calling the model, with "Failed to authenticate: OAuth session expired and could not be refreshed" (API time 0, tokens 0, `--no-session-persistence`). The hooks and the MCP connection happen before the model call and were recorded. No process remained, and thanks to `--setting-sources project` and `--strict-mcp-config`, user settings and plugins were not loaded, so no claude-mem record was made.
+The first observations came from an accidental run in this work session's Bash, where Claude could not authenticate, so they cover only what happens before the model call:
 
 - MCP: it first sends `server/discover` (protocol 2026-07-28, clientInfo in `_meta`), and when the spike server returned -32601 it fell back to `initialize` (2025-11-25). The two hosts connect in different protocol eras.
 - A string command hook runs with Git Bash (`bash.exe`). The exec form (`command` + `args`) is run directly by `claude.exe` without a shell, and paths with spaces and Hangul work.
 - Hook input: SessionStart `session_id, transcript_path, cwd, hook_event_name, source`. UserPromptSubmit adds `prompt_id, permission_mode, prompt`.
 - An http hook sent the token in the header expanded through `allowedEnvVars` (User-Agent `axios/1.15.2`).
 - When the token environment variable is missing: MCP sent `${MBSPIKE_TOKEN}` literally (401, only a "Missing environment variables" warning in the debug log), and the http hook sent an empty Bearer (401, failed silently).
-- Q9 (partial): the hook process was inside a job with limit 0x1800 (BREAKAWAY_OK, SILENT_BREAKAWAY_OK, no KILL_ON_JOB_CLOSE), and detaching with breakaway and survival after exit were confirmed. This claude was started from the Bash of this session, which is in the same 0x1800 job, so a result from an ordinary terminal is needed.
 
-### Pending user run
+The rest comes from `spikes/host-check/claude-check.ps1` and an interactive session, run in a herdr pane where Claude is logged in, with `--setting-sources project` and `--strict-mcp-config` (user settings, plugins and claude-mem not loaded; the script measures the claude-mem `sdk_sessions` and `session_summaries` row counts before and after, and they did not change). The results below are from the script's latest full run, except the interactive rows. Manual parts: the interactive session after `claude-check.ps1 -Prepare` (B1 (3) from its saved hook log; B1 (6) read on screen, not saved) and the plugin install (B1 (5)).
 
-In an ordinary pwsh 7 terminal, run `pwsh -File spikes/m0/claude-check.ps1` and report the result folder path printed at the end. It makes three short calls with sonnet. It does not change Claude's configuration files.
+| ID | Result | Basis |
+| --- | --- | --- |
+| Q8 | The model saw every injection, with Hangul intact: exec-form and string command hooks (SessionStart `additionalContext`), the http UserPromptSubmit hook, and plain text from the detached-process hook. A Stop http hook block made it go one more round. After the spike server crashed and restarted, the next `tools/call` succeeded on the same connection (stateless server). With the token variable unset, the model saw `AUTH_HEADER_REJECTED ... HTTP 401`, and the http hook sent an empty Bearer | Run 1 and run 3 message streams, spike server log |
+| Q9 | Inside the herdr pane the hook process was in a job with limit 0x3c00 (BREAKAWAY_OK, SILENT_BREAKAWAY_OK, KILL_ON_JOB_CLOSE). Detaching with `CREATE_BREAKAWAY_FROM_JOB` succeeded and the heartbeat kept updating after Claude ended | `spawn.json`, heartbeat file |
+| B1 (1) | `headersHelper` runs through `cmd.exe` (parent `cmd.exe`, grandparent `claude.exe`), not Git Bash, although string command hooks run in Git Bash. Of the three spec section 3 forms only the cmd form `"C:\Program Files\...\python.exe" -I "...\space and 한글\probe.py" ...` worked; the Git Bash and pwsh forms failed, and Claude then tried OAuth discovery and Dynamic Client Registration against the server | Helper log, spike server log |
+| B1 (2) | The helper's ancestor list contained the `claude.exe` process (same pid and creation time) that was the parent of the exec-form hooks of the same session | Helper and hook logs |
+| B1 (3) | `CLAUDE_PROJECT_DIR` was set in exec-form hooks (backslashes) and string Git Bash hooks (forward slashes, `C:/…`) and stayed the start root after the model ran `cd spikes` and after `/clear`. The hook `cwd` followed the model's `cd` and went back to the start root after `/clear`. `/clear` started a new `session_id` (SessionStart `source = clear`) in the same `claude.exe` process. The helper environment has no `CLAUDE_PROJECT_DIR` | Hook log of the interactive session; run 1 hook log (string hook S1, forward slashes); run 1 helper log (helper environment) |
+| B1 (4) | The helper runs once when the connection opens. After a 401 caused by its first value, Claude ran it again 0.6 seconds later and the retry with the new value succeeded. A server restart on a stateless server did not run it again | Helper log, spike server log |
+| B1 (5) | With `CLAUDE_CONFIG_DIR` set to an empty test folder, `claude plugin marketplace add <folder>` and `claude plugin install membaton@<marketplace>` installed the plugin without authentication, copying it into the plugin cache. Loaded with `--plugin-dir`, plugin hooks in exec form (`command` + `args`) ran with `claude.exe` as their parent, and the plugin MCP server with a cmd-form `headersHelper` connected. `--strict-mcp-config` also drops plugin MCP servers | Isolated config folder listing, hook and helper logs |
+| B1 (6) | The SessionStart `systemMessage` is shown to the user as `SessionStart:startup says: <message>` (and `SessionStart:clear says:` after `/clear`) | Pane screen |
+| B4 (Claude) | An exec-form command Stop hook printing `{"decision":"block",...}` made Claude go one more round; the second Stop had `stop_hook_active: true` | Run 2 hook log and messages |
+| B5 (Claude) | With `HTTP_PROXY` and `HTTPS_PROXY` set and no `NO_PROXY`, the MCP requests to 127.0.0.1 went through the proxy (`POST 127.0.0.1:<port>/mcp`), as did the API traffic; the http hook did not | Proxy log |
+| Q5 (Claude) | A model-initiated `tools/call` carries only `claudecode/toolUseId` and `progressToken` in `_meta`, and no session header | Spike server log |
+| B1 (4, mid-session) | When the server stopped accepting the cached value after the first `tools/call`, Claude ran the helper again, reconnected (`server/discover`, `initialize`) and retried the call, which succeeded (run 5) | Helper log, spike server log |
+| B1 (job) | The Claude helper process is in a job with limit 0x1800 (BREAKAWAY_OK, SILENT_BREAKAWAY_OK). A heartbeat started from the helper with `CREATE_BREAKAWAY_FROM_JOB` kept updating after Claude ended (run 5) | `helper-spawn/spawn.json`, heartbeat file |
+| B5 (Claude, NO_PROXY) | With `NO_PROXY=127.0.0.1` added, the MCP requests went directly to the server; only API traffic used the proxy (run 4n) | Proxy log |
 
-To check: whether the injections (command stdout, http `additionalContext`, Hangul) are visible to the model; whether a block from a Stop http hook makes it proceed once more; whether a `tools/call` made by the model carries a session ID (in `_meta` or a header); whether it reconnects after a server restart; Q9 in an ordinary terminal; and the error the model receives when the token is missing.
+Claude hook input keys seen: SessionStart `cwd, hook_event_name, session_id, source, transcript_path` (interactive sessions add `model, scratchpad_dir`); UserPromptSubmit adds `permission_mode, prompt, prompt_id`; Stop adds `background_tasks, effort, last_assistant_message, permission_mode, prompt_id, session_crons, stop_hook_active`.
 
 ## Related facts
 
@@ -81,8 +96,8 @@ Observed with: Codex CLI 0.173.0, Windows 11 Pro 26200, 2026-12-04.
 
 ## Cleanup
 
-- The spike server was started and stopped through jobrun for every run. The heartbeat ends by itself after 60 seconds, and no process remained at the time of checking.
-- The temp folders (`mbm0out.*`, `mbm0work.*`, `mbm0claude.*`, own test folders) were deleted after their evidence was moved into this document.
+- M0: the spike server was started and stopped through jobrun for every run; the temp folders (`mbm0out.*`, `mbm0work.*`, `mbm0claude.*`, own test folders) were deleted after their evidence was moved into this document.
+- Host check: the run scripts stop the processes they start in a `finally` block (the heartbeat ends by itself after 60 seconds). Their result folders stay under `%LOCALAPPDATA%/membaton-test` until the evidence is recorded and audited, and are then deleted; the test-only Codex home stays there for reruns.
 - The test records in the claude-mem DB (related fact 2) are in another tool's DB, so they were not deleted. To delete them, use claude-mem's own feature.
 
 ## Host contract facts from the documentation
@@ -155,3 +170,37 @@ The other measurements and what they support are in intent.md (Rationale).
 ### How claude-mem uses an LLM
 
 Observed with: the installed claude-mem bundle code and official docs, 2026-12-04. The findings are in intent.md (Rationale).
+
+## M0b results
+
+Observed with: Codex CLI 0.173.0, Python 3.14, Windows 11 Pro 26200, 2026-12-04. Rows marked "first run" come from ad hoc runs whose raw data was not kept; the other rows come from `spikes/host-check/codex-check.ps1` (runs cx1-cx4), whose helper and hook commands use a Python path with a space and a probe in a folder named with a space and Hangul, written in the cmd form (helper) and the pwsh form `& '…'` (`commandWindows`) of spec section 3.
+
+| ID | Result | Basis |
+| --- | --- | --- |
+| B0 | With `CODEX_HOME` set to a test-only home, Codex read only that home's config: `codex mcp list` showed only a probe server (first run). In the logged-in test home, inline test hooks ran, and the claude-mem `sdk_sessions` and `session_summaries` row counts did not change (measured in the first run and in the last script run). Codex does not create its helper binaries under a temporary folder, so the test home must not live under `%TEMP%` (first run, raw data not kept). codex-check.ps1 runs only in a home marked with a `.membaton-test-home` file | `codex mcp list` in both homes; claude-mem row counts before and after |
+| B2 | Codex runs `http_headers_helper` through `cmd.exe` (parent `cmd.exe`, grandparent `codex.exe`); the cmd form with quoted paths containing a space and Hangul worked. Working directory: the session folder. Environment: 21 variables, including `COMSPEC`, `PATH` and `SHELL`, without `CODEX_HOME`. It runs once per connection. After a 401 on `initialize` (first value wrong), Codex ran it again 0.3 seconds later and the retry with the new value succeeded. Mid-session, when the server stopped accepting the cached value after the first `tools/call`, Codex ran the helper again and retried the same call, which succeeded without a new `initialize`. This matches the documentation (https://learn.chatgpt.com/docs/extend/mcp): headers are cached per connection and refreshed once after a 401 or 403, with a retry only when the value changed. The helper timeout was not tested | Helper log, spike server logs (cx1, cx4) |
+| B2 (job) | The helper process is in a job with limit 0x2000 (KILL_ON_JOB_CLOSE only): starting a child with `CREATE_BREAKAWAY_FROM_JOB` failed with access denied, and a heartbeat child started without breakaway wrote no heartbeat at all (no `heartbeat.txt`). So a daemon cannot be started from the Codex helper; Codex hooks (job 0x2800, BREAKAWAY_OK) can (M0 Q9) | `helper-spawn/spawn.json` (cx4) |
+| B2 (cold start) | Ad hoc runs with the daemon stopped, emulating spec section 1: the SessionStart hook started the server detached with breakaway, and the helper waited up to 3 seconds for `/health`, then emitted the real token or `Bearer invalid`. Codex started the helper about 2.3-4.2 seconds before the hook (2.3 and 4.2 in these runs, 3.1 in cx1). Run 1 (gap 2.3 seconds, server up 0.5 seconds after the hook): the helper saw it within its wait and the model called the tool. Run 2 (gap 4.2 seconds, so the helper's wait had most likely ended before the hook ran; the test server was deliberately delayed 4 seconds): the helper's value was `invalid`, Codex's startup retry got a 401, ran the helper again and connected (`tools/list` answered), but no `tools/call` arrived; the agent messages were "I'll look for the mbspike ping tool." and "The mbspike ping tool is unavailable in this session. No call was made." M0 Q1 showed a server 6 seconds late reached by startup retries; whether the model then saw the tool was not recorded there | Ad hoc run logs (`requests.jsonl`, `helper.jsonl`, `starter.jsonl`) and the agent messages (`codex-items.txt`); the run folders were deleted after the audit |
+| B3 | A model-initiated `tools/call` carries `_meta.sessionId`, equal to the hook input `session_id` of the same run (`_meta` keys: callId, x-codex-turn-metadata, threadId, sessionId, windowId, itemId, progressToken). With `windows.sandbox = "unelevated"` the model ran `Set-Location sub; Get-Location` as its own `pwsh.exe -Command` process (output: the `sub` folder); every hook, including the following PostToolUse and Stop, had the session folder as `cwd`. In the first run, without the sandbox setting, the model's shell commands were blocked | Spike server log, hook log, command output (cx1) |
+| B4 (Codex) | A command Stop hook printing `{"decision":"block","reason":...}` made Codex continue the same turn; the next Stop arrived with `stop_hook_active: true`. With `model_auto_compact_token_limit=20000`, automatic compaction ran PreCompact and PostCompact (`trigger: auto`) and then SessionStart with `source: compact` and the same `session_id` | Hook logs (cx1, cx2) |
+| B5 (Codex) | With `HTTP_PROXY` and `HTTPS_PROXY` set and no `NO_PROXY`, Codex sent its MCP requests to 127.0.0.1 through the proxy (`POST 127.0.0.1:<port>/mcp`), as well as its API traffic. With `NO_PROXY=127.0.0.1` added, the MCP requests went directly to the server | Proxy log (cx3, cx3n) |
+| B6 | Not a host contract: what hooks, the header helper and the CLI send to a fake listener depends on MemBaton's own code, so it is tested in M2 | - |
+
+Codex hook input keys seen: SessionStart `cwd, hook_event_name, model, permission_mode, session_id, source, transcript_path`; UserPromptSubmit adds `prompt, turn_id`; Stop adds `last_assistant_message, stop_hook_active, turn_id`; PreCompact and PostCompact `cwd, hook_event_name, model, session_id, transcript_path, trigger, turn_id`.
+
+## M0c results
+
+Observed with: Codex CLI 0.173.0, Claude Code 2.1.336, Python 3.14, Windows 11 Pro 26200, 2026-12-04. Runs: `spikes/host-check/codex-check.ps1 -Set m0c` (c1s8, c1s12, c2r1-c2r3, c4s) and `-Set c4x` and `-Set c4n`, and `claude-check.ps1 -Set m0c` (c4s), `-Set c4x` and `-Set c4n` in a herdr pane, plus the `-Prepare` interactive session. Codex source facts are from the `rust-v0.173.0` tag of github.com/openai/codex.
+
+| ID | Result | Basis |
+| --- | --- | --- |
+| C1 (Codex) | Codex runs the header helper as `"%COMSPEC%" /Q /D /C ""<command>""` (no `/S`). A helper that slept 8 seconds was used; one that slept 12 seconds was cut off with "MCP HTTP headers helper timed out after 10 seconds". Source: `HELPER_TIMEOUT` of 10 seconds, stdout at most 64 KiB, stderr discarded, a non-zero exit is an error, and the helper runs in a job created without breakaway that is terminated when the helper ends (`codex-rs/http-headers-helper/src/lib.rs`), which explains B2 (job). In c1s8 the turn started before the slow helper answered; the server got `initialize` but the model saw no tool | Helper log (parent command line), c1s12.err, source |
+| C1 (Claude) | Claude Code runs the header helper as `cmd.exe /d /s /c ""<command>""`. Both forms strip the outer quote pair, so the spec section 3 cmd form works on both hosts | Helper log (parent command line) |
+| C2 | Cold start with a Codex helper wait of 8 seconds (polling `/health` every 0.1 seconds) and a SessionStart hook that starts the server with breakaway and waits for it (server start delay 1 second): in 3 of 3 runs the model called the tool in the first turn. Codex started the helper 3.9, 5.2 and 4.0 seconds before the hook; the server answered 1.2-2.0 seconds after the hook started; the helper answered 5.5-6.9 seconds after it started, and `tools/list` followed within 0.1 seconds. Source: Codex waits at most `mcp_optional_startup_grace_ms` (default 1000) for pending optional servers when it builds a turn's tool list (`codex-rs/config/src/config_toml.rs`). That Codex builds the tool list after the SessionStart hook finishes is inferred from these outcomes; hook end times were not logged. The TUI second-turn check was not run, because the first turn already had the tool | Helper, hook, starter and per-port server logs; agent messages (c2r1-c2r3) |
+| C3 | Claude Code, interactive: a manual `/compact` showed "Compacted" and ran SessionStart with `source = compact`, the same `session_id` and the same `CLAUDE_PROJECT_DIR`; the systemMessage appeared as `SessionStart:compact says: …`. Automatic compaction was not run | Hook log, screen |
+| C4 | With `HTTP_PROXY` and `HTTPS_PROXY` set and `NO_PROXY=example.com, 127.0.0.1` (a space after the comma), both hosts sent MCP traffic to 127.0.0.1 directly; only API traffic went through the proxy. Windows environment variable names are case-insensitive, so a lowercase `no_proxy` is the same variable | Proxy logs (both c4s) |
+| C4 (variables) | With only `ALL_PROXY` set, both hosts sent their MCP requests to `http://127.0.0.1` through the proxy (`POST 127.0.0.1:<port>/mcp`). With only `HTTPS_PROXY` set, Claude did too, while Codex sent them directly (its proxy log has only CONNECT lines to remote hosts; source: `codex-rs/http-client/src/outbound_proxy.rs` uses `HTTP_PROXY`, then `ALL_PROXY`, for `http://`). `HTTP_PROXY` alone was not run. With `NO_PROXY=127.0.0.1` added, both hosts sent their MCP requests directly with `HTTPS_PROXY` alone and with `ALL_PROXY` alone, while their API traffic still went through the proxy (`-Set c4n`) | Proxy logs (`claude-check.ps1` and `codex-check.ps1` with `-Set c4x` and `-Set c4n`) |
+| C5 | The Codex helper environment had no proxy variable while they were set (the same 21 variables as B2). Source: the helper gets `env_clear()` plus the fixed Windows list `WINDOWS_CORE_ENV_VARS` (PATH, PATHEXT, SHELL, COMSPEC, SYSTEMROOT, WINDIR, SYSTEMDRIVE, user, profile, program, app data and temp folders, POWERSHELL hints) (`codex-rs/rmcp-client/src/http_headers.rs`, `utils.rs`, `codex-rs/protocol/src/shell_environment.rs`). The Codex SessionStart hook saw `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` (89 variables). The Claude helper (68 variables) and hook both saw them. No run set `ALL_PROXY` while hooks were logged; hooks inherit the host environment, and M2 tests that the check reads it | Helper and hook logs (both c4s), source |
+| C6 | This session's shell and a new herdr pane's shell are both in a job with limit 0x1800 (`job_check.py`), the same value as B1 (job): that job comes from herdr, and Claude Code added no job of its own around the helper. The Codex hook job (0x2800) and helper job (0x2000) differ from it and are created by Codex. In Windows Terminal, run by the user, the shell was also in a job with limit 0x1800 (`JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`), so breakaway is allowed there as under herdr | job_check.py output |
+
+Port facts (2026-12-04, this PC): the TCP dynamic port range is 1024-15000 (`netsh int ipv4 show dynamicport tcp`), not the Windows default 49152-65535, and the only excluded range is 50000-50059 (administered). The spec section 2 formula gives 48674 when the SID string is hashed as UTF-8 and 41012 as UTF-16LE; neither has a listener. claude-mem (installed bundle) chooses `37700 + uid % 100` on Unix and, on Windows, `37700 + (SHA-256 of the data folder path) % 100` or the legacy 37777; before starting its worker it test-binds the port and tells "occupied" from "unbindable" (EACCES or EADDRNOTAVAIL, the error for an excluded port) and then does not start and prints a fix. Its hosts reach the worker through a per-session stdio relay that reads the port at run time, so its port can change with only a worker restart.
