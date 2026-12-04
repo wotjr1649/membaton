@@ -1,0 +1,304 @@
+//! The daemon over real HTTP (M2a): each test starts `membaton daemon run` with
+//! MEMBATON_TEST_HOME set to its own temporary home and a free `daemon.port`.
+mod common;
+
+use common::TempDir;
+use membaton::daemon::{self, LockState};
+use membaton::{auth, client, port};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A free port that is not the per-user (default) port.
+fn free_port() -> u16 {
+    let avoid = port::per_user_port(&port::user_sid().unwrap());
+    loop {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if p != avoid {
+            return p;
+        }
+    }
+}
+
+struct Home {
+    dir: TempDir,
+    port: u16,
+}
+
+/// A test home with the token file and, if `with_port`, `daemon.port` in settings.json.
+fn home(with_port: bool) -> Home {
+    let dir = TempDir::new("daemon");
+    std::fs::write(dir.path().join("token"), format!("{TOKEN}\r\n")).unwrap();
+    let port = free_port();
+    if with_port {
+        std::fs::write(dir.path().join("settings.json"), json!({"daemon": {"port": port}}).to_string()).unwrap();
+    }
+    Home { dir, port }
+}
+
+fn membaton(home: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_membaton"));
+    c.args(args).env(daemon::TEST_HOME_VAR, home).stdin(Stdio::null());
+    c
+}
+
+/// Runs a command that must end on its own within 20 seconds.
+fn finish(mut c: Command) -> Output {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not end");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn cli(h: &Home, args: &[&str]) -> (bool, String, String) {
+    let o = finish(membaton(h.dir.path(), args));
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string(), String::from_utf8_lossy(&o.stderr).trim().to_string())
+}
+
+/// A daemon child; killed on drop, so none outlives a failing test.
+struct Daemon(Child);
+
+impl Daemon {
+    fn start(h: &Home) -> Daemon {
+        let child = membaton(h.dir.path(), &["daemon", "run"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut d = Daemon(child);
+        let until = Instant::now() + Duration::from_secs(15);
+        while client::health(h.port, TOKEN).is_err() {
+            assert!(d.0.try_wait().unwrap().is_none(), "daemon exited during start");
+            assert!(Instant::now() < until, "daemon did not answer /health");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        d
+    }
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+    fn wait_exit(&mut self) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if self.0.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn req(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> client::Response {
+    client::request(port, method, path, headers, body.as_bytes(), Duration::from_secs(10)).unwrap()
+}
+
+fn bearer(v: &str) -> String {
+    format!("Bearer {v}")
+}
+
+fn cred() -> String {
+    auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS)
+}
+
+/// A JSON-RPC POST to /mcp; `version` goes into MCP-Protocol-Version when given.
+fn mcp(port: u16, cred: &str, version: Option<&str>, body: &Value, extra: &[(&str, &str)]) -> client::Response {
+    let auth = bearer(cred);
+    let mut headers = vec![("Authorization", auth.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+    if let Some(v) = version {
+        headers.push(("MCP-Protocol-Version", v));
+    }
+    headers.extend_from_slice(extra);
+    req(port, "POST", "/mcp", &headers, &body.to_string())
+}
+
+fn initialize(version: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+           "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "contract-test", "version": "1"}}})
+}
+
+fn tools_list() -> Value {
+    json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+}
+
+/// A stateless JSON response: 200, application/json, no session id.
+fn assert_stateless_json(r: &client::Response) -> Value {
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.header("content-type").is_some_and(|v| v.starts_with("application/json")), "{:?}", r.headers);
+    assert!(r.header("mcp-session-id").is_none(), "{:?}", r.headers);
+    let v = r.json();
+    assert!(v.get("error").is_none(), "{v}");
+    v
+}
+
+#[test]
+fn mcp_contract_server_discover_2026_07_28() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "contract-test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {}}}});
+    let r = mcp(h.port, &cred(), Some("2026-07-28"), &body, &[("Mcp-Method", "server/discover")]);
+    let v = assert_stateless_json(&r);
+    let versions: Vec<&str> = v["result"]["supportedVersions"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(versions.contains(&"2026-07-28") && versions.contains(&"2025-11-25") && versions.contains(&"2025-06-18"), "{v}");
+    assert_eq!(v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "membaton");
+}
+
+#[test]
+fn mcp_contract_initialize_2025_11_25_and_2025_06_18() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let c = cred();
+    for version in ["2025-11-25", "2025-06-18"] {
+        let v = assert_stateless_json(&mcp(h.port, &c, None, &initialize(version), &[]));
+        assert_eq!(v["result"]["protocolVersion"], version, "{v}");
+        assert_eq!(v["result"]["serverInfo"]["name"], "membaton");
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        assert_eq!(mcp(h.port, &c, Some(version), &note, &[]).status, 202);
+        // No session id and no per-request _meta (Codex's 2025-06-18 form): the plan's stateless
+        // settings, including stateless_protocol_metadata_required = false.
+        let v = assert_stateless_json(&mcp(h.port, &c, Some(version), &tools_list(), &[]));
+        assert_eq!(v["result"]["tools"], json!([]), "{v}");
+    }
+}
+
+#[test]
+fn authentication_origin_and_host() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let p = h.port;
+    let list = tools_list().to_string();
+    let post = |path: &str, auth: Option<&str>| {
+        let a = auth.map(bearer);
+        let mut hs = vec![("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+        if let Some(a) = &a {
+            hs.push(("Authorization", a.as_str()));
+        }
+        req(p, "POST", path, &hs, &list).status
+    };
+    let now = auth::now_ms();
+    assert_eq!(post("/mcp", Some(&cred())), 200);
+    assert_eq!(post("/mcp", None), 401, "missing token");
+    assert_eq!(post("/mcp", Some(&auth::derive(&TOKEN.replace('a', "b"), now + 600_000))), 401, "wrong token");
+    assert_eq!(post("/mcp", Some(TOKEN)), 401, "/mcp rejects the master token");
+    assert_eq!(post("/mcp", Some(&auth::derive(TOKEN, now - 1_000))), 401, "expired");
+    assert_eq!(post("/mcp", Some(&auth::derive(TOKEN, now + 66 * 60_000))), 401, "beyond lifetime + 5 minutes");
+    assert_eq!(post("/mcp", Some(&auth::derive(TOKEN, now + 64 * 60_000))), 200, "within lifetime + 5 minutes");
+    assert_eq!(post("/admin/shutdown", None), 401, "missing token");
+    assert_eq!(post("/admin/shutdown", Some(&TOKEN.replace('a', "b"))), 401, "wrong token");
+    assert_eq!(post("/admin/shutdown", Some(&cred())), 401, "/admin rejects a derived credential");
+    assert_eq!(post("/admin/other", Some(TOKEN)), 404, "the master token passes on /admin");
+    // Origin: 403 for any value, also the daemon's own address, before authentication.
+    let c = bearer(&cred());
+    for origin in [format!("http://127.0.0.1:{p}"), "http://localhost".into(), "null".into(), "https://evil.example".into()] {
+        assert_eq!(req(p, "POST", "/mcp", &[("Authorization", &c), ("Origin", &origin), ("Content-Type", "application/json")], &list).status, 403, "{origin}");
+        assert_eq!(req(p, "GET", "/health?c=00112233445566778899aabbccddeeff", &[("Origin", &origin)], "").status, 403, "{origin}");
+    }
+    // Host: only 127.0.0.1:<port> or localhost:<port>.
+    let mut ok_headers = vec![("Authorization", c.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+    let local = format!("localhost:{p}");
+    ok_headers.push(("Host", &local));
+    assert_eq!(req(p, "POST", "/mcp", &ok_headers, &list).status, 200, "localhost:<port>");
+    for host in [format!("evil.example:{p}"), format!("127.0.0.1:{}", p.wrapping_add(1)), "127.0.0.1".into(), "localhost".into(), format!("[::1]:{p}")] {
+        let hs = [("Authorization", c.as_str()), ("Content-Type", "application/json"), ("Host", host.as_str())];
+        assert_eq!(req(p, "POST", "/mcp", &hs, &list).status, 403, "{host}");
+        assert_eq!(req(p, "GET", "/health?c=00112233445566778899aabbccddeeff", &[("Host", &host)], "").status, 403, "{host}");
+    }
+}
+
+#[test]
+fn health_proof_without_authentication() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let c = "00112233445566778899AABBCCDDEEFF";
+    let r = req(h.port, "GET", &format!("/health?c={c}"), &[], "");
+    assert_eq!(r.status, 200);
+    let v = r.json();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["api"], daemon::API);
+    assert_eq!(v["proof"], auth::health_proof(TOKEN, c));
+    assert_eq!(client::health(h.port, TOKEN).unwrap(), client::Health { version: env!("CARGO_PKG_VERSION").into(), api: daemon::API });
+    assert!(client::health(h.port, &TOKEN.replace('a', "b")).is_err(), "a proof under another token fails");
+    for bad in ["/health", "/health?c=", "/health?c=00112233445566778899aabbccddeef", "/health?c=00112233445566778899aabbccddeeff0", "/health?c=0011223344556677889zaabbccddeeff"] {
+        assert_eq!(req(h.port, "GET", bad, &[], "").status, 400, "{bad}");
+    }
+}
+
+#[test]
+fn second_daemon_is_rejected_and_lock_holds_pid_and_port() {
+    let h = home(true);
+    let d = Daemon::start(&h);
+    assert_eq!(std::fs::read_to_string(daemon::lock_path(h.dir.path())).unwrap(), format!("{}\n{}\n", d.pid(), h.port));
+    assert_eq!(daemon::read_lock(h.dir.path()).unwrap(), LockState::Running { pid: d.pid(), port: h.port });
+    let (ok, _, err) = cli(&h, &["daemon", "run"]);
+    assert!(!ok && err.contains("another MemBaton daemon is running"), "{err}");
+    assert!(client::health(h.port, TOKEN).is_ok(), "the first daemon still answers");
+}
+
+#[test]
+fn start_is_rejected_without_daemon_port_in_a_test_home() {
+    let h = home(false);
+    let (ok, _, err) = cli(&h, &["daemon", "run"]);
+    assert!(!ok && err.contains("no daemon.port"), "{err}");
+    assert_eq!(daemon::read_lock(h.dir.path()).unwrap(), LockState::Free);
+}
+
+#[test]
+fn start_is_rejected_without_a_valid_token() {
+    let h = home(true);
+    std::fs::write(h.dir.path().join("token"), &TOKEN[..60]).unwrap();
+    let (ok, _, err) = cli(&h, &["daemon", "run"]);
+    assert!(!ok && err.contains("token"), "{err}");
+    std::fs::remove_file(h.dir.path().join("token")).unwrap();
+    let (ok, _, err) = cli(&h, &["daemon", "run"]);
+    assert!(!ok && err.contains("token"), "{err}");
+}
+
+#[test]
+fn request_succeeds_after_a_daemon_restart() {
+    let h = home(true);
+    let c = cred();
+    let mut d = Daemon::start(&h);
+    assert_stateless_json(&mcp(h.port, &c, None, &initialize("2025-11-25"), &[]));
+    let (ok, out, err) = cli(&h, &["daemon", "stop"]);
+    assert!(ok && out.starts_with("stopped"), "{out} {err}");
+    assert!(d.wait_exit());
+    let _d2 = Daemon::start(&h);
+    // Same credential, no session id, a new connection: no session error.
+    let v = assert_stateless_json(&mcp(h.port, &c, Some("2025-11-25"), &tools_list(), &[]));
+    assert_eq!(v["result"]["tools"], json!([]));
+}
+
+#[test]
+fn daemon_status_and_stop() {
+    let h = home(true);
+    let mut d = Daemon::start(&h);
+    let (ok, out, _) = cli(&h, &["daemon", "status"]);
+    assert!(ok);
+    assert_eq!(out, format!("running pid={} port={} version={} api={}", d.pid(), h.port, env!("CARGO_PKG_VERSION"), daemon::API));
+    // The debug-only --home argument selects the same home without the variable.
+    let mut by_arg = Command::new(env!("CARGO_BIN_EXE_membaton"));
+    by_arg.args(["daemon", "status", "--home"]).arg(h.dir.path()).env_remove(daemon::TEST_HOME_VAR).stdin(Stdio::null());
+    assert_eq!(String::from_utf8_lossy(&finish(by_arg).stdout).trim(), out);
+    let (ok, out, err) = cli(&h, &["daemon", "stop"]);
+    assert!(ok && out == format!("stopped pid={}", d.pid()), "{out} {err}");
+    assert!(d.wait_exit(), "the daemon ended");
+    assert_eq!(cli(&h, &["daemon", "status"]).1, "not running");
+    assert_eq!(cli(&h, &["daemon", "stop"]).1, "not running");
+}
