@@ -4,7 +4,9 @@
 # Usage: pwsh -File spikes/host-check/codex-check.ps1 [-CodexHome <dir>] [-Set m0b|m0c]
 # -Set m0c runs the plan M0c checks C1, C2, C4 and C5 instead of the M0b runs; -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1;
 # -Set c7 runs the helper as an absolute .exe with http_headers_helper_env_vars (needs rustc; writes and then deletes config.toml in the test home).
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7')][string]$Set = 'm0b')
+# -Set c8 runs the real membaton debug build (cargo build) with hooks and the helper copy against a test daemon in the result folder;
+# it writes and then deletes config.toml in the test home. Run it from a shell whose job allows breakaway (not under jobrun).
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8')][string]$Set = 'm0b')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
@@ -140,6 +142,48 @@ try {
     } finally {
       if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
       Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:NO_PROXY -ErrorAction SilentlyContinue
+    }
+  }
+  if ($Set -eq 'c8') {
+    # C8: the real membaton debug build with Codex hooks and the helper copy, in a MEMBATON_TEST_HOME under the result folder.
+    # c8-write saves a decision with a Hangul codeword; c8-read states it from the session-start injection; c8-proxy sets
+    # HTTP_PROXY without NO_PROXY: the notice and the injection still come, the copy exits non-zero, no MCP request reaches the proxy.
+    $cfgFile = Join-Path $CodexHome 'config.toml'
+    if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
+    & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $mb = Join-Path $repo 'target\debug\membaton.exe'
+    $mbHome = Join-Path $out 'mbhome'
+    $mbPort = FreePort
+    New-Item -ItemType Directory -Force (Join-Path $mbHome 'bin') | Out-Null
+    (@{ daemon = @{ port = $mbPort } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+    $copy = Join-Path $mbHome "bin\mcp-headers-codex-$mbPort.exe"
+    Copy-Item -LiteralPath $mb $copy
+    $work = Join-Path $out 'work'
+    git -C $work init -q
+    git -C $work -c user.name=membaton-test -c user.email=test@invalid commit -q --allow-empty -m c8
+    $code = '파란우산-' + (Get-Random -Minimum 10000 -Maximum 99999)
+    $code | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'c8-codeword.txt')
+    function MbHook($ev, $name, $t) { "hooks.$ev=[{hooks=[{type=`"command`",command=$(Toml "$mb hook codex $name"),commandWindows=$(Toml "& '$mb' hook codex $name"),timeout=$t}]}]" }
+    $hooks = @((MbHook 'SessionStart' 'session-start' 10), (MbHook 'UserPromptSubmit' 'prompt' 5), (MbHook 'Stop' 'stop' 5))
+    # MEMBATON_TEST_HOME joins the four proxy variables so the copy finds the test home (a debug-build-only variable).
+    @('[mcp_servers.membaton]', "url = `"http://127.0.0.1:$mbPort/mcp`"", ('http_headers_helper = ' + (Toml $copy)),
+      'http_headers_helper_env_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "MEMBATON_TEST_HOME"]',
+      'default_tools_approval_mode = "approve"') -join "`n" | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgFile
+    $env:MEMBATON_TEST_HOME = $mbHome
+    try {
+      $runs += Run-Codex 'c8-write' $hooks "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE."
+      $runs += Run-Codex 'c8-read' $hooks 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
+      $pport = FreePort
+      $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
+      Start-Sleep 1
+      $env:HTTP_PROXY = "http://127.0.0.1:$pport"
+      $runs += Run-Codex 'c8-proxy' $hooks 'Harness test. 1) Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE. 2) Call the membaton memory_recall tool once with query codeword and print its exact result or exact error. Reply DONE.'
+    } finally {
+      Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
+      & $mb daemon stop | Out-Host
+      Remove-Item Env:MEMBATON_TEST_HOME
     }
   }
   if ($Set -eq 'c4n') {
