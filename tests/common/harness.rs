@@ -1,0 +1,201 @@
+//! A real daemon over HTTP for the M2b tests: a temporary `MEMBATON_TEST_HOME` with a free
+//! `daemon.port`, the master token, hook and MCP helpers, and fake "Claude" processes.
+use super::TempDir;
+use membaton::{auth, client, daemon, port, proc};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A free port that is not the per-user (default) port.
+pub fn free_port() -> u16 {
+    let avoid = port::per_user_port(&port::user_sid().unwrap());
+    loop {
+        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if p != avoid {
+            return p;
+        }
+    }
+}
+
+/// A daemon child in its own home; it is killed and the home removed when this drops.
+pub struct Env {
+    pub dir: TempDir,
+    pub port: u16,
+    child: Child,
+}
+
+impl Env {
+    pub fn start() -> Env {
+        Env::start_with(json!({}))
+    }
+
+    /// `settings` is merged under the `daemon.port` the harness chooses.
+    pub fn start_with(settings: Value) -> Env {
+        let dir = TempDir::new("m2b");
+        std::fs::write(dir.path().join("token"), format!("{TOKEN}\r\n")).unwrap();
+        let port = free_port();
+        let mut s = settings;
+        s["daemon"] = json!({"port": port});
+        std::fs::write(dir.path().join("settings.json"), s.to_string()).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_membaton"))
+            .args(["daemon", "run"])
+            .env(daemon::TEST_HOME_VAR, dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut env = Env { dir, port, child };
+        let until = Instant::now() + Duration::from_secs(15);
+        while client::health(port, TOKEN).is_err() {
+            assert!(env.child.try_wait().unwrap().is_none(), "daemon exited during start");
+            assert!(Instant::now() < until, "daemon did not answer /health");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        env
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.dir.path().join("membaton.db")
+    }
+
+    pub fn db(&self) -> Connection {
+        Connection::open(self.db_path()).unwrap()
+    }
+
+    pub fn raw(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> client::Response {
+        client::request(self.port, method, path, headers, body, Duration::from_secs(20)).unwrap()
+    }
+
+    /// POST to `/hook/<route>` with the master token; (status, JSON body).
+    pub fn hook(&self, route: &str, body: &Value) -> (u16, Value) {
+        let auth = format!("Bearer {TOKEN}");
+        let r = self.raw("POST", &format!("/hook/{route}"), &[("Authorization", &auth), ("Content-Type", "application/json")], body.to_string().as_bytes());
+        (r.status, r.json())
+    }
+
+    /// A 200 hook answer.
+    pub fn hook_ok(&self, route: &str, body: &Value) -> Value {
+        let (s, v) = self.hook(route, body);
+        assert_eq!(s, 200, "{v}");
+        v
+    }
+
+    /// A tools/call; (is_error, first text content). A JSON-RPC error counts as an error result.
+    pub fn call(&self, era: Era, tool: &str, args: Value, header: Option<&str>, session: Option<&str>) -> (bool, String) {
+        let mut meta = serde_json::Map::new();
+        if let Some(s) = session {
+            meta.insert("sessionId".into(), json!(s));
+        }
+        let version = match era {
+            Era::Init => "2025-11-25",
+            Era::Discover => {
+                meta.insert("io.modelcontextprotocol/protocolVersion".into(), json!("2026-07-28"));
+                meta.insert("io.modelcontextprotocol/clientInfo".into(), json!({"name": "m2b-test", "version": "1"}));
+                meta.insert("io.modelcontextprotocol/clientCapabilities".into(), json!({}));
+                "2026-07-28"
+            }
+        };
+        let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": tool, "arguments": args, "_meta": meta}});
+        let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
+        let mut headers = vec![
+            ("Authorization", cred.as_str()),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("MCP-Protocol-Version", version),
+        ];
+        if era == Era::Discover {
+            headers.push(("Mcp-Method", "tools/call"));
+            headers.push(("Mcp-Name", tool));
+        }
+        if let Some(h) = header {
+            headers.push(("X-MemBaton-Host-Process", h));
+        }
+        let r = self.raw("POST", "/mcp", &headers, body.to_string().as_bytes());
+        assert_eq!(r.status, 200, "{}", r.text());
+        let v = r.json();
+        if v.get("error").is_some() {
+            return (true, v["error"].to_string());
+        }
+        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+        (v["result"]["isError"].as_bool().unwrap_or(false), text)
+    }
+
+    /// A tool call that must succeed; the text parsed as JSON.
+    pub fn call_ok(&self, era: Era, tool: &str, args: Value, header: Option<&str>, session: Option<&str>) -> Value {
+        let (err, text) = self.call(era, tool, args, header, session);
+        assert!(!err, "{tool}: {text}");
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
+    }
+
+    /// A JSON-RPC request without tool binding (initialize, tools/list).
+    pub fn rpc(&self, body: &Value) -> Value {
+        let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
+        let headers = [("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", "2025-11-25")];
+        self.raw("POST", "/mcp", &headers, body.to_string().as_bytes()).json()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Era {
+    /// `initialize` era (2025-11-25, also what Codex's 2025-06-18 looks like to the daemon).
+    Init,
+    /// `server/discover` era (2026-07-28).
+    Discover,
+}
+
+/// A hook request body with the required fields.
+pub fn hreq(host: &str, event: &str, session_id: &str, cwd: &Path) -> Value {
+    json!({"host": host, "event": event, "session_id": session_id, "cwd": cwd.to_string_lossy()})
+}
+
+/// A child process standing in for a Claude process; killed (and reaped) on drop.
+pub struct Fake(pub Child);
+
+impl Fake {
+    pub fn start() -> Fake {
+        let c = Command::new("ping").args(["-n", "120", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        Fake(c)
+    }
+    pub fn pid(&self) -> i64 {
+        i64::from(self.0.id())
+    }
+    pub fn ctime(&self) -> i64 {
+        proc::creation_time(self.pid()).expect("creation time of a live child")
+    }
+    /// The `<pid>.<creation time>` pair of the helper header.
+    pub fn pair(&self) -> String {
+        format!("{}.{}", self.pid(), self.ctime())
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A Claude session-start body for `project` with the fake process as the hook's parent.
+pub fn claude_start(sid: &str, project: &Path, p: &Fake) -> Value {
+    let mut b = hreq("claude", "session-start", sid, project);
+    b["claude_project_dir"] = json!(project.to_string_lossy());
+    b["host_pid"] = json!(p.pid());
+    b["host_ctime"] = json!(p.ctime());
+    b
+}
+
+pub fn count(db: &Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |r| r.get(0)).unwrap()
+}

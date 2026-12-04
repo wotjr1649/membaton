@@ -309,6 +309,11 @@ pub fn worktree_path(conn: &Connection, worktree_id: &str) -> rusqlite::Result<O
         .optional()
 }
 
+/// A `session_id` is 1 to 256 bytes without control characters (section 15).
+pub fn valid_session_id(s: &str) -> bool {
+    (1..=256).contains(&s.len()) && !s.chars().any(char::is_control)
+}
+
 /// One hook call (section 3 "Common to hook processes"), as the hook process sees it.
 pub struct HookCall<'a> {
     pub host: Host,
@@ -360,7 +365,7 @@ fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> 
 /// known one. `project_id` is fixed at registration; a later `cwd` in another worktree of the same
 /// project moves only `worktree_id`. git runs before the transaction.
 pub fn register(conn: &mut Connection, scoper: &Scoper, call: &HookCall, w: i64) -> Result<Registered, RegisterError> {
-    if call.session_id.is_empty() || call.session_id.len() > 256 || call.session_id.chars().any(char::is_control) {
+    if !valid_session_id(call.session_id) {
         return Err(RegisterError::BadSessionId);
     }
     let existing = load_session(conn, call.host, call.session_id)?;

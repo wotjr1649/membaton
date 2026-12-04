@@ -1,7 +1,5 @@
 //! Sanitization, storage limits and the injection data block (spec section 8).
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use unicode_normalization::UnicodeNormalization;
 
 pub const DECISION_TITLE_MAX: usize = 80;
@@ -90,10 +88,9 @@ pub fn valid_head_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// A random 8-byte nonce as 16 hex characters.
-/// shortcut: std RandomState (OS-seeded SipHash keys) stands in for an OS RNG; use BCryptGenRandom once windows-sys is in (M2).
+/// A random 8-byte nonce as 16 hex characters, from the operating system's generator.
 pub fn nonce() -> String {
-    format!("{:016x}", RandomState::new().build_hasher().finish())
+    crate::auth::hex(&crate::auth::random_bytes(8))
 }
 
 /// Wraps injected records. Stored text cannot contain the (unknown) nonce, and a nonce that

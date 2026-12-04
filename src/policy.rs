@@ -19,6 +19,8 @@ pub const DECISION_ABS_LIMIT: i64 = 365 * DAY;
 pub const AUX_RETENTION: i64 = 30 * DAY;
 pub const USER_DECISION: &str = "This decision was entered through the CLI; change it with the CLI.";
 pub const FORGOTTEN_TOPIC: &str = "forgotten topic";
+/// `source_ids` of a checkpoint holds at most this many ids (section 15).
+pub const MAX_SOURCES: usize = 50;
 
 pub fn ms(d: Duration) -> i64 {
     d.as_millis() as i64
@@ -259,8 +261,8 @@ pub fn valid_event_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
-fn stored_topic(s: &str) -> Option<String> {
-    normalize_topic_key(s).map(|t| redact::redact(&t, &Opts::KEY))
+fn stored_topic(s: &str, token: Option<&str>) -> Option<String> {
+    normalize_topic_key(s).map(|t| redact::redact(&t, &Opts { entropy: false, daemon_token: token }))
 }
 
 fn map_strings(v: &Value, f: &dyn Fn(&str) -> String) -> Value {
@@ -272,8 +274,8 @@ fn map_strings(v: &Value, f: &dyn Fn(&str) -> String) -> Value {
     }
 }
 
-fn red(s: &str) -> String {
-    redact::redact(s, &Opts::TEXT)
+fn red(s: &str, token: Option<&str>) -> String {
+    redact::redact(s, &Opts { entropy: true, daemon_token: token })
 }
 
 // ---- writes ----
@@ -289,6 +291,8 @@ pub struct Origin<'a> {
     pub trust: Trust,
     /// Branch and HEAD of the bound worktree, obtained with git before the transaction.
     pub git: &'a GitState,
+    /// The daemon's own token, so that a stored write never keeps it (section 12); None for the CLI.
+    pub daemon_token: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,12 +344,16 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn from_row(r: &Row) -> Checkpoint {
-        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        Checkpoint::from_parts(&r.title, &r.body)
+    }
+    /// From the stored `title` (the goal) and the JSON `body`.
+    pub fn from_parts(title: &str, body: &str) -> Checkpoint {
+        let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let list = |k: &str| -> Vec<String> {
             v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
         };
         Checkpoint {
-            goal: r.title.clone(),
+            goal: title.to_string(),
             changed: list("changed"),
             why: v["why"].as_str().unwrap_or("").to_string(),
             verified: list("verified"),
@@ -358,7 +366,7 @@ impl Checkpoint {
             .to_string()
     }
     /// Plain text of the fields other than the goal, for the search index.
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         [self.changed.join("\n"), self.why.clone(), self.verified.join("\n"), self.open.join("\n"), self.next.join("\n")]
             .join("\n")
     }
@@ -457,7 +465,7 @@ fn bad_event_id(e: Option<&str>) -> Option<Outcome> {
 
 /// Section 6 item 3: decision write (supersede) in one transaction, after git ran.
 pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
-    let Some(topic) = stored_topic(d.topic_key) else {
+    let Some(topic) = stored_topic(d.topic_key, o.daemon_token) else {
         return Ok(Outcome::Rejected("invalid topic_key".into()));
     };
     if let Some(r) = bad_event_id(d.event_id) {
@@ -478,8 +486,9 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
     if !excess.is_empty() {
         return Ok(Outcome::TooLong(excess));
     }
-    let (title, body) = (red(&title), red(&body));
-    let evidence = evidence.map(|v| map_strings(&v, &red).to_string());
+    let tok = o.daemon_token;
+    let (title, body) = (red(&title, tok), red(&body, tok));
+    let evidence = evidence.map(|v| map_strings(&v, &|x| red(x, tok)).to_string());
     // Reading: payload_sha hashes the stored (sanitized, then redacted) content, so no secret is hashed.
     let payload = sha256_hex(json!(["decision", topic, title, body, evidence]).to_string().as_bytes());
 
@@ -589,9 +598,10 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
     if !excess.is_empty() {
         return Ok(Outcome::TooLong(excess));
     }
-    let redl = |v: &mut Vec<String>| v.iter_mut().for_each(|x| *x = red(x));
-    cp.goal = red(&cp.goal);
-    cp.why = red(&cp.why);
+    let tok = o.daemon_token;
+    let redl = |v: &mut Vec<String>| v.iter_mut().for_each(|x| *x = red(x, tok));
+    cp.goal = red(&cp.goal, tok);
+    cp.why = red(&cp.why, tok);
     redl(&mut cp.changed);
     redl(&mut cp.verified);
     redl(&mut cp.open);
@@ -599,6 +609,9 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
     let mut sources = c.source_ids.to_vec();
     sources.sort_unstable();
     sources.dedup();
+    if sources.len() > MAX_SOURCES {
+        return Ok(Outcome::Rejected(format!("source_ids holds at most {MAX_SOURCES} ids (got {})", sources.len())));
+    }
     let body = cp.body();
     let payload = sha256_hex(json!(["checkpoint", cp.goal, body, sources]).to_string().as_bytes());
 
@@ -710,7 +723,7 @@ fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: 
                 None => return Ok(Some(Found { root: r.id, chain: vec![r], topic: None })),
             }
         }
-        Target::Topic(t) => match stored_topic(t) {
+        Target::Topic(t) => match stored_topic(t, None) {
             Some(t) => (t, None),
             None => return Ok(None),
         },

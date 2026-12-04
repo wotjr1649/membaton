@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Review
 
-- Verdict: revision 11 PASS (cycle 9, 2026-12-04). M2b and M2c may start; M1 and M2a are built.
+- Verdict: revision 11 PASS (cycle 9, 2026-12-04). M1, M2a and M2b are built; M2c is next.
 - History: cycles 1-3 (revisions 1-6, Korean) are in commit `04625f3b2891`; cycle 4 (revision 8, HOLD) is in commit `57dfa85`; `git show <commit>:docs/changes/0001-membaton-poc/review.md` gives those cycles' findings. Cycles 5-9 are summarized below only; their briefs and per-finding tables were deleted under U10 before any commit.
 
 ## How revisions 9 to 11 got here
@@ -12,6 +12,7 @@
 - Cycle 8: pass 1 REVISE (two major: a flagged session still received injected memory; `NO_PROXY` with `HTTPS_PROXY` or `ALL_PROXY` alone was unrun, then run on both hosts); pass 2 ten minor, each with a stated smallest correction, applied and their diff checked, so PASS under U15. The section 10 nested-key storage is a clarification found while building M1, not a new decision.
 - M2a was built on revision 10 (U21). The user upgraded Codex and decided U21-U23; M0c C7 checked the Codex helper as an `.exe` with forwarded variables.
 - Cycle 9 (revision 11: U22 Codex helper copy, section 15 readings, M2 slices): pass 1 REVISE (three major: the copy could run through `cmd.exe` without the variables; a stale copy could stop the new daemon; section 13 and the plan's test assignment lagged); pass 2 thirteen minor, applied and their diff checked, so PASS under U15. The 50-id `source_ids` limit is a revision 11 design choice, not a user decision.
+- M2b was built on revision 11: its build brief passed in a second audit cycle (the first ended HOLD on a contradiction about an ignored `cwd`), and a code review accepted the build with minor findings, four of them fixed.
 
 ## Open risks
 
@@ -19,6 +20,7 @@
 - Proxy (U18, U22 in revision 11): both helpers fail closed; Claude's first MCP request still reaches the proxy with `Bearer invalid`. A Codex configuration layer above the user's that clears the variable list hides the proxy from the Codex copy. A Windows system proxy is only warned about by doctor.
 - Host updates can change a confirmed host contract (helper shell, ancestor-process binding, `CLAUDE_PROJECT_DIR`, hook order, proxy handling). Rerun `spikes/host-check/` after Claude Code or Codex updates.
 - Clock rule: in the first hour after a real long gap, some agent writes are rejected until `membaton prune`; a machine off for more than a day before every session defers physical deletion (spec section 6).
+- M2b readings, marked `reading:` in the code, await the next spec revision. Among them: section 9 lists a `scope` argument for `memory_recall` but says no tool accepts a scope (built as a filter inside the bound project); the 500-token budget counts server instructions and tool descriptions, not parameter descriptions (about 350 estimated tokens more); a Stop after a move to another worktree compares that worktree with the session's start values.
 - Redaction: random tokens shorter than 40-44 characters are only partly masked (spec section 12).
 
 ## Unverified

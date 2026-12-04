@@ -699,6 +699,8 @@ dependencies = [
  "hmac",
  "rmcp",
  "rusqlite",
+ "schemars",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

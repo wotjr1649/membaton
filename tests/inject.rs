@@ -32,7 +32,7 @@ struct Cp<'a> {
 }
 
 fn write_cp(c: &mut Connection, at: &Cp, input: &policy::CheckpointInput, s: &Settings, w: i64) -> i64 {
-    let o = Origin { project_id: "p", worktree_id: at.wt, host: "codex", session_id: Some(at.sid), trust: Trust::Agent, git: &at.git };
+    let o = Origin { project_id: "p", worktree_id: at.wt, host: "codex", session_id: Some(at.sid), trust: Trust::Agent, git: &at.git, daemon_token: None };
     written(policy::write_checkpoint(c, &o, input, s, w).unwrap()).0
 }
 
@@ -289,7 +289,7 @@ fn session_start_moves_the_cursor_and_records_metrics() {
 
 fn others_write(c: &mut Connection, n: usize, w: i64) -> Vec<i64> {
     let g = gs("main", Some('a'));
-    let o = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("writer"), trust: Trust::Agent, git: &g };
+    let o = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("writer"), trust: Trust::Agent, git: &g, daemon_token: None };
     (0..n).map(|i| written(policy::write_decision(c, &o, &dec(&format!("t{i}"), &format!("delta {i}")), &Settings::default(), w).unwrap()).0).collect()
 }
 
@@ -345,7 +345,7 @@ fn delta_targets_other_sessions_in_this_project_and_worktree() {
     start(&mut d.conn, &ses, &gs("main", None), &Settings::default(), T0);
     let g = gs("main", None);
     let s = Settings::default();
-    let mine = Origin { project_id: "p", worktree_id: "w", host: "codex", session_id: Some("me"), trust: Trust::Agent, git: &g };
+    let mine = Origin { project_id: "p", worktree_id: "w", host: "codex", session_id: Some("me"), trust: Trust::Agent, git: &g, daemon_token: None };
     written(policy::write_decision(&mut d.conn, &mine, &dec("own", "my own decision"), &s, T0).unwrap());
     let foreign = Origin { project_id: "q", ..Origin { session_id: Some("x"), ..mine } };
     written(policy::write_decision(&mut d.conn, &foreign, &dec("q", "other project"), &s, T0).unwrap());
