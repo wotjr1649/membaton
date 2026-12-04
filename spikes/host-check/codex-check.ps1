@@ -2,8 +2,9 @@
 # (plan M0b B0), so the user's own hooks and claude-mem are not involved. One-time setup by the user:
 #   CODEX_HOME=<test home> codex login, then create an empty file .membaton-test-home in that folder.
 # Usage: pwsh -File spikes/host-check/codex-check.ps1 [-CodexHome <dir>] [-Set m0b|m0c]
-# -Set m0c runs the plan M0c checks C1, C2, C4 and C5 instead of the M0b runs; -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1.
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n')][string]$Set = 'm0b')
+# -Set m0c runs the plan M0c checks C1, C2, C4 and C5 instead of the M0b runs; -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1;
+# -Set c7 runs the helper as an absolute .exe with http_headers_helper_env_vars (needs rustc; writes and then deletes config.toml in the test home).
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7')][string]$Set = 'm0b')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
@@ -109,6 +110,37 @@ try {
     $env:HTTP_PROXY = "http://127.0.0.1:$pport"; $env:HTTPS_PROXY = "http://127.0.0.1:$pport"; $env:NO_PROXY = 'example.com, 127.0.0.1'
     $runs += Run-Codex 'c4s' @($mcp, $approve, (Helper 'proxyspaced'), (Hook 'SessionStart' 'C4')) $ping
     Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:NO_PROXY
+  }
+  if ($Set -eq 'c7') {
+    # C7: helper as an absolute .exe with http_headers_helper_env_vars (U22). Hooks off; proxy variables set, NO_PROXY covers 127.0.0.1.
+    $ping = 'Harness test. Call the mbspike ping tool once and print its exact result or exact error, then reply DONE.'
+    $cfgFile = Join-Path $CodexHome 'config.toml'
+    if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
+    $pport = FreePort
+    $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
+    Start-Sleep 1
+    $exe = @{}
+    foreach ($k in 'plain', 'spaced') {
+      $d = if ($k -eq 'plain') { Join-Path $out 'shim' } else { Join-Path $spaced 'shim' }
+      New-Item -ItemType Directory -Force $d | Out-Null
+      $exe[$k] = Join-Path $d 'helper.exe'
+      & rustc -O --edition 2021 (Join-Path $here 'exe_shim.rs') -o $exe[$k]
+      if ($LASTEXITCODE) { throw 'rustc failed' }
+      (@($py, '-I', $probe, 'helper', ('exe' + $k), $out) -join "`n") | Set-Content -Encoding utf8NoBOM -LiteralPath ([IO.Path]::ChangeExtension($exe[$k], 'args'))
+    }
+    $vars = '["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]'
+    $env:HTTP_PROXY = "http://127.0.0.1:$pport"; $env:HTTPS_PROXY = "http://127.0.0.1:$pport"; $env:NO_PROXY = '127.0.0.1'
+    try {
+      $runs += Run-Codex 'c7-cli' @($mcp, $approve, ('mcp_servers.mbspike.http_headers_helper=' + (Toml $exe['plain'])), "mcp_servers.mbspike.http_headers_helper_env_vars=$vars", 'features.hooks=false') $ping
+      foreach ($case in @(@('c7-file', 'plain', $vars), @('c7-spaced', 'spaced', $vars), @('c7-empty', 'plain', '[]'))) {
+        @('[mcp_servers.mbspike]', "url = `"http://127.0.0.1:$port/mcp`"", ('http_headers_helper = ' + (Toml $exe[$case[1]])), "http_headers_helper_env_vars = $($case[2])", 'default_tools_approval_mode = "approve"') -join "`n" | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgFile
+        $runs += Run-Codex $case[0] @('features.hooks=false') $ping
+        Remove-Item -LiteralPath $cfgFile
+      }
+    } finally {
+      if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
+      Remove-Item Env:HTTP_PROXY, Env:HTTPS_PROXY, Env:NO_PROXY -ErrorAction SilentlyContinue
+    }
   }
   if ($Set -eq 'c4n') {
     # C4: whether NO_PROXY=127.0.0.1 bypasses HTTPS_PROXY alone and ALL_PROXY alone.
