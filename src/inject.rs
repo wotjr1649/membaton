@@ -76,7 +76,7 @@ fn capped(items: &[String], cap: Option<usize>) -> Vec<String> {
     out
 }
 
-fn ymd(ms: i64) -> String {
+pub fn ymd(ms: i64) -> String {
     // civil date from days since 1970-01-01 (UTC)
     let z = ms.div_euclid(policy::DAY) + 719_468;
     let era = z.div_euclid(146_097);
