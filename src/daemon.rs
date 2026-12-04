@@ -50,16 +50,21 @@ pub fn resolve_home(arg: Option<PathBuf>) -> Result<Home, String> {
 
 /// The user profile folder through `SHGetKnownFolderPath(FOLDERID_Profile)`.
 pub fn profile_dir() -> Result<PathBuf, String> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile, "Profile")
+}
+
+/// A Known Folder path (not taken from the environment).
+pub fn known_folder(id: &windows_sys::core::GUID, name: &str) -> Result<PathBuf, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     // SAFETY: the returned string is read up to its terminator and freed with CoTaskMemFree.
     unsafe {
         let mut p = std::ptr::null_mut();
-        let hr = SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut p);
+        let hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut p);
         if hr < 0 {
             CoTaskMemFree(p as *const _);
-            return Err(format!("SHGetKnownFolderPath(Profile) failed: {hr:#x}"));
+            return Err(format!("SHGetKnownFolderPath({name}) failed: {hr:#x}"));
         }
         let n = (0..).take_while(|&i| *p.add(i) != 0).count();
         let path = std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n));

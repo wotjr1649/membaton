@@ -38,6 +38,7 @@ pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, 
 }
 
 pub mod harness;
+pub mod m2c;
 
 // ---- part 2 helpers ----
 

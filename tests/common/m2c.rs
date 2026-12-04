@@ -1,0 +1,340 @@
+//! Shared pieces of the M2c tests: one command builder, a daemon guard, a run helper with a time
+//! limit, fake listeners and the Codex copy launcher.
+use super::TempDir;
+use membaton::daemon::{self, LockState};
+use membaton::{auth, proc};
+use serde_json::json;
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+pub use super::harness::{TOKEN, free_port};
+
+pub const EXE: &str = env!("CARGO_BIN_EXE_membaton");
+
+/// A temporary MemBaton home with a free `daemon.port` and, if asked, the test token.
+pub struct TestHome {
+    pub dir: TempDir,
+    pub port: u16,
+}
+
+impl TestHome {
+    pub fn new(token: bool) -> TestHome {
+        TestHome::on_port(free_port(), token)
+    }
+
+    pub fn on_port(port: u16, token: bool) -> TestHome {
+        let dir = TempDir::new("m2c");
+        if token {
+            std::fs::write(dir.path().join("token"), TOKEN).unwrap();
+        }
+        std::fs::write(dir.path().join("settings.json"), json!({"daemon": {"port": port}}).to_string()).unwrap();
+        TestHome { dir, port }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn home(&self) -> daemon::Home {
+        daemon::Home { dir: self.path().to_path_buf(), test: true }
+    }
+
+    pub fn lock(&self) -> LockState {
+        daemon::read_lock(self.path()).unwrap()
+    }
+
+    /// The text of `logs/hook.log`, empty when there is none.
+    pub fn log(&self) -> String {
+        read_log(self.path())
+    }
+}
+
+pub fn read_log(home: &Path) -> String {
+    std::fs::read_to_string(home.join("logs").join("hook.log")).unwrap_or_default()
+}
+
+/// The last `hook.log` line must read `<UTC ISO time> <host> <what> <cause containing needle>`.
+pub fn assert_last_log(log: &str, host: &str, what: &str, needle: &str) {
+    let line = log.lines().last().unwrap_or_else(|| panic!("hook.log is empty"));
+    let mut p = line.splitn(4, ' ');
+    let (t, h, w, cause) = (p.next().unwrap(), p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
+    let b = t.as_bytes();
+    assert!(t.len() == 20 && b[4] == b'-' && b[10] == b'T' && b[13] == b':' && t.ends_with('Z'), "UTC ISO time: {line}");
+    assert_eq!((h, w), (host, what), "{line}");
+    assert!(cause.contains(needle), "cause {needle:?} in {line}");
+    assert!(!line.contains(TOKEN) && !line.contains("mcp1."), "no credential in the log: {line}");
+}
+
+/// Environment variables every test command starts without.
+pub const SCRUBBED: [&str; 9] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "CLAUDE_PROJECT_DIR"];
+
+/// The one command builder: MEMBATON_TEST_HOME set, proxy variables and CLAUDE_PROJECT_DIR removed.
+pub fn command(program: impl AsRef<std::ffi::OsStr>, home: &Path) -> Command {
+    let mut c = Command::new(program);
+    for n in SCRUBBED {
+        c.env_remove(n);
+    }
+    c.env(daemon::TEST_HOME_VAR, home);
+    c
+}
+
+pub fn membaton(home: &Path) -> Command {
+    command(EXE, home)
+}
+
+pub struct Out {
+    pub pid: u32,
+    /// The creation time read right after the spawn (None if the process was already gone).
+    pub ctime: Option<i64>,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// Until the process ended.
+    pub elapsed: Duration,
+}
+
+/// Runs `c` with `stdin`, panics when it does not end within `limit` or when a pipe stays open after
+/// it ended (a child that inherited the pipe).
+pub fn run(mut c: Command, stdin: &[u8], limit: Duration) -> Out {
+    let t0 = Instant::now();
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let pid = child.id();
+    let ctime = proc::creation_time(i64::from(pid));
+    let mut si = child.stdin.take().unwrap();
+    let data = stdin.to_vec();
+    std::thread::spawn(move || {
+        let _ = si.write_all(&data);
+    });
+    let (tx, rx) = mpsc::channel();
+    let mut pipes: Vec<Box<dyn Read + Send>> = vec![Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+    for (i, mut p) in pipes.drain(..).enumerate() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = p.read_to_end(&mut v);
+            let _ = tx.send((i, v));
+        });
+    }
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t0.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the command did not end within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let elapsed = t0.elapsed();
+    let mut texts = [String::new(), String::new()];
+    for _ in 0..2 {
+        let (i, v) = rx.recv_timeout(Duration::from_secs(10)).expect("a pipe stayed open after the process ended (inherited by a child?)");
+        texts[i] = String::from_utf8_lossy(&v).into_owned();
+    }
+    let [stdout, stderr] = texts;
+    Out { pid, ctime, code: status.code(), stdout, stderr, elapsed }
+}
+
+pub fn run_short(c: Command) -> Out {
+    run(c, b"", Duration::from_secs(30))
+}
+
+/// Ensures a daemon a test may have caused does not outlive it. Declare it after the temporary home
+/// so it drops first; call `mark` when a start may have happened.
+pub struct Guard {
+    home: PathBuf,
+    marked: Cell<bool>,
+}
+
+impl Guard {
+    pub fn new(home: &Path) -> Guard {
+        Guard { home: home.to_path_buf(), marked: Cell::new(false) }
+    }
+
+    pub fn mark(&self) {
+        self.marked.set(true);
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if !self.marked.get() {
+            return;
+        }
+        let state = || daemon::read_lock(&self.home).unwrap_or(LockState::Free);
+        // a daemon reads its token, settings and port before it takes the lock
+        let until = Instant::now() + Duration::from_secs(10);
+        while state() == LockState::Free && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        while state() == LockState::Starting && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let LockState::Running { pid, .. } = state() else { return };
+        let ctime = proc::creation_time(i64::from(pid));
+        let stopped = membaton(&self.home).args(["daemon", "stop"]).output().is_ok_and(|o| o.status.success());
+        if !stopped {
+            let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+        }
+        // the lock is released before the process ends: wait for the process, so its files can be removed
+        let until = Instant::now() + Duration::from_secs(5);
+        while (state() != LockState::Free || ctime.is_some_and(|c| proc::is_alive(i64::from(pid), c))) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+// ---- fake listeners ----
+
+pub enum Mode {
+    /// Answers `/health` with a proof under another token.
+    WrongProof,
+    /// Answers `/health` with a recorded body whatever `c` is.
+    Replay(String),
+    /// Accepts and never answers.
+    Stall,
+    /// Knows the token and reports `api`; an authenticated `/admin/shutdown` is answered 200 and the
+    /// listener closes.
+    Knows { api: u64 },
+}
+
+pub struct Listener {
+    pub port: u16,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Listener {
+    pub fn start(mode: Mode) -> Listener {
+        Listener::start_on(free_port(), mode)
+    }
+
+    pub fn start_on(port: u16, mode: Mode) -> Listener {
+        let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let (seen, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let (s2, st2) = (seen.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new(); // stalled connections stay open
+            while !st2.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = l.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let Some(req) = read_request(&mut s) else { continue };
+                s2.lock().unwrap().push(req.clone());
+                let first = req.lines().next().unwrap_or("").to_string();
+                let c = first.split("c=").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("").to_string();
+                let (status, body) = match &mode {
+                    Mode::Stall => {
+                        held.push(s);
+                        continue;
+                    }
+                    Mode::WrongProof if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0", "api": 1, "proof": "0".repeat(64)}).to_string()),
+                    Mode::Replay(b) if first.starts_with("GET /health") => (200, b.clone()),
+                    Mode::Knows { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
+                    Mode::Knows { .. } if first.starts_with("POST /admin/shutdown") && req.contains(&format!("Bearer {TOKEN}")) => {
+                        write_response(&mut s, 200, "{\"ok\":true}");
+                        return; // the listener closes
+                    }
+                    _ => (401, String::new()),
+                };
+                write_response(&mut s, status, &body);
+            }
+        });
+        Listener { port, seen, stop, thread: Some(thread) }
+    }
+
+    /// The raw head and body of every request so far.
+    pub fn requests(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// No request carried an Authorization header or the token's text.
+    pub fn assert_no_token_sent(&self) {
+        for r in self.requests() {
+            assert!(!r.to_ascii_lowercase().contains("authorization") && !r.contains(TOKEN), "the listener received a credential: {r}");
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn read_request(s: &mut TcpStream) -> Option<String> {
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = s.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+            while buf.len() < end + 4 + len {
+                let n = s.read(&mut chunk).ok()?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+}
+
+fn write_response(s: &mut TcpStream, status: u16, body: &str) {
+    let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+}
+
+// ---- the Codex helper copy ----
+
+/// A folder with a copy of the executable named `mcp-headers-codex-<port>.exe` and a copy of cmd.exe
+/// named `codex-launcher.exe` (a parent whose image name begins with `codex`).
+pub struct Copies {
+    pub dir: TempDir,
+}
+
+impl Copies {
+    pub fn new() -> Copies {
+        let dir = TempDir::new("copies");
+        let root = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&root).join("System32").join("cmd.exe"), dir.path().join("codex-launcher.exe")).unwrap();
+        // the first run of a new executable can take long (virus scan); keep that out of the timing tests
+        let _ = Command::new(dir.path().join("codex-launcher.exe")).args(["/d", "/c", "exit", "0"]).status();
+        Copies { dir }
+    }
+
+    pub fn copy_named(&self, name: &str) -> PathBuf {
+        let p = self.dir.path().join(name);
+        std::fs::copy(EXE, &p).unwrap();
+        // a direct run ends at the parent check (in this folder as the test home); it only warms the file
+        let _ = command(&p, self.dir.path()).output();
+        p
+    }
+
+    /// `codex-launcher.exe /d /c <copy> <args>`: the copy's parent is the launcher.
+    pub fn launched(&self, home: &Path, copy: &Path, args: &[&str]) -> Command {
+        let mut c = command(self.dir.path().join("codex-launcher.exe"), home);
+        c.args(["/d", "/c"]).arg(copy).args(args);
+        c
+    }
+}

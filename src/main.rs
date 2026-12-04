@@ -1,6 +1,7 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use membaton::daemon::{self, LockState};
-use membaton::{auth, client};
+use membaton::scope::Host;
+use membaton::{auth, client, ensure, helper, hookcli};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -23,6 +24,40 @@ enum Cmd {
         #[arg(long, global = true)]
         home: Option<PathBuf>,
     },
+    /// Start the daemon when it does not answer (waits up to 3 seconds); exit 0 when it answers
+    Ensure,
+    /// Print the MCP headers of a host as one JSON object
+    McpHeaders {
+        #[arg(long)]
+        host: HostArg,
+        /// Kept as text: a port that is not all digits is answered with `Bearer invalid`
+        #[arg(long)]
+        port: String,
+    },
+    /// Hook entry point of a host (always exits 0)
+    Hook { host: HostArg, event: EventArg },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HostArg {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EventArg {
+    SessionStart,
+    Prompt,
+    Stop,
+}
+
+impl HostArg {
+    fn host(self) -> Host {
+        match self {
+            HostArg::Claude => Host::Claude,
+            HostArg::Codex => Host::Codex,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -35,14 +70,61 @@ enum DaemonCmd {
     Status,
 }
 
+/// The Codex copy: a file name `mcp-headers-codex-<port>.exe` acts as `mcp-headers --host codex --port <port>`.
+fn codex_helper(port: &str) -> ExitCode {
+    let result = daemon::resolve_home(None).and_then(|home| helper::codex(&home, port));
+    match result {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("membaton: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let Cmd::Daemon {
-        action,
-        #[cfg(debug_assertions)]
-        home: arg,
-    } = Cli::parse().cmd;
-    #[cfg(not(debug_assertions))]
-    let arg: Option<PathBuf> = None; // release builds have no --home
+    if let Some(port) = std::env::current_exe().ok().as_deref().and_then(helper::copy_port) {
+        return codex_helper(&port);
+    }
+    let (action, arg) = match Cli::parse().cmd {
+        Cmd::Daemon {
+            action,
+            #[cfg(debug_assertions)]
+            home,
+        } => (
+            action,
+            #[cfg(debug_assertions)]
+            home,
+            #[cfg(not(debug_assertions))]
+            None::<PathBuf>, // release builds have no --home
+        ),
+        Cmd::Ensure => {
+            let result = daemon::resolve_home(None).and_then(|home| ensure::ensure_cli(&home, &std::env::current_exe().map_err(|e| e.to_string())?));
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("membaton: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Cmd::McpHeaders { host: HostArg::Codex, port } => return codex_helper(&port),
+        Cmd::McpHeaders { host: HostArg::Claude, port } => {
+            let text = match (daemon::resolve_home(None), std::env::current_exe()) {
+                (Ok(home), Ok(exe)) => helper::claude(&home, &exe, &port),
+                _ => helper::INVALID.to_string(),
+            };
+            print!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Cmd::Hook { host, event } => {
+            hookcli::run(host.host(), ["session-start", "prompt", "stop"][event as usize]);
+            return ExitCode::SUCCESS;
+        }
+    };
     let result = daemon::resolve_home(arg).and_then(|home| match action {
         DaemonCmd::Run => daemon::run(&home).map(|()| String::new()),
         DaemonCmd::Stop => stop(&home),

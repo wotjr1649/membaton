@@ -1,4 +1,5 @@
-//! Process creation time and liveness (spec section 4 "Session binding"), for the pid-reuse check.
+//! Process creation time and liveness (spec section 4 "Session binding"), for the pid-reuse check,
+//! and the ancestor walk of spec section 3.
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
@@ -43,4 +44,89 @@ pub fn is_alive(pid: i64, ctime: i64) -> bool {
     // SAFETY: a valid handle with SYNCHRONIZE access; a zero timeout only polls.
     let running = unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT;
     running && creation(&h) == Some(ctime)
+}
+
+/// What the walk needs to know about one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub parent: i64,
+    pub ctime: i64,
+    /// The file-name part of the image path.
+    pub image: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ancestor {
+    pub pid: i64,
+    pub ctime: i64,
+    pub image: String,
+}
+
+/// The ancestors of `start`, parent first, at most `max`. It continues only while a child's creation
+/// time is later than its parent's, and stops at a process `lookup` cannot describe (not openable,
+/// ended). A parent not created earlier than its child is a reused pid: it is "cannot be determined"
+/// and not listed.
+pub fn walk(start: i64, max: usize, lookup: &dyn Fn(i64) -> Option<Info>) -> Vec<Ancestor> {
+    let mut out = Vec::new();
+    let Some(mut child) = lookup(start) else { return out };
+    while out.len() < max {
+        let pid = child.parent;
+        let Some(p) = lookup(pid).filter(|p| p.ctime < child.ctime) else { break };
+        out.push(Ancestor { pid, ctime: p.ctime, image: p.image.clone() });
+        child = p;
+    }
+    out
+}
+
+/// The image name of `start`'s parent, None when the parent cannot be determined.
+pub fn parent_image(start: i64, lookup: &dyn Fn(i64) -> Option<Info>) -> Option<String> {
+    walk(start, 1, lookup).into_iter().next().map(|a| a.image)
+}
+
+fn image_name(pid: i64) -> Option<String> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: a valid handle and a buffer of `len` UTF-16 units; `len` receives the length written.
+    let ok = unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut len) } != 0;
+    ok.then(|| String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or("").to_string())
+}
+
+/// pid to parent pid for every process, from one Toolhelp snapshot.
+fn parents() -> std::collections::HashMap<i64, i64> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let mut map = std::collections::HashMap::new();
+    // SAFETY: the entry is zeroed with its size set; the snapshot handle is closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            return map;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            map.insert(i64::from(e.th32ProcessID), i64::from(e.th32ParentProcessID));
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+/// The ancestors of this process (spec section 3), parent first.
+pub fn ancestors(max: usize) -> Vec<Ancestor> {
+    let parents = parents();
+    let lookup = |pid: i64| {
+        Some(Info { parent: *parents.get(&pid)?, ctime: creation_time(pid)?, image: image_name(pid).unwrap_or_default() })
+    };
+    walk(i64::from(std::process::id()), max, &lookup)
+}
+
+/// The header value `<pid>.<ctime>;…` that `scope::parse_host_process` reads.
+pub fn host_process_header(a: &[Ancestor]) -> String {
+    a.iter().map(|x| format!("{}.{}", x.pid, x.ctime)).collect::<Vec<_>>().join(";")
 }

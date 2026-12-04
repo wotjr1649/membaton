@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Plan
 
-- Status: revision 11 PASS (audit cycle 9), matching [spec.md](spec.md). M1, M2a and M2b are built; M2c is next. Audit state: [review.md](review.md). M0-M6 are MemBaton build stages, unrelated to devflow's execution modes.
+- Status: revision 11 PASS (audit cycle 9), matching [spec.md](spec.md). M1 and M2 (M2a-M2c) are built; M3 is next. Audit state: [review.md](review.md). M0-M6 are MemBaton build stages, unrelated to devflow's execution modes.
 - Basis: [intent](intent.md), [spec](spec.md), [evidence](evidence.md)
 
 ## Order
