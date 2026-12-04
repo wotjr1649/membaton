@@ -1,0 +1,287 @@
+//! Settings (spec section 10): `settings.json` in the MemBaton home, nested by dotted key,
+//! with environment variable overrides for the keys that allow them.
+
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MAX_DURATION_HOURS: u64 = 365 * 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub retention_checkpoint: Duration,
+    pub retention_decision: Duration,
+    pub retention_grace: Duration,
+    pub session_start_max_tokens: u32,
+    pub session_start_decisions: u32,
+    pub session_start_other_worktrees: u32,
+    pub prompt_delta_max_items: u32,
+    pub stale_reverify_after: Duration,
+    pub stale_promote_before_expiry: Duration,
+    pub decisions_per_project: u32,
+    pub checkpoints_per_worktree: u32,
+    /// Optional here: the per-user default is computed in M2.
+    pub daemon_port: Option<u16>,
+    pub git_path: Option<String>,
+    pub metrics_enabled: bool,
+}
+
+const fn days(d: u64) -> Duration {
+    Duration::from_secs(d * 86_400)
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            retention_checkpoint: days(30),
+            retention_decision: days(90),
+            retention_grace: days(7),
+            session_start_max_tokens: 1200,
+            session_start_decisions: 15,
+            session_start_other_worktrees: 3,
+            prompt_delta_max_items: 3,
+            stale_reverify_after: days(60),
+            stale_promote_before_expiry: days(14),
+            decisions_per_project: 200,
+            checkpoints_per_worktree: 300,
+            daemon_port: None,
+            git_path: None,
+            metrics_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Duration,
+    Count { min: u32 },
+    Port,
+    Bool,
+    Str,
+}
+
+/// (dotted key, kind, environment variable allowed)
+const KEYS: &[(&str, Kind, bool)] = &[
+    ("retention.checkpoint", Kind::Duration, false),
+    ("retention.decision", Kind::Duration, false),
+    ("retention.grace", Kind::Duration, false),
+    ("inject.session_start.max_tokens", Kind::Count { min: 1 }, true),
+    ("inject.session_start.decisions", Kind::Count { min: 0 }, true),
+    ("inject.session_start.other_worktrees", Kind::Count { min: 0 }, true),
+    ("inject.prompt_delta.max_items", Kind::Count { min: 0 }, true), // 0 turns the delta off
+    ("inject.stale.reverify_after", Kind::Duration, true),
+    ("inject.stale.promote_before_expiry", Kind::Duration, true),
+    ("limits.decisions_per_project", Kind::Count { min: 1 }, false),
+    ("limits.checkpoints_per_worktree", Kind::Count { min: 1 }, false),
+    ("daemon.port", Kind::Port, false),
+    ("git.path", Kind::Str, false),
+    ("metrics.enabled", Kind::Bool, true),
+];
+
+fn spec(key: &str) -> Option<(Kind, bool)> {
+    KEYS.iter().find(|k| k.0 == key).map(|k| (k.1, k.2))
+}
+
+/// `MEMBATON_` plus the key in uppercase with `.` replaced by `__`.
+pub fn env_name(key: &str) -> String {
+    format!("MEMBATON_{}", key.to_uppercase().replace('.', "__"))
+}
+
+/// `^[1-9][0-9]{0,3}(h|d)$`, from 1 hour to 365 days.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let unit = s.chars().last()?;
+    let num = &s[..s.len() - unit.len_utf8()];
+    let b = num.as_bytes();
+    if b.is_empty() || b.len() > 4 || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n: u64 = num.parse().ok()?;
+    let hours = match unit {
+        'h' => n,
+        'd' => n * 24,
+        _ => return None,
+    };
+    (hours <= MAX_DURATION_HOURS).then(|| Duration::from_secs(hours * 3600))
+}
+
+/// A validated value, kept as JSON so a file value and an environment value share one path.
+fn check(kind: Kind, v: &Value) -> Result<(), String> {
+    match (kind, v) {
+        (Kind::Duration, Value::String(s)) if parse_duration(s).is_some() => Ok(()),
+        (Kind::Duration, _) => Err("expected a duration such as \"30d\" or \"12h\" (1h to 365d)".into()),
+        (Kind::Count { min }, Value::Number(n)) if n.as_u64().is_some_and(|x| x >= min as u64 && x <= u32::MAX as u64) => Ok(()),
+        (Kind::Count { min }, _) => Err(format!("expected an integer of at least {min}")),
+        (Kind::Port, Value::Number(n)) if n.as_u64().is_some_and(|x| (1..=65535).contains(&x)) => Ok(()),
+        (Kind::Port, _) => Err("expected a port from 1 to 65535".into()),
+        (Kind::Bool, Value::Bool(_)) => Ok(()),
+        (Kind::Bool, _) => Err("expected true or false".into()),
+        (Kind::Str, Value::String(s)) if !s.is_empty() => Ok(()),
+        (Kind::Str, _) => Err("expected a non-empty string".into()),
+    }
+}
+
+/// Text from the environment or the CLI to a JSON value of the key's kind.
+fn from_text(kind: Kind, s: &str) -> Value {
+    match kind {
+        Kind::Duration | Kind::Str => Value::String(s.to_string()),
+        Kind::Count { .. } | Kind::Port => s.parse::<u64>().map_or(Value::Null, Value::from),
+        Kind::Bool => match s.to_ascii_lowercase().as_str() {
+            "true" | "1" => Value::Bool(true),
+            "false" | "0" => Value::Bool(false),
+            _ => Value::Null,
+        },
+    }
+}
+
+impl Settings {
+    /// `v` has passed `check`.
+    fn apply(&mut self, key: &str, v: &Value) {
+        let dur = || parse_duration(v.as_str().unwrap_or("")).unwrap_or_default();
+        let num = || v.as_u64().unwrap_or(0) as u32;
+        match key {
+            "retention.checkpoint" => self.retention_checkpoint = dur(),
+            "retention.decision" => self.retention_decision = dur(),
+            "retention.grace" => self.retention_grace = dur(),
+            "inject.session_start.max_tokens" => self.session_start_max_tokens = num(),
+            "inject.session_start.decisions" => self.session_start_decisions = num(),
+            "inject.session_start.other_worktrees" => self.session_start_other_worktrees = num(),
+            "inject.prompt_delta.max_items" => self.prompt_delta_max_items = num(),
+            "inject.stale.reverify_after" => self.stale_reverify_after = dur(),
+            "inject.stale.promote_before_expiry" => self.stale_promote_before_expiry = dur(),
+            "limits.decisions_per_project" => self.decisions_per_project = num(),
+            "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = num(),
+            "daemon.port" => self.daemon_port = Some(num() as u16),
+            "git.path" => self.git_path = v.as_str().map(String::from),
+            "metrics.enabled" => self.metrics_enabled = v.as_bool().unwrap_or(true),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Loaded {
+    pub settings: Settings,
+    /// A broken file or a wrong value (file or environment). The key behaves as its default.
+    pub errors: Vec<String>,
+    /// Unknown keys: reported, but they do not stop prune.
+    pub warnings: Vec<String>,
+}
+
+impl Loaded {
+    /// Prune stops while there is any error, so a default shorter than the user's value
+    /// cannot delete memory.
+    pub fn prune_allowed(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join("settings.json")
+}
+
+/// Flattens nested objects into dotted keys; a known key is a leaf even if its value is an object.
+fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
+    match v {
+        Value::Object(m) if spec(prefix).is_none() => {
+            for (k, v) in m {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten(&key, v, out);
+            }
+        }
+        _ => out.push((prefix.to_string(), v.clone())),
+    }
+}
+
+/// Loads `<home>/settings.json`, then applies the environment (`env` returns a variable's value).
+/// A missing file is not an error.
+pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
+    let mut l = Loaded { settings: Settings::default(), errors: vec![], warnings: vec![] };
+    match std::fs::read_to_string(settings_path(home)) {
+        Ok(text) => match serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
+            Ok(root @ Value::Object(_)) => {
+                let mut leaves = Vec::new();
+                flatten("", &root, &mut leaves);
+                for (key, v) in leaves {
+                    if key == "$schema" {
+                        continue;
+                    }
+                    match spec(&key) {
+                        Some((kind, _)) => match check(kind, &v) {
+                            Ok(()) => l.settings.apply(&key, &v),
+                            Err(e) => l.errors.push(format!("{key}: {e}")),
+                        },
+                        None if KEYS.iter().any(|k| k.0.starts_with(&format!("{key}."))) => {
+                            l.errors.push(format!("{key}: expected an object of settings"))
+                        }
+                        None => l.warnings.push(format!("unknown key {key}")),
+                    }
+                }
+            }
+            Ok(_) => l.errors.push("settings.json: the top level must be an object".into()),
+            Err(e) => l.errors.push(format!("settings.json: invalid JSON ({e})")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => l.errors.push(format!("settings.json: unreadable ({e})")),
+    }
+    for (key, kind, env_ok) in KEYS {
+        if !env_ok {
+            continue; // keys marked "No" are read only from the file
+        }
+        let name = env_name(key);
+        if let Some(text) = env(&name) {
+            let v = from_text(*kind, &text);
+            match check(*kind, &v) {
+                Ok(()) => l.settings.apply(key, &v),
+                Err(e) => l.errors.push(format!("{name}: {e}")),
+            }
+        }
+    }
+    l
+}
+
+/// `load` with the process environment.
+pub fn load_from_env(home: &Path) -> Loaded {
+    load(home, &|n| std::env::var(n).ok())
+}
+
+/// `membaton config set`: validates `text` for `key`, merges it into the file (only the changed
+/// keys are stored) and replaces the file atomically (temporary file, then rename).
+/// A broken existing file is never overwritten.
+pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {
+    let (kind, _) = spec(key).ok_or_else(|| format!("unknown key {key}"))?;
+    let v = from_text(kind, text);
+    check(kind, &v).map_err(|e| format!("{key}: {e}"))?;
+    let path = settings_path(home);
+    let mut root = match std::fs::read_to_string(&path) {
+        Ok(t) => match serde_json::from_str::<Value>(t.strip_prefix('\u{feff}').unwrap_or(&t)) {
+            Ok(Value::Object(m)) => m,
+            _ => return Err("settings.json is broken; fix or remove it first".into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(format!("settings.json: {e}")),
+    };
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut node = &mut root;
+    for part in &parts[..parts.len() - 1] {
+        let entry = node.entry(part.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        node = entry.as_object_mut().unwrap();
+    }
+    node.insert(parts[parts.len() - 1].to_string(), v);
+    let body = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let tmp = home.join("settings.json.tmp");
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path) // replaces an existing file on Windows
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
