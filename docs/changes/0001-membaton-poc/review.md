@@ -1,233 +1,67 @@
-# 0001 MemBaton PoC: 적대적 검토 결과
+# 0001 MemBaton PoC: Review
 
-- 날짜: 2026-12-04. 대상: intent.md(`291221ac…`), spec.md(`2217869c…`), plan.md(`5b2e8f62…`), research.md(`bb80c612…`). 검토자 모두 해시 일치를 확인했다.
-- 방식: [briefs/adversarial-review.md](briefs/adversarial-review.md)(`6a2e9f2f…`, 프롬프트 감사 2회차 PASS)로 서로 독립인 읽기 전용 검토자 5명과 조사자 1명을 돌렸다. R1 아키텍처·데몬, R2 보안·신뢰, R3 데이터 수명, R4 검색·주입·측정, R5 계획·범위, I1 Claude·Codex LLM 사용. R5의 지적 번호는 F1~F15다. 각자 웹 1차 출처를 확인했고, R3·R4는 SQLite 3.50.4 메모리 DB로 일부를 직접 증명했다.
-- [M0 결과](m0-spike.md)를 함께 반영했다.
+- Status: cycle 4 ended with HOLD on revision 8 (pass 1 REVISE, pass 2 HOLD). No product code until a later revision records PASS; a new cycle needs the user's authorization.
+- Earlier records: cycles 1-3 (revisions 1-6), with their briefs and diffs, are kept in Korean in commit `04625f3b2891` (`git show 04625f3b2891:docs/changes/0001-membaton-poc/review.md`).
 
-## 결론
+## Cycles 1-3
 
-- 큰 방향은 유지한다: 사용자당 데몬 1개와 HTTP 직결(D5), 사용자 전역 설정(D3), 영구 항목 없음(D4), 출력만 하는 setup(D14), 관찰자 LLM 없음(D18).
-- 그대로 구현하면 안 된다. 수명 규칙, 범위 격리, 주입 안전, 삭제 잔존은 명세대로 만들면 목표("레거시 0", "누출 0")를 스스로 깬다. 차단 4건은 M1 코드 전에 명세에서 고친다.
-- 사용자 재결정이 필요한 항목이 5개다(U1~U5, 아래 3절).
-- 명세·계획은 아직 고치지 않았다. U1~U5를 정한 뒤 V01~V29를 한 번에 반영하고, 바뀐 부분만 다시 감사한다.
+An adversarial review and five audits by independent read-only reviewers. Blockers fell from 4 to 0 by revision 4. Revision 6 ended cycle 3 with HOLD: no blockers, one major and seven minor findings, listed below.
 
-## 1. 통합 지적
+## Cycle 4
 
-심각도: 차단 = M1 코드 전에 해결. 주요 = 해당 단계 전에 해결. 경미 = 기록 후 처리.
+- Authorized by the user, together with decisions U7-U11 in [intent.md](intent.md). The design records were rewritten in English and reorganized: research.md and m0-spike.md became [evidence.md](evidence.md) and the Rationale section of intent.md; audit IDs, revision history and version numbers left the contract; product output became English.
+- Revision 7 is that rewrite plus fixes for the revision-6 findings. Translation brief: [briefs/rewrite-rev7.md](briefs/rewrite-rev7.md).
 
-| ID | 심각도 | 문제 | 출처 | 처리 |
+### Revision-6 findings and their fixes
+
+| ID | Severity | Problem | Evidence | Fix in revision 7 |
 | --- | --- | --- | --- | --- |
-| V01 | 차단 | 쓰기·읽기 범위가 모델이 넘기는 `cwd`에 달려 있다. 다른 프로젝트를 읽고 쓰고, 순번 id로 남의 행을 조회·삭제하고, `source_ids`로 프로젝트를 넘나들 수 있다. 훅 도구가 보이면 남의 커서도 움직인다 | R2-01, R3-05, F4 | 세션 결속: Codex는 `_meta.sessionId`(M0 Q5에서 확인), Claude는 M0 결과에 따라 같은 필드나 SessionStart가 발급한 세션 값. 모든 id 조회에 `project_id`, `source_ids`는 같은 프로젝트만. 셸을 가진 에이전트는 DB·토큰을 직접 읽을 수 있음을 명시 |
-| V02 | 차단 | 대체·재확인의 의미가 없다. 체크포인트 만료를 출처 만료의 최솟값으로 잘라 24시간 이벤트를 인용하면 하루 만에 인계가 사라진다. 결정을 재확인하면 그 결정을 인용한 체크포인트가 연쇄로 지워진다. 새 행이면 revision이 1로 돌아가 CAS가 틀린다 | R3-01, R3-02, F2 | 대체는 새 행 + `revision = 이전+1` + 새 `seq`. 연쇄 삭제는 forget에서만. 만료 최솟값 규칙을 지우고 출처 제목을 체크포인트에 복사. 살아 있지 않거나 다른 프로젝트인 출처는 거부 |
-| V03 | 차단 | 묘비가 `memory.id` 기준이라 늦은 쓰기와 재전송을 막지 못한다. rowid와 `max(seq)+1`이 재사용된다(증명). `event_id`가 전역 UNIQUE다 | F3, R3-04, R3-06, R2-03 | 묘비를 `(project_id, topic_key 또는 event_id, at)`로 두고 유예 기간 동안 유지한 뒤 prune. `AUTOINCREMENT`와 `meta.next_seq`. `UNIQUE(project_id, event_id)`. 외래 키 `ON DELETE CASCADE`와 `foreign_keys=ON`. `restore` 명령. 에이전트는 user 행을 forget하지 못함 |
-| V04 | 차단 | 주입 블록을 위조하고 오염을 오래 남길 수 있다. 제목의 줄바꿈으로 `trust=user` 줄을 만들 수 있고, 구분자가 없고, Unicode Tag·bidi·제어 문자를 막지 않고, 제목·본문 상한이 없다. 에이전트가 같은 키로 다시 쓰기만 하면 만료가 끝없이 늘어난다. user 신뢰로 쓰는 경로가 없다 | R2-02, R3-10, R3-11, F8, R4-1 | 주입마다 무작위 구분자. 제목 줄바꿈 제거와 Cf·Tag·bidi·제어 문자 제거. 제목 80자·본문 2KB 상한. 재확인은 `head_sha` 변화나 근거가 있어야 하고 절대 상한(`created_at + 365d`)을 둠. 승격 후보 표시는 사람이 할 일로 씀. `membaton decision add`(user 신뢰) 추가 |
-| V05 | 주요 | `forget --purge` 뒤에도 FTS5 세그먼트와 WAL에 토큰이 남는다(R3·R4가 증명). `PRAGMA secure_delete`는 FTS5 인덱스를 지우지 않는다. M5 시험은 가리기만 통과하면 purge를 거치지 않는다 | F1, R3-07, R4-6, R2-04 | 연결마다 FTS5 `secure-delete` 옵션. purge 뒤 `optimize`와 `wal_checkpoint(TRUNCATE)`, busy면 실패 처리. 대체 사슬 전체를 purge. 시험은 가리기를 끄고 동시 리더를 둔 채 토큰·bigram을 바이트 검색. 주장을 "live DB 파일에서 제거"로 좁히고 호스트 대화 기록에 남는 점을 문서화 |
-| V06 | 주요 | Codex `mcp_tool` 훅이 약하다. 훅 전용 도구를 숨기면 훅도 못 부르고(M0 Q6), 서버가 없으면 세션이 2분 넘게 늘고(Q1), 모델이 위조한 `session_id`로 부를 수 있다 | F9, R1-04, M0 | 두 호스트 모두 command 훅 `membaton.exe hook <host> <event>`로 통일하고 훅 도구를 없앤다(U4). 프롬프트마다 프로세스 1개 비용은 M2에서 잰다 |
-| V07 | 주요 | 토큰 전달이 조용히 실패한다. `setx`는 이미 떠 있는 터미널에 닿지 않고, M0에서 Claude MCP는 `${VAR}` 글자를, http 훅은 빈 Bearer를 보냈다 | R1-07, R2-08, M0 | 기준은 `~/.membaton/token` 파일. command 훅은 파일을 직접 읽는다. MCP는 Claude `headersHelper`, Codex `http_headers_helper`로 파일을 읽는다(문서 근거, M0b에서 확인). doctor가 401 원인을 가려낸다 |
-| V08 | 주요 | breakaway가 거부되면 대체 경로가 데몬을 세션 작업 안에 둔다. Codex 훅 작업은 KILL_ON_JOB_CLOSE라 그 세션이 끝나면 데몬도 죽는다(M0 Q9) | R1-01, R1-06, M0 | breakaway 실패 시 그 경로로 띄우지 않는다. 모든 훅이 `ensure`를 부른다. 표준 핸들은 NUL, git 자식은 `CREATE_NO_WINDOW`, 데몬은 창 없는 서브시스템 |
-| V09 | 주요 | 고정 포트는 기계 전체에서 하나다. 다른 사용자(이 PC에 RDP 세션이 있음)가 먼저 잡으면 토큰과 프롬프트가 그쪽으로 간다. `SO_REUSEADDR`로 가로챌 수도 있다 | R1-02, R2-06 | `SO_EXCLUSIVEADDRUSE`. 사용자별 포트(setup이 정해 저장). `/health`는 인증 없이 `{ok, version, instance}`만 주고, 다른 리스너와 연결 거부를 구분 |
-| V10 | 주요 | rmcp 기본값은 세션 유지 모드라 데몬 재시작 뒤 404가 난다. Origin 검사는 기본으로 꺼져 있다 | R1-03, R1-09, R2-10, M0 | 무상태 모드와 JSON 응답, Origin 검사를 직접 켠다. M0: Codex는 404 뒤 다시 초기화했고 무상태면 재시작이 투명했다. Claude는 2026-07-28 `server/discover`를 먼저 보낸다. 두 시대 모두 M2 계약 시험 |
-| V11 | 주요 | 예산 산술이 맞지 않는다. 1,170자 한글 체크포인트는 약 800토큰으로 체크포인트 칸을 다 쓰고, 결정 15줄과 머리말을 더하면 1,200을 넘는다. 잘라내는 순서와 글자 단위(NFC 기준 코드 포인트)가 없다 | F10, R4-1, R3-13 | U1로 결정. 어느 쪽이든 글자는 NFC 뒤 Unicode 스칼라 값으로 세고, 자를 때는 `next`, `open`, `goal`을 마지막까지 남긴다 |
-| V12 | 주요 | bigram 질의 의미가 없다. `인증을`은 `인증에서`를 못 찾고 `인증서버`는 `서버 인증서`에 오탐한다(증명). 25개 질의로는 차이를 가릴 수 없고 Lindera 설정과 합격 기준이 없다. LIKE 대체는 `%` 이스케이프와 NFD에서 틀린다 | R4-2, R4-3, R4-7, R4-8, F12 | 질의 문법을 명세에 적는다(어절별 bigram OR + 최소 일치 + 어절 전체 토큰 + 조사 약 20개 제거). LIKE 대신 정규화 열에 `instr`. 별칭 표는 빼고 도구 설명에 "한국어와 영어로 검색"을 안내. 비교 설계는 U2 |
-| V13 | 주요 | 성공 기준을 잴 수 없다. 인계 정확도에 채점 기준이 없고, "누출 0"은 심은 표본 없이는 아무것도 증명하지 못하며, claude-mem 비교는 다른 모집단이다. 추정 토큰은 실제와 맞춰 본 적이 없다 | F6, R4-4, R4-5, F14 | 계획 수정: 두 호스트 인계 시나리오 10개를 목표·남은 일·다음 행동 3항목으로 채점해 8/10 이상. 만료·다른 프로젝트 카나리아를 심는다. 주입 토큰은 주입 유무에 따른 input_tokens 차이로 보정한다. claude-mem 비교는 서술형으로. M4 뒤 수동 인계 3회 관문 |
-| V14 | 주요 | 설정과 환경변수. `MEMBATON_*` 이름 규칙이 모호하고 `MEMBATON_TOKEN`과 겹친다. 데몬은 처음 띄운 세션의 환경을 물려받으므로 악성 프로젝트의 `env`가 모든 프로젝트의 보존 기간을 바꾼다 | R3-08, R2-07 | 환경변수 이름 표를 고정한다. 데몬은 허용 목록 환경으로 띄우고 보존·토큰 키는 파일에서만 읽는다. 키별 대체값과 마지막 정상값. 결정·유예에는 `off` 금지. 기간 문법을 정의 |
-| V15 | 주요 | `metrics`, `session`, `scope`, `tombstone`이 끝없이 쌓인다. 이벤트 상한이 없다. 체크포인트 상한에 닿으면 최신 인계를 거부하고 오래된 것을 남긴다 | F8, R3-12, R3-15 | 보조 테이블 prune(30일). 이벤트 상한. 체크포인트 상한에서는 같은 worktree의 가장 오래된 것을 축출. 결정 표시 순서 정의 |
-| V16 | 주요 | 시계가 앞으로 뛰면 prune이 결정·체크포인트를 되돌릴 수 없게 지우고, 뒤로 가면 만료 항목이 되살아난다 | R3-09 | 최신 판정은 `seq`. `meta`에 고수위 시각을 두고 하루 넘게 뛰면 prune을 건너뛰고 doctor가 경고. 시각 단위는 ms |
-| V17 | 주요 | 브랜치를 무시한다. 버린 기능 브랜치의 결정이 90일 동안 프로젝트 전체에 주입되고, `git switch` 뒤 다른 브랜치의 체크포인트가 현재 목표로 나온다 | R3-14 | 체크포인트는 현재 branch 것을 우선하고 나머지는 표시한다. 결정의 `head_sha`가 현재 HEAD의 조상이 아니면 `[재확인]` |
-| V18 | 주요 | Stop 유도 규칙이 "한 번만"과 "마지막 유도 이후 없으면"으로 엇갈린다. 너무 이르면 낡은 체크포인트가 되고, 읽기만 한 세션과 강제 종료는 인계가 없다 | F5 | "세션당 최대 1회, 작업 트리가 바뀐 첫 Stop"으로 정리. 체크포인트 없는 세션은 인계가 없음을 명시하고 M6 지표에 넣는다 |
-| V19 | 주요 | 운영 표면이 없다: 설치 위치, 제거, 내보내기, 스키마 이전, 데몬·exe 버전 불일치, doctor 점검 목록 | F7, R1-08 | 설치 경로 고정, `uninstall --print`, `export --json`, 전진 전용 마이그레이션, `/health`에 version·api, 불일치면 `ensure`가 재시작. 업그레이드는 정지, exe 이름 바꾸기, 복사, 시작 |
-| V20 | 주요 | 프록시 환경에서 127.0.0.1 요청이 프록시로 갈 수 있다(두 호스트 모두 이슈가 열려 있음). 이 PC에는 프록시가 없어 M0이 놓친다 | R1-05 | M0b에서 로깅 프록시로 두 호스트를 확인한다. doctor가 프록시 변수를 경고 |
-| V21 | 주요 | 비밀 가리기 범위가 좁다. `비밀번호: x`, 연결 문자열, 폭 넓은 문자, 제로폭 문자, `evidence` 필드, 데몬 토큰 자체를 놓친다 | R2-05 | NFKC와 Cf 문자 제거 뒤 가린다. 모든 텍스트 필드에 적용하고 데몬 토큰과 고엔트로피 문자열을 추가한다. `fts_text`는 가린 텍스트로만 만든다. 최선 노력임을 사용자에게 밝힌다 |
-| V22 | 주요 | 고유 색인에 `kind`가 없어 같은 키의 이벤트가 90일 결정을 대체하거나 UNIQUE 오류를 낸다(증명). `topic_key`를 정규화하지 않아 `Auth-Strategy`와 `auth_strategy`가 둘 다 살아 있다 | R3-03, R3-10, R3-15 | 색인에 `kind`. 결정은 `topic_key` 필수, `worktree_id IS NULL` CHECK. upsert 종류는 결정·이벤트만. 키는 NFC, 소문자, 구분자 통일 |
-| V23 | 주요 | 프롬프트 변경분 커서가 출력 전에 움직이면 유실되고, "외 N건"은 영영 안 보인다 | R3-05 | 실제로 보여 준 마지막 항목까지만, 같은 트랜잭션에서 커서를 움직인다 |
-| V24 | 경미 | git을 모델이 준 경로에서 샌드박스 밖으로 실행한다 | R2-09 | `-c core.fsmonitor=false -c core.hooksPath=NUL --no-optional-locks`, 등록된 worktree만 |
-| V25 | 경미 | 서명 없는 exe, HKCU Run, 훅의 분리 실행이 EDR·Smart App Control에 걸릴 수 있다(이 PC는 SAC 꺼짐) | R1-10 | 위험 표에 추가 |
-| V26 | 경미 | `event` 종류를 만드는 주체가 없다 | F11 | U5 |
-| V27 | 경미 | 저장소를 옮기면 `project_id`가 바뀐다. 프롬프트마다 `git rev-parse` 비용 | F15 | 세션 행에 id를 캐시. 재연결 명령은 범위 밖으로 기록 |
-| V28 | 경미 | 사용자가 예산을 크게 잡으면 호스트 상한(Claude 1만 자, Codex 약 2,500토큰)에서 가운데가 잘린다 | R4-9 | 출력은 9,000자로 고정 상한, 중요한 줄은 앞과 끝에 |
-| V29 | 경미 | "필터 뒤 BM25" 문구가 FTS5 동작과 다르다 | R4-10 | 바깥 질의에서 필터와 LIMIT |
+| E1-01 | major (before M1 clock code) | While a jump is pending, `hw` is frozen, so `(w - hw) - jump_offset_ms` grows with elapsed time. "Re-record when it changes by more than 1 hour" and "accept after 1 hour" fire at the same moment. Re-recording first never accepts under continuous use (a -2-day jump freezes time); accepting first accepts a second jump at once | proven (Python model) | spec §6 clock rule (jump state recorded with `jump_last_w_ms`, order of checks, a gap of more than a day restarts the window) and §5 meta keys; plan M1 clock row |
+| E1-02 | minor (before M5) | M5 expiry canary: after `membaton prune` accepts a jump, one 25-hour shift is a new forward jump, so the 24-hour deletion hold starts again | proven | plan M5 expiry canary (offset advanced in steps of at most 12 hours) |
+| E1-03 | minor (before M1) | Copying the transitive closure collides with the `memory_source` primary key `(memory_id, source_id)` when sources overlap (`[D, C1]` with C1 sourced from D), so the write is rejected | proven (SQLite) | spec §6 sources (`INSERT OR IGNORE`); plan M1 lifetime 2 row |
+| E1-04 | minor (before M5) | Random 24-character base64url or base62 tokens are masked only about 65% of the time, yet the plan requires 24-character tokens to be masked (99% at 32, about 100% at 43 or more) | proven (3,000 samples each) | spec §12 known limitation; plan M1 redaction row (43- and 44-character criterion, shorter tokens measured) |
+| E1-05 | minor | Before a forward jump is accepted, a user-trust head can look expired, so an agent write could supersede it without the `trust='user'` rejection | unverified (reading) | spec §6 write step 2 (head expiry judged against `hw` while a forward jump is pending); plan M1 clock row |
+| E2-01 | minor (before M4) | The pwsh form does not handle Unicode single quotes (U+2018-U+201B, as in O’Brien); the cmd form without `/s` fails for paths with `&`, `(`, `;` or `,`. The Codex `commandWindows` string has the same gap | proven (local shells) | spec §3 exe forms (pwsh doubles U+2018 to U+201B too; cmd refusal list) and Codex `commandWindows`; plan M4 |
+| E2-02 | minor (before M2) | When the `LockFileEx` range covers the bytes holding the pid, other handles cannot read the pid that doctor and `ensure` must report | proven (ctypes) | spec §1 single instance (lock on one byte at offset 4096, pid at offset 0) |
+| E2-03 | minor | Section 10 says a daemon started by `ensure` does not receive "this variable", which contradicts passing `MEMBATON_TEST_HOME` as `--home`; the spec does not say which executable `ensure` starts | text comparison | spec §1 `ensure` starts `current_exe`; spec §10 (release builds reject `--home`; the minimal-environment sentence names only the other two variables) |
 
-## 2. 결정 평가
+### Pass 1 (revision 7): REVISE
 
-| 결정 | 평가 | 근거와 조건 |
-| --- | --- | --- |
-| D1 보존 기간 | 유지 | 이벤트 생산자가 없다(U5). 결정에 `off` 금지 |
-| D2 sparse settings.json | 유지 | V14의 이름 표와 마지막 정상값 필요 |
-| D3 사용자 전역 | 유지 | 반박 없음 |
-| D4 AGENTS.md 승격 | 유지 | 승격은 사람이 한다(V04) |
-| D5 데몬 1개 + HTTP | 유지 | 조사한 다른 도구는 모두 세션마다 중계를 띄운다. M0에서 두 호스트 모두 HTTP로 붙었고 Codex는 재시작에서 회복했다. 포트는 사용자별로(V09) |
-| D6 로그온 + ensure | 유지, 보강 | breakaway 필수, 모든 훅에서 ensure(V08) |
-| D7 bigram·Lindera 둘 다 | 재검토 | 25개 질의로는 비교가 노이즈다. 부분 문자열 기준선이 없다(U2) |
-| D8 1,200토큰 | 재검토 | D9와 산술이 맞지 않는다(U1) |
-| D9 1,170자 | 재검토 | 같은 이유(U1). claude-mem 요약 p90보다 낮은 필드가 있어 일부 거부가 예상된다 |
-| D10 변경분 3건 | 유지 | 커서 의미 보강(V23) |
-| D11 Stop 1회 유도 | 유지, 문구 정리 | M0에서 Codex block 계속 진행 확인. 규칙 하나로(V18) |
-| D12 검증 프로젝트만 claude-mem 끔 | 유지, 주의 | `--ignore-user-config`로는 claude-mem 훅이 꺼지지 않았다. 명시적 제외가 필요 |
-| D13 결정만 공유 | 유지, 보강 | 브랜치 표시(V17). 에이전트 결정의 공유 범위는 U3 |
-| D14 setup --print | 유지 | `uninstall --print` 추가 |
-| D15 유예 7일 | 유지 | 묘비 보관과 `restore`(V03) |
-| D16 추가 기능 | 유지 | 오래된 결정 표시가 무한 연장 고리가 되지 않게(V04) |
-| D17 제외 기능 | 유지 | 검색은 소수 경로(MCP 검색 사용 세션 14%) |
-| D18 OpenRouter·관찰자 없음 | 유지 | I1도 같은 결론. [research.md](research.md#6-claudecodex-사용-방식) 6절 |
+Four reviewers: P1 (spec §1-7 against revision 6), P2 (spec §8-14 and plan), P3 (intent, evidence, AGENTS.md, README), F1 (the fixes, with a clock model, shells and LockFileEx). Brief: [briefs/audit-rev7.md](briefs/audit-rev7.md). One major and 22 minor findings, merged below where they overlap. The clock fix (E1-01), the M5 canary, the lock layout, the shell forms and the `--home` text were confirmed sound; no requirement was found missing apart from the rows below.
 
-## 3. 사용자 재결정 항목
-
-사용자 선택(2026-12-04): U1~U5 모두 권고안. 기록은 [intent.md](intent.md)의 "재결정" 절.
-
-| ID | 질문 | 선택지 | 권고 |
+| ID | Severity | Problem | Fix in revision 8 |
 | --- | --- | --- | --- |
-| U1 | 주입 예산과 체크포인트 상한을 어떻게 맞출까 | (a) 총예산을 약 1,600토큰으로 올리고 1,170자 유지. (b) 1,200토큰 유지, 체크포인트 상한을 약 700자로. (c) 둘 다 유지하고 잘라내는 순서를 정함. 결정 목록은 제목 40자, 메타데이터 접두어 없이, 15줄은 상한 | (c). 중앙값 체크포인트(약 490토큰)면 1,200 안에 들어가고, 큰 체크포인트일 때만 결정 목록이 줄어든다 |
-| U2 | 한국어 검색 비교를 어떻게 할까 | (a) bigram과 `instr` 기준선을 먼저 만들고, Lindera는 미리 정한 기준(질의 60개 이상, 10점 이상 차이)에 bigram이 못 미칠 때만. (b) 원래대로 둘 다 구현하고 같은 기준으로 비교 | (a). Lindera는 약 80MB와 빌드 의존을 더한다 |
-| U3 | 에이전트가 쓴 결정을 바로 프로젝트 전체에 공유할까 | (a) 쓴 worktree에만 두고 사람이 `membaton confirm`하면 프로젝트 공유. (b) 지금처럼 바로 공유하고 V04의 정화·상한·무한 연장 차단으로 막음 | (b). 같은 worktree에서 Claude와 Codex가 공유하는 핵심 흐름은 어느 쪽이든 같고, (a)는 신뢰하지 않는 PR 검토 worktree에서만 이득이 크다 |
-| U4 | 훅 방식을 하나로 통일할까 | (a) 두 호스트 모두 command 훅(`membaton.exe hook ...`). (b) Claude는 http 훅, Codex만 command 훅 | (a). 훅 도구 노출, 서버 다운 지연, 토큰 빈값이 함께 사라진다 |
-| U5 | 24시간 `event` 종류를 PoC에 둘까 | (a) 빼고 결정·체크포인트만. (b) 생산자를 정함(예: `membaton note` 짧은 메모) | (a). 지금은 만드는 경로가 없다 |
+| P3-01 | major | AGENTS.md and plan M0b told Codex test runs to pass `features.hooks=false` and add test hooks, but that flag turns off test hooks too (carried over from revision 6) | AGENTS.md, plan M0b and Commands: the flag only for runs without hooks; runs that need hooks are user-run scripts; intent Open judgments: the user decides how such runs keep their own hooks out |
+| P1-02, F1-03, F1-05 | minor | The forward-jump `hw` rule covered only head expiry, left tombstones on `:now`, and did not say which write steps it applies to | spec §6 write step 2: only the user-trust and tombstone rejection checks use `hw`; the revision comparison and steps 5 and 7 use `:now` |
+| P1-03, F1-04 | minor | `INSERT OR IGNORE` also hides NOT NULL and CHECK failures, and the insert order decides which title survives | spec §6 sources: direct sources first, then copies, with `ON CONFLICT(memory_id, source_id) DO NOTHING` |
+| F1-01 | minor | A shorter pid written over a longer one leaves stale digits (proven) | spec §1: truncate the file to the pid length; trust the pid only while the lock test fails |
+| F1-02 | minor | `=` breaks the cmd form without `/s` (proven) | spec §3: `=` added to the refusal list |
+| F1-06 | minor | A machine off for more than a day before every session never physically deletes (unchanged from revision 6) | spec §6 clock: documented |
+| P1-01 | minor | spec §7 cites the 7,686 claude-mem summaries, but their lengths were no longer recorded | evidence.md: claude-mem measurement basis with the length table; spec and intent link to it |
+| P3-05 | minor | The other-tools survey, the claude-mem measurements and the claude-mem LLM findings lost what they were observed with | evidence.md: new section with "Observed with" lines; intent links to it |
+| P2-01 | minor | Q10 lost the note that port 47821 was an earlier fixed-port check | plan Q10: note restored |
+| P2-02 | minor | The redaction row dropped the 40-character base64 case | plan M1 redaction row: 40 and 44 (base64), 43 (base64url, base62) at 99%; spec §12 gives the base64 rate |
+| P2-03 | minor | The M4 path cases did not cover the spec §3 lists | plan M4: U+2018 to U+201B and the cmd refusal list |
+| P2-04 | minor | "reconfirmation" in the plan versus "reverify" in the spec | plan: "reverification" |
+| P2-05 | minor | The plan status line lost "unrelated to devflow's execution modes" | plan status line: restored |
+| P2-06 | minor | The `[expiring]` preface lost "decide whether" | spec §8: "decide whether to move" |
+| P3-02 | minor | intent said M0 observed session identification for both hosts; Claude is still pending | intent Rationale: Claude pending (Q8, M0b B1) |
+| P3-03 | minor | The English-only rule would make agents translate Korean test, search and redaction data | AGENTS.md: exception for that data; plan: the host check gets English messages |
+| P3-04 | minor | README dropped `CLAUDE.local.md`, and the AGENTS.md version requirement was recorded nowhere | README: `CLAUDE.local.md`; evidence.md Claude documentation: the fact with its version |
+| P3-06 | minor | evidence.md header had two bullets on one line | line break |
+| P3-07 | minor | The AGENTS.md version bullet named some files only and did not allow MCP protocol dates | AGENTS.md: "only in evidence.md" and the protocol-date exception |
+| P3-08 | minor | README said `eval/` arrives in M1 (plan: M5); evidence.md still said the hook shell was to be confirmed | README and evidence.md corrected |
 
-## 4. 다음 단계
+### Pass 2 (revision 8): HOLD
 
-1. 사용자가 U1~U5를 정한다. (끝남, 모두 권고안)
-2. spec.md와 plan.md를 V01~V29와 U1~U5에 맞춰 한 번에 고치고, 바뀐 부분만 다시 감사한다. (개정 2판 반영. 재감사 HOLD, 6절)
-3. 사용자가 `spikes/m0/claude-check.ps1`을 실행하면 Q8·Q9를 마무리한다.
-4. M0b: plan.md의 B1~B6. 2판부터 선택이 아니라 M2 전 필수다.
-5. 재감사 HOLD 뒤 사용자가 새 주기를 승인했다(2026-12-04). spec·plan 3판에 W01~W20과 U6을 반영했고, 3판 감사는 7절.
+Two reviewers: Q1 (spec and plan, with a clock and write-check model, SQLite and LockFileEx proofs) and Q2 (intent, evidence, AGENTS.md, README). Brief: [briefs/audit-rev8.md](briefs/audit-rev8.md), changes: [briefs/rev7-to-rev8.diff](briefs/rev7-to-rev8.diff). Every pass-1 finding is fixed except P3-01, which is partial because of Q1-02. No blockers or majors remain; three minor defects are confirmed, so the cycle ends with HOLD.
 
-## 5. 검토하지 못한 것
-
-- rmcp 3.12.1의 무상태 설정 API 이름과 기본값은 소스 인용만 있고 컴파일로 확인하지 않았다.
-- Claude 쪽 `_meta` 세션 필드, Stop 입력, 재시작 회복은 사용자 실행 전까지 모른다.
-- Windows 시스템 프록시를 두 호스트가 따르는지, Codex 대화 기록 파일의 보존 기간은 확인하지 않았다.
-
-## 6. 재감사 (명세·계획 개정 2판)
-
-- 대상: spec.md 2판(sha256 663c7819…), plan.md 2판(sha256 f81d6502…). 검토자 2명(A1 수명·일관성·검색, A2 보안·격리·호스트 계약), 브리프 [briefs/re-audit.md](briefs/re-audit.md). SQLite 3.50.4 스크립트와 1차 문서로 증명했다.
-- 판정: **HOLD.** 이 감사 주기(1차 감사 → 통합 수정 1회 → 재감사)의 마지막 회차에서 차단 2건, 주요 15건이 확인됐다. 3판 수정과 그 감사는 사용자가 새 주기를 승인해야 시작한다.
-- 해결로 본 것: V06, V08(일부), V10, V18, V19, V20, V22(일부), V23, V25~V29와 U1~U5 적용. 나머지는 아래 W로 넘긴다.
-
-### 6.1 통합 지적
-
-| ID | 심각도 | 문제 | 출처 | 고칠 방향 |
-| --- | --- | --- | --- | --- |
-| W01 | 차단 | Claude 세션 결속이 3번(모델이 주는 `cwd`)으로 떨어진다. 문서상 사용자 범위 MCP의 `headersHelper`는 `~/.claude`에서 실행되고 환경에는 서버 이름·URL만 있다(직접 확인). 그러면 프롬프트 주입된 모델이 최근 12시간 안에 열린 모든 프로젝트를 읽고 쓰고 forget할 수 있어 "누출 0"이 성립하지 않는다. 결속 단계도 덜 정해졌다: 모르는 `_meta.sessionId`가 3번으로 떨어짐, 무상태 `tools/list`에서 `cwd` 인자 유무를 세션별로 못 정함, 한글 경로 헤더 값은 Node에서 거절됨(증명), 2·3번에서 "이 세션"이 모호함, `/cd`·EnterWorktree로 세션 `cwd`가 바뀜 | A2-01, A2-02 | U6으로 결정. 모르는 sessionId는 거절, 헤더 값은 퍼센트 인코딩, 세션 cwd가 바뀌면 범위 다시 계산 |
-| W02 | 차단 | `:now = max(현재, high_water)`는 한 번 앞으로 튄 시계가 영구히 남는다. 새 행이 태어나자마자 만료된다. Rust `Instant`가 절전 시간을 세는지는 명시되지 않아 노트북 절전도 prune 정지를 부를 수 있고, 정지는 수동으로만 풀린다 | A1-01, A1-06 | high_water는 뒤로 가는 것만 막는 데 쓰고(한 번에 올릴 수 있는 폭 제한), 벽시계 점프 판단은 절전과 구분. prune은 데몬 시작 때도 돌고 경고 뒤 자동 재개 조건을 둠 |
-| W03 | 주요 | restore가 정의되지 않았다. 사슬 전체를 active로 되돌리면 `one_active_decision` 위반(증명). 이전 상태, 연쇄 원인, 유예 중 새로 쓴 경우, 잊힌 id를 찾는 방법이 없다 | A1-02 | `forgotten_from`, `forget_root_id` 열. 최고 revision만 active로, 활성 행이 있으면 실패. `list --forgotten` |
-| W04 | 주요 | 만료 연장 차단이 뚫린다. 첫 쓰기에 근거가 없으면 `verified_ms`가 NULL이라 재쓰기 때 새 `occurred_ms`로 계산된다. `head_sha`·`evidence`는 에이전트가 아무 값이나 넣을 수 있다 | A1-03, A2-05 | 첫 쓰기에 `verified_ms = occurred_ms`. `head_sha`는 세션 HEAD와 같을 때만 받음. evidence로 연장은 user만 |
-| W05 | 주요 | 만료됐지만 아직 지워지지 않은 active 행이 같은 topic 쓰기를 UNIQUE로 막는다(증명). 대체로 처리하면 `chain_created_ms`를 물려받아 365일 뒤 새 행이 태어나자마자 만료된다 | A1-03b | 살아 있지 않은 머리는 대체 처리 후 새 사슬 시작. 트랜잭션 안 순서는 UPDATE 뒤 INSERT(반대 순서는 실패, 증명) |
-| W06 | 주요 | `memory_source` 외래 키 연쇄가 prune 때 복사 제목을 지운다(증명). 체크포인트 불변 약속과 forget 연쇄가 깨진다 | A1-04 | `source_id`는 외래 키 없는 정수, forget 연쇄는 코드에서 topic 기준 |
-| W07 | 주요 | 조사 떼기가 2음절 낱말을 망친다: `결과, 경로, 추가, 속도, 회의, 평가`가 자기 문서를 못 찾는다(증명). bigram 위치가 어절 경계를 넘어 이어져 `가나다`가 `가나 나다`에 오탐한다 | A1-05 | 3음절 이하는 떼지 않음, 뗀 것과 안 뗀 것을 OR. 어절 사이에 위치 간격을 둠. 여섯 낱말을 M1 시험에 |
-| W08 | 주요 | 9,000자 상한은 한글 기준 약 9,000토큰이라 Codex 2,500토큰 상한을 지키지 못한다. U1 잘라내기 4단계는 기본값에서 도달하지 않는다. 승격 라벨이 약 25토큰이라 15줄 산술이 틀린다 | A1-07 | Codex는 `min(max_tokens, 약 2,200)`. 라벨 단축. 4단계를 사람 결정보다 먼저 둘지 U1 의도 안에서 정리 |
-| W09 | 주요 | `git switch -c` 직후 현재 branch 체크포인트가 없어 인계가 한 줄 goal로 줄고, 그 줄이 예산에서 가장 먼저 잘린다. detached HEAD(branch NULL)가 정의되지 않았다 | A1-08 | 현재 branch 것이 없으면 worktree 최신 체크포인트 전문을 branch 라벨과 함께 |
-| W10 | 주요 | 포트를 선점당하면 Claude 도우미와 Codex 환경변수 경로는 instance 확인 없이 토큰을 보낸다. 토큰 교체는 선점 중에는 소용없다. `SO_EXCLUSIVEADDRUSE`는 같은 사용자의 재바인딩을 막을 뿐 먼저 잡은 다른 사용자는 못 막는다(Windows에서 증명) | A2-03 | `mcp-headers`가 /health를 확인하고 불일치면 Authorization을 내지 않음. 대응은 포트 변경. 옵션은 bind 전 setsockopt |
-| W11 | 주요 | `trust='user'`는 에이전트가 셸로 `membaton decision add`를 실행해도 붙는다. 2절 위협 모델과 맞지만 8절 라벨 "사람이 정한 결정"은 과장이다 | A2-04 | 라벨을 "CLI로 입력"으로. 필요하면 `decision add`·`forget`에 콘솔 확인 |
-| W12 | 주요 | 데몬 환경 허용 목록의 `PATH`, `USERPROFILE`, `TEMP`, `APPDATA`는 프로젝트 env로 바꿀 수 있다. 데몬은 모든 프로젝트에서 git을 실행한다 | A2-05b | 알려진 폴더 API로 경로를 구하고, git 경로는 신뢰 경로에서 한 번 정함 |
-| W13 | 주요 | `headersHelper`는 셸 문자열이라 따옴표 없는 Windows 경로가 깨질 수 있다(Git Bash에서 증명, 도우미 셸은 미확인). 도우미는 SessionStart와 동시에 돌아 데몬·토큰이 아직 없을 수 있다 | A2-06 | 경로를 따옴표로, `mcp-headers`가 ensure와 토큰 생성. Codex `http_headers_helper`는 A2가 설정 참조에서 봤다고 했으나 이쪽에서 확인 못 함(B2 유지) |
-| W14 | 주요 | 정화 누락: U+2028·U+2029(Zl·Zp)는 줄바꿈으로 남고, 변형 선택자(Mn)·사용자 정의 영역(Co)도 남는다(증명). 본문은 여러 줄이라 "C0 제거"와 충돌한다. `branch`, `head_sha`, `event_id`, `evidence`는 검증·상한이 없다 | A2-07 | 블록 안 모든 문자열에 한 정화기, 범주 추가, 본문은 LF만 허용. 나머지 필드 형식 검증과 상한 |
-| W15 | 주요 | 자동 시작을 켜지 않았고 breakaway가 막힌 환경이면 데몬이 영영 뜨지 않고 모든 훅이 조용히 실패한다 | A2-08 | session-start가 한 줄 보이는 경고. `autostart enable`이 데몬도 바로 띄움 |
-| W16 | 주요 | purge 시험이 거짓 통과할 수 있다: FTS5는 용어를 접두 압축해 원문 전체 검색으로는 못 찾는 잔여가 있다(증명). 읽는 연결이 있으면 잔여는 WAL이 아니라 `.db`에 남는다(증명). purge가 묘비를 남기는지 없다. "가리기를 끈다"는 설정이 없다. 한국어 평가 질의가 기록 문장에서 나오면 문자 일치 방식에 유리하다 | A1-10, A2-09 | 고유 8바이트 조각 검색과 사전 양성 대조. 오류 문구 수정. purge도 묘비. 시험 전용 가리기 스위치. 질의는 기록을 보지 않은 사람이 씀 |
-| W17 | 주요 | 가리기 오탐: 32자 고엔트로피 규칙이 SHA·UUID를 잡는다. 전각 콜론이 든 평범한 한국어 메모가 NFKC 규칙으로 거절된다(증명) | A2-10 | hex·SHA·UUID 예외. NFKC에서만 걸리면 거절 대신 NFKC 사본을 가려 저장 |
-| W18 | 경미 | `event_id` 재전송이 내용을 보지 않아, 다른 세션이 같은 id를 쓰면 새 인계가 조용히 버려진다 | A1-09 | 내용 해시를 저장하고 다르면 충돌 |
-| W19 | 경미 | rmcp 3.12.1 설정 이름: `with_legacy_session_mode(false)`, `with_json_response(true)`, `stateless_protocol_metadata_required`는 false 유지(아니면 Codex 2025-06-18 거절), Origin 검사 기본 꺼짐(소스 인용) | A2-11 | M2에 이름을 적음 |
-| W20 | 경미 | plan Q10의 고정 포트 47821 잔존. M6 만료 카나리아는 3~7일에 30일 만료를 못 봄. `synchronous=NORMAL` 정전 손실. forget 연쇄 결과 미보고. Claude MCP 도구 허용 설정 안내 없음. 토큰 길이·상수 시간 비교 미정. 에이전트가 결정 상한을 채우면 사람이 못 씀. 에이전트 대량 forget. `retention.decision` 365일 초과값 무의미. 데몬이 없을 때 CLI 동작. 커서 정렬 방향. git `filter.*.clean` | A1-11, A2-12 | 3판에서 한 줄씩 정리 |
-
-### 6.2 사용자 결정 필요
-
-| ID | 질문 | 선택지 | 권고 |
+| ID | Severity | Problem | Smallest correction |
 | --- | --- | --- | --- |
-| U6 (선택: a, 2026-12-04) | Claude MCP 호출을 어느 프로젝트에 묶을까 (W01) | (a) Claude용으로 로컬 플러그인을 만든다. 플러그인 MCP 설정은 `headersHelper`에 `${CLAUDE_PROJECT_DIR}`를 호스트가 치환해 주므로(문서 확인) 모델이 범위를 바꿀 수 없다. 훅도 플러그인에 넣을 수 있다. (b) 프로젝트마다 local 범위 MCP 항목을 setup이 출력한다. 도우미가 프로젝트 폴더에서 실행된다. worktree마다 따로 등록. (c) 3번 방식을 받아들이고 "지금 턴이 진행 중인 세션"으로 좁히며 위험을 공개 | (a). 사용자 설정을 손으로 고칠 일이 줄고 Codex와 같은 수준의 격리가 된다. M0b B1에서 치환 값이 worktree 경로인지, Windows 셸 인용이 되는지 확인 |
+| Q1-01 | minor (before M1 clock code) | In the first hour after a real long gap, the `hw` rule rejects agent writes for a user-trust head or tombstone that really expired, and the agent cannot see why (the head is hidden). If sessions shorter than an hour keep starting more than a day apart, this lasts indefinitely (proven, model) | State that this is accepted and that `membaton prune` ends it at once; add plan clock cases for a tombstoned topic and for a write to an expired head after a real gap |
+| Q1-02 | minor | spec §14 still says test Codex runs use `-c features.hooks=false`, without the "runs that need no hooks" limit used elsewhere | Reword to "Codex test runs that need no hooks" |
+| Q1-03 | minor (before M2) | A pid reader whose request overlaps byte 4096 (an 8 KiB buffer) fails while the daemon holds the lock, although the file is 2 bytes long (proven, ctypes) | Add "readers request fewer than 4,096 bytes" |
 
-## 7. 3판 감사와 4판 (새 감사 주기)
-
-- 주기: 사용자가 2026-12-04에 새 주기를 승인했다. 3판 감사(1회차) → 통합 수정 1회(4판) → 4판 재감사(2회차, 마지막).
-- 3판 감사: 검토자 2명(B1r 수명·검색, B2r 보안·호스트), 브리프 [briefs/audit-rev3.md](briefs/audit-rev3.md). 판정 REVISE(차단 2, 주요 7, 경미 7). W01~W20 중 대부분과 U6은 해결로 봤고, 남은 것과 새 결함을 X로 묶었다.
-
-| ID | 심각도 | 문제 | 출처 | 4판 반영 |
-| --- | --- | --- | --- | --- |
-| X01 | 차단 | Claude 훅 `cwd`는 모델의 `cd`를 따라간다(문서). 세션 범위를 다음 훅에서 다시 계산하면 모델이 다른 저장소로 `cd`해 그 프로젝트 기억을 주입받는다 | B2r-01 | 세션 `project_id`는 처음 등록 때 고정, 같은 프로젝트 안 worktree 이동만 반영 (spec 3·4) |
-| X02 | 차단 | `branch`·`head_sha`의 출처가 "세션의 현재 값"인데 Claude MCP에는 세션 행이 없고, Codex 세션 행은 훅 때만 갱신돼 턴 안의 `git switch -c`·커밋을 놓친다 | B1r-01 | 쓰는 시점과 주입 시점에 git으로 구함. 비 Git 범위 값 정의 (spec 4·6·8) |
-| X03 | 주요 | `${CLAUDE_PROJECT_DIR}`는 세션 시작 루트이며 EnterWorktree 뒤에도 그대로다(문서). worktree가 틀린다 | B2r-02 | project는 헤더, worktree는 그 프로젝트의 최근 Claude 세션 행 (spec 4) |
-| X04 | 주요 | `/health`의 instance는 누구나 읽어 재연할 수 있어, 데몬이 내려간 틈에 포트를 잡은 사용자가 토큰을 받는다 | B2r-03 | `/health` 도전값에 HMAC(token) 증명, 실패 시 도우미는 `Bearer invalid` (spec 2) |
-| X05 | 주요 | `headersHelper` 셸이 문서에 없다. Git Bash 큰따옴표에서 `\$`·UNC가 깨지고 pwsh는 따옴표 시작 명령을 못 돈다(증명) | B2r-05 | 프로젝트 경로는 작은따옴표, exe는 공백 없는 경로, 셸은 M0b B1에서 확정 (spec 3) |
-| X06 | 주요 | 시계: 받아들인 앞선 점프를 되돌릴 길이 없고, 쓰기 시각의 출처가 없으며, 틱 수 기준이라 사용 시간이 짧은 PC는 회복이 며칠 걸린다 | B1r-02 | 모든 쓰기를 `:now`로, 앞·뒤 점프 모두 1시간 정상 흐름 뒤 받아들임, `:now`를 구할 때마다 비교 (spec 6) |
-| X07 | 주요 | 커서가 출력 전에 움직여 훅이 1.5초를 넘기면 변경분이 사라진다 | B1r-03 | `/hook/ack` 뒤에만 전진 (spec 3·8) |
-| X08 | 주요 | `Redis를 캐시`가 `Redis 캐시 설정`을 못 찾고, 조사가 겹치면(`인증에서는`) 못 떼며, OR 묶음에 괄호가 없다(증명) | B1r-04 | 라틴 뒤 조사 버림, 최대 두 번 떼기, 어절 묶음 괄호. 동사 활용은 한계로 측정 (spec 11) |
-| X09 | 주요 | purge가 active 의존 체크포인트만, 한 단계만 지워 잊히거나 축출된 의존 행의 복사 제목이 남는다(증명) | B1r-05 | 상태와 관계없이 끝까지 연쇄 삭제, 관련 `memory_source` 전부 삭제 (spec 6) |
-| X10 | 주요 | 고엔트로피 규칙이 경로·branch·kebab 키를 가리고(증명) 16진수 32·48자는 놓친다 | B2r-04 | 구분자로 나눈 조각 24자 기준, `topic_key`·`branch` 제외, 16진수 한계 명시, 오탐 0 시험 (spec 12, plan M1) |
-| X11 | 경미 | 한국어 평가의 기록 묶음 출처와 판정 규칙 없음. M3 부하가 상한에 걸림 | B1r-07 | 묶음 출처와 판정(recall@5만) 명시, M3는 상한을 올린 시험 설정 (plan) |
-| X12 | 경미 | 만료 카나리아에 시계 주입 수단이 없음 | B1r-07 | 디버그 빌드 `MEMBATON_TEST_CLOCK_OFFSET_MS` (spec 10, plan M5) |
-| X13 | 경미 | 전부 한글인 최대 체크포인트면 결정 약 2줄. 다른 branch 안내 줄이 가장 먼저 잘림. detached가 한 묶음. `inject.*` 환경변수가 데몬 최소 환경에서 효과 없음 | B1r-09 | 산술 수정, 안내 줄을 2번 블록으로, `(detached@sha7)`, 환경변수 효과 범위 명시 (spec 8·10) |
-| X14 | 경미 | Codex 기동 실패 알림이 모델 컨텍스트로 감. 한글 채움 문자 등 보이지 않는 문자 누락. NFKC 저장 시 호환 자모 변환 | B2r-06 | 두 호스트 `systemMessage`, 제거 문자 추가, 자모 변환은 받아들임 (spec 1·8·12) |
-| X15 | 경미 | Codex `http_headers_helper`는 문서에 있음(그래서 환경변수 경로 불필요). 규칙 선택 기준 없음. Codex 훅 timeout 없음. 훅 미승인 안내 없음. user 행이 든 사슬을 에이전트가 forget. 클라이언트의 `~` 해석. 포트 변경 시 플러그인 재생성 | B2r-07 | 모두 반영 (spec 1·2·3·4·6) |
-| X16 | 경미 | 두 번째 forget의 묘비 충돌(증명), 재전송 확인 순서, 만료된 머리의 검사, 어절 경계 오탐(경계 토큰으로 해결 증명) | B1r-06, B1r-08 | 묘비 갱신, 재전송 먼저, 만료 머리는 없는 것으로, `zzsep` 경계 토큰 (spec 6·11) |
-
-### 7.1 4판 재감사 (2회차)
-
-- 검토자 2명(C1 수명·검색, C2 보안·호스트), 브리프 [briefs/audit-rev4.md](briefs/audit-rev4.md), 변경분 [briefs/rev3-to-rev4.diff](briefs/rev3-to-rev4.diff). SQLite 3.50.4 FTS5 스크립트, 시계 시뮬레이션, bash·pwsh·cmd 인용 실험으로 증명했다.
-- 판정: **HOLD.** 차단 0, 주요 8, 경미 8. 이 주기의 마지막 회차라 더 고치려면 사용자가 새 주기를 승인해야 한다.
-- 해결로 본 것: X07, X09, X11, X13, X14, X15, X16. 검색 M1 사례 전부 통과(증명), purge 연쇄와 묘비 갱신 통과(증명).
-
-| ID | 심각도 | 문제 | 출처 | 고칠 방향 |
-| --- | --- | --- | --- | --- |
-| Y01 | 주요 | 시계 차이가 하루 안으로 돌아와도 점프 상태가 풀리지 않는다. 10분짜리 +30일 글리치로 prune이 30일 멈추고, 그동안 쓴 행은 +30일로 찍혀 최신 체크포인트 고르기를 망친다(시뮬레이션) | C1-01 | 하루 안으로 돌아오면 점프 상태 해제, "최신"은 `seq` 순, 받아들이기 전 앞선 점프 동안은 `high_water_ms`로 찍음 |
-| Y02 | 주요 | 1시간 넘게 지속된 잘못된 앞선 시계를 받아들이면 다음 prune이 행을 되돌릴 수 없게 지운다. "간격이 맞으면" 규칙이 모호해 짧게 쓰는 PC는 회복이 안 될 수 있다 | C1-02 | 받아들인 뒤 24시간은 물리 삭제 보류, 창 재설정 조건을 "연속 두 확인이 하루 넘게 차이"로 |
-| Y03 | 주요 | 쓰기 트랜잭션 안에서 git을 실행해 느린 git이 쓰기 잠금을 잡는다 | C1-03 | git은 트랜잭션 전에 2초 제한으로 |
-| Y04 | 주요 | Claude worktree를 "최근 훅을 보낸 Claude 세션"으로 정하면, 같은 프로젝트의 다른 worktree 세션이나 오래된 세션 행으로 잘못 묶인다 | C1-05, C2-03 | 세션 시작 worktree를 저장하고 헤더 경로와 맞는 세션만, 최근성 제한. 모호하면 거절(fail closed) |
-| Y05 | 주요 | 호스트 MCP 클라이언트는 도우미가 낸 정적 Authorization(원 토큰)을 매 요청 보낸다. 데몬이 내려간 틈에 다른 사용자가 포트를 잡으면 원 토큰이 나가고, 원 토큰은 `/hook`·`/admin`까지 연다 | C2-01 | 도우미는 MCP 전용·만료 있는 파생 자격(`exp.HMAC(token,"mcp|exp")`)을 내고 데몬은 그것을 `/hook`·`/admin`에서 거절. B6에 호스트 MCP 경로 포함 |
-| Y06 | 주요(조건부) | 처음 등록 때의 `cwd`를 믿는다. 모델이 `cd`한 뒤 `/clear`로 새 세션 id가 생기고 셸 cwd가 유지되면 다른 저장소에 묶인다(유지 여부 미확인) | C2-02 | Claude 훅은 환경변수 `CLAUDE_PROJECT_DIR`(문서: 훅 프로세스에 전달)로 프로젝트를 고정하고 `cwd`는 worktree에만. B1에서 확인 |
-| Y07 | 주요 | `--project '${CLAUDE_PROJECT_DIR}'`은 경로를 Claude가 먼저 치환하므로 작은따옴표가 든 합법 폴더 이름으로 명령 주입이 된다(bash·pwsh 증명). cmd는 작은따옴표를 인용으로 보지 않는다. `bash -c`는 UNC를 깨뜨린다. pwsh도 `& ` 없이 따옴표 없는 exe를 실행한다 | C2-04 | 경로를 명령 줄에 넣지 않는 방식을 B1에서 찾음(도우미 작업 폴더·환경). 없으면 위험한 경로를 거절하는 방식과 cmd 대안을 B1에서 증명한 뒤 정함 |
-| Y08 | 경미 | 엔트로피 규칙: `-`·`_`로 나누면 base64url 토큰을 많이 놓친다(43자 26%). 16진수 비밀은 길이와 관계없이 전부 놓친다. 숫자 든 긴 식별자 오탐 | C2-05 | `/`·`.`로만 나눔, 기준 4.2, base64용 전체 연속 규칙(32자·4.5비트), 16진수 비밀 미탐지 명시 |
-| Y09 | 경미 | git 실패·빈 저장소·`safe.directory` 오류 때 규칙 없음 | C1-04 | `(unknown)`·NULL로 쓰고 진행, NULL끼리는 같은 HEAD |
-| Y10 | 경미 | 잊힌 `event_id` 재전송이 "처음 결과"(성공)를 받는다. soft forget 연쇄가 축출된 중간 행에서 멈출 수 있다 | C1-06 | 잊힌 id는 "forgotten" 응답, forget 연쇄도 purge와 같은 범위 |
-| Y11 | 경미 | `Redis에서는`처럼 라틴 뒤 겹친 조사를 버리지 못한다(증명) | C1-07 | 라틴 뒤 한글에도 반복 떼기 |
-| Y12 | 경미 | 시험 환경변수가 `ensure`의 최소 환경 때문에 데몬에 닿지 않는다 | C1-08 | M5는 `daemon run`으로 직접 띄움 |
-| Y13 | 경미 | ack 의미(최댓값, 상한, 별도 제한 시간)가 없다 | C1-09 | `cursor = max(cursor, min(ack, 보여 준 최대))`, ack 별도 짧은 제한 |
-| Y14 | 경미 | M5 평가가 M6 기록을 쓴다고 적혀 순서가 맞지 않는다. p95 1만 건 묶음 출처 없음 | C1-10 | M4 기록과 문서, p95는 합성 확대 |
-| Y15 | 경미 | `[재확인]` 조상 캐시가 sha만 키로 쓴다 | C1-11 | (sha, HEAD) 키 |
-| Y16 | 경미 | Codex 도우미 명령 형식·호출 빈도 미정. 기동 실패 알림 "세션당 한 번"에 표식 파일 필요. 증명이 틀린 리스너에 `ensure`가 매번 데몬을 띄우려 함 | C2-06 | B2에 빈도·인수 추가, 표식 파일, 틀린 증명이면 띄우지 않고 doctor 안내 |
-
-- 흐름: 차단은 1차 4건 → 2판 2건 → 3판 2건 → 4판 0건으로 줄었다. 남은 주요 중 Y06·Y07과 Y05의 일부는 문서만으로 닫을 수 없고 M0b B1·B2·B6의 실제 호스트 확인이 필요하다.
-
-## 8. 5판 감사 (세 번째 감사 주기)
-
-- 주기: 사용자가 2026-12-04에 세 번째 주기를 승인했다. 5판 감사(1회차) → 필요하면 통합 수정 1회(6판) → 재감사(2회차, 마지막).
-- 5판은 Y01~Y16을 반영했다. 큰 변경은 Claude MCP 결속을 `${CLAUDE_PROJECT_DIR}` 치환에서 헤더 도우미의 조상 프로세스 키로 바꾼 것(Y04·Y06·Y07)과, MCP 전용 파생 자격(Y05), 시계 규칙 재작성(Y01·Y02)이다. 변경분: [briefs/rev4-to-rev5.diff](briefs/rev4-to-rev5.diff).
-- 같은 회차에 새 작업 공간 파일(`AGENTS.md`, `.gitignore`, `.gitattributes`, README 저장소 구조)도 독립 검토했다.
-
-### 8.1 5판 감사 (1회차)
-
-- 검토자 3명: D1(수명·검색), D2(보안·호스트), I1(작업 공간 지침·설정). 브리프 [briefs/audit-rev5.md](briefs/audit-rev5.md). I1에게는 브리프의 "위 설계 절과 같은 제약"을 받지 못하는 문제가 있어 같은 제약 한 줄을 전달문에 덧붙였다.
-- 판정: REVISE. 차단 0, 주요 3, 경미 9. Y01~Y07, Y09, Y11, Y13~Y16은 해결, Y08·Y10·Y12는 일부 해결.
-- I1(지침): AGENTS.md 13개 항목 중 유지 9, 수정 3, 삭제 1. `.gitattributes`는 `core.autocrlf=true` 새 clone에서 `verify_archive.py` PASS(증명), `.gitignore`는 `/target/`로 충분. 판정대로 AGENTS.md를 고쳤다(파일 목록 축소, MSVC 표기 삭제, 시험 포트 이유 명시, 레이아웃 항목은 README로).
-
-| ID | 심각도 | 문제 | 출처 | 6판 반영 |
-| --- | --- | --- | --- | --- |
-| Z01 | 주요 | 앞선 점프 동안 `:now = hw`로 쓰면, 오래 꺼 둔 뒤 켠 직후 쓴 체크포인트가 받아들이는 순간 이미 만료되고, 그동안 실제 만료된 항목은 첫 세션 내내 보인다(시뮬레이션: 35일 공백) | D1-01 | 앞선 점프 동안 `:now = w`, 물리 삭제만 멈춤 |
-| Z02 | 주요 | `ensure`가 최소 환경으로 띄운 데몬은 `MEMBATON_TEST_HOME`을 잃어 실제 `~/.membaton`과 실제 포트로 뜬다 | D1-02 | `--home` 인수 전달, 시험 폴더에 포트 없으면 시작 거절, `autostart` 거절 |
-| Z03 | 주요 | base64 전체 연속 규칙이 경로·URL과 접두 UUID를 가린다(이 저장소 문서에서 71건) | D1-03 | 점·하이픈 없는 base64 형식, 대·소문자·숫자 모두, 검사 전 UUID 제거 |
-| Z04 | 경미 | 중간 체크포인트를 물리 삭제하면 자기 `memory_source` 행도 지워져 연쇄가 끊긴다(증명) | D1-04 | 쓸 때 출처의 전이 폐포를 복사 |
-| Z05 | 경미 | 받아들이기에 연속성 확인이 없어 같은 방향 두 번째 점프가 바로 받아들여진다 | D1-05 | 점프 크기가 1시간 넘게 바뀌면 창 재시작 |
-| Z06 | 경미 | 상한 축출이 "가장 오래된"을 시각으로 정한다. 뒤진 점프를 받아들이면 그 구간에 실제 만료된 항목도 되살아나는데 문서에 없다 | D1-06 | `seq` 순, 되살아남 문서화 |
-| Z07 | 경미 | `served_seq` 열 없음, 한쪽만 NULL인 HEAD가 재확인으로 침, 조사 맞춤 순서 미정, M5 카나리아가 24시간 보류에 막힘, `autostart`가 시험 폴더와 무관 | D1-07 | 모두 반영 |
-| Z08 | 경미 | setup이 정한 exe 경로에 `$`·`'` 등이 있으면 셸별 형식이 깨진다(증명). 셸을 바꾸면 조용히 깨진다 | D2-01 | 셸별 인용·거절 규칙, doctor 안내, M4 특수 문자 사례 |
-| Z09 | 경미 | 조상 목록에서 여러 개가 맞을 때 우선순위 없음, "최근 세션"이 벽시계 열 기준, 조상 목록 유효성 조건 없음 | D2-02 | 가장 가까운 조상 우선, `hook_seq`, 생성 시각 순서·권한 거부에서 멈춤 |
-| Z10 | 경미 | 파생 자격 12시간은 Claude가 401 뒤 다시 실행하므로 이득이 없다. 만료 확인 시계 미정. 자격으로 할 수 있는 일이 위험 설명에 없음 | D2-03 | Claude 1시간, Codex 최대 24시간, 데몬 벽시계로 확인, 먼 `exp_ms` 거절, 위험 설명 보강 |
-| Z11 | 경미 | 데몬 실행 중 토큰 파일이 다시 만들어지면 모든 증명이 실패하고 복구가 수동 `taskkill`뿐이다 | D2-04 | 잠금이 잡혀 있으면 토큰을 만들지 않음, 잠금 파일 pid와 정지 안내 |
-| Z12 | 경미 | `CLAUDE_PROJECT_DIR`가 없을 때 아무 표시가 없다 | D2-05 | `hook.log`와 doctor |
-
-### 8.2 6판 재감사 (2회차, 마지막)
-
-- 검토자 2명: E1(수명·검색, Z01·Z03~Z07), E2(보안·호스트·지침, Z02·Z08~Z12와 고친 AGENTS.md). 브리프 [briefs/audit-rev6.md](briefs/audit-rev6.md), 변경분 [briefs/rev5-to-rev6.diff](briefs/rev5-to-rev6.diff).
-- Z 판정: 해결 Z01, Z02, Z03, Z04, Z06, Z09, Z10, Z12. 일부 해결 Z07, Z08, Z11. 미해결 Z05.
-- 판정: **HOLD**. 2회차에서 확인된 결함이 남았다(차단 0, 주요 1, 경미 7). 이 주기에서는 더 고치지 않는다. 고치려면 사용자가 새 감사 주기를 승인해야 하며, 그 전에는 M1 코드를 쓰지 않는다.
-- 결함 수 추이(차단/주요): 5판 0/3 → 6판 0/1.
-
-| ID | 심각도 | 문제 | 근거 | 가장 작은 수정 |
-| --- | --- | --- | --- | --- |
-| E1-01 | 주요(M1 시계 코드 전) | 점프 상태에서는 `hw`가 멈춰 있어 `(w - hw) - jump_offset_ms`가 경과 시간만큼 커진다. 그래서 "1시간 넘게 바뀌면 새로 기록"과 "1시간 지나면 받아들임"이 같은 순간에 걸린다. 새로 기록을 먼저 하면 계속 써도 받아들여지지 않아 -2일 점프에서 시각이 멈추고, 받아들이기를 먼저 하면 두 번째 점프를 바로 받아들인다(Z05 미해결) | 증명(Python 모델) | 매 호출 갱신하는 `jump_last_w_ms`를 두고, `w - last_w > 1일`이거나 `w < last_w - 1시간`일 때만 새로 기록. 전원을 꺼 둔 공백이 창을 다시 시작하는지 명시 |
-| E1-02 | 경미(M5 전) | M5 만료 카나리아: `membaton prune` 뒤 25시간을 한 번에 옮기면 새 앞선 점프가 되어 삭제 보류가 다시 24시간 걸린다 | 증명 | 1일 이하로 두 번 옮기거나 시험 전용 보류 해제 |
-| E1-03 | 경미(M1 전) | 전이 폐포 복사가 `memory_source` 기본 키 `(memory_id, source_id)`와 충돌해, 출처가 서로 겹치면(`[D, C1]`, C1의 출처가 D) 쓰기가 거절된다 | 증명(SQLite) | 폐포 복사에 `INSERT OR IGNORE`(또는 DISTINCT) 명시 |
-| E1-04 | 경미(M5 전) | 24자 base64url·base62 무작위 토큰은 약 65%만 가려지는데 계획은 "24자 가려짐"을 요구한다(32자 99%, 43자 이상 약 100%) | 증명(각 3,000개 표본) | 시험 기준을 32자 이상으로, 24~31자 놓침률을 문서화 |
-| E1-05 | 경미 | 받아들이기 전 앞선 점프에서 사용자 신뢰 머리가 만료로 보여 에이전트 쓰기가 `trust='user'` 거절 없이 대체할 수 있다 | 미검증(본문 읽기) | 6절 3.2·3.3의 머리 확인은 받아들이기 전까지 `hw` 기준 |
-| E2-01 | 경미(M4 전) | pwsh 형식이 유니코드 작은따옴표(U+2018~U+201B, 예: O’Brien)를 처리하지 않고, `/s` 없는 cmd 형식은 `&`·`(`·`;`·`,`가 든 경로에서 실패한다. Codex `commandWindows`도 같다 | 증명(로컬 셸) | pwsh는 U+2018~U+201B도 두 번 쓰거나 거절. cmd는 `&()^%";,@<>|!`를 거절하거나 B1 확인 뒤 `/s` 형식 |
-| E2-02 | 경미(M2 전) | `LockFileEx` 잠금 범위가 pid를 쓴 바이트를 덮으면 다른 핸들에서 pid를 읽을 수 없어, doctor·`ensure`가 안내할 pid를 못 읽는다 | 증명(ctypes) | 잠금 범위와 pid 위치를 분리하고 `ensure`도 같은 범위로 확인 |
-| E2-03 | 경미 | 10절의 "`ensure`가 띄운 데몬은 이 변수를 받지 못한다"가 `--home`으로 넘기는 `MEMBATON_TEST_HOME`과 모순된다. `ensure`가 어느 exe를 띄우는지 없다 | 본문 대조 | 문장을 나머지 시험 변수 둘로 한정. `ensure`는 자기 `current_exe`를 띄우고 릴리스 빌드는 `--home`을 거절 |
-
-- 참고(결함으로 올리지 않음): 해시 접미사가 붙은 Cargo 산출물 이름(`hyper_util-<16 hex>`)은 일부 가려질 수 있다(E1). 첫 실행에서 `ensure` 둘이 동시에 토큰 파일을 만드는 경쟁은 "새로 만들기 전용" 여부가 명세에 없다(E2, 보고 기준 미만으로 판단).
-- AGENTS.md: 전역 지침과 중복 없음(E2). 시험 격리 항목에 "디버그 빌드 전용"이 빠졌다는 지적을 받아 그 말을 넣었다. 이 수정은 다시 감사하지 않았다.
+Not counted as defects:
+- Q2-01: AGENTS.md says Codex checks that need hooks go into user-run scripts but not that such scripts wait for the user's Open-judgments decision on keeping the user's hooks out.
+- Q2-02: the evidence.md AGENTS.md fact omits that `.claude/CLAUDE.md` also counts and that `~/.claude/CLAUDE.md` does not; README is correct for this repository.
