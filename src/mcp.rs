@@ -270,8 +270,8 @@ impl Mcp {
     )]
     async fn decision_upsert(&self, Parameters(a): Parameters<UpsertArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run(ctx, move |core, ses| {
+            let git = core.git_state(ses).map_err(db_err)?;
             let mut conn = core.conn();
-            let git = core.git_state(&conn, ses).map_err(db_err)?;
             let d = DecisionInput {
                 topic_key: &a.topic_key,
                 title: &a.title,
@@ -290,8 +290,8 @@ impl Mcp {
     )]
     async fn work_checkpoint(&self, Parameters(a): Parameters<CheckpointArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run(ctx, move |core, ses| {
+            let git = core.git_state(ses).map_err(db_err)?;
             let mut conn = core.conn();
-            let git = core.git_state(&conn, ses).map_err(db_err)?;
             fn refs(v: &[String]) -> Vec<&str> {
                 v.iter().map(String::as_str).collect()
             }

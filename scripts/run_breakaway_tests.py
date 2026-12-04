@@ -2,7 +2,8 @@
 
 Cargo runs test processes in its own job; until that job allows breakaway (evidence.md, "M2c hook and start"),
 the tests that start a daemon through `ensure` are #[ignore]d. This script builds the test binaries with cargo
-and runs each binary's ignored tests itself. Run it from a shell whose job allows breakaway, not under jobrun:
+and runs each binary's ignored tests itself, except the M3 load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored).
+Run it from a shell whose job allows breakaway, not under jobrun:
     python -I scripts/run_breakaway_tests.py
 Exit status 0 only when every binary passed.
 """
@@ -40,7 +41,7 @@ def main():
     exes = []
     for line in build.stdout.splitlines():
         m = json.loads(line) if line.startswith("{") else {}
-        if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable"):
+        if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable") and m["target"]["name"] != "concurrency":
             exes.append(m["executable"])
     failed = [exe for exe in exes if subprocess.run([exe, "--ignored", "--test-threads=1", "--nocapture"], cwd=ROOT, timeout=900).returncode]
     print(f"{len(exes)} test binaries, {len(failed)} failed" + "".join(f"\n  failed: {f}" for f in failed))

@@ -41,22 +41,43 @@ impl Env {
         let mut s = settings;
         s["daemon"] = json!({"port": port});
         std::fs::write(dir.path().join("settings.json"), s.to_string()).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_membaton"))
-            .args(["daemon", "run"])
-            .env(daemon::TEST_HOME_VAR, dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = spawn_daemon(dir.path());
         let mut env = Env { dir, port, child };
-        let until = Instant::now() + Duration::from_secs(15);
-        while client::health(port, TOKEN).is_err() {
-            assert!(env.child.try_wait().unwrap().is_none(), "daemon exited during start");
-            assert!(Instant::now() < until, "daemon did not answer /health");
+        env.wait_health().unwrap();
+        env
+    }
+
+    /// Waits up to 15 seconds for `/health`; the time it took.
+    fn wait_health(&mut self) -> Result<Duration, String> {
+        let t0 = Instant::now();
+        while client::health(self.port, TOKEN).is_err() {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return Err(format!("daemon exited during start: {s} after {:?}", t0.elapsed()));
+            }
+            if t0.elapsed() > Duration::from_secs(15) {
+                return Err("daemon did not answer /health".into());
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        env
+        Ok(t0.elapsed())
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Reaps the daemon child after it was killed from outside.
+    pub fn wait_exit(&mut self) {
+        let _ = self.child.wait();
+    }
+
+    /// Starts a new daemon on the same home and port in place of the (ended) child; the start time,
+    /// or the error with its timing when it did not come up.
+    pub fn restart(&mut self) -> Result<Duration, String> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = spawn_daemon(self.dir.path());
+        self.wait_health()
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -87,6 +108,21 @@ impl Env {
 
     /// A tools/call; (is_error, first text content). A JSON-RPC error counts as an error result.
     pub fn call(&self, era: Era, tool: &str, args: Value, header: Option<&str>, session: Option<&str>) -> (bool, String) {
+        let r = self.mcp_post(Duration::from_secs(20), era, tool, args, header, session).unwrap();
+        assert_eq!(r.status, 200, "{}", r.text());
+        parse_call(&r)
+    }
+
+    /// A tools/call that reports a transport error (or a status other than 200) instead of panicking.
+    pub fn try_call(&self, timeout: Duration, era: Era, tool: &str, args: Value, session: &str) -> Result<(bool, String), String> {
+        let r = self.mcp_post(timeout, era, tool, args, None, Some(session)).map_err(|e| e.to_string())?;
+        if r.status != 200 {
+            return Err(format!("status {}: {}", r.status, r.text()));
+        }
+        Ok(parse_call(&r))
+    }
+
+    fn mcp_post(&self, timeout: Duration, era: Era, tool: &str, args: Value, header: Option<&str>, session: Option<&str>) -> std::io::Result<client::Response> {
         let mut meta = serde_json::Map::new();
         if let Some(s) = session {
             meta.insert("sessionId".into(), json!(s));
@@ -115,14 +151,7 @@ impl Env {
         if let Some(h) = header {
             headers.push(("X-MemBaton-Host-Process", h));
         }
-        let r = self.raw("POST", "/mcp", &headers, body.to_string().as_bytes());
-        assert_eq!(r.status, 200, "{}", r.text());
-        let v = r.json();
-        if v.get("error").is_some() {
-            return (true, v["error"].to_string());
-        }
-        let text = v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
-        (v["result"]["isError"].as_bool().unwrap_or(false), text)
+        client::request(self.port, "POST", "/mcp", &headers, body.to_string().as_bytes(), timeout)
     }
 
     /// A tool call that must succeed; the text parsed as JSON.
@@ -138,6 +167,26 @@ impl Env {
         let headers = [("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", "2025-11-25")];
         self.raw("POST", "/mcp", &headers, body.to_string().as_bytes()).json()
     }
+}
+
+fn parse_call(r: &client::Response) -> (bool, String) {
+    let v = r.json();
+    if v.get("error").is_some() {
+        return (true, v["error"].to_string());
+    }
+    let text = v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string();
+    (v["result"]["isError"].as_bool().unwrap_or(false), text)
+}
+
+fn spawn_daemon(home: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_membaton"))
+        .args(["daemon", "run"])
+        .env(daemon::TEST_HOME_VAR, home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 impl Drop for Env {
