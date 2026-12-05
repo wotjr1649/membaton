@@ -16,7 +16,7 @@ Run phase 2 soon after a fresh login, so the access token is far from expiry and
 reports the credentials link replaced, the login has split: delete --out and log in to Claude Code again.
 Delete --out after the test in any case.
 """
-import argparse, json, os, re, subprocess, sys, time
+import argparse, json, os, re, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from s1common import SCHEMA, INSTRUCTIONS, SAMPLE, schema_ok, minimal_env
 
@@ -77,10 +77,15 @@ def make_links(args):
     target = os.path.join(args.out, "target-claude.json")
     with open(target, "w", encoding="utf-8") as f:
         f.write("{}")
-    for d, name, t in (("cfg-json", ".claude.json", target), ("cfg-cred", ".credentials.json", USER_CRED)):
-        os.makedirs(os.path.join(args.out, d))
-        os.symlink(t, os.path.join(args.out, d, name))
-        print(f"created {d}\\{name} -> {t}")
+    try:
+        for d, name, t in (("cfg-json", ".claude.json", target), ("cfg-cred", ".credentials.json", USER_CRED)):
+            os.makedirs(os.path.join(args.out, d))
+            os.symlink(t, os.path.join(args.out, d, name))
+            print(f"created {d}\\{name} -> {t}")
+    except OSError as e:
+        shutil.rmtree(args.out, ignore_errors=True)
+        sys.exit(f"could not create links ({e}); run phase 1 from pwsh opened with 'Run as administrator', "
+                 "or turn on Developer Mode. The partial folder was removed.")
 
 
 def run(args):
