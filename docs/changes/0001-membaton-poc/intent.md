@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Intent
 
-- Status: decisions current for revision 13 (PASS, audit cycle 13). Audit state: [review.md](review.md).
+- Status: decisions current for revision 14 (PASS, audit cycle 15). Audit state: [review.md](review.md).
 - Basis: [shared chat analysis](../../shared-chat/analysis.md), [host and library evidence](evidence.md), [spec](spec.md), [plan](plan.md)
 - M0-M6 in this document are MemBaton implementation stage numbers. They are unrelated to devflow's execution modes M0-M3.
 
@@ -91,6 +91,7 @@ The user chose these in multiple-choice questions. U1, U2 and U5 replace the cor
 | U28 | Summarizer behaviour (2026-12-05): summarize after 5 minutes idle and at once on a handoff, never again for an idle session without new content; send the compressed transcript delta with the previous checkpoint; remove the Stop nudge; with no backend set, write no automatic checkpoints and show a notice |
 | U29 | Summarizer details, after an adversarial review (2026-12-05): no compaction trigger; an early run when the pending content reaches 24,000 characters, measured only after the transcript grew; no minimum delta size (the model answers skip); one run at a time; 200 calls a day counting only calls that reached a backend, with a notice when reached; retries after 5, 15 and 60 minutes, then hourly, eight failures in all (past a 5-hour usage limit); the no-backend notice once per host, the setup-error notice once per stop and then daily; a turn that ends without a Stop is handled as one after the idle time; the handoff trigger counts only sessions of the same worktree |
 | U30 | Codex summarizer home (2026-12-05): the codex backend runs in MemBaton's own Codex home, whose `auth.json` is a symbolic link to the user's (never read or copied), so the user's `AGENTS.md`, configuration and extensions stay out; without the link it falls back to the user's home. A one-entry model catalog removes Codex's patch tool. A second login was rejected as hard to manage |
+| U31 | S1a and S1c findings (2026-12-05), applied under the user's instruction to resolve unverified items and risks while building: Codex's `Interrupt` hook is handled as Stop; a turn without Stop is closed after the idle time only when the transcript's last turn record marks a turn end or its host process has ended, so a long tool call or subagent of a live host never closes it; the idle trigger waits for a closed turn; the symbolic link needs Developer Mode or an elevated terminal once |
 
 ## Out of scope
 
