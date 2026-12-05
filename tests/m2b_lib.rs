@@ -1,9 +1,9 @@
 //! M2b library pieces without the daemon: process liveness, the git executable choice, the
-//! merge-base cache, the token in the write path, the reindex, the source_ids limit, the nonce.
+//! token in the write path, the reindex, the source_ids limit, the nonce, the hooks' git use.
 mod common;
 
 use common::*;
-use membaton::git::{self, MergeBaseCache};
+use membaton::git;
 use membaton::policy::{self, Origin, Outcome, Trust};
 use membaton::scope::{Git, Scoper};
 use membaton::{db, proc, search};
@@ -69,44 +69,6 @@ fn without_any_git_scopes_are_unavailable_but_the_marker_lookup_works() {
     std::fs::write(marked.join(".membaton"), "").unwrap();
     let s = sc.identify(&marked.join("sub").to_string_lossy()).unwrap();
     assert!(!s.git);
-}
-
-#[test]
-fn merge_base_cache_reuses_answers_and_caches_every_exit_code() {
-    let dir = TempDir::new("mb");
-    let repo = dir.path().join("r");
-    new_repo(&repo);
-    let c1 = git(&repo, &["rev-parse", "HEAD"]);
-    commit(&repo, "two");
-    let c2 = git(&repo, &["rev-parse", "HEAD"]);
-    let g = Git::new(real_git());
-    let cache = MergeBaseCache::default();
-    assert_eq!(cache.git_calls(), 0);
-    assert!(cache.is_ancestor(&g, &repo, &c1, &c2));
-    assert_eq!(cache.git_calls(), 1);
-    for _ in 0..3 {
-        assert!(cache.is_ancestor(&g, &repo, &c1, &c2));
-    }
-    assert_eq!(cache.git_calls(), 1, "the same (sha, HEAD) pair is not asked again");
-    assert!(!cache.is_ancestor(&g, &repo, &c2, &c1), "the reverse pair is another key (exit code 1)");
-    assert!(!cache.is_ancestor(&g, &repo, &c2, &c1));
-    assert_eq!(cache.git_calls(), 2);
-    // a sha that is not in the repository: exit code 128 is an answer and is cached
-    let ghost = "a".repeat(40);
-    assert!(!cache.is_ancestor(&g, &repo, &ghost, &c2));
-    assert!(!cache.is_ancestor(&g, &repo, &ghost, &c2));
-    assert_eq!(cache.git_calls(), 3);
-    // a new HEAD is a new pair
-    commit(&repo, "three");
-    let c3 = git(&repo, &["rev-parse", "HEAD"]);
-    assert!(cache.is_ancestor(&g, &repo, &c1, &c3));
-    assert_eq!(cache.git_calls(), 4);
-    // git that cannot answer (None) goes uncached
-    let broken = Git::new(PathBuf::new());
-    let c = MergeBaseCache::default();
-    assert!(!c.is_ancestor(&broken, &repo, &c1, &c2));
-    assert!(!c.is_ancestor(&broken, &repo, &c1, &c2));
-    assert_eq!(c.git_calls(), 2, "an unanswered call is asked again");
 }
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -201,7 +163,8 @@ fn the_nonce_comes_from_the_os_generator() {
 
 #[test]
 fn hooks_run_git_without_the_connection_and_no_more_than_needed() {
-    // U25: a new session's session-start runs four git commands, a Stop two, none with the connection held
+    // U25, U28: a new session's session-start runs two git commands (scope and branch), a Stop none, a
+    // known session's session-start reads only the branch (and HEAD when detached); none with the connection held
     use membaton::core::Core;
     use membaton::hook::HookRequest;
     use membaton::scope::Host;
@@ -232,9 +195,13 @@ fn hooks_run_git_without_the_connection_and_no_more_than_needed() {
         t.join().unwrap()
     };
     run("session-start");
-    assert_eq!(calls(), ["rev-parse --path-format=absolute --show-toplevel --git-common-dir", "rev-parse HEAD", "symbolic-ref --short -q HEAD", "status --porcelain=v1 -z"]);
+    assert_eq!(calls(), ["rev-parse --path-format=absolute --show-toplevel --git-common-dir", "symbolic-ref --short -q HEAD"]);
     std::fs::write(repo.join("new.txt"), "work").unwrap();
     let stop = run("stop");
-    assert!(stop.output.contains("block"), "{stop:?}");
-    assert_eq!(calls()[4..], ["rev-parse HEAD", "status --porcelain=v1 -z"]);
+    assert_eq!(stop.output, "", "{stop:?}");
+    assert_eq!(calls().len(), 2, "Stop runs no git");
+    // a known session's session-start (resume, clear, compact) on a detached HEAD
+    common::git(&repo, &["checkout", "-q", "--detach"]);
+    run("session-start");
+    assert_eq!(calls()[2..], ["symbolic-ref --short -q HEAD", "rev-parse HEAD"]);
 }

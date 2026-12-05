@@ -202,11 +202,9 @@ impl Assembly {
 /// What a session-start injection needs besides the database.
 pub struct StartCtx<'a> {
     pub session: &'a Session,
-    /// Current branch and HEAD of the session's worktree, obtained with git before the call.
+    /// Current branch of the session's worktree, obtained with git before the call.
     pub git: &'a GitState,
     pub settings: &'a Settings,
-    /// `git merge-base --is-ancestor <sha> <head>` (the daemon caches it per pair).
-    pub is_ancestor: &'a dyn Fn(&str, &str) -> bool,
 }
 
 /// Blocks 2-4 from the live rows (no truncation yet). None when there is nothing to inject.
@@ -231,8 +229,7 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     let mut ds = policy::live(conn, &ses.project_id, now, "m.kind = 'decision'", &[])?;
     ds.sort_by_key(|r| Reverse((r.verified_ms, r.seq)));
     let line = |r: &Row| {
-        let stale = now - r.verified_ms >= policy::ms(s.stale_reverify_after)
-            || matches!((&r.head_sha, &cx.git.head_sha), (Some(d), Some(h)) if d != h && !(cx.is_ancestor)(d, h));
+        let stale = now - r.verified_ms >= policy::ms(s.stale_reverify_after);
         let expiring = r.expires_ms - now <= policy::ms(s.stale_promote_before_expiry);
         format!(
             "- {}{}{}",

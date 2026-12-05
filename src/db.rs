@@ -1,9 +1,9 @@
 //! SQLite storage: pragmas, schema and meta keys (spec section 5).
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -16,10 +16,14 @@ CREATE TABLE scope(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('proje
   project_id TEXT NOT NULL, display_path TEXT NOT NULL, last_seen_ms INTEGER NOT NULL);
 CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
   worktree_id TEXT NOT NULL, project_id TEXT NOT NULL, cwd TEXT NOT NULL,
-  start_head TEXT, start_status_hash TEXT, host_pid INTEGER, host_ctime INTEGER,
+  host_pid INTEGER, host_ctime INTEGER,
   started_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL,
   cursor_seq INTEGER NOT NULL, served_seq INTEGER NOT NULL DEFAULT 0,
-  hook_seq INTEGER NOT NULL, nudged INTEGER NOT NULL DEFAULT 0,
+  hook_seq INTEGER NOT NULL,
+  transcript_path TEXT, summary_offset INTEGER DEFAULT 0,
+  pending_ms INTEGER, retry_ms INTEGER, fails INTEGER NOT NULL DEFAULT 0,
+  stop_seq INTEGER NOT NULL DEFAULT 0, turn_open INTEGER NOT NULL DEFAULT 0,
+  stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, handoff INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id));
 CREATE TABLE memory(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,6 +77,33 @@ END;
 INSERT INTO memory_fts(memory_fts, rank) VALUES ('secure-delete', 1);
 ";
 
+/// Created by the schema and by the schema 1 migration alike.
+const SUMMARY_LOG: &str = "
+CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT,
+  model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER);
+";
+
+/// Schema 1 to 2 (the revision 12 migration): the columns keep the schema's order. Rows that existed
+/// before get `summary_offset` NULL; rows inserted later get the default 0.
+const MIGRATE_2: &str = "
+ALTER TABLE session DROP COLUMN start_head;
+ALTER TABLE session DROP COLUMN start_status_hash;
+ALTER TABLE session DROP COLUMN nudged;
+ALTER TABLE session ADD COLUMN transcript_path TEXT;
+ALTER TABLE session ADD COLUMN summary_offset INTEGER DEFAULT 0;
+UPDATE session SET summary_offset = NULL;
+ALTER TABLE session ADD COLUMN pending_ms INTEGER;
+ALTER TABLE session ADD COLUMN retry_ms INTEGER;
+ALTER TABLE session ADD COLUMN fails INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN stop_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN turn_open INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN stop_worktree TEXT;
+ALTER TABLE session ADD COLUMN stop_branch TEXT;
+ALTER TABLE session ADD COLUMN stop_head TEXT;
+ALTER TABLE session ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0;
+UPDATE meta SET v='2' WHERE k='schema_version';
+";
+
 /// Opens (creating if needed) the database at `path` with the section 5 pragmas.
 /// The clock-rule meta keys (high_water_ms and the like) are created by the clock code, not here.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -86,6 +117,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if !has_meta {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(SUMMARY_LOG)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -94,12 +126,28 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             tx.execute("INSERT INTO meta(k, v) VALUES (?1, ?2)", params![k, v])?;
         }
         tx.commit()?;
-    } else if meta_get(&conn, "schema_version")?.as_deref() != Some(SCHEMA_VERSION) {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "unsupported schema_version".into(),
-        ));
+    } else {
+        match meta_get(&conn, "schema_version")?.as_deref() {
+            Some(SCHEMA_VERSION) => {}
+            Some("1") => migrate(&mut conn, path)?,
+            _ => return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
+        }
     }
     Ok(conn)
+}
+
+/// The forward-only migration from schema 1, after one `VACUUM INTO` backup next to the database
+/// (spec sections 1 and 5). The version is checked again inside the write transaction, so a process
+/// that opened the old schema at the same time migrates nothing twice.
+fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
+    let backup = format!("{}.v1-{}.bak", path.display(), crate::policy::wall_ms());
+    conn.execute("VACUUM INTO ?1", [backup])?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("1") {
+        tx.execute_batch(MIGRATE_2)?;
+        tx.execute_batch(SUMMARY_LOG)?;
+    }
+    tx.commit()
 }
 
 pub fn meta_get(conn: &Connection, k: &str) -> rusqlite::Result<Option<String>> {

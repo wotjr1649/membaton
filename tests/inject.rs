@@ -21,8 +21,7 @@ fn reload(c: &Connection, s: &Session) -> Session {
 }
 
 fn start(c: &mut Connection, ses: &Session, git: &GitState, s: &Settings, w: i64) -> String {
-    let anc = |d: &str, _h: &str| d != sha('b');
-    inject::session_start(c, &StartCtx { session: ses, git, settings: s, is_ancestor: &anc }, w).unwrap()
+    inject::session_start(c, &StartCtx { session: ses, git, settings: s }, w).unwrap()
 }
 
 struct Cp<'a> {
@@ -253,7 +252,7 @@ fn decision_groups_labels_and_other_worktrees() {
     assert!(pos("user decision one") < pos("Decisions written by agents:"));
     assert!(pos("decision without git") < pos("fresh agent decision"), "latest verified first");
     assert!(lines[pos("aged agent decision")].ends_with("[reverify] [expiring]"), "80 days old, expires in 10");
-    assert!(lines[pos("decision on an unrelated sha")].ends_with("[reverify]"));
+    assert!(!lines[pos("decision on an unrelated sha")].contains("[reverify]"), "only the time rule labels (U26)");
     assert!(lines[pos("fresh agent decision")].ends_with("fresh agent decision"));
     assert!(lines[pos("decision without git")].ends_with("decision without git"));
     assert_eq!(lines.iter().filter(|l| l.starts_with("[other worktree]")).count(), 3);
