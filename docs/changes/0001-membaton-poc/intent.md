@@ -1,7 +1,7 @@
 # 0001 MemBaton PoC: Intent
 
 - Status: decisions current for revision 14 (PASS, audit cycle 15). Audit state: [review.md](review.md).
-- Basis: [shared chat analysis](../../shared-chat/analysis.md), [host and library evidence](evidence.md), [spec](spec.md), [plan](plan.md)
+- Basis: shared chat analysis (`docs/shared-chat/analysis.md`, local-only), [host and library evidence](evidence.md), [spec](spec.md), [plan](plan.md)
 - M0-M6 in this document are MemBaton implementation stage numbers. They are unrelated to devflow's execution modes M0-M3.
 
 ## Goals
@@ -67,7 +67,7 @@ The user chose these in multiple-choice questions. U1, U2 and U5 replace the cor
 | U4 | Both hosts use command hooks (`membaton.exe hook ...`) |
 | U5 | The 24-hour `event` kind is dropped from the PoC. The memory kinds are only decisions and checkpoints |
 | U6 | The Claude integration is a local plugin. The scope is not set from the model-supplied `cwd`. The `${CLAUDE_PROJECT_DIR}` substitution is not used because command injection was shown to be possible; the header helper finds the session through its ancestor process. The plugin approach and the principle that "the model cannot change the scope" stand |
-| U7 | All repository documents are in English; `docs/shared-chat/` stays a verbatim ChatGPT archive. The living records are intent, spec, plan and evidence, and the contract carries no audit IDs, decision IDs or revision history |
+| U7 | All repository documents are in English; `docs/shared-chat/` stays a verbatim ChatGPT archive, kept local-only and untracked from the first publication on. The living records are intent, spec, plan and evidence, and the contract carries no audit IDs, decision IDs or revision history |
 | U8 | Host, tool and crate version numbers appear only in evidence.md, once per group of observations. The spec and plan state required capabilities; installed versions are checked with `--version`, and Cargo.lock pins crates |
 | U9 | After M0b, only the probes that check host contracts the design relies on stay, merged into one re-runnable host check that is rerun after Claude Code or Codex updates. One-off probes are deleted once their results are recorded |
 | U10 | `briefs/` keeps only the current audit cycle's briefs and diffs. After PASS they are deleted and review.md is reduced to the verdict, open risks and unverified items. The Korean records up to revision 6 stay in git history |
