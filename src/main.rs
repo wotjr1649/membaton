@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
+use membaton::summarizer::{codex, setup};
 use membaton::{auth, client, ensure, helper, hookcli};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,6 +37,17 @@ enum Cmd {
     },
     /// Hook entry point of a host (always exits 0)
     Hook { host: HostArg, event: EventArg },
+    /// Summarizer commands
+    Summarizer {
+        #[command(subcommand)]
+        action: SummarizerCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SummarizerCmd {
+    /// Send one fixed sample through the configured backend (for codex, first link MemBaton's Codex home to your login)
+    Test,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -124,6 +136,7 @@ fn main() -> ExitCode {
             hookcli::run(host.host(), ["session-start", "prompt", "stop"][event as usize]);
             return ExitCode::SUCCESS;
         }
+        Cmd::Summarizer { action: SummarizerCmd::Test } => return summarizer_test(),
     };
     let result = daemon::resolve_home(arg).and_then(|home| match action {
         DaemonCmd::Run => daemon::run(&home).map(|()| String::new()),
@@ -135,6 +148,25 @@ fn main() -> ExitCode {
             if !text.is_empty() {
                 println!("{text}");
             }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("membaton: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `summarizer test`: the user's Codex home and `PATH` come from this terminal's environment.
+fn summarizer_test() -> ExitCode {
+    let result = daemon::resolve_home(None).and_then(|home| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let user = codex::user_home(std::env::var_os("CODEX_HOME").as_deref(), &daemon::profile_dir()?);
+        setup::cli_test(&home, &exe, setup::is_elevated(), &user, std::env::var_os("PATH").as_deref())
+    });
+    match result {
+        Ok(text) => {
+            println!("{text}");
             ExitCode::SUCCESS
         }
         Err(e) => {

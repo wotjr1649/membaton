@@ -520,12 +520,12 @@ fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_con
     assert!(lab.fake.inputs().is_empty());
 }
 
-/// `backend::select` for a backend name before M3s-c.
+/// `backend::select` for a backend whose part of M3s-c is not built yet.
 struct NotBuilt;
 
 impl Backend for NotBuilt {
     fn call(&self, r: &Request) -> Reply {
-        backend::select("codex").unwrap().call(r)
+        backend::select("anthropic").unwrap().call(r)
     }
 }
 

@@ -1,0 +1,661 @@
+//! The `codex` summarizer backend, MemBaton's Codex home and `summarizer test` (M3s-c1, spec section 16) against
+//! the fake app-server `examples/fake_codex.rs`, which `cargo test` builds. Every test copies it into a folder of its
+//! own as `codex.exe`; no test starts the real Codex or touches the real `~/.membaton`, `~/.codex` or `~/.claude`.
+// The test-home and in-process backend paths need a debug build.
+#![cfg(debug_assertions)]
+mod common;
+
+use common::harness::{Env, TOKEN};
+use common::*;
+use membaton::core::Core;
+use membaton::daemon::Home;
+use membaton::hook::HookRequest;
+use membaton::policy;
+use membaton::scope::{Git, Host};
+use membaton::summarizer::backend::{self, Failure, Keys, Reply, Request};
+use membaton::summarizer::codex::{self, Login};
+use membaton::summarizer::{self, setup};
+use membaton::{git, settings};
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+const MIN: i64 = 60_000;
+const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
+const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
+
+/// `target/debug/examples/fake_codex.exe`, next to the `membaton` executable cargo built for the tests.
+fn fake_exe() -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_membaton")).with_file_name("examples").join("fake_codex.exe");
+    assert!(p.is_file(), "{} is missing: run the whole `cargo test` (or `cargo build --examples`) first", p.display());
+    p
+}
+
+/// A copy of the fake as `<dir>\codex.exe`.
+fn install_fake(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let exe = dir.join("codex.exe");
+    std::fs::copy(fake_exe(), &exe).unwrap();
+    exe
+}
+
+/// `%SystemRoot%\System32`, as the daemon's minimal environment names it (no environment variable read).
+fn system32() -> String {
+    membaton::ensure::daemon_env().unwrap().into_iter().find(|(k, _)| k == "PATH").unwrap().1
+}
+
+/// A file the test user cannot read: a DACL entry denies it `FILE_READ_DATA`, so any read fails the test.
+fn deny_read(p: &Path) {
+    let sid = membaton::port::user_sid().unwrap();
+    let out = Command::new("icacls").arg(p).args(["/deny", &format!("*{sid}:(RD)")]).output().unwrap();
+    assert!(out.status.success(), "icacls: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(std::fs::read(p).is_err(), "the DACL must make any read of {} fail", p.display());
+}
+
+/// A user Codex home with an unreadable `auth.json` and a fixture `models_cache.json`.
+fn user_home(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("auth.json"), "not a credential").unwrap();
+    deny_read(&dir.join("auth.json"));
+    let cache = json!({"etag": "e", "models": [
+        {"slug": "other-model", "apply_patch_tool_type": "freeform"},
+        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3},
+    ]});
+    std::fs::write(dir.join("models_cache.json"), cache.to_string()).unwrap();
+    dir.to_path_buf()
+}
+
+fn set_mtime(p: &Path, t: SystemTime) {
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+}
+
+/// Creating a symbolic link needs elevation or Developer Mode; without either the link cases are skipped.
+fn linked(l: &Login, cause: Option<&str>) -> bool {
+    match (l, cause) {
+        (Login::Link(_), _) => true,
+        (_, Some(c)) if c == codex::NO_PRIVILEGE => {
+            eprintln!("SKIP link creation: this process may not create symbolic links (not elevated, Developer Mode off); fallback recorded instead");
+            false
+        }
+        other => panic!("unexpected login {other:?}"),
+    }
+}
+
+fn real_git() -> PathBuf {
+    let reg = git::registry_install_path().expect("Git for Windows is registered");
+    git::choose_git(Some(&reg), None).expect("cmd\\git.exe exists")
+}
+
+/// An in-process daemon core whose MemBaton home is under a folder with `'`, a space and Hangul, a user Codex
+/// home, and the fake as `summarizer.codex_path`.
+struct Rig {
+    dir: TempDir,
+    home: PathBuf,
+    user: PathBuf,
+    bin: PathBuf,
+    repo: PathBuf,
+    core: Arc<Core>,
+    t: i64,
+}
+
+impl Rig {
+    fn new(sum: Value) -> Rig {
+        let dir = TempDir::new("codex");
+        let home = dir.path().join("o'brien x 한글").join(".membaton");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin = dir.path().join("bin");
+        let exe = install_fake(&bin);
+        let user = user_home(&dir.path().join("user-codex"));
+        let repo = dir.path().join("repo");
+        new_repo(&repo);
+        let mut s = json!({"backend": "codex", "codex_path": exe.to_string_lossy(), "timeout_seconds": 30});
+        for (k, v) in sum.as_object().unwrap() {
+            s[k] = v.clone();
+        }
+        std::fs::write(home.join("settings.json"), json!({"summarizer": s}).to_string()).unwrap();
+        let st = settings::load(&home, &|_| None).settings;
+        let core = Arc::new(Core::open(&home, DTOKEN.into(), st, Git::new(real_git()), dir.path().join("profile")).unwrap());
+        Rig { dir, home, user, bin, repo, core, t: policy::wall_ms() }
+    }
+
+    /// The link to the user's `auth.json` recorded as the daemon would; false when links cannot be made here.
+    fn link(&self) -> bool {
+        let (l, cause) = codex::link_login(&self.home, &self.user).unwrap();
+        self.record(&l);
+        linked(&l, cause)
+    }
+
+    fn record(&self, l: &Login) {
+        self.core.conn().execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_codex_home', ?1)", [l.meta()]).unwrap();
+    }
+
+    fn script(&self, v: Value) {
+        std::fs::write(self.bin.join("fake_codex.json"), v.to_string()).unwrap();
+    }
+
+    /// Every line the fake logged: its start records and the messages it received.
+    fn log(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.bin.join("fake_codex.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    fn starts(&self) -> Vec<Value> {
+        self.log().into_iter().filter(|v| v.get("launch").is_some()).collect()
+    }
+
+    fn received(&self) -> Vec<Value> {
+        self.log().into_iter().filter_map(|v| v.get("recv").cloned()).collect()
+    }
+
+    fn sent(&self, method: &str) -> Value {
+        self.received().into_iter().find(|m| m["method"] == method).unwrap_or_else(|| panic!("no {method} received"))
+    }
+
+    fn catalog(&self) -> PathBuf {
+        codex::codex_home(&self.home).join("models.json")
+    }
+
+    /// One backend call as a run makes it, prepared first.
+    fn call(&self, timeout: Duration) -> Reply {
+        self.call_input("INPUT", timeout)
+    }
+
+    fn call_input(&self, input: &str, timeout: Duration) -> Reply {
+        self.core.summarizer.reload();
+        let s = self.core.summarizer.settings();
+        let schema = summarizer::schema();
+        let keys = Keys::default();
+        let req = Request { instructions: summarizer::INSTRUCTIONS, input, schema: &schema, model: s.model(), effort: &s.effort, timeout, keys: &keys };
+        codex::prepare(&self.core, &s).call(&req)
+    }
+
+    fn setup_error(&self, cause: &'static str, reached: bool) {
+        assert_eq!(self.call(Duration::from_secs(30)), Reply { result: Err(Failure::Setup(cause)), reached });
+    }
+
+    fn req(&self, ev: &str, sid: &str, tp: &Path) -> HookRequest {
+        HookRequest {
+            host: "codex".into(),
+            event: ev.into(),
+            session_id: sid.into(),
+            cwd: self.repo.to_string_lossy().into_owned(),
+            transcript_path: Some(tp.to_string_lossy().into_owned()),
+            source: (ev == "session-start").then(|| "startup".into()),
+            ..Default::default()
+        }
+    }
+
+    /// A Codex session with one turn's transcript, stopped and its branch read: pending.
+    fn pending(&self, sid: &str, w: i64) -> PathBuf {
+        let tp = self.dir.path().join(format!("{sid}.jsonl"));
+        let mut f = std::fs::File::create(&tp).unwrap();
+        let rec = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": format!("work of {sid}")}]}}});
+        writeln!(f, "{rec}").unwrap();
+        for ev in ["session-start", "prompt", "stop"] {
+            let r = self.core.hook_at(Host::Codex, &self.req(ev, sid, &tp), w);
+            assert!(r.log.is_none(), "{r:?}");
+        }
+        summarizer::stop_read(&self.core, Host::Codex, sid).unwrap();
+        tp
+    }
+
+    fn outcomes(&self) -> Vec<String> {
+        let c = self.core.conn();
+        let mut st = c.prepare("SELECT outcome FROM summary_log ORDER BY rowid").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn meta(&self, k: &str) -> Option<String> {
+        membaton::db::meta_get(&self.core.conn(), k).unwrap()
+    }
+}
+
+/// The process has gone (the pid no longer opens), waiting up to 3 seconds.
+fn gone(pid: i64) -> bool {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if membaton::proc::creation_time(pid).is_none() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+// ---- pure parts ----
+
+#[test]
+fn toml_basic_string_of_a_catalog_path_with_quote_space_and_hangul() {
+    let p = r#"C:\Users\o'brien x\한글 "q"\models.json"#;
+    assert_eq!(codex::toml_basic(p), r#""C:\\Users\\o'brien x\\한글 \"q\"\\models.json""#);
+    let a = codex::args(Path::new(p));
+    assert_eq!(a[..6], ["app-server", "-c", "features.hooks=false", "-c", "cli_auth_credentials_store=\"file\"", "-c"]);
+    assert_eq!(a[6], format!("model_catalog_json={}", codex::toml_basic(p)));
+}
+
+#[test]
+fn user_codex_home_is_codex_home_else_the_profile_folder() {
+    let profile = Path::new(r"C:\Users\someone");
+    assert_eq!(codex::user_home(None, profile), profile.join(".codex"));
+    assert_eq!(codex::user_home(Some(OsString::new().as_os_str()), profile), profile.join(".codex"));
+    assert_eq!(codex::user_home(Some(OsString::from(r"D:\ch").as_os_str()), profile), PathBuf::from(r"D:\ch"));
+}
+
+#[test]
+fn codex_path_from_path_including_the_npm_shim_layout() {
+    let d = TempDir::new("cxpath");
+    let (empty, npm, plain) = (d.path().join("empty"), d.path().join("npm"), d.path().join("plain"));
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&npm).unwrap();
+    std::fs::write(npm.join("codex.cmd"), "@rem never run").unwrap();
+    let pkg = npm.join(r"node_modules\@openai\codex");
+    let triple = if cfg!(target_arch = "aarch64") { r"aarch64-pc-windows-msvc" } else { r"x86_64-pc-windows-msvc" };
+    let plat = if cfg!(target_arch = "aarch64") { "codex-win32-arm64" } else { "codex-win32-x64" };
+    let nested = install_fake(&pkg.join(r"node_modules\@openai").join(plat).join("vendor").join(triple).join("bin"));
+    let own = install_fake(&pkg.join("vendor").join(triple).join("bin"));
+    let direct = install_fake(&plain);
+    let path = std::env::join_paths([&empty, &npm, &plain, &PathBuf::from(system32())]).unwrap();
+    assert_eq!(codex::find_codex(Some(&path)), Some(nested.clone()), "the platform package's codex.exe");
+    std::fs::remove_file(&nested).unwrap();
+    assert_eq!(codex::find_codex(Some(&path)), Some(own.clone()), "the package's own vendor copy");
+    std::fs::remove_file(&own).unwrap();
+    assert_eq!(codex::find_codex(Some(&path)), Some(direct.clone()), "a shim without a bundled codex.exe is passed over");
+    install_fake(&npm);
+    assert_eq!(codex::find_codex(Some(&path)), Some(npm.join("codex.exe")), "codex.exe before codex.cmd in one folder");
+    assert_eq!(codex::find_codex(None), None);
+}
+
+// ---- the login link (U30) ----
+
+#[test]
+fn summarizer_test_link_is_created_kept_replaced_or_falls_back_without_reading_the_target() {
+    let d = TempDir::new("link");
+    let home = d.path().join("home");
+    let user = user_home(&d.path().join("user"));
+    let target = user.join("auth.json");
+    let link = codex::codex_home(&home).join("auth.json");
+    // the named causes of fallback, whether or not this process may create links
+    let none = d.path().join("keyring");
+    std::fs::create_dir_all(&none).unwrap();
+    assert_eq!(codex::link_login(&home, &none).unwrap(), (Login::Fallback(none.clone()), Some(codex::NO_AUTH)));
+    let refused = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(1314));
+    assert_eq!(codex::link_with(&home, &user, &refused).unwrap(), (Login::Fallback(user.clone()), Some(codex::NO_PRIVILEGE)));
+    let other = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(5));
+    assert!(codex::link_with(&home, &user, &other).is_err(), "only the two named causes fall back");
+    let (l, cause) = codex::link_login(&home, &user).unwrap();
+    if !linked(&l, cause) {
+        return;
+    }
+    assert_eq!(l, Login::Link(target.clone()));
+    assert!(codex::is_link_to(&link, &target));
+    // a link to the same target is kept (an unelevated rerun after an elevated run)
+    let never = |_: &Path, _: &Path| -> std::io::Result<()> { panic!("a same-target link was recreated") };
+    assert_eq!(codex::link_with(&home, &user, &never).unwrap(), (Login::Link(target.clone()), None));
+    // whatever else is at the path is deleted unread: a file the test user cannot read, another link, a folder
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "old").unwrap();
+    deny_read(&link);
+    assert_eq!(codex::link_login(&home, &user).unwrap().0, Login::Link(target.clone()));
+    assert!(codex::is_link_to(&link, &target));
+    let elsewhere = d.path().join("elsewhere.json");
+    std::fs::write(&elsewhere, "x").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::windows::fs::symlink_file(&elsewhere, &link).unwrap();
+    assert_eq!(codex::link_login(&home, &user).unwrap().0, Login::Link(target.clone()));
+    assert!(codex::is_link_to(&link, &target));
+    std::fs::remove_file(&link).unwrap();
+    std::fs::create_dir_all(link.join("sub")).unwrap();
+    assert_eq!(codex::link_login(&home, &user).unwrap().0, Login::Link(target.clone()));
+    assert!(std::fs::read(&target).is_err(), "the target is still unreadable, so nothing read it");
+}
+
+// ---- the backend against the fake app-server ----
+
+#[test]
+fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals() {
+    let rig = Rig::new(json!({}));
+    // without link privilege the rig records the fallback to the user's home, and every check still runs
+    let mode_home = if rig.link() { codex::codex_home(&rig.home) } else { rig.user.clone() };
+    rig.script(json!({
+        "mcp_servers": {"srv": {"command": "x"}},
+        "before": [
+            {"id": 900, "method": "item/commandExecution/requestApproval", "params": {"threadId": "thread-1", "itemId": "i9"}},
+            {"id": 901, "method": "item/permissions/requestApproval", "params": {"threadId": "thread-1"}},
+        ],
+    }));
+    let r = rig.call(Duration::from_secs(30));
+    assert_eq!(r, Reply { result: Ok(backend::Answer { text: ANSWER.into(), in_tokens: Some(321), out_tokens: Some(45) }), reached: true });
+    let start = &rig.starts()[0];
+    let work = codex::work_dir(&rig.home);
+    let argv: Vec<String> = serde_json::from_value(start["argv"].clone()).unwrap();
+    assert_eq!(argv[1..], codex::args(&rig.catalog())[..]);
+    assert!(argv[7].contains("o'brien x 한글") && argv[7].contains(r"\\"), "{}", argv[7]);
+    assert_eq!(start["cwd"], json!(work.to_string_lossy()));
+    assert_eq!(start["codex_home"], json!(mode_home.to_string_lossy()));
+    assert_eq!(start["path"], json!(system32()));
+    let mut names: Vec<String> = serde_json::from_value::<Vec<String>>(start["env_names"].clone()).unwrap().iter().map(|n| n.to_uppercase()).collect();
+    names.sort();
+    assert_eq!(names, ["APPDATA", "CODEX_HOME", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "USERPROFILE", "WINDIR"], "the minimal environment plus CODEX_HOME");
+    let got = rig.received();
+    let pos = |m: &str| got.iter().position(|x| x["method"] == m).unwrap_or_else(|| panic!("{m} not sent"));
+    assert!(pos("initialize") < pos("initialized") && pos("initialized") < pos("config/read"));
+    assert!(got[pos("initialized")].get("id").is_none(), "initialized is a notification");
+    let init = &got[pos("initialize")]["params"];
+    assert_eq!((&init["clientInfo"]["name"], &init["capabilities"]["experimentalApi"]), (&json!("membaton"), &json!(true)));
+    assert_eq!(got[pos("config/read")]["params"]["cwd"], json!(work.to_string_lossy()));
+    let th = &rig.sent("thread/start")["params"];
+    for (k, v) in [("ephemeral", json!(true)), ("sandbox", json!("read-only")), ("approvalPolicy", json!("on-request")), ("baseInstructions", json!("")), ("developerInstructions", json!(summarizer::INSTRUCTIONS))] {
+        assert_eq!(th[k], v, "{k}");
+    }
+    let cfg = &th["config"];
+    assert_eq!(cfg["mcp_servers"], json!({"srv": {"enabled": false}}));
+    for k in ["features.shell_tool", "features.unified_exec", "features.view_image", "features.plugins", "features.apps", "features.memories", "features.multi_agent", "features.hooks", "agents.enabled", "include_environment_context"] {
+        assert_eq!(cfg[k], json!(false), "{k}");
+    }
+    assert_eq!((&cfg["project_doc_max_bytes"], &cfg["web_search"], &cfg["notify"]), (&json!(0), &json!("disabled"), &json!([])));
+    assert_eq!(rig.sent("mcpServerStatus/list")["params"]["threadId"], json!("thread-1"));
+    let turn = &rig.sent("turn/start")["params"];
+    assert_eq!((&turn["model"], &turn["effort"], &turn["outputSchema"]), (&json!("gpt-6-luna"), &json!("low"), &summarizer::schema()));
+    assert_eq!(turn["input"], json!([{"type": "text", "text": "INPUT"}]));
+    let reply = |id: i64| got.iter().find(|m| m["id"] == id && m.get("method").is_none()).cloned().unwrap();
+    assert_eq!(reply(900)["result"], json!({"decision": "decline"}));
+    assert_eq!(reply(901)["result"], json!({"permissions": {}, "scope": "turn"}));
+    assert!(gone(start["pid"].as_i64().unwrap()), "the app-server is ended after the answer");
+}
+
+#[test]
+fn instruction_sources_mcp_servers_tool_items_and_refusals_are_setup_errors() {
+    let rig = Rig::new(json!({}));
+    // a link, or without link privilege the recorded fallback: the checks hold in both
+    rig.link();
+    let item = |t: &str| json!({"before": [{"method": "item/started", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": t, "id": "x"}}}]});
+    // allowed in neither mode (fallback allows only the home's AGENTS.md or AGENTS.override.md)
+    let notes = rig.user.join("notes.md").to_string_lossy().into_owned();
+    let failed = |info: &str| json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "m", "codexErrorInfo": info}}}}]});
+    for (script, cause) in [
+        (json!({"instruction_sources": [notes]}), codex::INSTRUCTIONS),
+        (json!({"mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {"t": {}}, "serverInfo": null}]}), codex::MCP),
+        (json!({"mcp_servers": {"srv": {}}, "mcp_status": [{"name": "srv", "tools": {}, "serverInfo": {"name": "s"}}]}), codex::MCP),
+        (json!({"mcp_servers": {"srv": {}}, "mcp_status": []}), codex::MCP),
+        (item("commandExecution"), codex::TOOL),
+        (item("mcpToolCall"), codex::TOOL),
+        (item("webSearch"), codex::TOOL),
+        (item("somethingNew"), codex::TOOL),
+        (json!({"store": "keyring"}), codex::STORE),
+        (json!({"error": {"method": "thread/start"}}), codex::REFUSED),
+        (json!({"error": {"method": "turn/start"}}), codex::TURN_REFUSED),
+        (failed("unauthorized"), codex::LOGIN),
+    ] {
+        rig.script(script.clone());
+        assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::Setup(cause)), "{script}");
+    }
+    rig.script(failed("other"));
+    assert!(matches!(rig.call(Duration::from_secs(30)).result, Err(Failure::Transient(_))));
+    rig.script(json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": [{"type": "fileChange", "id": "f"}]}}}]}));
+    assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::InputFault), "items listed in the completed turn are checked too");
+}
+
+#[test]
+fn the_app_server_is_killed_at_the_time_limit() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"before": [{"hang": true}]}));
+    let t0 = Instant::now();
+    let r = rig.call(Duration::from_secs(2));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the hanging app-server was killed");
+}
+
+#[test]
+fn an_app_server_that_exits_before_initialize_is_a_setup_error() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"exit_at_start": 3}));
+    rig.setup_error(codex::REFUSED, true);
+}
+
+#[test]
+fn a_child_that_stops_reading_stdin_is_killed_at_the_time_limit() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    // alive but no longer reading: the turn/start line (8 MB) fills the pipe
+    rig.script(json!({"hang_after": "mcpServerStatus/list"}));
+    let t0 = Instant::now();
+    let r = rig.call_input(&"x".repeat(8 * 1024 * 1024), Duration::from_secs(2));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the child was killed");
+    assert!(rig.received().iter().all(|m| m["method"] != "turn/start"), "the fake never read turn/start");
+}
+
+#[test]
+fn an_over_long_line_from_codex_is_transient() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"long_line": 16 * 1024 * 1024 + 10}));
+    assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::Transient("a line from Codex is too long".into())));
+}
+
+#[test]
+fn the_link_is_checked_before_each_run_and_no_record_is_a_setup_error() {
+    let rig = Rig::new(json!({}));
+    rig.setup_error(codex::LINK, false);
+    assert!(rig.starts().is_empty(), "no process before the checks pass");
+    if !rig.link() {
+        return;
+    }
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    let link = codex::codex_home(&rig.home).join("auth.json");
+    std::fs::remove_file(&link).unwrap();
+    rig.setup_error(codex::LINK, false);
+    std::fs::write(&link, "a regular file").unwrap();
+    rig.setup_error(codex::LINK, false);
+    std::fs::remove_file(&link).unwrap();
+    let elsewhere = rig.dir.path().join("auth.json");
+    std::fs::write(&elsewhere, "x").unwrap();
+    std::os::windows::fs::symlink_file(&elsewhere, &link).unwrap();
+    rig.setup_error(codex::LINK, false);
+    assert_eq!(rig.starts().len(), 1);
+    assert!(std::fs::read(rig.user.join("auth.json")).is_err());
+}
+
+#[test]
+fn fallback_runs_in_the_recorded_home_with_models_json_under_membaton() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    // the user's default home may load only its own user instruction file
+    rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.md").to_string_lossy()]}));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    let start = &rig.starts()[0];
+    assert_eq!(start["codex_home"], json!(rig.user.to_string_lossy()));
+    assert!(start["argv"][7].as_str().unwrap().contains("membaton\\\\state\\\\codex-home\\\\models.json"), "{}", start["argv"][7]);
+    assert!(rig.catalog().is_file());
+    rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.override.md").to_string_lossy()]}));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    rig.script(json!({"instruction_sources": [rig.user.join("notes.md").to_string_lossy()]}));
+    rig.setup_error(codex::INSTRUCTIONS, true);
+}
+
+#[test]
+fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_executable_change() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    let cat: Value = serde_json::from_slice(&std::fs::read(rig.catalog()).unwrap()).unwrap();
+    assert_eq!(cat, json!({"models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": null, "priority": 3}]}));
+    let mark = || std::fs::write(rig.catalog(), "{}").unwrap();
+    let rewritten = || std::fs::read_to_string(rig.catalog()).unwrap() != "{}";
+    mark();
+    rig.call(Duration::from_secs(30));
+    assert!(!rewritten(), "nothing changed, so the catalog is kept");
+    let later = SystemTime::now() + Duration::from_secs(60);
+    set_mtime(&rig.user.join("models_cache.json"), later);
+    rig.call(Duration::from_secs(30));
+    assert!(rewritten(), "the cache changed");
+    mark();
+    set_mtime(&rig.bin.join("codex.exe"), later);
+    rig.call(Duration::from_secs(30));
+    assert!(rewritten(), "the executable changed");
+    // another model: in the cache, then missing from it
+    let set = |model: &str| {
+        let p = rig.home.join("settings.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        v["summarizer"]["model"] = json!(model);
+        std::fs::write(&p, v.to_string()).unwrap();
+        set_mtime(&p, SystemTime::now() + Duration::from_secs(if model == "other-model" { 120 } else { 180 }));
+    };
+    mark();
+    set("other-model");
+    rig.call(Duration::from_secs(30));
+    assert!(rewritten(), "the model changed");
+    set("no-such-model");
+    rig.setup_error(codex::NO_MODEL, false);
+}
+
+#[test]
+fn a_file_change_item_is_an_input_fault_settled_by_the_sample() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let change = json!({"before": [{"method": "item/started", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "fileChange", "id": "f1", "changes": []}}}]});
+    // this input only: the sample succeeds, so the run is rejected and its content passed over
+    rig.script(json!([change, {}]));
+    let tp = rig.pending("A", rig.t);
+    summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
+    assert_eq!(rig.outcomes(), ["rejected", "sample"]);
+    let (offset, pending): (i64, Option<i64>) =
+        rig.core.conn().query_row("SELECT summary_offset, pending_ms FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((offset, pending), (std::fs::metadata(&tp).unwrap().len() as i64, None));
+    assert_eq!(rig.meta("summary_stop_cause"), None);
+    // the sample gets the same item: a setup error that stops runs
+    rig.script(change);
+    rig.pending("B", rig.t + 7 * MIN);
+    summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
+    assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
+    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+}
+
+// ---- membaton summarizer test ----
+
+#[test]
+fn elevated_summarizer_test_only_creates_the_link() {
+    eprintln!("this test process is elevated: {}", setup::is_elevated());
+    let d = TempDir::new("elev");
+    let home = d.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backend": "codex"}, "daemon": {"port": 1}}).to_string()).unwrap();
+    let user = user_home(&d.path().join("user"));
+    let npm = d.path().join("bin");
+    install_fake(&npm);
+    let path = std::env::join_paths([&npm, &PathBuf::from(system32())]).unwrap();
+    let out = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &user, Some(&path)).unwrap();
+    assert!(out.contains("from a normal terminal"), "{out}");
+    // without a link the message says none was made
+    let keyring = d.path().join("keyring");
+    std::fs::create_dir_all(&keyring).unwrap();
+    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &keyring, Some(&path)).unwrap();
+    assert!(none.contains(codex::NO_AUTH) && none.contains("created no login link") && none.contains("from a normal terminal"), "{none}");
+    assert!(!out.contains("created no login link") || out.contains(codex::NO_PRIVILEGE), "{out}");
+    assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
+    assert_eq!(settings::load(&home, &|_| None).settings.summarizer.codex_path, None, "only the link");
+    let link = codex::codex_home(&home).join("auth.json");
+    if out.contains(codex::NO_PRIVILEGE) {
+        eprintln!("SKIP link creation: this process may not create symbolic links");
+    } else {
+        assert!(codex::is_link_to(&link, &user.join("auth.json")), "{out}");
+    }
+}
+
+/// A test folder with a user Codex home and an npm folder whose `codex.cmd` shim bundles the fake.
+fn shim_tree(d: &Path) -> (PathBuf, PathBuf, OsString) {
+    let user = user_home(&d.join("user-codex"));
+    let npm = d.join("npm");
+    std::fs::create_dir_all(&npm).unwrap();
+    std::fs::write(npm.join("codex.cmd"), "@rem never run").unwrap();
+    let triple = if cfg!(target_arch = "aarch64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" };
+    let plat = if cfg!(target_arch = "aarch64") { "codex-win32-arm64" } else { "codex-win32-x64" };
+    let exe = install_fake(&npm.join(r"node_modules\@openai\codex\node_modules\@openai").join(plat).join("vendor").join(triple).join("bin"));
+    let path = std::env::join_paths([&npm, &PathBuf::from(system32())]).unwrap();
+    (user, exe, path)
+}
+
+fn fake_log(exe: &Path) -> Vec<Value> {
+    std::fs::read_to_string(exe.with_file_name("fake_codex.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_through_the_daemon() {
+    let t = TempDir::new("cli");
+    let (user, exe, path) = shim_tree(t.path());
+    let env = Env::start_env(json!({"summarizer": {"backend": "codex"}}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
+    let home = Home { dir: env.dir.path().to_path_buf(), test: true };
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, &user, Some(&path)).unwrap();
+    assert!(out.contains(&format!("summarizer.codex_path set to {}", exe.display())), "{out}");
+    assert!(out.contains("tokens: 321 in, 45 out") && out.contains("\"goal\":\"fake goal\""), "{out}");
+    assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.codex_path.as_deref(), Some(&*exe.to_string_lossy()));
+    let db = env.db();
+    let recorded: String = db.query_row("SELECT v FROM meta WHERE k='summary_codex_home'", [], |r| r.get(0)).unwrap();
+    let log: Vec<(String, Option<i64>, Option<String>)> =
+        db.prepare("SELECT outcome, latency_ms, host FROM summary_log").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(log.len(), 1);
+    assert_eq!((log[0].0.as_str(), log[0].1.is_some(), &log[0].2), ("test", true, &None), "one row that counts toward the cap");
+    let starts: Vec<Value> = fake_log(&exe).into_iter().filter(|v| v.get("launch").is_some()).collect();
+    assert_eq!(starts.len(), 1);
+    if out.contains(codex::NO_PRIVILEGE) {
+        eprintln!("SKIP link creation: this process may not create symbolic links");
+        assert_eq!(recorded, Login::Fallback(user.clone()).meta());
+        assert_eq!(starts[0]["codex_home"], json!(user.to_string_lossy()));
+    } else {
+        assert_eq!(recorded, user.join("auth.json").to_string_lossy());
+        assert_eq!(starts[0]["codex_home"], json!(codex::codex_home(&home.dir).to_string_lossy()));
+    }
+    assert!(std::fs::read(user.join("auth.json")).is_err(), "the target is still unreadable, so nothing read it");
+    let all = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default() + &fake_log(&exe).iter().map(Value::to_string).collect::<String>();
+    assert!(!all.contains(TOKEN), "no token in the logs");
+}
+
+#[test]
+fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_setup_errors() {
+    let t = TempDir::new("adm");
+    let (user, exe, path) = shim_tree(t.path());
+    let sum = json!({"backend": "codex", "codex_path": exe.to_string_lossy(), "daily_calls": 1});
+    let env = Env::start_env(json!({"summarizer": sum}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
+    let (login, cause) = codex::link_login(env.dir.path(), &user).unwrap();
+    let body = json!({"codex_home": login.to_json()}).to_string();
+    // the cap reached and runs stopped (a stop later than any settings change)
+    let now = policy::wall_ms();
+    let db = env.db();
+    db.execute("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES (?1, 'written', 5)", [now]).unwrap();
+    db.execute_batch(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause', 'backend not built'), ('summary_stop_ms', '{}')", now + 3_600_000)).unwrap();
+    let auth = format!("Bearer {TOKEN}");
+    let post = |b: &str| env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b.as_bytes());
+    let r = post(&body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    assert_eq!((&v["ok"], &v["outcome"], &v["in_tokens"], &v["out_tokens"]), (&json!(true), &json!("test"), &json!(321), &json!(45)), "{v}");
+    assert!(v["latency_ms"].as_i64().is_some());
+    let stop: i64 = db.query_row("SELECT count(*) FROM meta WHERE k LIKE 'summary_stop_%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(stop, 0, "a successful test lifts the stop");
+    let recorded: String = db.query_row("SELECT v FROM meta WHERE k='summary_codex_home'", [], |r| r.get(0)).unwrap();
+    assert_eq!(recorded, login.meta());
+    if !linked(&login, cause) {
+        assert_eq!(recorded, Login::Fallback(user.clone()).meta());
+    }
+    // a setup error from the test stops runs with its cause
+    std::fs::write(exe.with_file_name("fake_codex.json"), json!({"store": "keyring"}).to_string()).unwrap();
+    let v = post(&body).json();
+    assert_eq!((&v["ok"], &v["outcome"], &v["error"]), (&json!(false), &json!("setup_error"), &json!(codex::STORE)), "{v}");
+    let cause: String = db.query_row("SELECT v FROM meta WHERE k='summary_stop_cause'", [], |r| r.get(0)).unwrap();
+    assert_eq!(cause, codex::STORE);
+    let rows: Vec<(String, bool)> =
+        db.prepare("SELECT outcome, latency_ms IS NOT NULL FROM summary_log ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(rows, [("written".to_string(), true), ("test".to_string(), true), ("setup_error".to_string(), true)]);
+    // malformed requests, and the master token only
+    assert_eq!(post(r#"{"codex_home": {"link": "relative\\auth.json"}}"#).status, 400);
+    assert_eq!(post("not json").status, 400);
+    let derived = format!("Bearer {}", membaton::auth::derive(TOKEN, membaton::auth::now_ms() + 60_000));
+    assert_eq!(env.raw("POST", "/admin/summarizer/test", &[("Authorization", &derived)], body.as_bytes()).status, 401);
+}

@@ -4,6 +4,8 @@
 // reading: the daemon's own log is `hook.log` (`summarizer` lines); no key value is ever written there.
 
 pub mod backend;
+pub mod codex;
+pub mod setup;
 pub mod transcript;
 
 use crate::core::Core;
@@ -189,15 +191,20 @@ impl State {
         *self.test_backend.lock().unwrap() = Some(b);
     }
 
-    fn backend(&self, s: &SummarizerSettings) -> Option<Arc<dyn Backend>> {
-        if s.backend == "none" {
-            return None;
-        }
-        #[cfg(debug_assertions)]
-        if let Some(b) = self.test_backend.lock().unwrap().clone() {
-            return Some(b);
-        }
-        backend::select(&s.backend)
+}
+
+/// The backend for one run or test; None for `none`. `codex` is prepared here, before each run.
+fn backend_for(core: &Core, s: &SummarizerSettings) -> Option<Arc<dyn Backend>> {
+    if s.backend == "none" {
+        return None;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(b) = core.summarizer.test_backend.lock().unwrap().clone() {
+        return Some(b);
+    }
+    match s.backend.as_str() {
+        "codex" => Some(codex::prepare(core, s)),
+        name => backend::select(name),
     }
 }
 
@@ -669,7 +676,7 @@ fn run(core: &Core, s: &SummarizerSettings, p: &Pending, now: &dyn Fn() -> i64) 
         return finish(core, s, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w);
     }
     let input = format!("Previous checkpoint:\n{}\n\nSession transcript since then:\n{session}", previous(core, p, w)?);
-    let Some(backend) = core.summarizer.backend(s) else { return Ok(()) };
+    let Some(backend) = backend_for(core, s) else { return Ok(()) };
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
     let call = |input: &str| {
