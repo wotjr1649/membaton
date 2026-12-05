@@ -1,0 +1,124 @@
+# Storage
+
+This file is the contract for MemBaton's database schema and the lifetime rules of stored memory.
+
+## Data model
+
+All times are integer UTC milliseconds.
+
+```sql
+PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
+PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
+CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+  -- schema_version, tokenizer_version, next_seq, high_water_ms, jump_since_ms, jump_last_w_ms, prune_hold_until_ms, last_prune_ms,
+  -- summary_notice_<none|setup_error|cap|limit>_<claude|codex>, summary_stop_cause, summary_stop_ms, summary_limit_until, summary_limit_backend,
+  -- summary_codex_home (link target, or "fallback"), summary_claude_cred (link target, or "none"), summary_catalog_src (cache mtime, model, codex path and mtime) (summarizer-runs.md)
+CREATE TABLE scope(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('project','worktree')),
+  project_id TEXT NOT NULL, display_path TEXT NOT NULL, last_seen_ms INTEGER NOT NULL);
+CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
+  worktree_id TEXT NOT NULL, project_id TEXT NOT NULL, cwd TEXT NOT NULL,
+  host_pid INTEGER, host_ctime INTEGER,                                 -- host_*: scope-session.md
+  started_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL,
+  cursor_seq INTEGER NOT NULL, served_seq INTEGER NOT NULL DEFAULT 0,   -- largest seq served last
+  hook_seq INTEGER NOT NULL,
+  transcript_path TEXT, summary_offset INTEGER DEFAULT 0,  -- summarizer-runs.md; NULL until a hook stores the first path of a row not started by a startup or clear session-start, or after the migration
+  pending_ms INTEGER, retry_ms INTEGER, fails INTEGER NOT NULL DEFAULT 0,
+  stop_seq INTEGER NOT NULL DEFAULT 0, turn_open INTEGER NOT NULL DEFAULT 0,
+  stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, handoff INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(host, session_id));
+CREATE TABLE memory(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,                  -- never reused
+  seq INTEGER NOT NULL UNIQUE,                           -- issued from meta.next_seq, never decreases
+  project_id TEXT NOT NULL, worktree_id TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('decision','checkpoint')),
+  topic_key TEXT,
+  title TEXT NOT NULL, body TEXT NOT NULL,
+  norm_text TEXT NOT NULL,                               -- after redaction, NFC and lowercase. For instr search
+  fts_text TEXT NOT NULL,                                -- token decomposition of the redacted text
+  trust TEXT NOT NULL CHECK(trust IN ('user','agent')),  -- user = entered through the CLI
+  state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','superseded','forgotten')),
+  forgotten_from TEXT CHECK(forgotten_from IN ('active','superseded')),
+  forget_root_id INTEGER,                                -- the row where forget started. NULL for limit eviction
+  revision INTEGER NOT NULL,                             -- previous + 1 within the same topic
+  chain_created_ms INTEGER NOT NULL,                     -- creation time of the first row of the chain
+  host TEXT NOT NULL, session_id TEXT, event_id TEXT, payload_sha TEXT,
+  branch TEXT, head_sha TEXT, evidence TEXT,             -- branch and head_sha are filled in by the daemon
+  occurred_ms INTEGER NOT NULL, verified_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+  expires_ms INTEGER NOT NULL, state_changed_ms INTEGER,
+  CHECK((kind='decision' AND topic_key IS NOT NULL AND worktree_id IS NULL)
+     OR (kind='checkpoint' AND topic_key IS NULL AND worktree_id IS NOT NULL)),
+  UNIQUE(project_id, event_id));
+CREATE UNIQUE INDEX one_active_decision ON memory(project_id, topic_key)
+  WHERE kind='decision' AND state='active';
+CREATE INDEX memory_live ON memory(project_id, state, expires_ms);
+CREATE TABLE memory_source(
+  memory_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+  source_id INTEGER NOT NULL,                            -- no foreign key: it remains even if the source is deleted
+  source_topic TEXT,                                     -- topic_key if the source is a decision
+  source_title TEXT NOT NULL,                            -- copy of the title at save time
+  -- When a checkpoint is written, the direct sources and the memory_source rows of the sources (sources of sources) are put in together. The cascade does not break even if an intermediate row is deleted
+  PRIMARY KEY(memory_id, source_id));
+CREATE TABLE tombstone(project_id TEXT NOT NULL,
+  key_type TEXT NOT NULL CHECK(key_type IN ('topic','event')), key TEXT NOT NULL,
+  at_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL,
+  PRIMARY KEY(project_id, key_type, key));
+CREATE TABLE metrics(at_ms INTEGER, host TEXT, session_id TEXT, point TEXT,
+  items INTEGER, chars INTEGER, est_tokens INTEGER, latency_ms INTEGER);
+CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT,  -- summarizer-runs.md
+  model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER);
+CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_rowid='id');
+-- memory_fts sync triggers (ai/ad/au). Turn on the FTS5 'secure-delete' option (persisted in the DB)
+```
+
+- The migration drops `session.start_head`, `session.start_status_hash` and `session.nudged` and adds the columns and `summary_log` of [summarizer-runs.md](summarizer-runs.md), after the backup of [daemon.md](daemon.md). Existing session rows get `summary_offset` NULL (set by an UPDATE after the column is added): the first hook that stores their transcript path sets the offset to the end of the file's last complete line (after the last LF), so history from before the upgrade is not summarized.
+- There are two memory kinds, decision and checkpoint. The 24-hour `event` kind is left out of the PoC.
+- `event_id` is a retransmission-prevention key, not a kind. Its form is `^[A-Za-z0-9._:-]{1,64}$`. If the same `event_id` with the same `payload_sha` (SHA-256 of the sanitized content) arrives again in the same project, the first result is returned; if the content differs, a conflict is returned. `payload_sha` is the SHA-256 of a JSON array of the stored (sanitized, then redacted) fields: a decision's topic, title, body and evidence; a checkpoint's goal, body and sorted unique `source_ids`. `expected_revision` is not included. A superseded or expired row answers a retransmission of its `event_id` with its own id and revision until it is physically deleted; after that the `event_id` is new.
+- `topic_key` normalization: NFC, lowercase, each run of whitespace, `_`, `-`, `.`, `/` becomes a single `-`, leading and trailing `-` removed, at most 64 characters, starting with a letter or digit. Anything else is rejected. Letters and digits are Unicode letters and digits, the 64-character limit counts characters, and the stored key is the redacted normal form.
+- `synchronous=NORMAL` can lose the last few commits on a power failure but does not corrupt the DB. This is accepted for a memory tool.
+
+## Lifetime rules
+
+1. The recall paths (search, id lookup, injection, delta, checkpoint source check) all go through one Rust function. The condition is `state='active' AND expires_ms > :now AND project_id = :bound_project`. `:now` is the value obtained by the clock rule in item 7. The time of every write (`occurred_ms`, `created_ms`, `verified_ms`, `state_changed_ms`) is also stamped with `:now`. Forgotten rows are seen only through management paths outside recall.
+2. Reads do not change memory. The injection record is left only in `metrics` and `session`.
+3. Decision write. It is done in one transaction, in the order below.
+   1. Find the active row (the head) of the same `(project_id, topic_key)`.
+   2. The retransmission check comes first: if an `event_id` tombstone exists or the row with that `event_id` is forgotten, return `forgotten`. If a row with the same `event_id` is live, finish with the retransmission rule of [Data model](#data-model) (same content: the first result; different: conflict). An expired head is treated as absent in the checks below (only the revision number continues). While a forward jump is pending, the rejection checks of steps 2 and 3 judge whether a `trust='user'` head or a tombstone (`until_ms`) is still live against `hw` instead of `:now`, so a jump cannot unlock them. Every other check, including the revision comparison and steps 5 and 7, uses `:now`, so a write after a real long gap starts a new chain instead of inheriting an expired head's dates. Until the jump is accepted, an agent write to a topic whose user-trust head or tombstone has really expired is still rejected; this is accepted, and `membaton prune` ends it at once by accepting the jump.
+   3. Rejection: if an agent writes and the head has `trust='user'`: "This decision was entered through the CLI; change it with the CLI.". If an agent writes and a topic tombstone is live: "forgotten topic". If `expected_revision` is given and differs from the head's revision (0 if there is no head): a conflict and the current revision. It is checked only when the request gives it.
+   4. UPDATE the head to `superseded`, then INSERT the new row. The new row gets `revision = head+1` (1 if there is no head) and a new `seq`.
+   5. `chain_created_ms`: inherited if the head is live (`expires_ms > :now`); if there is no head or it has already expired, it starts anew at now.
+   6. `branch` and `head_sha` are obtained by the daemon from the bound worktree as in the git rules of [scope-session.md](scope-session.md). git runs before the transaction is opened so that a slow git does not hold the write lock. They are not accepted as tool arguments.
+   (After git runs, 1-5 and 7-9 are done in one transaction.)
+   7. `verified_ms`: for the first row of a chain, `occurred_ms`. After that it changes to now only when written through the CLI, or when the HEAD obtained in step 6 and the head's `head_sha` both exist and differ from each other. Otherwise it inherits the head's value. An agent's `evidence` does not extend expiry.
+   8. Expiry: `min(verified_ms + retention.decision, chain_created_ms + 365 days)`. 365 days is a fixed absolute limit. A decision that must be kept beyond that is moved by a person to AGENTS.md or CLAUDE.md.
+   9. Limit: when the active decisions written by agents reach `limits.decisions_per_project` per project, a new-topic write by an agent is rejected. Decisions entered through the CLI do not count toward this limit.
+4. Checkpoint write
+   - Expiry: `occurred_ms + retention.checkpoint`. It is independent of the sources' expiry.
+   - `source_ids` accepts only live items of the same project, at most 50. Otherwise the write is rejected. The source's title and topic are copied into `memory_source`, and if the source is a checkpoint, that source's `memory_source` rows are copied too (transitive closure). Direct sources are inserted first, then the copies, all with `ON CONFLICT(memory_id, source_id) DO NOTHING`. So overlapping sources (one source is also a source of another) do not reject the write, a direct source keeps its current title, and other constraint failures still reject it. Even if a source row is deleted later, the copies and the cascade remain.
+   - `branch` and `head_sha` are obtained with git at write time, as for decisions.
+5. forget
+   - Target: an id or a topic. For a decision it is the whole chain (all rows of the same topic).
+   - A row that is already forgotten is skipped. In each row record `forgotten_from = previous state`, `state='forgotten'`, `forget_root_id = target row id` and `state_changed_ms`. It drops out of recall immediately.
+   - Cascade: since `memory_source` holds the transitive closure at write time, the checkpoints that have a row pointing to that decision (`source_topic`) or to that checkpoint or chain row (`source_id`) are found in one pass. They are not missed even if an intermediate row was forgotten, evicted or already deleted. Of the rows found, only the active ones become forgotten with the same `forget_root_id`. It is the same scope as purge. Supersede and expiry do not cascade.
+   - Tombstone: for a decision `('topic', topic_key)`; for a row that had an `event_id`, `('event', event_id)`. `until_ms = now + retention.grace`. If one already exists, only `until_ms` is extended. While a tombstone is live, retransmission of the same `event_id` and an agent's write to the same topic are rejected.
+   - An agent can forget only when every row of the chain has `trust='agent'`, and only live targets. For a topic target, `forget_root_id` is the chain row with the highest seq. Event tombstones cover the `event_id` of every row the forget marks, chain and cascade. The response also returns the ids and titles of the checkpoints forgotten by cascade.
+   - Restore by `forget_root_id` (CLI, within the grace period): puts the rows of that root back to the `forgotten_from` state and removes the tombstone. If, during the grace period, a person has written the same topic anew so that there would be two active rows, it does not restore and reports that fact. A limit eviction (root NULL) is not restored.
+6. Purge (for when a secret was stored by mistake; CLI only)
+   - Immediately physically deletes the same target as forget (the chain and the cascade followed to the end), regardless of state. This includes dependent checkpoints that are already forgotten or were evicted by the limit. It also deletes every `memory_source` row that points to a deleted row by `source_id` or `source_topic`. The tombstone is left as with forget. This is to prevent an agent that knows the secret from writing again with the same topic or `event_id`.
+   - Then FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` run. If another program has the DB open and it does not finish, it does not report success but reports "Data may remain in the DB files (.db, -wal). Close other programs that have the DB open and run `membaton prune`.".
+   - The guaranteed scope is MemBaton's live DB files (`.db`, `-wal`). The user is told that values remaining in host conversation records and `VACUUM INTO` backups cannot be erased.
+7. prune
+   - Clock: every time `:now` is obtained (read, write, prune), the wall clock `w` is compared with `high_water_ms` (`hw`). Every write time is stamped with `:now`.
+     - Normal (`|w - hw| ≤ 1 day`): `hw = max(hw, w)`, `:now = hw`. A small backward step does not revive expired items. If it was in a jump state, the state is cleared (a clock that was briefly wrong and came back).
+     - Forward jump (`w > hw + 1 day`): read and write with `:now = w`. So after being off for a long time, items that actually expired in the meantime are hidden at once, and newly written items get their proper lifetime. Only physical deletion is suspended until the jump is accepted. If it was a brief glitch, rows written meanwhile are stamped with a future time, so their lifetime is longer by that much and the displayed dates are wrong. Nothing is deleted, so this is accepted.
+     - Backward jump (`w < hw - 1 day`): read and write with `:now = hw`. Expired items do not revive.
+     - Jump state record: on first sight, record `jump_since_ms = w` and `jump_last_w_ms = w`. On each later call in the jump state, if `w - jump_last_w_ms > 1 day` or `w < jump_last_w_ms - 1 hour` (a new jump, or the machine was off or idle for more than a day), record `jump_since_ms = w` anew; then set `jump_last_w_ms = w`.
+     - Accept: if the jump state has not cleared and `w - jump_since_ms ≥ 1 hour`, accept with `hw = w` and hold physical deletion with `prune_hold_until_ms = w + 24 hours`. If the user runs `membaton prune`, it is accepted immediately (the hold is the same). A gap of more than a day while the jump is pending restarts the window, so acceptance then needs another hour of use; until then only physical deletion waits, because reads and writes follow the forward or backward rule above. If the machine is off for more than a day before every session, each session starts a new jump, so physical deletion keeps waiting (expired rows stay hidden but remain in the DB) until two sessions less than a day apart follow the 24-hour hold.
+     - Order on each call: the normal check, then the jump state record (including re-recording), then the update of `jump_last_w_ms`, then the accept check.
+     - If a wrong clock was accepted and later corrected, it is accepted again as a jump in the opposite direction. There is no physical deletion during the 24-hour hold. If a backward jump is accepted, the items that looked expired while the clock was wrongly ahead and the items that actually expired in that interval reappear together. They cannot be told apart, so this is accepted and written in the user documentation. If the wrong clock persists for more than 24 hours after acceptance, the two cannot be told apart, so that clock is followed.
+     - The monotonic clock is not used (whether sleep time is included differs by platform).
+     - "Latest" and "oldest" are decided by `seq`, not by time (checkpoint selection, delta, limit eviction).
+   - Physical deletion targets: rows for which `retention.grace` has passed since expiry or a state change. Nothing is deleted before `prune_hold_until_ms`. If any row was deleted, FTS5 `optimize` and `wal_checkpoint(TRUNCATE)`.
+   - Auxiliary tables: `metrics`, `summary_log` and `session` rows older than 30 days, `scope` rows with no references, `tombstone` rows whose `until_ms` has passed. No auxiliary row is deleted while a forward jump is pending or before `prune_hold_until_ms`.
+   - If the settings file is broken, prune stops ([settings.md](settings.md)).
+8. Checkpoint limit: limits and eviction count only live rows. When a worktree exceeds `limits.checkpoints_per_worktree`, that worktree's oldest checkpoint (smallest `seq`) is changed to forgotten (`forget_root_id` NULL). The latest handoff is not rejected.
+9. Changing a retention period in settings applies from new records on.

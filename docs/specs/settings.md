@@ -1,0 +1,41 @@
+# Settings
+
+The contract for `~/.membaton/settings.json`: its format, validation, environment overrides, the test-only variables and the keys with their defaults.
+
+- The location is the single file `~/.membaton/settings.json`. Only keys the user changed are stored. `membaton config set` writes atomically (temporary file, then replace), as indented JSON without a BOM.
+- Keys are stored nested by their dotted path (`{"retention": {"checkpoint": "30d"}}`); a top-level dotted key is read the same way. A UTF-8 BOM is allowed. When a key appears both nested and dotted, the later one in the file wins.
+- If the file is broken or a value is wrong, that key behaves as its default, but prune stops and doctor reports the error. This is to prevent memory from being deleted because the default retention period is shorter than the user's value. Counts are integers (at least 1 for `inject.session_start.max_tokens` and `limits.*`, at least 0 for the other counts, or within the range stated in the table), and a value outside them is an error, never clamped. An unknown key only warns.
+- Duration syntax: `^[1-9][0-9]{0,3}(h|d)$`, from 1 hour to 365 days. There is no `off`. Decisions have a 365-day absolute limit, so a longer value has no meaning.
+- Environment variables: the name is `MEMBATON_` plus the key in uppercase with `.` replaced by `__` (for example `MEMBATON_INJECT__PROMPT_DELTA__MAX_ITEMS`). In that process it takes precedence over the file. A key whose "Environment variable" column in the table below is "No" is read only from the file. The daemon started by `ensure` has the minimal environment ([daemon.md](daemon.md)), so an environment variable for a daemon-side key has an effect only when the user starts the daemon directly from a terminal with `membaton daemon run`. Environment booleans accept `true`, `false`, `1` and `0`.
+- Test-only environment variables (debug builds only; release builds ignore them):
+  - `MEMBATON_TEST_HOME`: the folder to use instead of `~/.membaton`. `--home` wins over it; both exist only in debug builds. The token, settings (including the port), DB and lock all go under it. Tests and spikes do not use the real `~/.membaton`.
+    - When this variable is set, `ensure` passes `--home <folder>` (a debug-build-only argument; a release build rejects it) on the daemon command line. This is so that, because of the minimal environment, a test daemon does not leak into the real folder.
+    - If the settings in that folder have no `daemon.port`, the daemon and `ensure` refuse to start. Otherwise it would use the per-user port, which can be the real daemon's.
+  - `MEMBATON_TEST_NO_REDACT=1`: turns redaction off.
+  - `MEMBATON_TEST_CLOCK_OFFSET_MS`: a value added to the wall clock.
+  - The daemon started by `ensure` has the minimal environment, so it does not receive `MEMBATON_TEST_NO_REDACT` or `MEMBATON_TEST_CLOCK_OFFSET_MS` (`MEMBATON_TEST_HOME` reaches it as `--home`). Tests that need them start the daemon directly with `membaton daemon run`.
+
+The "Yes" in the "Environment variable" column also has an effect only in the process that reads that key. `inject.*` is read by the daemon, so it has an effect only when the daemon is started directly.
+
+| Key | Default | Environment variable |
+| --- | --- | --- |
+| `retention.checkpoint` / `.decision` / `.grace` | `30d` / `90d` / `7d` | No |
+| `inject.session_start.max_tokens` | 1200 | Yes |
+| `inject.session_start.decisions` | 15 | Yes |
+| `inject.session_start.other_worktrees` | 3 | Yes |
+| `inject.prompt_delta.max_items` | 3 | Yes |
+| `inject.stale.reverify_after` / `.promote_before_expiry` | `60d` / `14d` | Yes |
+| `limits.decisions_per_project` | 200 (agent decisions only) | No |
+| `limits.checkpoints_per_worktree` | 300 | No |
+| `daemon.port` | the per-user port until setup stores one ([network-auth.md](network-auth.md)) | No |
+| `git.path` | none (looked up in the registry) | No |
+| `metrics.enabled` | true | Yes |
+| `summarizer.backend` | `none` (or `codex`, `claude`, `anthropic`, `openai`) | No |
+| `summarizer.model` | by backend: `gpt-6-luna` (codex), `haiku` (claude), `claude-haiku-5-5` (anthropic), `gpt-6-luna` (openai) | No |
+| `summarizer.effort` | `low` (or `none`) | No |
+| `summarizer.idle_minutes` | 5 (1-1440) | No |
+| `summarizer.daily_calls` | 200 (0 stops all runs) | No |
+| `summarizer.timeout_seconds` | 120 (10-600) | No |
+| `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
+
+The `summarizer.*` keys are described in [summarizer-backends.md](summarizer-backends.md) (`backend`, `model`, `effort`, `codex_path`, `claude_path`) and [summarizer-runs.md](summarizer-runs.md) (`idle_minutes`, `daily_calls`, `timeout_seconds`).

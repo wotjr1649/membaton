@@ -1,0 +1,30 @@
+# Scope and Session Binding
+
+The contract for how a project and worktree scope is derived from a path, how a hook registers a session, and how an MCP call is bound to exactly one session.
+
+## Work scope
+
+1. Obtain the worktree and the repository with `git -c core.fsmonitor=false -c core.hooksPath=NUL --no-optional-locks -C <path> rev-parse --path-format=absolute --show-toplevel --git-common-dir`. git runs from the fixed path of [daemon.md](daemon.md) with `CREATE_NO_WINDOW`. Only host-supplied values are used as the path (the hook's `cwd` for Codex, `CLAUDE_PROJECT_DIR` of the hook for Claude). That git follows the repository's own configuration (filters etc.) is treated as the same trust level as the host itself using git in that repository.
+2. Normalize the path with `dunce`, change the separator to `/` and the drive letter to uppercase, then apply NFC and case folding, and use the first 16 bytes of SHA-256 as the ID.
+   - `project_id`: based on `--git-common-dir`
+   - `worktree_id`: based on `--show-toplevel`
+3. If it is not a Git repository, look for a `.membaton` marker in a parent. No scope is created in the home folder or at a drive root; a Git worktree there gets none either. In a non-Git scope, `worktree_id` comes from the marker's folder and `project_id` from its `.membaton` path.
+4. Cache the computed result per path string; only found scopes are cached. A git failure (time limit, `safe.directory`) falls back to the marker lookup. Moving a repository changes `project_id`; reconnecting old memory is out of scope.
+5. A non-Git scope (`.membaton` marker) has `branch = "(none)"` and `head_sha = NULL`. Decisions in this scope are reverified only through the CLI.
+6. branch and HEAD are obtained with `git rev-parse HEAD` and `git symbolic-ref --short -q HEAD` with a 2-second limit on each git call. A failing `symbolic-ref` means a detached HEAD. On failure (timeout, empty repository, `safe.directory` error), or when HEAD is not a full hexadecimal sha, set `branch = "(unknown)"` and `head_sha = NULL` and continue. A detached HEAD is `(detached@sha7)`. A branch over 100 characters is cut to 100 before redaction. If both `head_sha` are NULL they count as the same HEAD; if only one is NULL it is treated as unknown and does not count as reverification.
+
+## Session binding
+
+- Only hooks register a session. session-start registers it, and the prompt hook also registers a session it does not know. `project_id` is decided at registration and does not change afterward.
+  - Claude: the project anchor is the hook process environment variable `CLAUDE_PROJECT_DIR` (docs: the project root where the session started, passed to hooks). The `cwd` in standard input follows the model's `cd`, so it is not used to decide the project. `CLAUDE_PROJECT_DIR` stays the start root after the model's `cd` and after `/clear` (confirmed). If the environment variable is absent, the session is not registered and this is logged in `hook.log`.
+  - Codex: the project anchor is the `cwd` in standard input. The model's shell commands do not move it, because each runs in its own process (observed with the unelevated Windows sandbox).
+  - If a later hook's `cwd` is another worktree of the same project, only the session's `worktree_id` changes (EnterWorktree etc.). If it is another project or a path for which no scope can be created, it is ignored and logged. Even if the model enters another repository with `cd`, that project's memory is not injected.
+  - A `session_id` is 1 to 256 bytes without control characters. A new session takes the worktree of its `cwd` when the project matches, otherwise the anchor's; `host_pid` and `host_ctime` are refreshed on every hook.
+  - The session row holds the summary state ([summarizer-runs.md](summarizer-runs.md)) and the host process's (pid, creation time): for Claude the parent process, for Codex the hook's nearest ancestor whose image name starts with `codex` (used only by [summarizer-runs.md](summarizer-runs.md)). The current branch and HEAD are obtained with git when needed.
+- The scope of an MCP tool call is bound to exactly one session. Arguments supplied by the model never decide the scope. If the `X-MemBaton-Host-Process` header is present the Claude rule applies; if it is absent and `_meta.sessionId` is present, the Codex rule applies; if neither is present, the call is rejected.
+  - Claude: find, among the (pid, creation time) pairs in the header, the one equal to the Claude process the hook registered. The daemon checks that this process is still alive and that its creation time is the same (to prevent pid reuse). If several sessions are registered for one Claude process (`/clear` starts a new session in the same process, confirmed), it uses the session with the largest last hook sequence number (`session.hook_seq`, issued from `meta.next_seq`). It is not decided by a wall-clock column. If no session matches, the error is `session_not_registered`. So even if several Claude sessions are open in the same project, each session's worktree and writes do not mix. A malformed process-key header, or one with more than 8 pairs, is `session_not_registered`. Pairs are tried nearest ancestor first.
+  - Codex: find the session row by the `_meta.sessionId` of the model-initiated `tools/call`. It is the same value as the `session_id` in hook input (confirmed). If the value is missing or the session is not registered, return the error `session_not_registered`.
+- Moving a session to another project with `/cd` is not supported. The session scope stays at the first project. Memory of another project is not injected.
+- Every id lookup and `source_ids` is filtered once more by the bound `project_id`. An id from another project gets the same response as "not found".
+- Write targets: a checkpoint goes to the bound worktree, a decision to the bound project.
+- The cursor (`cursor_seq`) and the summary state change only through the hook path and the daemon's summarizer. They cannot be changed through MCP tools. Registration and every session-start injection move the cursor to the current maximum seq, never back.
