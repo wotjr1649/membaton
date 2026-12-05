@@ -26,4 +26,4 @@ Rust tool that lets Claude Code and Codex share project work memory through one 
 
 ## Repository
 
-- Write all repository content in English, except Korean test, search and redaction data. `docs/shared-chat/` is a verbatim ChatGPT conversation archive checked byte for byte by `python scripts/verify_archive.py`; do not edit or reformat it.
+- Write all repository content in English, except Korean test, search and redaction data. `docs/shared-chat/` is a local-only, git-ignored verbatim ChatGPT conversation archive checked byte for byte by `python scripts/verify_archive.py`; do not edit or reformat it.
