@@ -1,5 +1,5 @@
 //! The daemon (spec sections 1 and 2): home, single-instance lock, port, and the HTTP server
-//! with `/health`, `/admin/shutdown` and stateless MCP on `/mcp`.
+//! with `/health`, `/admin/shutdown`, `/admin/summarizer/test`, the hooks and stateless MCP on `/mcp`.
 
 use crate::core::Core;
 use crate::hook::{self, HookRequest};
@@ -258,6 +258,7 @@ async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: 
         .route("/hook/prompt", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "prompt", b)))
         .route("/hook/stop", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "stop", b)))
         .route("/hook/ack", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "ack", b)))
+        .route("/admin/summarizer/test", post(summarizer_test))
         .layer(DefaultBodyLimit::max(hook::MAX_BODY))
         .route_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -346,6 +347,16 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
     .await
     {
         Ok(resp) => Json(resp).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// `/admin/summarizer/test` (section 16), master token only like every `/admin` path.
+async fn summarizer_test(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let core = app.core.clone();
+    match tokio::task::spawn_blocking(move || summarizer::setup::admin_test(&core, &body)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => bad_request(e),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }

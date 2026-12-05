@@ -1,6 +1,6 @@
 //! Summarizer backends (spec section 16 "Backends") and the keys of `~/.membaton/.env`.
 //! A backend makes one call and reports how it ended; the scheduler owns every state change, so the
-//! `codex`, `claude` and API backends (M3s-c) plug in through `select` without touching it.
+//! `codex` (`codex::prepare`), `claude` and API backends (M3s-c) plug in without touching it.
 
 use serde_json::Value;
 use std::path::Path;
@@ -56,20 +56,26 @@ pub trait Backend: Send + Sync {
     fn call(&self, req: &Request) -> Reply;
 }
 
-/// The backend `summarizer.backend` names; None for `none` (no runs).
+/// The backend `summarizer.backend` names, for the backends that need no daemon state; None for `none`
+/// (no runs). `codex` is prepared from the daemon's state by `codex::prepare`.
 pub fn select(name: &str) -> Option<Arc<dyn Backend>> {
     match name {
         "none" => None,
-        // M3s-c builds codex, claude, anthropic and openai; until then each is a setup error
-        _ => Some(Arc::new(NotBuilt)),
+        // M3s-c2 and M3s-c3 build claude, anthropic and openai; until then each is a setup error
+        _ => Some(unreached(Failure::Setup(NOT_BUILT))),
     }
 }
 
-struct NotBuilt;
+/// A backend that fails before reaching anything (no process started, no request sent).
+pub fn unreached(f: Failure) -> Arc<dyn Backend> {
+    Arc::new(Unreached(f))
+}
 
-impl Backend for NotBuilt {
+struct Unreached(Failure);
+
+impl Backend for Unreached {
     fn call(&self, _: &Request) -> Reply {
-        Reply { result: Err(Failure::Setup(NOT_BUILT)), reached: false }
+        Reply { result: Err(self.0.clone()), reached: false }
     }
 }
 

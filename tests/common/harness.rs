@@ -26,6 +26,7 @@ pub struct Env {
     pub dir: TempDir,
     pub port: u16,
     child: Child,
+    vars: Vec<(String, std::ffi::OsString)>,
 }
 
 impl Env {
@@ -35,14 +36,20 @@ impl Env {
 
     /// `settings` is merged under the `daemon.port` the harness chooses.
     pub fn start_with(settings: Value) -> Env {
+        Env::start_env(settings, &[])
+    }
+
+    /// `start_with`, with these variables set in the daemon's environment.
+    pub fn start_env(settings: Value, vars: &[(&str, &std::ffi::OsStr)]) -> Env {
         let dir = TempDir::new("m2b");
         std::fs::write(dir.path().join("token"), format!("{TOKEN}\r\n")).unwrap();
         let port = free_port();
         let mut s = settings;
         s["daemon"] = json!({"port": port});
         std::fs::write(dir.path().join("settings.json"), s.to_string()).unwrap();
-        let child = spawn_daemon(dir.path());
-        let mut env = Env { dir, port, child };
+        let vars: Vec<_> = vars.iter().map(|(k, v)| (k.to_string(), v.to_os_string())).collect();
+        let child = spawn_daemon(dir.path(), &vars);
+        let mut env = Env { dir, port, child, vars };
         env.wait_health().unwrap();
         env
     }
@@ -76,7 +83,7 @@ impl Env {
     pub fn restart(&mut self) -> Result<Duration, String> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.child = spawn_daemon(self.dir.path());
+        self.child = spawn_daemon(self.dir.path(), &self.vars);
         self.wait_health()
     }
 
@@ -178,10 +185,11 @@ fn parse_call(r: &client::Response) -> (bool, String) {
     (v["result"]["isError"].as_bool().unwrap_or(false), text)
 }
 
-fn spawn_daemon(home: &Path) -> Child {
+fn spawn_daemon(home: &Path, vars: &[(String, std::ffi::OsString)]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_membaton"))
         .args(["daemon", "run"])
         .env(daemon::TEST_HOME_VAR, home)
+        .envs(vars.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
