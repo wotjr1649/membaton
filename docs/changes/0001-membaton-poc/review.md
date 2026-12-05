@@ -42,7 +42,7 @@
 
 ## Unverified
 
-- Claude summarizer runs rewrite the user's `~/.claude.json` (S1b): concurrent writes with the user's Claude sessions can lose one side's update. Whether `CLAUDE_CONFIG_DIR` keeps a token run out of the user's Claude home is not yet observed; M3s-c2 waits for that and the spec revision that follows.
+- Claude summarizer runs rewrite the user's `~/.claude.json` (S1b): concurrent writes with the user's Claude sessions can lose one side's update. `CLAUDE_CONFIG_DIR` set to a MemBaton folder kept a token run out of the user's Claude home (S1b rerun); revision 17 is to adopt it. Also open for revision 17: how an answer that does not fit (refusal, truncation, `incomplete`, no `structured_output`) is handled without repeated paid calls.
 - Codex app-server: the M3s-c1 real run met the real `tokenUsage` shape and an accepted `instructionSources` list; the value of a refused login (`unauthorized`) was not observed.
 - Whether a failed Codex turn (usage limit, network error) writes `task_complete` or `turn_aborted`; if not, it stays open until its host exits.
 - Revision 12 contract points that S1 checks before M3s: app-server method and field names, `-c features.hooks=false` reaching the thread, accepted efforts, whether `initialize` needs an experimental flag, the tools a thread offers (S1a); `claude -p` loading no instruction file with the given flags, running with `PATH` holding only System32, and which host-home files a run changes (S1a, S1b); transcript record shapes, Stop after a usage limit or an interrupt, compacted and resumed transcripts (S1c); the `anthropic-version` value, `output_config.effort` for the model, and whether either API answers 400 for content (S1d).
