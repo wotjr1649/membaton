@@ -200,7 +200,7 @@ pub fn toml_basic(s: &str) -> String {
 /// The app-server arguments after the executable.
 pub fn args(catalog: &Path) -> Vec<String> {
     let catalog = format!("model_catalog_json={}", toml_basic(&catalog.to_string_lossy()));
-    ["app-server", "-c", "features.hooks=false", "-c", "cli_auth_credentials_store=\"file\"", "-c", &catalog].map(String::from).to_vec()
+    ["app-server", "-c", "features.hooks=false", "-c", "features.plugins=false", "-c", "cli_auth_credentials_store=\"file\"", "-c", &catalog].map(String::from).to_vec()
 }
 
 /// Writes `{"models": [<entry>]}` from the `model` entry of `cache`, with `apply_patch_tool_type` null so Codex
