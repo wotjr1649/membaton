@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Specification
 
-- Status: revision 14 PASS (audit cycles 14 and 15, 2026-12-05: U31, S1a and S1c findings), on revision 13 PASS (audit cycle 13, 2026-12-05: U29 summarizer details, U30 Codex summarizer home and catalog), on revision 12 (cycle 12): U26 (no merge-base check), U27 and U28 (summarizer and no Stop nudge, section 16). What it does not change stays as revision 11 PASS. Audit state: [review.md](review.md).
+- Status: revision 15 PASS (audit cycle 16, 2026-12-05: start offset of a new session row, SessionStart `fork`); revision 14 PASS (audit cycles 14 and 15, 2026-12-05: U31, S1a and S1c findings), on revision 13 PASS (audit cycle 13, 2026-12-05: U29 summarizer details, U30 Codex summarizer home and catalog), on revision 12 (cycle 12): U26 (no merge-base check), U27 and U28 (summarizer and no Stop nudge, section 16). What it does not change stays as revision 11 PASS. Audit state: [review.md](review.md).
 - "M0", "M0b" and "M0c" with a question ID mark host behavior confirmed by the host checks recorded in [evidence.md](evidence.md). If a host update changes such behavior, fix the section before implementing.
 
 ## 1. Process structure
@@ -93,7 +93,7 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
 
 | Event | args | timeout |
 | --- | --- | --- |
-| SessionStart(`startup|resume|clear|compact`) | `["hook","claude","session-start"]` | 10 s |
+| SessionStart(`startup|resume|clear|compact|fork`) | `["hook","claude","session-start"]` | 10 s |
 | UserPromptSubmit | `["hook","claude","prompt"]` | 5 s |
 | Stop | `["hook","claude","stop"]` | 5 s |
 | StopFailure | `["hook","claude","stop"]` | 5 s |
@@ -164,7 +164,7 @@ CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
   started_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL,
   cursor_seq INTEGER NOT NULL, served_seq INTEGER NOT NULL DEFAULT 0,   -- largest seq served last
   hook_seq INTEGER NOT NULL,
-  transcript_path TEXT, summary_offset INTEGER DEFAULT 0,  -- section 16; NULL: section 5 migration
+  transcript_path TEXT, summary_offset INTEGER DEFAULT 0,  -- section 16; NULL until a hook stores the first path of a row not started by a startup or clear session-start, or after the section 5 migration
   pending_ms INTEGER, retry_ms INTEGER, fails INTEGER NOT NULL DEFAULT 0,
   stop_seq INTEGER NOT NULL DEFAULT 0, turn_open INTEGER NOT NULL DEFAULT 0,
   stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, handoff INTEGER NOT NULL DEFAULT 0,
@@ -475,7 +475,7 @@ A separate model writes checkpoints from the session transcript (U27-U30). It ru
 
 ### Session state
 
-- Every hook stores the `transcript_path` of its input in the session row when present; a path different from the stored one resets `summary_offset` to 0 (when `summary_offset` is NULL, the migration rule of section 5 applies instead). `transcript_path` must be an absolute path to a regular file and is used as the host gave it.
+- Every hook stores the `transcript_path` of its input in the session row when present. A row registered by a session-start whose `source` is `startup` or `clear` (a new conversation) starts with `summary_offset` 0, kept when a later hook stores its first path, since the host may create the file after that hook. A row registered by any other hook or source starts with `summary_offset` NULL, so the first hook that stores its path sets the offset to the end of the file's last complete line (after the last LF; 0 for an empty file), as in the section 5 migration. A path different from a stored one sets the offset to 0 when the hook is a session-start with `source` `startup` or `clear`, and otherwise to the end of the file's last complete line. So a session first seen on a resume, fork or compaction, or mid-session (one started before MemBaton, or whose row was pruned), summarizes only content written from then on, not its earlier history. `transcript_path` must be an absolute path to a regular file and is used as the host gave it. A new session whose session-start did not reach the daemon is registered by its prompt hook and summarized only from the hook that first stores its path, so its first turn may be left out.
 - A prompt hook sets `turn_open = 1`. Stop sets `turn_open = 0`, sets `stop_seq` to its `hook_seq`, and sets `pending_ms` to the current time unless already set (the transcript may lag behind the hook, so Stop does not compare its length; a run with no new content makes no call). Claude's `StopFailure` (a turn ended by an API error, such as a usage limit) and Codex's `Interrupt` (the user interrupted a turn) are handled as Stop. While `summarizer.backend` is `none`, Stop sets no pending and stores the end of the transcript's last complete line (after the last LF) as `summary_offset`. The scheduler then starts no run and, at each check, clears `pending_ms` of pending sessions and moves their `summary_offset` the same way. Stop prints nothing and runs no git in the hook's path; MemBaton never blocks Stop.
 - A session whose turn is open (`turn_open = 1`) and whose transcript has content past `summary_offset` is handled as if a Stop had arrived, with a new sequence number from `meta.next_seq` as its `stop_seq`, when it has had no hook and no transcript growth for `summarizer.idle_minutes` and either:
   - its last turn record marks a turn end, or
