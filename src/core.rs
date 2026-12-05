@@ -114,7 +114,7 @@ impl Core {
         })?;
         let log = reg.ignored_cwd.as_ref().map(|c| format!("cwd ignored (another project or no scope): {c}"));
         let ses = &reg.session;
-        summarizer::on_hook(self, ses, r, w)?;
+        summarizer::on_hook(self, ses, reg.new, r, w)?;
         let mut notice = None;
         let (output, seq) = match r.event.as_str() {
             "session-start" => {
