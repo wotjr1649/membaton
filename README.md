@@ -1,19 +1,23 @@
 # MemBaton
 
-MemBaton is a planned Rust tool that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid.
+MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid. It grew out of a ChatGPT conversation and is a proof of concept.
 
-The repository holds the design records for the proof of concept that grew out of the ChatGPT conversation that started the project. Implementation has not started.
+Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, hooks and header helpers, and the checkpoint summarizer with the `codex`, `claude`, `anthropic` and `openai` backends. Not built yet: host setup (`setup`, `doctor`, autostart), forget and purge, and real-use measurement.
 
-- [MemBaton PoC design records: intent, spec, plan, evidence, review](docs/changes/0001-membaton-poc/)
+- [Contracts](docs/specs/): [overview](docs/specs/overview.md), [decisions](docs/specs/decisions.md) and one file per topic
+- [Change records](docs/changes/): one directory per change ID; each `status.md` says where it stands
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `docs/changes/` | Design records per change. Implementation follows the spec revision whose audit is PASS |
-| `spikes/` | Host behaviour probes outside the product crate; after M0b only re-runnable host checks remain |
-| `scripts/` | Verification script for the local-only conversation archive |
-| `Cargo.toml`, `src/`, `tests/`, `eval/` | The single Rust crate (from M1; `eval/` from M5) |
+| `docs/specs/` | Lasting contracts, one fact in one place |
+| `docs/changes/` | Intent, spec, plan and status per change ID |
+| `spikes/` | Host behaviour probes and re-runnable host checks, outside the product crate |
+| `scripts/` | The archive verifier and the runner for the breakaway tests |
+| `Cargo.toml`, `src/`, `tests/`, `examples/` | The single Rust crate |
+
+Build and test with `cargo build` and `cargo test`; [AGENTS.md](AGENTS.md) lists the ignored tests and when to run them.
 
 Agent instructions live in [AGENTS.md](AGENTS.md) only. Codex reads it, and Claude Code reads it when no `CLAUDE.md` or `CLAUDE.local.md` exists, so the repository has no `CLAUDE.md`.
 
