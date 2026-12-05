@@ -1,3 +1,5 @@
 /target/
 # Local-only ChatGPT archive; verified by scripts/verify_archive.py, never published.
 /docs/shared-chat/
+# Private working records (evidence, audit history); never published.
+/artifacts/
