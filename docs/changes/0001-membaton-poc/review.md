@@ -42,6 +42,7 @@
 
 ## Unverified
 
+- U32 adversarial review (two reviewers, 2026-12-05), to settle in revisions 17-18: a setup error stops all runs and an exhausted backend has no re-use time; Anthropic's credit exhaustion is HTTP 400 and would take the input-fault path; exhaustion must be classified by error code or structured value, not text alone; one model and effort cannot serve a mixed list; an invalid list would fall back to `none` and skip content; cross-vendor fallback needs consent and a notice; the claude stored-login path has no observed success (this PC's login expired). The budget, the Codex pre-read and the setup wizard were dropped (U33).
 - Claude summarizer runs rewrite the user's `~/.claude.json` (S1b): concurrent writes with the user's Claude sessions can lose one side's update. `CLAUDE_CONFIG_DIR` set to a MemBaton folder kept a token run out of the user's Claude home (S1b rerun); revision 17 is to adopt it. Also open for revision 17: how an answer that does not fit (refusal, truncation, `incomplete`, no `structured_output`) is handled without repeated paid calls.
 - Codex app-server: the M3s-c1 real run met the real `tokenUsage` shape and an accepted `instructionSources` list; the value of a refused login (`unauthorized`) was not observed.
 - Whether a failed Codex turn (usage limit, network error) writes `task_complete` or `turn_aborted`; if not, it stays open until its host exits.
