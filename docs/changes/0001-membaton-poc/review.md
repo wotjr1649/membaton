@@ -1,7 +1,7 @@
 # 0001 MemBaton PoC: Review
 
-- Verdict: revision 11 PASS (cycle 9, 2026-12-04). M1, M2 (M2a-M2c) and M3 are built; M4 is next.
-- History: cycles 1-3 (revisions 1-6, Korean) are in commit `04625f3b2891`; cycle 4 (revision 8, HOLD) is in commit `57dfa85`; `git show <commit>:docs/changes/0001-membaton-poc/review.md` gives those cycles' findings. Cycles 5-9 are summarized below only; their briefs and per-finding tables were deleted under U10 before any commit.
+- Verdict: revision 12 PASS (cycle 12, 2026-12-05): U26 (no merge-base check), U27 and U28 (summarizer, no Stop nudge, spec section 16). M1, M2 (M2a-M2c) and M3 were built on revision 11; S1 and M3s come next.
+- History: cycles 1-3 (revisions 1-6, Korean) are in commit `04625f3b2891`; cycle 4 (revision 8, HOLD) is in commit `57dfa85`; `git show <commit>:docs/changes/0001-membaton-poc/review.md` gives those cycles' findings. Cycles 5-12 are summarized below only; their briefs and per-finding tables were deleted under U10 before any commit.
 
 ## How revisions 9 to 11 got here
 
@@ -18,6 +18,10 @@
 - After M3 the user decided U25 on the C8-C10 findings: hook git without the connection and fewer calls, the Stop nudge kept, the Codex copy waiting for the token, and the 10-second upper bound in the copy's timing tests (evidence.md C11).
 - M2c was built on revision 11: its build brief passed in one audit cycle (pass 1 REVISE on an untested ancestor walk, an inherited hook pipe and leaked test daemons); a code review asked for one fix (the client trusted response sizes from an unproven peer), made together with three minor ones.
 
+- Cycle 10 (revision 12 draft: U26-U28): pass 1 REVISE (seven major: Codex built-in tools left on, the user's `AGENTS.md` making every Codex run a setup error, a Stop during a run lost, the branch read at write time, no settings reload, an unliftable setup-error stop, a long turn counted as idle; plus ten minor); pass 2 HOLD (one major: Claude's `StopFailure` never marked a turn pending and blocked the handoff trigger).
+- Cycle 11: pass 1 REVISE (three major: one session's HTTP 400 stopping all runs, the offset sticking in the 8 MB window, a 30-day backlog summarized when a backend is first set); pass 2 HOLD (one major: a session whose input gets 400 never moved its offset).
+- Cycle 12: pass 1 REVISE (one major: Codex keeps its patch tool for `gpt-6-luna` whatever the features, now an input fault checked with the fixed sample; plus seven minor); pass 2 two minor, applied and their diff checked, so PASS under U15.
+
 ## Open risks
 
 - Codex cold start: with the 8-second helper wait (U17), a first Codex session lacks MemBaton tools if the daemon starts in more than about 4 seconds or the helper's wait runs out (spec section 1). M4 measures the real start time; over 3 seconds reopens U17. In C8 the copy ran before the session-start hook created the token and returned `Bearer invalid` at once (it waits for the daemon, not the token); Codex still offered the tools later in that turn. The Codex TUI did the same (C9): its first two `initialize` attempts found no daemon and the third connected. Under U25 the copy also waits for the token within its 8 seconds (C11), a reading for the next revision.
@@ -25,9 +29,12 @@
 - Host updates can change a confirmed host contract (helper shell, ancestor-process binding, `CLAUDE_PROJECT_DIR`, hook order, proxy handling). Rerun `spikes/host-check/` after Claude Code or Codex updates.
 - Clock rule: in the first hour after a real long gap, some agent writes are rejected until `membaton prune`; a machine off for more than a day before every session defers physical deletion (spec section 6).
 - M2b, M2c and M3 readings, marked `reading:` in the code, await the next spec revision. M3's and U25's: MCP writes and hooks read git outside the connection mutex, MCP writes one read per worktree; each git costs mostly process creation, 0.07-0.6 seconds in an optimized build and more in the debug build (C10), and a new session-start now runs four, Stop two (C11); the Codex copy waits for a missing token within its 8 seconds. M2c's include the session-start JSON that carries the proxy notice with an injection, and `Bearer invalid` from the Codex copy when no daemon answers after its wait. Among them: section 9 lists a `scope` argument for `memory_recall` but says no tool accepts a scope (built as a filter inside the bound project); the 500-token budget counts server instructions and tool descriptions, not parameter descriptions (about 350 estimated tokens more); a Stop after a move to another worktree compares that worktree with the session's start values.
+- Summarizer (revision 12): the details intent lists as proposed on top of U28 (compaction and size triggers, the 600-character minimum, one run at a time, 200 calls a day, the retry steps, one notice a day) await the user's confirmation before M3s. Codex offers its patch tool to the default Codex model; only the declined approval and the read-only sandbox stop it, and content that draws it ends as `rejected` (S1a counts how often). With the user's own Codex home, `~/.codex/AGENTS.md` goes into every codex call unless S1a finds a setting that leaves it out.
 - Redaction: random tokens shorter than 40-44 characters are only partly masked (spec section 12).
 
 ## Unverified
+
+- Revision 12 contract points that S1 checks before M3s: app-server method and field names, `-c features.hooks=false` reaching the thread, accepted efforts, whether `initialize` needs an experimental flag, the tools a thread offers (S1a); `claude -p` loading no instruction file with the given flags, running with `PATH` holding only System32, and which host-home files a run changes (S1a, S1b); transcript record shapes, Stop after a usage limit or an interrupt, compacted and resumed transcripts (S1c); the `anthropic-version` value, `output_config.effort` for the model, and whether either API answers 400 for content (S1d).
 
 - Codex cold start: 3 of 3 `codex exec` runs with a 1-second server delay, and one TUI run with the real daemon (C9, an administrator terminal) had the tool in the first turn; the real daemon's start time is unmeasured (M4).
 - A non-zero exit of the copy left the tools unavailable with no MCP request at the proxy (C8). From Codex source only, not run: an entry without `http_headers_helper_env_vars` runs the helper through `%COMSPEC%` (an entry with `[]` runs it directly without proxy variables, which only doctor's check of the four variables catches).

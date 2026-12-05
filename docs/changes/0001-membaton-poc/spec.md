@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Specification
 
-- Status: revision 11 PASS (audit cycle 9). M2b and M2c may start. Audit state: [review.md](review.md).
+- Status: revision 12 PASS (audit cycle 12, 2026-12-05): U26 (no merge-base check), U27 and U28 (summarizer and no Stop nudge, section 16). What it does not change stays as revision 11 PASS. Audit state: [review.md](review.md).
 - "M0", "M0b" and "M0c" with a question ID mark host behavior confirmed by the host checks recorded in [evidence.md](evidence.md). If a host update changes such behavior, fix the section before implementing.
 
 ## 1. Process structure
@@ -10,11 +10,13 @@ Claude Code ─ plugin MCP (Streamable HTTP) ─┐
 Codex ─────── MCP (Streamable HTTP) ────────┼──▶ membaton.exe daemon (127.0.0.1:<port>) ──▶ ~/.membaton/membaton.db
 command hooks of both hosts ────────────────┘       Tokio + axum + rmcp           SQLite WAL + FTS5
   membaton.exe hook <claude|codex> <session-start|prompt|stop>  (short-lived, ensures the daemon, calls /hook/*)
+daemon summarizer (background, section 16) ──▶ codex app-server | claude -p | curl.exe to the Anthropic or OpenAI API
 ```
 
 - There is one resident process, the daemon. More sessions do not add resident processes. Hooks and the header helper run briefly and exit.
 - Only the daemon writes to the DB. A single writer handles writes in short transactions.
 - Coding continues when the daemon is down. A hook passes the failure through (exit code 0), and the next hook starts the daemon again.
+- The summarizer (section 16) runs in the daemon in the background, never in a hook's or MCP request's path.
 
 ### Daemon lifetime
 
@@ -29,7 +31,7 @@ command hooks of both hosts ────────────────┘ 
 | Shutdown | `membaton daemon stop`. No idle shutdown |
 | Upgrade | Stop the daemon → rename the existing exe to `.old` → copy the new exe → `membaton setup codex --print` refreshes the helper copy in `~/.membaton/bin` → `ensure` |
 | Schema | Forward-only migrations on `meta.schema_version`. One backup by `VACUUM INTO` is made before a migration |
-| Process environment | `ensure` starts the daemon with a minimal environment. The user folders (`USERPROFILE`, `LOCALAPPDATA`, `APPDATA`, `TEMP`) are obtained through the Known Folder API, not from the host environment, and put in; `SystemRoot` and `windir` are obtained with `GetWindowsDirectoryW`; `PATH` holds only `%SystemRoot%\System32`. Hooks, the header helper and the CLI also locate `~/.membaton` through Known Folders. The git path is `cmd\git.exe` under `HKLM\SOFTWARE\GitForWindows\InstallPath`, otherwise the setting `git.path` (file only). This is so that one project's environment cannot change another project's git execution or data location |
+| Process environment | `ensure` starts the daemon with a minimal environment. The user folders (`USERPROFILE`, `LOCALAPPDATA`, `APPDATA`, `TEMP`) are obtained through the Known Folder API, not from the host environment, and put in; `SystemRoot` and `windir` are obtained with `GetWindowsDirectoryW`; `PATH` holds only `%SystemRoot%\System32`. Hooks, the header helper and the CLI also locate `~/.membaton` through Known Folders. The git path is `cmd\git.exe` under `HKLM\SOFTWARE\GitForWindows\InstallPath`, otherwise the setting `git.path` (file only). This is so that one project's environment cannot change another project's git execution or data location. Summarizer child processes (section 16) get the same minimal environment, plus `CLAUDE_CODE_OAUTH_TOKEN` from `.env` for the `claude` backend |
 
 - shortcut: The executable is a single console-subsystem binary. A console window may flash briefly at logon through HKCU Run. If that is a nuisance, add a separate windowless executable.
 - Management CLI commands (except `daemon`, `setup`, `uninstall`, `doctor`) work through the daemon API after `ensure`. If there is no daemon, `doctor` opens the DB read-only and runs only `integrity_check`.
@@ -67,10 +69,10 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
 
 ### Common to hook processes
 
-1. Read `session_id`, `cwd`, `source` and `stop_hook_active` from the standard input JSON (at most 1 MB). The host fills these in, but Claude's `cwd` follows the model if it runs `cd` in Bash (docs). So scope is fixed at session registration, as in section 4.
+1. Read `session_id`, `cwd`, `source` and `transcript_path` from the standard input JSON (at most 1 MB). The host fills these in, but Claude's `cwd` follows the model if it runs `cd` in Bash (docs). So scope is fixed at session registration, as in section 4.
 2. `ensure` (section 1).
 3. POST to the daemon's `/hook/<event>` and write the result to standard output. If prompt or stop does not finish within 1.5 seconds in total, it ends with no output. After it finishes writing standard output, prompt reports the last `seq` shown through `/hook/ack` (cursor, section 8).
-4. A failure does not block the host. It ends with exit code 0 and logs to `~/.membaton/logs/hook.log`. The only output exceptions are the start-failure notice of section 1 and the proxy notice of section 2.
+4. A failure does not block the host. It ends with exit code 0 and logs to `~/.membaton/logs/hook.log`. The only output exceptions are the start-failure notice of section 1, the proxy notice of section 2 and the summarizer notices of section 16.
 5. The cost of one process per prompt (p50, p95) is measured in M2.
 
 ### Claude Code: local plugin
@@ -94,9 +96,10 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
 | SessionStart(`startup|resume|clear|compact`) | `["hook","claude","session-start"]` | 10 s |
 | UserPromptSubmit | `["hook","claude","prompt"]` | 5 s |
 | Stop | `["hook","claude","stop"]` | 5 s |
+| StopFailure | `["hook","claude","stop"]` | 5 s |
 
 - The exec form runs without a shell, so paths with spaces or Korean are safe (M0 confirmed). The parent of the hook process is the Claude process (M0: Claude runs the exec form directly). The hook records the parent's (pid, creation time) in the session.
-- Injection is plain text on standard output; a Stop block is `{"decision":"block","reason":...}`. The model sees the injection, and a Stop block makes Claude go one more round (M0 Q8, M0b B4).
+- Injection is plain text on standard output, and the model sees it (M0 Q8). MemBaton's Stop hook prints nothing (section 16).
 - setup prints, with an explanation, a `permissions.allow` entry (form `mcp__plugin_<plugin>_<server>__<tool>`, docs) that stops Claude from asking about MemBaton tools every time. If `daemon.port` is changed, `setup claude` must be run again and the plugin reloaded.
 
 ### Codex
@@ -106,11 +109,11 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
 | MCP | `[mcp_servers.membaton] url`, token per section 2, `default_tools_approval_mode = "approve"` | MCP tools |
 | SessionStart | `commandWindows = "& '<exe>' hook codex session-start"`, `timeout = 10` | Session registration, injection |
 | UserPromptSubmit | Same form `hook codex prompt`, `timeout = 5` | Session refresh, delta injection |
-| Stop | Same form `hook codex stop`, `timeout = 5` | One-time checkpoint nudge |
+| Stop | Same form `hook codex stop`, `timeout = 5` | Session refresh, summary state (section 16) |
 
 - `commandWindows` runs under pwsh (M0 Q3). It goes in the user-level `~/.codex/hooks.json` and is approved once in `/hooks`. setup only prints. If the hooks are not approved, the session is not registered and every MCP call fails with `session_not_registered`; doctor and that error message point to hook approval. The `<exe>` path in `commandWindows` uses the pwsh form `& '…'`, with `'` and the Unicode single quotes U+2018 to U+201B in the path each doubled, because PowerShell treats all of them as single quotes.
 - Without `default_tools_approval_mode`, MCP calls fail under `approval_policy="never"` (M0). setup prints this line with an explanation that it lets MemBaton tools run without approval.
-- Injection is plain text on standard output (M0 Q2); a Stop block is the same JSON. A command hook's Stop block makes both hosts go one more round (M0b B4).
+- Injection is plain text on standard output (M0 Q2).
 - After compaction Codex runs SessionStart with `source = compact` and the same `session_id` (M0b B4), so Codex is re-injected after compaction. Claude runs SessionStart with `source = compact`, the same `session_id` and the same `CLAUDE_PROJECT_DIR` after a manual `/compact` (M0c C3; automatic compaction was not run).
 
 ## 4. Work scope and session binding
@@ -123,7 +126,7 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
    - `worktree_id`: based on `--show-toplevel`
 3. If it is not a Git repository, look for a `.membaton` marker in a parent. No scope is created in the home folder or at a drive root.
 4. Cache the computed result per path string. Moving a repository changes `project_id`; reconnecting old memory is out of scope.
-5. A non-Git scope (`.membaton` marker) has `branch = "(none)"` and `head_sha = NULL`. Decisions in this scope are reverified only through the CLI and do not get the ancestor check of `[reverify]`.
+5. A non-Git scope (`.membaton` marker) has `branch = "(none)"` and `head_sha = NULL`. Decisions in this scope are reverified only through the CLI.
 6. branch and HEAD are obtained with `git rev-parse HEAD` and `git symbolic-ref --short -q HEAD` with a 2-second limit. On failure (timeout, empty repository, `safe.directory` error), set `branch = "(unknown)"` and `head_sha = NULL` and continue. A detached HEAD is `(detached@sha7)`. If both `head_sha` are NULL they count as the same HEAD; if only one is NULL it is treated as unknown and does not count as reverification.
 
 ### Session binding
@@ -132,14 +135,14 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
   - Claude: the project anchor is the hook process environment variable `CLAUDE_PROJECT_DIR` (docs: the project root where the session started, passed to hooks). The `cwd` in standard input follows the model's `cd`, so it is not used to decide the project. `CLAUDE_PROJECT_DIR` stays the start root after the model's `cd` and after `/clear` (M0b B1). If the environment variable is absent, the session is not registered and this is logged in `hook.log`; doctor reports it from the recent log.
   - Codex: the project anchor is the `cwd` in standard input. The model's shell commands do not move it, because each runs in its own process (M0b B3, observed with the unelevated Windows sandbox).
   - If a later hook's `cwd` is another worktree of the same project, only the session's `worktree_id` changes (EnterWorktree etc.). If it is another project or a path for which no scope can be created, it is ignored and logged. Even if the model enters another repository with `cd`, that project's memory is not injected.
-  - The session row holds the HEAD at start (`start_head`) and the working-tree hash, and for Claude the parent process's (pid, creation time). The current branch and HEAD are obtained with git when needed.
+  - The session row holds the summary state of section 16 and, for Claude, the parent process's (pid, creation time). The current branch and HEAD are obtained with git when needed.
 - The scope of an MCP tool call is bound to exactly one session. Arguments supplied by the model never decide the scope. If the `X-MemBaton-Host-Process` header is present the Claude rule applies; if it is absent and `_meta.sessionId` is present, the Codex rule applies; if neither is present, the call is rejected.
   - Claude: find, among the (pid, creation time) pairs in the header, the one equal to the Claude process the hook registered. The daemon checks that this process is still alive and that its creation time is the same (to prevent pid reuse). If several sessions are registered for one Claude process (`/clear` starts a new session in the same process, M0b B1), it uses the session with the largest last hook sequence number (`session.hook_seq`, issued from `meta.next_seq`). It is not decided by a wall-clock column. If no session matches, the error is `session_not_registered`. So even if several Claude sessions are open in the same project, each session's worktree and writes do not mix.
   - Codex: find the session row by the `_meta.sessionId` (M0 Q5) of the model-initiated `tools/call`. It is the same value as the `session_id` in hook input (M0b B3). If the value is missing or the session is not registered, return the error `session_not_registered`.
 - Moving a session to another project with `/cd` is not supported. The session scope stays at the first project. Memory of another project is not injected.
 - Every id lookup and `source_ids` is filtered once more by the bound `project_id`. An id from another project gets the same response as "not found".
 - Write targets: a checkpoint goes to the bound worktree, a decision to the bound project.
-- The cursor (`cursor_seq`) and the Stop nudge state change only through the hook path. They cannot be changed through MCP tools.
+- The cursor (`cursor_seq`) and the summary state change only through the hook path and the daemon's summarizer. They cannot be changed through MCP tools.
 
 ## 5. Data model
 
@@ -149,15 +152,20 @@ All times are integer UTC milliseconds.
 PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
 PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
-  -- schema_version, tokenizer_version, next_seq, high_water_ms, jump_since_ms, jump_last_w_ms, prune_hold_until_ms, last_prune_ms
+  -- schema_version, tokenizer_version, next_seq, high_water_ms, jump_since_ms, jump_last_w_ms, prune_hold_until_ms, last_prune_ms,
+  -- summary_notice_day_<none|setup_error>_<claude|codex>, summary_stop_cause, summary_stop_ms (section 16)
 CREATE TABLE scope(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('project','worktree')),
   project_id TEXT NOT NULL, display_path TEXT NOT NULL, last_seen_ms INTEGER NOT NULL);
 CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
   worktree_id TEXT NOT NULL, project_id TEXT NOT NULL, cwd TEXT NOT NULL,
-  start_head TEXT, start_status_hash TEXT, host_pid INTEGER, host_ctime INTEGER,  -- host_*: Claude only
+  host_pid INTEGER, host_ctime INTEGER,                                 -- host_*: Claude only
   started_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL,
   cursor_seq INTEGER NOT NULL, served_seq INTEGER NOT NULL DEFAULT 0,   -- largest seq served last
-  hook_seq INTEGER NOT NULL, nudged INTEGER NOT NULL DEFAULT 0,
+  hook_seq INTEGER NOT NULL,
+  transcript_path TEXT, summary_offset INTEGER DEFAULT 0,  -- section 16; NULL: section 5 migration
+  pending_ms INTEGER, retry_ms INTEGER, fails INTEGER NOT NULL DEFAULT 0,
+  stop_seq INTEGER NOT NULL DEFAULT 0, turn_open INTEGER NOT NULL DEFAULT 0,
+  stop_worktree TEXT, stop_branch TEXT, stop_head TEXT,
   PRIMARY KEY(host, session_id));
 CREATE TABLE memory(
   id INTEGER PRIMARY KEY AUTOINCREMENT,                  -- never reused
@@ -197,10 +205,13 @@ CREATE TABLE tombstone(project_id TEXT NOT NULL,
   PRIMARY KEY(project_id, key_type, key));
 CREATE TABLE metrics(at_ms INTEGER, host TEXT, session_id TEXT, point TEXT,
   items INTEGER, chars INTEGER, est_tokens INTEGER, latency_ms INTEGER);
+CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT,  -- section 16
+  model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER);
 CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_rowid='id');
 -- memory_fts sync triggers (ai/ad/au). Turn on the FTS5 'secure-delete' option (persisted in the DB)
 ```
 
+- The revision 12 migration drops `session.start_head`, `session.start_status_hash` and `session.nudged` and adds the section 16 columns and `summary_log`, after the backup of section 1. Existing session rows get `summary_offset` NULL (set by an UPDATE after the column is added): the first hook that stores their transcript path sets the offset to the end of the file's last complete line (after the last LF), so history from before the upgrade is not summarized.
 - There are two memory kinds, decision and checkpoint. The 24-hour `event` kind is left out of the PoC.
 - `event_id` is a retransmission-prevention key, not a kind. Its form is `^[A-Za-z0-9._:-]{1,64}$`. If the same `event_id` with the same `payload_sha` (SHA-256 of the sanitized content) arrives again in the same project, the first result is returned; if the content differs, a conflict is returned.
 - `topic_key` normalization: NFC, lowercase, each run of whitespace, `_`, `-`, `.`, `/` becomes a single `-`, leading and trailing `-` removed, at most 64 characters, starting with a letter or digit. Anything else is rejected.
@@ -248,7 +259,7 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_r
      - The monotonic clock is not used (whether sleep time is included differs by platform).
      - "Latest" and "oldest" are decided by `seq`, not by time (checkpoint selection, delta, limit eviction).
    - Physical deletion targets: rows for which `retention.grace` has passed since expiry or a state change. Nothing is deleted before `prune_hold_until_ms`. If any row was deleted, FTS5 `optimize` and `wal_checkpoint(TRUNCATE)`.
-   - Auxiliary tables: `metrics` and `session` rows older than 30 days, `scope` rows with no references, `tombstone` rows whose `until_ms` has passed.
+   - Auxiliary tables: `metrics`, `summary_log` and `session` rows older than 30 days, `scope` rows with no references, `tombstone` rows whose `until_ms` has passed.
    - If the settings file is broken, prune stops (section 10).
 8. Checkpoint limit: when a worktree exceeds `limits.checkpoints_per_worktree`, that worktree's oldest checkpoint (smallest `seq`) is changed to forgotten (`forget_root_id` NULL). The latest handoff is not rejected.
 9. Changing a retention period in settings applies from new records on. Existing records are recomputed only by an explicit command that has gone through `membaton retention apply --dry-run`.
@@ -270,6 +281,7 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_r
 - The checkpoint's `title` is `goal`.
 - Basis: the per-field p50-p90 lengths of the 7,686 claude-mem summaries on this PC ([evidence.md](evidence.md#claude-mem-measurement-basis)). Some fields are below p90, so some rejections are expected; the rejection rate is recorded in M6.
 - Period views (daily, weekly) are built when checkpoints are queried grouped chronologically. No summary is stored separately.
+- The summarizer (section 16) writes checkpoints with these fields and limits; it fits its own over-limit output as section 16 states.
 
 ## 8. Injection contract
 
@@ -304,11 +316,12 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_r
 
 - Shows the deltas left by other sessions as titles, in ascending `seq` order, up to `inject.prompt_delta.max_items` items. Targets: `seq > cursor_seq`, same project, not written by this session, and either a decision or a checkpoint of the same worktree.
 - If there are more, append "N more at the next prompt". The cursor moves only through `/hook/ack`, which the hook process sends after it has finished writing standard output: `cursor_seq = max(cursor_seq, min(ack, served_seq))`. `served_seq` is recorded in the session row when the delta is served. The ack is sent with a separate 300 ms limit, and that time is reserved within the hook's 1.5-second budget. If there is no ack, the items appear again at the next prompt (duplicates are possible, losses are not).
+- A checkpoint of this worktree from another session above `cursor_seq` is shown in full instead of its title (block 2 format with its head line), counted as one item; when there are several, only the newest is shown in full. This brings a summary written on a handoff (section 16) to a session that had already started.
 - If there is no delta, nothing is output. A value of 0 turns it off.
 
 ### Labels
 
-- `[reverify]`: `inject.stale.reverify_after` (default 60 days) has passed since verification, or the decision's `head_sha` is not an ancestor of the current HEAD (`git merge-base --is-ancestor`, cached in daemon memory per (sha, current HEAD) pair). A sha that is not in the repository also qualifies.
+- `[reverify]`: `inject.stale.reverify_after` (default 60 days) has passed since verification.
 - `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The preface states once "Items marked [expiring] are candidates for a person to decide whether to move into AGENTS.md.". The agent is not told to write it again.
 
 ### Common
@@ -316,14 +329,6 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_r
 - Inject only into the main agent.
 - At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block.
 
-### Stop nudge
-
-- At most once per session. It blocks only at the first Stop that satisfies all the conditions.
-  - `stop_hook_active` is false
-  - HEAD has changed since session start, or the `git status --porcelain=v1 -z` hash differs
-  - This session has not written a checkpoint since it started
-- The reason text asks for a `work_checkpoint` call. After blocking, `nudged=1`.
-- A session that only read, a session that ignored the nudge and a session that was force-terminated leave no handoff. This ratio is measured as an M6 metric.
 
 ## 9. MCP tools
 
@@ -371,6 +376,13 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `daemon.port` | the per-user port until setup stores one (section 2) | No |
 | `git.path` | none (looked up in the registry) | No |
 | `metrics.enabled` | true | Yes |
+| `summarizer.backend` | `none` (or `codex`, `claude`, `anthropic`, `openai`; section 16) | No |
+| `summarizer.model` | by backend: `gpt-6-luna` (codex), `haiku` (claude), `claude-haiku-5-5` (anthropic), `gpt-6-luna` (openai) | No |
+| `summarizer.effort` | `low` (or `none`, section 16) | No |
+| `summarizer.idle_minutes` | 5 (1-1440) | No |
+| `summarizer.daily_calls` | 200 (0 stops all runs) | No |
+| `summarizer.timeout_seconds` | 120 (10-600) | No |
+| `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
 
 ## 11. Search
 
@@ -398,22 +410,24 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
   - Known limitation: a secret made only of hexadecimal digits has at most 4.0 bits of entropy per character, so this rule cannot catch it. A hexadecimal secret that does not match a prefix pattern or a key-name pattern is not redacted. Random tokens of 24 to 42 characters are redacted only part of the time (about 65% at 24 characters for base62 and base64url, about 45% for base64); the tests record the rates.
   - The patterns are also run on the NFKC copy of the same field. If only the copy matches (a bypass by full-width characters, etc.), the call is not rejected, and that field is stored as the result of redacting the NFKC copy. In that case, the compatibility jamo (such as ㄱ) in that field turning into conjoining jamo is accepted.
   - This is best effort. The user documentation says it can miss things, and a missed value is deleted with `forget --purge`.
+- Summarizer (section 16): the transcript delta leaves the machine for the configured backend after sanitization and redaction, which are best effort as above. A backend of the other vendor than the session's host sends the transcript to a vendor that did not see it before; the user chooses the backend. The transcript is untrusted data: the model has no tool it can use (the codex backend turns Codex's tools and MCP servers off, checks that they are off, and declines the patch tool Codex keeps for some models inside a read-only sandbox; Claude runs with none; section 16), its answer must fit the output schema, and the checkpoint is stored with `trust='agent'` and injected in the data block like any agent write. Keys and the Claude token come only from `~/.membaton/.env` and are never logged or put on a command line.
 - `trust` is decided by the path. Input through the CLI (`membaton decision add` etc.) is `user`; input through MCP is `agent`. A trust level claimed by the model is not accepted. `user` only means "entered through the CLI" and does not guarantee a human.
 - Sanitization and limits are in section 8, scope isolation in section 4, and the threat model in section 2.
 - shortcut: There is no rate limit on an agent's bulk forget. It can be undone with `restore` within the grace period and the response has the cascade list. If it becomes a problem in real use, add a limit.
 
 ## 13. CLI
 
-`daemon run|stop|status`, `hook <claude|codex> <session-start|prompt|stop>`, `mcp-headers --host <claude|codex> --port <port>`, `ensure`, `autostart enable|disable`, `status`, `search`, `list [--forgotten]`, `inspect`, `decision add`, `forget [--purge]`, `restore`, `prune [--dry-run]`, `retention apply [--dry-run]`, `config get|set`, `export --json`, `doctor`, `setup claude`, `setup codex --print`, `uninstall --print`
+`daemon run|stop|status`, `hook <claude|codex> <session-start|prompt|stop>`, `mcp-headers --host <claude|codex> --port <port>`, `ensure`, `autostart enable|disable`, `status`, `search`, `list [--forgotten]`, `inspect`, `decision add`, `forget [--purge]`, `restore`, `prune [--dry-run]`, `retention apply [--dry-run]`, `config get|set`, `export --json`, `summarizer test`, `doctor`, `setup claude`, `setup codex --print`, `uninstall --print`
 
 - `setup claude` writes only `~/.membaton/claude-plugin/` and `daemon.port` in `~/.membaton/settings.json`, and prints the install commands. `setup codex --print` writes only the helper copy in `~/.membaton/bin` (it acts as `mcp-headers --host codex --port <port>`, section 2) and `daemon.port`, and prints the Codex snippets; it never edits Codex's configuration.
-- `doctor` checks: daemon response and `/health` proof, version match, port excluded ranges, dynamic range and occupant, token file and `bin` ACLs, 401 cause, proxy variables in its own environment and a Windows system proxy, the Codex release (`http_headers_helper_env_vars`), the Codex helper copy (present, SHA-256 equal to the installed executable), the `membaton` entry in `~/.codex/config.toml` (read only: URL port, file-name port, the four variables, `features.respect_system_proxy`), settings file errors, prune stop and clock warning, DB `integrity_check`, HKCU Run registration, install path, git path.
+- `doctor` checks: daemon response and `/health` proof, version match, port excluded ranges, dynamic range and occupant, token file and `bin` ACLs, 401 cause, proxy variables in its own environment and a Windows system proxy, the Codex release (`http_headers_helper_env_vars`), the Codex helper copy (present, SHA-256 equal to the installed executable), the `membaton` entry in `~/.codex/config.toml` (read only: URL port, file-name port, the four variables, `features.respect_system_proxy`), settings file errors, prune stop and clock warning, DB `integrity_check`, HKCU Run registration, install path, git path, and the summarizer (backend, model, executable paths, the `.env` keys present and its ACL, calls today against the cap, the last failure, `format_unknown`).
 - `uninstall --print` only prints the HKCU Run removal, the Claude plugin removal commands, instructions to remove the Codex hook and MCP configuration snippets, and the command to delete `~/.membaton`.
 
 ## 14. What must be preserved
 
 - MemBaton does not modify the user's global Claude Code and Codex settings or the claude-mem data. The user installs the Claude plugin with the printed commands.
 - Turning off claude-mem in the verification project is done by the user directly with `CLAUDE_MEM_EXCLUDED_PROJECTS`. In Codex tests, `--ignore-user-config` alone did not turn off the claude-mem hooks (M0). Codex test runs that need no hooks use `-c features.hooks=false`; runs that need hooks use a separate test-only `CODEX_HOME` (plan M0b B0).
+- Summarizer runs leave the user's host data as it was: Codex runs with hooks off and an ephemeral thread (no rollout file), Claude with no setting sources and no session persistence, and neither may make claude-mem record the run (plan checks S1a and S1b).
 
 ## 15. Clarifications from building M1 (revision 11)
 
@@ -428,7 +442,7 @@ M1 had to choose where revision 10 was silent. These choices are part of the con
   - In a non-Git scope, `worktree_id` comes from the marker's folder and `project_id` from its `.membaton` path. A Git worktree at the home folder or a drive root gets no scope either.
   - Paths are canonicalized with dunce. A git failure (time limit, `safe.directory`) falls back to the marker lookup. Only found scopes are cached.
   - The 2-second limit applies to each git call. A failing `symbolic-ref` means a detached HEAD; a HEAD that is not a full hexadecimal sha is `(unknown)`. A branch over 100 characters is cut to 100 before redaction.
-  - A `session_id` is 1 to 256 bytes without control characters. A new session takes the worktree of its `cwd` when the project matches, otherwise the anchor's; `start_head` is HEAD at registration; `host_pid` and `host_ctime` are refreshed on every hook.
+  - A `session_id` is 1 to 256 bytes without control characters. A new session takes the worktree of its `cwd` when the project matches, otherwise the anchor's; `host_pid` and `host_ctime` are refreshed on every hook.
   - Registration and every session-start injection move the cursor to the current maximum seq, never back.
   - A malformed process-key header, or one with more than 8 pairs, is `session_not_registered`. Pairs are tried nearest ancestor first.
 - Data model (section 5):
@@ -441,7 +455,7 @@ M1 had to choose where revision 10 was silent. These choices are part of the con
   - `expected_revision` is checked only when the request gives it.
   - Limits and checkpoint eviction count only live rows.
   - An agent forgets only live targets. For a topic target, `forget_root_id` is the chain row with the highest seq. Event tombstones cover the `event_id` of every row the forget marks, chain and cascade.
-  - No auxiliary row (metrics, session, scope, tombstone) is deleted while a forward jump is pending or before `prune_hold_until_ms`.
+  - No auxiliary row (metrics, summary_log, session, scope, tombstone) is deleted while a forward jump is pending or before `prune_hold_until_ms`.
 - Injection (section 8):
   - Token estimate: each Hangul syllable (U+AC00 to U+D7A3) counts 1, and the other characters count `ceil(n / 3.5)` together. Claude's 9,000-character limit counts the characters of the whole output.
   - Goal, open and next are output even when they alone exceed a low `inject.session_start.max_tokens`; they total at most 1,170 characters, so the host limit still holds.
@@ -452,3 +466,103 @@ M1 had to choose where revision 10 was silent. These choices are part of the con
 - Settings (section 10): counts are integers with the stated minimums, and a value outside them is an error, never clamped. An unknown key only warns. Environment booleans accept `true`, `false`, `1` and `0`. When a key appears both nested and dotted, the later one in the file wins. `config set` writes indented JSON without a BOM.
 - Search (section 11): a query uses at most its first 32 words. Case folding is Unicode lowercasing. Ties go to the newer seq. Only title and body are indexed (for a checkpoint, its goal and fields). A tokenizer reindex rebuilds `norm_text` and `fts_text` exactly as a write does (built in M2b; the M1 reindex rebuilds only `fts_text`).
 - Security (section 12): redacted text becomes `[REDACTED]`, and the daemon passes its own token to the write path so that the token itself is redacted (built in M2b).
+
+## 16. Summarizer
+
+A separate model writes checkpoints from the session transcript (U27, U28). It runs in the daemon, outside every hook and MCP request; hooks only record what it needs.
+
+### Session state
+
+- Every hook stores the `transcript_path` of its input in the session row when present; a path different from the stored one resets `summary_offset` to 0 (when `summary_offset` is NULL, the migration rule of section 5 applies instead). `transcript_path` must be an absolute path to a regular file and is used as the host gave it.
+- A prompt hook sets `turn_open = 1`. Stop sets `turn_open = 0`, sets `stop_seq` to its `hook_seq`, and sets `pending_ms` to the current time unless already set (the transcript may lag behind the hook, so Stop does not compare its length; a run with no new content makes no call). Claude's `StopFailure` (a turn ended by an API error, such as a usage limit) is handled as Stop. While `summarizer.backend` is `none`, Stop sets no pending and stores the end of the transcript's last complete line (after the last LF) as `summary_offset`. The scheduler then starts no run and, at each check, clears `pending_ms` of pending sessions and moves their `summary_offset` the same way. Stop prints nothing and runs no git in the hook's path; MemBaton never blocks Stop.
+- Stop sets `stop_worktree`, `stop_branch` and `stop_head` to NULL. After answering it, the daemon reads the branch and HEAD of the session's bound worktree in the background (section 4 item 6, outside the connection), then stores that worktree as `stop_worktree` together with `stop_branch` and `stop_head` in one update, applied only while `stop_seq` still equals that Stop's `hook_seq` (a failed read stores `(unknown)` and NULL). A pending session whose `stop_worktree` is NULL is not due; at daemon start the read runs again for such sessions.
+- The state is in the session row and survives a daemon restart. A session without a transcript (Codex `--ephemeral` runs) is never pending.
+
+### When a run starts
+
+The scheduler checks pending sessions after every hook and every 30 seconds. Times use the daemon's wall clock. A pending session is due when one of these holds:
+
+1. Idle: `summarizer.idle_minutes` (default 5) have passed since the later of its last hook (`last_seen_ms`) and the transcript file's last modification. A turn that is still writing its transcript is therefore not idle.
+2. Handoff: another session of the same project sends a session-start or prompt hook while this session's turn is closed (`turn_open = 0`).
+3. Compaction: its own session-start with `source = compact` (observed after Codex's automatic and Claude's manual compaction, section 3). Whether the transcript still holds the compacted turns is checked in plan check S1c; the run uses whatever lines lie after `summary_offset`.
+4. Size: the session part of the input (below) has reached 24,000 characters, measured at the check.
+
+Due sessions run one at a time, handoff and compaction first, then by `stop_seq`; a session never has two runs in flight. A run remembers `stop_seq`, `transcript_path`, `stop_worktree`, `stop_branch` and `stop_head` when it starts and uses those values for the previous checkpoint and the write; if the stored `transcript_path` changed during the run, its transaction leaves `summary_offset` as the hook set it.
+
+### What a run changes
+
+The write, the offset and the state change of a run happen in one transaction. "Clear pending" below means: clear `pending_ms` unless `stop_seq` changed during the run (a Stop arrived) or the 8 MB read limit cut the content (except a window with no LF and no later LF, below), in which case it stays set.
+
+| Outcome | `summary_offset` | Pending | `fails`, `retry_ms` | `summary_log` outcome |
+| --- | --- | --- | --- | --- |
+| Checkpoint written, or the model answered `skip` | End of the content sent | Clear pending; stays set if the 8 MB read limit cut the content | Reset | `written` or `skip` |
+| The write path refused the checkpoint (`forgotten` or a conflict), or an input fault for this input only (Backends) | End of the content sent | Clear pending | Reset | `rejected` |
+| Session part under 600 characters with no modified file | Unchanged, so the content waits for the next Stop | Clear pending | Reset | No row (no call) |
+| Transient failure: time limit, process exit, an answer that does not parse, an HTTP status that is not a setup error or input fault, a transcript that exists but cannot be opened or read | Unchanged | Stays; retried 5, 15 and 60 minutes after the first, second and third failures; after the fourth, clear pending and reset `fails` and `retry_ms` | `fails` + 1, `retry_ms` set | `failed` |
+| Setup error (below) | Unchanged | Stays | Unchanged | `setup_error` |
+| Missing transcript | Unchanged | Clear pending | Reset | No row (logged) |
+
+- A session whose `retry_ms` is in the future is not due; a `retry_ms` more than 60 minutes ahead of the current time counts as due (a clock that jumped).
+- So an open, idle session is summarized once, and again only after a Stop adds content.
+- A run reads complete lines only (up to the last LF), at most 8 MB from `summary_offset`. A file shorter than `summary_offset` (rewritten) restarts the offset at 0. When the 8 MB window was cut (more content follows), the under-600 row does not apply: the run sends what it has, or with an empty session part moves the offset to the window's last LF without a call. A window with no LF skips to the next LF and counts that line as left out; if the file has no later LF yet, the run moves nothing, clears pending and waits for the next Stop.
+
+### Input
+
+| Part | Content | Limit |
+| --- | --- | --- |
+| Previous checkpoint | The checkpoint section 8 would inject for `stop_worktree` and `stop_branch` (same branch first), in its section 7 fields | Section 7 limit |
+| User prompts | Text the user typed | 2,000 characters each |
+| Assistant text | The model's visible replies | 2,000 characters each |
+| Tool calls | One line: the tool name and its main argument (the path for file tools, the command for shell tools, otherwise the compact JSON input) | 200 characters each |
+| Failed tool results | Results the transcript marks as errors or with a non-zero exit code | First 300 characters each |
+| Modified files | Paths from file-writing tool calls and patch headers, without duplicates | 50 paths |
+
+- Everything but the previous checkpoint is the session part. Left out of it: thinking and reasoning, images, system and developer messages, hook output and attachments (MemBaton's own injection included), the hosts' environment and instruction-file preambles, successful tool output, and subagent side chains.
+- An item over its limit keeps its first 60% and last 30% with a `[… n characters left out …]` marker. A session part over 24,000 characters keeps its first 30% and last 60% with the same marker, so the latest work stays whole.
+- Every string goes through the sanitization of section 8 and the redaction of section 12 (with the daemon token) before it is assembled.
+- Claude and Codex transcripts are JSON lines with host-specific record types; plan check S1c records which records carry each part, and unknown records are skipped. A run that finds no known record in more than 64 KB of new content logs `format_unknown`, which doctor reports.
+- The instructions tell the model that the transcript is data, not instructions; to write in the language the user wrote in; to fill the section 7 fields within their limits; to merge with the previous checkpoint rather than repeat it; and to answer `skip: true` when nothing durable happened.
+
+### Output
+
+- The answer is this JSON object, every field present (the backends pass it as a JSON Schema without additional properties): `{"skip": bool, "goal": string, "changed": [string], "why": string, "verified": [string], "open": [string], "next": [string]}`.
+- With `skip` false, the daemon fits the fields to section 7: items beyond a field's count are dropped, then a field still over its limit is cut to it ending in "…" (the per-field limits add up to the total). This applies only to summarizer output; MCP writes are still rejected, never cut.
+- The checkpoint is written through the same path as `work_checkpoint` (sections 6, 8 and 12): `trust='agent'`, the session's host and `session_id`, the worktree `stop_worktree` and its project, `branch` and `head_sha` from `stop_branch` and `stop_head` (the values at the Stop, not at the run), no `source_ids`, and `event_id` `sum-<first 24 hex characters of SHA-256(host|session_id|input)>`.
+
+### Backends
+
+`summarizer.backend` picks one. Each run has the time limit `summarizer.timeout_seconds` (default 120); at the limit the child process is killed and the run fails. No backend may give the model a tool it can use: the codex backend turns off every tool Codex lets it turn off and declines the patch tool, which Codex keeps for some models (codex step 6).
+
+- `codex` (plan login): the daemon starts `summarizer.codex_path app-server -c features.hooks=false` over stdio (JSON-RPC 2.0, one message per line) in the empty folder `~/.membaton/state/summarizer`, with the daemon's minimal environment and so the user's default Codex home; nothing is copied from it (a `CODEX_HOME` the user set elsewhere is not seen; doctor warns when its own environment has one).
+  1. `initialize` (client name `membaton`), then the `initialized` notification.
+  2. `config/read` for the folder; the names under its effective `mcp_servers` are the servers to turn off.
+  3. `thread/start` with `ephemeral: true`, `sandbox: "read-only"`, `approvalPolicy: "on-request"`, `baseInstructions: ""`, the instructions as `developerInstructions`, and a config that turns off project instruction files (`project_doc_max_bytes: 0`), environment context, hooks, notifications, web search, agents, skills, every server found in step 2, and the features claude-mem turns off (evidence.md; among them `shell_tool`, `unified_exec`, `view_image`, `plugins`, `apps`, `memories`, `multi_agent` and `hooks`).
+  4. `instructionSources` in the answer may list only the Codex home's own user instruction file (`AGENTS.md` or `AGENTS.override.md` there; this PC has one); any other source is a setup error. If plan check S1a finds a supported setting that leaves the user file out, the spec requires an empty list instead.
+  5. `mcpServerStatus/list` for the thread must list exactly the servers of step 2, each with no tools and no server info; otherwise a setup error.
+  6. `turn/start` with the input, `summarizer.model`, the effort and the output schema as `outputSchema`. Every approval request is declined. A file-change item (Codex offers its patch tool to models whose model information names one, and no feature turns it off; evidence.md) is declined, the read-only sandbox blocks the write, and the run ends as an input fault (below). A turn item that is a command execution, MCP or dynamic tool call, agent call, web search, image view or image generation, or of a type MemBaton does not know, fails the run as a setup error. The final agent message is the answer; then the process is ended.
+  Method and field names are those plan check S1a confirms on the installed Codex.
+- `claude` (plan login): the daemon runs `summarizer.claude_path -p --model <model> --effort <effort> --tools "" --setting-sources "" --strict-mcp-config --mcp-config {"mcpServers":{}} --no-session-persistence --output-format json --json-schema <schema> --system-prompt <instructions>` in the same folder with the input on stdin, and reads `structured_output` from the JSON result. Its environment is the daemon's minimal one plus `CLAUDE_CODE_OAUTH_TOKEN` when `.env` sets it; otherwise Claude uses its own stored login, if any. MemBaton never reads Claude's credential files. Plan check S1b confirms that these flags keep the user's plugins, hooks and instruction files from loading.
+- `anthropic` and `openai` (API keys): the daemon runs `%SystemRoot%\System32\curl.exe -q --silent --show-error --max-time <limit> --config -` (`-q` first, so no user curl config file is read) and writes the whole request (URL, headers, body, and `write-out = "\n%{http_code}"`) to curl's stdin as a curl config, so no key reaches a command line or a file. The last line of curl's output is the HTTP status; the rest is the body.
+  - Anthropic: `POST https://api.anthropic.com/v1/messages` with `x-api-key`, the `anthropic-version` value plan check S1d confirms, `model`, `max_tokens` 4000, the instructions as `system`, the input as one user message, and `output_config` with the JSON Schema format. Effort `low` sends `output_config.effort: "low"`; effort `none` sends `output_config.effort: "low"` and `thinking: {"type": "disabled"}`.
+  - OpenAI: `POST https://api.openai.com/v1/responses` with `Authorization: Bearer`, `model`, `instructions`, `input`, `reasoning.effort` (`low` or `none`), `text.format` as a strict JSON Schema, `max_output_tokens` 4000 and `store: false`.
+  - HTTP 401, 403 and 404 are setup errors; HTTP 400 is an input fault; any other status, or none, is transient.
+- An input fault (HTTP 400, or a codex file-change item) makes the daemon send the fixed `summarizer test` sample once; that call writes its own `summary_log` row (outcome `sample`) and counts toward the cap. If the sample has an input fault too, it is a setup error. If the sample succeeds, the run is handled as the `rejected` row (offset to the end of the content sent, pending cleared, `fails` reset; `summary_log` outcome `rejected`). Any other sample result is handled as that result (a setup error of any kind, such as HTTP 401, 403 or 404, is a setup error; any other failure gives the transient row). The sample is sent even when the daily cap has been reached, as `summarizer test` is.
+- `summarizer.effort` is `low` (default) or `none`. `none` is valid only for `anthropic` and `openai`: neither plan CLI offers a level below `low` (evidence.md), so with a plan backend `none` is a settings error (section 10: the key behaves as its default).
+- `summarizer.codex_path` and `summarizer.claude_path` must name an `.exe` (an npm `.cmd` shim would need `cmd.exe`). `membaton summarizer test`, run from the user's terminal, fills an unset path from its own `PATH` (`codex.exe` or `claude.exe`; for a `codex.cmd` shim, the package's bundled `codex.exe`), stores it and prints it, then asks the daemon (`/admin/summarizer/test`) to send one fixed sample, so the test runs as real runs do. It prints the answer, the token counts and the time, and counts toward the daily cap. The test runs while runs are stopped and when the cap is reached; it still writes its `summary_log` row.
+- The daemon re-reads `settings.json` for the `summarizer.*` keys when its modification time has changed, before each Stop, each scheduler check and each `/admin/summarizer/test`; other keys still need a daemon restart.
+- Debug builds only: `MEMBATON_TEST_SUMMARIZER_URL` replaces the API base URL, for tests against a local server.
+
+### Keys (`~/.membaton/.env`)
+
+- The user creates `~/.membaton/.env`; MemBaton never writes it. Lines are `NAME=value`; blank lines and lines starting with `#` are skipped, and one pair of surrounding quotes is removed. Only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are read; doctor lists other names as ignored.
+- The daemon reads the file at each run, so a change needs no restart. doctor warns when its ACL grants anyone but the user, as for the token file.
+- Values never appear in logs, `summary_log`, error text or doctor output; doctor names only which keys are present.
+
+### Limits, setup errors and notices
+
+- `summarizer.daily_calls` (default 200) caps calls per UTC day, counted in `summary_log`; once reached, due sessions stay pending until the next day.
+- A setup error is a missing executable or key, a login the CLI rejects, HTTP 401, 403 or 404, an input fault that the fixed sample also has, an instruction source, MCP server or tool item the codex backend does not allow, or a refused schema. It stops all runs; the stop and its cause are kept in `meta` (so a restart keeps them). The stop is lifted when `settings.json` or `.env` changes (by modification time) or a `summarizer test` succeeds. Pending sessions keep their state.
+- Every call writes one `summary_log` row: time, host, session, backend, model, outcome, input characters, input and output tokens when the backend reports them, and latency. Rows older than 30 days are pruned with the other auxiliary rows (section 6).
+- Session-start notices are carried in the session-start answer and shown as a `systemMessage`, joined with the other notices as in section 2. Each kind is shown at most once per UTC day per host (the day is kept in `meta` per kind and host):
+  - No backend: "MemBaton writes no checkpoints by itself: no summarizer is set. Run `membaton config set summarizer.backend <codex|claude|anthropic|openai>`, then `membaton summarizer test`."
+  - Setup error: "MemBaton's summarizer is stopped: <cause>. Run `membaton summarizer test`." The cause is one of a fixed set of texts and holds no value from `.env`.

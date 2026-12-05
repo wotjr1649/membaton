@@ -12,7 +12,7 @@ Rust tool that lets Claude Code and Codex share project work memory through one 
 
 ## Fixed constraints
 
-- No ChromaDB, vector store or embeddings, no OpenRouter, and no separate observer LLM by default.
+- No ChromaDB, vector store or embeddings, and no OpenRouter. LLM calls go only through the summarizer backends of spec section 16 (U27), which stay off until the user picks one.
 - Native Windows 11, one Rust executable; no WSL-only or Unix-only dependencies.
 - MemBaton never edits Claude Code or Codex configuration: `setup` prints snippets or writes only under MemBaton's own directory.
 
