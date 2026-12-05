@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Plan
 
-- Status: revision 16 PASS (audit cycle 17; revision 15 PASS in cycle 16), matching [spec.md](spec.md). M1, M2 (M2a-M2c) and M3 are built on revision 11; S1a and S1c ran (S1a observed neither a token refresh through the link nor creating the link from an unelevated terminal); M3s-a, M3s-b and M3s-c1 are built (M3s-c1 ran once for real; its rerun with `features.plugins=false` is pending); then M3s-c2 and M3s-c3 after S1b and S1d, then M4. Audit state: [review.md](review.md). M0-M6 are MemBaton build stages, unrelated to devflow's execution modes.
+- Status: revision 16 PASS (audit cycle 17; revision 15 PASS in cycle 16), matching [spec.md](spec.md). M1, M2 (M2a-M2c) and M3 are built on revision 11; S1a and S1c ran (S1a observed neither a token refresh through the link nor creating the link from an unelevated terminal); M3s-a, M3s-b and M3s-c1 are built (M3s-c1 ran for real, before and after `features.plugins=false`); then M3s-c2 and M3s-c3 after S1b and S1d, then M4. Audit state: [review.md](review.md). M0-M6 are MemBaton build stages, unrelated to devflow's execution modes.
 - Basis: [intent](intent.md), [spec](spec.md), [evidence](evidence.md)
 
 ## Order
