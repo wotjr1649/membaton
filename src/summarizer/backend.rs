@@ -1,15 +1,25 @@
 //! Summarizer backends (spec section 16 "Backends") and the keys of `~/.membaton/.env`.
-//! A backend makes one call and reports how it ended; the scheduler owns every state change, so the
-//! `codex` (`codex::prepare`), `claude` and API backends (M3s-c) plug in without touching it.
+//! A backend makes one call and reports how it ended; the scheduler owns every state change. `codex` and
+//! `claude` are prepared from the daemon's state before each run (`codex::prepare`, `claude::prepare`); the API
+//! backends are `api::backend`.
 
 use serde_json::Value;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::process::{Child, ExitStatus};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-/// The setup-error causes (section 16: a fixed set of texts, never a value from `.env`).
-pub const NOT_BUILT: &str = "backend not built";
-pub const SAMPLE_INPUT_FAULT: &str = "the fixed sample was refused as input too";
+/// The setup-error causes of the fixed sample (section 16: a fixed set of texts, never a value from `.env`).
+pub const SAMPLE_INPUT_FAULT: &str = "the backend refused the fixed sample";
+pub const SAMPLE_INPUT_FAULT_ANTHROPIC: &str = "the backend refused the fixed sample; for anthropic this can be a credit or spend limit";
+pub const SAMPLE_UNUSABLE: &str = "the model's answers do not fit the schema";
+
+/// The cause when the fixed sample has an input fault too: an Anthropic spend limit the user set answers HTTP 400.
+pub fn sample_refused(backend: &str) -> &'static str {
+    if backend == "anthropic" { SAMPLE_INPUT_FAULT_ANTHROPIC } else { SAMPLE_INPUT_FAULT }
+}
 
 /// One call's input.
 pub struct Request<'a> {
@@ -37,10 +47,15 @@ pub struct Answer {
 pub enum Failure {
     /// HTTP 400, or a codex file-change item: this input only, unless the fixed sample fails the same way.
     InputFault,
+    /// An answer arrived but cannot be used (missing, not one JSON object, not matching the schema, cut off,
+    /// a refusal). Handled as an input fault; never transient, since a retry could repeat paid calls.
+    Unusable,
     /// Stops all runs; the cause is one of the fixed texts.
     Setup(&'static str),
-    /// Time limit, process exit, an HTTP status that is neither of the above, no answer. The text is
-    /// for the log and holds no key value.
+    /// A plan backend's usage limit: runs pause until the reset time (ms) the backend gave, if any.
+    Limit(Option<i64>),
+    /// Time limit, process exit, an HTTP status that is neither of the above. The text is for the log and
+    /// holds no key value.
     Transient(String),
 }
 
@@ -54,15 +69,9 @@ pub struct Reply {
 
 pub trait Backend: Send + Sync {
     fn call(&self, req: &Request) -> Reply;
-}
-
-/// The backend `summarizer.backend` names, for the backends that need no daemon state; None for `none`
-/// (no runs). `codex` is prepared from the daemon's state by `codex::prepare`.
-pub fn select(name: &str) -> Option<Arc<dyn Backend>> {
-    match name {
-        "none" => None,
-        // M3s-c2 and M3s-c3 build claude, anthropic and openai; until then each is a setup error
-        _ => Some(unreached(Failure::Setup(NOT_BUILT))),
+    /// Checked after each call: a setup error that stops runs once that call's own outcome is applied.
+    fn after(&self) -> Option<&'static str> {
+        None
     }
 }
 
@@ -76,6 +85,41 @@ struct Unreached(Failure);
 impl Backend for Unreached {
     fn call(&self, _: &Request) -> Reply {
         Reply { result: Err(self.0.clone()), reached: false }
+    }
+}
+
+/// The most a backend child may write to stdout.
+const MAX_OUT: u64 = 16 * 1024 * 1024;
+
+/// Writes `input` to a spawned child's stdin from its own thread (so a child that stops reading cannot hold the
+/// call) and reads its stdout, at most `MAX_OUT` bytes. At `limit` the child is killed and the call fails.
+pub fn run_child(child: &mut Child, input: Vec<u8>, limit: Duration) -> Result<(Vec<u8>, ExitStatus), Failure> {
+    let time_limit = || Failure::Transient("time limit".into());
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(MAX_OUT).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let until = Instant::now() + limit;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let left = until.saturating_duration_since(Instant::now());
+            return rx.recv_timeout(left).map(|out| (out, status)).map_err(|_| time_limit());
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(time_limit());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -157,6 +201,10 @@ pub mod fake {
         BadSchema,
         /// HTTP 400.
         InputFault,
+        /// An answer that arrived but cannot be used (a refusal, cut off).
+        Unusable,
+        /// A usage limit with this reset time (ms).
+        Limit(Option<i64>),
         /// A failure before the backend is reached (no process, no request): `latency_ms` NULL.
         Unreached,
         TimeLimit,
@@ -202,6 +250,8 @@ pub mod fake {
                 Step::Skip => answer(r#"{"skip":true,"goal":"","changed":[],"why":"","verified":[],"open":[],"next":[]}"#.into()),
                 Step::BadSchema => answer(r#"{"skip":false,"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
+                Step::Unusable => fail(Failure::Unusable, true),
+                Step::Limit(r) => fail(Failure::Limit(r), true),
                 Step::Unreached => fail(Failure::Transient("not reached".into()), false),
                 Step::TimeLimit => fail(Failure::Transient("time limit".into()), true),
                 Step::Other => fail(Failure::Transient("HTTP 500".into()), true),

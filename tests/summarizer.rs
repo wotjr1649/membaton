@@ -12,7 +12,7 @@ use membaton::policy::{self, Target, Trust};
 use membaton::scope::{self, Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{self, Backend, Reply, Request};
-use membaton::summarizer::{self, transcript};
+use membaton::summarizer::{self, api, transcript};
 use membaton::{git, settings};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -520,27 +520,18 @@ fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_con
     assert!(lab.fake.inputs().is_empty());
 }
 
-/// `backend::select` for a backend whose part of M3s-c is not built yet.
-struct NotBuilt;
-
-impl Backend for NotBuilt {
-    fn call(&self, r: &Request) -> Reply {
-        backend::select("anthropic").unwrap().call(r)
-    }
-}
-
 #[test]
-fn an_unbuilt_backend_is_a_setup_error_that_never_reached_a_backend() {
+fn a_missing_key_is_a_setup_error_that_never_reached_a_backend() {
     let lab = Lab::new(json!({"backend": "anthropic"}));
-    lab.core.summarizer.set_test_backend(Arc::new(NotBuilt));
+    // the real anthropic backend, with no .env in the test home
+    lab.core.summarizer.set_test_backend(api::backend(api::Api::Anthropic));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
     lab.check(t + 6 * MIN);
     assert_eq!(lab.log(), [("A".to_string(), "setup_error".to_string(), None)], "not reached: latency NULL");
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::NOT_BUILT));
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(api::Api::Anthropic.no_key()));
     assert!(lab.ses(Host::Codex, "A").pending.is_some(), "pending sessions keep their state");
-    assert!(backend::select("none").is_none());
 }
 
 #[test]
@@ -625,7 +616,7 @@ fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
     lab.fake.push(Step::InputFault);
     lab.check(t + 18 * MIN);
     assert_eq!(lab.outcomes()[4..], ["setup_error", "sample"]);
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
     assert_eq!(lab.ses(Host::Codex, "B").fails, 1, "a setup error leaves fails as they were");
 }
 
@@ -990,20 +981,26 @@ fn every_row_of_the_outcome_table() {
     assert_eq!(lab.outcomes(), ["skip", "written", "rejected"]);
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
-    // an answer that does not fit the schema is a transient failure; so is an extra field
+    // an answer that does not fit the schema is unusable, handled as an input fault: the sample succeeds, so this
+    // input is rejected and its content passed over; so is an extra field
     append(&tp, &[xu("more")]);
     lab.stop(Host::Codex, "A", &tp, t + 22 * MIN);
     lab.fake.push(Step::BadSchema);
     lab.check(t + 28 * MIN);
+    append(&tp, &[xu("again")]);
+    lab.stop(Host::Codex, "A", &tp, t + 29 * MIN);
     lab.fake.push(Step::Answer(json!({"skip": false, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string()));
-    lab.check(t + 33 * MIN);
-    assert_eq!(lab.outcomes()[3..], ["failed", "failed"]);
-    assert_eq!(lab.ses(Host::Codex, "A").fails, 2);
+    lab.check(t + 35 * MIN);
+    assert_eq!(lab.outcomes()[3..], ["rejected", "sample", "rejected", "sample"]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
     // a missing transcript: pending cleared, no row
+    append(&tp, &[xu("last")]);
+    lab.stop(Host::Codex, "A", &tp, t + 36 * MIN);
     std::fs::remove_file(&tp).unwrap();
     lab.check(t + 60 * MIN);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.pending, s.fails, lab.outcomes().len()), (None, 0, 5));
+    assert_eq!((s.pending, s.fails, lab.outcomes().len()), (None, 0, 7));
     assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("transcript is missing"));
 }
 
@@ -1319,4 +1316,160 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     lab.core.summarizer.reload();
     lab.sql("DELETE FROM meta WHERE k LIKE 'summary_%'");
     assert_eq!(start(Host::Codex, "m", tomorrow + 6000), None);
+}
+
+// ---- revision 17: unusable answers and usage limits (fake backend) ----
+
+#[test]
+fn unusable_answers_take_the_input_fault_path_and_an_unusable_sample_stops_runs() {
+    let lab = Lab::new(json!({"backend": "openai"}));
+    let t = lab.t;
+    let mk = |sid: &str, w: i64| {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(&format!("{sid} work"))]);
+        lab.pending(Host::Codex, sid, &tp, w);
+        tp
+    };
+    // an unusable answer for this input only: one input call, one sample call, then rejected
+    let ta = mk("A", t);
+    lab.fake.push(Step::Unusable);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["rejected", "sample"]);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&ta)), None, 0));
+    // the sample's answer is unusable too: a setup error with its own cause, offset and fails unchanged
+    mk("B", t + 7 * MIN);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes()[2..], ["setup_error", "sample"]);
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_UNUSABLE));
+    assert_eq!(lab.fake.inputs().len(), 4, "the input once and the sample once");
+    let s = lab.ses(Host::Codex, "B");
+    assert_eq!((s.offset, s.fails, s.pending.is_some()), (Some(0), 0, true));
+    // an input fault the sample also has: the generic cause for openai, the credit hint for anthropic
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    lab.fake.push(Step::Unusable);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    lab.set(json!({"backend": "anthropic"}));
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 27 * MIN);
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
+    assert!(backend::SAMPLE_INPUT_FAULT_ANTHROPIC.contains("credit or spend limit"));
+}
+
+#[test]
+fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
+    let mut lab = Lab::new(json!({"backend": "claude"}));
+    let t = lab.t;
+    for sid in ["A", "B"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(sid)]);
+        lab.pending(Host::Codex, sid, &tp, t);
+    }
+    let until = |lab: &Lab| lab.meta("summary_limit_until").map(|v| v.parse::<i64>().unwrap());
+    // no reset time: 60 minutes after the call; offset, pending and fails unchanged; no other session runs
+    lab.fake.push(Step::Limit(None));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["limited"]);
+    assert_eq!((until(&lab), lab.meta("summary_limit_backend").as_deref()), (Some(t + 66 * MIN), Some("claude")));
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails, s.retry), (Some(0), true, 0, None));
+    lab.check(t + 30 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "no session is due during the pause");
+    lab.reopen();
+    lab.check(t + 40 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the pause survives a restart");
+    let shown = |lab: &Lab, sid: &str, w: i64| lab.hook(Host::Claude, "session-start", sid, None, w).notice;
+    assert!(shown(&lab, "n1", t + 41 * MIN).is_some_and(|n| n.contains("reached the claude usage limit")));
+    // the first run after the pause meets the limit again: the same pause goes on, its notice is not shown again
+    lab.fake.push(Step::Limit(Some(t + 67 * MIN + 5 * policy::HOUR)));
+    lab.check(t + 67 * MIN);
+    assert_eq!(until(&lab), Some(t + 67 * MIN + 5 * policy::HOUR));
+    assert_eq!(shown(&lab, "n2", t + 68 * MIN), None);
+    // more than 5 hours of pause drop nothing
+    lab.check(t + 6 * policy::HOUR);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    for sid in ["A", "B"] {
+        let s = lab.ses(Host::Codex, sid);
+        assert_eq!((s.pending.is_some(), s.fails), (true, 0), "{sid}");
+    }
+    // bounds: a time not after the call, or more than 8 days after it, gives 60 minutes; a successful test lifts it
+    for (n, reset) in [(1, Some(t)), (2, Some(t + 9 * policy::DAY))] {
+        let w = t + 7 * policy::HOUR + n * MIN;
+        lab.sql("DELETE FROM meta WHERE k LIKE 'summary_limit_%'");
+        lab.fake.push(Step::Limit(reset));
+        lab.check(w);
+        assert_eq!(until(&lab), Some(w + 60 * MIN), "case {n}");
+    }
+    let v = summarizer::setup::admin_test(&lab.core, b"{}").unwrap();
+    assert_eq!(v["ok"], json!(true), "the test runs during the pause");
+    assert_eq!((until(&lab), lab.meta("summary_limit_backend")), (None, None), "a successful test lifts the pause");
+    // a settings change lifts it too
+    let w = t + 8 * policy::HOUR;
+    lab.fake.push(Step::Limit(None));
+    lab.check(w);
+    assert!(until(&lab).is_some());
+    set_mtime(&lab.home().join("settings.json"), w + 1000);
+    lab.check(w + 2000);
+    assert_eq!(until(&lab), None);
+    let last: String = lab.core.conn().query_row("SELECT outcome FROM summary_log ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(last, "written", "runs went on");
+}
+
+#[test]
+fn an_input_fault_whose_sample_meets_a_usage_limit_gives_the_usage_limit_row() {
+    let lab = Lab::new(json!({"backend": "claude"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::Limit(None));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["limited", "sample"]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert_eq!(lab.meta("summary_limit_until"), Some((t + 66 * MIN).to_string()));
+}
+
+/// `HH:MM` of a time, and `YYYY-MM-DD HH:MM` when it is on a later UTC day than `w`.
+fn when(ms: i64, w: i64) -> String {
+    let m = ms.rem_euclid(policy::DAY) / MIN;
+    let hm = format!("{:02}:{:02}", m / 60, m % 60);
+    if ms / policy::DAY == w / policy::DAY { hm } else { format!("{} {hm}", membaton::inject::ymd(ms)) }
+}
+
+#[test]
+fn the_usage_limit_notice_shows_once_per_pause_with_a_date_when_it_ends_on_a_later_day() {
+    let lab = Lab::new(json!({"backend": "codex"}));
+    let t = lab.t;
+    let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
+    let pause = |until: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_limit_until', '{until}'), ('summary_limit_backend', 'codex')"));
+    // ends today: the time only (21:00 UTC tomorrow, so every hook time is after the lab's start)
+    let w = (t / policy::DAY + 1) * policy::DAY + 21 * policy::HOUR;
+    let day_end = (w / policy::DAY + 1) * policy::DAY;
+    pause(w + policy::HOUR);
+    let text = |until: i64, w: i64| format!("MemBaton's summarizer reached the codex usage limit; summaries wait until {} UTC.", when(until, w));
+    assert_eq!(start(Host::Codex, "a", w), Some(text(w + policy::HOUR, w)));
+    assert!(!when(w + policy::HOUR, w).contains('-'));
+    assert_eq!(start(Host::Codex, "b", w + 1000), None, "once per host");
+    assert_eq!(start(Host::Claude, "c", w + 2000), Some(text(w + policy::HOUR, w)), "per host");
+    // a new pause (set by a run) shows again; this one ends on a later UTC day, so the date is shown
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_limit_%'");
+    let tp = lab.transcript("x");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "X", &tp, w);
+    let reset = day_end + 2 * policy::HOUR;
+    lab.fake.push(Step::Limit(Some(reset)));
+    lab.check(w + 6 * MIN);
+    let shown = start(Host::Codex, "d", w + 7 * MIN).unwrap();
+    assert_eq!(shown, text(reset, w + 7 * MIN));
+    assert!(shown.contains(&membaton::inject::ymd(reset)), "{shown}");
+    // the pause over: no notice
+    assert_eq!(start(Host::Codex, "e", reset + 1000), None);
 }

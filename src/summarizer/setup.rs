@@ -1,14 +1,14 @@
-//! `membaton summarizer test` (spec section 16): the CLI side in the user's terminal (the Codex login
-//! link and `summarizer.codex_path` from `PATH`, then the daemon) and the daemon's `/admin/summarizer/test`, which
+//! `membaton summarizer test` (spec section 16): the CLI side in the user's terminal (the Codex or Claude login
+//! link and `summarizer.codex_path` or `summarizer.claude_path` from `PATH`, then the daemon) and the daemon's `/admin/summarizer/test`, which
 //! sends the fixed sample as a run would, past the daily cap and while runs are stopped.
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{INSTRUCTIONS, SAMPLE, backend_for, meta_put, parse_answer, schema};
+use super::{INSTRUCTIONS, SAMPLE, backend_for, claude, end_pause, judge, meta_put, schema, set_pause, set_stop, utc};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
-use crate::{client, hooklog, policy, settings};
+use crate::{client, policy, settings};
 use rusqlite::{TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -51,10 +51,22 @@ fn describe(login: &Login, cause: Option<&str>) -> String {
     }
 }
 
+/// The test output's line about the Claude login link.
+fn describe_claude(target: Option<&Path>, cause: Option<&str>) -> String {
+    match (target, cause) {
+        (Some(t), _) => format!("Claude login: MemBaton's Claude folder links to {}.", t.display()),
+        (None, Some(c)) if c == codex::NO_PRIVILEGE => format!(
+            "Claude login: no link ({c}; Windows allows it only from an elevated terminal or with Developer Mode on). Set CLAUDE_CODE_OAUTH_TOKEN in .env, or rerun `membaton summarizer test` from such a terminal."
+        ),
+        (None, c) => format!("Claude login: no link ({}). Set CLAUDE_CODE_OAUTH_TOKEN in .env, or log in to Claude Code and rerun `membaton summarizer test`.", c.unwrap_or("none")),
+    }
+}
+
 /// `membaton summarizer test`. `main` passes the elevation check, the user's Codex home (its `CODEX_HOME`,
-/// otherwise `%USERPROFILE%\.codex`) and its `PATH`; `exe` starts the daemon when none answers. Elevated, it
-/// only creates the Codex login link and neither starts nor calls the daemon.
-pub fn cli_test(home: &Home, exe: &Path, elevated: bool, user_codex_home: &Path, path_var: Option<&OsStr>) -> Result<String, String> {
+/// otherwise `%USERPROFILE%\.codex`), the user's Claude folder (its `CLAUDE_CONFIG_DIR`, otherwise
+/// `%USERPROFILE%\.claude`) and its `PATH`; `exe` starts the daemon when none answers. Elevated, it only creates
+/// the login link and neither starts nor calls the daemon.
+pub fn cli_test(home: &Home, exe: &Path, elevated: bool, user_codex_home: &Path, user_claude: &Path, path_var: Option<&OsStr>) -> Result<String, String> {
     let s = settings::load(&home.dir, &|_| None).settings.summarizer;
     let mut out = Vec::new();
     let mut body = json!({});
@@ -76,6 +88,24 @@ pub fn cli_test(home: &Home, exe: &Path, elevated: bool, user_codex_home: &Path,
                 let p = p.to_string_lossy();
                 settings::set(&home.dir, "summarizer.codex_path", &p)?;
                 out.push(format!("summarizer.codex_path set to {p}"));
+            }
+        }
+        "claude" => {
+            let (target, cause) = claude::link_login(&home.dir, user_claude)?;
+            out.push(describe_claude(target.as_deref(), cause));
+            if elevated {
+                out.push(if target.is_some() { ELEVATED } else { ELEVATED_NO_LINK }.into());
+                return Ok(out.join("\n"));
+            }
+            body = json!({"claude_cred": claude::cred_meta(target.as_deref())});
+            if s.claude_path.is_none() {
+                let Some(p) = claude::find_claude(path_var) else {
+                    out.push("No claude.exe on PATH; set summarizer.claude_path to claude.exe.".into());
+                    return Err(out.join("\n"));
+                };
+                let p = p.to_string_lossy();
+                settings::set(&home.dir, "summarizer.claude_path", &p)?;
+                out.push(format!("summarizer.claude_path set to {p}"));
             }
         }
         _ if elevated => return Err("run `membaton summarizer test` from a normal terminal, not an elevated one".into()),
@@ -109,15 +139,20 @@ pub fn cli_test(home: &Home, exe: &Path, elevated: bool, user_codex_home: &Path,
     Ok(out.join("\n"))
 }
 
-/// `/admin/summarizer/test`: records the Codex login the CLI sends (`meta.summary_codex_home`), then sends the fixed
-/// sample through the configured backend as a run would, after any run in flight, even past the daily cap
-/// and while runs are stopped. Its `summary_log` row has outcome `test` when the answer fits the schema, which
-/// lifts a setup stop; a setup error stops runs as a run's would. Err: a malformed request.
+/// `/admin/summarizer/test`: records the Codex or Claude login the CLI sends (`meta.summary_codex_home`,
+/// `meta.summary_claude_cred`), then sends the fixed sample through the configured backend as a run would, after any
+/// run in flight, even past the daily cap, while runs are stopped and during a usage-limit pause. Its `summary_log`
+/// row has outcome `test` when the answer fits the schema, which lifts a setup stop and a pause; a setup error stops
+/// runs and a usage limit pauses them as a run's would. Err: a malformed request.
 pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let v: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(body).map_err(|e| e.to_string())? };
     let login = match v.get("codex_home") {
         None => None,
         Some(h) => Some(Login::from_json(h).ok_or(r#"codex_home must be {"link": <absolute path>} or {"fallback": <absolute path>}"#)?),
+    };
+    let cred = match v.get("claude_cred") {
+        None => None,
+        Some(c) => Some(c.as_str().and_then(claude::parse_cred).ok_or(r#"claude_cred must be an absolute path or "none""#)?),
     };
     let db = |e: rusqlite::Error| format!("database error: {e}");
     let _one = core.summarizer.pass.lock().unwrap_or_else(|e| e.into_inner());
@@ -125,6 +160,9 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let s = core.summarizer.settings();
     if let Some(l) = &login {
         meta_put(&core.conn(), "summary_codex_home", &l.meta()).map_err(db)?;
+    }
+    if let Some(c) = &cred {
+        meta_put(&core.conn(), "summary_claude_cred", &claude::cred_meta(c.as_deref())).map_err(db)?;
     }
     let Some(b) = backend_for(core, &s) else { return Ok(json!({"ok": false, "error": "no summarizer is set"})) };
     let keys = backend::read_env(&core.summarizer.home);
@@ -142,27 +180,36 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let r = b.call(&req);
     let latency = r.reached.then(|| t.elapsed().as_millis() as i64);
     let a = r.result.as_ref().ok();
-    let (outcome, stop, error) = match &r.result {
-        Ok(a) if parse_answer(&a.text).is_some() => ("test", None, None),
-        Ok(_) => ("failed", None, Some("the answer does not fit the output schema".to_string())),
-        Err(Failure::InputFault) => ("setup_error", Some(backend::SAMPLE_INPUT_FAULT), None),
+    let judged = judge(&r);
+    // spec: the fixed sample with an input fault or an unusable answer is a setup error for a run's sample; the test
+    // sends the same sample, so it gets the same setup error
+    let (outcome, stop, mut error) = match &judged {
+        Ok(_) => ("test", None, None),
+        Err(Failure::InputFault) => ("setup_error", Some(backend::sample_refused(&s.backend)), None),
+        Err(Failure::Unusable) => ("setup_error", Some(backend::SAMPLE_UNUSABLE), None),
         Err(Failure::Setup(c)) => ("setup_error", Some(*c), None),
+        Err(Failure::Limit(_)) => ("limited", None, None),
         Err(Failure::Transient(m)) => ("failed", None, Some(m.clone())),
     };
     let w = policy::wall_ms();
     {
         let mut conn = core.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-        match stop {
-            Some(c) => {
-                meta_put(&tx, "summary_stop_cause", c).map_err(db)?;
-                meta_put(&tx, "summary_stop_ms", &w.to_string()).map_err(db)?;
-                hooklog::append(&core.summarizer.home, "-", "summarizer", &format!("summarizer test: setup error, runs stopped: {c}"));
-            }
-            None if outcome == "test" => {
+        match (stop, &judged) {
+            (Some(c), _) => set_stop(core, &tx, "-", c, w).map_err(db)?,
+            (None, Ok(_)) => {
                 tx.execute("DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms')", []).map_err(db)?;
+                end_pause(&tx).map_err(db)?;
             }
-            None => {}
+            (None, Err(Failure::Limit(reset))) => {
+                let until = set_pause(core, &tx, "-", &s.backend, *reset, w).map_err(db)?;
+                error = Some(format!("the {} usage limit was reached; summaries wait until {} UTC", s.backend, utc(until)));
+            }
+            _ => {}
+        }
+        // e.g. the claude login link replaced during the call: the test's outcome stands, then runs stop
+        if let Some(c) = b.after() {
+            set_stop(core, &tx, "-", c, w).map_err(db)?;
         }
         tx.execute(
             "INSERT INTO summary_log(at_ms, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

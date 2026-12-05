@@ -27,6 +27,7 @@ pub const INSTRUCTIONS: &str = "Codex loaded an instruction source MemBaton does
 pub const MCP: &str = "Codex left an MCP server on";
 pub const TOOL: &str = "Codex produced a tool item MemBaton does not allow";
 pub const LOGIN: &str = "Codex rejected the login";
+pub const SPEND: &str = "the Codex account reached its spend limit";
 
 // The two causes that lead to `fallback`.
 pub const NO_AUTH: &str = "there is no auth.json in the Codex home (a keyring login?)";
@@ -57,10 +58,7 @@ pub fn work_dir(home: &Path) -> PathBuf {
 
 /// The user's Codex home: `CODEX_HOME` of the terminal that runs `summarizer test`, otherwise `<profile>\.codex`.
 pub fn user_home(codex_home_var: Option<&OsStr>, profile: &Path) -> PathBuf {
-    match codex_home_var.filter(|v| !v.is_empty()) {
-        Some(v) => std::path::absolute(v).unwrap_or_else(|_| v.into()),
-        None => profile.join(".codex"),
-    }
+    user_dir(codex_home_var, profile.join(".codex"))
 }
 
 /// What `meta.summary_codex_home` records.
@@ -112,7 +110,7 @@ fn wide(p: &Path) -> Vec<u16> {
 }
 
 /// A file (or a link) exists at `p`, tested by name without opening it.
-fn exists_unopened(p: &Path) -> bool {
+pub fn exists_unopened(p: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
     // SAFETY: a NUL-terminated wide string that lives through the call.
     let a = unsafe { GetFileAttributesW(wide(p).as_ptr()) };
@@ -139,32 +137,52 @@ pub fn link_login(home: &Path, user: &Path) -> Result<(Login, Option<&'static st
 /// `link_login` with the link creation passed in (tests stand in a refused privilege).
 pub fn link_with(home: &Path, user: &Path, create: &dyn Fn(&Path, &Path) -> io::Result<()>) -> Result<(Login, Option<&'static str>), String> {
     let target = user.join("auth.json");
-    if !exists_unopened(&target) {
-        return Ok((Login::Fallback(user.to_path_buf()), Some(NO_AUTH)));
+    Ok(match link_file(&target, &codex_home(home).join("auth.json"), NO_AUTH, create)? {
+        None => (Login::Link(target), None),
+        Some(cause) => (Login::Fallback(user.to_path_buf()), Some(cause)),
+    })
+}
+
+/// Makes `link` a symbolic link to `target` (the codex `auth.json` and claude `.credentials.json` logins), never
+/// opening the target. A link already there to `target` is kept; anything else at `link` is deleted unread first.
+/// Ok(None): linked; Ok(Some(cause)): not linked, for `missing` (no target) or `NO_PRIVILEGE`; any other
+/// failure is an error.
+pub fn link_file(target: &Path, link: &Path, missing: &'static str, create: &dyn Fn(&Path, &Path) -> io::Result<()>) -> Result<Option<&'static str>, String> {
+    if !exists_unopened(target) {
+        return Ok(Some(missing));
     }
-    let dir = codex_home(home);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let link = dir.join("auth.json");
-    match std::fs::symlink_metadata(&link) {
-        Ok(m) if m.file_type().is_symlink() && is_link_to(&link, &target) => return Ok((Login::Link(target), None)),
+    if let Some(dir) = link.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    match std::fs::symlink_metadata(link) {
+        Ok(m) if m.file_type().is_symlink() && is_link_to(link, target) => return Ok(None),
         Ok(m) => {
             use std::os::windows::fs::FileTypeExt;
             let removed = if m.file_type().is_symlink_dir() {
-                std::fs::remove_dir(&link)
+                std::fs::remove_dir(link)
             } else if m.is_dir() {
-                std::fs::remove_dir_all(&link)
+                std::fs::remove_dir_all(link)
             } else {
-                std::fs::remove_file(&link)
+                std::fs::remove_file(link)
             };
             removed.map_err(|e| format!("cannot replace {}: {e}", link.display()))?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("cannot inspect {}: {e}", link.display())),
     }
-    match create(&target, &link) {
-        Ok(()) => Ok((Login::Link(target), None)),
-        Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => Ok((Login::Fallback(user.to_path_buf()), Some(NO_PRIVILEGE))),
+    match create(target, link) {
+        Ok(()) => Ok(None),
+        Err(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => Ok(Some(NO_PRIVILEGE)),
         Err(e) => Err(format!("cannot create the login link {}: {e}", link.display())),
+    }
+}
+
+/// The user's folder for a login: `var` (`CODEX_HOME` or `CLAUDE_CONFIG_DIR` of the terminal that runs
+/// `summarizer test`) made absolute, otherwise `default`.
+pub fn user_dir(var: Option<&OsStr>, default: PathBuf) -> PathBuf {
+    match var.filter(|v| !v.is_empty()) {
+        Some(v) => std::path::absolute(v).unwrap_or_else(|_| v.into()),
+        None => default,
     }
 }
 
@@ -301,7 +319,7 @@ impl Backend for Codex {
                 }
             });
         }
-        let mut s = Session { stdin: Some(to_child), rx, until: Instant::now() + req.timeout, id: 0, answer: None, usage: None, turn: None };
+        let mut s = Session { stdin: Some(to_child), rx, until: Instant::now() + req.timeout, id: 0, answer: None, usage: None, turn: None, windows: [None, None] };
         let result = s.run(req, self);
         end(&mut child, s.stdin.take());
         Reply { result, reached: true }
@@ -376,6 +394,8 @@ struct Session {
     answer: Option<(bool, String)>,
     usage: Option<Value>,
     turn: Option<Value>,
+    /// The `primary` and `secondary` rate-limit windows, each from the last `account/rateLimits/updated` carrying it.
+    windows: [Option<Value>; 2],
 }
 
 impl Session {
@@ -436,6 +456,15 @@ impl Session {
             }
             "turn/completed" => {
                 self.turn = Some(p["turn"].clone());
+                Ok(())
+            }
+            // a sparse update: a window it does not carry keeps its earlier value
+            "account/rateLimits/updated" => {
+                for (slot, k) in self.windows.iter_mut().zip(["primary", "secondary"]) {
+                    if p["rateLimits"][k].is_object() {
+                        *slot = Some(p["rateLimits"][k].clone());
+                    }
+                }
                 Ok(())
             }
             _ => Ok(()),
@@ -509,14 +538,25 @@ impl Session {
         for i in turn["items"].as_array().into_iter().flatten() {
             self.item(i, true)?;
         }
-        match turn["status"].as_str() {
-            Some("completed") => {}
-            Some("failed") if turn["error"]["codexErrorInfo"] == "unauthorized" => return Err(Failure::Setup(LOGIN)),
-            s => return Err(Failure::Transient(format!("the turn ended {}", s.unwrap_or("without a status")))),
+        match (turn["status"].as_str(), turn["error"]["codexErrorInfo"].as_str()) {
+            (Some("completed"), _) => {}
+            (Some("failed"), Some("unauthorized")) => return Err(Failure::Setup(LOGIN)),
+            (Some("failed"), Some("apiKeySpendLimitExceeded" | "projectSpendLimitExceeded" | "organizationSpendLimitExceeded")) => return Err(Failure::Setup(SPEND)),
+            (Some("failed"), Some("usageLimitExceeded")) => return Err(Failure::Limit(self.reset())),
+            // anything else, an object-valued codexErrorInfo included
+            (s, _) => return Err(Failure::Transient(format!("the turn ended {}", s.unwrap_or("without a status")))),
         }
-        let text = self.answer.take().map(|a| a.1).ok_or_else(|| Failure::Transient("the turn gave no answer".into()))?;
+        let text = self.answer.take().map(|a| a.1).ok_or(Failure::Unusable)?;
         let total = self.usage.as_ref().map(|u| &u["total"]);
         Ok(Answer { text, in_tokens: total.and_then(|t| t["inputTokens"].as_i64()), out_tokens: total.and_then(|t| t["outputTokens"].as_i64()) })
+    }
+}
+
+impl Session {
+    /// The latest `resetsAt` (Unix seconds, as ms) among the windows at `usedPercent` 100 or more.
+    fn reset(&self) -> Option<i64> {
+        let full = |w: &&Value| w["usedPercent"].as_f64().is_some_and(|u| u >= 100.0);
+        self.windows.iter().flatten().filter(full).filter_map(|w| w["resetsAt"].as_i64()).max().map(|s| s.saturating_mul(1000))
     }
 }
 
