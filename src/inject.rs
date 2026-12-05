@@ -95,6 +95,28 @@ pub fn head_line(r: &Row) -> String {
     format!("[{} · {} · {}@{}]", r.host, ymd(r.occurred_ms), r.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), sha7)
 }
 
+/// Block 2: the head line and the fields, why, verified and changed limited by `caps` (truncation step 4).
+fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, caps: &[Option<usize>; 3]) {
+    // continuation lines of a multi-line field are indented so they cannot pose as a heading
+    let list = |line: &mut dyn FnMut(&str), name: &str, items: &[String]| {
+        if !items.is_empty() {
+            line(&format!("{name}:"));
+            for it in items {
+                line(&format!("- {}", it.replace('\n', "\n  ")));
+            }
+        }
+    };
+    line(head);
+    line(&format!("Goal: {}", c.goal));
+    list(line, "Changed", &capped(&c.changed, caps[2]));
+    if let Some(why) = capped(std::slice::from_ref(&c.why), caps[0]).first().filter(|w| !w.is_empty()) {
+        line(&format!("Why: {}", why.replace('\n', "\n  ")));
+    }
+    list(line, "Verified", &capped(&c.verified, caps[1]));
+    list(line, "Open", &c.open);
+    list(line, "Next", &c.next);
+}
+
 /// Blocks 1-4 of the session-start injection, before and during truncation.
 #[derive(Debug, Clone, Default)]
 pub struct Assembly {
@@ -128,25 +150,8 @@ impl Assembly {
             b.push('\n');
             b.push_str(s);
         };
-        // continuation lines of a multi-line field are indented so they cannot pose as a heading
-        let list = |line: &mut dyn FnMut(&str), name: &str, items: &[String]| {
-            if !items.is_empty() {
-                line(&format!("{name}:"));
-                for it in items {
-                    line(&format!("- {}", it.replace('\n', "\n  ")));
-                }
-            }
-        };
         if let Some((head, c)) = &self.checkpoint {
-            line(head);
-            line(&format!("Goal: {}", c.goal));
-            list(&mut line, "Changed", &capped(&c.changed, self.caps[2]));
-            if let Some(why) = capped(std::slice::from_ref(&c.why), self.caps[0]).first().filter(|w| !w.is_empty()) {
-                line(&format!("Why: {}", why.replace('\n', "\n  ")));
-            }
-            list(&mut line, "Verified", &capped(&c.verified, self.caps[1]));
-            list(&mut line, "Open", &c.open);
-            list(&mut line, "Next", &c.next);
+            checkpoint_lines(&mut line, head, c, &self.caps);
             if let Some(o) = &self.other_branch {
                 line(o);
             }
@@ -212,17 +217,11 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     let (ses, s) = (cx.session, cx.settings);
     let mut a = Assembly::default();
 
-    let cps = policy::live(conn, &ses.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&ses.worktree_id])?;
-    let latest = cps.last();
-    let on_branch = (cx.git.branch != UNKNOWN_BRANCH)
-        .then(|| cps.iter().rev().find(|r| r.branch.as_deref() == Some(cx.git.branch.as_str())))
-        .flatten();
-    if let Some(c) = on_branch.or(latest) {
+    let (chosen, newer) = pick_checkpoint(conn, &ses.project_id, &ses.worktree_id, &cx.git.branch, now)?;
+    if let Some(c) = &chosen {
         a.checkpoint = Some((head_line(c), Checkpoint::from_row(c)));
     }
-    if let (Some(c), Some(l)) = (on_branch, latest)
-        && l.seq > c.seq
-    {
+    if let Some(l) = newer {
         a.other_branch = Some(format!("[other branch: {}] {}", l.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), l.title));
     }
 
@@ -252,6 +251,19 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         }
     }
     Ok((!a.is_empty()).then_some(a))
+}
+
+/// The checkpoint selection of section 8 in one worktree: the latest live checkpoint of `branch` (unless
+/// it is `(unknown)`), else the worktree's latest; and the worktree's latest when it is newer than a
+/// branch match (the `[other branch]` line). The summarizer uses the same rule for the previous checkpoint.
+pub fn pick_checkpoint(conn: &Connection, project: &str, worktree: &str, branch: &str, now: i64) -> rusqlite::Result<(Option<Row>, Option<Row>)> {
+    let mut cps = policy::live(conn, project, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&worktree])?;
+    let on_branch = if branch == UNKNOWN_BRANCH { None } else { cps.iter().rposition(|r| r.branch.as_deref() == Some(branch)) };
+    let latest = cps.pop();
+    Ok(match on_branch {
+        Some(i) if i < cps.len() => (Some(cps.swap_remove(i)), latest),
+        _ => (latest, None),
+    })
 }
 
 /// One `metrics` row; not shown in the injection.
@@ -331,9 +343,17 @@ pub fn prompt_delta(conn: &mut Connection, ses: &Session, s: &Settings, w: i64) 
         return Ok(None);
     };
     let served = last.seq;
+    let shown = &rows[..rows.len().min(max)];
+    // the newest checkpoint of this worktree is shown in full (block 2 with its head line): a handoff summary;
+    // when it is past `max`, none here is (it comes in full at a later prompt)
+    let full = rows.iter().rposition(|r| r.kind == "checkpoint").filter(|&i| i < shown.len());
     let mut b = String::from("Changes from other sessions:");
-    for r in rows.iter().take(max) {
-        b.push_str(&format!("\n- [{} · {}] {}", r.kind, r.host, r.title));
+    for (i, r) in shown.iter().enumerate() {
+        if Some(i) == full {
+            checkpoint_lines(&mut |l| b.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
+        } else {
+            b.push_str(&format!("\n- [{} · {}] {}", r.kind, r.host, r.title));
+        }
     }
     if rows.len() > max {
         b.push_str(&format!("\n{} more at the next prompt", rows.len() - max));

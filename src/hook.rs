@@ -23,11 +23,14 @@ pub struct HookRequest {
     /// Claude only: the hook process's `CLAUDE_PROJECT_DIR`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_project_dir: Option<String>,
-    /// Claude only: the hook's parent process (the Claude process); both or neither.
+    /// The host process (section 4): Claude's parent, or Codex's nearest `codex` ancestor; both or neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_pid: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ctime: Option<i64>,
+    /// The `transcript_path` of the host's standard input (section 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
     /// ack only: the `seq` the prompt response reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
@@ -42,4 +45,7 @@ pub struct HookResponse {
     pub seq: Option<i64>,
     /// A one-line cause for `hook.log`.
     pub log: Option<String>,
+    /// session-start only: the summarizer notices (section 16), shown as a `systemMessage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }

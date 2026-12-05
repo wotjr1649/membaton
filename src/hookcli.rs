@@ -6,7 +6,7 @@ use crate::daemon::{self, Home};
 use crate::ensure::{self, Outcome};
 use crate::hook::{HookRequest, HookResponse, MAX_BODY};
 use crate::scope::Host;
-use crate::{auth, hooklog, proc, proxy};
+use crate::{auth, helper, hooklog, proc, proxy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -67,6 +67,11 @@ pub fn session_start_output(notice: Option<&str>, injection: &str) -> String {
     }
 }
 
+/// Codex's host process: the hook's nearest ancestor whose image name starts with `codex` (section 4).
+pub fn codex_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
+    ancestors.iter().find(|a| helper::parent_is_codex(Some(&a.image)))
+}
+
 pub fn run(host: Host, event: &str) {
     let t0 = Instant::now();
     // No home, nowhere to log: end quietly.
@@ -100,29 +105,36 @@ pub fn run(host: Host, event: &str) {
         session_id: session_id.into(),
         cwd: cwd.into(),
         source: input["source"].as_str().map(String::from),
+        transcript_path: input["transcript_path"].as_str().filter(|p| !p.is_empty()).map(String::from),
         ..Default::default()
     };
-    if host == Host::Claude {
+    let host_process = if host == Host::Claude {
         req.claude_project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|v| !v.is_empty());
-        if let Some(p) = proc::ancestors(1).first() {
-            (req.host_pid, req.host_ctime) = (Some(p.pid), Some(p.ctime));
-        }
+        proc::ancestors(1).into_iter().next()
+    } else {
+        codex_host(&proc::ancestors_until(proc::MAX_WALK, &|a| helper::parent_is_codex(Some(&a.image)))).cloned()
+    };
+    if let Some(p) = host_process {
+        (req.host_pid, req.host_ctime) = (Some(p.pid), Some(p.ctime));
     }
     let notice = (event == "session-start" && proxy::uncovered(host) && first_time(&home.dir.join("state"), &marker_name("proxy-", host, session_id))).then_some(proxy::NOTICE);
     let wait = if event == "session-start" { Duration::from_secs(3) } else { Duration::ZERO };
     let answer = exchange(&home, &req, wait, timed, t0);
-    let (output, seq, conn) = match answer {
+    let (output, seq, conn, daemon_notice) = match answer {
         Ok((r, port, token)) => {
             if let Some(l) = &r.log {
                 log(l);
             }
-            (r.output, r.seq, Some((port, token)))
+            (r.output, r.seq, Some((port, token)), r.notice)
         }
         Err(e) => {
             log(&e.0);
-            (String::new(), None, None)
+            (String::new(), None, None, None)
         }
     };
+    // the notices share one systemMessage, separated by a space (sections 2 and 16)
+    let notices = [notice, daemon_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notice = (!notices.is_empty()).then_some(notices.as_str());
     let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
     if !text.is_empty() {
         emit(&text);

@@ -95,6 +95,22 @@ fn a_claude_hook_sends_the_project_dir_and_its_parent_pair() {
 }
 
 #[test]
+fn a_codex_hook_records_its_nearest_codex_ancestor_not_its_parent() {
+    let env = Env::start();
+    let (t, r) = repo("hc11");
+    let home = env.dir.path();
+    // a copy of cmd.exe named codex.exe stands in for Codex; a plain cmd.exe between it and the hook
+    let codex = t.path().join("codex.exe");
+    std::fs::copy(std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()), &codex).unwrap();
+    let mut c = command(codex.to_str().unwrap(), home);
+    c.args(["/d", "/c", "cmd.exe", "/d", "/c", EXE, "hook", "codex", "session-start"]);
+    let o = run(c, &input("cx1", &r), Duration::from_secs(30));
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let (_, pid, ctime, _) = row(&env, "codex", "cx1");
+    assert_eq!((pid, ctime), (Some(i64::from(o.pid)), o.ctime), "the codex.exe process, two levels up");
+}
+
+#[test]
 fn bad_standard_input_exits_zero_with_no_output_and_one_log_line() {
     let h = TestHome::new(true);
     let (_t, r) = repo("hc3");
@@ -177,7 +193,8 @@ fn with_proxy(home: &Path, host: &str, sid: &str, cwd: &Path, vars: &[(&str, &st
 
 #[test]
 fn the_proxy_notice_is_shown_once_per_session_with_its_own_marker_and_old_markers_go() {
-    let env = Env::start();
+    // a backend is set, so the no-backend notice (section 16) does not join these messages
+    let env = Env::start_with(json!({"summarizer": {"backend": "anthropic"}}));
     let (_t, r) = repo("hc7");
     let home = env.dir.path();
     let proxy = [("HTTP_PROXY", "http://127.0.0.1:9")];
@@ -227,6 +244,53 @@ fn the_proxy_notice_is_shown_whether_or_not_the_daemon_answers() {
     assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": NOTICE}));
     assert_eq!(with_proxy(h.path(), "codex", "q1", &r, &[("ALL_PROXY", "http://127.0.0.1:9")]).stdout, "", "once");
     fake.assert_no_token_sent();
+}
+
+/// Session-start, prompt, and the stop route with the input Claude's `StopFailure` or Codex's `Interrupt`
+/// sends; the session row's turn and pending state, then the branch read the daemon stores in the background.
+#[test]
+fn stop_failure_and_interrupt_inputs_close_the_turn_set_pending_and_print_nothing() {
+    let env = Env::start_with(json!({"summarizer": {"backend": "anthropic"}}));
+    let (t, r) = repo("hc9");
+    let home = env.dir.path();
+    for (host, sid, event_name) in [("codex", "i1", "Interrupt"), ("claude", "i2", "StopFailure")] {
+        let tp = t.path().join(format!("{sid}.jsonl"));
+        std::fs::write(&tp, "{}\n").unwrap();
+        let body = |ev: &str| json!({"session_id": sid, "cwd": r.to_string_lossy(), "transcript_path": tp.to_string_lossy(), "hook_event_name": ev}).to_string().into_bytes();
+        let go = |event: &str, ev: &str| {
+            let mut c = hook_cmd(home, host, event);
+            c.env("CLAUDE_PROJECT_DIR", &r);
+            run(c, &body(ev), Duration::from_secs(30))
+        };
+        go("session-start", "SessionStart");
+        go("prompt", "UserPromptSubmit");
+        let o = go("stop", event_name);
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""), "{host}");
+        let q = "SELECT transcript_path, turn_open, pending_ms IS NOT NULL, stop_branch FROM session WHERE host=?1 AND session_id=?2";
+        let get = || env.db().query_row(q, [host, sid], |x| Ok((x.get::<_, String>(0)?, x.get::<_, i64>(1)?, x.get::<_, bool>(2)?, x.get::<_, Option<String>>(3)?))).unwrap();
+        let (path, open, pending, _) = get();
+        assert_eq!((path.as_str(), open, pending), (&*tp.to_string_lossy(), 0, true), "{host}");
+        let t0 = std::time::Instant::now();
+        while get().3.is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{host}: the background branch read stored nothing");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(get().3.as_deref(), Some("main"));
+    }
+}
+
+#[test]
+fn the_summarizer_notice_shares_one_system_message_with_the_proxy_notice() {
+    let env = Env::start();
+    let (_t, r) = repo("hc10");
+    let home = env.dir.path();
+    let o = with_proxy(home, "codex", "n1", &r, &[("HTTP_PROXY", "http://127.0.0.1:9")]);
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": format!("{NOTICE} {}", membaton::summarizer::NO_BACKEND)}));
+    // the no-backend notice is shown once per host; the proxy notice once per session
+    let o = with_proxy(home, "codex", "n2", &r, &[("HTTP_PROXY", "http://127.0.0.1:9")]);
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": NOTICE}));
+    let o = with_proxy(home, "claude", "n3", &r, &[]);
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": membaton::summarizer::NO_BACKEND}));
 }
 
 #[test]

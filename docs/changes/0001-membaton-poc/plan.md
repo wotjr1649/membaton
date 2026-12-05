@@ -1,6 +1,6 @@
 # 0001 MemBaton PoC: Plan
 
-- Status: revision 14 PASS (audit cycle 15; U31), matching [spec.md](spec.md). M1, M2 (M2a-M2c) and M3 are built on revision 11; S1a and S1c ran (S1a's linked-home run waits for the user); M3s-a (removal part) is built; the summarizer part of M3s comes next, then M4. Audit state: [review.md](review.md). M0-M6 are MemBaton build stages, unrelated to devflow's execution modes.
+- Status: revision 14 PASS (audit cycle 15; U31), matching [spec.md](spec.md). M1, M2 (M2a-M2c) and M3 are built on revision 11; S1a and S1c ran (S1a's linked-home run waits for the user); M3s-a and M3s-b are built; M3s-c comes next, then M4. Audit state: [review.md](review.md). M0-M6 are MemBaton build stages, unrelated to devflow's execution modes.
 - Basis: [intent](intent.md), [spec](spec.md), [evidence](evidence.md)
 
 ## Order

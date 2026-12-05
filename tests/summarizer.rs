@@ -1,0 +1,1272 @@
+//! The summarizer of spec section 16 (M3s-b) against the in-process fake backend and a test clock:
+//! hook state, the scheduler, the outcome table, input and output. A real Git repository per test.
+// The fake backend exists only in debug builds.
+#![cfg(debug_assertions)]
+mod common;
+
+use common::harness::Fake as Proc;
+use common::*;
+use membaton::core::Core;
+use membaton::hook::{HookRequest, HookResponse};
+use membaton::policy::{self, Target, Trust};
+use membaton::scope::{self, Git, Host};
+use membaton::summarizer::backend::fake::{self, Fake, Step};
+use membaton::summarizer::backend::{self, Backend, Reply, Request};
+use membaton::summarizer::{self, transcript};
+use membaton::{git, settings};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MIN: i64 = 60_000;
+/// The daemon token of the test core (64 hex characters).
+const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
+
+fn real_git() -> PathBuf {
+    let reg = git::registry_install_path().expect("Git for Windows is registered");
+    git::choose_git(Some(&reg), None).expect("cmd\\git.exe exists")
+}
+
+fn ms_time(ms: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms as u64)
+}
+
+fn set_mtime(p: &Path, ms: i64) {
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(ms_time(ms)).unwrap();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ses {
+    path: Option<String>,
+    offset: Option<i64>,
+    pending: Option<i64>,
+    retry: Option<i64>,
+    fails: i64,
+    stop_seq: i64,
+    turn_open: i64,
+    stop_worktree: Option<String>,
+    stop_branch: Option<String>,
+    stop_head: Option<String>,
+    handoff: i64,
+    hook_seq: i64,
+}
+
+struct Lab {
+    dir: TempDir,
+    core: Arc<Core>,
+    fake: Arc<Fake>,
+    repo: PathBuf,
+    /// The test clock's start: the real wall clock when the lab was made, so file times agree with it.
+    t: i64,
+    bump: Mutex<i64>,
+}
+
+impl Lab {
+    fn new(sum: Value) -> Lab {
+        Lab::with_git(sum, Git::new(real_git()))
+    }
+
+    fn with_git(sum: Value, g: Git) -> Lab {
+        let dir = TempDir::new("sum");
+        let repo = dir.path().join("repo");
+        new_repo(&repo);
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        std::fs::write(dir.path().join("home").join("settings.json"), json!({"summarizer": sum}).to_string()).unwrap();
+        let t = policy::wall_ms();
+        let core = open(dir.path(), g);
+        let fake = Fake::new([]);
+        core.summarizer.set_test_backend(fake.clone());
+        Lab { dir, core, fake, repo, t, bump: Mutex::new(0) }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    /// A daemon restart: a new core on the same home, with the same fake.
+    fn reopen(&mut self) {
+        let g = self.core.scoper.git.clone();
+        self.core = open(self.dir.path(), g);
+        self.core.summarizer.set_test_backend(self.fake.clone());
+    }
+
+    /// Rewrites the summarizer settings, with a modification time that differs from the last one.
+    fn set(&self, sum: Value) {
+        let p = self.home().join("settings.json");
+        std::fs::write(&p, json!({"summarizer": sum}).to_string()).unwrap();
+        let mut b = self.bump.lock().unwrap();
+        *b += 1;
+        set_mtime(&p, policy::wall_ms() + *b * 1000);
+    }
+
+    fn transcript(&self, name: &str) -> PathBuf {
+        self.dir.path().join(format!("{name}.jsonl"))
+    }
+
+    fn req(&self, host: Host, ev: &str, sid: &str, tp: Option<&Path>) -> HookRequest {
+        HookRequest {
+            host: host.as_str().into(),
+            event: ev.into(),
+            session_id: sid.into(),
+            cwd: self.repo.to_string_lossy().into_owned(),
+            claude_project_dir: (host == Host::Claude).then(|| self.repo.to_string_lossy().into_owned()),
+            transcript_path: tp.map(|p| p.to_string_lossy().into_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn hook(&self, host: Host, ev: &str, sid: &str, tp: Option<&Path>, w: i64) -> HookResponse {
+        let r = self.core.hook_at(host, &self.req(host, ev, sid, tp), w);
+        assert!(r.log.as_deref().is_none_or(|l| l.contains("cwd ignored")), "{r:?}");
+        r
+    }
+
+    /// Stop, then the branch read the daemon runs after it.
+    fn stop(&self, host: Host, sid: &str, tp: &Path, w: i64) {
+        assert_eq!(self.hook(host, "stop", sid, Some(tp), w).output, "");
+        summarizer::stop_read(&self.core, host, sid).unwrap();
+    }
+
+    /// session-start, prompt and Stop with the branch read: a pending session.
+    fn pending(&self, host: Host, sid: &str, tp: &Path, w: i64) {
+        self.hook(host, "session-start", sid, Some(tp), w);
+        self.hook(host, "prompt", sid, Some(tp), w);
+        self.stop(host, sid, tp, w);
+    }
+
+    fn check(&self, w: i64) {
+        summarizer::check(&self.core, &|| w);
+    }
+
+    fn ses(&self, host: Host, sid: &str) -> Ses {
+        self.core
+            .conn()
+            .query_row(
+                "SELECT transcript_path, summary_offset, pending_ms, retry_ms, fails, stop_seq, turn_open, stop_worktree,
+                   stop_branch, stop_head, handoff, hook_seq FROM session WHERE host=?1 AND session_id=?2",
+                [host.as_str(), sid],
+                |r| {
+                    Ok(Ses {
+                        path: r.get(0)?,
+                        offset: r.get(1)?,
+                        pending: r.get(2)?,
+                        retry: r.get(3)?,
+                        fails: r.get(4)?,
+                        stop_seq: r.get(5)?,
+                        turn_open: r.get(6)?,
+                        stop_worktree: r.get(7)?,
+                        stop_branch: r.get(8)?,
+                        stop_head: r.get(9)?,
+                        handoff: r.get(10)?,
+                        hook_seq: r.get(11)?,
+                    })
+                },
+            )
+            .unwrap()
+    }
+
+    fn sql(&self, q: &str) {
+        self.core.conn().execute_batch(q).unwrap();
+    }
+
+    /// (session, outcome, latency) of every summary_log row, oldest first.
+    fn log(&self) -> Vec<(String, String, Option<i64>)> {
+        let c = self.core.conn();
+        let mut st = c.prepare("SELECT session_id, outcome, latency_ms FROM summary_log ORDER BY rowid").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn outcomes(&self) -> Vec<String> {
+        self.log().into_iter().map(|r| r.1).collect()
+    }
+
+    fn checkpoints(&self) -> Vec<policy::Row> {
+        let c = self.core.conn();
+        let mut st = c.prepare("SELECT id, project_id FROM memory WHERE kind='checkpoint' ORDER BY seq").unwrap();
+        let ids: Vec<(i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        ids.into_iter().map(|(id, p)| policy::row_any(&c, &p, id).unwrap().unwrap()).collect()
+    }
+
+    fn worktree_id(&self) -> String {
+        scope::scope_id(&self.repo.to_string_lossy())
+    }
+
+    fn meta(&self, k: &str) -> Option<String> {
+        membaton::db::meta_get(&self.core.conn(), k).unwrap()
+    }
+}
+
+fn open(dir: &Path, g: Git) -> Arc<Core> {
+    let home = dir.join("home");
+    let s = settings::load(&home, &|_| None).settings;
+    Arc::new(Core::open(&home, DTOKEN.into(), s, g, dir.join("userhome")).unwrap())
+}
+
+fn append(p: &Path, records: &[Value]) {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+    for r in records {
+        writeln!(f, "{r}").unwrap();
+    }
+}
+
+fn len(p: &Path) -> i64 {
+    std::fs::metadata(p).unwrap().len() as i64
+}
+
+// ---- transcript fixtures (evidence.md, S1c) ----
+
+fn cu(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}})
+}
+fn ca(text: &str) -> Value {
+    json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+}
+fn ctool(name: &str, input: Value) -> Value {
+    json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}]}})
+}
+fn cend() -> Value {
+    json!({"type": "system", "subtype": "turn_duration", "durationMs": 1200})
+}
+fn xu(text: &str) -> Value {
+    json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}})
+}
+fn xa(text: &str) -> Value {
+    json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": text}], "phase": "final"}}})
+}
+fn xcmd(cmd: &str, code: i64, out: &str) -> Value {
+    json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "command": cmd, "exit_code": code, "status": if code == 0 {"completed"} else {"failed"}, "aggregated_output": out}}})
+}
+fn xev(kind: &str) -> Value {
+    json!({"type": "event_msg", "payload": {"type": kind}})
+}
+
+fn ident(s: &str) -> String {
+    s.to_string()
+}
+
+// ---- hook state (plan M3s tests, bullet 3) ----
+
+#[test]
+fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("first")]);
+    lab.hook(Host::Claude, "session-start", "A", Some(&tp), t);
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.path.as_deref(), s.offset, s.turn_open, s.pending), (Some(&*tp.to_string_lossy()), Some(0), 0, None));
+    // a relative path or one that is not a regular file is not stored
+    lab.hook(Host::Claude, "prompt", "A", Some(Path::new("rel.jsonl")), t + 1000);
+    lab.hook(Host::Claude, "prompt", "A", Some(lab.dir.path()), t + 1000);
+    assert_eq!(lab.ses(Host::Claude, "A").path.as_deref(), Some(&*tp.to_string_lossy()));
+    assert_eq!(lab.ses(Host::Claude, "A").turn_open, 1, "a prompt opens the turn");
+    // Stop (also Claude's StopFailure and Codex's Interrupt, which run the same hook) closes it
+    lab.hook(Host::Claude, "stop", "A", Some(&tp), t + 2000);
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.turn_open, s.stop_seq, s.pending), (0, s.hook_seq, Some(t + 2000)));
+    assert_eq!((s.stop_worktree, s.stop_branch, s.stop_head), (None, None, None), "no git in the hook's path");
+    // the background read stores the bound worktree, its branch and HEAD
+    summarizer::stop_read(&lab.core, Host::Claude, "A").unwrap();
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.stop_worktree, s.stop_branch.as_deref()), (Some(lab.worktree_id()), Some("main")));
+    assert_eq!(s.stop_head.unwrap(), git(&lab.repo, &["rev-parse", "HEAD"]));
+    // a later Stop keeps the first pending time and clears the read again
+    lab.hook(Host::Claude, "stop", "A", Some(&tp), t + 3000);
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.pending, s.stop_branch, s.stop_seq), (Some(t + 2000), None, s.hook_seq));
+    // a different path resets the offset to 0
+    lab.sql("UPDATE session SET summary_offset=7");
+    let tp2 = lab.transcript("a2");
+    append(&tp2, &[cu("x")]);
+    lab.hook(Host::Claude, "prompt", "A", Some(&tp2), t + 4000);
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(0));
+    // a migrated row (NULL offset) gets the end of the last complete line, so old history is not summarized
+    lab.sql("UPDATE session SET summary_offset=NULL");
+    std::fs::OpenOptions::new().append(true).open(&tp2).unwrap().write_all(b"{\"partial\":").unwrap();
+    lab.hook(Host::Claude, "prompt", "A", Some(&tp2), t + 5000);
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp2) - 11));
+}
+
+#[test]
+fn a_session_without_a_transcript_is_never_pending() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    lab.hook(Host::Codex, "session-start", "E", None, lab.t);
+    lab.hook(Host::Codex, "stop", "E", None, lab.t);
+    assert_eq!(lab.ses(Host::Codex, "E").pending, None);
+}
+
+#[test]
+fn the_codex_host_process_is_the_nearest_codex_ancestor() {
+    use membaton::proc::Ancestor;
+    let a = |pid, image: &str| Ancestor { pid, ctime: pid * 10, image: image.into() };
+    let chain = [a(1, "pwsh.exe"), a(2, "codex.exe"), a(3, "Codex-Launcher.exe"), a(4, "explorer.exe")];
+    assert_eq!(membaton::hookcli::codex_host(&chain).map(|x| x.pid), Some(2));
+    assert_eq!(membaton::hookcli::codex_host(&chain[2..]).map(|x| x.pid), Some(3), "ASCII case-insensitive prefix");
+    assert_eq!(membaton::hookcli::codex_host(&[a(1, "pwsh.exe")]), None);
+}
+
+// ---- the scheduler (bullet 4) ----
+
+#[test]
+fn one_call_after_the_idle_time_written_with_the_stop_values() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("add the parser"), xa("done")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let head = git(&lab.repo, &["rev-parse", "HEAD"]);
+    lab.check(t + 4 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "not idle yet");
+    lab.check(t + 5 * MIN + 1000);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let cps = lab.checkpoints();
+    assert_eq!(cps.len(), 1);
+    let c = &cps[0];
+    assert_eq!((c.trust.as_str(), c.host.as_str(), c.session_id.as_deref()), ("agent", "codex", Some("A")));
+    assert_eq!((c.worktree_id.clone(), c.branch.as_deref(), c.head_sha.clone()), (Some(lab.worktree_id()), Some("main"), Some(head)));
+    let eid = c.event_id.clone().unwrap();
+    assert!(eid.starts_with("sum-") && eid.len() == 28, "{eid}");
+    assert_eq!(c.title, "fake");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
+    let log = lab.log();
+    assert_eq!((log.len(), log[0].1.as_str()), (1, "written"));
+    assert!(log[0].2.is_some(), "a call that reached the backend has a latency");
+    // no new content: never a second call
+    for h in 1..=24 {
+        lab.check(t + h * 60 * MIN);
+    }
+    assert_eq!(lab.fake.inputs().len(), 1, "an open idle session gets no second call over 24 hours");
+}
+
+#[test]
+fn a_transcript_still_growing_or_a_recent_prompt_is_not_idle() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("long turn")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    set_mtime(&tp, t + 3 * MIN);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "the transcript grew 3 minutes ago");
+    lab.check(t + 8 * MIN + 1000);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    // a prompt opens the turn: pending but not idle; the next Stop restarts the idle time
+    append(&tp, &[xu("again")]);
+    set_mtime(&tp, t + 9 * MIN);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 9 * MIN);
+    lab.stop(Host::Codex, "A", &tp, t + 10 * MIN);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 11 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "a pending session with an open turn is not idle");
+    lab.stop(Host::Codex, "A", &tp, t + 21 * MIN);
+    lab.check(t + 25 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the last hook resets the idle time");
+    lab.check(t + 26 * MIN + 1000);
+    assert_eq!(lab.fake.inputs().len(), 2);
+}
+
+/// A backend that runs `f` once before answering from the fake: a hook arriving during a run.
+struct During {
+    inner: Arc<Fake>,
+    f: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Backend for During {
+    fn call(&self, r: &Request) -> Reply {
+        let f = self.f.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+        self.inner.call(r)
+    }
+}
+
+fn during(lab: &Lab, f: impl FnOnce() + Send + 'static) {
+    lab.core.summarizer.set_test_backend(Arc::new(During { inner: lab.fake.clone(), f: Mutex::new(Some(Box::new(f))) }));
+}
+
+#[test]
+fn a_stop_during_a_run_keeps_the_session_pending_for_its_new_content() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("first turn")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let first_end = len(&tp);
+    let (core, tp2, req) = (lab.core.clone(), tp.clone(), lab.req(Host::Codex, "stop", "A", Some(&tp)));
+    during(&lab, move || {
+        append(&tp2, &[xu("second turn")]);
+        core.hook_at(Host::Codex, &req, t + 6 * MIN);
+    });
+    lab.check(t + 6 * MIN);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(first_end), true), "the run's content is done; the Stop keeps it pending");
+    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    lab.check(t + 12 * MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].contains("second turn") && !inputs[1].contains("first turn"), "{}", inputs[1]);
+    assert_eq!(lab.ses(Host::Codex, "A").pending, None);
+}
+
+#[test]
+fn not_due_before_the_branch_read_and_a_restart_reads_again_and_runs() {
+    let mut lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
+    lab.hook(Host::Codex, "stop", "A", Some(&tp), t);
+    lab.check(t + 10 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "no branch read stored yet");
+    // a daemon restart reads again; the run then uses the values stored at the Stop, not the current branch
+    lab.reopen();
+    summarizer::restart_reads(&lab.core).unwrap();
+    git(&lab.repo, &["checkout", "-q", "-b", "feature"]);
+    commit(&lab.repo, "later.txt");
+    lab.check(t + 11 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "pending runs after a restart");
+    assert_eq!(lab.checkpoints()[0].branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn a_transcript_path_changed_during_a_run_keeps_the_hooks_offset() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let tp2 = lab.transcript("b");
+    append(&tp2, &[xu("other file")]);
+    let (core, req) = (lab.core.clone(), lab.req(Host::Codex, "prompt", "A", Some(&tp2)));
+    during(&lab, move || {
+        core.hook_at(Host::Codex, &req, t + 6 * MIN);
+    });
+    lab.check(t + 6 * MIN);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.path, s.offset), (Some(tp2.to_string_lossy().into_owned()), Some(0)));
+    assert_eq!(lab.checkpoints().len(), 1);
+}
+
+#[test]
+fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_content() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("old work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))), "Stop under none: no pending, offset at the end");
+    lab.set(json!({"backend": "anthropic"}));
+    lab.check(t + 10 * MIN);
+    assert!(lab.fake.inputs().is_empty());
+    // pending when the backend becomes none: cleared, so switching back makes no call either
+    append(&tp, &[xu("newer work")]);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 11 * MIN);
+    lab.stop(Host::Codex, "A", &tp, t + 12 * MIN);
+    assert!(lab.ses(Host::Codex, "A").pending.is_some());
+    lab.set(json!({"backend": "none"}));
+    lab.check(t + 13 * MIN);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
+    lab.set(json!({"backend": "anthropic"}));
+    lab.check(t + 30 * MIN);
+    assert!(lab.fake.inputs().is_empty());
+}
+
+/// `backend::select` for a backend name before M3s-c.
+struct NotBuilt;
+
+impl Backend for NotBuilt {
+    fn call(&self, r: &Request) -> Reply {
+        backend::select("codex").unwrap().call(r)
+    }
+}
+
+#[test]
+fn an_unbuilt_backend_is_a_setup_error_that_never_reached_a_backend() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    lab.core.summarizer.set_test_backend(Arc::new(NotBuilt));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.log(), [("A".to_string(), "setup_error".to_string(), None)], "not reached: latency NULL");
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::NOT_BUILT));
+    assert!(lab.ses(Host::Codex, "A").pending.is_some(), "pending sessions keep their state");
+    assert!(backend::select("none").is_none());
+}
+
+#[test]
+fn backlogged_sessions_run_one_at_a_time_in_stop_seq_order() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
+    append(&ta, &[xu("session A work")]);
+    append(&tb, &[xu("session B work")]);
+    lab.hook(Host::Codex, "session-start", "A", Some(&ta), t);
+    lab.pending(Host::Codex, "B", &tb, t);
+    lab.stop(Host::Codex, "A", &ta, t + 1000);
+    // a nested check while a run is in flight does nothing
+    let (core, fake) = (lab.core.clone(), lab.fake.clone());
+    during(&lab, move || {
+        summarizer::check(&core, &|| t + 10 * MIN);
+        assert!(fake.inputs().is_empty(), "a second check started a run while one was in flight");
+    });
+    lab.check(t + 10 * MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[0].contains("session B work") && inputs[1].contains("session A work"));
+}
+
+#[test]
+fn a_branch_read_finishing_after_a_newer_stop_is_discarded() {
+    let dir = TempDir::new("slowgit");
+    let (log, slow) = (dir.path().join("git.log"), dir.path().join("slowgit.cmd"));
+    std::fs::write(&slow, format!("@echo %* >> \"{}\"\r\n@ping -n 2 127.0.0.1 >nul\r\n@\"{}\" %*\r\n", log.display(), real_git().display())).unwrap();
+    let lab = Lab::with_git(json!({"backend": "anthropic"}), Git { path: slow, timeout: Duration::from_secs(10) });
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let before = calls();
+    lab.hook(Host::Codex, "stop", "A", Some(&tp), t + 1000);
+    assert_eq!(calls(), before, "Stop runs no git");
+    let core = lab.core.clone();
+    let reader = std::thread::spawn(move || summarizer::stop_read(&core, Host::Codex, "A").unwrap());
+    std::thread::sleep(Duration::from_millis(300));
+    // a newer Stop while the read runs; the read does not hold the connection
+    let t0 = std::time::Instant::now();
+    lab.hook(Host::Codex, "stop", "A", Some(&tp), t + 2000);
+    assert!(t0.elapsed() < Duration::from_millis(1000), "the read held the connection");
+    reader.join().unwrap();
+    assert_eq!(calls() - before, 2, "the read after Stop runs two git commands (HEAD and branch)");
+    assert_eq!(lab.ses(Host::Codex, "A").stop_worktree, None, "the older Stop's read was discarded");
+    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    assert_eq!(lab.ses(Host::Codex, "A").stop_branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let mk = |sid: &str, w: i64| {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(&format!("{sid} work"))]);
+        lab.pending(Host::Codex, sid, &tp, w);
+        tp
+    };
+    // the sample succeeds: only this input is refused
+    let ta = mk("A", t);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(fake::checkpoint("sample ok"));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["rejected", "sample"]);
+    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&ta)), None, 0));
+    assert!(lab.checkpoints().is_empty(), "the sample's answer is not stored");
+    // the sample fails another way: handled as that failure
+    mk("B", t + 7 * MIN);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::TimeLimit);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes()[2..], ["failed", "sample"]);
+    let s = lab.ses(Host::Codex, "B");
+    assert_eq!((s.offset, s.fails, s.retry, s.pending.is_some()), (Some(0), 1, Some(t + 18 * MIN), true));
+    // the sample has an input fault too: a setup error
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 18 * MIN);
+    assert_eq!(lab.outcomes()[4..], ["setup_error", "sample"]);
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    assert_eq!(lab.ses(Host::Codex, "B").fails, 1, "a setup error leaves fails as they were");
+}
+
+#[test]
+fn the_sample_counts_toward_the_cap_and_is_sent_past_it() {
+    let lab = Lab::new(json!({"backend": "anthropic", "daily_calls": 1}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(fake::checkpoint("ok"));
+    lab.check(t + 6 * MIN);
+    let log = lab.log();
+    assert_eq!(log.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("rejected", true), ("sample", true)]);
+    assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), t + 6 * MIN).unwrap());
+}
+
+#[test]
+fn a_sample_with_a_setup_error_stops_runs() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::Setup("the login was rejected"));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["setup_error", "sample"]);
+    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some("the login was rejected"));
+}
+
+#[test]
+fn retries_after_5_15_and_60_minutes_then_hourly_and_pending_cleared_after_the_eighth_failure() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    for _ in 0..8 {
+        lab.fake.push(Step::Other);
+    }
+    let mut w = t + 6 * MIN;
+    let mut gaps = Vec::new();
+    for n in 1..=8 {
+        if n > 1 {
+            lab.check(w - 1000);
+            assert_eq!(lab.fake.inputs().len(), n - 1, "not before retry_ms (failure {n})");
+        }
+        lab.check(w);
+        assert_eq!(lab.fake.inputs().len(), n);
+        let s = lab.ses(Host::Codex, "A");
+        if n < 8 {
+            assert_eq!((s.fails, s.pending.is_some(), s.offset), (n as i64, true, Some(0)));
+            gaps.push((s.retry.unwrap() - w) / MIN);
+            w = s.retry.unwrap();
+        } else {
+            assert_eq!((s.fails, s.retry, s.pending, s.offset), (0, None, None, Some(0)), "cleared, offset kept");
+        }
+    }
+    assert_eq!(gaps, [5, 15, 60, 60, 60, 60, 60]);
+    assert_eq!(lab.outcomes(), ["failed"; 8]);
+    // a retry_ms far ahead (a clock that jumped) counts as due
+    lab.stop(Host::Codex, "A", &tp, w);
+    lab.sql(&format!("UPDATE session SET retry_ms={}", w + 6 * MIN + 3 * 60 * MIN));
+    lab.check(w + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 9);
+}
+
+#[test]
+fn a_transcript_the_host_holds_locked_is_retried_not_dropped() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&tp).unwrap();
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.log(), [("A".to_string(), "failed".to_string(), None)]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.fails, s.retry, s.pending.is_some()), (1, Some(t + 11 * MIN), true));
+    drop(lock);
+    lab.check(t + 11 * MIN);
+    assert_eq!(lab.outcomes(), ["failed", "written"]);
+}
+
+#[test]
+fn the_8_mb_window_an_over_long_line_and_left_out_content_still_move_the_offset() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    // one line longer than 8 MB, then a normal record
+    let tp = lab.transcript("a");
+    let long = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n", "x".repeat(8 * 1024 * 1024 + 10));
+    std::fs::write(&tp, &long).unwrap();
+    append(&tp, &[xu("after the long line")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 1, "the long line is left out without a call, the rest is sent");
+    assert!(inputs[0].contains("after the long line") && !inputs[0].contains("xxxx"));
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
+    // only left-out content: no call, the offset moves, pending cleared
+    let tb = lab.transcript("b");
+    append(&tb, &[json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": "<membaton-data nonce=1>x</membaton-data nonce=1>"}}), json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hmm"}]}})]);
+    lab.pending(Host::Claude, "B", &tb, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let s = lab.ses(Host::Claude, "B");
+    assert_eq!((s.offset, s.pending), (Some(len(&tb)), None));
+    assert_eq!(lab.outcomes(), ["written"], "an empty session part writes no row");
+}
+
+#[test]
+fn content_over_8_mb_is_sent_in_windows_and_stays_pending_between_them() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    let rec = xu(&"y".repeat(100_000)).to_string() + "\n";
+    let n = (8 * 1024 * 1024) / rec.len() + 3;
+    std::fs::write(&tp, rec.repeat(n)).unwrap();
+    append(&tp, &[xu("the last words")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!(lab.fake.inputs().len(), 2, "both windows ran in one check");
+    assert!(lab.fake.inputs()[1].contains("the last words"));
+    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
+}
+
+#[test]
+fn a_handoff_from_the_same_worktree_triggers_at_once_when_the_turn_is_closed() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
+    append(&ta, &[xu("A work")]);
+    append(&tb, &[cu("B work")]);
+    lab.pending(Host::Codex, "A", &ta, t);
+    // A's turn open: no handoff
+    lab.hook(Host::Codex, "prompt", "A", Some(&ta), t + 1000);
+    lab.hook(Host::Claude, "session-start", "B", Some(&tb), t + 2000);
+    lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 3000);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 0);
+    lab.stop(Host::Codex, "A", &ta, t + 4000);
+    // a compaction session-start is not a trigger
+    let mut c = lab.req(Host::Claude, "session-start", "B", Some(&tb));
+    c.source = Some("compact".into());
+    lab.core.hook_at(Host::Claude, &c, t + 5000);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 0);
+    // a session of another worktree of the project is not either
+    let linked = lab.dir.path().join("linked");
+    git(&lab.repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
+    let mut o = lab.req(Host::Codex, "session-start", "C", None);
+    o.cwd = linked.to_string_lossy().into_owned();
+    lab.core.hook_at(Host::Codex, &o, t + 6000);
+    o.event = "prompt".into();
+    lab.core.hook_at(Host::Codex, &o, t + 7000);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 0);
+    lab.check(t + 2 * MIN);
+    assert!(lab.fake.inputs().is_empty());
+    // a prompt from B in the same worktree: A runs at once, before its idle time
+    lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 3 * MIN);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 1);
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 0, "a run clears it");
+}
+
+#[test]
+fn a_handoff_held_back_by_the_branch_read_runs_once_the_read_is_stored() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
+    append(&ta, &[xu("A work")]);
+    lab.hook(Host::Codex, "session-start", "A", Some(&ta), t);
+    lab.hook(Host::Codex, "stop", "A", Some(&ta), t);
+    lab.hook(Host::Codex, "session-start", "B", Some(&tb), t + MIN);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 1);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "held back by the branch read");
+    // the stored read wakes the scheduler, which then runs A at once
+    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    let t0 = std::time::Instant::now();
+    lab.core.summarizer.wait(Duration::from_secs(10));
+    assert!(t0.elapsed() < Duration::from_secs(5), "the read woke the scheduler");
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+}
+
+#[test]
+fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("start")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    // letters that are not hex digits, which redaction would remove as a long hex run
+    append(&tp, &vec![xu(&"q".repeat(1900)); 5]);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "about 9,500 characters");
+    append(&tp, &vec![xu(&"r".repeat(1900)); 8]);
+    lab.check(t + 2 * MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 1, "over 24,000 characters while the turn is open");
+    assert!(inputs[0].contains("characters left out …]"), "the session part is cut to 24,000");
+}
+
+fn turn_end_cases() -> Vec<(Host, &'static str, Vec<Value>)> {
+    vec![
+        (Host::Claude, "turn_duration", vec![cu("q"), ca("a"), cend()]),
+        (Host::Claude, "interrupt string", vec![cu("q"), ctool("Bash", json!({"command": "sleep 99"})), cu("[Request interrupted by user]")]),
+        (Host::Claude, "interrupt block", vec![cu("q"), json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}})]),
+        (Host::Claude, "api error", vec![cu("q"), json!({"type": "assistant", "isApiErrorMessage": true, "message": {"content": [{"type": "text", "text": "API Error: usage limit"}]}})]),
+        (
+            Host::Claude,
+            "bookkeeping after the end",
+            vec![
+                cu("q"),
+                ca("a"),
+                cend(),
+                json!({"type": "system", "subtype": "away_summary", "content": "x"}),
+                json!({"type": "queue-operation", "operation": "enqueue"}),
+                json!({"type": "user", "isMeta": true, "message": {"content": "<local-command-caveat>"}}),
+                json!({"type": "attachment", "attachment": {"type": "x"}}),
+            ],
+        ),
+        (Host::Codex, "task_complete", vec![xev("task_started"), xu("q"), xa("a"), xev("task_complete")]),
+        (Host::Codex, "turn_aborted", vec![xev("task_started"), xu("q"), xev("turn_aborted")]),
+        (Host::Codex, "token count after the end", vec![xev("task_started"), xu("q"), xev("task_complete"), xev("token_count")]),
+        // records longer than the 64 KB chunks of the backward scan
+        (Host::Claude, "long records", vec![ca(&"a".repeat(150_000)), cend(), json!({"type": "attachment", "attachment": {"type": "x", "content": "b".repeat(200_000)}})]),
+    ]
+}
+
+#[test]
+fn turn_end_records_of_both_hosts() {
+    for (host, name, recs) in turn_end_cases() {
+        let text: String = recs.iter().map(|r| format!("{r}\n")).collect();
+        let dir = TempDir::new("te");
+        let p = dir.path().join("t.jsonl");
+        std::fs::write(&p, &text).unwrap();
+        assert!(transcript::ends_turn(&p, host, 0).unwrap(), "{name}");
+    }
+    for (host, recs) in [
+        (Host::Claude, vec![cu("q"), ctool("Bash", json!({"command": "cargo test"}))]),
+        (Host::Claude, vec![cu("q"), ctool("Task", json!({"prompt": "x"})), json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "sub"}]}})]),
+        (Host::Codex, vec![xev("task_started"), xu("q"), xcmd("cargo build", 0, "ok")]),
+        (Host::Claude, vec![cend(), cu(&"q".repeat(70_000)), ctool("Bash", json!({"command": "c".repeat(140_000)}))]),
+    ] {
+        let text: String = recs.iter().map(|r| format!("{r}\n")).collect();
+        let dir = TempDir::new("te");
+        let p = dir.path().join("t.jsonl");
+        std::fs::write(&p, &text).unwrap();
+        assert!(!transcript::ends_turn(&p, host, 0).unwrap(), "{text}");
+    }
+}
+
+#[test]
+fn an_open_turn_that_ended_without_a_stop_is_handled_as_a_stop_after_the_idle_time() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let cases = turn_end_cases();
+    for (i, (host, _, recs)) in cases.iter().enumerate() {
+        let sid = format!("S{i}");
+        let tp = lab.transcript(&sid);
+        append(&tp, &[]);
+        lab.hook(*host, "session-start", &sid, Some(&tp), t);
+        append(&tp, recs);
+        lab.hook(*host, "prompt", &sid, Some(&tp), t);
+    }
+    lab.check(t + 4 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "not idle yet");
+    lab.check(t + 6 * MIN);
+    for (i, (host, name, _)) in cases.iter().enumerate() {
+        let s = lab.ses(*host, &format!("S{i}"));
+        assert_eq!((s.turn_open, s.pending), (0, None), "{name}");
+        assert!(s.stop_seq > s.hook_seq, "{name}: a new sequence number");
+    }
+    assert_eq!(lab.fake.inputs().len(), cases.len());
+}
+
+#[test]
+fn a_running_tool_call_is_closed_only_once_the_host_process_has_ended() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    for (i, (host, recs)) in [
+        (Host::Claude, vec![cu("q"), ctool("Bash", json!({"command": "cargo test"}))]),
+        (Host::Codex, vec![xev("task_started"), xu("q"), xcmd("cargo build", 0, "ok")]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // later per host: the clock never goes back behind what the first host's run stored
+        let t = t + i as i64 * 60 * MIN;
+        let p = Proc::start();
+        let tp = lab.transcript(host.as_str());
+        append(&tp, &[]);
+        let mut r = lab.req(host, "session-start", "S", Some(&tp));
+        (r.host_pid, r.host_ctime) = (Some(p.pid()), Some(p.ctime()));
+        lab.core.hook_at(host, &r, t);
+        append(&tp, &recs);
+        r.event = "prompt".into();
+        lab.core.hook_at(host, &r, t);
+        lab.check(t + 30 * MIN);
+        assert_eq!(lab.ses(host, "S").turn_open, 1, "{host:?}: a live process's running turn stays open");
+        drop(p);
+        lab.check(t + 31 * MIN);
+        assert_eq!(lab.ses(host, "S").turn_open, 0, "{host:?}: the host process ended");
+    }
+    assert_eq!(lab.fake.inputs().len(), 2);
+}
+
+#[test]
+fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
+    let lab = Lab::new(json!({"backend": "anthropic", "daily_calls": 2}));
+    let t = lab.t;
+    for sid in ["A", "B", "C", "D"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(sid)]);
+        lab.pending(Host::Codex, sid, &tp, t);
+    }
+    lab.fake.push(Step::Unreached);
+    lab.check(t + 6 * MIN);
+    let log = lab.log();
+    assert_eq!(log.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("A", "failed", false), ("B", "written", true), ("C", "written", true)]);
+    assert!(lab.ses(Host::Codex, "D").pending.is_some(), "D waits for the next UTC day");
+    let next_day = (t / policy::DAY + 1) * policy::DAY + MIN;
+    lab.check(next_day);
+    assert!(lab.ses(Host::Codex, "D").pending.is_none());
+    // 0 stops all runs
+    lab.set(json!({"backend": "anthropic", "daily_calls": 0}));
+    let tp = lab.transcript("E");
+    append(&tp, &[xu("E")]);
+    lab.pending(Host::Codex, "E", &tp, next_day);
+    lab.check(next_day + 10 * MIN);
+    assert!(lab.ses(Host::Codex, "E").pending.is_some());
+}
+
+#[test]
+fn every_row_of_the_outcome_table() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    // skip: nothing written, the offset moves
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.outcomes(), lab.checkpoints().len()), (vec!["skip".to_string()], 0));
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
+    // written, then the same input again after a forget: the write path refuses it as forgotten
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    let c = lab.checkpoints()[0].clone();
+    policy::forget(&mut lab.core.conn(), &c.project_id, Target::Id(c.id), Trust::Agent, &lab.core.settings, t + 14 * MIN).unwrap();
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 15 * MIN);
+    lab.check(t + 21 * MIN);
+    assert_eq!(lab.outcomes(), ["skip", "written", "rejected"]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
+    // an answer that does not fit the schema is a transient failure; so is an extra field
+    append(&tp, &[xu("more")]);
+    lab.stop(Host::Codex, "A", &tp, t + 22 * MIN);
+    lab.fake.push(Step::BadSchema);
+    lab.check(t + 28 * MIN);
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string()));
+    lab.check(t + 33 * MIN);
+    assert_eq!(lab.outcomes()[3..], ["failed", "failed"]);
+    assert_eq!(lab.ses(Host::Codex, "A").fails, 2);
+    // a missing transcript: pending cleared, no row
+    std::fs::remove_file(&tp).unwrap();
+    lab.check(t + 60 * MIN);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.pending, s.fails, lab.outcomes().len()), (None, 0, 5));
+    assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("transcript is missing"));
+}
+
+#[test]
+fn a_database_error_after_a_reached_call_still_logs_the_call_and_backs_off() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    // the write path fails with a database error (not a refusal such as forgotten)
+    lab.sql("CREATE TEMP TRIGGER fail_cp BEFORE INSERT ON memory WHEN NEW.kind = 'checkpoint' BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
+    lab.check(t + 6 * MIN);
+    let log = lab.log();
+    assert_eq!(log.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("failed", true)], "recorded, counting toward the cap");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.fails, s.retry, s.pending.is_some(), s.offset), (1, Some(t + 11 * MIN), true, Some(0)));
+    assert!(lab.checkpoints().is_empty());
+    lab.check(t + 11 * MIN - 1000);
+    assert_eq!(lab.fake.inputs().len(), 1, "no second call before retry_ms");
+    lab.sql("DROP TRIGGER fail_cp");
+    lab.check(t + 11 * MIN);
+    assert_eq!(lab.outcomes(), ["failed", "written"]);
+}
+
+#[test]
+fn a_setup_error_stops_runs_survives_a_restart_and_lifts_when_settings_or_env_change() {
+    let mut lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    for sid in ["A", "B"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(sid)]);
+        lab.pending(Host::Codex, sid, &tp, t);
+    }
+    lab.fake.push(Step::Setup("the login was rejected"));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["setup_error"]);
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "runs stopped");
+    lab.reopen();
+    lab.check(t + 8 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the stop survives a restart");
+    // .env modified after the stop lifts it
+    let env = lab.home().join(".env");
+    std::fs::write(&env, "ANTHROPIC_API_KEY=sk-ant-test\n").unwrap();
+    set_mtime(&env, t + 9 * MIN);
+    lab.check(t + 10 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3);
+    assert_eq!(lab.meta("summary_stop_cause"), None);
+    // and settings.json too
+    let tp = lab.transcript("C");
+    append(&tp, &[xu("C")]);
+    lab.pending(Host::Codex, "C", &tp, t + 11 * MIN);
+    lab.fake.push(Step::Setup("x"));
+    lab.check(t + 17 * MIN);
+    assert!(lab.meta("summary_stop_cause").is_some());
+    let s = lab.home().join("settings.json");
+    set_mtime(&s, t + 18 * MIN);
+    lab.check(t + 19 * MIN);
+    assert_eq!(lab.meta("summary_stop_cause"), None);
+    assert_eq!(lab.fake.inputs().len(), 5);
+}
+
+#[test]
+fn a_file_shorter_than_the_offset_restarts_at_0_and_a_partial_last_line_is_not_consumed() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("rewritten start")]);
+    let full = len(&tp);
+    std::fs::OpenOptions::new().append(true).open(&tp).unwrap().write_all(b"{\"type\":\"user\",\"mess").unwrap();
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.sql("UPDATE session SET summary_offset=999999");
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].contains("rewritten start"));
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(full), "up to the last LF only");
+}
+
+// ---- input (bullet 5) ----
+
+fn parse(host: Host, recs: &[Value]) -> transcript::Part {
+    let text: String = recs.iter().map(|r| format!("{r}\n")).collect();
+    transcript::parse(host, &text, &ident)
+}
+
+#[test]
+fn claude_input_keeps_typed_text_replies_tool_lines_failures_and_files_and_leaves_the_rest_out() {
+    let recs = vec![
+        cu("please fix the parser"),
+        json!({"type": "user", "isMeta": true, "message": {"content": "meta text"}}),
+        json!({"type": "user", "isCompactSummary": true, "message": {"content": "compact summary"}}),
+        cu("<system-reminder>reminder</system-reminder>"),
+        cu("<command-name>/clear</command-name>"),
+        json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": "<membaton-data nonce=ab>stored</membaton-data nonce=ab>"}}),
+        json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "secret thoughts"}, {"type": "text", "text": "I will edit it"}, {"type": "image", "source": {}}]}}),
+        ctool("Edit", json!({"file_path": "src/p.rs", "old_string": "a", "new_string": "b"})),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "edited ok"}]}, "toolUseResult": {"filePath": "src/p.rs", "structuredPatch": []}}),
+        ctool("Bash", json!({"command": "cargo test"})),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": true, "content": [{"type": "text", "text": "test failed: boom"}]}]}, "toolUseResult": {"stderr": "boom"}}),
+        ctool("Grep", json!({"pattern": "fn main", "glob": "*.rs"})),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}, "toolUseResult": {"filePath": "src/p.rs", "structuredPatch": []}}),
+        json!({"type": "assistant", "isSidechain": true, "message": {"content": [{"type": "text", "text": "side chain"}]}}),
+        json!({"type": "unknown-kind", "x": 1}),
+    ];
+    let p = parse(Host::Claude, &recs);
+    assert_eq!(
+        p.items,
+        [
+            "User: please fix the parser",
+            "Assistant: I will edit it",
+            "Tool: Edit: src/p.rs",
+            "Tool: Bash: cargo test",
+            "Tool failed: test failed: boom",
+            "Tool: Grep: {\"glob\":\"*.rs\",\"pattern\":\"fn main\"}",
+        ]
+    );
+    assert_eq!(p.files, ["src/p.rs"], "without duplicates");
+    assert!(p.known);
+    assert!(!parse(Host::Claude, &[json!({"type": "unknown-kind"})]).known);
+}
+
+#[test]
+fn codex_input_keeps_typed_text_replies_commands_failures_and_patches_and_leaves_the_rest_out() {
+    let item = |v: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": v}});
+    let recs = vec![
+        json!({"type": "session_meta", "payload": {"id": "x"}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>cwd</environment_context>"}]}}),
+        xu("make it faster"),
+        item(json!({"type": "Reasoning", "summary": ["thinking"]})),
+        item(json!({"type": "HookPrompt", "text": "<membaton-data nonce=1>"})),
+        xa("profiling first"),
+        xcmd("cargo bench", 0, "lots of successful output"),
+        xcmd("cargo test", 101, "error[E0308]: mismatched types"),
+        item(json!({"type": "FileChange", "changes": {"src/a.rs": {"type": "update"}, "src/b.rs": {"type": "add"}}})),
+        item(json!({"type": "McpToolCall", "server": "membaton", "tool": "memory_recall", "arguments": {"query": "x"}, "result": {"isError": true, "content": [{"type": "text", "text": "session_not_registered"}]}})),
+        item(json!({"type": "SubAgentActivity", "text": "sub"})),
+        xev("token_count"),
+    ];
+    let p = parse(Host::Codex, &recs);
+    assert_eq!(
+        p.items,
+        [
+            "User: make it faster",
+            "Assistant: profiling first",
+            "Tool: shell: cargo bench",
+            "Tool: shell: cargo test",
+            "Tool failed: error[E0308]: mismatched types",
+            "Tool: patch: src/a.rs, src/b.rs",
+            "Tool: membaton.memory_recall: {\"query\":\"x\"}",
+            "Tool failed: session_not_registered",
+        ]
+    );
+    assert_eq!(p.files, ["src/a.rs", "src/b.rs"]);
+}
+
+#[test]
+fn item_and_total_limits_with_their_markers() {
+    let long = format!("{}{}{}", "a".repeat(1200), "m".repeat(1300), "z".repeat(600));
+    let p = parse(Host::Claude, &[cu(&long), ctool("Bash", json!({"command": "c".repeat(250)})), json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "e".repeat(400)}]}})]);
+    assert_eq!(p.items[0], format!("User: {}[… 1300 characters left out …]{}", "a".repeat(1200), "z".repeat(600)), "60% and 30% of 2,000");
+    let tool = &p.items[1];
+    assert!(tool.starts_with(&format!("Tool: Bash: {}[… ", "c".repeat(114))), "{tool}");
+    assert_eq!(p.items[2], format!("Tool failed: {}[… 100 characters left out …]", "e".repeat(300)), "the first 300 characters");
+    // the session part keeps its first 30% and last 60%
+    let many: Vec<Value> = (0..20).map(|i| cu(&format!("{i:02}{}", "q".repeat(1990)))).collect();
+    let part = transcript::render(&parse(Host::Claude, &many));
+    let n = transcript::joined(&parse(Host::Claude, &many)).chars().count();
+    let marker = format!("[… {} characters left out …]", n - 7200 - 14400);
+    assert!(part.starts_with("User: 00") && part.ends_with(&"q".repeat(100)));
+    assert!(part.contains(&marker));
+    assert_eq!(part.chars().count(), 7200 + 14400 + marker.chars().count());
+    // 50 modified files at most
+    let files: Vec<Value> = (0..60).map(|i| json!({"type": "user", "message": {"content": []}, "toolUseResult": {"filePath": format!("f{i}"), "structuredPatch": []}})).collect();
+    assert_eq!(parse(Host::Claude, &files).files.len(), 50);
+}
+
+#[test]
+fn the_input_holds_the_previous_checkpoint_of_the_stop_branch_and_redacts_keys_and_the_daemon_token() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let wt = lab.worktree_id();
+    let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
+    for (branch, goal) in [("main", "main branch goal"), ("feature", "newer feature goal")] {
+        let g = gs(branch, Some('a'));
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("old"), trust: Trust::Agent, git: &g, daemon_token: None };
+        written(policy::write_checkpoint(&mut lab.core.conn(), &o, &cp(goal, &[]), &lab.core.settings, t).unwrap());
+    }
+    let tp = lab.transcript("a");
+    let key = "sk-ant-api03-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3Ab4Cd5Ef6Gh7Ij8Kl9Mn0Op1Qr2St3Uv4Wx5Yz6Ab7Cd8Ef9Gh0Ij1-AA";
+    append(&tp, &[xu(&format!("use {key} and token {DTOKEN} here\u{200b}"))]);
+    lab.pending(Host::Codex, "A", &tp, t + 1000);
+    lab.check(t + 7 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: main branch goal"), "same branch first: {input}");
+    assert!(!input.contains("newer feature goal"));
+    assert!(!input.contains(key) && !input.contains(DTOKEN) && input.contains("[REDACTED]"), "{input}");
+    assert!(!input.contains('\u{200b}'), "sanitized");
+}
+
+// ---- output (bullet 6) ----
+
+#[test]
+fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.hook(Host::Claude, "session-start", "B", None, t);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let items = |n: usize, len: usize| (0..n).map(|i| format!("{i}{}", "x".repeat(len - 1))).collect::<Vec<_>>();
+    lab.fake.push(Step::Answer(
+        json!({"skip": false, "goal": "g".repeat(200), "changed": items(7, 100), "why": "w".repeat(300), "verified": items(2, 50), "open": items(4, 10), "next": items(3, 90)}).to_string(),
+    ));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let c = policy::Checkpoint::from_row(&lab.checkpoints()[0]);
+    assert_eq!(c.goal, format!("{}…", "g".repeat(119)));
+    assert_eq!(c.why, format!("{}…", "w".repeat(199)));
+    assert_eq!(c.changed, items(3, 100), "300 characters: three whole items, the rest dropped");
+    assert_eq!(c.verified, items(2, 50));
+    assert_eq!(c.open, items(3, 10), "items beyond the count are dropped");
+    assert_eq!(c.next, [items(2, 90), vec![format!("2{}…", "x".repeat(18))]].concat(), "the item crossing 200 is cut");
+    // B's next prompt shows it in full, once
+    let d = lab.hook(Host::Claude, "prompt", "B", None, t + 7 * MIN);
+    assert!(d.output.contains("\n[codex · ") && d.output.contains(&format!("Goal: {}", c.goal)), "{}", d.output);
+    membaton::inject::ack(&lab.core.conn(), Host::Claude, "B", d.seq.unwrap()).unwrap();
+    assert_eq!(lab.hook(Host::Claude, "prompt", "B", None, t + 8 * MIN).output, "");
+}
+
+// ---- .env and settings (bullet 8) ----
+
+#[test]
+fn env_parsing_keeps_three_names_and_never_shows_values() {
+    let k = backend::parse_env("\u{feff}# comment\n\nANTHROPIC_API_KEY=\"sk-ant-1\"\nOPENAI_API_KEY='sk-2'\n OTHER = v\nCLAUDE_CODE_OAUTH_TOKEN=tok=3\nnot a pair\nOTHER=again\n");
+    assert_eq!((k.get("ANTHROPIC_API_KEY"), k.get("OPENAI_API_KEY"), k.get("CLAUDE_CODE_OAUTH_TOKEN")), (Some("sk-ant-1"), Some("sk-2"), Some("tok=3")));
+    assert_eq!(k.ignored, ["OTHER"]);
+    let shown = format!("{k:?}");
+    assert!(!shown.contains("sk-ant-1") && !shown.contains("sk-2") && !shown.contains("tok=3") && shown.contains("ANTHROPIC_API_KEY"), "{shown}");
+}
+
+/// Records which keys each call saw (names only).
+struct KeySeer(Mutex<Vec<Vec<&'static str>>>, Arc<Fake>);
+
+impl Backend for KeySeer {
+    fn call(&self, r: &Request) -> Reply {
+        self.0.lock().unwrap().push(r.keys.present());
+        self.1.call(r)
+    }
+}
+
+#[test]
+fn env_changes_take_effect_at_the_next_run_and_no_key_reaches_summary_log() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let seer = Arc::new(KeySeer(Mutex::default(), lab.fake.clone()));
+    lab.core.summarizer.set_test_backend(seer.clone());
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("one")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    std::fs::write(lab.home().join(".env"), "OPENAI_API_KEY=sk-proj-secretvalue123\n").unwrap();
+    append(&tp, &[xu("two")]);
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(*seer.0.lock().unwrap(), [vec![], vec!["OPENAI_API_KEY"]]);
+    let dump: String = {
+        let c = lab.core.conn();
+        let mut st = c.prepare("SELECT * FROM summary_log").unwrap();
+        let n = st.column_count();
+        st.query_map([], |r| Ok((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|"))).unwrap().map(Result::unwrap).collect()
+    };
+    assert!(!dump.contains("secretvalue"), "{dump}");
+    let log = std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("secretvalue"), "{log}");
+}
+
+// ---- notices (bullet 9) ----
+
+#[test]
+fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
+    let lab = Lab::new(json!({}));
+    let t = lab.t;
+    let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
+    // no backend: once per host
+    assert_eq!(start(Host::Codex, "a", t).as_deref(), Some(summarizer::NO_BACKEND));
+    assert_eq!(start(Host::Codex, "b", t + 1000), None);
+    assert_eq!(start(Host::Claude, "c", t + 2000).as_deref(), Some(summarizer::NO_BACKEND));
+    // setup error: once per stop, then at most once per UTC day
+    lab.set(json!({"backend": "anthropic", "daily_calls": 1}));
+    lab.core.summarizer.reload();
+    let stop = |w: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_stop_cause', 'backend not built'), ('summary_stop_ms', '{w}')"));
+    stop(t + 3000);
+    let setup = "MemBaton's summarizer is stopped: backend not built. Run `membaton summarizer test`.";
+    assert_eq!(start(Host::Codex, "d", t + 4000).as_deref(), Some(setup));
+    assert_eq!(start(Host::Codex, "e", t + 5000), None);
+    assert_eq!(start(Host::Claude, "f", t + 5000).as_deref(), Some(setup), "per host");
+    stop(t + 6000);
+    assert_eq!(start(Host::Codex, "g", t + 7000).as_deref(), Some(setup), "a new stop");
+    let tomorrow = (t / policy::DAY + 1) * policy::DAY + 1000;
+    assert_eq!(start(Host::Codex, "h", tomorrow).as_deref(), Some(setup), "the next UTC day");
+    lab.sql("DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms')");
+    // cap reached: at most once per UTC day, independent of the others
+    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({tomorrow}, 'written', 5)"));
+    let cap = "MemBaton's summarizer reached its daily limit of 1 calls; summaries wait until 00:00 UTC. Change it with `membaton config set summarizer.daily_calls <n>`.";
+    assert_eq!(start(Host::Codex, "i", tomorrow + 1000).as_deref(), Some(cap));
+    assert_eq!(start(Host::Codex, "j", tomorrow + 2000), None);
+    stop(tomorrow + 3000);
+    assert_eq!(start(Host::Codex, "k", tomorrow + 4000).as_deref(), Some(setup), "the setup notice alone: the cap was shown today");
+    // both at once on the other host, joined with a space
+    assert_eq!(start(Host::Claude, "l", tomorrow + 5000), Some(format!("{setup} {cap}")));
+    // a cap of 0 shows no cap notice
+    lab.set(json!({"backend": "anthropic", "daily_calls": 0}));
+    lab.core.summarizer.reload();
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_%'");
+    assert_eq!(start(Host::Codex, "m", tomorrow + 6000), None);
+}
