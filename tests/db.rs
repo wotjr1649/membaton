@@ -31,11 +31,11 @@ fn open_sets_pragmas_schema_and_meta() {
     assert_eq!(pragma(&c, "secure_delete"), "1");
     assert_eq!(pragma(&c, "busy_timeout"), "5000");
     assert_eq!(pragma(&c, "foreign_keys"), "1");
-    for t in ["meta", "scope", "session", "memory", "memory_source", "tombstone", "metrics", "memory_fts"] {
+    for t in ["meta", "scope", "session", "memory", "memory_source", "tombstone", "metrics", "summary_log", "memory_fts"] {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
     }
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("1"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("2"));
     assert_eq!(db::meta_get(&c, "tokenizer_version").unwrap().as_deref(), Some("1"));
     assert_eq!(db::meta_get(&c, "next_seq").unwrap().as_deref(), Some("1"));
     // the FTS5 secure-delete option is persisted in the database
@@ -115,4 +115,80 @@ fn reindex_runs_when_tokenizer_version_changes() {
     let p = membaton::search::Params { project_id: "p", now_ms: 0, limit: 10 };
     assert_eq!(membaton::search::search(&c, "인증", &p).unwrap().len(), 1);
     assert!(membaton::search::search(&c, "stale", &p).unwrap().is_empty());
+}
+
+/// `PRAGMA table_info` rows: (name, type, notnull, default, pk).
+fn columns(c: &Connection, table: &str) -> Vec<(String, String, i64, Option<String>, i64)> {
+    let mut st = c.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+    st.query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn backups(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with(".bak")).collect()
+}
+
+/// The schema 1 session table, as the revision 11 build created it.
+const V1_SESSION: &str = "CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
+  worktree_id TEXT NOT NULL, project_id TEXT NOT NULL, cwd TEXT NOT NULL,
+  start_head TEXT, start_status_hash TEXT, host_pid INTEGER, host_ctime INTEGER,
+  started_ms INTEGER NOT NULL, last_seen_ms INTEGER NOT NULL,
+  cursor_seq INTEGER NOT NULL, served_seq INTEGER NOT NULL DEFAULT 0,
+  hook_seq INTEGER NOT NULL, nudged INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(host, session_id));";
+
+#[test]
+fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
+    let dir = TempDir::new("db");
+    let fresh = columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "session");
+    let p = dir.path().join("m.db");
+    {
+        // a schema 1 database: schema 2 differs only in the session table and summary_log
+        let c = db::open(&p).unwrap();
+        c.execute_batch(&format!("DROP TABLE session; DROP TABLE summary_log; {V1_SESSION}")).unwrap();
+        c.execute("UPDATE meta SET v='1' WHERE k='schema_version'", []).unwrap();
+        c.execute(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, start_head, start_status_hash, host_pid, host_ctime,
+               started_ms, last_seen_ms, cursor_seq, served_seq, hook_seq, nudged)
+             VALUES ('claude','a','w','p','C:/r','h','s',10,20,1,2,3,4,5,1), ('codex','b','w','p','C:/r',NULL,NULL,NULL,NULL,6,7,8,0,9,0)",
+            [],
+        )
+        .unwrap();
+        insert_decision(&c, "p", 1, "t", "kept title", "kept body", 100);
+    }
+    assert!(backups(dir.path()).is_empty());
+    let c = db::open(&p).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(columns(&c, "session"), fresh, "the migrated table is the schema's, column for column");
+    let names: Vec<String> = fresh.iter().map(|c| c.0.clone()).collect();
+    for gone in ["start_head", "start_status_hash", "nudged"] {
+        assert!(!names.iter().any(|n| n == gone), "{gone} dropped");
+    }
+    type Row = (String, Option<i64>, Option<i64>, i64, i64, i64, i64, i64);
+    let rows: Vec<Row> = {
+        let mut st = c.prepare("SELECT session_id, host_pid, summary_offset, cursor_seq, served_seq, hook_seq, fails, turn_open FROM session ORDER BY session_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(rows, [("a".into(), Some(10), None, 3, 4, 5, 0, 0), ("b".into(), None, None, 8, 0, 9, 0, 0)], "rows kept, summary_offset NULL");
+    let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
+    assert_eq!(title, "kept title");
+    assert!(columns(&c, "summary_log").iter().map(|c| c.0.as_str()).eq(["at_ms", "host", "session_id", "backend", "model", "outcome", "in_chars", "in_tokens", "out_tokens", "latency_ms"]));
+    // a row inserted after the migration gets summary_offset 0
+    c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();
+    let off: Option<i64> = c.query_row("SELECT summary_offset FROM session WHERE session_id='new'", [], |r| r.get(0)).unwrap();
+    assert_eq!(off, Some(0));
+    drop(c);
+    // one backup, holding the schema 1 database as it was
+    let b = backups(dir.path());
+    assert_eq!(b.len(), 1, "{b:?}");
+    let old = Connection::open(&b[0]).unwrap();
+    assert_eq!(db::meta_get(&old, "schema_version").unwrap().as_deref(), Some("1"));
+    let nudged: i64 = old.query_row("SELECT nudged FROM session WHERE session_id='a'", [], |r| r.get(0)).unwrap();
+    assert_eq!(nudged, 1);
+    drop(old);
+    // reopening migrates nothing and backs up nothing again; an unknown version is refused
+    let c = db::open(&p).unwrap();
+    assert_eq!(backups(dir.path()).len(), 1);
+    c.execute("UPDATE meta SET v='9' WHERE k='schema_version'", []).unwrap();
+    drop(c);
+    assert!(db::open(&p).is_err());
 }

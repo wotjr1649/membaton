@@ -121,14 +121,17 @@ fn branch_head_detached_and_unknown() {
     let st = g.state(&repo);
     let head = git(&repo, &["rev-parse", "HEAD"]);
     assert_eq!(st, GitState { branch: "main".into(), head_sha: Some(head.clone()) });
+    assert_eq!(g.branch(&repo), GitState { branch: "main".into(), head_sha: None }, "the branch alone, no HEAD");
     git(&repo, &["checkout", "-q", "--detach"]);
     assert_eq!(g.state(&repo).branch, format!("(detached@{})", &head[..7]));
+    assert_eq!(g.branch(&repo), g.state(&repo), "a detached HEAD reads HEAD as well");
     // empty repository and a folder that is not a repository
     let empty = t.path().join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     git(&empty, &["init", "-q"]);
     assert_eq!(g.state(&empty), GitState::unknown());
     assert_eq!(g.state(&t.path().join("nothing")), GitState::unknown());
+    assert_eq!(g.branch(&t.path().join("nothing")), GitState::unknown());
     assert_eq!(GitState::unknown().branch, "(unknown)");
 }
 
@@ -180,7 +183,7 @@ fn session_project_is_fixed_and_only_a_worktree_move_is_reflected() {
     let first = r.session;
     let main_scope = f.sc.identify(&main).unwrap();
     assert_eq!((first.project_id.as_str(), first.worktree_id.as_str()), (main_scope.project_id.as_str(), main_scope.worktree_id.as_str()));
-    assert!(first.start_head.is_some() && first.start_status_hash.is_some());
+    assert_eq!(r.start_git, Some(GitState { branch: "main".into(), head_sha: None }), "the start reads the branch alone");
     // the model moved into the linked worktree: only worktree_id changes
     let r = f.claude("s1", Some(&main), &wt, (100, 1)).unwrap();
     assert!(!r.new);

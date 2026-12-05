@@ -1,10 +1,7 @@
-//! The git executable (spec section 1) and the merge-base cache (spec section 8).
+//! The git executable (spec section 1).
 
 use crate::scope::Git;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `InstallPath` of `HKLM\SOFTWARE\GitForWindows`, read in the 64-bit registry view (read only).
 pub fn registry_install_path() -> Option<String> {
@@ -43,42 +40,4 @@ pub fn choose_git(registry: Option<&str>, setting: Option<&str>) -> Option<PathB
 /// git call fails like a timeout and Git scopes are unavailable (the marker lookup still works).
 pub fn daemon_git(setting: Option<&str>) -> Git {
     Git::new(choose_git(registry_install_path().as_deref(), setting).unwrap_or_default())
-}
-
-/// `git merge-base --is-ancestor` answers per (sha, current HEAD) pair, kept in daemon memory.
-// shortcut: the map is cleared when it passes 4096 pairs; use an LRU if a long-running daemon shows churn.
-#[derive(Default)]
-pub struct MergeBaseCache {
-    map: Mutex<HashMap<(String, String), bool>>,
-    calls: AtomicUsize,
-}
-
-impl MergeBaseCache {
-    /// Any exit code is an answer (128 for a sha not in the repository included) and is cached; only
-    /// a start failure or timeout (`None`) goes uncached, and counts as not an ancestor.
-    // reading: an unanswered call shows [reverify], the cautious label.
-    /// The cached answer for a pair, without running git.
-    pub fn cached(&self, sha: &str, head: &str) -> Option<bool> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&(sha.to_string(), head.to_string())).copied()
-    }
-
-    pub fn is_ancestor(&self, git: &Git, worktree: &Path, sha: &str, head: &str) -> bool {
-        let key = (sha.to_string(), head.to_string());
-        if let Some(&v) = self.map.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return v;
-        }
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let Some(v) = git.is_ancestor(worktree, sha, head) else { return false };
-        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() >= 4096 {
-            m.clear();
-        }
-        m.insert(key, v);
-        v
-    }
-
-    /// How many times git was asked (a test can see reuse).
-    pub fn git_calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
 }

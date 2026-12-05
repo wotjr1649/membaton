@@ -1,5 +1,5 @@
 //! The `/hook/*` routes over real HTTP (M2b): status codes, empty-output causes, session rules,
-//! injection, the delta and ack, and the Stop nudge. Real Git repositories in temporary folders.
+//! injection, the delta and ack, and Stop's empty output. Real Git repositories in temporary folders.
 // MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
 #![cfg(debug_assertions)]
 mod common;
@@ -17,11 +17,11 @@ fn repo(tag: &str) -> (TempDir, PathBuf) {
     (t, p)
 }
 
-fn session_row(db: &rusqlite::Connection, host: &str, sid: &str) -> (String, String, Option<i64>, Option<i64>, i64, i64, i64, i64) {
+fn session_row(db: &rusqlite::Connection, host: &str, sid: &str) -> (String, String, Option<i64>, Option<i64>, i64, i64, i64) {
     db.query_row(
-        "SELECT worktree_id, project_id, host_pid, host_ctime, hook_seq, cursor_seq, served_seq, nudged FROM session WHERE host=?1 AND session_id=?2",
+        "SELECT worktree_id, project_id, host_pid, host_ctime, hook_seq, cursor_seq, served_seq FROM session WHERE host=?1 AND session_id=?2",
         [host, sid],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
     )
     .unwrap()
 }
@@ -159,16 +159,16 @@ fn session_start_injects_and_writes_a_metrics_row() {
 }
 
 #[test]
-fn a_decision_whose_head_is_not_an_ancestor_is_labelled_reverify_over_http() {
+fn a_decision_whose_head_is_not_an_ancestor_is_not_labelled_reverify_over_http() {
     let env = Env::start();
     let (_t, r) = repo("h5");
     env.hook_ok("session-start", &hreq("codex", "session-start", "A", &r));
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "t1", "title": "Written at the first commit", "body": "b"}), None, Some("A"));
-    // a decision whose head_sha is not an ancestor of HEAD: switch to an unrelated branch
+    // a decision whose head_sha is not an ancestor of HEAD: [reverify] follows only the time rule (U26)
     git(&r, &["checkout", "-q", "--orphan", "other"]);
     commit(&r, "unrelated");
     let v = env.hook_ok("session-start", &hreq("codex", "session-start", "B", &r));
-    assert!(out(&v).contains("Written at the first commit [reverify]"), "{}", out(&v));
+    assert!(out(&v).lines().any(|l| l == "- Written at the first commit"), "{}", out(&v));
 }
 
 #[test]
@@ -285,64 +285,24 @@ fn worktree_follows_cwd_only_within_the_project() {
     assert_eq!((row.0, row.1), (wt_id(&r), pr_id(&r)));
 }
 
-fn nudged(db: &rusqlite::Connection, sid: &str) -> i64 {
-    session_row(db, "codex", sid).7
-}
-
-fn is_block(v: &Value) -> bool {
-    let o: Value = serde_json::from_str(out(v)).unwrap_or(Value::Null);
-    o["decision"] == "block" && o["reason"].as_str().is_some_and(|r| r.contains("work_checkpoint"))
-}
-
-fn stop(env: &Env, sid: &str, r: &Path, active: bool) -> Value {
-    let mut b = hreq("codex", "stop", sid, r);
-    b["stop_hook_active"] = json!(active);
-    env.hook_ok("stop", &b)
-}
-
 #[test]
-fn stop_nudge_conditions() {
+fn stop_prints_nothing_and_never_registers_a_session() {
     let env = Env::start();
     let (_t, r) = repo("h9");
-    for s in ["clean", "active", "dirty", "head", "wrote", "twice"] {
-        env.hook_ok("session-start", &hreq("codex", "session-start", s, &r));
-    }
-    // nothing changed since the start: no nudge
-    assert_eq!(out(&stop(&env, "clean", &r, false)), "");
-    // the working tree changes from here on
+    env.hook_ok("session-start", &hreq("codex", "session-start", "s", &r));
+    let seq0 = session_row(&env.db(), "codex", "s").4;
+    // a changed working tree, then a moved HEAD: Stop still prints nothing (U28)
     std::fs::write(r.join("dirty.txt"), "x").unwrap();
-    // stop_hook_active true: no nudge, and nudged stays 0 so a later Stop may still nudge
-    assert_eq!(out(&stop(&env, "active", &r, true)), "");
-    assert_eq!(nudged(&env.db(), "active"), 0);
-    assert!(is_block(&stop(&env, "active", &r, false)), "a later Stop still nudges");
-    // the working-tree hash differs: nudge once, and set nudged
-    let v = stop(&env, "dirty", &r, false);
-    assert!(is_block(&v), "{v}");
-    assert_eq!(nudged(&env.db(), "dirty"), 1);
-    assert_eq!(out(&stop(&env, "dirty", &r, false)), "", "at most once per session");
-    // a session that wrote a checkpoint is not nudged
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "handoff written"}), None, Some("wrote"));
-    assert_eq!(out(&stop(&env, "wrote", &r, false)), "");
-    assert_eq!(nudged(&env.db(), "wrote"), 0);
-    // a clean tree: HEAD moved by a commit
+    let mut b = hreq("codex", "stop", "s", &r);
+    b["stop_hook_active"] = json!(false);
+    assert_eq!(out(&env.hook_ok("stop", &b)), "");
     git(&r, &["add", "-A"]);
     commit(&r, "second.txt");
-    assert!(is_block(&stop(&env, "head", &r, false)), "HEAD changed");
-    assert!(is_block(&stop(&env, "twice", &r, false)));
-    assert_eq!(out(&stop(&env, "twice", &r, false)), "");
+    let v = env.hook_ok("stop", &hreq("codex", "stop", "s", &r));
+    assert_eq!((out(&v), &v["seq"]), ("", &Value::Null), "{v}");
+    assert!(session_row(&env.db(), "codex", "s").4 > seq0, "Stop still refreshes the session");
     // a stop never registers a session
+    let ghost = env.hook_ok("stop", &hreq("codex", "stop", "ghost", &r));
+    assert!(log(&ghost).contains("unknown session") && out(&ghost).is_empty());
     assert_eq!(count(&env.db(), "SELECT count(*) FROM session WHERE session_id='ghost'"), 0);
-    assert!(log(&stop(&env, "ghost", &r, false)).contains("unknown session"));
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM session WHERE session_id='ghost'"), 0);
-}
-
-#[test]
-fn stop_after_only_a_status_change_that_is_reverted_does_not_nudge() {
-    let env = Env::start();
-    let (_t, r) = repo("h10");
-    env.hook_ok("session-start", &hreq("codex", "session-start", "r", &r));
-    std::fs::write(r.join("tmp.txt"), "x").unwrap();
-    std::fs::remove_file(r.join("tmp.txt")).unwrap();
-    assert_eq!(out(&stop(&env, "r", &r, false)), "");
-    assert_eq!(nudged(&env.db(), "r"), 0);
 }

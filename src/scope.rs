@@ -157,15 +157,19 @@ impl Git {
         self.ok(worktree, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string()).filter(|h| sanitize::valid_head_sha(h))
     }
 
-    /// SHA-256 of `git status --porcelain=v1 -z`, None on failure.
-    pub fn status_hash(&self, worktree: &Path) -> Option<String> {
-        self.ok(worktree, &["status", "--porcelain=v1", "-z"]).map(|s| sha256_hex(s.as_bytes()))
-    }
-
-    /// `git merge-base --is-ancestor sha head`. A sha that is not in the repository is not an ancestor.
-    /// None when git failed to answer in time.
-    pub fn is_ancestor(&self, worktree: &Path, sha: &str, head: &str) -> Option<bool> {
-        self.run(worktree, &["merge-base", "--is-ancestor", sha, head]).map(|r| r.0)
+    /// The branch alone, as session-start needs it (section 3): HEAD is read only for a detached HEAD.
+    /// `(unknown)` on any failure.
+    // reading: an unborn branch (empty repository) gives its name; it matches no checkpoint, so the
+    // selection is the same as for `(unknown)`.
+    pub fn branch(&self, worktree: &Path) -> GitState {
+        match self.run(worktree, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+            Some((true, b)) if !b.trim().is_empty() => GitState::new(b.trim(), None),
+            Some((false, _)) => match self.head(worktree) {
+                Some(h) => GitState::new(&format!("(detached@{})", &h[..7]), Some(h)),
+                None => GitState::unknown(),
+            },
+            _ => GitState::unknown(),
+        }
     }
 }
 
@@ -215,7 +219,7 @@ impl Scoper {
         if self.refused(&scope.worktree_path) {
             return None;
         }
-        // also under the worktree's display path, which later lookups (the Stop nudge) use
+        // also under the worktree's display path, which later lookups (`state`, `branch`) use
         let mut c = self.cache.lock().unwrap();
         c.insert(scope.worktree_path.clone(), scope.clone());
         c.insert(path.to_string(), scope.clone());
@@ -224,9 +228,18 @@ impl Scoper {
 
     /// Current branch and HEAD of a worktree path; `(none)` for a non-Git scope.
     pub fn state(&self, worktree_path: &str) -> GitState {
+        self.read(worktree_path, Git::state)
+    }
+
+    /// Current branch of a worktree path (`Git::branch`); `(none)` for a non-Git scope.
+    pub fn branch(&self, worktree_path: &str) -> GitState {
+        self.read(worktree_path, Git::branch)
+    }
+
+    fn read(&self, worktree_path: &str, read: fn(&Git, &Path) -> GitState) -> GitState {
         match self.identify(worktree_path) {
             Some(s) if !s.git => GitState::no_git(),
-            Some(_) => self.git.state(Path::new(worktree_path)),
+            Some(_) => read(&self.git, Path::new(worktree_path)),
             None => GitState::unknown(),
         }
     }
@@ -263,8 +276,6 @@ pub struct Session {
     pub worktree_id: String,
     pub project_id: String,
     pub cwd: String,
-    pub start_head: Option<String>,
-    pub start_status_hash: Option<String>,
     pub host_pid: Option<i64>,
     pub host_ctime: Option<i64>,
     pub started_ms: i64,
@@ -272,11 +283,10 @@ pub struct Session {
     pub cursor_seq: i64,
     pub served_seq: i64,
     pub hook_seq: i64,
-    pub nudged: bool,
 }
 
-const SESSION_COLS: &str = "host, session_id, worktree_id, project_id, cwd, start_head, start_status_hash, host_pid, host_ctime,
-  started_ms, last_seen_ms, cursor_seq, served_seq, hook_seq, nudged";
+const SESSION_COLS: &str = "host, session_id, worktree_id, project_id, cwd, host_pid, host_ctime,
+  started_ms, last_seen_ms, cursor_seq, served_seq, hook_seq";
 
 fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
     let host: String = r.get(0)?;
@@ -286,16 +296,13 @@ fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         worktree_id: r.get(2)?,
         project_id: r.get(3)?,
         cwd: r.get(4)?,
-        start_head: r.get(5)?,
-        start_status_hash: r.get(6)?,
-        host_pid: r.get(7)?,
-        host_ctime: r.get(8)?,
-        started_ms: r.get(9)?,
-        last_seen_ms: r.get(10)?,
-        cursor_seq: r.get(11)?,
-        served_seq: r.get(12)?,
-        hook_seq: r.get(13)?,
-        nudged: r.get::<_, i64>(14)? != 0,
+        host_pid: r.get(5)?,
+        host_ctime: r.get(6)?,
+        started_ms: r.get(7)?,
+        last_seen_ms: r.get(8)?,
+        cursor_seq: r.get(9)?,
+        served_seq: r.get(10)?,
+        hook_seq: r.get(11)?,
     })
 }
 
@@ -353,7 +360,7 @@ pub struct Registered {
     pub new: bool,
     /// A later hook's `cwd` that is in another project or has no scope: ignored, to be logged.
     pub ignored_cwd: Option<String>,
-    /// A new session in a Git scope: the branch and HEAD read for its start values.
+    /// A new session in a Git scope: the branch read at registration, for its session-start injection.
     pub start_git: Option<GitState>,
 }
 
@@ -384,22 +391,19 @@ pub struct Prepared {
     cwd_scope: Option<Scope>,
     /// For a new session: the anchor's scope, or why there is none.
     base: Option<Result<Scope, RegisterError>>,
-    /// For a new session in a Git scope: branch and HEAD, and the status hash.
-    start: Option<(GitState, Option<String>)>,
+    /// For a new session in a Git scope: the branch (`Git::branch`).
+    start: Option<GitState>,
 }
 
-/// The scope lookups (cached per path) and, when `new`, the start values: HEAD, branch and the
-/// status hash of the worktree the session will take.
+/// The scope lookups (cached per path) and, when `new`, the branch of the worktree the session will
+/// take (section 3: scope and branch only).
 pub fn prepare(scoper: &Scoper, call: &HookCall, new: bool) -> Prepared {
     let cwd_scope = scoper.identify(call.cwd);
     if !new {
         return Prepared { cwd_scope, base: None, start: None };
     }
     let base = anchor(call).and_then(|a| scoper.identify(a).ok_or(RegisterError::NoScope));
-    let start = base.as_ref().ok().map(|b| cwd_scope.as_ref().filter(|c| c.project_id == b.project_id).unwrap_or(b)).filter(|s| s.git).map(|s| {
-        let p = Path::new(&s.worktree_path);
-        (scoper.git.state(p), scoper.git.status_hash(p))
-    });
+    let start = base.as_ref().ok().map(|b| cwd_scope.as_ref().filter(|c| c.project_id == b.project_id).unwrap_or(b)).filter(|s| s.git).map(|s| scoper.git.branch(Path::new(&s.worktree_path)));
     Prepared { cwd_scope, base: Some(base), start }
 }
 
@@ -407,7 +411,7 @@ pub fn register(conn: &mut Connection, scoper: &Scoper, call: &HookCall, w: i64)
     register_prepared(conn, scoper, call, prepare(scoper, call, true), w)
 }
 
-/// `register` with the scope lookups and start values from `prepare`, which runs before the
+/// `register` with the scope lookups and start branch from `prepare`, which runs before the
 /// connection is taken. A session that was missing at `prepare` but registered meanwhile is updated;
 /// one that disappeared meanwhile is prepared again here.
 pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall, pre: Prepared, w: i64) -> Result<Registered, RegisterError> {
@@ -452,8 +456,7 @@ pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall
             let same = cwd_scope.filter(|c| c.project_id == base.project_id);
             let ignored_cwd = same.is_none().then(|| call.cwd.to_string());
             let scope = same.unwrap_or(base);
-            let (git, status) = pre.start.unwrap_or_else(|| (GitState::no_git(), None));
-            let head = git.head_sha.clone();
+            let git = pre.start.unwrap_or_else(GitState::no_git);
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = policy::clock(&tx, w)?.now;
             let cursor = policy::max_seq(&tx)?;
@@ -461,7 +464,7 @@ pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall
             upsert_scope(&tx, &scope, now)?;
             tx.execute(
                 &format!(
-                    "INSERT INTO session({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, 0, ?12, 0)"
+                    "INSERT INTO session({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 0, ?10)"
                 ),
                 params![
                     call.host.as_str(),
@@ -469,8 +472,6 @@ pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall
                     scope.worktree_id,
                     scope.project_id,
                     if call.cwd.is_empty() { anchor } else { call.cwd },
-                    head,
-                    status,
                     call.parent.map(|p| p.0),
                     call.parent.map(|p| p.1),
                     now,

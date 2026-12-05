@@ -66,23 +66,10 @@ fn session_start_prompt_and_stop_write_the_daemons_output_exactly_and_prompt_ack
     assert_eq!(o.stdout.chars().count() as i64, pchars);
     assert_eq!(row(&env, "codex", "B").3, seq, "the CLI acked the seq it received");
     assert_eq!(hook(home, "codex", "prompt", &input("B", &r)).stdout, "", "nothing new after the ack");
-    // stop: the same block the daemon gives another session in the same state. The nudge needs git's status
-    // within the daemon's 2-second limit, which a loaded machine can miss: a missed pair is tried again.
-    let mut compared = false;
-    for attempt in 0..3 {
-        let (x, y) = (format!("stopx{attempt}"), format!("stopy{attempt}"));
-        env.hook_ok("session-start", &hreq("codex", "session-start", &x, &r));
-        env.hook_ok("session-start", &hreq("codex", "session-start", &y, &r));
-        std::fs::write(r.join(format!("dirty{attempt}.txt")), "x").unwrap(); // a new untracked file after the start changes the status
-        let o = hook(home, "codex", "stop", &input(&x, &r));
-        let via_http = env.hook_ok("stop", &json!({"host": "codex", "event": "stop", "session_id": y, "cwd": r.to_string_lossy(), "stop_hook_active": false}));
-        if via_http["output"].as_str().unwrap().contains("work_checkpoint") {
-            assert_eq!(o.stdout, via_http["output"].as_str().unwrap());
-            compared = true;
-            break;
-        }
-    }
-    assert!(compared, "the daemon never gave a Stop block");
+    // stop: nothing on standard output, even after work in the tree (U28)
+    std::fs::write(r.join("dirty.txt"), "x").unwrap();
+    let o = hook(home, "codex", "stop", &input("B", &r));
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""));
 }
 
 #[test]

@@ -100,7 +100,6 @@ pub fn run(host: Host, event: &str) {
         session_id: session_id.into(),
         cwd: cwd.into(),
         source: input["source"].as_str().map(String::from),
-        stop_hook_active: input["stop_hook_active"].as_bool(),
         ..Default::default()
     };
     if host == Host::Claude {
@@ -130,7 +129,7 @@ pub fn run(host: Host, event: &str) {
     }
     // the ack goes to the daemon whose proof `exchange` checked, with the same token
     if let (Some(seq), "prompt", Some((port, token))) = (seq, event, conn) {
-        let ack = HookRequest { event: "ack".into(), seq: Some(seq), source: None, stop_hook_active: None, ..req };
+        let ack = HookRequest { event: "ack".into(), seq: Some(seq), source: None, ..req };
         let r = post(port, &token, "ack", &ack, Instant::now() + ACK_LIMIT);
         if let Err(e) = r {
             log(&format!("ack failed: {}", e.0));

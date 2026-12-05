@@ -20,8 +20,6 @@ pub struct HookRequest {
     /// `startup`, `resume`, `clear` or `compact` (session-start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stop_hook_active: Option<bool>,
     /// Claude only: the hook process's `CLAUDE_PROJECT_DIR`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_project_dir: Option<String>,
@@ -38,7 +36,7 @@ pub struct HookRequest {
 /// What the hook process does with the answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookResponse {
-    /// The exact text for standard output: a plain-text injection, the Stop block JSON, or "".
+    /// The exact text for standard output: a plain-text injection, or "" (always for Stop).
     pub output: String,
     /// prompt only: the last seq shown, for `/hook/ack`.
     pub seq: Option<i64>,
