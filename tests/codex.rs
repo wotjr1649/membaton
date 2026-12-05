@@ -232,8 +232,8 @@ fn toml_basic_string_of_a_catalog_path_with_quote_space_and_hangul() {
     let p = r#"C:\Users\o'brien x\한글 "q"\models.json"#;
     assert_eq!(codex::toml_basic(p), r#""C:\\Users\\o'brien x\\한글 \"q\"\\models.json""#);
     let a = codex::args(Path::new(p));
-    assert_eq!(a[..6], ["app-server", "-c", "features.hooks=false", "-c", "cli_auth_credentials_store=\"file\"", "-c"]);
-    assert_eq!(a[6], format!("model_catalog_json={}", codex::toml_basic(p)));
+    assert_eq!(a[..8], ["app-server", "-c", "features.hooks=false", "-c", "features.plugins=false", "-c", "cli_auth_credentials_store=\"file\"", "-c"]);
+    assert_eq!(a[8], format!("model_catalog_json={}", codex::toml_basic(p)));
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
     let work = codex::work_dir(&rig.home);
     let argv: Vec<String> = serde_json::from_value(start["argv"].clone()).unwrap();
     assert_eq!(argv[1..], codex::args(&rig.catalog())[..]);
-    assert!(argv[7].contains("o'brien x 한글") && argv[7].contains(r"\\"), "{}", argv[7]);
+    assert!(argv[9].contains("o'brien x 한글") && argv[9].contains(r"\\"), "{}", argv[9]);
     assert_eq!(start["cwd"], json!(work.to_string_lossy()));
     assert_eq!(start["codex_home"], json!(mode_home.to_string_lossy()));
     assert_eq!(start["path"], json!(system32()));
@@ -472,7 +472,7 @@ fn fallback_runs_in_the_recorded_home_with_models_json_under_membaton() {
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
     let start = &rig.starts()[0];
     assert_eq!(start["codex_home"], json!(rig.user.to_string_lossy()));
-    assert!(start["argv"][7].as_str().unwrap().contains("membaton\\\\state\\\\codex-home\\\\models.json"), "{}", start["argv"][7]);
+    assert!(start["argv"][9].as_str().unwrap().contains("membaton\\\\state\\\\codex-home\\\\models.json"), "{}", start["argv"][9]);
     assert!(rig.catalog().is_file());
     rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.override.md").to_string_lossy()]}));
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
