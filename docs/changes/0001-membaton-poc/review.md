@@ -1,7 +1,7 @@
 # 0001 MemBaton PoC: Review
 
-- Verdict: revision 13 PASS (cycle 13, 2026-12-05): U29 (summarizer details) and U30 (Codex summarizer home linked to the user's login, model catalog without the patch tool), on top of revision 12 (U26-U28, cycle 12). M1, M2 (M2a-M2c) and M3 were built on revision 11; S1 and M3s come next.
-- History: cycles 1-3 (revisions 1-6, Korean) are in commit `04625f3b2891`; cycle 4 (revision 8, HOLD) is in commit `57dfa85`; `git show <commit>:docs/changes/0001-membaton-poc/review.md` gives those cycles' findings. Cycles 5-13 are summarized below only; their briefs and per-finding tables were deleted under U10 before any commit.
+- Verdict: revision 14 PASS (cycle 15, 2026-12-05): U31 (S1a and S1c findings: Codex `Interrupt` handled as Stop, a turn without Stop closed only on a turn-end record or an ended host process, the link kept across an elevated and a normal run), on revision 13 (U29, U30, cycle 13) and revision 12 (U26-U28). M1, M2 (M2a-M2c) and M3 were built on revision 11; M3s-a (the removal part of M3s) on revision 13; the summarizer part of M3s comes next.
+- History: cycles 1-3 (revisions 1-6, Korean) are in commit `04625f3b2891`; cycle 4 (revision 8, HOLD) is in commit `57dfa85`; `git show <commit>:docs/changes/0001-membaton-poc/review.md` gives those cycles' findings. Cycles 5-15 are summarized below only; their briefs and per-finding tables were deleted under U10 before any commit.
 
 ## How revisions 9 to 11 got here
 
@@ -22,6 +22,8 @@
 - Cycle 11: pass 1 REVISE (three major: one session's HTTP 400 stopping all runs, the offset sticking in the 8 MB window, a 30-day backlog summarized when a backend is first set); pass 2 HOLD (one major: a session whose input gets 400 never moved its offset).
 - Cycle 12: pass 1 REVISE (one major: Codex keeps its patch tool for `gpt-6-luna` whatever the features, now an input fault checked with the fixed sample; plus seven minor); pass 2 two minor, applied and their diff checked, so PASS under U15.
 - The user confirmed U29 after an adversarial review of the proposed details, and U30 after a Codex 0.174.0 source and web review (a second login was rejected as hard to manage). Cycle 13 (revision 13): pass 1 REVISE (one major: a missing link silently fell back to the user's home; thirteen minor); pass 2 seven minor, applied and their diff checked, so PASS under U15. Added with them: an effective credential store other than `file` is a setup error.
+- S1a (Codex app-server against the test home, with and without the one-entry catalog) and S1c (transcript record shapes) ran; their findings became U31 under the user's instruction to resolve unverified items while building. Cycle 14 (revision 14): pass 1 REVISE (two major: a turn whose host died stayed open forever; the last turn record was undefined; seven minor); pass 2 HOLD (one major: a normal rerun deleted the link an elevated run made; six minor). Cycle 15 checked those corrections: one minor, applied, so PASS under U15.
+- M3s-a was built on revision 13 (commit b04105a): schema 2 migration with backup, merge-base check and Stop nudge removed; full test suite, the M3 load tests and the breakaway script passed. Host-check set c8 was not run (it needs a logged-in Claude terminal).
 
 ## Open risks
 
@@ -35,6 +37,7 @@
 
 ## Unverified
 
+- Whether a failed Codex turn (usage limit, network error) writes `task_complete` or `turn_aborted`; if not, it stays open until its host exits.
 - Revision 12 contract points that S1 checks before M3s: app-server method and field names, `-c features.hooks=false` reaching the thread, accepted efforts, whether `initialize` needs an experimental flag, the tools a thread offers (S1a); `claude -p` loading no instruction file with the given flags, running with `PATH` holding only System32, and which host-home files a run changes (S1a, S1b); transcript record shapes, Stop after a usage limit or an interrupt, compacted and resumed transcripts (S1c); the `anthropic-version` value, `output_config.effort` for the model, and whether either API answers 400 for content (S1d).
 
 - Codex cold start: 3 of 3 `codex exec` runs with a 1-second server delay, and one TUI run with the real daemon (C9, an administrator terminal) had the tool in the first turn; the real daemon's start time is unmeasured (M4).
