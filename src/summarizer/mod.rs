@@ -3,7 +3,9 @@
 //! and MCP request; the hook path only records state.
 // reading: the daemon's own log is `hook.log` (`summarizer` lines); no key value is ever written there.
 
+pub mod api;
 pub mod backend;
+pub mod claude;
 pub mod codex;
 pub mod setup;
 pub mod transcript;
@@ -129,6 +131,52 @@ fn meta_put(conn: &Connection, k: &str, v: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// `YYYY-MM-DD HH:MM` (UTC).
+fn utc(ms: i64) -> String {
+    let m = ms.rem_euclid(DAY) / MINUTE;
+    format!("{} {:02}:{:02}", inject::ymd(ms), m / 60, m % 60)
+}
+
+/// A setup error: all runs stop with this cause (kept in `meta`, so a restart keeps it).
+fn set_stop(core: &Core, conn: &Connection, host: &str, cause: &str, w: i64) -> rusqlite::Result<()> {
+    meta_put(conn, "summary_stop_cause", cause)?;
+    meta_put(conn, "summary_stop_ms", &w.to_string())?;
+    log(core, host, &format!("setup error, runs stopped: {cause}"));
+    Ok(())
+}
+
+/// A usage limit pauses all runs until the reset time the backend gave, or 60 minutes after the call when it
+/// gave none, one not after the call, or one more than 8 days after it. A recorded pause continues: its backend
+/// stays, and so does its notice. Returns the end.
+fn set_pause(core: &Core, conn: &Connection, host: &str, backend: &str, reset: Option<i64>, w: i64) -> rusqlite::Result<i64> {
+    let until = reset.filter(|&r| r > w && r <= w + 8 * DAY).unwrap_or(w + 60 * MINUTE);
+    if db::meta_get(conn, "summary_limit_until")?.is_none() {
+        meta_put(conn, "summary_limit_backend", backend)?;
+        conn.execute("DELETE FROM meta WHERE k LIKE 'summary_notice_limit_%'", [])?;
+    }
+    meta_put(conn, "summary_limit_until", &until.to_string())?;
+    log(core, host, &format!("usage limit, runs paused until {} UTC", utc(until)));
+    Ok(until)
+}
+
+fn end_pause(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM meta WHERE k IN ('summary_limit_until', 'summary_limit_backend')", [])?;
+    Ok(())
+}
+
+/// A usage-limit pause is in force at `w`.
+fn paused(conn: &Connection, w: i64) -> rusqlite::Result<bool> {
+    Ok(meta_i64(conn, "summary_limit_until")?.is_some_and(|u| u > w))
+}
+
+/// A reply with the schema check applied: an answer that does not fit the schema is unusable.
+fn judge(r: &Reply) -> Result<Answer, Failure> {
+    match &r.result {
+        Ok(a) => parse_answer(&a.text).ok_or(Failure::Unusable),
+        Err(f) => Err(f.clone()),
+    }
+}
+
 // ---- the daemon's summarizer state ----
 
 /// What the daemon keeps between checks; the rest is in the session rows and `meta`.
@@ -193,7 +241,7 @@ impl State {
 
 }
 
-/// The backend for one run or test; None for `none`. `codex` is prepared here, before each run.
+/// The backend for one run or test; None for `none`. `codex` and `claude` are prepared here, before each run.
 fn backend_for(core: &Core, s: &SummarizerSettings) -> Option<Arc<dyn Backend>> {
     if s.backend == "none" {
         return None;
@@ -204,7 +252,8 @@ fn backend_for(core: &Core, s: &SummarizerSettings) -> Option<Arc<dyn Backend>> 
     }
     match s.backend.as_str() {
         "codex" => Some(codex::prepare(core, s)),
-        name => backend::select(name),
+        "claude" => Some(claude::prepare(core, s)),
+        name => api::Api::parse(name).map(api::backend),
     }
 }
 
@@ -374,6 +423,16 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
         ));
         meta_put(&tx, &key("cap"), &w.to_string())?;
     }
+    // once per host for each pause: `set_pause` clears these marks when a new pause starts
+    if let (Some(until), Some(b)) = (meta_i64(&tx, "summary_limit_until")?, db::meta_get(&tx, "summary_limit_backend")?)
+        && until > w
+        && db::meta_get(&tx, &key("limit"))?.is_none()
+    {
+        let at = utc(until);
+        let at = if until.div_euclid(DAY) == day { &at[11..] } else { at.as_str() };
+        out.push(format!("MemBaton's summarizer reached the {b} usage limit; summaries wait until {at} UTC."));
+        meta_put(&tx, &key("limit"), &w.to_string())?;
+    }
     tx.commit()?;
     Ok((!out.is_empty()).then(|| out.join(" ")))
 }
@@ -414,7 +473,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
         let w = now();
         {
             let conn = core.conn();
-            if db::meta_get(&conn, "summary_stop_cause")?.is_some() || cap_reached(&conn, &s, w)? {
+            if db::meta_get(&conn, "summary_stop_cause")?.is_some() || paused(&conn, w)? || cap_reached(&conn, &s, w)? {
                 return Ok(());
             }
         }
@@ -424,13 +483,21 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// A setup error's stop is lifted when `settings.json` or `.env` was modified after it.
+/// A setup error's stop, and a usage-limit pause, are lifted when `settings.json` or `.env` was modified after them.
 fn lift_stop(core: &Core) -> rusqlite::Result<()> {
     let conn = core.conn();
-    let Some(stop) = meta_i64(&conn, "summary_stop_ms")? else { return Ok(()) };
     let home = &core.summarizer.home;
-    if [settings::settings_path(home), home.join(".env")].iter().filter_map(|p| mtime_ms(p)).any(|m| m > stop) {
+    let changed = |since: i64| [settings::settings_path(home), home.join(".env")].iter().filter_map(|p| mtime_ms(p)).any(|m| m > since);
+    if meta_i64(&conn, "summary_stop_ms")?.is_some_and(changed) {
         conn.execute("DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms')", [])?;
+    }
+    if db::meta_get(&conn, "summary_limit_until")?.is_some() {
+        // spec: section 5 names no time for the pause, so a settings or .env change is measured against the latest
+        // `limited` row, written in the transaction that set or continued the pause
+        let set: Option<i64> = conn.query_row("SELECT max(at_ms) FROM summary_log WHERE outcome='limited'", [], |r| r.get(0))?;
+        if set.is_some_and(changed) {
+            end_pause(&conn)?;
+        }
     }
     Ok(())
 }
@@ -633,11 +700,21 @@ struct Fin {
     write: Option<(Answer, String)>,
     /// A setup error: runs stop with this cause.
     stop: Option<&'static str>,
+    /// A usage limit, with the reset time the backend gave: runs pause.
+    limit: Option<Option<i64>>,
 }
 
 impl Fin {
     fn new(offset: Option<u64>, clear: Option<bool>, fails: Fails, rows: Vec<LogRow>) -> Fin {
-        Fin { offset, clear, fails, rows, write: None, stop: None }
+        Fin { offset, clear, fails, rows, write: None, stop: None, limit: None }
+    }
+    /// Offset, pending and `fails` unchanged; runs stop.
+    fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
+        Fin { stop: Some(cause), ..Fin::new(None, None, Fails::Keep, rows) }
+    }
+    /// Offset, pending and `fails` unchanged; runs pause.
+    fn limited(reset: Option<i64>, rows: Vec<LogRow>) -> Fin {
+        Fin { limit: Some(reset), ..Fin::new(None, None, Fails::Keep, rows) }
     }
 }
 
@@ -696,34 +773,41 @@ fn run(core: &Core, s: &SummarizerSettings, p: &Pending, now: &dyn Fn() -> i64) 
     };
     let (reply, latency) = call(&input);
     let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency);
-    let fin = match &reply.result {
-        Ok(a) => match parse_answer(&a.text) {
-            None => {
-                log(core, p.host.as_str(), "the answer does not fit the output schema; retried later");
-                Fin::new(None, None, Fails::Bump, vec![row("failed")])
+    let failed = |m: &str| log(core, p.host.as_str(), &format!("call failed ({m}); retried later"));
+    let fin = match judge(&reply) {
+        Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
+        Ok(a) => Fin { write: Some((fit(&a), event_id(p.host, &p.session_id, &input))), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
+        // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
+        Err(f @ (Failure::InputFault | Failure::Unusable)) => {
+            if f == Failure::Unusable {
+                log(core, p.host.as_str(), "the answer cannot be used; the fixed sample decides");
             }
-            Some(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
-            Some(a) => Fin { write: Some((fit(&a), event_id(p.host, &p.session_id, &input))), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
-        },
-        Err(Failure::InputFault) => {
             // the fixed sample, once, even past the cap: it tells this input's fault from a setup error
             let (sr, sl) = call(SAMPLE);
-            let sample = LogRow::of("sample", Some(SAMPLE), &sr, sl);
-            match &sr.result {
-                Ok(a) if parse_answer(&a.text).is_some() => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("rejected"), sample]),
-                Err(Failure::InputFault) => Fin { stop: Some(backend::SAMPLE_INPUT_FAULT), ..Fin::new(None, None, Fails::Keep, vec![row("setup_error"), sample]) },
-                Err(Failure::Setup(c)) => Fin { stop: Some(c), ..Fin::new(None, None, Fails::Keep, vec![row("setup_error"), sample]) },
-                _ => Fin::new(None, None, Fails::Bump, vec![row("failed"), sample]),
+            let rows = |outcome| vec![row(outcome), LogRow::of("sample", Some(SAMPLE), &sr, sl)];
+            match judge(&sr) {
+                Ok(_) => Fin::new(Some(end), Some(cut), Fails::Reset, rows("rejected")),
+                Err(Failure::InputFault) => Fin::stopped(backend::sample_refused(&s.backend), rows("setup_error")),
+                Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, rows("setup_error")),
+                Err(Failure::Setup(c)) => Fin::stopped(c, rows("setup_error")),
+                Err(Failure::Limit(r)) => Fin::limited(r, rows("limited")),
+                Err(Failure::Transient(m)) => {
+                    failed(&m);
+                    Fin::new(None, None, Fails::Bump, rows("failed"))
+                }
             }
         }
-        Err(Failure::Setup(c)) => Fin { stop: Some(c), ..Fin::new(None, None, Fails::Keep, vec![row("setup_error")]) },
+        Err(Failure::Setup(c)) => Fin::stopped(c, vec![row("setup_error")]),
+        Err(Failure::Limit(r)) => Fin::limited(r, vec![row("limited")]),
         Err(Failure::Transient(m)) => {
-            log(core, p.host.as_str(), &format!("call failed ({m}); retried later"));
+            failed(&m);
             Fin::new(None, None, Fails::Bump, vec![row("failed")])
         }
     };
+    // e.g. the claude login link replaced during the call: the run's outcome stands, then runs stop
+    let after = backend.after();
     let rows = fin.rows.clone();
-    match finish(core, s, p, fin, now()) {
+    let r = match finish(core, s, p, fin, now()) {
         // a call that reached the backend still counts toward the cap and backs off, so a repeating
         // database error cannot resend paid calls
         Err(e) if rows.iter().any(|r| r.latency_ms.is_some()) => {
@@ -732,7 +816,11 @@ fn run(core: &Core, s: &SummarizerSettings, p: &Pending, now: &dyn Fn() -> i64) 
             finish(core, s, p, Fin::new(None, None, Fails::Bump, rows), now())
         }
         r => r,
+    };
+    if let Some(c) = after {
+        set_stop(core, &core.conn(), p.host.as_str(), c, now())?;
     }
+    r
 }
 
 /// Applies a run's outcome in one transaction: the write, the offset, pending, `fails` and `retry_ms`,
@@ -799,9 +887,16 @@ fn finish(core: &Core, s: &SummarizerSettings, p: &Pending, f: Fin, w: i64) -> r
         }
     }
     if let Some(cause) = f.stop {
-        meta_put(&tx, "summary_stop_cause", cause)?;
-        meta_put(&tx, "summary_stop_ms", &w.to_string())?;
-        log(core, h, &format!("setup error, runs stopped: {cause}"));
+        set_stop(core, &tx, h, cause, w)?;
+    }
+    match f.limit {
+        Some(reset) => {
+            set_pause(core, &tx, h, &s.backend, reset, w)?;
+        }
+        // spec: "the first run after that time tries again": a call that reached the backend without meeting the
+        // limit ends the pause, so the next limit starts a new one (with its own notice)
+        None if rows.iter().any(|r| r.latency_ms.is_some()) => end_pause(&tx)?,
+        None => {}
     }
     for r in &rows {
         tx.execute(

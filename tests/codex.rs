@@ -551,12 +551,12 @@ fn elevated_summarizer_test_only_creates_the_link() {
     let npm = d.path().join("bin");
     install_fake(&npm);
     let path = std::env::join_paths([&npm, &PathBuf::from(system32())]).unwrap();
-    let out = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &user, Some(&path)).unwrap();
+    let out = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &user, &d.path().join("no-claude"), Some(&path)).unwrap();
     assert!(out.contains("from a normal terminal"), "{out}");
     // without a link the message says none was made
     let keyring = d.path().join("keyring");
     std::fs::create_dir_all(&keyring).unwrap();
-    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &keyring, Some(&path)).unwrap();
+    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &keyring, &d.path().join("no-claude"), Some(&path)).unwrap();
     assert!(none.contains(codex::NO_AUTH) && none.contains("created no login link") && none.contains("from a normal terminal"), "{none}");
     assert!(!out.contains("created no login link") || out.contains(codex::NO_PRIVILEGE), "{out}");
     assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
@@ -592,7 +592,7 @@ fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_throug
     let (user, exe, path) = shim_tree(t.path());
     let env = Env::start_env(json!({"summarizer": {"backend": "codex"}}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, &user, Some(&path)).unwrap();
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, &user, &t.path().join("no-claude"), Some(&path)).unwrap();
     assert!(out.contains(&format!("summarizer.codex_path set to {}", exe.display())), "{out}");
     assert!(out.contains("tokens: 321 in, 45 out") && out.contains("\"goal\":\"fake goal\""), "{out}");
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.codex_path.as_deref(), Some(&*exe.to_string_lossy()));
@@ -658,4 +658,101 @@ fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_s
     assert_eq!(post("not json").status, 400);
     let derived = format!("Bearer {}", membaton::auth::derive(TOKEN, membaton::auth::now_ms() + 60_000));
     assert_eq!(env.raw("POST", "/admin/summarizer/test", &[("Authorization", &derived)], body.as_bytes()).status, 401);
+}
+
+// ---- revision 17: failed turns, usage limits, unusable answers ----
+
+/// A failed turn with this `codexErrorInfo`, after these `account/rateLimits/updated` snapshots.
+fn failed_turn(info: Value, snapshots: &[Value]) -> Value {
+    let mut turn: Vec<Value> = snapshots.iter().map(|s| json!({"method": "account/rateLimits/updated", "params": {"rateLimits": s}})).collect();
+    turn.push(json!({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "items": [], "error": {"message": "m", "codexErrorInfo": info}}}}));
+    json!({"turn": turn})
+}
+
+fn window(used: f64, resets_at: i64) -> Value {
+    json!({"usedPercent": used, "windowDurationMins": 300, "resetsAt": resets_at})
+}
+
+#[test]
+fn a_failed_turn_is_classified_by_codex_error_info_and_the_runs_rate_limit_windows() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let result = |script: Value| {
+        rig.script(script);
+        rig.call(Duration::from_secs(30)).result
+    };
+    for info in ["apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded"] {
+        assert_eq!(result(failed_turn(json!(info), &[])), Err(Failure::Setup(codex::SPEND)), "{info}");
+    }
+    assert_eq!(result(failed_turn(json!("unauthorized"), &[])), Err(Failure::Setup(codex::LOGIN)));
+    assert!(matches!(result(failed_turn(json!({"httpConnectionFailed": {"httpStatusCode": 502}}), &[])), Err(Failure::Transient(_))), "an object value is transient");
+    assert!(matches!(result(failed_turn(json!("rateLimitExceeded"), &[])), Err(Failure::Transient(_))));
+    let limit = |snapshots: &[Value]| result(failed_turn(json!("usageLimitExceeded"), snapshots));
+    // the latest resetsAt (seconds) among the windows at 100% or more (usedPercent can exceed 100)
+    assert_eq!(limit(&[json!({"primary": window(100.0, 2_000_000_000), "secondary": window(104.5, 2_000_003_600)})]), Err(Failure::Limit(Some(2_000_003_600_000))));
+    assert_eq!(limit(&[json!({"primary": window(100.0, 2_000_000_000), "secondary": window(40.0, 2_000_003_600)})]), Err(Failure::Limit(Some(2_000_000_000_000))));
+    // each window from the last notification carrying it: a later one without windows keeps the earlier reset time,
+    // a later one with the window below 100% replaces it
+    assert_eq!(limit(&[json!({"primary": window(100.0, 2_000_000_000)}), json!({"credits": null})]), Err(Failure::Limit(Some(2_000_000_000_000))));
+    assert_eq!(limit(&[json!({"primary": window(100.0, 2_000_000_000)}), json!({"primary": window(20.0, 2_000_000_000)})]), Err(Failure::Limit(None)));
+    assert_eq!(limit(&[json!({"primary": window(99.0, 2_000_000_000)})]), Err(Failure::Limit(None)), "no window at 100%");
+    assert_eq!(limit(&[]), Err(Failure::Limit(None)), "no notification");
+    // a turn with no final message is an unusable answer
+    let silent = json!({"turn": [{"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed", "items": []}}}]});
+    assert_eq!(result(silent), Err(Failure::Unusable));
+}
+
+#[test]
+fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting_it_sets_the_pause() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let t = rig.t;
+    let until = || rig.meta("summary_limit_until").map(|v| v.parse::<i64>().unwrap());
+    let unpause = || rig.core.conn().execute("DELETE FROM meta WHERE k LIKE 'summary_limit_%'", []).unwrap();
+    let fails = || -> (i64, bool) { rig.core.conn().query_row("SELECT fails, pending_ms IS NOT NULL FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+    rig.pending("A", t);
+    // a reset time within 8 days: runs pause until it, fails unchanged, the session still pending
+    let at = |w: i64| w / 1000 + 2 * 3600;
+    rig.script(failed_turn(json!("usageLimitExceeded"), &[json!({"primary": window(100.0, at(t))})]));
+    summarizer::check(&rig.core, &|| t + 6 * MIN);
+    assert_eq!(rig.outcomes(), ["limited"]);
+    assert_eq!((until(), rig.meta("summary_limit_backend").as_deref()), (Some(at(t) * 1000), Some("codex")));
+    assert_eq!(fails(), (0, true));
+    // 60 minutes after the call: a millisecond-sized value (more than 8 days ahead), a past value
+    for (n, resets_at) in [(1, t + 3 * 3_600_000), (2, t / 1000 - 600)] {
+        unpause();
+        let w = t + (10 + n) * MIN;
+        rig.script(failed_turn(json!("usageLimitExceeded"), &[json!({"secondary": window(100.0, resets_at)})]));
+        summarizer::check(&rig.core, &|| w);
+        assert_eq!(until(), Some(w + 60 * MIN), "case {n}");
+    }
+    assert_eq!(fails(), (0, true));
+    // `summarizer test` runs during the pause; one that meets the limit prints it and sets the pause
+    unpause();
+    rig.script(failed_turn(json!("usageLimitExceeded"), &[]));
+    let v = setup::admin_test(&rig.core, b"{}").unwrap();
+    assert_eq!((&v["ok"], &v["outcome"]), (&json!(false), &json!("limited")), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("the codex usage limit was reached; summaries wait until "), "{v}");
+    assert!(until().is_some_and(|u| u > policy::wall_ms() + 59 * MIN));
+    // a successful test lifts it
+    rig.script(json!({}));
+    assert_eq!(setup::admin_test(&rig.core, b"{}").unwrap()["ok"], json!(true));
+    assert_eq!((until(), rig.meta("summary_limit_backend")), (None, None));
+}
+
+#[test]
+fn a_codex_answer_that_does_not_fit_the_schema_takes_the_input_fault_path() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    // the input's answer does not fit; the sample's does: only this input is rejected
+    rig.script(json!([{"answer": "{\"skip\": false}"}, {}]));
+    rig.pending("A", rig.t);
+    summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
+    assert_eq!(rig.outcomes(), ["rejected", "sample"]);
+    // the sample's does not fit either: a setup error with its own cause
+    rig.script(json!({"answer": "not json"}));
+    rig.pending("B", rig.t + 7 * MIN);
+    summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
+    assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
+    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_UNUSABLE));
 }
