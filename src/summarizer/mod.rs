@@ -213,10 +213,11 @@ fn usable_path(p: &str) -> bool {
     p.is_absolute() && p.is_file()
 }
 
-/// The summary state a hook records after registration: `transcript_path` and `summary_offset`,
+/// The summary state a hook records after registration (`new`: this hook registered the row):
+/// `transcript_path` and `summary_offset`,
 /// `turn_open`, Stop's `stop_seq`, `pending_ms` and cleared branch read, and the handoff mark of
 /// other sessions of the worktree. Stop runs no git here; the daemon reads the branch afterwards.
-pub fn on_hook(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
+pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     let stop = r.event == "stop";
     if stop {
         core.summarizer.reload();
@@ -226,18 +227,27 @@ pub fn on_hook(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     let key = (ses.host.as_str(), ses.session_id.as_str());
     let (stored, offset): (Option<String>, Option<i64>) =
         core.conn().query_row("SELECT transcript_path, summary_offset FROM session WHERE host=?1 AND session_id=?2", key, |x| Ok((x.get(0)?, x.get(1)?)))?;
-    // the end of the last complete line: for a row migrated with a NULL offset, and for Stop under `none`
-    let need = (given.is_some() && offset.is_none()) || (stop && none);
+    // a new conversation starts at 0; a row first seen on any other hook or source starts after its
+    // history (NULL until the first path is stored), and so does a changed path outside a new conversation
+    let fresh = r.event == "session-start" && matches!(r.source.as_deref(), Some("startup" | "clear"));
+    let offset = if new && !fresh { None } else { offset };
+    let changed = given.is_some_and(|g| stored.as_deref().is_some_and(|s| s != g));
+    // the end of the last complete line: for a NULL offset, a changed path, and for Stop under `none`
+    let need = (given.is_some() && (offset.is_none() || (changed && !fresh))) || (stop && none);
     let path = given.map(String::from).or(stored);
     let end = need.then(|| path.and_then(|p| transcript::last_lf_end(Path::new(&p)).ok())).flatten().map(|e| e as i64);
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if new && !fresh {
+        tx.execute("UPDATE session SET summary_offset=NULL WHERE host=?1 AND session_id=?2", key)?;
+    }
     if let Some(p) = given {
         tx.execute(
             "UPDATE session SET summary_offset = CASE WHEN summary_offset IS NULL THEN ?3
-               WHEN transcript_path IS ?4 THEN summary_offset ELSE 0 END, transcript_path = ?4
+               WHEN transcript_path IS NULL OR transcript_path = ?4 THEN summary_offset WHEN ?5 THEN 0 ELSE ?3 END,
+               transcript_path = ?4
              WHERE host=?1 AND session_id=?2",
-            params![key.0, key.1, end, p],
+            params![key.0, key.1, end, p, fresh],
         )?;
     }
     let handoff = |tx: &Connection| {

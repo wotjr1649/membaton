@@ -113,6 +113,8 @@ impl Lab {
             cwd: self.repo.to_string_lossy().into_owned(),
             claude_project_dir: (host == Host::Claude).then(|| self.repo.to_string_lossy().into_owned()),
             transcript_path: tp.map(|p| p.to_string_lossy().into_owned()),
+            // a new conversation unless a test says otherwise
+            source: (ev == "session-start").then(|| "startup".into()),
             ..Default::default()
         }
     }
@@ -275,17 +277,65 @@ fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending
     lab.hook(Host::Claude, "stop", "A", Some(&tp), t + 3000);
     let s = lab.ses(Host::Claude, "A");
     assert_eq!((s.pending, s.stop_branch, s.stop_seq), (Some(t + 2000), None, s.hook_seq));
-    // a different path resets the offset to 0
+    // a different path on a prompt starts after the file's last complete line
     lab.sql("UPDATE session SET summary_offset=7");
     let tp2 = lab.transcript("a2");
     append(&tp2, &[cu("x")]);
     lab.hook(Host::Claude, "prompt", "A", Some(&tp2), t + 4000);
-    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(0));
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp2)));
     // a migrated row (NULL offset) gets the end of the last complete line, so old history is not summarized
     lab.sql("UPDATE session SET summary_offset=NULL");
     std::fs::OpenOptions::new().append(true).open(&tp2).unwrap().write_all(b"{\"partial\":").unwrap();
     lab.hook(Host::Claude, "prompt", "A", Some(&tp2), t + 5000);
     assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp2) - 11));
+}
+
+#[test]
+fn a_startup_session_whose_transcript_appears_later_summarizes_its_first_turn_from_0() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    // the host creates the file after session-start
+    lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
+    assert_eq!((lab.ses(Host::Codex, "A").path, lab.ses(Host::Codex, "A").offset), (None, Some(0)));
+    append(&tp, &[xu("the very first turn")]);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(0), "kept at 0 when the first path is stored");
+    lab.stop(Host::Codex, "A", &tp, t + 2000);
+    lab.check(t + 8 * MIN);
+    assert!(lab.fake.inputs()[0].contains("the very first turn"));
+}
+
+#[test]
+fn a_session_first_seen_mid_conversation_sends_none_of_its_earlier_history() {
+    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let t = lab.t;
+    // first registered by a prompt, or by a resume, fork or compaction session-start
+    for (sid, ev, source) in [("P", "prompt", None), ("R", "session-start", Some("resume")), ("F", "session-start", Some("fork")), ("C", "session-start", Some("compact"))] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(&format!("{sid} earlier history"))]);
+        let mut r = lab.req(Host::Codex, ev, sid, Some(&tp));
+        r.source = source.map(String::from);
+        lab.core.hook_at(Host::Codex, &r, t);
+        assert_eq!(lab.ses(Host::Codex, sid).offset, Some(len(&tp)), "{sid}");
+        append(&tp, &[xu(&format!("{sid} new work"))]);
+        lab.hook(Host::Codex, "prompt", sid, Some(&tp), t);
+        lab.stop(Host::Codex, sid, &tp, t);
+    }
+    lab.check(t + 6 * MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 4);
+    for i in &inputs {
+        assert!(i.contains("new work") && !i.contains("earlier history"), "{i}");
+    }
+    // a changed path: 0 on a startup or clear session-start, otherwise after the last complete line
+    for (source, want_end) in [(Some("clear"), false), (Some("startup"), false), (Some("resume"), true), (None, true)] {
+        let tp = lab.transcript(&format!("new-{}", source.unwrap_or("none")));
+        append(&tp, &[xu("x")]);
+        let mut r = lab.req(Host::Codex, "session-start", "P", Some(&tp));
+        r.source = source.map(String::from);
+        lab.core.hook_at(Host::Codex, &r, t + 7 * MIN);
+        assert_eq!(lab.ses(Host::Codex, "P").offset, Some(if want_end { len(&tp) } else { 0 }), "{source:?}");
+    }
 }
 
 #[test]
@@ -441,7 +491,7 @@ fn a_transcript_path_changed_during_a_run_keeps_the_hooks_offset() {
     });
     lab.check(t + 6 * MIN);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.path, s.offset), (Some(tp2.to_string_lossy().into_owned()), Some(0)));
+    assert_eq!((s.path, s.offset), (Some(tp2.to_string_lossy().into_owned()), Some(len(&tp2))));
     assert_eq!(lab.checkpoints().len(), 1);
 }
 
