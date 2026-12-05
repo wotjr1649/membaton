@@ -24,6 +24,53 @@ pub struct Settings {
     pub daemon_port: Option<u16>,
     pub git_path: Option<String>,
     pub metrics_enabled: bool,
+    /// The `summarizer.*` keys (section 16), which the daemon re-reads without a restart.
+    pub summarizer: SummarizerSettings,
+}
+
+/// The `summarizer.*` keys of sections 10 and 16.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummarizerSettings {
+    /// `none`, `codex`, `claude`, `anthropic` or `openai`.
+    pub backend: String,
+    /// None: the backend's default (`model()`).
+    pub model: Option<String>,
+    /// `low` or `none`.
+    pub effort: String,
+    pub idle_minutes: u32,
+    /// 0 stops all runs.
+    pub daily_calls: u32,
+    pub timeout_seconds: u32,
+    pub codex_path: Option<String>,
+    pub claude_path: Option<String>,
+}
+
+impl Default for SummarizerSettings {
+    fn default() -> Self {
+        SummarizerSettings {
+            backend: "none".into(),
+            model: None,
+            effort: "low".into(),
+            idle_minutes: 5,
+            daily_calls: 200,
+            timeout_seconds: 120,
+            codex_path: None,
+            claude_path: None,
+        }
+    }
+}
+
+impl SummarizerSettings {
+    /// `summarizer.model`, else the backend's default.
+    pub fn model(&self) -> &str {
+        match (self.model.as_deref(), self.backend.as_str()) {
+            (Some(m), _) => m,
+            (None, "codex" | "openai") => "gpt-6-luna",
+            (None, "claude") => "haiku",
+            (None, "anthropic") => "claude-haiku-5-5",
+            (None, _) => "",
+        }
+    }
 }
 
 const fn days(d: u64) -> Duration {
@@ -47,6 +94,7 @@ impl Default for Settings {
             daemon_port: None,
             git_path: None,
             metrics_enabled: true,
+            summarizer: SummarizerSettings::default(),
         }
     }
 }
@@ -58,6 +106,11 @@ enum Kind {
     Port,
     Bool,
     Str,
+    /// An integer from min to max.
+    Between { min: u32, max: u32 },
+    OneOf(&'static [&'static str]),
+    /// A path naming an `.exe` (section 16: an npm `.cmd` shim would need `cmd.exe`).
+    Exe,
 }
 
 /// (dotted key, kind, environment variable allowed)
@@ -76,6 +129,14 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("daemon.port", Kind::Port, false),
     ("git.path", Kind::Str, false),
     ("metrics.enabled", Kind::Bool, true),
+    ("summarizer.backend", Kind::OneOf(&["none", "codex", "claude", "anthropic", "openai"]), false),
+    ("summarizer.model", Kind::Str, false),
+    ("summarizer.effort", Kind::OneOf(&["low", "none"]), false),
+    ("summarizer.idle_minutes", Kind::Between { min: 1, max: 1440 }, false),
+    ("summarizer.daily_calls", Kind::Count { min: 0 }, false),
+    ("summarizer.timeout_seconds", Kind::Between { min: 10, max: 600 }, false),
+    ("summarizer.codex_path", Kind::Exe, false),
+    ("summarizer.claude_path", Kind::Exe, false),
 ];
 
 fn spec(key: &str) -> Option<(Kind, bool)> {
@@ -117,14 +178,20 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
         (Kind::Bool, _) => Err("expected true or false".into()),
         (Kind::Str, Value::String(s)) if !s.is_empty() => Ok(()),
         (Kind::Str, _) => Err("expected a non-empty string".into()),
+        (Kind::Between { min, max }, Value::Number(n)) if n.as_u64().is_some_and(|x| x >= min as u64 && x <= max as u64) => Ok(()),
+        (Kind::Between { min, max }, _) => Err(format!("expected an integer from {min} to {max}")),
+        (Kind::OneOf(set), Value::String(s)) if set.contains(&s.as_str()) => Ok(()),
+        (Kind::OneOf(set), _) => Err(format!("expected one of {}", set.join(", "))),
+        (Kind::Exe, Value::String(s)) if s.len() > 4 && s.to_ascii_lowercase().ends_with(".exe") => Ok(()),
+        (Kind::Exe, _) => Err("expected the path of an .exe".into()),
     }
 }
 
 /// Text from the environment or the CLI to a JSON value of the key's kind.
 fn from_text(kind: Kind, s: &str) -> Value {
     match kind {
-        Kind::Duration | Kind::Str => Value::String(s.to_string()),
-        Kind::Count { .. } | Kind::Port => s.parse::<u64>().map_or(Value::Null, Value::from),
+        Kind::Duration | Kind::Str | Kind::OneOf(_) | Kind::Exe => Value::String(s.to_string()),
+        Kind::Count { .. } | Kind::Port | Kind::Between { .. } => s.parse::<u64>().map_or(Value::Null, Value::from),
         Kind::Bool => match s.to_ascii_lowercase().as_str() {
             "true" | "1" => Value::Bool(true),
             "false" | "0" => Value::Bool(false),
@@ -153,6 +220,14 @@ impl Settings {
             "daemon.port" => self.daemon_port = Some(num() as u16),
             "git.path" => self.git_path = v.as_str().map(String::from),
             "metrics.enabled" => self.metrics_enabled = v.as_bool().unwrap_or(true),
+            "summarizer.backend" => self.summarizer.backend = v.as_str().unwrap_or("none").into(),
+            "summarizer.model" => self.summarizer.model = v.as_str().map(String::from),
+            "summarizer.effort" => self.summarizer.effort = v.as_str().unwrap_or("low").into(),
+            "summarizer.idle_minutes" => self.summarizer.idle_minutes = num(),
+            "summarizer.daily_calls" => self.summarizer.daily_calls = num(),
+            "summarizer.timeout_seconds" => self.summarizer.timeout_seconds = num(),
+            "summarizer.codex_path" => self.summarizer.codex_path = v.as_str().map(String::from),
+            "summarizer.claude_path" => self.summarizer.claude_path = v.as_str().map(String::from),
             _ => {}
         }
     }
@@ -235,6 +310,12 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                 Err(e) => l.errors.push(format!("{name}: {e}")),
             }
         }
+    }
+    // section 16: neither plan CLI offers an effort below low, so `none` there is an error and the key its default
+    let sum = &mut l.settings.summarizer;
+    if sum.effort == "none" && matches!(sum.backend.as_str(), "codex" | "claude") {
+        l.errors.push(format!("summarizer.effort: none is valid only for anthropic and openai, not {}", sum.backend));
+        sum.effort = "low".into();
     }
     l
 }

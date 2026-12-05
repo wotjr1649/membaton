@@ -166,3 +166,28 @@ fn environment_is_ignored_for_keys_marked_no() {
     assert_eq!(l.settings.stale_reverify_after, Duration::from_secs(3600));
     assert!(!l.settings.metrics_enabled);
 }
+
+#[test]
+fn summarizer_keys_defaults_ranges_and_the_effort_rule() {
+    let d = TempDir::new("set");
+    let s = load(d.path(), &no_env).settings.summarizer;
+    assert_eq!((s.backend.as_str(), s.effort.as_str(), s.idle_minutes, s.daily_calls, s.timeout_seconds), ("none", "low", 5, 200, 120));
+    assert_eq!((s.model(), &s.codex_path, &s.claude_path), ("", &None, &None));
+    for (k, v) in [("summarizer.backend", "ollama"), ("summarizer.effort", "high"), ("summarizer.idle_minutes", "0"), ("summarizer.idle_minutes", "1441"), ("summarizer.timeout_seconds", "9"), ("summarizer.timeout_seconds", "601"), ("summarizer.codex_path", "C:\\x\\codex.cmd")] {
+        assert!(set(d.path(), k, v).is_err(), "{k}={v}");
+    }
+    for (k, v) in [("summarizer.backend", "claude"), ("summarizer.idle_minutes", "1440"), ("summarizer.daily_calls", "0"), ("summarizer.timeout_seconds", "10"), ("summarizer.claude_path", "C:\\x\\claude.exe")] {
+        set(d.path(), k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
+    }
+    let s = load(d.path(), &no_env).settings.summarizer;
+    assert_eq!((s.model(), s.idle_minutes, s.daily_calls, s.timeout_seconds), ("haiku", 1440, 0, 10));
+    // effort none is for the API backends only: with a plan backend it is an error and low is used
+    put(&d, br#"{"summarizer": {"backend": "codex", "effort": "none"}}"#);
+    let l = load(d.path(), &no_env);
+    assert_eq!(l.settings.summarizer.effort, "low");
+    assert!(l.errors.iter().any(|e| e.contains("summarizer.effort")), "{:?}", l.errors);
+    put(&d, br#"{"summarizer": {"backend": "openai", "effort": "none"}}"#);
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.summarizer.effort.as_str(), l.settings.summarizer.model()), ("none", "gpt-6-luna"));
+    assert!(l.errors.is_empty(), "{:?}", l.errors);
+}

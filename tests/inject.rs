@@ -338,6 +338,28 @@ fn after_a_hook_timeout_the_items_appear_again() {
 }
 
 #[test]
+fn only_the_newest_checkpoint_of_all_targets_is_shown_in_full() {
+    let mut d = db();
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    let s = Settings { prompt_delta_max_items: 3, ..Default::default() };
+    start(&mut d.conn, &ses, &gs("main", None), &s, T0);
+    let g = gs("main", None);
+    let other = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("o"), trust: Trust::Agent, git: &g, daemon_token: None };
+    // five targets: checkpoints at positions 2 and 5
+    written(policy::write_decision(&mut d.conn, &other, &dec("t1", "first decision"), &s, T0).unwrap());
+    goal_cp(&mut d.conn, "w", "dev", "older checkpoint", T0);
+    written(policy::write_decision(&mut d.conn, &other, &dec("t3", "third decision"), &s, T0).unwrap());
+    written(policy::write_decision(&mut d.conn, &other, &dec("t4", "fourth decision"), &s, T0).unwrap());
+    goal_cp(&mut d.conn, "w", "main", "newest checkpoint", T0);
+    let first = delta(&mut d.conn, &ses, &s).unwrap();
+    assert!(first.text.contains("older checkpoint") && first.text.contains("2 more at the next prompt"), "{}", first.text);
+    assert!(!first.text.contains("Goal:") && !first.text.contains("newest checkpoint"), "the newest is not shown, so none is in full: {}", first.text);
+    inject::ack(&d.conn, Host::Codex, "me", first.served_seq).unwrap();
+    let next = delta(&mut d.conn, &ses, &s).unwrap().text;
+    assert!(next.contains("\nGoal: newest checkpoint") && next.contains("fourth decision"), "{next}");
+}
+
+#[test]
 fn delta_targets_other_sessions_in_this_project_and_worktree() {
     let mut d = db();
     let ses = session(&d.conn, Host::Codex, "me", "w");
@@ -353,7 +375,9 @@ fn delta_targets_other_sessions_in_this_project_and_worktree() {
     let cli = Origin { host: "cli", session_id: None, trust: Trust::User, ..mine };
     written(policy::write_decision(&mut d.conn, &cli, &dec("cli", "cli decision"), &s, T0).unwrap());
     let text = delta(&mut d.conn, &ses, &s).unwrap().text;
-    assert!(text.contains("[checkpoint · codex] same worktree checkpoint") && text.contains("cli decision"), "{text}");
+    // a checkpoint of this worktree is shown in full with its head line (section 8, a handoff summary)
+    assert!(text.contains("\n[codex · ") && text.contains("\nGoal: same worktree checkpoint") && text.contains("cli decision"), "{text}");
+    assert!(!text.contains("[checkpoint · codex]"), "{text}");
     for absent in ["my own decision", "other project", "other worktree checkpoint"] {
         assert!(!text.contains(absent), "{absent}");
     }

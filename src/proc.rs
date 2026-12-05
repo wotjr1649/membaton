@@ -46,6 +46,22 @@ pub fn is_alive(pid: i64, ctime: i64) -> bool {
     running && creation(&h) == Some(ctime)
 }
 
+/// The process has ended (section 16): its pid no longer exists, it has exited, or its creation time
+/// differs. A process that cannot be opened for another reason (access denied) counts as live.
+pub fn has_ended(pid: i64, ctime: i64) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
+    let Ok(id) = u32::try_from(pid) else { return true };
+    // SAFETY: plain call; the error is read right after it, before anything else can reset it.
+    let (h, err) = unsafe { (OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, id), GetLastError()) };
+    if h.is_null() {
+        return err == ERROR_INVALID_PARAMETER;
+    }
+    let h = Handle(h);
+    // SAFETY: a valid handle with SYNCHRONIZE access; a zero timeout only polls.
+    let exited = unsafe { WaitForSingleObject(h.0, 0) } != WAIT_TIMEOUT;
+    exited || creation(&h).is_some_and(|c| c != ctime)
+}
+
 /// What the walk needs to know about one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
@@ -67,12 +83,22 @@ pub struct Ancestor {
 /// ended). A parent not created earlier than its child is a reused pid: it is "cannot be determined"
 /// and not listed.
 pub fn walk(start: i64, max: usize, lookup: &dyn Fn(i64) -> Option<Info>) -> Vec<Ancestor> {
+    walk_until(start, max, lookup, &|_| false)
+}
+
+/// `walk`, ending after the first ancestor for which `stop` is true.
+fn walk_until(start: i64, max: usize, lookup: &dyn Fn(i64) -> Option<Info>, stop: &dyn Fn(&Ancestor) -> bool) -> Vec<Ancestor> {
     let mut out = Vec::new();
     let Some(mut child) = lookup(start) else { return out };
     while out.len() < max {
         let pid = child.parent;
         let Some(p) = lookup(pid).filter(|p| p.ctime < child.ctime) else { break };
-        out.push(Ancestor { pid, ctime: p.ctime, image: p.image.clone() });
+        let a = Ancestor { pid, ctime: p.ctime, image: p.image.clone() };
+        let last = stop(&a);
+        out.push(a);
+        if last {
+            break;
+        }
         child = p;
     }
     out
@@ -117,13 +143,21 @@ fn parents() -> std::collections::HashMap<i64, i64> {
     map
 }
 
+/// The longest ancestor walk (the helper header's 8 pairs).
+pub const MAX_WALK: usize = 8;
+
 /// The ancestors of this process (spec section 3), parent first.
 pub fn ancestors(max: usize) -> Vec<Ancestor> {
+    ancestors_until(max, &|_| false)
+}
+
+/// `ancestors`, ending after the first ancestor for which `stop` is true.
+pub fn ancestors_until(max: usize, stop: &dyn Fn(&Ancestor) -> bool) -> Vec<Ancestor> {
     let parents = parents();
     let lookup = |pid: i64| {
         Some(Info { parent: *parents.get(&pid)?, ctime: creation_time(pid)?, image: image_name(pid).unwrap_or_default() })
     };
-    walk(i64::from(std::process::id()), max, &lookup)
+    walk_until(i64::from(std::process::id()), max, &lookup, stop)
 }
 
 /// The header value `<pid>.<ctime>;…` that `scope::parse_host_process` reads.

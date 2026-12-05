@@ -1,0 +1,344 @@
+//! Transcript input (spec section 16 "Input"): the window a run reads, the record parsers of both hosts
+//! (evidence.md, S1c), the last turn record, and the item and total limits.
+
+use crate::scope::Host;
+use serde_json::Value;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// A run reads at most this much from `summary_offset`.
+pub const WINDOW: u64 = 8 * 1024 * 1024;
+/// The session part's limit, and the size trigger.
+pub const SESSION_PART_MAX: usize = 24_000;
+/// No known record in more new content than this logs `format_unknown`.
+pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
+const TEXT_MAX: usize = 2000;
+const TOOL_MAX: usize = 200;
+const FAILED_MAX: usize = 300;
+const FILES_MAX: usize = 50;
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+/// End of the file's last complete line (just after its last LF); 0 when it has none.
+pub fn last_lf_end(path: &Path) -> io::Result<u64> {
+    let mut f = File::open(path)?;
+    let mut end = f.metadata()?.len();
+    let mut buf = vec![0u8; 64 * 1024];
+    while end > 0 {
+        let n = end.min(buf.len() as u64);
+        f.seek(SeekFrom::Start(end - n))?;
+        f.read_exact(&mut buf[..n as usize])?;
+        if let Some(i) = buf[..n as usize].iter().rposition(|&b| b == b'\n') {
+            return Ok(end - n + i as u64 + 1);
+        }
+        end -= n;
+    }
+    Ok(0)
+}
+
+/// What a run reads from `offset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Window {
+    /// Complete lines from `start` (0 when the file got shorter than the offset) to `end`, just after
+    /// the last LF; `cut` when the 8 MB limit left content after the window.
+    Lines { start: u64, end: u64, text: Vec<u8>, cut: bool },
+    /// 8 MB without an LF: the line up to the next LF, ending at `end`, is left out.
+    Skip { end: u64, cut: bool },
+    /// No complete line after the offset (and no later LF): nothing moves.
+    Nothing,
+}
+
+/// Reads the window of a run. `NotFound` is a missing transcript; any other error (a file the host holds
+/// locked) is a transient failure.
+pub fn read_window(path: &Path, offset: u64) -> io::Result<Window> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let start = if len < offset { 0 } else { offset };
+    let n = (len - start).min(WINDOW);
+    let mut text = vec![0u8; n as usize];
+    f.seek(SeekFrom::Start(start))?;
+    f.read_exact(&mut text)?;
+    let more = start + n < len;
+    if let Some(i) = text.iter().rposition(|&b| b == b'\n') {
+        text.truncate(i + 1);
+        let end = start + i as u64 + 1;
+        return Ok(Window::Lines { start, end, text, cut: more });
+    }
+    if !more {
+        return Ok(Window::Nothing);
+    }
+    // the over-long line: skip to the next LF, if the file has one yet
+    let mut pos = start + n;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let got = f.read(&mut buf)?;
+        if got == 0 {
+            return Ok(Window::Nothing);
+        }
+        if let Some(i) = buf[..got].iter().position(|&b| b == b'\n') {
+            let end = pos + i as u64 + 1;
+            return Ok(Window::Skip { end, cut: end < len });
+        }
+        pos += got as u64;
+    }
+}
+
+/// The session part found in some transcript lines, each string already cleaned (sanitized, redacted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Part {
+    /// `User: …`, `Assistant: …`, `Tool: …` and `Tool failed: …` lines in transcript order, each within its limit.
+    pub items: Vec<String>,
+    /// Modified files, without duplicates, at most 50.
+    pub files: Vec<String>,
+    /// At least one record of a type this host is known to write.
+    pub known: bool,
+}
+
+/// An item over its limit keeps its first 60% and last 30% around the marker.
+pub fn limit_item(s: &str, max: usize) -> String {
+    keep(s, max, max * 6 / 10, max * 3 / 10)
+}
+
+/// A session part over 24,000 characters keeps its first 30% and last 60%.
+pub fn limit_total(s: &str) -> String {
+    keep(s, SESSION_PART_MAX, SESSION_PART_MAX * 3 / 10, SESSION_PART_MAX * 6 / 10)
+}
+
+fn keep(s: &str, max: usize, head: usize, tail: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let first: String = s.chars().take(head).collect();
+    let last: String = s.chars().skip(n - tail).collect();
+    format!("{first}[… {} characters left out …]{last}", n - head - tail)
+}
+
+/// The session part before the total limit: the items, then the modified files.
+pub fn joined(p: &Part) -> String {
+    let mut lines = p.items.clone();
+    if !p.files.is_empty() {
+        lines.push("Modified files:".into());
+        lines.extend(p.files.iter().map(|f| format!("- {f}")));
+    }
+    lines.join("\n")
+}
+
+/// The session part as sent: over 24,000 characters it keeps its first 30% and last 60%.
+pub fn render(p: &Part) -> String {
+    limit_total(&joined(p))
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The tool name and its main argument: the command, else the path, else the compact JSON input.
+fn tool_line(name: &str, input: &Value) -> String {
+    let arg = ["command", "cmd", "file_path", "notebook_path", "path"]
+        .iter()
+        .find_map(|k| match input.get(k) {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Array(a)) if *k != "path" => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+            _ => None,
+        })
+        .unwrap_or_else(|| input.to_string());
+    format!("{name}: {arg}")
+}
+
+struct Builder<'a> {
+    part: Part,
+    clean: &'a dyn Fn(&str) -> String,
+}
+
+impl Builder<'_> {
+    fn item(&mut self, label: &str, s: &str, max: usize) {
+        let c = (self.clean)(s);
+        if !c.trim().is_empty() {
+            self.part.items.push(format!("{label}: {}", limit_item(c.trim(), max)));
+        }
+    }
+    /// Failed results keep their first 300 characters.
+    fn failed(&mut self, s: &str) {
+        let c = (self.clean)(s);
+        let n = c.chars().count();
+        let first: String = c.chars().take(FAILED_MAX).collect();
+        let tail = if n > FAILED_MAX { format!("[… {} characters left out …]", n - FAILED_MAX) } else { String::new() };
+        self.part.items.push(format!("Tool failed: {}{tail}", first.trim_end()));
+    }
+    fn file(&mut self, p: &str) {
+        let c = (self.clean)(p);
+        if !c.is_empty() && self.part.files.len() < FILES_MAX && !self.part.files.contains(&c) {
+            self.part.files.push(c);
+        }
+    }
+}
+
+fn flag(r: &Value, k: &str) -> bool {
+    r.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A typed user prompt: not a slash-command echo, local command output, reminder or interrupt marker.
+fn typed(s: &str) -> bool {
+    !["<command-name>", "<local-command-stdout>", "<system-reminder>", INTERRUPTED].iter().any(|p| s.trim_start().starts_with(p))
+}
+
+fn claude_record(b: &mut Builder, r: &Value) {
+    let t = r["type"].as_str().unwrap_or("");
+    if matches!(t, "user" | "assistant" | "system" | "attachment") {
+        b.part.known = true;
+    }
+    if flag(r, "isSidechain") {
+        return;
+    }
+    let content = &r["message"]["content"];
+    match t {
+        "user" if !flag(r, "isMeta") && !flag(r, "isCompactSummary") => {
+            if let Some(s) = content.as_str().filter(|s| typed(s)) {
+                b.item("User", s, TEXT_MAX);
+            }
+            for blk in content.as_array().into_iter().flatten() {
+                match blk["type"].as_str() {
+                    Some("text") => {
+                        if let Some(s) = blk["text"].as_str().filter(|s| typed(s)) {
+                            b.item("User", s, TEXT_MAX);
+                        }
+                    }
+                    Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"])),
+                    _ => {}
+                }
+            }
+            let tur = &r["toolUseResult"];
+            if tur.get("structuredPatch").is_some()
+                && let Some(p) = tur["filePath"].as_str()
+            {
+                b.file(p);
+            }
+        }
+        "assistant" if !flag(r, "isApiErrorMessage") => {
+            for blk in content.as_array().into_iter().flatten() {
+                match blk["type"].as_str() {
+                    Some("text") => b.item("Assistant", blk["text"].as_str().unwrap_or(""), TEXT_MAX),
+                    Some("tool_use") => b.item("Tool", &tool_line(blk["name"].as_str().unwrap_or("?"), &blk["input"]), TOOL_MAX),
+                    _ => {} // thinking, images
+                }
+            }
+        }
+        _ => {} // system, attachments (hook output, MemBaton's injection), bookkeeping
+    }
+}
+
+fn codex_record(b: &mut Builder, r: &Value) {
+    let t = r["type"].as_str().unwrap_or("");
+    if matches!(t, "event_msg" | "response_item" | "session_meta" | "turn_context" | "compacted") {
+        b.part.known = true;
+    }
+    // response_item records (the environment and AGENTS.md preambles among them) are left out
+    if t != "event_msg" || r["payload"]["type"] != "item_completed" {
+        return;
+    }
+    let it = &r["payload"]["item"];
+    match it["type"].as_str().unwrap_or("") {
+        "UserMessage" => b.item("User", &text_of(&it["content"]), TEXT_MAX),
+        "AgentMessage" => b.item("Assistant", &text_of(&it["content"]), TEXT_MAX),
+        "CommandExecution" => {
+            b.item("Tool", &tool_line("shell", it), TOOL_MAX);
+            let code = it["exit_code"].as_i64();
+            if code.is_some_and(|c| c != 0) || (code.is_none() && it["status"] == "failed") {
+                b.failed(it["aggregated_output"].as_str().unwrap_or(""));
+            }
+        }
+        "FileChange" => {
+            let paths: Vec<String> = match &it["changes"] {
+                Value::Object(m) => m.keys().cloned().collect(),
+                Value::Array(a) => a.iter().filter_map(|c| c["path"].as_str().map(String::from)).collect(),
+                _ => vec![],
+            };
+            b.item("Tool", &format!("patch: {}", paths.join(", ")), TOOL_MAX);
+            paths.iter().for_each(|p| b.file(p));
+        }
+        "McpToolCall" => {
+            let name = format!("{}.{}", it["server"].as_str().unwrap_or("?"), it["tool"].as_str().unwrap_or("?"));
+            b.item("Tool", &tool_line(&name, &it["arguments"]), TOOL_MAX);
+            if it["result"]["isError"].as_bool() == Some(true) {
+                b.failed(&text_of(&it["result"]["content"]));
+            }
+        }
+        _ => {} // Reasoning, HookPrompt, SubAgentActivity, ImageView and the rest
+    }
+}
+
+/// The session part of complete transcript lines; unknown records and unparsable lines are skipped.
+pub fn parse(host: Host, text: &str, clean: &dyn Fn(&str) -> String) -> Part {
+    let mut b = Builder { part: Part::default(), clean };
+    for line in text.lines() {
+        let Ok(r) = serde_json::from_str::<Value>(line) else { continue };
+        match host {
+            Host::Claude => claude_record(&mut b, &r),
+            Host::Codex => codex_record(&mut b, &r),
+        }
+    }
+    b.part
+}
+
+/// Whether a record is a turn record (section 16), and if so whether it marks a turn end.
+pub fn turn_record(host: Host, r: &Value) -> Option<bool> {
+    match host {
+        Host::Claude => {
+            if flag(r, "isSidechain") {
+                return None;
+            }
+            match r["type"].as_str()? {
+                "assistant" => Some(flag(r, "isApiErrorMessage")),
+                "user" if !flag(r, "isMeta") => {
+                    let c = &r["message"]["content"];
+                    let starts = |s: &str| s.starts_with(INTERRUPTED);
+                    Some(c.as_str().is_some_and(starts) || c.as_array().into_iter().flatten().any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(starts)))
+                }
+                "system" if r["subtype"] == "turn_duration" => Some(true),
+                _ => None,
+            }
+        }
+        Host::Codex => match (r["type"].as_str()?, r["payload"]["type"].as_str()?) {
+            ("event_msg", "task_started" | "item_completed") => Some(false),
+            ("event_msg", "task_complete" | "turn_aborted") => Some(true),
+            _ => None,
+        },
+    }
+}
+
+/// The last complete turn record after `from` marks a turn end. Scans back from the end in 64 KB chunks and
+/// stops at the first turn record found; reads at most the last 8 MB.
+// shortcut: a last turn record more than 8 MB before the end is not found (no turn end); widen if that occurs.
+pub fn ends_turn(path: &Path, host: Host, from: u64) -> io::Result<bool> {
+    let end = last_lf_end(path)?;
+    let start = from.min(end).max(end.saturating_sub(WINDOW));
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    // the bytes from `pos` to the first line start not yet examined (the end of a line begun before `pos`)
+    let mut rest = Vec::new();
+    let mut pos = end;
+    while pos > start {
+        let n = (pos - start).min(buf.len() as u64);
+        pos -= n;
+        f.seek(SeekFrom::Start(pos))?;
+        f.read_exact(&mut buf[..n as usize])?;
+        let mut chunk = Vec::with_capacity(n as usize + rest.len());
+        chunk.extend_from_slice(&buf[..n as usize]);
+        chunk.extend_from_slice(&rest);
+        // the first line of a chunk is complete only at `start`
+        let first = if pos == start { 0 } else { chunk.iter().position(|&b| b == b'\n').map_or(chunk.len(), |i| i + 1) };
+        for line in chunk[first..].split(|&b| b == b'\n').rev() {
+            if let Some(t) = serde_json::from_slice::<Value>(line).ok().and_then(|r| turn_record(host, &r)) {
+                return Ok(t);
+            }
+        }
+        chunk.truncate(first);
+        rest = chunk;
+    }
+    Ok(false)
+}

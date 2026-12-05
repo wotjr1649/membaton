@@ -234,12 +234,13 @@ fn registration_refreshes_pid_and_ctime_on_every_hook_and_the_cursor_never_moves
         assert!(row.4 > last_seq, "hook_seq grows on every hook ({ev})");
         last_seq = row.4;
     }
-    // a Codex session has no host process columns, even if the body carries them
+    // a Codex session records its host process too: the nearest `codex` ancestor (section 16)
     let mut c = hreq("codex", "session-start", "X", &r);
     c["host_pid"] = json!(1);
     c["host_ctime"] = json!(2);
     env.hook_ok("session-start", &c);
-    assert_eq!(session_row(&env.db(), "codex", "X").2, None);
+    let x = session_row(&env.db(), "codex", "X");
+    assert_eq!((x.2, x.3), (Some(1), Some(2)));
     // the cursor is never lowered, also by a session-start of a known session
     db.execute("UPDATE session SET cursor_seq = 100000 WHERE session_id='S'", []).unwrap();
     env.hook_ok("session-start", &hreq("claude", "session-start", "S", &r));

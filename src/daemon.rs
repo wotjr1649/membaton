@@ -5,7 +5,7 @@ use crate::core::Core;
 use crate::hook::{self, HookRequest};
 use crate::mcp::Mcp;
 use crate::scope::Host;
-use crate::{auth, git, port, settings};
+use crate::{auth, git, port, settings, summarizer};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -227,7 +227,9 @@ pub fn run(home: &Home) -> Result<(), String> {
     lock.publish(std::process::id(), port).map_err(|e| format!("cannot write daemon.lock: {e}"))?;
     eprintln!("membaton daemon {VERSION} listening on 127.0.0.1:{port}");
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let served = rt.block_on(serve(listener, token, port, Arc::new(core)));
+    let core = Arc::new(core);
+    summarizer::spawn(core.clone());
+    let served = rt.block_on(serve(listener, token, port, core));
     drop(lock);
     served
 }
@@ -327,7 +329,22 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         return bad_request("ack needs seq");
     }
     let core = app.core.clone();
-    match tokio::task::spawn_blocking(move || core.hook(host, &req)).await {
+    match tokio::task::spawn_blocking(move || {
+        let resp = core.hook(host, &req);
+        // the scheduler checks after every hook; after a Stop the branch is read off the hook's path
+        core.summarizer.wake();
+        if event == "stop" {
+            let sid = req.session_id;
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = summarizer::stop_read(&core, host, &sid) {
+                    crate::hooklog::append(&core.summarizer.home, host.as_str(), "summarizer", &format!("branch read after Stop failed: database error: {e}"));
+                }
+            });
+        }
+        resp
+    })
+    .await
+    {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }

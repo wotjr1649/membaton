@@ -237,3 +237,14 @@ fn prune_stops_on_broken_settings() {
     let l = Loaded { settings: Settings::default(), errors: vec!["settings.json: invalid JSON".into()], warnings: vec![] };
     assert_eq!(policy::prune(&mut d.conn, &l, T0, false).unwrap(), PruneOutcome::Stopped);
 }
+
+#[test]
+fn prune_drops_summary_log_rows_older_than_30_days() {
+    let mut d = db();
+    for (at, outcome) in [(T0 - 31 * D, "old"), (T0 - 29 * D, "kept")] {
+        d.conn.execute("INSERT INTO summary_log(at_ms, outcome) VALUES (?1, ?2)", rusqlite::params![at, outcome]).unwrap();
+    }
+    assert!(matches!(prune(&mut d.conn, T0), PruneOutcome::Done { .. }));
+    let left: String = d.conn.query_row("SELECT group_concat(outcome) FROM summary_log", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, "kept");
+}

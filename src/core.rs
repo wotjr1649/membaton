@@ -8,7 +8,7 @@ use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
 use crate::settings::Settings;
-use crate::{db, policy, proc};
+use crate::{db, policy, proc, summarizer};
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,14 @@ type GitSlot = Arc<Mutex<Option<(Instant, GitState)>>>;
 pub struct Core {
     conn: Mutex<Connection>,
     pub scoper: Scoper,
-    /// Loaded once at start (reading: a changed settings file needs a daemon restart).
+    /// Loaded once at start (reading: a changed settings file needs a daemon restart); the summarizer
+    /// re-reads its own keys (`summarizer.settings()`).
     pub settings: Settings,
     /// The daemon's own token, passed to the write-path redaction.
     pub token: String,
     /// Per worktree path; see `git_state`.
     git_states: Mutex<HashMap<String, GitSlot>>,
+    pub summarizer: summarizer::State,
 }
 
 impl Core {
@@ -34,7 +36,8 @@ impl Core {
     pub fn open(dir: &Path, token: String, settings: Settings, git: Git, user_home: PathBuf) -> Result<Core, String> {
         let mut conn = db::open(&dir.join("membaton.db")).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default() })
+        let summarizer = summarizer::State::new(dir, &settings.summarizer);
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -44,8 +47,13 @@ impl Core {
     /// Current branch and HEAD of a bound session's worktree, read without the connection held. One git
     /// read per worktree runs at a time; a caller reuses a read that started after it asked.
     pub fn git_state(&self, ses: &Session) -> rusqlite::Result<GitState> {
+        self.worktree_git(&ses.worktree_id)
+    }
+
+    /// `git_state` of a worktree scope id.
+    pub fn worktree_git(&self, worktree_id: &str) -> rusqlite::Result<GitState> {
         let asked = Instant::now();
-        let Some(p) = scope::worktree_path(&self.conn(), &ses.worktree_id)? else {
+        let Some(p) = scope::worktree_path(&self.conn(), worktree_id)? else {
             return Ok(GitState::unknown());
         };
         let slot = self.git_states.lock().unwrap_or_else(|e| e.into_inner()).entry(p.clone()).or_default().clone();
@@ -64,19 +72,23 @@ impl Core {
 
     /// One `/hook/<event>` call whose host, event and `seq` have been validated.
     pub fn hook(&self, host: Host, r: &HookRequest) -> HookResponse {
-        let none = |log: String| HookResponse { output: String::new(), seq: None, log: Some(log) };
+        self.hook_at(host, r, policy::wall_ms())
+    }
+
+    /// `hook` at the wall clock `w` (tests inject it).
+    pub fn hook_at(&self, host: Host, r: &HookRequest, w: i64) -> HookResponse {
+        let none = |log: String| HookResponse { log: Some(log), ..Default::default() };
         if !scope::valid_session_id(&r.session_id) {
             return none("bad session_id (1 to 256 bytes without control characters); nothing done".into());
         }
-        match self.hook_inner(host, r) {
+        match self.hook_inner(host, r, w) {
             Ok(resp) => resp,
             Err(HookFail::Log(m)) => none(m),
             Err(HookFail::Db(e)) => none(format!("database error: {e}")),
         }
     }
 
-    fn hook_inner(&self, host: Host, r: &HookRequest) -> Result<HookResponse, HookFail> {
-        let w = policy::wall_ms();
+    fn hook_inner(&self, host: Host, r: &HookRequest, w: i64) -> Result<HookResponse, HookFail> {
         if r.event == "ack" {
             // ack changes nothing but the cursor
             let ack = r.seq.ok_or_else(|| HookFail::Log("ack without seq".into()))?;
@@ -89,7 +101,8 @@ impl Core {
         if r.event == "stop" && !known {
             return Err(HookFail::Log("stop for an unknown session; not registered".into()));
         }
-        let parent = (host == Host::Claude).then(|| r.host_pid.zip(r.host_ctime)).flatten();
+        // the host process: Claude's parent, Codex's nearest `codex` ancestor (section 4)
+        let parent = r.host_pid.zip(r.host_ctime);
         let call = HookCall { host, session_id: &r.session_id, cwd: &r.cwd, claude_project_dir: r.claude_project_dir.as_deref(), parent };
         // reading (U25): every hook git runs without the connection held, as for MCP writes
         let pre = scope::prepare(&self.scoper, &call, !known);
@@ -101,6 +114,8 @@ impl Core {
         })?;
         let log = reg.ignored_cwd.as_ref().map(|c| format!("cwd ignored (another project or no scope): {c}"));
         let ses = &reg.session;
+        summarizer::on_hook(self, ses, r, w)?;
+        let mut notice = None;
         let (output, seq) = match r.event.as_str() {
             "session-start" => {
                 // section 3: scope and branch only; a new session reuses the branch read at registration
@@ -112,16 +127,17 @@ impl Core {
                     }
                 };
                 let cx = StartCtx { session: ses, git: &git, settings: &self.settings };
+                notice = summarizer::notices(self, host, w)?;
                 (inject::session_start(&mut self.conn(), &cx, w)?, None)
             }
             "prompt" => match inject::prompt_delta(&mut self.conn(), ses, &self.settings, w)? {
                 Some(d) => (d.text, Some(d.served_seq)),
                 None => (String::new(), None),
             },
-            // Stop prints nothing and runs no git (section 3, U28); registration above refreshed the session
+            // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards
             _ => (String::new(), None),
         };
-        Ok(HookResponse { output, seq, log })
+        Ok(HookResponse { output, seq, log, notice })
     }
 
     // ---- MCP binding ----

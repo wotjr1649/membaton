@@ -15,7 +15,7 @@ pub const HOUR: i64 = 3_600_000;
 pub const DAY: i64 = 24 * HOUR;
 /// The fixed absolute limit of a decision chain.
 pub const DECISION_ABS_LIMIT: i64 = 365 * DAY;
-/// `metrics` and `session` rows older than this are pruned.
+/// `metrics`, `summary_log` and `session` rows older than this are pruned.
 pub const AUX_RETENTION: i64 = 30 * DAY;
 pub const USER_DECISION: &str = "This decision was entered through the CLI; change it with the CLI.";
 pub const FORGOTTEN_TOPIC: &str = "forgotten topic";
@@ -26,9 +26,19 @@ pub fn ms(d: Duration) -> i64 {
     d.as_millis() as i64
 }
 
-/// The real wall clock (`w` of the clock rule).
+/// The real wall clock (`w` of the clock rule). Debug builds add `MEMBATON_TEST_CLOCK_OFFSET_MS` (section 10).
 pub fn wall_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) + test_offset()
+}
+
+fn test_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        if !cfg!(debug_assertions) {
+            return 0;
+        }
+        std::env::var("MEMBATON_TEST_CLOCK_OFFSET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    })
 }
 
 // ---- seq ----
@@ -571,8 +581,35 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
 
 /// Section 6 item 4 and section 7: checkpoint write, with the source closure and the limit eviction.
 pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    let p = match prepare_checkpoint(o, c) {
+        Ok(p) => p,
+        Err(r) => return Ok(r),
+    };
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = store_checkpoint(&tx, o, &p, c.event_id, s, w)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one).
+pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    match prepare_checkpoint(o, c) {
+        Ok(p) => store_checkpoint(tx, o, &p, c.event_id, s, w),
+        Err(r) => Ok(r),
+    }
+}
+
+/// A checkpoint that passed its checks: sanitized, redacted, with its body and payload hash.
+struct PreparedCheckpoint {
+    cp: Checkpoint,
+    body: String,
+    payload: String,
+    sources: Vec<i64>,
+}
+
+fn prepare_checkpoint(o: &Origin, c: &CheckpointInput) -> Result<PreparedCheckpoint, Outcome> {
     if let Some(r) = bad_event_id(c.event_id) {
-        return Ok(r);
+        return Err(r);
     }
     let multi = |v: &[&str]| -> Vec<String> { v.iter().map(|x| sanitize::sanitize(x, true)).collect() };
     let mut cp = Checkpoint {
@@ -596,7 +633,7 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
         next: &ne,
     });
     if !excess.is_empty() {
-        return Ok(Outcome::TooLong(excess));
+        return Err(Outcome::TooLong(excess));
     }
     let tok = o.daemon_token;
     let redl = |v: &mut Vec<String>| v.iter_mut().for_each(|x| *x = red(x, tok));
@@ -610,61 +647,60 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
     sources.sort_unstable();
     sources.dedup();
     if sources.len() > MAX_SOURCES {
-        return Ok(Outcome::Rejected(format!("source_ids holds at most {MAX_SOURCES} ids (got {})", sources.len())));
+        return Err(Outcome::Rejected(format!("source_ids holds at most {MAX_SOURCES} ids (got {})", sources.len())));
     }
     let body = cp.body();
     let payload = sha256_hex(json!(["checkpoint", cp.goal, body, sources]).to_string().as_bytes());
+    Ok(PreparedCheckpoint { cp, body, payload, sources })
+}
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let n = clock(&tx, w)?;
-    let out = (|| -> rusqlite::Result<Outcome> {
-        if let Some(r) = replay(&tx, o.project_id, c.event_id, &payload, n.hw)? {
-            return Ok(r);
+fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_id: Option<&str>, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    let n = clock(tx, w)?;
+    let (cp, body, payload) = (&p.cp, &p.body, &p.payload);
+    if let Some(r) = replay(tx, o.project_id, event_id, payload, n.hw)? {
+        return Ok(r);
+    }
+    let mut src = Vec::new();
+    for id in &p.sources {
+        match live(tx, o.project_id, n.now, "m.id = ?3", &[id])?.pop() {
+            Some(r) => src.push(r),
+            None => return Ok(Outcome::Rejected(format!("source {id} is not a live item of this project"))),
         }
-        let mut src = Vec::new();
-        for id in &sources {
-            match live(&tx, o.project_id, n.now, "m.id = ?3", &[id])?.pop() {
-                Some(r) => src.push(r),
-                None => return Ok(Outcome::Rejected(format!("source {id} is not a live item of this project"))),
-            }
-        }
-        let new = NewRow {
-            kind: "checkpoint",
-            worktree_id: Some(o.worktree_id),
-            topic: None,
-            title: &cp.goal,
-            body: &body,
-            index_body: &cp.text(),
-            evidence: None,
-            revision: 1,
-            chain_created_ms: n.now,
-            verified_ms: n.now,
-            expires_ms: n.now + ms(s.retention_checkpoint),
-            event_id: c.event_id,
-            payload_sha: &payload,
-        };
-        let (id, seq) = insert(&tx, o, &new, n.now)?;
-        // direct sources first (they keep their current title), then the sources' own closure
-        for r in &src {
-            tx.execute(
-                "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(memory_id, source_id) DO NOTHING",
-                params![id, r.id, r.topic_key, r.title],
-            )?;
-        }
-        for r in &src {
-            tx.execute(
-                "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
-                 SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id = ?2
-                 ON CONFLICT(memory_id, source_id) DO NOTHING",
-                params![id, r.id],
-            )?;
-        }
-        evict(&tx, o, s, n.now)?;
-        Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
-    })()?;
-    tx.commit()?;
-    Ok(out)
+    }
+    let new = NewRow {
+        kind: "checkpoint",
+        worktree_id: Some(o.worktree_id),
+        topic: None,
+        title: &cp.goal,
+        body,
+        index_body: &cp.text(),
+        evidence: None,
+        revision: 1,
+        chain_created_ms: n.now,
+        verified_ms: n.now,
+        expires_ms: n.now + ms(s.retention_checkpoint),
+        event_id,
+        payload_sha: payload,
+    };
+    let (id, seq) = insert(tx, o, &new, n.now)?;
+    // direct sources first (they keep their current title), then the sources' own closure
+    for r in &src {
+        tx.execute(
+            "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(memory_id, source_id) DO NOTHING",
+            params![id, r.id, r.topic_key, r.title],
+        )?;
+    }
+    for r in &src {
+        tx.execute(
+            "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
+             SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id = ?2
+             ON CONFLICT(memory_id, source_id) DO NOTHING",
+            params![id, r.id],
+        )?;
+    }
+    evict(tx, o, s, n.now)?;
+    Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
 }
 
 /// Section 6 item 8: over the limit, the oldest (smallest seq) live checkpoints of the worktree
@@ -932,6 +968,7 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
         params![grace, n.now],
     )?;
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
+    tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
     tx.execute(
