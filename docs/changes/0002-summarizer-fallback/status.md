@@ -7,4 +7,5 @@
 - Approved by the user on 2026-12-06: revision 2 at commit cfa5a22.
 - F7 built at 7905f1b: `cargo test` passes (the two hookcli timing tests failed in the full run under load and passed alone), clippy clean. Nit: an elevated `summarizer test` of claude alone prints the "only created the login links" line though it makes none.
 - F5 attempt 2: the codex test, the link, the secret check and detect are as specified; the hooks were not registered (the script lacked `CLAUDE_PROJECT_DIR`), so no fallback run yet; script fixed.
-- Next action: F5 attempt 3 by the user, then F6.
+- F5 attempt 3 PASS (2026-12-06): one run fell back from claude (setup_error, made-up token) to codex (written); the next session start showed the claude stop and OpenAI vendor notices; the codex link stayed a link; no secret found.
+- Next action: F6 closing.
