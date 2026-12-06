@@ -397,7 +397,7 @@ pub fn load_from_env(home: &Path) -> Loaded {
     load(home, &|n| std::env::var(n).ok())
 }
 
-/// `membaton config set`: validates `text` for `key`, merges it into the file (only the changed
+/// Used by `summarizer test` to store an executable path: validates `text` for `key`, merges it into the file (only the changed
 /// keys are stored) and replaces the file atomically (temporary file, then rename).
 /// A broken existing file is never overwritten.
 pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {

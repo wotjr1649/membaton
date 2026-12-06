@@ -2,9 +2,9 @@
 
 The contract for `~/.membaton/settings.json`: its format, validation, environment overrides, the test-only variables and the keys with their defaults.
 
-- The location is the single file `~/.membaton/settings.json`. Only keys the user changed are stored. `membaton config set` writes atomically (temporary file, then replace), as indented JSON without a BOM.
+- The location is the single file `~/.membaton/settings.json`. Only keys the user changed are stored. MemBaton writes the file only when `membaton summarizer test` stores an executable path ([summarizer-backends.md](summarizer-backends.md)): atomically (temporary file, then replace), as indented JSON without a BOM, and never over a file that cannot be parsed as a JSON object.
 - Keys are stored nested by their dotted path (`{"retention": {"checkpoint": "30d"}}`); a top-level dotted key is read the same way. A UTF-8 BOM is allowed. When a key appears both nested and dotted, the later one in the file wins.
-- If the file is broken or a value is wrong, that key behaves as its default, but prune stops and doctor reports the error. This is to prevent memory from being deleted because the default retention period is shorter than the user's value. Counts are integers (at least 1 for `inject.session_start.max_tokens` and `limits.*`, at least 0 for the other counts, or within the range stated in the table), and a value outside them is an error, never clamped. An unknown key only warns.
+- If the file is broken or a value is wrong, that key behaves as its default, but prune stops and doctor reports the error. `summarizer.backends` is the exception: it then holds the list error of [summarizer-backends.md](summarizer-backends.md) instead of its default, and prune stops and doctor reports it as well. This is to prevent memory from being deleted because the default retention period is shorter than the user's value. Counts are integers (at least 1 for `inject.session_start.max_tokens` and `limits.*`, at least 0 for the other counts, or within the range stated in the table), and a value outside them is an error, never clamped. An unknown key only warns.
 - Duration syntax: `^[1-9][0-9]{0,3}(h|d)$`, from 1 hour to 365 days. There is no `off`. Decisions have a 365-day absolute limit, so a longer value has no meaning.
 - Environment variables: the name is `MEMBATON_` plus the key in uppercase with `.` replaced by `__` (for example `MEMBATON_INJECT__PROMPT_DELTA__MAX_ITEMS`). In that process it takes precedence over the file. A key whose "Environment variable" column in the table below is "No" is read only from the file. The daemon started by `ensure` has the minimal environment ([daemon.md](daemon.md)), so an environment variable for a daemon-side key has an effect only when the user starts the daemon directly from a terminal with `membaton daemon run`. Environment booleans accept `true`, `false`, `1` and `0`.
 - Test-only environment variables (debug builds only; release builds ignore them):
@@ -30,12 +30,13 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `daemon.port` | the per-user port until setup stores one ([network-auth.md](network-auth.md)) | No |
 | `git.path` | none (looked up in the registry) | No |
 | `metrics.enabled` | true | Yes |
-| `summarizer.backend` | `none` (or `codex`, `claude`, `anthropic`, `openai`) | No |
-| `summarizer.model` | by backend: `gpt-6-luna` (codex), `haiku` (claude), `claude-haiku-5-5` (anthropic), `gpt-6-luna` (openai) | No |
-| `summarizer.effort` | `low` (or `none`) | No |
+| `summarizer.backends` | `[]` (no summarizer; an ordered list of `codex`, `claude`, `anthropic`, `openai`) | No |
+| `summarizer.cross_vendor` | `false` | No |
+| `summarizer.codex.model` / `.claude.model` / `.anthropic.model` / `.openai.model` | `gpt-6-luna` / `haiku` / `claude-haiku-5-5` / `gpt-6-luna` | No |
+| `summarizer.anthropic.effort` / `.openai.effort` | `low` (or `none`) | No |
 | `summarizer.idle_minutes` | 5 (1-1440) | No |
 | `summarizer.daily_calls` | 200 (0 stops all runs) | No |
 | `summarizer.timeout_seconds` | 120 (10-600) | No |
 | `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
 
-The `summarizer.*` keys are described in [summarizer-backends.md](summarizer-backends.md) (`backend`, `model`, `effort`, `codex_path`, `claude_path`) and [summarizer-runs.md](summarizer-runs.md) (`idle_minutes`, `daily_calls`, `timeout_seconds`).
+The `summarizer.*` keys are described in [summarizer-backends.md](summarizer-backends.md) (`backends`, `cross_vendor`, `<backend>.model`, `<backend>.effort`, `codex_path`, `claude_path`) and [summarizer-runs.md](summarizer-runs.md) (`idle_minutes`, `daily_calls`, `timeout_seconds`).

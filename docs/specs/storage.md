@@ -11,8 +11,9 @@ PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
 PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
   -- schema_version, tokenizer_version, next_seq, high_water_ms, jump_since_ms, jump_last_w_ms, prune_hold_until_ms, last_prune_ms,
-  -- summary_notice_<none|setup_error|cap|limit>_<claude|codex>, summary_stop_cause, summary_stop_ms, summary_limit_until, summary_limit_backend,
-  -- summary_codex_home (link target, or "fallback"), summary_claude_cred (link target, or "none"), summary_catalog_src (cache mtime, model, codex path and mtime) (summarizer-runs.md)
+  -- summary_notice_<none|list|cap|vendor|login>_<claude|codex>, summary_notice_<stop|limit>_<backend>_<claude|codex>,
+  -- summary_stop_cause_<backend>, summary_stop_ms_<backend>, summary_limit_until_<backend>, summary_vendor_since, summary_vendor_backend, summary_vendor_open,
+  -- summary_claude_login_deleted, summary_codex_home (link target, or "fallback"), summary_catalog_src (cache mtime, model, codex path and mtime) (summarizer-runs.md)
 CREATE TABLE scope(id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('project','worktree')),
   project_id TEXT NOT NULL, display_path TEXT NOT NULL, last_seen_ms INTEGER NOT NULL);
 CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,

@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Intent
 
-- Status: revision 2 (U38), audit cycle 2 PASS (pass 2, minor corrections applied); awaiting the user's approval. Revision 1 was approved at 2a80a08 and built at 10ad632.
+- Status: closed on 2026-12-06 (plan step F6); revision 2 (U38) was approved at cfa5a22. Its contracts are in [docs/specs/](../../specs/) and its decisions U37 and U38 in [decisions.md](../../specs/decisions.md).
 - Opened by the user on 2026-12-06 ([U37](#decisions)); successor of [0001](../0001-membaton-poc/status.md), which handed this outcome on as its former revision 18 and plan step M3s-d.
 
 ## Problem
@@ -34,17 +34,17 @@ MemBaton's summarizer uses one backend ([summarizer-backends.md](../../specs/sum
 | ID | Decision |
 | --- | --- |
 | U37 | 2026-12-06. The user opened 0002 with these adjustments to the former revision 18 scope of U33: the token-refresh check S1e-1b belongs to 0002 and runs now; `summarizer detect` starts no Claude or Codex executable and opens no file in the user's homes, reading only whether files exist; the single-backend key and the global stop and pause `meta` keys are replaced by the list and per-backend state without a compatibility alias, since nothing is released; code comments citing 0001's `evidence.md` are updated. U33's "an invalid list is a setup error rather than `none`" is met by a list error that stops all runs and keeps pending content but is held by the settings read itself, not stored, and is lifted only by fixing `settings.json`. If S1e-1b shows the link replaced, U34 option C is reopened before 0002 closes |
-| U38 | 2026-12-06, after S1e-1b showed Claude Code replacing the `.credentials.json` link with its own file on a token refresh and leaving the user's file unchanged (the logins split; a public report describes the same, and the installed `claude.exe` has a credential-store reader that refuses a linked file). The claude backend logs in only with `CLAUDE_CODE_OAUTH_TOKEN` from `.env`; the link is dropped, U34 option B and U35 are replaced, and option C is rejected (shared-home refresh races are reported publicly). Re-testing after a fresh login was declined: it would only pass until the next refresh. The Codex 0.174.0 source shows the `auth.json` link kept on a refresh and the commit lock taken on `auth.json.lock` next to the link target, so the codex link stays as specified; an extra `auth.lock` link was considered and withdrawn, since that lock serializes only within one home and no lock covers the network refresh |
+| U38 | 2026-12-06, after S1e-1b showed Claude Code replacing the `.credentials.json` link with its own file on a token refresh and leaving the user's file unchanged (the logins split; a public report describes the same, and the installed `claude.exe` has a credential-store reader that refuses a linked file). The claude backend logs in only with `CLAUDE_CODE_OAUTH_TOKEN` from `.env`; the link is dropped, U34 option B and U35 are replaced, and option C is rejected (shared-home refresh races are reported publicly). Re-testing after a fresh login was declined: it would only pass until the next refresh. The Codex source shows the `auth.json` link kept on a refresh and the commit lock taken on `auth.json.lock` next to the link target, so the codex link stays as specified; an extra `auth.lock` link was considered and withdrawn, since that lock serializes only within one home and no lock covers the network refresh |
 
 ## Acceptance criteria
 
-- [ ] The spec's behaviour is covered by tests with fake backends: list order, fallback on setup error and usage limit, no fallback on transient failure, the cap across fallback calls, per-backend stops and pauses surviving a restart and lifted as specified, the list error, the vendor consent and notice, `summarizer test` with and without `--backend`.
-- [ ] `summarizer detect` is shown by a test to write nothing, start no process and open no file in the homes it inspects.
-- [ ] A real run from a normal terminal: a listed `claude` with a rejected token stops, and the same run writes the checkpoint with `codex`, with the vendor notice on the next session start.
+- [x] The spec's behaviour is covered by tests with fake backends: list order, fallback on setup error and usage limit, no fallback on transient failure, the cap across fallback calls, per-backend stops and pauses surviving a restart and lifted as specified, the list error, the vendor consent and notice, `summarizer test` with and without `--backend`.
+- [x] `summarizer detect` is shown by a test to write nothing, start no process and open no file in the homes it inspects.
+- [x] A real run from a normal terminal: a listed `claude` with a rejected token stops, and the same run writes the checkpoint with `codex`, with the vendor notice on the next session start.
 - [x] S1e-1b run and recorded (link replaced, U38).
-- [ ] U38 built: token-only claude, with a leftover `.credentials.json` removed from MemBaton's folder at start and around each claude call, covered by tests.
-- [ ] `summarizer detect` run by the user on this PC.
-- [ ] At closing, the proven contracts are in `docs/specs/`, U37 and U38 are in `decisions.md`, and U34 option B and U35 are marked replaced by U38.
+- [x] U38 built: token-only claude, with a leftover `.credentials.json` removed from MemBaton's folder at start and around each claude call, covered by tests.
+- [x] `summarizer detect` run by the user on this PC.
+- [x] At closing, the proven contracts are in `docs/specs/`, U37 and U38 are in `decisions.md`, and U34 option B and U35 are marked replaced by U38.
 
 ## Open questions
 
