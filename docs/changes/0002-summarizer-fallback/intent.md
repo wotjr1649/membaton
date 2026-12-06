@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Intent
 
-- Status: draft for audit cycle 1; not approved.
+- Status: draft revised after audit cycle 1, pass 1 (REVISE); not approved.
 - Opened by the user on 2026-12-06 ([U37](#decisions)); successor of [0001](../0001-membaton-poc/status.md), which handed this outcome on as its former revision 18 and plan step M3s-d.
 
 ## Problem
@@ -18,14 +18,14 @@ MemBaton's summarizer uses one backend ([summarizer-backends.md](../../specs/sum
 
 ## Affected users and systems
 
-- The user's Claude and Codex homes: only the presence of their login files is read; the links of U30 and U34 are made as before.
+- The user's Claude and Codex homes: runs reach the logins through the links of U30 and U34 and read Codex's model cache, as today; `summarizer detect` only asks whether the login files exist.
 - MemBaton's `settings.json` keys and `meta` rows, and the session-start notices.
 - The backends' accounts: a fallback makes more calls; each counts toward `summarizer.daily_calls`.
 
 ## Constraints
 
 - LLM calls only through the four backends, off until the user lists one ([U27](../../specs/decisions.md)); no OpenRouter.
-- MemBaton never opens, reads or copies a credential file and never runs a backend in the user's Claude home ([U30](../../specs/decisions.md), [U33](../../specs/decisions.md), [U34](../../specs/decisions.md)); it never edits Claude Code or Codex configuration.
+- MemBaton never opens, reads or copies a credential file ([U30](../../specs/decisions.md), [U34](../../specs/decisions.md)) and never runs a backend in the user's Claude home (U34 option B; reopening option C needs a new decision that replaces this line); it never edits Claude Code or Codex configuration.
 - Dropped by U33 and still out of scope: a local spend budget, a Codex usage read before a call, an interactive setup wizard.
 - Native Windows 11, one executable; tests and spikes follow AGENTS.md (test home, free port, `-c features.hooks=false`).
 
@@ -33,7 +33,7 @@ MemBaton's summarizer uses one backend ([summarizer-backends.md](../../specs/sum
 
 | ID | Decision |
 | --- | --- |
-| U37 | 2026-12-06. The user opened 0002 with these adjustments to the former revision 18 scope of U33: the token-refresh check S1e-1b belongs to 0002 and runs now; `summarizer detect` starts no Claude or Codex executable and opens no file in the user's homes, reading only whether files exist; the single-backend key and the global stop and pause `meta` keys are replaced by the list and per-backend state without a compatibility alias, since nothing is released; code comments citing 0001's `evidence.md` are updated. If S1e-1b shows the link replaced, U34 option C is reopened before 0002 closes |
+| U37 | 2026-12-06. The user opened 0002 with these adjustments to the former revision 18 scope of U33: the token-refresh check S1e-1b belongs to 0002 and runs now; `summarizer detect` starts no Claude or Codex executable and opens no file in the user's homes, reading only whether files exist; the single-backend key and the global stop and pause `meta` keys are replaced by the list and per-backend state without a compatibility alias, since nothing is released; code comments citing 0001's `evidence.md` are updated. U33's "an invalid list is a setup error rather than `none`" is met by a list error that stops all runs and keeps pending content but is held by the settings read itself, not stored, and is lifted only by fixing `settings.json`. If S1e-1b shows the link replaced, U34 option C is reopened before 0002 closes |
 
 ## Acceptance criteria
 
