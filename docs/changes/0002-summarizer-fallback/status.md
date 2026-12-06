@@ -1,7 +1,7 @@
 # 0002 Summarizer fallback: Status
 
-- State: building. Audit cycle 1 PASS; the user approved intent, spec and plan at 2a80a08 on 2026-12-06.
-- F1 to F4 built at 10ad632: `cargo test` 318 passed in 29 binaries, `cargo clippy --all-targets` clean, no `evidence.md` citation left. The two hookcli timing tests failed once while the PC ran at 96% CPU and passed alone and in the rerun.
-- Departures to fold into the specs at closing: the no-backend notice mark is stored as `0002 <ms>`, so the start-up deletion removes only a 0001 value; an elevated `summarizer test` of API backends only exits 0 (no link to make); the test's usage-limit text says when that backend is used again.
-- F0 (S1e-1b) and F5 (`spikes/summarizer/fallback_run.ps1`; the codex link in `fallback-home` is made) wait for the user's runs from a normal pwsh.
-- Next action: record F0 and F5, then close (F6).
+- State: revision 2 (U38) drafted for audit cycle 2. Revision 1 was approved at 2a80a08 (audit cycle 1 PASS) and F1 to F4 were built at 10ad632 (318 tests, clippy clean).
+- F0 (S1e-1b), 2026-12-06: the refresh replaced the `.credentials.json` link and left the user's file unchanged; U38 makes the claude backend token-only and adds the codex `auth.lock` link (Codex 0.174.0 source: the `auth.json` link survives a refresh, the commit lock is `auth.lock` in `CODEX_HOME`).
+- F5 attempt 1 failed in the script (a UTF-8 BOM in the hook input); fixed, to rerun after F7.
+- Departures to fold into the specs at closing: the no-backend notice mark `0002 <ms>`; an elevated test of API backends only exits 0; the test's usage-limit text.
+- Next action: audit cycle 2 of revision 2, then the user approves it; F7, F5, F6.

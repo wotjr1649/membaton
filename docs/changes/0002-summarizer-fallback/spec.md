@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Specification
 
-- Status: audit cycle 1 PASS (pass 2, minor corrections applied); awaiting the user's approval.
+- Status: revision 2 (U38: sections 9 and 10) for audit cycle 2; revision 1 was approved at 2a80a08.
 - Relies on [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [settings.md](../../specs/settings.md), [storage.md](../../specs/storage.md), [cli.md](../../specs/cli.md) and decisions U27, U30 and U32 to U37. This file states only what changes; each section names the text it replaces at closing, and everything not named stays as it is.
 
 ## 1. Settings
@@ -91,4 +91,21 @@ Replaces: the command list of cli.md gains `summarizer detect` and `summarizer t
 
 ## 8. Proof this change needs
 
-0001 evidence is reference only. 0002 records, in its private evidence: S1e-1b (a run through the `.credentials.json` link at least 8 hours after the last login, with no other session using the stored login: whether a refresh happened, whether the link stayed a link and whether the user's file was written through it); a real fallback run (section 2) and its notices; and `summarizer detect` on this PC.
+0001 evidence is reference only. 0002 records, in its private evidence: S1e-1b (done: the link was replaced, U38); a real fallback run (section 2) with its notices and both codex links still links afterwards; `summarizer detect` on this PC; and, when it happens, a Codex token refresh through the links (`auth.json` target modified, both links intact).
+
+## 9. Claude login by token only (U38)
+
+Replaces: in summarizer-backends.md the claude login steps 2 and 3, the link checks and the refresh-lock bullet of `claude`, the setup errors of a Claude login link, `summary_claude_cred`, and what `summarizer test` does for `claude`; in section 6 the claude lines of `summarizer detect`.
+
+- The claude backend runs only with `CLAUDE_CODE_OAUTH_TOKEN` from `.env`. Without it the call is the setup error "Claude needs CLAUDE_CODE_OAUTH_TOKEN in .env: run `claude setup-token` and add the token".
+- MemBaton's Claude folder holds no `.credentials.json`: before and after each claude call, and in `summarizer test`, MemBaton deletes one there without opening it, whether a symbolic link (only the link goes) or a regular file (a login Claude saved over an old link). A stale file there can take precedence over the token, and a copy of a login must not stay.
+- `summarizer test` makes no Claude link, so the elevated rule of section 5 concerns `codex` only. `summary_claude_cred` is not written and is deleted at start with the keys of section 3.
+- `summarizer detect` prints for `claude` the executable and whether `.env` names `CLAUDE_CODE_OAUTH_TOKEN`, adding "run `claude setup-token` and add CLAUDE_CODE_OAUTH_TOKEN to .env" without it; `claude` is ready with both. It no longer looks into the user's Claude folder.
+
+## 10. Codex commit lock (U38)
+
+Replaces: in summarizer-backends.md "takes its commit lock `auth.json.lock` next to the target, so both homes share one login" and the `codex` link checks, where they differ.
+
+- Codex 0.174.0 follows the `auth.json` link and replaces the target file atomically, so the link stays; it takes its cross-process commit lock on `auth.lock` in its `CODEX_HOME`. So MemBaton's Codex home also holds `auth.lock` as a symbolic link to `auth.lock` in the folder of the `auth.json` target, made by `summarizer test` together with the `auth.json` link (same function and rules; the target need not exist, as Codex creates it through the link). MemBaton never opens either target.
+- Before and after each codex run the daemon checks both links as it checks `auth.json` today; a missing or changed `auth.lock` link is the setup error "the Codex login link is missing or changed". In fallback (no `auth.json` link) Codex runs in the user's home and uses its lock there.
+- `summarizer detect` also prints the state of MemBaton's `auth.lock` link.
