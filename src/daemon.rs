@@ -73,16 +73,16 @@ pub fn known_folder(id: &windows_sys::core::GUID, name: &str) -> Result<PathBuf,
     }
 }
 
-/// The stored `daemon.port`, else the per-user port; a test home without `daemon.port` is refused,
-/// because the per-user port can be the real daemon's.
+/// The stored `daemon.port`, else 43851 (U46); a test home without `daemon.port` is refused, because the default
+/// port can be the real daemon's.
 pub fn effective_port(home: &Home, s: &settings::Settings) -> Result<u16, String> {
     match s.daemon_port {
         Some(p) => Ok(p),
         None if home.test => Err(format!(
-            "the test home {} has no daemon.port in settings.json; refusing to use the per-user port",
+            "the test home {} has no daemon.port in settings.json; refusing to use the default port",
             home.dir.display()
         )),
-        None => Ok(port::per_user_port(&port::user_sid().map_err(|e| format!("cannot read the user SID: {e}"))?)),
+        None => Ok(port::DEFAULT),
     }
 }
 

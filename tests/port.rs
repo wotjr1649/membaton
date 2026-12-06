@@ -46,11 +46,6 @@ const NETSH_DYNAMIC_KO: &str = "
 ";
 
 #[test]
-fn per_user_port_vector() {
-    assert_eq!(port::per_user_port("S-1-5-21-1000-2000-3000-1001"), 46371);
-}
-
-#[test]
 fn user_sid_has_sid_format() {
     let sid = port::user_sid().unwrap();
     assert!(sid.starts_with("S-1-"), "{sid}");
@@ -78,81 +73,63 @@ fn free(_: u16) -> bool {
 fn none(_: u16) -> bool {
     false
 }
-fn pick(stored: Option<u16>, per_user: u16, excluded: &[(u16, u16)], dynamic: (u16, u32), bind: &dyn Fn(u16) -> bool, holds: &dyn Fn(u16) -> bool) -> Choice {
-    choose_port(stored, per_user, excluded, dynamic, bind, holds).unwrap()
+fn pick(stored: Option<u16>, excluded: &[(u16, u16)], dynamic: (u16, u32), bind: &dyn Fn(u16) -> bool, holds: &dyn Fn(u16) -> bool) -> Choice {
+    choose_port(stored, excluded, dynamic, bind, holds).unwrap()
 }
 
 #[test]
-fn choose_port_takes_the_per_user_port_when_it_passes() {
-    assert_eq!(pick(None, 46371, &[], DYN, &free, &none), Choice { port: 46371, notes: vec![] });
+fn choose_port_takes_43851_when_it_passes() {
+    assert_eq!(pick(None, &[], DYN, &free, &none), Choice { port: 43851, notes: vec![] });
+    assert_eq!(pick(None, &[], DYN, &none, &|p| p == 43851), Choice { port: 43851, notes: vec![] }, "held by the running daemon");
 }
 
 #[test]
 fn choose_port_moves_past_an_excluded_range() {
-    let c = pick(None, 46371, &[(46300, 46400)], DYN, &free, &none);
-    assert_eq!(c.port, 46401);
-    assert!(c.notes[0].contains("excluded port range (46300-46400)"), "{:?}", c.notes);
+    let c = pick(None, &[(43800, 43860)], DYN, &free, &none);
+    assert_eq!(c.port, 43861);
+    assert!(c.notes[0].contains("excluded port range (43800-43860)"), "{:?}", c.notes);
 }
 
 #[test]
 fn choose_port_moves_past_the_dynamic_range() {
-    let c = pick(None, 46371, &[], (46000, 1000), &free, &none);
-    assert_eq!(c.port, 47000);
-    assert!(c.notes[0].contains("dynamic port range (46000-46999)"), "{:?}", c.notes);
+    let c = pick(None, &[], (43000, 900), &free, &none);
+    assert_eq!(c.port, 43900);
+    assert!(c.notes[0].contains("dynamic port range (43000-43899)"), "{:?}", c.notes);
 }
 
 #[test]
 fn choose_port_moves_past_a_listener() {
-    let c = pick(None, 46371, &[], DYN, &|p| p != 46371 && p != 46372, &none);
-    assert_eq!(c.port, 46373);
-    assert!(c.notes[0].contains("in use"), "{:?}", c.notes);
-}
-
-#[test]
-fn choose_port_moves_past_a_real_listener() {
-    let avoid = port::per_user_port(&port::user_sid().unwrap());
-    let (p, _held) = (45000..48000)
-        .filter(|&p| p != avoid && p + 1 != avoid)
-        .find_map(|p| port::bind_exclusive(p).ok().filter(|_| port::test_bind(p + 1).is_ok()).map(|l| (p, l)))
-        .expect("a free port pair");
-    assert_eq!(port::test_bind(p).unwrap_err().raw_os_error(), Some(10048));
-    let c = pick(None, p, &[], DYN, &|q| port::test_bind(q).is_ok(), &none);
-    assert_eq!(c.port, p + 1);
-}
-
-#[test]
-fn choose_port_wraps_around() {
-    let c = pick(None, 48998, &[(48998, 48999)], DYN, &free, &none);
-    assert_eq!(c.port, 41000);
+    let c = pick(None, &[], DYN, &|p| p != 43851 && p != 43852, &none);
+    assert_eq!(c.port, 43853);
+    assert_eq!(c.notes, ["port 43851 was not used: port 43851 is in use by another program; chose 43853"]);
 }
 
 #[test]
 fn choose_port_keeps_a_stored_port_that_binds_or_the_daemon_holds() {
-    assert_eq!(pick(Some(45555), 46371, &[], DYN, &free, &none), Choice { port: 45555, notes: vec![] });
-    assert_eq!(pick(Some(45555), 46371, &[], DYN, &none, &|p| p == 45555), Choice { port: 45555, notes: vec![] });
+    assert_eq!(pick(Some(45555), &[], DYN, &free, &none), Choice { port: 45555, notes: vec![] });
+    assert_eq!(pick(Some(45555), &[], DYN, &none, &|p| p == 45555), Choice { port: 45555, notes: vec![] });
     // kept with a warning inside an excluded or the dynamic range
-    let c = pick(Some(50010), 46371, &[(50000, 50059)], DYN, &free, &none);
+    let c = pick(Some(50010), &[(50000, 50059)], DYN, &free, &none);
     assert_eq!(c.port, 50010);
     assert!(c.notes[0].starts_with("warning:") && c.notes[0].contains("excluded"), "{:?}", c.notes);
-    let c = pick(Some(1500), 46371, &[], (1024, 13977), &none, &|p| p == 1500);
+    let c = pick(Some(1500), &[], (1024, 13977), &none, &|p| p == 1500);
     assert_eq!(c.port, 1500);
     assert!(c.notes[0].starts_with("warning:") && c.notes[0].contains("dynamic"), "{:?}", c.notes);
 }
 
 #[test]
 fn choose_port_replaces_a_stored_port_in_use() {
-    let c = pick(Some(45555), 46371, &[], DYN, &|p| p != 45555, &none);
-    assert_eq!(c.port, 46371);
+    let c = pick(Some(45555), &[], DYN, &|p| p != 45555, &none);
+    assert_eq!(c.port, 43851);
     assert!(c.notes[0].contains("stored daemon.port 45555 is in use"), "{:?}", c.notes);
 }
 
 #[test]
-fn choose_port_fails_when_no_port_passes() {
-    let e = choose_port(None, 46371, &[], DYN, &none, &none).unwrap_err();
-    assert!(e.contains("no port in 41000-48999"), "{e}");
-    let e = choose_port(Some(45555), 46371, &[(41000, 48999)], DYN, &free, &none);
-    assert_eq!(e.unwrap().port, 45555); // a stored port that binds is kept even when excluded
-    assert!(choose_port(None, 46371, &[(41000, 48999)], DYN, &free, &free).is_err());
+fn choose_port_stops_after_43950() {
+    let e = choose_port(None, &[], DYN, &|p| p > 43950, &none).unwrap_err();
+    assert_eq!(e, "no port in 43851-43950 passes the checks; set daemon.port to a free port");
+    assert_eq!(pick(None, &[], DYN, &|p| p == 43950, &none).port, 43950);
+    assert!(choose_port(None, &[(43851, 43950)], DYN, &free, &free).is_err());
 }
 
 #[test]

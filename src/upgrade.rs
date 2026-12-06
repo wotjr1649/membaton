@@ -340,9 +340,31 @@ fn upgrade(home: &Home, rel: &Release, ms: i64, source: Option<&Path>, l: &Limit
     handoff(home, rel.version, &dir.join(EXE), &swap, l)
 }
 
+/// setup's install (0003 spec section 5): copies `src` (the running file) beside the exe, then swaps and hands
+/// over as the upgrader does. The caller holds `upgrade.lock`.
+pub fn install_copy(home: &Home, src: &Path, l: &Limits) -> (String, Option<String>) {
+    let (outcome, cause, _) = (|| {
+        let dir = install_dir(home).map_err(|e| ("failed", Some(e), None))?;
+        std::fs::create_dir_all(&dir).map_err(|e| ("failed", Some(format!("cannot create {}: {e}", dir.display())), None))?;
+        let dl = dir.join(format!("membaton.{}.download", auth::now_ms()));
+        download_copy(src, &dl).map_err(|e| ("failed", Some(e), None))?;
+        let swap = swap(&dir, &dl, &helper_dir(home), l.retry).map_err(|e| {
+            let _ = std::fs::remove_file(&dl);
+            ("failed", Some(e), None)
+        })?;
+        Ok::<Outcome, Outcome>(handoff(home, Version::current(), &dir.join(EXE), &swap, l))
+    })()
+    .unwrap_or_else(|o| o);
+    (outcome.to_string(), cause)
+}
+
+fn download_copy(s: &Path, dest: &Path) -> Result<(), String> {
+    std::fs::copy(s, dest).map(drop).map_err(|e| format!("cannot copy {}: {e}", s.display()))
+}
+
 fn download(rel: &Release, dest: &Path, source: Option<&Path>) -> Result<(), String> {
     if let Some(s) = source {
-        return std::fs::copy(s, dest).map(drop).map_err(|e| format!("cannot copy {}: {e}", s.display()));
+        return download_copy(s, dest);
     }
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let out = Command::new(Path::new(&root).join(r"System32\curl.exe"))
@@ -368,6 +390,15 @@ pub fn verify(rel: &Release, path: &Path) -> Result<(), String> {
         return Err("the download does not match the SHA-256 in release.json".into());
     }
     drop(bytes);
+    let text = exe_version(path)?;
+    if text != format!("membaton {}", rel.version) {
+        return Err(format!("the download reports {text:?}, not membaton {}", rel.version));
+    }
+    Ok(())
+}
+
+/// The trimmed `--version` output of an executable, within 10 seconds.
+pub fn exe_version(path: &Path) -> Result<String, String> {
     let mut child = Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
@@ -386,11 +417,7 @@ pub fn verify(rel: &Release, path: &Path) -> Result<(), String> {
         std::thread::sleep(POLL);
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text != format!("membaton {}", rel.version) {
-        return Err(format!("the download reports {text:?}, not membaton {}", rel.version));
-    }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 // ---- the swap ----
@@ -569,7 +596,8 @@ fn wait_while_starting(home: &Home, cap: Duration) -> bool {
     true
 }
 
-fn wait_free(home: &Home, cap: Duration) -> bool {
+/// Waits until `daemon.lock` is free; false at `cap`.
+pub fn wait_free(home: &Home, cap: Duration) -> bool {
     let until = Instant::now() + cap;
     loop {
         if matches!(daemon::read_lock(&home.dir), Ok(LockState::Free)) {
@@ -582,7 +610,8 @@ fn wait_free(home: &Home, cap: Duration) -> bool {
     }
 }
 
-fn shutdown(port: u16, token: &str) -> bool {
+/// An authenticated `/admin/shutdown` answered 200.
+pub fn shutdown(port: u16, token: &str) -> bool {
     let auth = format!("Bearer {token}");
     client::request_until(port, "POST", "/admin/shutdown", &[("Authorization", &auth)], b"", Instant::now() + Duration::from_secs(3)).is_ok_and(|r| r.status == 200)
 }

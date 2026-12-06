@@ -1,19 +1,13 @@
-//! Ports (spec section 2): the per-user port, netsh parsing, the setup port choice and the
+//! Ports (spec section 2; 0003 section 4): the default port, netsh parsing, the setup port choice and the
 //! exclusive bind on 127.0.0.1.
 
-use sha2::{Digest, Sha256};
 use std::io;
 use std::net::TcpListener;
 
-pub const FIRST: u16 = 41000;
-pub const LAST: u16 = 48999;
-const SPAN: u32 = (LAST - FIRST + 1) as u32;
-
-/// `41000 + (N mod 8000)`, N the first 2 bytes (big-endian) of SHA-256 of the SID string in UTF-8.
-pub fn per_user_port(sid: &str) -> u16 {
-    let h = Sha256::digest(sid.as_bytes());
-    FIRST + (u16::from_be_bytes([h[0], h[1]]) as u32 % SPAN) as u16
-}
+/// The port when `daemon.port` is not set (U46), and where setup's search starts.
+pub const DEFAULT: u16 = 43851;
+/// The last port setup tries.
+pub const SETUP_LAST: u16 = 43950;
 
 /// The current user's SID string (process token, `TokenUser`, `ConvertSidToStringSidW`).
 pub fn user_sid() -> io::Result<String> {
@@ -67,6 +61,28 @@ pub fn parse_dynamic(text: &str) -> Option<(u16, u32)> {
     Some((start, nums.next()?))
 }
 
+fn netsh(args: &[&str]) -> String {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::process::Command::new(std::path::Path::new(&root).join(r"System32\netsh.exe"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Windows' excluded TCP port ranges; none when netsh cannot be read.
+pub fn excluded_ranges() -> Vec<(u16, u16)> {
+    parse_excluded(&netsh(&["int", "ipv4", "show", "excludedportrange", "protocol=tcp"]))
+}
+
+/// The TCP dynamic port range; the Windows default when netsh cannot be read.
+pub fn dynamic_range() -> (u16, u32) {
+    parse_dynamic(&netsh(&["int", "ipv4", "show", "dynamicport", "tcp"])).unwrap_or((49152, 16384))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub port: u16,
@@ -74,11 +90,12 @@ pub struct Choice {
     pub notes: Vec<String>,
 }
 
-/// setup's port choice (spec section 2). `test_bind` is the exclusive test bind, `daemon_holds`
-/// whether the running MemBaton daemon answers on the port with a correct proof.
+/// setup's port choice (0003 spec section 4): a usable stored `daemon.port` is kept (with a warning inside a
+/// reserved range); else the first port from 43851 to 43950 outside the excluded and dynamic ranges that is usable.
+/// `test_bind` is the exclusive test bind, `daemon_holds` whether the running MemBaton daemon answers on the port
+/// with a correct proof.
 pub fn choose_port(
     stored: Option<u16>,
-    per_user: u16,
     excluded: &[(u16, u16)],
     dynamic: (u16, u32),
     test_bind: &dyn Fn(u16) -> bool,
@@ -101,22 +118,20 @@ pub fn choose_port(
         }
         notes.push(format!("the stored daemon.port {p} is in use by another program"));
     }
-    assert!((FIRST..=LAST).contains(&per_user), "per-user port out of range");
     let mut first_reason = None;
-    for i in 0..SPAN {
-        let p = FIRST + ((per_user - FIRST) as u32 + i).rem_euclid(SPAN) as u16;
+    for p in DEFAULT..=SETUP_LAST {
         match reserved(p).or_else(|| (!usable(p)).then(|| format!("port {p} is in use by another program"))) {
             None => {
                 if let Some(r) = first_reason {
-                    notes.push(format!("the per-user port {per_user} was not used: {r}; chose {p}"));
+                    notes.push(format!("port {DEFAULT} was not used: {r}; chose {p}"));
                 }
                 return Ok(Choice { port: p, notes });
             }
-            Some(r) if i == 0 => first_reason = Some(r),
+            Some(r) if p == DEFAULT => first_reason = Some(r),
             Some(_) => {}
         }
     }
-    Err(format!("no port in {FIRST}-{LAST} passes the checks; set daemon.port to a free port"))
+    Err(format!("no port in {DEFAULT}-{SETUP_LAST} passes the checks; set daemon.port to a free port"))
 }
 
 /// A listening socket on `127.0.0.1:port` with `SO_EXCLUSIVEADDRUSE` set before bind.

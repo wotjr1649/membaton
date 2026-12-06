@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// A free port that is not the per-user (default) port.
+/// A free port that is not the default port.
 fn free_port() -> u16 {
-    let avoid = port::per_user_port(&port::user_sid().unwrap());
+    let avoid = port::DEFAULT;
     loop {
         let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         if p != avoid {

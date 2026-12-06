@@ -348,6 +348,29 @@ fn the_image_test_matches_only_a_process_running_the_current_exe() {
     assert!(!upgrade::same_file(Path::new(&image), &lab.live()));
 }
 
+/// The real path: `membaton upgrade` started detached with breakaway, as session-start starts it, and its handoff
+/// starting the new daemon with breakaway too. Cargo's test job refuses breakaway, so this runs from
+/// `scripts/run_breakaway_tests.py` (U24, plan D8).
+#[test]
+#[ignore]
+fn the_detached_upgrader_hands_over_with_breakaway() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let new = fake("0.2.0", "ok", 0);
+    let (rel, exe) = lab.release("0.2.0", &new, &new);
+    let mut args = upgrade::upgrader_args(&lab.home(), &rel);
+    args.extend(["--source".to_string(), exe.to_string_lossy().into_owned()]);
+    let env = upgrade::upgrader_env(ensure::daemon_env().unwrap(), &|_| None);
+    ensure::spawn_detached(Path::new(EXE), &args, &env).expect("breakaway allowed: run this from scripts/run_breakaway_tests.py");
+    let until = Instant::now() + Duration::from_secs(60);
+    while lab.guard().outcome.is_none() {
+        assert!(Instant::now() < until, "no outcome: {}", lab.h.log());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(lab.guard().outcome.as_deref(), Some("updated"), "{:?} {}", lab.guard(), lab.h.log());
+    assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
+}
+
 // ---- the daemon's bind ----
 
 #[test]

@@ -263,23 +263,10 @@ fn start_cause(home: &Home, o: &Outcome) -> Option<StartCause> {
         Outcome::NoAnswer(_) => {
             let port = daemon::effective_port(home, &crate::settings::load_from_env(&home.dir).settings).ok()?;
             let free = matches!(daemon::read_lock(&home.dir), Ok(daemon::LockState::Free));
-            port_cause(port, free, false, &excluded_ranges(), &crate::port::test_bind)
+            port_cause(port, free, false, &crate::port::excluded_ranges(), &crate::port::test_bind)
         }
         _ => None,
     }
-}
-
-/// Windows' excluded TCP port ranges (`netsh`); none when it cannot be read.
-fn excluded_ranges() -> Vec<(u16, u16)> {
-    use std::os::windows::process::CommandExt;
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    std::process::Command::new(std::path::Path::new(&root).join(r"System32\netsh.exe"))
-        .args(["int", "ipv4", "show", "excludedportrange", "protocol=tcp"])
-        .stdin(std::process::Stdio::null())
-        .creation_flags(0x0800_0000)
-        .output()
-        .map(|o| crate::port::parse_excluded(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
 }
 
 fn post(port: u16, token: &str, route: &str, req: &HookRequest, until: Instant) -> Result<HookResponse, Failure> {

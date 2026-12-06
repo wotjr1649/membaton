@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
-use membaton::summarizer::{codex, detect, setup};
+use membaton::summarizer::{codex, detect, setup as sumsetup};
+use membaton::setup;
 use membaton::{auth, client, ensure, helper, hookcli, upgrade};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,7 +32,7 @@ enum Cmd {
     McpHeaders {
         #[arg(long)]
         host: HostArg,
-        /// Kept as text: a port that is not all digits is answered with `Bearer invalid`
+        /// Kept as text: a port that is not all digits is answered with `Bearer invalid`; `env` reads MEMBATON_PORT (else 43851)
         #[arg(long)]
         port: String,
     },
@@ -50,11 +51,28 @@ enum Cmd {
         #[arg(long)]
         source: Option<PathBuf>,
     },
+    /// Install MemBaton for this user: the exe, the port, PATH, the host plugins and autostart, each after consent
+    Setup,
+    /// Update the host plugins after consent; MemBaton itself follows at the next session start
+    Update,
+    /// Remove MemBaton's exe, plugins, PATH entry and autostart; keeps ~/.membaton (your memory)
+    Uninstall,
+    /// Start the daemon when you sign in to Windows (HKCU Run)
+    Autostart {
+        #[command(subcommand)]
+        action: AutostartCmd,
+    },
     /// Summarizer commands
     Summarizer {
         #[command(subcommand)]
         action: SummarizerCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum AutostartCmd {
+    Enable,
+    Disable,
 }
 
 #[derive(Subcommand)]
@@ -176,6 +194,21 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Cmd::Setup => return with_ctx(|c| setup::setup(c, &mut setup::Console)),
+        Cmd::Update => return with_ctx(|c| setup::update(c, &mut setup::Console)),
+        Cmd::Uninstall => return with_ctx(|c| setup::uninstall(c, &mut setup::Console)),
+        Cmd::Autostart { action } => {
+            return with_ctx(|c| match setup::autostart(c, matches!(action, AutostartCmd::Enable)) {
+                Ok(t) => {
+                    println!("{t}");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("membaton: {e}");
+                    false
+                }
+            });
+        }
         Cmd::Summarizer { action: SummarizerCmd::Test { backend } } => return summarizer_test(backend.as_deref()),
         Cmd::Summarizer { action: SummarizerCmd::Detect } => return summarizer_detect(),
     };
@@ -198,6 +231,28 @@ fn main() -> ExitCode {
     }
 }
 
+/// setup, update, uninstall and autostart run with this terminal's PATH and Codex home; exit 1 on a failed step.
+fn with_ctx(f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
+    let ctx = daemon::resolve_home(None).and_then(|home| {
+        Ok(setup::Ctx {
+            home,
+            exe: std::env::current_exe().map_err(|e| e.to_string())?,
+            path_var: std::env::var_os("PATH"),
+            elevated: sumsetup::is_elevated(),
+            codex_home: user_codex_home()?,
+            limits: upgrade::Limits::default(),
+        })
+    });
+    match ctx {
+        Ok(c) if f(&c) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("membaton: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The user's Codex home, from this terminal's `CODEX_HOME`.
 fn user_codex_home() -> Result<PathBuf, String> {
     Ok(codex::user_home(std::env::var_os("CODEX_HOME").as_deref(), &daemon::profile_dir()?))
@@ -207,7 +262,7 @@ fn user_codex_home() -> Result<PathBuf, String> {
 fn summarizer_test(backend: Option<&str>) -> ExitCode {
     let result = daemon::resolve_home(None).and_then(|home| {
         let exe = upgrade::start_exe(&home)?;
-        setup::cli_test(&home, &exe, setup::is_elevated(), backend, &user_codex_home()?, std::env::var_os("PATH").as_deref())
+        sumsetup::cli_test(&home, &exe, sumsetup::is_elevated(), backend, &user_codex_home()?, std::env::var_os("PATH").as_deref())
     });
     match result {
         Ok(text) => {
@@ -224,7 +279,7 @@ fn summarizer_test(backend: Option<&str>) -> ExitCode {
 /// `summarizer detect`: reports only; exit 0.
 fn summarizer_detect() -> ExitCode {
     let result = daemon::resolve_home(None).and_then(|home| {
-        let can_link = setup::is_elevated() || detect::developer_mode();
+        let can_link = sumsetup::is_elevated() || detect::developer_mode();
         Ok(detect::report(&home.dir, &user_codex_home()?, std::env::var_os("PATH").as_deref(), can_link))
     });
     match result {

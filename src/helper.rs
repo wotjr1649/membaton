@@ -22,6 +22,15 @@ pub fn copy_port(exe: &Path) -> Option<String> {
     name.strip_prefix(COPY_PREFIX)?.strip_suffix(".exe").map(String::from)
 }
 
+/// `--port env` (0003 spec section 4): the URL's port is `MEMBATON_PORT` when set (an empty or non-digit value
+/// fails the check), else 43851; any other `--port` value is itself.
+pub fn env_port(arg: &str, var: Option<String>) -> String {
+    if arg != "env" {
+        return arg.to_string();
+    }
+    var.unwrap_or_else(|| crate::port::DEFAULT.to_string())
+}
+
 /// `--port` (or the file-name port) must be all digits and equal the effective port.
 pub fn port_matches(arg: &str, effective: &Result<u16, String>) -> Result<(), String> {
     if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
@@ -57,7 +66,8 @@ pub fn claude(home: &Home, exe: &Path, port_arg: &str) -> String {
     };
     let outcome = ensure::ensure(home, exe, Duration::from_secs(3));
     let effective = daemon::effective_port(home, &settings::load_from_env(&home.dir).settings);
-    if let Err(e) = port_matches(port_arg, &effective) {
+    let port_arg = env_port(port_arg, std::env::var_os("MEMBATON_PORT").map(|v| v.to_string_lossy().into_owned()));
+    if let Err(e) = port_matches(&port_arg, &effective) {
         return fail(&e);
     }
     if proxy::uncovered(Host::Claude) {
