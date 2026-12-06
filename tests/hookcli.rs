@@ -79,9 +79,12 @@ fn a_claude_hook_sends_the_project_dir_and_its_parent_pair() {
     let home = env.dir.path();
     let elsewhere = t.path().join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    // cmd.exe stands in for the Claude process: it is the hook's parent
-    let mut c = command("cmd.exe", home);
-    c.args(["/d", "/c", EXE, "hook", "claude", "session-start"]).env("CLAUDE_PROJECT_DIR", &r);
+    // a copy of cmd.exe named claude.exe stands in for the Claude process; the cmd.exe between it and the
+    // hook is a hook shell and is skipped (0003 spec section 3)
+    let claude = t.path().join("claude.exe");
+    std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\cmd.exe"), &claude).unwrap();
+    let mut c = command(claude.to_str().unwrap(), home);
+    c.args(["/d", "/c", "cmd.exe", "/d", "/c", EXE, "hook", "claude", "session-start"]).env("CLAUDE_PROJECT_DIR", &r);
     let o = run(c, &input("cl1", &elsewhere), Duration::from_secs(30));
     assert_eq!(o.code, Some(0), "{}", o.stderr);
     let (project, pid, ctime, _) = row(&env, "claude", "cl1");

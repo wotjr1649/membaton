@@ -67,6 +67,18 @@ pub fn session_start_output(notice: Option<&str>, injection: &str) -> String {
     }
 }
 
+/// The shells a Claude hook line passes through (0003 spec section 3).
+pub const HOOK_SHELLS: [&str; 5] = ["bash.exe", "sh.exe", "cmd.exe", "powershell.exe", "pwsh.exe"];
+
+fn is_hook_shell(image: &str) -> bool {
+    HOOK_SHELLS.iter().any(|s| image.eq_ignore_ascii_case(s))
+}
+
+/// Claude's host process: the hook's nearest ancestor that is not a hook shell (0003 spec section 3).
+pub fn claude_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
+    ancestors.iter().find(|a| !is_hook_shell(&a.image))
+}
+
 /// Codex's host process: the hook's nearest ancestor whose image name starts with `codex` (section 4).
 pub fn codex_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
     ancestors.iter().find(|a| helper::parent_is_codex(Some(&a.image)))
@@ -110,7 +122,11 @@ pub fn run(host: Host, event: &str) {
     };
     let host_process = if host == Host::Claude {
         req.claude_project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|v| !v.is_empty());
-        proc::ancestors(1).into_iter().next()
+        let found = claude_host(&proc::ancestors_until(proc::MAX_WALK, &|a| !is_hook_shell(&a.image))).cloned();
+        if found.is_none() {
+            log("no Claude host process within the ancestor walk");
+        }
+        found
     } else {
         codex_host(&proc::ancestors_until(proc::MAX_WALK, &|a| helper::parent_is_codex(Some(&a.image)))).cloned()
     };
