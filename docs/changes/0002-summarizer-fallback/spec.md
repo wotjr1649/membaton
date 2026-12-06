@@ -1,7 +1,7 @@
 # 0002 Summarizer fallback: Specification
 
-- Status: revision 2 (U38: sections 9 and 10) for audit cycle 2; revision 1 was approved at 2a80a08.
-- Relies on [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [settings.md](../../specs/settings.md), [storage.md](../../specs/storage.md), [cli.md](../../specs/cli.md) and decisions U27, U30 and U32 to U37. This file states only what changes; each section names the text it replaces at closing, and everything not named stays as it is.
+- Status: revision 2 (U38: section 9) revised after audit cycle 2, pass 1 (REVISE); revision 1 was approved at 2a80a08.
+- Relies on [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [settings.md](../../specs/settings.md), [storage.md](../../specs/storage.md), [cli.md](../../specs/cli.md) and decisions U27, U30 and U32 to U38. This file states only what changes; each section names the text it replaces at closing, and everything not named stays as it is.
 
 ## 1. Settings
 
@@ -31,7 +31,6 @@ Replaces: in summarizer-runs.md the rule that no session is due during a stop or
   - A usage limit pauses that backend (section 3), and the same run calls the next available backend.
   - A transient failure does not move to another backend ([U32](../../specs/decisions.md)); the session's `fails` and `retry_ms` change as today.
   - The fixed sample of an input fault or unusable answer goes to the backend that had it.
-  - A Claude login link replaced by a run stops `claude` after that run's own outcome is applied, as today.
 - Before each call after the first, the run checks the daily cap; if it is reached, the run ends with the session pending and the cap notice applies. The fixed sample is still sent when the cap is reached, as today. Every call writes its own `summary_log` row with its backend and counts toward the cap as today.
 - Before each run and before each call after the first, the daemon re-reads the `summarizer.*` keys when `settings.json` changed, as the scheduler does before a check. A run whose settings changed after it started ends before its next call, with offset, pending and `fails` unchanged; the calls it already made keep their rows and the stops or pauses they set, and only the ending writes no row. The next run uses the new settings. While the list error holds, the daemon re-reads `settings.json` at each check even when its modification time is unchanged, so a read that failed once is retried. So a withdrawn consent or a removed backend takes effect at the next call.
 - When no listed backend is left available, the run ends like a setup error row: offset, pending and `fails` unchanged.
@@ -73,14 +72,14 @@ Replaces: the single-backend test in the `summarizer.codex_path` bullet of summa
 
 Replaces: the command list of cli.md gains `summarizer detect` and `summarizer test [--backend <b>]`.
 
-- Reports, changes nothing: it writes no file, setting, `meta` row or link, starts no process (no backend executable, no `curl`), makes no network connection and needs no daemon. In the user's Claude and Codex homes it only asks whether a file exists, without opening it, as the login link checks do (U37). From MemBaton's own home it reads `settings.json` and the key names in `.env`. `.env` values are never printed or kept; from `settings.json` it prints the executable paths and a valid list, and an invalid list only by its reason.
+- Reports, changes nothing: it writes no file, setting, `meta` row or link, starts no process (no backend executable, no `curl`), makes no network connection and needs no daemon. In the user's Codex home it only asks whether a file exists, without opening it, as the login link checks do (U37). From MemBaton's own home it reads `settings.json` and the key names in `.env`. `.env` values are never printed or kept; from `settings.json` it prints the executable paths and a valid list, and an invalid list only by its reason.
 - For each backend it prints:
   - `codex`: the executable (`summarizer.codex_path`, or the `summarizer test` lookup on `PATH`); whether `auth.json` exists in the user's Codex home (`CODEX_HOME` of this terminal, otherwise `%USERPROFILE%\.codex`), and without it that the backend would run in the user's Codex home if Codex is logged in another way; the state of MemBaton's `auth.json` link (a link to that file, missing, or something else).
-  - `claude`: the executable; whether `.env` names `CLAUDE_CODE_OAUTH_TOKEN`; whether `.credentials.json` exists in the user's Claude folder (`CLAUDE_CONFIG_DIR` of this terminal, otherwise `%USERPROFILE%\.claude`); the state of MemBaton's `.credentials.json` link.
+  - `claude`: the executable; whether `.env` names `CLAUDE_CODE_OAUTH_TOKEN`, and without it "run `claude setup-token` and add CLAUDE_CODE_OAUTH_TOKEN to .env" (U38).
   - `anthropic`, `openai`: whether `.env` names its key.
   - Whether this terminal can create symbolic links: elevated, or Developer Mode on (the registry value `AllowDevelopmentWithoutDevLicense` under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, read only).
   - The current `summarizer.backends`, or the list-error reason.
-- A backend is ready when `codex` has an executable; `claude` has an executable and either a token, or a `.credentials.json` together with MemBaton's link to it or a terminal that can make that link; an API backend has its key. Detect cannot see a Codex login held outside `auth.json`, so it says that the test confirms it. It then suggests, for each vendor with a ready backend, a list of its ready backends with the plan backend first (`["claude", "anthropic"]`, `["codex", "openai"]`, cut to the ready ones), and, when both vendors have one, notes that a combined list also needs `summarizer.cross_vendor`; it ends with "then run `membaton summarizer test`". Exit code 0.
+- A backend is ready when `codex` has an executable; `claude` has an executable and a token; an API backend has its key. Detect cannot see a Codex login held outside `auth.json`, so it says that the test confirms it. It then suggests, for each vendor with a ready backend, a list of its ready backends with the plan backend first (`["claude", "anthropic"]`, `["codex", "openai"]`, cut to the ready ones), and, when both vendors have one, notes that a combined list also needs `summarizer.cross_vendor`; it ends with "then run `membaton summarizer test`". Exit code 0.
 
 ## 7. Design choices
 
@@ -91,21 +90,13 @@ Replaces: the command list of cli.md gains `summarizer detect` and `summarizer t
 
 ## 8. Proof this change needs
 
-0001 evidence is reference only. 0002 records, in its private evidence: S1e-1b (done: the link was replaced, U38); a real fallback run (section 2) with its notices and both codex links still links afterwards; `summarizer detect` on this PC; and, when it happens, a Codex token refresh through the links (`auth.json` target modified, both links intact).
+0001 evidence is reference only. 0002 records, in its private evidence: S1e-1b (done: the link was replaced, U38); a real fallback run (section 2) with its notices and the codex link still a link afterwards; and `summarizer detect` on this PC. A Codex token refresh through the link is recorded when one is seen; it does not block closing.
 
 ## 9. Claude login by token only (U38)
 
-Replaces: in summarizer-backends.md the claude login steps 2 and 3, the link checks and the refresh-lock bullet of `claude`, the setup errors of a Claude login link, `summary_claude_cred`, and what `summarizer test` does for `claude`; in section 6 the claude lines of `summarizer detect`.
+Replaces: in summarizer-backends.md the claude login steps 2 and 3, the link checks and the refresh-lock bullet of `claude`, and what `summarizer test` does for `claude`; in summarizer-runs.md (Limits) "no Claude login, a Claude login link that is missing, changed or replaced" in the setup-error list; in storage.md `summary_claude_cred` in the `meta` comment.
 
-- The claude backend runs only with `CLAUDE_CODE_OAUTH_TOKEN` from `.env`. Without it the call is the setup error "Claude needs CLAUDE_CODE_OAUTH_TOKEN in .env: run `claude setup-token` and add the token".
-- MemBaton's Claude folder holds no `.credentials.json`: before and after each claude call, and in `summarizer test`, MemBaton deletes one there without opening it, whether a symbolic link (only the link goes) or a regular file (a login Claude saved over an old link). A stale file there can take precedence over the token, and a copy of a login must not stay.
-- `summarizer test` makes no Claude link, so the elevated rule of section 5 concerns `codex` only. `summary_claude_cred` is not written and is deleted at start with the keys of section 3.
-- `summarizer detect` prints for `claude` the executable and whether `.env` names `CLAUDE_CODE_OAUTH_TOKEN`, adding "run `claude setup-token` and add CLAUDE_CODE_OAUTH_TOKEN to .env" without it; `claude` is ready with both. It no longer looks into the user's Claude folder.
+- The claude backend runs only with `CLAUDE_CODE_OAUTH_TOKEN` from `.env`. Without it the call is the setup error "Claude needs CLAUDE_CODE_OAUTH_TOKEN in .env: run `claude setup-token` and add the token", and no process starts.
+- MemBaton's Claude folder holds no `.credentials.json`: a public report says a stale one can take precedence over the token, and a login copy must not stay. The daemon deletes one there at start and before and after each claude call (runs and `/admin/summarizer/test` alike), as the login link code deletes what is in its way: `symlink_metadata`, then `remove_file` (or `remove_dir` for a directory link), so a link goes without its target being followed or opened. A delete that fails before a call is a setup error; after a call, the call's outcome is applied and then `claude` stops with that setup error. When the deleted file was a regular file (a login Claude saved over an old link), the daemon logs it, and `summarizer test` prints "A separate Claude login in MemBaton's folder was deleted; if Claude Code reports a login error, log in again." The CLI, elevated or not, deletes nothing and makes no Claude link, so the elevated rule of section 5 concerns `codex` only.
+- `summary_claude_cred` is no longer written and is deleted at start with the keys of section 3.
 
-## 10. Codex commit lock (U38)
-
-Replaces: in summarizer-backends.md "takes its commit lock `auth.json.lock` next to the target, so both homes share one login" and the `codex` link checks, where they differ.
-
-- Codex 0.174.0 follows the `auth.json` link and replaces the target file atomically, so the link stays; it takes its cross-process commit lock on `auth.lock` in its `CODEX_HOME`. So MemBaton's Codex home also holds `auth.lock` as a symbolic link to `auth.lock` in the folder of the `auth.json` target, made by `summarizer test` together with the `auth.json` link (same function and rules; the target need not exist, as Codex creates it through the link). MemBaton never opens either target.
-- Before and after each codex run the daemon checks both links as it checks `auth.json` today; a missing or changed `auth.lock` link is the setup error "the Codex login link is missing or changed". In fallback (no `auth.json` link) Codex runs in the user's home and uses its lock there.
-- `summarizer detect` also prints the state of MemBaton's `auth.lock` link.
