@@ -6,6 +6,9 @@
                                             with "start", SessionStart starts server.py next to this file on <port> with
                                             breakaway (<delay> seconds of start delay, exits after 120 seconds) and waits
                                             up to 3 seconds for /health, like spec section 1 session-start
+  probe.py hook <tag> <out_dir> d0 [<membaton.exe arguments>]
+                                            0003 D0 (through exe_shim as a fake membaton.exe): also records the prompt, the plugin
+                                            roots and deeper ancestors; "mcp-headers" among the arguments runs the helper mode
   probe.py helper <form> <out_dir> [bad] [rotate] [spawn] [sleep=<s>] [wait=<s> port=<port>]
                                             record the header helper run; "bad": the first run returns a wrong token;
                                             "rotate": runs after the first return the rotated token of server.py MBSPIKE_ROTATE;
@@ -126,10 +129,15 @@ def hook(tag, out, opts):
         j = {}
     ev = j.get("hook_event_name")
     anc = ancestors(4)
-    append(out, "hooks.jsonl", {"t": time.time(), "tag": tag, "event": ev, "session_id": j.get("session_id"), "source": j.get("source"),
+    rec = {"t": time.time(), "tag": tag, "event": ev, "session_id": j.get("session_id"), "source": j.get("source"),
         "trigger": j.get("trigger"), "cwd": j.get("cwd"), "proc_cwd": os.getcwd(), "CLAUDE_PROJECT_DIR": os.environ.get("CLAUDE_PROJECT_DIR"),
         "stop_hook_active": j.get("stop_hook_active"), "keys": sorted(j), "argv": sys.argv[1:], "parent": anc[0] if anc else None, "ancestors": anc,
-        "env_present": [k for k in PROXY_NAMES if k in os.environ], "env_count": len(os.environ)})
+        "env_present": [k for k in PROXY_NAMES if k in os.environ], "env_count": len(os.environ)}
+    if "d0" in opts:  # 0003 D0: the prompt as decoded, the plugin roots and LOCALAPPDATA seen, deeper ancestors with command lines
+        anc = ancestors(8)
+        rec.update({"prompt": j.get("prompt"), "raw_ok": "\ufffd" not in raw, "ancestors": anc, "ancestor_cmdlines": [cmdline(a["pid"]) for a in anc],
+            "roots": {k: os.environ.get(k) for k in ("PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "PLUGIN_DATA", "CLAUDE_PLUGIN_DATA", "LOCALAPPDATA", "MEMBATON_PORT")}})
+    append(out, "hooks.jsonl", rec)
     o = kv(opts)
     if ev == "SessionStart" and "start" in o:
         port, delay = o["start"].split(":")
@@ -144,6 +152,8 @@ def hook(tag, out, opts):
         if not os.path.exists(mark):
             open(mark, "w").close()
             emit({"decision": "block", "reason": "Host check: before stopping, reply with the single word AGAIN."})
+    elif ev == "Stop" and "d0" in opts:
+        emit({})
 
 def helper(form, out, opts):
     cnt = os.path.join(out, "helper-%s.count" % form)
@@ -179,4 +189,6 @@ def helper(form, out, opts):
 if __name__ == "__main__":
     mode, name, out, opts = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
     os.makedirs(out, exist_ok=True)
+    if "mcp-headers" in opts:  # 0003 D0: the fake membaton.exe (exe_shim) called as the Claude header helper
+        mode = "helper"
     (hook if mode == "hook" else helper)(name, out, opts)

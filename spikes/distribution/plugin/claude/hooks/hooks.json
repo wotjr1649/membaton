@@ -1,0 +1,49 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "m=\"$LOCALAPPDATA/membaton/bin/membaton.exe\"; if [ -f \"$m\" ]; then \"$m\" hook claude session-start || true; elif [ -n \"$CLAUDE_PLUGIN_ROOT\" ]; then powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"$CLAUDE_PLUGIN_ROOT/scripts/install.ps1\" || true; fi",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "m=\"$LOCALAPPDATA/membaton/bin/membaton.exe\"; if [ -f \"$m\" ]; then \"$m\" hook claude prompt || true; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "m=\"$LOCALAPPDATA/membaton/bin/membaton.exe\"; if [ -f \"$m\" ]; then \"$m\" hook claude stop || true; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "m=\"$LOCALAPPDATA/membaton/bin/membaton.exe\"; if [ -f \"$m\" ]; then \"$m\" hook claude stop || true; fi",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

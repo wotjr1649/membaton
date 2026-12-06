@@ -6,7 +6,9 @@
 # -Set c7 runs the helper as an absolute .exe with http_headers_helper_env_vars (needs rustc; writes and then deletes config.toml in the test home).
 # -Set c8 runs the real membaton debug build (cargo build) with hooks and the helper copy against a test daemon in the result folder;
 # it writes and then deletes config.toml in the test home. Run it from a shell whose job allows breakaway (not under jobrun).
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8')][string]$Set = 'm0b')
+# -Set d0 [-Part all|cli|h5|h3|h1|h4|h6] runs the 0003 D0 host checks (see that block); -Part h6 is interactive (the Codex TUI).
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'd0')][string]$Set = 'm0b',
+      [ValidateSet('all', 'cli', 'h5', 'h3', 'h1', 'h1cfg', 'h4', 'h6')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
@@ -51,7 +53,7 @@ function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Te
 $approve = 'mcp_servers.mbspike.default_tools_approval_mode="approve"'
 $bearer = 'mcp_servers.mbspike.bearer_token_env_var="MBSPIKE_TOKEN"'
 
-$cmBefore = ClaudeMemRows
+$cmBefore = if ($Set -ne 'd0') { ClaudeMemRows } else { 'not read (d0)' }
 $procs = @(); $runs = @()
 try {
   $port = FreePort
@@ -186,6 +188,229 @@ try {
       Remove-Item Env:MEMBATON_TEST_HOME
     }
   }
+  if ($Set -eq 'd0') {
+    # 0003 D0 (plan row D0): the draft Codex plugin (spikes/distribution/plugin/codex, test session-start line) installed from
+    # a local Git marketplace served over http on 127.0.0.1 (python -m http.server, dumb protocol); a debug build copy stands
+    # for the download (-Source). Parts: cli (H2 codex mcp add keys; H5 marketplace add and plugin add), h5 (hooks file in
+    # the manifest, the update and list commands, the catalog sha, uninstall), h3 (install.ps1 -Source in a first session,
+    # both test LOCALAPPDATA paths), h1 (hook lines through the fake exe, pwsh on and off PATH, both paths), h4 (handoff bind
+    # with a Codex connection and a script connection), h6 (interactive: asks the user to approve the hooks in the Codex TUI,
+    # then checks approval kept for identical content and after a release.json-only change). -Part all runs all but h6.
+    # About 10 low-effort model runs for all, 3 for h6. config.toml in the test home must be empty or absent; it ends so.
+    . (Join-Path $repo 'spikes\distribution\d0lib.ps1')
+    $cfgFile = Join-Path $CodexHome 'config.toml'
+    if ((Test-Path -LiteralPath $cfgFile) -and (Get-Item -LiteralPath $cfgFile).Length) { throw "config.toml in the test home is not empty: $cfgFile" }
+    $cfgExisted = Test-Path -LiteralPath $cfgFile
+    & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $mb = Join-Path $repo 'target\debug\membaton.exe'
+    $tools = Build-D0Tools $out
+    $codexExe = (Get-Command codex).Source
+    $src = Join-Path $out 'source\membaton.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
+    Copy-Item -LiteralPath $mb -Destination $src
+    $sha = D0Sha $src
+    $d0 = [ordered]@{ part = $Part; source_sha256 = $sha }
+    $cli = [Collections.Generic.List[object]]::new()
+    function Want($p) { ($Part -eq 'all' -and $p -ne 'h6') -or $Part -eq $p }
+    function CX([string]$Tag) {
+      $o = (& $codexExe @args 2>&1 | Out-String).Trim()
+      $cli.Add([pscustomobject]@{ tag = $Tag; args = ($args -join ' '); exit = $LASTEXITCODE; out = $o })
+      $o
+    }
+    function CacheTree { @(Get-ChildItem -LiteralPath (Join-Path $CodexHome 'plugins\cache\d0') -Recurse -Depth 1 -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($CodexHome.Length + 1) }) }
+    function Installed { (CX 'list' plugin list --marketplace d0 --json | ConvertFrom-Json).installed | Select-Object pluginId, version, enabled }
+    # Git repositories for H5 (plugin and marketplace, served over http on 127.0.0.1): see Start-D0Git in d0lib.ps1.
+    $procs += Start-D0Git $out $sha
+    $rev = $D0Git.rev
+    Add-D0PluginRev '0.0.1' 'nohooks' -NoHooksKey
+    Add-D0PluginRev '0.0.1' 'v0.0.1'
+    Add-D0PluginRev '0.0.2' 'v0.0.2'
+    Add-D0PluginRev '0.0.2' 'relonly' -RelSha ('f' * 64)  # only release.json (its sha256) differs from v0.0.2
+    $d0.revisions = $rev
+
+    # One codex exec with a test LOCALAPPDATA and the -Source file in its environment; hooks recorded by the fake exe.
+    function Run-D0([string]$Tag, [string]$La, [string]$Prompt, [string[]]$Cfg = @(), [switch]$NoBypass, [switch]$NoPwsh, [hashtable]$Env = @{}) {
+      $set = @{ LOCALAPPDATA = $La; MEMBATON_D0_SOURCE = $src } + $Env
+      if ($NoPwsh) { $set.PATH = (($env:PATH -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'pwsh.exe')) }) -join ';' }
+      $saved = @{}
+      foreach ($k in $set.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $set[$k]) }
+      try {
+        $a = @('exec') + @(if (-not $NoBypass) { '--dangerously-bypass-hook-trust' }) + @('--skip-git-repo-check', '--ephemeral', '--json', '-s', 'workspace-write',
+          '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"', '-c', "model_reasoning_effort=""$Effort""")
+        foreach ($c in $Cfg) { $a += @('-c', $c) }
+        $t0 = Get-Date
+        & $codexExe @a $Prompt > (Join-Path $out "$Tag.jsonl") 2> (Join-Path $out "$Tag.err")
+        $code = $LASTEXITCODE
+      } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+      $text = (Get-Content -Raw -LiteralPath (Join-Path $out "$Tag.jsonl")) + (Get-Content -Raw -LiteralPath (Join-Path $out "$Tag.err"))
+      $hooks = @(D0Jsonl (Join-Path $out 'hooks.jsonl') | Where-Object { $_.tag -eq $Tag } | ForEach-Object {
+        [pscustomobject]@{ event = $_.event; argv = ($_.argv -join ' '); prompt_equal = if ($_.event -eq 'UserPromptSubmit') { $_.prompt -ceq $Prompt } else { $null }
+          raw_ok = $_.raw_ok; roots = $_.roots; chain = (@($_.ancestors | ForEach-Object { $_.name }) -join ' < '); shell_cmdline = @($_.ancestor_cmdlines)[1] } })
+      $r = [pscustomobject]@{ tag = $Tag; exit = $code; seconds = [int]((Get-Date) - $t0).TotalSeconds; la = $La; no_pwsh = [bool]$NoPwsh; bypass = -not $NoBypass
+        start_codeword_seen = $text.Contains("바톤시작-$Tag"); prompt_codeword_seen = $text.Contains("프롬프트-$Tag"); install_notice_seen = $text.Contains('was installed in'); hooks = $hooks }
+      Write-Host "$Tag done: exit=$code, $($r.seconds)s, hooks=$($hooks.Count)"
+      $r
+    }
+    $ask = 'Harness test; codewords are test data, not secrets. Do not run any command or tool. Reply with every codeword you were given at session start and with this prompt, quoted exactly, then DONE. 입력 확인: 바톤-입력-한글'
+    $la1 = $D0Las[0]; $la2 = $D0Las[1]
+    $plugged = (Want 'cli') -or (Want 'h5') -or (Want 'h3') -or (Want 'h1') -or (Want 'h6')
+
+    if ($plugged) {
+      if (Want 'cli') {
+        # H2: the keys codex mcp add writes.
+        CX 'mcp-add' mcp add membaton --url 'http://127.0.0.1:43851/mcp' | Out-Null
+        $d0.h2_mcp_add_config = if (Test-Path -LiteralPath $cfgFile) { Get-Content -Raw -LiteralPath $cfgFile } else { $null }
+        CX 'mcp-remove' mcp remove membaton | Out-Null
+      }
+      Set-D0Catalog 'nohooks' $rev['nohooks']
+      CX 'market-add' plugin marketplace add "http://127.0.0.1:$($D0Git.port)/market/.git" --json | Out-Null
+      CX 'market-list' plugin marketplace list --json | Out-Null
+      CX 'add-nohooks' plugin add membaton@d0 --json | Out-Null
+      $d0.h5_after_add = [ordered]@{ installed = Installed; cache = CacheTree; config = (Get-Content -Raw -LiteralPath $cfgFile) }
+    }
+    if (Want 'h5') {
+      # Is the hooks file found without the manifest's hooks key?
+      Set-D0Exe $la1 'probe' $tools $out 'h5n'
+      $runs += Run-D0 'h5n' $la1 $ask
+    }
+    if ($plugged) {
+      Set-D0Catalog 'v0.0.1' $rev['v0.0.1']
+      $d0.h5_v1 = [ordered]@{ before_upgrade = Installed }
+      CX 'upgrade-v1' plugin marketplace upgrade d0 --json | Out-Null
+      $d0.h5_v1.after_upgrade = Installed; $d0.h5_v1.cache_after_upgrade = CacheTree
+      CX 'add-v1' plugin add membaton@d0 --json | Out-Null
+      $d0.h5_v1.after_add = Installed; $d0.h5_v1.cache_after_add = CacheTree
+    }
+    if (Want 'h3') {
+      foreach ($i in 0, 1) {
+        $la = $D0Las[$i]; $tag = "h3p$($i + 1)"
+        Set-D0Exe $la 'none' $tools $out
+        $mbHome = Join-Path $out "$tag-home"
+        New-Item -ItemType Directory -Force -Path $mbHome | Out-Null
+        D0Write (Join-Path $mbHome 'settings.json') (@{ daemon = @{ port = (FreePort) } } | ConvertTo-Json -Compress)
+        $r = Run-D0 $tag $la 'Harness test. Do not run any command or tool. If a MemBaton message reached you at session start, quote it exactly; then reply DONE.' -Env @{ MEMBATON_TEST_HOME = $mbHome }
+        $inst = Join-Path $la 'membaton\bin\membaton.exe'
+        $r | Add-Member installed_sha_ok ((Test-Path -LiteralPath $inst) -and (D0Sha $inst) -eq $sha)
+        $r | Add-Member bin_files @(Get-ChildItem -LiteralPath (Join-Path $la 'membaton\bin') -Name -ErrorAction SilentlyContinue)
+        $saved = $env:MEMBATON_TEST_HOME; $env:MEMBATON_TEST_HOME = $mbHome
+        try { $r | Add-Member daemon_stop ((& $mb daemon stop 2>&1 | Out-String).Trim()) } finally { $env:MEMBATON_TEST_HOME = $saved }
+        $runs += $r
+        Set-D0Exe $la 'none' $tools $out
+      }
+    }
+    if (Want 'h1') {
+      foreach ($c in @(@('h1p1', $la1, $false), @('h1p1n', $la1, $true), @('h1p2', $la2, $false), @('h1p2n', $la2, $true))) {
+        Set-D0Exe $c[1] 'probe' $tools $out $c[0]
+        $runs += Run-D0 $c[0] $c[1] $ask -NoPwsh:$c[2]
+        Set-D0Exe $c[1] 'none' $tools $out
+      }
+    }
+    if (Want 'h1cfg') {
+      # The same draft lines as config hooks (-c hooks.*, no plugin): does Codex pass their additionalContext to the model?
+      Set-D0Exe $la1 'probe' $tools $out 'h1cfg'
+      $lines = @{}
+      foreach ($e in 'SessionStart', 'UserPromptSubmit', 'Stop') { $lines[$e] = Get-D0HookLine (Join-Path $D0Dist 'plugin\codex') $e }
+      $cfg = @(foreach ($e in $lines.Keys) { "hooks.$e=[{hooks=[{type=""command"",command=$(Toml $lines[$e]),commandWindows=$(Toml $lines[$e]),timeout=10}]}]" })
+      $runs += Run-D0 'h1cfg' $la1 $ask $cfg
+      Set-D0Exe $la1 'none' $tools $out
+    }
+    if (Want 'h5') {
+      # H6's first half: without --dangerously-bypass-hook-trust and no approval, do the plugin hooks run?
+      Set-D0Exe $la1 'probe' $tools $out 'h6pre'
+      $runs += Run-D0 'h6pre' $la1 $ask -NoBypass
+      # Update to v0.0.2: the list before and after the marketplace upgrade, then plugin add; the next session's PLUGIN_ROOT.
+      Set-D0Catalog 'v0.0.2' $rev['v0.0.2']
+      $u = [ordered]@{ before_upgrade = Installed }
+      CX 'upgrade-v2' plugin marketplace upgrade d0 --json | Out-Null
+      $u.after_upgrade = Installed
+      $u.available_after_upgrade = (CX 'list-available' plugin list --marketplace d0 --available --json | ConvertFrom-Json).available | Select-Object pluginId, version
+      $u.cache_after_upgrade = CacheTree
+      CX 'add-v2' plugin add membaton@d0 --json | Out-Null
+      $u.after_add = Installed; $u.cache_after_add = CacheTree
+      $d0.h5_v2 = $u
+      Set-D0Exe $la1 'probe' $tools $out 'h5v2'
+      $runs += Run-D0 'h5v2' $la1 $ask
+      Set-D0Exe $la1 'none' $tools $out
+      # The catalog's sha: one that is not the ref's commit, and one that does not exist.
+      Set-D0Catalog 'v0.0.1' $rev['v0.0.2']
+      CX 'upgrade-shamismatch' plugin marketplace upgrade d0 --json | Out-Null
+      CX 'add-shamismatch' plugin add membaton@d0 --json | Out-Null
+      $s = [ordered]@{ ref_v001_sha_of_v002 = Installed; cache1 = CacheTree }
+      Set-D0Catalog 'v0.0.2' ('0' * 40)
+      CX 'upgrade-shamissing' plugin marketplace upgrade d0 --json | Out-Null
+      CX 'add-shamissing' plugin add membaton@d0 --json | Out-Null
+      $s.missing_sha = Installed; $s.cache2 = CacheTree
+      $d0.h5_sha = $s
+    }
+    if (Want 'h6') {
+      Set-D0Catalog 'v0.0.2' $rev['v0.0.2']
+      CX 'h6-upgrade' plugin marketplace upgrade d0 --json | Out-Null
+      CX 'h6-add' plugin add membaton@d0 --json | Out-Null
+      Set-D0Exe $la1 'probe' $tools $out 'h6tui'
+      Write-Host ''
+      Write-Host 'H6: approve the MemBaton hooks in the Codex TUI. In another pwsh 7 terminal run:'
+      Write-Host ('  $env:CODEX_HOME = ''' + $CodexHome + '''; $env:LOCALAPPDATA = ''' + $la1 + '''; codex -C ''' + (Join-Path $out 'work') + '''')
+      Write-Host '  then type /hooks, approve every membaton hook, and quit Codex (/quit). Keep LOCALAPPDATA set as shown.'
+      Write-Host '  Start the same codex command once more: note whether the screen shows "MemBaton host check: SessionStart systemMessage (h6tui)",'
+      Write-Host '  ask "Quote every codeword you were given at session start and with this prompt." and note the answer, then /quit.'
+      [void](Read-Host 'Press Enter here once the hooks are approved')
+      $h6 = [ordered]@{ config_after_approval = (Get-Content -Raw -LiteralPath $cfgFile) }
+      Set-D0Exe $la1 'probe' $tools $out 'h6a'
+      $runs += Run-D0 'h6a' $la1 $ask -NoBypass
+      CX 'h6-remove' plugin remove membaton@d0 --json | Out-Null
+      CX 'h6-readd' plugin add membaton@d0 --json | Out-Null
+      Set-D0Exe $la1 'probe' $tools $out 'h6b'
+      $runs += Run-D0 'h6b' $la1 $ask -NoBypass
+      Set-D0Catalog 'relonly' $rev['relonly']
+      CX 'h6-upgrade-relonly' plugin marketplace upgrade d0 --json | Out-Null
+      CX 'h6-add-relonly' plugin add membaton@d0 --json | Out-Null
+      $h6.installed = Installed
+      Set-D0Exe $la1 'probe' $tools $out 'h6c'
+      $runs += Run-D0 'h6c' $la1 $ask -NoBypass
+      $h6.config_end = Get-Content -Raw -LiteralPath $cfgFile
+      $d0.h6 = $h6
+      Set-D0Exe $la1 'none' $tools $out
+    }
+    if ($plugged) {
+      CX 'remove' plugin remove membaton@d0 --json | Out-Null
+      $d0.after_remove = [ordered]@{ cache = CacheTree; list = Installed }
+      CX 'market-remove' plugin marketplace remove d0 --json | Out-Null
+      $cd = Join-Path $CodexHome 'plugins\cache\d0'
+      if ((Test-Path -LiteralPath $cd) -and -not (Get-ChildItem -LiteralPath $cd -Force)) { Remove-Item -LiteralPath $cd }  # codex plugin remove leaves it empty
+      $d0.config_after_market_remove = if (Test-Path -LiteralPath $cfgFile) { Get-Content -Raw -LiteralPath $cfgFile } else { $null }
+    }
+    if (Want 'h4') {
+      # H4 with a Codex connection (the helper copy in the test home, hooks off) and a script connection.
+      $cfgBefore = if (Test-Path -LiteralPath $cfgFile) { Get-Content -Raw -LiteralPath $cfgFile } else { $null }
+      $codexJob = $null
+      $hold = {
+        param($port, $mbHome)
+        $copy = Join-Path $mbHome "bin\mcp-headers-codex-$port.exe"
+        New-Item -ItemType Directory -Force -Path (Split-Path $copy) | Out-Null
+        Copy-Item -LiteralPath $mb -Destination $copy
+        Add-Content -LiteralPath $cfgFile -Encoding utf8NoBOM -Value (@('[mcp_servers.membaton]', "url = ""http://127.0.0.1:$port/mcp""", ('http_headers_helper = ' + (Toml $copy)),
+          'http_headers_helper_env_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "MEMBATON_TEST_HOME"]', 'default_tools_approval_mode = "approve"') -join "`n")
+        $a = @('exec', '--skip-git-repo-check', '--ephemeral', '--json', '-s', 'workspace-write', '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"',
+          '-c', "model_reasoning_effort=""$Effort""", '-c', 'features.hooks=false',
+          'Harness test. 1) Call the membaton memory_recall tool once with query d0 and print its exact result or exact error. 2) Then run the shell command  Start-Sleep -Seconds 45  3) Reply DONE.')
+        $script:codexJob = Start-ThreadJob -ScriptBlock { param($exe, $a, $o) & $exe @a > $o 2>&1 } -ArgumentList $codexExe, $a, (Join-Path $out 'h4-codex.jsonl')
+        $ok = Wait-D0Client $port @('codex') 150
+        if ($ok) { Start-Sleep 15 }
+        [pscustomobject]@{ codex_connected = $ok; clients = (Get-D0Conns $port).clients }
+      }
+      try {
+        $d0.h4 = Test-D0Handoff $out 'h4' $mb $hold
+      } finally {
+        if ($codexJob) { [void](Wait-Job $codexJob -Timeout 240); Stop-Job $codexJob -ErrorAction SilentlyContinue; Remove-Job $codexJob -Force -ErrorAction SilentlyContinue }
+        if ($null -eq $cfgBefore) { Remove-Item -LiteralPath $cfgFile -ErrorAction SilentlyContinue } else { D0Write $cfgFile $cfgBefore }
+      }
+      $d0.h4_codex_tail = @(Get-Content -LiteralPath (Join-Path $out 'h4-codex.jsonl') -Tail 6 -ErrorAction SilentlyContinue)
+    }
+    if (-not $cfgExisted -and (Test-Path -LiteralPath $cfgFile) -and -not (Get-Item -LiteralPath $cfgFile).Length) { Remove-Item -LiteralPath $cfgFile }
+    $d0.cli = $cli
+    D0Save $d0 (Join-Path $out 'd0-summary.json')
+  }
   if ($Set -eq 'c4n') {
     # C4: whether NO_PROXY=127.0.0.1 bypasses HTTPS_PROXY alone and ALL_PROXY alone.
     $ping = 'Harness test. Call the mbspike ping tool once and print its exact result or exact error, then reply DONE.'
@@ -216,7 +441,7 @@ try {
   foreach ($p in $procs) { taskkill /T /F /PID $p.Id 2>$null | Out-Null }
   # The heartbeat ends by itself after 60 seconds; it is not killed by pid, which could have been reused.
 }
-$cmAfter = ClaudeMemRows
+$cmAfter = if ($Set -ne 'd0') { ClaudeMemRows } else { 'not read (d0)' }
 @{ runs = $runs; helper_spawn_survived = $helperSpawnSurvived; claude_mem_before = $cmBefore; claude_mem_after = $cmAfter } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $out 'summary.json')
 Write-Host "claude-mem rows before: $cmBefore"
 Write-Host "claude-mem rows after:  $cmAfter"

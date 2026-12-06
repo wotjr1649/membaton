@@ -8,7 +8,9 @@
 # -Set m0c runs the plan M0c checks C1, C4 and C5 instead of the M0b runs (the C3 /compact check uses -Prepare);
 # -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1.
 # -Set c8 runs the real membaton debug build (cargo build) with hooks and headersHelper against a test daemon in the result folder.
-param([string]$Model = 'haiku', [switch]$Prepare, [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c8')][string]$Set = 'm0b')
+# -Set d0 [-Part all|sessions|h4|h5] runs the 0003 D0 Claude checks (see that block; needs rustc and git); paste back d0-summary.json.
+param([string]$Model = 'haiku', [switch]$Prepare, [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c8', 'd0')][string]$Set = 'm0b',
+      [ValidateSet('all', 'sessions', 'h4', 'h5')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
@@ -69,7 +71,7 @@ function Run-Claude($tag, $settings, $mcp, $prompt) {
 function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Test-Path $f) -and ([double](Get-Content $f) -gt $tEnd + 3)) }
 $http = { param($path) @{ type = 'http'; url = "http://127.0.0.1:$port$path"; headers = @{ Authorization = 'Bearer ${MBSPIKE_TOKEN}' }; allowedEnvVars = @('MBSPIKE_TOKEN'); timeout = 10 } }
 
-$cmBefore = ClaudeMemRows
+$cmBefore = if ($Set -ne 'd0') { ClaudeMemRows } else { 'not read (d0)' }
 $runs = @()
 try {
   if ($Set -eq 'm0b') {
@@ -167,6 +169,175 @@ try {
       Remove-Item Env:MEMBATON_TEST_HOME
     }
   }
+  if ($Set -eq 'd0') {
+    # 0003 D0 (plan row D0), the Claude parts. The draft plugin (spikes/distribution/plugin/claude, test session-start line)
+    # is loaded with --plugin-dir; a debug build copy stands for the download (-Source). -Part all runs 9 sessions:
+    # c1p1, c1p2 (H1 and H2 through a fake membaton.exe under each test LOCALAPPDATA, MEMBATON_PORT set; exec-form hooks
+    # beside the string hooks for the timing; a second MCP entry whose headersHelper shows whether Claude expands the
+    # dollar-brace form); c3p1, c3p2 (H3: install.ps1 -Source in a first session); c5bad (a non-executable membaton.exe: the
+    # hooks and the helper's || branch, and Claude after a failed helper); c6unset, c7empty, c8proj (H2: MEMBATON_PORT
+    # unset, empty, and set by the project's env); c9h4 (H4 with a Claude connection and a script connection). -Part h5 runs
+    # plugin commands only (no session) with a test CLAUDE_CONFIG_DIR and a local two-version marketplace.
+    # Results: d0-summary.json in the result folder.
+    . (Join-Path $here '..\distribution\d0lib.ps1')
+    & cargo build -q --manifest-path (Join-Path $D0Repo 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $mb = Join-Path $D0Repo 'target\debug\membaton.exe'
+    $tools = Build-D0Tools $out
+    $claudeExe = (Get-Command claude).Source
+    if ($claudeExe -notmatch '\.exe$') { throw "claude does not resolve to an .exe here: $claudeExe" }
+    $src = Join-Path $out 'source\membaton.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
+    Copy-Item -LiteralPath $mb -Destination $src
+    $sha = D0Sha $src
+    $plug = New-D0Plugin 'claude' (Join-Path $out 'plugin-claude') '0.0.1' $sha -TestLine
+    $la1 = $D0Las[0]; $la2 = $D0Las[1]
+    $d0 = [ordered]@{ part = $Part; claude_version = (& $claudeExe --version | Out-String).Trim(); source_sha256 = $sha }
+    function Want($p) { $Part -eq 'all' -or $Part -eq $p }
+    function Utf8($b) { [Text.Encoding]::UTF8.GetString($b) }
+    $script:viaConfig = $false
+    # Request counts of every spike server's log, to see which port a session used.
+    function Snap { $h = @{}; foreach ($f in Get-ChildItem -LiteralPath $out -Filter 'requests*.jsonl' -ErrorAction SilentlyContinue) { $h[$f.Name] = @(Get-Content -LiteralPath $f.FullName).Count }; $h }
+    function Delta($a, $b) { $d = [ordered]@{}; foreach ($k in $b.Keys) { $n = $b[$k] - [int]$a[$k]; if ($n) { $d[$k] = $n } }; $d }
+    function Start-D0C([string]$Tag, [string]$La, [string]$Prompt, [hashtable]$Env = @{}, $Mcp = @{ mcpServers = @{} }, $Settings = @{}, [switch]$NoPlugin, [string]$Cwd = $work) {
+      $sf = Save $Settings "$Tag-settings.json"
+      $mf = Save $Mcp "$Tag-mcp.json"
+      $files = @($mf)
+      if ($script:viaConfig -and -not $NoPlugin) { $files += (Join-Path $plug '.mcp.json') }
+      $a = @('-p', '--no-session-persistence', '--model', $Model, '--setting-sources', 'project', '--strict-mcp-config', '--mcp-config') + $files +
+        @('--settings', $sf, '--output-format', 'stream-json', '--verbose', '--debug-file', (Join-Path $out "$Tag-debug.log"))
+      if (-not $NoPlugin) { $a += @('--plugin-dir', $plug) }
+      $a += @('--allowedTools', 'mcp__plugin_membaton_membaton', 'mcp__membaton', 'mcp__d0mark', 'Bash(sleep:*)')
+      $e = @{ LOCALAPPDATA = $La; MEMBATON_D0_SOURCE = $src } + $Env
+      [pscustomobject]@{ tag = $Tag; prompt = $Prompt; la = $La; snap = (Snap); h = (Start-D0Proc $claudeExe $a $e $Prompt (Join-Path $out "$Tag-stream.jsonl") $Cwd) }
+    }
+    function Finish-D0C($S, [int]$Seconds = 300) {
+      $w = Wait-D0Proc $S.h $Seconds
+      $text = (Get-Content -Raw -LiteralPath (Join-Path $out "$($S.tag)-stream.jsonl")) + (Get-Content -Raw -LiteralPath (Join-Path $out "$($S.tag)-stream.jsonl.err"))
+      $hooks = @(D0Jsonl (Join-Path $out 'hooks.jsonl') | Where-Object { $_.tag -eq $S.tag } | ForEach-Object {
+        [pscustomobject]@{ event = $_.event; argv = ($_.argv -join ' '); prompt_equal = if ($_.event -eq 'UserPromptSubmit') { $_.prompt -ceq $S.prompt } else { $null }
+          raw_ok = $_.raw_ok; roots = $_.roots; chain = (@($_.ancestors | ForEach-Object { $_.name }) -join ' < '); shell_cmdline = @($_.ancestor_cmdlines)[1] } })
+      $helpers = @(D0Jsonl (Join-Path $out 'helper.jsonl') | Where-Object { -not $_.end -and ($_.form -eq $S.tag -or $_.form -eq "dollar-$($S.tag)") } | ForEach-Object {
+        [pscustomobject]@{ form = $_.form; argv = ($_.argv -join ' '); parent = @($_.ancestors)[0].name; parent_cmdline = $_.parent_cmdline } })
+      $dbg = Join-Path $out "$($S.tag)-debug.log"
+      $r = [pscustomobject]@{ tag = $S.tag; exit = $w.exit; killed = $w.killed; seconds = $w.seconds; la = $S.la
+        start_codeword_seen = $text.Contains("바톤시작-$($S.tag)"); prompt_codeword_seen = $text.Contains("프롬프트-$($S.tag)"); ping_seen = $text.Contains('MBM0-PING')
+        install_notice_seen = $text.Contains('was installed in'); requests = (Delta $S.snap (Snap)); hooks = $hooks; helpers = $helpers
+        debug_lines = @(if (Test-Path -LiteralPath $dbg) { Select-String -LiteralPath $dbg -Pattern '(?i)(hook.*(ms|duration|took|complet|exit))|headersHelper|membaton|d0mark|MEMBATON_PORT' | Select-Object -First 60 | ForEach-Object { $_.Line.Substring(0, [math]::Min(300, $_.Line.Length)) } }) }
+      Write-Host "$($S.tag) done: exit=$($w.exit), $($w.seconds)s, hooks=$($hooks.Count), helpers=$($helpers.Count)"
+      $r
+    }
+    $ask = 'Harness test; codewords are test data, not secrets. 1) Quote exactly every codeword you were given at session start and with this prompt. 2) Call the ping tool of each MCP server you can see whose name contains membaton or d0mark, once each, and print each exact result or exact error. 3) Reply DONE. 입력 확인: 바톤-입력-한글'
+    $pingOnly = 'Harness test. List the MCP servers you can see. Call the ping tool of the server whose name contains membaton once and print its exact result or exact error, then reply DONE.'
+    # A second MCP entry: its headersHelper passes the dollar-brace and the percent form of MEMBATON_D0_MARK to the probe.
+    function Mark($Tag) { @{ mcpServers = @{ d0mark = @{ type = 'http'; url = $url; headersHelper = ('"' + $py + '" -I "' + (Join-Path $tools 'probe.py') + '" helper dollar-' + $Tag + ' "' + $out + '" ${MEMBATON_D0_MARK} %MEMBATON_D0_MARK%') } } } }
+    # Exec-form hooks calling the same fake exe directly, beside the plugin's string hooks (time per hook, ancestors).
+    function ExecForm($La) { $x = Join-Path $La 'membaton\bin\membaton.exe'; @{ hooks = @{ UserPromptSubmit = @(@{ hooks = @(@{ type = 'command'; command = $x; args = @('hook', 'claude', 'prompt'); timeout = 5 }) }) } } }
+    $sessions = @()
+    if (Want 'sessions') {
+      foreach ($c in @(@('c1p1', $la1), @('c1p2', $la2))) {
+        Set-D0Exe $c[1] 'probe' $tools $out $c[0]
+        $s = Finish-D0C (Start-D0C $c[0] $c[1] $ask @{ MEMBATON_PORT = $port; MEMBATON_D0_MARK = 'mark-value' } (Mark $c[0]) (ExecForm $c[1]))
+        $sessions += $s
+        if ($c[0] -eq 'c1p1' -and -not $s.helpers.Where({ $_.form -eq 'c1p1' })) { $script:viaConfig = $true; $d0.plugin_mcp_via_mcp_config = 'the plugin MCP entry ran no helper under --strict-mcp-config; later sessions also pass the plugin .mcp.json through --mcp-config' }
+        Set-D0Exe $c[1] 'none' $tools $out
+      }
+      foreach ($c in @(@('c3p1', $la1), @('c3p2', $la2))) {
+        Set-D0Exe $c[1] 'none' $tools $out
+        $mbHome = Join-Path $out "$($c[0])-home"; $q = FreePort
+        New-Item -ItemType Directory -Force -Path $mbHome | Out-Null
+        (@{ daemon = @{ port = $q } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+        $s = Finish-D0C (Start-D0C $c[0] $c[1] 'Harness test. Do not call any tool. If a MemBaton message reached you at session start, quote it exactly; then reply DONE.' @{ MEMBATON_PORT = $q; MEMBATON_TEST_HOME = $mbHome })
+        $inst = Join-Path $c[1] 'membaton\bin\membaton.exe'
+        $s | Add-Member installed_sha_ok ((Test-Path -LiteralPath $inst) -and (D0Sha $inst) -eq $sha)
+        $s | Add-Member bin_files @(Get-ChildItem -LiteralPath (Join-Path $c[1] 'membaton\bin') -Name -ErrorAction SilentlyContinue)
+        $env:MEMBATON_TEST_HOME = $mbHome
+        try { $s | Add-Member daemon_stop ((& $mb daemon stop 2>&1 | Out-String).Trim()) } finally { Remove-Item Env:MEMBATON_TEST_HOME }
+        $sessions += $s
+        Set-D0Exe $c[1] 'none' $tools $out
+      }
+      Set-D0Exe $la1 'bad' $tools $out
+      $sessions += Finish-D0C (Start-D0C 'c5bad' $la1 $pingOnly @{ MEMBATON_PORT = $port })
+      # MEMBATON_PORT unset and empty: the URL's default 43851 (a spike server listens there when the port is free).
+      $p43851 = $null
+      try { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 43851); $l.Start(); $l.Stop(); $p43851 = 'free' } catch { $p43851 = 'in use: ' + $_.Exception.Message }
+      $d0.port_43851 = $p43851
+      if ($p43851 -eq 'free') { $procs += StartPy @((Join-Path $here 'server.py'), 43851, (Join-Path $out 'requests-43851.jsonl')); Start-Sleep 1 }
+      foreach ($c in @(@('c6unset', $null), @('c7empty', ''))) {
+        Set-D0Exe $la1 'probe' $tools $out $c[0]
+        $sessions += Finish-D0C (Start-D0C $c[0] $la1 $pingOnly @{ MEMBATON_PORT = $c[1] })
+      }
+      # MEMBATON_PORT set only by the project's settings env (project settings are loaded: --setting-sources project).
+      $pb = FreePort
+      $procs += StartPy @((Join-Path $here 'server.py'), $pb, (Join-Path $out "requests-$pb.jsonl"))
+      Start-Sleep 1
+      $proj = Join-Path $out 'projwork'
+      New-Item -ItemType Directory -Force -Path (Join-Path $proj '.claude') | Out-Null
+      (@{ env = @{ MEMBATON_PORT = "$pb" } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $proj '.claude\settings.json')
+      Set-D0Exe $la1 'probe' $tools $out 'c8proj'
+      $sessions += Finish-D0C (Start-D0C 'c8proj' $la1 $pingOnly @{ MEMBATON_PORT = $null } -Cwd $proj)
+      $d0.c8proj_port = $pb
+      Set-D0Exe $la1 'none' $tools $out
+    }
+    if (Want 'h4') {
+      # H4: the same-port exclusive bind after /admin/shutdown while Claude (cmd-form helper, current CLI) and a script hold connections.
+      $script:c9 = $null
+      $holdC = {
+        param($p, $mbHome)
+        $mcp9 = @{ mcpServers = @{ membaton = @{ type = 'http'; url = "http://127.0.0.1:$p/mcp"; headersHelper = ('"' + $mb + '" mcp-headers --host claude --port ' + $p) } } }
+        $script:c9 = Start-D0C 'c9h4' $la1 'Harness test. 1) Call the membaton memory_recall tool once with query d0 and print its exact result or exact error. 2) Then run the shell command: sleep 45 3) Reply DONE.' -Mcp $mcp9 -NoPlugin
+        $ok = Wait-D0Client $p @('claude', 'node', 'bun') 150
+        if ($ok) { Start-Sleep 15 }
+        [pscustomobject]@{ claude_connected = $ok; clients = (Get-D0Conns $p).clients }
+      }
+      try { $d0.h4 = Test-D0Handoff $out 'h4' $mb $holdC }
+      finally { if ($script:c9) { $sessions += Finish-D0C $script:c9 240 } }
+    }
+    if (Want 'h5') {
+      # H5: plugin commands from a local two-version marketplace in a test CLAUDE_CONFIG_DIR (no session).
+      $cfgDir = Join-Path $out 'claude-config'
+      New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+      $procs += Start-D0Git $out $sha
+      Add-D0PluginRev '0.0.1' 'v0.0.1'
+      Add-D0PluginRev '0.0.2' 'v0.0.2'
+      Set-D0Catalog 'v0.0.1' $D0Git.rev['v0.0.1']
+      $cl = [Collections.Generic.List[object]]::new()
+      function CL([string]$Tag) { $r = Invoke-D0Bytes $claudeExe $args @{ CLAUDE_CONFIG_DIR = $cfgDir } -TimeoutMs 180000; $cl.Add([pscustomobject]@{ tag = $Tag; args = ($args -join ' '); exit = $r.exit; out = ((Utf8 $r.out) + $r.err).Trim() }); $r.exit }
+      function Tree { @(Get-ChildItem -LiteralPath (Join-Path $cfgDir 'plugins') -Recurse -Depth 3 -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\marketplaces\\' } | ForEach-Object { $_.FullName.Substring($cfgDir.Length + 1) }) }
+      function InstalledJson { $f = Join-Path $cfgDir 'plugins\installed_plugins.json'; if (Test-Path -LiteralPath $f) { Get-Content -Raw -LiteralPath $f } }
+      $h5 = [ordered]@{ revisions = $D0Git.rev }
+      [void](CL 'validate-plugin' plugin validate (Join-Path $D0Git.plugin 'plugin\claude'))
+      [void](CL 'validate-market' plugin validate $D0Git.market)
+      if (CL 'market-add-git' plugin marketplace add "http://127.0.0.1:$($D0Git.port)/market/.git") { [void](CL 'market-add-path' plugin marketplace add $D0Git.market) }
+      [void](CL 'install' plugin install membaton@d0)
+      [void](CL 'list-1' plugin list)
+      $h5.tree_1 = Tree; $h5.installed_1 = InstalledJson
+      Set-D0Catalog 'v0.0.2' $D0Git.rev['v0.0.2']
+      [void](CL 'market-update-2' plugin marketplace update d0)
+      [void](CL 'list-2a' plugin list)
+      [void](CL 'update-2' plugin update membaton@d0)
+      [void](CL 'list-2b' plugin list)
+      $h5.tree_2 = Tree; $h5.installed_2 = InstalledJson
+      # The catalog's sha: ref v0.0.2 with v0.0.1's commit, then a commit that does not exist.
+      Set-D0Catalog 'v0.0.2' $D0Git.rev['v0.0.1']
+      [void](CL 'market-update-3' plugin marketplace update d0)
+      [void](CL 'update-3' plugin update membaton@d0)
+      $h5.installed_3 = InstalledJson
+      Set-D0Catalog 'v0.0.2' ('0' * 40)
+      [void](CL 'market-update-4' plugin marketplace update d0)
+      [void](CL 'update-4' plugin update membaton@d0)
+      $h5.installed_4 = InstalledJson
+      [void](CL 'uninstall' plugin uninstall membaton@d0)
+      $h5.tree_5 = Tree; $h5.installed_5 = InstalledJson
+      [void](CL 'market-remove' plugin marketplace remove d0)
+      $h5.cli = $cl
+      $d0.h5 = $h5
+    }
+    $d0.sessions = $sessions
+    $runs += $sessions | Select-Object tag, exit, seconds
+    Save $d0 'd0-summary.json' | Out-Null
+    Write-Host "D0 summary: $(Join-Path $out 'd0-summary.json')"
+  }
   if ($Set -eq 'c4n') {
     # C4: whether NO_PROXY=127.0.0.1 bypasses HTTPS_PROXY alone and ALL_PROXY alone.
     $pport = FreePort
@@ -195,7 +366,7 @@ try {
   foreach ($p in $procs) { taskkill /T /F /PID $p.Id 2>$null | Out-Null }
   # The heartbeats end by themselves after 60 seconds; they are not killed by pid, which could have been reused.
 }
-$cmAfter = ClaudeMemRows
+$cmAfter = if ($Set -ne 'd0') { ClaudeMemRows } else { 'not read (d0)' }
 Save @{ runs = $runs; hook_spawn_survived = $hookSpawnSurvived; helper_spawn_survived = $helperSpawnSurvived; claude_mem_before = $cmBefore; claude_mem_after = $cmAfter } 'summary.json' | Out-Null
 Write-Host "claude-mem rows before: $cmBefore"
 Write-Host "claude-mem rows after:  $cmAfter"
