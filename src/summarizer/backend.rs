@@ -69,10 +69,6 @@ pub struct Reply {
 
 pub trait Backend: Send + Sync {
     fn call(&self, req: &Request) -> Reply;
-    /// Checked after each call: a setup error that stops runs once that call's own outcome is applied.
-    fn after(&self) -> Option<&'static str> {
-        None
-    }
 }
 
 /// A backend that fails before reaching anything (no process started, no request sent).

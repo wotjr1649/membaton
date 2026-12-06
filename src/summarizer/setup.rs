@@ -1,10 +1,10 @@
-//! `membaton summarizer test` (spec section 16): the CLI side in the user's terminal (the Codex or Claude login
-//! link and `summarizer.codex_path` or `summarizer.claude_path` from `PATH`, then the daemon) and the daemon's `/admin/summarizer/test`, which
-//! sends the fixed sample as a run would, past the daily cap and while runs are stopped.
+//! `membaton summarizer test` (spec section 16): the CLI side in the user's terminal (the Codex login link and
+//! `summarizer.codex_path` or `summarizer.claude_path` from `PATH`, then the daemon; no Claude link, U38) and the
+//! daemon's `/admin/summarizer/test`, which sends the fixed sample as a run would, past the daily cap and while runs are stopped.
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{INSTRUCTIONS, SAMPLE, backend_for, claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
+use super::{INSTRUCTIONS, SAMPLE, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
@@ -51,23 +51,12 @@ fn describe(login: &Login, cause: Option<&str>) -> String {
     }
 }
 
-/// The test output's line about the Claude login link.
-fn describe_claude(target: Option<&Path>, cause: Option<&str>) -> String {
-    match (target, cause) {
-        (Some(t), _) => format!("Claude login: MemBaton's Claude folder links to {}.", t.display()),
-        (None, Some(c)) if c == codex::NO_PRIVILEGE => format!(
-            "Claude login: no link ({c}; Windows allows it only from an elevated terminal or with Developer Mode on). Set CLAUDE_CODE_OAUTH_TOKEN in .env, or rerun `membaton summarizer test` from such a terminal."
-        ),
-        (None, c) => format!("Claude login: no link ({}). Set CLAUDE_CODE_OAUTH_TOKEN in .env, or log in to Claude Code and rerun `membaton summarizer test`.", c.unwrap_or("none")),
-    }
-}
-
 /// `membaton summarizer test` (0002 section 5): each listed backend in list order, or only `only`, listed or not.
-/// `main` passes the elevation check, the user's Codex home (its `CODEX_HOME`, otherwise `%USERPROFILE%\.codex`), the
-/// user's Claude folder (its `CLAUDE_CONFIG_DIR`, otherwise `%USERPROFILE%\.claude`) and its `PATH`; `exe` starts the
-/// daemon when none answers. Elevated, it only creates the login links and neither starts nor calls the daemon. Ok when
+/// `main` passes the elevation check, the user's Codex home (its `CODEX_HOME`, otherwise `%USERPROFILE%\.codex`) and
+/// its `PATH`; `exe` starts the daemon when none answers. Elevated, it only creates the Codex login link and neither
+/// starts nor calls the daemon; it makes no Claude link and deletes nothing (U38). Ok when
 /// every tested backend succeeded (or, elevated, every link was made); the text is the same either way.
-pub fn cli_test(home: &Home, exe: &Path, elevated: bool, only: Option<&str>, user_codex_home: &Path, user_claude: &Path, path_var: Option<&OsStr>) -> Result<String, String> {
+pub fn cli_test(home: &Home, exe: &Path, elevated: bool, only: Option<&str>, user_codex_home: &Path, path_var: Option<&OsStr>) -> Result<String, String> {
     let s = settings::load(&home.dir, &|_| None).settings.summarizer;
     let tested: Vec<String> = match (only, &s.backends) {
         (Some(b), _) if settings::BACKENDS.contains(&b) => vec![b.to_string()],
@@ -83,7 +72,7 @@ pub fn cli_test(home: &Home, exe: &Path, elevated: bool, only: Option<&str>, use
     let mut daemon = None;
     for b in &tested {
         out.push(format!("[{b}]"));
-        let ok = test_one(home, exe, elevated, &s, b, user_codex_home, user_claude, path_var, &mut daemon, &mut out);
+        let ok = test_one(home, exe, elevated, &s, b, user_codex_home, path_var, &mut daemon, &mut out);
         all &= ok;
     }
     if elevated {
@@ -103,7 +92,6 @@ fn test_one(
     s: &settings::SummarizerSettings,
     b: &str,
     user_codex_home: &Path,
-    user_claude: &Path,
     path_var: Option<&OsStr>,
     daemon: &mut Option<Result<ensure::Ready, String>>,
     out: &mut Vec<String>,
@@ -135,16 +123,8 @@ fn test_one(
                 out.push(format!("summarizer.codex_path set to {p}"));
             }
         }
-        "claude" => {
-            let (target, cause) = match claude::link_login(&home.dir, user_claude) {
-                Ok(l) => l,
-                Err(e) => return fail(out, e),
-            };
-            out.push(describe_claude(target.as_deref(), cause));
-            if elevated {
-                return target.is_some();
-            }
-            body["claude_cred"] = json!(claude::cred_meta(target.as_deref()));
+        // the token in .env is the only Claude login, so there is no link to make, elevated or not (U38)
+        "claude" if !elevated => {
             if s.claude_path.is_none() {
                 let Some(p) = claude::find_claude(path_var) else {
                     return fail(out, "No claude.exe on PATH; set summarizer.claude_path to claude.exe.".into());
@@ -156,7 +136,7 @@ fn test_one(
                 out.push(format!("summarizer.claude_path set to {p}"));
             }
         }
-        // an API backend has no login link to make
+        // claude and the API backends have no login link to make
         _ if elevated => return true,
         _ => {}
     }
@@ -176,6 +156,9 @@ fn test_one(
         Err(e) => return fail(out, format!("the summarizer test request failed: {e}")),
     };
     let v = r.json();
+    if v["login_deleted"] == true {
+        out.push(claude::LOGIN_DELETED.into());
+    }
     if r.status != 200 || v["ok"] != true {
         let why = v["error"].as_str().map_or_else(|| format!("HTTP {}", r.status), String::from);
         return fail(out, format!("summarizer test failed: {why}"));
@@ -187,12 +170,12 @@ fn test_one(
     true
 }
 
-/// `/admin/summarizer/test`: records the Codex or Claude login the CLI sends (`meta.summary_codex_home`,
-/// `meta.summary_claude_cred`), then sends the fixed sample through the named backend (`backend`, listed or not) as a
+/// `/admin/summarizer/test`: records the Codex login the CLI sends (`meta.summary_codex_home`), then sends the fixed sample through the named backend (`backend`, listed or not) as a
 /// run would, after any run in flight, even past the daily cap, while that backend is stopped or paused and while the
 /// list error holds (which it leaves in place). Its `summary_log` row has outcome `test` when the answer fits the
 /// schema, which lifts that backend's stop and pause; a setup error stops it and a usage limit pauses it as a run's
-/// would. Err: a malformed request.
+/// would. For claude, a `.credentials.json` in MemBaton's Claude folder is deleted before and after the call as in a
+/// run; `login_deleted` says a regular one was. Err: a malformed request.
 pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let v: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(body).map_err(|e| e.to_string())? };
     let b = v["backend"].as_str().filter(|b| settings::BACKENDS.contains(b)).ok_or("backend must be codex, claude, anthropic or openai")?;
@@ -200,19 +183,12 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         None => None,
         Some(h) => Some(Login::from_json(h).ok_or(r#"codex_home must be {"link": <absolute path>} or {"fallback": <absolute path>}"#)?),
     };
-    let cred = match v.get("claude_cred") {
-        None => None,
-        Some(c) => Some(c.as_str().and_then(claude::parse_cred).ok_or(r#"claude_cred must be an absolute path or "none""#)?),
-    };
     let db = |e: rusqlite::Error| format!("database error: {e}");
     let _one = core.summarizer.pass.lock().unwrap_or_else(|e| e.into_inner());
     core.summarizer.reload();
     let s = core.summarizer.settings();
     if let Some(l) = &login {
         meta_put(&core.conn(), "summary_codex_home", &l.meta()).map_err(db)?;
-    }
-    if let Some(c) = &cred {
-        meta_put(&core.conn(), "summary_claude_cred", &claude::cred_meta(c.as_deref())).map_err(db)?;
     }
     let Some(bk) = backend_for(core, &s, b) else { return Ok(json!({"ok": false, "error": "no such backend"})) };
     let keys = backend::read_env(&core.summarizer.home);
@@ -226,9 +202,17 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
         keys: &keys,
     };
+    // claude: no `.credentials.json` in MemBaton's Claude folder before and after the call (U38)
+    let clear = || if b == "claude" { clear_claude(core, "-") } else { Ok(false) };
+    let before = clear();
     let t = Instant::now();
-    let r = bk.call(&req);
+    let r = match before {
+        Err(c) => backend::Reply { result: Err(Failure::Setup(c)), reached: false },
+        Ok(_) => bk.call(&req),
+    };
     let latency = r.reached.then(|| t.elapsed().as_millis() as i64);
+    let after = if before.is_ok() { clear() } else { Ok(false) };
+    let login_deleted = before == Ok(true) || after == Ok(true);
     let a = r.result.as_ref().ok();
     let judged = judge(&r);
     // spec: the fixed sample with an input fault or an unusable answer is a setup error for a run's sample; the test
@@ -257,8 +241,8 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
             }
             _ => {}
         }
-        // e.g. the claude login link replaced during the call: the test's outcome stands, then that backend stops
-        if let Some(c) = bk.after() {
+        // a .credentials.json that cannot be deleted after the call: the test's outcome stands, then claude stops
+        if let (None, Err(c)) = (stop, after) {
             set_stop(core, &tx, "-", b, c, w).map_err(db)?;
         }
         tx.execute(
@@ -274,6 +258,6 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     Ok(json!({
         "ok": outcome == "test", "backend": b, "outcome": outcome, "error": stop.map(String::from).or(error),
         "answer": a.map(|a| a.text.as_str()), "in_tokens": a.and_then(|a| a.in_tokens), "out_tokens": a.and_then(|a| a.out_tokens),
-        "latency_ms": latency
+        "latency_ms": latency, "login_deleted": login_deleted
     }))
 }

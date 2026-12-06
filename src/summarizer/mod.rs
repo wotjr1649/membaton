@@ -274,6 +274,28 @@ fn log(core: &Core, host: &str, cause: &str) {
     hooklog::append(&core.summarizer.home, host, "summarizer", cause);
 }
 
+/// Set when a regular `.credentials.json` was deleted from MemBaton's Claude folder; each host's next session start
+/// then shows `claude::LOGIN_DELETED` once (`summary_notice_login_<host>`).
+const LOGIN_MARK: &str = "summary_claude_login_deleted";
+
+/// MemBaton's Claude folder holds no `.credentials.json` (0002 section 9, U38): called at start and before and after
+/// each claude call. Ok(true): a regular file was deleted, which is logged and marked for the notice. Err: the
+/// setup error `claude::CANNOT_DELETE`.
+fn clear_claude(core: &Core, host: &str) -> Result<bool, &'static str> {
+    if !claude::delete_cred(&core.summarizer.home)? {
+        return Ok(false);
+    }
+    log(core, host, "deleted a separate Claude login (a regular .credentials.json) in MemBaton's Claude folder");
+    let conn = core.conn();
+    if let Err(e) = conn
+        .execute("DELETE FROM meta WHERE k LIKE 'summary_notice_login_%'", [])
+        .and_then(|_| meta_put(&conn, LOGIN_MARK, &policy::wall_ms().to_string()))
+    {
+        log(core, host, &format!("cannot mark the deleted Claude login: database error: {e}"));
+    }
+    Ok(true)
+}
+
 // ---- hooks (section 16 "Session state") ----
 
 /// A transcript path is used only when it is absolute and names a regular file.
@@ -478,6 +500,11 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
         out.push(format!("MemBaton's summarizer sent transcript excerpts to {to} through {c}, because the {from} backends listed before it were stopped or paused."));
         meta_put(&tx, &key("vendor"), &since)?;
     }
+    // once per host after each deletion of a separate Claude login: `clear_claude` clears these marks
+    if db::meta_get(&tx, LOGIN_MARK)?.is_some() && db::meta_get(&tx, &key("login"))?.is_none() {
+        out.push(claude::LOGIN_DELETED.to_string());
+        meta_put(&tx, &key("login"), &w.to_string())?;
+    }
     tx.commit()?;
     Ok((!out.is_empty()).then(|| out.join(" ")))
 }
@@ -501,11 +528,16 @@ pub fn spawn(core: Arc<Core>) {
     });
 }
 
-/// At daemon start, before any hook is served: the 0001 stop, pause and notice keys are deleted, not converted
-/// (U37). A stop or pause they held is dropped; the checks before each call find it again.
+/// At daemon start, before any hook is served: a `.credentials.json` in MemBaton's Claude folder is deleted (a failure
+/// is logged and retried at the next start or call), and the 0001 stop, pause and notice keys and the dropped Claude
+/// link record are deleted, not converted (U37, U38). A stop or pause they held is dropped; the checks
+/// before each call find it again.
 pub fn at_start(core: &Core) -> rusqlite::Result<()> {
+    if let Err(c) = clear_claude(core, "-") {
+        log(core, "-", &format!("{c}; retried at the next start or claude call"));
+    }
     core.conn().execute(
-        "DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms', 'summary_limit_until', 'summary_limit_backend',
+        "DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms', 'summary_limit_until', 'summary_limit_backend', 'summary_claude_cred',
            'summary_notice_setup_error_claude', 'summary_notice_setup_error_codex', 'summary_notice_limit_claude', 'summary_notice_limit_codex')
            OR (k IN ('summary_notice_none_claude', 'summary_notice_none_codex') AND v NOT LIKE '0002 %')",
         [],
@@ -857,7 +889,15 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         }
         called = true;
         let Some(backend) = backend_for(core, s, b) else { continue };
+        // claude: a `.credentials.json` that cannot be deleted after a call stops it once that call's outcome is applied
+        let after = std::cell::Cell::new(None);
         let call = |input: &str| {
+            // claude: no `.credentials.json` in MemBaton's Claude folder before and after each call (U38)
+            if b == "claude"
+                && let Err(c) = clear_claude(core, p.host.as_str())
+            {
+                return (Reply { result: Err(Failure::Setup(c)), reached: false }, None);
+            }
             let req = Request {
                 instructions: INSTRUCTIONS,
                 input,
@@ -870,6 +910,11 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             let t = Instant::now();
             let r = backend.call(&req);
             let latency = r.reached.then(|| t.elapsed().as_millis() as i64);
+            if b == "claude"
+                && let Err(c) = clear_claude(core, p.host.as_str())
+            {
+                after.set(Some(c));
+            }
             (r, latency)
         };
         let (reply, latency) = call(&input);
@@ -908,8 +953,8 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         };
         // a setup error or a usage limit of this backend: the same run calls the next available one
         let mut next = fin.stop.is_some() || fin.limit.is_some();
-        // e.g. the claude login link replaced during the call: the run's outcome stands, then that backend stops
-        let after = backend.after();
+        // the run's outcome stands, then that backend stops (unless the outcome already stopped it)
+        let after = after.get().filter(|_| fin.stop.is_none());
         let rows = fin.rows.clone();
         let r = match finish(core, s, b, p, fin, now()) {
             // a call that reached the backend still counts toward the cap and backs off, so a repeating

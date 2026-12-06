@@ -1,7 +1,8 @@
 //! `membaton summarizer detect` (0002 section 6): what each backend needs, whether it is ready, and a suggested
 //! `summarizer.backends`. It changes nothing: it writes no file, setting, `meta` row or link, starts no process,
-//! makes no network connection and needs no daemon. In the user's Claude and Codex homes it only asks whether a
-//! file exists, without opening it; from MemBaton's home it reads `settings.json` and the key names in `.env`.
+//! makes no network connection and needs no daemon. In the user's Codex home it only asks whether a file exists,
+//! without opening it; the user's Claude folder plays no part (U38). From MemBaton's home it reads `settings.json`
+//! and the key names in `.env`.
 
 use super::{backend, claude, codex};
 use crate::settings;
@@ -41,7 +42,7 @@ fn exe_line(setting: Option<&str>, found: Option<PathBuf>, key: &str) -> (bool, 
 }
 
 /// The report. `can_link`: this terminal is elevated or Developer Mode is on.
-pub fn report(home: &Path, user_codex_home: &Path, user_claude: &Path, path_var: Option<&OsStr>, can_link: bool) -> String {
+pub fn report(home: &Path, user_codex_home: &Path, path_var: Option<&OsStr>, can_link: bool) -> String {
     let s = settings::load(home, &|_| None).settings.summarizer;
     let keys = backend::read_env(home);
     let has = |name: &str| keys.get(name).is_some();
@@ -67,14 +68,14 @@ pub fn report(home: &Path, user_codex_home: &Path, user_claude: &Path, path_var:
     out.push("claude:".to_string());
     let (exe, line) = exe_line(s.claude_path.as_deref(), claude::find_claude(path_var), "summarizer.claude_path");
     out.push(line);
+    // the token is the only Claude login (U38)
     let token = has("CLAUDE_CODE_OAUTH_TOKEN");
-    out.push(format!("  .env names CLAUDE_CODE_OAUTH_TOKEN: {}", yes(token)));
-    let cred = user_claude.join(".credentials.json");
-    let cred_ok = codex::exists_unopened(&cred);
-    out.push(format!("  {} exists: {}", cred.display(), yes(cred_ok)));
-    let link = link_state(&claude::claude_home(home).join(".credentials.json"), &cred);
-    out.push(format!("  MemBaton's .credentials.json link: {link}"));
-    let claude_ready = exe && (token || (cred_ok && (link == "a link to that file" || can_link)));
+    if token {
+        out.push("  .env names CLAUDE_CODE_OAUTH_TOKEN: yes".into());
+    } else {
+        out.push("  .env names CLAUDE_CODE_OAUTH_TOKEN: no; run `claude setup-token` and add CLAUDE_CODE_OAUTH_TOKEN to .env".into());
+    }
+    let claude_ready = exe && token;
     out.push(format!("  ready: {}", yes(claude_ready)));
     if claude_ready {
         ready.push("claude");

@@ -64,15 +64,17 @@ fn user_claude(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
-/// Creating a symbolic link needs elevation or Developer Mode; without either the link cases are skipped.
-fn linked(target: &Option<PathBuf>, cause: Option<&str>) -> bool {
-    match (target, cause) {
-        (Some(_), _) => true,
-        (None, Some(c)) if c == codex::NO_PRIVILEGE => {
+/// A symbolic link at `link` to `target`. Creating one needs elevation or Developer Mode; without either this is
+/// false and the link cases are skipped.
+fn try_link(target: &Path, link: &Path, dir: bool) -> bool {
+    let r = if dir { std::os::windows::fs::symlink_dir(target, link) } else { std::os::windows::fs::symlink_file(target, link) };
+    match r {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => {
             eprintln!("SKIP link creation: this process may not create symbolic links (not elevated, Developer Mode off)");
             false
         }
-        other => panic!("unexpected link result {other:?}"),
+        Err(e) => panic!("cannot create the test link: {e}"),
     }
 }
 
@@ -129,31 +131,18 @@ impl Rig {
         std::fs::read_to_string(self.bin.join("fake_claude.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
-    fn record(&self, v: &str) {
-        self.core.conn().execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_claude_cred', ?1)", [v]).unwrap();
-    }
-
     fn env_file(&self, text: &str) {
         std::fs::write(self.home.join(".env"), text).unwrap();
     }
 
-    /// The link to the user's `.credentials.json` made and recorded as `summarizer test` would; None when links cannot be made here.
-    fn link(&self, user: &Path) -> Option<PathBuf> {
-        let (target, cause) = claude::link_login(&self.home, user).unwrap();
-        self.record(&claude::cred_meta(target.as_deref()));
-        linked(&target, cause).then(|| target.unwrap())
-    }
-
-    /// One call as a run makes it, with the keys of `.env` and the check after it.
-    fn call(&self) -> (Reply, Option<&'static str>) {
+    /// One call of the backend itself, with the keys of `.env` (the scheduler's deletions around it are not made).
+    fn call(&self) -> Reply {
         self.core.summarizer.reload();
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
         let req = Request { instructions: summarizer::INSTRUCTIONS, input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout: Duration::from_secs(30), keys: &keys };
-        let b = claude::prepare(&self.core, &s);
-        let r = b.call(&req);
-        (r, b.after())
+        claude::prepare(&self.core, &s).call(&req)
     }
 
     fn req(&self, ev: &str, sid: &str, tp: &Path) -> HookRequest {
@@ -223,10 +212,10 @@ fn claude_err(status: Value, result: &str, subtype: &str) -> Value {
 fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token_from_env() {
     let rig = Rig::new(json!({}));
     rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok-test-123\nANTHROPIC_API_KEY=sk-ant-other\nOTHER=x\n");
-    let (r, after) = rig.call();
+    let r = rig.call();
     let a = r.result.clone().unwrap();
     assert_eq!(summarizer::parse_answer(&a.text), summarizer::parse_answer(ANSWER));
-    assert_eq!((a.in_tokens, a.out_tokens, r.reached, after), (Some(1766), Some(737), true, None), "cache tokens count as input");
+    assert_eq!((a.in_tokens, a.out_tokens, r.reached), (Some(1766), Some(737), true), "cache tokens count as input");
     let l = &rig.launches()[0];
     let argv: Vec<String> = serde_json::from_value(l["argv"].clone()).unwrap();
     let schema = summarizer::schema().to_string();
@@ -245,98 +234,77 @@ fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token
         n
     };
     assert_eq!(names(l), ["APPDATA", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "USERPROFILE", "WINDIR"], "no other .env value");
-    // without a token the call runs through the link and passes no token
-    std::fs::remove_file(rig.home.join(".env")).unwrap();
-    if rig.link(&user_claude(&rig.dir.path().join("user"))).is_none() {
-        return;
-    }
-    assert!(rig.call().0.result.is_ok());
-    let l = &rig.launches()[1];
-    assert_eq!((names(l).len(), &l["token"]), (8, &Value::Null));
 }
 
 #[test]
-fn claude_logs_in_by_token_else_link_else_not_at_all_and_checks_the_link_before_the_call() {
+fn claude_without_the_token_is_the_setup_error_and_starts_no_process() {
     let rig = Rig::new(json!({}));
-    let unreached = |cause| (Reply { result: Err(Failure::Setup(cause)), reached: false }, None);
-    assert_eq!(rig.call(), unreached(claude::NO_LOGIN), "no token, no record");
-    rig.record("none");
-    assert_eq!(rig.call(), unreached(claude::NO_LOGIN));
-    assert!(claude::NO_LOGIN.contains("CLAUDE_CODE_OAUTH_TOKEN") && claude::NO_LOGIN.contains("Developer Mode"));
-    // a recorded target whose link is missing or a regular file
-    let user = user_claude(&rig.dir.path().join("user"));
-    let target = user.join(".credentials.json");
-    rig.record(&target.to_string_lossy());
-    assert_eq!(rig.call(), unreached(claude::LINK));
-    let link = claude::claude_home(&rig.home).join(".credentials.json");
-    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-    std::fs::write(&link, "a regular file").unwrap();
-    assert_eq!(rig.call(), unreached(claude::LINK));
-    assert!(rig.launches().is_empty(), "no process before the checks pass");
-    // the token comes first: with it the link is not needed
-    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
-    assert!(rig.call().0.result.is_ok());
-    std::fs::remove_file(rig.home.join(".env")).unwrap();
-    std::fs::remove_file(&link).unwrap();
-    if rig.link(&user).is_none() {
-        return;
-    }
-    assert!(rig.call().0.result.is_ok());
-    // retargeted
-    std::fs::remove_file(&link).unwrap();
-    let elsewhere = rig.dir.path().join("elsewhere.json");
-    std::fs::write(&elsewhere, "x").unwrap();
-    std::os::windows::fs::symlink_file(&elsewhere, &link).unwrap();
-    assert_eq!(rig.call(), unreached(claude::LINK));
-    assert_eq!(rig.launches().len(), 2);
-    assert!(std::fs::read(&target).is_err(), "the target is still unreadable, so nothing read it");
-}
-
-#[test]
-fn a_link_the_run_replaces_keeps_the_runs_outcome_and_then_stops_runs() {
-    let rig = Rig::new(json!({}));
-    let user = user_claude(&rig.dir.path().join("user"));
-    if rig.link(&user).is_none() {
-        return;
-    }
-    rig.script(json!({"replace_link": true}));
+    let no_token = Reply { result: Err(Failure::Setup(claude::NO_TOKEN)), reached: false };
+    assert_eq!(rig.call(), no_token, "no .env");
+    rig.env_file("ANTHROPIC_API_KEY=sk-ant-other\n");
+    assert_eq!(rig.call(), no_token, "another key only");
+    // a .credentials.json in MemBaton's Claude folder is no login either
+    let cred = claude::claude_home(&rig.home).join(".credentials.json");
+    std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+    std::fs::write(&cred, "a login").unwrap();
+    assert_eq!(rig.call(), no_token);
+    assert!(rig.launches().is_empty(), "no process without the token");
+    assert!(claude::NO_TOKEN.contains("CLAUDE_CODE_OAUTH_TOKEN") && claude::NO_TOKEN.contains("claude setup-token"));
+    // through the scheduler: claude stops with that cause, still without a process
     rig.pending("A", rig.t);
-    rig.pending("B", rig.t);
     rig.check(rig.t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["written"], "the run's own outcome stands, then runs stop");
-    assert_eq!(rig.meta("summary_stop_cause_claude").as_deref(), Some(claude::REPLACED));
-    assert!(rig.ses("B").1, "B is still pending");
-    assert!(codex::exists_unopened(&user.join(".credentials.json")) && std::fs::read(user.join(".credentials.json")).is_err(), "the user's file is untouched");
-    // before the next run, the regular file is a link missing or changed
-    rig.script(json!({}));
-    assert_eq!(rig.call().0.result, Err(Failure::Setup(claude::LINK)));
+    assert_eq!(rig.meta("summary_stop_cause_claude").as_deref(), Some(claude::NO_TOKEN));
+    assert_eq!(rig.outcomes(), ["setup_error"]);
+    assert!(rig.launches().is_empty());
+    // with the token it runs
+    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+    assert!(rig.call().result.is_ok());
+}
+
+#[test]
+fn a_credentials_file_around_a_real_claude_call_is_deleted_before_and_after_it_and_the_outcome_stands() {
+    let rig = Rig::new(json!({}));
+    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+    let cred = claude::claude_home(&rig.home).join(".credentials.json");
+    // one left from before is deleted before the call, so the process never sees it; the one the call writes goes after it
+    std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+    std::fs::write(&cred, "an old login").unwrap();
+    rig.script(json!({"write_cred": true}));
+    rig.pending("A", rig.t);
+    rig.check(rig.t + 6 * MIN);
+    assert_eq!(rig.outcomes(), ["written"], "the run's own outcome stands");
+    assert_eq!(rig.launches()[0]["cred_present"], json!(false), "deleted before the call");
+    assert!(std::fs::symlink_metadata(&cred).is_err(), "deleted after the call");
+    assert_eq!(rig.meta("summary_stop_cause_claude"), None);
+    assert!(rig.meta("summary_claude_login_deleted").is_some());
+    assert!(rig.hook_log().contains("deleted a separate Claude login"), "{}", rig.hook_log());
 }
 
 #[test]
 fn claude_results_are_classified_and_only_status_subtype_and_prefix_are_logged() {
-    let c = |v: Value, token: bool| claude::classify(v.to_string().as_bytes(), token).0;
+    let c = |v: Value| claude::classify(v.to_string().as_bytes()).0;
     let setup = |cause| Err(Failure::Setup(cause));
-    assert_eq!(c(claude_err(json!(401), "x", "success"), true), setup(claude::TOKEN_REJECTED));
-    assert_eq!(c(claude_err(json!(403), "x", "success"), false), setup(claude::LINK_REJECTED));
-    assert_eq!(c(claude_err(Value::Null, "Failed to authenticate: OAuth session expired and could not be refreshed", "success"), false), setup(claude::LINK_REJECTED));
-    assert_eq!(c(claude_err(Value::Null, "Not logged in · Please run /login", "success"), true), setup(claude::TOKEN_REJECTED));
-    assert!(claude::TOKEN_REJECTED.contains("CLAUDE_CODE_OAUTH_TOKEN") && claude::LINK_REJECTED.contains("linked login"));
-    assert_eq!(c(claude_err(json!(429), "x", "success"), false), Err(Failure::Limit(None)));
-    assert_eq!(c(claude_err(json!(400), "x", "success"), false), Err(Failure::InputFault));
-    assert_eq!(c(claude_err(Value::Null, "x", "error_max_structured_output_retries"), false), Err(Failure::Unusable));
-    assert!(matches!(c(claude_err(json!(500), "x", "success"), false), Err(Failure::Transient(_))));
-    assert!(matches!(c(claude_err(Value::Null, "usage limit reached", "success"), false), Err(Failure::Transient(_))), "a limit with status null stays transient");
-    assert_eq!(c(json!({"type": "result", "is_error": false}), false), Err(Failure::Unusable), "no structured_output");
+    assert_eq!(c(claude_err(json!(401), "x", "success")), setup(claude::TOKEN_REJECTED));
+    assert_eq!(c(claude_err(json!(403), "x", "success")), setup(claude::TOKEN_REJECTED));
+    assert_eq!(c(claude_err(Value::Null, "Failed to authenticate: OAuth session expired and could not be refreshed", "success")), setup(claude::TOKEN_REJECTED));
+    assert_eq!(c(claude_err(Value::Null, "Not logged in · Please run /login", "success")), setup(claude::TOKEN_REJECTED));
+    assert!(claude::TOKEN_REJECTED.contains("CLAUDE_CODE_OAUTH_TOKEN"));
+    assert_eq!(c(claude_err(json!(429), "x", "success")), Err(Failure::Limit(None)));
+    assert_eq!(c(claude_err(json!(400), "x", "success")), Err(Failure::InputFault));
+    assert_eq!(c(claude_err(Value::Null, "x", "error_max_structured_output_retries")), Err(Failure::Unusable));
+    assert!(matches!(c(claude_err(json!(500), "x", "success")), Err(Failure::Transient(_))));
+    assert!(matches!(c(claude_err(Value::Null, "usage limit reached", "success")), Err(Failure::Transient(_))), "a limit with status null stays transient");
+    assert_eq!(c(json!({"type": "result", "is_error": false})), Err(Failure::Unusable), "no structured_output");
     for out in ["not json", "[1]", "{}{}", ""] {
-        assert!(matches!(claude::classify(out.as_bytes(), false).0, Err(Failure::Transient(_))), "{out:?}");
+        assert!(matches!(claude::classify(out.as_bytes()).0, Err(Failure::Transient(_))), "{out:?}");
     }
-    let (_, note) = claude::classify(claude_err(Value::Null, "Failed to authenticate: CANARY-7731", "success").to_string().as_bytes(), false);
+    let (_, note) = claude::classify(claude_err(Value::Null, "Failed to authenticate: CANARY-7731", "success").to_string().as_bytes());
     assert_eq!(note.as_deref(), Some("claude result is_error: api_error_status null, subtype success, prefix Failed to authenticate"));
     // through the fake: the log names the status, never the result text
     let rig = Rig::new(json!({}));
     rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
     rig.script(json!({"result": claude_err(json!(500), "CANARY-7731 secret detail", "success")}));
-    assert!(matches!(rig.call().0.result, Err(Failure::Transient(_))));
+    assert!(matches!(rig.call().result, Err(Failure::Transient(_))));
     let log = rig.hook_log();
     assert!(log.contains("api_error_status 500, subtype success, prefix none") && !log.contains("CANARY"), "{log}");
 }
@@ -399,11 +367,7 @@ fn claude_failures_through_the_scheduler() {
 }
 
 #[test]
-fn claude_user_folder_and_path_lookup() {
-    let profile = Path::new(r"C:\Users\someone");
-    assert_eq!(claude::user_dir(None, profile), profile.join(".claude"));
-    assert_eq!(claude::user_dir(Some(std::ffi::OsStr::new("")), profile), profile.join(".claude"));
-    assert_eq!(claude::user_dir(Some(std::ffi::OsStr::new(r"D:\cc")), profile), PathBuf::from(r"D:\cc"));
+fn claude_path_lookup() {
     let d = TempDir::new("clpath");
     let (empty, bin) = (d.path().join("empty"), d.path().join("bin"));
     std::fs::create_dir_all(&empty).unwrap();
@@ -411,101 +375,104 @@ fn claude_user_folder_and_path_lookup() {
     let path = std::env::join_paths([&empty, &bin, &PathBuf::from(system32())]).unwrap();
     assert_eq!(claude::find_claude(Some(&path)), Some(exe));
     assert_eq!(claude::find_claude(None), None);
-    assert_eq!((claude::cred_meta(None), claude::parse_cred("none"), claude::parse_cred("relative")), ("none".to_string(), Some(None), None));
 }
 
 #[test]
-fn summarizer_test_makes_keeps_and_replaces_the_claude_link_or_records_none_without_reading_the_target() {
-    let d = TempDir::new("cllink");
+fn delete_cred_removes_a_file_a_file_link_or_a_directory_link_unfollowed_and_refuses_a_real_directory() {
+    let d = TempDir::new("cldel");
     let home = d.path().join("home");
-    let user = user_claude(&d.path().join("user"));
-    let target = user.join(".credentials.json");
-    let link = claude::claude_home(&home).join(".credentials.json");
-    // the user's file missing, or no link privilege: none
-    let nofile = d.path().join("nofile");
-    std::fs::create_dir_all(&nofile).unwrap();
-    assert_eq!(claude::link_login(&home, &nofile).unwrap(), (None, Some(claude::NO_CRED)));
-    let refused = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(1314));
-    assert_eq!(claude::link_with(&home, &user, &refused).unwrap(), (None, Some(codex::NO_PRIVILEGE)));
-    let other = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(5));
-    assert!(claude::link_with(&home, &user, &other).is_err());
-    let (t, cause) = claude::link_login(&home, &user).unwrap();
-    if !linked(&t, cause) {
+    let cred = claude::claude_home(&home).join(".credentials.json");
+    assert_eq!(claude::delete_cred(&home), Ok(false), "no folder");
+    std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+    assert_eq!(claude::delete_cred(&home), Ok(false), "nothing there");
+    std::fs::write(&cred, "a login").unwrap();
+    assert_eq!(claude::delete_cred(&home), Ok(true), "a regular file");
+    assert!(std::fs::symlink_metadata(&cred).is_err());
+    // a file held open without delete sharing cannot be deleted
+    std::fs::write(&cred, "a login").unwrap();
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&cred).unwrap();
+        assert_eq!(claude::delete_cred(&home), Err(claude::CANNOT_DELETE));
+    }
+    assert_eq!(claude::delete_cred(&home), Ok(true));
+    // a real directory of that name is not deleted
+    std::fs::create_dir_all(cred.join("sub")).unwrap();
+    assert_eq!(claude::delete_cred(&home), Err(claude::CANNOT_DELETE));
+    assert!(cred.join("sub").is_dir());
+    std::fs::remove_dir_all(&cred).unwrap();
+    // links go without their target being followed, opened or changed
+    let target = user_claude(&d.path().join("user")).join(".credentials.json");
+    let before = std::fs::symlink_metadata(&target).unwrap().modified().unwrap();
+    if !try_link(&target, &cred, false) {
         return;
     }
-    assert_eq!(t.as_deref(), Some(target.as_path()));
-    assert!(codex::is_link_to(&link, &target));
-    let never = |_: &Path, _: &Path| -> std::io::Result<()> { panic!("a same-target link was recreated") };
-    assert_eq!(claude::link_with(&home, &user, &never).unwrap(), (Some(target.clone()), None));
-    // a regular file the test user cannot read, another link, a folder: replaced unread
-    std::fs::remove_file(&link).unwrap();
-    std::fs::write(&link, "old").unwrap();
-    deny_read(&link);
-    assert_eq!(claude::link_login(&home, &user).unwrap().0.as_deref(), Some(target.as_path()));
-    let elsewhere = d.path().join("elsewhere.json");
-    std::fs::write(&elsewhere, "x").unwrap();
-    std::fs::remove_file(&link).unwrap();
-    std::os::windows::fs::symlink_file(&elsewhere, &link).unwrap();
-    assert_eq!(claude::link_login(&home, &user).unwrap().0.as_deref(), Some(target.as_path()));
-    std::fs::remove_file(&link).unwrap();
-    std::fs::create_dir_all(link.join("sub")).unwrap();
-    assert_eq!(claude::link_login(&home, &user).unwrap().0.as_deref(), Some(target.as_path()));
-    assert!(codex::is_link_to(&link, &target));
-    assert!(std::fs::read(&target).is_err(), "the target is still unreadable, so nothing read it");
+    assert_eq!(claude::delete_cred(&home), Ok(false), "a link is not a login saved there");
+    assert!(std::fs::symlink_metadata(&cred).is_err());
+    let target_dir = d.path().join("target-dir");
+    std::fs::create_dir_all(target_dir.join("inner")).unwrap();
+    assert!(try_link(&target_dir, &cred, true));
+    assert_eq!(claude::delete_cred(&home), Ok(false));
+    assert!(std::fs::symlink_metadata(&cred).is_err() && target_dir.join("inner").is_dir(), "only the link went");
+    assert!(codex::exists_unopened(&target) && std::fs::read(&target).is_err(), "the target stays, unread");
+    assert_eq!(std::fs::symlink_metadata(&target).unwrap().modified().unwrap(), before);
 }
 
 #[test]
-fn elevated_summarizer_test_for_claude_only_makes_the_link() {
+fn elevated_summarizer_test_for_claude_makes_no_link_and_deletes_nothing() {
     let d = TempDir::new("clelev");
     let home = d.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["claude"]}, "daemon": {"port": 1}}).to_string()).unwrap();
-    let user = user_claude(&d.path().join("user"));
+    let cred = claude::claude_home(&home).join(".credentials.json");
+    std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+    std::fs::write(&cred, "a login").unwrap();
     let bin = d.path().join("bin");
     install_fake(&bin);
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
     let h = Home { dir: home.clone(), test: true };
-    let r = setup::cli_test(&h, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &d.path().join("no-codex"), &user, Some(&path));
+    let r = setup::cli_test(&h, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &d.path().join("no-codex"), Some(&path));
     let out = r.clone().unwrap_or_else(|e| e);
-    assert!(out.contains("Claude login:") && out.contains("from a normal terminal"), "{out}");
-    assert_eq!(r.is_ok(), !out.contains(codex::NO_PRIVILEGE), "exit 0 only when the link was made: {out}");
+    assert!(r.is_ok() && out.contains("[claude]") && out.contains("from a normal terminal"), "{out}");
+    assert_eq!(std::fs::read_to_string(&cred).unwrap(), "a login", "the CLI deletes nothing");
+    assert_eq!(std::fs::read_dir(cred.parent().unwrap()).unwrap().count(), 1, "and makes no link");
     assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
-    assert_eq!(settings::load(&home, &|_| None).settings.summarizer.claude_path, None, "only the link");
+    assert_eq!(settings::load(&home, &|_| None).settings.summarizer.claude_path, None);
+    assert!(!bin.join("fake_claude.log").exists(), "claude was not run");
 }
 
 #[test]
-fn summarizer_test_for_claude_fills_claude_path_links_and_runs_one_sample_through_the_daemon() {
+fn summarizer_test_for_claude_fills_claude_path_runs_one_sample_and_reports_a_deleted_login() {
     let t = TempDir::new("clcli");
-    let user = user_claude(&t.path().join("user-claude"));
     let bin = t.path().join("bin");
     let exe = install_fake(&bin);
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
     let env = Env::start_env(json!({"summarizer": {"backends": ["claude"]}}), &[]);
-    // the token, so the run logs in whether or not this process may create the link
     std::fs::write(env.dir.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok-daemon\n").unwrap();
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &t.path().join("no-codex"), &user, Some(&path)).unwrap();
+    let cred = claude::claude_home(&home.dir).join(".credentials.json");
+    std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+    std::fs::write(&cred, "a separate login").unwrap();
+    let test = || setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &t.path().join("no-codex"), Some(&path));
+    let out = test().unwrap();
     assert!(out.contains(&format!("summarizer.claude_path set to {}", exe.display())), "{out}");
-    assert!(out.contains("tokens: 1766 in, 737 out"), "{out}");
+    assert!(out.contains("tokens: 1766 in, 737 out") && out.contains(claude::LOGIN_DELETED), "{out}");
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.claude_path.as_deref(), Some(&*exe.to_string_lossy()));
-    let recorded: String = env.db().query_row("SELECT v FROM meta WHERE k='summary_claude_cred'", [], |r| r.get(0)).unwrap();
-    if out.contains(codex::NO_PRIVILEGE) {
-        eprintln!("SKIP link creation: this process may not create symbolic links");
-        assert_eq!(recorded, "none");
-    } else {
-        assert_eq!(recorded, user.join(".credentials.json").to_string_lossy());
-    }
-    let launches: Vec<Value> = std::fs::read_to_string(bin.join("fake_claude.log")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(launches.len(), 1);
-    assert_eq!((&launches[0]["config_dir"], &launches[0]["token"]), (&json!(claude::claude_home(&home.dir).to_string_lossy()), &json!("tok-daemon")));
-    assert!(std::fs::read(user.join(".credentials.json")).is_err());
-    // the user's file missing: none is recorded, and the token still logs in
-    let empty = t.path().join("empty-claude");
-    std::fs::create_dir_all(&empty).unwrap();
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &t.path().join("no-codex"), &empty, Some(&path)).unwrap();
-    assert!(out.contains(claude::NO_CRED), "{out}");
-    let recorded: String = env.db().query_row("SELECT v FROM meta WHERE k='summary_claude_cred'", [], |r| r.get(0)).unwrap();
-    assert_eq!(recorded, "none");
+    let launches = || -> Vec<Value> { std::fs::read_to_string(bin.join("fake_claude.log")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+    assert_eq!(launches().len(), 1);
+    let l = &launches()[0];
+    assert_eq!((&l["config_dir"], &l["token"], &l["cred_present"]), (&json!(claude::claude_home(&home.dir).to_string_lossy()), &json!("tok-daemon"), &json!(false)));
+    assert!(std::fs::symlink_metadata(&cred).is_err(), "deleted, and no link made");
+    let mark = |db: &rusqlite::Connection| db.query_row("SELECT count(*) FROM meta WHERE k='summary_claude_login_deleted'", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(mark(&env.db()), 1);
+    // nothing to delete: no sentence
+    let out = test().unwrap();
+    assert!(!out.contains(claude::LOGIN_DELETED), "{out}");
+    // a login the call saves is deleted after it, and the test says so
+    std::fs::write(bin.join("fake_claude.json"), json!({"write_cred": true}).to_string()).unwrap();
+    let out = test().unwrap();
+    assert!(out.contains(claude::LOGIN_DELETED) && std::fs::symlink_metadata(&cred).is_err(), "{out}");
+    assert_eq!(launches().len(), 3);
 }
 
 // ---- anthropic and openai ----
@@ -813,7 +780,7 @@ fn summarizer_test_runs_each_listed_backend_in_order_or_only_the_named_one_and_f
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
     let no_claude = t.path().join("no-claude");
     std::fs::create_dir_all(&no_claude).unwrap();
-    let test = |only: Option<&str>| setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, only, &t.path().join("no-codex"), &no_claude, Some(&path));
+    let test = |only: Option<&str>| setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, only, &t.path().join("no-codex"), Some(&path));
     let tested = |db: &rusqlite::Connection| -> Vec<(String, String)> {
         db.prepare("SELECT backend, outcome FROM summary_log ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
     };
@@ -833,7 +800,7 @@ fn summarizer_test_runs_each_listed_backend_in_order_or_only_the_named_one_and_f
     stub.reply(401, json!({"type": "error", "error": {"type": "authentication_error"}}));
     let out = test(None).unwrap_err();
     assert!(out.contains("tokens: 1766 in, 737 out") && out.contains(Api::Anthropic.refused()), "{out}");
-    assert!(setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, Some("ollama"), &no_claude, &no_claude, Some(&path)).is_err());
+    assert!(setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, Some("ollama"), &no_claude, Some(&path)).is_err());
     // the list error: no backend is tested without --backend; with it the test runs and leaves the error in place
     let n = stub.got().len();
     std::fs::write(home.dir.join("settings.json"), json!({"daemon": {"port": env.port}, "summarizer": {"backends": ["anthropic", "anthropic"]}}).to_string()).unwrap();

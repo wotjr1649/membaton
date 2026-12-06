@@ -1,5 +1,6 @@
 # Follow-up real runs after M3s-c2 and M3s-c3, from a normal (not elevated) pwsh with the debug build:
-# 1. link-home (no .env): codex and claude log in through the links an elevated run made; both links must stay links.
+# 1. link-home (no .env): codex logs in through the link an elevated run made; the link must stay a link.
+#    (claude has no link since U38: it logs in only with CLAUDE_CODE_OAUTH_TOKEN, as in 2.)
 # 2. fake-home: claude with a made-up CLAUDE_CODE_OAUTH_TOKEN, to see how the CLI rejects a token.
 # 3. The summarizer-home secret check again, now over MemBaton's Claude folder too (links skipped, never read).
 # Prints results only; no .env value is printed.
@@ -22,8 +23,7 @@ function Show-Log([string]$TestHome) {
 }
 $link = Join-Path $Base 'link-home'
 Test-Run $link 'codex' 47631
-Test-Run $link 'claude' 47631
-foreach ($p in 'state\codex-home\auth.json', 'state\claude-home\.credentials.json') {
+foreach ($p in @('state\codex-home\auth.json')) {
     $i = Get-Item -LiteralPath (Join-Path $link $p) -Force -ErrorAction SilentlyContinue
     Write-Output ("link {0}: {1}" -f $p, $(if (-not $i) { 'missing' } elseif ($i.LinkType) { "$($i.LinkType) -> $($i.Target)" } else { 'REGULAR FILE (replaced)' }))
 }

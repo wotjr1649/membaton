@@ -12,7 +12,7 @@ use membaton::policy::{self, Target, Trust};
 use membaton::scope::{self, Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{self, Backend, Reply, Request};
-use membaton::summarizer::{self, api, transcript};
+use membaton::summarizer::{self, api, claude, transcript};
 use membaton::{git, settings};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -1742,7 +1742,7 @@ fn a_settings_change_during_a_run_ends_it_before_its_next_call() {
 #[test]
 fn at_start_the_0001_keys_are_deleted_and_the_new_ones_kept() {
     let lab = Lab::new(json!({}));
-    let old = ["summary_stop_cause", "summary_stop_ms", "summary_limit_until", "summary_limit_backend", "summary_notice_setup_error_codex", "summary_notice_setup_error_claude", "summary_notice_limit_codex", "summary_notice_limit_claude", "summary_notice_none_codex", "summary_notice_none_claude"];
+    let old = ["summary_claude_cred", "summary_stop_cause", "summary_stop_ms", "summary_limit_until", "summary_limit_backend", "summary_notice_setup_error_codex", "summary_notice_setup_error_claude", "summary_notice_limit_codex", "summary_notice_limit_claude", "summary_notice_none_codex", "summary_notice_none_claude"];
     for k in old {
         lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('{k}', '123')"));
     }
@@ -1828,4 +1828,246 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     assert_eq!(start(Host::Codex, "g", t + 113 * MIN), Some(vendor.to_string()));
     // the stopped claude is no longer listed: its notice is not shown
     assert_eq!(start(Host::Claude, "h", t + 113 * MIN), Some(vendor.to_string()));
+}
+
+// ---- 0002 section 9: no .credentials.json in MemBaton's Claude folder (U38) ----
+
+/// What a test puts at MemBaton's `.credentials.json`: a regular file, a link to an unreadable file, or a directory link.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cred {
+    File,
+    Link,
+    DirLink,
+    /// A real directory, which is never deleted.
+    Dir,
+}
+
+/// The `.credentials.json` path and the link targets: a file the test user may not read, and a directory.
+struct CredSpot {
+    cred: PathBuf,
+    target: PathBuf,
+    target_dir: PathBuf,
+}
+
+impl CredSpot {
+    fn new(lab: &Lab) -> CredSpot {
+        let cred = claude::claude_home(&lab.home()).join(".credentials.json");
+        std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
+        let target = lab.dir.path().join("user-claude").join(".credentials.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "not a login").unwrap();
+        let sid = membaton::port::user_sid().unwrap();
+        let out = std::process::Command::new("icacls").arg(&target).args(["/deny", &format!("*{sid}:(RD)")]).output().unwrap();
+        assert!(out.status.success() && std::fs::read(&target).is_err(), "the target must deny FILE_READ_DATA");
+        let target_dir = lab.dir.path().join("target-dir");
+        std::fs::create_dir_all(target_dir.join("inner")).unwrap();
+        CredSpot { cred, target, target_dir }
+    }
+
+    /// Makes `kind` there; false when this process may not create symbolic links.
+    fn make(&self, kind: Cred) -> bool {
+        let r = match kind {
+            Cred::File => std::fs::write(&self.cred, "a separate login"),
+            Cred::Dir => std::fs::create_dir_all(self.cred.join("sub")),
+            Cred::Link => std::os::windows::fs::symlink_file(&self.target, &self.cred),
+            Cred::DirLink => std::os::windows::fs::symlink_dir(&self.target_dir, &self.cred),
+        };
+        match r {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(1314) => false,
+            Err(e) => panic!("cannot make {kind:?}: {e}"),
+        }
+    }
+
+    fn present(&self) -> bool {
+        std::fs::symlink_metadata(&self.cred).is_ok()
+    }
+
+    /// The link targets are still there, unread and unchanged.
+    fn targets_unchanged(&self, mtime: SystemTime) {
+        assert!(std::fs::read(&self.target).is_err() && std::fs::symlink_metadata(&self.target).unwrap().modified().unwrap() == mtime);
+        assert!(self.target_dir.join("inner").is_dir());
+    }
+}
+
+/// A claude stand-in: records whether `.credentials.json` was there at each call (by `symlink_metadata`, never
+/// opened) and leaves `leave` there during the call; it answers as the fake does.
+struct Probe {
+    spot: CredSpot,
+    seen: Mutex<Vec<bool>>,
+    leave: Mutex<Option<Cred>>,
+    inner: Arc<Fake>,
+}
+
+impl Probe {
+    fn install(lab: &Lab) -> Arc<Probe> {
+        let p = Arc::new(Probe { spot: CredSpot::new(lab), seen: Mutex::default(), leave: Mutex::default(), inner: Fake::new([]) });
+        lab.core.summarizer.set_test_backend("claude", p.clone());
+        p
+    }
+    fn leave(&self, k: Option<Cred>) {
+        *self.leave.lock().unwrap() = k;
+    }
+    fn seen(&self) -> Vec<bool> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Backend for Probe {
+    fn call(&self, req: &Request) -> Reply {
+        self.seen.lock().unwrap().push(self.spot.present());
+        if let Some(k) = *self.leave.lock().unwrap() {
+            assert!(self.spot.make(k));
+        }
+        self.inner.call(req)
+    }
+}
+
+fn hook_log(lab: &Lab) -> String {
+    std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap_or_default()
+}
+
+#[test]
+fn a_credentials_json_link_directory_link_or_file_is_deleted_at_start_and_before_and_after_runs_and_tests() {
+    let lab = Lab::new(json!({"backends": ["claude"]}));
+    let probe = Probe::install(&lab);
+    let spot = &probe.spot;
+    let mtime = std::fs::symlink_metadata(&spot.target).unwrap().modified().unwrap();
+    let mut kinds = vec![Cred::Link, Cred::DirLink, Cred::File];
+    if !spot.make(Cred::Link) {
+        eprintln!("SKIP link creation: this process may not create symbolic links (not elevated, Developer Mode off)");
+        kinds.retain(|k| *k == Cred::File);
+    } else {
+        std::fs::remove_file(&spot.cred).unwrap();
+    }
+    let t = lab.t;
+    let mut w = t;
+    let mut calls = 0;
+    for kind in kinds {
+        // at start
+        assert!(spot.make(kind));
+        summarizer::at_start(&lab.core).unwrap();
+        assert!(!spot.present(), "{kind:?} at start");
+        // before and after a run's call, whose outcome stands
+        assert!(spot.make(kind));
+        probe.leave(Some(kind));
+        work(&lab, &format!("{kind:?}"), w);
+        lab.check(w + 6 * MIN);
+        w += 7 * MIN;
+        calls += 1;
+        assert_eq!(probe.seen().len(), calls);
+        assert_eq!(probe.seen().last(), Some(&false), "{kind:?} before the run's call");
+        assert!(!spot.present(), "{kind:?} after the run's call");
+        assert_eq!((outs(&lab).last().map(String::as_str), lab.meta("summary_stop_cause_claude")), (Some("written"), None), "{kind:?}");
+        // before and after a test call; only a regular file is reported
+        assert!(spot.make(kind));
+        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+        calls += 1;
+        assert_eq!((&v["ok"], &v["login_deleted"]), (&json!(true), &json!(kind == Cred::File)), "{kind:?}");
+        assert_eq!(probe.seen().last(), Some(&false), "{kind:?} before the test call");
+        assert!(!spot.present(), "{kind:?} after the test call");
+        probe.leave(None);
+        if kind != Cred::File {
+            assert_eq!(lab.meta("summary_claude_login_deleted"), None, "a link is no login saved there");
+            spot.targets_unchanged(mtime);
+        }
+    }
+    spot.targets_unchanged(mtime);
+    assert!(hook_log(&lab).contains("deleted a separate Claude login"), "{}", hook_log(&lab));
+    // only claude's calls delete it
+    assert!(spot.make(Cred::File));
+    assert_eq!(summarizer::setup::admin_test(&lab.core, br#"{"backend": "codex"}"#).unwrap()["login_deleted"], json!(false));
+    assert!(spot.present());
+    std::fs::remove_file(&spot.cred).unwrap();
+}
+
+#[test]
+fn a_deleted_regular_credentials_json_is_logged_marked_and_noticed_once_per_host_also_when_deleted_at_start() {
+    let lab = Lab::new(json!({"backends": ["claude"]}));
+    let probe = Probe::install(&lab);
+    let spot = &probe.spot;
+    let t = lab.t;
+    let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
+    let notice = Some(claude::LOGIN_DELETED.to_string());
+    assert!(claude::LOGIN_DELETED.starts_with("MemBaton deleted a separate Claude login in its folder"));
+    assert_eq!(start(Host::Codex, "a", t), None, "nothing deleted yet");
+    // at start
+    assert!(spot.make(Cred::File));
+    summarizer::at_start(&lab.core).unwrap();
+    assert!(lab.meta("summary_claude_login_deleted").is_some() && hook_log(&lab).contains("deleted a separate Claude login"));
+    assert_eq!(start(Host::Codex, "b", t), notice);
+    assert_eq!(start(Host::Codex, "c", t), None, "once per host");
+    assert_eq!(start(Host::Claude, "d", t), notice);
+    assert!(lab.meta("summary_notice_login_codex").is_some() && lab.meta("summary_notice_login_claude").is_some());
+    // one a run's call saved: shown again, once per host
+    probe.leave(Some(Cred::File));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    probe.leave(None);
+    assert!(!spot.present());
+    assert_eq!(start(Host::Codex, "e", t + 7 * MIN), notice);
+    assert_eq!(start(Host::Codex, "f", t + 7 * MIN), None);
+    assert_eq!(start(Host::Claude, "g", t + 7 * MIN), notice);
+    // nothing deleted since: no notice
+    lab.check(t + 8 * MIN);
+    assert_eq!(start(Host::Claude, "h", t + 9 * MIN), None);
+}
+
+#[test]
+fn a_credentials_json_that_cannot_be_deleted_stops_claude_before_a_call_after_one_and_is_retried_after_start() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let probe = Probe::install(&lab);
+    let [a] = own_fakes(&lab, ["anthropic"]);
+    let spot = &probe.spot;
+    let t = lab.t;
+    let unstop = || lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    // at start: a real directory stays and is logged; the start goes on
+    assert!(spot.make(Cred::Dir));
+    summarizer::at_start(&lab.core).unwrap();
+    assert!(spot.cred.join("sub").is_dir());
+    assert!(hook_log(&lab).contains(&format!("{}; retried at the next start or claude call", claude::CANNOT_DELETE)), "{}", hook_log(&lab));
+    // before a run's call: the setup error, no call, and the same run goes on with the next backend
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert!(probe.seen().is_empty(), "claude was not called");
+    assert_eq!(lab.meta("summary_stop_cause_claude").as_deref(), Some(claude::CANNOT_DELETE));
+    assert_eq!(rows(&lab), [row("claude", "haiku", "setup_error", false), row("anthropic", "claude-haiku-5-5", "written", true)]);
+    assert_eq!(a.inputs().len(), 1);
+    // a file whose delete fails: the same for a test call
+    std::fs::remove_dir_all(&spot.cred).unwrap();
+    assert!(spot.make(Cred::File));
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&spot.cred).unwrap();
+        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+        assert_eq!((&v["ok"], &v["error"], &v["outcome"]), (&json!(false), &json!(claude::CANNOT_DELETE), &json!("setup_error")));
+        assert!(probe.seen().is_empty());
+    }
+    std::fs::remove_file(&spot.cred).unwrap();
+    // after a run's call: its outcome is applied, then claude stops
+    unstop();
+    probe.leave(Some(Cred::Dir));
+    work(&lab, "B", t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(probe.seen(), [false]);
+    assert_eq!(rows(&lab).last(), Some(&row("claude", "haiku", "written", true)));
+    assert_eq!(lab.meta("summary_stop_cause_claude").as_deref(), Some(claude::CANNOT_DELETE));
+    assert!(spot.cred.join("sub").is_dir(), "a real directory is not deleted");
+    // after a test call: the test succeeds, then claude stops
+    std::fs::remove_dir_all(&spot.cred).unwrap();
+    unstop();
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(lab.meta("summary_stop_cause_claude").as_deref(), Some(claude::CANNOT_DELETE));
+    // retried: once it can be deleted, start and the next call go on
+    std::fs::remove_dir_all(&spot.cred).unwrap();
+    probe.leave(None);
+    assert!(spot.make(Cred::File));
+    summarizer::at_start(&lab.core).unwrap();
+    assert!(!spot.present());
+    unstop();
+    work(&lab, "C", t + 14 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(rows(&lab).last(), Some(&row("claude", "haiku", "written", true)));
+    assert_eq!(lab.meta("summary_stop_cause_claude"), None);
 }

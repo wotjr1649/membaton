@@ -3,11 +3,12 @@
 //! array with one object per launch (the last repeats). Keys, all optional:
 //! - `result`: the object written to stdout (default: a success whose `structured_output` is a checkpoint);
 //!   `print`: a text written instead;
-//! - `replace_link`: before answering, replace `.credentials.json` in `CLAUDE_CONFIG_DIR` with a regular file (the link
-//!   is deleted, never followed).
+//! - `write_cred`: before answering, write a regular `.credentials.json` in `CLAUDE_CONFIG_DIR`, as Claude saving a
+//!   login there would.
 //!
 //! It records its command line, folder, environment variable names, the values of `CLAUDE_CONFIG_DIR`, `PATH` and the
-//! test's `CLAUDE_CODE_OAUTH_TOKEN`, and its stdin in `fake_claude.log` there. It reads no other file.
+//! test's `CLAUDE_CODE_OAUTH_TOKEN`, whether `.credentials.json` was in `CLAUDE_CONFIG_DIR` at launch (by
+//! `symlink_metadata`, never opened), and its stdin in `fake_claude.log` there. It reads no other file.
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -25,6 +26,7 @@ fn main() {
     };
     let mut stdin = String::new();
     std::io::stdin().read_to_string(&mut stdin).unwrap();
+    let cred = std::path::Path::new(&std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default()).join(".credentials.json");
     let mut names: Vec<String> = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
     names.sort();
     let rec = json!({
@@ -35,13 +37,12 @@ fn main() {
         "config_dir": std::env::var("CLAUDE_CONFIG_DIR").ok(),
         "path": std::env::var("PATH").ok(),
         "token": std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok(),
+        "cred_present": std::fs::symlink_metadata(&cred).is_ok(),
         "stdin": stdin,
     });
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("fake_claude.log")).unwrap();
     writeln!(log, "{rec}").unwrap();
-    if script["replace_link"] == true {
-        let cred = std::path::Path::new(&std::env::var("CLAUDE_CONFIG_DIR").unwrap()).join(".credentials.json");
-        std::fs::remove_file(&cred).unwrap();
+    if script["write_cred"] == true {
         std::fs::write(&cred, "a separate login").unwrap();
     }
     let answer = json!({"skip": false, "goal": "fake goal", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]});

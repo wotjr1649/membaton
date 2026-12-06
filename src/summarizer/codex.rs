@@ -143,7 +143,7 @@ pub fn link_with(home: &Path, user: &Path, create: &dyn Fn(&Path, &Path) -> io::
     })
 }
 
-/// Makes `link` a symbolic link to `target` (the codex `auth.json` and claude `.credentials.json` logins), never
+/// Makes `link` a symbolic link to `target` (the codex `auth.json` login), never
 /// opening the target. A link already there to `target` is kept; anything else at `link` is deleted unread first.
 /// Ok(None): linked; Ok(Some(cause)): not linked, for `missing` (no target) or `NO_PRIVILEGE`; any other
 /// failure is an error.

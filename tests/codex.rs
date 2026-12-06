@@ -552,14 +552,14 @@ fn elevated_summarizer_test_only_creates_the_link() {
     let npm = d.path().join("bin");
     install_fake(&npm);
     let path = std::env::join_paths([&npm, &PathBuf::from(system32())]).unwrap();
-    let r = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &user, &d.path().join("no-claude"), Some(&path));
+    let r = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &user, Some(&path));
     let out = r.clone().unwrap_or_else(|e| e);
     assert!(out.contains("from a normal terminal"), "{out}");
     assert_eq!(r.is_ok(), !out.contains(codex::NO_PRIVILEGE), "exit 0 only when the link was made: {out}");
     // without a link the message says none was made
     let keyring = d.path().join("keyring");
     std::fs::create_dir_all(&keyring).unwrap();
-    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &keyring, &d.path().join("no-claude"), Some(&path)).unwrap_err();
+    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &keyring, Some(&path)).unwrap_err();
     assert!(none.contains(codex::NO_AUTH) && none.contains("created no login link") && none.contains("from a normal terminal"), "{none}");
     assert!(!out.contains("created no login link") || out.contains(codex::NO_PRIVILEGE), "{out}");
     assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
@@ -595,7 +595,7 @@ fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_throug
     let (user, exe, path) = shim_tree(t.path());
     let env = Env::start_env(json!({"summarizer": {"backends": ["codex"]}}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &user, &t.path().join("no-claude"), Some(&path)).unwrap();
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &user, Some(&path)).unwrap();
     assert!(out.contains(&format!("summarizer.codex_path set to {}", exe.display())), "{out}");
     assert!(out.contains("tokens: 321 in, 45 out") && out.contains("\"goal\":\"fake goal\""), "{out}");
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.codex_path.as_deref(), Some(&*exe.to_string_lossy()));
