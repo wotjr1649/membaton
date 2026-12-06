@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path (Join-Path $PSScriptRoot '..\..\target\debug\membaton.exe')).Path
 function Test-Run([string]$TestHome, [string]$Backend, [int]$Port) {
     $env:MEMBATON_TEST_HOME = $TestHome
-    $s = @{ daemon = @{ port = $Port }; summarizer = @{ backend = $Backend } } | ConvertTo-Json -Depth 3
+    $s = @{ daemon = @{ port = $Port }; summarizer = @{ backends = @($Backend) } } | ConvertTo-Json -Depth 3
     [IO.File]::WriteAllText((Join-Path $TestHome 'settings.json'), $s)
     Write-Output "== $Backend in $(Split-Path $TestHome -Leaf)"
     & $exe summarizer test 2>&1 | ForEach-Object { "$_" }

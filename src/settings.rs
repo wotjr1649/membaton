@@ -28,15 +28,33 @@ pub struct Settings {
     pub summarizer: SummarizerSettings,
 }
 
-/// The `summarizer.*` keys of sections 10 and 16.
+/// The four summarizer backends.
+pub const BACKENDS: [&str; 4] = ["codex", "claude", "anthropic", "openai"];
+
+/// A backend's vendor: `codex` and `openai` are OpenAI's, `claude` and `anthropic` Anthropic's.
+pub fn vendor(backend: &str) -> &'static str {
+    if matches!(backend, "codex" | "openai") { "OpenAI" } else { "Anthropic" }
+}
+
+// The reasons of the list error (a fixed set of texts: no value from the file is shown).
+pub const LIST_FILE: &str = "settings.json cannot be read as a JSON object";
+pub const LIST_NOT_NAMES: &str = "`summarizer.backends` is not a list of backend names";
+pub const LIST_UNKNOWN: &str = "`summarizer.backends` names an unknown backend";
+pub const LIST_TWICE: &str = "`summarizer.backends` names a backend twice";
+pub const LIST_VENDORS: &str = "`summarizer.backends` names backends of both vendors; set `summarizer.cross_vendor` to true to allow that";
+
+/// The `summarizer.*` keys of sections 10 and 16 (0002 section 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummarizerSettings {
-    /// `none`, `codex`, `claude`, `anthropic` or `openai`.
-    pub backend: String,
-    /// None: the backend's default (`model()`).
-    pub model: Option<String>,
-    /// `low` or `none`.
-    pub effort: String,
+    /// `summarizer.backends` in order, or the list error's reason: unlike other keys the list does not fall back to
+    /// its default `[]`.
+    pub backends: Result<Vec<String>, &'static str>,
+    pub cross_vendor: bool,
+    /// `summarizer.<backend>.model` in `BACKENDS` order; None: that backend's default (`model()`).
+    pub models: [Option<String>; 4],
+    /// `summarizer.anthropic.effort` and `summarizer.openai.effort`: `low` or `none`.
+    pub anthropic_effort: String,
+    pub openai_effort: String,
     pub idle_minutes: u32,
     /// 0 stops all runs.
     pub daily_calls: u32,
@@ -48,9 +66,11 @@ pub struct SummarizerSettings {
 impl Default for SummarizerSettings {
     fn default() -> Self {
         SummarizerSettings {
-            backend: "none".into(),
-            model: None,
-            effort: "low".into(),
+            backends: Ok(vec![]),
+            cross_vendor: false,
+            models: Default::default(),
+            anthropic_effort: "low".into(),
+            openai_effort: "low".into(),
             idle_minutes: 5,
             daily_calls: 200,
             timeout_seconds: 120,
@@ -61,9 +81,9 @@ impl Default for SummarizerSettings {
 }
 
 impl SummarizerSettings {
-    /// `summarizer.model`, else the backend's default.
-    pub fn model(&self) -> &str {
-        match (self.model.as_deref(), self.backend.as_str()) {
+    /// `summarizer.<backend>.model`, else the backend's default.
+    pub fn model(&self, backend: &str) -> &str {
+        match (BACKENDS.iter().position(|b| *b == backend).and_then(|i| self.models[i].as_deref()), backend) {
             (Some(m), _) => m,
             (None, "codex" | "openai") => "gpt-6-luna",
             (None, "claude") => "haiku",
@@ -71,6 +91,32 @@ impl SummarizerSettings {
             (None, _) => "",
         }
     }
+
+    /// The API backends' `summarizer.<backend>.effort`; the plan backends always run at `low` (neither CLI offers less).
+    pub fn effort(&self, backend: &str) -> &str {
+        match backend {
+            "anthropic" => &self.anthropic_effort,
+            "openai" => &self.openai_effort,
+            _ => "low",
+        }
+    }
+
+    /// The valid list; empty while the list error holds.
+    pub fn list(&self) -> &[String] {
+        self.backends.as_deref().unwrap_or_default()
+    }
+}
+
+/// An array of distinct backend names (the vendor rule needs `summarizer.cross_vendor` and is applied by `load`).
+fn backend_list(v: &Value) -> Result<Vec<String>, &'static str> {
+    let names: Vec<String> = v.as_array().and_then(|a| a.iter().map(|x| x.as_str().map(String::from)).collect()).ok_or(LIST_NOT_NAMES)?;
+    if names.iter().any(|n| !BACKENDS.contains(&n.as_str())) {
+        return Err(LIST_UNKNOWN);
+    }
+    if names.iter().enumerate().any(|(i, n)| names[..i].contains(n)) {
+        return Err(LIST_TWICE);
+    }
+    Ok(names)
 }
 
 const fn days(d: u64) -> Duration {
@@ -111,6 +157,8 @@ enum Kind {
     OneOf(&'static [&'static str]),
     /// A path naming an `.exe` (section 16: an npm `.cmd` shim would need `cmd.exe`).
     Exe,
+    /// `summarizer.backends`.
+    Backends,
 }
 
 /// (dotted key, kind, environment variable allowed)
@@ -129,9 +177,14 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("daemon.port", Kind::Port, false),
     ("git.path", Kind::Str, false),
     ("metrics.enabled", Kind::Bool, true),
-    ("summarizer.backend", Kind::OneOf(&["none", "codex", "claude", "anthropic", "openai"]), false),
-    ("summarizer.model", Kind::Str, false),
-    ("summarizer.effort", Kind::OneOf(&["low", "none"]), false),
+    ("summarizer.backends", Kind::Backends, false),
+    ("summarizer.cross_vendor", Kind::Bool, false),
+    ("summarizer.codex.model", Kind::Str, false),
+    ("summarizer.claude.model", Kind::Str, false),
+    ("summarizer.anthropic.model", Kind::Str, false),
+    ("summarizer.openai.model", Kind::Str, false),
+    ("summarizer.anthropic.effort", Kind::OneOf(&["low", "none"]), false),
+    ("summarizer.openai.effort", Kind::OneOf(&["low", "none"]), false),
     ("summarizer.idle_minutes", Kind::Between { min: 1, max: 1440 }, false),
     ("summarizer.daily_calls", Kind::Count { min: 0 }, false),
     ("summarizer.timeout_seconds", Kind::Between { min: 10, max: 600 }, false),
@@ -184,6 +237,7 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
         (Kind::OneOf(set), _) => Err(format!("expected one of {}", set.join(", "))),
         (Kind::Exe, Value::String(s)) if s.len() > 4 && s.to_ascii_lowercase().ends_with(".exe") => Ok(()),
         (Kind::Exe, _) => Err("expected the path of an .exe".into()),
+        (Kind::Backends, v) => backend_list(v).map(|_| ()).map_err(String::from),
     }
 }
 
@@ -192,6 +246,7 @@ fn from_text(kind: Kind, s: &str) -> Value {
     match kind {
         Kind::Duration | Kind::Str | Kind::OneOf(_) | Kind::Exe => Value::String(s.to_string()),
         Kind::Count { .. } | Kind::Port | Kind::Between { .. } => s.parse::<u64>().map_or(Value::Null, Value::from),
+        Kind::Backends => serde_json::from_str(s).unwrap_or(Value::Null),
         Kind::Bool => match s.to_ascii_lowercase().as_str() {
             "true" | "1" => Value::Bool(true),
             "false" | "0" => Value::Bool(false),
@@ -220,9 +275,14 @@ impl Settings {
             "daemon.port" => self.daemon_port = Some(num() as u16),
             "git.path" => self.git_path = v.as_str().map(String::from),
             "metrics.enabled" => self.metrics_enabled = v.as_bool().unwrap_or(true),
-            "summarizer.backend" => self.summarizer.backend = v.as_str().unwrap_or("none").into(),
-            "summarizer.model" => self.summarizer.model = v.as_str().map(String::from),
-            "summarizer.effort" => self.summarizer.effort = v.as_str().unwrap_or("low").into(),
+            "summarizer.backends" => self.summarizer.backends = backend_list(v),
+            "summarizer.cross_vendor" => self.summarizer.cross_vendor = v.as_bool().unwrap_or(false),
+            "summarizer.codex.model" => self.summarizer.models[0] = v.as_str().map(String::from),
+            "summarizer.claude.model" => self.summarizer.models[1] = v.as_str().map(String::from),
+            "summarizer.anthropic.model" => self.summarizer.models[2] = v.as_str().map(String::from),
+            "summarizer.openai.model" => self.summarizer.models[3] = v.as_str().map(String::from),
+            "summarizer.anthropic.effort" => self.summarizer.anthropic_effort = v.as_str().unwrap_or("low").into(),
+            "summarizer.openai.effort" => self.summarizer.openai_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.idle_minutes" => self.summarizer.idle_minutes = num(),
             "summarizer.daily_calls" => self.summarizer.daily_calls = num(),
             "summarizer.timeout_seconds" => self.summarizer.timeout_seconds = num(),
@@ -283,6 +343,8 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                     match spec(&key) {
                         Some((kind, _)) => match check(kind, &v) {
                             Ok(()) => l.settings.apply(&key, &v),
+                            // the list does not behave as its default: the list error holds (reported below)
+                            Err(_) if matches!(kind, Kind::Backends) => l.settings.summarizer.backends = backend_list(&v),
                             Err(e) => l.errors.push(format!("{key}: {e}")),
                         },
                         None if KEYS.iter().any(|k| k.0.starts_with(&format!("{key}."))) => {
@@ -298,6 +360,9 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => l.errors.push(format!("settings.json: unreadable ({e})")),
     }
+    if l.errors.last().is_some_and(|e| e.starts_with("settings.json: ")) {
+        l.settings.summarizer.backends = Err(LIST_FILE);
+    }
     for (key, kind, env_ok) in KEYS {
         if !env_ok {
             continue; // keys marked "No" are read only from the file
@@ -311,11 +376,18 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
             }
         }
     }
-    // section 16: neither plan CLI offers an effort below low, so `none` there is an error and the key its default
+    // a wrong `cross_vendor` behaves as false, so a two-vendor list is then invalid
     let sum = &mut l.settings.summarizer;
-    if sum.effort == "none" && matches!(sum.backend.as_str(), "codex" | "claude") {
-        l.errors.push(format!("summarizer.effort: none is valid only for anthropic and openai, not {}", sum.backend));
-        sum.effort = "low".into();
+    if let Ok(list) = &sum.backends
+        && !sum.cross_vendor
+        && list.iter().any(|b| vendor(b) != vendor(&list[0]))
+    {
+        sum.backends = Err(LIST_VENDORS);
+    }
+    if let Err(reason) = sum.backends
+        && reason != LIST_FILE
+    {
+        l.errors.push(format!("summarizer.backends: {reason}"));
     }
     l
 }

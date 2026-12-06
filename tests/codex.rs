@@ -112,7 +112,7 @@ impl Rig {
         let user = user_home(&dir.path().join("user-codex"));
         let repo = dir.path().join("repo");
         new_repo(&repo);
-        let mut s = json!({"backend": "codex", "codex_path": exe.to_string_lossy(), "timeout_seconds": 30});
+        let mut s = json!({"backends": ["codex"], "codex_path": exe.to_string_lossy(), "timeout_seconds": 30});
         for (k, v) in sum.as_object().unwrap() {
             s[k] = v.clone();
         }
@@ -168,7 +168,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = Keys::default();
-        let req = Request { instructions: summarizer::INSTRUCTIONS, input, schema: &schema, model: s.model(), effort: &s.effort, timeout, keys: &keys };
+        let req = Request { instructions: summarizer::INSTRUCTIONS, input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), timeout, keys: &keys };
         codex::prepare(&self.core, &s).call(&req)
     }
 
@@ -504,7 +504,7 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     let set = |model: &str| {
         let p = rig.home.join("settings.json");
         let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        v["summarizer"]["model"] = json!(model);
+        v["summarizer"]["codex"]["model"] = json!(model);
         std::fs::write(&p, v.to_string()).unwrap();
         set_mtime(&p, SystemTime::now() + Duration::from_secs(if model == "other-model" { 120 } else { 180 }));
     };
@@ -512,6 +512,7 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     set("other-model");
     rig.call(Duration::from_secs(30));
     assert!(rewritten(), "the model changed");
+    assert!(rig.meta("summary_catalog_src").is_some_and(|s| s.contains("|other-model|")), "summarizer.codex.model is the catalog's model");
     set("no-such-model");
     rig.setup_error(codex::NO_MODEL, false);
 }
@@ -529,13 +530,13 @@ fn a_file_change_item_is_an_input_fault_settled_by_the_sample() {
     let (offset, pending): (i64, Option<i64>) =
         rig.core.conn().query_row("SELECT summary_offset, pending_ms FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!((offset, pending), (std::fs::metadata(&tp).unwrap().len() as i64, None));
-    assert_eq!(rig.meta("summary_stop_cause"), None);
+    assert_eq!(rig.meta("summary_stop_cause_codex"), None);
     // the sample gets the same item: a setup error that stops runs
     rig.script(change);
     rig.pending("B", rig.t + 7 * MIN);
     summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
     assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
-    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
 }
 
 // ---- membaton summarizer test ----
@@ -546,17 +547,19 @@ fn elevated_summarizer_test_only_creates_the_link() {
     let d = TempDir::new("elev");
     let home = d.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backend": "codex"}, "daemon": {"port": 1}}).to_string()).unwrap();
+    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["codex"]}, "daemon": {"port": 1}}).to_string()).unwrap();
     let user = user_home(&d.path().join("user"));
     let npm = d.path().join("bin");
     install_fake(&npm);
     let path = std::env::join_paths([&npm, &PathBuf::from(system32())]).unwrap();
-    let out = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &user, &d.path().join("no-claude"), Some(&path)).unwrap();
+    let r = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &user, &d.path().join("no-claude"), Some(&path));
+    let out = r.clone().unwrap_or_else(|e| e);
     assert!(out.contains("from a normal terminal"), "{out}");
+    assert_eq!(r.is_ok(), !out.contains(codex::NO_PRIVILEGE), "exit 0 only when the link was made: {out}");
     // without a link the message says none was made
     let keyring = d.path().join("keyring");
     std::fs::create_dir_all(&keyring).unwrap();
-    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &keyring, &d.path().join("no-claude"), Some(&path)).unwrap();
+    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &keyring, &d.path().join("no-claude"), Some(&path)).unwrap_err();
     assert!(none.contains(codex::NO_AUTH) && none.contains("created no login link") && none.contains("from a normal terminal"), "{none}");
     assert!(!out.contains("created no login link") || out.contains(codex::NO_PRIVILEGE), "{out}");
     assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
@@ -590,9 +593,9 @@ fn fake_log(exe: &Path) -> Vec<Value> {
 fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_through_the_daemon() {
     let t = TempDir::new("cli");
     let (user, exe, path) = shim_tree(t.path());
-    let env = Env::start_env(json!({"summarizer": {"backend": "codex"}}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
+    let env = Env::start_env(json!({"summarizer": {"backends": ["codex"]}}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, &user, &t.path().join("no-claude"), Some(&path)).unwrap();
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &user, &t.path().join("no-claude"), Some(&path)).unwrap();
     assert!(out.contains(&format!("summarizer.codex_path set to {}", exe.display())), "{out}");
     assert!(out.contains("tokens: 321 in, 45 out") && out.contains("\"goal\":\"fake goal\""), "{out}");
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.codex_path.as_deref(), Some(&*exe.to_string_lossy()));
@@ -621,15 +624,15 @@ fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_throug
 fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_setup_errors() {
     let t = TempDir::new("adm");
     let (user, exe, path) = shim_tree(t.path());
-    let sum = json!({"backend": "codex", "codex_path": exe.to_string_lossy(), "daily_calls": 1});
+    let sum = json!({"backends": ["codex"], "codex_path": exe.to_string_lossy(), "daily_calls": 1});
     let env = Env::start_env(json!({"summarizer": sum}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let (login, cause) = codex::link_login(env.dir.path(), &user).unwrap();
-    let body = json!({"codex_home": login.to_json()}).to_string();
+    let body = json!({"backend": "codex", "codex_home": login.to_json()}).to_string();
     // the cap reached and runs stopped (a stop later than any settings change)
     let now = policy::wall_ms();
     let db = env.db();
     db.execute("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES (?1, 'written', 5)", [now]).unwrap();
-    db.execute_batch(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause', 'backend not built'), ('summary_stop_ms', '{}')", now + 3_600_000)).unwrap();
+    db.execute_batch(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'backend not built'), ('summary_stop_ms_codex', '{}')", now + 3_600_000)).unwrap();
     let auth = format!("Bearer {TOKEN}");
     let post = |b: &str| env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b.as_bytes());
     let r = post(&body);
@@ -648,13 +651,13 @@ fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_s
     std::fs::write(exe.with_file_name("fake_codex.json"), json!({"store": "keyring"}).to_string()).unwrap();
     let v = post(&body).json();
     assert_eq!((&v["ok"], &v["outcome"], &v["error"]), (&json!(false), &json!("setup_error"), &json!(codex::STORE)), "{v}");
-    let cause: String = db.query_row("SELECT v FROM meta WHERE k='summary_stop_cause'", [], |r| r.get(0)).unwrap();
+    let cause: String = db.query_row("SELECT v FROM meta WHERE k='summary_stop_cause_codex'", [], |r| r.get(0)).unwrap();
     assert_eq!(cause, codex::STORE);
     let rows: Vec<(String, bool)> =
         db.prepare("SELECT outcome, latency_ms IS NOT NULL FROM summary_log ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
     assert_eq!(rows, [("written".to_string(), true), ("test".to_string(), true), ("setup_error".to_string(), true)]);
     // malformed requests, and the master token only
-    assert_eq!(post(r#"{"codex_home": {"link": "relative\\auth.json"}}"#).status, 400);
+    assert_eq!(post(r#"{"backend": "codex", "codex_home": {"link": "relative\\auth.json"}}"#).status, 400);
     assert_eq!(post("not json").status, 400);
     let derived = format!("Bearer {}", membaton::auth::derive(TOKEN, membaton::auth::now_ms() + 60_000));
     assert_eq!(env.raw("POST", "/admin/summarizer/test", &[("Authorization", &derived)], body.as_bytes()).status, 401);
@@ -707,7 +710,7 @@ fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
     let t = rig.t;
-    let until = || rig.meta("summary_limit_until").map(|v| v.parse::<i64>().unwrap());
+    let until = || rig.meta("summary_limit_until_codex").map(|v| v.parse::<i64>().unwrap());
     let unpause = || rig.core.conn().execute("DELETE FROM meta WHERE k LIKE 'summary_limit_%'", []).unwrap();
     let fails = || -> (i64, bool) { rig.core.conn().query_row("SELECT fails, pending_ms IS NOT NULL FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
     rig.pending("A", t);
@@ -716,7 +719,7 @@ fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting
     rig.script(failed_turn(json!("usageLimitExceeded"), &[json!({"primary": window(100.0, at(t))})]));
     summarizer::check(&rig.core, &|| t + 6 * MIN);
     assert_eq!(rig.outcomes(), ["limited"]);
-    assert_eq!((until(), rig.meta("summary_limit_backend").as_deref()), (Some(at(t) * 1000), Some("codex")));
+    assert_eq!(until(), Some(at(t) * 1000), "the pause is codex's");
     assert_eq!(fails(), (0, true));
     // 60 minutes after the call: a millisecond-sized value (more than 8 days ahead), a past value
     for (n, resets_at) in [(1, t + 3 * 3_600_000), (2, t / 1000 - 600)] {
@@ -730,14 +733,14 @@ fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting
     // `summarizer test` runs during the pause; one that meets the limit prints it and sets the pause
     unpause();
     rig.script(failed_turn(json!("usageLimitExceeded"), &[]));
-    let v = setup::admin_test(&rig.core, b"{}").unwrap();
+    let v = setup::admin_test(&rig.core, br#"{"backend": "codex"}"#).unwrap();
     assert_eq!((&v["ok"], &v["outcome"]), (&json!(false), &json!("limited")), "{v}");
-    assert!(v["error"].as_str().unwrap().starts_with("the codex usage limit was reached; summaries wait until "), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("the codex usage limit was reached; codex is used again after "), "{v}");
     assert!(until().is_some_and(|u| u > policy::wall_ms() + 59 * MIN));
     // a successful test lifts it
     rig.script(json!({}));
-    assert_eq!(setup::admin_test(&rig.core, b"{}").unwrap()["ok"], json!(true));
-    assert_eq!((until(), rig.meta("summary_limit_backend")), (None, None));
+    assert_eq!(setup::admin_test(&rig.core, br#"{"backend": "codex"}"#).unwrap()["ok"], json!(true));
+    assert_eq!(until(), None);
 }
 
 #[test]
@@ -754,5 +757,5 @@ fn a_codex_answer_that_does_not_fit_the_schema_takes_the_input_fault_path() {
     rig.pending("B", rig.t + 7 * MIN);
     summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
     assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
-    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_UNUSABLE));
+    assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(backend::SAMPLE_UNUSABLE));
 }

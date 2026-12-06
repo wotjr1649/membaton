@@ -194,7 +194,7 @@ fn with_proxy(home: &Path, host: &str, sid: &str, cwd: &Path, vars: &[(&str, &st
 #[test]
 fn the_proxy_notice_is_shown_once_per_session_with_its_own_marker_and_old_markers_go() {
     // a backend is set, so the no-backend notice (section 16) does not join these messages
-    let env = Env::start_with(json!({"summarizer": {"backend": "anthropic"}}));
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
     let (_t, r) = repo("hc7");
     let home = env.dir.path();
     let proxy = [("HTTP_PROXY", "http://127.0.0.1:9")];
@@ -250,7 +250,7 @@ fn the_proxy_notice_is_shown_whether_or_not_the_daemon_answers() {
 /// sends; the session row's turn and pending state, then the branch read the daemon stores in the background.
 #[test]
 fn stop_failure_and_interrupt_inputs_close_the_turn_set_pending_and_print_nothing() {
-    let env = Env::start_with(json!({"summarizer": {"backend": "anthropic"}}));
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
     let (t, r) = repo("hc9");
     let home = env.dir.path();
     for (host, sid, event_name) in [("codex", "i1", "Interrupt"), ("claude", "i2", "StopFailure")] {

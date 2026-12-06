@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const NO_CURL: &str = "curl.exe is missing from System32";
-/// The `anthropic-version` header (evidence.md, S1d).
+/// The `anthropic-version` header (0001 evidence, S1d).
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
-/// OpenAI's HTTP 429 `error.code` values of a credit or spend limit (evidence.md, S1e-3).
+/// OpenAI's HTTP 429 `error.code` values of a credit or spend limit (0001 evidence, S1e-3).
 const OPENAI_SPEND_CODES: [&str; 5] =
     ["credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded"];
 
@@ -93,7 +93,7 @@ pub fn curl_args(limit: Duration) -> Vec<String> {
     ["-q", "--silent", "--show-error", "--max-time", &limit.as_secs().to_string(), "--config", "-"].map(String::from).to_vec()
 }
 
-/// The request body (evidence.md, S1d).
+/// The request body (0001 evidence, S1d).
 pub fn body(api: Api, req: &Request) -> Value {
     match api {
         Api::Anthropic => {

@@ -86,7 +86,9 @@ fn a_corrupt_file_stops_prune_and_keys_fall_back_to_defaults() {
     let d = TempDir::new("set");
     put(&d, b"{ not json");
     let l = load(d.path(), &no_env);
-    assert_eq!(l.settings, Settings::default());
+    // 0002 section 1: except `summarizer.backends`, which holds the list error instead of its default
+    let want = Settings { summarizer: SummarizerSettings { backends: Err(LIST_FILE), ..Default::default() }, ..Settings::default() };
+    assert_eq!(l.settings, want);
     assert!(!l.prune_allowed());
     assert!(l.errors[0].contains("invalid JSON"));
 
@@ -168,26 +170,91 @@ fn environment_is_ignored_for_keys_marked_no() {
 }
 
 #[test]
-fn summarizer_keys_defaults_ranges_and_the_effort_rule() {
+fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     let d = TempDir::new("set");
     let s = load(d.path(), &no_env).settings.summarizer;
-    assert_eq!((s.backend.as_str(), s.effort.as_str(), s.idle_minutes, s.daily_calls, s.timeout_seconds), ("none", "low", 5, 200, 120));
-    assert_eq!((s.model(), &s.codex_path, &s.claude_path), ("", &None, &None));
-    for (k, v) in [("summarizer.backend", "ollama"), ("summarizer.effort", "high"), ("summarizer.idle_minutes", "0"), ("summarizer.idle_minutes", "1441"), ("summarizer.timeout_seconds", "9"), ("summarizer.timeout_seconds", "601"), ("summarizer.codex_path", "C:\\x\\codex.cmd")] {
+    assert_eq!((s.backends.clone(), s.cross_vendor, s.idle_minutes, s.daily_calls, s.timeout_seconds), (Ok(vec![]), false, 5, 200, 120));
+    let defaults: Vec<(&str, &str)> = BACKENDS.iter().map(|b| (s.model(b), s.effort(b))).collect();
+    assert_eq!(defaults, [("gpt-6-luna", "low"), ("haiku", "low"), ("claude-haiku-5-5", "low"), ("gpt-6-luna", "low")]);
+    assert_eq!((&s.codex_path, &s.claude_path), (&None, &None));
+    for (k, v) in [
+        ("summarizer.backends", r#"["ollama"]"#),
+        ("summarizer.backends", "codex"),
+        ("summarizer.anthropic.effort", "high"),
+        ("summarizer.idle_minutes", "0"),
+        ("summarizer.idle_minutes", "1441"),
+        ("summarizer.timeout_seconds", "9"),
+        ("summarizer.timeout_seconds", "601"),
+        ("summarizer.codex_path", "C:\\x\\codex.cmd"),
+    ] {
         assert!(set(d.path(), k, v).is_err(), "{k}={v}");
     }
-    for (k, v) in [("summarizer.backend", "claude"), ("summarizer.idle_minutes", "1440"), ("summarizer.daily_calls", "0"), ("summarizer.timeout_seconds", "10"), ("summarizer.claude_path", "C:\\x\\claude.exe")] {
+    for (k, v) in [
+        ("summarizer.backends", r#"["claude"]"#),
+        ("summarizer.idle_minutes", "1440"),
+        ("summarizer.daily_calls", "0"),
+        ("summarizer.timeout_seconds", "10"),
+        ("summarizer.claude_path", "C:\\x\\claude.exe"),
+        ("summarizer.claude.model", "sonnet"),
+    ] {
         set(d.path(), k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
     }
     let s = load(d.path(), &no_env).settings.summarizer;
-    assert_eq!((s.model(), s.idle_minutes, s.daily_calls, s.timeout_seconds), ("haiku", 1440, 0, 10));
-    // effort none is for the API backends only: with a plan backend it is an error and low is used
-    put(&d, br#"{"summarizer": {"backend": "codex", "effort": "none"}}"#);
+    assert_eq!((s.list(), s.model("claude"), s.model("codex")), (&["claude".to_string()][..], "sonnet", "gpt-6-luna"));
+    assert_eq!((s.idle_minutes, s.daily_calls, s.timeout_seconds), (1440, 0, 10));
+    // each backend's own model; effort none only for the API backends, which have the key; the plan backends run at low
+    put(&d, br#"{"summarizer": {"codex": {"model": "m1"}, "openai": {"model": "m4", "effort": "none"}, "anthropic.effort": "none", "codex.effort": "none"}}"#);
     let l = load(d.path(), &no_env);
-    assert_eq!(l.settings.summarizer.effort, "low");
-    assert!(l.errors.iter().any(|e| e.contains("summarizer.effort")), "{:?}", l.errors);
-    put(&d, br#"{"summarizer": {"backend": "openai", "effort": "none"}}"#);
-    let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.summarizer.effort.as_str(), l.settings.summarizer.model()), ("none", "gpt-6-luna"));
+    let s = &l.settings.summarizer;
+    assert_eq!((s.model("codex"), s.model("openai"), s.model("anthropic")), ("m1", "m4", "claude-haiku-5-5"));
+    assert_eq!((s.effort("codex"), s.effort("claude"), s.effort("anthropic"), s.effort("openai")), ("low", "low", "none", "none"));
     assert!(l.errors.is_empty(), "{:?}", l.errors);
+    assert_eq!(l.warnings, ["unknown key summarizer.codex.effort"]);
+}
+
+#[test]
+fn the_removed_summarizer_keys_only_warn() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"summarizer": {"backend": "codex", "model": "x", "effort": "none"}}"#);
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.prune_allowed(), "{:?}", l.errors);
+    assert_eq!(l.warnings, ["unknown key summarizer.backend", "unknown key summarizer.effort", "unknown key summarizer.model"]);
+    assert_eq!(l.settings.summarizer.backends, Ok(vec![]), "no alias: the list stays empty");
+}
+
+#[test]
+fn every_list_error_reason_and_the_vendor_rule() {
+    let d = TempDir::new("set");
+    let list = |bytes: &[u8]| {
+        put(&d, bytes);
+        let l = load(d.path(), &no_env);
+        assert_eq!(l.prune_allowed(), l.settings.summarizer.backends.is_ok(), "the list error stops prune");
+        l.settings.summarizer.backends
+    };
+    // a missing file, or a file without the key: []
+    assert_eq!(load(d.path(), &no_env).settings.summarizer.backends, Ok(vec![]));
+    assert_eq!(list(br#"{"daemon": {"port": 41234}}"#), Ok(vec![]));
+    // the file itself: not JSON, or not an object at the top
+    assert_eq!(list(b"{ broken"), Err(LIST_FILE));
+    assert_eq!(list(br#"["codex"]"#), Err(LIST_FILE));
+    for bad in [&br#"{"summarizer": {"backends": "codex"}}"#[..], br#"{"summarizer": {"backends": [1]}}"#, br#"{"summarizer": {"backends": {"codex": 1}}}"#] {
+        assert_eq!(list(bad), Err(LIST_NOT_NAMES), "{}", String::from_utf8_lossy(bad));
+    }
+    assert_eq!(list(br#"{"summarizer": {"backends": ["codex", "ollama"]}}"#), Err(LIST_UNKNOWN));
+    assert_eq!(list(br#"{"summarizer": {"backends": ["claude", "anthropic", "claude"]}}"#), Err(LIST_TWICE));
+    // one vendor needs no consent; both vendors need cross_vendor true, and a wrong cross_vendor counts as false
+    let one = br#"{"summarizer": {"backends": ["claude", "anthropic"]}}"#;
+    assert_eq!(list(one), Ok(vec!["claude".to_string(), "anthropic".to_string()]));
+    assert_eq!(list(br#"{"summarizer": {"backends": ["codex", "openai"]}}"#), Ok(vec!["codex".to_string(), "openai".to_string()]));
+    assert_eq!(list(br#"{"summarizer": {"backends": ["claude", "codex"]}}"#), Err(LIST_VENDORS));
+    assert_eq!(list(br#"{"summarizer": {"backends": ["claude", "codex"], "cross_vendor": false}}"#), Err(LIST_VENDORS));
+    assert_eq!(list(br#"{"summarizer": {"backends": ["claude", "codex"], "cross_vendor": "yes"}}"#), Err(LIST_VENDORS));
+    assert_eq!(list(br#"{"summarizer": {"backends": ["claude", "codex"], "cross_vendor": true}}"#), Ok(vec!["claude".to_string(), "codex".to_string()]));
+    assert_eq!((vendor("codex"), vendor("openai"), vendor("claude"), vendor("anthropic")), ("OpenAI", "OpenAI", "Anthropic", "Anthropic"));
+    // a later valid value in the file wins over an earlier wrong one, as for any key
+    assert_eq!(list(br#"{"summarizer": {"backends": ["x"]}, "summarizer.backends": ["openai"]}"#), Ok(vec!["openai".to_string()]));
+    // the reasons are fixed texts: no value from the file
+    for r in [LIST_FILE, LIST_NOT_NAMES, LIST_UNKNOWN, LIST_TWICE, LIST_VENDORS] {
+        assert!(!r.contains("ollama") && !r.contains("yes"));
+    }
 }

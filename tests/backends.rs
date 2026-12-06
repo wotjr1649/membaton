@@ -100,7 +100,7 @@ impl Rig {
         let exe = install_fake(&bin);
         let repo = dir.path().join("repo");
         new_repo(&repo);
-        let mut s = json!({"backend": "claude", "claude_path": exe.to_string_lossy(), "timeout_seconds": 30});
+        let mut s = json!({"backends": ["claude"], "claude_path": exe.to_string_lossy(), "timeout_seconds": 30});
         for (k, v) in sum.as_object().unwrap() {
             s[k] = v.clone();
         }
@@ -113,8 +113,8 @@ impl Rig {
     /// An API backend against the local server, as the scheduler's backend.
     fn api(api: Api, stub: &Stub) -> Rig {
         let name = if api == Api::Anthropic { "anthropic" } else { "openai" };
-        let rig = Rig::new(json!({"backend": name}));
-        rig.core.summarizer.set_test_backend(api::with_base(api, &stub.url));
+        let rig = Rig::new(json!({"backends": [name]}));
+        rig.core.summarizer.set_test_backend(name, api::with_base(api, &stub.url));
         rig.env_file("ANTHROPIC_API_KEY=sk-ant-test-key\nOPENAI_API_KEY=sk-test-key\n");
         rig
     }
@@ -150,7 +150,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
-        let req = Request { instructions: summarizer::INSTRUCTIONS, input: "INPUT", schema: &schema, model: s.model(), effort: &s.effort, timeout: Duration::from_secs(30), keys: &keys };
+        let req = Request { instructions: summarizer::INSTRUCTIONS, input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout: Duration::from_secs(30), keys: &keys };
         let b = claude::prepare(&self.core, &s);
         let r = b.call(&req);
         (r, b.after())
@@ -304,7 +304,7 @@ fn a_link_the_run_replaces_keeps_the_runs_outcome_and_then_stops_runs() {
     rig.pending("B", rig.t);
     rig.check(rig.t + 6 * MIN);
     assert_eq!(rig.outcomes(), ["written"], "the run's own outcome stands, then runs stop");
-    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(claude::REPLACED));
+    assert_eq!(rig.meta("summary_stop_cause_claude").as_deref(), Some(claude::REPLACED));
     assert!(rig.ses("B").1, "B is still pending");
     assert!(codex::exists_unopened(&user.join(".credentials.json")) && std::fs::read(user.join(".credentials.json")).is_err(), "the user's file is untouched");
     // before the next run, the regular file is a link missing or changed
@@ -352,7 +352,7 @@ fn claude_failures_through_the_scheduler() {
     let ta = rig.pending("A", t);
     rig.check(t + 6 * MIN);
     assert_eq!(rig.outcomes(), ["limited"]);
-    assert_eq!(rig.meta("summary_limit_until"), Some((t + 66 * MIN).to_string()));
+    assert_eq!(rig.meta("summary_limit_until_claude"), Some((t + 66 * MIN).to_string()));
     assert_eq!(rig.ses("A"), (0, true, 0));
     rig.check(t + 30 * MIN);
     assert_eq!(rig.launches().len(), 1);
@@ -362,7 +362,7 @@ fn claude_failures_through_the_scheduler() {
     rig.check(t + 31 * MIN);
     assert_eq!(rig.outcomes()[1..], ["limited", "sample"]);
     assert_eq!(rig.ses("A"), (0, true, 0));
-    assert_eq!(rig.meta("summary_limit_until"), Some((t + 91 * MIN).to_string()));
+    assert_eq!(rig.meta("summary_limit_until_claude"), Some((t + 91 * MIN).to_string()));
     unpause();
     rig.script(json!({}));
     rig.check(t + 92 * MIN);
@@ -395,7 +395,7 @@ fn claude_failures_through_the_scheduler() {
     rig.script(json!({"result": claude_err(json!(401), "x", "success")}));
     rig.pending("S", t + 180 * MIN);
     rig.check(t + 186 * MIN);
-    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(claude::TOKEN_REJECTED));
+    assert_eq!(rig.meta("summary_stop_cause_claude").as_deref(), Some(claude::TOKEN_REJECTED));
 }
 
 #[test]
@@ -459,14 +459,16 @@ fn elevated_summarizer_test_for_claude_only_makes_the_link() {
     let d = TempDir::new("clelev");
     let home = d.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backend": "claude"}, "daemon": {"port": 1}}).to_string()).unwrap();
+    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["claude"]}, "daemon": {"port": 1}}).to_string()).unwrap();
     let user = user_claude(&d.path().join("user"));
     let bin = d.path().join("bin");
     install_fake(&bin);
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
     let h = Home { dir: home.clone(), test: true };
-    let out = setup::cli_test(&h, Path::new(env!("CARGO_BIN_EXE_membaton")), true, &d.path().join("no-codex"), &user, Some(&path)).unwrap();
+    let r = setup::cli_test(&h, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &d.path().join("no-codex"), &user, Some(&path));
+    let out = r.clone().unwrap_or_else(|e| e);
     assert!(out.contains("Claude login:") && out.contains("from a normal terminal"), "{out}");
+    assert_eq!(r.is_ok(), !out.contains(codex::NO_PRIVILEGE), "exit 0 only when the link was made: {out}");
     assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
     assert_eq!(settings::load(&home, &|_| None).settings.summarizer.claude_path, None, "only the link");
 }
@@ -478,11 +480,11 @@ fn summarizer_test_for_claude_fills_claude_path_links_and_runs_one_sample_throug
     let bin = t.path().join("bin");
     let exe = install_fake(&bin);
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
-    let env = Env::start_env(json!({"summarizer": {"backend": "claude"}}), &[]);
+    let env = Env::start_env(json!({"summarizer": {"backends": ["claude"]}}), &[]);
     // the token, so the run logs in whether or not this process may create the link
     std::fs::write(env.dir.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok-daemon\n").unwrap();
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, &t.path().join("no-codex"), &user, Some(&path)).unwrap();
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &t.path().join("no-codex"), &user, Some(&path)).unwrap();
     assert!(out.contains(&format!("summarizer.claude_path set to {}", exe.display())), "{out}");
     assert!(out.contains("tokens: 1766 in, 737 out"), "{out}");
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.claude_path.as_deref(), Some(&*exe.to_string_lossy()));
@@ -500,7 +502,7 @@ fn summarizer_test_for_claude_fills_claude_path_links_and_runs_one_sample_throug
     // the user's file missing: none is recorded, and the token still logs in
     let empty = t.path().join("empty-claude");
     std::fs::create_dir_all(&empty).unwrap();
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, &t.path().join("no-codex"), &empty, Some(&path)).unwrap();
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &t.path().join("no-codex"), &empty, Some(&path)).unwrap();
     assert!(out.contains(claude::NO_CRED), "{out}");
     let recorded: String = env.db().query_row("SELECT v FROM meta WHERE k='summary_claude_cred'", [], |r| r.get(0)).unwrap();
     assert_eq!(recorded, "none");
@@ -712,7 +714,7 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     assert_eq!(rig.outcomes(), ["rejected", "sample"]);
     assert_eq!(rig.ses("A"), (len(&ta), false, 0));
     assert!(String::from_utf8_lossy(&stub.got()[1].body).contains("Add a unit test for the date parser"), "the second request is the fixed sample");
-    assert_eq!(rig.meta("summary_stop_cause"), None);
+    assert_eq!(rig.meta("summary_stop_cause_anthropic"), None);
     // unusable answers: the input once and the sample at most once
     let mut cut = anthropic_ok(ANSWER);
     cut["stop_reason"] = json!("max_tokens");
@@ -727,7 +729,7 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
         let w = t + (10 + 10 * k as i64) * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!((n() - before, rig.ses(&sid)), (2, (len(&tp), false, 0)), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause"));
+        assert_eq!((n() - before, rig.ses(&sid)), (2, (len(&tp), false, 0)), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause_anthropic"));
     }
     // other 429s and 500 are retried
     for (k, (status, body)) in [(429, json!({"error": {"type": "rate_limit_error"}})), (500, json!({}))].into_iter().enumerate() {
@@ -744,7 +746,7 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     stub.reply(400, json!({}));
     rig.pending("S", t + 80 * MIN);
     rig.check(t + 86 * MIN);
-    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
+    assert_eq!(rig.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
     // openai: incomplete and a refusal item take the input-fault path; a 400 the sample also gets has the plain cause
     let stub = Stub::start();
     let rig = Rig::api(Api::OpenAi, &stub);
@@ -765,18 +767,18 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     stub.reply(400, json!({}));
     rig.pending("S", t + 30 * MIN);
     rig.check(t + 36 * MIN);
-    assert_eq!(rig.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    assert_eq!(rig.meta("summary_stop_cause_openai").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
 }
 
 #[test]
 fn through_the_daemon_the_test_url_is_used_and_the_key_reaches_no_log_or_summary_log() {
     let stub = Stub::start();
     stub.reply(200, anthropic_ok(ANSWER));
-    let env = Env::start_env(json!({"summarizer": {"backend": "anthropic"}}), &[("MEMBATON_TEST_SUMMARIZER_URL", std::ffi::OsStr::new(&stub.url))]);
+    let env = Env::start_env(json!({"summarizer": {"backends": ["anthropic"]}}), &[("MEMBATON_TEST_SUMMARIZER_URL", std::ffi::OsStr::new(&stub.url))]);
     let key = "sk-ant-api03-SECRETKEYVALUE0123456789abcdef";
     std::fs::write(env.dir.path().join(".env"), format!("ANTHROPIC_API_KEY={key}\n")).unwrap();
     let auth = format!("Bearer {}", common::harness::TOKEN);
-    let post = || env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b"{}").json();
+    let post = || env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], br#"{"backend": "anthropic"}"#).json();
     let v = post();
     assert_eq!((&v["ok"], &v["in_tokens"], &v["out_tokens"]), (&json!(true), &json!(896), &json!(319)), "{v}");
     assert!(stub.got()[0].head.contains(&format!("x-api-key: {key}")), "the request carried the key");
@@ -793,4 +795,53 @@ fn through_the_daemon_the_test_url_is_used_and_the_key_reaches_no_log_or_summary
     let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
     assert!(!dump.contains("SECRETKEYVALUE") && !log.contains("SECRETKEYVALUE"), "{dump}\n{log}");
     assert!(!v.to_string().contains("SECRETKEYVALUE"));
+}
+
+
+// ---- 0002: `membaton summarizer test` over the list ----
+
+#[test]
+fn summarizer_test_runs_each_listed_backend_in_order_or_only_the_named_one_and_fails_when_any_fails() {
+    let stub = Stub::start();
+    let t = TempDir::new("cllist");
+    let bin = t.path().join("bin");
+    let exe = install_fake(&bin);
+    let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
+    let sum = json!({"backends": ["claude", "anthropic"], "claude_path": exe.to_string_lossy()});
+    let env = Env::start_env(json!({"summarizer": sum}), &[("MEMBATON_TEST_SUMMARIZER_URL", std::ffi::OsStr::new(&stub.url))]);
+    std::fs::write(env.dir.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\nANTHROPIC_API_KEY=sk-ant-k\nOPENAI_API_KEY=sk-oa-k\n").unwrap();
+    let home = Home { dir: env.dir.path().to_path_buf(), test: true };
+    let no_claude = t.path().join("no-claude");
+    std::fs::create_dir_all(&no_claude).unwrap();
+    let test = |only: Option<&str>| setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, only, &t.path().join("no-codex"), &no_claude, Some(&path));
+    let tested = |db: &rusqlite::Connection| -> Vec<(String, String)> {
+        db.prepare("SELECT backend, outcome FROM summary_log ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    // the list in order, one sample each
+    stub.reply(200, anthropic_ok(ANSWER));
+    let out = test(None).unwrap();
+    let (c, a) = (out.find("[claude]").unwrap(), out.find("[anthropic]").unwrap());
+    assert!(c < a && out.contains("tokens: 1766 in, 737 out") && out.contains("tokens: 896 in, 319 out"), "{out}");
+    let pair = |b: &str, o: &str| (b.to_string(), o.to_string());
+    assert_eq!(tested(&env.db()), [pair("claude", "test"), pair("anthropic", "test")]);
+    // --backend: one backend, listed or not
+    stub.reply(200, openai_ok(ANSWER));
+    let out = test(Some("openai")).unwrap();
+    assert!(out.contains("[openai]") && !out.contains("[claude]"), "{out}");
+    assert_eq!(tested(&env.db())[2..], [pair("openai", "test")]);
+    // one failing backend fails the command (exit 1), after the others ran
+    stub.reply(401, json!({"type": "error", "error": {"type": "authentication_error"}}));
+    let out = test(None).unwrap_err();
+    assert!(out.contains("tokens: 1766 in, 737 out") && out.contains(Api::Anthropic.refused()), "{out}");
+    assert!(setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, Some("ollama"), &no_claude, &no_claude, Some(&path)).is_err());
+    // the list error: no backend is tested without --backend; with it the test runs and leaves the error in place
+    let n = stub.got().len();
+    std::fs::write(home.dir.join("settings.json"), json!({"daemon": {"port": env.port}, "summarizer": {"backends": ["anthropic", "anthropic"]}}).to_string()).unwrap();
+    let out = test(None).unwrap_err();
+    assert!(out.contains(settings::LIST_TWICE), "{out}");
+    assert_eq!(stub.got().len(), n, "no backend was called");
+    stub.reply(200, anthropic_ok(ANSWER));
+    assert!(test(Some("anthropic")).is_ok());
+    assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.backends, Err(settings::LIST_TWICE));
+    assert_eq!(tested(&env.db()).last(), Some(&pair("anthropic", "test")));
 }

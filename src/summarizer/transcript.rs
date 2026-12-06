@@ -1,5 +1,5 @@
 //! Transcript input (spec section 16 "Input"): the window a run reads, the record parsers of both hosts
-//! (evidence.md, S1c), the last turn record, and the item and total limits.
+//! (0001 evidence, S1c), the last turn record, and the item and total limits.
 
 use crate::scope::Host;
 use serde_json::Value;

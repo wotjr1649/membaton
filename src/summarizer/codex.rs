@@ -35,7 +35,7 @@ pub const NO_PRIVILEGE: &str = "this terminal may not create symbolic links";
 
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
-/// The `features.*` keys turned off: claude-mem's list as S1a ran it (evidence.md).
+/// The `features.*` keys turned off: claude-mem's list as S1a ran it (0001 evidence, S1a).
 const FEATURES: [&str; 29] = [
     "apps", "artifact", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "chronicle", "code_mode",
     "code_mode_only", "computer_use", "current_time_reminder", "default_mode_request_user_input", "deferred_executor", "goals",
@@ -187,7 +187,7 @@ pub fn user_dir(var: Option<&OsStr>, default: PathBuf) -> PathBuf {
 }
 
 /// The first `codex.exe` on `PATH`; for a `codex.cmd` npm shim, the package's bundled `codex.exe`
-/// (evidence.md, "Codex npm shim"). Within a folder `.exe` comes before `.cmd`, as in `PATHEXT`.
+/// (0001 evidence, "Codex npm shim"). Within a folder `.exe` comes before `.cmd`, as in `PATHEXT`.
 pub fn find_codex(path_var: Option<&OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path_var?).filter(|d| d.is_absolute()).find_map(|d| {
         let exe = d.join("codex.exe");
@@ -266,9 +266,9 @@ fn prepared(core: &Core, s: &SummarizerSettings) -> Result<Codex, Failure> {
     let cache = source.join("models_cache.json");
     let catalog = mine.join("models.json");
     let t = |p: &Path| super::mtime_ms(p).map_or("-".into(), |m| m.to_string());
-    let src = format!("{}|{}|{}|{}|{}", cache.display(), t(&cache), s.model(), exe.display(), t(&exe));
+    let src = format!("{}|{}|{}|{}|{}", cache.display(), t(&cache), s.model("codex"), exe.display(), t(&exe));
     if crate::db::meta_get(&core.conn(), "summary_catalog_src").map_err(db)?.as_deref() != Some(src.as_str()) || !catalog.is_file() {
-        write_catalog(&cache, s.model(), &catalog)?;
+        write_catalog(&cache, s.model("codex"), &catalog)?;
         super::meta_put(&core.conn(), "summary_catalog_src", &src).map_err(db)?;
     }
     Ok(Codex { exe, env_home, catalog, work: work_dir(home), fallback })

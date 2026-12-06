@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path (Join-Path $PSScriptRoot '..\..\target\debug\membaton.exe')).Path
 $env:MEMBATON_TEST_HOME = $TestHome
 foreach ($b in 'claude', 'anthropic', 'openai') {
-    $s = @{ daemon = @{ port = $Port }; summarizer = @{ backend = $b } } | ConvertTo-Json -Depth 3
+    $s = @{ daemon = @{ port = $Port }; summarizer = @{ backends = @($b) } } | ConvertTo-Json -Depth 3
     [IO.File]::WriteAllText((Join-Path $TestHome 'settings.json'), $s)
     Write-Output "== $b"
     & $exe summarizer test 2>&1 | ForEach-Object { "$_" }

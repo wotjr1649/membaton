@@ -77,7 +77,9 @@ impl Lab {
         let t = policy::wall_ms();
         let core = open(dir.path(), g);
         let fake = Fake::new([]);
-        core.summarizer.set_test_backend(fake.clone());
+        for b in settings::BACKENDS {
+            core.summarizer.set_test_backend(b, fake.clone());
+        }
         Lab { dir, core, fake, repo, t, bump: Mutex::new(0) }
     }
 
@@ -89,7 +91,9 @@ impl Lab {
     fn reopen(&mut self) {
         let g = self.core.scoper.git.clone();
         self.core = open(self.dir.path(), g);
-        self.core.summarizer.set_test_backend(self.fake.clone());
+        for b in settings::BACKENDS {
+            self.core.summarizer.set_test_backend(b, self.fake.clone());
+        }
     }
 
     /// Rewrites the summarizer settings, with a modification time that differs from the last one.
@@ -217,7 +221,7 @@ fn len(p: &Path) -> i64 {
     std::fs::metadata(p).unwrap().len() as i64
 }
 
-// ---- transcript fixtures (evidence.md, S1c) ----
+// ---- transcript fixtures (0001 evidence, S1c) ----
 
 fn cu(text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": text}})
@@ -252,7 +256,7 @@ fn ident(s: &str) -> String {
 
 #[test]
 fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[cu("first")]);
     lab.hook(Host::Claude, "session-start", "A", Some(&tp), t);
@@ -292,7 +296,7 @@ fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending
 
 #[test]
 fn a_startup_session_whose_transcript_appears_later_summarizes_its_first_turn_from_0() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     // the host creates the file after session-start
     lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
@@ -307,7 +311,7 @@ fn a_startup_session_whose_transcript_appears_later_summarizes_its_first_turn_fr
 
 #[test]
 fn a_session_first_seen_mid_conversation_sends_none_of_its_earlier_history() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     // first registered by a prompt, or by a resume, fork or compaction session-start
     for (sid, ev, source) in [("P", "prompt", None), ("R", "session-start", Some("resume")), ("F", "session-start", Some("fork")), ("C", "session-start", Some("compact"))] {
@@ -340,7 +344,7 @@ fn a_session_first_seen_mid_conversation_sends_none_of_its_earlier_history() {
 
 #[test]
 fn a_session_without_a_transcript_is_never_pending() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.hook(Host::Codex, "session-start", "E", None, lab.t);
     lab.hook(Host::Codex, "stop", "E", None, lab.t);
     assert_eq!(lab.ses(Host::Codex, "E").pending, None);
@@ -360,7 +364,7 @@ fn the_codex_host_process_is_the_nearest_codex_ancestor() {
 
 #[test]
 fn one_call_after_the_idle_time_written_with_the_stop_values() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("add the parser"), xa("done")]);
     lab.pending(Host::Codex, "A", &tp, t);
@@ -391,7 +395,7 @@ fn one_call_after_the_idle_time_written_with_the_stop_values() {
 
 #[test]
 fn a_transcript_still_growing_or_a_recent_prompt_is_not_idle() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("long turn")]);
     lab.pending(Host::Codex, "A", &tp, t);
@@ -432,12 +436,15 @@ impl Backend for During {
 }
 
 fn during(lab: &Lab, f: impl FnOnce() + Send + 'static) {
-    lab.core.summarizer.set_test_backend(Arc::new(During { inner: lab.fake.clone(), f: Mutex::new(Some(Box::new(f))) }));
+    let b: Arc<dyn Backend> = Arc::new(During { inner: lab.fake.clone(), f: Mutex::new(Some(Box::new(f))) });
+    for name in settings::BACKENDS {
+        lab.core.summarizer.set_test_backend(name, b.clone());
+    }
 }
 
 #[test]
 fn a_stop_during_a_run_keeps_the_session_pending_for_its_new_content() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("first turn")]);
     lab.pending(Host::Codex, "A", &tp, t);
@@ -460,7 +467,7 @@ fn a_stop_during_a_run_keeps_the_session_pending_for_its_new_content() {
 
 #[test]
 fn not_due_before_the_branch_read_and_a_restart_reads_again_and_runs() {
-    let mut lab = Lab::new(json!({"backend": "anthropic"}));
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
@@ -479,7 +486,7 @@ fn not_due_before_the_branch_read_and_a_restart_reads_again_and_runs() {
 
 #[test]
 fn a_transcript_path_changed_during_a_run_keeps_the_hooks_offset() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
@@ -503,7 +510,7 @@ fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_con
     lab.pending(Host::Codex, "A", &tp, t);
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.pending, s.offset), (None, Some(len(&tp))), "Stop under none: no pending, offset at the end");
-    lab.set(json!({"backend": "anthropic"}));
+    lab.set(json!({"backends": ["anthropic"]}));
     lab.check(t + 10 * MIN);
     assert!(lab.fake.inputs().is_empty());
     // pending when the backend becomes none: cleared, so switching back makes no call either
@@ -511,32 +518,32 @@ fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_con
     lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 11 * MIN);
     lab.stop(Host::Codex, "A", &tp, t + 12 * MIN);
     assert!(lab.ses(Host::Codex, "A").pending.is_some());
-    lab.set(json!({"backend": "none"}));
+    lab.set(json!({"backends": []}));
     lab.check(t + 13 * MIN);
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
-    lab.set(json!({"backend": "anthropic"}));
+    lab.set(json!({"backends": ["anthropic"]}));
     lab.check(t + 30 * MIN);
     assert!(lab.fake.inputs().is_empty());
 }
 
 #[test]
 fn a_missing_key_is_a_setup_error_that_never_reached_a_backend() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     // the real anthropic backend, with no .env in the test home
-    lab.core.summarizer.set_test_backend(api::backend(api::Api::Anthropic));
+    lab.core.summarizer.set_test_backend("anthropic", api::backend(api::Api::Anthropic));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
     lab.check(t + 6 * MIN);
     assert_eq!(lab.log(), [("A".to_string(), "setup_error".to_string(), None)], "not reached: latency NULL");
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(api::Api::Anthropic.no_key()));
+    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(api::Api::Anthropic.no_key()));
     assert!(lab.ses(Host::Codex, "A").pending.is_some(), "pending sessions keep their state");
 }
 
 #[test]
 fn backlogged_sessions_run_one_at_a_time_in_stop_seq_order() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
     append(&ta, &[xu("session A work")]);
@@ -561,7 +568,7 @@ fn a_branch_read_finishing_after_a_newer_stop_is_discarded() {
     let dir = TempDir::new("slowgit");
     let (log, slow) = (dir.path().join("git.log"), dir.path().join("slowgit.cmd"));
     std::fs::write(&slow, format!("@echo %* >> \"{}\"\r\n@ping -n 2 127.0.0.1 >nul\r\n@\"{}\" %*\r\n", log.display(), real_git().display())).unwrap();
-    let lab = Lab::with_git(json!({"backend": "anthropic"}), Git { path: slow, timeout: Duration::from_secs(10) });
+    let lab = Lab::with_git(json!({"backends": ["anthropic"]}), Git { path: slow, timeout: Duration::from_secs(10) });
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
@@ -585,7 +592,7 @@ fn a_branch_read_finishing_after_a_newer_stop_is_discarded() {
 
 #[test]
 fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let mk = |sid: &str, w: i64| {
         let tp = lab.transcript(sid);
@@ -616,13 +623,13 @@ fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
     lab.fake.push(Step::InputFault);
     lab.check(t + 18 * MIN);
     assert_eq!(lab.outcomes()[4..], ["setup_error", "sample"]);
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
+    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
     assert_eq!(lab.ses(Host::Codex, "B").fails, 1, "a setup error leaves fails as they were");
 }
 
 #[test]
 fn the_sample_counts_toward_the_cap_and_is_sent_past_it() {
-    let lab = Lab::new(json!({"backend": "anthropic", "daily_calls": 1}));
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -637,7 +644,7 @@ fn the_sample_counts_toward_the_cap_and_is_sent_past_it() {
 
 #[test]
 fn a_sample_with_a_setup_error_stops_runs() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -646,12 +653,12 @@ fn a_sample_with_a_setup_error_stops_runs() {
     lab.fake.push(Step::Setup("the login was rejected"));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["setup_error", "sample"]);
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some("the login was rejected"));
+    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some("the login was rejected"));
 }
 
 #[test]
 fn retries_after_5_15_and_60_minutes_then_hourly_and_pending_cleared_after_the_eighth_failure() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -689,7 +696,7 @@ fn retries_after_5_15_and_60_minutes_then_hourly_and_pending_cleared_after_the_e
 #[test]
 fn a_transcript_the_host_holds_locked_is_retried_not_dropped() {
     use std::os::windows::fs::OpenOptionsExt;
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -706,7 +713,7 @@ fn a_transcript_the_host_holds_locked_is_retried_not_dropped() {
 
 #[test]
 fn the_8_mb_window_an_over_long_line_and_left_out_content_still_move_the_offset() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     // one line longer than 8 MB, then a normal record
     let tp = lab.transcript("a");
@@ -733,7 +740,7 @@ fn the_8_mb_window_an_over_long_line_and_left_out_content_still_move_the_offset(
 
 #[test]
 fn content_over_8_mb_is_sent_in_windows_and_stays_pending_between_them() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     let rec = xu(&"y".repeat(100_000)).to_string() + "\n";
@@ -750,7 +757,7 @@ fn content_over_8_mb_is_sent_in_windows_and_stays_pending_between_them() {
 
 #[test]
 fn a_handoff_from_the_same_worktree_triggers_at_once_when_the_turn_is_closed() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
     append(&ta, &[xu("A work")]);
@@ -788,7 +795,7 @@ fn a_handoff_from_the_same_worktree_triggers_at_once_when_the_turn_is_closed() {
 
 #[test]
 fn a_handoff_held_back_by_the_branch_read_runs_once_the_read_is_stored() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
     append(&ta, &[xu("A work")]);
@@ -809,7 +816,7 @@ fn a_handoff_held_back_by_the_branch_read_runs_once_the_read_is_stored() {
 
 #[test]
 fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("start")]);
@@ -878,7 +885,7 @@ fn turn_end_records_of_both_hosts() {
 
 #[test]
 fn an_open_turn_that_ended_without_a_stop_is_handled_as_a_stop_after_the_idle_time() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let cases = turn_end_cases();
     for (i, (host, _, recs)) in cases.iter().enumerate() {
@@ -902,7 +909,7 @@ fn an_open_turn_that_ended_without_a_stop_is_handled_as_a_stop_after_the_idle_ti
 
 #[test]
 fn a_running_tool_call_is_closed_only_once_the_host_process_has_ended() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     for (i, (host, recs)) in [
         (Host::Claude, vec![cu("q"), ctool("Bash", json!({"command": "cargo test"}))]),
@@ -933,7 +940,7 @@ fn a_running_tool_call_is_closed_only_once_the_host_process_has_ended() {
 
 #[test]
 fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
-    let lab = Lab::new(json!({"backend": "anthropic", "daily_calls": 2}));
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 2}));
     let t = lab.t;
     for sid in ["A", "B", "C", "D"] {
         let tp = lab.transcript(sid);
@@ -949,7 +956,7 @@ fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
     lab.check(next_day);
     assert!(lab.ses(Host::Codex, "D").pending.is_none());
     // 0 stops all runs
-    lab.set(json!({"backend": "anthropic", "daily_calls": 0}));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
     let tp = lab.transcript("E");
     append(&tp, &[xu("E")]);
     lab.pending(Host::Codex, "E", &tp, next_day);
@@ -959,7 +966,7 @@ fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
 
 #[test]
 fn every_row_of_the_outcome_table() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -1006,7 +1013,7 @@ fn every_row_of_the_outcome_table() {
 
 #[test]
 fn a_database_error_after_a_reached_call_still_logs_the_call_and_backs_off() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -1028,7 +1035,7 @@ fn a_database_error_after_a_reached_call_still_logs_the_call_and_backs_off() {
 
 #[test]
 fn a_setup_error_stops_runs_survives_a_restart_and_lifts_when_settings_or_env_change() {
-    let mut lab = Lab::new(json!({"backend": "anthropic"}));
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     for sid in ["A", "B"] {
         let tp = lab.transcript(sid);
@@ -1049,24 +1056,24 @@ fn a_setup_error_stops_runs_survives_a_restart_and_lifts_when_settings_or_env_ch
     set_mtime(&env, t + 9 * MIN);
     lab.check(t + 10 * MIN);
     assert_eq!(lab.fake.inputs().len(), 3);
-    assert_eq!(lab.meta("summary_stop_cause"), None);
+    assert_eq!(lab.meta("summary_stop_cause_anthropic"), None);
     // and settings.json too
     let tp = lab.transcript("C");
     append(&tp, &[xu("C")]);
     lab.pending(Host::Codex, "C", &tp, t + 11 * MIN);
     lab.fake.push(Step::Setup("x"));
     lab.check(t + 17 * MIN);
-    assert!(lab.meta("summary_stop_cause").is_some());
+    assert!(lab.meta("summary_stop_cause_anthropic").is_some());
     let s = lab.home().join("settings.json");
     set_mtime(&s, t + 18 * MIN);
     lab.check(t + 19 * MIN);
-    assert_eq!(lab.meta("summary_stop_cause"), None);
+    assert_eq!(lab.meta("summary_stop_cause_anthropic"), None);
     assert_eq!(lab.fake.inputs().len(), 5);
 }
 
 #[test]
 fn a_file_shorter_than_the_offset_restarts_at_0_and_a_partial_last_line_is_not_consumed() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("rewritten start")]);
@@ -1179,7 +1186,7 @@ fn item_and_total_limits_with_their_markers() {
 
 #[test]
 fn the_input_holds_the_previous_checkpoint_of_the_stop_branch_and_redacts_keys_and_the_daemon_token() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let wt = lab.worktree_id();
     let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
@@ -1204,7 +1211,7 @@ fn the_input_holds_the_previous_checkpoint_of_the_stop_branch_and_redacts_keys_a
 
 #[test]
 fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -1253,9 +1260,9 @@ impl Backend for KeySeer {
 
 #[test]
 fn env_changes_take_effect_at_the_next_run_and_no_key_reaches_summary_log() {
-    let lab = Lab::new(json!({"backend": "anthropic"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let seer = Arc::new(KeySeer(Mutex::default(), lab.fake.clone()));
-    lab.core.summarizer.set_test_backend(seer.clone());
+    lab.core.summarizer.set_test_backend("anthropic", seer.clone());
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("one")]);
@@ -1289,11 +1296,11 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     assert_eq!(start(Host::Codex, "b", t + 1000), None);
     assert_eq!(start(Host::Claude, "c", t + 2000).as_deref(), Some(summarizer::NO_BACKEND));
     // setup error: once per stop, then at most once per UTC day
-    lab.set(json!({"backend": "anthropic", "daily_calls": 1}));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 1}));
     lab.core.summarizer.reload();
-    let stop = |w: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_stop_cause', 'backend not built'), ('summary_stop_ms', '{w}')"));
+    let stop = |w: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', 'backend not built'), ('summary_stop_ms_anthropic', '{w}')"));
     stop(t + 3000);
-    let setup = "MemBaton's summarizer is stopped: backend not built. Run `membaton summarizer test`.";
+    let setup = "MemBaton's summarizer backend anthropic is stopped: backend not built. Run `membaton summarizer test --backend anthropic`. No other backend is available, so summaries wait.";
     assert_eq!(start(Host::Codex, "d", t + 4000).as_deref(), Some(setup));
     assert_eq!(start(Host::Codex, "e", t + 5000), None);
     assert_eq!(start(Host::Claude, "f", t + 5000).as_deref(), Some(setup), "per host");
@@ -1301,10 +1308,10 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     assert_eq!(start(Host::Codex, "g", t + 7000).as_deref(), Some(setup), "a new stop");
     let tomorrow = (t / policy::DAY + 1) * policy::DAY + 1000;
     assert_eq!(start(Host::Codex, "h", tomorrow).as_deref(), Some(setup), "the next UTC day");
-    lab.sql("DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms')");
+    lab.sql("DELETE FROM meta WHERE k IN ('summary_stop_cause_anthropic', 'summary_stop_ms_anthropic')");
     // cap reached: at most once per UTC day, independent of the others
     lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({tomorrow}, 'written', 5)"));
-    let cap = "MemBaton's summarizer reached its daily limit of 1 calls; summaries wait until 00:00 UTC. Change it with `membaton config set summarizer.daily_calls <n>`.";
+    let cap = "MemBaton's summarizer reached its daily limit of 1 calls; summaries wait until 00:00 UTC. Change `summarizer.daily_calls` in `~/.membaton/settings.json`.";
     assert_eq!(start(Host::Codex, "i", tomorrow + 1000).as_deref(), Some(cap));
     assert_eq!(start(Host::Codex, "j", tomorrow + 2000), None);
     stop(tomorrow + 3000);
@@ -1312,7 +1319,7 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     // both at once on the other host, joined with a space
     assert_eq!(start(Host::Claude, "l", tomorrow + 5000), Some(format!("{setup} {cap}")));
     // a cap of 0 shows no cap notice
-    lab.set(json!({"backend": "anthropic", "daily_calls": 0}));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
     lab.core.summarizer.reload();
     lab.sql("DELETE FROM meta WHERE k LIKE 'summary_%'");
     assert_eq!(start(Host::Codex, "m", tomorrow + 6000), None);
@@ -1322,7 +1329,7 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
 
 #[test]
 fn unusable_answers_take_the_input_fault_path_and_an_unusable_sample_stops_runs() {
-    let lab = Lab::new(json!({"backend": "openai"}));
+    let lab = Lab::new(json!({"backends": ["openai"]}));
     let t = lab.t;
     let mk = |sid: &str, w: i64| {
         let tp = lab.transcript(sid);
@@ -1344,7 +1351,7 @@ fn unusable_answers_take_the_input_fault_path_and_an_unusable_sample_stops_runs(
     lab.fake.push(Step::BadSchema);
     lab.check(t + 13 * MIN);
     assert_eq!(lab.outcomes()[2..], ["setup_error", "sample"]);
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_UNUSABLE));
+    assert_eq!(lab.meta("summary_stop_cause_openai").as_deref(), Some(backend::SAMPLE_UNUSABLE));
     assert_eq!(lab.fake.inputs().len(), 4, "the input once and the sample once");
     let s = lab.ses(Host::Codex, "B");
     assert_eq!((s.offset, s.fails, s.pending.is_some()), (Some(0), 0, true));
@@ -1353,31 +1360,31 @@ fn unusable_answers_take_the_input_fault_path_and_an_unusable_sample_stops_runs(
     lab.fake.push(Step::Unusable);
     lab.fake.push(Step::InputFault);
     lab.check(t + 20 * MIN);
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
-    lab.set(json!({"backend": "anthropic"}));
+    assert_eq!(lab.meta("summary_stop_cause_openai").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    lab.set(json!({"backends": ["anthropic"]}));
     lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
     lab.fake.push(Step::InputFault);
     lab.fake.push(Step::InputFault);
     lab.check(t + 27 * MIN);
-    assert_eq!(lab.meta("summary_stop_cause").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
+    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
     assert!(backend::SAMPLE_INPUT_FAULT_ANTHROPIC.contains("credit or spend limit"));
 }
 
 #[test]
 fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
-    let mut lab = Lab::new(json!({"backend": "claude"}));
+    let mut lab = Lab::new(json!({"backends": ["claude"]}));
     let t = lab.t;
     for sid in ["A", "B"] {
         let tp = lab.transcript(sid);
         append(&tp, &[xu(sid)]);
         lab.pending(Host::Codex, sid, &tp, t);
     }
-    let until = |lab: &Lab| lab.meta("summary_limit_until").map(|v| v.parse::<i64>().unwrap());
+    let until = |lab: &Lab| lab.meta("summary_limit_until_claude").map(|v| v.parse::<i64>().unwrap());
     // no reset time: 60 minutes after the call; offset, pending and fails unchanged; no other session runs
     lab.fake.push(Step::Limit(None));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["limited"]);
-    assert_eq!((until(&lab), lab.meta("summary_limit_backend").as_deref()), (Some(t + 66 * MIN), Some("claude")));
+    assert_eq!(until(&lab), Some(t + 66 * MIN), "the pause is claude's");
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending.is_some(), s.fails, s.retry), (Some(0), true, 0, None));
     lab.check(t + 30 * MIN);
@@ -1407,9 +1414,9 @@ fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
         lab.check(w);
         assert_eq!(until(&lab), Some(w + 60 * MIN), "case {n}");
     }
-    let v = summarizer::setup::admin_test(&lab.core, b"{}").unwrap();
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
     assert_eq!(v["ok"], json!(true), "the test runs during the pause");
-    assert_eq!((until(&lab), lab.meta("summary_limit_backend")), (None, None), "a successful test lifts the pause");
+    assert_eq!(until(&lab), None, "a successful test lifts the pause");
     // a settings change lifts it too
     let w = t + 8 * policy::HOUR;
     lab.fake.push(Step::Limit(None));
@@ -1424,7 +1431,7 @@ fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
 
 #[test]
 fn an_input_fault_whose_sample_meets_a_usage_limit_gives_the_usage_limit_row() {
-    let lab = Lab::new(json!({"backend": "claude"}));
+    let lab = Lab::new(json!({"backends": ["claude"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
@@ -1434,7 +1441,7 @@ fn an_input_fault_whose_sample_meets_a_usage_limit_gives_the_usage_limit_row() {
     assert_eq!(lab.outcomes(), ["limited", "sample"]);
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
-    assert_eq!(lab.meta("summary_limit_until"), Some((t + 66 * MIN).to_string()));
+    assert_eq!(lab.meta("summary_limit_until_claude"), Some((t + 66 * MIN).to_string()));
 }
 
 /// `HH:MM` of a time, and `YYYY-MM-DD HH:MM` when it is on a later UTC day than `w`.
@@ -1446,15 +1453,15 @@ fn when(ms: i64, w: i64) -> String {
 
 #[test]
 fn the_usage_limit_notice_shows_once_per_pause_with_a_date_when_it_ends_on_a_later_day() {
-    let lab = Lab::new(json!({"backend": "codex"}));
+    let lab = Lab::new(json!({"backends": ["codex"]}));
     let t = lab.t;
     let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
-    let pause = |until: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_limit_until', '{until}'), ('summary_limit_backend', 'codex')"));
+    let pause = |until: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_limit_until_codex', '{until}')"));
     // ends today: the time only (21:00 UTC tomorrow, so every hook time is after the lab's start)
     let w = (t / policy::DAY + 1) * policy::DAY + 21 * policy::HOUR;
     let day_end = (w / policy::DAY + 1) * policy::DAY;
     pause(w + policy::HOUR);
-    let text = |until: i64, w: i64| format!("MemBaton's summarizer reached the codex usage limit; summaries wait until {} UTC.", when(until, w));
+    let text = |until: i64, w: i64| format!("MemBaton's summarizer reached the codex usage limit; codex is used again after {} UTC. No other backend is available, so summaries wait.", when(until, w));
     assert_eq!(start(Host::Codex, "a", w), Some(text(w + policy::HOUR, w)));
     assert!(!when(w + policy::HOUR, w).contains('-'));
     assert_eq!(start(Host::Codex, "b", w + 1000), None, "once per host");
@@ -1472,4 +1479,353 @@ fn the_usage_limit_notice_shows_once_per_pause_with_a_date_when_it_ends_on_a_lat
     assert!(shown.contains(&membaton::inject::ymd(reset)), "{shown}");
     // the pause over: no notice
     assert_eq!(start(Host::Codex, "e", reset + 1000), None);
+}
+
+
+// ---- 0002: runs over the list, per-backend stops and pauses, the list error, notices ----
+
+/// A new fake for each named backend, in place of the lab's shared one.
+fn own_fakes<const N: usize>(lab: &Lab, names: [&str; N]) -> [Arc<Fake>; N] {
+    names.map(|n| {
+        let f = Fake::new([]);
+        lab.core.summarizer.set_test_backend(n, f.clone());
+        f
+    })
+}
+
+/// (backend, model, outcome, reached) of every summary_log row, oldest first.
+fn rows(lab: &Lab) -> Vec<(String, String, String, bool)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT backend, model, outcome, latency_ms IS NOT NULL FROM summary_log ORDER BY rowid").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn row(b: &str, model: &str, outcome: &str, reached: bool) -> (String, String, String, bool) {
+    (b.into(), model.into(), outcome.into(), reached)
+}
+
+/// A pending Codex session with one turn of its own, registered by its prompt (no session-start, so it takes no
+/// session-start notice).
+fn work(lab: &Lab, sid: &str, w: i64) -> PathBuf {
+    let tp = lab.transcript(sid);
+    append(&tp, &[]);
+    lab.hook(Host::Codex, "prompt", sid, Some(&tp), w);
+    append(&tp, &[xu(&format!("{sid} work"))]);
+    lab.stop(Host::Codex, sid, &tp, w);
+    tp
+}
+
+/// The outcome of every summary_log row, test rows included.
+fn outs(lab: &Lab) -> Vec<String> {
+    rows(lab).into_iter().map(|r| r.2).collect()
+}
+
+#[test]
+fn the_list_is_tried_in_order_and_a_run_falls_back_within_itself_except_on_a_transient_failure() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "claude": {"model": "sonnet"}}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    let (cl, an) = ("sonnet", "claude-haiku-5-5");
+    // the first available backend in list order, with its own model in the row
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!((c.inputs().len(), a.inputs().len()), (1, 0));
+    assert_eq!(rows(&lab), [row("claude", cl, "written", true)]);
+    // a setup error stops that backend and the same run calls the next one with the same input
+    work(&lab, "B", t + 7 * MIN);
+    c.push(Step::Setup("x"));
+    lab.check(t + 13 * MIN);
+    assert_eq!(rows(&lab)[1..], [row("claude", cl, "setup_error", true), row("anthropic", an, "written", true)]);
+    assert_eq!(a.inputs()[0], c.inputs()[1], "the input is assembled once");
+    assert_eq!((lab.meta("summary_stop_cause_claude").as_deref(), lab.meta("summary_stop_cause_anthropic")), (Some("x"), None));
+    assert_eq!(lab.ses(Host::Codex, "B").pending, None);
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    // a check before the call (here a missing executable) reaches nothing and falls back too
+    lab.core.summarizer.set_test_backend("claude", backend::unreached(backend::Failure::Setup(summarizer::claude::NO_EXE)));
+    work(&lab, "C", t + 14 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(rows(&lab)[3..], [row("claude", cl, "setup_error", false), row("anthropic", an, "written", true)]);
+    lab.core.summarizer.set_test_backend("claude", c.clone());
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    // an input fault whose fixed sample fails too: the sample goes to the backend that had it, then the next one runs
+    work(&lab, "D", t + 21 * MIN);
+    c.push(Step::InputFault);
+    c.push(Step::InputFault);
+    lab.check(t + 27 * MIN);
+    assert_eq!(rows(&lab)[5..], [row("claude", cl, "setup_error", true), row("claude", cl, "sample", true), row("anthropic", an, "written", true)]);
+    assert_eq!(c.inputs().last().map(String::as_str), Some(summarizer::SAMPLE));
+    assert!(a.inputs().last().unwrap().contains("D work"));
+    assert_eq!(lab.meta("summary_stop_cause_claude").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    // a usage limit pauses that backend only; the next one runs
+    work(&lab, "E", t + 28 * MIN);
+    c.push(Step::Limit(None));
+    lab.check(t + 34 * MIN);
+    assert_eq!(rows(&lab)[8..], [row("claude", cl, "limited", true), row("anthropic", an, "written", true)]);
+    assert_eq!(lab.meta("summary_limit_until_claude"), Some((t + 94 * MIN).to_string()));
+    assert_eq!(lab.meta("summary_limit_until_anthropic"), None, "a call to another backend neither continues nor ends the pause");
+    work(&lab, "F", t + 35 * MIN);
+    lab.check(t + 41 * MIN);
+    assert_eq!(rows(&lab)[10..], [row("anthropic", an, "written", true)], "claude is paused");
+    // once the pause ends, each run starts at the head of the list again; the call ends the pause
+    work(&lab, "G", t + 90 * MIN);
+    lab.check(t + 96 * MIN);
+    assert_eq!(rows(&lab)[11..], [row("claude", cl, "written", true)]);
+    assert_eq!(lab.meta("summary_limit_until_claude"), None);
+    // a transient failure stays on its backend (U32)
+    work(&lab, "H", t + 97 * MIN);
+    c.push(Step::Other);
+    let calls = a.inputs().len();
+    lab.check(t + 103 * MIN);
+    assert_eq!(rows(&lab)[12..], [row("claude", cl, "failed", true)]);
+    assert_eq!(a.inputs().len(), calls);
+    let s = lab.ses(Host::Codex, "H");
+    assert_eq!((s.fails, s.pending.is_some(), s.offset), (1, true, Some(0)));
+}
+
+#[test]
+fn the_cap_is_checked_between_calls_and_no_backend_left_ends_the_run_unchanged() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    work(&lab, "A", t);
+    c.push(Step::Setup("x"));
+    lab.check(t + 6 * MIN);
+    assert_eq!(rows(&lab), [row("claude", "haiku", "setup_error", true)]);
+    assert!(a.inputs().is_empty(), "the cap was reached before the second call");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    // four backends whose samples all fail: exactly eight rows, then no backend is available
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic", "codex", "openai"], "cross_vendor": true}));
+    let fakes = own_fakes(&lab, ["claude", "anthropic", "codex", "openai"]);
+    for f in &fakes {
+        f.push(Step::InputFault);
+        f.push(Step::InputFault);
+    }
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    let got: Vec<(String, String)> = rows(&lab).into_iter().map(|r| (r.0, r.2)).collect();
+    let want: Vec<(String, String)> = ["claude", "anthropic", "codex", "openai"].iter().flat_map(|b| [(b.to_string(), "setup_error".to_string()), (b.to_string(), "sample".to_string())]).collect();
+    assert_eq!(got, want);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0), "like a setup error row");
+    lab.check(t + 60 * MIN);
+    assert_eq!(rows(&lab).len(), 8, "no backend is available");
+    for b in settings::BACKENDS {
+        assert!(lab.meta(&format!("summary_stop_cause_{b}")).is_some(), "{b}");
+    }
+}
+
+#[test]
+fn stops_and_pauses_survive_a_restart_and_lift_by_settings_env_or_a_test_of_that_backend_and_unlisted_ones_are_ignored() {
+    let mut lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    work(&lab, "A", t);
+    c.push(Step::Setup("x"));
+    a.push(Step::Limit(None));
+    lab.check(t + 6 * MIN);
+    assert_eq!(outs(&lab), ["setup_error", "limited"]);
+    lab.reopen();
+    for (n, f) in [("claude", &c), ("anthropic", &a)] {
+        lab.core.summarizer.set_test_backend(n, f.clone());
+    }
+    lab.check(t + 7 * MIN);
+    assert_eq!(outs(&lab).len(), 2, "both kept over a restart");
+    // a successful test of claude lifts claude's stop only
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!((lab.meta("summary_stop_cause_claude"), lab.meta("summary_limit_until_anthropic").is_some()), (None, true));
+    lab.check(t + 8 * MIN);
+    assert_eq!(outs(&lab)[2..], ["test", "written"]);
+    // .env modified after a stop and a pause lifts both
+    work(&lab, "B", t + 9 * MIN);
+    c.push(Step::Setup("y"));
+    lab.check(t + 15 * MIN);
+    assert_eq!(outs(&lab)[4..], ["setup_error"], "anthropic is still paused");
+    let env = lab.home().join(".env");
+    std::fs::write(&env, "ANTHROPIC_API_KEY=sk-ant-test\n").unwrap();
+    set_mtime(&env, t + 16 * MIN);
+    lab.check(t + 17 * MIN);
+    assert_eq!((lab.meta("summary_stop_cause_claude"), lab.meta("summary_limit_until_anthropic")), (None, None));
+    assert_eq!(outs(&lab)[5..], ["written"]);
+    // and settings.json too
+    work(&lab, "C", t + 18 * MIN);
+    c.push(Step::Setup("z"));
+    a.push(Step::Setup("z"));
+    lab.check(t + 24 * MIN);
+    assert_eq!(outs(&lab)[6..], ["setup_error", "setup_error"]);
+    set_mtime(&lab.home().join("settings.json"), t + 25 * MIN);
+    lab.check(t + 26 * MIN);
+    assert_eq!(outs(&lab)[8..], ["written"]);
+    // a stop or pause of a backend that is not listed has no effect, is not shown, and is lifted the same way
+    lab.sql(&format!(
+        "INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'x'), ('summary_stop_ms_codex', '{}'), ('summary_limit_until_openai', '{}')",
+        t + 27 * MIN,
+        t + 600 * MIN
+    ));
+    lab.sql(&format!("INSERT INTO summary_log(at_ms, backend, model, outcome, latency_ms) VALUES ({}, 'openai', 'gpt-6-luna', 'limited', 5)", t + 27 * MIN));
+    work(&lab, "D", t + 28 * MIN);
+    lab.check(t + 34 * MIN);
+    assert_eq!(outs(&lab).last().map(String::as_str), Some("written"));
+    assert_eq!(lab.hook(Host::Codex, "session-start", "n", None, t + 35 * MIN).notice, None);
+    set_mtime(&lab.home().join("settings.json"), t + 36 * MIN);
+    lab.check(t + 37 * MIN);
+    assert_eq!((lab.meta("summary_stop_cause_codex"), lab.meta("summary_limit_until_openai")), (None, None));
+}
+
+#[test]
+fn the_list_error_stops_runs_keeps_stop_setting_pending_and_a_test_leaves_it_in_place() {
+    let lab = Lab::new(json!({"backends": ["claude", "claude"]}));
+    let t = lab.t;
+    work(&lab, "A", t);
+    assert!(lab.ses(Host::Codex, "A").pending.is_some(), "Stop still sets pending");
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty() && rows(&lab).is_empty(), "no run and no row");
+    let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
+    let text = format!("MemBaton's summarizer is stopped: {}.", settings::LIST_TWICE);
+    assert_eq!(start(Host::Codex, "a", t + 7 * MIN), Some(text.clone()));
+    assert_eq!(start(Host::Codex, "b", t + 7 * MIN), None);
+    assert_eq!(start(Host::Claude, "c", t + 7 * MIN), Some(text.clone()), "per host");
+    assert!(lab.meta("summary_notice_list_codex").is_some());
+    // a test runs while the list error holds, and leaves it in place
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic"}"#).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(lab.core.summarizer.settings().backends, Err(settings::LIST_TWICE));
+    lab.check(t + 8 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "only the test call");
+    // a new modification time shows the notice again
+    lab.set(json!({"backends": ["claude", "nope"]}));
+    lab.core.summarizer.reload();
+    assert_eq!(start(Host::Codex, "d", t + 9 * MIN), Some(format!("MemBaton's summarizer is stopped: {}.", settings::LIST_UNKNOWN)));
+    // the file is read again at each check while the error holds, even with the modification time unchanged
+    let p = lab.home().join("settings.json");
+    let m = std::fs::metadata(&p).unwrap().modified().unwrap();
+    std::fs::write(&p, json!({"summarizer": {"backends": ["claude"]}}).to_string()).unwrap();
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(m).unwrap();
+    lab.check(t + 10 * MIN);
+    assert_eq!(outs(&lab), ["test", "written"]);
+    // the file itself: unreadable as a JSON object
+    std::fs::write(&p, "[1]").unwrap();
+    lab.core.summarizer.reload();
+    assert_eq!(start(Host::Codex, "e", t + 11 * MIN), Some(format!("MemBaton's summarizer is stopped: {}.", settings::LIST_FILE)));
+}
+
+#[test]
+fn a_settings_change_during_a_run_ends_it_before_its_next_call() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    let p = lab.home().join("settings.json");
+    lab.core.summarizer.set_test_backend(
+        "claude",
+        Arc::new(During {
+            inner: c.clone(),
+            f: Mutex::new(Some(Box::new(move || {
+                std::fs::write(&p, json!({"summarizer": {"backends": ["claude", "anthropic"], "anthropic": {"model": "m2"}}}).to_string()).unwrap();
+                set_mtime(&p, policy::wall_ms() + 5000);
+            }))),
+        }),
+    );
+    c.push(Step::Setup("x"));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(rows(&lab), [row("claude", "haiku", "setup_error", true)], "the call made keeps its row and its stop");
+    assert!(a.inputs().is_empty());
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    // the next run uses the new settings
+    lab.check(t + 7 * MIN);
+    assert_eq!(rows(&lab)[1..], [row("anthropic", "m2", "written", true)]);
+}
+
+#[test]
+fn at_start_the_0001_keys_are_deleted_and_the_new_ones_kept() {
+    let lab = Lab::new(json!({}));
+    let old = ["summary_stop_cause", "summary_stop_ms", "summary_limit_until", "summary_limit_backend", "summary_notice_setup_error_codex", "summary_notice_setup_error_claude", "summary_notice_limit_codex", "summary_notice_limit_claude", "summary_notice_none_codex", "summary_notice_none_claude"];
+    for k in old {
+        lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('{k}', '123')"));
+    }
+    let new = ["summary_stop_cause_claude", "summary_limit_until_codex", "summary_notice_limit_codex_claude", "summary_notice_stop_claude_codex", "summary_vendor_since"];
+    for k in new {
+        lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('{k}', '5')"));
+    }
+    summarizer::at_start(&lab.core).unwrap();
+    for k in old {
+        assert_eq!(lab.meta(k), None, "{k}");
+    }
+    for k in new {
+        assert!(lab.meta(k).is_some(), "{k}");
+    }
+    // a host that saw the 0001 no-backend notice sees the new text once, and a later start keeps that mark
+    assert_eq!(lab.hook(Host::Codex, "session-start", "a", None, lab.t).notice.as_deref(), Some(summarizer::NO_BACKEND));
+    summarizer::at_start(&lab.core).unwrap();
+    assert_eq!(lab.hook(Host::Codex, "session-start", "b", None, lab.t).notice, None);
+    assert!(summarizer::NO_BACKEND.contains("summarizer.backends") && summarizer::NO_BACKEND.contains("summarizer detect"));
+}
+
+#[test]
+fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
+    let lab = Lab::new(json!({"backends": ["claude", "codex"], "cross_vendor": true}));
+    let [c, x] = own_fakes(&lab, ["claude", "codex"]);
+    let t = lab.t;
+    let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
+    let open = || lab.meta("summary_vendor_open").is_some();
+    // test calls never start an episode
+    assert_eq!(summarizer::setup::admin_test(&lab.core, br#"{"backend": "codex"}"#).unwrap()["ok"], json!(true));
+    assert_eq!(lab.meta("summary_vendor_since"), None);
+    // claude stopped, so codex runs: an episode starts with that call
+    c.push(Step::Setup("x"));
+    work(&lab, "A", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.meta("summary_vendor_since"), lab.meta("summary_vendor_backend").as_deref(), open()), (Some((t + 6 * MIN).to_string()), Some("codex"), true));
+    let stop = "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries continue with codex.";
+    let vendor = "MemBaton's summarizer sent transcript excerpts to OpenAI through codex, because the Anthropic backends listed before it were stopped or paused.";
+    assert_eq!(start(Host::Codex, "a", t + 7 * MIN), Some(format!("{stop} {vendor}")));
+    assert_eq!(start(Host::Codex, "b", t + 7 * MIN), None);
+    assert_eq!(start(Host::Claude, "c", t + 7 * MIN), Some(format!("{stop} {vendor}")), "per host");
+    assert!(lab.meta("summary_notice_stop_claude_codex").is_some() && lab.meta("summary_notice_vendor_codex").is_some());
+    assert_eq!(x.inputs().len(), 2, "the test call and the run's call");
+    // another call to codex keeps the same episode; a test of claude, or a failed claude call, does not end it
+    work(&lab, "B", t + 8 * MIN);
+    lab.check(t + 14 * MIN);
+    assert_eq!(lab.meta("summary_vendor_since"), Some((t + 6 * MIN).to_string()));
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    work(&lab, "C", t + 15 * MIN);
+    c.push(Step::Other);
+    lab.check(t + 21 * MIN);
+    assert!(open());
+    // a written call of the first entry's vendor ends it; the episode's other keys stay, and it is not shown again
+    work(&lab, "D", t + 22 * MIN);
+    lab.check(t + 28 * MIN);
+    assert_eq!(rows(&lab).last().map(|r| (r.0.clone(), r.2.clone())), Some(("claude".into(), "written".into())));
+    assert!(!open() && lab.meta("summary_vendor_backend").is_some());
+    assert_eq!(start(Host::Codex, "d", t + 29 * MIN), None);
+    // a second episode through a usage limit, shown once after it ended
+    work(&lab, "E", t + 30 * MIN);
+    c.push(Step::Limit(None));
+    lab.check(t + 36 * MIN);
+    assert!(open());
+    let until = t + 96 * MIN;
+    let m = until.rem_euclid(policy::DAY) / MIN;
+    let at = if until / policy::DAY == (t + 37 * MIN) / policy::DAY { format!("{:02}:{:02}", m / 60, m % 60) } else { format!("{} {:02}:{:02}", membaton::inject::ymd(until), m / 60, m % 60) };
+    let limit = format!("MemBaton's summarizer reached the claude usage limit; claude is used again after {at} UTC. Summaries continue with codex.");
+    assert_eq!(start(Host::Claude, "e", t + 37 * MIN), Some(format!("{limit} {vendor}")));
+    assert!(lab.meta("summary_notice_limit_claude_claude").is_some());
+    work(&lab, "F", t + 97 * MIN);
+    lab.check(t + 103 * MIN);
+    assert!(!open(), "claude wrote, so the episode ended");
+    assert_eq!(start(Host::Codex, "f", t + 104 * MIN), Some(vendor.to_string()), "shown after it ended");
+    // a third one, then a list that names one vendor: only the open mark goes, so it is still shown
+    work(&lab, "G", t + 105 * MIN);
+    c.push(Step::Setup("x"));
+    lab.check(t + 111 * MIN);
+    assert!(open());
+    lab.set(json!({"backends": ["codex"]}));
+    lab.check(t + 112 * MIN);
+    assert!(!open() && lab.meta("summary_vendor_since").is_some());
+    assert_eq!(start(Host::Codex, "g", t + 113 * MIN), Some(vendor.to_string()));
+    // the stopped claude is no longer listed: its notice is not shown
+    assert_eq!(start(Host::Claude, "h", t + 113 * MIN), Some(vendor.to_string()));
 }

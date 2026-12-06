@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
-use membaton::summarizer::{claude, codex, setup};
+use membaton::summarizer::{claude, codex, detect, setup};
 use membaton::{auth, client, ensure, helper, hookcli};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -46,8 +46,14 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum SummarizerCmd {
-    /// Send one fixed sample through the configured backend (for codex, first link MemBaton's Codex home to your login)
-    Test,
+    /// Send one fixed sample through each listed backend, or only --backend (for codex and claude, first link MemBaton's home to your login)
+    Test {
+        /// Test only this backend, listed or not
+        #[arg(long, value_parser = ["codex", "claude", "anthropic", "openai"])]
+        backend: Option<String>,
+    },
+    /// Report what each backend needs and suggest a `summarizer.backends`; changes nothing
+    Detect,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -136,7 +142,8 @@ fn main() -> ExitCode {
             hookcli::run(host.host(), ["session-start", "prompt", "stop"][event as usize]);
             return ExitCode::SUCCESS;
         }
-        Cmd::Summarizer { action: SummarizerCmd::Test } => return summarizer_test(),
+        Cmd::Summarizer { action: SummarizerCmd::Test { backend } } => return summarizer_test(backend.as_deref()),
+        Cmd::Summarizer { action: SummarizerCmd::Detect } => return summarizer_detect(),
     };
     let result = daemon::resolve_home(arg).and_then(|home| match action {
         DaemonCmd::Run => daemon::run(&home).map(|()| String::new()),
@@ -157,14 +164,37 @@ fn main() -> ExitCode {
     }
 }
 
+/// The user's Codex home and Claude folder, from this terminal's `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
+fn user_homes() -> Result<(PathBuf, PathBuf), String> {
+    let profile = daemon::profile_dir()?;
+    Ok((codex::user_home(std::env::var_os("CODEX_HOME").as_deref(), &profile), claude::user_dir(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(), &profile)))
+}
+
 /// `summarizer test`: the user's Codex home, Claude folder and `PATH` come from this terminal's environment.
-fn summarizer_test() -> ExitCode {
+fn summarizer_test(backend: Option<&str>) -> ExitCode {
     let result = daemon::resolve_home(None).and_then(|home| {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let profile = daemon::profile_dir()?;
-        let user = codex::user_home(std::env::var_os("CODEX_HOME").as_deref(), &profile);
-        let user_claude = claude::user_dir(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(), &profile);
-        setup::cli_test(&home, &exe, setup::is_elevated(), &user, &user_claude, std::env::var_os("PATH").as_deref())
+        let (user, user_claude) = user_homes()?;
+        setup::cli_test(&home, &exe, setup::is_elevated(), backend, &user, &user_claude, std::env::var_os("PATH").as_deref())
+    });
+    match result {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("membaton: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `summarizer detect`: reports only; exit 0.
+fn summarizer_detect() -> ExitCode {
+    let result = daemon::resolve_home(None).and_then(|home| {
+        let (user, user_claude) = user_homes()?;
+        let can_link = setup::is_elevated() || detect::developer_mode();
+        Ok(detect::report(&home.dir, &user, &user_claude, std::env::var_os("PATH").as_deref(), can_link))
     });
     match result {
         Ok(text) => {

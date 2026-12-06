@@ -4,7 +4,7 @@
 # in the result folder under %LOCALAPPDATA%\membaton-test. Claude configuration files are not changed.
 # -Prepare writes the files for the manual interactive check (model cd, /clear, systemMessage on screen) and prints
 # the claude arguments and the command that stops the spike server afterwards.
-# Manual parts, not covered by the run: that interactive check, and the local-marketplace plugin install (evidence.md B1 (5)).
+# Manual parts, not covered by the run: that interactive check, and the local-marketplace plugin install (0001 evidence, B1 (5)).
 # -Set m0c runs the plan M0c checks C1, C4 and C5 instead of the M0b runs (the C3 /compact check uses -Prepare);
 # -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1.
 # -Set c8 runs the real membaton debug build (cargo build) with hooks and headersHelper against a test daemon in the result folder.

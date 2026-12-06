@@ -50,9 +50,9 @@ pub enum Failure {
     /// An answer arrived but cannot be used (missing, not one JSON object, not matching the schema, cut off,
     /// a refusal). Handled as an input fault; never transient, since a retry could repeat paid calls.
     Unusable,
-    /// Stops all runs; the cause is one of the fixed texts.
+    /// Stops this backend; the cause is one of the fixed texts.
     Setup(&'static str),
-    /// A plan backend's usage limit: runs pause until the reset time (ms) the backend gave, if any.
+    /// A plan backend's usage limit: this backend pauses until the reset time (ms) it gave, if any.
     Limit(Option<i64>),
     /// Time limit, process exit, an HTTP status that is neither of the above. The text is for the log and
     /// holds no key value.
@@ -183,7 +183,7 @@ pub fn read_env(home: &Path) -> Keys {
     std::fs::read_to_string(home.join(".env")).map(|t| parse_env(&t)).unwrap_or_default()
 }
 
-/// A scripted backend for tests (debug builds only). It is injected in process with
+/// A scripted backend for tests (debug builds only). It is injected in process, per backend name, with
 /// `State::set_test_backend`; no setting, environment variable or request selects it.
 #[cfg(debug_assertions)]
 pub mod fake {

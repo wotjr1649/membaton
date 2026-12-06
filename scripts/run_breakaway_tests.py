@@ -1,6 +1,6 @@
 """Run the #[ignore]d tests that need a real CREATE_BREAKAWAY_FROM_JOB start, outside Cargo.
 
-Cargo runs test processes in its own job; until that job allows breakaway (evidence.md, "M2c hook and start"),
+Cargo runs test processes in its own job; until that job allows breakaway (0001 evidence, "M2c hook and start"),
 the tests that start a daemon through `ensure` are #[ignore]d. This script builds the test binaries with cargo
 and runs each binary's ignored tests itself, except the M3 load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored).
 Run it from a shell whose job allows breakaway, not under jobrun:
