@@ -1,6 +1,6 @@
 # 0003 Distribution, install and update: Plan
 
-- Status: revision 6, audit PASS (cycle 2 pass 2); not approved. Builds [spec.md](spec.md) on `main`; local commits only. Every push, workflow run, release and marketplace change is the user's step.
+- Status: revision 6, audit PASS (cycle 2 pass 2); approved by the user. Builds [spec.md](spec.md) on `main`; local commits only. Every push, workflow run, release and marketplace change is the user's step.
 
 ## Steps
 
