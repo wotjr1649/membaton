@@ -8,7 +8,8 @@
 # No .env value of the user is read or printed; the token here is made up.
 param([string]$Base = "$env:LOCALAPPDATA\membaton-test", [int]$Port = 47651)
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8
+# UTF-8 without a BOM: pwsh writes $OutputEncoding's preamble into a pipe to a native program, and hook input must be plain JSON
+[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $exe = (Resolve-Path (Join-Path $PSScriptRoot '..\..\target\debug\membaton.exe')).Path
 $h = Join-Path $Base 'fallback-home'
 if (-not (Test-Path (Join-Path $h 'state\codex-home\auth.json'))) { throw "no codex link in $h; the elevated step must run first" }
