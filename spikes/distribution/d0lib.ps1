@@ -266,8 +266,8 @@ function Add-D0PluginRev([string]$Version, [string]$Tag, [switch]$NoHooksKey, [s
 function Set-D0Catalog([string]$Ref, [string]$Rev) {
   $u = "http://127.0.0.1:$($D0Git.port)/plugin/.git"
   $cx = [ordered]@{ name = 'd0'; interface = @{ displayName = 'MemBaton D0 test' }; plugins = @([ordered]@{ name = 'membaton'; source = [ordered]@{ source = 'git-subdir'; url = $u; path = 'plugin/codex'; ref = $Ref; sha = $Rev }; policy = [ordered]@{ installation = 'AVAILABLE'; authentication = 'ON_INSTALL' }; category = 'Developer Tools' }) }
-  # Claude clones git-subdir sources shallowly, which the dumb http server refuses; a local repository path clones.
-  $cl = [ordered]@{ name = 'd0'; owner = @{ name = 'MemBaton test' }; plugins = @([ordered]@{ name = 'membaton'; description = 'MemBaton D0 test'; source = [ordered]@{ source = 'git-subdir'; url = ($D0Git.plugin -replace '\\', '/'); path = 'plugin/claude'; ref = $Ref; sha = $Rev } }) }
+  # Claude clones git-subdir sources shallowly, which the dumb http server refuses; it accepts a file:// URL with no host.
+  $cl = [ordered]@{ name = 'd0'; owner = @{ name = 'MemBaton test' }; plugins = @([ordered]@{ name = 'membaton'; description = 'MemBaton D0 test'; source = [ordered]@{ source = 'git-subdir'; url = ('file:///' + ($D0Git.plugin -replace '\\', '/')); path = 'plugin/claude'; ref = $Ref; sha = $Rev } }) }
   New-Item -ItemType Directory -Force -Path (Join-Path $D0Git.market '.agents\plugins'), (Join-Path $D0Git.market '.claude-plugin') | Out-Null
   D0Save $cx (Join-Path $D0Git.market '.agents\plugins\marketplace.json')
   D0Save $cl (Join-Path $D0Git.market '.claude-plugin\marketplace.json')
