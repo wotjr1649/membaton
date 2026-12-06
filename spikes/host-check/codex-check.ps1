@@ -199,6 +199,8 @@ try {
     # About 10 low-effort model runs for all, 3 for h6. config.toml in the test home must be empty or absent; it ends so.
     . (Join-Path $repo 'spikes\distribution\d0lib.ps1')
     $cfgFile = Join-Path $CodexHome 'config.toml'
+    # An interrupted earlier d0 run can leave the test plugin and marketplace behind (also outside config.toml, in .tmp).
+    & codex plugin remove membaton@d0 *> $null; & codex plugin marketplace remove d0 *> $null
     if ((Test-Path -LiteralPath $cfgFile) -and (Get-Item -LiteralPath $cfgFile).Length) { throw "config.toml in the test home is not empty: $cfgFile" }
     $cfgExisted = Test-Path -LiteralPath $cfgFile
     & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
