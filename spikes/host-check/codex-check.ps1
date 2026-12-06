@@ -409,7 +409,7 @@ try {
       }
       $d0.h4_codex_tail = @(Get-Content -LiteralPath (Join-Path $out 'h4-codex.jsonl') -Tail 6 -ErrorAction SilentlyContinue)
     }
-    if (-not $cfgExisted -and (Test-Path -LiteralPath $cfgFile) -and -not (Get-Item -LiteralPath $cfgFile).Length) { Remove-Item -LiteralPath $cfgFile }
+    if (-not $cfgExisted -and (Test-Path -LiteralPath $cfgFile)) { Remove-Item -LiteralPath $cfgFile }  # also drops the TUI's hook trust and sandbox choice
     $d0.cli = $cli
     D0Save $d0 (Join-Path $out 'd0-summary.json')
   }
