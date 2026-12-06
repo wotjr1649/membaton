@@ -36,6 +36,10 @@ function Hook([string]$Kind, [string]$Event, [string]$Sid, [hashtable]$More = @{
   $b = @{ session_id = $Sid; cwd = $repo; transcript_path = $tp; hook_event_name = $Event } + $More
   ($b | ConvertTo-Json -Compress) | & $exe hook claude $Kind 2>&1 | ForEach-Object { "$_" }
 }
+# Claude Code gives its hooks CLAUDE_PROJECT_DIR; without it a Claude session is not registered
+$env:CLAUDE_PROJECT_DIR = $repo
+$log = Join-Path $h 'logs\hook.log'
+$logStart = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
 $sid = 'fallback-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 Write-Output '== hooks'
 Hook 'session-start' 'SessionStart' $sid @{ source = 'startup' } | Out-Null
@@ -49,7 +53,7 @@ Write-Output '== summary_log rows of the session'
 $rows
 Write-Output '== next session-start answer'
 Hook 'session-start' 'SessionStart' ('next-' + $sid) @{ source = 'startup' }
-Get-ChildItem -Path $h -Filter hook.log -File -Recurse | ForEach-Object { Get-Content $_.FullName | Select-String -SimpleMatch 'claude result' | Select-Object -Last 2 | ForEach-Object { "log: $_" } }
+if (Test-Path $log) { @(Get-Content $log) | Select-Object -Skip $logStart | ForEach-Object { "hook.log: $_" } }
 & $exe daemon stop 2>&1 | ForEach-Object { "$_" }
 Write-Output '== secret check (made-up token, links skipped)'
 $files = Get-ChildItem -Path $h -Recurse -File -Force | Where-Object { $_.Name -ne '.env' -and -not $_.LinkType }
