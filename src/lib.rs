@@ -16,6 +16,7 @@ pub mod port;
 pub mod proxy;
 pub mod proc;
 pub mod redact;
+pub mod release;
 pub mod sanitize;
 pub mod scope;
 pub mod search;

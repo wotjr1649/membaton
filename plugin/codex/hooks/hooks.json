@@ -1,0 +1,52 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex session-start } elseif ($env:PLUGIN_ROOT) { powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"$env:PLUGIN_ROOT\\scripts\\install.ps1\" } } catch {}; exit 0",
+            "commandWindows": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex session-start } elseif ($env:PLUGIN_ROOT) { powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"$env:PLUGIN_ROOT\\scripts\\install.ps1\" } } catch {}; exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex prompt } } catch {}; exit 0",
+            "commandWindows": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex prompt } } catch {}; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex stop } } catch {}; exit 0",
+            "commandWindows": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex stop } } catch {}; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex stop } } catch {}; exit 0",
+            "commandWindows": "$m = \"$env:LOCALAPPDATA\\membaton\\bin\\membaton.exe\"; try { if (Test-Path -LiteralPath $m) { & $m hook codex stop } } catch {}; exit 0",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

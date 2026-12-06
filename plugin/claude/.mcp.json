@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "membaton": {
+      "type": "http",
+      "url": "http://127.0.0.1:${MEMBATON_PORT:-43851}/mcp",
+      "headersHelper": "if exist \"%LOCALAPPDATA%\\membaton\\bin\\membaton.exe\" (\"%LOCALAPPDATA%\\membaton\\bin\\membaton.exe\" mcp-headers --host claude --port env || echo {\"Authorization\": \"Bearer invalid\"}) else echo {\"Authorization\": \"Bearer invalid\"}"
+    }
+  }
+}
