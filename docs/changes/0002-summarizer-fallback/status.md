@@ -4,4 +4,5 @@
 - F0 (S1e-1b), 2026-12-06: the refresh replaced the `.credentials.json` link and left the user's file unchanged; U38 makes the claude backend token-only. The `auth.lock` link first proposed for codex was withdrawn after the Codex source showed the commit lock already shared (`auth.json.lock` next to the link target).
 - F5 attempt 1 failed in the script (a UTF-8 BOM in the hook input); fixed, to rerun after F7.
 - Departures to fold into the specs at closing: the no-backend notice mark `0002 <ms>`; an elevated test of API backends only exits 0; the test's usage-limit text.
-- Next action: the user approves revision 2 by the commit that records this PASS; then F7, F5, F6.
+- Approved by the user on 2026-12-06: revision 2 at commit cfa5a22.
+- Next action: build F7; then F5 (user-run) and F6.
