@@ -4,6 +4,10 @@
 $D0Dist = $PSScriptRoot
 $D0Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $D0Root = Join-Path $env:LOCALAPPDATA 'membaton-test\d0'
+# Both scripts share the test LOCALAPPDATA folders under $D0Root, so only one d0 run at a time (released when the process ends).
+New-Item -ItemType Directory -Force -Path $D0Root | Out-Null
+try { $script:D0Lock = [IO.File]::Open((Join-Path $D0Root 'run.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+catch { throw 'Another d0 host-check run (claude-check or codex-check) is in progress; run them one after another.' }
 # The two test LOCALAPPDATA paths: a space and Hangul; and & ( ) ^ ' $.
 $D0Las = @((Join-Path $D0Root 'space and 한글'), (Join-Path $D0Root 'a&b (c) ^d ''e $f'))
 $D0Py = (Get-Command python).Source
