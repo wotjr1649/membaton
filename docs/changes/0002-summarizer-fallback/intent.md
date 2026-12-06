@@ -1,0 +1,48 @@
+# 0002 Summarizer fallback: Intent
+
+- Status: draft for audit cycle 1; not approved.
+- Opened by the user on 2026-12-06 ([U37](#decisions)); successor of [0001](../0001-membaton-poc/status.md), which handed this outcome on as its former revision 18 and plan step M3s-d.
+
+## Problem
+
+MemBaton's summarizer uses one backend ([summarizer-backends.md](../../specs/summarizer-backends.md)). A usage limit, a credit or spend limit or a rejected login stops every checkpoint until that backend works again or the user changes the settings ([summarizer-runs.md](../../specs/summarizer-runs.md), Limits). The user has two plan logins (Claude Code, Codex) and may have API keys, so another backend could keep writing checkpoints. Picking backends today means reading the docs, and the token refresh through the Claude `.credentials.json` link of [U34](../../specs/decisions.md) has never been observed ([U35](../../specs/decisions.md)).
+
+## Outcome
+
+1. `summarizer.backends` is an ordered list. Each listed backend has its own stop, pause time, model and, for the API backends, effort. A run calls the first available backend; a setup error or usage limit of that backend moves the same run to the next one, a transient failure does not.
+2. A list may name backends of both vendors only with the user's consent in settings, and a session-start notice says when content starts going to the other vendor.
+3. An invalid list stops the summarizer with a notice instead of turning it off silently.
+4. `membaton summarizer test` tests every listed backend, or one with `--backend`.
+5. `membaton summarizer detect` reports what this PC offers and suggests settings, changing nothing.
+6. A token refresh through the `.credentials.json` link is observed and recorded (plan check S1e-1b).
+
+## Affected users and systems
+
+- The user's Claude and Codex homes: only the presence of their login files is read; the links of U30 and U34 are made as before.
+- MemBaton's `settings.json` keys and `meta` rows, and the session-start notices.
+- The backends' accounts: a fallback makes more calls; each counts toward `summarizer.daily_calls`.
+
+## Constraints
+
+- LLM calls only through the four backends, off until the user lists one ([U27](../../specs/decisions.md)); no OpenRouter.
+- MemBaton never opens, reads or copies a credential file and never runs a backend in the user's Claude home ([U30](../../specs/decisions.md), [U33](../../specs/decisions.md), [U34](../../specs/decisions.md)); it never edits Claude Code or Codex configuration.
+- Dropped by U33 and still out of scope: a local spend budget, a Codex usage read before a call, an interactive setup wizard.
+- Native Windows 11, one executable; tests and spikes follow AGENTS.md (test home, free port, `-c features.hooks=false`).
+
+## Decisions
+
+| ID | Decision |
+| --- | --- |
+| U37 | 2026-12-06. The user opened 0002 with these adjustments to the former revision 18 scope of U33: the token-refresh check S1e-1b belongs to 0002 and runs now; `summarizer detect` starts no Claude or Codex executable and opens no file in the user's homes, reading only whether files exist; the single-backend key and the global stop and pause `meta` keys are replaced by the list and per-backend state without a compatibility alias, since nothing is released; code comments citing 0001's `evidence.md` are updated. If S1e-1b shows the link replaced, U34 option C is reopened before 0002 closes |
+
+## Acceptance criteria
+
+- [ ] The spec's behaviour is covered by tests with fake backends: list order, fallback on setup error and usage limit, no fallback on transient failure, the cap across fallback calls, per-backend stops and pauses surviving a restart and lifted as specified, the list error, the vendor consent and notice, `summarizer test` with and without `--backend`.
+- [ ] `summarizer detect` is shown by a test to write nothing, start no process and open no file in the homes it inspects.
+- [ ] A real run from a normal terminal: a listed `claude` with a rejected token stops, and the same run writes the checkpoint with `codex`, with the vendor notice on the next session start.
+- [ ] `summarizer detect` run by the user on this PC; S1e-1b run and recorded.
+- [ ] At closing, the proven contracts are in `docs/specs/` and U37 is in `decisions.md`.
+
+## Open questions
+
+None blocking. S1e-1b may reopen U34 (above).
