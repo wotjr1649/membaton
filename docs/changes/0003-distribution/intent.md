@@ -1,6 +1,6 @@
 # 0003 Distribution, install and update: Intent
 
-- Status: draft revision 3 for audit cycle 1, revised after pass 1; not approved. No product code until [status.md](status.md) records audit PASS.
+- Status: draft revision 4 for audit cycle 2; not approved. No product code until [status.md](status.md) records audit PASS.
 - Opened from [U45](../../specs/decisions.md); successor of [0001](../0001-membaton-poc/status.md) (setup, autostart, doctor, uninstall, the real breakaway start, Codex cold-start timing) and [0002](../0002-summarizer-fallback/status.md) (three leftovers).
 
 ## Problem
