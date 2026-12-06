@@ -28,7 +28,7 @@ The number of stored memories is not a success criterion.
 - Do not use OpenRouter (user-specified).
 - Checkpoints are written by a separate summarizer model from the session transcript, not by the working model ([U27](decisions.md)). Without a configured backend MemBaton writes none by itself.
 - Do not keep full conversations permanently.
-- MemBaton does not edit the global configuration files of Claude Code or Codex directly (`setup --print`).
+- MemBaton never writes the configuration files of Claude Code or Codex; it may run their official commands after the user's consent ([U42](decisions.md)).
 - The contracts rest on host behavior confirmed by the host checks under `spikes/host-check/`. If a host update changes such behavior, fix the contract before implementing.
 
 ## Out of scope

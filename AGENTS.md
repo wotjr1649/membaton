@@ -6,7 +6,7 @@ Rust tool that lets Claude Code and Codex share project work memory through one 
 
 - Lasting contracts live in `docs/specs/<topic>.md`, one fact in one place; user decisions in `docs/specs/decisions.md`, goals and rationale in `docs/specs/overview.md`.
 - Each change ID gets `docs/changes/<NNNN-slug>/` with `intent.md`, `spec.md` and `plan.md` for one shippable outcome, each under about 5,000 tokens, and a `status.md` of at most 15 lines, overwritten rather than appended. Its spec links the `docs/specs/` contracts it relies on instead of copying them. When behavior, schema, dependencies or stages change, update the change's documents before the code; at its closing delivery, move its proven contracts into `docs/specs/` and its new user decisions into `decisions.md`.
-- No change is open now: `0001-membaton-poc` is closed and its `status.md` lists the outcomes the user opens as new IDs. Where a devflow operator assignment exists, the trusted `devflow-state change-check <stage> <id>` names the current ID.
+- Changes 0001 and 0002 are closed; [U45](docs/specs/decisions.md) lists the next IDs (0003 to 0007), which the user opens one at a time, and the open one is the `docs/changes/` directory whose `status.md` is not closed. Where a devflow operator assignment exists, the trusted `devflow-state change-check <stage> <id>` names the current ID.
 - Write no product code for a change's spec until its `status.md` records audit PASS for that spec. A pass 2 that finds no blocker or major, only minor defects each with a stated smallest correction, ends in PASS once those corrections are applied and their diff is checked.
 - Audit briefs and diffs, logs, raw evidence and review history stay private, in git-ignored `artifacts/` or Git history; public files carry only publishable summaries.
 - Host, tool and crate version numbers belong only in that private evidence, once per group of observations; check installed versions with `--version` when it matters. MCP protocol revision dates in the contracts are contract values and stay.
@@ -15,7 +15,7 @@ Rust tool that lets Claude Code and Codex share project work memory through one 
 
 - No ChromaDB, vector store or embeddings, and no OpenRouter. LLM calls go only through the [summarizer backends](docs/specs/summarizer-backends.md) (U27), which stay off until the user picks one.
 - Native Windows 11, one Rust executable; no WSL-only or Unix-only dependencies.
-- MemBaton never edits Claude Code or Codex configuration: `setup` prints snippets or writes only under MemBaton's own directory.
+- MemBaton never writes Claude Code or Codex configuration files; it may run the hosts' official commands (such as plugin install) only after the user's consent ([U42](docs/specs/decisions.md)).
 
 ## Running hosts and tests
 
