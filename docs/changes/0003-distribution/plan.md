@@ -1,6 +1,6 @@
 # 0003 Distribution, install and update: Plan
 
-- Status: revision 7 (D0 results, U48); audit PASS (cycle 3), awaiting the user's approval. Builds [spec.md](spec.md) on `main`; local commits only. Every push, workflow run, release and marketplace change is the user's step.
+- Status: revision 7 (D0 results, U48); audit PASS (cycle 3) and the user's approval. Builds [spec.md](spec.md) on `main`; local commits only. Every push, workflow run, release and marketplace change is the user's step.
 
 ## Steps
 

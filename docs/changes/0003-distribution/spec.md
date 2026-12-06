@@ -1,6 +1,6 @@
 # 0003 Distribution, install and update: Specification
 
-- Status: revision 7 (D0 results, U48); audit PASS (cycle 3), awaiting the user's approval.
+- Status: revision 7 (D0 results, U48); audit PASS (cycle 3) and the user's approval.
 - Relies on the [specs](../../specs/) each section names and on decisions D6, D14, U4, U6, U16 (port replaced by U46), U17, U22, U24 and U39 to U48. Sections name what they replace or add at closing; new topics go to a new `distribution.md`. Of [0001](../0001-membaton-poc/spec.md)'s unproven contracts (sections 1 to 3, 13) it keeps only what it restates.
 - Install folder `<LocalAppData>\membaton\bin` with "the exe" `membaton.exe`: hooks and `install.ps1` read LocalAppData from `LOCALAPPDATA`, Rust code from the Known Folder, or with a test home (debug builds) `<test home>\install`, which tests also set as `LOCALAPPDATA`. `install.ps1` refuses with the cause when `$env:LOCALAPPDATA` differs from `[Environment]::GetFolderPath('LocalApplicationData')` (its test-only `-InstallDir` replaces both). Residual: a project setting `LOCALAPPDATA` picks the exe its hooks run.
 

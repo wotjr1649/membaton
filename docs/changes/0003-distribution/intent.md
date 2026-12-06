@@ -1,6 +1,6 @@
 # 0003 Distribution, install and update: Intent
 
-- Status: revision 7 (D0 results, U48); audit PASS (cycle 3), awaiting the user's approval. No product code until [status.md](status.md) records audit PASS.
+- Status: revision 7 (D0 results, U48); audit PASS (cycle 3) and the user's approval. No product code until [status.md](status.md) records audit PASS.
 - Opened from [U45](../../specs/decisions.md); successor of [0001](../0001-membaton-poc/status.md) (setup, autostart, doctor, uninstall, the real breakaway start, Codex cold-start timing) and [0002](../0002-summarizer-fallback/status.md) (three leftovers).
 
 ## Problem
