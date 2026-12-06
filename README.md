@@ -19,7 +19,7 @@ Built: the core library (storage, scope, lifetime rules, redaction, Korean bigra
 
 Build and test with `cargo build` and `cargo test`; [AGENTS.md](AGENTS.md) lists the ignored tests and when to run them.
 
-Agent instructions live in [AGENTS.md](AGENTS.md) only. Codex reads it, and Claude Code reads it when no `CLAUDE.md` or `CLAUDE.local.md` exists, so the repository has no `CLAUDE.md`.
+Agent instructions live in [AGENTS.md](AGENTS.md). Codex reads it; `CLAUDE.md` only imports it (`@AGENTS.md`), so Claude Code loads it also in sessions that cannot read `AGENTS.md` directly.
 
 The verbatim conversation archive lives only in local checkouts under `docs/shared-chat/`, which Git ignores. It keeps the conversation as it was, including product details (stars, versions, licenses) as of that conversation; they are not current values. Where it exists, verify it without extra packages:
 
