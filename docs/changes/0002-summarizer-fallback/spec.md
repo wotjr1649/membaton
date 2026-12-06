@@ -1,11 +1,11 @@
 # 0002 Summarizer fallback: Specification
 
-- Status: draft revised after audit cycle 1, pass 1 (REVISE); not approved.
+- Status: audit cycle 1 PASS (pass 2, minor corrections applied); awaiting the user's approval.
 - Relies on [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [settings.md](../../specs/settings.md), [storage.md](../../specs/storage.md), [cli.md](../../specs/cli.md) and decisions U27, U30 and U32 to U37. This file states only what changes; each section names the text it replaces at closing, and everything not named stays as it is.
 
 ## 1. Settings
 
-Replaces: in summarizer-backends.md "`summarizer.backend` picks one", `summarizer.model` in codex step 6, the catalog and the claude `--model`, and the `summarizer.effort` bullet; in settings.md the rows of the replaced keys.
+Replaces: in summarizer-backends.md "`summarizer.backend` picks one", `summarizer.model` in codex step 6, the catalog and the claude `--model`, and the `summarizer.effort` bullet; in summarizer-runs.md (Session state) "While `summarizer.backend` is `none`"; in settings.md the rows of the replaced keys, and for `summarizer.backends` the rule that a broken file makes a key behave as its default.
 
 | Key | Default | Replaces |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Replaces: in summarizer-backends.md "`summarizer.backend` picks one", `summarize
 
 ## 2. Runs over the list
 
-Replaces: in summarizer-runs.md the rule that no session is due during a stop or a pause.
+Replaces: in summarizer-runs.md the rule that no session is due during a stop or a pause; in summarizer-backends.md the times at which the `summarizer.*` keys are re-read.
 
 - A listed backend is available when it has no stop and no pause whose time is still ahead (section 3).
 - A due run assembles its input once, as today, and calls the first available backend in list order. Its result is handled as in [summarizer-runs.md](../../specs/summarizer-runs.md) (What a run changes), except:
@@ -33,19 +33,19 @@ Replaces: in summarizer-runs.md the rule that no session is due during a stop or
   - The fixed sample of an input fault or unusable answer goes to the backend that had it.
   - A Claude login link replaced by a run stops `claude` after that run's own outcome is applied, as today.
 - Before each call after the first, the run checks the daily cap; if it is reached, the run ends with the session pending and the cap notice applies. The fixed sample is still sent when the cap is reached, as today. Every call writes its own `summary_log` row with its backend and counts toward the cap as today.
-- Before each run and before each call after the first, the daemon re-reads the `summarizer.*` keys when `settings.json` changed, as the scheduler does before a check. A run whose settings changed after it started ends before its next call, with offset, pending and `fails` unchanged and no row; the next run uses the new settings. So a withdrawn consent or a removed backend takes effect at the next call.
+- Before each run and before each call after the first, the daemon re-reads the `summarizer.*` keys when `settings.json` changed, as the scheduler does before a check. A run whose settings changed after it started ends before its next call, with offset, pending and `fails` unchanged; the calls it already made keep their rows and the stops or pauses they set, and only the ending writes no row. The next run uses the new settings. While the list error holds, the daemon re-reads `settings.json` at each check even when its modification time is unchanged, so a read that failed once is retried. So a withdrawn consent or a removed backend takes effect at the next call.
 - When no listed backend is left available, the run ends like a setup error row: offset, pending and `fails` unchanged.
 - A pending session is due only while the list is valid and not empty, at least one listed backend is available and the cap is not reached.
 - Each run starts again at the head of the list, so a backend is used again as soon as its pause ends or its stop is lifted.
 
 ## 3. Stops, pauses and the list error
 
-Replaces: in summarizer-runs.md (Limits) "It stops all runs" and the lifting of a setup error, and "pauses all runs" with the lifting and continuation of a pause.
+Replaces: in summarizer-runs.md (Limits) "It stops all runs" and the lifting of a setup error, and "pauses all runs" with the lifting and continuation of a pause; in summarizer-backends.md "runs stop with the setup error" of the codex and claude link checks, which now stop that backend; in storage.md the `meta` comment's stop, pause and notice keys.
 
 - A setup error stops one backend: `meta` keeps `summary_stop_cause_<backend>` and `summary_stop_ms_<backend>`. A usage limit pauses one backend until `summary_limit_until_<backend>`, with the time rules of [summarizer-runs.md](../../specs/summarizer-runs.md) (Limits) applied per backend. A pause starts at that backend's newest `limited` row; a later limit of the same backend continues it with a new time, a call of that backend that reaches it without a limit ends it, and a call to another backend neither continues nor ends it. Both survive a restart.
 - A change of `settings.json` or `.env` (by modification time, newer than `summary_stop_ms_<backend>` or the pause's start) lifts that stop or pause, so an edit lifts all of them. `summarizer test` writing an unset executable path is such a change too; this is accepted, as a test is the user's request to retry. A successful `summarizer test` of a backend lifts that backend's stop and pause; a test that meets a usage limit sets that backend's pause. A stop or pause of a backend that is not listed has no effect, is not shown, and is lifted the same way.
 - The list error is not stored and writes no row: it holds while the settings read shows it, a test does not lift it, and it stops all runs. Stop still sets pending and pending sessions keep their state, as in a stop. This is how U33's "an invalid list is a setup error rather than `none`" is met (U37).
-- At start the daemon deletes the 0001 keys `summary_stop_cause`, `summary_stop_ms`, `summary_limit_until`, `summary_limit_backend`, `summary_notice_setup_error_<host>` and `summary_notice_limit_<host>`; nothing was released, so they are not converted (U37). A stop or pause they held is dropped; the checks before each call find a missing key or link again, at the cost of at most one call per backend for a limit.
+- At start the daemon deletes the 0001 keys `summary_stop_cause`, `summary_stop_ms`, `summary_limit_until`, `summary_limit_backend`, `summary_notice_setup_error_<host>`, `summary_notice_limit_<host>` and `summary_notice_none_<host>` (so a host that saw the 0001 no-backend notice sees the new text); nothing was released, so they are not converted (U37). A stop or pause they held is dropped; the checks before each call find a missing key or link again, at the cost of at most two calls per backend.
 
 ## 4. Notices
 
@@ -56,13 +56,13 @@ Replaces: the no-backend, setup-error and usage-limit texts of [summarizer-runs.
 - Backend stopped, once per host for each stop of that backend, then at most once per UTC day while it lasts: "MemBaton's summarizer backend <b> is stopped: <cause>. Run `membaton summarizer test --backend <b>`. <rest>" The causes are the fixed texts of today.
 - Usage limit, once per host for each pause of that backend: "MemBaton's summarizer reached the <b> usage limit; <b> is used again after <HH:MM> UTC. <rest>" The time is written `<YYYY-MM-DD HH:MM>` when it is not on the current UTC day.
 - Cap: its last sentence becomes "Change `summarizer.daily_calls` in `~/.membaton/settings.json`." (there is no `config` command).
-- Vendor, once per host for each episode, also after the episode ended: "MemBaton's summarizer sent transcript excerpts to <OpenAI|Anthropic> through <c>, because the <Anthropic|OpenAI> backends listed before it were stopped or paused." Only run calls that reached a backend count; `summarizer test` calls and fixed samples do not. An episode starts with such a call to a backend whose vendor differs from that of the list's first entry (`meta` `summary_vendor_since`, the call time, `summary_vendor_backend` and `summary_vendor_open`) and ends with a run call to a backend of the first entry's vendor whose outcome is `written`, `skip` or `rejected` (`summary_vendor_open` is deleted; the other two keys stay until the next episode replaces them). All three keys are deleted when the list no longer names both vendors.
+- Vendor, once per host for each episode, also after the episode ended: "MemBaton's summarizer sent transcript excerpts to <OpenAI|Anthropic> through <c>, because the <Anthropic|OpenAI> backends listed before it were stopped or paused." Only run calls that reached a backend (a process started or a request sent, as the cap counts) count; `summarizer test` calls and fixed samples do not. An episode starts, while `summary_vendor_open` is absent, with such a call to a backend whose vendor differs from that of the list's first entry (`meta` `summary_vendor_since`, the call time, `summary_vendor_backend` and `summary_vendor_open`) and ends with a run call to a backend of the first entry's vendor whose outcome is `written`, `skip` or `rejected` (`summary_vendor_open` is deleted; the other two keys stay until the next episode replaces them). When the list no longer names both vendors, only `summary_vendor_open` is deleted, so an episode not yet shown is still shown.
 - Stops, pauses and notices of a backend that is not listed are not shown.
 - `meta` keys for what was shown: `summary_notice_<none|list|cap|vendor>_<host>` and `summary_notice_<stop|limit>_<backend>_<host>`.
 
 ## 5. `membaton summarizer test`
 
-Replaces: the single-backend test in the `summarizer.codex_path` bullet of summarizer-backends.md, where it differs.
+Replaces: the single-backend test in the `summarizer.codex_path` bullet of summarizer-backends.md, and the elevated-CLI rule of the codex and claude login bullets, where they differ.
 
 - Without options it tests each listed backend in list order; `--backend <b>` tests only `<b>`, listed or not, so a backend can be tried before it is listed. With no list (or the list error) and no `--backend`, it prints the problem and exits 1 without contacting the daemon.
 - For each tested backend it does what the single-backend test does today (fills an unset executable path, makes the login link, one fixed sample through `/admin/summarizer/test`, which now names the backend) and prints that backend's result. The exit code is 0 only when every tested backend succeeded.

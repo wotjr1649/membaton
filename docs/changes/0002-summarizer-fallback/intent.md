@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Intent
 
-- Status: draft revised after audit cycle 1, pass 1 (REVISE); not approved.
+- Status: audit cycle 1 PASS (pass 2, minor corrections applied); awaiting the user's approval.
 - Opened by the user on 2026-12-06 ([U37](#decisions)); successor of [0001](../0001-membaton-poc/status.md), which handed this outcome on as its former revision 18 and plan step M3s-d.
 
 ## Problem
@@ -18,7 +18,7 @@ MemBaton's summarizer uses one backend ([summarizer-backends.md](../../specs/sum
 
 ## Affected users and systems
 
-- The user's Claude and Codex homes: runs reach the logins through the links of U30 and U34 and read Codex's model cache, as today; `summarizer detect` only asks whether the login files exist.
+- The user's Claude and Codex homes: runs reach the logins through the links of U30 and U34, or for codex without a link run in the user's Codex home (U30 fallback), and read Codex's model cache, as today; `summarizer detect` only asks whether the login files exist.
 - MemBaton's `settings.json` keys and `meta` rows, and the session-start notices.
 - The backends' accounts: a fallback makes more calls; each counts toward `summarizer.daily_calls`.
 
