@@ -206,7 +206,9 @@ fn a_daemon_with_another_api_gets_an_authenticated_shutdown_and_is_replaced() {
     let g = Guard::new(h.path());
     let fake = Listener::start_on(port, Mode::Knows { api: daemon::API + 1 });
     g.mark();
-    let o = ensure::ensure_with(&h.home(), exe(), Duration::from_secs(8), &start_here);
+    // only the exe itself replaces an older daemon: `exe` is this test binary, and the real daemon starts
+    let me = std::env::current_exe().unwrap();
+    let o = ensure::ensure_with(&h.home(), &me, Duration::from_secs(8), &|_: &Path, a: &[String], e: &[(String, String)]| start_here(exe(), a, e));
     let Outcome::Ready(r) = o else { panic!("{o:?}") };
     assert_eq!(r.health.api, daemon::API);
     let reqs = fake.requests();
@@ -215,6 +217,16 @@ fn a_daemon_with_another_api_gets_an_authenticated_shutdown_and_is_replaced() {
     assert!(shutdown[0].contains(&format!("Bearer {TOKEN}")));
     assert!(matches!(h.lock(), LockState::Running { .. }), "a real daemon answers now");
     drop(fake);
+}
+
+#[test]
+fn a_daemon_with_another_api_is_kept_when_not_running_as_the_exe() {
+    let h = TestHome::new(true);
+    let fake = Listener::start_on(h.port, Mode::Knows { api: daemon::API + 1 });
+    let o = ensure::ensure_with(&h.home(), exe(), Duration::from_secs(1), &start_here);
+    let Outcome::Error(e) = &o else { panic!("{o:?}") };
+    assert_eq!(*e, format!("the running daemon 0.0.1 (api {}) differs from this MemBaton {} (api {}); not replacing it", daemon::API + 1, daemon::VERSION, daemon::API));
+    assert!(!fake.requests().iter().any(|r| r.starts_with("POST /admin/shutdown")));
 }
 
 #[test]
@@ -241,7 +253,7 @@ fn health_probe_outcomes_and_one_total_deadline() {
     let wrong = Listener::start(Mode::WrongProof);
     assert!(matches!(client::probe(wrong.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)));
     let knows = Listener::start(Mode::Knows { api: 7 });
-    assert_eq!(client::probe(knows.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::Ok(client::Health { version: "0".into(), api: 7 }));
+    assert_eq!(client::probe(knows.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::Ok(client::Health { version: "0.0.1".into(), api: 7 }));
     assert!(matches!(client::probe(knows.port, None, Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)), "no token, no proof");
     assert!(matches!(client::probe(knows.port, Some(&TOKEN.replace('a', "b")), Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)));
 }

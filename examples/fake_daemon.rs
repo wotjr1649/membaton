@@ -1,0 +1,105 @@
+// Test-only fake daemon for the 0003 D3 handoff tests. Its behaviour is a JSON object appended to the exe
+// after the marker #FAKECFG: {"version": "0.2.0", "mode": "ok", "migrate_ms": 0}. Modes: ok (answers /health
+// and stops on /admin/shutdown), stubborn (answers but never stops), silent (publishes the lock, never
+// answers), exit (ends at once with 1), schema (sets schema_version to 99, ends with 1), freed (takes the lock,
+// frees it without a port and ends with 4). Each start appends
+// "<pid> <version> <mode>" to <home>/fake-starts so the tests can end what is left.
+use membaton::{auth, daemon, hooklog, port, settings};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn cfg() -> serde_json::Value {
+    let bytes = std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let marker = b"#FAKECFG";
+    let at = bytes.windows(marker.len()).rposition(|w| w == marker);
+    at.and_then(|i| serde_json::from_slice(&bytes[i + marker.len()..]).ok()).unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let c = cfg();
+    let version = c["version"].as_str().unwrap_or("0.0.0").to_string();
+    let mode = c["mode"].as_str().unwrap_or("ok").to_string();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("membaton {version}");
+        return;
+    }
+    let arg = |name: &str| args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
+    let home = PathBuf::from(arg("--home").expect("--home"));
+    let retry = Duration::from_millis(arg("--bind-retry-ms").and_then(|v| v.parse().ok()).unwrap_or(1000));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(home.join("fake-starts")) {
+        let _ = writeln!(f, "{} {version} {mode}", std::process::id());
+    }
+    match mode.as_str() {
+        "exit" => std::process::exit(1),
+        "schema" => {
+            let conn = rusqlite::Connection::open(home.join("membaton.db")).unwrap();
+            conn.execute("UPDATE meta SET v='99' WHERE k='schema_version'", []).unwrap();
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+    let Some(lock) = daemon::acquire(&home).unwrap() else { std::process::exit(1) };
+    if mode == "freed" {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+        std::thread::sleep(Duration::from_millis(300));
+        std::process::exit(4);
+    }
+    std::thread::sleep(Duration::from_millis(c["migrate_ms"].as_u64().unwrap_or(0)));
+    let h = daemon::Home { dir: home.clone(), test: true };
+    let p = daemon::effective_port(&h, &settings::load_from_env(&home).settings).unwrap();
+    let token = auth::read_token(&home).unwrap();
+    if mode == "silent" {
+        lock.publish(std::process::id(), p).unwrap();
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    let until = Instant::now() + retry;
+    let listener = loop {
+        match port::bind_exclusive(p) {
+            Ok(l) => break l,
+            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let code = e.raw_os_error().unwrap_or(0);
+                if matches!(code, 10013 | 10048) {
+                    hooklog::append(&home, "daemon", "start", &format!("bind refused: {code}"));
+                    std::process::exit(daemon::EXIT_BIND_REFUSED);
+                }
+                std::process::exit(1);
+            }
+        }
+    };
+    lock.publish(std::process::id(), p).unwrap();
+    for stream in listener.incoming() {
+        let Ok(mut s) = stream else { continue };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).into_owned();
+        let first = head.lines().next().unwrap_or("").to_string();
+        let (status, body, stop) = if let Some(rest) = first.strip_prefix("GET /health?c=") {
+            let ch = rest.split(' ').next().unwrap_or("");
+            (200, serde_json::json!({"ok": true, "version": version, "api": daemon::API, "proof": auth::health_proof(&token, ch)}).to_string(), false)
+        } else if first.starts_with("POST /admin/shutdown") && head.contains(&format!("Bearer {token}")) {
+            (200, r#"{"ok":true}"#.to_string(), mode != "stubborn")
+        } else {
+            (404, "{}".to_string(), false)
+        };
+        let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = s.flush();
+        drop(s);
+        if stop {
+            drop(lock);
+            std::process::exit(0);
+        }
+    }
+}

@@ -172,7 +172,9 @@ fn a_listener_with_a_wrong_or_replayed_proof_gets_no_token_from_any_hook() {
                 let mut c = hook_cmd(h.path(), host, event);
                 c.env("CLAUDE_PROJECT_DIR", &r);
                 let o = run(c, &input("f1", &r), Duration::from_secs(30));
-                assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{host} {event}");
+                // the daemon is not confirmed: session-start shows the start-failure notice (0001 section 1)
+                let want = if event == "session-start" { json!({"systemMessage": START_FAILED}).to_string() } else { String::new() };
+                assert_eq!((o.code, o.stdout.as_str()), (Some(0), want.as_str()), "{host} {event}");
                 assert_last_log(&h.log(), host, event, "proof");
             }
         }
@@ -180,6 +182,8 @@ fn a_listener_with_a_wrong_or_replayed_proof_gets_no_token_from_any_hook() {
         assert_eq!(h.lock(), LockState::Free, "nothing was started");
     }
 }
+
+const START_FAILED: &str = "MemBaton could not start its daemon. Run `membaton doctor`.";
 
 fn proxy_marker(host: &str, sid: &str) -> String {
     format!("proxy-{}", &membaton::auth::hex(&Sha256::digest(format!("{host}|{sid}")))[..16])
@@ -244,7 +248,7 @@ fn the_proxy_notice_is_shown_whether_or_not_the_daemon_answers() {
     let h = TestHome::on_port(fake.port, true);
     let (_t, r) = repo("hc8");
     let o = with_proxy(h.path(), "codex", "q1", &r, &[("ALL_PROXY", "http://127.0.0.1:9")]);
-    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": NOTICE}));
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": format!("{NOTICE} {START_FAILED}")}));
     assert_eq!(with_proxy(h.path(), "codex", "q1", &r, &[("ALL_PROXY", "http://127.0.0.1:9")]).stdout, "", "once");
     fake.assert_no_token_sent();
 }

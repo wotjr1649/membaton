@@ -110,13 +110,25 @@ pub fn parent_image(start: i64, lookup: &dyn Fn(i64) -> Option<Info>) -> Option<
 }
 
 fn image_name(pid: i64) -> Option<String> {
+    image_path(pid).map(|p| p.rsplit('\\').next().unwrap_or("").to_string())
+}
+
+/// The Win32 image path (`QueryFullProcessImageNameW` flags 0), which names a renamed running exe by its new name.
+pub fn image_path(pid: i64) -> Option<String> {
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
     let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let mut buf = vec![0u16; 32_768];
     let mut len = buf.len() as u32;
     // SAFETY: a valid handle and a buffer of `len` UTF-16 units; `len` receives the length written.
     let ok = unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut len) } != 0;
-    ok.then(|| String::from_utf16_lossy(&buf[..len as usize]).rsplit('\\').next().unwrap_or("").to_string())
+    ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Ends the process; false when it cannot be opened or ended.
+pub fn terminate(pid: i64) -> bool {
+    use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY: a valid handle with PROCESS_TERMINATE.
+    open(pid, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 1) } != 0)
 }
 
 /// pid to parent pid for every process, from one Toolhelp snapshot.

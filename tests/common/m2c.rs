@@ -241,7 +241,7 @@ impl Listener {
                     }
                     Mode::WrongProof if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0", "api": 1, "proof": "0".repeat(64)}).to_string()),
                     Mode::Replay(b) if first.starts_with("GET /health") => (200, b.clone()),
-                    Mode::Knows { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
+                    Mode::Knows { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0.0.1", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
                     Mode::Knows { .. } if first.starts_with("POST /admin/shutdown") && req.contains(&format!("Bearer {TOKEN}")) => {
                         write_response(&mut s, 200, "{\"ok\":true}");
                         return; // the listener closes

@@ -117,6 +117,27 @@ fn unlock(f: &File) {
     }
 }
 
+/// Holds the lock byte of `path` (the file is created if absent, never truncated); `None` when another
+/// handle holds it. The lock is released when the file is closed or the process ends.
+pub fn hold(path: &Path) -> io::Result<Option<File>> {
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    Ok(try_lock(&f).then_some(f))
+}
+
+/// Whether another handle holds the lock byte of `path` (no file: free).
+pub fn is_held(path: &Path) -> io::Result<bool> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if try_lock(&f) {
+        unlock(&f);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// The held lock; it is released when this is dropped or the process ends.
 pub struct DaemonLock(File);
 
@@ -199,9 +220,14 @@ pub fn wait_lock(home: &Path, wait: Duration) -> Result<LockState, String> {
 
 // ---- the server ----
 
-/// Exclusive bind, retried for up to 1 second.
-fn bind_with_retry(port: u16) -> io::Result<std::net::TcpListener> {
-    let until = Instant::now() + Duration::from_secs(1);
+/// The bind retry of a start; the upgrader's handoff passes 10 seconds (0003 spec section 7).
+pub const BIND_RETRY: Duration = Duration::from_secs(1);
+/// The exit code of a daemon whose bind was refused as in use (WSAEACCES 10013, WSAEADDRINUSE 10048).
+pub const EXIT_BIND_REFUSED: i32 = 3;
+
+/// Exclusive bind, retried for up to `retry`.
+fn bind_with_retry(port: u16, retry: Duration) -> io::Result<std::net::TcpListener> {
+    let until = Instant::now() + retry;
     loop {
         match port::bind_exclusive(port) {
             Ok(l) => return Ok(l),
@@ -211,18 +237,29 @@ fn bind_with_retry(port: u16) -> io::Result<std::net::TcpListener> {
     }
 }
 
-/// `membaton daemon run`: blocks until `/admin/shutdown`.
-pub fn run(home: &Home) -> Result<(), String> {
+/// `membaton daemon run`: blocks until `/admin/shutdown`. A bind refused as in use after `bind_retry` is
+/// logged to `hook.log` and ends the process with `EXIT_BIND_REFUSED`.
+pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
     let settings = settings::load_from_env(&home.dir).settings;
     let port = effective_port(home, &settings)?;
     let lock = acquire(&home.dir)
         .map_err(|e| format!("cannot open {}: {e}", lock_path(&home.dir).display()))?
         .ok_or_else(|| format!("another MemBaton daemon is running for {}", home.dir.display()))?;
+    if !is_held(&crate::upgrade::lock_path(home)).unwrap_or(true) {
+        crate::upgrade::sweep(home);
+    }
     // reading: with neither the registry nor git.path, the daemon still starts and Git scopes are unavailable.
     let git = git::daemon_git(settings.git_path.as_deref());
     let core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?)?;
-    let listener = bind_with_retry(port).map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?;
+    let listener = match bind_with_retry(port, bind_retry) {
+        Ok(l) => l,
+        Err(e) if matches!(e.raw_os_error(), Some(10013 | 10048)) => {
+            crate::hooklog::append(&home.dir, "daemon", "start", &format!("bind refused: {}", e.raw_os_error().unwrap_or(0)));
+            std::process::exit(EXIT_BIND_REFUSED);
+        }
+        Err(e) => return Err(format!("cannot bind 127.0.0.1:{port}: {e}")),
+    };
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     lock.publish(std::process::id(), port).map_err(|e| format!("cannot write daemon.lock: {e}"))?;
     eprintln!("membaton daemon {VERSION} listening on 127.0.0.1:{port}");

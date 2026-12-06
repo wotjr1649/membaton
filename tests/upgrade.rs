@@ -1,0 +1,691 @@
+//! Update and handoff (0003 spec sections 7 and 8, plan D3): the guard, the swap and its restore, the sweep,
+//! the start storm guard, the session-start check and notices, and the upgrader's handoff and rollback with
+//! fake daemons (`examples/fake_daemon.rs`) started without breakaway (cargo test's job refuses it).
+// MEMBATON_TEST_HOME and --home work only in debug builds.
+#![cfg(debug_assertions)]
+mod common;
+
+use common::TempDir;
+use common::m2c::*;
+use membaton::daemon::{self, Home, LockState};
+use membaton::ensure::{self, Outcome};
+use membaton::hookcli::{StartCause, port_cause, start_failure_notice};
+use membaton::release::Version;
+use membaton::upgrade::{self, Guard, Limits, Run};
+use membaton::{client, proc};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+fn fake(version: &str, mode: &str, migrate_ms: u64) -> Vec<u8> {
+    let exe = Path::new(EXE).with_file_name("examples").join("fake_daemon.exe");
+    let mut b = std::fs::read(&exe).expect("examples/fake_daemon.exe: cargo test builds the examples");
+    b.extend(format!("\n#FAKECFG{}", json!({"version": version, "mode": mode, "migrate_ms": migrate_ms})).as_bytes());
+    b
+}
+
+fn sha(b: &[u8]) -> String {
+    Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn limits() -> Limits {
+    let s = Duration::from_secs;
+    Limits { migrate: s(3), stop: s(3), start: s(3), health: s(3), retry: s(1), bind_retry: s(1), breakaway: false }
+}
+
+/// A test home with the test token, an install folder with an old fake exe, and a folder for the new one.
+struct Lab {
+    h: TestHome,
+    src: TempDir,
+}
+
+impl Lab {
+    fn new(old_mode: &str) -> Lab {
+        Lab::with_old("0.1.0", old_mode)
+    }
+
+    fn with_old(version: &str, old_mode: &str) -> Lab {
+        let lab = Lab { h: TestHome::new(true), src: TempDir::new("upgrade-src") };
+        std::fs::create_dir_all(lab.dir()).unwrap();
+        std::fs::write(lab.live(), fake(version, old_mode, 0)).unwrap();
+        lab
+    }
+
+    fn home(&self) -> Home {
+        self.h.home()
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.h.path().join("install")
+    }
+
+    fn live(&self) -> PathBuf {
+        self.dir().join("membaton.exe")
+    }
+
+    /// Starts the installed exe as the daemon and waits until it holds the lock with its port.
+    fn start_old(&self) {
+        ensure::spawn_child(&self.live(), &ensure::daemon_args(&self.home()), &ensure::daemon_env().unwrap(), false).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !matches!(self.h.lock(), LockState::Running { .. }) {
+            assert!(Instant::now() < until, "the old daemon did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A release.json for `version` whose hash is that of `bytes`, written with the new exe; its path.
+    fn release(&self, version: &str, bytes: &[u8], hash_of: &[u8]) -> (PathBuf, PathBuf) {
+        let exe = self.src.path().join("new.exe");
+        std::fs::write(&exe, bytes).unwrap();
+        let rel = self.src.path().join("release.json");
+        let url = format!("https://github.com/wotjr1649/membaton/releases/download/v{version}/membaton.exe");
+        std::fs::write(&rel, json!({"version": version, "api": 1, "url": url, "sha256": sha(hash_of)}).to_string()).unwrap();
+        (rel, exe)
+    }
+
+    fn upgrade(&self, new: &[u8]) -> Run {
+        self.upgrade_with(new, &limits())
+    }
+
+    fn upgrade_with(&self, new: &[u8], l: &Limits) -> Run {
+        let (rel, exe) = self.release("0.2.0", new, new);
+        upgrade::run(&self.home(), &rel, Some(&exe), l)
+    }
+
+    fn live_version(&self) -> String {
+        let o = std::process::Command::new(self.live()).arg("--version").output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// The version of the daemon that answers with a correct proof.
+    fn answering(&self) -> Option<String> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let client::Probe::Ok(h) = client::probe(self.h.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)) {
+                return Some(h.version);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn starts(&self) -> Vec<String> {
+        std::fs::read_to_string(self.h.path().join("fake-starts")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    fn guard(&self) -> Guard {
+        upgrade::read_guard(&self.home())
+    }
+
+    fn done(outcome: &str) -> impl Fn(&Run) -> bool + '_ {
+        move |r| matches!(r, Run::Done { outcome: o, .. } if o == outcome)
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        for line in self.starts() {
+            let pid = line.split(' ').next().unwrap_or("0");
+            let _ = std::process::Command::new("taskkill").args(["/F", "/PID", pid]).output();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.h.lock() != LockState::Free && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn cause(r: &Run) -> String {
+    match r {
+        Run::Done { cause, .. } => cause.clone().unwrap_or_default(),
+        Run::Skipped(c) => c.clone(),
+    }
+}
+
+// ---- the handoff ----
+
+#[test]
+fn an_update_hands_over_on_the_same_port_and_swaps_the_helper_copies() {
+    let lab = Lab::new("ok");
+    let helpers = lab.h.path().join("bin");
+    std::fs::create_dir_all(&helpers).unwrap();
+    let copy = helpers.join(format!("mcp-headers-codex-{}.exe", lab.h.port));
+    std::fs::write(&copy, b"old helper").unwrap();
+    lab.start_old();
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"));
+    let new = fake("0.2.0", "ok", 0);
+    let r = lab.upgrade(&new);
+    assert!(Lab::done("updated")(&r), "{r:?}");
+    assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
+    assert_eq!(lab.live_version(), "membaton 0.2.0");
+    assert_eq!(std::fs::read(&copy).unwrap(), new, "the helper copy holds the new exe");
+    let g = lab.guard();
+    assert_eq!((g.target.as_deref(), g.outcome.as_deref(), g.attempts.len()), (Some("0.2.0"), Some("updated"), 1));
+    assert!(lab.h.log().contains("0.2.0 updated"), "{}", lab.h.log());
+    assert!(!upgrade::lock_held(&lab.home()), "upgrade.lock is released");
+}
+
+#[test]
+fn a_new_daemon_that_exits_at_once_is_rolled_back_and_the_old_one_started() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let r = lab.upgrade(&fake("0.2.0", "exit", 0));
+    assert!(Lab::done("rolled_back")(&r), "{r:?}");
+    assert!(cause(&r).contains("exit code 1"), "{r:?}");
+    assert_eq!(lab.live_version(), "membaton 0.1.0", "the old exe is swapped back");
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"), "the old daemon runs again");
+    assert_eq!(lab.guard().outcome.as_deref(), Some("rolled_back"));
+}
+
+#[test]
+fn a_new_daemon_that_never_answers_is_ended_by_its_image_and_rolled_back() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let r = lab.upgrade(&fake("0.2.0", "silent", 0));
+    assert!(Lab::done("rolled_back")(&r), "{r:?}");
+    assert!(cause(&r).contains("did not answer /health"), "{r:?}");
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"));
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+}
+
+#[test]
+fn a_migration_longer_than_the_start_wait_is_waited_for() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let l = Limits { start: Duration::from_millis(500), ..limits() };
+    let r = lab.upgrade_with(&fake("0.2.0", "ok", 1500), &l);
+    assert!(Lab::done("updated")(&r), "{r:?}");
+    assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
+}
+
+#[test]
+fn a_daemon_still_migrating_at_the_cap_is_left_running_with_the_new_exe() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let l = Limits { migrate: Duration::from_secs(1), ..limits() };
+    let r = lab.upgrade_with(&fake("0.2.0", "ok", 8000), &l);
+    assert!(Lab::done("failed_after_migration")(&r), "{r:?}");
+    assert_eq!(cause(&r), "the migration still runs");
+    assert_eq!(lab.h.lock(), LockState::Starting, "the migrating daemon is not ended");
+    assert_eq!(lab.live_version(), "membaton 0.2.0", "the new exe stays");
+}
+
+#[test]
+fn a_lock_freed_without_a_port_fails_with_the_exit_code_read_through_the_handle() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let r = lab.upgrade(&fake("0.2.0", "freed", 0));
+    assert!(Lab::done("rolled_back")(&r), "{r:?}");
+    assert!(cause(&r).contains("exit code 4"), "{r:?}");
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"));
+}
+
+#[test]
+fn a_daemon_still_migrating_at_the_first_wait_cap_stops_the_handoff() {
+    let lab = Lab::new("ok");
+    let held = daemon::acquire(lab.h.path()).unwrap().unwrap();
+    let l = Limits { migrate: Duration::from_secs(1), ..limits() };
+    let r = lab.upgrade_with(&fake("0.2.0", "ok", 0), &l);
+    assert!(Lab::done("failed_after_migration")(&r), "{r:?}");
+    assert!(lab.starts().is_empty(), "nothing started: {:?}", lab.starts());
+    assert_eq!(lab.h.lock(), LockState::Starting);
+    drop(held);
+}
+
+#[test]
+fn a_daemon_lock_held_empty_before_the_handoff_is_waited_for() {
+    let lab = Lab::new("ok");
+    let held = daemon::acquire(lab.h.path()).unwrap().unwrap();
+    assert_eq!(lab.h.lock(), LockState::Starting);
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(held);
+    });
+    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    t.join().unwrap();
+    assert!(Lab::done("updated")(&r), "{r:?}");
+}
+
+#[test]
+fn a_schema_change_before_the_failure_keeps_the_new_exe_and_records_the_backup() {
+    let lab = Lab::new("ok");
+    let db = lab.h.path().join("membaton.db");
+    drop(membaton::db::open(&db).unwrap());
+    let backup = lab.h.path().join("membaton.db.v1-5.bak");
+    std::fs::write(&backup, b"x").unwrap();
+    lab.start_old();
+    let r = lab.upgrade(&fake("0.2.0", "schema", 0));
+    assert!(Lab::done("failed")(&r), "{r:?}");
+    assert!(cause(&r).contains("the database schema changed, so the new version stays"), "{r:?}");
+    assert_eq!(lab.live_version(), "membaton 0.2.0");
+    assert_eq!(lab.guard().backup.as_deref(), Some(backup.to_string_lossy().as_ref()));
+    assert_eq!(upgrade::schema_version(&db).as_deref(), Some("99"));
+}
+
+#[test]
+fn a_port_taken_during_the_handoff_swaps_back_and_starts_nothing() {
+    let lab = Lab::new("ok");
+    let _taken = membaton::port::bind_exclusive(lab.h.port).unwrap();
+    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    assert!(Lab::done("failed")(&r), "{r:?}");
+    assert!(cause(&r).starts_with(&format!("port {} is in use (connections still closing, or another program)", lab.h.port)), "{r:?}");
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+    assert_eq!(lab.starts().len(), 1, "only the new daemon was started: {:?}", lab.starts());
+    assert_eq!(lab.h.lock(), LockState::Free);
+    assert!(lab.h.log().contains("daemon start bind refused: 10048"), "{}", lab.h.log());
+}
+
+#[test]
+fn an_old_daemon_that_does_not_stop_fails_the_update_and_nothing_starts() {
+    let lab = Lab::new("stubborn");
+    lab.start_old();
+    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    assert!(Lab::done("failed")(&r), "{r:?}");
+    assert_eq!(cause(&r), "the running daemon did not stop");
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+    assert_eq!(lab.starts().len(), 1, "{:?}", lab.starts());
+}
+
+#[test]
+fn a_newer_running_daemon_is_never_replaced() {
+    let lab = Lab::with_old("0.3.0", "ok");
+    lab.start_old();
+    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    assert!(Lab::done("failed")(&r), "{r:?}");
+    assert_eq!(cause(&r), "a newer daemon 0.3.0 runs");
+    assert_eq!(lab.answering().as_deref(), Some("0.3.0"));
+}
+
+#[test]
+fn an_older_or_equal_release_and_a_held_lock_try_nothing() {
+    let lab = Lab::new("ok");
+    for v in ["0.1.0", "0.0.9"] {
+        let new = fake(v, "ok", 0);
+        let (rel, exe) = lab.release(v, &new, &new);
+        let r = upgrade::run(&lab.home(), &rel, Some(&exe), &limits());
+        assert!(matches!(&r, Run::Skipped(c) if c.contains("is not newer")), "{r:?}");
+    }
+    let _held = upgrade::hold_lock(&lab.home(), Duration::ZERO).unwrap().unwrap();
+    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    assert!(matches!(&r, Run::Skipped(c) if c.contains("upgrade.lock is held")), "{r:?}");
+    assert_eq!(lab.guard(), Guard::default(), "no attempt recorded");
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+}
+
+#[test]
+fn a_download_with_the_wrong_hash_or_version_is_refused_and_removed() {
+    let lab = Lab::new("ok");
+    let new = fake("0.2.0", "ok", 0);
+    let (rel, exe) = lab.release("0.2.0", &new, b"something else");
+    let r = upgrade::run(&lab.home(), &rel, Some(&exe), &limits());
+    assert_eq!(cause(&r), "the download does not match the SHA-256 in release.json");
+    let wrong = fake("0.2.1", "ok", 0);
+    let (rel, exe) = lab.release("0.2.0", &wrong, &wrong);
+    upgrade::reset_guard(&lab.home());
+    let r = upgrade::run(&lab.home(), &rel, Some(&exe), &limits());
+    assert!(cause(&r).contains("reports \"membaton 0.2.1\""), "{r:?}");
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+    let left: Vec<_> = std::fs::read_dir(lab.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["membaton.exe"], "no download left");
+}
+
+#[test]
+fn the_image_test_matches_only_a_process_running_the_current_exe() {
+    let lab = Lab::new("silent");
+    lab.start_old();
+    let LockState::Running { pid, .. } = lab.h.lock() else { panic!() };
+    let image = proc::image_path(i64::from(pid)).unwrap();
+    assert!(upgrade::same_file(Path::new(&image), &lab.live()));
+    let renamed = lab.dir().join("membaton.old-1.exe");
+    std::fs::rename(lab.live(), &renamed).unwrap();
+    std::fs::write(lab.live(), b"new").unwrap();
+    let image = proc::image_path(i64::from(pid)).unwrap();
+    assert!(image.to_lowercase().ends_with("membaton.old-1.exe"), "{image}");
+    assert!(!upgrade::same_file(Path::new(&image), &lab.live()));
+}
+
+// ---- the daemon's bind ----
+
+#[test]
+fn a_daemon_whose_bind_is_refused_logs_it_and_exits_with_code_3() {
+    // 10048: the same address held exclusively; 10013: the wildcard address held by a plain socket
+    for (code, wildcard) in [(10048, false), (10013, true)] {
+        let h = TestHome::new(true);
+        let _taken = if wildcard { wildcard_exclusive(h.port) } else { membaton::port::bind_exclusive(h.port).unwrap() };
+        let mut c = membaton(h.path());
+        c.args(["daemon", "run", "--bind-retry-ms", "300"]);
+        let o = run_short(c);
+        assert_eq!(o.code, Some(daemon::EXIT_BIND_REFUSED), "{code}: {}", o.stderr);
+        assert_last_log(&h.log(), "daemon", "start", &format!("bind refused: {code}"));
+        assert_eq!(h.lock(), LockState::Free);
+    }
+}
+
+/// `0.0.0.0:<port>` held with `SO_EXCLUSIVEADDRUSE`.
+fn wildcard_exclusive(port: u16) -> std::net::TcpListener {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::*;
+    // SAFETY: plain Winsock calls with valid pointers; the socket is owned by the TcpListener at once.
+    unsafe {
+        let mut data: WSADATA = std::mem::zeroed();
+        WSAStartup(0x0202, &mut data);
+        let s = WSASocketW(AF_INET as i32, SOCK_STREAM, IPPROTO_TCP, std::ptr::null(), 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        let l = std::net::TcpListener::from_raw_socket(s as _);
+        let one: i32 = 1;
+        assert_eq!(setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (&one as *const i32).cast(), 4), 0);
+        let mut addr: SOCKADDR_IN = std::mem::zeroed();
+        addr.sin_family = AF_INET;
+        addr.sin_port = port.to_be();
+        assert_eq!(bind(s, (&addr as *const SOCKADDR_IN).cast(), std::mem::size_of::<SOCKADDR_IN>() as i32), 0);
+        assert_eq!(listen(s, 8), 0);
+        l
+    }
+}
+
+// ---- the swap and the sweep ----
+
+fn held_without_share_delete(p: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(p).unwrap() // FILE_SHARE_READ | FILE_SHARE_WRITE
+}
+
+#[test]
+fn a_held_exe_is_retried_then_restored() {
+    let t = TempDir::new("swap");
+    let (dir, helpers) = (t.path().join("install"), t.path().join("bin"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&helpers).unwrap();
+    let live = dir.join("membaton.exe");
+    let new = dir.join("membaton.1.download");
+    // held for less than the retry: the swap waits and succeeds
+    std::fs::write(&live, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    let f = held_without_share_delete(&live);
+    let th = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1200));
+        drop(f);
+    });
+    let s = upgrade::swap(&dir, &new, &helpers, Duration::from_secs(5)).unwrap();
+    th.join().unwrap();
+    assert_eq!(std::fs::read(&live).unwrap(), b"new");
+    s.restore(Duration::from_secs(1)).unwrap();
+    assert_eq!(std::fs::read(&live).unwrap(), b"old", "restore puts the old exe back");
+    assert!(!new.exists(), "and deletes the new file");
+    // held past the retry: the swap fails and restores
+    std::fs::write(&new, b"new").unwrap();
+    let f = held_without_share_delete(&live);
+    let e = upgrade::swap(&dir, &new, &helpers, Duration::from_millis(600)).unwrap_err();
+    drop(f);
+    assert!(e.contains("cannot rename"), "{e}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"old");
+    // the new file is opened exclusively before any rename: still written to, nothing is renamed
+    std::fs::write(&new, b"new").unwrap();
+    let w = std::fs::OpenOptions::new().write(true).open(&new).unwrap();
+    let e = upgrade::swap(&dir, &new, &helpers, Duration::from_millis(600)).unwrap_err();
+    drop(w);
+    assert!(e.contains("exclusively"), "{e}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"old");
+}
+
+#[test]
+fn upgrade_lock_briefly_held_is_retried_for_a_second() {
+    let h = TestHome::new(true);
+    let held = upgrade::hold_lock(&h.home(), Duration::ZERO).unwrap().unwrap();
+    assert!(upgrade::lock_held(&h.home()));
+    assert!(upgrade::hold_lock(&h.home(), Duration::from_millis(200)).unwrap().is_none());
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    assert!(upgrade::hold_lock(&h.home(), Duration::from_secs(1)).unwrap().is_some());
+    t.join().unwrap();
+}
+
+#[test]
+fn a_failure_on_a_helper_copy_restores_the_exe_too() {
+    let t = TempDir::new("swap");
+    let (dir, helpers) = (t.path().join("install"), t.path().join("bin"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&helpers).unwrap();
+    let live = dir.join("membaton.exe");
+    let new = dir.join("membaton.1.download");
+    std::fs::write(&live, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    let copy = helpers.join("mcp-headers-codex-43851.exe");
+    std::fs::write(&copy, b"old helper").unwrap();
+    std::fs::write(helpers.join("mcp-headers-codex-x.exe"), b"not a copy").unwrap();
+    let f = held_without_share_delete(&copy);
+    let e = upgrade::swap(&dir, &new, &helpers, Duration::from_millis(600)).unwrap_err();
+    drop(f);
+    assert!(e.contains("mcp-headers-codex-43851"), "{e}");
+    assert_eq!(std::fs::read(&live).unwrap(), b"old");
+    assert_eq!(std::fs::read(&copy).unwrap(), b"old helper");
+    let mut names: Vec<_> = std::fs::read_dir(&helpers).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["mcp-headers-codex-43851.exe", "mcp-headers-codex-x.exe"], "no temporary copy left");
+    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["membaton.exe"]);
+}
+
+fn set_age(p: &Path, hours: u64) {
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+}
+
+#[test]
+fn the_sweep_deletes_old_exes_and_stale_partial_files_only() {
+    let h = TestHome::new(true);
+    let home = h.home();
+    let (dir, helpers) = (upgrade::install_dir(&home).unwrap(), upgrade::helper_dir(&home));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&helpers).unwrap();
+    for (d, n, age) in [
+        (&dir, "membaton.exe", 0),
+        (&dir, "membaton.old-1.exe", 0),
+        (&dir, "membaton.2.download", 2),
+        (&dir, "membaton.3.download", 0),
+        (&dir, "other.old-1.exe", 0),
+        (&helpers, "mcp-headers-codex-43851.exe", 0),
+        (&helpers, "mcp-headers-codex-43851.old-1.exe", 0),
+        (&helpers, "mcp-headers-codex-43851.4.tmp", 2),
+        (&helpers, "mcp-headers-codex-43851.5.tmp", 0),
+    ] {
+        std::fs::write(d.join(n), b"x").unwrap();
+        if age > 0 {
+            set_age(&d.join(n), age);
+        }
+    }
+    // an old exe in use is skipped
+    std::fs::write(dir.join("membaton.old-9.exe"), b"x").unwrap();
+    let busy = held_without_share_delete(&dir.join("membaton.old-9.exe"));
+    upgrade::sweep(&home);
+    drop(busy);
+    let names = |d: &Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&dir), ["membaton.3.download", "membaton.exe", "membaton.old-9.exe", "other.old-1.exe"]);
+    assert_eq!(names(&helpers), ["mcp-headers-codex-43851.5.tmp", "mcp-headers-codex-43851.exe"]);
+}
+
+// ---- the guard, the start storm and ensure ----
+
+#[test]
+fn the_guard_limits_a_target_and_starts_over_for_a_newer_one() {
+    let v = |s| Version::parse(s).unwrap();
+    let min = 60_000;
+    let mut g = Guard::default();
+    assert!(upgrade::guard_allows(&g, v("0.2.0"), 0));
+    upgrade::record_attempt(&mut g, v("0.2.0"), 0);
+    assert!(!upgrade::guard_allows(&g, v("0.2.0"), 9 * min), "once per 10 minutes");
+    assert!(upgrade::guard_allows(&g, v("0.2.0"), 10 * min));
+    upgrade::record_attempt(&mut g, v("0.2.0"), 10 * min);
+    upgrade::record_attempt(&mut g, v("0.2.0"), 20 * min);
+    assert!(!upgrade::guard_allows(&g, v("0.2.0"), 60 * min), "3 times in all");
+    assert!(!upgrade::guard_allows(&g, v("0.1.9"), 60 * min), "an older target waits for a reset");
+    assert!(upgrade::guard_allows(&g, v("0.2.1"), 60 * min), "a newer target starts over");
+    upgrade::record_attempt(&mut g, v("0.2.1"), 60 * min);
+    assert_eq!((g.target.as_deref(), g.attempts.len()), (Some("0.2.1"), 1));
+    let h = TestHome::new(true);
+    upgrade::write_guard(&h.home(), &g).unwrap();
+    assert_eq!(upgrade::read_guard(&h.home()), g);
+    upgrade::reset_guard(&h.home());
+    assert_eq!(upgrade::read_guard(&h.home()), Guard::default());
+}
+
+#[test]
+fn the_start_storm_guard_allows_five_starts_in_ten_minutes() {
+    let h = TestHome::new(true);
+    let home = h.home();
+    let min = 60_000;
+    let now = 100 * min;
+    for i in 0..5 {
+        upgrade::record_start(&home, now + i).unwrap();
+    }
+    assert_eq!(upgrade::record_start(&home, now + 9 * min).unwrap_err(), upgrade::STORM_CAUSE);
+    upgrade::record_start(&home, now + 10 * min).unwrap(); // the oldest is 10 minutes old
+    let starts = h.path().join("state").join("starts");
+    std::fs::write(&starts, "1\n2\nnot a time\n").unwrap();
+    assert!(upgrade::read_starts(&starts).is_empty(), "an unreadable file reads as empty");
+    for i in 0..12 {
+        upgrade::record_start(&home, now + i * 3 * min).unwrap();
+    }
+    assert_eq!(upgrade::read_starts(&starts).len(), 10, "the last 10 kept");
+}
+
+#[test]
+fn ensure_starts_nothing_while_an_update_runs_or_after_a_start_storm() {
+    let h = TestHome::new(true);
+    let spawned = std::cell::Cell::new(0);
+    let spawn = |_: &Path, _: &[String], _: &[(String, String)]| {
+        spawned.set(spawned.get() + 1);
+        Ok(())
+    };
+    let held = upgrade::hold_lock(&h.home(), Duration::ZERO).unwrap().unwrap();
+    let o = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
+    assert_eq!(o, Outcome::Updating("an update is running".into()));
+    drop(held);
+    for _ in 0..5 {
+        let _ = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
+    }
+    assert_eq!(spawned.get(), 5);
+    let o = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
+    assert_eq!(o, Outcome::StartStorm(upgrade::STORM_CAUSE.into()));
+    assert_eq!(spawned.get(), 5);
+}
+
+#[test]
+fn a_daemon_of_another_api_is_replaced_only_by_the_exe_and_only_when_older() {
+    assert!(ensure::replaces("0.0.1", true));
+    assert!(!ensure::replaces("0.0.1", false), "not the exe");
+    assert!(!ensure::replaces(daemon::VERSION, true), "not older");
+    assert!(!ensure::replaces("9.0.0", true), "newer");
+    assert!(!ensure::replaces("0", true), "no version");
+}
+
+#[test]
+fn ensure_starts_the_installed_exe_except_with_a_test_home() {
+    let h = TestHome::new(true);
+    assert_eq!(upgrade::start_exe(&h.home()).unwrap(), std::env::current_exe().unwrap());
+    assert_eq!(upgrade::install_dir(&h.home()).unwrap(), h.path().join("install"));
+}
+
+// ---- the session-start check and notices ----
+
+#[test]
+fn the_session_start_check_starts_the_upgrader_or_names_an_old_plugin() {
+    let h = TestHome::new(true);
+    let home = h.home();
+    let root = TempDir::new("plugin-root");
+    let write = |v: &str, api: u64| {
+        let url = format!("https://github.com/wotjr1649/membaton/releases/download/v{v}/membaton.exe");
+        std::fs::write(root.path().join("release.json"), json!({"version": v, "api": api, "url": url, "sha256": "0".repeat(64)}).to_string()).unwrap();
+    };
+    let logged = std::cell::RefCell::new(Vec::<String>::new());
+    let log = |s: &str| logged.borrow_mut().push(s.to_string());
+    let check = |running: Option<&str>| upgrade::session_start_check(&home, Some(root.path()), running, &log);
+    write("9.0.0", daemon::API);
+    assert_eq!(check(None).start, Some(root.path().join("release.json")));
+    write(daemon::VERSION, daemon::API);
+    assert_eq!(check(None), upgrade::Check::default());
+    write("0.0.1", daemon::API + 1);
+    assert_eq!(check(None).notice.as_deref(), Some(format!("The MemBaton plugin 0.0.1 is older than MemBaton {}; run `membaton update`.", daemon::VERSION).as_str()));
+    write("0.0.1", daemon::API);
+    assert_eq!(check(None), upgrade::Check::default(), "an older plugin of the same api says nothing");
+    std::fs::write(root.path().join("release.json"), "{").unwrap();
+    assert_eq!(check(None), upgrade::Check::default());
+    assert_eq!(logged.borrow().last().map(String::as_str), Some("release.json is not valid JSON"));
+    // the update failure notice until a daemon of the target version answers
+    write("9.0.0", daemon::API);
+    let g = Guard { target: Some("9.0.0".into()), attempts: vec![membaton::auth::now_ms()], outcome: Some("failed_after_migration".into()), cause: Some("the download failed".into()), backup: None };
+    upgrade::write_guard(&home, &g).unwrap();
+    let c = check(Some(daemon::VERSION));
+    assert_eq!(c.notice.as_deref(), Some("MemBaton could not update to 9.0.0: the download failed. Run `membaton doctor`."));
+    assert_eq!(c.start, None, "the guard holds the target back within 10 minutes");
+    assert_eq!(check(Some("9.0.0")).notice, None);
+    assert_eq!(upgrade::session_start_check(&home, None, None, &log).notice.as_deref(), c.notice.as_deref(), "no plugin root: only the failure");
+}
+
+#[test]
+fn the_upgrader_gets_the_session_start_proxy_variables() {
+    let base = vec![("PATH".to_string(), "x".to_string())];
+    let env = upgrade::upgrader_env(base, &|k| match k {
+        "HTTPS_PROXY" => Some("http://proxy:8080".into()),
+        "NO_PROXY" => Some(String::new()),
+        _ => None,
+    });
+    assert_eq!(env, [("PATH".to_string(), "x".to_string()), ("HTTPS_PROXY".to_string(), "http://proxy:8080".to_string())]);
+    let home = Home { dir: "C:\\h".into(), test: true };
+    assert_eq!(upgrade::upgrader_args(&home, Path::new("C:\\p\\release.json")), ["upgrade", "C:\\p\\release.json", "--home", "C:\\h"]);
+}
+
+#[test]
+fn the_start_failure_notice_names_its_cause() {
+    let setup = "Run `membaton setup` to choose another port.";
+    assert_eq!(start_failure_notice(None), "MemBaton could not start its daemon. Run `membaton doctor`.");
+    assert_eq!(start_failure_notice(Some(&StartCause::Storm)), "MemBaton could not start its daemon: it was started 5 times in 10 minutes. Run `membaton doctor`.");
+    assert_eq!(start_failure_notice(Some(&StartCause::Reserved(5))), format!("MemBaton could not start its daemon: port 5 is reserved by Windows. {setup}"));
+    assert_eq!(start_failure_notice(Some(&StartCause::InUse(5))), format!("MemBaton could not start its daemon: port 5 is in use by another program. {setup}"));
+    assert_eq!(start_failure_notice(Some(&StartCause::Denied(5))), format!("MemBaton could not start its daemon: port 5 is held or denied by another program (error 10013). {setup}"));
+    assert_eq!(start_failure_notice(Some(&StartCause::Other(5, 7))), format!("MemBaton could not start its daemon: port 5 cannot be used (error 7). {setup}"));
+    let port = free_port();
+    let bind = |p: u16| membaton::port::test_bind(p);
+    assert_eq!(port_cause(port, true, false, &[], &bind), None, "a free port keeps the general text");
+    assert_eq!(port_cause(port, true, false, &[(port - 1, port + 1)], &bind), Some(StartCause::Reserved(port)));
+    let _taken = membaton::port::bind_exclusive(port).unwrap();
+    assert_eq!(port_cause(port, true, false, &[], &bind), Some(StartCause::InUse(port)));
+    assert_eq!(port_cause(port, false, false, &[], &bind), None, "a held daemon.lock: no test bind");
+    assert_eq!(port_cause(port, true, true, &[], &bind), None, "something answered: no test bind");
+    let calls = std::cell::Cell::new(0);
+    let denied = |_: u16| {
+        calls.set(calls.get() + 1);
+        Err(std::io::Error::from_raw_os_error(10013))
+    };
+    assert_eq!(port_cause(port, true, false, &[], &denied), Some(StartCause::Denied(port)));
+    assert_eq!(calls.get(), 1, "only WSAEADDRINUSE is retried");
+}
+
+#[test]
+fn session_start_shows_the_start_storm_notice_once() {
+    let h = TestHome::new(true);
+    let now = membaton::auth::now_ms();
+    std::fs::create_dir_all(h.path().join("state")).unwrap();
+    std::fs::write(h.path().join("state").join("starts"), (0..5).map(|i| format!("{}\n", now - i)).collect::<String>()).unwrap();
+    let input = json!({"session_id": "storm", "cwd": h.path()}).to_string();
+    let hook = || {
+        let mut c = membaton(h.path());
+        c.args(["hook", "codex", "session-start"]);
+        run(c, input.as_bytes(), Duration::from_secs(30))
+    };
+    let o = hook();
+    assert_eq!(o.code, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
+    assert_eq!(v["systemMessage"], start_failure_notice(Some(&StartCause::Storm)));
+    assert_eq!(hook().stdout, "", "once per session");
+}

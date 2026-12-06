@@ -30,6 +30,10 @@ pub enum Outcome {
     NoAnswer(String),
     /// Breakaway from the host's job was refused, so no daemon was started.
     BreakawayRefused(String),
+    /// Five starts within 10 minutes: no start (0003 spec section 7).
+    StartStorm(String),
+    /// `upgrade.lock` is held: an update is running, so no daemon was started.
+    Updating(String),
     Error(String),
 }
 
@@ -38,7 +42,7 @@ impl Outcome {
     pub fn cause(&self) -> Option<&str> {
         match self {
             Outcome::Ready(_) => None,
-            Outcome::WrongProof(c) | Outcome::NoAnswer(c) | Outcome::BreakawayRefused(c) | Outcome::Error(c) => Some(c),
+            Outcome::WrongProof(c) | Outcome::NoAnswer(c) | Outcome::BreakawayRefused(c) | Outcome::StartStorm(c) | Outcome::Updating(c) | Outcome::Error(c) => Some(c),
         }
     }
 }
@@ -69,7 +73,18 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
     match probe(token.as_deref()) {
         Probe::Ok(health) if health.api == daemon::API => return Outcome::Ready(Ready { port, token: token.unwrap_or_default(), health }),
         Probe::Ok(health) => {
-            // The proof was correct, so the token is known: replace the daemon of another api.
+            // The proof was correct, so the token is known; the daemon of another api is replaced only by the
+            // exe itself and only when it is older (0003 spec section 7).
+            let runs_as_exe = std::env::current_exe().is_ok_and(|c| crate::upgrade::same_file(&c, exe));
+            if !replaces(&health.version, runs_as_exe) {
+                return Outcome::Error(format!(
+                    "the running daemon {} (api {}) differs from this MemBaton {} (api {}); not replacing it",
+                    health.version,
+                    health.api,
+                    daemon::VERSION,
+                    daemon::API
+                ));
+            }
             let token = token.unwrap_or_default();
             let auth = format!("Bearer {token}");
             let until = (Instant::now() + Duration::from_secs(3)).min(end);
@@ -98,6 +113,12 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
     // reading: a held daemon.lock means a daemon is starting or does not answer yet, so none is started on top of it.
     match daemon::read_lock(&home.dir) {
         Ok(LockState::Free) => {
+            if crate::upgrade::lock_held(home) {
+                return Outcome::Updating("an update is running".into());
+            }
+            if let Err(c) = crate::upgrade::record_start(home, auth::now_ms()) {
+                return Outcome::StartStorm(c);
+            }
             let env = match daemon_env() {
                 Ok(e) => e,
                 Err(e) => return Outcome::Error(e),
@@ -121,6 +142,12 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
         std::thread::sleep(POLL);
     }
     Outcome::NoAnswer(last)
+}
+
+/// Whether a daemon of another `api` reporting `daemon_version` is replaced: only by the exe itself and only
+/// when the daemon is older, so the exe never goes down a version.
+pub fn replaces(daemon_version: &str, runs_as_exe: bool) -> bool {
+    runs_as_exe && crate::release::Version::parse(daemon_version).is_some_and(|v| v < crate::release::Version::current())
 }
 
 /// The arguments of `<exe> daemon run`, with `--home` for a test home.
@@ -208,6 +235,45 @@ pub fn spawn_detached(exe: &Path, args: &[String], env: &[(String, String)]) -> 
 /// `spawn_detached`; `breakaway` false leaves out `CREATE_BREAKAWAY_FROM_JOB`, for tests that run in a job
 /// that refuses it (cargo test's).
 pub fn spawn_with(exe: &Path, args: &[String], env: &[(String, String)], breakaway: bool) -> io::Result<()> {
+    spawn_child(exe, args, env, breakaway).map(drop)
+}
+
+/// A started process; its handle is closed when this is dropped.
+pub struct Child(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a process handle may be used and closed from any thread.
+unsafe impl Send for Child {}
+
+impl Child {
+    /// The exit code once the process has ended within `wait`, `None` while it runs.
+    pub fn wait(&self, wait: Duration) -> Option<u32> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        // SAFETY: a valid process handle.
+        unsafe {
+            if WaitForSingleObject(self.0, wait.as_millis().min(u32::MAX as u128 - 1) as u32) != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut code = 0u32;
+            (GetExitCodeProcess(self.0, &mut code) != 0).then_some(code)
+        }
+    }
+
+    pub fn kill(&self) {
+        // SAFETY: a valid process handle.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0, 1) };
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// `spawn_with`, keeping the process handle (the upgrader's handoff reads the exit code through it).
+pub fn spawn_child(exe: &Path, args: &[String], env: &[(String, String)], breakaway: bool) -> io::Result<Child> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -255,9 +321,8 @@ pub fn spawn_with(exe: &Path, args: &[String], env: &[(String, String)], breakaw
                 if CreateProcessW(exe_w.as_ptr(), cmd.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, flags, block.as_ptr().cast(), cwd, &si.StartupInfo, &mut pi) == 0 {
                     Err(io::Error::last_os_error())
                 } else {
-                    CloseHandle(pi.hProcess);
                     CloseHandle(pi.hThread);
-                    Ok(())
+                    Ok(Child(pi.hProcess))
                 }
             };
             DeleteProcThreadAttributeList(list);

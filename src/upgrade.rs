@@ -1,0 +1,736 @@
+//! Install folder, update and handoff (0003 spec section 7): where the exe lives, the session-start check,
+//! the upgrader (guard, download, swap, handoff, rollback), the sweep and the start storm guard.
+
+use crate::client::{self, Probe};
+use crate::daemon::{self, Home, LockState};
+use crate::ensure::{self, Child};
+use crate::release::{self, Release, Version};
+use crate::{auth, hooklog, proc, settings};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const EXE: &str = "membaton.exe";
+const HELPER_PREFIX: &str = "mcp-headers-codex-";
+const HOUR: Duration = Duration::from_secs(3600);
+const POLL: Duration = Duration::from_millis(50);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// ---- where the exe lives ----
+
+/// `<LocalAppData Known Folder>\membaton\bin`, or `<test home>\install` with a test home.
+pub fn install_dir(home: &Home) -> Result<PathBuf, String> {
+    if home.test {
+        return Ok(home.dir.join("install"));
+    }
+    use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+    Ok(daemon::known_folder(&FOLDERID_LocalAppData, "LocalAppData")?.join("membaton").join("bin"))
+}
+
+/// The folder of the Codex helper copies.
+pub fn helper_dir(home: &Home) -> PathBuf {
+    home.dir.join("bin")
+}
+
+/// The executable `ensure` starts: the installed exe, or this one with a test home or when none is installed.
+pub fn start_exe(home: &Home) -> Result<PathBuf, String> {
+    let current = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
+    if home.test {
+        return Ok(current);
+    }
+    let exe = install_dir(home)?.join(EXE);
+    Ok(if exe.is_file() { exe } else { current })
+}
+
+/// Both paths name the same existing file (resolved, compared case-insensitively).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| dunce::canonicalize(p).ok().map(|p| p.to_string_lossy().to_lowercase());
+    matches!((norm(a), norm(b)), (Some(x), Some(y)) if x == y)
+}
+
+// ---- upgrade.lock ----
+
+pub fn lock_path(home: &Home) -> PathBuf {
+    home.dir.join("upgrade.lock")
+}
+
+/// Holds `upgrade.lock`, retrying for up to `retry`; `None` when another process keeps it.
+pub fn hold_lock(home: &Home, retry: Duration) -> io::Result<Option<File>> {
+    std::fs::create_dir_all(&home.dir)?;
+    let until = Instant::now() + retry;
+    loop {
+        if let Some(f) = daemon::hold(&lock_path(home))? {
+            return Ok(Some(f));
+        }
+        if Instant::now() >= until {
+            return Ok(None);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// `upgrade.lock` is held by the upgrader, setup or uninstall (unreadable: not held).
+pub fn lock_held(home: &Home) -> bool {
+    daemon::is_held(&lock_path(home)).unwrap_or(false)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+// ---- the start storm guard ----
+
+const STORM_WINDOW_MS: i64 = 600_000;
+const STORM_MAX: usize = 5;
+const STARTS_KEPT: usize = 10;
+pub const STORM_CAUSE: &str = "it was started 5 times in 10 minutes";
+
+/// The start times in `state/starts`; a file that cannot be read whole reads as empty.
+pub fn read_starts(path: &Path) -> Vec<i64> {
+    std::fs::read_to_string(path).ok().and_then(|t| t.lines().map(|l| l.parse::<i64>().ok()).collect()).unwrap_or_default()
+}
+
+/// Records a daemon start, unless 5 starts fall within the last 10 minutes (`Err` with the cause). The file
+/// keeps the last 10 times and is replaced atomically under `state/starts.lock`.
+pub fn record_start(home: &Home, now: i64) -> Result<(), String> {
+    let state = home.dir.join("state");
+    let _ = std::fs::create_dir_all(&state);
+    let until = Instant::now() + Duration::from_secs(1);
+    // reading: when the lock cannot be had within 1 second the start is still recorded, without it.
+    let _lock = loop {
+        match daemon::hold(&state.join("starts.lock")) {
+            Ok(Some(f)) => break Some(f),
+            Ok(None) if Instant::now() < until => std::thread::sleep(POLL),
+            _ => break None,
+        }
+    };
+    let path = state.join("starts");
+    let mut times = read_starts(&path);
+    if times.iter().filter(|&&t| t <= now && now - t < STORM_WINDOW_MS).count() >= STORM_MAX {
+        return Err(STORM_CAUSE.into());
+    }
+    times.push(now);
+    let keep = times.len().saturating_sub(STARTS_KEPT);
+    let text: String = times[keep..].iter().map(|t| format!("{t}\n")).collect();
+    let _ = write_atomic(&path, text.as_bytes());
+    Ok(())
+}
+
+// ---- the guard ----
+
+const GUARD_GAP_MS: i64 = 600_000;
+const GUARD_MAX: usize = 3;
+
+/// `state/upgrade.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guard {
+    pub target: Option<String>,
+    pub attempts: Vec<i64>,
+    pub outcome: Option<String>,
+    pub cause: Option<String>,
+    pub backup: Option<String>,
+}
+
+pub fn guard_path(home: &Home) -> PathBuf {
+    home.dir.join("state").join("upgrade.json")
+}
+
+/// Missing or unreadable: an empty guard.
+pub fn read_guard(home: &Home) -> Guard {
+    std::fs::read(guard_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn write_guard(home: &Home, g: &Guard) -> io::Result<()> {
+    std::fs::create_dir_all(home.dir.join("state"))?;
+    write_atomic(&guard_path(home), &serde_json::to_vec(g).unwrap_or_default())
+}
+
+/// `membaton update` and `setup` start the guard over.
+pub fn reset_guard(home: &Home) {
+    let _ = std::fs::remove_file(guard_path(home));
+}
+
+/// A target newer than the guard's starts over; the guard's own target is tried at most once per 10 minutes
+/// and 3 times in all; an older one waits for a reset.
+pub fn guard_allows(g: &Guard, target: Version, now: i64) -> bool {
+    match g.target.as_deref().and_then(Version::parse) {
+        None => true,
+        Some(t) if target > t => true,
+        Some(t) if target == t => g.attempts.len() < GUARD_MAX && g.attempts.iter().all(|&a| now - a >= GUARD_GAP_MS),
+        Some(_) => false,
+    }
+}
+
+pub fn record_attempt(g: &mut Guard, target: Version, now: i64) {
+    if g.target.as_deref().and_then(Version::parse) != Some(target) {
+        *g = Guard { target: Some(target.to_string()), ..Guard::default() };
+    }
+    g.attempts.push(now);
+    (g.outcome, g.cause, g.backup) = (None, None, None);
+}
+
+// ---- the session-start check ----
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Check {
+    /// The update failure and old-plugin notices for the `systemMessage`.
+    pub notice: Option<String>,
+    /// The `release.json` to start the upgrader with.
+    pub start: Option<PathBuf>,
+}
+
+/// Reads the plugin root's `release.json` (invalid or absent: logged) against this exe; `running` is the
+/// version of the daemon that answered, which ends the update failure notice when it is the target.
+pub fn session_start_check(home: &Home, plugin_root: Option<&Path>, running: Option<&str>, log: &dyn Fn(&str)) -> Check {
+    let mut notices = Vec::new();
+    let g = read_guard(home);
+    if let (Some(target), Some(outcome)) = (&g.target, &g.outcome)
+        && outcome != "updated"
+        && running != Some(target.as_str())
+    {
+        notices.push(format!("MemBaton could not update to {target}: {}. Run `membaton doctor`.", g.cause.as_deref().unwrap_or(outcome)));
+    }
+    let mut start = None;
+    if let Some(root) = plugin_root {
+        let path = root.join("release.json");
+        match release::read(&path) {
+            Err(e) => log(&e),
+            Ok(rel) => match rel.version.cmp(&Version::current()) {
+                std::cmp::Ordering::Greater if guard_allows(&g, rel.version, auth::now_ms()) => start = Some(path),
+                std::cmp::Ordering::Greater => log(&format!("the update guard holds back {}", rel.version)),
+                std::cmp::Ordering::Equal => {}
+                std::cmp::Ordering::Less if rel.api != daemon::API => notices.push(format!(
+                    "The MemBaton plugin {} is older than MemBaton {}; run `membaton update`.",
+                    rel.version,
+                    daemon::VERSION
+                )),
+                std::cmp::Ordering::Less => {}
+            },
+        }
+    }
+    Check { notice: (!notices.is_empty()).then(|| notices.join(" ")), start }
+}
+
+pub const PROXY_VARS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
+/// The upgrader's environment: the daemon's, plus the session-start's own proxy variables for `curl.exe`.
+pub fn upgrader_env(base: Vec<(String, String)>, get: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut env = base;
+    env.extend(PROXY_VARS.iter().filter_map(|k| get(k).filter(|v| !v.is_empty()).map(|v| (k.to_string(), v))));
+    env
+}
+
+pub fn upgrader_args(home: &Home, release_path: &Path) -> Vec<String> {
+    let mut a = vec!["upgrade".to_string(), release_path.to_string_lossy().into_owned()];
+    if home.test {
+        a.push("--home".into());
+        a.push(home.dir.to_string_lossy().into_owned());
+    }
+    a
+}
+
+/// Starts `<exe> upgrade <release.json>` detached like the daemon.
+pub fn start_upgrader(home: &Home, release_path: &Path) -> Result<(), String> {
+    let exe = start_exe(home)?;
+    let env = upgrader_env(ensure::daemon_env()?, &|k| std::env::var(k).ok());
+    ensure::spawn_detached(&exe, &upgrader_args(home, release_path), &env).map_err(|e| {
+        let what = if e.raw_os_error() == Some(5) { "breakaway refused: " } else { "" };
+        format!("{what}cannot start the upgrader {}: {e}", exe.display())
+    })
+}
+
+// ---- the upgrader ----
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// The wait while `daemon.lock` is held and empty (migrating or binding).
+    pub migrate: Duration,
+    /// The wait for a stopped daemon to free `daemon.lock`.
+    pub stop: Duration,
+    /// The wait for a new daemon to take `daemon.lock`, and for a process that freed it to end.
+    pub start: Duration,
+    pub health: Duration,
+    /// Retries of a refused open or rename.
+    pub retry: Duration,
+    pub bind_retry: Duration,
+    /// `false` only in tests (cargo test's job refuses breakaway).
+    pub breakaway: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        let s = Duration::from_secs;
+        Limits { migrate: s(600), stop: s(10), start: s(10), health: s(10), retry: s(20), bind_retry: s(10), breakaway: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run {
+    /// Nothing was tried (lock held, release not newer or invalid, guard).
+    Skipped(String),
+    Done { outcome: String, cause: Option<String> },
+}
+
+type Outcome = (&'static str, Option<String>, Option<String>);
+
+/// `membaton upgrade <release.json>`. `source` (tests) replaces the download.
+pub fn run(home: &Home, release_path: &Path, source: Option<&Path>, l: &Limits) -> Run {
+    let log = |c: &str| hooklog::append(&home.dir, "membaton", "upgrade", c);
+    let skip = |c: String| {
+        log(&c);
+        Run::Skipped(c)
+    };
+    let _lock = match hold_lock(home, Duration::from_secs(1)) {
+        Ok(Some(f)) => f,
+        Ok(None) => return skip("upgrade.lock is held: another update runs".into()),
+        Err(e) => return skip(format!("cannot open upgrade.lock: {e}")),
+    };
+    let rel = match release::read(release_path) {
+        Ok(r) => r,
+        Err(e) => return skip(e),
+    };
+    if rel.version <= Version::current() {
+        return skip(format!("release {} is not newer than {}", rel.version, Version::current()));
+    }
+    let mut g = read_guard(home);
+    let now = auth::now_ms();
+    if !guard_allows(&g, rel.version, now) {
+        return skip(format!("the update guard holds back {}", rel.version));
+    }
+    record_attempt(&mut g, rel.version, now);
+    let _ = write_guard(home, &g);
+    let (outcome, cause, backup) = upgrade(home, &rel, now, source, l);
+    (g.outcome, g.cause, g.backup) = (Some(outcome.into()), cause.clone(), backup);
+    let _ = write_guard(home, &g);
+    log(&format!("{} {outcome}{}", rel.version, cause.as_deref().map(|c| format!(": {c}")).unwrap_or_default()));
+    sweep(home);
+    Run::Done { outcome: outcome.into(), cause }
+}
+
+fn upgrade(home: &Home, rel: &Release, ms: i64, source: Option<&Path>, l: &Limits) -> Outcome {
+    let failed = |c: String| ("failed", Some(c), None);
+    let dir = match install_dir(home) {
+        Ok(d) => d,
+        Err(e) => return failed(e),
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return failed(format!("cannot create {}: {e}", dir.display()));
+    }
+    let dl = dir.join(format!("membaton.{ms}.download"));
+    if let Err(c) = download(rel, &dl, source).and_then(|()| verify(rel, &dl)) {
+        let _ = std::fs::remove_file(&dl);
+        return failed(c);
+    }
+    let swap = match swap(&dir, &dl, &helper_dir(home), l.retry) {
+        Ok(s) => s,
+        Err(c) => {
+            let _ = std::fs::remove_file(&dl);
+            return failed(c);
+        }
+    };
+    handoff(home, rel.version, &dir.join(EXE), &swap, l)
+}
+
+fn download(rel: &Release, dest: &Path, source: Option<&Path>) -> Result<(), String> {
+    if let Some(s) = source {
+        return std::fs::copy(s, dest).map(drop).map_err(|e| format!("cannot copy {}: {e}", s.display()));
+    }
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let out = Command::new(Path::new(&root).join(r"System32\curl.exe"))
+        .args(["-s", "-S", "-fL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "64M", "--max-time", "300", "-o"])
+        .arg(dest)
+        .arg(&rel.url)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("cannot run curl.exe: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("the download failed (curl exit code {}: {})", out.status.code().unwrap_or(-1), err.trim()));
+    }
+    Ok(())
+}
+
+/// The SHA-256 of `release.json` and `--version` naming the target.
+pub fn verify(rel: &Release, path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read the download: {e}"))?;
+    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if hash != rel.sha256 {
+        return Err("the download does not match the SHA-256 in release.json".into());
+    }
+    drop(bytes);
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("cannot run the download: {e}"))?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().ok().flatten().is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("the download did not answer --version within 10 s".into());
+        }
+        std::thread::sleep(POLL);
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text != format!("membaton {}", rel.version) {
+        return Err(format!("the download reports {text:?}, not membaton {}", rel.version));
+    }
+    Ok(())
+}
+
+// ---- the swap ----
+
+fn retry_io<T>(limit: Duration, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let until = Instant::now() + limit;
+    loop {
+        match f() {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < until => std::thread::sleep(Duration::from_millis(500)),
+            r => return r,
+        }
+    }
+}
+
+fn open_exclusive(p: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(p)
+}
+
+/// A rename that never replaces an existing file.
+fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let w = |p: &Path| p.as_os_str().encode_wide_z();
+    // SAFETY: two NUL-terminated wide strings that live through the call.
+    if unsafe { MoveFileExW(w(from).as_ptr(), w(to).as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+trait WideZ {
+    fn encode_wide_z(&self) -> Vec<u16>;
+}
+
+impl WideZ for std::ffi::OsStr {
+    fn encode_wide_z(&self) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().chain([0]).collect()
+    }
+}
+
+/// The helper copies `mcp-headers-codex-<digits>.exe` in `dir`.
+pub fn helper_copies(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(HELPER_PREFIX)?.strip_suffix(".exe")).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The renames a swap made, so that it can be undone.
+#[derive(Debug, Default)]
+pub struct Swap {
+    done: Vec<(PathBuf, PathBuf)>,
+    /// New files to delete once a restore has moved them back.
+    new_files: Vec<PathBuf>,
+}
+
+/// Opens the new file once exclusively, renames `membaton.exe` to `membaton.old-<ms>.exe` and the new file
+/// in, then each helper copy from a temporary copy beside it. A refused open or rename is retried every
+/// 500 ms up to `retry`; a failure restores everything renamed so far.
+pub fn swap(dir: &Path, new_file: &Path, helpers: &Path, retry: Duration) -> Result<Swap, String> {
+    let mut s = Swap::default();
+    match s.apply(dir, new_file, helpers, auth::now_ms(), retry) {
+        Ok(()) => Ok(s),
+        Err(e) => Err(match s.restore(retry) {
+            Ok(()) => e,
+            Err(b) => format!("{e}; {b}"),
+        }),
+    }
+}
+
+impl Swap {
+    fn rename(&mut self, from: &Path, to: &Path, retry: Duration) -> Result<(), String> {
+        retry_io(retry, || move_file(from, to)).map_err(|e| format!("cannot rename {} to {}: {e}", from.display(), to.display()))?;
+        self.done.push((from.to_path_buf(), to.to_path_buf()));
+        Ok(())
+    }
+
+    fn apply(&mut self, dir: &Path, new_file: &Path, helpers: &Path, ms: i64, retry: Duration) -> Result<(), String> {
+        let exclusive = |p: &Path| retry_io(retry, || open_exclusive(p)).map(drop).map_err(|e| format!("cannot open {} exclusively: {e}", p.display()));
+        exclusive(new_file)?;
+        self.new_files.push(new_file.to_path_buf());
+        let live = dir.join(EXE);
+        if live.exists() {
+            self.rename(&live, &dir.join(format!("membaton.old-{ms}.exe")), retry)?;
+        }
+        self.rename(new_file, &live, retry)?;
+        for h in helper_copies(helpers) {
+            let stem = h.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let tmp = helpers.join(format!("{stem}.{ms}.tmp"));
+            std::fs::copy(&live, &tmp).map_err(|e| format!("cannot copy the new exe to {}: {e}", tmp.display()))?;
+            self.new_files.push(tmp.clone());
+            exclusive(&tmp)?;
+            self.rename(&h, &helpers.join(format!("{stem}.old-{ms}.exe")), retry)?;
+            self.rename(&tmp, &h, retry)?;
+        }
+        Ok(())
+    }
+
+    /// Undoes every rename in reverse order and deletes the new files.
+    pub fn restore(&self, retry: Duration) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (from, to) in self.done.iter().rev() {
+            if let Err(e) = retry_io(retry, || move_file(to, from)) {
+                errors.push(format!("cannot rename {} back to {}: {e}", to.display(), from.display()));
+            }
+        }
+        for f in &self.new_files {
+            let _ = std::fs::remove_file(f);
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+    }
+}
+
+/// Deletes `*.old-*.exe` in the install and helper folders, and downloads and temporary copies older than
+/// 1 hour; files in use are skipped.
+pub fn sweep(home: &Home) {
+    for dir in [install_dir(home).ok(), Some(helper_dir(home))].into_iter().flatten() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("membaton.") || name.starts_with(HELPER_PREFIX)) {
+                continue;
+            }
+            let old_exe = name.contains(".old-") && name.ends_with(".exe");
+            let partial = name.ends_with(".download") || name.ends_with(".tmp");
+            let aged = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > HOUR));
+            if old_exe || (partial && aged()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+// ---- the handoff ----
+
+/// `meta.schema_version`, read only; `None` without a database.
+pub fn schema_version(db: &Path) -> Option<String> {
+    use rusqlite::OpenFlags;
+    if !db.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    conn.query_row("SELECT v FROM meta WHERE k='schema_version'", [], |r| r.get(0)).ok()
+}
+
+/// The newest migration backup `<db>.v<n>-<ms>.bak` beside the database.
+fn newest_backup(db: &Path) -> Option<String> {
+    let name = db.file_name()?.to_string_lossy().into_owned();
+    std::fs::read_dir(db.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().strip_prefix(&format!("{name}.v")).is_some_and(|r| r.ends_with(".bak")))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path().to_string_lossy().into_owned())
+}
+
+/// Waits while `daemon.lock` is held and empty; false when it still is at `cap`.
+fn wait_while_starting(home: &Home, cap: Duration) -> bool {
+    let until = Instant::now() + cap;
+    while matches!(daemon::read_lock(&home.dir), Ok(LockState::Starting)) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+    true
+}
+
+fn wait_free(home: &Home, cap: Duration) -> bool {
+    let until = Instant::now() + cap;
+    loop {
+        if matches!(daemon::read_lock(&home.dir), Ok(LockState::Free)) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn shutdown(port: u16, token: &str) -> bool {
+    let auth = format!("Bearer {token}");
+    client::request_until(port, "POST", "/admin/shutdown", &[("Authorization", &auth)], b"", Instant::now() + Duration::from_secs(3)).is_ok_and(|r| r.status == 200)
+}
+
+/// Starts `exe daemon run` as `ensure` does, keeping its handle; `bind_retry` only for the new exe.
+fn start_daemon(home: &Home, exe: &Path, l: &Limits, bind_retry: Option<Duration>) -> Result<Child, String> {
+    let mut args = ensure::daemon_args(home);
+    if let Some(r) = bind_retry {
+        args.push("--bind-retry-ms".into());
+        args.push(r.as_millis().to_string());
+    }
+    ensure::spawn_child(exe, &args, &ensure::daemon_env()?, l.breakaway).map_err(|e| format!("cannot start {}: {e}", exe.display()))
+}
+
+enum Started {
+    Port,
+    Migrating,
+    Exited(u32),
+    NoStart,
+}
+
+fn wait_started(home: &Home, child: &Child, l: &Limits) -> Started {
+    let t0 = Instant::now();
+    let mut held = false;
+    loop {
+        match daemon::read_lock(&home.dir) {
+            Ok(LockState::Running { .. }) => return Started::Port,
+            Ok(LockState::Starting) => {
+                held = true;
+                if t0.elapsed() >= l.migrate {
+                    return Started::Migrating;
+                }
+            }
+            _ => {
+                if let Some(code) = child.wait(Duration::ZERO) {
+                    return Started::Exited(code);
+                }
+                if held {
+                    // freed without a port: the process ends, and its exit code says why
+                    return child.wait(l.start).map_or(Started::NoStart, Started::Exited);
+                }
+                if t0.elapsed() >= l.start {
+                    return Started::NoStart;
+                }
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn migrating() -> Outcome {
+    ("failed_after_migration", Some("the migration still runs".into()), None)
+}
+
+fn swapped_back(swap: &Swap, l: &Limits, cause: String) -> Outcome {
+    match swap.restore(l.retry) {
+        Ok(()) => ("failed", Some(cause), None),
+        Err(e) => ("failed", Some(format!("{cause}; {e}")), None),
+    }
+}
+
+fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -> Outcome {
+    let db = home.dir.join("membaton.db");
+    if !wait_while_starting(home, l.migrate) {
+        return migrating();
+    }
+    let schema = schema_version(&db);
+    let port = match daemon::effective_port(home, &settings::load_from_env(&home.dir).settings) {
+        Ok(p) => p,
+        Err(e) => return swapped_back(swap, l, e),
+    };
+    let token = auth::read_token(&home.dir).ok();
+    let answers = |until: Instant| match &token {
+        Some(t) => match client::probe(port, Some(t), until) {
+            Probe::Ok(h) => Some(h),
+            _ => None,
+        },
+        None => None,
+    };
+    if let Some(h) = answers(Instant::now() + Duration::from_secs(1)) {
+        if Version::parse(&h.version).is_some_and(|v| v > target) {
+            return swapped_back(swap, l, format!("a newer daemon {} runs", h.version));
+        }
+        shutdown(port, token.as_deref().unwrap_or_default());
+        if !wait_free(home, l.stop) {
+            return swapped_back(swap, l, "the running daemon did not stop".into());
+        }
+    }
+    let child = match start_daemon(home, live, l, Some(l.bind_retry)) {
+        Ok(c) => c,
+        Err(e) => return rollback(home, live, swap, &schema, l, e, None),
+    };
+    let cause = match wait_started(home, &child, l) {
+        Started::Port => {
+            let until = Instant::now() + l.health;
+            loop {
+                if answers((Instant::now() + Duration::from_secs(1)).min(until)).is_some_and(|h| h.version == target.to_string()) {
+                    return ("updated", None, None);
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            format!("the new daemon did not answer /health as {target} within {} s", l.health.as_secs())
+        }
+        Started::Migrating => return migrating(),
+        Started::Exited(code) if code == daemon::EXIT_BIND_REFUSED as u32 => {
+            return rollback(home, live, swap, &schema, l, String::new(), Some(port));
+        }
+        Started::Exited(code) => format!("the new daemon ended with exit code {code}"),
+        Started::NoStart => {
+            child.kill();
+            "the new daemon did not take daemon.lock".into()
+        }
+    };
+    rollback(home, live, swap, &schema, l, cause, None)
+}
+
+/// Stops the new daemon, then keeps the new exe when the schema moved on, else swaps back and starts the old
+/// daemon (none after a bind refused as in use, whose port is `refused_port`).
+fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &Limits, cause: String, refused_port: Option<u16>) -> Outcome {
+    if let Ok(LockState::Running { pid, port }) = daemon::read_lock(&home.dir) {
+        let asked = auth::read_token(&home.dir).ok().is_some_and(|t| shutdown(port, &t));
+        // only a process running the current membaton.exe is ended; a renamed old exe never matches
+        if !asked && proc::image_path(i64::from(pid)).is_some_and(|i| same_file(Path::new(&i), live)) {
+            proc::terminate(i64::from(pid));
+        }
+    }
+    wait_free(home, l.stop);
+    let cause = match refused_port {
+        Some(p) => format!("port {p} is in use (connections still closing, or another program); the next session start retries; run `membaton setup` if it stays in use"),
+        None => cause,
+    };
+    let db = home.dir.join("membaton.db");
+    if schema_version(&db) != *schema {
+        let backup = newest_backup(&db);
+        let note = backup.as_deref().map(|b| format!(" (backup {b})")).unwrap_or_default();
+        return ("failed", Some(format!("{cause}; the database schema changed, so the new version stays{note}")), backup);
+    }
+    if let Err(e) = swap.restore(l.retry) {
+        return ("failed", Some(format!("{cause}; {e}")), None);
+    }
+    if refused_port.is_some() {
+        return ("failed", Some(cause), None);
+    }
+    match start_daemon(home, live, l, None) {
+        Ok(_) => ("rolled_back", Some(cause), None),
+        Err(e) => ("rolled_back", Some(format!("{cause}; {e}")), None),
+    }
+}

@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
 use membaton::summarizer::{codex, detect, setup};
-use membaton::{auth, client, ensure, helper, hookcli};
+use membaton::{auth, client, ensure, helper, hookcli, upgrade};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -37,6 +37,19 @@ enum Cmd {
     },
     /// Hook entry point of a host (always exits 0)
     Hook { host: HostArg, event: EventArg },
+    /// Internal: download, swap and hand over to the release a plugin's release.json names (started by session-start)
+    #[command(hide = true)]
+    Upgrade {
+        release: PathBuf,
+        /// Test home instead of ~/.membaton (debug builds only)
+        #[cfg(debug_assertions)]
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Test only: this file instead of the download (debug builds only)
+        #[cfg(debug_assertions)]
+        #[arg(long)]
+        source: Option<PathBuf>,
+    },
     /// Summarizer commands
     Summarizer {
         #[command(subcommand)]
@@ -81,7 +94,11 @@ impl HostArg {
 #[derive(Subcommand)]
 enum DaemonCmd {
     /// Run the daemon in this process until `daemon stop`
-    Run,
+    Run {
+        /// How long a refused bind is retried (the upgrader's handoff passes 10000)
+        #[arg(long, hide = true, default_value_t = 1000)]
+        bind_retry_ms: u64,
+    },
     /// Stop the running daemon (authenticated /admin/shutdown)
     Stop,
     /// Report whether the daemon runs, with its pid, port, version and api
@@ -120,7 +137,7 @@ fn main() -> ExitCode {
             None::<PathBuf>, // release builds have no --home
         ),
         Cmd::Ensure => {
-            let result = daemon::resolve_home(None).and_then(|home| ensure::ensure_cli(&home, &std::env::current_exe().map_err(|e| e.to_string())?));
+            let result = daemon::resolve_home(None).and_then(|home| ensure::ensure_cli(&home, &upgrade::start_exe(&home)?));
             return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -131,7 +148,9 @@ fn main() -> ExitCode {
         }
         Cmd::McpHeaders { host: HostArg::Codex, port } => return codex_helper(&port),
         Cmd::McpHeaders { host: HostArg::Claude, port } => {
-            let text = match (daemon::resolve_home(None), std::env::current_exe()) {
+            let home = daemon::resolve_home(None);
+            let exe = home.as_ref().map_err(String::clone).and_then(upgrade::start_exe);
+            let text = match (home, exe) {
                 (Ok(home), Ok(exe)) => helper::claude(&home, &exe, &port),
                 _ => helper::INVALID.to_string(),
             };
@@ -142,11 +161,26 @@ fn main() -> ExitCode {
             hookcli::run(host.host(), ["session-start", "prompt", "stop"][event as usize]);
             return ExitCode::SUCCESS;
         }
+        Cmd::Upgrade {
+            release,
+            #[cfg(debug_assertions)]
+            home,
+            #[cfg(debug_assertions)]
+            source,
+        } => {
+            #[cfg(not(debug_assertions))]
+            let (home, source) = (None::<PathBuf>, None::<PathBuf>);
+            // the outcome goes to state/upgrade.json and hook.log; nothing is printed
+            if let Ok(home) = daemon::resolve_home(home) {
+                upgrade::run(&home, &release, source.as_deref(), &upgrade::Limits::default());
+            }
+            return ExitCode::SUCCESS;
+        }
         Cmd::Summarizer { action: SummarizerCmd::Test { backend } } => return summarizer_test(backend.as_deref()),
         Cmd::Summarizer { action: SummarizerCmd::Detect } => return summarizer_detect(),
     };
     let result = daemon::resolve_home(arg).and_then(|home| match action {
-        DaemonCmd::Run => daemon::run(&home).map(|()| String::new()),
+        DaemonCmd::Run { bind_retry_ms } => daemon::run(&home, Duration::from_millis(bind_retry_ms)).map(|()| String::new()),
         DaemonCmd::Stop => stop(&home),
         DaemonCmd::Status => status(&home),
     });
@@ -172,7 +206,7 @@ fn user_codex_home() -> Result<PathBuf, String> {
 /// `summarizer test`: the user's Codex home and `PATH` come from this terminal's environment.
 fn summarizer_test(backend: Option<&str>) -> ExitCode {
     let result = daemon::resolve_home(None).and_then(|home| {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = upgrade::start_exe(&home)?;
         setup::cli_test(&home, &exe, setup::is_elevated(), backend, &user_codex_home()?, std::env::var_os("PATH").as_deref())
     });
     match result {

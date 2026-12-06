@@ -6,7 +6,7 @@ use crate::daemon::{self, Home};
 use crate::ensure::{self, Outcome};
 use crate::hook::{HookRequest, HookResponse, MAX_BODY};
 use crate::scope::Host;
-use crate::{auth, helper, hooklog, proc, proxy};
+use crate::{auth, helper, hooklog, proc, proxy, upgrade};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -136,57 +136,159 @@ pub fn run(host: Host, event: &str) {
     let notice = (event == "session-start" && proxy::uncovered(host) && first_time(&home.dir.join("state"), &marker_name("proxy-", host, session_id))).then_some(proxy::NOTICE);
     let wait = if event == "session-start" { Duration::from_secs(3) } else { Duration::ZERO };
     let answer = exchange(&home, &req, wait, timed, t0);
-    let (output, seq, conn, daemon_notice) = match answer {
-        Ok((r, port, token)) => {
+    let mut start_notice = None;
+    let (output, seq, conn, daemon_notice, running) = match answer {
+        Ok((r, port, token, version)) => {
             if let Some(l) = &r.log {
                 log(l);
             }
-            (r.output, r.seq, Some((port, token)), r.notice)
+            (r.output, r.seq, Some((port, token)), r.notice, Some(version))
         }
         Err(e) => {
-            log(&e.0);
-            (String::new(), None, None, None)
+            log(&e.cause);
+            // the start-failure notice, once per session (0001 section 1, 0003 section 8)
+            if let Some(o) = &e.start
+                && event == "session-start"
+                && first_time(&home.dir.join("state"), &marker_name("notice-", host, session_id))
+            {
+                start_notice = Some(start_failure_notice(start_cause(&home, o).as_ref()));
+            }
+            (String::new(), None, None, None, None)
         }
     };
+    let mut upgrade_with = None;
+    let mut update_notice = None;
+    if event == "session-start" {
+        let var = if host == Host::Claude { "CLAUDE_PLUGIN_ROOT" } else { "PLUGIN_ROOT" };
+        let root = std::env::var_os(var).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+        let check = upgrade::session_start_check(&home, root.as_deref(), running.as_deref(), &log);
+        (update_notice, upgrade_with) = (check.notice, check.start);
+    }
     // the notices share one systemMessage, separated by a space (sections 2 and 16)
-    let notices = [notice, daemon_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notices = [notice, start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!notices.is_empty()).then_some(notices.as_str());
     let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
     if !text.is_empty() {
         emit(&text);
+    }
+    // after the output: the upgrader for a newer plugin release (0003 section 7)
+    if let Some(path) = upgrade_with
+        && let Err(e) = upgrade::start_upgrader(&home, &path)
+    {
+        log(&e);
     }
     // the ack goes to the daemon whose proof `exchange` checked, with the same token
     if let (Some(seq), "prompt", Some((port, token))) = (seq, event, conn) {
         let ack = HookRequest { event: "ack".into(), seq: Some(seq), source: None, ..req };
         let r = post(port, &token, "ack", &ack, Instant::now() + ACK_LIMIT);
         if let Err(e) = r {
-            log(&format!("ack failed: {}", e.0));
+            log(&format!("ack failed: {}", e.cause));
         }
     }
 }
 
-struct Failure(String);
+struct Failure {
+    cause: String,
+    /// The daemon was not confirmed: `ensure`'s outcome.
+    start: Option<Outcome>,
+}
 
-/// `ensure`, then the POST with the master token.
-fn exchange(home: &Home, req: &HookRequest, wait: Duration, timed: bool, t0: Instant) -> Result<(HookResponse, u16, String), Failure> {
-    let exe = std::env::current_exe().map_err(|e| Failure(format!("cannot find the executable: {e}")))?;
+impl From<String> for Failure {
+    fn from(cause: String) -> Failure {
+        Failure { cause, start: None }
+    }
+}
+
+/// `ensure`, then the POST with the master token; also the answering daemon's version.
+fn exchange(home: &Home, req: &HookRequest, wait: Duration, timed: bool, t0: Instant) -> Result<(HookResponse, u16, String, String), Failure> {
+    let exe = upgrade::start_exe(home)?;
     let ready = match ensure::ensure(home, &exe, wait) {
         Outcome::Ready(r) => r,
-        o => return Err(Failure(o.cause().unwrap_or("not ready").to_string())),
+        o => return Err(Failure { cause: o.cause().unwrap_or("not ready").to_string(), start: Some(o) }),
     };
     let reserve = if req.event == "prompt" { ACK_LIMIT } else { Duration::ZERO };
     let until = if timed { t0 + DEADLINE - reserve } else { Instant::now() + Duration::from_secs(5) };
     let r = post(ready.port, &ready.token, &req.event, req, until)?;
-    Ok((r, ready.port, ready.token))
+    Ok((r, ready.port, ready.token, ready.health.version))
+}
+
+/// Why the daemon could not start, as the start-failure notice names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartCause {
+    Storm,
+    Reserved(u16),
+    InUse(u16),
+    Denied(u16),
+    Other(u16, i32),
+}
+
+/// The start-failure notice (0001 section 1; the start storm, 0003 section 8).
+pub fn start_failure_notice(cause: Option<&StartCause>) -> String {
+    let base = "MemBaton could not start its daemon";
+    let setup = "Run `membaton setup` to choose another port.";
+    match cause {
+        None => format!("{base}. Run `membaton doctor`."),
+        Some(StartCause::Storm) => format!("{base}: {}. Run `membaton doctor`.", upgrade::STORM_CAUSE),
+        Some(StartCause::Reserved(p)) => format!("{base}: port {p} is reserved by Windows. {setup}"),
+        Some(StartCause::InUse(p)) => format!("{base}: port {p} is in use by another program. {setup}"),
+        Some(StartCause::Denied(p)) => format!("{base}: port {p} is held or denied by another program (error 10013). {setup}"),
+        Some(StartCause::Other(p, c)) => format!("{base}: port {p} cannot be used (error {c}). {setup}"),
+    }
+}
+
+/// The port's cause, only while `daemon.lock` shows no daemon and nothing answered: an excluded range, else
+/// one exclusive test bind, closed at once (a WSAEADDRINUSE retried once 200 ms later).
+pub fn port_cause(port: u16, lock_free: bool, answered: bool, excluded: &[(u16, u16)], test_bind: &dyn Fn(u16) -> std::io::Result<()>) -> Option<StartCause> {
+    if !lock_free || answered {
+        return None;
+    }
+    if excluded.iter().any(|(a, b)| (*a..=*b).contains(&port)) {
+        return Some(StartCause::Reserved(port));
+    }
+    let mut r = test_bind(port);
+    if r.as_ref().err().and_then(|e| e.raw_os_error()) == Some(10048) {
+        std::thread::sleep(Duration::from_millis(200));
+        r = test_bind(port);
+    }
+    match r.err()?.raw_os_error() {
+        Some(10048) => Some(StartCause::InUse(port)),
+        Some(10013) => Some(StartCause::Denied(port)),
+        code => Some(StartCause::Other(port, code.unwrap_or(0))),
+    }
+}
+
+fn start_cause(home: &Home, o: &Outcome) -> Option<StartCause> {
+    match o {
+        Outcome::StartStorm(_) => Some(StartCause::Storm),
+        Outcome::NoAnswer(_) => {
+            let port = daemon::effective_port(home, &crate::settings::load_from_env(&home.dir).settings).ok()?;
+            let free = matches!(daemon::read_lock(&home.dir), Ok(daemon::LockState::Free));
+            port_cause(port, free, false, &excluded_ranges(), &crate::port::test_bind)
+        }
+        _ => None,
+    }
+}
+
+/// Windows' excluded TCP port ranges (`netsh`); none when it cannot be read.
+fn excluded_ranges() -> Vec<(u16, u16)> {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::process::Command::new(std::path::Path::new(&root).join(r"System32\netsh.exe"))
+        .args(["int", "ipv4", "show", "excludedportrange", "protocol=tcp"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map(|o| crate::port::parse_excluded(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
 }
 
 fn post(port: u16, token: &str, route: &str, req: &HookRequest, until: Instant) -> Result<HookResponse, Failure> {
     let auth = format!("Bearer {token}");
-    let body = serde_json::to_vec(req).map_err(|e| Failure(e.to_string()))?;
+    let body = serde_json::to_vec(req).map_err(|e| Failure::from(e.to_string()))?;
     let r = client::request_until(port, "POST", &format!("/hook/{route}"), &[("Authorization", &auth), ("Content-Type", "application/json")], &body, until)
-        .map_err(|e| Failure(format!("/hook/{route} failed: {e}")))?;
+        .map_err(|e| Failure::from(format!("/hook/{route} failed: {e}")))?;
     if r.status != 200 {
-        return Err(Failure(format!("/hook/{route} answered HTTP {}", r.status)));
+        return Err(Failure::from(format!("/hook/{route} answered HTTP {}", r.status)));
     }
-    serde_json::from_slice(&r.body).map_err(|e| Failure(format!("/hook/{route} answered unreadable JSON: {e}")))
+    serde_json::from_slice(&r.body).map_err(|e| Failure::from(format!("/hook/{route} answered unreadable JSON: {e}")))
 }
