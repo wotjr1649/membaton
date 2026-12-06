@@ -32,14 +32,14 @@ MemBaton runs only as a debug build that a developer starts by hand. There is no
 
 ## Decisions
 
-This change relies on D6, D14, U4, U6, U16 (its hashed port replaced by U46), U17, U22, U24 and U39 to U47 in [decisions.md](../../specs/decisions.md). U46 and U47 answered this change's open questions.
+This change relies on D6, D14, U4, U6, U16 (its hashed port replaced by U46), U17, U22, U24 and U39 to U48 in [decisions.md](../../specs/decisions.md). U46 and U47 answered this change's open questions.
 
 ## Acceptance criteria
 
 - [ ] The host checks of plan step D0 are recorded and the spec agrees with them (or was revised and re-audited).
 - [ ] Tests cover release.json validation, the plugin files (no user path or port, the byte-identical files, equal release.json copies), the hook launch lines, the bootstrap and its refusals, the Claude host-process rule, the port choice with `MEMBATON_PORT` and the helper's `--port env` check, the PATH entry, the swap with held files and its restore, the upgrade lock and guard, the handoff (a migrating daemon waited for, the port taken) and rollback with its schema limit, never downgrading, the start storm guard, `setup`, `update`, `autostart` and `uninstall` with fake host executables, and `doctor`.
 - [ ] `scripts/run_breakaway_tests.py` and host-check set c8 pass on both hosts with the installed release build; the Codex cold start with the real daemon is measured.
-- [ ] A first release is built by the workflow, its attestation verified, the plugins installed from the marketplace on both hosts on this PC, and an update from one release to the next observed with the handoff, all with the user's approval of each push and release.
+- [ ] A first release is built by the workflow, its attestation verified, the plugins installed from the marketplace on both hosts on this PC, and an update from one release to the next observed with the handoff, all with the user's approval of each push and release, after change 0004 closes (U48).
 - [ ] The 0002 leftovers are fixed.
 - [ ] At closing, the proven contracts are in `docs/specs/` and new user decisions in `decisions.md`.
 
