@@ -84,6 +84,24 @@ pub fn codex_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
     ancestors.iter().find(|a| helper::parent_is_codex(Some(&a.image)))
 }
 
+/// The full image path is Codex's shared app-server daemon, which runs every TUI session's hooks (0004 section 5).
+pub fn app_server(image_path: &str) -> bool {
+    image_path.to_lowercase().contains(r"\packages\app-server-daemon\")
+}
+
+/// Debug builds only (release builds ignore it): `<home>/test-drop` holds how many data-block outputs the hook
+/// drops, one less each time (the delivery gate's forced loss, 0004 section 6).
+pub fn take_drop(home: &Path, output: &str) -> bool {
+    let p = home.join("test-drop");
+    if !cfg!(debug_assertions) || !output.contains("<membaton-data nonce=") {
+        return false;
+    }
+    match std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(n) if n > 0 => std::fs::write(&p, (n - 1).to_string()).is_ok(),
+        _ => false,
+    }
+}
+
 pub fn run(host: Host, event: &str) {
     let t0 = Instant::now();
     // No home, nowhere to log: end quietly.
@@ -128,7 +146,9 @@ pub fn run(host: Host, event: &str) {
         }
         found
     } else {
-        codex_host(&proc::ancestors_until(proc::MAX_WALK, &|a| helper::parent_is_codex(Some(&a.image)))).cloned()
+        let found = codex_host(&proc::ancestors_until(proc::MAX_WALK, &|a| helper::parent_is_codex(Some(&a.image)))).cloned();
+        req.shared_host = found.as_ref().and_then(|a| proc::image_path(a.pid)).is_some_and(|p| app_server(&p));
+        found.filter(|_| !req.shared_host)
     };
     if let Some(p) = host_process {
         (req.host_pid, req.host_ctime) = (Some(p.pid), Some(p.ctime));
@@ -137,12 +157,12 @@ pub fn run(host: Host, event: &str) {
     let wait = if event == "session-start" { Duration::from_secs(3) } else { Duration::ZERO };
     let answer = exchange(&home, &req, wait, timed, t0);
     let mut start_notice = None;
-    let (output, seq, conn, daemon_notice, running) = match answer {
+    let (output, seq, conn, daemon_notice, running, lost) = match answer {
         Ok((r, port, token, version)) => {
             if let Some(l) = &r.log {
                 log(l);
             }
-            (r.output, r.seq, Some((port, token)), r.notice, Some(version))
+            (r.output, r.seq, Some((port, token)), r.notice, Some(version), r.lost)
         }
         Err(e) => {
             log(&e.cause);
@@ -153,7 +173,7 @@ pub fn run(host: Host, event: &str) {
             {
                 start_notice = Some(start_failure_notice(start_cause(&home, o).as_ref()));
             }
-            (String::new(), None, None, None, None)
+            (String::new(), None, None, None, None, Vec::new())
         }
     };
     let mut upgrade_with = None;
@@ -168,18 +188,26 @@ pub fn run(host: Host, event: &str) {
     let notices = [notice, start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!notices.is_empty()).then_some(notices.as_str());
     let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
-    if !text.is_empty() {
+    let dropped = take_drop(&home.dir, &text);
+    if dropped {
+        log("test-drop: output dropped");
+    } else if !text.is_empty() {
         emit(&text);
     }
+    // a notice that was not written is not shown
+    let lost = if dropped { Vec::new() } else { lost };
     // after the output: the upgrader for a newer plugin release (0003 section 7)
     if let Some(path) = upgrade_with
         && let Err(e) = upgrade::start_upgrader(&home, &path)
     {
         log(&e);
     }
-    // the ack goes to the daemon whose proof `exchange` checked, with the same token
-    if let (Some(seq), "prompt", Some((port, token))) = (seq, event, conn) {
-        let ack = HookRequest { event: "ack".into(), seq: Some(seq), source: None, ..req };
+    // the ack goes to the daemon whose proof `exchange` checked, with the same token; it also marks the lost rows
+    // whose notice was just written (0004 section 3)
+    if let Some((port, token)) = conn
+        && (seq.is_some() || !lost.is_empty())
+    {
+        let ack = HookRequest { event: "ack".into(), seq, shown: lost, source: None, ..req };
         let r = post(port, &token, "ack", &ack, Instant::now() + ACK_LIMIT);
         if let Err(e) = r {
             log(&format!("ack failed: {}", e.cause));

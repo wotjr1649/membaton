@@ -169,7 +169,7 @@ impl Fixture {
         s(&self.t.path().join(name))
     }
     fn claude(&mut self, sid: &str, project_dir: Option<&str>, cwd: &str, parent: (i64, i64)) -> Result<scope::Registered, RegisterError> {
-        let call = HookCall { host: Host::Claude, session_id: sid, cwd, claude_project_dir: project_dir, parent: Some(parent) };
+        let call = HookCall { host: Host::Claude, session_id: sid, cwd, claude_project_dir: project_dir, parent: Some(parent), clear_host: false };
         scope::register(&mut self.db.conn, &self.sc, &call, T0)
     }
 }
@@ -208,10 +208,10 @@ fn claude_does_not_register_without_claude_project_dir() {
     assert!(matches!(f.claude("s1", None, &main, (1, 1)), Err(RegisterError::NoProjectDir)));
     assert!(scope::load_session(&f.db.conn, Host::Claude, "s1").unwrap().is_none());
     // Codex anchors on cwd
-    let call = HookCall { host: Host::Codex, session_id: "c1", cwd: &main, claude_project_dir: None, parent: None };
+    let call = HookCall { host: Host::Codex, session_id: "c1", cwd: &main, claude_project_dir: None, parent: None, clear_host: false };
     let r = scope::register(&mut f.db.conn, &f.sc, &call, T0).unwrap();
     assert_eq!(r.session.project_id, f.sc.identify(&main).unwrap().project_id);
-    let call = HookCall { host: Host::Codex, session_id: "c2", cwd: &f.p("home"), claude_project_dir: None, parent: None };
+    let call = HookCall { host: Host::Codex, session_id: "c2", cwd: &f.p("home"), claude_project_dir: None, parent: None, clear_host: false };
     assert!(matches!(scope::register(&mut f.db.conn, &f.sc, &call, T0), Err(RegisterError::NoScope)));
 }
 

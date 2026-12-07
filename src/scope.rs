@@ -334,8 +334,10 @@ pub struct HookCall<'a> {
     pub cwd: &'a str,
     /// Claude only: the hook process's `CLAUDE_PROJECT_DIR`.
     pub claude_project_dir: Option<&'a str>,
-    /// Claude only: the hook's parent process (pid, creation time).
+    /// The host process (pid, creation time).
     pub parent: Option<(i64, i64)>,
+    /// The host process is Codex's shared app-server daemon: a stored one is cleared (0004 section 5).
+    pub clear_host: bool,
 }
 
 #[derive(Debug)]
@@ -433,7 +435,8 @@ pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall
             }
             tx.execute(
                 "UPDATE session SET worktree_id=?3, cwd=?4, last_seen_ms=?5, hook_seq=?6,
-                   host_pid=coalesce(?7, host_pid), host_ctime=coalesce(?8, host_ctime)
+                   host_pid=CASE WHEN ?9 THEN NULL ELSE coalesce(?7, host_pid) END,
+                   host_ctime=CASE WHEN ?9 THEN NULL ELSE coalesce(?8, host_ctime) END
                  WHERE host=?1 AND session_id=?2",
                 params![
                     call.host.as_str(),
@@ -443,7 +446,8 @@ pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall
                     now,
                     hook_seq,
                     call.parent.map(|p| p.0),
-                    call.parent.map(|p| p.1)
+                    call.parent.map(|p| p.1),
+                    call.clear_host
                 ],
             )?;
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The daemon API level reported by `/health`; `ensure` replaces a daemon whose `api` differs.
-pub const API: u64 = 1;
+pub const API: u64 = 2;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const TEST_HOME_VAR: &str = "MEMBATON_TEST_HOME";
 
@@ -370,8 +370,8 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         return bad_request(format!("event must be {event}"));
     }
     let Some(host) = Host::parse(&req.host) else { return bad_request("unknown host") };
-    if event == "ack" && req.seq.is_none() {
-        return bad_request("ack needs seq");
+    if event == "ack" && req.seq.is_none() && req.shown.is_empty() {
+        return bad_request("ack needs seq or shown");
     }
     let core = app.core.clone();
     match tokio::task::spawn_blocking(move || {
@@ -379,10 +379,18 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         // the scheduler checks after every hook; after a Stop the branch is read off the hook's path
         core.summarizer.wake();
         if event == "stop" {
-            let sid = req.session_id;
+            let (at, sid) = (crate::policy::wall_ms(), req.session_id);
+            let (c, s) = (core.clone(), sid.clone());
             tokio::task::spawn_blocking(move || {
                 if let Err(e) = summarizer::stop_read(&core, host, &sid) {
                     crate::hooklog::append(&core.summarizer.home, host.as_str(), "summarizer", &format!("branch read after Stop failed: database error: {e}"));
+                }
+            });
+            // the delivery check, once the host has written the turn's records (0004 section 3)
+            tokio::task::spawn_blocking(move || {
+                std::thread::sleep(crate::delivery::AFTER_STOP);
+                if let Err(e) = crate::delivery::check_session(&c, host, &s, at) {
+                    crate::hooklog::append(&c.summarizer.home, host.as_str(), "delivery", &format!("check after Stop failed: database error: {e}"));
                 }
             });
         }

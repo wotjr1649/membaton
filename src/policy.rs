@@ -970,6 +970,7 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
+    tx.execute("DELETE FROM delivery WHERE served_ms < ?1", [n.now - crate::delivery::KEEP])?;
     tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
     tx.execute(
         "DELETE FROM scope WHERE id NOT IN (SELECT project_id FROM memory UNION SELECT worktree_id FROM memory

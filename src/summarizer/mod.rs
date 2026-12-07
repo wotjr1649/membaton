@@ -558,6 +558,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
     lift_stops(core)?;
     stand_ins(core, &s, now())?;
+    crate::delivery::scheduler(core, now())?;
     // a list that no longer names both vendors ends an open episode; one not yet shown is still shown
     if let Ok(l) = &s.backends
         && !l.iter().any(|b| vendor(b) != vendor(&l[0]))
@@ -612,7 +613,9 @@ fn lift_stops(core: &Core) -> rusqlite::Result<()> {
 }
 
 /// An open turn with content past the offset, no hook and no transcript growth for the idle time, whose
-/// last turn record ends the turn or whose host process has ended, is handled as if a Stop had arrived.
+/// last turn record ends the turn or whose host process has ended, is handled as if a Stop had arrived. A session
+/// with no recorded host process (Codex's shared app-server) counts as ended after 12 times the idle time (0004
+/// section 5). The delivery check follows 2 s later.
 fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()> {
     type Open = (String, String, String, i64, i64, Option<i64>, Option<i64>);
     let rows: Vec<Open> = {
@@ -623,14 +626,19 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
         )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
     };
+    let mut stood = Vec::new();
     for (h, sid, path, offset, last_seen, pid, ctime) in rows {
         let host = Host::parse(&h).unwrap_or(Host::Claude);
         let p = Path::new(&path);
         let Ok(meta) = std::fs::metadata(p) else { continue };
-        if meta.len() <= offset as u64 || w - last_seen.max(mtime_ms(p).unwrap_or(0)) < i64::from(s.idle_minutes) * MINUTE {
+        let (idle, idle_time) = (w - last_seen.max(mtime_ms(p).unwrap_or(0)), i64::from(s.idle_minutes) * MINUTE);
+        if meta.len() <= offset as u64 || idle < idle_time {
             continue;
         }
-        let ended = pid.zip(ctime).is_some_and(|(pid, ct)| proc::has_ended(pid, ct));
+        let ended = match pid.zip(ctime) {
+            Some((pid, ct)) => proc::has_ended(pid, ct),
+            None => idle >= 12 * idle_time,
+        };
         if !ended && !transcript::ends_turn(p, host, offset as u64).unwrap_or(false) {
             continue;
         }
@@ -647,6 +655,13 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
             tx.commit()?;
         }
         stop_read(core, host, &sid)?;
+        stood.push((host, sid));
+    }
+    if !stood.is_empty() {
+        std::thread::sleep(crate::delivery::AFTER_STOP);
+    }
+    for (host, sid) in stood {
+        crate::delivery::check_session(core, host, &sid, w)?;
     }
     Ok(())
 }

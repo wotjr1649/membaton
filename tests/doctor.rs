@@ -122,9 +122,10 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] Codex helper:", "mcp-headers-codex-"),
         ("[ok] Codex config:", "url http://127.0.0.1:"),
         ("[ok] Codex config:", "the four proxy variables"),
-        ("[ok] database:", "integrity ok, schema 2"),
+        ("[ok] database:", "integrity ok, schema 3"),
         ("[ok] summarizer calls:", "0 today"),
         ("[warn] summarizer:", "no backend is listed"),
+        ("[ok] delivery:", "0 served, 0 delivered, 0 missed, 0 lost, 0 unverifiable (0 with a missing file), 0 unchecked"),
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
     }
@@ -371,4 +372,41 @@ fn the_system_proxy_warns_only_for_what_a_host_may_use() {
     assert!(doctor::respects_system_proxy("[features]\nrespect_system_proxy = true # on\n"));
     assert!(doctor::respects_system_proxy("features.respect_system_proxy = true\n[mcp_servers.x]\n"));
     assert!(!doctor::respects_system_proxy("[other]\nrespect_system_proxy = true\n"));
+}
+
+#[test]
+fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misses_and_stale_rows() {
+    let lab = Lab::good();
+    let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let (h, d) = (3_600_000, 86_400_000);
+    for (n, host, state, served, due, path) in [
+        ("a", "claude", "delivered", now - h, Some(now - h), None),
+        ("b", "claude", "missed", now - 2 * d, Some(now - 2 * d), None),
+        ("c", "codex", "lost", now - 3 * h, Some(now - 3 * h), None),
+        ("d", "claude", "lost", now - 5 * h, Some(now - 5 * h), None),
+        ("e", "codex", "unverifiable", now - h, Some(now - h), None),
+        ("f", "codex", "unverifiable", now - h, Some(now - h), Some(r"C:\gone\t.jsonl")),
+        ("g", "codex", "unchecked", now - 30 * h, None, None),
+        ("h", "codex", "pending", now - 21 * 60_000, Some(now - 20 * 60_000), None),
+        ("i", "codex", "delivered", now - 8 * d, Some(now - 8 * d), None),
+    ] {
+        c.execute(
+            "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, transcript_path, state) VALUES (?1, 's', ?2, 'prompt', 1, ?3, ?4, ?5, ?6)",
+            rusqlite::params![host, n, served, due, path, state],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let r = lab.run();
+    for (item, needle) in [
+        ("[ok] delivery:", "8 served, 1 delivered, 1 missed, 2 lost, 2 unverifiable (1 with a missing file), 1 unchecked"),
+        ("[warn] delivery:", &format!("2 injection(s) did not reach their session after being sent again; the newest: codex at {} UTC", membaton::summarizer::utc(now - 3 * h))),
+        ("[warn] delivery:", "1 check(s) found the session's transcript file missing or unreadable"),
+        ("[warn] delivery:", "a missed injection is older than 24 hours"),
+        ("[warn] delivery:", "1 injection(s) due over 10 minutes ago are still unchecked"),
+    ] {
+        assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
+    }
+    assert_eq!(r.errors, 0, "{}", r.text());
 }

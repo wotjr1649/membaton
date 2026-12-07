@@ -597,6 +597,37 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     if rejected > 0 {
         r.warn("summarizer", format!("{rejected} checkpoint(s) rejected in the last 7 days"));
     }
+    delivery(&conn, now, r);
+}
+
+/// The delivery ledger of the last 7 days (0004 section 3); nothing before the daemon migrated the database.
+fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
+    let week = now - crate::delivery::KEEP;
+    let rows: rusqlite::Result<Vec<(String, bool, i64)>> = conn
+        .prepare("SELECT state, transcript_path IS NOT NULL, count(*) FROM delivery WHERE served_ms >= ?1 GROUP BY 1, 2")
+        .and_then(|mut st| st.query_map([week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
+    let Ok(rows) = rows else { return };
+    let count = |f: &dyn Fn(&str, bool) -> bool| rows.iter().filter(|(s, p, _)| f(s, *p)).map(|r| r.2).sum::<i64>();
+    let served = count(&|_, _| true);
+    let [d, m, l, u, p] = ["delivered", "missed", "lost", "unverifiable", "unchecked"].map(|s| count(&|x, _| x == s));
+    let missing = count(&|x, path| x == "unverifiable" && path);
+    let n = |cond: &str, at: i64| conn.query_row(&format!("SELECT count(*) FROM delivery WHERE served_ms >= ?1 AND {cond}"), [week, at], |row| row.get::<_, i64>(0));
+    r.ok("delivery", format!("{served} served, {d} delivered, {m} missed, {l} lost, {u} unverifiable ({missing} with a missing file), {p} unchecked"));
+    if l > 0
+        && let Ok((host, at)) = conn.query_row("SELECT host, served_ms FROM delivery WHERE state='lost' ORDER BY served_ms DESC LIMIT 1", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+    {
+        r.warn("delivery", format!("{l} injection(s) did not reach their session after being sent again; the newest: {host} at {} UTC", crate::summarizer::utc(at)));
+    }
+    if missing > 0 {
+        r.warn("delivery", format!("{missing} check(s) found the session's transcript file missing or unreadable"));
+    }
+    if n("state='missed' AND served_ms < ?2", now - crate::policy::DAY).unwrap_or(0) > 0 {
+        r.warn("delivery", "a missed injection is older than 24 hours: no prompt has come since to send it again");
+    }
+    let stale = n("state='pending' AND due_ms < ?2", now - 10 * 60_000).unwrap_or(0);
+    if stale > 0 {
+        r.warn("delivery", format!("{stale} injection(s) due over 10 minutes ago are still unchecked: is the daemon running?"));
+    }
 }
 
 fn meta(conn: &rusqlite::Connection, k: &str) -> Option<String> {

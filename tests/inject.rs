@@ -21,7 +21,7 @@ fn reload(c: &Connection, s: &Session) -> Session {
 }
 
 fn start(c: &mut Connection, ses: &Session, git: &GitState, s: &Settings, w: i64) -> String {
-    inject::session_start(c, &StartCtx { session: ses, git, settings: s }, w).unwrap()
+    inject::session_start(c, &StartCtx { session: ses, git, settings: s }, Default::default(), None, w).unwrap()
 }
 
 struct Cp<'a> {
@@ -293,7 +293,8 @@ fn others_write(c: &mut Connection, n: usize, w: i64) -> Vec<i64> {
 }
 
 fn delta(c: &mut Connection, ses: &Session, s: &Settings) -> Option<inject::Delta> {
-    inject::prompt_delta(c, ses, s, T0).unwrap()
+    let a = inject::prompt_answer(c, &inject::PromptCtx { session: ses, settings: s, git: None, record: Default::default() }, T0).unwrap();
+    a.seq.map(|served_seq| inject::Delta { text: a.output, served_seq })
 }
 
 #[test]

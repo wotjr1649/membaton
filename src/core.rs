@@ -4,6 +4,7 @@
 // git state first, one read per worktree at a time (M3: git under the lock queued 20 writers for up to 138 s,
 // and 20 concurrent git runs passed the 2-second git limit and stored no HEAD), and hooks likewise (U25).
 
+use crate::delivery::{self, Record};
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
@@ -90,11 +91,14 @@ impl Core {
 
     fn hook_inner(&self, host: Host, r: &HookRequest, w: i64) -> Result<HookResponse, HookFail> {
         if r.event == "ack" {
-            // ack changes nothing but the cursor
-            let ack = r.seq.ok_or_else(|| HookFail::Log("ack without seq".into()))?;
-            return match inject::ack(&self.conn(), host, &r.session_id, ack)? {
-                Some(_) => Ok(HookResponse::default()),
-                None => Err(HookFail::Log("ack for an unknown session".into())),
+            // ack changes nothing but the cursor and the lost rows' `shown`
+            if r.seq.is_none() && r.shown.is_empty() {
+                return Err(HookFail::Log("ack without seq".into()));
+            }
+            delivery::mark_shown(&self.conn(), host, &r.session_id, &r.shown)?;
+            return match r.seq.map(|a| inject::ack(&self.conn(), host, &r.session_id, a)).transpose()? {
+                Some(None) => Err(HookFail::Log("ack for an unknown session".into())),
+                _ => Ok(HookResponse::default()),
             };
         }
         let known = scope::load_session(&self.conn(), host, &r.session_id)?.is_some();
@@ -103,7 +107,7 @@ impl Core {
         }
         // the host process: Claude's parent, Codex's nearest `codex` ancestor (section 4)
         let parent = r.host_pid.zip(r.host_ctime);
-        let call = HookCall { host, session_id: &r.session_id, cwd: &r.cwd, claude_project_dir: r.claude_project_dir.as_deref(), parent };
+        let call = HookCall { host, session_id: &r.session_id, cwd: &r.cwd, claude_project_dir: r.claude_project_dir.as_deref(), parent, clear_host: r.shared_host };
         // reading (U25): every hook git runs without the connection held, as for MCP writes
         let pre = scope::prepare(&self.scoper, &call, !known);
         let reg = scope::register_prepared(&mut self.conn(), &self.scoper, &call, pre, w).map_err(|e| match e {
@@ -116,28 +120,37 @@ impl Core {
         let ses = &reg.session;
         summarizer::on_hook(self, ses, reg.new, r, w)?;
         let mut notice = None;
-        let (output, seq) = match r.event.as_str() {
-            "session-start" => {
-                // section 3: scope and branch only; a new session reuses the branch read at registration
-                let git = match reg.start_git.clone() {
-                    Some(g) => g,
-                    None => {
-                        let wt = scope::worktree_path(&self.conn(), &ses.worktree_id)?;
-                        wt.map_or_else(GitState::unknown, |p| self.scoper.branch(&p))
-                    }
-                };
-                let cx = StartCtx { session: ses, git: &git, settings: &self.settings };
-                notice = summarizer::notices(self, host, w)?;
-                (inject::session_start(&mut self.conn(), &cx, w)?, None)
-            }
-            "prompt" => match inject::prompt_delta(&mut self.conn(), ses, &self.settings, w)? {
-                Some(d) => (d.text, Some(d.served_seq)),
-                None => (String::new(), None),
-            },
-            // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards
-            _ => (String::new(), None),
+        // section 3: scope and branch only; a new session reuses the branch read at registration
+        let branch = || -> rusqlite::Result<GitState> {
+            Ok(match reg.start_git.clone() {
+                Some(g) => g,
+                None => {
+                    let wt = scope::worktree_path(&self.conn(), &ses.worktree_id)?;
+                    wt.map_or_else(GitState::unknown, |p| self.scoper.branch(&p))
+                }
+            })
         };
-        Ok(HookResponse { output, seq, log, notice })
+        // the serving hook's record, read without the connection held (0004 section 2)
+        let rec = Record::of(r.transcript_path.as_deref());
+        let (output, seq, lost) = match r.event.as_str() {
+            "session-start" => {
+                let git = branch()?;
+                let cx = StartCtx { session: ses, git: &git, settings: &self.settings };
+                let lost = delivery::lost_unshown(&self.conn(), ses)?;
+                let lost_notice = (!lost.is_empty()).then(|| delivery::LOST_NOTICE.to_string());
+                notice = [summarizer::notices(self, host, w)?, lost_notice].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), w)?, None, lost)
+            }
+            "prompt" => {
+                let git = if delivery::needs_start(&self.conn(), ses)? { Some(branch()?) } else { None };
+                let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: rec };
+                let a = inject::prompt_answer(&mut self.conn(), &cx, w)?;
+                (a.output, a.seq, a.lost)
+            }
+            // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards
+            _ => (String::new(), None, Vec::new()),
+        };
+        Ok(HookResponse { output, seq, log, notice, lost })
     }
 
     // ---- MCP binding ----

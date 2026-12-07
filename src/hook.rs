@@ -34,6 +34,13 @@ pub struct HookRequest {
     /// ack only: the `seq` the prompt response reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+    /// ack only: the `lost` rows whose notice the hook wrote (0004 section 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<String>,
+    /// Codex: the nearest `codex` ancestor is the shared app-server daemon, so the session records no host
+    /// process and clears a stored one (0004 section 5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_host: bool,
 }
 
 /// What the hook process does with the answer.
@@ -48,4 +55,7 @@ pub struct HookResponse {
     /// session-start only: the summarizer notices (section 16), shown as a `systemMessage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The `lost` rows whose notice this answer carries; the hook sends them in its ack after writing its output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<String>,
 }

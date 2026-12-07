@@ -939,6 +939,25 @@ fn a_running_tool_call_is_closed_only_once_the_host_process_has_ended() {
 }
 
 #[test]
+fn a_running_turn_with_no_recorded_host_process_is_closed_after_12_times_the_idle_time() {
+    // Codex's shared app-server: the session records no host process (0004 section 5)
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("x");
+    append(&tp, &[]);
+    lab.hook(Host::Codex, "session-start", "S", Some(&tp), t);
+    append(&tp, &[xev("task_started"), xu("q"), xcmd("cargo build", 0, "ok")]);
+    lab.hook(Host::Codex, "prompt", "S", Some(&tp), t);
+    set_mtime(&tp, t);
+    lab.check(t + 59 * MIN);
+    assert_eq!(lab.ses(Host::Codex, "S").turn_open, 1, "a running turn stays open for 12 times the idle time");
+    lab.check(t + 60 * MIN);
+    let s = lab.ses(Host::Codex, "S");
+    assert_eq!((s.turn_open, s.stop_seq > s.hook_seq), (0, true), "then it is handled as a stand-in Stop");
+    assert_eq!(lab.fake.inputs().len(), 1);
+}
+
+#[test]
 fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 2}));
     let t = lab.t;

@@ -1,10 +1,12 @@
 //! Injection assembly and the cursor (spec section 8).
 
+use crate::delivery::{self, Entry, Record};
 use crate::policy::{self, Checkpoint, Row};
 use crate::sanitize;
 use crate::scope::{GitState, Host, Session, UNKNOWN_BRANCH};
 use crate::settings::Settings;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde_json::json;
 use std::cmp::Reverse;
 use std::time::Instant;
 
@@ -46,6 +48,21 @@ impl Budget {
                 Host::Codex => t <= CODEX_MAX_TOKENS,
             }
     }
+}
+
+/// The host limit alone, counted on the whole printed output.
+pub fn host_fits(host: Host, out: &str) -> bool {
+    Budget { host, max_tokens: usize::MAX }.fits(out)
+}
+
+/// What the prompt hook prints: the injection, or with a notice the JSON form (`additionalContext` only with text).
+pub fn prompt_output(notice: Option<&str>, text: &str) -> String {
+    let Some(n) = notice else { return text.to_string() };
+    let mut h = json!({"hookEventName": "UserPromptSubmit"});
+    if !text.is_empty() {
+        h["additionalContext"] = json!(text);
+    }
+    json!({"systemMessage": n, "hookSpecificOutput": h}).to_string()
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -173,7 +190,12 @@ impl Assembly {
     /// first, (4) the checkpoint's why, verified, changed. Goal, open and next stay; if they alone
     /// exceed a very low budget, the result stays over it.
     pub fn fit(&mut self, b: &Budget) {
-        let ok = |a: &Assembly| b.fits(&a.render());
+        self.fit_to(&|t| b.fits(t));
+    }
+
+    /// `fit` against any test of the rendered text that is monotone in its length.
+    pub fn fit_to(&mut self, fits: &dyn Fn(&str) -> bool) {
+        let ok = |a: &Assembly| fits(&a.render());
         while !ok(self) && self.other_worktrees.pop().is_some() {}
         while !ok(self) && self.agent.pop().is_some() {
             self.omitted += 1;
@@ -287,8 +309,9 @@ fn record(tx: &Transaction, s: &Settings, ses: &Session, at: i64, point: &str, (
 }
 
 /// Session start and right after compaction: the injection text (empty when there is nothing),
-/// then `cursor_seq` moves to the current maximum seq and the metrics row is written.
-pub fn session_start(conn: &mut Connection, cx: &StartCtx, w: i64) -> rusqlite::Result<String> {
+/// then `cursor_seq` moves to the current maximum seq and the metrics row is written. A data block gets its
+/// ledger row (0004 section 2) with the hook's `source`; the session is marked `start_served`.
+pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: Option<&str>, w: i64) -> rusqlite::Result<String> {
     let t0 = Instant::now();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = policy::clock(&tx, w)?.now;
@@ -299,13 +322,20 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, w: i64) -> rusqlite::
         }
         None => (0, String::new()),
     };
-    tx.execute(
-        "UPDATE session SET cursor_seq = max(cursor_seq, ?3) WHERE host=?1 AND session_id=?2",
-        params![cx.session.host.as_str(), cx.session.session_id, policy::max_seq(&tx)?],
-    )?;
+    delivery::insert(&tx, cx.session, &text, &Entry { kind: "start", source, attempt: 1, due: false, seqs: None }, rec, w)?;
+    started(&tx, cx.session)?;
     record(&tx, cx.settings, cx.session, now, "session_start", (items, &text), t0)?;
     tx.commit()?;
     Ok(text)
+}
+
+/// A session-start answer was served: the cursor moves to the current maximum seq.
+fn started(tx: &Transaction, ses: &Session) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE session SET cursor_seq = max(cursor_seq, ?3), start_served = 1 WHERE host=?1 AND session_id=?2",
+        params![ses.host.as_str(), ses.session_id, policy::max_seq(tx)?],
+    )?;
+    Ok(())
 }
 
 /// A prompt delta: the text and the largest seq it served (the value the hook acks).
@@ -315,35 +345,37 @@ pub struct Delta {
     pub served_seq: i64,
 }
 
+fn cursor(conn: &Connection, ses: &Session) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT cursor_seq FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| r.get(0))
+}
+
+/// The delta targets with `from < seq <= upto` (section 8): same project, not this session, a decision or a
+/// checkpoint of this worktree.
+fn delta_rows(conn: &Connection, ses: &Session, now: i64, from: i64, upto: i64) -> rusqlite::Result<Vec<Row>> {
+    policy::live(
+        conn,
+        &ses.project_id,
+        now,
+        "m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)",
+        &[&from, &ses.host.as_str(), &ses.session_id, &ses.worktree_id, &upto],
+    )
+}
+
 /// Every prompt: titles left by other sessions since the cursor, ascending seq, at most
-/// `inject.prompt_delta.max_items` (0 turns it off). Records `served_seq`; the cursor does not move.
-pub fn prompt_delta(conn: &mut Connection, ses: &Session, s: &Settings, w: i64) -> rusqlite::Result<Option<Delta>> {
-    let t0 = Instant::now();
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = policy::clock(&tx, w)?.now;
+/// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq.
+fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64) -> rusqlite::Result<Option<(usize, Delta)>> {
     let max = s.prompt_delta_max_items as usize;
-    let cursor: i64 = tx.query_row(
-        "SELECT cursor_seq FROM session WHERE host=?1 AND session_id=?2",
-        params![ses.host.as_str(), ses.session_id],
-        |r| r.get(0),
-    )?;
-    let rows = if max == 0 {
-        Vec::new()
-    } else {
-        policy::live(
-            &tx,
-            &ses.project_id,
-            now,
-            "m.seq > ?3 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)",
-            &[&cursor, &ses.host.as_str(), &ses.session_id, &ses.worktree_id],
-        )?
-    };
-    let Some(last) = rows[..rows.len().min(max)].last() else {
-        tx.commit()?;
+    if max == 0 {
         return Ok(None);
-    };
-    let served = last.seq;
+    }
+    let rows = delta_rows(conn, ses, now, cursor(conn, ses)?, i64::MAX)?;
+    Ok(render_delta(&rows, max).map(|d| (rows.len().min(max), d)))
+}
+
+/// The delta block of `rows` (ascending seq): the first `max` titles, None when there is none.
+fn render_delta(rows: &[Row], max: usize) -> Option<Delta> {
     let shown = &rows[..rows.len().min(max)];
+    let served = shown.last()?.seq;
     // the newest checkpoint of this worktree is shown in full (block 2 with its head line): a handoff summary;
     // when it is past `max`, none here is (it comes in full at a later prompt)
     let full = rows.iter().rposition(|r| r.kind == "checkpoint").filter(|&i| i < shown.len());
@@ -358,14 +390,108 @@ pub fn prompt_delta(conn: &mut Connection, ses: &Session, s: &Settings, w: i64) 
     if rows.len() > max {
         b.push_str(&format!("\n{} more at the next prompt", rows.len() - max));
     }
-    let text = sanitize::data_block(&b);
-    tx.execute(
-        "UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2",
-        params![ses.host.as_str(), ses.session_id, served],
+    Some(Delta { text: sanitize::data_block(&b), served_seq: served })
+}
+
+/// The prompt hook's answer (0004 section 3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Answer {
+    /// What the hook prints.
+    pub output: String,
+    /// The last seq of a delta, for `/hook/ack`.
+    pub seq: Option<i64>,
+    /// The `lost` rows the notice reports; the hook's ack marks them shown.
+    pub lost: Vec<String>,
+}
+
+/// What a prompt answer needs besides the database.
+pub struct PromptCtx<'a> {
+    pub session: &'a Session,
+    pub settings: &'a Settings,
+    /// The current branch, read before the call when a start part may be rendered (`delivery::needs_start`).
+    pub git: Option<&'a GitState>,
+    pub record: Record<'a>,
+}
+
+/// Every prompt, in one transaction, all within the host limit counted on the whole printed output: the notice
+/// of unshown `lost` rows, (1) a late start injection when `start_served = 0`, (2) each `missed` row rendered
+/// again from live memory under a new nonce, (3) the delta, only if it fits. A part that does not fit waits.
+pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite::Result<Answer> {
+    let t0 = Instant::now();
+    let (ses, s) = (cx.session, cx.settings);
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = policy::clock(&tx, w)?.now;
+    delivery::prompt_arrived(&tx, ses, w)?;
+    let lost = delivery::lost_unshown(&tx, ses)?;
+    let notice = (!lost.is_empty()).then_some(delivery::LOST_NOTICE);
+    let mut parts: Vec<String> = Vec::new();
+    let fits = |parts: &[String], t: &str| {
+        let all: Vec<&str> = parts.iter().map(String::as_str).chain([t]).collect();
+        host_fits(ses.host, &prompt_output(notice, &all.join("\n")))
+    };
+    // injection.md's session-start injection, with the budget left after the earlier parts
+    let start_part = |parts: &[String], git: &GitState| -> rusqlite::Result<Option<(usize, String)>> {
+        let Some(mut a) = assemble(&tx, &StartCtx { session: ses, git, settings: s }, now)? else { return Ok(None) };
+        a.fit_to(&|t| est_tokens(t) <= s.session_start_max_tokens as usize && fits(parts, t));
+        Ok(Some((a.items(), a.render())))
+    };
+    let start_served: bool = tx.query_row(
+        "SELECT start_served FROM session WHERE host=?1 AND session_id=?2",
+        params![ses.host.as_str(), ses.session_id],
+        |r| r.get(0),
     )?;
-    record(&tx, s, ses, now, "prompt", (rows.len().min(max), &text), t0)?;
+    if !start_served && let Some(git) = cx.git {
+        match start_part(&parts, git)? {
+            None => {
+                started(&tx, ses)?;
+                record(&tx, s, ses, now, "session_start", (0, ""), t0)?;
+            }
+            Some((items, t)) if fits(&parts, &t) => {
+                delivery::insert(&tx, ses, &t, &Entry { kind: "start", source: None, attempt: 1, due: true, seqs: None }, cx.record, w)?;
+                started(&tx, ses)?;
+                record(&tx, s, ses, now, "session_start", (items, &t), t0)?;
+                parts.push(t);
+            }
+            Some(_) => {}
+        }
+    }
+    for m in delivery::missed(&tx, ses)? {
+        let text = match (m.kind.as_str(), m.from_seq.zip(m.upto_seq)) {
+            ("start", _) => match cx.git {
+                Some(git) => start_part(&parts, git)?.map(|(_, t)| t),
+                None => continue,
+            },
+            (_, Some((from, upto))) => render_delta(&delta_rows(&tx, ses, now, from, upto)?, usize::MAX).map(|d| d.text),
+            _ => None,
+        };
+        match text {
+            None => delivery::set_state(&tx, ses, &m.nonce, "withdrawn")?,
+            Some(t) if fits(&parts, &t) => {
+                let e = Entry { kind: &m.kind, source: m.source.as_deref(), attempt: 2, due: true, seqs: m.from_seq.zip(m.upto_seq) };
+                delivery::insert(&tx, ses, &t, &e, cx.record, w)?;
+                delivery::set_state(&tx, ses, &m.nonce, "resent")?;
+                parts.push(t);
+            }
+            Some(_) => {}
+        }
+    }
+    let mut seq = None;
+    if let Some((items, d)) = delta(&tx, ses, s, now)?
+        && fits(&parts, &d.text)
+    {
+        let from = cursor(&tx, ses)?;
+        tx.execute(
+            "UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2",
+            params![ses.host.as_str(), ses.session_id, d.served_seq],
+        )?;
+        delivery::insert(&tx, ses, &d.text, &Entry { kind: "prompt", source: None, attempt: 1, due: true, seqs: Some((from, d.served_seq)) }, cx.record, w)?;
+        record(&tx, s, ses, now, "prompt", (items, &d.text), t0)?;
+        seq = Some(d.served_seq);
+        parts.push(d.text);
+    }
+    let output = prompt_output(notice, &parts.join("\n"));
     tx.commit()?;
-    Ok(Some(Delta { text, served_seq: served }))
+    Ok(Answer { output, seq, lost })
 }
 
 /// `/hook/ack`: `cursor_seq = max(cursor_seq, min(ack, served_seq))`. Returns the new cursor, or

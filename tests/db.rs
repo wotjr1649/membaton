@@ -31,11 +31,11 @@ fn open_sets_pragmas_schema_and_meta() {
     assert_eq!(pragma(&c, "secure_delete"), "1");
     assert_eq!(pragma(&c, "busy_timeout"), "5000");
     assert_eq!(pragma(&c, "foreign_keys"), "1");
-    for t in ["meta", "scope", "session", "memory", "memory_source", "tombstone", "metrics", "summary_log", "memory_fts"] {
+    for t in ["meta", "scope", "session", "memory", "memory_source", "tombstone", "metrics", "summary_log", "delivery", "memory_fts"] {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
     }
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("3"));
     assert_eq!(db::meta_get(&c, "tokenizer_version").unwrap().as_deref(), Some("1"));
     assert_eq!(db::meta_get(&c, "next_seq").unwrap().as_deref(), Some("1"));
     // the FTS5 secure-delete option is persisted in the database
@@ -142,9 +142,9 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     let fresh = columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "session");
     let p = dir.path().join("m.db");
     {
-        // a schema 1 database: schema 2 differs only in the session table and summary_log
+        // a schema 1 database: schema 3 differs only in the session table, summary_log and delivery
         let c = db::open(&p).unwrap();
-        c.execute_batch(&format!("DROP TABLE session; DROP TABLE summary_log; {V1_SESSION}")).unwrap();
+        c.execute_batch(&format!("DROP TABLE session; DROP TABLE summary_log; DROP TABLE delivery; {V1_SESSION}")).unwrap();
         c.execute("UPDATE meta SET v='1' WHERE k='schema_version'", []).unwrap();
         c.execute(
             "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, start_head, start_status_hash, host_pid, host_ctime,
@@ -157,18 +157,18 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     }
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("3"), "1 to 2 to 3 in one migration");
     assert_eq!(columns(&c, "session"), fresh, "the migrated table is the schema's, column for column");
     let names: Vec<String> = fresh.iter().map(|c| c.0.clone()).collect();
     for gone in ["start_head", "start_status_hash", "nudged"] {
         assert!(!names.iter().any(|n| n == gone), "{gone} dropped");
     }
-    type Row = (String, Option<i64>, Option<i64>, i64, i64, i64, i64, i64);
+    type Row = (String, Option<i64>, Option<i64>, i64, i64, i64, i64, i64, i64);
     let rows: Vec<Row> = {
-        let mut st = c.prepare("SELECT session_id, host_pid, summary_offset, cursor_seq, served_seq, hook_seq, fails, turn_open FROM session ORDER BY session_id").unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap().map(Result::unwrap).collect()
+        let mut st = c.prepare("SELECT session_id, host_pid, summary_offset, cursor_seq, served_seq, hook_seq, fails, turn_open, start_served FROM session ORDER BY session_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).unwrap().map(Result::unwrap).collect()
     };
-    assert_eq!(rows, [("a".into(), Some(10), None, 3, 4, 5, 0, 0), ("b".into(), None, None, 8, 0, 9, 0, 0)], "rows kept, summary_offset NULL");
+    assert_eq!(rows, [("a".into(), Some(10), None, 3, 4, 5, 0, 0, 1), ("b".into(), None, None, 8, 0, 9, 0, 0, 1)], "rows kept, summary_offset NULL, start served");
     let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
     assert_eq!(title, "kept title");
     assert!(columns(&c, "summary_log").iter().map(|c| c.0.as_str()).eq(["at_ms", "host", "session_id", "backend", "model", "outcome", "in_chars", "in_tokens", "out_tokens", "latency_ms"]));

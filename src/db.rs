@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -24,6 +24,7 @@ CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
   pending_ms INTEGER, retry_ms INTEGER, fails INTEGER NOT NULL DEFAULT 0,
   stop_seq INTEGER NOT NULL DEFAULT 0, turn_open INTEGER NOT NULL DEFAULT 0,
   stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, handoff INTEGER NOT NULL DEFAULT 0,
+  start_served INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id));
 CREATE TABLE memory(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +84,24 @@ CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, bac
   model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER);
 ";
 
+/// The delivery ledger (0004 section 2): created by the schema and by the schema 2 migration alike.
+const DELIVERY: &str = "
+CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('start','prompt')), source TEXT, attempt INTEGER NOT NULL,
+  served_ms INTEGER NOT NULL, due_ms INTEGER, transcript_path TEXT, from_offset INTEGER NOT NULL DEFAULT 0,
+  from_seq INTEGER, upto_seq INTEGER,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn')),
+  shown INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 2 to 3 (0004): every existing session has had its start injection, so none gets a second one.
+const MIGRATE_3: &str = "
+ALTER TABLE session ADD COLUMN start_served INTEGER NOT NULL DEFAULT 0;
+UPDATE session SET start_served = 1;
+UPDATE meta SET v='3' WHERE k='schema_version';
+";
+
 /// Schema 1 to 2 (the revision 12 migration): the columns keep the schema's order. Rows that existed
 /// before get `summary_offset` NULL; rows inserted later get the default 0.
 const MIGRATE_2: &str = "
@@ -118,6 +137,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(SUMMARY_LOG)?;
+        tx.execute_batch(DELIVERY)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -129,23 +149,28 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     } else {
         match meta_get(&conn, "schema_version")?.as_deref() {
             Some(SCHEMA_VERSION) => {}
-            Some("1") => migrate(&mut conn, path)?,
+            Some("1" | "2") => migrate(&mut conn, path)?,
             _ => return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
         }
     }
     Ok(conn)
 }
 
-/// The forward-only migration from schema 1, after one `VACUUM INTO` backup next to the database
+/// The forward-only migration from schema 1 or 2, after one `VACUUM INTO` backup next to the database
 /// (spec sections 1 and 5). The version is checked again inside the write transaction, so a process
 /// that opened the old schema at the same time migrates nothing twice.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
-    let backup = format!("{}.v1-{}.bak", path.display(), crate::policy::wall_ms());
+    let from = meta_get(conn, "schema_version")?.unwrap_or_default();
+    let backup = format!("{}.v{from}-{}.bak", path.display(), crate::policy::wall_ms());
     conn.execute("VACUUM INTO ?1", [backup])?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if meta_get(&tx, "schema_version")?.as_deref() == Some("1") {
         tx.execute_batch(MIGRATE_2)?;
         tx.execute_batch(SUMMARY_LOG)?;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("2") {
+        tx.execute_batch(MIGRATE_3)?;
+        tx.execute_batch(DELIVERY)?;
     }
     tx.commit()
 }
