@@ -1305,7 +1305,8 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         optional.push(("var", format!("Delete the user variable {PORT_VAR}, which MemBaton no longer reads?")));
         o.say(&format!("  4. {PORT_VAR}: optional: delete the user variable, which MemBaton no longer reads{test}"));
     }
-    o.say(&format!("  5. Home files: write README.md and settings.example.json in {}", c.home.dir.display()));
+    // numbered on: an absent MEMBATON_PORT step leaves no gap
+    o.say(&format!("  {}. Home files: write README.md and settings.example.json in {}", if var { 5 } else { 4 }, c.home.dir.display()));
     let Some(answers) = decide_or_stop(c, &mut o, &optional, "update") else { return false };
     let yes = |id: &str| optional.iter().zip(&answers).any(|((i, _), a)| *i == id && *a);
 
