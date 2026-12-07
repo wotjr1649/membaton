@@ -123,7 +123,8 @@ fn check_lines(host: &str, shell: &Path, args: &[&str], key: &str, wrap: &dyn Fn
             assert_eq!(o.stdout, INPUT.as_bytes(), "{what}, exe: bytes unchanged ({})", String::from_utf8_lossy(&o.stdout));
             assert_eq!(std::fs::read_to_string(bin.join("args.txt")).unwrap(), format!("hook {host} {arg}"), "{what}");
 
-            std::fs::write(bin.join("membaton.exe"), b"not an executable").unwrap();
+            // empty: a non-PE file would raise Windows' "unsupported 16-bit application" dialog
+            std::fs::write(bin.join("membaton.exe"), b"").unwrap();
             let o = run(shell, args, &line, &la, &root, INPUT.as_bytes());
             assert_eq!(o.status.code(), Some(0), "{what}, an exe that cannot start");
             std::fs::remove_dir_all(&bin).unwrap();
@@ -227,11 +228,12 @@ fn now_ms() -> u128 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()
 }
 
-/// The bootstrap's notice, naming the exe in `dir` by its full path in PowerShell form (spec 5).
+/// The bootstrap's notice, naming `dir` and the exe by their expanded paths, the command in PowerShell form (spec 5).
 fn installed(dir: &Path) -> String {
     format!(
-        "MemBaton {} was installed in %LOCALAPPDATA%\\membaton\\bin and starts with your next session; run `& \"{}\" setup` to finish.",
+        "MemBaton {} was installed in {} and starts with your next session; to finish setup, in PowerShell: `& \"{}\" setup`",
         env!("CARGO_PKG_VERSION"),
+        dir.display(),
         dir.join("membaton.exe").display()
     )
 }
@@ -477,17 +479,36 @@ fn install_ps1_window_mode_installs_the_exe_and_runs_setup() {
     let o = l.cmd().arg("-Window").output().unwrap();
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(o.status.code(), Some(0), "{out}");
-    assert!(out.contains("was installed in") && out.contains("Setup ended (exit code 0)"), "{out}");
-    // the first line: why the window opened and what setup asks; then the windows left (no marker here: 3)
-    assert!(out.starts_with(WINDOW_FIRST), "{out}");
-    assert_eq!(out.lines().nth(1).unwrap_or(""), format!("{} {}", left(3), IRM_AGAIN), "{out}");
-    assert_eq!(out.matches(left(3).as_str()).count(), 1, "said once when setup ends with 0: {out}");
+    assert!(out.contains("was installed in") && out.contains("Setup finished. You can close this window."), "{out}");
+    // the first two lines: why the window opened and what setup asks; then the windows left (no marker here: 3)
+    assert_eq!(out.lines().take(2).collect::<Vec<_>>(), WINDOW_FIRST, "{out}");
+    assert_eq!(out.lines().nth(2).unwrap_or(""), format!("{} {}", left(3), IRM_AGAIN), "{out}");
+    // setup finished but wrote no record (the fake): the windows left are said again after it
+    assert_eq!(out.matches(left(3).as_str()).count(), 2, "{out}");
     assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), exe);
     assert_eq!(std::fs::read_to_string(l.dir.join("setup-runs")).unwrap().trim(), "membaton.exe");
     assert!(!marker(&l, 1).exists(), "the window itself opens no window");
+    // with the record after setup (it exists here from the start), the windows left are said once, at the start
+    let l = Lab::new(&ps, Some(&release_json(&sha256_hex(&exe))));
+    std::fs::write(&l.source, &exe).unwrap();
+    let out = String::from_utf8_lossy(&l.cmd().arg("-Window").output().unwrap().stdout).into_owned();
+    assert!(out.trim_end().ends_with("Setup finished. You can close this window.") && out.matches(left(3).as_str()).count() == 1, "{out}");
 }
 
-const WINDOW_FIRST: &str = "A MemBaton plugin opened this window because MemBaton is not set up yet: it installs membaton.exe, then setup shows its plan (port, Path, the Claude Code and Codex plugins, autostart) and asks once: Enter to proceed, c to choose each optional step, q to cancel.";
+#[test]
+fn install_ps1_window_refuses_a_non_pe_mz_exe_without_running_it() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    let l = Lab::new(&ps, None); // the source is "MZ fake release build"
+    let out = String::from_utf8_lossy(&l.cmd().arg("-Window").output().unwrap().stdout).into_owned();
+    let msg = format!("{} is not a 64-bit Windows program; delete it and run the installer again", l.dir.join("membaton.exe").display());
+    assert!(out.contains(&format!("MemBaton could not be installed ({msg})")), "{out}");
+    assert!(!out.contains("Setup finished") && !l.dir.join("setup-runs").exists(), "{out}");
+}
+
+const WINDOW_FIRST: [&str; 2] = [
+    "MemBaton is not set up yet; a MemBaton plugin opened this window to set it up.",
+    "It installs membaton.exe and shows a plan: Enter to proceed, c to choose, q to cancel.",
+];
 const IRM_AGAIN: &str = "You can also run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.";
 
 fn left(n: u32) -> String {
@@ -511,7 +532,7 @@ fn install_ps1_window_says_the_windows_left_on_a_failure_or_an_unfinished_setup(
     std::fs::create_dir_all(&l.dir).unwrap();
     std::fs::write(marker(&l, 1), now_ms().to_string()).unwrap();
     let out = String::from_utf8_lossy(&l.cmd().arg("-Window").output().unwrap().stdout).into_owned();
-    assert!(out.starts_with(WINDOW_FIRST), "{out}");
+    assert_eq!(out.lines().take(2).collect::<Vec<_>>(), WINDOW_FIRST, "{out}");
     assert!(out.contains("MemBaton could not be installed (the downloaded file does not match the SHA-256 in release.json)"), "{out}");
     assert_eq!(out.matches(left(2).as_str()).count(), 2, "{out}");
     assert_eq!(names(&l.dir), ["setup-window-1"], "no download left");
@@ -525,7 +546,7 @@ fn install_ps1_window_says_the_windows_left_on_a_failure_or_an_unfinished_setup(
         std::fs::write(marker(&l, n), now_ms().to_string()).unwrap();
     }
     let out = String::from_utf8_lossy(&l.cmd().arg("-Window").output().unwrap().stdout).into_owned();
-    assert!(out.contains("Setup ended (exit code 1)"), "{out}");
+    assert!(out.contains("Setup did not finish (exit code 1)."), "{out}");
     assert_eq!(out.matches(left(0).as_str()).count(), 2, "{out}");
 }
 
@@ -555,7 +576,7 @@ fn install_ps1_window_uses_an_exe_placed_by_another_session_during_its_download_
         if raced && out.contains("Another session installed MemBaton meanwhile; setup runs from it.") {
             assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), racer, "{out}");
             assert_eq!(std::fs::read_to_string(l.dir.join("setup-runs")).unwrap().trim(), "membaton.exe", "{out}");
-            assert!(out.contains("Setup ended (exit code 0)"), "{out}");
+            assert!(out.contains("Setup finished. You can close this window."), "{out}");
             assert_eq!(names(&l.dir), ["membaton.exe", "setup-runs"], "no download left: {out}");
             return;
         }

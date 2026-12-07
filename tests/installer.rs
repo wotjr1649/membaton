@@ -314,6 +314,60 @@ fn through_invoke_expression_the_console_stays_alive_with_lastexitcode_set() {
     }
 }
 
+#[test]
+fn through_invoke_expression_setup_s_exit_code_is_lastexitcode_and_the_console_stays_alive() {
+    // iex clears the test-only parameters, which would send the install to the real %LOCALAPPDATA% (the Known Folder
+    // check cannot be pointed elsewhere): the line that clears them is replaced by this test's folders, so the rest
+    // of the script runs exactly as through iex ($PSCommandPath empty: no exit, a returned code).
+    const CLEAR: &str = "if (-not $asFile) { $Source = $InstallDir = $HomeDir = $Elevated = '' }";
+    for ps in shells() {
+        for code in [0, 3] {
+            let what = format!("{} setup exit {code}", ps.display());
+            let l = Lab::with_source(&ps, &fake_exe(VERSION, code));
+            let text = std::fs::read_to_string(&l.script).unwrap();
+            assert!(text.contains(CLEAR), "the template's clearing line changed");
+            let set = format!("$Source = '{}'; $InstallDir = '{}'; $HomeDir = '{}'; $Elevated = 'no'", l.source.display(), l.dir.display(), l.home.display());
+            let script = l.t.path().join("iex.ps1");
+            std::fs::write(&script, text.replace(CLEAR, &set)).unwrap();
+            let line = format!(
+                "$global:LASTEXITCODE = 5; Invoke-Expression ([IO.File]::ReadAllText('{}')); [Console]::Out.Write(\"|alive $LASTEXITCODE $ErrorActionPreference $([bool](Get-Variable version -ErrorAction SilentlyContinue)) $([bool]$env:MEMBATON_YES)\")",
+                script.display()
+            );
+            let o = Command::new(&ps)
+                .args(["-NoProfile", "-NonInteractive", "-Command", &line])
+                .env("PATH", std::env::join_paths([l.gh.clone(), system32()]).unwrap())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            assert!(out.contains(&format!("MemBaton {VERSION} was installed in")), "{what}: {out}{}", String::from_utf8_lossy(&o.stderr));
+            assert!(out.ends_with(&format!("|alive {code} Continue False False")), "{what}: LASTEXITCODE is setup's code, nothing leaked, the console alive: {out}");
+            assert_eq!(l.setup_runs(), ["membaton.exe"], "{what}");
+            assert_eq!(l.names(), ["membaton.exe", "setup-runs"], "{what}: no download left");
+        }
+    }
+}
+
+#[test]
+fn a_non_pe_mz_file_is_refused_without_being_executed() {
+    for ps in shells() {
+        let what = ps.display().to_string();
+        // a verified download that is not a 64-bit PE: setup does not run from it
+        let l = Lab::with_source(&ps, b"MZ fake release build");
+        let (code, out) = l.run();
+        assert_eq!(code, Some(1), "{what}: {out}");
+        assert!(out.contains(&format!("{} is not a 64-bit Windows program; delete it and run the installer again", l.exe().display())), "{what}: {out}");
+        assert!(l.setup_runs().is_empty(), "{what}");
+        // an installed non-PE exe is unreadable (not probed with --version): the older-exe path runs setup from the download
+        let l = Lab::new(&ps);
+        l.install(b"MZ fake release build");
+        let (code, out) = l.run();
+        assert_eq!(code, Some(0), "{what}: {out}");
+        let runs = l.setup_runs();
+        assert!(runs.len() == 1 && runs[0].ends_with(".download"), "{what}: {runs:?} {out}");
+    }
+}
+
 /// The Installer step's `run` block of the release workflow.
 fn installer_step() -> String {
     let yml = std::fs::read_to_string(repo().join(".github/workflows/release.yml")).unwrap();

@@ -179,14 +179,22 @@ fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_holding_the_code
     ];
     assert_eq!(lab.calls(), [&READS[..], &apply[..]].concat());
     assert_eq!(ui.asked.len(), 1, "one question: {:?}", ui.asked);
-    // every host command is announced before it runs
-    for c in lab.calls() {
+    // the read-only host commands are announced together before the plan, the others each before they run
+    let checking = ui.at("Checking Claude Code and Codex (read only: ");
+    assert!(checking < ui.at("Plan ("), "{}", ui.text());
+    for c in READS {
+        assert!(ui.lines[checking].contains(&format!("`{c}`")), "{c}: {}", ui.text());
+    }
+    assert!(ui.lines[..ui.at("Plan (")].iter().all(|l| !l.starts_with("Running")), "no read-only command is announced alone: {}", ui.text());
+    assert!(ui.lines[checking].ends_with("); this can take a minute."), "{}", ui.lines[checking]);
+    for c in lab.calls().iter().skip(READS.len()) {
+        let c = if c.starts_with("codex plugin marketplace add") { c.replace(" --json", "") } else { c.clone() };
         assert!(ui.has(&format!("Running `{c}` (this can take a minute)")), "{c}: {}", ui.text());
     }
     let copy = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
     assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(lab.install().join("membaton.exe")).unwrap());
     for l in [
-        "[ok] port: Port ".to_string(),
+        format!("[ok] port: {}, token ready", lab.h.port),
         format!("[skip] exe: Kept the installed MemBaton {}", daemon::VERSION),
         format!("[ok] Codex helper: {}.", copy.display()),
         format!("[skip] Path: test home: would add {} to your user Path", lab.install().display()),
@@ -207,7 +215,9 @@ fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_holding_the_code
     assert!(sum < next && ui.lines[next..].iter().any(|l| l.contains(&setup::codex_entry(lab.h.port, &copy))), "{}", ui.text());
     assert!(ui.lines[next..].iter().any(|l| l.contains("Open a new terminal")) && ui.lines[next..].iter().any(|l| l.contains("open /hooks and approve")));
     assert!(ui.lines[next..].iter().any(|l| l.contains("mcp__plugin_membaton_membaton__*")));
-    assert_eq!(ui.lines.last().unwrap(), &format!("Next: choose a summarizer. Run `{}`.", lab.full("summarizer detect")));
+    assert!(ui.has("- If you use Codex: add these lines to ~/.codex/config.toml:"), "{}", ui.text());
+    // the summarizer line is the last item of the same list
+    assert_eq!(ui.lines.last().unwrap(), &format!("- Next: choose a summarizer. Run `{}`.", lab.full("summarizer detect")));
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(setup::record_path(&lab.h.home())).unwrap()).unwrap();
     assert_eq!(record["version"], daemon::VERSION);
     assert!(record["at_ms"].as_i64().unwrap() > 0);
@@ -226,10 +236,10 @@ fn the_plan_names_each_step_s_effect_and_q_changes_nothing() {
     let test = " (test home: printed, not made)";
     for l in [
         format!("  1. Port and token: port {}, create the token; optional: set the user variable MEMBATON_PORT to {}{test}", lab.h.port, lab.h.port),
-        format!("  2. Exe: install MemBaton {} as {} (swap, then its daemon starts), then the Codex helper {}", daemon::VERSION, live.display(), helper.display()),
-        format!("  3. Path: optional: add {} to your user Path (REG_EXPAND_SZ){test}", lab.install().display()),
-        "  4. Claude Code plugin: optional: run `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user` with <m> the name `claude plugin marketplace list` shows for it".to_string(),
-        "  5. Codex plugin: optional: run `codex plugin marketplace add wotjr1649/marketplace --json`, then `codex plugin add membaton@<m>`".to_string(),
+        format!("  2. Exe: install MemBaton {} as {} (then starts MemBaton), then the Codex helper {}", daemon::VERSION, live.display(), helper.display()),
+        format!("  3. Path: optional: add {} to your user Path{test}", lab.install().display()),
+        "  4. Claude Code plugin: optional: run `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user` (the marketplace name it reports)".to_string(),
+        "  5. Codex plugin: optional: run `codex plugin marketplace add wotjr1649/marketplace`, then `codex plugin add membaton@<m>` (the marketplace name it reports)".to_string(),
         format!("  6. Autostart: optional: set HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run MemBaton to \"{}\" ensure{test}", live.display()),
     ] {
         assert!(ui.lines.iter().any(|x| x.starts_with(&l)), "{l}: {}", ui.text());
@@ -256,7 +266,7 @@ fn y_proceeds_eof_cancels_and_other_input_asks_again() {
     let mut ui = Script::console(&["what", "Y"]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
     assert_eq!(ui.asked.len(), 2, "{:?}", ui.asked);
-    assert!(ui.has("Please answer Enter, y, c or q.") && setup::record_path(&lab.h.home()).is_file());
+    assert!(ui.has("Please press Enter, c or q.") && setup::record_path(&lab.h.home()).is_file());
     let lab = Lab::new();
     let mut ui = Script::console(&[]);
     assert!(!setup::setup(&lab.ctx(), &mut ui), "end of input acts as q");
@@ -280,7 +290,7 @@ fn c_asks_each_optional_step_with_mixed_answers() {
     assert!(ui.has("Please answer y or n."));
     assert!(ui.has(&format!("[skip] MEMBATON_PORT: test home: would set the user variable MEMBATON_PORT to {}", lab.h.port)), "{}", ui.text());
     assert!(ui.has("[skip] Path: not accepted. To add ") && ui.has("[ok] Claude Code plugin: installed"), "{}", ui.text());
-    assert!(ui.has("[skip] Codex plugin: not accepted. To install it: `codex plugin marketplace add wotjr1649/marketplace --json`"), "{}", ui.text());
+    assert!(ui.has("[skip] Codex plugin: not accepted. To install it: `codex plugin marketplace add wotjr1649/marketplace`, then"), "{}", ui.text());
     assert!(ui.has("[skip] autostart: test home: would set"), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin install membaton@wm --scope user".to_string()) && !lab.calls().iter().any(|c| c.starts_with("codex plugin add")), "{:?}", lab.calls());
 }
@@ -339,7 +349,7 @@ fn the_cli_takes_yes_membaton_yes_and_the_no_flags() {
     let lab = Lab::new();
     let o = go(&lab, None, &["--yes"]);
     assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
-    assert!(installs(&lab) && !o.stdout.contains("Proceed?"), "{}", o.stdout);
+    assert!(installs(&lab) && !o.stdout.contains("Press Enter to set up"), "{}", o.stdout);
 }
 
 #[test]
@@ -352,7 +362,7 @@ fn a_failing_host_command_names_its_cause_and_next_action_and_fails_setup_withou
     assert!(ui.has(&fail), "{}", ui.text());
     assert!(ui.lines[ui.at("Summary:")..].iter().any(|l| l.contains(&fail)), "the summary holds the failure");
     assert!(lab.calls().contains(&"codex plugin add membaton@wm".to_string()), "Codex still runs");
-    assert!(ui.has("Next: choose a summarizer"));
+    assert!(ui.has("- Next: choose a summarizer"));
     assert!(setup::record_path(&lab.h.home()).is_file(), "steps 1 and 2 succeeded");
 }
 
@@ -415,6 +425,10 @@ fn setup_installs_the_exe_when_none_is_installed_and_its_daemon_runs() {
     let image = membaton::proc::image_path(i64::from(pid)).unwrap();
     assert!(upgrade::same_file(Path::new(&image), &live), "the daemon runs the installed exe: {image}");
     assert!(ui.has("[skip] Claude Code plugin: claude was not found on PATH") && ui.has("[skip] Codex plugin: codex was not found on PATH"), "{}", ui.text());
+    // no host present: no host-specific next step, the Codex entry and the summarizer line stay
+    assert!(!ui.has("mcp__plugin_membaton_membaton__*") && !ui.has("open /hooks"), "{}", ui.text());
+    assert!(ui.has("- If you use Codex: add these lines to ~/.codex/config.toml:") && ui.has("- Next: choose a summarizer."), "{}", ui.text());
+    assert!(!ui.has("Checking "), "no host to check: {}", ui.text());
     assert_eq!(std::fs::read(lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port))).unwrap(), std::fs::read(EXE).unwrap());
 }
 
@@ -447,7 +461,7 @@ fn setup_takes_the_port_and_token_before_the_exe_and_a_step_1_stop_installs_noth
     let mut ui = Script::default();
     assert!(setup::setup(&c, &mut ui), "{}", ui.text());
     let text = ui.text();
-    let (port_at, install_at) = (text.find(&format!("[ok] port: Port {}", lab.h.port)).expect("port line"), text.find("Installed MemBaton").expect("install line"));
+    let (port_at, install_at) = (text.find(&format!("[ok] port: {}, token ready", lab.h.port)).expect("port line"), text.find("Installed MemBaton").expect("install line"));
     assert!(port_at < install_at, "{text}");
     let LockState::Running { port, .. } = lab.h.lock() else { panic!("{:?}", lab.h.lock()) };
     assert_eq!(port, lab.h.port, "the handoff's daemon runs on the stored port");
@@ -511,7 +525,7 @@ fn session_start_says_setup_is_not_finished_only_for_the_installed_exe_without_t
         serde_json::from_str::<serde_json::Value>(&o.stdout).ok().and_then(|v| v["systemMessage"].as_str().map(String::from)).unwrap_or_default()
     };
     let notice = setup::not_finished(&lab.h.home());
-    assert_eq!(notice, format!("MemBaton setup is not finished; run `& \"{}\" setup`.", installed.display()), "the full path");
+    assert_eq!(notice, format!("MemBaton setup is not finished; in PowerShell: `& \"{}\" setup`.", installed.display()), "the full path");
     assert!(message(&installed).contains(&notice), "{}", lab.h.log());
     assert!(!message(Path::new(EXE)).contains(&notice), "not the installed exe");
     std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
@@ -644,7 +658,7 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     assert!(lab.h.path().join("token").is_file(), "~/.membaton is kept");
     assert!(!setup::record_path(&lab.h.home()).exists() && ui.has("Deleted the setup record."), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()) && lab.calls().contains(&"codex plugin remove membaton@wm".to_string()), "{:?}", lab.calls());
-    for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "[mcp_servers.membaton]", "plugin marketplace remove wm", "installs MemBaton again", "rmdir /s /q"] {
+    for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "[mcp_servers.membaton]", "plugin marketplace remove wm", "opens a MemBaton setup window at its next session start (up to 3 times)", "rmdir /s /q"] {
         assert!(ui.has(s), "{s}: {}", ui.text());
     }
     // an empty install folder goes
@@ -772,17 +786,24 @@ fn the_headers_helper_line_prints_bearer_invalid_without_a_runnable_exe() {
     assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe missing");
     let bin = local.path().join("membaton").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("membaton.exe"), b"not a program").unwrap();
+    // empty: a non-PE file would raise Windows' "unsupported 16-bit application" dialog
+    std::fs::write(bin.join("membaton.exe"), b"").unwrap();
     assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe cannot run");
 }
 
 #[test]
 fn win32_errors_read_as_system_text() {
-    assert_eq!(setup::win32_text(5), std::io::Error::from_raw_os_error(5).to_string());
-    assert!(!setup::win32_text(5).starts_with("error"), "{}", setup::win32_text(5));
+    // the system's own message (any language) followed by the code, never a bare number or an unknown-error stub
+    let named = |code: u32| {
+        let t = setup::win32_text(code);
+        let msg = t.strip_suffix(&format!(" (os error {code})")).unwrap_or_else(|| panic!("{t}"));
+        assert!(msg.trim().len() > 3 && !msg.contains("Unknown error") && msg.parse::<u32>().is_err(), "{t}");
+        t
+    };
+    assert_ne!(named(5), named(1630), "one message per code");
     // a REG_DWORD read as a string fails with ERROR_UNSUPPORTED_TYPE, named by the system's text
     match setup::reg_read("Console", "ColorTable00") {
-        Err(e) => assert!(e.ends_with(&setup::win32_text(1630)), "{e}"),
+        Err(e) => assert!(e.starts_with("cannot read HKCU\\Console ColorTable00: ") && e.ends_with(&named(1630)), "{e}"),
         Ok(v) => println!("skipped: HKCU\\Console ColorTable00 reads as {v:?}"),
     }
 }

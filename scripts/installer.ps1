@@ -20,6 +20,14 @@
     $out = & $exe @args 2>&1 | Out-String
     @{ code = $LASTEXITCODE; out = $out.Trim() }
   }
+  # True only for a PE32+ x86-64 image, from the first 4 KB: Windows shows a modal dialog for a non-PE file that starts with "MZ".
+  function Test-Pe64([string]$path) {
+    try { $fs = [IO.File]::OpenRead($path); try { $b = New-Object byte[] 4096; $n = $fs.Read($b, 0, 4096) } finally { $fs.Dispose() } } catch { return $false }
+    if ($n -lt 64 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return $false }
+    $o = [BitConverter]::ToInt32($b, 0x3C)
+    if ($o -lt 0 -or $o + 6 -gt $n) { return $false }
+    return ($b[$o] -eq 0x50 -and $b[$o + 1] -eq 0x45 -and $b[$o + 2] -eq 0 -and $b[$o + 3] -eq 0 -and [BitConverter]::ToUInt16($b, $o + 4) -eq 0x8664)
+  }
   $code = 1
   $tmp = $null
   try {
@@ -38,7 +46,7 @@
     $exe = Join-Path $dir 'membaton.exe'
     $installed = $null
     $hadExe = Test-Path -LiteralPath $exe
-    if ($hadExe) {
+    if ($hadExe -and (Test-Pe64 $exe)) {  # a non-PE64 exe counts as unreadable: the older-exe path
       try { if ((Quiet $exe --version).out -cmatch '^membaton ([0-9]+\.[0-9]+\.[0-9]+)$') { $installed = [version]$Matches[1] } } catch {}
     }
     $run = $exe
@@ -86,6 +94,7 @@
       Write-Host "MemBaton is already set up; run ``& ""$exe"" setup`` to change it."
       $code = 0
     } else {
+      if (-not (Test-Pe64 $run)) { throw "$run is not a 64-bit Windows program; delete it and run the installer again" }
       # Process, not &: the download has no .exe extension, and Start-Process -Wait would also wait for the daemon setup starts
       $psi = New-Object Diagnostics.ProcessStartInfo $run
       $psi.Arguments = 'setup'

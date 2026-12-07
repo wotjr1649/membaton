@@ -29,6 +29,15 @@ function Install-Exe($r, [string]$dir, [string]$exe, [string[]]$curlArgs) {
   $script:tmp = $null
 }
 
+# True only for a PE32+ x86-64 image, from the first 4 KB: Windows shows a modal dialog for a non-PE file that starts with "MZ".
+function Test-Pe64([string]$path) {
+  try { $fs = [IO.File]::OpenRead($path); try { $b = New-Object byte[] 4096; $n = $fs.Read($b, 0, 4096) } finally { $fs.Dispose() } } catch { return $false }
+  if ($n -lt 64 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return $false }
+  $o = [BitConverter]::ToInt32($b, 0x3C)
+  if ($o -lt 0 -or $o + 6 -gt $n) { return $false }
+  return ($b[$o] -eq 0x50 -and $b[$o + 1] -eq 0x45 -and $b[$o + 2] -eq 0 -and $b[$o + 3] -eq 0 -and [BitConverter]::ToUInt16($b, $o + 4) -eq 0x8664)
+}
+
 # The time a marker holds (Unix ms); its file time while a racing session has not written it yet.
 function Marker-Time([string]$path) {
   $t = 0L
@@ -70,12 +79,15 @@ try {
     if (-not $la -or $la -ne $kf) { throw "LOCALAPPDATA ($la) differs from the Known Folder ($kf)" }
     $dir = Join-Path $la 'membaton\bin'
   }
+  if ($HomeDir) { $memHome = $HomeDir } else { $memHome = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.membaton' }
+  $record = Join-Path $memHome 'state\setup.json'
   if ($Window) {
     # the windows left after this one: 3 less the markers
     $left = [Math]::Max(0, 3 - @(Get-ChildItem -LiteralPath $dir -File -Filter 'setup-window-*' -ErrorAction SilentlyContinue).Count)
     if ($left) { $again = "If setup does not finish, a later session start opens this window again, at most $left more time(s), one per 24 hours." } else { $again = 'No setup window opens after this one.' }
     $again += " You can also run ``irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex`` in a normal PowerShell."
-    Write-Host 'A MemBaton plugin opened this window because MemBaton is not set up yet: it installs membaton.exe, then setup shows its plan (port, Path, the Claude Code and Codex plugins, autostart) and asks once: Enter to proceed, c to choose each optional step, q to cancel.'
+    Write-Host 'MemBaton is not set up yet; a MemBaton plugin opened this window to set it up.'
+    Write-Host 'It installs membaton.exe and shows a plan: Enter to proceed, c to choose, q to cancel.'
     Write-Host $again
   }
   $rel = Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\release.json')
@@ -102,10 +114,11 @@ try {
           Write-Host 'Another session installed MemBaton meanwhile; setup runs from it.'
         }
       }
+      if (-not (Test-Pe64 $exe)) { throw "$exe is not a 64-bit Windows program; delete it and run the installer again" }
       & $exe setup
       $code = $LASTEXITCODE
-      Write-Host "Setup ended (exit code $code). You can close this window."
-      if ($code -ne 0) { Write-Host $again }
+      if ($code -eq 0) { Write-Host 'Setup finished. You can close this window.' } else { Write-Host "Setup did not finish (exit code $code)." }
+      if (-not (Test-Path -LiteralPath $record)) { Write-Host $again }  # the windows left matter only while the record is missing
     } catch {
       if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
       Write-Host "MemBaton could not be installed ($($_.Exception.Message)); it tries again at the next session start."
@@ -124,8 +137,7 @@ try {
       Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
     }
   }
-  if ($HomeDir) { $memHome = $HomeDir } else { $memHome = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.membaton' }
-  if (-not (Test-Path -LiteralPath (Join-Path $memHome 'state\setup.json'))) {
+  if (-not (Test-Path -LiteralPath $record)) {
     if ($Elevated) { $admin = $Elevated -eq 'yes' } else {
       $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
@@ -137,7 +149,7 @@ try {
   }
   Install-Exe $r $dir $exe @('-s', '--max-time', '7')
   if ($opened -eq 'limit') { Say $irm } else {
-    Say "MemBaton $v was installed in %LOCALAPPDATA%\membaton\bin and starts with your next session; run ``& ""$exe"" setup`` to finish."
+    Say "MemBaton $v was installed in $dir and starts with your next session; to finish setup, in PowerShell: ``& ""$exe"" setup``"
   }
 } catch {
   if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }

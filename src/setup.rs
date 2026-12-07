@@ -80,16 +80,16 @@ pub enum Choice {
     Cancel,
 }
 
-/// Setup's one question: Enter or `y` proceeds, `c` chooses each optional step, `q` or the end of input cancels;
-/// other input asks again.
+/// Setup's one question: Enter (or `y`, unadvertised) proceeds, `c` chooses each optional step, `q` or the end of
+/// input cancels; other input asks again.
 pub fn plan_choice(ui: &mut dyn Ui) -> Choice {
     loop {
-        let Some(a) = ui.read("Proceed? Enter or y: yes; c: choose each optional step; q: cancel. ") else { return Choice::Cancel };
+        let Some(a) = ui.read("Press Enter to set up, c to choose steps, q to quit: ") else { return Choice::Cancel };
         match a.to_ascii_lowercase().as_str() {
             "" | "y" | "yes" => return Choice::Proceed,
             "c" => return Choice::Choose,
             "q" => return Choice::Cancel,
-            _ => ui.say("Please answer Enter, y, c or q."),
+            _ => ui.say("Please press Enter, c or q."),
         }
     }
 }
@@ -119,7 +119,7 @@ pub fn full_commands(text: &str, home: &Home) -> String {
 
 /// Session-start's notice for an exe without the setup record (0003 spec section 3a).
 pub fn not_finished(home: &Home) -> String {
-    format!("MemBaton setup is not finished; run `{}`.", exe_command(home, "setup"))
+    format!("MemBaton setup is not finished; in PowerShell: `{}`.", exe_command(home, "setup"))
 }
 
 /// A Win32 error code as the system's text (`FormatMessageW`, through `std::io::Error`).
@@ -336,8 +336,11 @@ fn run(exe: &Path, args: &[String]) -> Run {
     }
 }
 
+/// A host command as the user would type it; Codex's `--json` on `marketplace add` is only for MemBaton's reading.
 fn shown(host: Host, args: &[String]) -> String {
-    format!("{} {}", host.cmd(), args.join(" "))
+    let hide = host == Host::Codex && args.get(2).is_some_and(|a| a == "add");
+    let shown: Vec<&str> = args.iter().map(String::as_str).filter(|a| !(hide && *a == "--json")).collect();
+    format!("{} {}", host.cmd(), shown.join(" "))
 }
 
 struct HostCtx<'a> {
@@ -353,17 +356,18 @@ impl HostCtx<'_> {
         run(&self.exe, args)
     }
 
-    fn json(&self, ui: &mut dyn Ui, args: &[&str]) -> Result<Value, String> {
+    /// A host command's JSON; `loud` announces it first (the read-only ones are announced together, spec 5).
+    fn json(&self, ui: &mut dyn Ui, loud: bool, args: &[&str]) -> Result<Value, String> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let r = self.run(ui, &args);
+        let r = if loud { self.run(ui, &args) } else { run(&self.exe, &args) };
         if !r.ok {
             return Err(format!("`{}` failed: {}", shown(self.host, &args), r.err));
         }
         serde_json::from_str(&r.out).map_err(|_| format!("`{}` did not print JSON", shown(self.host, &args)))
     }
 
-    fn marketplace(&self, ui: &mut dyn Ui) -> Option<String> {
-        let listed = self.json(ui, &["plugin", "marketplace", "list", "--json"]).ok().and_then(|v| find_marketplace(&v));
+    fn marketplace(&self, ui: &mut dyn Ui, loud: bool) -> Option<String> {
+        let listed = self.json(ui, loud, &["plugin", "marketplace", "list", "--json"]).ok().and_then(|v| find_marketplace(&v));
         listed.or_else(|| match self.host {
             Host::Codex => std::fs::read_to_string(self.codex_home.join("config.toml")).ok().and_then(|t| codex_config_marketplace(&t)),
             Host::Claude => None,
@@ -397,12 +401,11 @@ impl HostCtx<'_> {
             return Err(format!("`{}` failed: {}", shown(self.host, &args), r.err));
         }
         let added = serde_json::from_str::<Value>(&r.out).ok().and_then(|v| v.get("name").and_then(Value::as_str).map(String::from));
-        added.or_else(|| self.marketplace(ui)).ok_or_else(|| format!("cannot find the name {} gives the marketplace {MARKETPLACE}", self.host.label()))
+        added.or_else(|| self.marketplace(ui, true)).ok_or_else(|| format!("cannot find the name {} gives the marketplace {MARKETPLACE}", self.host.label()))
     }
 }
 
-fn codex_version_ok(ui: &mut dyn Ui, exe: &Path) -> Result<(), String> {
-    ui.say("Running `codex --version` (this can take a minute)");
+fn codex_version_ok(exe: &Path) -> Result<(), String> {
     let r = run(exe, &["--version".into()]);
     let v = r.out.split_whitespace().last().and_then(Version::parse);
     match v {
@@ -686,14 +689,14 @@ fn read_host<'a>(c: &'a Ctx, ui: &mut dyn Ui, host: Host) -> (Option<HostCtx<'a>
     let Some(exe) = find_host(host, c.path_var.as_deref()) else { return (None, HostPlan::Missing) };
     let h = HostCtx { host, exe, codex_home: &c.codex_home };
     if host == Host::Codex
-        && let Err(e) = codex_version_ok(ui, &h.exe)
+        && let Err(e) = codex_version_ok(&h.exe)
     {
         return (Some(h), HostPlan::Unsupported(e));
     }
-    let plan = match h.json(ui, &["plugin", "list", "--json"]) {
+    let plan = match h.json(ui, false, &["plugin", "list", "--json"]) {
         Err(e) => HostPlan::Unreadable(e),
         Ok(v) if plugin_listed(&v) => HostPlan::Installed,
-        Ok(_) => HostPlan::Install(h.marketplace(ui)),
+        Ok(_) => HostPlan::Install(h.marketplace(ui, false)),
     };
     (Some(h), plan)
 }
@@ -703,12 +706,22 @@ fn install_cmds(h: &HostCtx, m: Option<&str>) -> String {
     let install = format!("`{}`", shown(h.host, &h.host.install(m.unwrap_or("<m>"))));
     match m {
         Some(_) => install,
-        None => format!("`{}`, then {install} with <m> the name `{} plugin marketplace list` shows for it", shown(h.host, &h.add_args()), h.host.cmd()),
+        None => format!("`{}`, then {install} (the marketplace name it reports)", shown(h.host, &h.add_args())),
     }
 }
 
+/// One setup registry change as its lines name it: the result line's `name`, `what` it does, the command `by_hand` and
+/// the `ok` text.
+struct Change<'a> {
+    name: &'a str,
+    what: &'a str,
+    by_hand: &'a str,
+    ok: &'a str,
+}
+
 /// Setup's registry change: printed with a test home, made when accepted, else its command printed.
-fn reg_step(c: &Ctx, ui: &mut dyn Ui, name: &str, what: &str, by_hand: &str, accepted: bool, act: &dyn Fn() -> Result<(), String>) -> bool {
+fn reg_step(c: &Ctx, ui: &mut dyn Ui, ch: &Change, accepted: bool, act: &dyn Fn() -> Result<(), String>) -> bool {
+    let Change { name, what, by_hand, ok } = *ch;
     if !accepted {
         mark(ui, "skip", name, format!("not accepted. To {what} yourself: {by_hand}"));
         return true;
@@ -719,7 +732,7 @@ fn reg_step(c: &Ctx, ui: &mut dyn Ui, name: &str, what: &str, by_hand: &str, acc
     }
     match act() {
         Ok(()) => {
-            mark(ui, "ok", name, format!("done: {what}"));
+            mark(ui, "ok", name, ok);
             true
         }
         Err(e) => {
@@ -762,7 +775,19 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     // the state first: nothing changes before the answer, only read-only host commands run (spec 5)
     let path = read_path(c, &dir, &entry);
     let mut o = Out { ui, home: &c.home, on_path: matches!(path, PathPlan::Done), marks: Vec::new() };
-    o.say("MemBaton setup: reading the current state; nothing changes before you answer.");
+    let found: Vec<Host> = [Host::Claude, Host::Codex].into_iter().filter(|h| find_host(*h, c.path_var.as_deref()).is_some()).collect();
+    if !found.is_empty() {
+        let labels: Vec<&str> = found.iter().map(|h| h.label()).collect();
+        let cmds: Vec<String> = found
+            .iter()
+            .flat_map(|h| {
+                let list = |a: &str| format!("`{} plugin {a}`", h.cmd());
+                [(*h == Host::Codex).then(|| "`codex --version`".to_string()), Some(list("list --json")), Some(list("marketplace list --json"))]
+            })
+            .flatten()
+            .collect();
+        o.say(&format!("Checking {} (read only: {}); this can take a minute.", labels.join(" and "), cmds.join(", ")));
+    }
     let port = match read_port(c) {
         Ok(p) => p,
         Err(e) => {
@@ -773,6 +798,7 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     };
     let exe = exe_state(c);
     let hosts: Vec<_> = [Host::Claude, Host::Codex].into_iter().map(|h| (h, read_host(c, &mut o, h))).collect();
+    let present: Vec<Host> = hosts.iter().filter(|(_, (h, _))| h.is_some()).map(|(host, _)| *host).collect();
     let run = run_value(&live);
     let autostart_done = !c.home.test && reg_read(RUN_KEY, RUN_VALUE).ok().flatten().is_some_and(|(v, _)| v == run);
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
@@ -801,15 +827,15 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     o.say(&match &exe {
         ExeState::Runs => format!("  2. Exe: done, MemBaton {current} runs from {}; refresh the Codex helper {}", live.display(), helper.display()),
         ExeState::Keep(v) => format!("  2. Exe: done, keep the installed MemBaton {v} in {} (this file is {current}); refresh the Codex helper {}", live.display(), helper.display()),
-        ExeState::Install => format!("  2. Exe: install MemBaton {current} as {} (swap, then its daemon starts), then the Codex helper {}", live.display(), helper.display()),
+        ExeState::Install => format!("  2. Exe: install MemBaton {current} as {} (then starts MemBaton), then the Codex helper {}", live.display(), helper.display()),
     });
     o.say(&match &path {
         PathPlan::Done => format!("  3. Path: done, {dir} is on your user Path"),
         PathPlan::Unreadable(e) => format!("  3. Path: {e}; it will not be changed"),
         PathPlan::Add(..) if c.no_path => "  3. Path: declined (--no-path)".to_string(),
-        PathPlan::Add(_, k) => {
+        PathPlan::Add(..) => {
             optional.push(("path", "Add MemBaton's folder to your user Path, so `membaton` runs in new terminals?".to_string()));
-            format!("  3. Path: optional: add {entry} to your user Path ({}){test}", if *k == RegKind::ExpandSz { "REG_EXPAND_SZ" } else { "REG_SZ" })
+            format!("  3. Path: optional: add {entry} to your user Path{test}")
         }
     });
     for (host, (h, plan)) in &hosts {
@@ -846,7 +872,7 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     if !apply_port(c, &mut o, &port, yes("var")) {
         o.say("Setup stopped at step 1; steps 2 to 6 were skipped and the exe is unchanged.");
         upgrade::sweep(&c.home);
-        summary(&mut o, c, port.port);
+        summary(&mut o, c, port.port, &present);
         return false;
     }
     let mut ok = exe_step(c, &mut o);
@@ -861,20 +887,21 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         PathPlan::Add(value, kind) => {
             let accepted = !c.no_path && yes("path");
             let by_hand = format!("add {dir} to your user Path in Settings, Environment Variables");
-            let done = reg_step(c, &mut o, "Path", &format!("add {entry} to your user Path"), &by_hand, accepted, &|| reg_write(ENV_KEY, "Path", value, *kind).map(|()| broadcast_env()));
-            o.on_path = done && accepted && !c.home.test;
-            ok &= done;
+            // this console lacks the new Path: `on_path` stays false, so the summary names the full path
+            let ch = Change { name: "Path", what: &format!("add {entry} to your user Path"), by_hand: &by_hand, ok: &format!("added {dir}") };
+            ok &= reg_step(c, &mut o, &ch, accepted, &|| reg_write(ENV_KEY, "Path", value, *kind).map(|()| broadcast_env()));
         }
     }
     for (host, (h, plan)) in &hosts {
         ok &= host_step(&mut o, *host, h.as_ref(), plan, yes(if *host == Host::Claude { "claude" } else { "codex" }));
     }
     ok &= if autostart_done {
-        mark(&mut o, "ok", "autostart", format!("on: {run}"));
+        mark(&mut o, "ok", "autostart", "on");
         true
     } else {
         let accepted = !c.no_autostart && yes("autostart");
-        reg_step(c, &mut o, "autostart", &format!("set HKCU\\{RUN_KEY} {RUN_VALUE} to {run}"), "run `membaton autostart enable`", accepted, &|| reg_write(RUN_KEY, RUN_VALUE, &run, RegKind::Sz))
+        let ch = Change { name: "autostart", what: &format!("set HKCU\\{RUN_KEY} {RUN_VALUE} to {run}"), by_hand: "run `membaton autostart enable`", ok: "on" };
+        reg_step(c, &mut o, &ch, accepted, &|| reg_write(RUN_KEY, RUN_VALUE, &run, RegKind::Sz))
     };
     upgrade::sweep(&c.home);
     // whatever the consents: only steps 1 and 2 decide (0003 spec section 3a)
@@ -882,7 +909,7 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         mark(&mut o, "fail", "setup record", format!("{e}. Next: run `membaton setup` again"));
         ok = false;
     }
-    summary(&mut o, c, port.port);
+    summary(&mut o, c, port.port, &present);
     ok
 }
 
@@ -899,20 +926,24 @@ fn apply_port(c: &Ctx, o: &mut dyn Ui, plan: &PortPlan, var_accepted: bool) -> b
         mark(o, "fail", "port", format!("cannot store daemon.port: {e}. Next: run `membaton doctor`"));
         return false;
     }
-    mark(o, "ok", "port", format!("Port {p}{}; the token is in place.", if plan.store { " (stored as daemon.port)" } else { "" }));
-    match &plan.var {
-        VarChange::Keep => true,
-        VarChange::Set(v) => reg_step(c, o, PORT_VAR, &format!("set the user variable {PORT_VAR} to {v}"), &format!("`setx {PORT_VAR} {v}`"), var_accepted, &|| {
-            reg_write(ENV_KEY, PORT_VAR, v, RegKind::Sz).map(|()| broadcast_env())
-        }),
-        VarChange::Delete => reg_step(c, o, PORT_VAR, &format!("delete the user variable {PORT_VAR}"), &format!("`reg delete HKCU\\Environment /v {PORT_VAR} /f`"), var_accepted, &|| {
-            reg_delete(ENV_KEY, PORT_VAR).map(|()| broadcast_env())
-        }),
-    }
+    mark(o, "ok", "port", format!("{p}, token ready"));
+    let (what, by_hand) = match &plan.var {
+        VarChange::Keep => return true,
+        VarChange::Set(v) => (format!("set the user variable {PORT_VAR} to {v}"), format!("`setx {PORT_VAR} {v}`")),
+        VarChange::Delete => (format!("delete the user variable {PORT_VAR}"), format!("`reg delete HKCU\\Environment /v {PORT_VAR} /f`")),
+    };
+    let ch = Change { name: PORT_VAR, what: &what, by_hand: &by_hand, ok: &format!("done: {what}") };
+    reg_step(c, o, &ch, var_accepted, &|| {
+        match &plan.var {
+            VarChange::Set(v) => reg_write(ENV_KEY, PORT_VAR, v, RegKind::Sz),
+            _ => reg_delete(ENV_KEY, PORT_VAR),
+        }
+        .map(|()| broadcast_env())
+    })
 }
 
 /// Every step's result, then the next steps (spec 5).
-fn summary(o: &mut Out, c: &Ctx, port: u16) {
+fn summary(o: &mut Out, c: &Ctx, port: u16, present: &[Host]) {
     let marks = std::mem::take(&mut o.marks);
     o.say("Summary:");
     for m in &marks {
@@ -920,11 +951,15 @@ fn summary(o: &mut Out, c: &Ctx, port: u16) {
     }
     o.say("Next steps:");
     o.say("- Open a new terminal: terminals and hosts started before this do not see the Path and MEMBATON_PORT changes.");
-    o.say("- Claude Code: to use MemBaton's tools without a prompt, add \"mcp__plugin_membaton_membaton__*\" to permissions.allow in your Claude Code settings.");
+    if present.contains(&Host::Claude) {
+        o.say("- Claude Code: to use MemBaton's tools without a prompt, add \"mcp__plugin_membaton_membaton__*\" to permissions.allow in your Claude Code settings.");
+    }
     let helper = upgrade::helper_dir(&c.home).join(format!("mcp-headers-codex-{port}.exe"));
-    o.say(&format!("- Codex: add this to ~/.codex/config.toml:\n{}", codex_entry(port, &helper)));
-    o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");
-    o.say("Next: choose a summarizer. Run `membaton summarizer detect`.");
+    o.say(&format!("- If you use Codex: add these lines to ~/.codex/config.toml:\n{}", codex_entry(port, &helper)));
+    if present.contains(&Host::Codex) {
+        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");
+    }
+    o.say("- Next: choose a summarizer. Run `membaton summarizer detect`.");
 }
 
 fn live(c: &Ctx) -> PathBuf {
@@ -1059,7 +1094,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let mut ok = true;
     for h in hosts(c, ui) {
         let label = h.host.label();
-        let m = h.marketplace(ui);
+        let m = h.marketplace(ui, true);
         let cmds = h.host.update(m.as_deref().unwrap_or("<m>"));
         let Some(m) = m else {
             ui.say(&format!("{label}: the marketplace {MARKETPLACE} is not added; run `membaton setup`."));
@@ -1211,14 +1246,14 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
     for h in hosts(c, ui) {
         let label = h.host.label();
-        let m = h.marketplace(ui);
+        let m = h.marketplace(ui, true);
         let name = m.as_deref().unwrap_or("<m>");
         if m.is_some() && consent(c, ui, &format!("Uninstall the MemBaton plugin from {label}?")) {
             ok &= h.step(ui, &h.host.remove(name));
         } else {
             ui.say(&format!("{label}: to remove the plugin: `{}`.", shown(h.host, &h.host.remove(name))));
         }
-        ui.say(&format!("{label}: a MemBaton plugin left installed installs MemBaton again at its next session start. To remove the marketplace: `{} plugin marketplace remove {name}`.", h.host.cmd()));
+        ui.say(&format!("{label}: a MemBaton plugin left installed opens a MemBaton setup window at its next session start (up to 3 times). To remove the marketplace: `{} plugin marketplace remove {name}`.", h.host.cmd()));
     }
     ui.say("Codex: remove the [mcp_servers.membaton] table from ~/.codex/config.toml.");
     let bin = upgrade::helper_dir(&c.home);
