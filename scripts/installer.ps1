@@ -1,7 +1,7 @@
 # MemBaton installer (0003 spec section 3a), a release asset: irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex
 # Windows PowerShell or pwsh, in a normal (not elevated) console; the release build fills in the version and SHA-256 below.
 # It installs or keeps membaton.exe in %LOCALAPPDATA%\membaton\bin and runs `membaton setup` in this console unless the
-# setup record exists. Through iex it takes no parameters and never calls exit (that would close the user's console):
+# setup record exists. It never sets MEMBATON_YES: setup's plan is the user's to accept. Through iex it takes no parameters and never calls exit (that would close the user's console):
 # $LASTEXITCODE is setup's exit code, 0 without setup, 1 on a failure before setup.
 # Test-only, run as a file: -Source <file> replaces the download, -InstallDir replaces the install folder and its Known
 # Folder check, -Home replaces ~/.membaton for the setup record, -Elevated yes|no replaces the console's elevation.
@@ -37,7 +37,8 @@
     $done = Test-Path -LiteralPath (Join-Path $memHome 'state\setup.json')
     $exe = Join-Path $dir 'membaton.exe'
     $installed = $null
-    if (Test-Path -LiteralPath $exe) {
+    $hadExe = Test-Path -LiteralPath $exe
+    if ($hadExe) {
       try { if ((Quiet $exe --version).out -cmatch '^membaton ([0-9]+\.[0-9]+\.[0-9]+)$') { $installed = [version]$Matches[1] } } catch {}
     }
     $run = $exe
@@ -51,7 +52,7 @@
       $tmp = Join-Path $dir "membaton.$PID.download"
       if ($Source) { [IO.File]::Copy($Source, $tmp, $true) } else {
         Write-Host "Downloading MemBaton $version ..."
-        & "$env:SystemRoot\System32\curl.exe" -fL --proto =https --proto-redir =https --max-filesize 64M --max-time 300 -o $tmp "https://github.com/$repo/releases/download/v$version/membaton.exe"
+        & "$env:SystemRoot\System32\curl.exe" -# -fL --proto =https --proto-redir =https --max-filesize 64M --max-time 300 -o $tmp "https://github.com/$repo/releases/download/v$version/membaton.exe"
         if ($LASTEXITCODE -ne 0) { throw "the download failed (curl exit code $LASTEXITCODE)" }
       }
       $fs = [IO.File]::OpenRead($tmp)
@@ -65,18 +66,24 @@
       } else {
         Write-Host 'The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.'
       }
-      if (Test-Path -LiteralPath $exe) {
+      if ($hadExe) {
         # an older (or unreadable) exe: setup runs from the download and its swap replaces the exe
         $run = $tmp
         Write-Host "Running setup from the verified MemBaton $version; it replaces the installed one."
       } else {
-        [IO.File]::Move($tmp, $exe)  # never overwrites
-        $tmp = $null
-        Write-Host "MemBaton $version was installed in $dir."
+        try {
+          [IO.File]::Move($tmp, $exe)  # never overwrites
+          $tmp = $null
+          Write-Host "MemBaton $version was installed in $dir."
+        } catch {
+          # an exe placed meanwhile by another session is used; finally deletes the download
+          if (-not (Test-Path -LiteralPath $exe)) { throw }
+          Write-Host 'Another session installed MemBaton meanwhile; setup runs from it.'
+        }
       }
     }
     if ($done -and $run -eq $exe) {
-      Write-Host 'MemBaton is already set up; run `membaton setup` to change it.'
+      Write-Host "MemBaton is already set up; run ``& ""$exe"" setup`` to change it."
       $code = 0
     } else {
       # Process, not &: the download has no .exe extension, and Start-Process -Wait would also wait for the daemon setup starts

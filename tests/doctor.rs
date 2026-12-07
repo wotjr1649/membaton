@@ -56,7 +56,10 @@ impl Lab {
         struct Quiet;
         impl setup::Ui for Quiet {
             fn say(&mut self, _: &str) {}
-            fn ask(&mut self, _: &str) -> Option<bool> {
+            fn console(&self) -> bool {
+                false
+            }
+            fn read(&mut self, _: &str) -> Option<String> {
                 None
             }
         }
@@ -89,6 +92,9 @@ impl Lab {
             elevated: false,
             codex_home: self.codex_home.path().to_path_buf(),
             limits: Limits { migrate: s(5), stop: s(5), start: s(5), health: s(5), retry: s(1), bind_retry: s(1), breakaway: false },
+            yes: false,
+            no_path: false,
+            no_autostart: false,
         }
     }
 
@@ -168,7 +174,7 @@ fn each_item_reports_its_error() {
         ("[error] LOCALAPPDATA:", "differs from the Known Folder"),
         ("[warn] update:", "9.0.0 failed: the download failed"),
         ("[error] daemon starts:", "it was started 5 times in 10 minutes"),
-        ("[error] port:", "is in use by another program; run `membaton setup`"),
+        ("[error] port:", "is in use by another program; run `& \""),
         ("[error] MEMBATON_PORT (this terminal):", "is empty"),
         ("[error] Codex:", "0.173.0 lacks http_headers_helper_env_vars"),
         ("[error] Codex helper:", "is missing"),
@@ -199,7 +205,9 @@ fn an_exe_without_the_setup_record_is_reported() {
     let lab = Lab::good();
     std::fs::remove_file(setup::record_path(&lab.h.home())).unwrap();
     let r = lab.run();
-    assert!(has(&r, "[warn] setup:", "setup is not finished; run `membaton setup`"), "{}", r.text());
+    // Path may lack the folder: the full path in PowerShell form (spec 5)
+    let full = format!("setup is not finished; run `& \"{}\" setup`", lab.install().join("membaton.exe").display());
+    assert!(has(&r, "[warn] setup:", &full), "{}", r.text());
     std::fs::remove_file(lab.install().join("membaton.exe")).unwrap();
     assert!(!lab.run().lines.iter().any(|l| l.contains("] setup:")), "no exe: only the exe item");
 }

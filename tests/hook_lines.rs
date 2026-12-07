@@ -227,7 +227,14 @@ fn now_ms() -> u128 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis()
 }
 
-const INSTALLED: &str = "was installed in %LOCALAPPDATA%\\membaton\\bin and starts with your next session; run `membaton.exe setup` there to finish.";
+/// The bootstrap's notice, naming the exe in `dir` by its full path in PowerShell form (spec 5).
+fn installed(dir: &Path) -> String {
+    format!(
+        "MemBaton {} was installed in %LOCALAPPDATA%\\membaton\\bin and starts with your next session; run `& \"{}\" setup` to finish.",
+        env!("CARGO_PKG_VERSION"),
+        dir.join("membaton.exe").display()
+    )
+}
 
 struct Lab {
     _t: Tmp,
@@ -284,7 +291,7 @@ fn install_ps1_installs_skips_and_refuses() {
         std::fs::write(l.dir.join(n), b"x").unwrap();
     }
     set_age(&l.dir.join("membaton.901.download"), 2);
-    assert_eq!(l.run(), Some(format!("MemBaton {v} {INSTALLED}")));
+    assert_eq!(l.run(), Some(installed(&l.dir)));
     assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), b"MZ fake release build");
     assert_eq!(names(&l.dir), ["membaton.902.download", "membaton.exe"]);
 
@@ -304,7 +311,7 @@ fn install_ps1_installs_skips_and_refuses() {
     // an old-<ms> over 1 hour old: download
     std::fs::remove_file(&recent).unwrap();
     std::fs::write(l.dir.join(format!("membaton.old-{}.exe", now_ms() - 2 * 3_600_000)), b"old").unwrap();
-    assert_eq!(l.run(), Some(format!("MemBaton {v} {INSTALLED}")));
+    assert_eq!(l.run(), Some(installed(&l.dir)));
 
     // hash mismatch: the cause, no exe, no download left
     let l = Lab::new(&ps, Some(&release_json(&"0".repeat(64))));
@@ -382,7 +389,7 @@ fn install_ps1_hashes_with_pwsh_7s_module_path() {
     assert!(!module_path.is_empty());
     let l = Lab::new(&ps, None);
     let o = l.cmd().env("PSModulePath", &module_path).output().unwrap();
-    assert_eq!(message(&o), Some(format!("MemBaton {} {INSTALLED}", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(message(&o), Some(installed(&l.dir)));
 }
 
 // ---- install.ps1 without the setup record (spec 3a) ----
@@ -397,7 +404,6 @@ fn marker(l: &Lab, n: u32) -> PathBuf {
 #[test]
 fn install_ps1_without_the_record_opens_at_most_3_windows_one_per_24_hours() {
     let Some(ps) = powershell() else { return skip("powershell.exe") };
-    let v = env!("CARGO_PKG_VERSION");
     let l = Lab::new(&ps, None);
     std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
     // window 1: the dry Start-Process command, a marker holding its time, no download
@@ -406,12 +412,12 @@ fn install_ps1_without_the_record_opens_at_most_3_windows_one_per_24_hours() {
     assert_eq!(message(&o).as_deref(), Some(OPENED));
     let cmd = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(cmd.starts_with("Start-Process -FilePath ") && cmd.contains(r"WindowsPowerShell\v1.0\powershell.exe"), "{cmd}");
-    assert!(cmd.contains("-NoExit -NoProfile -ExecutionPolicy Bypass -File ") && cmd.contains(r#"scripts\install.ps1" -Window"#), "{cmd}");
+    assert!(cmd.contains("-NoExit -NoLogo -NoProfile -ExecutionPolicy Bypass -File ") && cmd.contains(r#"scripts\install.ps1" -Window"#), "{cmd}");
     let t: u128 = std::fs::read_to_string(marker(&l, 1)).unwrap().parse().unwrap();
     assert!(t >= before && t <= now_ms(), "{t}");
     assert!(!l.dir.join("membaton.exe").exists());
     // setup was cancelled (no record): within 24 hours no window, the silent download
-    assert_eq!(l.run(), Some(format!("MemBaton {v} {INSTALLED}")));
+    assert_eq!(l.run(), Some(installed(&l.dir)));
     assert!(!marker(&l, 2).exists());
     // the next after 24 hours
     std::fs::remove_file(l.dir.join("membaton.exe")).unwrap();
@@ -433,7 +439,7 @@ fn install_ps1_without_the_record_opens_at_most_3_windows_one_per_24_hours() {
         std::fs::remove_file(marker(&l, n)).unwrap();
     }
     std::fs::write(l.home.join(r"state\setup.json"), "{}").unwrap();
-    assert_eq!(l.run(), Some(format!("MemBaton {v} {INSTALLED}")));
+    assert_eq!(l.run(), Some(installed(&l.dir)));
     assert!(!marker(&l, 1).exists());
 }
 
@@ -472,7 +478,98 @@ fn install_ps1_window_mode_installs_the_exe_and_runs_setup() {
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(o.status.code(), Some(0), "{out}");
     assert!(out.contains("was installed in") && out.contains("Setup ended (exit code 0)"), "{out}");
+    // the first line: why the window opened and what setup asks; then the windows left (no marker here: 3)
+    assert!(out.starts_with(WINDOW_FIRST), "{out}");
+    assert_eq!(out.lines().nth(1).unwrap_or(""), format!("{} {}", left(3), IRM_AGAIN), "{out}");
+    assert_eq!(out.matches(left(3).as_str()).count(), 1, "said once when setup ends with 0: {out}");
     assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), exe);
     assert_eq!(std::fs::read_to_string(l.dir.join("setup-runs")).unwrap().trim(), "membaton.exe");
     assert!(!marker(&l, 1).exists(), "the window itself opens no window");
+}
+
+const WINDOW_FIRST: &str = "A MemBaton plugin opened this window because MemBaton is not set up yet: it installs membaton.exe, then setup shows its plan (port, Path, the Claude Code and Codex plugins, autostart) and asks once: Enter to proceed, c to choose each optional step, q to cancel.";
+const IRM_AGAIN: &str = "You can also run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.";
+
+fn left(n: u32) -> String {
+    if n == 0 { "No setup window opens after this one.".into() } else { format!("If setup does not finish, a later session start opens this window again, at most {n} more time(s), one per 24 hours.") }
+}
+
+/// A fake exe whose `setup` writes setup-runs beside it and ends with `exit`.
+fn fake_setup_exe(exit: i32, pad: usize) -> Vec<u8> {
+    let mut exe = std::fs::read(fake().with_file_name("fake_daemon.exe")).expect("examples/fake_daemon.exe");
+    exe.extend(vec![0u8; pad]);
+    exe.extend(format!("\n#FAKECFG{{\"version\": \"0.1.0\", \"setup_exit\": {exit}}}").as_bytes());
+    exe
+}
+
+#[test]
+fn install_ps1_window_says_the_windows_left_on_a_failure_or_an_unfinished_setup() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    // a failed download with window 1 opened: 2 left, said at the start and after the failure
+    let l = Lab::new(&ps, Some(&release_json(&"0".repeat(64))));
+    std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+    std::fs::create_dir_all(&l.dir).unwrap();
+    std::fs::write(marker(&l, 1), now_ms().to_string()).unwrap();
+    let out = String::from_utf8_lossy(&l.cmd().arg("-Window").output().unwrap().stdout).into_owned();
+    assert!(out.starts_with(WINDOW_FIRST), "{out}");
+    assert!(out.contains("MemBaton could not be installed (the downloaded file does not match the SHA-256 in release.json)"), "{out}");
+    assert_eq!(out.matches(left(2).as_str()).count(), 2, "{out}");
+    assert_eq!(names(&l.dir), ["setup-window-1"], "no download left");
+    // setup ended early (cancelled, exit 1) in the last window: none left
+    let exe = fake_setup_exe(1, 0);
+    let l = Lab::new(&ps, Some(&release_json(&sha256_hex(&exe))));
+    std::fs::write(&l.source, &exe).unwrap();
+    std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+    std::fs::create_dir_all(&l.dir).unwrap();
+    for n in 1..=3 {
+        std::fs::write(marker(&l, n), now_ms().to_string()).unwrap();
+    }
+    let out = String::from_utf8_lossy(&l.cmd().arg("-Window").output().unwrap().stdout).into_owned();
+    assert!(out.contains("Setup ended (exit code 1)"), "{out}");
+    assert_eq!(out.matches(left(0).as_str()).count(), 2, "{out}");
+}
+
+#[test]
+fn install_ps1_window_uses_an_exe_placed_by_another_session_during_its_download_and_runs_setup() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    // a large download keeps the copy and the hash running while the test places the racing exe
+    let big = fake_setup_exe(0, 64 << 20);
+    let racer = fake_setup_exe(0, 1);
+    for _ in 0..5 {
+        let l = Lab::new(&ps, Some(&release_json(&sha256_hex(&big))));
+        std::fs::write(&l.source, &big).unwrap();
+        std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+        std::fs::create_dir_all(&l.dir).unwrap();
+        let child = l.cmd().arg("-Window").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let t0 = Instant::now();
+        let mut raced = false;
+        while t0.elapsed() < Duration::from_secs(60) {
+            if names(&l.dir).iter().any(|n| n.ends_with(".download")) {
+                raced = std::fs::File::create_new(l.dir.join("membaton.exe")).and_then(|mut f| f.write_all(&racer)).is_ok();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let o = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        if raced && out.contains("Another session installed MemBaton meanwhile; setup runs from it.") {
+            assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), racer, "{out}");
+            assert_eq!(std::fs::read_to_string(l.dir.join("setup-runs")).unwrap().trim(), "membaton.exe", "{out}");
+            assert!(out.contains("Setup ended (exit code 0)"), "{out}");
+            assert_eq!(names(&l.dir), ["membaton.exe", "setup-runs"], "no download left: {out}");
+            return;
+        }
+    }
+    panic!("the race was never set up in 5 rounds");
+}
+
+#[test]
+fn the_window_shows_curl_s_progress_bar_with_the_upgrader_s_limits_and_the_hook_stays_silent() {
+    for host in ["claude", "codex"] {
+        let s = std::fs::read_to_string(plugin().join(host).join("scripts/install.ps1")).unwrap();
+        assert!(s.contains("Install-Exe $r $dir $exe @('-#', '--max-filesize', '64M', '--max-time', '300')"), "{host}: the window");
+        assert!(s.contains("Install-Exe $r $dir $exe @('-s', '--max-time', '7')"), "{host}: the hook");
+        assert!(s.contains("curl.exe\" @curlArgs -fL --proto =https --proto-redir =https -o"), "{host}");
+        assert!(!s.contains("$env:MEMBATON_YES"), "{host}: the window never sets MEMBATON_YES");
+    }
 }

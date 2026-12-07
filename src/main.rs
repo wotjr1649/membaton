@@ -51,12 +51,30 @@ enum Cmd {
         #[arg(long)]
         source: Option<PathBuf>,
     },
-    /// Install MemBaton for this user: the exe, the port, PATH, the host plugins and autostart, each after consent
-    Setup,
+    /// Install MemBaton for this user: prints the plan (port, exe, PATH, the host plugins, autostart), then asks once
+    Setup {
+        /// Consent to the printed plan without a question (also MEMBATON_YES=1)
+        #[arg(long)]
+        yes: bool,
+        /// Leave the user Path unchanged
+        #[arg(long)]
+        no_path: bool,
+        /// Leave autostart unchanged
+        #[arg(long)]
+        no_autostart: bool,
+    },
     /// Update the host plugins after consent; MemBaton itself follows at the next session start
-    Update,
+    Update {
+        /// Consent without a question (also MEMBATON_YES=1)
+        #[arg(long)]
+        yes: bool,
+    },
     /// Remove MemBaton's exe, plugins, PATH entry and autostart; keeps ~/.membaton (your memory)
-    Uninstall,
+    Uninstall {
+        /// Consent without a question (also MEMBATON_YES=1)
+        #[arg(long)]
+        yes: bool,
+    },
     /// Check the install, daemon, port, hosts and summarizer (read only); exit 1 on an error
     Doctor,
     /// Start the daemon when you sign in to Windows (HKCU Run)
@@ -196,18 +214,18 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
-        Cmd::Setup => return with_ctx(|c| setup::setup(c, &mut setup::Console)),
+        Cmd::Setup { yes, no_path, no_autostart } => return with_ctx(Flags { yes, no_path, no_autostart }, |c| setup::setup(c, &mut setup::Console)),
         Cmd::Doctor => {
-            return with_ctx(|c| {
+            return with_ctx(Flags::default(), |c| {
                 let r = membaton::doctor::doctor(c, &|k| std::env::var(k).ok());
                 println!("{}", r.text());
                 r.errors == 0
             });
         }
-        Cmd::Update => return with_ctx(|c| setup::update(c, &mut setup::Console)),
-        Cmd::Uninstall => return with_ctx(|c| setup::uninstall(c, &mut setup::Console)),
+        Cmd::Update { yes } => return with_ctx(Flags { yes, ..Flags::default() }, |c| setup::update(c, &mut setup::Console)),
+        Cmd::Uninstall { yes } => return with_ctx(Flags { yes, ..Flags::default() }, |c| setup::uninstall(c, &mut setup::Console)),
         Cmd::Autostart { action } => {
-            return with_ctx(|c| match setup::autostart(c, matches!(action, AutostartCmd::Enable)) {
+            return with_ctx(Flags::default(), |c| match setup::autostart(c, matches!(action, AutostartCmd::Enable)) {
                 Ok(t) => {
                     println!("{t}");
                     true
@@ -240,8 +258,16 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Default)]
+struct Flags {
+    yes: bool,
+    no_path: bool,
+    no_autostart: bool,
+}
+
 /// setup, update, uninstall and autostart run with this terminal's PATH and Codex home; exit 1 on a failed step.
-fn with_ctx(f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
+/// `MEMBATON_YES=1` is the user's `--yes`: only the user sets it (U52).
+fn with_ctx(flags: Flags, f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
     let ctx = daemon::resolve_home(None).and_then(|home| {
         Ok(setup::Ctx {
             home,
@@ -250,6 +276,9 @@ fn with_ctx(f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
             elevated: sumsetup::is_elevated(),
             codex_home: user_codex_home()?,
             limits: upgrade::Limits::default(),
+            yes: flags.yes || std::env::var("MEMBATON_YES").is_ok_and(|v| v == "1"),
+            no_path: flags.no_path,
+            no_autostart: flags.no_autostart,
         })
     });
     match ctx {

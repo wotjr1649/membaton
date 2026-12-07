@@ -151,7 +151,10 @@ impl Lab {
 }
 
 const SKIPPED: &str = "The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.";
-const ALREADY: &str = "MemBaton is already set up; run `membaton setup` to change it.";
+/// Naming the exe by its full path in PowerShell form (spec 5).
+fn already(l: &Lab) -> String {
+    format!("MemBaton is already set up; run `& \"{}\" setup` to change it.", l.exe().display())
+}
 
 #[test]
 fn the_template_holds_each_placeholder_once() {
@@ -180,13 +183,13 @@ fn the_installer_installs_runs_setup_without_the_record_and_keeps_a_same_or_newe
         l.record();
         let (code, out) = l.run();
         assert_eq!(code, Some(0), "{what}: {out}");
-        assert!(out.contains(ALREADY), "{what}: {out}");
+        assert!(out.contains(&already(&l)), "{what}: {out}");
         assert_eq!(l.setup_runs().len(), 2, "{what}");
         // no exe but the record: installed, setup not run
         let l = Lab::new(&ps);
         l.record();
         let (code, out) = l.run();
-        assert_eq!((code, out.contains(ALREADY)), (Some(0), true), "{what}: {out}");
+        assert_eq!((code, out.contains(&already(&l))), (Some(0), true), "{what}: {out}");
         assert!(l.exe().is_file() && l.setup_runs().is_empty(), "{what}");
         // a newer exe: kept byte for byte, setup from it
         let l = Lab::new(&ps);
@@ -299,14 +302,14 @@ fn through_invoke_expression_the_console_stays_alive_with_lastexitcode_set() {
         // a LOCALAPPDATA unlike the Known Folder: a failure before setup, nothing touched
         let la = t.path().join("la");
         let line = format!(
-            "$env:LOCALAPPDATA = '{}'; $global:LASTEXITCODE = 5; Invoke-Expression ([IO.File]::ReadAllText('{}')); [Console]::Out.Write(\"|alive $LASTEXITCODE $ErrorActionPreference $([bool](Get-Variable version -ErrorAction SilentlyContinue)) $([bool](Get-Variable asFile -ErrorAction SilentlyContinue))\")",
+            "$env:LOCALAPPDATA = '{}'; $global:LASTEXITCODE = 5; Invoke-Expression ([IO.File]::ReadAllText('{}')); [Console]::Out.Write(\"|alive $LASTEXITCODE $ErrorActionPreference $([bool](Get-Variable version -ErrorAction SilentlyContinue)) $([bool](Get-Variable asFile -ErrorAction SilentlyContinue)) $([bool]$env:MEMBATON_YES)\")",
             la.display(),
             script.display()
         );
         let o = Command::new(&ps).args(["-NoProfile", "-NonInteractive", "-Command", &line]).env("PATH", system32()).stdin(Stdio::null()).output().unwrap();
         let out = String::from_utf8_lossy(&o.stdout).into_owned();
         assert!(out.contains("MemBaton could not be installed: "), "{what}: {out}{}", String::from_utf8_lossy(&o.stderr));
-        assert!(out.ends_with("|alive 1 Continue False False"), "{what}: no exit, LASTEXITCODE 1, nothing leaked: {out}");
+        assert!(out.ends_with("|alive 1 Continue False False False"), "{what}: no exit, LASTEXITCODE 1, nothing leaked, no MEMBATON_YES: {out}");
         assert!(!la.exists(), "{what}");
     }
 }
@@ -371,4 +374,46 @@ print("ok")
     .unwrap();
     let o = Command::new("python").args(["-I", "-B"]).arg(&prog).arg(repo().join("scripts/release.py")).arg(repo().join("scripts/installer.ps1")).arg(asset).arg(VERSION).arg(sha).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "ok", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn an_exe_placed_by_another_session_during_the_download_is_used_and_setup_runs() {
+    let Some(ps) = powershell() else { return println!("skipped: powershell.exe not found") };
+    // a large download keeps the copy and the hash running while the test places the racing exe
+    let mut big = std::fs::read(example("fake_daemon")).unwrap();
+    big.extend(vec![0u8; 64 << 20]);
+    big.extend(format!("\n#FAKECFG{}", json!({"version": VERSION})).as_bytes());
+    let racer = fake_exe("9.9.9", 0);
+    for _ in 0..5 {
+        let l = Lab::with_source(&ps, &big);
+        std::fs::create_dir_all(&l.dir).unwrap();
+        let child = l.cmd().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let t0 = std::time::Instant::now();
+        let mut raced = false;
+        while t0.elapsed() < std::time::Duration::from_secs(60) {
+            if l.names().iter().any(|n| n.ends_with(".download")) {
+                raced = std::fs::File::create_new(l.exe()).and_then(|mut f| std::io::Write::write_all(&mut f, &racer)).is_ok();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let o = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        if raced && out.contains("Another session installed MemBaton meanwhile; setup runs from it.") {
+            assert_eq!(o.status.code(), Some(0), "{out}");
+            assert_eq!(std::fs::read(l.exe()).unwrap(), racer);
+            assert_eq!(l.setup_runs(), ["membaton.exe"], "setup runs from the placed exe: {out}");
+            assert_eq!(l.names(), ["membaton.exe", "setup-runs"], "the download deleted: {out}");
+            return;
+        }
+    }
+    panic!("the race was never set up in 5 rounds");
+}
+
+#[test]
+fn the_installer_shows_curl_s_progress_bar_and_never_sets_membaton_yes() {
+    let t = template();
+    let curl = t.lines().find(|l| l.contains("curl.exe")).expect("the curl line");
+    assert!(curl.contains("curl.exe\" -# -fL --proto =https --proto-redir =https --max-filesize 64M --max-time 300 "), "{curl}");
+    assert!(!t.contains("$env:MEMBATON_YES") && !t.contains("--yes"), "setup's plan is the user's to accept");
 }

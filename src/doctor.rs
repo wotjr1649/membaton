@@ -71,6 +71,10 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
     database(c, s, &mut r);
     summarizer(c, s, &mut r);
     log_items(c, &mut r);
+    // where Path may lack the install folder, commands name the installed exe by its full path (spec 5)
+    for l in &mut r.lines {
+        *l = setup::full_commands(l, &c.home);
+    }
     r
 }
 

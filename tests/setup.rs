@@ -1,4 +1,4 @@
-//! setup, update, uninstall and autostart (0003 spec sections 4 to 6, plan D4) with fake hosts
+//! setup, update, uninstall and autostart (0003 spec sections 4 to 6, plans D4 and D5c) with fake hosts
 //! (`examples/fake_host.rs`) and fake installed executables (`examples/fake_daemon.rs`), in test homes: the Run,
 //! `Path` and `MEMBATON_PORT` changes are printed, never made.
 #![cfg(debug_assertions)]
@@ -25,9 +25,11 @@ fn fake_exe(version: &str, mode: &str) -> Vec<u8> {
     b
 }
 
+/// Scripted answers: `console` false is no console; an exhausted answer list is the end of input.
 #[derive(Default)]
 struct Script {
-    answers: VecDeque<Option<bool>>,
+    console: bool,
+    answers: VecDeque<String>,
     asked: Vec<String>,
     lines: Vec<String>,
 }
@@ -36,21 +38,28 @@ impl Ui for Script {
     fn say(&mut self, line: &str) {
         self.lines.push(line.to_string());
     }
-    fn ask(&mut self, q: &str) -> Option<bool> {
-        self.asked.push(q.to_string());
-        self.answers.pop_front().flatten()
+    fn console(&self) -> bool {
+        self.console
+    }
+    fn read(&mut self, prompt: &str) -> Option<String> {
+        self.asked.push(prompt.to_string());
+        self.answers.pop_front()
     }
 }
 
 impl Script {
-    fn answering(a: &[Option<bool>]) -> Script {
-        Script { answers: a.iter().copied().collect(), ..Script::default() }
+    /// A console answering these lines, then the end of input.
+    fn console(a: &[&str]) -> Script {
+        Script { console: true, answers: a.iter().map(|s| s.to_string()).collect(), ..Script::default() }
     }
     fn text(&self) -> String {
         self.lines.join("\n")
     }
     fn has(&self, needle: &str) -> bool {
         self.lines.iter().any(|l| l.contains(needle))
+    }
+    fn at(&self, needle: &str) -> usize {
+        self.lines.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}: {}", self.text()))
     }
 }
 
@@ -94,7 +103,38 @@ impl Lab {
             elevated: false,
             codex_home: self.codex_home.path().to_path_buf(),
             limits: Limits { migrate: s(10), stop: s(5), start: s(10), health: s(10), retry: s(1), bind_retry: s(1), breakaway: false },
+            yes: false,
+            no_path: false,
+            no_autostart: false,
         }
+    }
+
+    fn yes(&self) -> Ctx {
+        Ctx { yes: true, ..self.ctx() }
+    }
+
+    /// `membaton <args>` named by the installed exe's full path (a test home's Path never holds it).
+    fn full(&self, args: &str) -> String {
+        format!("& \"{}\" {args}", self.install().join("membaton.exe").display())
+    }
+
+    /// Every file under the test home and the install folder with its bytes.
+    fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(d: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out)
+                } else if !p.ends_with("upgrade.lock") {
+                    // setup holds upgrade.lock while it reads; the lock file is no change
+                    out.push((p.clone(), std::fs::read(&p).unwrap_or_default()))
+                }
+            }
+        }
+        let mut v = Vec::new();
+        walk(self.h.path(), &mut v);
+        v.sort();
+        v
     }
 
     fn state(&self, host: &str, v: serde_json::Value) {
@@ -122,83 +162,207 @@ impl Lab {
 
 // ---- setup ----
 
+/// The read-only host commands setup runs before its question, for hosts with nothing installed.
+const READS: [&str; 5] = ["claude plugin list --json", "claude plugin marketplace list --json", "codex --version", "codex plugin list --json", "codex plugin marketplace list --json"];
+
 #[test]
-fn setup_with_consent_installs_both_plugins_and_prints_the_codex_entry() {
+fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_holding_the_codex_entry() {
     let lab = Lab::new();
-    let mut ui = Script::answering(&[Some(true), Some(true)]);
+    let mut ui = Script::console(&[""]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert_eq!(
-        lab.calls(),
-        [
-            "claude plugin list --json",
-            "claude plugin marketplace list --json",
-            "claude plugin marketplace add wotjr1649/marketplace",
-            "claude plugin marketplace list --json",
-            "claude plugin install membaton@wm --scope user",
-            "codex --version",
-            "codex plugin list --json",
-            "codex plugin marketplace list --json",
-            "codex plugin marketplace add wotjr1649/marketplace --json",
-            "codex plugin add membaton@wm",
-        ]
-    );
+    let apply = [
+        "claude plugin marketplace add wotjr1649/marketplace",
+        "claude plugin marketplace list --json",
+        "claude plugin install membaton@wm --scope user",
+        "codex plugin marketplace add wotjr1649/marketplace --json",
+        "codex plugin add membaton@wm",
+    ];
+    assert_eq!(lab.calls(), [&READS[..], &apply[..]].concat());
+    assert_eq!(ui.asked.len(), 1, "one question: {:?}", ui.asked);
+    // every host command is announced before it runs
+    for c in lab.calls() {
+        assert!(ui.has(&format!("Running `{c}` (this can take a minute)")), "{c}: {}", ui.text());
+    }
     let copy = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
     assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(lab.install().join("membaton.exe")).unwrap());
-    let entry = setup::codex_entry(lab.h.port, &copy);
-    assert!(ui.text().contains(&entry), "{}", ui.text());
-    assert!(entry.contains(&format!("url = \"http://127.0.0.1:{}/mcp\"", lab.h.port)) && entry.contains("default_tools_approval_mode = \"approve\""));
-    assert!(ui.has("open /hooks and approve") && ui.has("mcp__plugin_membaton_membaton__*"));
-    assert!(ui.has(&format!("Kept the installed MemBaton {}", daemon::VERSION)));
-    assert!(ui.has("Test home: would add") && ui.has("Test home: would set HKCU Run"), "{}", ui.text());
-    assert_eq!(ui.lines.last().unwrap(), "Next: choose a summarizer. Run `membaton summarizer detect`.");
-    assert_eq!(ui.asked.len(), 2, "only the plugin questions with a test home: {:?}", ui.asked);
+    for l in [
+        "[ok] port: Port ".to_string(),
+        format!("[skip] exe: Kept the installed MemBaton {}", daemon::VERSION),
+        format!("[ok] Codex helper: {}.", copy.display()),
+        format!("[skip] Path: test home: would add {} to your user Path", lab.install().display()),
+        "[ok] Claude Code plugin: installed (ran `claude plugin install membaton@wm --scope user`)".to_string(),
+        "[ok] Codex plugin: installed (ran `codex plugin add membaton@wm`)".to_string(),
+        "[skip] autostart: test home: would set HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run MemBaton to ".to_string(),
+    ] {
+        assert!(ui.lines.iter().any(|x| x.starts_with(&l)), "{l}: {}", ui.text());
+    }
+    // the summary repeats every step, then the next steps with the Codex entry; the last line names the full path
+    let sum = ui.at("Summary:");
+    let marks: Vec<&String> = ui.lines.iter().filter(|l| ["[ok] ", "[skip] ", "[fail] "].iter().any(|p| l.starts_with(p))).collect();
+    assert!(marks.len() >= 8, "{marks:?}");
+    for m in &marks {
+        assert!(ui.lines[sum..].contains(&format!("  {m}")), "{m} in the summary: {}", ui.text());
+    }
+    let next = ui.at("Next steps:");
+    assert!(sum < next && ui.lines[next..].iter().any(|l| l.contains(&setup::codex_entry(lab.h.port, &copy))), "{}", ui.text());
+    assert!(ui.lines[next..].iter().any(|l| l.contains("Open a new terminal")) && ui.lines[next..].iter().any(|l| l.contains("open /hooks and approve")));
+    assert!(ui.lines[next..].iter().any(|l| l.contains("mcp__plugin_membaton_membaton__*")));
+    assert_eq!(ui.lines.last().unwrap(), &format!("Next: choose a summarizer. Run `{}`.", lab.full("summarizer detect")));
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(setup::record_path(&lab.h.home())).unwrap()).unwrap();
     assert_eq!(record["version"], daemon::VERSION);
     assert!(record["at_ms"].as_i64().unwrap() > 0);
 }
 
 #[test]
-fn setup_without_consent_or_console_prints_the_commands() {
-    for answer in [Some(false), None] {
+fn the_plan_names_each_step_s_effect_and_q_changes_nothing() {
+    // a fresh state: no exe, no token, nothing in the hosts
+    let lab = Lab::bare();
+    std::fs::remove_file(lab.h.path().join("token")).unwrap();
+    let before = lab.snapshot();
+    let mut ui = Script::console(&["q"]);
+    assert!(!setup::setup(&lab.ctx(), &mut ui), "q: exit 1");
+    let live = lab.install().join("membaton.exe");
+    let helper = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
+    let test = " (test home: printed, not made)";
+    for l in [
+        format!("  1. Port and token: port {}, create the token; optional: set the user variable MEMBATON_PORT to {}{test}", lab.h.port, lab.h.port),
+        format!("  2. Exe: install MemBaton {} as {} (swap, then its daemon starts), then the Codex helper {}", daemon::VERSION, live.display(), helper.display()),
+        format!("  3. Path: optional: add {} to your user Path (REG_EXPAND_SZ){test}", lab.install().display()),
+        "  4. Claude Code plugin: optional: run `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user` with <m> the name `claude plugin marketplace list` shows for it".to_string(),
+        "  5. Codex plugin: optional: run `codex plugin marketplace add wotjr1649/marketplace --json`, then `codex plugin add membaton@<m>`".to_string(),
+        format!("  6. Autostart: optional: set HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run MemBaton to \"{}\" ensure{test}", live.display()),
+    ] {
+        assert!(ui.lines.iter().any(|x| x.starts_with(&l)), "{l}: {}", ui.text());
+    }
+    assert!(ui.at("  1. Port") < ui.at("  6. Autostart") && ui.at("  6. Autostart") < ui.lines.len(), "{}", ui.text());
+    assert_eq!(ui.lines.last().unwrap(), "Setup cancelled; nothing was changed.");
+    assert_eq!(lab.calls(), READS, "only read-only host commands");
+    assert_eq!(lab.snapshot(), before, "nothing changed: no token, no exe, no record, no setting");
+    assert!(!live.exists() && !setup::record_path(&lab.h.home()).exists());
+    // a done state: the exe kept, both plugins installed
+    let lab = Lab::new();
+    lab.installed_both();
+    let mut ui = Script::console(&["q"]);
+    assert!(!setup::setup(&lab.ctx(), &mut ui));
+    assert!(ui.has(&format!("  2. Exe: done, keep the installed MemBaton {} in", daemon::VERSION)), "{}", ui.text());
+    assert!(ui.has("  4. Claude Code plugin: done, installed") && ui.has("  5. Codex plugin: done, installed"), "{}", ui.text());
+    assert_eq!(lab.calls(), ["claude plugin list --json", "codex --version", "codex plugin list --json"]);
+}
+
+#[test]
+fn y_proceeds_eof_cancels_and_other_input_asks_again() {
+    let lab = Lab::new();
+    lab.installed_both();
+    let mut ui = Script::console(&["what", "Y"]);
+    assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 2, "{:?}", ui.asked);
+    assert!(ui.has("Please answer Enter, y, c or q.") && setup::record_path(&lab.h.home()).is_file());
+    let lab = Lab::new();
+    let mut ui = Script::console(&[]);
+    assert!(!setup::setup(&lab.ctx(), &mut ui), "end of input acts as q");
+    assert_eq!(ui.lines.last().unwrap(), "Setup cancelled; nothing was changed.");
+    assert!(!setup::record_path(&lab.h.home()).exists());
+    // the end of input during c cancels too
+    let lab = Lab::new();
+    let mut ui = Script::console(&["c", "y"]);
+    assert!(!setup::setup(&lab.ctx(), &mut ui));
+    assert!(!setup::record_path(&lab.h.home()).exists() && !lab.calls().iter().any(|c| c.contains(" add ")), "{:?}", lab.calls());
+}
+
+#[test]
+fn c_asks_each_optional_step_with_mixed_answers() {
+    let lab = Lab::new();
+    // MEMBATON_PORT (a test port is not 43851), Path, Claude Code, Codex, autostart
+    let mut ui = Script::console(&["c", "y", "n", "", "maybe", "n", "Y"]);
+    assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 7, "{:?}", ui.asked);
+    assert!(ui.asked[1..].iter().all(|q| q.ends_with("[Y/n] ")), "{:?}", ui.asked);
+    assert!(ui.has("Please answer y or n."));
+    assert!(ui.has(&format!("[skip] MEMBATON_PORT: test home: would set the user variable MEMBATON_PORT to {}", lab.h.port)), "{}", ui.text());
+    assert!(ui.has("[skip] Path: not accepted. To add ") && ui.has("[ok] Claude Code plugin: installed"), "{}", ui.text());
+    assert!(ui.has("[skip] Codex plugin: not accepted. To install it: `codex plugin marketplace add wotjr1649/marketplace --json`"), "{}", ui.text());
+    assert!(ui.has("[skip] autostart: test home: would set"), "{}", ui.text());
+    assert!(lab.calls().contains(&"claude plugin install membaton@wm --scope user".to_string()) && !lab.calls().iter().any(|c| c.starts_with("codex plugin add")), "{:?}", lab.calls());
+}
+
+#[test]
+fn without_a_console_optional_steps_are_skipped_unless_yes_and_the_no_flags_decline() {
+    let lab = Lab::new();
+    let mut ui = Script::default();
+    assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(ui.asked.is_empty() && ui.has("No console to answer"), "{}", ui.text());
+    assert_eq!(lab.calls(), READS, "nothing installed");
+    assert!(ui.has("[skip] Claude Code plugin: not accepted. To install it: `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user`"), "{}", ui.text());
+    assert!(ui.has("`codex plugin add membaton@<m>`") && ui.has("[skip] Path: not accepted") && ui.has("[skip] autostart: not accepted"), "{}", ui.text());
+    assert!(ui.has("[mcp_servers.membaton]"), "the Codex entry is always printed");
+    assert!(setup::record_path(&lab.h.home()).is_file(), "the record whatever the consents");
+    // --yes without a console: the plan is consented; --no-path and --no-autostart decline those two
+    for console in [false, true] {
         let lab = Lab::new();
-        let mut ui = Script::answering(&[answer, answer]);
-        assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
-        assert_eq!(lab.calls(), ["claude plugin list --json", "codex --version", "codex plugin list --json"], "{answer:?}");
-        assert!(ui.has("Claude Code: not installed. To install it: `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user`"), "{}", ui.text());
-        assert!(ui.has("`codex plugin add membaton@<m>`"));
-        assert!(ui.has("[mcp_servers.membaton]"), "the Codex entry is always printed");
+        let mut ui = Script { console, ..Script::default() };
+        let c = Ctx { no_path: true, no_autostart: true, ..lab.yes() };
+        assert!(setup::setup(&c, &mut ui), "{}", ui.text());
+        assert!(ui.asked.is_empty(), "--yes asks nothing, console {console}: {:?}", ui.asked);
+        assert!(ui.has("  1. Port and token") && ui.has("--yes or MEMBATON_YES=1: proceeding with this plan."), "{}", ui.text());
+        assert!(ui.has("  3. Path: declined (--no-path)") && ui.has("  6. Autostart: declined (--no-autostart)"), "{}", ui.text());
+        assert!(ui.has("[skip] Path: not accepted") && ui.has("[skip] autostart: not accepted"), "{}", ui.text());
+        assert!(ui.has("[ok] Claude Code plugin: installed") && ui.has("[ok] Codex plugin: installed"), "{}", ui.text());
     }
 }
 
 #[test]
-fn setup_asks_nothing_when_the_plugins_are_installed() {
+fn the_cli_takes_yes_membaton_yes_and_the_no_flags() {
+    if membaton::summarizer::setup::is_elevated() {
+        return println!("skipped: an elevated test run (setup refuses elevated)");
+    }
+    let go = |lab: &Lab, yes: Option<&str>, args: &[&str]| {
+        let mut c = command(EXE, lab.h.path());
+        let path = std::env::join_paths([lab.hosts.path().to_path_buf(), Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32")]).unwrap();
+        c.arg("setup").args(args).env("PATH", path).env("CODEX_HOME", lab.codex_home.path()).env_remove("MEMBATON_YES");
+        if let Some(v) = yes {
+            c.env("MEMBATON_YES", v);
+        }
+        run(c, b"", Duration::from_secs(120))
+    };
+    let installs = |lab: &Lab| lab.calls().contains(&"claude plugin install membaton@wm --scope user".to_string());
+    for yes in [None, Some("0")] {
+        let lab = Lab::new();
+        let o = go(&lab, yes, &[]);
+        assert_eq!(o.code, Some(0), "{yes:?}: {}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains("No console to answer") && !installs(&lab), "{yes:?}: {}", o.stdout);
+    }
     let lab = Lab::new();
-    lab.installed_both();
-    let mut ui = Script::default();
-    assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert!(ui.asked.is_empty(), "{:?}", ui.asked);
-    assert!(ui.has("Claude Code: the MemBaton plugin is installed.") && ui.has("Codex: the MemBaton plugin is installed."));
-    assert!(!lab.calls().iter().any(|c| c.contains("mcp add")));
+    let o = go(&lab, Some("1"), &["--no-path", "--no-autostart"]);
+    assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("--yes or MEMBATON_YES=1: proceeding") && installs(&lab), "{}", o.stdout);
+    assert!(o.stdout.contains("3. Path: declined (--no-path)") && o.stdout.contains("6. Autostart: declined (--no-autostart)"), "{}", o.stdout);
+    let lab = Lab::new();
+    let o = go(&lab, None, &["--yes"]);
+    assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
+    assert!(installs(&lab) && !o.stdout.contains("Proceed?"), "{}", o.stdout);
 }
 
 #[test]
-fn a_failing_host_command_does_not_stop_setup_but_fails_it() {
+fn a_failing_host_command_names_its_cause_and_next_action_and_fails_setup_without_stopping_it() {
     let lab = Lab::new();
     lab.fail("claude", "plugin install");
-    let mut ui = Script::answering(&[Some(true), Some(true)]);
+    let mut ui = Script::console(&["y"]);
     assert!(!setup::setup(&lab.ctx(), &mut ui));
-    assert!(ui.has("`claude plugin install membaton@wm --scope user` failed: simulated failure"), "{}", ui.text());
+    let fail = format!("[fail] Claude Code plugin: `claude plugin install membaton@wm --scope user` failed: simulated failure. Next: run it yourself, then `{}` again", lab.full("setup"));
+    assert!(ui.has(&fail), "{}", ui.text());
+    assert!(ui.lines[ui.at("Summary:")..].iter().any(|l| l.contains(&fail)), "the summary holds the failure");
     assert!(lab.calls().contains(&"codex plugin add membaton@wm".to_string()), "Codex still runs");
     assert!(ui.has("Next: choose a summarizer"));
+    assert!(setup::record_path(&lab.h.home()).is_file(), "steps 1 and 2 succeeded");
 }
 
 #[test]
 fn codex_without_the_helper_variables_is_skipped() {
     let lab = Lab::new();
     lab.state("codex", json!({"version": "0.173.0"}));
-    let mut ui = Script::answering(&[Some(false)]);
+    let mut ui = Script::default();
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert!(ui.has("Codex 0.173.0 lacks http_headers_helper_env_vars"), "{}", ui.text());
+    assert!(ui.has("[skip] Codex plugin: Codex 0.173.0 lacks http_headers_helper_env_vars"), "{}", ui.text());
     assert!(!lab.calls().iter().any(|c| c.starts_with("codex plugin")));
 }
 
@@ -250,7 +414,7 @@ fn setup_installs_the_exe_when_none_is_installed_and_its_daemon_runs() {
     assert_eq!(port, lab.h.port);
     let image = membaton::proc::image_path(i64::from(pid)).unwrap();
     assert!(upgrade::same_file(Path::new(&image), &live), "the daemon runs the installed exe: {image}");
-    assert!(ui.has("Claude Code was not found on PATH; skipped.") && ui.has("Codex was not found on PATH; skipped."));
+    assert!(ui.has("[skip] Claude Code plugin: claude was not found on PATH") && ui.has("[skip] Codex plugin: codex was not found on PATH"), "{}", ui.text());
     assert_eq!(std::fs::read(lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port))).unwrap(), std::fs::read(EXE).unwrap());
 }
 
@@ -283,7 +447,7 @@ fn setup_takes_the_port_and_token_before_the_exe_and_a_step_1_stop_installs_noth
     let mut ui = Script::default();
     assert!(setup::setup(&c, &mut ui), "{}", ui.text());
     let text = ui.text();
-    let (port_at, install_at) = (text.find(&format!("Port {}.", lab.h.port)).expect("port line"), text.find("Installed MemBaton").expect("install line"));
+    let (port_at, install_at) = (text.find(&format!("[ok] port: Port {}", lab.h.port)).expect("port line"), text.find("Installed MemBaton").expect("install line"));
     assert!(port_at < install_at, "{text}");
     let LockState::Running { port, .. } = lab.h.lock() else { panic!("{:?}", lab.h.lock()) };
     assert_eq!(port, lab.h.port, "the handoff's daemon runs on the stored port");
@@ -302,7 +466,7 @@ fn setup_takes_the_port_and_token_before_the_exe_and_a_step_1_stop_installs_noth
 fn setup_writes_the_record_only_when_steps_1_and_2_succeed() {
     // every consent refused: written all the same
     let lab = Lab::new();
-    let mut ui = Script::answering(&[Some(false), Some(false)]);
+    let mut ui = Script::console(&["c", "n", "n", "n", "n", "n"]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
     assert!(setup::record_path(&lab.h.home()).is_file(), "{}", ui.text());
     // a step-1 stop: a daemon on another port
@@ -346,11 +510,13 @@ fn session_start_says_setup_is_not_finished_only_for_the_installed_exe_without_t
         assert_eq!(o.code, Some(0), "{}", o.stderr);
         serde_json::from_str::<serde_json::Value>(&o.stdout).ok().and_then(|v| v["systemMessage"].as_str().map(String::from)).unwrap_or_default()
     };
-    assert!(message(&installed).contains(setup::NOT_FINISHED), "{}", lab.h.log());
-    assert!(!message(Path::new(EXE)).contains(setup::NOT_FINISHED), "not the installed exe");
+    let notice = setup::not_finished(&lab.h.home());
+    assert_eq!(notice, format!("MemBaton setup is not finished; run `& \"{}\" setup`.", installed.display()), "the full path");
+    assert!(message(&installed).contains(&notice), "{}", lab.h.log());
+    assert!(!message(Path::new(EXE)).contains(&notice), "not the installed exe");
     std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
     std::fs::write(setup::record_path(&lab.h.home()), r#"{"version":"0.1.0","at_ms":1}"#).unwrap();
-    assert!(!message(&installed).contains(setup::NOT_FINISHED), "with the record");
+    assert!(!message(&installed).contains(&notice), "with the record");
 }
 
 #[test]
@@ -367,7 +533,8 @@ fn setup_does_not_change_the_port_while_a_daemon_runs_on_another() {
     lock.publish(std::process::id(), other).unwrap();
     let mut ui = Script::default();
     assert!(!setup::setup(&lab.ctx(), &mut ui));
-    assert!(ui.has(&format!("The daemon runs on port {other}, not {}; run `membaton daemon stop` first", lab.h.port)), "{}", ui.text());
+    assert!(ui.has(&format!("[fail] port: The daemon runs on port {other}, not {}; run `{}` first", lab.h.port, lab.full("daemon stop"))), "{}", ui.text());
+    assert_eq!(ui.lines.last().unwrap(), "Setup stopped at step 1; nothing was changed.");
     assert!(lab.calls().is_empty(), "setup stopped before the hosts");
     drop(lock);
 }
@@ -408,8 +575,9 @@ fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
     lab.installed_both();
     let g = upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1, 2, 3], ..upgrade::Guard::default() };
     upgrade::write_guard(&lab.h.home(), &g).unwrap();
-    let mut ui = Script::answering(&[Some(true), Some(true)]);
+    let mut ui = Script::console(&["y", "y"]);
     assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(ui.asked.iter().all(|q| q.ends_with("[y/N] ")), "{:?}", ui.asked);
     assert_eq!(
         lab.calls(),
         [
@@ -428,6 +596,13 @@ fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
     assert!(setup::update(&lab.ctx(), &mut ui));
     assert!(ui.has("Claude Code: skipped. To update it: `claude plugin marketplace update wm`, then `claude plugin update membaton@wm`"), "{}", ui.text());
     assert!(lab.calls().iter().all(|c| c.contains("list --json")), "nothing run without consent: {:?}", lab.calls());
+    // --yes: no question, with or without a console
+    let lab = Lab::new();
+    lab.installed_both();
+    let mut ui = Script::console(&[]);
+    assert!(setup::update(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(ui.asked.is_empty() && ui.has("Yes (--yes or MEMBATON_YES=1)."), "{}", ui.text());
+    assert!(lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
 }
 
 // ---- uninstall ----
@@ -456,8 +631,9 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
         assert!(Instant::now() < until, "the daemon did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut ui = Script::answering(&[Some(true), Some(true)]);
-    assert!(setup::uninstall(&lab.ctx(), &mut ui), "{}", ui.text());
+    let mut ui = Script::default();
+    assert!(setup::uninstall(&lab.yes(), &mut ui), "--yes without a console: {}", ui.text());
+    assert!(ui.asked.is_empty());
     let renamed = ui.lines.iter().position(|l| l.starts_with("Renamed ")).expect("renamed");
     let stopped = ui.lines.iter().position(|l| l == "Stopped the daemon.").expect("stopped");
     assert!(renamed < stopped, "{}", ui.text());
@@ -598,4 +774,15 @@ fn the_headers_helper_line_prints_bearer_invalid_without_a_runnable_exe() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("membaton.exe"), b"not a program").unwrap();
     assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe cannot run");
+}
+
+#[test]
+fn win32_errors_read_as_system_text() {
+    assert_eq!(setup::win32_text(5), std::io::Error::from_raw_os_error(5).to_string());
+    assert!(!setup::win32_text(5).starts_with("error"), "{}", setup::win32_text(5));
+    // a REG_DWORD read as a string fails with ERROR_UNSUPPORTED_TYPE, named by the system's text
+    match setup::reg_read("Console", "ColorTable00") {
+        Err(e) => assert!(e.ends_with(&setup::win32_text(1630)), "{e}"),
+        Ok(v) => println!("skipped: HKCU\\Console ColorTable00 reads as {v:?}"),
+    }
 }
