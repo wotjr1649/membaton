@@ -306,16 +306,23 @@ class Gate:
         return self.q("SELECT * FROM delivery WHERE host=? AND session_id=? AND served_ms>=? ORDER BY served_ms, attempt", self.host, sid, since)
 
     def wait(self, what, fn, timeout, pane=None):
-        end, answered = time.time() + timeout, False
+        end, answered = time.time() + timeout, set()
         while time.time() < end:
             v = fn()
             if v:
                 return v
-            if pane and not answered:  # a folder-trust dialog before the first hook: accept it once
+            if pane:  # dialogs before the first hook: each kind answered once
                 scr = pane_screen(pane, 60)
-                if re.search(r"(?i)\btrust\b", scr) and re.search(r"(?i)\byes\b", scr):
+                if "trust" not in answered and re.search(r"(?i)\btrust\b", scr) and re.search(r"(?i)\byes\b", scr):
+                    # Claude's dialog puts the cursor on "No, exit" first: move to "Yes" before confirming
+                    if re.search(r"❯\s*No\b", scr):
+                        herdr("pane", "send-keys", pane, "down")
+                        time.sleep(0.5)
                     herdr("pane", "send-keys", pane, "enter")
-                    answered = True
+                    answered.add("trust")
+                elif "imports" not in answered and "external CLAUDE.md" in scr:
+                    herdr("pane", "send-keys", pane, "enter")  # the default: no external imports
+                    answered.add("imports")
             time.sleep(1.5)
         raise TimeoutError(what)
 
