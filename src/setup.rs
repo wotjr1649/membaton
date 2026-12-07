@@ -345,25 +345,36 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// A string value under HKCU with its type; `None` when absent or not a string.
-pub fn reg_read(key: &str, name: &str) -> Option<(String, RegKind)> {
+/// A string value under HKCU with its type; `Ok(None)` only when the key or value is absent. Any other failure
+/// (another type, access denied) is an error, so a caller never rewrites a value it could not read.
+pub fn reg_read(key: &str, name: &str) -> Result<Option<(String, RegKind)>, String> {
     use windows_sys::Win32::System::Registry::*;
     let (k, n) = (wide(key), wide(name));
-    let mut kind = 0u32;
-    let mut len = 0u32;
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
-    // SAFETY: the first call asks for the size, the second fills a buffer of that size.
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), flags, &mut kind, std::ptr::null_mut(), &mut len) != 0 {
-            return None;
+    let failed = |rc: u32| format!("cannot read HKCU\\{key} {name} (error {rc})");
+    // a value that grows between the two calls (ERROR_MORE_DATA) is read again
+    for _ in 0..3 {
+        let (mut kind, mut len) = (0u32, 0u32);
+        // SAFETY: the first call asks for the size, the second fills a buffer of that size.
+        unsafe {
+            match RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), flags, &mut kind, std::ptr::null_mut(), &mut len) {
+                0 => {}
+                2 => return Ok(None), // ERROR_FILE_NOT_FOUND
+                rc => return Err(failed(rc)),
+            }
+            let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+            match RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), flags, &mut kind, buf.as_mut_ptr().cast(), &mut len) {
+                0 => {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    return Ok(Some((String::from_utf16_lossy(&buf[..end]), if kind == REG_EXPAND_SZ { RegKind::ExpandSz } else { RegKind::Sz })));
+                }
+                2 => return Ok(None),
+                234 => continue, // ERROR_MORE_DATA
+                rc => return Err(failed(rc)),
+            }
         }
-        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
-        if RegGetValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr(), flags, &mut kind, buf.as_mut_ptr().cast(), &mut len) != 0 {
-            return None;
-        }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some((String::from_utf16_lossy(&buf[..end]), if kind == REG_EXPAND_SZ { RegKind::ExpandSz } else { RegKind::Sz }))
     }
+    Err(format!("cannot read HKCU\\{key} {name}: it kept changing"))
 }
 
 fn reg_write(key: &str, name: &str, value: &str, kind: RegKind) -> Result<(), String> {
@@ -462,6 +473,11 @@ fn begin(c: &Ctx, ui: &mut dyn Ui, name: &str) -> Option<std::fs::File> {
 pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let Some(_lock) = begin(c, ui, "setup") else { return false };
     upgrade::reset_guard(&c.home);
+    // the handoff of the exe step starts a daemon, which needs the token
+    if let Err(e) = ensure::ensure_token(&c.home.dir) {
+        ui.say(&format!("Cannot create the token: {e}"));
+        return false;
+    }
     let mut ok = exe_step(c, ui);
     let Some(port) = port_step(c, ui) else {
         upgrade::sweep(&c.home);
@@ -552,7 +568,17 @@ fn port_step(c: &Ctx, ui: &mut dyn Ui) -> Option<u16> {
         ui.say(&format!("Stored daemon.port {p}."));
     }
     ui.say(&format!("Port {p}."));
-    let current = if c.home.test { None } else { reg_read(ENV_KEY, PORT_VAR).map(|(v, _)| v) };
+    let current = if c.home.test {
+        None
+    } else {
+        match reg_read(ENV_KEY, PORT_VAR) {
+            Ok(v) => v.map(|(v, _)| v),
+            Err(e) => {
+                ui.say(&format!("{e}; {PORT_VAR} was not changed."));
+                return None;
+            }
+        }
+    };
     let ok = match port_var_change(p, current.as_deref()) {
         VarChange::Keep => true,
         VarChange::Set(v) => change(c, ui, &format!("set the user variable {PORT_VAR} to {v}"), &format!("Set the user variable {PORT_VAR} to {v} so the hosts use port {v}?"), &format!("setx {PORT_VAR} {v}"), &|| {
@@ -626,7 +652,17 @@ fn path_step(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let Ok(dir) = upgrade::install_dir(&c.home) else { return false };
     let dir = dir.to_string_lossy().into_owned();
     let entry = if c.home.test { dir.as_str() } else { PATH_ENTRY };
-    let current = if c.home.test { None } else { reg_read(ENV_KEY, "Path") };
+    let current = if c.home.test {
+        None
+    } else {
+        match reg_read(ENV_KEY, "Path") {
+            Ok(v) => v,
+            Err(e) => {
+                ui.say(&format!("{e}; your Path was not changed."));
+                return false;
+            }
+        }
+    };
     let Some((value, kind)) = path_with(current.as_ref().map(|(v, k)| (v.as_str(), *k)), entry, &dir, &expand) else {
         ui.say("The install folder is already on your Path.");
         return true;
@@ -735,22 +771,26 @@ pub fn delete_after_exit(pid: u32, path: &Path) -> Result<(), String> {
     if p.contains(['%', '!', '"']) {
         return Err(format!("delete {p} yourself once this MemBaton has ended"));
     }
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    // the folder goes too when that leaves it empty (rmdir is never recursive without /s)
+    let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let root = ensure::windows_dir()?;
     // System32 paths: a PATH with Git's tools would otherwise find a Unix `find`
     let sys = |exe: &str| format!("\"{}\"", Path::new(&root).join("System32").join(exe).display());
     let (tasklist, find, ping) = (sys("tasklist.exe"), sys("find.exe"), sys("PING.EXE"));
     let script = format!(
-        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & exit))"
+        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & rmdir \"{dir}\" 2>nul & exit))"
     );
-    Command::new(Path::new(&root).join(r"System32\cmd.exe"))
-        .raw_arg(format!("/d /s /c \"{script}\""))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | 0x0000_0200) // CREATE_NEW_PROCESS_GROUP
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}"))
+    let start = |flags: u32| {
+        Command::new(root.join(r"System32\cmd.exe"))
+            .raw_arg(format!("/d /s /c \"{script}\""))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | 0x0000_0200 | flags) // CREATE_NEW_PROCESS_GROUP
+            .spawn()
+    };
+    // out of this terminal's job when it allows that (CREATE_BREAKAWAY_FROM_JOB), so closing it does not end cmd.exe
+    start(0x0100_0000).or_else(|_| start(0)).map(drop).map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}"))
 }
 
 /// The install folder's own files: the exe, renamed old exes, downloads and temporary copies.
@@ -799,7 +839,15 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     ok &= change(c, ui, &format!("delete HKCU Run {RUN_VALUE}"), "Delete MemBaton's autostart entry?", &format!("reg delete HKCU\\{RUN_KEY} /v {RUN_VALUE} /f"), &|| reg_delete(RUN_KEY, RUN_VALUE));
     if let Some(d) = &dir {
         let d = d.to_string_lossy().into_owned();
-        let current = if c.home.test { None } else { reg_read(ENV_KEY, "Path") };
+        let current = if c.home.test {
+            None
+        } else {
+            reg_read(ENV_KEY, "Path").unwrap_or_else(|e| {
+                ui.say(&format!("{e}; your Path was not changed."));
+                ok = false;
+                None
+            })
+        };
         match current.as_ref().map(|(v, k)| (path_without(v, &d, &expand), *k)) {
             Some((Some(v), k)) => ok &= change(c, ui, "remove MemBaton's folder from your user Path", "Remove MemBaton's folder from your user Path?", &format!("remove {d} from your user Path in Settings, Environment Variables"), &|| {
                 reg_write(ENV_KEY, "Path", &v, k).map(|()| broadcast_env())
@@ -808,7 +856,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             _ => {}
         }
     }
-    if c.home.test || reg_read(ENV_KEY, PORT_VAR).is_some() {
+    if c.home.test || reg_read(ENV_KEY, PORT_VAR).is_ok_and(|v| v.is_some()) {
         ok &= change(c, ui, &format!("delete the user variable {PORT_VAR}"), &format!("Delete the user variable {PORT_VAR}?"), &format!("reg delete HKCU\\Environment /v {PORT_VAR} /f"), &|| {
             reg_delete(ENV_KEY, PORT_VAR).map(|()| broadcast_env())
         });

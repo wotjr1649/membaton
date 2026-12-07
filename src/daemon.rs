@@ -243,10 +243,17 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
     let settings = settings::load_from_env(&home.dir).settings;
     let port = effective_port(home, &settings)?;
-    let lock = acquire(&home.dir)
-        .map_err(|e| format!("cannot open {}: {e}", lock_path(&home.dir).display()))?
-        .ok_or_else(|| format!("another MemBaton daemon is running for {}", home.dir.display()))?;
-    if !is_held(&crate::upgrade::lock_path(home)).unwrap_or(true) {
+    // a reader (read_lock, is_held) holds the lock byte for a moment: retry for 200 ms before giving up
+    let until = std::time::Instant::now() + Duration::from_millis(200);
+    let lock = loop {
+        match acquire(&home.dir).map_err(|e| format!("cannot open {}: {e}", lock_path(&home.dir).display()))? {
+            Some(l) => break l,
+            None if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            None => return Err(format!("another MemBaton daemon is running for {}", home.dir.display())),
+        }
+    };
+    // swept only while holding upgrade.lock, so an update cannot start in between
+    if let Ok(Some(_held)) = hold(&crate::upgrade::lock_path(home)) {
         crate::upgrade::sweep(home);
     }
     // reading: with neither the registry nor git.path, the daemon still starts and Git scopes are unavailable.

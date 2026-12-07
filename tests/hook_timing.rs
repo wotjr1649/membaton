@@ -30,6 +30,7 @@ fn hook(home: &Path, host: &str, event: &str, stdin: &[u8]) -> Out {
     run(c, stdin, Duration::from_secs(30))
 }
 
+/// The hooks stop waiting at 1.5 s; 2.2 s leaves room for starting the process under load.
 #[test]
 fn with_no_daemon_prompt_and_stop_end_within_1_5_seconds_with_no_output() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());

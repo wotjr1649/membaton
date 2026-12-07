@@ -61,16 +61,39 @@ pub fn parse_dynamic(text: &str) -> Option<(u16, u32)> {
     Some((start, nums.next()?))
 }
 
+/// `netsh` from the Windows folder; its output, or nothing when it cannot run or takes over 3 seconds.
 fn netsh(args: &[&str]) -> String {
+    use std::io::Read;
     use std::os::windows::process::CommandExt;
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    std::process::Command::new(std::path::Path::new(&root).join(r"System32\netsh.exe"))
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let Ok(root) = crate::ensure::windows_dir() else { return String::new() };
+    let Ok(mut child) = Command::new(root.join(r"System32\netsh.exe"))
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .spawn()
+    else {
+        return String::new();
+    };
+    let mut out = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let until = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().ok().flatten().is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return String::new();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reader.join().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
 /// Windows' excluded TCP port ranges; none when netsh cannot be read.

@@ -1,4 +1,5 @@
-"""Logging HTTP proxy for host checks. Logs method and target only (never headers or bodies)."""
+"""Logging HTTP proxy for host checks. Logs method and target, and for forwarded requests only the kind of their
+Authorization header (none, "Bearer invalid" or other); never a header value or a body."""
 import json, socket, sys, threading, time, http.client
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit
@@ -33,7 +34,9 @@ class H(BaseHTTPRequestHandler):
         pipe(self.connection, up); t.join(5)
     def fwd(self):
         u = urlsplit(self.path)
-        log({"t": time.time(), "method": self.command, "target": (u.hostname or "") + ":" + str(u.port or 80) + (u.path or "/")})
+        a = self.headers.get("Authorization")
+        kind = "none" if a is None else ("Bearer invalid" if a.strip() == "Bearer invalid" else "other")
+        log({"t": time.time(), "method": self.command, "target": (u.hostname or "") + ":" + str(u.port or 80) + (u.path or "/"), "auth": kind})
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else None
         hdr = {k: v for k, v in self.headers.items() if k.lower() not in ("proxy-connection", "connection", "keep-alive")}

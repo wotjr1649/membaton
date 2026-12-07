@@ -252,6 +252,28 @@ fn setup_installs_the_exe_when_none_is_installed_and_its_daemon_runs() {
 }
 
 #[test]
+fn a_first_setup_without_a_token_file_installs_the_exe_and_its_daemon_runs() {
+    let lab = Lab::bare();
+    std::fs::remove_file(lab.h.path().join("token")).unwrap();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    let no_hosts = TempDir::new("no-hosts-nt");
+    let mut c = lab.ctx();
+    c.path_var = Some(no_hosts.path().as_os_str().to_owned());
+    let mut ui = Script::default();
+    assert!(setup::setup(&c, &mut ui), "{}", ui.text());
+    let live = lab.install().join("membaton.exe");
+    assert!(ui.has(&format!("Installed MemBaton {} in {}; its daemon runs.", daemon::VERSION, live.display())), "{}", ui.text());
+    assert!(matches!(lab.h.lock(), LockState::Running { .. }), "{:?}", lab.h.lock());
+}
+
+#[test]
+fn an_absent_registry_value_reads_as_none_not_as_an_error() {
+    assert_eq!(setup::reg_read("Environment", "MEMBATON_SURELY_ABSENT_VALUE"), Ok(None));
+    assert_eq!(setup::reg_read(r"Software\MemBaton-surely-absent-key", "x"), Ok(None));
+}
+
+#[test]
 fn setup_does_not_change_the_port_while_a_daemon_runs_on_another() {
     let lab = Lab::new();
     let lock = daemon::acquire(lab.h.path()).unwrap().unwrap();

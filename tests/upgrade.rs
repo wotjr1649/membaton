@@ -501,6 +501,20 @@ fn set_age(p: &Path, hours: u64) {
 }
 
 #[test]
+fn the_sweep_keeps_old_exes_while_membaton_exe_is_missing() {
+    let h = TestHome::new(true);
+    let home = h.home();
+    let dir = upgrade::install_dir(&home).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("membaton.old-1.exe"), b"x").unwrap();
+    upgrade::sweep(&home);
+    assert!(dir.join("membaton.old-1.exe").exists(), "the only copy after a cut-off swap stays");
+    std::fs::write(dir.join("membaton.exe"), b"x").unwrap();
+    upgrade::sweep(&home);
+    assert!(!dir.join("membaton.old-1.exe").exists());
+}
+
+#[test]
 fn the_sweep_deletes_old_exes_and_stale_partial_files_only() {
     let h = TestHome::new(true);
     let home = h.home();

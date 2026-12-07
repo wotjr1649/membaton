@@ -217,7 +217,7 @@ fn no_secret_value_reaches_the_output() {
     assert!(!text.contains("doctor-marker"), "a .env value:\n{text}");
     assert!(has(&r, "[ok] .env:", "ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN"), "{text}");
     assert!(has(&r, "[warn] .env:", "ignored names: OTHER_NAME"), "{text}");
-    assert!(has(&r, "[error] .env:", "can be read by other accounts"), "{text}");
+    assert!(has(&r, "[warn] .env:", "can be read by other accounts"), "a .env made by the user is a warning: {text}");
     assert!(has(&r, "[ok] summarizer:", "anthropic (claude-haiku-5-5)"), "{text}");
     assert!(has(&r, "[ok] codex login link:", "auth.json"), "{text}");
 }
@@ -304,4 +304,45 @@ fn the_system_proxy_line_is_one_of_ok_or_warn() {
     let l: Vec<&String> = r.lines.iter().filter(|l| l.contains(" system proxy: ")).collect();
     assert_eq!(l.len(), 1, "{}", r.text());
     assert!(l[0] == "[ok] system proxy: none" || l[0].starts_with("[warn] system proxy: Windows uses "), "{}", l[0]);
+}
+
+#[test]
+fn the_last_failure_is_a_real_failure_and_a_starting_daemon_is_not_a_port_error() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    for (dt, b, o) in [(3, "codex", "failed"), (2, "codex", "test"), (1, "codex", "sample")] {
+        conn.execute("INSERT INTO summary_log(at_ms, backend, outcome) VALUES (?1, ?2, ?3)", rusqlite::params![now - dt * 1000, b, o]).unwrap();
+    }
+    drop(conn);
+    let lock = daemon::acquire(lab.h.path()).unwrap().unwrap();
+    let _taken = membaton::port::bind_exclusive(lab.h.port).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer:", "last failure: failed from codex"), "{}", r.text());
+    assert!(!r.text().contains("last failure: test") && !r.text().contains("last failure: sample"), "{}", r.text());
+    assert!(has(&r, "[warn] daemon:", "starting"), "{}", r.text());
+    assert!(!r.lines.iter().any(|l| l.starts_with("[error] port:")), "the starting daemon may hold its port: {}", r.text());
+    drop(lock);
+}
+
+#[test]
+fn a_toml_comment_after_a_value_or_a_header_is_not_part_of_it() {
+    let copy = Path::new(r"C:\Users\a b\.membaton\bin\mcp-headers-codex-43851.exe");
+    let entry = setup::codex_entry(43851, copy).lines().map(|l| if l.is_empty() { l.to_string() } else { format!("{l} # note") }).collect::<Vec<_>>().join("\n");
+    let r = doctor::codex_entry_check(&entry, 43851);
+    assert!(r.iter().all(|(ok, _)| *ok), "{r:?}");
+    let hash_in_string = doctor::codex_entry_check("[mcp_servers.membaton]\nurl = \"http://127.0.0.1:43851/mcp#x\"\n", 43851);
+    assert!(hash_in_string.iter().any(|(ok, t)| !ok && t.contains("mcp#x")), "a # inside a string stays: {hash_in_string:?}");
+}
+
+#[test]
+fn the_hook_log_is_bounded_and_doctor_reads_its_end() {
+    let lab = Lab::good();
+    let logs = lab.h.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("hook.log"), vec![b'x'; membaton::hooklog::MAX_BYTES as usize + 10]).unwrap();
+    membaton::hooklog::append(lab.h.path(), "claude", "mcp-headers", "the token file is missing");
+    assert_eq!(std::fs::metadata(logs.join("hook.log.1")).unwrap().len(), membaton::hooklog::MAX_BYTES + 10);
+    let r = lab.run();
+    assert!(has(&r, "[warn] MCP 401:", "the token file is missing"), "{}", r.text());
 }

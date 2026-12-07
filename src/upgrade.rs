@@ -406,13 +406,13 @@ pub fn exe_version(path: &Path) -> Result<String, String> {
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("cannot run the download: {e}"))?;
+        .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
     let until = Instant::now() + Duration::from_secs(10);
     while child.try_wait().ok().flatten().is_none() {
         if Instant::now() >= until {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("the download did not answer --version within 10 s".into());
+            return Err(format!("{} did not answer --version within 10 s", path.display()));
         }
         std::thread::sleep(POLL);
     }
@@ -545,13 +545,15 @@ impl Swap {
 /// 1 hour; files in use are skipped.
 pub fn sweep(home: &Home) {
     for dir in [install_dir(home).ok(), Some(helper_dir(home))].into_iter().flatten() {
+        // after a cut-off swap an old exe can be the only copy: keep the old exes until membaton.exe is back
+        let keep_old = Some(&dir) == install_dir(home).ok().as_ref() && !dir.join(EXE).is_file();
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !(name.starts_with("membaton.") || name.starts_with(HELPER_PREFIX)) {
                 continue;
             }
-            let old_exe = name.contains(".old-") && name.ends_with(".exe");
+            let old_exe = name.contains(".old-") && name.ends_with(".exe") && !(keep_old && name.starts_with("membaton."));
             let partial = name.ends_with(".download") || name.ends_with(".tmp");
             let aged = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > HOUR));
             if old_exe || (partial && aged()) {
@@ -741,7 +743,10 @@ fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &
             proc::terminate(i64::from(pid));
         }
     }
-    wait_free(home, l.stop);
+    if !wait_free(home, l.stop) {
+        // restoring under a daemon that still runs would leave it running from the renamed file
+        return ("failed", Some(format!("{cause}; the new daemon did not stop, so the update was not undone; run `membaton daemon stop`, then `membaton setup`")), None);
+    }
     let cause = match refused_port {
         Some(p) => format!("port {p} is in use (connections still closing, or another program); the next session start retries; run `membaton setup` if it stays in use"),
         None => cause,

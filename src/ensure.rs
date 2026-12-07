@@ -160,19 +160,24 @@ pub fn daemon_args(home: &Home) -> Vec<String> {
     a
 }
 
-/// The daemon's whole environment (spec section 1 "Process environment"); nothing is inherited.
-pub fn daemon_env() -> Result<Vec<(String, String)>, String> {
+/// The Windows folder from `GetWindowsDirectoryW`, never from the environment (a hook's `SystemRoot` may be set by anyone).
+pub fn windows_dir() -> Result<PathBuf, String> {
     use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
-    let s = |p: PathBuf| p.to_string_lossy().into_owned();
-    let local = daemon::known_folder(&FOLDERID_LocalAppData, "LocalAppData")?;
     let mut buf = [0u16; 520];
     // SAFETY: a writable buffer of 520 UTF-16 units; the result is its used length.
     let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     if n == 0 || n >= buf.len() {
         return Err("GetWindowsDirectoryW failed".into());
     }
-    let root = String::from_utf16_lossy(&buf[..n]);
+    Ok(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+}
+
+/// The daemon's whole environment (spec section 1 "Process environment"); nothing is inherited.
+pub fn daemon_env() -> Result<Vec<(String, String)>, String> {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let local = daemon::known_folder(&FOLDERID_LocalAppData, "LocalAppData")?;
+    let root = s(windows_dir()?);
     Ok(vec![
         ("USERPROFILE".into(), s(daemon::profile_dir()?)),
         ("LOCALAPPDATA".into(), s(local.clone())),

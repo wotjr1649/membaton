@@ -48,7 +48,10 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
     let running = daemon_state(c, token.as_deref(), &mut r);
     match effective {
         Ok(p) => {
-            port_item(p, running, &mut r);
+            match running {
+                Ok(running) => port_item(p, running, &mut r),
+                Err(()) => r.ok("port", format!("{p}, not tested while the daemon starts")),
+            }
             port_var(c, p, env, &mut r);
             hosts(c, p, env, &mut r);
         }
@@ -122,8 +125,9 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
         r.ok("autostart", "not checked with a test home");
         return;
     }
-    path_item(setup::reg_read("Environment", "Path").map(|(v, _)| v).as_deref(), &dir, r);
-    autostart_item(setup::reg_read(setup::RUN_KEY, setup::RUN_VALUE).map(|(v, _)| v).as_deref(), &live, r);
+    let read = |k: &str, n: &str| setup::reg_read(k, n).ok().flatten().map(|(v, _)| v);
+    path_item(read("Environment", "Path").as_deref(), &dir, r);
+    autostart_item(read(setup::RUN_KEY, setup::RUN_VALUE).as_deref(), &live, r);
 }
 
 /// The user `Path` value (as read, entries expanded here) against the install folder.
@@ -217,10 +221,12 @@ pub fn user_only(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn acl_item(item: &str, path: &Path, r: &mut Report) {
+/// `strict`: another account's access is an error (files MemBaton protects itself), else a warning (`.env`, made by the user).
+fn acl_item(item: &str, path: &Path, strict: bool, r: &mut Report) {
     match user_only(path) {
         Ok(true) => r.ok(item, format!("{} is readable by you only", path.display())),
-        Ok(false) => r.error(item, format!("{} can be read by other accounts; it should allow only you", path.display())),
+        Ok(false) if strict => r.error(item, format!("{} can be read by other accounts; it should allow only you", path.display())),
+        Ok(false) => r.warn(item, format!("{} can be read by other accounts (often SYSTEM and Administrators, inherited from the folder); allow only yourself", path.display())),
         Err(e) => r.error(item, e),
     }
 }
@@ -233,28 +239,28 @@ fn token(c: &Ctx, r: &mut Report) -> Option<String> {
     }
     let t = auth::read_token(&c.home.dir);
     match &t {
-        Ok(_) => acl_item("token", &path, r),
+        Ok(_) => acl_item("token", &path, true, r),
         Err(e) => r.error("token", format!("invalid ({e}): hosts get 401; stop the daemon and delete the token file, then run `membaton ensure`")),
     }
     let bin = upgrade::helper_dir(&c.home);
     if bin.is_dir() {
-        acl_item("bin", &bin, r);
+        acl_item("bin", &bin, true, r);
     }
     t.ok()
 }
 
 // ---- the daemon and the port ----
 
-/// The running daemon's port, when one holds `daemon.lock` with a port.
-fn daemon_state(c: &Ctx, token: Option<&str>, r: &mut Report) -> Option<u16> {
+/// The running daemon's port, when one holds `daemon.lock` with a port; `Err(())` while one starts.
+fn daemon_state(c: &Ctx, token: Option<&str>, r: &mut Report) -> Result<Option<u16>, ()> {
     match daemon::read_lock(&c.home.dir) {
         Ok(LockState::Free) => {
             r.ok("daemon", "not running (hooks and `membaton ensure` start it)");
-            None
+            Ok(None)
         }
         Ok(LockState::Starting) => {
             r.warn("daemon", "starting or migrating its database (daemon.lock is held without a port)");
-            None
+            Err(())
         }
         Ok(LockState::Running { pid, port }) => {
             match client::probe(port, token, Instant::now() + Duration::from_secs(3)) {
@@ -263,11 +269,11 @@ fn daemon_state(c: &Ctx, token: Option<&str>, r: &mut Report) -> Option<u16> {
                 Probe::WrongProof(e) => r.error("daemon", format!("port {port} answers without the right proof ({e}): another program holds it, or the token changed")),
                 Probe::NoAnswer(e) => r.error("daemon", format!("pid {pid} holds daemon.lock but does not answer on port {port} ({e}); end it with `taskkill /PID {pid}`, then run `membaton ensure`")),
             }
-            Some(port)
+            Ok(Some(port))
         }
         Err(e) => {
             r.error("daemon", format!("cannot read daemon.lock: {e}"));
-            None
+            Ok(None)
         }
     }
 }
@@ -309,7 +315,7 @@ pub fn port_var_check(item: &str, p: u16, v: Option<&str>, r: &mut Report) {
 fn port_var(c: &Ctx, p: u16, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
     port_var_check("MEMBATON_PORT (this terminal)", p, env(setup::PORT_VAR).as_deref(), r);
     if !c.home.test {
-        port_var_check("MEMBATON_PORT (user variable)", p, setup::reg_read("Environment", setup::PORT_VAR).map(|(v, _)| v).as_deref(), r);
+        port_var_check("MEMBATON_PORT (user variable)", p, setup::reg_read("Environment", setup::PORT_VAR).ok().flatten().map(|(v, _)| v).as_deref(), r);
     }
 }
 
@@ -389,11 +395,31 @@ fn plugin_item(item: &str, cache: &Path, r: &mut Report) {
     }
 }
 
+/// A TOML line without its comment: a `#` outside a basic or literal string.
+fn strip_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        match (quote, ch) {
+            (Some('"'), '\\') if !escaped => {
+                escaped = true;
+                continue;
+            }
+            (Some(q), c) if c == q && !escaped => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '#') => return &line[..i],
+            _ => {}
+        }
+        escaped = false;
+    }
+    line
+}
+
 /// The `[mcp_servers.membaton]` table and `features.respect_system_proxy` of Codex's `config.toml`, line by line.
 pub fn codex_entry_check(text: &str, p: u16) -> Vec<(bool, String)> {
     let mut section = String::new();
     let (mut url, mut helper, mut vars, mut seen, mut respect) = (None, None, None, false, false);
-    for line in text.lines().map(str::trim) {
+    for line in text.lines().map(|l| strip_comment(l).trim()) {
         if line.starts_with('[') {
             section = line.trim_matches(['[', ']']).trim().to_string();
             seen |= section == "mcp_servers.membaton";
@@ -447,7 +473,7 @@ fn hosts(c: &Ctx, p: u16, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) 
     let Some(exe) = codex::find_codex(path) else {
         return r.ok("Codex", "not found on PATH");
     };
-    let out = std::process::Command::new(&exe).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let out = upgrade::exe_version(&exe).unwrap_or_default();
     match out.split_whitespace().last().and_then(Version::parse) {
         Some(v) if v >= setup::CODEX_MIN => r.ok("Codex", format!("{v}")),
         v => r.error("Codex", format!("{} lacks http_headers_helper_env_vars; update Codex to {} or later", v.map(|v| v.to_string()).unwrap_or_else(|| "(version unknown)".into()), setup::CODEX_MIN)),
@@ -515,7 +541,7 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     r.ok("summarizer calls", format!("{calls} today of {} (UTC day)", s.summarizer.daily_calls));
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
-        .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome NOT IN ('written','skip') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .ok();
     if let Some((at, b, o)) = last {
         r.warn("summarizer", format!("last failure: {o} from {b} at {} UTC", crate::summarizer::utc(at)));
@@ -551,7 +577,7 @@ fn summarizer(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         if !keys.ignored.is_empty() {
             r.warn(".env", format!("ignored names: {}", keys.ignored.join(", ")));
         }
-        acl_item(".env", &env_path, r);
+        acl_item(".env", &env_path, false, r);
         let age = std::fs::metadata(&env_path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if keys.get("CLAUDE_CODE_OAUTH_TOKEN").is_some() && age.is_some_and(|a| a > Duration::from_secs(330 * 86_400)) {
             r.warn(".env", "it is over 330 days old and holds CLAUDE_CODE_OAUTH_TOKEN, which lasts one year: run `claude setup-token` again");
@@ -566,9 +592,18 @@ fn summarizer(c: &Ctx, s: &settings::Settings, r: &mut Report) {
 /// Causes in the recent `hook.log`: the header helpers' failures (a 401's cause), unbound Claude sessions and
 /// transcripts of unknown format.
 fn log_items(c: &Ctx, r: &mut Report) {
-    let text = std::fs::read_to_string(c.home.dir.join("logs").join("hook.log")).unwrap_or_default();
+    use std::io::{Read, Seek, SeekFrom};
+    // the last 256 KB, read as lossy UTF-8 (the log is bounded by rotation, but read only its end)
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(c.home.dir.join("logs").join("hook.log")) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)));
+        let _ = f.read_to_end(&mut bytes);
+    }
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().rev().take(500).collect();
-    if let Some(l) = lines.iter().find(|l| l.contains(" mcp-headers ")) {
+    let week_ago = crate::hooklog::line(auth::now_ms() - 7 * 86_400_000, "", "", "");
+    if let Some(l) = lines.iter().find(|l| l.contains(" mcp-headers ") && **l >= week_ago.as_str()) {
         let cause = l.splitn(4, ' ').nth(3).unwrap_or("");
         r.warn("MCP 401", format!("the last header helper failure: {cause}"));
     }
