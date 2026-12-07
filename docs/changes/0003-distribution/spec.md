@@ -1,6 +1,6 @@
 # 0003 Distribution, install and update: Specification
 
-- Status: revision 8 (U49: setup takes the port and token before the exe; doctor's system-proxy warning narrowed to what the hosts read); audit PASS (cycle 4). Revision 7 (D0 results, U48) had audit PASS (cycle 3) and the user's approval.
+- Status: revision 9 (U50: a SHA-1 repository, checked by `release.py`); revision 8 (U49: setup takes the port and token before the exe; doctor's system-proxy warning narrowed to what the hosts read) had audit PASS (cycle 4). Revision 7 (D0 results, U48) had audit PASS (cycle 3) and the user's approval.
 - Relies on the [specs](../../specs/) each section names and on decisions D6, D14, U4, U6, U16 (port replaced by U46), U17, U22, U24 and U39 to U48. Sections name what they replace or add at closing; new topics go to a new `distribution.md`. Of [0001](../0001-membaton-poc/spec.md)'s unproven contracts (sections 1 to 3, 13) it keeps only what it restates.
 - Install folder `<LocalAppData>\membaton\bin` with "the exe" `membaton.exe`: hooks and `install.ps1` read LocalAppData from `LOCALAPPDATA`, Rust code from the Known Folder, or with a test home (debug builds) `<test home>\install`, which tests also set as `LOCALAPPDATA`. `install.ps1` refuses with the cause when `$env:LOCALAPPDATA` differs from `[Environment]::GetFolderPath('LocalApplicationData')` (its test-only `-InstallDir` replaces both). Residual: a project setting `LOCALAPPDATA` picks the exe its hooks run.
 
@@ -11,6 +11,7 @@ Adds: distribution.md (Release).
 - Release `v<X.Y.Z>` (`Cargo.toml`'s version): `membaton.exe`, `membaton.exe.sha256` (64 lowercase hex, newline), a build-provenance attestation.
 - Build: `.github/workflows/release.yml`, user-started (`workflow_dispatch` on `main`), GitHub-hosted Windows runner, actions pinned to commit SHAs, least permissions per job, no cache: `--locked` release build and tests, `--version` must name X.Y.Z, then hash, attestation and a draft release with both files. It pushes nothing.
 - Two commits: A sets the version and is built; the user's `scripts/release.py <X.Y.Z>` fetches the draft's files, checks the hash, runs `gh attestation verify membaton.exe -R wotjr1649/membaton --signer-workflow wotjr1649/membaton/.github/workflows/release.yml --source-ref refs/heads/main`, and commits B on A changing only both `release.json`. The user pushes B, publishes the draft as tag `v<X.Y.Z>` on B (notes name A; `release.py` pushes nothing) and pushes both catalogs' `membaton` entry to `wotjr1649/marketplace` (`git-subdir`, path `plugin/claude` or `plugin/codex`, ref `v<X.Y.Z>`, sha B).
+- The repository uses the SHA-1 object format (U50): both hosts' catalogs take only a 40-character lowercase commit `sha`. `release.py` (`--check` and the release path) refuses another object format, and refuses a commit B whose id is not 40 lowercase hex.
 - `release.json`, valid only within 4 KB: `version` (three numbers), `api` (daemon API, positive), `url` (exactly `https://github.com/wotjr1649/membaton/releases/download/v<version>/membaton.exe`), `sha256` (64 lowercase hex). Versions compare numerically by field.
 
 ## 2. Plugins
