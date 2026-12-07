@@ -6,7 +6,7 @@
 
 use crate::client::{self, Probe};
 use crate::daemon::{self, Home, LockState};
-use crate::release::Version;
+use crate::release::{Release, Version};
 use crate::upgrade::{self, Limits};
 use crate::{auth, ensure, homefiles, port, settings};
 use serde_json::Value;
@@ -62,16 +62,6 @@ impl Ui for Console {
     }
 }
 
-/// A `y`/`N` consent (uninstall's, `update`'s): `--yes` or `MEMBATON_YES=1` answers yes; without a console the
-/// answer is no (the caller prints the command).
-pub fn consent(c: &Ctx, ui: &mut dyn Ui, question: &str) -> bool {
-    if c.yes {
-        ui.say(&format!("{question} Yes (--yes or MEMBATON_YES=1)."));
-        return true;
-    }
-    ui.console() && ui.read(&format!("{question} [y/N] ")).is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes"))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Proceed,
@@ -82,8 +72,13 @@ pub enum Choice {
 /// Setup's one question: Enter (or `y`, unadvertised) proceeds, `c` chooses each optional step, `q` or the end of
 /// input cancels; other input asks again.
 pub fn plan_choice(ui: &mut dyn Ui) -> Choice {
+    plan_choice_for(ui, "set up")
+}
+
+/// The plan question of setup and `update`.
+fn plan_choice_for(ui: &mut dyn Ui, verb: &str) -> Choice {
     loop {
-        let Some(a) = ui.read("Press Enter to set up, c to choose steps, q to quit: ") else { return Choice::Cancel };
+        let Some(a) = ui.read(&format!("Press Enter to {verb}, c to choose steps, q to quit: ")) else { return Choice::Cancel };
         match a.to_ascii_lowercase().as_str() {
             "" | "y" | "yes" => return Choice::Proceed,
             "c" => return Choice::Choose,
@@ -146,6 +141,10 @@ pub struct Ctx {
     /// setup's `--no-path` and `--no-autostart`.
     pub no_path: bool,
     pub no_autostart: bool,
+    /// uninstall's `--purge`.
+    pub purge: bool,
+    /// Tests only: this file instead of `update`'s curl download.
+    pub download: Option<PathBuf>,
 }
 
 // ---- pure parts ----
@@ -415,19 +414,6 @@ impl HostCtx<'_> {
     }
 }
 
-fn hosts<'a>(c: &'a Ctx, ui: &mut dyn Ui) -> Vec<HostCtx<'a>> {
-    [Host::Claude, Host::Codex]
-        .into_iter()
-        .filter_map(|host| match find_host(host, c.path_var.as_deref()) {
-            Some(exe) => Some(HostCtx { host, exe, codex_home: &c.codex_home }),
-            None => {
-                ui.say(&format!("{} was not found on PATH; skipped.", host.label()));
-                None
-            }
-        })
-        .collect()
-}
-
 // ---- the registry (never with a test home) ----
 
 fn wide(s: &str) -> Vec<u16> {
@@ -513,28 +499,6 @@ pub fn expand(s: &str) -> String {
         }
     }
     out
-}
-
-/// Uninstall's registry change: printed with a test home; otherwise made after consent (or printed with its command).
-fn change(c: &Ctx, ui: &mut dyn Ui, what: &str, question: &str, by_hand: &str, act: &dyn Fn() -> Result<(), String>) -> bool {
-    if c.home.test {
-        ui.say(&format!("Test home: would {what}."));
-        return true;
-    }
-    if !consent(c, ui, question) {
-        ui.say(&format!("Skipped: {what}. To do it yourself: {by_hand}"));
-        return true;
-    }
-    match act() {
-        Ok(()) => {
-            ui.say(&format!("Done: {what}."));
-            true
-        }
-        Err(e) => {
-            ui.say(&format!("Could not {what}: {e}"));
-            false
-        }
-    }
 }
 
 // ---- setup ----
@@ -1072,52 +1036,279 @@ fn known_local_app_data() -> Result<PathBuf, String> {
 
 // ---- update ----
 
-/// `membaton update`: the hosts' plugin update commands after consent; the exe follows at the next session start.
-/// It also deletes `MEMBATON_PORT` after consent and sweeps 0.1.x's helper copies (U56).
+/// Where an `update`'s exe comes from (spec 7).
+enum ExeSource {
+    /// The running file, newer than the installed exe (the installer's handover).
+    Running,
+    /// The newest valid `release.json` among the hosts' installed plugin copies, newer than the installed exe.
+    Release(Release),
+    /// Nothing newer than the installed version (`None`: it does not answer `--version`).
+    Keep(Option<Version>),
+}
+
+fn installed_version(c: &Ctx) -> Option<Version> {
+    let live = live(c);
+    live.is_file().then(|| upgrade::exe_version(&live).ok()).flatten().and_then(|t| t.strip_prefix("membaton ").and_then(Version::parse))
+}
+
+/// The hosts' plugin caches, read as doctor reads them.
+fn plugin_caches(c: &Ctx) -> Vec<PathBuf> {
+    // shortcut: a test home reads only the Codex home's cache, so a test never sees the user's Claude Code plugins
+    let claude = if c.home.test { None } else { std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| daemon::profile_dir().ok().map(|d| d.join(".claude"))) };
+    claude.into_iter().chain([c.codex_home.clone()]).map(|d| d.join("plugins").join("cache")).collect()
+}
+
+fn exe_source(c: &Ctx) -> ExeSource {
+    let installed = installed_version(c);
+    if !upgrade::same_file(&c.exe, &live(c)) && installed.is_none_or(|v| Version::current() > v) {
+        return ExeSource::Running;
+    }
+    let newest = plugin_caches(c).iter().flat_map(|d| crate::doctor::cached_plugins(d)).map(|(r, _)| r).max_by_key(|r| r.version);
+    match newest {
+        Some(r) if installed.is_none_or(|v| r.version > v) => ExeSource::Release(r),
+        _ => ExeSource::Keep(installed),
+    }
+}
+
+fn find_on_path(c: &Ctx, exe: &str) -> Option<PathBuf> {
+    std::env::split_paths(c.path_var.as_deref()?).map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+const REPO: &str = "wotjr1649/membaton";
+
+/// `gh attestation verify` as the installer runs it, when `gh auth status` succeeds; else said skipped.
+fn attest(c: &Ctx, ui: &mut dyn Ui, file: &Path) -> Result<(), String> {
+    let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(gh, &s(&["auth", "status"])).ok) else {
+        ui.say("The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.");
+        return Ok(());
+    };
+    let workflow = format!("{REPO}/.github/workflows/release.yml");
+    let r = run(&gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]));
+    if !r.ok {
+        return Err(format!("gh attestation verify failed: {}", r.err));
+    }
+    ui.say("The build attestation was verified with gh.");
+    Ok(())
+}
+
+/// `rel` downloaded into the install folder as the upgrader does, with curl's progress bar (a test's `download`
+/// file instead), its SHA-256, `--version` and attestation checked; a failure deletes the download.
+fn fetch(c: &Ctx, ui: &mut dyn Ui, rel: &Release) -> Result<PathBuf, String> {
+    let dir = upgrade::install_dir(&c.home)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let dl = dir.join(format!("membaton.{}.download", auth::now_ms()));
+    let mut get = || -> Result<(), String> {
+        if let Some(src) = &c.download {
+            std::fs::copy(src, &dl).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+        } else {
+            ui.say(&format!("Downloading MemBaton {} ...", rel.version));
+            let curl = ensure::windows_dir()?.join(r"System32\curl.exe");
+            let st = Command::new(curl)
+                .args(["-#", "-fL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "64M", "--max-time", "300", "-o"])
+                .arg(&dl)
+                .arg(&rel.url)
+                .stdin(Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot run curl.exe: {e}"))?;
+            if !st.success() {
+                return Err(format!("the download failed (curl exit code {})", st.code().unwrap_or(-1)));
+            }
+        }
+        upgrade::verify(rel, &dl)?;
+        attest(c, ui, &dl)
+    };
+    get().map(|()| dl.clone()).inspect_err(|_| {
+        let _ = std::fs::remove_file(&dl);
+    })
+}
+
+/// A host's plugin as `update` reads it.
+enum UpdatePlan {
+    Missing,
+    NotInstalled,
+    Unreadable(String),
+    NoMarketplace,
+    Update(String),
+}
+
+/// `update`'s consents: `--yes`, else setup's question; without a console nothing changes.
+fn decide_or_stop(c: &Ctx, ui: &mut dyn Ui, optional: &[(&str, String)], name: &str) -> Option<Vec<bool>> {
+    if c.yes {
+        ui.say("--yes or MEMBATON_YES=1: proceeding with this plan.");
+        return Some(vec![true; optional.len()]);
+    }
+    if !ui.console() {
+        ui.say(&format!("No console to answer: nothing was changed. `membaton {name} --yes` accepts this plan without a question."));
+        return None;
+    }
+    let answers = match plan_choice_for(ui, name) {
+        Choice::Proceed => Some(vec![true; optional.len()]),
+        Choice::Cancel => None,
+        Choice::Choose => optional.iter().map(|(_, q)| step_choice(ui, q)).collect(),
+    };
+    if answers.is_none() {
+        ui.say(&format!("membaton {name} cancelled; nothing was changed."));
+    }
+    answers
+}
+
+/// `membaton update` (0003 spec section 7, U55): the plan and setup's question, then the plugins, the exe under
+/// `upgrade.lock` (held throughout, so the sweep never runs beside an upgrader), the `MEMBATON_PORT` deletion, the
+/// sweep and the home files, and a summary.
 pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
-    let mut ok = true;
-    for h in hosts(c, ui) {
-        let label = h.host.label();
-        let m = h.marketplace(ui, true);
-        let cmds = h.host.update(m.as_deref().unwrap_or("<m>"));
-        let Some(m) = m else {
-            ui.say(&format!("{label}: the marketplace {MARKETPLACE} is not added; run `membaton setup`."));
-            ok = false;
-            continue;
+    if !c.home.test
+        && let Err(e) = known_local_app_data().and_then(|k| localappdata_check(std::env::var("LOCALAPPDATA").ok().as_deref(), &k))
+    {
+        ui.say(&format!("membaton update: refused: {e}"));
+        return false;
+    }
+    let Some(_lock) = begin(c, ui, "update") else { return false };
+    let dir = upgrade::install_dir(&c.home).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let entry = if c.home.test { dir.clone() } else { PATH_ENTRY.to_string() };
+    let mut o = Out { ui, home: &c.home, on_path: matches!(read_path(c, &dir, &entry), PathPlan::Done), marks: Vec::new() };
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home })).collect();
+    if !found.is_empty() {
+        let cmds: Vec<String> = found.iter().flat_map(|h| [format!("`{} plugin list --json`", h.host.cmd()), format!("`{} plugin marketplace list --json`", h.host.cmd())]).collect();
+        o.say(&format!("Checking {} (read only: {}); this can take a minute.", found.iter().map(|h| h.host.label()).collect::<Vec<_>>().join(" and "), cmds.join(", ")));
+    }
+    let mut hosts: Vec<(Host, Option<HostCtx>, UpdatePlan)> = Vec::new();
+    for host in [Host::Claude, Host::Codex] {
+        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home });
+        let plan = match &h {
+            None => UpdatePlan::Missing,
+            Some(h) => match h.json(&mut o, false, &["plugin", "list", "--json"]) {
+                Err(e) => UpdatePlan::Unreadable(e),
+                Ok(v) if !plugin_listed(&v) => UpdatePlan::NotInstalled,
+                Ok(_) => h.marketplace(&mut o, false).map_or(UpdatePlan::NoMarketplace, UpdatePlan::Update),
+            },
         };
-        if consent(c, ui, &format!("Update the MemBaton plugin for {label} from {m}?")) {
-            for a in &cmds {
-                if !h.step(ui, a) {
+        hosts.push((host, h, plan));
+    }
+    let var = match port_var_present(c) {
+        Ok(v) => v,
+        Err(e) => {
+            mark(&mut o, "fail", PORT_VAR, e);
+            false
+        }
+    };
+    let live = live(c);
+    let current = Version::current();
+    let test = if c.home.test { " (test home: printed, not made)" } else { "" };
+    let mut optional: Vec<(&str, String)> = Vec::new();
+    o.say("Plan (optional steps default to yes):");
+    for (i, (host, h, plan)) in hosts.iter().enumerate() {
+        let label = host.label();
+        let text = match (plan, h) {
+            (UpdatePlan::Missing, _) => format!("skip, {} was not found on PATH", host.cmd()),
+            (UpdatePlan::NotInstalled, _) => "skip, the MemBaton plugin is not installed (`membaton setup` installs it)".to_string(),
+            (UpdatePlan::Unreadable(e), _) => format!("cannot tell: {e}"),
+            (UpdatePlan::NoMarketplace, _) => format!("cannot update: the marketplace {MARKETPLACE} is not added; run `membaton setup`"),
+            (UpdatePlan::Update(m), Some(_)) => {
+                optional.push((if *host == Host::Claude { "claude" } else { "codex" }, format!("Update the MemBaton plugin for {label}?")));
+                let cmds = host.update(m).iter().map(|a| format!("`{}`", shown(*host, a))).collect::<Vec<_>>().join(", then ");
+                let when = if *host == Host::Claude { "Claude Code applies it at its next start" } else { "at once; approve the hooks in /hooks again" };
+                format!("optional: run {cmds} ({when})")
+            }
+            (UpdatePlan::Update(_), None) => unreachable!("a host to update was found"),
+        };
+        o.say(&format!("  {}. {label} plugin: {text}", i + 1));
+    }
+    optional.push(("exe", "Update the MemBaton program?".to_string()));
+    o.say(&match exe_source(c) {
+        ExeSource::Running => format!("  3. Exe: optional: install MemBaton {current} from {} as {}, restarting its daemon", c.exe.display(), live.display()),
+        ExeSource::Release(r) => format!("  3. Exe: optional: download MemBaton {} from {}, check its SHA-256, version and (when gh is signed in) build attestation, install it as {} and restart its daemon", r.version, r.url, live.display()),
+        ExeSource::Keep(v) => format!("  3. Exe: optional: keep MemBaton {} unless an updated plugin names a newer release, which is then downloaded and checked", v.map_or("(not installed)".to_string(), |v| v.to_string())),
+    });
+    if var {
+        optional.push(("var", format!("Delete the user variable {PORT_VAR}, which MemBaton no longer reads?")));
+        o.say(&format!("  4. {PORT_VAR}: optional: delete the user variable, which MemBaton no longer reads{test}"));
+    }
+    o.say(&format!("  5. Home files: write README.md and settings.example.json in {}", c.home.dir.display()));
+    let Some(answers) = decide_or_stop(c, &mut o, &optional, "update") else { return false };
+    let yes = |id: &str| optional.iter().zip(&answers).any(|((i, _), a)| *i == id && *a);
+
+    upgrade::reset_guard(&c.home);
+    let mut ok = true;
+    let mut updated: Vec<Host> = Vec::new();
+    for (host, h, plan) in &hosts {
+        let name = format!("{} plugin", host.label());
+        match (plan, h) {
+            (UpdatePlan::Update(m), Some(h)) => {
+                let cmds = host.update(m);
+                if !yes(if *host == Host::Claude { "claude" } else { "codex" }) {
+                    let by_hand = cmds.iter().map(|a| format!("`{}`", shown(*host, a))).collect::<Vec<_>>().join(", then ");
+                    mark(&mut o, "skip", &name, format!("not accepted. To update it yourself: {by_hand}"));
+                } else if cmds.iter().all(|a| h.step(&mut o, a)) {
+                    mark(&mut o, "ok", &name, "updated");
+                    updated.push(*host);
+                } else {
+                    mark(&mut o, "fail", &name, format!("its update failed (above). Next: run `membaton update` again, or check `{} plugin list`", host.cmd()));
                     ok = false;
-                    break;
                 }
             }
-        } else {
-            ui.say(&format!("{label}: skipped. To update it: {}", cmds.iter().map(|a| format!("`{}`", shown(h.host, a))).collect::<Vec<_>>().join(", then ")));
+            (UpdatePlan::Unreadable(e), _) => {
+                mark(&mut o, "fail", &name, format!("{e}. Next: check that `{}` runs in this terminal", host.cmd()));
+                ok = false;
+            }
+            (UpdatePlan::NoMarketplace, _) => {
+                mark(&mut o, "fail", &name, format!("the marketplace {MARKETPLACE} is not added. Next: run `membaton setup`"));
+                ok = false;
+            }
+            _ => {}
         }
     }
-    match port_var_present(c) {
-        Ok(true) => {
-            let accepted = consent(c, ui, &format!("Delete the user variable {PORT_VAR}, which MemBaton no longer reads?"));
-            ok &= port_var_step(c, ui, accepted);
-        }
-        Ok(false) => {}
-        Err(e) => {
-            ui.say(&format!("[fail] {PORT_VAR}: {e}"));
-            ok = false;
+    // after the plugins: an updated plugin may name a newer release
+    let mut exe_updated = false;
+    if !yes("exe") {
+        mark(&mut o, "skip", "exe", "not accepted");
+    } else {
+        let (outcome, what) = match exe_source(c) {
+            ExeSource::Running => (Some(upgrade::install_copy(&c.home, &c.exe, &c.limits)), current),
+            ExeSource::Release(r) => match fetch(c, &mut o, &r) {
+                Ok(dl) => (Some(upgrade::install_download(&c.home, &dl, r.version, &c.limits)), r.version),
+                Err(e) => (Some(("failed".to_string(), Some(e))), r.version),
+            },
+            ExeSource::Keep(v) => {
+                mark(&mut o, "skip", "exe", format!("no newer MemBaton than the installed {}", v.map_or("one".to_string(), |v| v.to_string())));
+                (None, current)
+            }
+        };
+        match outcome {
+            Some((out, _)) if out == "updated" => {
+                mark(&mut o, "ok", "exe", format!("Installed MemBaton {what} as {}; its daemon runs.", live.display()));
+                exe_updated = true;
+            }
+            Some((out, cause)) => {
+                let cause = cause.map(|c| format!(": {c}")).unwrap_or_default();
+                mark(&mut o, "fail", "exe", format!("Could not install MemBaton {what} ({out}{cause}). Next: run `membaton doctor`, then `membaton update` again."));
+                ok = false;
+            }
+            None => {}
         }
     }
-    upgrade::reset_guard(&c.home);
-    // never beside an upgrader's swap (spec 7)
-    match upgrade::hold_lock(&c.home, Duration::from_secs(1)) {
-        Ok(Some(_lock)) => upgrade::sweep(&c.home),
-        Ok(None) => ui.say(&format!("Sweep skipped: {BUSY}.")),
-        Err(e) => ui.say(&format!("Sweep skipped: cannot open upgrade.lock: {e}")),
+    if var {
+        ok &= port_var_step(c, &mut o, yes("var"));
     }
-    ok &= home_files_step(c, ui, false);
-    ui.say("Claude Code applies a plugin update at its next start. MemBaton itself updates at the next session start.");
+    upgrade::sweep(&c.home);
+    ok &= home_files_step(c, &mut o, false);
+    let marks = std::mem::take(&mut o.marks);
+    o.say("Summary:");
+    for m in &marks {
+        o.say(&format!("  {m}"));
+    }
+    o.say("Next steps:");
+    if updated.contains(&Host::Claude) {
+        o.say("- Restart Claude Code: it applies the plugin update at its next start.");
+    }
+    if updated.contains(&Host::Codex) {
+        o.say("- Start Codex, open /hooks and approve the MemBaton hooks again; Codex asks after each MemBaton update.");
+    }
+    if exe_updated {
+        o.say("- Start new sessions: running sessions keep the MCP relay of the MemBaton they started with until they end.");
+    }
     if let Some(t) = codex_table(&c.codex_home) {
-        ui.say(&table_line(&t));
+        o.say(&format!("- {}", table_line(&t)));
     }
     ok
 }
@@ -1152,12 +1343,13 @@ pub fn delete_after_exit(pid: u32, path: &Path) -> Result<(), String> {
     }
     // the folder goes too when that leaves it empty (rmdir is never recursive without /s)
     let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = path.parent().and_then(Path::parent).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let root = ensure::windows_dir()?;
     // System32 paths: a PATH with Git's tools would otherwise find a Unix `find`
     let sys = |exe: &str| format!("\"{}\"", Path::new(&root).join("System32").join(exe).display());
     let (tasklist, find, ping) = (sys("tasklist.exe"), sys("find.exe"), sys("PING.EXE"));
     let script = format!(
-        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & rmdir \"{dir}\" 2>nul & exit))"
+        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & rmdir \"{dir}\" 2>nul & rmdir \"{parent}\" 2>nul & exit))"
     );
     let start = |flags: u32| {
         Command::new(root.join(r"System32\cmd.exe"))
@@ -1190,13 +1382,136 @@ fn remove_soon(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `membaton uninstall`; false when a step failed (exit 1).
+/// Deletes a folder tree; links (junctions, symbolic links) are removed, never followed.
+pub fn remove_tree(p: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p)?;
+    let (dir, link) = (m.file_attributes() & 0x10 != 0, m.file_attributes() & 0x400 != 0); // DIRECTORY, REPARSE_POINT
+    if dir && !link {
+        for e in std::fs::read_dir(p)? {
+            remove_tree(&e?.path())?;
+        }
+        std::fs::remove_dir(p)
+    } else if dir {
+        // a junction or a directory symbolic link: the link only
+        std::fs::remove_dir(p)
+    } else {
+        let mut perm = m.permissions();
+        if perm.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(p, perm);
+        }
+        std::fs::remove_file(p)
+    }
+}
+
+/// Uninstall's one question: Enter or `y` proceeds; `q` or the end of input cancels; other input asks again.
+fn proceed_choice(ui: &mut dyn Ui) -> bool {
+    loop {
+        let Some(a) = ui.read("Press Enter to uninstall, q to quit: ") else { return false };
+        match a.to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => return true,
+            "q" => return false,
+            _ => ui.say("Please press Enter or q."),
+        }
+    }
+}
+
+/// A registry change of uninstall, after its one consent: printed with a test home.
+fn uninstall_change(c: &Ctx, ui: &mut dyn Ui, what: &str, by_hand: &str, act: &dyn Fn() -> Result<(), String>) -> bool {
+    if c.home.test {
+        ui.say(&format!("Test home: would {what}."));
+        return true;
+    }
+    match act() {
+        Ok(()) => {
+            ui.say(&format!("Done: {what}."));
+            true
+        }
+        Err(e) => {
+            ui.say(&format!("Could not {what}: {e}. To do it yourself: {by_hand}"));
+            false
+        }
+    }
+}
+
+const CLOSE_SESSIONS: &str = "Close running Claude Code and Codex sessions first: their hooks could install MemBaton again.";
+
+/// `membaton uninstall` (0003 spec section 6, U55, U56): its plan, one question (proceed or cancel), then every
+/// effect; `--purge` asks its own question at the end. False when a step failed or it was cancelled (exit 1).
 pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
-    let Some(_lock) = begin(c, ui, "uninstall") else { return false };
-    let mut ok = true;
+    let Some(lock) = begin(c, ui, "uninstall") else { return false };
     let dir = upgrade::install_dir(&c.home).ok();
     let live = live(c);
     let running_installed = upgrade::same_file(&c.exe, &live);
+    let test = if c.home.test { " (test home: printed, not made)" } else { "" };
+    // the state, read only
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home })).collect();
+    let mut hosts: Vec<(HostCtx, Option<String>)> = Vec::new();
+    for h in found {
+        let listed = h.json(ui, false, &["plugin", "list", "--json"]).is_ok_and(|v| plugin_listed(&v));
+        let m = h.marketplace(ui, false);
+        if listed {
+            hosts.push((h, m));
+        } else {
+            ui.say(&format!("{}: the MemBaton plugin is not installed. To remove the marketplace: `{} plugin marketplace remove {}`.", h.host.label(), h.host.cmd(), m.as_deref().unwrap_or("<m>")));
+        }
+    }
+    let run_set = c.home.test || reg_read(RUN_KEY, RUN_VALUE).ok().flatten().is_some();
+    let mut ok = true;
+    let path_now = match (&dir, c.home.test) {
+        (Some(d), false) => match reg_read(ENV_KEY, "Path") {
+            Ok(v) => v.and_then(|(v, k)| path_without(&v, &d.to_string_lossy(), &expand).map(|n| (n, k))),
+            Err(e) => {
+                ui.say(&format!("{e}; your Path will not be changed."));
+                ok = false;
+                None
+            }
+        },
+        _ => None,
+    };
+    let var = c.home.test || reg_read(ENV_KEY, PORT_VAR).is_ok_and(|v| v.is_some());
+    let daemon_runs = matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Running { .. }));
+    ui.say("Plan:");
+    ui.say(&format!("  {CLOSE_SESSIONS}"));
+    if live.is_file() {
+        ui.say(&format!("  - Rename {} to membaton.old-<ms>.exe{}", live.display(), if daemon_runs { " and stop the daemon" } else { "" }));
+    }
+    if run_set {
+        ui.say(&format!("  - Delete HKCU\\{RUN_KEY} {RUN_VALUE}{test}"));
+    }
+    if let Some(d) = &dir
+        && (path_now.is_some() || c.home.test)
+    {
+        ui.say(&format!("  - Remove {} from your user Path{test}", d.display()));
+    }
+    if var {
+        ui.say(&format!("  - Delete the user variable {PORT_VAR}{test}"));
+    }
+    ui.say("  - Delete the setup record and the setup-window markers");
+    for (h, m) in &hosts {
+        ui.say(&format!("  - Run `{}`", shown(h.host, &h.host.remove(m.as_deref().unwrap_or("<m>")))));
+    }
+    if let Some(d) = &dir {
+        let parent = d.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        ui.say(&format!("  - Delete MemBaton's files in {} (membaton.exe, old copies, downloads, markers), then that folder and {parent} if empty", d.display()));
+    }
+    ui.say(&if c.purge {
+        format!("  - {}: its own question at the end; on yes it is deleted for good", c.home.dir.display())
+    } else {
+        format!("  - Keep {} (your memory)", c.home.dir.display())
+    });
+    if c.yes {
+        ui.say("--yes or MEMBATON_YES=1: proceeding with this plan.");
+    } else if !ui.console() {
+        ui.say("No console to answer: nothing was changed. `membaton uninstall --yes` accepts this plan without a question.");
+        return false;
+    } else if !proceed_choice(ui) {
+        ui.say("membaton uninstall cancelled; nothing was changed.");
+        return false;
+    }
+
     let mut renamed = None;
     if live.is_file() {
         let old = live.with_file_name(format!("membaton.old-{}.exe", auth::now_ms()));
@@ -1211,35 +1526,26 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             }
         }
     }
+    let mut stopped = true;
     if let Ok(LockState::Running { port, .. }) = daemon::read_lock(&c.home.dir) {
-        let stopped = auth::read_token(&c.home.dir).ok().is_some_and(|t| upgrade::shutdown(port, &t)) && upgrade::wait_free(&c.home, Duration::from_secs(10));
+        stopped = auth::read_token(&c.home.dir).ok().is_some_and(|t| upgrade::shutdown(port, &t)) && upgrade::wait_free(&c.home, Duration::from_secs(10));
         ui.say(if stopped { "Stopped the daemon." } else { "The daemon did not stop; stop it with `membaton daemon stop` or end membaton.exe." });
         ok &= stopped;
     }
-    ok &= change(c, ui, &format!("delete HKCU Run {RUN_VALUE}"), "Delete MemBaton's autostart entry?", &format!("reg delete HKCU\\{RUN_KEY} /v {RUN_VALUE} /f"), &|| reg_delete(RUN_KEY, RUN_VALUE));
+    if run_set {
+        ok &= uninstall_change(c, ui, &format!("delete HKCU Run {RUN_VALUE}"), &format!("reg delete HKCU\\{RUN_KEY} /v {RUN_VALUE} /f"), &|| reg_delete(RUN_KEY, RUN_VALUE));
+    }
     if let Some(d) = &dir {
-        let d = d.to_string_lossy().into_owned();
-        let current = if c.home.test {
-            None
-        } else {
-            reg_read(ENV_KEY, "Path").unwrap_or_else(|e| {
-                ui.say(&format!("{e}; your Path was not changed."));
-                ok = false;
-                None
-            })
-        };
-        match current.as_ref().map(|(v, k)| (path_without(v, &d, &expand), *k)) {
-            Some((Some(v), k)) => ok &= change(c, ui, "remove MemBaton's folder from your user Path", "Remove MemBaton's folder from your user Path?", &format!("remove {d} from your user Path in Settings, Environment Variables"), &|| {
-                reg_write(ENV_KEY, "Path", &v, k).map(|()| broadcast_env())
-            }),
-            _ if c.home.test => ui.say(&format!("Test home: would remove {d} from your user Path.")),
-            _ => {}
+        match &path_now {
+            Some((v, k)) => {
+                ok &= uninstall_change(c, ui, "remove MemBaton's folder from your user Path", &format!("remove {} from your user Path in Settings, Environment Variables", d.display()), &|| reg_write(ENV_KEY, "Path", v, *k).map(|()| broadcast_env()));
+            }
+            None if c.home.test => ui.say(&format!("Test home: would remove {} from your user Path.", d.display())),
+            None => {}
         }
     }
-    if c.home.test || reg_read(ENV_KEY, PORT_VAR).is_ok_and(|v| v.is_some()) {
-        ok &= change(c, ui, &format!("delete the user variable {PORT_VAR}"), &format!("Delete the user variable {PORT_VAR}?"), &format!("reg delete HKCU\\Environment /v {PORT_VAR} /f"), &|| {
-            reg_delete(ENV_KEY, PORT_VAR).map(|()| broadcast_env())
-        });
+    if var {
+        ok &= uninstall_change(c, ui, &format!("delete the user variable {PORT_VAR}"), &format!("reg delete HKCU\\Environment /v {PORT_VAR} /f"), &|| reg_delete(ENV_KEY, PORT_VAR).map(|()| broadcast_env()));
     }
     match std::fs::remove_file(record_path(&c.home)) {
         Ok(()) => ui.say("Deleted the setup record."),
@@ -1249,27 +1555,16 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             ok = false;
         }
     }
-    for h in hosts(c, ui) {
+    for (h, m) in &hosts {
         let label = h.host.label();
-        let m = h.marketplace(ui, true);
         let name = m.as_deref().unwrap_or("<m>");
-        if m.is_some() && consent(c, ui, &format!("Uninstall the MemBaton plugin from {label}?")) {
-            ok &= h.step(ui, &h.host.remove(name));
-        } else {
-            ui.say(&format!("{label}: to remove the plugin: `{}`.", shown(h.host, &h.host.remove(name))));
-        }
-        ui.say(&format!("{label}: a MemBaton plugin left installed opens a MemBaton setup window at its next session start (up to 3 times). To remove the marketplace: `{} plugin marketplace remove {name}`.", h.host.cmd()));
-    }
-    if let Some(t) = codex_table(&c.codex_home) {
-        ui.say(&table_line(&t));
-    }
-    let bin = upgrade::helper_dir(&c.home);
-    for f in upgrade::helper_copies(&bin) {
-        if let Err(e) = std::fs::remove_file(&f) {
-            ui.say(&format!("Cannot delete {}: {e}", f.display()));
+        if m.is_none() || !h.step(ui, &h.host.remove(name)) {
+            ui.say(&format!("[fail] {label} plugin: not uninstalled; a MemBaton plugin left installed opens a MemBaton setup window at its next session start (up to 3 times). To remove it: `{}`.", shown(h.host, &h.host.remove(name))));
             ok = false;
         }
     }
+    upgrade::sweep(&c.home);
+    let mut held = Vec::new();
     if let Some(d) = &dir {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
             let path = e.path();
@@ -1278,19 +1573,71 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             }
             if running_installed && renamed.as_deref() == Some(path.as_path()) {
                 match delete_after_exit(std::process::id(), &path) {
-                    Ok(()) => ui.say(&format!("{} is deleted once this command ends.", path.display())),
+                    Ok(()) => ui.say(&format!("{} is deleted once this command ends, then its folder and {} if empty.", path.display(), d.parent().map(|p| p.display().to_string()).unwrap_or_default())),
                     Err(m) => ui.say(&format!("Please {m}.")),
                 }
             } else if let Err(err) = remove_soon(&path) {
-                ui.say(&format!("Cannot delete {}: {err}", path.display()));
-                ok = false;
+                if matches!(err.raw_os_error(), Some(5 | 32)) {
+                    held.push(path);
+                } else {
+                    ui.say(&format!("Cannot delete {}: {err}", path.display()));
+                    ok = false;
+                }
             }
         }
-        // never recursive: only an empty folder goes
+        // never recursive: only an empty folder goes, then its parent if that is empty too
         if std::fs::remove_dir(d).is_ok() {
             ui.say(&format!("Deleted {}.", d.display()));
+            if let Some(p) = d.parent()
+                && std::fs::remove_dir(p).is_ok()
+            {
+                ui.say(&format!("Deleted {}.", p.display()));
+            }
+        } else if !running_installed && d.exists() && std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some()) && !held.is_empty() {
+            held.push(d.clone());
         }
     }
-    ui.say(&format!("Kept {} (your memory). To delete it: `rmdir /s /q \"{}\"`", c.home.dir.display(), c.home.dir.display()));
-    ok
+    ui.say("Summary:");
+    ui.say(&format!("- {CLOSE_SESSIONS}"));
+    for p in &held {
+        ui.say(&format!("- In use by a running session's MCP relay: {}; delete it after your Claude Code and Codex sessions end.", p.display()));
+    }
+    for (h, m) in &hosts {
+        ui.say(&format!("- {}: to remove the marketplace: `{} plugin marketplace remove {}`.", h.host.label(), h.host.cmd(), m.as_deref().unwrap_or("<m>")));
+    }
+    ui.say("- If you added mcp__plugin_membaton_membaton__* to permissions.allow in Claude Code's settings, remove it; MemBaton does not edit them.");
+    if let Some(t) = codex_table(&c.codex_home) {
+        ui.say(&format!("- {}", table_line(&t)));
+    }
+    let home = c.home.dir.display();
+    let rm = format!("rmdir /s /q \"{home}\"");
+    if !c.purge {
+        ui.say(&format!("- Kept {home} (your memory). To delete it: `{rm}`"));
+        return ok;
+    }
+    // --purge (U56): its own question, which --yes and MEMBATON_YES do not answer
+    if !ui.console() {
+        ui.say(&format!("- --purge skipped: no console to answer its question. To delete {home} yourself: `{rm}`"));
+        return ok;
+    }
+    let q = format!("Delete {home} for good? Its memory database, token, .env keys and logs cannot be restored. [y/N] ");
+    if !ui.read(&q).is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes")) {
+        ui.say(&format!("- Kept {home}."));
+        return ok;
+    }
+    if !stopped || !matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Free)) {
+        ui.say(&format!("- Kept {home}: the daemon did not stop. Stop it with `membaton daemon stop`, then: `{rm}`"));
+        return false;
+    }
+    drop(lock);
+    match remove_tree(&c.home.dir) {
+        Ok(()) => {
+            ui.say(&format!("- Deleted {home}."));
+            ok
+        }
+        Err(e) => {
+            ui.say(&format!("- Could not delete all of {home}: {e}. To finish: `{rm}`"));
+            false
+        }
+    }
 }

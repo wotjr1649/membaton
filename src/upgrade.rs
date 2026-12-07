@@ -364,6 +364,20 @@ pub fn install_copy(home: &Home, src: &Path, l: &Limits) -> (String, Option<Stri
     (outcome.to_string(), cause)
 }
 
+/// `update`'s install of a verified download `dl` in the install folder (0003 spec section 7): the swap and the
+/// handoff to `target`, as the upgrader does. The caller holds `upgrade.lock`.
+pub fn install_download(home: &Home, dl: &Path, target: Version, l: &Limits) -> (String, Option<String>) {
+    let swapped = install_dir(home).and_then(|dir| swap(&dir, dl, l.retry).map(|s| (dir, s)));
+    let (outcome, cause, _) = match swapped {
+        Ok((dir, s)) => handoff(home, target, &dir.join(EXE), &s, l),
+        Err(e) => {
+            let _ = std::fs::remove_file(dl);
+            ("failed", Some(e), None)
+        }
+    };
+    (outcome.to_string(), cause)
+}
+
 fn download_copy(s: &Path, dest: &Path) -> Result<(), String> {
     std::fs::copy(s, dest).map(drop).map_err(|e| format!("cannot copy {}: {e}", s.display()))
 }

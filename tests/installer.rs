@@ -132,6 +132,10 @@ impl Lab {
         std::fs::read_to_string(self.dir.join("setup-runs")).unwrap_or_default().lines().map(String::from).collect()
     }
 
+    fn update_runs(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("update-runs")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
     fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&self.dir).map(|r| r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
         v.sort();
@@ -151,9 +155,9 @@ impl Lab {
 }
 
 const SKIPPED: &str = "The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.";
-/// Naming the exe by its full path in PowerShell form (spec 5).
-fn already(l: &Lab) -> String {
-    format!("MemBaton is already set up; run `& \"{}\" setup` to change it.", l.exe().display())
+/// The handover to `update` with the setup record (U55).
+fn handover(run: &Path) -> String {
+    format!("MemBaton is set up; running its update from {}.", run.display())
 }
 
 #[test]
@@ -179,18 +183,18 @@ fn the_installer_installs_runs_setup_without_the_record_and_keeps_a_same_or_newe
         assert_eq!(code, Some(0), "{what}: {out}");
         assert!(out.contains(&format!("Kept the installed MemBaton {VERSION} in")), "{what}: {out}");
         assert_eq!(l.setup_runs(), ["membaton.exe", "membaton.exe"], "{what}");
-        // with the record: nothing runs
+        // with the record and the same exe: the installed exe's update runs
         l.record();
         let (code, out) = l.run();
         assert_eq!(code, Some(0), "{what}: {out}");
-        assert!(out.contains(&already(&l)), "{what}: {out}");
-        assert_eq!(l.setup_runs().len(), 2, "{what}");
-        // no exe but the record: installed, setup not run
+        assert!(out.contains(&handover(&l.exe())), "{what}: {out}");
+        assert_eq!((l.setup_runs().len(), l.update_runs()), (2, vec!["membaton.exe".to_string()]), "{what}");
+        // no exe but the record: installed, then its update, no setup
         let l = Lab::new(&ps);
         l.record();
         let (code, out) = l.run();
-        assert_eq!((code, out.contains(&already(&l))), (Some(0), true), "{what}: {out}");
-        assert!(l.exe().is_file() && l.setup_runs().is_empty(), "{what}");
+        assert_eq!((code, out.contains(&handover(&l.exe()))), (Some(0), true), "{what}: {out}");
+        assert!(l.exe().is_file() && l.setup_runs().is_empty() && l.update_runs() == ["membaton.exe"], "{what}");
         // a newer exe: kept byte for byte, setup from it
         let l = Lab::new(&ps);
         l.install(&fake_exe("9.0.0", 0));
@@ -206,7 +210,7 @@ fn the_installer_installs_runs_setup_without_the_record_and_keeps_a_same_or_newe
 }
 
 #[test]
-fn over_an_older_exe_setup_runs_from_the_verified_download_with_or_without_the_record() {
+fn over_an_older_exe_setup_or_update_runs_from_the_verified_download() {
     for ps in shells() {
         for record in [false, true] {
             let what = format!("{} record {record}", ps.display());
@@ -217,11 +221,13 @@ fn over_an_older_exe_setup_runs_from_the_verified_download_with_or_without_the_r
             }
             let (code, out) = l.run();
             assert_eq!(code, Some(0), "{what}: {out}");
-            let runs = l.setup_runs();
-            assert!(runs.len() == 1 && runs[0].starts_with("membaton.") && runs[0].ends_with(".download"), "{what}: {runs:?} {out}");
-            // the fake setup swaps nothing; the real one replaces the exe (spec 7)
+            // without the record setup, with it update (U55): from the download
+            let (runs, other) = if record { (l.update_runs(), l.setup_runs()) } else { (l.setup_runs(), l.update_runs()) };
+            assert!(runs.len() == 1 && runs[0].starts_with("membaton.") && runs[0].ends_with(".download") && other.is_empty(), "{what}: {runs:?} {out}");
+            // the fake swaps nothing; the real one replaces the exe (spec 7)
             assert_eq!(std::fs::read(l.exe()).unwrap(), fake_exe("1.0.0", 0));
-            assert_eq!(l.names(), ["membaton.exe", "setup-runs"], "{what}: the download is deleted after setup");
+            let log = if record { "update-runs" } else { "setup-runs" };
+            assert_eq!(l.names(), ["membaton.exe", log], "{what}: the download is deleted afterwards");
         }
     }
 }

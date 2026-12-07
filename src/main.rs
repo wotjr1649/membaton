@@ -71,17 +71,20 @@ enum Cmd {
         #[arg(long)]
         no_autostart: bool,
     },
-    /// Update the host plugins after consent; MemBaton itself follows at the next session start
+    /// Update the host plugins and MemBaton itself: prints the plan, then asks once
     Update {
-        /// Consent without a question (also MEMBATON_YES=1)
+        /// Consent to the printed plan without a question (also MEMBATON_YES=1)
         #[arg(long)]
         yes: bool,
     },
-    /// Remove MemBaton's exe, plugins, PATH entry and autostart; keeps ~/.membaton (your memory)
+    /// Remove MemBaton's exe, plugins, PATH entry and autostart; keeps ~/.membaton (your memory) unless --purge
     Uninstall {
-        /// Consent without a question (also MEMBATON_YES=1)
+        /// Consent to the printed plan without a question (also MEMBATON_YES=1)
         #[arg(long)]
         yes: bool,
+        /// Also delete ~/.membaton after its own question, which --yes does not answer
+        #[arg(long)]
+        purge: bool,
     },
     /// Check the install, daemon, port, hosts and summarizer (read only); exit 1 on an error
     Doctor,
@@ -207,7 +210,7 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
-        Cmd::Setup { yes, no_path, no_autostart } => return with_ctx(Flags { yes, no_path, no_autostart }, |c| setup::setup(c, &mut setup::Console)),
+        Cmd::Setup { yes, no_path, no_autostart } => return with_ctx(Flags { yes, no_path, no_autostart, ..Flags::default() }, |c| setup::setup(c, &mut setup::Console)),
         Cmd::Doctor => {
             return with_ctx(Flags::default(), |c| {
                 let r = membaton::doctor::doctor(c, &|k| std::env::var(k).ok());
@@ -216,7 +219,7 @@ fn main() -> ExitCode {
             });
         }
         Cmd::Update { yes } => return with_ctx(Flags { yes, ..Flags::default() }, |c| setup::update(c, &mut setup::Console)),
-        Cmd::Uninstall { yes } => return with_ctx(Flags { yes, ..Flags::default() }, |c| setup::uninstall(c, &mut setup::Console)),
+        Cmd::Uninstall { yes, purge } => return with_ctx(Flags { yes, purge, ..Flags::default() }, |c| setup::uninstall(c, &mut setup::Console)),
         Cmd::Autostart { action } => {
             return with_ctx(Flags::default(), |c| match setup::autostart(c, matches!(action, AutostartCmd::Enable)) {
                 Ok(t) => {
@@ -256,6 +259,7 @@ struct Flags {
     yes: bool,
     no_path: bool,
     no_autostart: bool,
+    purge: bool,
 }
 
 /// setup, update, uninstall and autostart run with this terminal's PATH and Codex home; exit 1 on a failed step.
@@ -272,6 +276,8 @@ fn with_ctx(flags: Flags, f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
             yes: flags.yes || std::env::var("MEMBATON_YES").is_ok_and(|v| v == "1"),
             no_path: flags.no_path,
             no_autostart: flags.no_autostart,
+            purge: flags.purge,
+            download: None,
         })
     });
     match ctx {

@@ -2,8 +2,8 @@
 // after the marker #FAKECFG: {"version": "0.2.0", "mode": "ok", "migrate_ms": 0}. Modes: ok (answers /health
 // and stops on /admin/shutdown), stubborn (answers but never stops), silent (publishes the lock, never
 // answers), exit (ends at once with 1), schema (sets schema_version to 99, ends with 1), freed (takes the lock,
-// frees it without a port and ends with 4). `setup` appends its own file name to setup-runs beside it and ends
-// with "setup_exit" (default 0). Each start appends
+// frees it without a port and ends with 4). `setup` and `update` append its own file name to setup-runs or
+// update-runs beside it and end with "setup_exit" (default 0). Each start appends
 // "<pid> <version> <mode>" to <home>/fake-starts so the tests can end what is left.
 use membaton::{auth, daemon, hooklog, port, settings};
 use std::io::{Read, Write};
@@ -26,9 +26,9 @@ fn main() {
         println!("membaton {version}");
         return;
     }
-    if args.first().map(String::as_str) == Some("setup") {
+    if let Some(verb @ ("setup" | "update")) = args.first().map(String::as_str) {
         let exe = std::env::current_exe().unwrap();
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(exe.with_file_name("setup-runs")).unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(exe.with_file_name(format!("{verb}-runs"))).unwrap();
         writeln!(f, "{}", exe.file_name().unwrap().to_string_lossy()).unwrap();
         std::process::exit(c["setup_exit"].as_i64().unwrap_or(0) as i32);
     }

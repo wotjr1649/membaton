@@ -105,6 +105,8 @@ impl Lab {
             yes: false,
             no_path: false,
             no_autostart: false,
+            purge: false,
+            download: None,
         }
     }
 
@@ -639,7 +641,7 @@ fn setup_and_update_delete_the_helper_copies_and_their_empty_folder() {
             std::fs::write(lab.bin().join(n), b"x").unwrap();
         }
         let mut ui = Script::default();
-        assert!(if update { setup::update(&lab.ctx(), &mut ui) } else { setup::setup(&lab.ctx(), &mut ui) }, "{}", ui.text());
+        assert!(if update { setup::update(&lab.yes(), &mut ui) } else { setup::setup(&lab.ctx(), &mut ui) }, "{}", ui.text());
         assert!(!lab.bin().exists(), "update {update}: {}", ui.text());
     }
     // another file keeps the folder; a copy in use is skipped
@@ -653,69 +655,166 @@ fn setup_and_update_delete_the_helper_copies_and_their_empty_folder() {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().read(true).share_mode(1).open(&busy_copy).unwrap()
     };
-    assert!(setup::update(&lab.ctx(), &mut Script::default()));
+    assert!(setup::update(&lab.yes(), &mut Script::default()));
     drop(busy);
     assert!(busy_copy.exists() && lab.bin().join("notes.txt").exists());
-    // update sweeps only under upgrade.lock: held elsewhere, it skips the sweep
+    // update holds upgrade.lock throughout: held elsewhere, it refuses and sweeps nothing
     let lab = Lab::new();
     lab.installed_both();
     std::fs::create_dir_all(lab.bin()).unwrap();
     std::fs::write(lab.bin().join("mcp-headers-codex-43851.exe"), b"x").unwrap();
     let held = upgrade::hold_lock(&lab.h.home(), Duration::ZERO).unwrap().unwrap();
     let mut ui = Script::default();
-    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(!setup::update(&lab.yes(), &mut ui), "{}", ui.text());
     drop(held);
-    assert!(lab.bin().join("mcp-headers-codex-43851.exe").exists() && ui.has(&format!("Sweep skipped: {}.", setup::BUSY)), "{}", ui.text());
+    assert!(lab.bin().join("mcp-headers-codex-43851.exe").exists() && ui.has(setup::BUSY), "{}", ui.text());
 }
 
 // ---- update ----
 
+/// The plan question of update.
+const UPDATE_Q: &str = "Press Enter to update, c to choose steps, q to quit: ";
+
 #[test]
-fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
+fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
     let lab = Lab::new();
     lab.installed_both();
     let g = upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1, 2, 3], ..upgrade::Guard::default() };
     upgrade::write_guard(&lab.h.home(), &g).unwrap();
-    let mut ui = Script::console(&["y", "y", "y"]);
+    let mut ui = Script::console(&[""]);
     assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert_eq!(ui.asked.len(), 3, "both hosts and MEMBATON_PORT: {:?}", ui.asked);
-    assert!(ui.has("[skip] MEMBATON_PORT: test home: would delete the user variable MEMBATON_PORT"), "{}", ui.text());
-    assert!(ui.asked.iter().all(|q| q.ends_with("[y/N] ")), "{:?}", ui.asked);
-    assert_eq!(
-        lab.calls(),
-        [
-            "claude plugin marketplace list --json",
-            "claude plugin marketplace update wm",
-            "claude plugin update membaton@wm",
-            "codex plugin marketplace list --json",
-            "codex plugin marketplace upgrade wm",
-        ]
-    );
+    assert_eq!(ui.asked, [UPDATE_Q]);
+    for s in [
+        "  1. Claude Code plugin: optional: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start)",
+        "  2. Codex plugin: optional: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks again)",
+        &format!("  3. Exe: optional: keep MemBaton {}", daemon::VERSION),
+        "  4. MEMBATON_PORT: optional: delete the user variable",
+        "  5. Home files: write README.md and settings.example.json",
+    ] {
+        assert!(ui.has(s), "{s}: {}", ui.text());
+    }
+    let mut want: Vec<&str> = READS.to_vec();
+    want.extend(["claude plugin marketplace update wm", "claude plugin update membaton@wm", "codex plugin marketplace upgrade wm"]);
+    assert_eq!(lab.calls(), want);
     assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
-    assert!(ui.has("MemBaton itself updates at the next session start.") && !ui.has("[mcp_servers.membaton]"));
-    // a leftover Codex table is named, never edited
+    for s in ["[ok] Claude Code plugin: updated", "[ok] Codex plugin: updated", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "open /hooks and approve"] {
+        assert!(ui.has(s), "{s}: {}", ui.text());
+    }
+    assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());
+    assert!(!ui.has("Start new sessions") && !ui.has("[mcp_servers.membaton]"), "{}", ui.text());
+    // c deselects each optional step
+    let lab = Lab::new();
+    lab.installed_both();
+    let mut ui = Script::console(&["c", "n", "n", "n", "n"]);
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 5, "{:?}", ui.asked);
+    assert_eq!(lab.calls(), READS, "nothing run when deselected");
+    for s in ["[skip] Claude Code plugin: not accepted. To update it yourself: `claude plugin marketplace update wm`, then `claude plugin update membaton@wm`", "[skip] Codex plugin: not accepted", "[skip] exe: not accepted", "[skip] MEMBATON_PORT"] {
+        assert!(ui.has(s), "{s}: {}", ui.text());
+    }
+    // q, the end of input and no console without --yes: nothing changed, exit 1
+    for (console, answers, says) in [(true, &["q"][..], "membaton update cancelled; nothing was changed."), (true, &[][..], "membaton update cancelled; nothing was changed."), (false, &[][..], "No console to answer: nothing was changed.")] {
+        let lab = Lab::new();
+        lab.installed_both();
+        upgrade::write_guard(&lab.h.home(), &g).unwrap();
+        let before = lab.snapshot();
+        let mut ui = Script { console, ..Script::console(answers) };
+        assert!(!setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+        assert!(ui.has(says) && ui.has("  5. Home files:"), "{says}: {}", ui.text());
+        assert_eq!(lab.calls(), READS);
+        assert!(lab.snapshot() == before, "{says}: nothing changed");
+    }
+    // --yes: no question, with or without a console; a leftover Codex table is named, never edited
     let lab = Lab::new();
     lab.installed_both();
     let config = lab.codex_home.path().join("config.toml");
     let text = format!("{}\n[mcp_servers.membaton]\nurl = \"x\"\n", std::fs::read_to_string(&config).unwrap());
     std::fs::write(&config, &text).unwrap();
-    let mut ui = Script::default();
-    assert!(setup::update(&lab.ctx(), &mut ui));
-    assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", config.display())), "{}", ui.text());
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
-    let lab = Lab::new();
-    lab.installed_both();
-    let mut ui = Script::default();
-    assert!(setup::update(&lab.ctx(), &mut ui));
-    assert!(ui.has("Claude Code: skipped. To update it: `claude plugin marketplace update wm`, then `claude plugin update membaton@wm`"), "{}", ui.text());
-    assert!(lab.calls().iter().all(|c| c.contains("list --json")), "nothing run without consent: {:?}", lab.calls());
-    // --yes: no question, with or without a console
-    let lab = Lab::new();
-    lab.installed_both();
     let mut ui = Script::console(&[]);
     assert!(setup::update(&lab.yes(), &mut ui), "{}", ui.text());
-    assert!(ui.asked.is_empty() && ui.has("Yes (--yes or MEMBATON_YES=1)."), "{}", ui.text());
+    assert!(ui.asked.is_empty() && ui.has("--yes or MEMBATON_YES=1: proceeding with this plan."), "{}", ui.text());
     assert!(lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
+    assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", config.display())), "{}", ui.text());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+}
+
+/// A Codex plugin copy naming a release whose download is `bytes`.
+fn cached_release(lab: &Lab, version: &str, bytes: &[u8]) {
+    use sha2::Digest;
+    let d = lab.codex_home.path().join("plugins").join("cache").join("wm").join("membaton").join(version);
+    std::fs::create_dir_all(&d).unwrap();
+    let sha: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let url = format!("https://github.com/wotjr1649/membaton/releases/download/v{version}/membaton.exe");
+    std::fs::write(d.join("release.json"), json!({"version": version, "api": daemon::API, "url": url, "sha256": sha}).to_string()).unwrap();
+}
+
+fn downloads(lab: &Lab) -> Vec<String> {
+    std::fs::read_dir(lab.install()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".download")).collect()
+}
+
+#[test]
+fn update_installs_the_exe_from_a_newer_running_file_or_the_newest_checked_release() {
+    // the running file, newer than the installed exe
+    let lab = Lab::new();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    lab.installed_both();
+    std::fs::write(lab.install().join("membaton.exe"), fake_exe("0.0.1", "ok")).unwrap();
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.yes(), &mut ui), "{}", ui.text());
+    let live = lab.install().join("membaton.exe");
+    assert!(ui.has(&format!("  3. Exe: optional: install MemBaton {} from {EXE}", daemon::VERSION)), "{}", ui.text());
+    assert!(ui.has(&format!("[ok] exe: Installed MemBaton {} as {}; its daemon runs.", daemon::VERSION, live.display())), "{}", ui.text());
+    assert!(ui.at("[ok] Codex plugin") < ui.at("[ok] exe:") && ui.has("- Start new sessions"), "{}", ui.text());
+    assert!(std::fs::read(&live).unwrap() == std::fs::read(EXE).unwrap(), "the running file installed");
+    drop(g);
+    // the newest release.json among the plugin copies: downloaded (a local file here), checked, installed
+    let new = fake_exe("9.0.0", "ok");
+    let lab = Lab::new();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    lab.installed_both();
+    cached_release(&lab, "8.0.0", b"older");
+    cached_release(&lab, "9.0.0", &new);
+    let dl = lab.h.path().join("dl.bin");
+    std::fs::write(&dl, &new).unwrap();
+    std::fs::copy(example("fake_host"), lab.hosts.path().join("gh.exe")).unwrap();
+    let c = Ctx { download: Some(dl.clone()), ..lab.yes() };
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("  3. Exe: optional: download MemBaton 9.0.0 from https://github.com/wotjr1649/membaton/releases/download/v9.0.0/membaton.exe"), "{}", ui.text());
+    assert!(ui.has("The build attestation was verified with gh.") && ui.has("[ok] exe: Installed MemBaton 9.0.0"), "{}", ui.text());
+    assert!(lab.calls().iter().any(|c| c.starts_with("gh attestation verify ") && c.ends_with(" -R wotjr1649/membaton --signer-workflow wotjr1649/membaton/.github/workflows/release.yml --source-ref refs/heads/main")), "{:?}", lab.calls());
+    assert!(std::fs::read(lab.install().join("membaton.exe")).unwrap() == new, "the release installed");
+    assert!(downloads(&lab).is_empty());
+    drop(g);
+    // gh not signed in: skipped and said; a failing attestation or a hash mismatch stops the step and deletes the download
+    for (case, gh_fail, bytes) in [("skipped", Some("auth"), new.clone()), ("attestation", Some("attestation"), new.clone()), ("hash", None, fake_exe("9.0.0", "stubborn"))] {
+        let lab = Lab::new();
+        let g = Guard::new(lab.h.path());
+        g.mark();
+        lab.installed_both();
+        cached_release(&lab, "9.0.0", &new);
+        std::fs::write(&dl, &bytes).unwrap();
+        std::fs::copy(example("fake_host"), lab.hosts.path().join("gh.exe")).unwrap();
+        if let Some(f) = gh_fail {
+            std::fs::write(lab.hosts.path().join("gh-fail"), f).unwrap();
+        }
+        let c = Ctx { download: Some(dl.clone()), ..lab.yes() };
+        let live = lab.install().join("membaton.exe");
+        let mut ui = Script::default();
+        let ok = setup::update(&c, &mut ui);
+        assert!(downloads(&lab).is_empty(), "{case}: the download is deleted");
+        match case {
+            "skipped" => assert!(ok && ui.has("The build attestation check was skipped: gh is not installed or not signed in") && std::fs::read(&live).unwrap() == new, "{case}: {}", ui.text()),
+            _ => {
+                let cause = if case == "hash" { "the download does not match the SHA-256 in release.json" } else { "gh attestation verify failed" };
+                assert!(!ok && ui.has("[fail] exe: Could not install MemBaton 9.0.0") && ui.has(cause), "{case}: {}", ui.text());
+                assert!(std::fs::read(&live).unwrap() == fake_exe(daemon::VERSION, "ok"), "{case}: the installed exe is kept");
+            }
+        }
+        drop(g);
+    }
 }
 
 // ---- home files (spec 6a, U54) ----
@@ -823,15 +922,96 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     assert!(["README.md", "settings.example.json", ".env"].iter().all(|n| lab.h.path().join(n).is_file()), "uninstall keeps the home files");
     assert!(!setup::record_path(&lab.h.home()).exists() && ui.has("Deleted the setup record."), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()) && lab.calls().contains(&"codex plugin remove membaton@wm".to_string()), "{:?}", lab.calls());
-    for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "Delete the [mcp_servers.membaton] table from", "plugin marketplace remove wm", "opens a MemBaton setup window at its next session start (up to 3 times)", "rmdir /s /q"] {
+    for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "Delete the [mcp_servers.membaton] table from", "plugin marketplace remove wm", "rmdir /s /q", "- If you added mcp__plugin_membaton_membaton__* to permissions.allow in Claude Code's settings, remove it; MemBaton does not edit them."] {
         assert!(ui.has(s), "{s}: {}", ui.text());
     }
-    // an empty install folder goes
+    assert_eq!(ui.lines.iter().filter(|l| l.contains("Close running Claude Code and Codex sessions first")).count(), 2, "plan and summary: {}", ui.text());
+    assert!(ui.at("Close running") < ui.at("Renamed ") && ui.at("Renamed ") < ui.lines.iter().rposition(|l| l.contains("Close running")).unwrap());
+    // an empty install folder goes; its parent (here the test home) only if empty
     std::fs::remove_file(lab.install().join("keep.txt")).unwrap();
     std::fs::write(lab.install().join("membaton.exe"), b"x").unwrap();
     let mut ui = Script::default();
-    assert!(setup::uninstall(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert!(!lab.install().exists());
+    assert!(setup::uninstall(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(!lab.install().exists() && lab.h.path().is_dir());
+}
+
+/// The one question of uninstall.
+const UNINSTALL_Q: &str = "Press Enter to uninstall, q to quit: ";
+
+#[test]
+fn uninstall_asks_once_cancels_with_nothing_changed_and_goes_on_past_a_failing_plugin() {
+    for (console, answers, says) in [(true, &["q"][..], "membaton uninstall cancelled; nothing was changed."), (true, &[][..], "membaton uninstall cancelled; nothing was changed."), (false, &[][..], "No console to answer: nothing was changed.")] {
+        let lab = Lab::new();
+        lab.installed_both();
+        std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
+        std::fs::write(setup::record_path(&lab.h.home()), b"{}").unwrap();
+        let before = lab.snapshot();
+        let mut ui = Script { console, ..Script::console(answers) };
+        assert!(!setup::uninstall(&lab.ctx(), &mut ui), "{}", ui.text());
+        assert!(ui.has(says) && ui.has("  - Run `claude plugin uninstall membaton@wm`") && ui.has("  - Keep "), "{says}: {}", ui.text());
+        assert!(lab.calls().iter().all(|c| c.contains("list --json")), "{:?}", lab.calls());
+        assert!(lab.snapshot() == before, "{says}: nothing changed");
+    }
+    // Enter proceeds; Claude Code's uninstall fails: [fail], Codex's still runs, a held file is named
+    let lab = Lab::new();
+    lab.installed_both();
+    std::fs::write(lab.hosts.path().join("claude-fail"), "uninstall").unwrap();
+    let held = lab.install().join("membaton.2.download");
+    std::fs::write(&held, b"x").unwrap();
+    let busy = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(&held).unwrap()
+    };
+    let mut ui = Script::console(&[""]);
+    assert!(!setup::uninstall(&lab.ctx(), &mut ui), "{}", ui.text());
+    drop(busy);
+    assert_eq!(ui.asked, [UNINSTALL_Q]);
+    assert!(ui.has("[fail] Claude Code plugin: not uninstalled; a MemBaton plugin left installed opens a MemBaton setup window at its next session start (up to 3 times)."), "{}", ui.text());
+    assert!(lab.calls().contains(&"codex plugin remove membaton@wm".to_string()), "{:?}", lab.calls());
+    assert!(ui.has(&format!("- In use by a running session's MCP relay: {}; delete it after", held.display())), "{}", ui.text());
+    assert!(held.exists() && !lab.install().join("membaton.exe").exists());
+}
+
+#[test]
+fn purge_asks_its_own_question_needs_a_stopped_daemon_and_never_follows_a_junction() {
+    let purge = |lab: &Lab, yes: bool| Ctx { purge: true, yes, ..lab.ctx() };
+    let q = |lab: &Lab| format!("Delete {} for good? Its memory database, token, .env keys and logs cannot be restored. [y/N] ", lab.h.path().display());
+    // --yes answers the plan, not the purge: without a console it is skipped with the command printed
+    let lab = Lab::new();
+    let mut ui = Script::default();
+    assert!(setup::uninstall(&purge(&lab, true), &mut ui), "{}", ui.text());
+    assert!(lab.h.path().join("token").is_file() && ui.has("- --purge skipped: no console to answer its question.") && ui.has("rmdir /s /q"), "{}", ui.text());
+    // with a console: its own question; no keeps the home
+    let lab = Lab::new();
+    let mut ui = Script::console(&["", "n"]);
+    assert!(setup::uninstall(&purge(&lab, false), &mut ui), "{}", ui.text());
+    assert_eq!(ui.asked, [UNINSTALL_Q.to_string(), q(&lab)]);
+    assert!(lab.h.path().join("token").is_file() && ui.has(&format!("- Kept {}.", lab.h.path().display())), "{}", ui.text());
+    // yes deletes the tree; a junction inside is removed, its target kept
+    let lab = Lab::new();
+    let outside = TempDir::new("outside");
+    std::fs::write(outside.path().join("keep.txt"), b"x").unwrap();
+    let link = lab.h.path().join("link");
+    let st = std::process::Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(outside.path()).stdout(std::process::Stdio::null()).status().unwrap();
+    assert!(st.success() && link.join("keep.txt").is_file());
+    let mut ui = Script::console(&["y"]);
+    assert!(setup::uninstall(&purge(&lab, true), &mut ui), "{}", ui.text());
+    assert_eq!(ui.asked, [q(&lab)], "--yes does not answer the purge");
+    assert!(!lab.h.path().exists() && outside.path().join("keep.txt").is_file(), "{}", ui.text());
+    // a daemon that does not stop: the home is kept
+    let lab = Lab::new();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    std::fs::write(lab.install().join("membaton.exe"), fake_exe(daemon::VERSION, "stubborn")).unwrap();
+    membaton::ensure::spawn_child(&lab.install().join("membaton.exe"), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !matches!(lab.h.lock(), LockState::Running { .. }) {
+        assert!(Instant::now() < until, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut ui = Script::console(&["y"]);
+    assert!(!setup::uninstall(&purge(&lab, true), &mut ui), "{}", ui.text());
+    assert!(lab.h.path().join("token").is_file() && ui.has("the daemon did not stop. Stop it with"), "{}", ui.text());
 }
 
 #[test]

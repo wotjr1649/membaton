@@ -1,8 +1,8 @@
 # MemBaton installer (0003 spec section 3a), a release asset: irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex
 # Windows PowerShell or pwsh, in a normal (not elevated) console; the release build fills in the version and SHA-256 below.
-# It installs or keeps membaton.exe in %LOCALAPPDATA%\membaton\bin and runs `membaton setup` in this console unless the
-# setup record exists. It never sets MEMBATON_YES: setup's plan is the user's to accept. Through iex it takes no parameters and never calls exit (that would close the user's console):
-# $LASTEXITCODE is setup's exit code, 0 without setup, 1 on a failure before setup.
+# It installs or keeps membaton.exe in %LOCALAPPDATA%\membaton\bin and runs `membaton setup` in this console, or
+# `membaton update` when the setup record exists. It never sets MEMBATON_YES: setup's plan is the user's to accept. Through iex it takes no parameters and never calls exit (that would close the user's console):
+# $LASTEXITCODE is setup's or update's exit code, 1 on a failure before them.
 # Test-only, run as a file: -Source <file> replaces the download, -InstallDir replaces the install folder and its Known
 # Folder check, -Home replaces ~/.membaton for the setup record, -Elevated yes|no replaces the console's elevation.
 & {
@@ -75,9 +75,9 @@
         Write-Host 'The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.'
       }
       if ($hadExe) {
-        # an older (or unreadable) exe: setup runs from the download and its swap replaces the exe
+        # an older (or unreadable) exe: setup or update runs from the download and its swap replaces the exe
         $run = $tmp
-        Write-Host "Running setup from the verified MemBaton $version; it replaces the installed one."
+        Write-Host "Running $(if ($done) { 'update' } else { 'setup' }) from the verified MemBaton $version; it replaces the installed one."
       } else {
         try {
           [IO.File]::Move($tmp, $exe)  # never overwrites
@@ -90,19 +90,17 @@
         }
       }
     }
-    if ($done -and $run -eq $exe) {
-      Write-Host "MemBaton is already set up; run ``& ""$exe"" setup`` to change it."
-      $code = 0
-    } else {
-      if (-not (Test-Pe64 $run)) { throw "$run is not a 64-bit Windows program; delete it and run the installer again" }
-      # Process, not &: the download has no .exe extension, and Start-Process -Wait would also wait for the daemon setup starts
-      $psi = New-Object Diagnostics.ProcessStartInfo $run
-      $psi.Arguments = 'setup'
-      $psi.UseShellExecute = $false
-      $p = [Diagnostics.Process]::Start($psi)
-      $p.WaitForExit()
-      $code = $p.ExitCode
-    }
+    if (-not (Test-Pe64 $run)) { throw "$run is not a 64-bit Windows program; delete it and run the installer again" }
+    # with the setup record it hands over to update (U55): the download's over an older exe, else the installed exe's
+    $verb = if ($done) { 'update' } else { 'setup' }
+    if ($done) { Write-Host "MemBaton is set up; running its update from $run." }
+    # Process, not &: the download has no .exe extension, and Start-Process -Wait would also wait for the daemon it starts
+    $psi = New-Object Diagnostics.ProcessStartInfo $run
+    $psi.Arguments = $verb
+    $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    $code = $p.ExitCode
   } catch {
     Write-Host "MemBaton could not be installed: $($_.Exception.Message)"
   } finally {

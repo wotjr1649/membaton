@@ -83,6 +83,8 @@ impl Lab {
             yes: false,
             no_path: false,
             no_autostart: false,
+            purge: false,
+            download: None,
         }
     }
 
