@@ -266,6 +266,14 @@ fn the_record_readers_count_only_hook_records_holding_both_tags_in_one_string() 
     let model = json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": block}]}});
     assert!(!yes(Host::Claude, model), "the model's own text");
     assert!(!yes(Host::Claude, json!({"type": "attachment", "attachment": {"type": "hook_system_message", "hookEvent": "SessionStart", "content": [block]}})));
+    // a settings hook's plain-text output: `hook_success` with `content` a string (spec 1, revision 3)
+    let success = |content: Value| json!({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "UserPromptSubmit", "content": content, "stdout": "x"}});
+    assert!(yes(Host::Claude, success(json!(block))));
+    assert!(yes(Host::Claude, success(json!([block]))));
+    assert!(yes(Host::Claude, claude_rec("SessionStart", &block)), "content as a list still counts");
+    let json_answer = json!({"systemMessage": "n", "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": block}}).to_string();
+    assert!(!yes(Host::Claude, success(json!(json_answer))), "a JSON answer counts only through hook_additional_context");
+    assert!(!yes(Host::Claude, json!({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "Stop", "content": block}})), "another hook event");
     assert!(!yes(Host::Codex, claude_rec("SessionStart", &block)), "one host's shape never counts for the other");
     // Codex: a developer message whose content item has hook provenance at the same index
     assert!(yes(Host::Codex, codex_rec(&block)));

@@ -148,10 +148,17 @@ pub fn record_strings(host: Host, v: &Value) -> Vec<&str> {
     match host {
         Host::Claude => {
             let a = &v["attachment"];
-            if v["type"] != "attachment" || a["type"] != "hook_additional_context" || !matches!(a["hookEvent"].as_str(), Some("SessionStart" | "UserPromptSubmit")) {
+            let kind = a["type"].as_str();
+            if v["type"] != "attachment" || !matches!(kind, Some("hook_additional_context" | "hook_success")) || !matches!(a["hookEvent"].as_str(), Some("SessionStart" | "UserPromptSubmit")) {
                 return Vec::new();
             }
-            a["content"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+            let strings: Vec<&str> = match &a["content"] {
+                Value::String(s) => vec![s.as_str()],
+                c => c.as_array().into_iter().flatten().filter_map(Value::as_str).collect(),
+            };
+            // plain-text output only: a JSON answer counts through `hook_additional_context` alone (spec 1)
+            let json_object = |s: &&str| serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object());
+            strings.into_iter().filter(|s| kind == Some("hook_additional_context") || !json_object(s)).collect()
         }
         Host::Codex => {
             let p = &v["payload"];

@@ -35,11 +35,19 @@ OPEN_RE = re.compile(r"<membaton-data nonce=([0-9A-Za-z]+)>")
 
 def _claude_strings(rec):
     a = rec.get("attachment") if rec.get("type") == "attachment" else None
-    if not isinstance(a, dict) or a.get("type") != "hook_additional_context" or a.get("hookEvent") not in ("SessionStart", "UserPromptSubmit"):
+    if not isinstance(a, dict) or a.get("type") not in ("hook_additional_context", "hook_success") or a.get("hookEvent") not in ("SessionStart", "UserPromptSubmit"):
         return []
     c = a.get("content")
     items = [c] if isinstance(c, str) else c if isinstance(c, list) else []
-    return [(s, a["hookEvent"]) for s in items if isinstance(s, str)]
+    return [(s, a["hookEvent"]) for s in items if isinstance(s, str) and (a["type"] == "hook_additional_context" or not _json_object(s))]
+
+
+def _json_object(s):
+    """A hook's JSON answer: spec 1 counts it only through hook_additional_context."""
+    try:
+        return isinstance(json.loads(s), dict)
+    except ValueError:
+        return False
 
 
 def _codex_strings(rec):
@@ -320,6 +328,9 @@ class Gate:
                         time.sleep(0.5)
                     herdr("pane", "send-keys", pane, "enter")
                     answered.add("trust")
+                elif "codex-trust" not in answered and "Trust this folder?" in scr:
+                    herdr("pane", "send-keys", pane, "enter")  # Codex: "1. Trust and continue" is selected first
+                    answered.add("codex-trust")
                 elif "imports" not in answered and "external CLAUDE.md" in scr:
                     herdr("pane", "send-keys", pane, "enter")  # the default: no external imports
                     answered.add("imports")

@@ -1,6 +1,6 @@
 # 0004 Delivery guarantee: Spec
 
-- Status: revision 3 (the first gate runs: Claude records plain-text hook output as `hook_success`), for audit cycle 2 pass 2 (pass 1 REVISE: a JSON answer must not count through `hook_success`; applied). Revision 2 had audit PASS (cycle 1 pass 2).
+- Status: revision 3 (the first gate runs: Claude records plain-text hook output as `hook_success`); audit PASS (cycle 2 pass 2). Revision 2 had audit PASS (cycle 1 pass 2).
 - Relies on: [injection.md](../../specs/injection.md) (nonce, blocks, cursor and ack, host limits), [hosts.md](../../specs/hosts.md) (hook process, 1.5 s), [scope-session.md](../../specs/scope-session.md) (registration, host process), [summarizer-runs.md](../../specs/summarizer-runs.md) (Stop handling, stand-in Stop, ended host process), [storage.md](../../specs/storage.md) (schema, migrations, prune and its holds), [U48](../../specs/decisions.md).
 
 ## 1. The host record
