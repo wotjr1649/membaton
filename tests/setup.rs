@@ -268,6 +268,34 @@ fn a_first_setup_without_a_token_file_installs_the_exe_and_its_daemon_runs() {
 }
 
 #[test]
+fn setup_takes_the_port_and_token_before_the_exe_and_a_step_1_stop_installs_nothing() {
+    // the order: the port line comes before the install line
+    let lab = Lab::bare();
+    std::fs::remove_file(lab.h.path().join("token")).unwrap();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    let no_hosts = TempDir::new("no-hosts-order");
+    let mut c = lab.ctx();
+    c.path_var = Some(no_hosts.path().as_os_str().to_owned());
+    let mut ui = Script::default();
+    assert!(setup::setup(&c, &mut ui), "{}", ui.text());
+    let text = ui.text();
+    let (port_at, install_at) = (text.find(&format!("Port {}.", lab.h.port)).expect("port line"), text.find("Installed MemBaton").expect("install line"));
+    assert!(port_at < install_at, "{text}");
+    let LockState::Running { port, .. } = lab.h.lock() else { panic!("{:?}", lab.h.lock()) };
+    assert_eq!(port, lab.h.port, "the handoff's daemon runs on the stored port");
+    drop(g);
+    // a step-1 stop (a daemon on another port) leaves no exe installed
+    let lab = Lab::bare();
+    let lock = daemon::acquire(lab.h.path()).unwrap().unwrap();
+    lock.publish(std::process::id(), free_port()).unwrap();
+    let mut ui = Script::default();
+    assert!(!setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(!lab.install().join("membaton.exe").exists(), "{}", ui.text());
+    drop(lock);
+}
+
+#[test]
 fn an_absent_registry_value_reads_as_none_not_as_an_error() {
     assert_eq!(setup::reg_read("Environment", "MEMBATON_SURELY_ABSENT_VALUE"), Ok(None));
     assert_eq!(setup::reg_read(r"Software\MemBaton-surely-absent-key", "x"), Ok(None));

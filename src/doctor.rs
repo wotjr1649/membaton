@@ -57,7 +57,7 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
         }
         Err(e) => r.error("port", e),
     }
-    proxy_items(env, &mut r);
+    proxy_items(c, env, &mut r);
     for e in &loaded.errors {
         r.error("settings", format!("{e}; prune stops until it is fixed"));
     }
@@ -319,55 +319,102 @@ fn port_var(c: &Ctx, p: u16, env: &dyn Fn(&str) -> Option<String>, r: &mut Repor
     }
 }
 
-fn proxy_items(env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
+fn proxy_items(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
     let vars: Vec<(String, String)> = upgrade::PROXY_VARS.iter().filter_map(|k| env(k).map(|v| (k.to_string(), v))).collect();
     for (host, name) in [(Host::Claude, "Claude Code"), (Host::Codex, "Codex")] {
         if proxy::uncovered_in(host, vars.clone()) {
             r.warn("proxy", format!("this terminal's proxy variables are not covered for {name}: add 127.0.0.1 to NO_PROXY, or MemBaton's tools are off in sessions started from it"));
         }
     }
-    let system = system_proxy();
-    if system.is_empty() {
-        r.ok("system proxy", "none");
-    } else {
-        r.warn("system proxy", format!("Windows uses {}: if it applies to 127.0.0.1, the hosts may send MemBaton's credential and tool results through it", system.join(", ")));
+    let respect = std::fs::read_to_string(c.codex_home.join("config.toml")).is_ok_and(|t| respects_system_proxy(&t));
+    system_proxy_items(&system_proxy(), respect, r);
+}
+
+/// What Windows' proxy settings hold, as read (spec section 9).
+#[derive(Debug, Default, Clone)]
+pub struct SystemProxy {
+    /// The current user's proxy server and its bypass list.
+    pub server: Option<String>,
+    pub bypass: Option<String>,
+    pub script: bool,
+    pub detect: bool,
+    /// WinHTTP's default proxy (`netsh winhttp set proxy`).
+    pub winhttp: bool,
+}
+
+/// The system-proxy lines: a warning only for what a host may use for MemBaton's requests. Only a bypass entry
+/// equal to `127.0.0.1` counts (an HTTP-client matcher bug applied no wildcard or `<local>` to an IP address).
+pub fn system_proxy_items(p: &SystemProxy, respect: bool, r: &mut Report) {
+    let item = "system proxy";
+    if p.server.is_some() {
+        let bypassed = p.bypass.as_deref().is_some_and(|b| b.split(|c: char| c == ';' || c.is_whitespace()).any(|e| e.trim() == "127.0.0.1"));
+        if bypassed {
+            r.ok(item, "a proxy server is set; its bypass list names 127.0.0.1");
+        } else {
+            r.warn(item, "a proxy server is set and its bypass list does not name 127.0.0.1 (<local> and patterns do not count): Codex may send MemBaton's credential and tool results through it when no proxy variable is set; add 127.0.0.1 to the bypass list");
+        }
+    }
+    for (set, what) in [(p.script, "a configuration script"), (p.detect, "automatic proxy detection")] {
+        if set && respect {
+            r.warn(item, format!("{what} is set and Codex's features.respect_system_proxy is true: Codex then chooses a proxy for MemBaton's requests from it, and NO_PROXY does not help"));
+        } else if set {
+            r.ok(item, format!("{what} is set; no host uses it for MemBaton's requests while Codex's features.respect_system_proxy is off"));
+        }
+    }
+    if p.winhttp {
+        r.ok(item, "a WinHTTP default proxy is set; no host uses it for MemBaton's requests");
+    }
+    if p.server.is_none() && !p.script && !p.detect && !p.winhttp {
+        r.ok(item, "none");
     }
 }
 
-/// The current user's proxy settings (a proxy server, a configuration script, automatic detection) and WinHTTP's
-/// default proxy (`netsh winhttp set proxy`), read with WinHTTP's documented calls.
-fn system_proxy() -> Vec<&'static str> {
+/// The current user's proxy settings and WinHTTP's default proxy, read with WinHTTP's documented calls.
+fn system_proxy() -> SystemProxy {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::Networking::WinHttp::{WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO, WinHttpGetDefaultProxyConfiguration, WinHttpGetIEProxyConfigForCurrentUser};
-    let mut found = Vec::new();
+    let text = |p: windows_sys::core::PWSTR| {
+        // SAFETY: a non-null string WinHTTP returned, NUL-terminated
+        (!p.is_null()).then(|| unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..).take_while(|&k| *p.add(k) != 0).count())) })
+    };
+    let mut out = SystemProxy::default();
     // SAFETY: each call fills the struct passed; every string it returns is freed once with GlobalFree.
     unsafe {
         let mut ie = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
         if WinHttpGetIEProxyConfigForCurrentUser(&mut ie) != 0 {
-            if !ie.lpszProxy.is_null() {
-                found.push("a proxy server");
-            }
-            if !ie.lpszAutoConfigUrl.is_null() {
-                found.push("a configuration script");
-            }
-            if ie.fAutoDetect != 0 {
-                found.push("automatic proxy detection");
-            }
+            out.server = text(ie.lpszProxy).filter(|s| !s.is_empty());
+            out.bypass = text(ie.lpszProxyBypass);
+            out.script = !ie.lpszAutoConfigUrl.is_null();
+            out.detect = ie.fAutoDetect != 0;
             for p in [ie.lpszAutoConfigUrl, ie.lpszProxy, ie.lpszProxyBypass].into_iter().filter(|p| !p.is_null()) {
                 GlobalFree(p.cast());
             }
         }
         let mut info = WINHTTP_PROXY_INFO::default();
         if WinHttpGetDefaultProxyConfiguration(&mut info) != 0 {
-            if info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
-                found.push("a WinHTTP proxy");
-            }
+            out.winhttp = info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY;
             for p in [info.lpszProxy, info.lpszProxyBypass].into_iter().filter(|p| !p.is_null()) {
                 GlobalFree(p.cast());
             }
         }
     }
-    found
+    out
+}
+
+/// `features.respect_system_proxy = true` in Codex's `config.toml` (a `[features]` table or the dotted key).
+pub fn respects_system_proxy(text: &str) -> bool {
+    let mut section = String::new();
+    for line in text.lines().map(|l| strip_comment(l).trim()) {
+        if line.starts_with('[') {
+            section = line.trim_matches(['[', ']']).trim().to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if (section == "features" && k.trim() == "respect_system_proxy") || (section.is_empty() && k.trim() == "features.respect_system_proxy") {
+            return v.trim() == "true";
+        }
+    }
+    false
 }
 
 // ---- the hosts ----

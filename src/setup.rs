@@ -473,16 +473,12 @@ fn begin(c: &Ctx, ui: &mut dyn Ui, name: &str) -> Option<std::fs::File> {
 pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let Some(_lock) = begin(c, ui, "setup") else { return false };
     upgrade::reset_guard(&c.home);
-    // the handoff of the exe step starts a daemon, which needs the token
-    if let Err(e) = ensure::ensure_token(&c.home.dir) {
-        ui.say(&format!("Cannot create the token: {e}"));
-        return false;
-    }
-    let mut ok = exe_step(c, ui);
+    // step 1 (spec 5): the port and the token first, so the exe's handoff starts its daemon on the stored port
     let Some(port) = port_step(c, ui) else {
         upgrade::sweep(&c.home);
         return false;
     };
+    let mut ok = exe_step(c, ui);
     ok &= helper_step(c, ui, port);
     ok &= path_step(c, ui);
     for h in hosts(c, ui) {

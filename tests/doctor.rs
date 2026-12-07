@@ -302,8 +302,7 @@ fn the_system_proxy_line_is_one_of_ok_or_warn() {
     let lab = Lab::good();
     let r = lab.run();
     let l: Vec<&String> = r.lines.iter().filter(|l| l.contains(" system proxy: ")).collect();
-    assert_eq!(l.len(), 1, "{}", r.text());
-    assert!(l[0] == "[ok] system proxy: none" || l[0].starts_with("[warn] system proxy: Windows uses "), "{}", l[0]);
+    assert!(!l.is_empty() && l.iter().all(|l| l.starts_with("[ok] system proxy: ") || l.starts_with("[warn] system proxy: ")), "{}", r.text());
 }
 
 #[test]
@@ -345,4 +344,31 @@ fn the_hook_log_is_bounded_and_doctor_reads_its_end() {
     assert_eq!(std::fs::metadata(logs.join("hook.log.1")).unwrap().len(), membaton::hooklog::MAX_BYTES + 10);
     let r = lab.run();
     assert!(has(&r, "[warn] MCP 401:", "the token file is missing"), "{}", r.text());
+}
+
+#[test]
+fn the_system_proxy_warns_only_for_what_a_host_may_use() {
+    use doctor::SystemProxy;
+    let lines = |p: SystemProxy, respect: bool| {
+        let mut r = Report::default();
+        doctor::system_proxy_items(&p, respect, &mut r);
+        r.lines
+    };
+    let server = |bypass: Option<&str>| SystemProxy { server: Some("proxy.example:8080".into()), bypass: bypass.map(String::from), ..Default::default() };
+    assert_eq!(lines(SystemProxy::default(), true), ["[ok] system proxy: none"]);
+    assert!(lines(server(None), false)[0].starts_with("[warn] system proxy: a proxy server is set and its bypass list does not name 127.0.0.1"));
+    for b in ["*.local;127.0.0.1", "intranet 127.0.0.1", " 127.0.0.1 "] {
+        assert_eq!(lines(server(Some(b)), false), ["[ok] system proxy: a proxy server is set; its bypass list names 127.0.0.1"], "{b}");
+    }
+    for b in ["<local>", "127.*", "*", "127.0.0.10"] {
+        assert!(lines(server(Some(b)), false)[0].starts_with("[warn]"), "{b} does not count");
+    }
+    let script = SystemProxy { script: true, detect: true, ..Default::default() };
+    assert!(lines(script.clone(), false).iter().all(|l| l.starts_with("[ok] system proxy: ")), "{:?}", lines(script.clone(), false));
+    let on = lines(script, true);
+    assert!(on.len() == 2 && on.iter().all(|l| l.starts_with("[warn] system proxy: ") && l.contains("respect_system_proxy is true")), "{on:?}");
+    assert_eq!(lines(SystemProxy { winhttp: true, ..Default::default() }, true), ["[ok] system proxy: a WinHTTP default proxy is set; no host uses it for MemBaton's requests"]);
+    assert!(doctor::respects_system_proxy("[features]\nrespect_system_proxy = true # on\n"));
+    assert!(doctor::respects_system_proxy("features.respect_system_proxy = true\n[mcp_servers.x]\n"));
+    assert!(!doctor::respects_system_proxy("[other]\nrespect_system_proxy = true\n"));
 }
