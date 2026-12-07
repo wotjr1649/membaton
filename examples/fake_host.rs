@@ -2,7 +2,8 @@
 // folder as claude.exe or codex.exe. It appends "<stem> <args>" to calls.txt there and keeps its plugin state in
 // <stem>-state.json: {"marketplace": bool, "installed": bool, "version": "0.174.0", "stale": bool, "stays_stale": bool}
 // (stale: the listed marketplace lacks the plugin, so install says "not found" until a refresh clears it, unless stays_stale). A file <stem>-fail whose text
-// is part of the joined arguments makes that call fail with exit code 1; a file <stem>-hang likewise makes it hang 10 minutes.
+// is part of the joined arguments makes that call fail with exit code 1; a file <stem>-hang likewise makes it hang 10 minutes,
+// after starting a child (itself with --hang-child) that also sleeps 10 minutes and writes its pid to <stem>-child.pid.
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -11,12 +12,18 @@ fn main() {
     let dir = exe.parent().unwrap().to_path_buf();
     let stem = exe.file_stem().unwrap().to_string_lossy().to_lowercase();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--hang-child") {
+        std::fs::write(dir.join(format!("{stem}-child.pid")), std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        return;
+    }
     let joined = args.join(" ");
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls.txt")).unwrap();
     writeln!(f, "{stem} {joined}").unwrap();
     if let Ok(hang) = std::fs::read_to_string(dir.join(format!("{stem}-hang")))
         && joined.contains(hang.trim())
     {
+        let _ = std::process::Command::new(&exe).arg("--hang-child").spawn();
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
     if let Ok(fail) = std::fs::read_to_string(dir.join(format!("{stem}-fail")))

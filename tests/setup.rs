@@ -1139,6 +1139,13 @@ fn uninstall_plans_a_host_whose_list_fails_and_stops_a_hung_host_command() {
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     assert!(ui.has("did not end within 2 s and was stopped") && ui.has("[fail] Codex plugin: not uninstalled"), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()));
+    // the command's own child is stopped with it
+    let pid: i64 = std::fs::read_to_string(lab.hosts.path().join("codex-child.pid")).expect("the hung command started its child").trim().parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    while membaton::proc::creation_time(pid).is_some() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(membaton::proc::creation_time(pid).is_none(), "child {pid} still runs");
 }
 
 #[test]

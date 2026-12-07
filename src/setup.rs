@@ -350,6 +350,7 @@ fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
         Ok(c) => c,
         Err(e) => return Run { ok: false, out: String::new(), err: e.to_string() },
     };
+    let job = Job::new(&child);
     // both pipes read meanwhile: a full pipe would stall the command
     fn drain(p: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
@@ -367,11 +368,50 @@ fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
             Ok(Some(st)) => return Run { ok: st.success(), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default().trim().to_string() },
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             _ => {
+                // the whole tree: a host or gh command's own children would otherwise keep running
+                job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
                 // not joined: a process the command started may still hold the pipes
                 return Run { ok: false, out: String::new(), err: format!("it did not end within {} s and was stopped", limit.as_secs()) };
             }
+        }
+    }
+}
+
+/// A job holding a started command and every process it starts, so the time limit can stop them all.
+/// shortcut: assigned just after the spawn, so a process the command starts within those microseconds escapes; a
+/// suspended start would close that gap if it ever matters.
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+impl Job {
+    fn new(child: &std::process::Child) -> Job {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        // SAFETY: a new unnamed job and the child's own process handle; a failure leaves a null job, which terminate skips
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() && AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(job);
+                return Job(std::ptr::null_mut());
+            }
+            Job(job)
+        }
+    }
+
+    fn terminate(&self) {
+        if !self.0.is_null() {
+            // SAFETY: the job handle this value owns
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: closed once; without kill-on-close, closing leaves the processes running
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
         }
     }
 }
