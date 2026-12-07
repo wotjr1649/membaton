@@ -8,7 +8,7 @@ use crate::client::{self, Probe};
 use crate::daemon::{self, Home, LockState};
 use crate::release::{Release, Version};
 use crate::upgrade::{self, Limits};
-use crate::{auth, ensure, homefiles, port, settings};
+use crate::{auth, ensure, homefiles, hooklog, port, settings};
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::process::CommandExt;
@@ -343,7 +343,7 @@ struct Run {
 }
 
 /// A host or `gh` command, stopped after `limit` (spec 5: 5 minutes), which counts as a failure.
-fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
+fn run(home: &Path, exe: &Path, args: &[String], limit: Duration) -> Run {
     use std::io::Read;
     let spawned = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn();
     let mut child = match spawned {
@@ -369,7 +369,10 @@ fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 // the whole tree: a host or gh command's own children would otherwise keep running
-                job.terminate();
+                match &job {
+                    Ok(j) => j.terminate(),
+                    Err(e) => hooklog::append(home, "membaton", "host-command", &format!("{}: {e}; only the command itself was stopped at its limit", exe.display())),
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 // not joined: a process the command started may still hold the pipes
@@ -385,34 +388,34 @@ fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
 struct Job(windows_sys::Win32::Foundation::HANDLE);
 
 impl Job {
-    fn new(child: &std::process::Child) -> Job {
+    fn new(child: &std::process::Child) -> Result<Job, String> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-        // SAFETY: a new unnamed job and the child's own process handle; a failure leaves a null job, which terminate skips
+        // SAFETY: a new unnamed job and the child's own process handle; the job handle is closed on failure
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if !job.is_null() && AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
-                windows_sys::Win32::Foundation::CloseHandle(job);
-                return Job(std::ptr::null_mut());
+            if job.is_null() {
+                return Err(format!("cannot create a job: {}", std::io::Error::last_os_error()));
             }
-            Job(job)
+            if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                let e = std::io::Error::last_os_error();
+                windows_sys::Win32::Foundation::CloseHandle(job);
+                return Err(format!("cannot place it in a job: {e}"));
+            }
+            Ok(Job(job))
         }
     }
 
     fn terminate(&self) {
-        if !self.0.is_null() {
-            // SAFETY: the job handle this value owns
-            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
-        }
+        // SAFETY: the job handle this value owns
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: closed once; without kill-on-close, closing leaves the processes running
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
-        }
+        // SAFETY: closed once; without kill-on-close, closing leaves the processes running
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
 }
 
@@ -427,6 +430,8 @@ struct HostCtx<'a> {
     host: Host,
     exe: PathBuf,
     codex_home: &'a Path,
+    /// The MemBaton home, for `hook.log`.
+    home: &'a Path,
     limit: Duration,
 }
 
@@ -434,13 +439,13 @@ impl HostCtx<'_> {
     /// Runs a host command, announced first (spec 5).
     fn run(&self, ui: &mut dyn Ui, args: &[String]) -> Run {
         ui.say(&format!("Running `{}` (this can take a minute)", shown(self.host, args)));
-        run(&self.exe, args, self.limit)
+        run(self.home, &self.exe, args, self.limit)
     }
 
     /// A host command's JSON; `loud` announces it first (the read-only ones are announced together, spec 5).
     fn json(&self, ui: &mut dyn Ui, loud: bool, args: &[&str]) -> Result<Value, String> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let r = if loud { self.run(ui, &args) } else { run(&self.exe, &args, self.limit) };
+        let r = if loud { self.run(ui, &args) } else { run(self.home, &self.exe, &args, self.limit) };
         if !r.ok {
             return Err(format!("`{}` failed: {}", shown(self.host, &args), r.err));
         }
@@ -715,7 +720,7 @@ enum HostPlan {
 /// A host's plugin state from its read-only commands (`--version`, `plugin list`, `plugin marketplace list`).
 fn read_host<'a>(c: &'a Ctx, ui: &mut dyn Ui, host: Host) -> (Option<HostCtx<'a>>, HostPlan) {
     let Some(exe) = find_host(host, c.path_var.as_deref()) else { return (None, HostPlan::Missing) };
-    let h = HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout };
+    let h = HostCtx { host, exe, codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout };
     let plan = match h.json(ui, false, &["plugin", "list", "--json"]) {
         Err(e) => HostPlan::Unreadable(e),
         Ok(v) if plugin_listed(&v) => HostPlan::Installed,
@@ -960,7 +965,8 @@ fn apply_port(c: &Ctx, o: &mut dyn Ui, plan: &PortPlan, var_accepted: bool) -> b
 /// Whether the user variable `MEMBATON_PORT` exists; with a test home it counts as present, so its step is printed.
 fn port_var_present(c: &Ctx) -> Result<bool, String> {
     if c.home.test {
-        return Ok(true);
+        // settings.md: a test home counts the variable as present unless its test-no-port-var file exists
+        return Ok(!c.home.dir.join("test-no-port-var").exists());
     }
     reg_read(ENV_KEY, PORT_VAR)
         .map(|v| v.is_some())
@@ -1160,12 +1166,12 @@ const REPO: &str = "wotjr1649/membaton";
 /// `gh attestation verify` as the installer runs it, when `gh auth status` succeeds; else said skipped.
 fn attest(c: &Ctx, ui: &mut dyn Ui, file: &Path) -> Result<(), String> {
     let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(gh, &s(&["auth", "status"]), c.command_timeout).ok) else {
+    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(&c.home.dir, gh, &s(&["auth", "status"]), c.command_timeout).ok) else {
         ui.say("The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.");
         return Ok(());
     };
     let workflow = format!("{REPO}/.github/workflows/release.yml");
-    let r = run(&gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]), c.command_timeout);
+    let r = run(&c.home.dir, &gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]), c.command_timeout);
     if !r.ok {
         return Err(format!("gh attestation verify failed: {}", r.err));
     }
@@ -1248,14 +1254,14 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let dir = upgrade::install_dir(&c.home).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let entry = if c.home.test { dir.clone() } else { PATH_ENTRY.to_string() };
     let mut o = Out { ui, home: &c.home, on_path: matches!(read_path(c, &dir, &entry), PathPlan::Done), marks: Vec::new() };
-    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout })).collect();
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout })).collect();
     if !found.is_empty() {
         let cmds: Vec<String> = found.iter().flat_map(|h| [format!("`{} plugin list --json`", h.host.cmd()), format!("`{} plugin marketplace list --json`", h.host.cmd())]).collect();
         o.say(&format!("Checking {} (read only: {}); this can take a minute.", found.iter().map(|h| h.host.label()).collect::<Vec<_>>().join(" and "), cmds.join(", ")));
     }
     let mut hosts: Vec<(Host, Option<HostCtx>, UpdatePlan)> = Vec::new();
     for host in [Host::Claude, Host::Codex] {
-        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home, limit: c.command_timeout });
+        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout });
         let plan = match &h {
             None => UpdatePlan::Missing,
             Some(h) => match h.json(&mut o, false, &["plugin", "list", "--json"]) {
@@ -1532,7 +1538,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let running_installed = upgrade::same_file(&c.exe, &live);
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
     // the state, read only
-    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout })).collect();
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout })).collect();
     let mut hosts: Vec<(HostCtx, Option<String>)> = Vec::new();
     for h in found {
         // an unreadable list counts as listed: its uninstall is planned, and a failure is [fail]

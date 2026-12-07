@@ -705,6 +705,15 @@ fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
     }
     assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());
     assert!(!ui.has("Start new sessions") && !ui.has("[mcp_servers.membaton]"), "{}", ui.text());
+    // MEMBATON_PORT absent: no deletion step and no gap in the numbers
+    let lab = Lab::new();
+    lab.installed_both();
+    std::fs::write(lab.h.path().join("test-no-port-var"), "").unwrap();
+    let mut ui = Script::console(&[""]);
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    let nums: Vec<&str> = ui.lines.iter().filter_map(|l| l.strip_prefix("  ")?.split_once(". ").map(|(n, _)| n)).collect();
+    assert_eq!(nums, ["1", "2", "3", "4"], "{}", ui.text());
+    assert!(ui.has("  4. Home files:") && !ui.has("MEMBATON_PORT: optional"), "{}", ui.text());
     // c deselects each optional step; nothing done: no next steps
     let lab = Lab::new();
     lab.installed_both();
@@ -1140,12 +1149,16 @@ fn uninstall_plans_a_host_whose_list_fails_and_stops_a_hung_host_command() {
     assert!(ui.has("did not end within 2 s and was stopped") && ui.has("[fail] Codex plugin: not uninstalled"), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()));
     // the command's own child is stopped with it
-    let pid: i64 = std::fs::read_to_string(lab.hosts.path().join("codex-child.pid")).expect("the hung command started its child").trim().parse().unwrap();
+    let rec = std::fs::read_to_string(lab.hosts.path().join("codex-child.pid")).expect("the hung command started its child");
+    let (pid, ctime) = rec.trim().split_once(' ').map(|(p, t)| (p.parse::<i64>().unwrap(), t.parse::<i64>().unwrap())).unwrap();
+    assert!(ctime != 0, "{rec}");
+    // the same process, not a later one reusing the pid
+    let alive = || membaton::proc::creation_time(pid) == Some(ctime);
     let until = Instant::now() + Duration::from_secs(3);
-    while membaton::proc::creation_time(pid).is_some() && Instant::now() < until {
+    while alive() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(membaton::proc::creation_time(pid).is_none(), "child {pid} still runs");
+    assert!(!alive(), "child {pid} still runs");
 }
 
 #[test]

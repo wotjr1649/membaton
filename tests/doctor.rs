@@ -279,7 +279,8 @@ fn the_registry_values_are_judged_without_a_registry() {
     assert!(line(&|r| doctor::path_item(Some(r"C:\Windows"), &dir, r)).1.starts_with("[warn] Path:"));
     assert!(line(&|r| doctor::path_item(None, &dir, r)).1.starts_with("[warn] Path:"));
     // autostart: off, on, another value
-    assert!(line(&|r| doctor::autostart_item(None, &live, r)).1.starts_with("[ok] autostart: off"));
+    let off = line(&|r| doctor::autostart_item(None, &live, r)).1;
+    assert!(off.starts_with("[ok] autostart: off: the daemon starts with the first session's hook") && !off.contains("without tools"), "{off}");
     let on = setup::run_value(&live);
     assert!(line(&|r| doctor::autostart_item(Some(&on), &live, r)).1.starts_with("[ok] autostart: on"));
     assert!(line(&|r| doctor::autostart_item(Some(r"C:\old\membaton.exe daemon run"), &live, r)).1.starts_with("[warn] autostart:"));

@@ -149,7 +149,7 @@ pub fn path_item(value: Option<&str>, dir: &Path, r: &mut Report) {
 pub fn autostart_item(value: Option<&str>, live: &Path, r: &mut Report) {
     let want = setup::run_value(live);
     match value {
-        None => r.ok("autostart", "off; a daemon start of over about 4 seconds leaves a session's first turn without tools (`membaton autostart enable`)"),
+        None => r.ok("autostart", "off: the daemon starts with the first session's hook; a first tool call may wait for it (`membaton autostart enable`)"),
         Some(v) if v == want => r.ok("autostart", format!("on: {v}")),
         Some(v) => r.warn("autostart", format!("HKCU Run MemBaton is {v:?}, not {want:?}; run `membaton autostart enable`")),
     }

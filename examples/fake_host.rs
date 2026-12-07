@@ -3,7 +3,7 @@
 // <stem>-state.json: {"marketplace": bool, "installed": bool, "version": "0.174.0", "stale": bool, "stays_stale": bool}
 // (stale: the listed marketplace lacks the plugin, so install says "not found" until a refresh clears it, unless stays_stale). A file <stem>-fail whose text
 // is part of the joined arguments makes that call fail with exit code 1; a file <stem>-hang likewise makes it hang 10 minutes,
-// after starting a child (itself with --hang-child) that also sleeps 10 minutes and writes its pid to <stem>-child.pid.
+// after starting a child (itself with --hang-child) that also sleeps 10 minutes and writes "<pid> <creation time>" to <stem>-child.pid.
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -13,7 +13,9 @@ fn main() {
     let stem = exe.file_stem().unwrap().to_string_lossy().to_lowercase();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--hang-child") {
-        std::fs::write(dir.join(format!("{stem}-child.pid")), std::process::id().to_string()).unwrap();
+        let pid = i64::from(std::process::id());
+        let ctime = membaton::proc::creation_time(pid).unwrap_or_default();
+        std::fs::write(dir.join(format!("{stem}-child.pid")), format!("{pid} {ctime}")).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(600));
         return;
     }

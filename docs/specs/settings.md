@@ -13,6 +13,7 @@ The contract for `~/.membaton/settings.json`: its format, validation, environmen
     - If the settings in that folder have no `daemon.port`, the daemon and `ensure` refuse to start and the MCP relay answers -32004. Otherwise they would use the default port 43851, which the real daemon holds.
   - `MEMBATON_TEST_NO_REDACT=1`: turns redaction off.
   - `MEMBATON_TEST_CLOCK_OFFSET_MS`: a value added to the wall clock.
+  - A file `test-no-port-var` in the test home (not a variable) makes `MEMBATON_PORT` count as absent there; without it a test home counts the user variable as present, so setup's and `update`'s deletion step is printed. Release builds have no test home.
   - A file `test-drop` in the test home (not a variable) holds a count: that many of the hook's next outputs holding a data block are not written, one less each time, so the delivery gate can force a loss ([delivery.md](delivery.md)). Release builds ignore it.
   - The daemon started by `ensure` has the minimal environment, so it does not receive `MEMBATON_TEST_NO_REDACT` or `MEMBATON_TEST_CLOCK_OFFSET_MS` (`MEMBATON_TEST_HOME` reaches it as `--home`). Tests that need them start the daemon directly with `membaton daemon run`.
 
