@@ -21,7 +21,7 @@ pub fn developer_mode() -> bool {
 }
 
 /// The state of a login link in MemBaton's home, read without following it.
-fn link_state(link: &Path, target: &Path) -> &'static str {
+pub fn link_state(link: &Path, target: &Path) -> &'static str {
     if codex::is_link_to(link, target) {
         "a link to that file"
     } else if std::fs::symlink_metadata(link).is_err() {

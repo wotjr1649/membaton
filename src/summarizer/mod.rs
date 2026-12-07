@@ -133,7 +133,7 @@ fn meta_put(conn: &Connection, k: &str, v: &str) -> rusqlite::Result<()> {
 }
 
 /// `YYYY-MM-DD HH:MM` (UTC).
-fn utc(ms: i64) -> String {
+pub fn utc(ms: i64) -> String {
     let m = ms.rem_euclid(DAY) / MINUTE;
     format!("{} {:02}:{:02}", inject::ymd(ms), m / 60, m % 60)
 }

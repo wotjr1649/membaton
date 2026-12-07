@@ -57,6 +57,8 @@ enum Cmd {
     Update,
     /// Remove MemBaton's exe, plugins, PATH entry and autostart; keeps ~/.membaton (your memory)
     Uninstall,
+    /// Check the install, daemon, port, hosts and summarizer (read only); exit 1 on an error
+    Doctor,
     /// Start the daemon when you sign in to Windows (HKCU Run)
     Autostart {
         #[command(subcommand)]
@@ -195,6 +197,13 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Cmd::Setup => return with_ctx(|c| setup::setup(c, &mut setup::Console)),
+        Cmd::Doctor => {
+            return with_ctx(|c| {
+                let r = membaton::doctor::doctor(c, &|k| std::env::var(k).ok());
+                println!("{}", r.text());
+                r.errors == 0
+            });
+        }
         Cmd::Update => return with_ctx(|c| setup::update(c, &mut setup::Console)),
         Cmd::Uninstall => return with_ctx(|c| setup::uninstall(c, &mut setup::Console)),
         Cmd::Autostart { action } => {

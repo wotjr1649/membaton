@@ -4,6 +4,7 @@ pub mod core;
 pub mod daemon;
 pub mod git;
 pub mod db;
+pub mod doctor;
 pub mod ensure;
 pub mod hook;
 pub mod hookcli;
