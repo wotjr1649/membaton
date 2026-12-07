@@ -39,8 +39,8 @@ function Test-Pe64([string]$path) {
 }
 
 # The time a marker holds (Unix ms); its file time while a racing session has not written it yet. A marker being written
-# reads as $now, and a file time after $now (this run's start) is $now: a racing session's fresh marker must read as
-# "within 24 hours", never as a future time, which counts as expired.
+# reads as $now, and a file time after $now is $now: a racing session's fresh marker must read as "within 24 hours",
+# never as a future time, which counts as expired.
 function Marker-Time([string]$path, [long]$now) {
   $t = 0L
   try { $text = [IO.File]::ReadAllText($path) } catch { return $now }  # being written
@@ -49,8 +49,10 @@ function Marker-Time([string]$path, [long]$now) {
 }
 
 # 'opened', 'wait' (within 24 hours of the last window, or another session took this one), 'limit' (3 opened) or 'failed'.
-function Open-Window([string]$dir, [long]$now) {
+function Open-Window([string]$dir) {
   for ($n = 1; $n -le 3; $n++) {
+    # read now, not at this run's start: a session that started later may already have written its marker
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     $m = Join-Path $dir "setup-window-$n"
     if (Test-Path -LiteralPath $m) { continue }
     if ($n -gt 1) {
@@ -143,7 +145,7 @@ try {
     if ($Elevated) { $admin = $Elevated -eq 'yes' } else {
       $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
-    if ($admin) { $opened = 'limit' } else { $opened = Open-Window $dir $now }
+    if ($admin) { $opened = 'limit' } else { $opened = Open-Window $dir }
   }
   if ($opened -eq 'opened') {
     Say 'MemBaton setup opened in a new window; finish it there.'
