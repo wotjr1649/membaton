@@ -122,15 +122,27 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
         r.ok("autostart", "not checked with a test home");
         return;
     }
-    let d = dir.to_string_lossy().into_owned();
-    match setup::reg_read("Environment", "Path") {
-        Some((v, _)) if v.split(';').any(|e| norm(&setup::expand(e)) == norm(&d)) => r.ok("Path", format!("{d} is on your user Path")),
-        _ => r.warn("Path", format!("{d} is not on your user Path; `membaton setup` adds it")),
+    path_item(setup::reg_read("Environment", "Path").map(|(v, _)| v).as_deref(), &dir, r);
+    autostart_item(setup::reg_read(setup::RUN_KEY, setup::RUN_VALUE).map(|(v, _)| v).as_deref(), &live, r);
+}
+
+/// The user `Path` value (as read, entries expanded here) against the install folder.
+pub fn path_item(value: Option<&str>, dir: &Path, r: &mut Report) {
+    let d = dir.to_string_lossy();
+    if value.is_some_and(|v| v.split(';').any(|e| norm(&setup::expand(e)) == norm(&d))) {
+        r.ok("Path", format!("{d} is on your user Path"));
+    } else {
+        r.warn("Path", format!("{d} is not on your user Path; `membaton setup` adds it"));
     }
-    match setup::reg_read(setup::RUN_KEY, setup::RUN_VALUE) {
+}
+
+/// The HKCU Run `MemBaton` value against the installed exe.
+pub fn autostart_item(value: Option<&str>, live: &Path, r: &mut Report) {
+    let want = setup::run_value(live);
+    match value {
         None => r.ok("autostart", "off; a daemon start of over about 4 seconds leaves a session's first turn without tools (`membaton autostart enable`)"),
-        Some((v, _)) if v == setup::run_value(&live) => r.ok("autostart", format!("on: {v}")),
-        Some((v, _)) => r.warn("autostart", format!("HKCU Run MemBaton is {v:?}, not {:?}; run `membaton autostart enable`", setup::run_value(&live))),
+        Some(v) if v == want => r.ok("autostart", format!("on: {v}")),
+        Some(v) => r.warn("autostart", format!("HKCU Run MemBaton is {v:?}, not {want:?}; run `membaton autostart enable`")),
     }
 }
 
@@ -284,7 +296,7 @@ fn port_item(p: u16, running: Option<u16>, r: &mut Report) {
     }
 }
 
-fn port_var_check(item: &str, p: u16, v: Option<&str>, r: &mut Report) {
+pub fn port_var_check(item: &str, p: u16, v: Option<&str>, r: &mut Report) {
     match v {
         Some("") => r.error(item, "is empty: Claude's MCP URL then has no port; delete it or set it to the port"),
         Some(v) if v == p.to_string() => r.ok(item, v),
@@ -308,55 +320,48 @@ fn proxy_items(env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
             r.warn("proxy", format!("this terminal's proxy variables are not covered for {name}: add 127.0.0.1 to NO_PROXY, or MemBaton's tools are off in sessions started from it"));
         }
     }
-    let ie = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    let mut system = Vec::new();
-    if reg_dword(ie, "ProxyEnable") == Some(1) {
-        system.push("ProxyEnable");
-    }
-    if setup::reg_read(ie, "AutoConfigURL").is_some_and(|(v, _)| !v.is_empty()) {
-        system.push("AutoConfigURL");
-    }
-    if reg_dword(ie, "AutoDetect") == Some(1) {
-        system.push("AutoDetect");
-    }
-    if winhttp_proxy() {
-        system.push("a WinHTTP proxy");
-    }
+    let system = system_proxy();
     if system.is_empty() {
         r.ok("system proxy", "none");
     } else {
-        r.warn("system proxy", format!("{} set: if it applies to 127.0.0.1, the hosts may send MemBaton's credential and tool results through it", system.join(", ")));
+        r.warn("system proxy", format!("Windows uses {}: if it applies to 127.0.0.1, the hosts may send MemBaton's credential and tool results through it", system.join(", ")));
     }
 }
 
-fn reg_value(root: windows_sys::Win32::System::Registry::HKEY, key: &str, name: &str, flags: u32) -> Option<Vec<u8>> {
-    use windows_sys::Win32::System::Registry::RegGetValueW;
-    let (k, n) = (wide(key), wide(name));
-    let mut len = 0u32;
-    // SAFETY: the first call asks for the size, the second fills a buffer of that size.
+/// The current user's proxy settings (a proxy server, a configuration script, automatic detection) and WinHTTP's
+/// default proxy (`netsh winhttp set proxy`), read with WinHTTP's documented calls.
+fn system_proxy() -> Vec<&'static str> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Networking::WinHttp::{WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO, WinHttpGetDefaultProxyConfiguration, WinHttpGetIEProxyConfigForCurrentUser};
+    let mut found = Vec::new();
+    // SAFETY: each call fills the struct passed; every string it returns is freed once with GlobalFree.
     unsafe {
-        if RegGetValueW(root, k.as_ptr(), n.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut len) != 0 {
-            return None;
+        let mut ie = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+        if WinHttpGetIEProxyConfigForCurrentUser(&mut ie) != 0 {
+            if !ie.lpszProxy.is_null() {
+                found.push("a proxy server");
+            }
+            if !ie.lpszAutoConfigUrl.is_null() {
+                found.push("a configuration script");
+            }
+            if ie.fAutoDetect != 0 {
+                found.push("automatic proxy detection");
+            }
+            for p in [ie.lpszAutoConfigUrl, ie.lpszProxy, ie.lpszProxyBypass].into_iter().filter(|p| !p.is_null()) {
+                GlobalFree(p.cast());
+            }
         }
-        let mut buf = vec![0u8; len as usize];
-        if RegGetValueW(root, k.as_ptr(), n.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) != 0 {
-            return None;
+        let mut info = WINHTTP_PROXY_INFO::default();
+        if WinHttpGetDefaultProxyConfiguration(&mut info) != 0 {
+            if info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
+                found.push("a WinHTTP proxy");
+            }
+            for p in [info.lpszProxy, info.lpszProxyBypass].into_iter().filter(|p| !p.is_null()) {
+                GlobalFree(p.cast());
+            }
         }
-        buf.truncate(len as usize);
-        Some(buf)
     }
-}
-
-fn reg_dword(key: &str, name: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    reg_value(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD).and_then(|b| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?)))
-}
-
-/// WinHTTP's default proxy (`netsh winhttp set proxy`): the flags word of `WinHttpSettings` beyond direct access.
-fn winhttp_proxy() -> bool {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY};
-    let key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
-    reg_value(HKEY_LOCAL_MACHINE, key, "WinHttpSettings", RRF_RT_REG_BINARY).and_then(|b| b.get(8..12).map(|f| u32::from_le_bytes(f.try_into().unwrap()) & !1 != 0)).unwrap_or(false)
+    found
 }
 
 // ---- the hosts ----

@@ -265,3 +265,43 @@ fn plugin_versions_come_from_the_host_cache() {
     let v: Vec<String> = doctor::cached_releases(t.path()).iter().map(|r| r.version.to_string()).collect();
     assert_eq!(v, ["0.0.9", "0.2.0"]);
 }
+
+#[test]
+fn the_registry_values_are_judged_without_a_registry() {
+    let dir = PathBuf::from(local_app_data()).join("membaton").join("bin");
+    let live = dir.join("membaton.exe");
+    let line = |f: &dyn Fn(&mut Report)| {
+        let mut r = Report::default();
+        f(&mut r);
+        (r.errors, r.text())
+    };
+    // Path: the entry setup writes (REG_EXPAND_SZ, read unexpanded), a literal one with a trailing slash, none
+    let (_, t) = line(&|r| doctor::path_item(Some(r"C:\Windows;%LOCALAPPDATA%\membaton\bin"), &dir, r));
+    assert!(t.starts_with("[ok] Path:"), "{t}");
+    let literal = format!(r"{}\;C:\x", dir.display()).to_uppercase();
+    assert!(line(&|r| doctor::path_item(Some(&literal), &dir, r)).1.starts_with("[ok] Path:"));
+    assert!(line(&|r| doctor::path_item(Some(r"C:\Windows"), &dir, r)).1.starts_with("[warn] Path:"));
+    assert!(line(&|r| doctor::path_item(None, &dir, r)).1.starts_with("[warn] Path:"));
+    // autostart: off, on, another value
+    assert!(line(&|r| doctor::autostart_item(None, &live, r)).1.starts_with("[ok] autostart: off"));
+    let on = setup::run_value(&live);
+    assert!(line(&|r| doctor::autostart_item(Some(&on), &live, r)).1.starts_with("[ok] autostart: on"));
+    assert!(line(&|r| doctor::autostart_item(Some(r"C:\old\membaton.exe daemon run"), &live, r)).1.starts_with("[warn] autostart:"));
+    // the MEMBATON_PORT user variable
+    let item = "MEMBATON_PORT (user variable)";
+    assert_eq!(line(&|r| doctor::port_var_check(item, 43851, None, r)).0, 0);
+    assert_eq!(line(&|r| doctor::port_var_check(item, 43852, Some("43852"), r)).0, 0);
+    for (p, v) in [(43852, None), (43851, Some("")), (43851, Some("43852"))] {
+        let (errors, t) = line(&|r| doctor::port_var_check(item, p, v, r));
+        assert_eq!(errors, 1, "{t}");
+    }
+}
+
+#[test]
+fn the_system_proxy_line_is_one_of_ok_or_warn() {
+    let lab = Lab::good();
+    let r = lab.run();
+    let l: Vec<&String> = r.lines.iter().filter(|l| l.contains(" system proxy: ")).collect();
+    assert_eq!(l.len(), 1, "{}", r.text());
+    assert!(l[0] == "[ok] system proxy: none" || l[0].starts_with("[warn] system proxy: Windows uses "), "{}", l[0]);
+}
