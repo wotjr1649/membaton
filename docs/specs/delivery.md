@@ -46,7 +46,7 @@ All parts go into one answer within the host limit of [injection.md](injection.m
 3. The delta of [injection.md](injection.md), with no seq (so no ack) when it does not fit. With no other part in the answer it shrinks to the most items that fit, at least one, so a delta too large for the host limit does not stall the session.
 
 - A start part is also within `inject.session_start.max_tokens`, and is rendered with the budget left after the earlier parts and the notice ([injection.md](injection.md) reduction order). A part that does not fit stays where it is (a `start_served = 0` session, a `missed` row, the delta) and waits for a later prompt, when the notice is gone.
-- A session-start answer counts the daemon's notice (the summarizer notices and the lost notice) in the host limit; the hook's own short notices (proxy, start failure, update) are not counted.
+- A session-start answer counts the daemon's notice (the summarizer notices and the lost notice) in the host limit; the hook's own short notices (start failure, install and setup, update) are not counted.
 
 ## The notice
 

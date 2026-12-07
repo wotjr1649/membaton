@@ -19,7 +19,7 @@ The number of stored memories is not a success criterion.
 | Handoff accuracy | Share of sessions handed to the other host that correctly pick up the goal, unfinished work and next action |
 | Stale decision reappearance | Number of times an expired or superseded memory appears in the recall or injection path: 0 |
 | Cross-project leakage | Number of times another project's memory was injected: 0 |
-| Resident cost | One resident process. Does not grow with the number of sessions |
+| Resident cost | One resident process, the daemon; each open session adds only its small MCP relay, which ends with the session ([U53](decisions.md)) |
 | Token cost | Measure the fixed per-session cost (tool descriptions) and the injected amount with metrics, and compare with claude-mem |
 
 ## Constraints
@@ -47,7 +47,7 @@ Facts behind the decisions in [decisions.md](decisions.md).
 - All 94 tool outputs in `docs/shared-chat` are in the `redacted` state. External-fact claims in the original chat cannot be audited from the archive, so they were checked again.
 - The original chat asked about the retention period at M139 but got no answer. The user decided it as [D1](decisions.md).
 
-### One daemon per user, no per-session processes (D5, D6, resident-cost criterion)
+### One daemon per user, a small relay per session (D5, D6, U53, resident-cost criterion)
 
 Connection structure of other memory tools, from their source code:
 
@@ -58,7 +58,7 @@ Connection structure of other memory tools, from their source code:
 | AgentMemory | A per-session `node plugin-bridge.mjs` plus an iii engine daemon (ELv2) |
 | MCP Memory Service | A per-session `uvx memory server` plus a SessionStart hook that launches an HTTP server detached (`ensure-server.js`) |
 
-- All four tools start a relay process for every session. Both hosts support direct HTTP MCP connections and `mcp_tool` and `http` hooks, so MemBaton is designed with zero processes per session.
+- All four tools start a relay process for every session. Both hosts support direct HTTP MCP connections, so MemBaton first had no process per session; its first real install showed what that cost (a port in every MCP URL, a header helper on each host, a Codex `config.toml` block and a proxy rule). MCP's transport specification says clients should support stdio, plugins bundle MCP servers through `.mcp.json`, and local HTTP MCP servers drew DNS-rebinding advisories, so both plugins now start a stdio relay per session that holds no data and forwards to the one daemon over loopback ([U53](decisions.md)); a relay measured about 1.5 MiB private memory. The daemon stays the single shared process.
 - No existing tool was found that meets all six conditions (shared by both hosts, real expiry, period summaries, Korean, no ChromaDB, single Windows executable). The closest, Engram, has no expiry (`review_after` is only a review marker) and uses trigram, so it cannot find two-syllable Korean.
 - Measured on claude-mem on this PC: its resident cost grows with the number of sessions (one stdio relay per session plus several per-user workers), and its stored data is large (several GB).
 
@@ -76,10 +76,10 @@ Measured read-only on this PC from recent Claude and Codex transcripts and the c
 
 ### Host connection (D14, U4, U6)
 
-- Recommended hooks: Claude uses the exec form (`command` + `args`) `membaton.exe hook claude <event>`; Codex uses `membaton.exe hook codex <event>`.
-- Tool approval: Claude needs `mcp__membaton__*` in `permissions.allow`. Codex needs `default_tools_approval_mode="approve"` when `approval_policy="never"`, or tools do not work.
-- Token: when the environment variable is missing, Claude sends the literal `${VAR}` text, so a header helper or a hook that reads a file is safe. Codex uses `bearer_token_env_var` or a header helper.
-- How each host connects and runs hooks and how each identifies sessions was observed on both hosts (Claude through the header helper's ancestor processes).
+- Hooks: each published plugin runs a fixed line in the host's hook shell (Git Bash for Claude's string hooks, PowerShell for Codex's `commandWindows`) that runs the installed exe ([distribution.md](distribution.md)); the plugins are published, not generated ([U42](decisions.md)).
+- Tool approval: Claude needs `mcp__plugin_membaton_membaton__*` in `permissions.allow`. Codex asks for each call of a plugin's MCP tools unless the entry declares an approval mode, so the Codex plugin declares `"approve"` ([U57](decisions.md)).
+- Token: no host configuration holds a secret; the MCP relay reads the token file and sends a derived credential with each request ([network-auth.md](network-auth.md)).
+- How each host connects and runs hooks and how each identifies sessions was observed on both hosts (Claude through the relay's ancestor processes, Codex through the request's `_meta.sessionId`).
 
 ### No merge-base check (U26)
 

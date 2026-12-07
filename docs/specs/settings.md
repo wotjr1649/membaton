@@ -2,7 +2,7 @@
 
 The contract for `~/.membaton/settings.json`: its format, validation, environment overrides, the test-only variables and the keys with their defaults.
 
-- The location is the single file `~/.membaton/settings.json`. Only keys the user changed are stored. MemBaton writes the file only when `membaton summarizer test` stores an executable path ([summarizer-backends.md](summarizer-backends.md)): atomically (temporary file, then replace), as indented JSON without a BOM, and never over a file that cannot be parsed as a JSON object.
+- The location is the single file `~/.membaton/settings.json`. Only keys the user changed are stored. MemBaton writes the file only when `membaton summarizer test` stores an executable path ([summarizer-backends.md](summarizer-backends.md)) or setup stores `daemon.port` ([distribution.md](distribution.md), Setup): atomically (temporary file, then replace), as indented JSON without a BOM, and never over a file that cannot be parsed as a JSON object.
 - Keys are stored nested by their dotted path (`{"retention": {"checkpoint": "30d"}}`); a top-level dotted key is read the same way. A UTF-8 BOM is allowed. When a key appears both nested and dotted, the later one in the file wins.
 - If the file is broken or a value is wrong, that key behaves as its default, but prune stops and doctor reports the error. `summarizer.backends` is the exception: it then holds the list error of [summarizer-backends.md](summarizer-backends.md) instead of its default, and prune stops and doctor reports it as well. This is to prevent memory from being deleted because the default retention period is shorter than the user's value. Counts are integers (at least 1 for `inject.session_start.max_tokens` and `limits.*`, at least 0 for the other counts, or within the range stated in the table), and a value outside them is an error, never clamped. An unknown key only warns. A `null` value is the key's default, no error.
 - Duration syntax: `^[1-9][0-9]{0,3}(h|d)$`, from 1 hour to 365 days. There is no `off`. Decisions have a 365-day absolute limit, so a longer value has no meaning.
@@ -10,7 +10,7 @@ The contract for `~/.membaton/settings.json`: its format, validation, environmen
 - Test-only environment variables (debug builds only; release builds ignore them):
   - `MEMBATON_TEST_HOME`: the folder to use instead of `~/.membaton`. `--home` wins over it; both exist only in debug builds. The token, settings (including the port), DB and lock all go under it. Tests and spikes do not use the real `~/.membaton`.
     - When this variable is set, `ensure` passes `--home <folder>` (a debug-build-only argument; a release build rejects it) on the daemon command line. This is so that, because of the minimal environment, a test daemon does not leak into the real folder.
-    - If the settings in that folder have no `daemon.port`, the daemon and `ensure` refuse to start. Otherwise it would use the per-user port, which can be the real daemon's.
+    - If the settings in that folder have no `daemon.port`, the daemon and `ensure` refuse to start and the MCP relay answers -32004. Otherwise they would use the default port 43851, which the real daemon holds.
   - `MEMBATON_TEST_NO_REDACT=1`: turns redaction off.
   - `MEMBATON_TEST_CLOCK_OFFSET_MS`: a value added to the wall clock.
   - A file `test-drop` in the test home (not a variable) holds a count: that many of the hook's next outputs holding a data block are not written, one less each time, so the delivery gate can force a loss ([delivery.md](delivery.md)). Release builds ignore it.
@@ -28,7 +28,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `inject.stale.reverify_after` / `.promote_before_expiry` | `60d` / `14d` | Yes |
 | `limits.decisions_per_project` | 200 (agent decisions only) | No |
 | `limits.checkpoints_per_worktree` | 300 | No |
-| `daemon.port` | the per-user port until setup stores one ([network-auth.md](network-auth.md)) | No |
+| `daemon.port` | 43851 until setup stores another ([network-auth.md](network-auth.md)) | No |
 | `git.path` | none (looked up in the registry) | No |
 | `metrics.enabled` | true | Yes |
 | `summarizer.backends` | `[]` (no summarizer; an ordered list of `codex`, `claude`, `anthropic`, `openai`) | No |

@@ -48,8 +48,8 @@ Each call has the time limit `summarizer.timeout_seconds` (default 120); at the 
 
 - Run from the user's terminal, it tests each listed backend in list order, or with `--backend <b>` only `<b>`, listed or not, so a backend can be tried before it is listed. With no list (`[]` or the list error) and no `--backend`, it prints the problem and exits 1 without contacting the daemon.
 - For each tested backend it makes the codex login link (`codex` only, above), fills an unset `summarizer.codex_path` or `summarizer.claude_path` from its own `PATH` (`codex.exe` or `claude.exe`; for a `codex.cmd` shim, the package's bundled `codex.exe`), stores it and prints it, then asks the daemon (`/admin/summarizer/test`, naming the backend) to send one fixed sample through it, so the test runs as real runs do, and prints that backend's answer, token counts and time. The exit code is 0 only when every tested backend succeeded.
-- The test call counts toward the daily cap and writes its `summary_log` row (outcome `test` when the answer fits the schema). It runs while the cap is reached, while that backend is stopped or paused, and while the list error holds, which it leaves in place. A successful test lifts that backend's stop and pause; a setup error stops it and a usage limit pauses it as a run's would ([summarizer-runs.md](summarizer-runs.md), Limits), and the test then prints "the <b> usage limit was reached; <b> is used again after <YYYY-MM-DD HH:MM> UTC".
-- From an elevated terminal it makes only the codex link (`codex` above) and contacts no daemon for any backend; it exits 0 when every tested `codex` got its link, otherwise 1, so a test of `claude` or the API backends alone exits 0.
+- The test call counts toward the daily cap and writes its `summary_log` row (outcome `test` when the answer fits the schema). It runs while the cap is reached, while that backend is stopped or paused, and while the list error holds, which it leaves in place. Its result lifts, sets or keeps that backend's stop and pause as [summarizer-runs.md](summarizer-runs.md) (Limits) says; a test that meets a usage limit prints "the <b> usage limit was reached; <b> is used again after <YYYY-MM-DD HH:MM> UTC".
+- From an elevated terminal it makes only the codex link (`codex` above) and contacts no daemon for any backend; it exits 0 when every tested `codex` got its link, otherwise 1, so a test of `claude` or the API backends alone exits 0. When no tested backend is `codex`, it prints "From an elevated terminal only the codex login link is made; nothing was tested. Run `membaton summarizer test` from a normal terminal."
 
 ## `membaton summarizer detect`
 
@@ -63,7 +63,7 @@ Each call has the time limit `summarizer.timeout_seconds` (default 120); at the 
 
 ## Keys (`~/.membaton/.env`)
 
-- The user creates `~/.membaton/.env`; MemBaton never writes it. Lines are `NAME=value`; blank lines and lines starting with `#` are skipped, and one pair of surrounding quotes is removed. Only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are read;
+- Setup creates `~/.membaton/.env` only when it is absent, with comment lines only ([distribution.md](distribution.md), Home files); MemBaton never writes into an existing `.env` and never writes a value, so the user adds the keys. Lines are `NAME=value`; blank lines and lines starting with `#` are skipped, and one pair of surrounding quotes is removed. Only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are read;
 - The daemon reads the file at each run, so a change needs no restart. A token from `claude setup-token` lasts one year.
 - Values never appear in logs, `summary_log` or error text.
 

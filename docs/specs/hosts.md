@@ -1,30 +1,28 @@
 # Host integration
 
-The contract for how Claude Code and Codex call MemBaton: the hook process, the Claude header helper, and what MemBaton leaves alone.
+The contract for how Claude Code and Codex call MemBaton: the hook process, the plugin's MCP relay, and what MemBaton leaves alone.
 
-Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no hook-only MCP tool.
+Both hosts run MemBaton's plugin hooks, a fixed line in the host's hook shell that runs `%LOCALAPPDATA%\membaton\bin\membaton.exe hook <host> <event>` when the exe exists ([distribution.md](distribution.md), Hook launch and bootstrap). MCP goes through the plugin's stdio relay ([network-auth.md](network-auth.md), MCP relay). There is no hook-only MCP tool.
 
 ## Common to hook processes
 
 1. Read `session_id`, `cwd`, `source` and `transcript_path` from the standard input JSON (at most 1 MB). The host fills these in, but Claude's `cwd` follows the model if it runs `cd` in Bash (docs). So scope is fixed at session registration, as in [scope-session.md](scope-session.md).
 2. `ensure` ([daemon.md](daemon.md)).
 3. POST to the daemon's `/hook/<event>` and write the result to standard output. If prompt or stop does not finish within 1.5 seconds in total, it ends with no output. After it finishes writing standard output, the hook reports through `/hook/ack` what the output showed: for prompt the last `seq` shown (cursor, [injection.md](injection.md)); for prompt and session-start the `lost` rows whose notice it wrote (`shown`, [delivery.md](delivery.md)). An ack carries `seq`, `shown` or both, and none is sent when there is nothing to report. A hook whose output was not written reports no `shown`, so the notice is shown again.
-4. A failure does not block the host. It ends with exit code 0 and logs to `~/.membaton/logs/hook.log`. The only output exceptions are the proxy notice of [network-auth.md](network-auth.md) and the summarizer notices of [summarizer-runs.md](summarizer-runs.md).
+4. A failure does not block the host. It ends with exit code 0 and logs to `~/.membaton/logs/hook.log`. The only output exceptions are the start-failure notice (item 5), the install and setup notices ("MemBaton … was installed …", "could not be installed", "setup opened…", "setup is not finished…", the elevated or window-limit message) and the update and old-plugin notices of [distribution.md](distribution.md), and the summarizer notices of [summarizer-runs.md](summarizer-runs.md).
+5. Start-failure notice: if session-start cannot confirm the daemon within 3 seconds, it shows "MemBaton could not start its daemon. Run `membaton doctor`." as a JSON `systemMessage` (Codex shows a SessionStart `systemMessage` as a UI warning; Claude as `SessionStart:<source> says: …`). Before that, it names the cause when it can. Only while the `daemon.lock` test shows no daemon and nothing answers HTTP on the port, it test-binds `127.0.0.1:<port>` with `SO_EXCLUSIVEADDRUSE` (never `SO_REUSEADDR`) and closes it at once; the daemon retries a failed bind for up to 1 second, so a daemon starting at that moment does not lose its port to the test. If the port lies in an excluded range ([network-auth.md](network-auth.md)), the text is "MemBaton could not start its daemon: port <port> is reserved by Windows."; on WSAEADDRINUSE (10048), after one retry 200 milliseconds later (two session-starts may test at once), "… port <port> is in use by another program."; on WSAEACCES (10013) "… port <port> is held or denied by another program (error 10013)."; on any other bind error "… port <port> cannot be used (error <code>).". Each adds "Run `membaton setup` to choose another port." A successful test bind keeps the general text. A start storm ([daemon.md](daemon.md), Ensure) gives "MemBaton could not start its daemon: it was started 5 times in 10 minutes. Run `membaton doctor`." It is shown once per session, remembered by its marker ([daemon.md](daemon.md), Notice markers); when another notice applies too, the texts go in one `systemMessage`, separated by a space.
 
 ## Claude Code
 
-- The header helper `mcp-headers --host claude --port <port>` is run by Claude for the MCP connection.
-  - Claude runs the header helper through `cmd.exe` (with default host settings; as `cmd.exe /d /s /c "<command>"`, which strips the outer quote pair; Claude string command hooks use Git Bash, but the helper does not). Codex runs its helper copy directly ([network-auth.md](network-auth.md)), so the cmd form applies to Claude's helper only. The host check is rerun after host updates.
-  - Helper output: `{"Authorization": "Bearer mcp1…", "X-MemBaton-Host-Process": "<pid>.<creation time>;…"}`. The second value is a list of (pid, creation time) pairs of up to 8 of the helper's ancestor processes. The daemon looks, starting from the nearest ancestor, for the one that matches the Claude process the hook registered, and binds to that session ([scope-session.md](scope-session.md)). The list continues only while a child's creation time is later than its parent's, and stops at a process that cannot be opened (access denied). The model cannot change the helper's process tree.
-  - Claude runs the helper again at every connection (session start, reconnect, retry after 401) (docs).
-- The parent of the hook process is the Claude process (Claude runs the exec form directly). The hook records the parent's (pid, creation time) in the session.
+- Claude starts the plugin's MCP relay for each session; the relay sends the (pid, creation time) pairs of its ancestors as `X-MemBaton-Host-Process` ([network-auth.md](network-auth.md)), and the daemon binds the call to the session whose Claude process is among them ([scope-session.md](scope-session.md)). The model cannot change the relay's process tree.
+- Claude's string hooks run in Git Bash, so a hook's parent is a shell. The hook's host process is its nearest ancestor whose image name is none of `bash.exe`, `sh.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`, within 8 ancestors; with none, it is logged and not recorded. The hook records that process's (pid, creation time) in the session.
 - Injection is plain text on standard output, and the model sees it. MemBaton's Stop hook prints nothing ([summarizer-runs.md](summarizer-runs.md)).
 
 ## Codex
 
 - Injection is plain text on standard output.
 - Codex runs SessionStart at a session's first prompt, not when the session opens (reading, from the delivery gate's runs; private evidence). A start injection is therefore served, and can be delivered, only once the session has had a prompt.
-- Codex's TUI runs every session's hooks in one shared app-server daemon process (its image lies under `\packages\app-server-daemon\`), so the hook's nearest `codex` ancestor is that daemon and not the session's own process ([scope-session.md](scope-session.md)). Reading, not checked by the delivery gate: those hooks run with the daemon's start-time environment; MemBaton reads no host variable whose difference matters there, because Codex's MCP client runs in the same process.
+- Codex's TUI runs every session's hooks in one shared app-server daemon process (its image lies under `\packages\app-server-daemon\`), so the hook's nearest `codex` ancestor is that daemon and not the session's own process ([scope-session.md](scope-session.md)). Reading, not checked by the delivery gate: those hooks run with the daemon's start-time environment, so an upgrader a hook starts gets the proxy variables that daemon started with ([distribution.md](distribution.md), Update).
 - If the Codex hooks are not approved in `/hooks`, the session is not registered and every MCP call fails with `session_not_registered`; the error message points to hook approval.
 
 ## What each host records of hook output
@@ -41,6 +39,6 @@ The delivery check of [delivery.md](delivery.md) finds an injection in the sessi
 
 ## What must be preserved
 
-- MemBaton does not modify the user's global Claude Code and Codex settings or the claude-mem data.
+- MemBaton never writes Claude Code or Codex configuration files or the claude-mem data; it runs the hosts' official plugin commands (setup, `update`, uninstall) only after the user's consent ([U42](decisions.md)).
 - Turning off claude-mem in the verification project is done by the user directly with `CLAUDE_MEM_EXCLUDED_PROJECTS`. In Codex tests, `--ignore-user-config` alone did not turn off the claude-mem hooks. Codex test runs that need no hooks use `-c features.hooks=false`; runs that need hooks use a separate test-only `CODEX_HOME`.
 - Summarizer runs leave the user's host data as it was: Codex runs with hooks off and an ephemeral thread (no rollout file), Claude with no setting sources and no session persistence, and neither may make claude-mem record the run (confirmed by real runs of both backends).
