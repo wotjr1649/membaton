@@ -311,13 +311,16 @@ fn record(tx: &Transaction, s: &Settings, ses: &Session, at: i64, point: &str, (
 /// Session start and right after compaction: the injection text (empty when there is nothing),
 /// then `cursor_seq` moves to the current maximum seq and the metrics row is written. A data block gets its
 /// ledger row (0004 section 2) with the hook's `source`; the session is marked `start_served`.
-pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: Option<&str>, w: i64) -> rusqlite::Result<String> {
+/// `notice` is the daemon's notice for this answer: the host limit counts the whole printed output with it
+/// (shortcut: the hook's own rare notices, proxy, start failure and update, are not counted; they are short).
+pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: Option<&str>, notice: Option<&str>, w: i64) -> rusqlite::Result<String> {
     let t0 = Instant::now();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = policy::clock(&tx, w)?.now;
     let (items, text) = match assemble(&tx, cx, now)? {
         Some(mut a) => {
-            a.fit(&Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize });
+            let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };
+            a.fit_to(&|t| b.fits(t) && host_fits(b.host, &crate::hookcli::session_start_output(notice, t)));
             (a.items(), a.render())
         }
         None => (0, String::new()),
@@ -362,14 +365,18 @@ fn delta_rows(conn: &Connection, ses: &Session, now: i64, from: i64, upto: i64) 
 }
 
 /// Every prompt: titles left by other sessions since the cursor, ascending seq, at most
-/// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq.
-fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64) -> rusqlite::Result<Option<(usize, Delta)>> {
+/// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq,
+/// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
+/// host limit never stalls the session.
+fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta)>> {
     let max = s.prompt_delta_max_items as usize;
     if max == 0 {
         return Ok(None);
     }
     let rows = delta_rows(conn, ses, now, cursor(conn, ses)?, i64::MAX)?;
-    Ok(render_delta(&rows, max).map(|d| (rows.len().min(max), d)))
+    let most = rows.len().min(max);
+    let least = if alone { 1 } else { most };
+    Ok((least..=most).rev().filter_map(|k| render_delta(&rows, k).map(|d| (k, d))).find(|(_, d)| fits(&d.text)))
 }
 
 /// The delta block of `rows` (ascending seq): the first `max` titles, None when there is none.
@@ -408,7 +415,7 @@ pub struct Answer {
 pub struct PromptCtx<'a> {
     pub session: &'a Session,
     pub settings: &'a Settings,
-    /// The current branch, read before the call when a start part may be rendered (`delivery::needs_start`).
+    /// The branch for a start part (`delivery::needs_start`), never read with git in the prompt's path.
     pub git: Option<&'a GitState>,
     pub record: Record<'a>,
 }
@@ -476,9 +483,7 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
         }
     }
     let mut seq = None;
-    if let Some((items, d)) = delta(&tx, ses, s, now)?
-        && fits(&parts, &d.text)
-    {
+    if let Some((items, d)) = delta(&tx, ses, s, now, &|t| fits(&parts, t), parts.is_empty())? {
         let from = cursor(&tx, ses)?;
         tx.execute(
             "UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2",

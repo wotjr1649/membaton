@@ -489,6 +489,21 @@ fn the_host_limit_on_the_whole_output_keeps_a_resend_and_the_delta_back_for_a_la
     assert_eq!(rig.rows("S")[1], led("prompt", "resent", 1, 0));
 }
 
+#[test]
+fn a_delta_too_large_for_the_host_limit_alone_shrinks_instead_of_stalling() {
+    let rig = Rig::with(Settings { prompt_delta_max_items: 40, ..Default::default() });
+    let (t, h) = (rig.t, Host::Codex);
+    rig.hook(h, "session-start", "S", t);
+    for i in 0..40 {
+        rig.decide(&format!("k{i}"), &format!("{i:02}{}", "결".repeat(78)), t + 1000);
+    }
+    let a = rig.hook(h, "prompt", "S", t + 2000);
+    assert!(est_tokens(&a.output) <= inject::CODEX_MAX_TOKENS, "within the host limit");
+    assert!(a.seq.is_some(), "a delta is served: {}", a.output);
+    assert!(a.output.contains("more at the next prompt"), "fewer items than max: {}", a.output);
+    assert_eq!(rig.rows("S").last().map(|r| r.0.clone()), Some("prompt".to_string()));
+}
+
 // ---- the hook process: notice and ack, test-drop, the check 2 s after Stop, Codex's shared app-server ----
 
 fn repo(tag: &str) -> (TempDir, PathBuf) {

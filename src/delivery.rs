@@ -180,9 +180,18 @@ pub fn found(host: Host, path: &Path, offset: u64, nonce: &str) -> std::io::Resu
     let mut f = std::fs::File::open(path)?;
     let start = if f.metadata()?.len() < offset { 0 } else { offset };
     f.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    f.take(READ_MAX).read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).lines().any(|l| line_delivers(host, l, nonce)))
+    use std::io::BufRead;
+    let mut r = std::io::BufReader::new(f.take(READ_MAX));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            return Ok(false);
+        }
+        if line_delivers(host, &String::from_utf8_lossy(&line), nonce) {
+            return Ok(true);
+        }
+    }
 }
 
 // ---- the check (section 3) ----

@@ -139,10 +139,11 @@ impl Core {
                 let lost = delivery::lost_unshown(&self.conn(), ses)?;
                 let lost_notice = (!lost.is_empty()).then(|| delivery::LOST_NOTICE.to_string());
                 notice = [summarizer::notices(self, host, w)?, lost_notice].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
-                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), w)?, None, lost)
+                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), w)?, None, lost)
             }
             "prompt" => {
-                let git = if delivery::needs_start(&self.conn(), ses)? { Some(branch()?) } else { None };
+                // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
+                let git = delivery::needs_start(&self.conn(), ses)?.then(|| reg.start_git.clone().unwrap_or_else(GitState::unknown));
                 let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: rec };
                 let a = inject::prompt_answer(&mut self.conn(), &cx, w)?;
                 (a.output, a.seq, a.lost)
