@@ -9,7 +9,9 @@ use crate::inject;
 use axum::http::request::Parts;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CacheScope, CallToolResult, ContentBlock, DiscoverResult, Implementation, ListToolsResult, ProtocolVersion, ResultType, ServerCapabilities, ServerConfig, ServerResult,
+};
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
@@ -17,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The header the Claude header helper adds (section 3).
+/// The header the MCP relay adds for Claude (0003 spec section 4).
 pub const HOST_PROCESS_HEADER: &str = "x-membaton-host-process";
 
 pub const INSTRUCTIONS: &str = "MemBaton keeps this project's shared work memory: decisions (project-wide) and checkpoints (handoffs per worktree). \
@@ -338,10 +340,47 @@ impl Mcp {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Mcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("membaton", crate::daemon::VERSION))
-            .with_instructions(INSTRUCTIONS)
+        server_config()
     }
+}
+
+/// What `initialize` and `server/discover` describe.
+pub fn server_config() -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        .with_server_info(Implementation::new("membaton", crate::daemon::VERSION))
+        .with_instructions(INSTRUCTIONS)
+}
+
+/// A result shaped for the protocol version as rmcp's server handler shapes it: cache hints from 2026-07-28 on,
+/// the legacy shape before.
+fn shaped(mut r: ServerResult, protocol: Option<&str>) -> serde_json::Value {
+    if protocol.is_some_and(|v| v >= ProtocolVersion::V_2026_07_28.as_str()) {
+        r.fill_missing_cache_hints();
+    } else {
+        r.strip_result_type_for_legacy_peer();
+        r.strip_cache_hints_for_legacy_peer();
+        r.strip_non_object_output_for_legacy_peer();
+    }
+    serde_json::to_value(r).expect("an rmcp result serializes")
+}
+
+/// The daemon's `server/discover` result (rmcp's default `discover`), which the MCP relay answers locally.
+pub fn discover_result(protocol: Option<&str>) -> serde_json::Value {
+    shaped(ServerResult::DiscoverResult(DiscoverResult::from_server_info(ProtocolVersion::KNOWN_VERSIONS.to_vec(), server_config())), protocol)
+}
+
+/// The daemon's `tools/list` result (`#[tool_handler]`'s `list_tools`), which the MCP relay answers locally.
+pub fn tools_list_result(protocol: Option<&str>) -> serde_json::Value {
+    let modern = protocol.is_some_and(|v| v >= ProtocolVersion::V_2026_07_28.as_str());
+    let r = ListToolsResult {
+        result_type: Some(ResultType::COMPLETE),
+        tools: Mcp::tool_router().list_all(),
+        meta: None,
+        next_cursor: None,
+        ttl_ms: modern.then_some(0),
+        cache_scope: modern.then_some(CacheScope::Public),
+    };
+    shaped(ServerResult::ListToolsResult(r), protocol)
 }
 
 /// Instructions and tool descriptions together, for the 500-token budget (section 9).

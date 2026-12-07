@@ -7,8 +7,7 @@ mod common;
 use common::TempDir;
 use common::m2c::*;
 use membaton::daemon::{self, LockState};
-use membaton::port;
-use membaton::setup::{self, Ctx, RegKind, Ui, VarChange};
+use membaton::setup::{self, Ctx, RegKind, Ui};
 use membaton::upgrade::{self, Limits};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -163,10 +162,10 @@ impl Lab {
 // ---- setup ----
 
 /// The read-only host commands setup runs before its question, for hosts with nothing installed.
-const READS: [&str; 5] = ["claude plugin list --json", "claude plugin marketplace list --json", "codex --version", "codex plugin list --json", "codex plugin marketplace list --json"];
+const READS: [&str; 4] = ["claude plugin list --json", "claude plugin marketplace list --json", "codex plugin list --json", "codex plugin marketplace list --json"];
 
 #[test]
-fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_holding_the_codex_entry() {
+fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_without_a_codex_entry() {
     let lab = Lab::new();
     let mut ui = Script::console(&[""]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
@@ -191,12 +190,9 @@ fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_holding_the_code
         let c = if c.starts_with("codex plugin marketplace add") { c.replace(" --json", "") } else { c.clone() };
         assert!(ui.has(&format!("Running `{c}` (this can take a minute)")), "{c}: {}", ui.text());
     }
-    let copy = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
-    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(lab.install().join("membaton.exe")).unwrap());
     for l in [
         format!("[ok] port: {}, token ready", lab.h.port),
         format!("[skip] exe: Kept the installed MemBaton {}", daemon::VERSION),
-        format!("[ok] Codex helper: {}.", copy.display()),
         format!("[skip] Path: test home: would add {} to your user Path", lab.install().display()),
         "[ok] Claude Code plugin: installed (ran `claude plugin install membaton@wm --scope user`)".to_string(),
         "[ok] Codex plugin: installed (ran `codex plugin add membaton@wm`)".to_string(),
@@ -204,18 +200,18 @@ fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_holding_the_code
     ] {
         assert!(ui.lines.iter().any(|x| x.starts_with(&l)), "{l}: {}", ui.text());
     }
-    // the summary repeats every step, then the next steps with the Codex entry; the last line names the full path
+    // the summary repeats every step, then the next steps; the last line names the full path
     let sum = ui.at("Summary:");
     let marks: Vec<&String> = ui.lines.iter().filter(|l| ["[ok] ", "[skip] ", "[fail] "].iter().any(|p| l.starts_with(p))).collect();
-    assert!(marks.len() >= 8, "{marks:?}");
+    assert!(marks.len() >= 7, "{marks:?}");
     for m in &marks {
         assert!(ui.lines[sum..].contains(&format!("  {m}")), "{m} in the summary: {}", ui.text());
     }
     let next = ui.at("Next steps:");
-    assert!(sum < next && ui.lines[next..].iter().any(|l| l.contains(&setup::codex_entry(lab.h.port, &copy))), "{}", ui.text());
+    assert!(sum < next, "{}", ui.text());
     assert!(ui.lines[next..].iter().any(|l| l.contains("Open a new terminal")) && ui.lines[next..].iter().any(|l| l.contains("open /hooks and approve")));
     assert!(ui.lines[next..].iter().any(|l| l.contains("mcp__plugin_membaton_membaton__*")));
-    assert!(ui.has("- If you use Codex: add these lines to ~/.codex/config.toml:"), "{}", ui.text());
+    assert!(!ui.has("config.toml") && !ui.has("[mcp_servers.membaton]") && !ui.has("helper"), "no Codex entry (U53): {}", ui.text());
     // the summarizer line is the last item of the same list
     assert_eq!(ui.lines.last().unwrap(), &format!("- Next: choose a summarizer. Run `{}`.", lab.full("summarizer detect")));
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(setup::record_path(&lab.h.home())).unwrap()).unwrap();
@@ -232,11 +228,10 @@ fn the_plan_names_each_step_s_effect_and_q_changes_nothing() {
     let mut ui = Script::console(&["q"]);
     assert!(!setup::setup(&lab.ctx(), &mut ui), "q: exit 1");
     let live = lab.install().join("membaton.exe");
-    let helper = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
     let test = " (test home: printed, not made)";
     for l in [
-        format!("  1. Port and token: port {}, create the token; optional: set the user variable MEMBATON_PORT to {}{test}", lab.h.port, lab.h.port),
-        format!("  2. Exe: install MemBaton {} as {} (then starts MemBaton), then the Codex helper {}", daemon::VERSION, live.display(), helper.display()),
+        format!("  1. Port and token: port {}, create the token; optional: delete the user variable MEMBATON_PORT, which MemBaton no longer reads{test}", lab.h.port),
+        format!("  2. Exe: install MemBaton {} as {} (then starts MemBaton)", daemon::VERSION, live.display()),
         format!("  3. Path: optional: add {} to your user Path{test}", lab.install().display()),
         "  4. Claude Code plugin: optional: run `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user` (the marketplace name it reports)".to_string(),
         "  5. Codex plugin: optional: run `codex plugin marketplace add wotjr1649/marketplace`, then `codex plugin add membaton@<m>` (the marketplace name it reports)".to_string(),
@@ -256,7 +251,7 @@ fn the_plan_names_each_step_s_effect_and_q_changes_nothing() {
     assert!(!setup::setup(&lab.ctx(), &mut ui));
     assert!(ui.has(&format!("  2. Exe: done, keep the installed MemBaton {} in", daemon::VERSION)), "{}", ui.text());
     assert!(ui.has("  4. Claude Code plugin: done, installed") && ui.has("  5. Codex plugin: done, installed"), "{}", ui.text());
-    assert_eq!(lab.calls(), ["claude plugin list --json", "codex --version", "codex plugin list --json"]);
+    assert_eq!(lab.calls(), ["claude plugin list --json", "codex plugin list --json"]);
 }
 
 #[test]
@@ -282,13 +277,13 @@ fn y_proceeds_eof_cancels_and_other_input_asks_again() {
 #[test]
 fn c_asks_each_optional_step_with_mixed_answers() {
     let lab = Lab::new();
-    // MEMBATON_PORT (a test port is not 43851), Path, Claude Code, Codex, autostart
+    // MEMBATON_PORT (its deletion is offered with a test home), Path, Claude Code, Codex, autostart
     let mut ui = Script::console(&["c", "y", "n", "", "maybe", "n", "Y"]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
     assert_eq!(ui.asked.len(), 7, "{:?}", ui.asked);
     assert!(ui.asked[1..].iter().all(|q| q.ends_with("[Y/n] ")), "{:?}", ui.asked);
     assert!(ui.has("Please answer y or n."));
-    assert!(ui.has(&format!("[skip] MEMBATON_PORT: test home: would set the user variable MEMBATON_PORT to {}", lab.h.port)), "{}", ui.text());
+    assert!(ui.has("[skip] MEMBATON_PORT: test home: would delete the user variable MEMBATON_PORT"), "{}", ui.text());
     assert!(ui.has("[skip] Path: not accepted. To add ") && ui.has("[ok] Claude Code plugin: installed"), "{}", ui.text());
     assert!(ui.has("[skip] Codex plugin: not accepted. To install it: `codex plugin marketplace add wotjr1649/marketplace`, then"), "{}", ui.text());
     assert!(ui.has("[skip] autostart: test home: would set"), "{}", ui.text());
@@ -304,7 +299,7 @@ fn without_a_console_optional_steps_are_skipped_unless_yes_and_the_no_flags_decl
     assert_eq!(lab.calls(), READS, "nothing installed");
     assert!(ui.has("[skip] Claude Code plugin: not accepted. To install it: `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user`"), "{}", ui.text());
     assert!(ui.has("`codex plugin add membaton@<m>`") && ui.has("[skip] Path: not accepted") && ui.has("[skip] autostart: not accepted"), "{}", ui.text());
-    assert!(ui.has("[mcp_servers.membaton]"), "the Codex entry is always printed");
+    assert!(!ui.has("[mcp_servers.membaton]"), "no Codex entry is printed, and no table exists to delete");
     assert!(setup::record_path(&lab.h.home()).is_file(), "the record whatever the consents");
     // --yes without a console: the plan is consented; --no-path and --no-autostart decline those two
     for console in [false, true] {
@@ -441,13 +436,27 @@ fn a_refresh_that_succeeds_while_the_install_says_not_found_fails_naming_both_co
 }
 
 #[test]
-fn codex_without_the_helper_variables_is_skipped() {
+fn an_old_codex_is_not_gated_and_a_leftover_table_is_named_in_the_summary() {
     let lab = Lab::new();
     lab.state("codex", json!({"version": "0.173.0"}));
-    let mut ui = Script::default();
+    let config = lab.codex_home.path().join("config.toml");
+    std::fs::write(&config, "[mcp_servers.membaton]\nurl = \"http://127.0.0.1:43851/mcp\"\n").unwrap();
+    let mut ui = Script::console(&[""]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert!(ui.has("[skip] Codex plugin: Codex 0.173.0 lacks http_headers_helper_env_vars"), "{}", ui.text());
-    assert!(!lab.calls().iter().any(|c| c.starts_with("codex plugin")));
+    assert!(ui.has("[ok] Codex plugin: installed"), "U22's gate is gone: {}", ui.text());
+    let line = format!("- Delete the [mcp_servers.membaton] table from {}; the plugin's MCP relay replaces it.", config.display());
+    assert!(ui.lines[ui.at("Next steps:")..].contains(&line), "{}", ui.text());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "[mcp_servers.membaton]\nurl = \"http://127.0.0.1:43851/mcp\"\n", "never edited (U42)");
+}
+
+#[test]
+fn setup_refuses_a_localappdata_other_than_the_known_folder() {
+    let known = Path::new(r"C:\Users\a b\AppData\Local");
+    assert!(setup::localappdata_check(Some(r"c:\users\a b\appdata\local\"), known).is_ok());
+    for v in [None, Some("D:/elsewhere")] {
+        let e = setup::localappdata_check(v, known).unwrap_err();
+        assert!(e.contains(&known.display().to_string()) && e.contains(v.unwrap_or("")), "{e}");
+    }
 }
 
 #[test]
@@ -501,9 +510,9 @@ fn setup_installs_the_exe_when_none_is_installed_and_its_daemon_runs() {
     assert!(ui.has("[skip] Claude Code plugin: claude was not found on PATH") && ui.has("[skip] Codex plugin: codex was not found on PATH"), "{}", ui.text());
     // no host present: no host-specific next step, the Codex entry and the summarizer line stay
     assert!(!ui.has("mcp__plugin_membaton_membaton__*") && !ui.has("open /hooks"), "{}", ui.text());
-    assert!(ui.has("- If you use Codex: add these lines to ~/.codex/config.toml:") && ui.has("- Next: choose a summarizer."), "{}", ui.text());
+    assert!(ui.has("- Next: choose a summarizer.") && !ui.has("config.toml"), "{}", ui.text());
     assert!(!ui.has("Checking "), "no host to check: {}", ui.text());
-    assert_eq!(std::fs::read(lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port))).unwrap(), std::fs::read(EXE).unwrap());
+    assert!(!lab.bin().exists(), "no helper copy");
 }
 
 #[test]
@@ -565,19 +574,12 @@ fn setup_writes_the_record_only_when_steps_1_and_2_succeed() {
     assert!(!setup::setup(&lab.ctx(), &mut ui));
     assert!(!setup::record_path(&lab.h.home()).exists(), "{}", ui.text());
     drop(lock);
-    // a step-2 failure: the helper copy cannot be replaced
-    let lab = Lab::new();
-    std::fs::create_dir_all(lab.bin()).unwrap();
-    let copy = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
-    std::fs::write(&copy, b"in use").unwrap();
-    let busy = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(1).open(&copy).unwrap()
-    };
+    // a step-2 failure: the install folder cannot be made
+    let lab = Lab::bare();
+    std::fs::write(lab.install(), b"a file").unwrap();
     let mut ui = Script::default();
     assert!(!setup::setup(&lab.ctx(), &mut ui));
-    drop(busy);
-    assert!(ui.has("the old copy is kept"), "{}", ui.text());
+    assert!(ui.lines.iter().any(|l| l.starts_with("[fail] exe")), "{}", ui.text());
     assert!(!setup::record_path(&lab.h.home()).exists(), "{}", ui.text());
 }
 
@@ -628,31 +630,32 @@ fn setup_does_not_change_the_port_while_a_daemon_runs_on_another() {
 }
 
 #[test]
-fn the_helper_copy_replaces_old_copies_and_keeps_one_in_use() {
+fn setup_and_update_delete_the_helper_copies_and_their_empty_folder() {
+    for update in [false, true] {
+        let lab = Lab::new();
+        lab.installed_both();
+        std::fs::create_dir_all(lab.bin()).unwrap();
+        for n in ["mcp-headers-codex-43851.exe", "mcp-headers-codex-1234.old-5.exe"] {
+            std::fs::write(lab.bin().join(n), b"x").unwrap();
+        }
+        let mut ui = Script::default();
+        assert!(if update { setup::update(&lab.ctx(), &mut ui) } else { setup::setup(&lab.ctx(), &mut ui) }, "{}", ui.text());
+        assert!(!lab.bin().exists(), "update {update}: {}", ui.text());
+    }
+    // another file keeps the folder; a copy in use is skipped
     let lab = Lab::new();
+    lab.installed_both();
     std::fs::create_dir_all(lab.bin()).unwrap();
-    let old = lab.bin().join("mcp-headers-codex-1234.exe");
-    let other = lab.bin().join("mcp-headers-codex-x.exe");
-    std::fs::write(&old, b"old").unwrap();
-    std::fs::write(&other, b"other").unwrap();
-    let mut ui = Script::default();
-    assert!(setup::helper_step(&lab.ctx(), &mut ui, lab.h.port), "{}", ui.text());
-    assert!(!old.exists() && other.exists());
-    let copy = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
-    std::fs::write(&copy, b"in use").unwrap();
+    std::fs::write(lab.bin().join("notes.txt"), b"x").unwrap();
+    let busy_copy = lab.bin().join("mcp-headers-codex-43851.exe");
+    std::fs::write(&busy_copy, b"x").unwrap();
     let busy = {
         use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).share_mode(1).open(&copy).unwrap()
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(&busy_copy).unwrap()
     };
-    let mut ui = Script::default();
-    assert!(!setup::helper_step(&lab.ctx(), &mut ui, lab.h.port));
+    assert!(setup::update(&lab.ctx(), &mut Script::default()));
     drop(busy);
-    assert!(ui.has("the old copy is kept"), "{}", ui.text());
-    assert_eq!(std::fs::read(&copy).unwrap(), b"in use");
-    let left: Vec<_> = std::fs::read_dir(lab.bin()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).collect();
-    assert!(left.is_empty(), "{left:?}");
-    let icacls = std::process::Command::new("icacls").arg(lab.bin()).output().unwrap();
-    assert!(!String::from_utf8_lossy(&icacls.stdout).contains("(I)"), "bin has a protected ACL: {}", String::from_utf8_lossy(&icacls.stdout));
+    assert!(busy_copy.exists() && lab.bin().join("notes.txt").exists());
 }
 
 // ---- update ----
@@ -663,8 +666,10 @@ fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
     lab.installed_both();
     let g = upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1, 2, 3], ..upgrade::Guard::default() };
     upgrade::write_guard(&lab.h.home(), &g).unwrap();
-    let mut ui = Script::console(&["y", "y"]);
+    let mut ui = Script::console(&["y", "y", "y"]);
     assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 3, "both hosts and MEMBATON_PORT: {:?}", ui.asked);
+    assert!(ui.has("[skip] MEMBATON_PORT: test home: would delete the user variable MEMBATON_PORT"), "{}", ui.text());
     assert!(ui.asked.iter().all(|q| q.ends_with("[y/N] ")), "{:?}", ui.asked);
     assert_eq!(
         lab.calls(),
@@ -677,7 +682,17 @@ fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
         ]
     );
     assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
-    assert!(ui.has("MemBaton itself updates at the next session start."));
+    assert!(ui.has("MemBaton itself updates at the next session start.") && !ui.has("[mcp_servers.membaton]"));
+    // a leftover Codex table is named, never edited
+    let lab = Lab::new();
+    lab.installed_both();
+    let config = lab.codex_home.path().join("config.toml");
+    let text = format!("{}\n[mcp_servers.membaton]\nurl = \"x\"\n", std::fs::read_to_string(&config).unwrap());
+    std::fs::write(&config, &text).unwrap();
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.ctx(), &mut ui));
+    assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; the plugin's MCP relay replaces it.", config.display())), "{}", ui.text());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
     let lab = Lab::new();
     lab.installed_both();
     let mut ui = Script::default();
@@ -712,6 +727,8 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     }
     std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
     std::fs::write(setup::record_path(&lab.h.home()), b"{}").unwrap();
+    let config = lab.codex_home.path().join("config.toml");
+    std::fs::write(&config, format!("{}\n[mcp_servers.membaton]\nurl = \"x\"\n", std::fs::read_to_string(&config).unwrap())).unwrap();
     // a daemon running the installed exe
     membaton::ensure::spawn_child(&lab.install().join("membaton.exe"), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
     let until = Instant::now() + Duration::from_secs(10);
@@ -732,7 +749,7 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     assert!(lab.h.path().join("token").is_file(), "~/.membaton is kept");
     assert!(!setup::record_path(&lab.h.home()).exists() && ui.has("Deleted the setup record."), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()) && lab.calls().contains(&"codex plugin remove membaton@wm".to_string()), "{:?}", lab.calls());
-    for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "[mcp_servers.membaton]", "plugin marketplace remove wm", "opens a MemBaton setup window at its next session start (up to 3 times)", "rmdir /s /q"] {
+    for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "Delete the [mcp_servers.membaton] table from", "plugin marketplace remove wm", "opens a MemBaton setup window at its next session start (up to 3 times)", "rmdir /s /q"] {
         assert!(ui.has(s), "{s}: {}", ui.text());
     }
     // an empty install folder goes
@@ -777,7 +794,7 @@ fn autostart_run_value_and_refusals() {
     assert_eq!(setup::autostart(&c, false).unwrap_err(), "autostart refused: run it from a terminal without administrator rights");
 }
 
-// ---- the port, the variables and the helper line ----
+// ---- the port and the variables ----
 
 #[test]
 fn the_effective_port_is_daemon_port_else_43851() {
@@ -787,35 +804,6 @@ fn the_effective_port_is_daemon_port_else_43851() {
     assert!(daemon::effective_port(&daemon::Home { dir: t.path().into(), test: true }, &s).is_err(), "a test home needs daemon.port");
     let h = TestHome::new(true);
     assert_eq!(daemon::effective_port(&h.home(), &membaton::settings::load_from_env(h.path()).settings), Ok(h.port));
-}
-
-#[test]
-fn port_env_takes_membaton_port_else_43851() {
-    use membaton::helper::{env_port, port_matches};
-    let eff = Ok(43851);
-    assert_eq!(env_port("env", None), "43851");
-    assert!(port_matches(&env_port("env", None), &eff).is_ok(), "unset");
-    assert!(port_matches(&env_port("env", Some(String::new())), &eff).is_err(), "empty: Bearer invalid");
-    assert!(port_matches(&env_port("env", Some("43851".into())), &eff).is_ok(), "equal");
-    assert!(port_matches(&env_port("env", Some("43852".into())), &eff).is_err(), "different");
-    assert!(port_matches(&env_port("env", Some("43a51".into())), &eff).is_err(), "not digits");
-    assert_eq!(env_port("43852", Some("1".into())), "43852", "--port <n> ignores the variable");
-}
-
-#[test]
-fn membaton_port_is_set_for_another_port_deleted_when_it_differs_and_never_empty() {
-    assert_eq!(setup::port_var_change(43851, None), VarChange::Keep);
-    assert_eq!(setup::port_var_change(43851, Some("43851")), VarChange::Keep);
-    assert_eq!(setup::port_var_change(43851, Some("43900")), VarChange::Delete);
-    assert_eq!(setup::port_var_change(43851, Some("")), VarChange::Delete);
-    assert_eq!(setup::port_var_change(43900, None), VarChange::Set("43900".into()));
-    assert_eq!(setup::port_var_change(43900, Some("43851")), VarChange::Set("43900".into()));
-    assert_eq!(setup::port_var_change(43900, Some("43900")), VarChange::Keep);
-    for p in [port::DEFAULT, 43900, 1] {
-        for cur in [None, Some(""), Some("x")] {
-            assert_ne!(setup::port_var_change(p, cur), VarChange::Set(String::new()));
-        }
-    }
 }
 
 #[test]
@@ -845,25 +833,6 @@ fn the_marketplace_and_plugin_lists_are_read() {
     assert!(plugin_listed(&json!([{"id": "membaton@wm"}])));
     assert!(!plugin_listed(&json!({"installed": [], "available": [{"name": "membaton"}]})), "available is not installed");
     assert!(plugin_listed(&json!({"installed": [{"name": "membaton"}]})));
-}
-
-#[test]
-fn the_headers_helper_line_prints_bearer_invalid_without_a_runnable_exe() {
-    let mcp: serde_json::Value = serde_json::from_slice(&std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin/claude/.mcp.json")).unwrap()).unwrap();
-    let line = mcp["mcpServers"]["membaton"]["headersHelper"].as_str().expect("headersHelper").to_string();
-    let local = TempDir::new("local app data");
-    let run = || {
-        use std::os::windows::process::CommandExt;
-        let o = std::process::Command::new("cmd.exe").raw_arg(format!("/d /s /c \"{line}\"")).env("LOCALAPPDATA", local.path()).output().unwrap();
-        String::from_utf8_lossy(&o.stdout).trim().to_string()
-    };
-    assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe missing");
-    let bin = local.path().join("membaton").join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    // a real PE that fails at once: for an empty or non-PE file cmd falls back to ShellExecute, whose
-    // "this app can't run on your PC" dialog blocks an unattended run
-    std::fs::write(bin.join("membaton.exe"), fake_exe("0.0.0", "exit")).unwrap();
-    assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe cannot run");
 }
 
 #[test]

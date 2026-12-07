@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "membaton": {
+      "command": "cmd.exe",
+      "args": [
+        "/d",
+        "/v:on",
+        "/c",
+        "cd /d !LOCALAPPDATA!\\membaton\\bin && .\\membaton.exe mcp-relay --host codex"
+      ]
+    }
+  }
+}

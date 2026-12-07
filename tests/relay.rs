@@ -1,0 +1,477 @@
+//! The stdio MCP relay (0003 spec section 4, plan D5e): local lists, forwarded headers, proofs, errors.
+mod common;
+
+use common::harness::{Env, TOKEN};
+use common::m2c::{self, Listener, Mode, TestHome};
+use membaton::{auth, daemon, mcp, relay};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const MODERN: &str = "2026-07-28";
+
+/// A running relay: lines in, parsed lines out (every stdout line must be a JSON-RPC message).
+struct Relay {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    out: mpsc::Receiver<String>,
+    t0: Instant,
+}
+
+impl Relay {
+    fn start(host: &str, home: &Path) -> Relay {
+        let mut c = m2c::membaton(home);
+        c.env_remove(daemon::TEST_HOME_VAR).args(["mcp-relay", "--host", host, "--home"]).arg(home);
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, out) = mpsc::channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        Relay { stdin: child.stdin.take(), child, out, t0: Instant::now() }
+    }
+
+    fn send(&mut self, v: &Value) {
+        self.line(&v.to_string());
+    }
+
+    fn line(&mut self, l: &str) {
+        let s = self.stdin.as_mut().unwrap();
+        writeln!(s, "{l}").unwrap();
+        s.flush().unwrap();
+    }
+
+    fn next(&self, wait: Duration) -> Value {
+        let l = self.out.recv_timeout(wait).unwrap_or_else(|e| panic!("no answer within {wait:?}: {e}"));
+        let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {l}"));
+        assert_eq!(v["jsonrpc"], "2.0", "{l}");
+        v
+    }
+
+    /// One request and its answer.
+    fn ask(&mut self, v: &Value) -> Value {
+        self.send(v);
+        self.next(Duration::from_secs(20))
+    }
+
+    fn silent(&self, wait: Duration) {
+        if let Ok(l) = self.out.recv_timeout(wait) {
+            panic!("unexpected output: {l}");
+        }
+    }
+
+    /// Closes stdin; the relay must exit 0 soon.
+    fn close(mut self) {
+        drop(self.stdin.take());
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                assert!(s.success(), "{s}");
+                return;
+            }
+            assert!(Instant::now() < until, "the relay did not exit at stdin EOF");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn req(id: i64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+fn meta(version: &str) -> Value {
+    json!({"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}, "io.modelcontextprotocol/clientCapabilities": {}})
+}
+
+fn error_code(v: &Value) -> i64 {
+    v["error"]["code"].as_i64().unwrap_or_else(|| panic!("not an error: {v}"))
+}
+
+// ---- a fake daemon that proves itself and records what it receives ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum Post {
+    /// Answers with JSON (initialize negotiates 2025-06-18); a notification gets 202.
+    Json,
+    /// Answers as an event stream.
+    Sse,
+    /// Answers, then closes the connection without saying so.
+    CloseAfter,
+    /// Reads the POST and closes without an answer.
+    Drop,
+    /// Answers 500.
+    Status500,
+    /// Waits a second, then answers.
+    Slow,
+}
+
+struct Fake {
+    seen: Arc<Mutex<Vec<(usize, String)>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Fake {
+    fn start(port: u16, version: &'static str, post: Post) -> Fake {
+        let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let (seen, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        let (s2, st2) = (seen.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut n = 0;
+            while !st2.load(Ordering::SeqCst) {
+                let Ok((s, _)) = l.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                n += 1;
+                let s2 = s2.clone();
+                std::thread::spawn(move || serve(s, n, version, post, &s2));
+            }
+        });
+        Fake { seen, stop }
+    }
+
+    fn requests(&self) -> Vec<(usize, String)> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    /// The POSTs to /mcp, each as (connection, head and body).
+    fn posts(&self) -> Vec<(usize, String)> {
+        self.requests().into_iter().filter(|(_, r)| r.starts_with("POST /mcp ")).collect()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
+    req.split("\r\n\r\n").next()?.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+fn read_one(r: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut head = String::new();
+    loop {
+        let mut l = String::new();
+        if r.read_line(&mut l).ok()? == 0 {
+            return None;
+        }
+        head.push_str(&l);
+        if l == "\r\n" {
+            break;
+        }
+    }
+    let len: usize = header(&head, "content-length").map_or(0, |v| v.parse().unwrap());
+    let mut body = vec![0; len];
+    r.read_exact(&mut body).ok()?;
+    Some(head + &String::from_utf8_lossy(&body))
+}
+
+fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(usize, String)>>) {
+    s.set_nonblocking(false).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    while let Some(req) = read_one(&mut r) {
+        seen.lock().unwrap().push((n, req.clone()));
+        let reply = |w: &mut TcpStream, status: u16, ctype: &str, body: &str| {
+            let _ = write!(w, "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        };
+        if req.starts_with("GET /health") {
+            let c = req.split("c=").nth(1).and_then(|x| x.split(' ').next()).unwrap_or("");
+            reply(&mut w, 200, "application/json", &json!({"ok": true, "version": version, "api": daemon::API, "proof": auth::health_proof(TOKEN, c)}).to_string());
+            continue;
+        }
+        let body: Value = serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or(Value::Null);
+        let Some(id) = body.get("id") else {
+            reply(&mut w, 202, "application/json", "");
+            continue;
+        };
+        let result = if body["method"] == "initialize" { json!({"protocolVersion": "2025-06-18"}) } else { json!({"method": body["method"]}) };
+        let answer = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+        match post {
+            Post::Json => reply(&mut w, 200, "application/json", &answer),
+            Post::Sse => reply(&mut w, 200, "text/event-stream", &format!("event: message\ndata: {answer}\n\n")),
+            Post::CloseAfter => {
+                reply(&mut w, 200, "application/json", &answer);
+                return;
+            }
+            Post::Drop => return,
+            Post::Status500 => reply(&mut w, 500, "text/plain", &"x".repeat(300)),
+            Post::Slow => {
+                std::thread::sleep(Duration::from_secs(1));
+                reply(&mut w, 200, "application/json", &answer);
+            }
+        }
+    }
+}
+
+fn post_body(r: &str) -> Value {
+    serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+}
+
+// ---- the tests ----
+
+/// The daemon's answer to one request at a protocol version.
+fn daemon_answer(env: &Env, method: &str, version: &str) -> Value {
+    let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
+    let modern = version == MODERN;
+    let params = if modern { json!({"_meta": meta(version)}) } else { json!({}) };
+    let mut h = vec![("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", version)];
+    if modern {
+        h.push(("Mcp-Method", method));
+    }
+    let r = env.raw("POST", "/mcp", &h, req(1, method, params).to_string().as_bytes());
+    assert_eq!(r.status, 200, "{}", r.text());
+    r.json()["result"].clone()
+}
+
+#[test]
+fn local_lists_equal_the_daemons_answers_at_both_versions() {
+    let env = Env::start();
+    assert_eq!(mcp::discover_result(Some(MODERN)), daemon_answer(&env, "server/discover", MODERN));
+    for v in [MODERN, "2025-11-25"] {
+        assert_eq!(mcp::tools_list_result(Some(v)), daemon_answer(&env, "tools/list", v), "tools/list at {v}");
+    }
+    // a cold start: no daemon on the port, the lists still come at once
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    let d = r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)})));
+    assert_eq!(d["result"], mcp::discover_result(Some(MODERN)));
+    let t = r.ask(&req(2, "tools/list", json!({})));
+    assert_eq!(t["result"], mcp::tools_list_result(Some(MODERN)), "tools/list after a local discover uses its version");
+    assert!(r.t0.elapsed() < Duration::from_secs(5), "{:?}", r.t0.elapsed());
+    r.close();
+}
+
+#[test]
+fn a_call_through_the_relay_reaches_the_real_daemon() {
+    let env = Env::start();
+    for host in ["claude", "codex"] {
+        let mut r = Relay::start(host, env.dir.path());
+        let a = r.ask(&req(3, "tools/call", json!({"name": "memory_get", "arguments": {"id": 1}, "_meta": meta(MODERN)})));
+        // unbound sessions are refused by the tool, not by the transport: the credential and headers were accepted
+        assert!(a.get("result").is_some(), "{host}: {a}");
+        let i = r.ask(&req(4, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})));
+        assert_eq!(i["result"]["protocolVersion"], "2025-06-18", "{i}");
+        let l = r.ask(&req(5, "tools/call", json!({"name": "memory_get", "arguments": {"id": 1}})));
+        assert!(l.get("result").is_some(), "legacy call after initialize: {l}");
+        r.close();
+    }
+}
+
+#[test]
+fn forwarded_messages_carry_the_spec_headers() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("claude", home.path());
+    // legacy: initialize negotiates, later requests carry that version and no Mcp-Method
+    assert!(r.ask(&req(1, "initialize", json!({"protocolVersion": "2025-06-18"}))).get("result").is_some());
+    r.ask(&req(2, "tools/call", json!({"name": "memory_status"})));
+    // modern: the request's _meta version, Mcp-Method and Mcp-Name (params.uri for resources/*)
+    r.ask(&req(3, "tools/call", json!({"name": "memory_status", "_meta": meta(MODERN)})));
+    r.ask(&req(4, "resources/read", json!({"uri": "membaton://x", "_meta": meta(MODERN)})));
+    r.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1, "_meta": meta(MODERN)}}));
+    r.silent(Duration::from_millis(500));
+    let posts = fake.posts();
+    assert_eq!(posts.len(), 5, "{posts:?}");
+    let h = |i: usize, n: &str| header(&posts[i].1, n).map(String::from);
+    for (i, (_, p)) in posts.iter().enumerate() {
+        let cred = header(p, "authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_else(|| panic!("no credential: {p}"));
+        assert!(auth::check_derived(TOKEN, cred, auth::now_ms()), "{cred}");
+        assert!(!p.contains(TOKEN));
+        let walk = h(i, "x-membaton-host-process").unwrap_or_else(|| panic!("Claude's ancestors: {p}"));
+        assert!(walk.split(';').all(|pair| pair.split_once('.').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<i64>().is_ok())), "{walk}");
+    }
+    assert_eq!(h(0, "mcp-protocol-version"), None, "initialize has no negotiated version yet");
+    assert_eq!((h(1, "mcp-protocol-version").as_deref(), h(1, "mcp-method")), (Some("2025-06-18"), None));
+    assert_eq!((h(2, "mcp-protocol-version").as_deref(), h(2, "mcp-method").as_deref(), h(2, "mcp-name").as_deref()), (Some(MODERN), Some("tools/call"), Some("memory_status")));
+    assert_eq!((h(3, "mcp-method").as_deref(), h(3, "mcp-name").as_deref()), (Some("resources/read"), Some("membaton://x")));
+    assert_eq!((h(4, "mcp-protocol-version").as_deref(), h(4, "mcp-method")), (Some(MODERN), None), "a notification gets no Mcp-Method");
+    assert_eq!(post_body(&posts[2].1)["id"], 3);
+    // one proof, then the same keep-alive connection
+    assert_eq!(fake.requests().iter().filter(|(_, r)| r.starts_with("GET /health")).count(), 1);
+    assert!(posts.iter().all(|(c, _)| *c == posts[0].0));
+    r.close();
+}
+
+#[test]
+fn codex_gets_no_host_process_header_and_discover_sets_the_version() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Sse);
+    let mut r = Relay::start("codex", home.path());
+    r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)})));
+    let a = r.ask(&req(2, "tools/call", json!({"name": "memory_status"})));
+    assert_eq!(a["result"]["method"], "tools/call", "the event-stream data line: {a}");
+    let posts = fake.posts();
+    assert_eq!(posts.len(), 1, "discover is answered locally: {posts:?}");
+    assert_eq!(header(&posts[0].1, "x-membaton-host-process"), None);
+    assert_eq!(header(&posts[0].1, "mcp-protocol-version"), Some(MODERN));
+    assert_eq!(header(&posts[0].1, "mcp-method"), Some("tools/call"));
+    r.close();
+}
+
+#[test]
+fn stdout_carries_only_messages_and_a_bad_line_gets_a_parse_error() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    r.line("not json");
+    let e = r.next(Duration::from_secs(5));
+    assert_eq!((error_code(&e), &e["id"]), (-32700, &Value::Null));
+    r.close();
+}
+
+#[test]
+fn no_daemon_is_minus_32001_after_8_seconds_and_a_notification_is_dropped() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    let t0 = Instant::now();
+    r.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    r.send(&req(1, "tools/call", json!({"name": "memory_status"})));
+    let e = r.next(Duration::from_secs(15));
+    assert_eq!(error_code(&e), relay::NO_DAEMON, "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("membaton doctor"));
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_secs(8) && took < Duration::from_secs(11), "{took:?}");
+    r.silent(Duration::from_millis(300));
+    let log = home.log();
+    assert!(log.lines().any(|l| l.contains(" codex mcp-relay notification dropped: notifications/initialized")), "{log}");
+    r.close();
+}
+
+#[test]
+fn an_impostor_gets_no_credential() {
+    let home = TestHome::new(true);
+    let l = Listener::start_on(home.port, Mode::WrongProof);
+    let mut r = Relay::start("claude", home.path());
+    let t0 = Instant::now();
+    let e = r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    assert_eq!(error_code(&e), relay::NOT_PROVEN, "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains(&format!("port {}", home.port)));
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    l.assert_no_token_sent();
+    assert!(l.requests().iter().all(|q| q.starts_with("GET /health")), "nothing forwarded");
+    r.close();
+}
+
+#[test]
+fn another_api_is_minus_32003() {
+    let home = TestHome::new(true);
+    let _l = Listener::start_on(home.port, Mode::Knows { api: daemon::API + 1 });
+    let mut r = Relay::start("codex", home.path());
+    let e = r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    assert_eq!(error_code(&e), relay::OTHER_API, "{e}");
+    r.close();
+}
+
+#[test]
+fn no_port_is_minus_32004() {
+    let t = common::TempDir::new("relay-noport");
+    let mut r = Relay::start("codex", t.path());
+    let e = r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    assert_eq!(error_code(&e), relay::NO_HOME, "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("membaton setup"));
+    r.close();
+}
+
+#[test]
+fn a_connection_the_daemon_closed_is_replaced_by_a_new_proven_one() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::CloseAfter);
+    let mut r = Relay::start("codex", home.path());
+    for id in 1..=2 {
+        let a = r.ask(&req(id, "tools/call", json!({"name": "memory_status"})));
+        assert!(a.get("result").is_some(), "{a}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let q = fake.requests();
+    assert_eq!(q.iter().filter(|(_, r)| r.starts_with("GET /health")).count(), 2, "{q:?}");
+    let posts = fake.posts();
+    assert_ne!(posts[0].0, posts[1].0);
+    for (c, _) in &posts {
+        assert_eq!(q.iter().find(|(n, _)| n == c).unwrap().1.split(' ').next(), Some("GET"), "each connection proved first");
+    }
+    r.close();
+}
+
+#[test]
+fn a_failure_after_sending_is_minus_32005_and_never_resent() {
+    for (post, needle) in [(Post::Drop, "the request failed"), (Post::Status500, "HTTP 500")] {
+        let home = TestHome::new(true);
+        let fake = Fake::start(home.port, daemon::VERSION, post);
+        let mut r = Relay::start("codex", home.path());
+        let e = r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+        assert_eq!(error_code(&e), relay::AFTER_SEND, "{e}");
+        let m = e["error"]["message"].as_str().unwrap();
+        assert!(m.contains(needle) && m.contains("try again"), "{m}");
+        if post == Post::Status500 {
+            assert!(m.contains(&"x".repeat(200)) && !m.contains(&"x".repeat(201)), "200 characters of the body: {m}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fake.posts().len(), 1, "not resent");
+        m2c::assert_last_log(&home.log(), "codex", "mcp-relay", "tools/call");
+        r.close();
+    }
+}
+
+#[test]
+fn calls_run_concurrently() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Slow);
+    let mut r = Relay::start("codex", home.path());
+    let t0 = Instant::now();
+    for id in 1..=5 {
+        r.send(&req(id, "tools/call", json!({"name": "memory_status"})));
+    }
+    let mut ids: Vec<i64> = (0..5).map(|_| r.next(Duration::from_secs(10))["id"].as_i64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3, 4, 5]);
+    assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert_eq!(fake.posts().len(), 5);
+    r.close();
+}
+
+#[test]
+fn another_daemon_version_gets_the_lists_forwarded() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, "0.0.0-other", Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    let local = r.ask(&req(1, "tools/list", json!({})));
+    assert!(local["result"]["tools"].is_array(), "before any proof: local {local}");
+    r.ask(&req(2, "tools/call", json!({"name": "memory_status"})));
+    let fwd = r.ask(&req(3, "tools/list", json!({})));
+    assert_eq!(fwd["result"]["method"], "tools/list", "{fwd}");
+    let d = r.ask(&req(4, "server/discover", json!({"_meta": meta(MODERN)})));
+    assert_eq!(d["result"]["method"], "server/discover", "{d}");
+    assert_eq!(fake.posts().len(), 3);
+    r.close();
+}
+
+#[test]
+fn mcp_headers_is_a_stub_printing_bearer_invalid() {
+    let home = TestHome::new(false);
+    for args in [&["mcp-headers"][..], &["mcp-headers", "--host", "claude", "--port", "env"], &["mcp-headers", "--host", "codex", "--port", "1"]] {
+        let mut c = m2c::membaton(home.path());
+        c.args(args);
+        let o = m2c::run_short(c);
+        assert_eq!((o.code, o.stdout.as_str()), (Some(0), r#"{"Authorization": "Bearer invalid"}"#), "{args:?}: {}", o.stderr);
+    }
+}

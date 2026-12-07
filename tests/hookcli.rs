@@ -1,5 +1,5 @@
 //! The hook CLI (M2c): output, ack, Claude's project directory and parent pair, the 1.5-second limit,
-//! the fake-listener tests (the time limits are in `tests/hook_timing.rs`), the proxy notice and the latency measurement.
+//! the fake-listener tests (the time limits are in `tests/hook_timing.rs`), the notices and the latency measurement.
 // MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
 #![cfg(debug_assertions)]
 mod common;
@@ -8,10 +8,8 @@ use common::harness::*;
 use common::m2c::*;
 use common::*;
 use membaton::daemon::LockState;
-use membaton::proxy::NOTICE;
 use membaton::{client, scope};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -156,11 +154,7 @@ fn a_listener_with_a_wrong_or_replayed_proof_gets_no_token_from_any_hook() {
 
 const START_FAILED: &str = "MemBaton could not start its daemon. Run `membaton doctor`.";
 
-fn proxy_marker(host: &str, sid: &str) -> String {
-    format!("proxy-{}", &membaton::auth::hex(&Sha256::digest(format!("{host}|{sid}")))[..16])
-}
-
-fn with_proxy(home: &Path, host: &str, sid: &str, cwd: &Path, vars: &[(&str, &str)]) -> Out {
+fn session_start(home: &Path, host: &str, sid: &str, cwd: &Path, vars: &[(&str, &str)]) -> Out {
     let mut c = hook_cmd(home, host, "session-start");
     c.env("CLAUDE_PROJECT_DIR", cwd);
     for (k, v) in vars {
@@ -169,58 +163,44 @@ fn with_proxy(home: &Path, host: &str, sid: &str, cwd: &Path, vars: &[(&str, &st
     run(c, &input(sid, cwd), Duration::from_secs(30))
 }
 
+/// U56: MCP no longer goes through a host's HTTP client, so a proxy variable shows no notice.
 #[test]
-fn the_proxy_notice_is_shown_once_per_session_with_its_own_marker_and_old_markers_go() {
+fn a_proxy_variable_shows_no_notice_and_old_markers_go() {
     // a backend is set, so the no-backend notice (section 16) does not join these messages
     let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
     let (_t, r) = repo("hc7");
     let home = env.dir.path();
-    let proxy = [("HTTP_PROXY", "http://127.0.0.1:9")];
-    // nothing stored: the notice alone
-    let o = with_proxy(home, "codex", "p1", &r, &proxy);
-    assert_eq!(o.code, Some(0), "{}", o.stderr);
-    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": NOTICE}));
-    assert!(home.join("state").join(proxy_marker("codex", "p1")).exists());
-    // the same session again: no notice, only the daemon's (empty) output
-    assert_eq!(with_proxy(home, "codex", "p1", &r, &proxy).stdout, "");
-    // a stored decision: the notice together with the injection
+    for host in ["codex", "claude"] {
+        let o = session_start(home, host, "p1", &r, &[("HTTP_PROXY", "http://127.0.0.1:9"), ("HTTPS_PROXY", "x")]);
+        assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{host}: {}", o.stderr);
+    }
+    // a stored decision: the injection alone
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "cache", "title": "Use Redis for the cache", "body": "decided"}), None, Some("p1"));
-    let o = with_proxy(home, "codex", "p2", &r, &proxy);
-    let v: Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
-    assert_eq!(v["systemMessage"], NOTICE);
-    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
-    assert!(v["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("Use Redis for the cache"));
-    assert!(!with_proxy(home, "codex", "p2", &r, &proxy).stdout.contains("systemMessage"));
-    // Codex does not use HTTPS_PROXY for http:// URLs, Claude does; NO_PROXY with 127.0.0.1 covers
-    assert!(!with_proxy(home, "codex", "p3", &r, &[("HTTPS_PROXY", "x")]).stdout.contains("systemMessage"));
-    assert!(!home.join("state").join(proxy_marker("codex", "p3")).exists());
-    assert!(with_proxy(home, "claude", "p3", &r, &[("HTTPS_PROXY", "x")]).stdout.contains("systemMessage"));
-    assert!(home.join("state").join(proxy_marker("claude", "p3")).exists(), "the marker is per host and session");
-    assert!(!with_proxy(home, "codex", "p4", &r, &[("HTTP_PROXY", "x"), ("NO_PROXY", "127.0.0.1")]).stdout.contains("systemMessage"));
-    // prompt and stop never show it
-    let mut c = hook_cmd(home, "codex", "prompt");
-    c.env("HTTP_PROXY", "x");
-    assert!(!run(c, &input("p2", &r), Duration::from_secs(30)).stdout.contains("systemMessage"));
-    // old markers of both kinds go when a marker is written; other files and fresh markers stay
-    let state = home.join("state");
+    let o = session_start(home, "codex", "p2", &r, &[("HTTP_PROXY", "http://127.0.0.1:9")]);
+    assert!(o.stdout.contains("Use Redis for the cache") && !o.stdout.contains("systemMessage"), "the daemon's output exactly: {}", o.stdout);
+    // old markers of both kinds (0.1.x's proxy-*) go when a marker is written; other files stay
+    let fake = Listener::start(Mode::WrongProof);
+    let h = TestHome::on_port(fake.port, true);
+    let state = h.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
     for n in ["notice-0000000000000000", "proxy-0000000000000000", "keep-me"] {
         std::fs::File::create(state.join(n)).unwrap().set_modified(old).unwrap();
     }
-    with_proxy(home, "codex", "p5", &r, &proxy);
+    session_start(h.path(), "codex", "p5", &r, &[]);
     let names: std::collections::BTreeSet<String> = std::fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert!(!names.contains("notice-0000000000000000") && !names.contains("proxy-0000000000000000"), "{names:?}");
-    assert!(names.contains("keep-me") && names.contains(&proxy_marker("codex", "p1")), "{names:?}");
+    assert!(names.contains("keep-me") && names.iter().any(|n| n.starts_with("notice-")), "{names:?}");
 }
 
 #[test]
-fn the_proxy_notice_is_shown_whether_or_not_the_daemon_answers() {
+fn the_start_failure_notice_is_shown_once_per_session() {
     let fake = Listener::start(Mode::WrongProof);
     let h = TestHome::on_port(fake.port, true);
     let (_t, r) = repo("hc8");
-    let o = with_proxy(h.path(), "codex", "q1", &r, &[("ALL_PROXY", "http://127.0.0.1:9")]);
-    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": format!("{NOTICE} {START_FAILED}")}));
-    assert_eq!(with_proxy(h.path(), "codex", "q1", &r, &[("ALL_PROXY", "http://127.0.0.1:9")]).stdout, "", "once");
+    let o = session_start(h.path(), "codex", "q1", &r, &[("ALL_PROXY", "http://127.0.0.1:9")]);
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": START_FAILED}));
+    assert_eq!(session_start(h.path(), "codex", "q1", &r, &[]).stdout, "", "once");
     fake.assert_no_token_sent();
 }
 
@@ -258,16 +238,14 @@ fn stop_failure_and_interrupt_inputs_close_the_turn_set_pending_and_print_nothin
 }
 
 #[test]
-fn the_summarizer_notice_shares_one_system_message_with_the_proxy_notice() {
+fn the_summarizer_notice_is_shown_once_per_host() {
     let env = Env::start();
     let (_t, r) = repo("hc10");
     let home = env.dir.path();
-    let o = with_proxy(home, "codex", "n1", &r, &[("HTTP_PROXY", "http://127.0.0.1:9")]);
-    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": format!("{NOTICE} {}", membaton::summarizer::NO_BACKEND)}));
-    // the no-backend notice is shown once per host; the proxy notice once per session
-    let o = with_proxy(home, "codex", "n2", &r, &[("HTTP_PROXY", "http://127.0.0.1:9")]);
-    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": NOTICE}));
-    let o = with_proxy(home, "claude", "n3", &r, &[]);
+    let o = session_start(home, "codex", "n1", &r, &[]);
+    assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": membaton::summarizer::NO_BACKEND}));
+    assert_eq!(session_start(home, "codex", "n2", &r, &[]).stdout, "");
+    let o = session_start(home, "claude", "n3", &r, &[]);
     assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": membaton::summarizer::NO_BACKEND}));
 }
 

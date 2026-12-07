@@ -4,12 +4,10 @@
 use crate::client::{self, Probe};
 use crate::daemon::{self, LockState};
 use crate::release::{self, Release, Version};
-use crate::scope::Host;
 use crate::setup::{self, Ctx};
 use crate::summarizer::{backend, codex, detect};
-use crate::{auth, port, proxy, settings, upgrade};
+use crate::{auth, port, settings, upgrade};
 use rusqlite::OpenFlags;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -35,8 +33,7 @@ impl Report {
     }
 }
 
-/// Runs every check. `env` reads doctor's own environment (`MEMBATON_PORT`, `LOCALAPPDATA`, the proxy variables,
-/// `CLAUDE_CONFIG_DIR`).
+/// Runs every check. `env` reads doctor's own environment (`MEMBATON_PORT`, `LOCALAPPDATA`, `CLAUDE_CONFIG_DIR`).
 pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
     let mut r = Report::default();
     let loaded = settings::load_from_env(&c.home.dir);
@@ -52,12 +49,11 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
                 Ok(running) => port_item(p, running, &mut r),
                 Err(()) => r.ok("port", format!("{p}, not tested while the daemon starts")),
             }
-            port_var(c, p, env, &mut r);
-            hosts(c, p, env, &mut r);
         }
         Err(e) => r.error("port", e),
     }
-    proxy_items(c, env, &mut r);
+    port_var(c, env, &mut r);
+    hosts(c, env, &mut r);
     for e in &loaded.errors {
         r.error("settings", format!("{e}; prune stops until it is fixed"));
     }
@@ -116,7 +112,7 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
         .flatten()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| (n.contains(".old-") && n.ends_with(".exe")) || n.ends_with(".download") || (n.starts_with("mcp-headers-codex-") && n.ends_with(".tmp")))
+        .filter(|n| (n.contains(".old-") && n.ends_with(".exe")) || n.ends_with(".download") || n.starts_with(upgrade::HELPER_PREFIX))
         .collect();
     if leftovers.is_empty() {
         r.ok("leftovers", "none");
@@ -251,10 +247,6 @@ fn token(c: &Ctx, r: &mut Report) -> Option<String> {
         Ok(_) => acl_item("token", &path, true, r),
         Err(e) => r.error("token", format!("invalid ({e}): hosts get 401; stop the daemon and delete the token file, then run `membaton ensure`")),
     }
-    let bin = upgrade::helper_dir(&c.home);
-    if bin.is_dir() {
-        acl_item("bin", &bin, true, r);
-    }
     t.ok()
 }
 
@@ -311,211 +303,54 @@ fn port_item(p: u16, running: Option<u16>, r: &mut Report) {
     }
 }
 
-pub fn port_var_check(item: &str, p: u16, v: Option<&str>, r: &mut Report) {
-    match v {
-        Some("") => r.error(item, "is empty: Claude's MCP URL then has no port; delete it or set it to the port"),
-        Some(v) if v == p.to_string() => r.ok(item, v),
-        Some(v) => r.error(item, format!("is {v:?} but daemon.port is {p}; run `membaton setup`")),
-        None if p == port::DEFAULT => r.ok(item, "not set (43851)"),
-        None => r.error(item, format!("not set, but daemon.port is {p}: Claude uses 43851; run `membaton setup`")),
+/// `MEMBATON_PORT` has no reader any more (U56): a warning while it exists, in this terminal or as a user variable.
+pub fn port_var_check(item: &str, v: Option<&str>, r: &mut Report) {
+    if v.is_some() {
+        r.warn(item, "is set, but MemBaton no longer reads it (the port is daemon.port in settings.json); `membaton setup` or `membaton update` deletes the user variable");
     }
 }
 
-fn port_var(c: &Ctx, p: u16, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
-    port_var_check("MEMBATON_PORT (this terminal)", p, env(setup::PORT_VAR).as_deref(), r);
+fn port_var(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
+    port_var_check("MEMBATON_PORT (this terminal)", env(setup::PORT_VAR).as_deref(), r);
     if !c.home.test {
-        port_var_check("MEMBATON_PORT (user variable)", p, setup::reg_read("Environment", setup::PORT_VAR).ok().flatten().map(|(v, _)| v).as_deref(), r);
+        port_var_check("MEMBATON_PORT (user variable)", setup::reg_read("Environment", setup::PORT_VAR).ok().flatten().map(|(v, _)| v).as_deref(), r);
     }
-}
-
-fn proxy_items(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
-    let vars: Vec<(String, String)> = upgrade::PROXY_VARS.iter().filter_map(|k| env(k).map(|v| (k.to_string(), v))).collect();
-    for (host, name) in [(Host::Claude, "Claude Code"), (Host::Codex, "Codex")] {
-        if proxy::uncovered_in(host, vars.clone()) {
-            r.warn("proxy", format!("this terminal's proxy variables are not covered for {name}: add 127.0.0.1 to NO_PROXY, or MemBaton's tools are off in sessions started from it"));
-        }
-    }
-    let respect = std::fs::read_to_string(c.codex_home.join("config.toml")).is_ok_and(|t| respects_system_proxy(&t));
-    system_proxy_items(&system_proxy(), respect, r);
-}
-
-/// What Windows' proxy settings hold, as read (spec section 9).
-#[derive(Debug, Default, Clone)]
-pub struct SystemProxy {
-    /// The current user's proxy server and its bypass list.
-    pub server: Option<String>,
-    pub bypass: Option<String>,
-    pub script: bool,
-    pub detect: bool,
-    /// WinHTTP's default proxy (`netsh winhttp set proxy`).
-    pub winhttp: bool,
-}
-
-/// The system-proxy lines: a warning only for what a host may use for MemBaton's requests. Only a bypass entry
-/// equal to `127.0.0.1` counts (an HTTP-client matcher bug applied no wildcard or `<local>` to an IP address).
-pub fn system_proxy_items(p: &SystemProxy, respect: bool, r: &mut Report) {
-    let item = "system proxy";
-    if p.server.is_some() {
-        let bypassed = p.bypass.as_deref().is_some_and(|b| b.split(|c: char| c == ';' || c.is_whitespace()).any(|e| e.trim() == "127.0.0.1"));
-        if bypassed {
-            r.ok(item, "a proxy server is set; its bypass list names 127.0.0.1");
-        } else {
-            r.warn(item, "a proxy server is set and its bypass list does not name 127.0.0.1 (<local> and patterns do not count): Codex may send MemBaton's credential and tool results through it when no proxy variable is set; add 127.0.0.1 to the bypass list");
-        }
-    }
-    for (set, what) in [(p.script, "a configuration script"), (p.detect, "automatic proxy detection")] {
-        if set && respect {
-            r.warn(item, format!("{what} is set and Codex's features.respect_system_proxy is true: Codex then chooses a proxy for MemBaton's requests from it, and NO_PROXY does not help"));
-        } else if set {
-            r.ok(item, format!("{what} is set; no host uses it for MemBaton's requests while Codex's features.respect_system_proxy is off"));
-        }
-    }
-    if p.winhttp {
-        r.ok(item, "a WinHTTP default proxy is set; no host uses it for MemBaton's requests");
-    }
-    if p.server.is_none() && !p.script && !p.detect && !p.winhttp {
-        r.ok(item, "none");
-    }
-}
-
-/// The current user's proxy settings and WinHTTP's default proxy, read with WinHTTP's documented calls.
-fn system_proxy() -> SystemProxy {
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::Networking::WinHttp::{WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO, WinHttpGetDefaultProxyConfiguration, WinHttpGetIEProxyConfigForCurrentUser};
-    let text = |p: windows_sys::core::PWSTR| {
-        // SAFETY: a non-null string WinHTTP returned, NUL-terminated
-        (!p.is_null()).then(|| unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(p, (0..).take_while(|&k| *p.add(k) != 0).count())) })
-    };
-    let mut out = SystemProxy::default();
-    // SAFETY: each call fills the struct passed; every string it returns is freed once with GlobalFree.
-    unsafe {
-        let mut ie = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
-        if WinHttpGetIEProxyConfigForCurrentUser(&mut ie) != 0 {
-            out.server = text(ie.lpszProxy).filter(|s| !s.is_empty());
-            out.bypass = text(ie.lpszProxyBypass);
-            out.script = !ie.lpszAutoConfigUrl.is_null();
-            out.detect = ie.fAutoDetect != 0;
-            for p in [ie.lpszAutoConfigUrl, ie.lpszProxy, ie.lpszProxyBypass].into_iter().filter(|p| !p.is_null()) {
-                GlobalFree(p.cast());
-            }
-        }
-        let mut info = WINHTTP_PROXY_INFO::default();
-        if WinHttpGetDefaultProxyConfiguration(&mut info) != 0 {
-            out.winhttp = info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-            for p in [info.lpszProxy, info.lpszProxyBypass].into_iter().filter(|p| !p.is_null()) {
-                GlobalFree(p.cast());
-            }
-        }
-    }
-    out
-}
-
-/// `features.respect_system_proxy = true` in Codex's `config.toml` (a `[features]` table or the dotted key).
-pub fn respects_system_proxy(text: &str) -> bool {
-    let mut section = String::new();
-    for line in text.lines().map(|l| strip_comment(l).trim()) {
-        if line.starts_with('[') {
-            section = line.trim_matches(['[', ']']).trim().to_string();
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        if (section == "features" && k.trim() == "respect_system_proxy") || (section.is_empty() && k.trim() == "features.respect_system_proxy") {
-            return v.trim() == "true";
-        }
-    }
-    false
 }
 
 // ---- the hosts ----
 
-/// The MemBaton plugin versions in a host's plugin cache (`<cache>\<marketplace>\membaton\<version>`), read only.
-pub fn cached_releases(cache: &Path) -> Vec<Release> {
-    let mut v: Vec<Release> = std::fs::read_dir(cache)
+/// The MemBaton plugin versions in a host's plugin cache (`<cache>\<marketplace>\membaton\<version>`) with their
+/// folders, read only.
+pub fn cached_plugins(cache: &Path) -> Vec<(Release, PathBuf)> {
+    let mut v: Vec<(Release, PathBuf)> = std::fs::read_dir(cache)
         .into_iter()
         .flatten()
         .flatten()
         .flat_map(|m| std::fs::read_dir(m.path().join("membaton")).into_iter().flatten().flatten())
-        .filter_map(|d| release::read(&d.path().join("release.json")).ok())
+        .filter_map(|d| release::read(&d.path().join("release.json")).ok().map(|r| (r, d.path())))
         .collect();
-    v.sort_by_key(|r| r.version);
+    v.sort_by_key(|(r, _)| r.version);
     v
+}
+
+/// The MemBaton plugin versions in a host's plugin cache, read only.
+pub fn cached_releases(cache: &Path) -> Vec<Release> {
+    cached_plugins(cache).into_iter().map(|(r, _)| r).collect()
 }
 
 fn plugin_item(item: &str, cache: &Path, r: &mut Report) {
     let current = Version::current();
-    match cached_releases(cache).last() {
+    match cached_plugins(cache).last() {
         None => r.warn(item, format!("the MemBaton plugin is not in {} (`membaton setup` installs it)", cache.display())),
-        Some(rel) if rel.version > current => r.ok(item, format!("plugin {} (the exe {current} follows at the next session start)", rel.version)),
-        Some(rel) if rel.version == current || rel.api == daemon::API => r.ok(item, format!("plugin {}", rel.version)),
-        Some(rel) => r.warn(item, format!("plugin {} is older than MemBaton {current} and uses another api; run `membaton update`", rel.version)),
+        // 0.1.x's MCP entry fails with this exe (0003 spec section 4)
+        Some((rel, dir)) if !upgrade::has_relay(dir) => r.warn(item, format!("plugin {} in {} has no MCP relay entry; run `membaton update`", rel.version, dir.display())),
+        Some((rel, _)) if rel.version > current => r.ok(item, format!("plugin {} (the exe {current} follows at the next session start)", rel.version)),
+        Some((rel, _)) if rel.version == current || rel.api == daemon::API => r.ok(item, format!("plugin {}", rel.version)),
+        Some((rel, _)) => r.warn(item, format!("plugin {} is older than MemBaton {current} and uses another api; run `membaton update`", rel.version)),
     }
 }
 
-/// A TOML line without its comment: a `#` outside a basic or literal string.
-fn strip_comment(line: &str) -> &str {
-    let mut quote = None;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        match (quote, ch) {
-            (Some('"'), '\\') if !escaped => {
-                escaped = true;
-                continue;
-            }
-            (Some(q), c) if c == q && !escaped => quote = None,
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '#') => return &line[..i],
-            _ => {}
-        }
-        escaped = false;
-    }
-    line
-}
-
-/// The `[mcp_servers.membaton]` table and `features.respect_system_proxy` of Codex's `config.toml`, line by line.
-pub fn codex_entry_check(text: &str, p: u16) -> Vec<(bool, String)> {
-    let mut section = String::new();
-    let (mut url, mut helper, mut vars, mut seen, mut respect) = (None, None, None, false, false);
-    for line in text.lines().map(|l| strip_comment(l).trim()) {
-        if line.starts_with('[') {
-            section = line.trim_matches(['[', ']']).trim().to_string();
-            seen |= section == "mcp_servers.membaton";
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let (k, v) = (k.trim(), v.trim());
-        match (section.as_str(), k) {
-            ("mcp_servers.membaton", "url") => url = Some(v.trim_matches('"').to_string()),
-            ("mcp_servers.membaton", "http_headers_helper") => helper = Some(v.trim_matches(['"', '\'']).replace("\\\\", "\\")),
-            ("mcp_servers.membaton", "http_headers_helper_env_vars") => vars = Some(v.to_string()),
-            ("features", "respect_system_proxy") => respect = v == "true",
-            ("", "features.respect_system_proxy") => respect = v == "true",
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    if !seen {
-        out.push((false, "no [mcp_servers.membaton] entry in config.toml; `membaton setup` prints it".to_string()));
-        return out;
-    }
-    let want = format!("http://127.0.0.1:{p}/mcp");
-    match url {
-        Some(u) if u == want => out.push((true, format!("url {u}"))),
-        u => out.push((false, format!("url is {:?}, not {want}", u.unwrap_or_default()))),
-    }
-    let file_port = helper.as_deref().and_then(|h| Path::new(h).file_name().map(|n| n.to_string_lossy().into_owned())).and_then(|n| n.strip_prefix("mcp-headers-codex-")?.strip_suffix(".exe").map(String::from));
-    match file_port {
-        Some(fp) if fp == p.to_string() => out.push((true, format!("helper for port {fp}"))),
-        fp => out.push((false, format!("http_headers_helper names port {:?}, not {p}", fp.unwrap_or_default()))),
-    }
-    let all = vars.as_deref().is_some_and(|v| upgrade::PROXY_VARS.iter().all(|n| v.contains(&format!("\"{n}\""))));
-    out.push((all, if all { "the four proxy variables are listed".into() } else { "http_headers_helper_env_vars must list HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY".into() }));
-    if respect {
-        out.push((false, "features.respect_system_proxy is true: Codex then sends MCP requests through a system proxy, which NO_PROXY does not stop".into()));
-    }
-    out
-}
-
-fn hosts(c: &Ctx, p: u16, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
+fn hosts(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
     let path = c.path_var.as_deref();
     match crate::summarizer::claude::find_claude(path) {
         None => r.ok("Claude Code", "not found on PATH"),
@@ -526,37 +361,15 @@ fn hosts(c: &Ctx, p: u16, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) 
             }
         }
     }
-    let Some(exe) = codex::find_codex(path) else {
+    // the table is read whether or not Codex is on PATH: a Codex found later would still run it
+    if let Some(t) = setup::codex_table(&c.codex_home) {
+        r.error("Codex config", setup::table_line(&t));
+    }
+    if codex::find_codex(path).is_none() {
         return r.ok("Codex", "not found on PATH");
-    };
-    let out = upgrade::exe_version(&exe).unwrap_or_default();
-    match out.split_whitespace().last().and_then(Version::parse) {
-        Some(v) if v >= setup::CODEX_MIN => r.ok("Codex", format!("{v}")),
-        v => r.error("Codex", format!("{} lacks http_headers_helper_env_vars; update Codex to {} or later", v.map(|v| v.to_string()).unwrap_or_else(|| "(version unknown)".into()), setup::CODEX_MIN)),
     }
     plugin_item("Codex plugin", &c.codex_home.join("plugins").join("cache"), r);
     r.ok("Codex hooks", "approve MemBaton's hooks in /hooks after each update; until then MCP calls fail with session_not_registered");
-    let bin = upgrade::helper_dir(&c.home);
-    let copy = bin.join(format!("mcp-headers-codex-{p}.exe"));
-    let live = upgrade::install_dir(&c.home).map(|d| d.join(upgrade::EXE)).ok();
-    let sha = |f: &Path| std::fs::read(f).ok().map(|b| Sha256::digest(&b).to_vec());
-    match (sha(&copy), live.as_deref().and_then(sha)) {
-        (None, _) => r.error("Codex helper", format!("{} is missing; run `membaton setup`", copy.display())),
-        (Some(a), Some(b)) if a == b => r.ok("Codex helper", copy.display().to_string()),
-        (Some(_), Some(_)) => r.error("Codex helper", format!("{} differs from the installed exe; run `membaton setup`", copy.display())),
-        (Some(_), None) => r.warn("Codex helper", format!("{} exists but no exe is installed to compare it with", copy.display())),
-    }
-    for other in upgrade::helper_copies(&bin).into_iter().filter(|f| *f != copy) {
-        r.warn("Codex helper", format!("{} names another port; `membaton setup` deletes it", other.display()));
-    }
-    match std::fs::read_to_string(c.codex_home.join("config.toml")) {
-        Ok(t) => {
-            for (ok, text) in codex_entry_check(&t, p) {
-                if ok { r.ok("Codex config", text) } else { r.error("Codex config", text) }
-            }
-        }
-        Err(_) => r.error("Codex config", format!("{} cannot be read; `membaton setup` prints the entry", c.codex_home.join("config.toml").display())),
-    }
 }
 
 // ---- the database and the summarizer ----
@@ -676,7 +489,7 @@ fn summarizer(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     }
 }
 
-/// Causes in the recent `hook.log`: the header helpers' failures (a 401's cause), unbound Claude sessions and
+/// Causes in the recent `hook.log`: the MCP relay's last failure, unbound Claude sessions and
 /// transcripts of unknown format.
 fn log_items(c: &Ctx, r: &mut Report) {
     use std::io::{Read, Seek, SeekFrom};
@@ -690,9 +503,9 @@ fn log_items(c: &Ctx, r: &mut Report) {
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().rev().take(500).collect();
     let week_ago = crate::hooklog::line(auth::now_ms() - 7 * 86_400_000, "", "", "");
-    if let Some(l) = lines.iter().find(|l| l.contains(" mcp-headers ") && **l >= week_ago.as_str()) {
+    if let Some(l) = lines.iter().find(|l| l.contains(" mcp-relay ") && **l >= week_ago.as_str()) {
         let cause = l.splitn(4, ' ').nth(3).unwrap_or("");
-        r.warn("MCP 401", format!("the last header helper failure: {cause}"));
+        r.warn("MCP relay", format!("the last relay failure: {cause}"));
     }
     let unbound = lines.iter().filter(|l| l.contains("no Claude host process")).count();
     if unbound > 0 {

@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const EXE: &str = "membaton.exe";
-const HELPER_PREFIX: &str = "mcp-headers-codex-";
+pub const HELPER_PREFIX: &str = "mcp-headers-codex-";
 const HOUR: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_millis(50);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,7 +32,7 @@ pub fn install_dir(home: &Home) -> Result<PathBuf, String> {
     Ok(daemon::known_folder(&FOLDERID_LocalAppData, "LocalAppData")?.join("membaton").join("bin"))
 }
 
-/// The folder of the Codex helper copies.
+/// The folder of 0.1.x's Codex helper copies, which the sweep deletes.
 pub fn helper_dir(home: &Home) -> PathBuf {
     home.dir.join("bin")
 }
@@ -208,7 +208,8 @@ pub fn session_start_check(home: &Home, plugin_root: Option<&Path>, running: Opt
                 std::cmp::Ordering::Greater if guard_allows(&g, rel.version, auth::now_ms()) => start = Some(path),
                 std::cmp::Ordering::Greater => log(&format!("the update guard holds back {}", rel.version)),
                 std::cmp::Ordering::Equal => {}
-                std::cmp::Ordering::Less if rel.api != daemon::API => notices.push(format!(
+                // a 0.1.x plugin's MCP entry (no relay) fails with this exe
+                std::cmp::Ordering::Less if rel.api != daemon::API || !has_relay(root) => notices.push(format!(
                     "The MemBaton plugin {} is older than MemBaton {}; run `membaton update`.",
                     rel.version,
                     daemon::VERSION
@@ -218,6 +219,11 @@ pub fn session_start_check(home: &Home, plugin_root: Option<&Path>, running: Opt
         }
     }
     Check { notice: (!notices.is_empty()).then(|| notices.join(" ")), start }
+}
+
+/// The plugin root's `.mcp.json` starts the relay (`mcp-relay`, 0003 spec section 4).
+pub fn has_relay(plugin_root: &Path) -> bool {
+    std::fs::read_to_string(plugin_root.join(".mcp.json")).is_ok_and(|t| t.contains("mcp-relay"))
 }
 
 pub const PROXY_VARS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
@@ -330,7 +336,7 @@ fn upgrade(home: &Home, rel: &Release, ms: i64, source: Option<&Path>, l: &Limit
         let _ = std::fs::remove_file(&dl);
         return failed(c);
     }
-    let swap = match swap(&dir, &dl, &helper_dir(home), l.retry) {
+    let swap = match swap(&dir, &dl, l.retry) {
         Ok(s) => s,
         Err(c) => {
             let _ = std::fs::remove_file(&dl);
@@ -348,7 +354,7 @@ pub fn install_copy(home: &Home, src: &Path, l: &Limits) -> (String, Option<Stri
         std::fs::create_dir_all(&dir).map_err(|e| ("failed", Some(format!("cannot create {}: {e}", dir.display())), None))?;
         let dl = dir.join(format!("membaton.{}.download", auth::now_ms()));
         download_copy(src, &dl).map_err(|e| ("failed", Some(e), None))?;
-        let swap = swap(&dir, &dl, &helper_dir(home), l.retry).map_err(|e| {
+        let swap = swap(&dir, &dl, l.retry).map_err(|e| {
             let _ = std::fs::remove_file(&dl);
             ("failed", Some(e), None)
         })?;
@@ -460,15 +466,13 @@ impl WideZ for std::ffi::OsStr {
     }
 }
 
-/// The helper copies `mcp-headers-codex-<digits>.exe` in `dir`.
+/// 0.1.x's helper copies `mcp-headers-codex-*.exe` in `dir` (renamed old ones too).
 pub fn helper_copies(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(HELPER_PREFIX)?.strip_suffix(".exe")).is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-                })
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(HELPER_PREFIX) && n.ends_with(".exe")))
                 .collect()
         })
         .unwrap_or_default();
@@ -485,11 +489,10 @@ pub struct Swap {
 }
 
 /// Opens the new file once exclusively, renames `membaton.exe` to `membaton.old-<ms>.exe` and the new file
-/// in, then each helper copy from a temporary copy beside it. A refused open or rename is retried every
-/// 500 ms up to `retry`; a failure restores everything renamed so far.
-pub fn swap(dir: &Path, new_file: &Path, helpers: &Path, retry: Duration) -> Result<Swap, String> {
+/// in. A refused open or rename is retried every 500 ms up to `retry`; a failure restores everything renamed so far.
+pub fn swap(dir: &Path, new_file: &Path, retry: Duration) -> Result<Swap, String> {
     let mut s = Swap::default();
-    match s.apply(dir, new_file, helpers, auth::now_ms(), retry) {
+    match s.apply(dir, new_file, auth::now_ms(), retry) {
         Ok(()) => Ok(s),
         Err(e) => Err(match s.restore(retry) {
             Ok(()) => e,
@@ -505,7 +508,7 @@ impl Swap {
         Ok(())
     }
 
-    fn apply(&mut self, dir: &Path, new_file: &Path, helpers: &Path, ms: i64, retry: Duration) -> Result<(), String> {
+    fn apply(&mut self, dir: &Path, new_file: &Path, ms: i64, retry: Duration) -> Result<(), String> {
         let exclusive = |p: &Path| retry_io(retry, || open_exclusive(p)).map(drop).map_err(|e| format!("cannot open {} exclusively: {e}", p.display()));
         exclusive(new_file)?;
         self.new_files.push(new_file.to_path_buf());
@@ -513,17 +516,7 @@ impl Swap {
         if live.exists() {
             self.rename(&live, &dir.join(format!("membaton.old-{ms}.exe")), retry)?;
         }
-        self.rename(new_file, &live, retry)?;
-        for h in helper_copies(helpers) {
-            let stem = h.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let tmp = helpers.join(format!("{stem}.{ms}.tmp"));
-            std::fs::copy(&live, &tmp).map_err(|e| format!("cannot copy the new exe to {}: {e}", tmp.display()))?;
-            self.new_files.push(tmp.clone());
-            exclusive(&tmp)?;
-            self.rename(&h, &helpers.join(format!("{stem}.old-{ms}.exe")), retry)?;
-            self.rename(&tmp, &h, retry)?;
-        }
-        Ok(())
+        self.rename(new_file, &live, retry)
     }
 
     /// Undoes every rename in reverse order and deletes the new files.
@@ -541,8 +534,8 @@ impl Swap {
     }
 }
 
-/// Deletes `*.old-*.exe` in the install and helper folders, and downloads and temporary copies older than
-/// 1 hour; files in use are skipped.
+/// Deletes `*.old-*.exe` in the install folder, downloads and temporary copies older than 1 hour, and 0.1.x's
+/// helper copies with their folder once it is empty; files in use are skipped.
 pub fn sweep(home: &Home) {
     for dir in [install_dir(home).ok(), Some(helper_dir(home))].into_iter().flatten() {
         // after a cut-off swap an old exe can be the only copy: keep the old exes until membaton.exe is back
@@ -553,7 +546,7 @@ pub fn sweep(home: &Home) {
             if !(name.starts_with("membaton.") || name.starts_with(HELPER_PREFIX)) {
                 continue;
             }
-            let old_exe = name.contains(".old-") && name.ends_with(".exe") && !(keep_old && name.starts_with("membaton."));
+            let old_exe = name.ends_with(".exe") && (name.starts_with(HELPER_PREFIX) || (name.contains(".old-") && !keep_old));
             let partial = name.ends_with(".download") || name.ends_with(".tmp");
             let aged = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > HOUR));
             if old_exe || (partial && aged()) {
@@ -561,6 +554,8 @@ pub fn sweep(home: &Home) {
             }
         }
     }
+    // never recursive: only once 0.1.x's helper folder is empty
+    let _ = std::fs::remove_dir(helper_dir(home));
 }
 
 // ---- the handoff ----

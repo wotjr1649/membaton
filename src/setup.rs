@@ -1,7 +1,8 @@
 //! `setup`, `update`, `uninstall` and `autostart` (0003 spec sections 4 to 6). Setup reads the state, prints its
 //! plan and asks one question (U52); uninstall's and `update`'s consents are `y`/`N` console questions. `--yes` or
 //! `MEMBATON_YES=1` consents; without them and without a console the answer is no and the command is printed. With a
-//! test home, the Run, `Path` and `MEMBATON_PORT` changes are printed instead of made.
+//! test home, the Run, `Path` and `MEMBATON_PORT` changes are printed instead of made. MemBaton no longer reads
+//! `MEMBATON_PORT` (U56): setup, `update` and uninstall only delete it.
 
 use crate::client::{self, Probe};
 use crate::daemon::{self, Home, LockState};
@@ -17,8 +18,6 @@ use std::time::{Duration, Instant};
 
 pub const MARKETPLACE: &str = "wotjr1649/marketplace";
 pub const PLUGIN: &str = "membaton";
-/// The first Codex release with `http_headers_helper_env_vars` (U22).
-pub const CODEX_MIN: Version = Version(0, 174, 0);
 pub const BUSY: &str = "an update is running; try again later";
 pub const ELEVATED: &str = "refused: run it from a terminal without administrator rights";
 /// The user `Path` entry setup adds (U47).
@@ -151,22 +150,36 @@ pub struct Ctx {
 
 // ---- pure parts ----
 
-/// The change of the user variable `MEMBATON_PORT` for the effective port; never an empty value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VarChange {
-    Set(String),
-    Delete,
-    Keep,
+/// Setup's refusal (0003 spec section 5): the hooks and the MCP relay find the exe under `LOCALAPPDATA`, so it must
+/// name the Known Folder setup installs into.
+pub fn localappdata_check(env: Option<&str>, known: &Path) -> Result<(), String> {
+    let norm = |p: &str| p.trim().trim_end_matches(['\\', '/']).to_lowercase();
+    match env {
+        Some(v) if norm(v) == norm(&known.to_string_lossy()) => Ok(()),
+        v => Err(format!(
+            "LOCALAPPDATA is {:?} but the Local AppData Known Folder is {}: the hooks and the MCP relay would not find the exe setup installs. Run setup from a terminal whose LOCALAPPDATA is the Known Folder.",
+            v.unwrap_or_default(),
+            known.display()
+        )),
+    }
 }
 
-pub fn port_var_change(port: u16, current: Option<&str>) -> VarChange {
-    let want = port.to_string();
-    match current {
-        _ if port != port::DEFAULT && current == Some(want.as_str()) => VarChange::Keep,
-        _ if port != port::DEFAULT => VarChange::Set(want),
-        Some(v) if v != want => VarChange::Delete,
-        _ => VarChange::Keep,
-    }
+/// Codex's `config.toml` when it holds 0.1.x's `[mcp_servers.membaton]` table, which MemBaton never edits (U42).
+pub fn codex_table(codex_home: &Path) -> Option<PathBuf> {
+    let path = codex_home.join("config.toml");
+    let text = std::fs::read_to_string(&path).ok()?;
+    // shortcut: headers only (also subtables such as [mcp_servers.membaton.env]); a dotted key outside them is missed
+    let found = text.lines().any(|l| {
+        let l = l.split('#').next().unwrap_or("").trim();
+        let parts: Vec<&str> = l.trim_matches(['[', ']']).split('.').map(|p| p.trim().trim_matches(['"', '\''])).collect();
+        l.starts_with('[') && parts.len() >= 2 && parts[..2] == ["mcp_servers", "membaton"]
+    });
+    found.then_some(path)
+}
+
+/// The line setup's, `update`'s and uninstall's summaries and doctor give for a leftover Codex table (spec 4).
+pub fn table_line(path: &Path) -> String {
+    format!("Delete the [mcp_servers.membaton] table from {}; the plugin's MCP relay replaces it.", path.display())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,14 +215,6 @@ pub fn path_without(current: &str, dir: &str, expand: &dyn Fn(&str) -> String) -
 /// The HKCU Run value text.
 pub fn run_value(exe: &Path) -> String {
     format!("\"{}\" ensure", exe.display())
-}
-
-/// The Codex entry for `~/.codex/config.toml` (network-auth.md; 0003 spec section 4).
-pub fn codex_entry(port: u16, helper: &Path) -> String {
-    let path = crate::summarizer::codex::toml_basic(&helper.to_string_lossy());
-    format!(
-        "[mcp_servers.membaton]\nurl = \"http://127.0.0.1:{port}/mcp\"\nhttp_headers_helper = {path}\nhttp_headers_helper_env_vars = [\"HTTP_PROXY\", \"HTTPS_PROXY\", \"ALL_PROXY\", \"NO_PROXY\"]\ndefault_tools_approval_mode = \"approve\""
-    )
 }
 
 fn mentions_repo(v: &Value) -> bool {
@@ -410,18 +415,6 @@ impl HostCtx<'_> {
     }
 }
 
-fn codex_version_ok(exe: &Path) -> Result<(), String> {
-    let r = run(exe, &["--version".into()]);
-    let v = r.out.split_whitespace().last().and_then(Version::parse);
-    match v {
-        Some(v) if v >= CODEX_MIN => Ok(()),
-        _ => Err(format!(
-            "Codex {} lacks http_headers_helper_env_vars, which MemBaton needs; update Codex to {CODEX_MIN} or later, then run `membaton setup` again.",
-            v.map(|v| v.to_string()).unwrap_or_else(|| "(version unknown)".into())
-        )),
-    }
-}
-
 fn hosts<'a>(c: &'a Ctx, ui: &mut dyn Ui) -> Vec<HostCtx<'a>> {
     [Host::Claude, Host::Codex]
         .into_iter()
@@ -608,11 +601,11 @@ impl Ui for Out<'_> {
     }
 }
 
-/// Step 1 as read: the port, whether it is stored, the `MEMBATON_PORT` change and the port notes.
+/// Step 1 as read: the port, whether it is stored, whether the user variable `MEMBATON_PORT` exists, the port notes.
 struct PortPlan {
     port: u16,
     store: bool,
-    var: VarChange,
+    var: bool,
     notes: Vec<String>,
 }
 
@@ -629,12 +622,7 @@ fn read_port(c: &Ctx) -> Result<PortPlan, String> {
     {
         return Err(format!("The daemon runs on port {rp}, not {p}; run `membaton daemon stop` first, then `membaton setup` again."));
     }
-    let current = if c.home.test {
-        None
-    } else {
-        reg_read(ENV_KEY, PORT_VAR).map_err(|e| format!("{e}; {PORT_VAR} was not changed. Check it in Settings, Environment Variables, then run `membaton setup` again."))?.map(|(v, _)| v)
-    };
-    Ok(PortPlan { port: p, store: effective != Some(p), var: port_var_change(p, current.as_deref()), notes: choice.notes })
+    Ok(PortPlan { port: p, store: effective != Some(p), var: port_var_present(c)?, notes: choice.notes })
 }
 
 enum ExeState {
@@ -682,7 +670,6 @@ fn read_path(c: &Ctx, dir: &str, entry: &str) -> PathPlan {
 
 enum HostPlan {
     Missing,
-    Unsupported(String),
     Unreadable(String),
     Installed,
     /// The marketplace's name when the host lists it.
@@ -693,11 +680,6 @@ enum HostPlan {
 fn read_host<'a>(c: &'a Ctx, ui: &mut dyn Ui, host: Host) -> (Option<HostCtx<'a>>, HostPlan) {
     let Some(exe) = find_host(host, c.path_var.as_deref()) else { return (None, HostPlan::Missing) };
     let h = HostCtx { host, exe, codex_home: &c.codex_home };
-    if host == Host::Codex
-        && let Err(e) = codex_version_ok(&h.exe)
-    {
-        return (Some(h), HostPlan::Unsupported(e));
-    }
     let plan = match h.json(ui, false, &["plugin", "list", "--json"]) {
         Err(e) => HostPlan::Unreadable(e),
         Ok(v) if plugin_listed(&v) => HostPlan::Installed,
@@ -767,6 +749,12 @@ fn decide(c: &Ctx, ui: &mut dyn Ui, optional: &[(&str, String)]) -> Option<Vec<b
 
 /// `membaton setup`; false when a step failed or setup was cancelled (exit 1).
 pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
+    if !c.home.test
+        && let Err(e) = known_local_app_data().and_then(|k| localappdata_check(std::env::var("LOCALAPPDATA").ok().as_deref(), &k))
+    {
+        ui.say(&format!("membaton setup: refused: {e}"));
+        return false;
+    }
     let Some(_lock) = begin(c, ui, "setup") else { return false };
     let dir = match upgrade::install_dir(&c.home) {
         Ok(d) => d.to_string_lossy().into_owned(),
@@ -787,9 +775,8 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
             .iter()
             .flat_map(|h| {
                 let list = |a: &str| format!("`{} plugin {a}`", h.cmd());
-                [(*h == Host::Codex).then(|| "`codex --version`".to_string()), Some(list("list --json")), Some(list("marketplace list --json"))]
+                [list("list --json"), list("marketplace list --json")]
             })
-            .flatten()
             .collect();
         o.say(&format!("Checking {} (read only: {}); this can take a minute.", labels.join(" and "), cmds.join(", ")));
     }
@@ -808,7 +795,6 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let autostart_done = !c.home.test && reg_read(RUN_KEY, RUN_VALUE).ok().flatten().is_some_and(|(v, _)| v == run);
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
     let current = Version::current();
-    let helper = upgrade::helper_dir(&c.home).join(format!("mcp-headers-codex-{}.exe", port.port));
 
     let mut optional: Vec<(&str, String)> = Vec::new();
     o.say("Plan (optional steps default to yes):");
@@ -816,23 +802,18 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         o.say(&format!("  note: {n}"));
     }
     let token = if c.home.dir.join("token").is_file() { "keep the token" } else { "create the token" };
-    let var = match &port.var {
-        VarChange::Keep => String::new(),
-        VarChange::Set(v) => {
-            optional.push(("var", format!("Set the user variable {PORT_VAR} to {v} so the hosts use port {v}?")));
-            format!("; optional: set the user variable {PORT_VAR} to {v}{test}")
-        }
-        VarChange::Delete => {
-            optional.push(("var", format!("Delete the user variable {PORT_VAR}, which names another port?")));
-            format!("; optional: delete the user variable {PORT_VAR}, which names another port{test}")
-        }
+    let var = if port.var {
+        optional.push(("var", format!("Delete the user variable {PORT_VAR}, which MemBaton no longer reads?")));
+        format!("; optional: delete the user variable {PORT_VAR}, which MemBaton no longer reads{test}")
+    } else {
+        String::new()
     };
     let stored = if port.store { " (stored as daemon.port)" } else { "" };
     o.say(&format!("  1. Port and token: port {}{stored}, {token}{var}", port.port));
     o.say(&match &exe {
-        ExeState::Runs => format!("  2. Exe: done, MemBaton {current} runs from {}; refresh the Codex helper {}", live.display(), helper.display()),
-        ExeState::Keep(v) => format!("  2. Exe: done, keep the installed MemBaton {v} in {} (this file is {current}); refresh the Codex helper {}", live.display(), helper.display()),
-        ExeState::Install => format!("  2. Exe: install MemBaton {current} as {} (then starts MemBaton), then the Codex helper {}", live.display(), helper.display()),
+        ExeState::Runs => format!("  2. Exe: done, MemBaton {current} runs from {}", live.display()),
+        ExeState::Keep(v) => format!("  2. Exe: done, keep the installed MemBaton {v} in {} (this file is {current})", live.display()),
+        ExeState::Install => format!("  2. Exe: install MemBaton {current} as {} (then starts MemBaton)", live.display()),
     });
     o.say(&match &path {
         PathPlan::Done => format!("  3. Path: done, {dir} is on your user Path"),
@@ -847,7 +828,6 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         let label = host.label();
         let text = match (plan, h) {
             (HostPlan::Missing, _) => format!("skip, {} was not found on PATH", host.cmd()),
-            (HostPlan::Unsupported(e), _) => format!("skip, {e}"),
             (HostPlan::Unreadable(e), _) => format!("cannot tell: {e}"),
             (HostPlan::Installed, _) => "done, installed".to_string(),
             (HostPlan::Install(m), Some(h)) => {
@@ -877,11 +857,10 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     if !apply_port(c, &mut o, &port, yes("var")) {
         o.say("Setup stopped at step 1; steps 2 to 6 were skipped and the exe is unchanged.");
         upgrade::sweep(&c.home);
-        summary(&mut o, c, port.port, &present);
+        summary(&mut o, c, &present);
         return false;
     }
     let mut ok = exe_step(c, &mut o);
-    ok &= helper_step(c, &mut o, port.port);
     let installed = ok;
     match &path {
         PathPlan::Done => mark(&mut o, "ok", "Path", format!("{dir} is on your user Path")),
@@ -914,11 +893,12 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         mark(&mut o, "fail", "setup record", format!("{e}. Next: run `membaton setup` again"));
         ok = false;
     }
-    summary(&mut o, c, port.port, &present);
+    summary(&mut o, c, &present);
     ok
 }
 
-/// Step 1's changes: the token, `daemon.port` and, if accepted, `MEMBATON_PORT`; false stops setup.
+/// Step 1's changes: the token, `daemon.port` and, if present and accepted, the `MEMBATON_PORT` deletion; false stops
+/// setup.
 fn apply_port(c: &Ctx, o: &mut dyn Ui, plan: &PortPlan, var_accepted: bool) -> bool {
     if let Err(e) = ensure::ensure_token(&c.home.dir) {
         mark(o, "fail", "port", format!("cannot create the token: {e}. Next: run `membaton doctor`"));
@@ -932,35 +912,41 @@ fn apply_port(c: &Ctx, o: &mut dyn Ui, plan: &PortPlan, var_accepted: bool) -> b
         return false;
     }
     mark(o, "ok", "port", format!("{p}, token ready"));
-    let (what, by_hand) = match &plan.var {
-        VarChange::Keep => return true,
-        VarChange::Set(v) => (format!("set the user variable {PORT_VAR} to {v}"), format!("`setx {PORT_VAR} {v}`")),
-        VarChange::Delete => (format!("delete the user variable {PORT_VAR}"), format!("`reg delete HKCU\\Environment /v {PORT_VAR} /f`")),
-    };
-    let ch = Change { name: PORT_VAR, what: &what, by_hand: &by_hand, ok: &format!("done: {what}") };
-    reg_step(c, o, &ch, var_accepted, &|| {
-        match &plan.var {
-            VarChange::Set(v) => reg_write(ENV_KEY, PORT_VAR, v, RegKind::Sz),
-            _ => reg_delete(ENV_KEY, PORT_VAR),
-        }
-        .map(|()| broadcast_env())
-    })
+    !plan.var || port_var_step(c, o, var_accepted)
+}
+
+/// Whether the user variable `MEMBATON_PORT` exists; with a test home it counts as present, so its step is printed.
+fn port_var_present(c: &Ctx) -> Result<bool, String> {
+    if c.home.test {
+        return Ok(true);
+    }
+    reg_read(ENV_KEY, PORT_VAR)
+        .map(|v| v.is_some())
+        .map_err(|e| format!("{e}; {PORT_VAR} was not changed. Check it in Settings, Environment Variables, then run `membaton setup` again."))
+}
+
+/// The `MEMBATON_PORT` deletion (U56), setup's and `update`'s optional step.
+fn port_var_step(c: &Ctx, o: &mut dyn Ui, accepted: bool) -> bool {
+    let what = format!("delete the user variable {PORT_VAR}");
+    let ch = Change { name: PORT_VAR, what: &what, by_hand: &format!("`reg delete HKCU\\Environment /v {PORT_VAR} /f`"), ok: &format!("done: {what}") };
+    reg_step(c, o, &ch, accepted, &|| reg_delete(ENV_KEY, PORT_VAR).map(|()| broadcast_env()))
 }
 
 /// Every step's result, then the next steps (spec 5).
-fn summary(o: &mut Out, c: &Ctx, port: u16, present: &[Host]) {
+fn summary(o: &mut Out, c: &Ctx, present: &[Host]) {
     let marks = std::mem::take(&mut o.marks);
     o.say("Summary:");
     for m in &marks {
         o.say(&format!("  {m}"));
     }
     o.say("Next steps:");
-    o.say("- Open a new terminal: terminals and hosts started before this do not see the Path and MEMBATON_PORT changes.");
+    o.say("- Open a new terminal: terminals and hosts started before this do not see the Path change.");
     if present.contains(&Host::Claude) {
         o.say("- Claude Code: to use MemBaton's tools without a prompt, add \"mcp__plugin_membaton_membaton__*\" to permissions.allow in your Claude Code settings.");
     }
-    let helper = upgrade::helper_dir(&c.home).join(format!("mcp-headers-codex-{port}.exe"));
-    o.say(&format!("- If you use Codex: add these lines to ~/.codex/config.toml:\n{}", codex_entry(port, &helper)));
+    if let Some(t) = codex_table(&c.codex_home) {
+        o.say(&format!("- {}", table_line(&t)));
+    }
     if present.contains(&Host::Codex) {
         o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");
     }
@@ -996,57 +982,6 @@ fn exe_step(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
 }
 
-/// Gives a folder the token file's user-only ACL (protected, one entry for the current user, inherited by its files).
-fn user_only_dir(dir: &Path) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW};
-    let sid = port::user_sid().map_err(|e| format!("cannot read the user SID: {e}"))?;
-    let sddl = wide(&format!("D:P(A;OICI;FA;;;{sid})"));
-    // SAFETY: the descriptor is freed after the call.
-    unsafe {
-        let mut sd = std::ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let ok = SetFileSecurityW(wide(&dir.to_string_lossy()).as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        let err = std::io::Error::last_os_error();
-        LocalFree(sd.cast());
-        if ok == 0 { Err(format!("cannot set the ACL of {}: {err}", dir.display())) } else { Ok(()) }
-    }
-}
-
-/// `~/.membaton/bin/mcp-headers-codex-<port>.exe` from the installed exe, by a temporary file and rename; the other
-/// copies are deleted.
-pub fn helper_step(c: &Ctx, ui: &mut dyn Ui, port: u16) -> bool {
-    let bin = upgrade::helper_dir(&c.home);
-    let src = Some(live(c)).filter(|p| p.is_file()).unwrap_or_else(|| c.exe.clone());
-    let copy = bin.join(format!("mcp-headers-codex-{port}.exe"));
-    let tmp = bin.join(format!("mcp-headers-codex-{port}.{}.tmp", auth::now_ms()));
-    let made = std::fs::create_dir_all(&bin)
-        .map_err(|e| format!("cannot create {}: {e}", bin.display()))
-        .and_then(|()| user_only_dir(&bin))
-        .and_then(|()| std::fs::copy(&src, &tmp).map(drop).map_err(|e| format!("cannot copy {} to {}: {e}", src.display(), tmp.display())))
-        .and_then(|()| {
-            std::fs::rename(&tmp, &copy).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("cannot replace {} ({e}); it may be in use by a Codex session, so the old copy is kept. Next: close Codex and run `membaton setup` again", copy.display())
-            })
-        });
-    if let Err(e) = made {
-        mark(ui, "fail", "Codex helper", format!("{e}."));
-        return false;
-    }
-    for old in upgrade::helper_copies(&bin).into_iter().filter(|p| *p != copy) {
-        match std::fs::remove_file(&old) {
-            Ok(()) => ui.say(&format!("Deleted the old Codex helper {}.", old.display())),
-            Err(e) => ui.say(&format!("Could not delete the old Codex helper {}: {e}", old.display())),
-        }
-    }
-    mark(ui, "ok", "Codex helper", format!("{}.", copy.display()));
-    true
-}
-
 /// Step 4 for one host: the plugin installed if accepted; a failed host command fails setup without stopping it.
 fn host_step(ui: &mut dyn Ui, host: Host, h: Option<&HostCtx>, plan: &HostPlan, accepted: bool) -> bool {
     let name = format!("{} plugin", host.label());
@@ -1056,10 +991,6 @@ fn host_step(ui: &mut dyn Ui, host: Host, h: Option<&HostCtx>, plan: &HostPlan, 
     };
     match plan {
         HostPlan::Missing => true,
-        HostPlan::Unsupported(e) => {
-            mark(ui, "skip", &name, e);
-            true
-        }
         HostPlan::Unreadable(e) => {
             mark(ui, "fail", &name, format!("{e}. Next: check that `{}` runs in this terminal, then run `membaton setup` again", h.host.cmd()));
             false
@@ -1111,9 +1042,15 @@ fn host_step(ui: &mut dyn Ui, host: Host, h: Option<&HostCtx>, plan: &HostPlan, 
     }
 }
 
+/// The Local AppData Known Folder.
+fn known_local_app_data() -> Result<PathBuf, String> {
+    daemon::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData, "LocalAppData")
+}
+
 // ---- update ----
 
 /// `membaton update`: the hosts' plugin update commands after consent; the exe follows at the next session start.
+/// It also deletes `MEMBATON_PORT` after consent and sweeps 0.1.x's helper copies (U56).
 pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let mut ok = true;
     for h in hosts(c, ui) {
@@ -1136,8 +1073,23 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
             ui.say(&format!("{label}: skipped. To update it: {}", cmds.iter().map(|a| format!("`{}`", shown(h.host, a))).collect::<Vec<_>>().join(", then ")));
         }
     }
+    match port_var_present(c) {
+        Ok(true) => {
+            let accepted = consent(c, ui, &format!("Delete the user variable {PORT_VAR}, which MemBaton no longer reads?"));
+            ok &= port_var_step(c, ui, accepted);
+        }
+        Ok(false) => {}
+        Err(e) => {
+            ui.say(&format!("[fail] {PORT_VAR}: {e}"));
+            ok = false;
+        }
+    }
     upgrade::reset_guard(&c.home);
+    upgrade::sweep(&c.home);
     ui.say("Claude Code applies a plugin update at its next start. MemBaton itself updates at the next session start.");
+    if let Some(t) = codex_table(&c.codex_home) {
+        ui.say(&table_line(&t));
+    }
     ok
 }
 
@@ -1279,7 +1231,9 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         }
         ui.say(&format!("{label}: a MemBaton plugin left installed opens a MemBaton setup window at its next session start (up to 3 times). To remove the marketplace: `{} plugin marketplace remove {name}`.", h.host.cmd()));
     }
-    ui.say("Codex: remove the [mcp_servers.membaton] table from ~/.codex/config.toml.");
+    if let Some(t) = codex_table(&c.codex_home) {
+        ui.say(&table_line(&t));
+    }
     let bin = upgrade::helper_dir(&c.home);
     for f in upgrade::helper_copies(&bin) {
         if let Err(e) = std::fs::remove_file(&f) {

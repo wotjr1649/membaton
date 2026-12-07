@@ -3,7 +3,7 @@ use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
 use membaton::summarizer::{codex, detect, setup as sumsetup};
 use membaton::setup;
-use membaton::{auth, client, ensure, helper, hookcli, upgrade};
+use membaton::{auth, client, ensure, hookcli, relay, upgrade};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -28,13 +28,21 @@ enum Cmd {
     },
     /// Start the daemon when it does not answer (waits up to 3 seconds); exit 0 when it answers
     Ensure,
-    /// Print the MCP headers of a host as one JSON object
-    McpHeaders {
+    /// Internal: the stdio MCP relay that each plugin's .mcp.json starts
+    #[command(hide = true)]
+    McpRelay {
         #[arg(long)]
         host: HostArg,
-        /// Kept as text: a port that is not all digits is answered with `Bearer invalid`; `env` reads MEMBATON_PORT (else 43851)
+        /// Test home instead of ~/.membaton (debug builds only)
+        #[cfg(debug_assertions)]
         #[arg(long)]
-        port: String,
+        home: Option<PathBuf>,
+    },
+    /// Internal: 0.1.x's header helper, now always `Bearer invalid` so a running 0.1.x session never falls back to OAuth
+    #[command(hide = true)]
+    McpHeaders {
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        args: Vec<String>,
     },
     /// Hook entry point of a host (always exits 0)
     Hook { host: HostArg, event: EventArg },
@@ -143,25 +151,7 @@ enum DaemonCmd {
     Status,
 }
 
-/// The Codex copy: a file name `mcp-headers-codex-<port>.exe` acts as `mcp-headers --host codex --port <port>`.
-fn codex_helper(port: &str) -> ExitCode {
-    let result = daemon::resolve_home(None).and_then(|home| helper::codex(&home, port));
-    match result {
-        Ok(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("membaton: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 fn main() -> ExitCode {
-    if let Some(port) = std::env::current_exe().ok().as_deref().and_then(helper::copy_port) {
-        return codex_helper(&port);
-    }
     let (action, arg) = match Cli::parse().cmd {
         Cmd::Daemon {
             action,
@@ -184,15 +174,18 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Cmd::McpHeaders { host: HostArg::Codex, port } => return codex_helper(&port),
-        Cmd::McpHeaders { host: HostArg::Claude, port } => {
-            let home = daemon::resolve_home(None);
-            let exe = home.as_ref().map_err(String::clone).and_then(upgrade::start_exe);
-            let text = match (home, exe) {
-                (Ok(home), Ok(exe)) => helper::claude(&home, &exe, &port),
-                _ => helper::INVALID.to_string(),
-            };
-            print!("{text}");
+        Cmd::McpRelay {
+            host,
+            #[cfg(debug_assertions)]
+            home,
+        } => {
+            #[cfg(not(debug_assertions))]
+            let home = None::<PathBuf>;
+            relay::run(host.host(), daemon::resolve_home(home));
+            return ExitCode::SUCCESS;
+        }
+        Cmd::McpHeaders { .. } => {
+            print!(r#"{{"Authorization": "Bearer invalid"}}"#);
             return ExitCode::SUCCESS;
         }
         Cmd::Hook { host, event } => {

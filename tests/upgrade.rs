@@ -149,7 +149,7 @@ fn cause(r: &Run) -> String {
 // ---- the handoff ----
 
 #[test]
-fn an_update_hands_over_on_the_same_port_and_swaps_the_helper_copies() {
+fn an_update_hands_over_on_the_same_port_and_sweeps_the_helper_copies() {
     let lab = Lab::new("ok");
     let helpers = lab.h.path().join("bin");
     std::fs::create_dir_all(&helpers).unwrap();
@@ -162,7 +162,7 @@ fn an_update_hands_over_on_the_same_port_and_swaps_the_helper_copies() {
     assert!(Lab::done("updated")(&r), "{r:?}");
     assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
     assert_eq!(lab.live_version(), "membaton 0.2.0");
-    assert_eq!(std::fs::read(&copy).unwrap(), new, "the helper copy holds the new exe");
+    assert!(!copy.exists() && !helpers.exists(), "0.1.x's helper copy and its empty folder are swept");
     let g = lab.guard();
     assert_eq!((g.target.as_deref(), g.outcome.as_deref(), g.attempts.len()), (Some("0.2.0"), Some("updated"), 1));
     assert!(lab.h.log().contains("0.2.0 updated"), "{}", lab.h.log());
@@ -419,9 +419,8 @@ fn held_without_share_delete(p: &Path) -> std::fs::File {
 #[test]
 fn a_held_exe_is_retried_then_restored() {
     let t = TempDir::new("swap");
-    let (dir, helpers) = (t.path().join("install"), t.path().join("bin"));
+    let dir = t.path().join("install");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(&helpers).unwrap();
     let live = dir.join("membaton.exe");
     let new = dir.join("membaton.1.download");
     // held for less than the retry: the swap waits and succeeds
@@ -432,7 +431,7 @@ fn a_held_exe_is_retried_then_restored() {
         std::thread::sleep(Duration::from_millis(1200));
         drop(f);
     });
-    let s = upgrade::swap(&dir, &new, &helpers, Duration::from_secs(5)).unwrap();
+    let s = upgrade::swap(&dir, &new, Duration::from_secs(5)).unwrap();
     th.join().unwrap();
     assert_eq!(std::fs::read(&live).unwrap(), b"new");
     s.restore(Duration::from_secs(1)).unwrap();
@@ -441,14 +440,14 @@ fn a_held_exe_is_retried_then_restored() {
     // held past the retry: the swap fails and restores
     std::fs::write(&new, b"new").unwrap();
     let f = held_without_share_delete(&live);
-    let e = upgrade::swap(&dir, &new, &helpers, Duration::from_millis(600)).unwrap_err();
+    let e = upgrade::swap(&dir, &new, Duration::from_millis(600)).unwrap_err();
     drop(f);
     assert!(e.contains("cannot rename"), "{e}");
     assert_eq!(std::fs::read(&live).unwrap(), b"old");
     // the new file is opened exclusively before any rename: still written to, nothing is renamed
     std::fs::write(&new, b"new").unwrap();
     let w = std::fs::OpenOptions::new().write(true).open(&new).unwrap();
-    let e = upgrade::swap(&dir, &new, &helpers, Duration::from_millis(600)).unwrap_err();
+    let e = upgrade::swap(&dir, &new, Duration::from_millis(600)).unwrap_err();
     drop(w);
     assert!(e.contains("exclusively"), "{e}");
     assert_eq!(std::fs::read(&live).unwrap(), b"old");
@@ -466,33 +465,6 @@ fn upgrade_lock_briefly_held_is_retried_for_a_second() {
     });
     assert!(upgrade::hold_lock(&h.home(), Duration::from_secs(1)).unwrap().is_some());
     t.join().unwrap();
-}
-
-#[test]
-fn a_failure_on_a_helper_copy_restores_the_exe_too() {
-    let t = TempDir::new("swap");
-    let (dir, helpers) = (t.path().join("install"), t.path().join("bin"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(&helpers).unwrap();
-    let live = dir.join("membaton.exe");
-    let new = dir.join("membaton.1.download");
-    std::fs::write(&live, b"old").unwrap();
-    std::fs::write(&new, b"new").unwrap();
-    let copy = helpers.join("mcp-headers-codex-43851.exe");
-    std::fs::write(&copy, b"old helper").unwrap();
-    std::fs::write(helpers.join("mcp-headers-codex-x.exe"), b"not a copy").unwrap();
-    let f = held_without_share_delete(&copy);
-    let e = upgrade::swap(&dir, &new, &helpers, Duration::from_millis(600)).unwrap_err();
-    drop(f);
-    assert!(e.contains("mcp-headers-codex-43851"), "{e}");
-    assert_eq!(std::fs::read(&live).unwrap(), b"old");
-    assert_eq!(std::fs::read(&copy).unwrap(), b"old helper");
-    let mut names: Vec<_> = std::fs::read_dir(&helpers).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    assert_eq!(names, ["mcp-headers-codex-43851.exe", "mcp-headers-codex-x.exe"], "no temporary copy left");
-    let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    assert_eq!(names, ["membaton.exe"]);
 }
 
 fn set_age(p: &Path, hours: u64) {
@@ -529,6 +501,7 @@ fn the_sweep_deletes_old_exes_and_stale_partial_files_only() {
         (&dir, "other.old-1.exe", 0),
         (&helpers, "mcp-headers-codex-43851.exe", 0),
         (&helpers, "mcp-headers-codex-43851.old-1.exe", 0),
+        (&helpers, "mcp-headers-codex-x.exe", 0),
         (&helpers, "mcp-headers-codex-43851.4.tmp", 2),
         (&helpers, "mcp-headers-codex-43851.5.tmp", 0),
     ] {
@@ -548,7 +521,11 @@ fn the_sweep_deletes_old_exes_and_stale_partial_files_only() {
         v
     };
     assert_eq!(names(&dir), ["membaton.3.download", "membaton.exe", "membaton.old-9.exe", "other.old-1.exe"]);
-    assert_eq!(names(&helpers), ["mcp-headers-codex-43851.5.tmp", "mcp-headers-codex-43851.exe"]);
+    // every helper copy goes (U56); the folder stays while a fresh temporary file is in it
+    assert_eq!(names(&helpers), ["mcp-headers-codex-43851.5.tmp"]);
+    set_age(&helpers.join("mcp-headers-codex-43851.5.tmp"), 2);
+    upgrade::sweep(&home);
+    assert!(!helpers.exists(), "the empty folder goes");
 }
 
 // ---- the guard, the start storm and ensure ----
@@ -654,7 +631,12 @@ fn the_session_start_check_starts_the_upgrader_or_names_an_old_plugin() {
     write("0.0.1", daemon::API + 1);
     assert_eq!(check(None).notice.as_deref(), Some(format!("The MemBaton plugin 0.0.1 is older than MemBaton {}; run `membaton update`.", daemon::VERSION).as_str()));
     write("0.0.1", daemon::API);
-    assert_eq!(check(None), upgrade::Check::default(), "an older plugin of the same api says nothing");
+    let old = format!("The MemBaton plugin 0.0.1 is older than MemBaton {}; run `membaton update`.", daemon::VERSION);
+    assert_eq!(check(None).notice.as_deref(), Some(old.as_str()), "no .mcp.json with the relay: 0.1.x's entry fails with this exe");
+    std::fs::write(root.path().join(".mcp.json"), r#"{"mcpServers": {"membaton": {"type": "http", "url": "http://127.0.0.1:43851/mcp"}}}"#).unwrap();
+    assert_eq!(check(None).notice.as_deref(), Some(old.as_str()));
+    std::fs::write(root.path().join(".mcp.json"), std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin/codex/.mcp.json")).unwrap()).unwrap();
+    assert_eq!(check(None), upgrade::Check::default(), "an older plugin of the same api with the relay says nothing");
     std::fs::write(root.path().join("release.json"), "{").unwrap();
     assert_eq!(check(None), upgrade::Check::default());
     assert_eq!(logged.borrow().last().map(String::as_str), Some("release.json is not valid JSON"));

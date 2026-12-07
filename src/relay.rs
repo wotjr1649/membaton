@@ -1,0 +1,276 @@
+//! The stdio MCP relay `membaton mcp-relay --host <claude|codex>` (0003 spec section 4, U53): newline-delimited
+//! JSON-RPC on standard input and output, requests handled concurrently. `server/discover` and `tools/list` are
+//! answered from the tool definitions compiled into this exe; every other message is one POST to the daemon's `/mcp`
+//! on a keep-alive connection that first carried a `/health` proof. Nothing is ever resent, and the relay never
+//! starts the daemon. Standard output carries only MCP messages; causes go to standard error and `hook.log`.
+
+use crate::client::{self, Probe};
+use crate::daemon::{self, Home};
+use crate::scope::Host;
+use crate::{auth, hooklog, mcp, proc, settings};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const NO_DAEMON: i64 = -32001;
+pub const NOT_PROVEN: i64 = -32002;
+pub const OTHER_API: i64 = -32003;
+pub const NO_HOME: i64 = -32004;
+pub const AFTER_SEND: i64 = -32005;
+
+/// How long a request waits for a daemon to answer; a notification waits `NOTIFICATION_WAIT`, then is dropped.
+pub const REQUEST_WAIT: Duration = Duration::from_secs(8);
+pub const NOTIFICATION_WAIT: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(100);
+/// An idle connection this old is not reused.
+const IDLE: Duration = Duration::from_secs(5);
+/// One forwarded message, from the send to the end of its answer.
+const EXCHANGE: Duration = Duration::from_secs(60);
+const META_VERSION: &str = "/params/_meta/io.modelcontextprotocol~1protocolVersion";
+const MODERN: &str = "2026-07-28";
+
+/// Why a message was not answered by the daemon; each names its cause and the next action (spec 4).
+#[derive(Debug)]
+enum Fail {
+    NoDaemon,
+    NotProven(u16),
+    OtherApi,
+    NoHome(String),
+    AfterSend(String),
+}
+
+impl Fail {
+    fn code(&self) -> i64 {
+        match self {
+            Fail::NoDaemon => NO_DAEMON,
+            Fail::NotProven(_) => NOT_PROVEN,
+            Fail::OtherApi => OTHER_API,
+            Fail::NoHome(_) => NO_HOME,
+            Fail::AfterSend(_) => AFTER_SEND,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Fail::NoDaemon => "MemBaton is not running yet; its hooks start it (Codex: after /hooks approval). Try again, or run `membaton doctor`.".into(),
+            Fail::NotProven(p) => format!("The process on port {p} did not prove it is MemBaton; nothing was sent. Run `membaton doctor`."),
+            Fail::OtherApi => "MemBaton was updated; start a new session.".into(),
+            Fail::NoHome(c) => format!("MemBaton has no usable home or port ({c}); run `membaton setup`."),
+            Fail::AfterSend(c) => format!("MemBaton's daemon did not complete this request ({c}); try again; run `membaton doctor` if it repeats."),
+        }
+    }
+}
+
+/// A connection whose `/health` proof checked out under `token`.
+struct Conn {
+    s: TcpStream,
+    port: u16,
+    token: String,
+    used: Instant,
+}
+
+impl Conn {
+    /// Idle under 5 seconds, not closed and with nothing unasked waiting to be read.
+    fn reusable(&self) -> bool {
+        if self.used.elapsed() >= IDLE || self.s.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let r = self.s.peek(&mut [0u8; 1]);
+        self.s.set_nonblocking(false).is_ok() && matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
+pub struct Relay {
+    host: Host,
+    home: Result<Home, String>,
+    /// `X-MemBaton-Host-Process`, only for Claude (U56).
+    header: Option<String>,
+    /// The version the relay answered `server/discover` with, or a forwarded `initialize` negotiated.
+    protocol: Mutex<Option<String>>,
+    /// A proof showed a daemon of another version: `server/discover` and `tools/list` are forwarded.
+    forward_lists: AtomicBool,
+    idle: Mutex<Vec<Conn>>,
+}
+
+/// Header values travel in the HTTP head as they are: only visible ASCII and spaces.
+fn header_safe(v: &str) -> bool {
+    v.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+impl Relay {
+    pub fn new(host: Host, home: Result<Home, String>) -> Relay {
+        let walk = if host == Host::Claude { proc::ancestors(proc::MAX_WALK) } else { Vec::new() };
+        let header = (!walk.is_empty()).then(|| proc::host_process_header(&walk));
+        let r = Relay { host, home, header, protocol: Mutex::new(None), forward_lists: AtomicBool::new(false), idle: Mutex::new(Vec::new()) };
+        if host == Host::Claude && r.header.is_none() {
+            // the daemon cannot bind the calls then (scope-session.md); they fail as session_not_registered
+            r.log("the ancestor processes cannot be determined");
+        }
+        r
+    }
+
+    fn log(&self, cause: &str) {
+        eprintln!("membaton mcp-relay: {cause}");
+        if let Ok(h) = &self.home {
+            hooklog::append(&h.dir, self.host.as_str(), "mcp-relay", cause);
+        }
+    }
+
+    /// The answers to one input line, in order.
+    pub fn handle(&self, line: &str) -> Vec<Value> {
+        let msg: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return vec![rpc_error(Value::Null, -32700, &format!("Parse error: {e}"))],
+        };
+        let id = msg.get("id").filter(|_| msg.get("method").is_some()).cloned();
+        let method = msg["method"].as_str().unwrap_or("");
+        let meta = msg.pointer(META_VERSION).and_then(Value::as_str);
+        if !self.forward_lists.load(Ordering::SeqCst) {
+            let local = match method {
+                "server/discover" => {
+                    if let Some(p) = meta {
+                        *self.protocol.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
+                    }
+                    Some(mcp::discover_result(meta))
+                }
+                "tools/list" => Some(mcp::tools_list_result(meta.map(String::from).or_else(|| self.protocol()).as_deref())),
+                _ => None,
+            };
+            if let (Some(result), Some(id)) = (local, &id) {
+                return vec![json!({"jsonrpc": "2.0", "id": id, "result": result})];
+            }
+        }
+        match self.forward(&msg, line, id.is_some()) {
+            Ok(out) => {
+                if method == "initialize"
+                    && let Some(p) = out.iter().find_map(|o| o.pointer("/result/protocolVersion")).and_then(Value::as_str)
+                {
+                    *self.protocol.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
+                }
+                out
+            }
+            Err(f) => {
+                let what = if id.is_some() { "" } else { "notification dropped: " };
+                self.log(&format!("{what}{method}: {}", f.message()));
+                id.map(|i| vec![rpc_error(i, f.code(), &f.message())]).unwrap_or_default()
+            }
+        }
+    }
+
+    fn protocol(&self) -> Option<String> {
+        self.protocol.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// One POST of the message on a proven connection.
+    fn forward(&self, msg: &Value, body: &str, request: bool) -> Result<Vec<Value>, Fail> {
+        let home = self.home.as_ref().map_err(|e| Fail::NoHome(e.clone()))?;
+        let mut conn = self.connection(home, if request { REQUEST_WAIT } else { NOTIFICATION_WAIT })?;
+        let cred = format!("Bearer {}", auth::derive(&conn.token, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
+        let mut h: Vec<(&str, &str)> = vec![("Authorization", &cred), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+        let protocol = msg.pointer(META_VERSION).and_then(Value::as_str).map(String::from).or_else(|| self.protocol()).filter(|p| header_safe(p));
+        if let Some(p) = &protocol {
+            h.push(("MCP-Protocol-Version", p));
+        }
+        let method = msg["method"].as_str().unwrap_or("");
+        let key = if method.starts_with("resources/") { "/params/uri" } else { "/params/name" };
+        let name = msg.pointer(key).and_then(Value::as_str).filter(|n| header_safe(n));
+        if request && protocol.as_deref().is_some_and(|p| p >= MODERN) && header_safe(method) {
+            h.push(("Mcp-Method", method));
+            if let Some(n) = name {
+                h.push(("Mcp-Name", n));
+            }
+        }
+        if let Some(v) = &self.header {
+            h.push(("X-MemBaton-Host-Process", v));
+        }
+        let r = client::exchange(&conn.s, conn.port, "POST", "/mcp", &h, body.as_bytes(), Instant::now() + EXCHANGE).map_err(|e| Fail::AfterSend(format!("the request failed: {e}")))?;
+        if !r.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close")) {
+            conn.used = Instant::now();
+            self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(conn);
+        }
+        let text = r.text();
+        match r.status {
+            202 => Ok(Vec::new()),
+            200 if r.header("content-type").is_some_and(|c| c.starts_with("text/event-stream")) => {
+                Ok(text.lines().filter_map(|l| l.strip_prefix("data:")).filter_map(|d| serde_json::from_str(d.trim()).ok()).collect())
+            }
+            200 => match serde_json::from_str(&text) {
+                Ok(Value::Array(a)) => Ok(a),
+                Ok(v) => Ok(vec![v]),
+                Err(e) => Err(Fail::AfterSend(format!("the answer is not JSON: {e}"))),
+            },
+            s => Err(Fail::AfterSend(format!("HTTP {s}: {}", text.chars().take(200).collect::<String>()))),
+        }
+    }
+
+    /// An idle proven connection, else a new one proven within `wait` (`/health` every 100 ms while nothing answers).
+    fn connection(&self, home: &Home, wait: Duration) -> Result<Conn, Fail> {
+        let port = daemon::effective_port(home, &settings::load_from_env(&home.dir).settings).map_err(Fail::NoHome)?;
+        let until = Instant::now() + wait;
+        let mut unproven = false;
+        loop {
+            let token = auth::read_token(&home.dir).ok();
+            if let Some(t) = &token {
+                let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some(c) = idle.pop() {
+                    if c.port == port && c.token == *t && c.reusable() {
+                        return Ok(c);
+                    }
+                }
+            }
+            let attempt = (Instant::now() + Duration::from_secs(1)).min(until.max(Instant::now() + POLL));
+            if let Ok(s) = client::connect(port, attempt) {
+                match client::prove(&s, port, token.as_deref(), attempt) {
+                    Probe::Ok(h) if h.api != daemon::API => return Err(Fail::OtherApi),
+                    Probe::Ok(h) => {
+                        if h.version != daemon::VERSION {
+                            self.forward_lists.store(true, Ordering::SeqCst);
+                        }
+                        return Ok(Conn { s, port, token: token.unwrap_or_default(), used: Instant::now() });
+                    }
+                    Probe::WrongProof(_) if token.is_some() => return Err(Fail::NotProven(port)),
+                    // no token yet: the session-start hook may still be writing it
+                    Probe::WrongProof(_) => unproven = true,
+                    Probe::NoAnswer(_) => {}
+                }
+            }
+            let now = Instant::now();
+            if now >= until {
+                return Err(if unproven { Fail::NotProven(port) } else { Fail::NoDaemon });
+            }
+            std::thread::sleep(POLL.min(until - now));
+        }
+    }
+}
+
+/// Reads standard input until its end; each line is handled on its own thread and its answers written as lines.
+pub fn run(host: Host, home: Result<Home, String>) {
+    let relay = Arc::new(Relay::new(host, home));
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let mut workers = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (relay, out) = (relay.clone(), out.clone());
+        workers.push(std::thread::spawn(move || {
+            for v in relay.handle(line.trim()) {
+                let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = writeln!(o, "{v}");
+                let _ = o.flush();
+            }
+        }));
+        workers.retain(|w| !w.is_finished());
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+}

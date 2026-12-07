@@ -1,5 +1,6 @@
 //! `membaton doctor` (0003 spec section 9, plan D5) in test homes: each item's ok and error output, no daemon,
-//! an empty `MEMBATON_PORT`, no secret value in the output, exit codes.
+//! 0.1.x's leftovers (`MEMBATON_PORT`, helper copies, the Codex table, a plugin without the relay), no secret value
+//! in the output, exit codes.
 #![cfg(debug_assertions)]
 mod common;
 
@@ -33,8 +34,7 @@ fn release_json(version: &str) -> String {
     json!({"version": version, "api": daemon::API, "url": format!("https://github.com/wotjr1649/membaton/releases/download/v{version}/membaton.exe"), "sha256": "0".repeat(64)}).to_string()
 }
 
-/// A home that passes: the exe installed, a user-only token, the helper copy, fake hosts with the plugin in their
-/// caches and the Codex entry.
+/// A home that passes: the exe installed, a user-only token, fake hosts with the relay plugin in their caches.
 struct Lab {
     h: TestHome,
     hosts: TempDir,
@@ -53,28 +53,16 @@ impl Lab {
         for h in ["claude", "codex"] {
             std::fs::copy(example("fake_host"), lab.hosts.path().join(format!("{h}.exe"))).unwrap();
         }
-        struct Quiet;
-        impl setup::Ui for Quiet {
-            fn say(&mut self, _: &str) {}
-            fn console(&self) -> bool {
-                false
-            }
-            fn read(&mut self, _: &str) -> Option<String> {
-                None
-            }
-        }
-        assert!(setup::helper_step(&lab.ctx(), &mut Quiet, lab.h.port));
-        let copy = lab.h.path().join("bin").join(format!("mcp-headers-codex-{}.exe", lab.h.port));
-        std::fs::write(lab.codex_home.path().join("config.toml"), format!("model = \"x\"\n\n{}\n", setup::codex_entry(lab.h.port, &copy))).unwrap();
+        std::fs::write(lab.codex_home.path().join("config.toml"), "model = \"x\"\n[mcp_servers.other]\ncommand = \"x\"\n").unwrap();
         for cache in [lab.codex_home.path().join("plugins/cache"), lab.claude_dir.path().join("plugins/cache")] {
             let v = cache.join("wm").join("membaton").join(daemon::VERSION);
             std::fs::create_dir_all(&v).unwrap();
             std::fs::write(v.join("release.json"), release_json(daemon::VERSION)).unwrap();
+            std::fs::write(v.join(".mcp.json"), RELAY_ENTRY).unwrap();
         }
         std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
         std::fs::write(setup::record_path(&lab.h.home()), r#"{"version":"0.1.0","at_ms":1}"#).unwrap();
         lab.env.insert("LOCALAPPDATA", local_app_data());
-        lab.env.insert("MEMBATON_PORT", lab.h.port.to_string());
         lab.env.insert("CLAUDE_CONFIG_DIR", lab.claude_dir.path().to_string_lossy().into_owned());
         lab
     }
@@ -103,6 +91,8 @@ impl Lab {
     }
 }
 
+const RELAY_ENTRY: &str = r#"{"mcpServers": {"membaton": {"command": "cmd.exe", "args": ["/d", "/v:on", "/c", "cd /d !LOCALAPPDATA!\\membaton\\bin && .\\membaton.exe mcp-relay --host codex"]}}}"#;
+
 fn has(r: &Report, prefix: &str, needle: &str) -> bool {
     r.lines.iter().any(|l| l.starts_with(prefix) && l.contains(needle))
 }
@@ -121,16 +111,10 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] update:", "none tried"),
         ("[ok] daemon starts:", "0 in the last 10 minutes"),
         ("[ok] token:", "readable by you only"),
-        ("[ok] bin:", "readable by you only"),
         ("[ok] daemon:", "not running"),
         ("[ok] port:", "is free"),
-        ("[ok] MEMBATON_PORT (this terminal):", ""),
         ("[ok] Claude Code:", "plugin "),
-        ("[ok] Codex:", "0.174.0"),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] Codex helper:", "mcp-headers-codex-"),
-        ("[ok] Codex config:", "url http://127.0.0.1:"),
-        ("[ok] Codex config:", "the four proxy variables"),
         ("[ok] database:", "integrity ok, schema 3"),
         ("[ok] summarizer calls:", "0 today"),
         ("[warn] summarizer:", "no backend is listed"),
@@ -138,6 +122,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
     }
+    assert!(!r.text().contains("MEMBATON_PORT") && !r.text().contains("Codex config") && !r.text().contains("system proxy"), "{}", r.text());
     assert_eq!(daemon::read_lock(lab.h.path()).unwrap(), daemon::LockState::Free, "doctor starts no daemon");
 }
 
@@ -148,7 +133,7 @@ fn each_item_reports_its_error() {
     std::fs::rename(lab.install().join("membaton.exe"), lab.install().join("membaton.old-5.exe")).unwrap();
     std::fs::write(lab.install().join("membaton.7.download"), b"x").unwrap();
     // the terminal's variables
-    lab.env.insert("MEMBATON_PORT", String::new());
+    lab.env.insert("MEMBATON_PORT", lab.h.port.to_string());
     lab.env.insert("LOCALAPPDATA", r"C:\elsewhere".into());
     // a start storm and a failed update
     let now = membaton::auth::now_ms();
@@ -156,10 +141,12 @@ fn each_item_reports_its_error() {
     std::fs::write(lab.h.path().join("state/starts"), (0..5).map(|i| format!("{}\n", now - i)).collect::<String>()).unwrap();
     let g = upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![now], outcome: Some("failed".into()), cause: Some("the download failed".into()), backup: None };
     upgrade::write_guard(&lab.h.home(), &g).unwrap();
-    // the Codex side: too old, no helper copy, the entry on another port with the system-proxy feature
-    std::fs::write(lab.hosts.path().join("codex-state.json"), json!({"version": "0.173.0"}).to_string()).unwrap();
-    std::fs::remove_file(lab.h.path().join("bin").join(format!("mcp-headers-codex-{}.exe", lab.h.port))).unwrap();
-    std::fs::write(lab.codex_home.path().join("config.toml"), "[features]\nrespect_system_proxy = true\n\n[mcp_servers.membaton]\nurl = \"http://127.0.0.1:1/mcp\"\nhttp_headers_helper = 'C:\\x\\mcp-headers-codex-1.exe'\nhttp_headers_helper_env_vars = [\"HTTP_PROXY\"]\n").unwrap();
+    // 0.1.x's leftovers: a helper copy, the Codex table, Claude's plugin copy with the HTTP entry
+    std::fs::create_dir_all(lab.h.path().join("bin")).unwrap();
+    std::fs::write(lab.h.path().join("bin").join("mcp-headers-codex-43851.exe"), b"x").unwrap();
+    std::fs::write(lab.codex_home.path().join("config.toml"), "[features]\nx = 1\n\n[mcp_servers.membaton]\nurl = \"http://127.0.0.1:1/mcp\"\n").unwrap();
+    let claude_copy = lab.claude_dir.path().join("plugins/cache/wm/membaton").join(daemon::VERSION).join(".mcp.json");
+    std::fs::write(&claude_copy, r#"{"mcpServers": {"membaton": {"type": "http", "url": "http://127.0.0.1:43851/mcp"}}}"#).unwrap();
     // settings with a wrong value, and a stopped backend in the database
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"backends": ["codex"], "daily_calls": -1}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
@@ -175,26 +162,21 @@ fn each_item_reports_its_error() {
         ("[warn] update:", "9.0.0 failed: the download failed"),
         ("[error] daemon starts:", "it was started 5 times in 10 minutes"),
         ("[error] port:", "is in use by another program; run `& \""),
-        ("[error] MEMBATON_PORT (this terminal):", "is empty"),
-        ("[error] Codex:", "0.173.0 lacks http_headers_helper_env_vars"),
-        ("[error] Codex helper:", "is missing"),
-        ("[error] Codex config:", "url is \"http://127.0.0.1:1/mcp\""),
-        ("[error] Codex config:", "names port \"1\""),
-        ("[error] Codex config:", "must list HTTP_PROXY"),
-        ("[error] Codex config:", "respect_system_proxy is true"),
+        ("[warn] MEMBATON_PORT (this terminal):", "MemBaton no longer reads it"),
+        ("[warn] leftovers:", "mcp-headers-codex-43851.exe"),
+        ("[error] Codex config:", "Delete the [mcp_servers.membaton] table from"),
+        ("[warn] Claude Code:", "has no MCP relay entry; run `"),
         ("[error] settings:", "prune stops"),
         ("[error] summarizer:", "codex is stopped: the login link is gone"),
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
     }
     drop(taken);
-    // another value of the variable, and a daemon.lock whose holder does not answer
-    lab.env.insert("MEMBATON_PORT", "43999".into());
+    // a daemon.lock whose holder does not answer
     let other = free_port();
     let lock = daemon::acquire(lab.h.path()).unwrap().unwrap();
     lock.publish(4242, other).unwrap();
     let r = lab.run();
-    assert!(has(&r, "[error] MEMBATON_PORT (this terminal):", "is \"43999\" but daemon.port is"), "{}", r.text());
     assert!(has(&r, "[error] daemon:", "pid 4242 holds daemon.lock but does not answer") && has(&r, "[error] daemon:", "taskkill /PID 4242"), "{}", r.text());
     assert!(has(&r, "[error] port:", &format!("the daemon runs on {other}")), "{}", r.text());
     drop(lock);
@@ -247,32 +229,22 @@ fn no_secret_value_reaches_the_output() {
 #[test]
 fn doctor_exits_1_on_an_error_and_0_otherwise() {
     let lab = Lab::good();
-    let cmd = |port_var: &str| {
+    let cmd = || {
         let mut c = membaton(lab.h.path());
         c.arg("doctor")
             .env("PATH", lab.hosts.path())
             .env("CODEX_HOME", lab.codex_home.path())
             .env("CLAUDE_CONFIG_DIR", lab.claude_dir.path())
             .env("LOCALAPPDATA", local_app_data())
-            .env("MEMBATON_PORT", port_var);
+            .env("MEMBATON_PORT", "43851");
         run_short(c)
     };
-    let ok = cmd(&lab.h.port.to_string());
-    assert_eq!(ok.code, Some(0), "{}", ok.stdout);
-    let bad = cmd("");
+    let ok = cmd();
+    assert_eq!(ok.code, Some(0), "a warning only: {}", ok.stdout);
+    assert!(ok.stdout.contains("[warn] MEMBATON_PORT (this terminal):"), "{}", ok.stdout);
+    std::fs::write(lab.codex_home.path().join("config.toml"), "[mcp_servers.membaton]\nurl = \"x\"\n").unwrap();
+    let bad = cmd();
     assert_eq!(bad.code, Some(1), "{}", bad.stdout);
-    assert!(bad.stdout.contains("[error] MEMBATON_PORT (this terminal): is empty"), "{}", bad.stdout);
-}
-
-#[test]
-fn the_codex_entry_check_reads_the_table_and_the_feature() {
-    let copy = Path::new(r"C:\Users\a b\.membaton\bin\mcp-headers-codex-43851.exe");
-    let good = doctor::codex_entry_check(&setup::codex_entry(43851, copy), 43851);
-    assert!(good.iter().all(|(ok, _)| *ok), "{good:?}");
-    let none = doctor::codex_entry_check("[mcp_servers.other]\nurl = \"x\"\n", 43851);
-    assert_eq!(none, [(false, "no [mcp_servers.membaton] entry in config.toml; `membaton setup` prints it".to_string())]);
-    let dotted = doctor::codex_entry_check(&format!("features.respect_system_proxy = true\n{}", setup::codex_entry(43851, copy)), 43851);
-    assert!(dotted.iter().any(|(ok, t)| !ok && t.contains("respect_system_proxy")), "{dotted:?}");
 }
 
 #[test]
@@ -309,22 +281,30 @@ fn the_registry_values_are_judged_without_a_registry() {
     let on = setup::run_value(&live);
     assert!(line(&|r| doctor::autostart_item(Some(&on), &live, r)).1.starts_with("[ok] autostart: on"));
     assert!(line(&|r| doctor::autostart_item(Some(r"C:\old\membaton.exe daemon run"), &live, r)).1.starts_with("[warn] autostart:"));
-    // the MEMBATON_PORT user variable
+    // the MEMBATON_PORT user variable: nothing while absent, a warning while it exists (U56)
     let item = "MEMBATON_PORT (user variable)";
-    assert_eq!(line(&|r| doctor::port_var_check(item, 43851, None, r)).0, 0);
-    assert_eq!(line(&|r| doctor::port_var_check(item, 43852, Some("43852"), r)).0, 0);
-    for (p, v) in [(43852, None), (43851, Some("")), (43851, Some("43852"))] {
-        let (errors, t) = line(&|r| doctor::port_var_check(item, p, v, r));
-        assert_eq!(errors, 1, "{t}");
+    assert_eq!(line(&|r| doctor::port_var_check(item, None, r)), (0, String::new()));
+    for v in ["", "43852"] {
+        let (errors, t) = line(&|r| doctor::port_var_check(item, Some(v), r));
+        assert!(errors == 0 && t.starts_with("[warn] MEMBATON_PORT (user variable):"), "{t}");
     }
 }
 
 #[test]
-fn the_system_proxy_line_is_one_of_ok_or_warn() {
-    let lab = Lab::good();
-    let r = lab.run();
-    let l: Vec<&String> = r.lines.iter().filter(|l| l.contains(" system proxy: ")).collect();
-    assert!(!l.is_empty() && l.iter().all(|l| l.starts_with("[ok] system proxy: ") || l.starts_with("[warn] system proxy: ")), "{}", r.text());
+fn the_codex_table_is_found_in_its_forms() {
+    let t = TempDir::new("table");
+    let found = |text: &str| {
+        std::fs::write(t.path().join("config.toml"), text).unwrap();
+        setup::codex_table(t.path()).is_some()
+    };
+    for yes in ["[mcp_servers.membaton]\nurl = \"x\"\n", "a = 1\n[ mcp_servers . \"membaton\" ] # 0.1.x\n", "[mcp_servers.membaton.env]\nX = \"1\"\n"] {
+        assert!(found(yes), "{yes}");
+    }
+    for no in ["[mcp_servers.other]\n", "# [mcp_servers.membaton]\n", "[mcp_servers.membaton2]\n"] {
+        assert!(!found(no), "{no}");
+    }
+    std::fs::remove_file(t.path().join("config.toml")).unwrap();
+    assert!(setup::codex_table(t.path()).is_none(), "no file");
 }
 
 #[test]
@@ -347,52 +327,15 @@ fn the_last_failure_is_a_real_failure_and_a_starting_daemon_is_not_a_port_error(
 }
 
 #[test]
-fn a_toml_comment_after_a_value_or_a_header_is_not_part_of_it() {
-    let copy = Path::new(r"C:\Users\a b\.membaton\bin\mcp-headers-codex-43851.exe");
-    let entry = setup::codex_entry(43851, copy).lines().map(|l| if l.is_empty() { l.to_string() } else { format!("{l} # note") }).collect::<Vec<_>>().join("\n");
-    let r = doctor::codex_entry_check(&entry, 43851);
-    assert!(r.iter().all(|(ok, _)| *ok), "{r:?}");
-    let hash_in_string = doctor::codex_entry_check("[mcp_servers.membaton]\nurl = \"http://127.0.0.1:43851/mcp#x\"\n", 43851);
-    assert!(hash_in_string.iter().any(|(ok, t)| !ok && t.contains("mcp#x")), "a # inside a string stays: {hash_in_string:?}");
-}
-
-#[test]
 fn the_hook_log_is_bounded_and_doctor_reads_its_end() {
     let lab = Lab::good();
     let logs = lab.h.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(logs.join("hook.log"), vec![b'x'; membaton::hooklog::MAX_BYTES as usize + 10]).unwrap();
-    membaton::hooklog::append(lab.h.path(), "claude", "mcp-headers", "the token file is missing");
+    membaton::hooklog::append(lab.h.path(), "claude", "mcp-relay", "tools/call: the token file is missing");
     assert_eq!(std::fs::metadata(logs.join("hook.log.1")).unwrap().len(), membaton::hooklog::MAX_BYTES + 10);
     let r = lab.run();
-    assert!(has(&r, "[warn] MCP 401:", "the token file is missing"), "{}", r.text());
-}
-
-#[test]
-fn the_system_proxy_warns_only_for_what_a_host_may_use() {
-    use doctor::SystemProxy;
-    let lines = |p: SystemProxy, respect: bool| {
-        let mut r = Report::default();
-        doctor::system_proxy_items(&p, respect, &mut r);
-        r.lines
-    };
-    let server = |bypass: Option<&str>| SystemProxy { server: Some("proxy.example:8080".into()), bypass: bypass.map(String::from), ..Default::default() };
-    assert_eq!(lines(SystemProxy::default(), true), ["[ok] system proxy: none"]);
-    assert!(lines(server(None), false)[0].starts_with("[warn] system proxy: a proxy server is set and its bypass list does not name 127.0.0.1"));
-    for b in ["*.local;127.0.0.1", "intranet 127.0.0.1", " 127.0.0.1 "] {
-        assert_eq!(lines(server(Some(b)), false), ["[ok] system proxy: a proxy server is set; its bypass list names 127.0.0.1"], "{b}");
-    }
-    for b in ["<local>", "127.*", "*", "127.0.0.10"] {
-        assert!(lines(server(Some(b)), false)[0].starts_with("[warn]"), "{b} does not count");
-    }
-    let script = SystemProxy { script: true, detect: true, ..Default::default() };
-    assert!(lines(script.clone(), false).iter().all(|l| l.starts_with("[ok] system proxy: ")), "{:?}", lines(script.clone(), false));
-    let on = lines(script, true);
-    assert!(on.len() == 2 && on.iter().all(|l| l.starts_with("[warn] system proxy: ") && l.contains("respect_system_proxy is true")), "{on:?}");
-    assert_eq!(lines(SystemProxy { winhttp: true, ..Default::default() }, true), ["[ok] system proxy: a WinHTTP default proxy is set; no host uses it for MemBaton's requests"]);
-    assert!(doctor::respects_system_proxy("[features]\nrespect_system_proxy = true # on\n"));
-    assert!(doctor::respects_system_proxy("features.respect_system_proxy = true\n[mcp_servers.x]\n"));
-    assert!(!doctor::respects_system_proxy("[other]\nrespect_system_proxy = true\n"));
+    assert!(has(&r, "[warn] MCP relay:", "the last relay failure: tools/call: the token file is missing"), "{}", r.text());
 }
 
 #[test]

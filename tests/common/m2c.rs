@@ -1,5 +1,5 @@
 //! Shared pieces of the M2c tests: one command builder, a daemon guard, a run helper with a time
-//! limit, fake listeners and the Codex copy launcher.
+//! limit and fake listeners.
 use super::TempDir;
 use membaton::daemon::{self, LockState};
 use membaton::{auth, proc};
@@ -303,38 +303,4 @@ fn read_request(s: &mut TcpStream) -> Option<String> {
 
 fn write_response(s: &mut TcpStream, status: u16, body: &str) {
     let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-}
-
-// ---- the Codex helper copy ----
-
-/// A folder with a copy of the executable named `mcp-headers-codex-<port>.exe` and a copy of cmd.exe
-/// named `codex-launcher.exe` (a parent whose image name begins with `codex`).
-pub struct Copies {
-    pub dir: TempDir,
-}
-
-impl Copies {
-    pub fn new() -> Copies {
-        let dir = TempDir::new("copies");
-        let root = std::env::var("SystemRoot").unwrap();
-        std::fs::copy(Path::new(&root).join("System32").join("cmd.exe"), dir.path().join("codex-launcher.exe")).unwrap();
-        // the first run of a new executable can take long (virus scan); keep that out of the timing tests
-        let _ = Command::new(dir.path().join("codex-launcher.exe")).args(["/d", "/c", "exit", "0"]).status();
-        Copies { dir }
-    }
-
-    pub fn copy_named(&self, name: &str) -> PathBuf {
-        let p = self.dir.path().join(name);
-        std::fs::copy(EXE, &p).unwrap();
-        // a direct run ends at the parent check (in this folder as the test home); it only warms the file
-        let _ = command(&p, self.dir.path()).output();
-        p
-    }
-
-    /// `codex-launcher.exe /d /c <copy> <args>`: the copy's parent is the launcher.
-    pub fn launched(&self, home: &Path, copy: &Path, args: &[&str]) -> Command {
-        let mut c = command(self.dir.path().join("codex-launcher.exe"), home);
-        c.args(["/d", "/c"]).arg(copy).args(args);
-        c
-    }
 }

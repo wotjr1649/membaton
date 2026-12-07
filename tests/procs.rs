@@ -1,5 +1,5 @@
 //! The ancestor walk and the Codex parent check over an injected lookup (spec section 3, section 2).
-use membaton::helper::parent_is_codex;
+use membaton::hookcli::parent_is_codex;
 use membaton::proc::{Info, host_process_header, parent_image, walk};
 use membaton::scope::parse_host_process;
 use std::collections::HashMap;

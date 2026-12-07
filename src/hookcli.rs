@@ -6,7 +6,7 @@ use crate::daemon::{self, Home};
 use crate::ensure::{self, Outcome};
 use crate::hook::{HookRequest, HookResponse, MAX_BODY};
 use crate::scope::Host;
-use crate::{auth, helper, hooklog, proc, proxy, upgrade};
+use crate::{auth, hooklog, proc, upgrade};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -35,7 +35,7 @@ pub fn marker_name(prefix: &str, host: Host, session_id: &str) -> String {
     format!("{prefix}{}", auth::hex(&Sha256::digest(format!("{}|{session_id}", host.as_str()))[..8]))
 }
 
-/// True once per marker: creates it, and then deletes `notice-*` and `proxy-*` markers older than 7 days.
+/// True once per marker: creates it, and then deletes `notice-*` markers (and 0.1.x's `proxy-*`) older than 7 days.
 pub fn first_time(state: &Path, name: &str) -> bool {
     if std::fs::create_dir_all(state).is_err() {
         return false;
@@ -56,7 +56,7 @@ pub fn first_time(state: &Path, name: &str) -> bool {
     true
 }
 
-/// The session-start output: the proxy notice as a JSON `systemMessage`, with a non-empty injection as
+/// The session-start output: the notices as a JSON `systemMessage`, with a non-empty injection as
 /// `additionalContext`; with no notice, the daemon's output exactly.
 pub fn session_start_output(notice: Option<&str>, injection: &str) -> String {
     match notice {
@@ -79,9 +79,15 @@ pub fn claude_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
     ancestors.iter().find(|a| !is_hook_shell(&a.image))
 }
 
+/// The image name begins with `codex`.
+// reading: ASCII case-insensitive, as the spec's "begins with codex" for `codex.exe`.
+pub fn parent_is_codex(image: Option<&str>) -> bool {
+    image.is_some_and(|n| n.len() >= 5 && n.as_bytes()[..5].eq_ignore_ascii_case(b"codex"))
+}
+
 /// Codex's host process: the hook's nearest ancestor whose image name starts with `codex` (section 4).
 pub fn codex_host(ancestors: &[proc::Ancestor]) -> Option<&proc::Ancestor> {
-    ancestors.iter().find(|a| helper::parent_is_codex(Some(&a.image)))
+    ancestors.iter().find(|a| parent_is_codex(Some(&a.image)))
 }
 
 /// The full image path is Codex's shared app-server daemon, which runs every TUI session's hooks (0004 section 5).
@@ -146,14 +152,13 @@ pub fn run(host: Host, event: &str) {
         }
         found
     } else {
-        let found = codex_host(&proc::ancestors_until(proc::MAX_WALK, &|a| helper::parent_is_codex(Some(&a.image)))).cloned();
+        let found = codex_host(&proc::ancestors_until(proc::MAX_WALK, &|a| parent_is_codex(Some(&a.image)))).cloned();
         req.shared_host = found.as_ref().and_then(|a| proc::image_path(a.pid)).is_some_and(|p| app_server(&p));
         found.filter(|_| !req.shared_host)
     };
     if let Some(p) = host_process {
         (req.host_pid, req.host_ctime) = (Some(p.pid), Some(p.ctime));
     }
-    let notice = (event == "session-start" && proxy::uncovered(host) && first_time(&home.dir.join("state"), &marker_name("proxy-", host, session_id))).then_some(proxy::NOTICE);
     let wait = if event == "session-start" { Duration::from_secs(3) } else { Duration::ZERO };
     let answer = exchange(&home, &req, wait, timed, t0);
     let mut start_notice = None;
@@ -189,7 +194,7 @@ pub fn run(host: Host, event: &str) {
         (update_notice, upgrade_with) = (check.notice, check.start);
     }
     // the notices share one systemMessage, separated by a space (sections 2 and 16)
-    let notices = [notice, start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notices = [start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!notices.is_empty()).then_some(notices.as_str());
     let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
     let dropped = take_drop(&home.dir, &text);

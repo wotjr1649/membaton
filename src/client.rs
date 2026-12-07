@@ -41,22 +41,33 @@ fn left(until: Instant) -> io::Result<Duration> {
 }
 
 /// A stream whose every read gets the time left until one total deadline.
-struct Limited {
-    s: TcpStream,
+struct Limited<'a> {
+    s: &'a TcpStream,
     until: Instant,
 }
 
-impl Read for Limited {
+impl Read for Limited<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.s.set_read_timeout(Some(left(self.until)?))?;
-        self.s.read(buf)
+        let mut s = self.s;
+        s.read(buf)
     }
 }
 
 /// `request` with one total deadline: the time left is recomputed before the connect, the write and
 /// every read.
 pub fn request_until(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], until: Instant) -> io::Result<Response> {
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), left(until)?)?;
+    exchange(&connect(port, until)?, port, method, path, headers, body, until)
+}
+
+/// A connection to `127.0.0.1:port` before the deadline `until`.
+pub fn connect(port: u16, until: Instant) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), left(until)?)
+}
+
+/// One request on an open connection before the deadline `until`. The answer is read by its length or chunks,
+/// so a keep-alive connection can carry the next request.
+pub fn exchange(s: &TcpStream, port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], until: Instant) -> io::Result<Response> {
     let mut head = format!("{method} {path} HTTP/1.1\r\n");
     if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
         head += &format!("Host: 127.0.0.1:{port}\r\n");
@@ -66,8 +77,9 @@ pub fn request_until(port: u16, method: &str, path: &str, headers: &[(&str, &str
     }
     head += &format!("Content-Length: {}\r\n\r\n", body.len());
     s.set_write_timeout(Some(left(until)?))?;
-    s.write_all(head.as_bytes())?;
-    s.write_all(body)?;
+    let mut w = s;
+    w.write_all(head.as_bytes())?;
+    w.write_all(body)?;
     read_response(BufReader::new(Limited { s, until }))
 }
 
@@ -160,8 +172,16 @@ pub enum Probe {
 /// `/health` with a fresh random `c` before the deadline `until`. `Probe::Ok` only when the proof matches
 /// `token`, so the caller may send the token afterwards; with no token any answer is a wrong proof.
 pub fn probe(port: u16, token: Option<&str>, until: Instant) -> Probe {
+    match connect(port, until) {
+        Ok(s) => prove(&s, port, token, until),
+        Err(e) => Probe::NoAnswer(format!("no answer on port {port}: {e}")),
+    }
+}
+
+/// `probe` on an open connection, which a caller may then use for the token (the MCP relay, 0003 spec section 4).
+pub fn prove(s: &TcpStream, port: u16, token: Option<&str>, until: Instant) -> Probe {
     let c = crate::auth::hex(&crate::auth::random_bytes(16));
-    let r = match request_until(port, "GET", &format!("/health?c={c}"), &[], b"", until) {
+    let r = match exchange(s, port, "GET", &format!("/health?c={c}"), &[], b"", until) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Probe::WrongProof(format!("the answer on port {port} is not valid HTTP: {e}")),
         Err(e) => return Probe::NoAnswer(format!("no answer on port {port}: {e}")),

@@ -1,5 +1,7 @@
 //! Plugin folders (0003 spec sections 2 to 4): fixed hook lines and MCP entry, no user data.
 
+mod common;
+
 use membaton::release;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -81,21 +83,43 @@ fn codex_hooks_are_the_spec_lines() {
     assert_eq!(json_of("codex/hooks/hooks.json"), want);
 }
 
+/// The spec's relay line (0003 spec section 4, U53) for a host.
+fn relay_line(host: &str) -> String {
+    format!(r"cd /d !LOCALAPPDATA!\membaton\bin && .\membaton.exe mcp-relay --host {host}")
+}
+
 #[test]
-fn claude_mcp_entry_is_the_spec_entry() {
-    let exe = r#""%LOCALAPPDATA%\membaton\bin\membaton.exe""#;
-    let invalid = r#"echo {"Authorization": "Bearer invalid"}"#;
-    let helper = format!("if exist {exe} ({exe} mcp-headers --host claude --port env || {invalid}) else {invalid}");
-    let want = json!({"mcpServers": {"membaton": {"type": "http", "url": "http://127.0.0.1:${MEMBATON_PORT:-43851}/mcp", "headersHelper": helper}}});
-    assert_eq!(json_of("claude/.mcp.json"), want);
-    assert!(!root().join("codex/.mcp.json").exists(), "Codex's entry comes from setup");
+fn mcp_entries_are_the_spec_relay_lines() {
+    for host in ["claude", "codex"] {
+        let want = json!({"mcpServers": {"membaton": {"command": "cmd.exe", "args": ["/d", "/v:on", "/c", relay_line(host)]}}});
+        assert_eq!(json_of(&format!("{host}/.mcp.json")), want, "{host}");
+    }
+}
+
+/// A fake `membaton.exe` (this test binary) under a `LOCALAPPDATA` with a space and Hangul, and one with characters
+/// cmd treats as syntax: the line run as `cmd.exe /d /v:on /c` must start it.
+#[test]
+fn the_relay_line_starts_the_exe_under_any_localappdata() {
+    let t = common::TempDir::new("mcp-line");
+    let exe = std::env::current_exe().unwrap();
+    for (i, name) in ["a b 한글", "x & ( ) ^ ' $ % ; ! y"].into_iter().enumerate() {
+        let las = t.path().join(format!("{i}{name}"));
+        let bin = las.join("membaton").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // the test binary prints its test list for `--list`; the line's arguments follow as a filter
+        std::fs::copy(&exe, bin.join("membaton.exe")).unwrap();
+        let line = relay_line("claude").replace("mcp-relay --host claude", "--list --exact no_such_test");
+        let out = std::process::Command::new("cmd.exe").args(["/d", "/v:on", "/c", &line]).env("LOCALAPPDATA", &las).current_dir(t.path()).output().unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("0 tests"), "{name}: {out:?}");
+    }
 }
 
 #[test]
 fn no_plugin_file_holds_user_data_a_root_variable_or_another_port() {
     let mut all = Vec::new();
     files(&root(), &mut all);
-    assert_eq!(all.len(), 9, "{all:?}");
+    assert_eq!(all.len(), 10, "{all:?}");
     let user = std::env::var("USERNAME").unwrap_or_default();
     for p in all {
         let text = String::from_utf8(std::fs::read(&p).unwrap()).unwrap();
@@ -109,10 +133,7 @@ fn no_plugin_file_holds_user_data_a_root_variable_or_another_port() {
         if user.len() > 2 {
             assert!(!lower.contains(&user.to_lowercase()), "{p:?}: user name");
         }
-        for host in ["127.0.0.1", "localhost"] {
-            for (i, _) in text.match_indices(host) {
-                assert!(text[i + host.len()..].starts_with(":${MEMBATON_PORT:-43851}/"), "{p:?}: port");
-            }
-        }
+        // the relay reads the port from the home; no plugin file names one, nor a test home
+        assert!(!text.contains("127.0.0.1") && !lower.contains("localhost") && !text.contains("--home"), "{p:?}: port or home");
     }
 }

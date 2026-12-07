@@ -1,5 +1,5 @@
 //! The HTTP client never trusts sizes from a peer whose proof it has not checked (spec section 2):
-//! an over-size answer is an error, not a crash, so a helper still prints `Bearer invalid`.
+//! an over-size answer is an error, not a crash, so a caller can report it.
 
 use membaton::client::{self, Probe};
 use std::io::{Read, Write};
