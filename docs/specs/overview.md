@@ -33,7 +33,7 @@ The number of stored memories is not a success criterion.
 
 ## Out of scope
 
-- Embeddings, vector DB, knowledge graph, web UI, multi-PC sync
+- Embeddings, vector DB, knowledge graph, multi-PC sync, and a web UI other than the read-only loopback dashboard of [U58](decisions.md)
 - Collecting and re-summarizing all tool output
 - Windows service registration
 - Retroactively removing deleted memories from the context of an already-open host session
