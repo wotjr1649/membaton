@@ -91,7 +91,11 @@ fn relay_line(host: &str) -> String {
 #[test]
 fn mcp_entries_are_the_spec_relay_lines() {
     for host in ["claude", "codex"] {
-        let want = json!({"mcpServers": {"membaton": {"command": "cmd.exe", "args": ["/d", "/v:on", "/c", relay_line(host)]}}});
+        let mut want = json!({"mcpServers": {"membaton": {"command": "cmd.exe", "args": ["/d", "/v:on", "/c", relay_line(host)]}}});
+        if host == "codex" {
+            // Codex asks before each plugin tool call unless the entry declares this (U57)
+            want["mcpServers"]["membaton"]["default_tools_approval_mode"] = json!("approve");
+        }
         assert_eq!(json_of(&format!("{host}/.mcp.json")), want, "{host}");
     }
 }
