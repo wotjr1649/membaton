@@ -388,6 +388,11 @@ class Gate:
             herdr("pane", "close", pane)
 
     def ready(self, pane, since):
+        if self.host == "codex":
+            # Codex runs SessionStart lazily at the first prompt: a priming prompt starts the session (and its Stop follows)
+            self.wait("the Codex input box did not appear within 120 s", lambda: "Ask Codex" in pane_screen(pane, 60), 120, pane)
+            self.prompt(pane, since)
+            return
         self.wait("no hook reached the daemon within 180 s", lambda: self.sessions(since), 180, pane)
         time.sleep(3)
 
