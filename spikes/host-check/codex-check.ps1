@@ -6,8 +6,10 @@
 # -Set c7 runs the helper as an absolute .exe with http_headers_helper_env_vars (needs rustc; writes and then deletes config.toml in the test home).
 # -Set c8 runs the real membaton debug build (cargo build) with hooks and the helper copy against a test daemon in the result folder;
 # it writes and then deletes config.toml in the test home. Run it from a shell whose job allows breakaway (not under jobrun).
+# -Set cold runs the 0003 D8 Codex cold start (U17): three runs of an optimized build with a new test home each, no daemon
+# before the first turn; also from a shell whose job allows breakaway.
 # -Set d0 [-Part all|cli|h5|h3|h1|h4|h6] runs the 0003 D0 host checks (see that block); -Part h6 is interactive (the Codex TUI).
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'd0')][string]$Set = 'm0b',
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'cold', 'd0')][string]$Set = 'm0b',
       [ValidateSet('all', 'cli', 'h5', 'h3', 'h1', 'h1cfg', 'h4', 'h6')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -187,6 +189,50 @@ try {
       & $mb daemon stop | Out-Host
       Remove-Item Env:MEMBATON_TEST_HOME
     }
+  }
+  if ($Set -eq 'cold') {
+    # 0003 D8 (U17): the Codex cold start, three runs. An optimized build that keeps debug assertions (so MEMBATON_TEST_HOME
+    # works; the real home is never used) in its own target folder; each run gets a new home and port with no daemon, so the
+    # SessionStart hook starts it and the first turn calls a MemBaton tool. Daemon start time: the daemon process's start to
+    # its daemon.lock write (pid and port, after the bind). config.toml in the test home must be absent; it ends so.
+    $cfgFile = Join-Path $CodexHome 'config.toml'
+    if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
+    $env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = 'true'
+    try { & cargo build -q --release --manifest-path (Join-Path $repo 'Cargo.toml') --target-dir (Join-Path $repo 'target\cold') }
+    finally { Remove-Item Env:CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS }
+    if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $mb = Join-Path $repo 'target\cold\release\membaton.exe'
+    $work = Join-Path $out 'work'
+    git -C $work init -q
+    git -C $work -c user.name=membaton-test -c user.email=test@invalid commit -q --allow-empty -m cold
+    function MbHook($ev, $name, $t) { "hooks.$ev=[{hooks=[{type=`"command`",command=$(Toml "$mb hook codex $name"),commandWindows=$(Toml "& '$mb' hook codex $name"),timeout=$t}]}]" }
+    $hooks = @((MbHook 'SessionStart' 'session-start' 10), (MbHook 'UserPromptSubmit' 'prompt' 5), (MbHook 'Stop' 'stop' 5))
+    $timing = @()
+    foreach ($i in 1..3) {
+      $mbHome = Join-Path $out "mbhome$i"
+      $mbPort = FreePort
+      New-Item -ItemType Directory -Force (Join-Path $mbHome 'bin') | Out-Null
+      (@{ daemon = @{ port = $mbPort } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+      $copy = Join-Path $mbHome "bin\mcp-headers-codex-$mbPort.exe"
+      Copy-Item -LiteralPath $mb $copy
+      @('[mcp_servers.membaton]', "url = `"http://127.0.0.1:$mbPort/mcp`"", ('http_headers_helper = ' + (Toml $copy)),
+        'http_headers_helper_env_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "MEMBATON_TEST_HOME"]',
+        'default_tools_approval_mode = "approve"') -join "`n" | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgFile
+      $env:MEMBATON_TEST_HOME = $mbHome
+      try {
+        $runs += Run-Codex "cold$i" $hooks 'Harness test. Call the membaton memory_recall tool once with query cold and print its exact result or exact error, then reply DONE.'
+        $d = Get-CimInstance Win32_Process -Filter "Name = 'membaton.exe'" | Where-Object { $_.ExecutablePath -eq $mb -and $_.CommandLine -match 'daemon run' } | Select-Object -First 1
+        $lock = Get-Item -LiteralPath (Join-Path $mbHome 'daemon.lock') -ErrorAction SilentlyContinue
+        $ms = if ($d -and $lock) { [int]($lock.LastWriteTime - $d.CreationDate).TotalMilliseconds } else { $null }
+        $timing += [pscustomobject]@{ run = "cold$i"; daemonPid = $d.ProcessId; startToLockMs = $ms }
+      } finally {
+        if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
+        & $mb daemon stop | Out-Host
+        Remove-Item Env:MEMBATON_TEST_HOME
+      }
+    }
+    $timing | ConvertTo-Json | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'cold-timing.json')
+    $timing | Format-Table | Out-Host
   }
   if ($Set -eq 'd0') {
     # 0003 D0 (plan row D0): the draft Codex plugin (spikes/distribution/plugin/codex, test session-start line) installed from
