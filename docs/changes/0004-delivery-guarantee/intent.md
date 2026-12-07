@@ -1,6 +1,6 @@
 # 0004 Delivery guarantee: Intent
 
-- Status: revision 2, for audit cycle 1 pass 2. Under [U49](../../specs/decisions.md) its code follows audit PASS without a separate approval.
+- Status: revision 2; audit PASS (cycle 1 pass 2). Under [U49](../../specs/decisions.md) its code follows audit PASS without a separate approval.
 - Opened from [U48](../../specs/decisions.md) and U45; 0003 is paused at its release step until this change closes.
 
 ## Problem
