@@ -4,8 +4,9 @@
 # Usage: pwsh -File spikes/host-check/codex-check.ps1 [-CodexHome <dir>] [-Set m0b|m0c]
 # -Set m0c runs the plan M0c checks C1, C2, C4 and C5 instead of the M0b runs; -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1;
 # -Set c7 runs the helper as an absolute .exe with http_headers_helper_env_vars (needs rustc; writes and then deletes config.toml in the test home).
-# -Set c8 runs the real membaton debug build (cargo build) with hooks and the helper copy against a test daemon in the result folder;
-# it writes and then deletes config.toml in the test home. Run it from a shell whose job allows breakaway (not under jobrun).
+# -Set c8 runs the real membaton debug build (cargo build) with hooks and a test copy of plugin/codex (MCP relay) installed from a
+# local marketplace, against a test daemon; config.toml in the test home must be absent and ends so. Run it from a shell whose job
+# allows breakaway (not under jobrun).
 # -Set cold runs the 0003 D8 Codex cold start (U17): three runs of an optimized build with a new test home each, no daemon
 # before the first turn; also from a shell whose job allows breakaway.
 # -Set d0 [-Part all|cli|h5|h3|h1|h4|h6] runs the 0003 D0 host checks (see that block); -Part h6 is interactive (the Codex TUI).
@@ -55,7 +56,7 @@ function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Te
 $approve = 'mcp_servers.mbspike.default_tools_approval_mode="approve"'
 $bearer = 'mcp_servers.mbspike.bearer_token_env_var="MBSPIKE_TOKEN"'
 
-$cmBefore = if ($Set -ne 'd0') { ClaudeMemRows } else { 'not read (d0)' }
+$cmBefore = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
 $procs = @(); $runs = @()
 try {
   $port = FreePort
@@ -149,9 +150,13 @@ try {
     }
   }
   if ($Set -eq 'c8') {
-    # C8: the real membaton debug build with Codex hooks and the helper copy, in a MEMBATON_TEST_HOME under the result folder.
-    # c8-write saves a decision with a Hangul codeword; c8-read states it from the session-start injection; c8-proxy sets
-    # HTTP_PROXY without NO_PROXY: the notice and the injection still come, the copy exits non-zero, no MCP request reaches the proxy.
+    # C8: the real membaton debug build through a test copy of plugin/codex installed from a local marketplace in the test
+    # home: its MCP relay entry with the debug-only --home <test home> added to the relay line (0003 spec section 4). Codex
+    # gives MCP servers only fixed variables (LOCALAPPDATA among them), so the relay is the exe under a test LOCALAPPDATA with
+    # a space and Hangul (the real %LOCALAPPDATA%\membaton is never used). The hooks stay config hooks (-c hooks.*): plugin
+    # hooks give no context under --dangerously-bypass-hook-trust, so the copy has none. c8-write saves a decision with a
+    # Hangul codeword; c8-read states it from the session-start injection; c8-proxy sets HTTP_PROXY without NO_PROXY: no
+    # notice (U56), the injection still comes and the call works. config.toml in the test home must be absent; it ends so.
     $cfgFile = Join-Path $CodexHome 'config.toml'
     if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
     & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
@@ -159,10 +164,23 @@ try {
     $mb = Join-Path $repo 'target\debug\membaton.exe'
     $mbHome = Join-Path $out 'mbhome'
     $mbPort = FreePort
-    New-Item -ItemType Directory -Force (Join-Path $mbHome 'bin') | Out-Null
+    # unquoted in the relay line: a host may pass quotes inside cmd's /c argument as \"
+    if ($mbHome -match '\s') { throw "the test home path must have no space: $mbHome" }
+    New-Item -ItemType Directory -Force $mbHome | Out-Null
     (@{ daemon = @{ port = $mbPort } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
-    $copy = Join-Path $mbHome "bin\mcp-headers-codex-$mbPort.exe"
-    Copy-Item -LiteralPath $mb $copy
+    $la = Join-Path $out 'la space 한글'
+    New-Item -ItemType Directory -Force (Join-Path $la 'membaton\bin') | Out-Null
+    Copy-Item -LiteralPath $mb (Join-Path $la 'membaton\bin\membaton.exe')
+    $mkt = Join-Path $out 'market'
+    $plug = Join-Path $mkt 'plugins\membaton'
+    New-Item -ItemType Directory -Force (Join-Path $mkt '.agents\plugins') | Out-Null
+    Copy-Item -Recurse -LiteralPath (Join-Path $repo 'plugin\codex') $plug
+    Remove-Item -Recurse -LiteralPath (Join-Path $plug 'hooks')
+    $entry = Get-Content -Raw -LiteralPath (Join-Path $plug '.mcp.json') | ConvertFrom-Json -AsHashtable
+    $entry.mcpServers.membaton.args[3] += " --home $mbHome"
+    $entry | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $plug '.mcp.json')
+    @{ name = 'mbtest'; interface = @{ displayName = 'MemBaton test' }; plugins = @(@{ name = 'membaton'; source = @{ source = 'local'; path = './plugins/membaton' }; policy = @{ installation = 'AVAILABLE'; authentication = 'ON_INSTALL' }; category = 'Developer Tools' }) } |
+      ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mkt '.agents\plugins\marketplace.json')
     $work = Join-Path $out 'work'
     git -C $work init -q
     git -C $work -c user.name=membaton-test -c user.email=test@invalid commit -q --allow-empty -m c8
@@ -170,22 +188,30 @@ try {
     $code | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'c8-codeword.txt')
     function MbHook($ev, $name, $t) { "hooks.$ev=[{hooks=[{type=`"command`",command=$(Toml "$mb hook codex $name"),commandWindows=$(Toml "& '$mb' hook codex $name"),timeout=$t}]}]" }
     $hooks = @((MbHook 'SessionStart' 'session-start' 10), (MbHook 'UserPromptSubmit' 'prompt' 5), (MbHook 'Stop' 'stop' 5))
-    # MEMBATON_TEST_HOME joins the four proxy variables so the copy finds the test home (a debug-build-only variable).
-    @('[mcp_servers.membaton]', "url = `"http://127.0.0.1:$mbPort/mcp`"", ('http_headers_helper = ' + (Toml $copy)),
-      'http_headers_helper_env_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "MEMBATON_TEST_HOME"]',
-      'default_tools_approval_mode = "approve"') -join "`n" | Set-Content -Encoding utf8NoBOM -LiteralPath $cfgFile
     $env:MEMBATON_TEST_HOME = $mbHome
     try {
-      $runs += Run-Codex 'c8-write' $hooks "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE."
-      $runs += Run-Codex 'c8-read' $hooks 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
-      $pport = FreePort
-      $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
-      Start-Sleep 1
-      $env:HTTP_PROXY = "http://127.0.0.1:$pport"
-      $runs += Run-Codex 'c8-proxy' $hooks 'Harness test. 1) Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE. 2) Call the membaton memory_recall tool once with query codeword and print its exact result or exact error. Reply DONE.'
+      & codex plugin marketplace add $mkt 2>&1 | Out-File -Encoding utf8 (Join-Path $out 'c8-install.txt')
+      & codex plugin add membaton@mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
+      if ($LASTEXITCODE) { throw 'codex plugin add failed; see c8-install.txt' }
+      # Codex asks approval for each call of a plugin's MCP tools and codex exec cancels them (D5e): the setting setup names.
+      # A -c override of this key has no effect; the table in config.toml does.
+      Add-Content -Encoding utf8NoBOM -LiteralPath $cfgFile -Value ([Environment]::NewLine + '[plugins."membaton@mbtest".mcp_servers.membaton]' + [Environment]::NewLine + 'default_tools_approval_mode = "approve"')
+      $savedLa = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $la
+      try {
+        $runs += Run-Codex 'c8-write' $hooks "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE."
+        $runs += Run-Codex 'c8-read' $hooks 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
+        $pport = FreePort
+        $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
+        Start-Sleep 1
+        $env:HTTP_PROXY = "http://127.0.0.1:$pport"
+        $runs += Run-Codex 'c8-proxy' $hooks 'Harness test. 1) Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE. 2) Call the membaton memory_recall tool once with query codeword and print its exact result or exact error. Reply DONE.'
+      } finally { $env:LOCALAPPDATA = $savedLa }
     } finally {
       Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
+      & codex plugin remove membaton@mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
+      & codex plugin marketplace remove mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
       if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
+      Remove-Item -Recurse -Force -LiteralPath (Join-Path $CodexHome 'plugins\cache\mbtest') -ErrorAction SilentlyContinue
       & $mb daemon stop | Out-Host
       Remove-Item Env:MEMBATON_TEST_HOME
     }
@@ -489,7 +515,7 @@ try {
   foreach ($p in $procs) { taskkill /T /F /PID $p.Id 2>$null | Out-Null }
   # The heartbeat ends by itself after 60 seconds; it is not killed by pid, which could have been reused.
 }
-$cmAfter = if ($Set -ne 'd0') { ClaudeMemRows } else { 'not read (d0)' }
+$cmAfter = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
 @{ runs = $runs; helper_spawn_survived = $helperSpawnSurvived; claude_mem_before = $cmBefore; claude_mem_after = $cmAfter } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $out 'summary.json')
 Write-Host "claude-mem rows before: $cmBefore"
 Write-Host "claude-mem rows after:  $cmAfter"
