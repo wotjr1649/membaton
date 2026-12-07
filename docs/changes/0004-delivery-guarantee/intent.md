@@ -1,6 +1,6 @@
 # 0004 Delivery guarantee: Intent
 
-- Status: revision 1, for audit cycle 1. Under [U49](../../specs/decisions.md) its code follows audit PASS without a separate approval.
+- Status: revision 2, for audit cycle 1 pass 2. Under [U49](../../specs/decisions.md) its code follows audit PASS without a separate approval.
 - Opened from [U48](../../specs/decisions.md) and U45; 0003 is paused at its release step until this change closes.
 
 ## Problem
@@ -11,7 +11,7 @@ MemBaton prints its injection on a hook's standard output and never learns wheth
 
 1. Each injection MemBaton serves is checked against the host's own record of the session (Claude's transcript, Codex's rollout), never against the model's answer.
 2. An injection the record does not show is sent again once at the next prompt; if that is missing too, the user is told in the session and `membaton doctor` shows it. A session whose start injection never came gets it at its next prompt.
-3. Codex sessions run by the shared app-server daemon record no host process, so no rule waits for that process to end.
+3. Codex sessions run by the shared app-server daemon record no host process, and a long-idle open turn of such a session is closed, so no rule waits for that process to end.
 4. A repetition gate passes: on each host, 30 sessions each of startup, resume, clear and compact, every injection confirmed delivered from the host record, run in a logged-in herdr pane with test homes only.
 
 ## Affected users and systems
