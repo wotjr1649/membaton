@@ -186,6 +186,17 @@ def pane_screen(pane, lines=200):
     return res.get("text") or res.get("content") or json.dumps(res, ensure_ascii=False) if isinstance(res, dict) else str(res)
 
 
+def codex_notice_seen(pane):
+    """The notice on the Codex pane: in the history or the visible screen (Esc is never sent: it rewinds Codex's history)."""
+    if NOTICE in re.sub(r"\s+", " ", pane_screen(pane, 400)):
+        return True
+    r = herdr("pane", "read", pane, "--source", "visible")
+    res = r.get("result", r) if isinstance(r, dict) else r
+    if NOTICE in re.sub(r"\s+", " ", json.dumps(res, ensure_ascii=False) if isinstance(res, dict) else str(res)):
+        return True
+    return False
+
+
 def type_line(pane, text):
     herdr("pane", "send-text", pane, text)
     time.sleep(0.7)  # keep the Enter apart from the text so the TUI does not read both as one paste
@@ -373,7 +384,8 @@ class Gate:
             return str(e)
 
     def open_host(self, resume=None):
-        r = herdr("pane", "split", "--current", "--direction", "down", "--cwd", str(self.work), "--no-focus",
+        # most of the gate pane's rows go to the host, so its last turns (and Codex's notice) stay on the screen
+        r = herdr("pane", "split", "--current", "--direction", "down", "--ratio", "0.15", "--cwd", str(self.work), "--no-focus",
                   *sum((["--env", f"{k}={v}"] for k, v in self.env.items()), []))
         pane = r["result"]["pane"]["pane_id"]
         time.sleep(1.5)
@@ -501,8 +513,10 @@ class Gate:
                 self.settle(sid, t0)
                 rows = self.rows(sid, t0)
                 states.append([f"{r['kind']}{r['attempt']}:{r['state']}:{r['shown']}" for r in rows])
-                if self.host == "codex" and NOTICE in re.sub(r"\s+", " ", pane_screen(pane, 400)):
-                    notice_pane = True
+                (self.out / "panes").mkdir(exist_ok=True)
+                (self.out / "panes" / f"{tag}-p{n + 1}.txt").write_text(pane_screen(pane, 400), encoding="utf-8")  # evidence only
+                if self.host == "codex" and not notice_pane:
+                    notice_pane = codex_notice_seen(pane)
                 if rows and not any(r["state"] in ("pending", "missed") for r in rows) and all(r["shown"] for r in rows if r["state"] == "lost"):
                     break
             res.update(session_id=sid, prompts=n + 1, states=states, rows=rows)
