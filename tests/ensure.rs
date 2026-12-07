@@ -133,10 +133,11 @@ fn the_token_file_has_a_protected_dacl_with_one_entry_for_the_current_user() {
     let t = ensure::ensure_token(h.path()).unwrap();
     assert_eq!(std::fs::read_to_string(h.path().join("token")).unwrap(), t);
     let s = sddl(&h.path().join("token"));
-    let sid = membaton::port::user_sid().unwrap();
     assert!(s.starts_with("D:P("), "protected DACL: {s}");
     assert_eq!(s.matches('(').count(), 1, "one entry: {s}");
-    assert!(s.contains("(A;;FA;;;") && s.ends_with(&format!(";{sid})")), "full access for the current user: {s}");
+    assert!(s.contains("(A;;FA;;;"), "full access: {s}");
+    // the trustee is compared as a full SID string: SDDL abbreviates some accounts (LA for the built-in Administrator)
+    assert!(membaton::doctor::user_only(&h.path().join("token")).unwrap(), "the entry is the current user's: {s}");
     // the home folder's own DACL is inherited and not protected, so the protection is the file's own
     assert!(!sddl(h.path()).starts_with("D:P("));
 }
