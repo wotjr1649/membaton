@@ -1,7 +1,7 @@
 """Release steps of 0003 spec section 1, run by the user. Pushes nothing.
 
 python -I scripts/release.py --check
-    Validates the plugin files offline: both manifests name membaton at Cargo.toml's version, and both
+    Validates the plugin files offline and that the repository uses the SHA-1 object format (U50): both manifests name membaton at Cargo.toml's version, and both
     release.json files are equal and valid (the rules of src/release.rs, with Cargo.toml's version and the
     daemon API).
 python -I scripts/release.py X.Y.Z
@@ -72,10 +72,17 @@ def release_errors(data, version, api):
     return errors
 
 
+def object_format():
+    return subprocess.run(["git", "rev-parse", "--show-object-format"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+
+
 def check():
-    """Error lines for the plugin files; empty when they pass."""
+    """Error lines for the plugin files and the repository; empty when they pass."""
     version, api = cargo_version(), daemon_api()
     errors = []
+    fmt = object_format()
+    if fmt != "sha1":
+        errors.append(f"the repository's object format is {fmt or 'unknown'}; both hosts' catalogs take only a 40-character commit sha (U50)")
     for plugin, manifest in MANIFESTS.items():
         try:
             m = json.loads((ROOT / plugin / manifest).read_text(encoding="utf-8"))
@@ -152,6 +159,8 @@ def release(version):
     if changed != sorted(RELEASES) or run("git", "rev-parse", "HEAD~1").strip() != a:
         sys.exit(f"commit B is not A plus both release.json: {changed}")
     b = run("git", "rev-parse", "HEAD").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", b):
+        sys.exit(f"commit B {b} is not 40 lowercase hex; the catalogs cannot name it")
     print(f"Commit B {b} on A {a}; {folder} holds the checked files. Nothing was pushed. Your next steps:")
     print("  git push origin main")
     print(f"  gh api -X PATCH repos/{REPO}/releases/{draft['id']} -f tag_name=v{version} -f target_commitish={b} -F draft=false")
