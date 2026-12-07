@@ -786,8 +786,9 @@ fn the_headers_helper_line_prints_bearer_invalid_without_a_runnable_exe() {
     assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe missing");
     let bin = local.path().join("membaton").join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    // empty: a non-PE file would raise Windows' "unsupported 16-bit application" dialog
-    std::fs::write(bin.join("membaton.exe"), b"").unwrap();
+    // a real PE that fails at once: for an empty or non-PE file cmd falls back to ShellExecute, whose
+    // "this app can't run on your PC" dialog blocks an unattended run
+    std::fs::write(bin.join("membaton.exe"), fake_exe("0.0.0", "exit")).unwrap();
     assert_eq!(run(), r#"{"Authorization": "Bearer invalid"}"#, "exe cannot run");
 }
 

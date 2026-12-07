@@ -123,8 +123,9 @@ fn check_lines(host: &str, shell: &Path, args: &[&str], key: &str, wrap: &dyn Fn
             assert_eq!(o.stdout, INPUT.as_bytes(), "{what}, exe: bytes unchanged ({})", String::from_utf8_lossy(&o.stdout));
             assert_eq!(std::fs::read_to_string(bin.join("args.txt")).unwrap(), format!("hook {host} {arg}"), "{what}");
 
-            // empty: a non-PE file would raise Windows' "unsupported 16-bit application" dialog
-            std::fs::write(bin.join("membaton.exe"), b"").unwrap();
+            // a real PE that fails at once: an empty or non-PE file makes shells fall back to ShellExecute, whose
+            // "this app can't run on your PC" dialog blocks an unattended run
+            std::fs::copy(fake().with_file_name("fake_daemon.exe"), bin.join("membaton.exe")).unwrap();
             let o = run(shell, args, &line, &la, &root, INPUT.as_bytes());
             assert_eq!(o.status.code(), Some(0), "{what}, an exe that cannot start");
             std::fs::remove_dir_all(&bin).unwrap();
