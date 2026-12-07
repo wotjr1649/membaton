@@ -38,12 +38,14 @@ function Test-Pe64([string]$path) {
   return ($b[$o] -eq 0x50 -and $b[$o + 1] -eq 0x45 -and $b[$o + 2] -eq 0 -and $b[$o + 3] -eq 0 -and [BitConverter]::ToUInt16($b, $o + 4) -eq 0x8664)
 }
 
-# The time a marker holds (Unix ms); its file time while a racing session has not written it yet.
-function Marker-Time([string]$path) {
+# The time a marker holds (Unix ms); its file time while a racing session has not written it yet. A marker being written
+# reads as $now, and a file time after $now (this run's start) is $now: a racing session's fresh marker must read as
+# "within 24 hours", never as a future time, which counts as expired.
+function Marker-Time([string]$path, [long]$now) {
   $t = 0L
-  try { $text = [IO.File]::ReadAllText($path) } catch { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }  # being written
+  try { $text = [IO.File]::ReadAllText($path) } catch { return $now }  # being written
   if ([long]::TryParse($text.Trim(), [ref]$t)) { return $t }
-  return ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeMilliseconds()
+  return [Math]::Min($now, ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeMilliseconds())
 }
 
 # 'opened', 'wait' (within 24 hours of the last window, or another session took this one), 'limit' (3 opened) or 'failed'.
@@ -52,7 +54,7 @@ function Open-Window([string]$dir, [long]$now) {
     $m = Join-Path $dir "setup-window-$n"
     if (Test-Path -LiteralPath $m) { continue }
     if ($n -gt 1) {
-      $t = Marker-Time (Join-Path $dir "setup-window-$($n - 1)")
+      $t = Marker-Time (Join-Path $dir "setup-window-$($n - 1)") $now
       if ($t -le $now -and $now - $t -lt $day) { return 'wait' }  # a future time counts as expired
     }
     try { $f = [IO.File]::Open($m, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write) } catch { return 'wait' }
