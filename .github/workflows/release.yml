@@ -1,0 +1,92 @@
+# Builds a release draft of membaton.exe (0003 spec section 1). Started by the user on main; it pushes no
+# branch or tag: the user publishes the draft after scripts/release.py has committed B.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Tests
+        run: cargo test --locked --no-fail-fast
+      - name: Version check
+        run: |
+          $want = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages | Where-Object name -eq 'membaton' | ForEach-Object version
+          $got = (& target/release/membaton.exe --version).Trim()
+          if ($got -ne "membaton $want") { throw "--version printed '$got', expected 'membaton $want'" }
+          "version=$want" >> $env:GITHUB_OUTPUT
+        id: version
+      - name: Hash
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/membaton.exe dist/membaton.exe
+          $h = (Get-FileHash -Algorithm SHA256 dist/membaton.exe).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$PWD/dist/membaton.exe.sha256", "$h`n")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+  draft:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Hash recheck
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 dist/membaton.exe).Hash.ToLowerInvariant()
+          if ([IO.File]::ReadAllText("$PWD/dist/membaton.exe.sha256") -cne "$h`n") { throw 'membaton.exe.sha256 does not match membaton.exe' }
+      - name: One draft per version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          # drafts are listed too: this job's token may write contents
+          $tags = gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name'
+          if ($LASTEXITCODE -ne 0) { throw 'cannot list the releases' }
+          if ($tags -contains "v$env:VERSION") { throw "a release or draft v$env:VERSION exists; delete the draft or raise the version" }
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/membaton.exe
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $notes = "Built from commit $env:GITHUB_SHA (commit A). Publish it as tag v$env:VERSION on commit B, the commit scripts/release.py makes on A."
+          gh release create "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --draft --title "v$env:VERSION" --notes $notes dist/membaton.exe dist/membaton.exe.sha256

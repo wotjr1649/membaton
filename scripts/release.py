@@ -1,0 +1,154 @@
+"""Release steps of 0003 spec section 1, run by the user. Pushes nothing.
+
+python -I scripts/release.py --check
+    Validates the plugin files offline: both manifests name membaton at Cargo.toml's version, and both
+    release.json files are equal and valid (the rules of src/release.rs, with Cargo.toml's version and the
+    daemon API).
+python -I scripts/release.py X.Y.Z
+    On commit A (main, clean, the version set), after the release workflow made the draft v<X.Y.Z>: downloads
+    the draft's membaton.exe and membaton.exe.sha256 into a new empty folder (never runs them), checks the hash
+    and the build attestation (signer workflow, main and commit A), then commits B on A changing only both
+    release.json, and prints the user's next steps.
+"""
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO = "wotjr1649/membaton"
+WORKFLOW = f"{REPO}/.github/workflows/release.yml"
+SOURCE_REF = "refs/heads/main"
+MAX_BYTES = 4096
+MANIFESTS = {"plugin/claude": ".claude-plugin/plugin.json", "plugin/codex": ".codex-plugin/plugin.json"}
+RELEASES = [f"{p}/release.json" for p in MANIFESTS]
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+SHA = re.compile(r"[0-9a-f]{64}")
+
+
+def url(version):
+    return f"https://github.com/{REPO}/releases/download/v{version}/membaton.exe"
+
+
+def cargo_version():
+    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+
+
+def daemon_api():
+    m = re.search(r"^pub const API: u64 = ([0-9]+);", (ROOT / "src/daemon.rs").read_text(encoding="utf-8"), re.M)
+    if not m:
+        sys.exit("src/daemon.rs has no 'pub const API: u64'")
+    return int(m.group(1))
+
+
+def release_errors(data, version, api):
+    """The causes src/release.rs rejects, plus a version or api other than this source's."""
+    if len(data) > MAX_BYTES:
+        return ["over 4 KB"]
+    try:
+        v = json.loads(data)
+    except ValueError:
+        return ["not valid JSON"]
+    if not isinstance(v, dict):
+        return ["not a JSON object"]
+    errors = []
+    if not (isinstance(v.get("version"), str) and VERSION.fullmatch(v["version"])):
+        errors.append("invalid version")
+    elif v["version"] != version:
+        errors.append(f"version {v['version']} is not Cargo.toml's {version}")
+    if not (type(v.get("api")) is int and v["api"] >= 1):
+        errors.append("invalid api")
+    elif v["api"] != api:
+        errors.append(f"api {v['api']} is not the daemon's {api}")
+    if not (isinstance(v.get("sha256"), str) and SHA.fullmatch(v["sha256"])):
+        errors.append("invalid sha256")
+    if v.get("url") != url(v.get("version")):
+        errors.append("url not built from its version")
+    return errors
+
+
+def check():
+    """Error lines for the plugin files; empty when they pass."""
+    version, api = cargo_version(), daemon_api()
+    errors = []
+    for plugin, manifest in MANIFESTS.items():
+        try:
+            m = json.loads((ROOT / plugin / manifest).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            errors.append(f"{plugin}/{manifest}: {e}")
+            continue
+        if m.get("name") != "membaton" or m.get("version") != version:
+            errors.append(f"{plugin}/{manifest}: name {m.get('name')!r}, version {m.get('version')!r}; expected 'membaton', {version!r}")
+    data = [(ROOT / r).read_bytes() for r in RELEASES]
+    if data[0] != data[1]:
+        errors.append("the two release.json files differ")
+    for r, d in zip(RELEASES, data):
+        errors += [f"{r}: {e}" for e in release_errors(d, version, api)]
+    return errors
+
+
+def run(*args, cwd=ROOT):
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode != 0:
+        sys.exit(f"failed ({r.returncode}): {' '.join(args)}\n{r.stdout}{r.stderr}")
+    return r.stdout
+
+
+def release(version):
+    if not VERSION.fullmatch(version) or version != cargo_version():
+        sys.exit(f"{version} is not Cargo.toml's version {cargo_version()}; commit A sets it")
+    errors = check()
+    if errors:
+        sys.exit("\n".join(errors))
+    if run("git", "branch", "--show-current").strip() != "main":
+        sys.exit("run it on main, at commit A")
+    if run("git", "status", "--porcelain", "--untracked-files=no").strip():
+        sys.exit("tracked files have changes; commit B must change only both release.json")
+    a = run("git", "rev-parse", "HEAD").strip()
+
+    folder = Path(tempfile.mkdtemp(prefix="membaton-release-"))
+    run("gh", "release", "download", f"v{version}", "-R", REPO, "-p", "membaton.exe", "-p", "membaton.exe.sha256", "-D", str(folder))
+    exe, line = folder / "membaton.exe", (folder / "membaton.exe.sha256").read_bytes()
+    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+    if line != (digest + "\n").encode():
+        sys.exit("membaton.exe.sha256 is not the exe's SHA-256 as 64 lowercase hex and a newline")
+    run("gh", "attestation", "verify", str(exe), "-R", REPO, "--signer-workflow", WORKFLOW, "--source-ref", SOURCE_REF, "--source-digest", a)
+
+    data = (json.dumps({"version": version, "api": daemon_api(), "url": url(version), "sha256": digest}, indent=2) + "\n").encode()
+    if release_errors(data, version, daemon_api()):
+        sys.exit("the new release.json does not validate")
+    for r in RELEASES:
+        (ROOT / r).write_bytes(data)
+    run("git", "commit", "-q", "-m", f"Release v{version}: release.json", "--", *RELEASES)
+    changed = sorted(run("git", "diff", "--name-only", a, "HEAD").split())
+    if changed != sorted(RELEASES) or run("git", "rev-parse", "HEAD~1").strip() != a:
+        sys.exit(f"commit B is not A plus both release.json: {changed}")
+    b = run("git", "rev-parse", "HEAD").strip()
+    print(f"Commit B {b} on A {a}; {folder} holds the checked files. Nothing was pushed. Your next steps:")
+    print("  git push origin main")
+    print(f"  gh release edit v{version} -R {REPO} --tag v{version} --target {b} --draft=false")
+    for plugin, catalog in (("plugin/claude", ".claude-plugin/marketplace.json"), ("plugin/codex", ".agents/plugins/marketplace.json")):
+        src = {"source": "git-subdir", "url": f"https://github.com/{REPO}.git", "path": plugin, "ref": f"v{version}", "sha": b}
+        print(f"  wotjr1649/marketplace {catalog}, the membaton entry's source: {json.dumps(src)}")
+    print("  then push the marketplace repository")
+
+
+def main(argv):
+    if argv == ["--check"]:
+        errors = check()
+        print("\n".join(errors) if errors else "plugin files ok")
+        return 1 if errors else 0
+    if len(argv) == 1 and not argv[0].startswith("-"):
+        release(argv[0])
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
