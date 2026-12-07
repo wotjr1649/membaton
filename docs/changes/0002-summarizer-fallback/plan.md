@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Plan
 
-- Status: closed on 2026-12-06 after F6; revision 2 (U38) was approved at cfa5a22; F1 to F4 were built at 10ad632 and F7 at 7905f1b. Built [spec.md](spec.md) on `main`; local commits only, nothing is pushed.
+- Status: closed on 2026-12-06 after F6; revision 2 (U38) was approved at efcc932; F1 to F4 were built at ec80a28 and F7 at d3dac23. Built [spec.md](spec.md) on `main`; local commits only, nothing is pushed.
 
 ## Steps
 

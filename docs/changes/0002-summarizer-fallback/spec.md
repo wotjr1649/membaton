@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Specification
 
-- Status: closed on 2026-12-06; revision 2 (U38) was approved at cfa5a22. Its sections now live in the specs it relies on, which describe the built behaviour; this file stays as the change's record.
+- Status: closed on 2026-12-06; revision 2 (U38) was approved at efcc932. Its sections now live in the specs it relies on, which describe the built behaviour; this file stays as the change's record.
 - Relies on [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [settings.md](../../specs/settings.md), [storage.md](../../specs/storage.md), [cli.md](../../specs/cli.md) and decisions U27, U30 and U32 to U38. This file states only what changes; each section names the text it replaces at closing, and everything not named stays as it is.
 
 ## 1. Settings

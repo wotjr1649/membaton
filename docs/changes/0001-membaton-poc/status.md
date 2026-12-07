@@ -8,5 +8,5 @@
   - 0003 host integration: setup, autostart, doctor, uninstall, `retention apply`, the real breakaway start, Codex cold-start timing, three manual handoffs.
   - 0004 lifetime and evaluation: forget and purge, redaction and Korean search evaluation.
   - 0005 real-use measurement.
-- History: intent, plan, evidence and audit history are in Git at commit 983e70e (`git show 983e70e:docs/changes/0001-membaton-poc/<file>`).
+- History: intent, plan, evidence and audit history are in Git at commit d6c6610 (`git show d6c6610:docs/changes/0001-membaton-poc/<file>`).
 - Next action: the user decides when to open 0002.

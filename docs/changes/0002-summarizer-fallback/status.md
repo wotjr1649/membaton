@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Status
 
-- State: closed on 2026-12-06 (F6). Revision 2 (U38) was approved at cfa5a22 after audit cycle 2 PASS; F1 to F4 were built at 10ad632, F7 at 7905f1b (`cargo test` passes, clippy clean).
+- State: closed on 2026-12-06 (F6). Revision 2 (U38) was approved at efcc932 after audit cycle 2 PASS; F1 to F4 were built at ec80a28, F7 at d3dac23 (`cargo test` passes, clippy clean).
 - Delivered: the ordered `summarizer.backends` list with per-backend model, effort, stops and pauses; fallback within a run on a setup error or usage limit, none on a transient failure; vendor consent (`summarizer.cross_vendor`) and the vendor notice; the list error; `summarizer test` over the list or `--backend`; `summarizer detect`; the token-only claude backend with `.credentials.json` removed from MemBaton's Claude folder (U38).
 - F0 (S1e-1b): a refresh replaced the `.credentials.json` link and left the user's file unchanged, which led to U38. The codex `auth.json` link stays.
 - F5 attempt 3 PASS (2026-12-06, the user, normal pwsh): one run fell back from claude (setup_error, made-up token) to codex (written); the next session start showed the claude stop and OpenAI vendor notices; the codex link stayed a link; no secret found; `summarizer detect` output as specified.

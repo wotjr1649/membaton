@@ -1,6 +1,6 @@
 # 0002 Summarizer fallback: Intent
 
-- Status: closed on 2026-12-06 (plan step F6); revision 2 (U38) was approved at cfa5a22. Its contracts are in [docs/specs/](../../specs/) and its decisions U37 and U38 in [decisions.md](../../specs/decisions.md).
+- Status: closed on 2026-12-06 (plan step F6); revision 2 (U38) was approved at efcc932. Its contracts are in [docs/specs/](../../specs/) and its decisions U37 and U38 in [decisions.md](../../specs/decisions.md).
 - Opened by the user on 2026-12-06 ([U37](#decisions)); successor of [0001](../0001-membaton-poc/status.md), which handed this outcome on as its former revision 18 and plan step M3s-d.
 
 ## Problem
