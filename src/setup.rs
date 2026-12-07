@@ -192,23 +192,25 @@ fn same_dir(entry: &str, dir: &str, expand: &dyn Fn(&str) -> String) -> bool {
     !entry.trim().is_empty() && norm(&expand(entry)) == norm(dir)
 }
 
-/// The user `Path` with the install folder appended, or `None` when an entry equals it (case-insensitive,
+/// The user `Path` with the install folder added, or `None` when an entry equals it (case-insensitive,
 /// expanded). `entry` is the unexpanded form for `REG_EXPAND_SZ` (also when the value is created), `dir` the
-/// expanded folder for `REG_SZ`.
+/// expanded folder for `REG_SZ`. It goes after a `;` and before any trailing `;`, so `path_without` gives back
+/// every other byte.
 pub fn path_with(current: Option<(&str, RegKind)>, entry: &str, dir: &str, expand: &dyn Fn(&str) -> String) -> Option<(String, RegKind)> {
-    let (value, kind) = current.unwrap_or(("", RegKind::ExpandSz));
+    let Some((value, kind)) = current else { return Some((entry.to_string(), RegKind::ExpandSz)) };
     if value.split(';').any(|e| same_dir(e, dir, expand)) {
         return None;
     }
     let add = if kind == RegKind::ExpandSz { entry } else { dir };
     let base = value.trim_end_matches(';');
-    Some((if base.is_empty() { add.to_string() } else { format!("{base};{add}") }, kind))
+    Some((format!("{base};{add}{}", &value[base.len()..]), kind))
 }
 
-/// The user `Path` without setup's entry (`None` when it holds none); other entries stay as they are.
-pub fn path_without(current: &str, dir: &str, expand: &dyn Fn(&str) -> String) -> Option<String> {
+/// The user `Path` without setup's entry: `None` when it holds none, `Some(None)` when it held only that entry
+/// (setup created the value: delete it); other entries and separators stay as they are.
+pub fn path_without(current: &str, dir: &str, expand: &dyn Fn(&str) -> String) -> Option<Option<String>> {
     let kept: Vec<&str> = current.split(';').filter(|e| !same_dir(e, dir, expand)).collect();
-    (kept.len() != current.split(';').count()).then(|| kept.join(";"))
+    (kept.len() != current.split(';').count()).then(|| (!kept.is_empty()).then(|| kept.join(";")))
 }
 
 /// The HKCU Run value text.
@@ -906,6 +908,10 @@ fn summary(o: &mut Out, c: &Ctx, present: &[Host]) {
     }
     o.say("Next steps:");
     o.say("- Open a new terminal: terminals and hosts started before this do not see the Path change.");
+    if live(c).is_file() && !matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Running { .. })) {
+        let logon = !c.home.test && reg_read(RUN_KEY, RUN_VALUE).ok().flatten().is_some();
+        o.say(&format!("- MemBaton's daemon is not running yet: it starts with your next Claude Code or Codex session{}.", if logon { ", or when you next sign in to Windows" } else { "" }));
+    }
     if present.contains(&Host::Claude) {
         o.say("- Claude Code: to use MemBaton's tools without a prompt, add \"mcp__plugin_membaton_membaton__*\" to permissions.allow in your Claude Code settings.");
     }
@@ -1540,7 +1546,12 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     if let Some(d) = &dir {
         match &path_now {
             Some((v, k)) => {
-                ok &= uninstall_change(c, ui, "remove MemBaton's folder from your user Path", &format!("remove {} from your user Path in Settings, Environment Variables", d.display()), &|| reg_write(ENV_KEY, "Path", v, *k).map(|()| broadcast_env()));
+                let by_hand = format!("remove {} from your user Path in Settings, Environment Variables", d.display());
+                let act = || match v {
+                    Some(v) => reg_write(ENV_KEY, "Path", v, *k),
+                    None => reg_delete(ENV_KEY, "Path"),
+                };
+                ok &= uninstall_change(c, ui, "remove MemBaton's folder from your user Path", &by_hand, &|| act().map(|()| broadcast_env()));
             }
             None if c.home.test => ui.say(&format!("Test home: would remove {} from your user Path.", d.display())),
             None => {}

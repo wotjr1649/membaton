@@ -303,6 +303,8 @@ fn without_a_console_optional_steps_are_skipped_unless_yes_and_the_no_flags_decl
     assert!(ui.has("`codex plugin add membaton@<m>`") && ui.has("[skip] Path: not accepted") && ui.has("[skip] autostart: not accepted"), "{}", ui.text());
     assert!(!ui.has("[mcp_servers.membaton]"), "no Codex entry is printed, and no table exists to delete");
     assert!(setup::record_path(&lab.h.home()).is_file(), "the record whatever the consents");
+    // the installed exe kept and no daemon running: the summary says when it starts
+    assert!(ui.has("- MemBaton's daemon is not running yet: it starts with your next Claude Code or Codex session."), "{}", ui.text());
     // --yes without a console: the plan is consented; --no-path and --no-autostart decline those two
     for console in [false, true] {
         let lab = Lab::new();
@@ -513,7 +515,7 @@ fn setup_installs_the_exe_when_none_is_installed_and_its_daemon_runs() {
     // no host present: no host-specific next step, the Codex entry and the summarizer line stay
     assert!(!ui.has("mcp__plugin_membaton_membaton__*") && !ui.has("open /hooks"), "{}", ui.text());
     assert!(ui.has("- Next: choose a summarizer.") && !ui.has("config.toml"), "{}", ui.text());
-    assert!(!ui.has("Checking "), "no host to check: {}", ui.text());
+    assert!(!ui.has("Checking ") && !ui.has("daemon is not running yet"), "no host to check, the daemon runs: {}", ui.text());
     assert!(!lab.bin().exists(), "no helper copy");
 }
 
@@ -856,10 +858,7 @@ fn setup_and_update_write_the_home_files_and_env_only_when_absent() {
     }
     s.summarizer.models = Default::default();
     assert_eq!(s, membaton::settings::Settings::default());
-    // shortcut: the spec's nulls are wrong values to settings.json (prune stops); reported in D5f's status
-    let mut errs: Vec<&str> = loaded.errors.iter().map(|e| e.split(':').next().unwrap()).collect();
-    errs.sort();
-    assert_eq!(errs, ["daemon.port", "git.path", "summarizer.claude_path", "summarizer.codex_path"]);
+    assert!(loaded.errors.is_empty() && loaded.warnings.is_empty() && loaded.prune_allowed(), "{:?} {:?}", loaded.errors, loaded.warnings);
     // .env: comment lines only, user-only (doctor's strict check), no temporary file left
     let env = std::fs::read_to_string(home.join(".env")).unwrap();
     assert!(env.lines().all(|l| l.starts_with('#')) && env.contains("# ANTHROPIC_API_KEY=") && env.contains("# CLAUDE_CODE_OAUTH_TOKEN="), "{env}");
@@ -1067,14 +1066,23 @@ fn the_path_entry_is_added_once_with_the_value_type_kept_and_only_it_removed() {
     let expand = |s: &str| s.replace("%LOCALAPPDATA%", r"C:\Users\a\AppData\Local");
     let add = |cur: Option<(&str, RegKind)>| setup::path_with(cur, setup::PATH_ENTRY, dir, &expand);
     assert_eq!(add(None), Some((setup::PATH_ENTRY.to_string(), RegKind::ExpandSz)), "created as REG_EXPAND_SZ");
-    assert_eq!(add(Some((r"C:\x;", RegKind::ExpandSz))), Some((format!(r"C:\x;{}", setup::PATH_ENTRY), RegKind::ExpandSz)));
+    assert_eq!(add(Some((r"C:\x;", RegKind::ExpandSz))), Some((format!(r"C:\x;{};", setup::PATH_ENTRY), RegKind::ExpandSz)), "before the trailing ;");
     assert_eq!(add(Some((r"C:\x", RegKind::Sz))), Some((format!(r"C:\x;{dir}"), RegKind::Sz)), "expanded in REG_SZ");
     assert_eq!(add(Some((r"C:\x;%LOCALAPPDATA%\MemBaton\bin\", RegKind::ExpandSz))), None, "no duplicate (case, expansion, trailing slash)");
     assert_eq!(add(Some((&format!(r"C:\x;{}", dir.to_uppercase()), RegKind::Sz))), None);
     let cur = format!(r"C:\x;%LOCALAPPDATA%\membaton\bin;C:\y;{dir}\");
-    assert_eq!(setup::path_without(&cur, dir, &expand).as_deref(), Some(r"C:\x;C:\y"));
+    assert_eq!(setup::path_without(&cur, dir, &expand), Some(Some(r"C:\x;C:\y".to_string())));
     assert_eq!(setup::path_without(r"C:\x;C:\membaton-other", dir, &expand), None, "only setup's entry");
     assert_eq!(setup::expand("%NO_SUCH_VAR_HERE%\\a"), "%NO_SUCH_VAR_HERE%\\a");
+    // setup then uninstall gives back the value byte for byte, its type kept; a value setup created is deleted
+    for kind in [RegKind::ExpandSz, RegKind::Sz] {
+        for before in [r"C:\x;", r"C:\x", "", ";", r"C:\x;;", r";C:\x"] {
+            let (after, k) = add(Some((before, kind))).unwrap();
+            assert_eq!((setup::path_without(&after, dir, &expand), k), (Some(Some(before.to_string())), kind), "{before:?} -> {after:?}");
+        }
+    }
+    let (after, _) = add(None).unwrap();
+    assert_eq!(setup::path_without(&after, dir, &expand), Some(None), "missing before: deleted");
 }
 
 #[test]

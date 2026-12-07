@@ -111,6 +111,17 @@ fn a_corrupt_file_stops_prune_and_keys_fall_back_to_defaults() {
 }
 
 #[test]
+fn a_null_value_is_the_key_s_default_without_an_error() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"daemon": {"port": null}, "git": {"path": null}, "summarizer": {"codex_path": null, "claude_path": null}, "retention": {"checkpoint": "5d"}}"#);
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?} {:?}", l.errors, l.warnings);
+    let def = Settings::default();
+    assert_eq!((l.settings.daemon_port, &l.settings.git_path, &l.settings.summarizer.codex_path, &l.settings.summarizer.claude_path), (def.daemon_port, &def.git_path, &def.summarizer.codex_path, &def.summarizer.claude_path));
+    assert_eq!(l.settings.retention_checkpoint, days(5), "other keys still load");
+}
+
+#[test]
 fn unknown_keys_warn_without_stopping_prune() {
     let d = TempDir::new("set");
     put(&d, br#"{"retention": {"chekpoint": "5d"}}"#);

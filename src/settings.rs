@@ -346,6 +346,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                         continue;
                     }
                     match spec(&key) {
+                        Some(_) if v.is_null() => {} // a null value is the key's default (settings.md)
                         Some((kind, _)) => match check(kind, &v) {
                             Ok(()) => l.settings.apply(&key, &v),
                             // the list does not behave as its default: the list error holds (reported below)
