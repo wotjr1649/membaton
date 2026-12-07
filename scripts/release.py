@@ -99,6 +99,27 @@ def run(*args, cwd=ROOT):
     return r.stdout
 
 
+def find_draft(version):
+    """The one draft release named v<version>, found through the API (drafts are listed only to writers;
+    gh's lookup by tag does not reach a draft, which has no tag yet)."""
+    pages = json.loads(run("gh", "api", f"repos/{REPO}/releases", "--paginate", "--slurp"))
+    drafts = [r for page in pages for r in page if r.get("draft") and r.get("tag_name") == f"v{version}"]
+    if len(drafts) != 1:
+        sys.exit(f"expected one draft release v{version}, found {len(drafts)}; run the release workflow on commit A")
+    return drafts[0]
+
+
+def download(draft, name, path):
+    """One asset of the draft by its id, written as the bytes the API returns (never run)."""
+    ids = [a["id"] for a in draft.get("assets", []) if a.get("name") == name]
+    if len(ids) != 1:
+        sys.exit(f"the draft has {len(ids)} assets named {name}")
+    with open(path, "wb") as f:
+        r = subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{ids[0]}", "-H", "Accept: application/octet-stream"], cwd=ROOT, stdout=f, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        sys.exit(f"cannot download {name}: {r.stderr.decode(errors='replace')}")
+
+
 def release(version):
     if not VERSION.fullmatch(version) or version != cargo_version():
         sys.exit(f"{version} is not Cargo.toml's version {cargo_version()}; commit A sets it")
@@ -111,8 +132,10 @@ def release(version):
         sys.exit("tracked files have changes; commit B must change only both release.json")
     a = run("git", "rev-parse", "HEAD").strip()
 
+    draft = find_draft(version)
     folder = Path(tempfile.mkdtemp(prefix="membaton-release-"))
-    run("gh", "release", "download", f"v{version}", "-R", REPO, "-p", "membaton.exe", "-p", "membaton.exe.sha256", "-D", str(folder))
+    for name in ("membaton.exe", "membaton.exe.sha256"):
+        download(draft, name, folder / name)
     exe, line = folder / "membaton.exe", (folder / "membaton.exe.sha256").read_bytes()
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     if line != (digest + "\n").encode():
@@ -131,7 +154,7 @@ def release(version):
     b = run("git", "rev-parse", "HEAD").strip()
     print(f"Commit B {b} on A {a}; {folder} holds the checked files. Nothing was pushed. Your next steps:")
     print("  git push origin main")
-    print(f"  gh release edit v{version} -R {REPO} --tag v{version} --target {b} --draft=false")
+    print(f"  gh api -X PATCH repos/{REPO}/releases/{draft['id']} -f tag_name=v{version} -f target_commitish={b} -F draft=false")
     for plugin, catalog in (("plugin/claude", ".claude-plugin/marketplace.json"), ("plugin/codex", ".agents/plugins/marketplace.json")):
         src = {"source": "git-subdir", "url": f"https://github.com/{REPO}.git", "path": plugin, "ref": f"v{version}", "sha": b}
         print(f"  wotjr1649/marketplace {catalog}, the membaton entry's source: {json.dumps(src)}")
