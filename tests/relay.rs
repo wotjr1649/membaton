@@ -217,6 +217,8 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
             Post::Sse => reply(&mut w, 200, "text/event-stream", &format!("event: message\ndata: {answer}\n\n")),
             Post::CloseAfter => {
                 reply(&mut w, 200, "application/json", &answer);
+                let _ = w.shutdown(std::net::Shutdown::Both);
+                seen.lock().unwrap().push((n, "CLOSED".into()));
                 return;
             }
             Post::Drop => return,
@@ -474,7 +476,13 @@ fn a_connection_the_daemon_closed_is_replaced_by_a_new_proven_one() {
     for id in 1..=2 {
         let a = r.ask(&req(id, "tools/call", json!({"name": "memory_status"})));
         assert!(a.get("result").is_some(), "{a}");
-        std::thread::sleep(Duration::from_millis(200));
+        // the next request after the daemon's close, however late a loaded test machine runs it
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while fake.requests().iter().filter(|(_, q)| q == "CLOSED").count() < id as usize {
+            assert!(std::time::Instant::now() < until, "the fake did not close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
     let q = fake.requests();
     assert_eq!(q.iter().filter(|(_, r)| r.starts_with("GET /health")).count(), 2, "{q:?}");
