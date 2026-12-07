@@ -145,6 +145,8 @@ pub struct Ctx {
     pub purge: bool,
     /// Tests only: this file instead of `update`'s curl download.
     pub download: Option<PathBuf>,
+    /// The limit of each host and `gh` command (spec 5: 5 minutes).
+    pub command_timeout: Duration,
 }
 
 // ---- pure parts ----
@@ -340,10 +342,37 @@ struct Run {
     err: String,
 }
 
-fn run(exe: &Path, args: &[String]) -> Run {
-    match Command::new(exe).args(args).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output() {
-        Ok(o) => Run { ok: o.status.success(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).trim().to_string() },
-        Err(e) => Run { ok: false, out: String::new(), err: e.to_string() },
+/// A host or `gh` command, stopped after `limit` (spec 5: 5 minutes), which counts as a failure.
+fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
+    use std::io::Read;
+    let spawned = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return Run { ok: false, out: String::new(), err: e.to_string() },
+    };
+    // both pipes read meanwhile: a full pipe would stall the command
+    fn drain(p: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut b);
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    }
+    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let until = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Run { ok: st.success(), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default().trim().to_string() },
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // not joined: a process the command started may still hold the pipes
+                return Run { ok: false, out: String::new(), err: format!("it did not end within {} s and was stopped", limit.as_secs()) };
+            }
+        }
     }
 }
 
@@ -358,19 +387,20 @@ struct HostCtx<'a> {
     host: Host,
     exe: PathBuf,
     codex_home: &'a Path,
+    limit: Duration,
 }
 
 impl HostCtx<'_> {
     /// Runs a host command, announced first (spec 5).
     fn run(&self, ui: &mut dyn Ui, args: &[String]) -> Run {
         ui.say(&format!("Running `{}` (this can take a minute)", shown(self.host, args)));
-        run(&self.exe, args)
+        run(&self.exe, args, self.limit)
     }
 
     /// A host command's JSON; `loud` announces it first (the read-only ones are announced together, spec 5).
     fn json(&self, ui: &mut dyn Ui, loud: bool, args: &[&str]) -> Result<Value, String> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let r = if loud { self.run(ui, &args) } else { run(&self.exe, &args) };
+        let r = if loud { self.run(ui, &args) } else { run(&self.exe, &args, self.limit) };
         if !r.ok {
             return Err(format!("`{}` failed: {}", shown(self.host, &args), r.err));
         }
@@ -615,7 +645,7 @@ fn exe_state(c: &Ctx) -> ExeState {
 
 enum PathPlan {
     Done,
-    Add(String, RegKind),
+    Add,
     Unreadable(String),
 }
 
@@ -629,7 +659,7 @@ fn read_path(c: &Ctx, dir: &str, entry: &str) -> PathPlan {
         }
     };
     match path_with(current.as_ref().map(|(v, k)| (v.as_str(), *k)), entry, dir, &expand) {
-        Some((v, k)) => PathPlan::Add(v, k),
+        Some(_) => PathPlan::Add,
         None => PathPlan::Done,
     }
 }
@@ -645,7 +675,7 @@ enum HostPlan {
 /// A host's plugin state from its read-only commands (`--version`, `plugin list`, `plugin marketplace list`).
 fn read_host<'a>(c: &'a Ctx, ui: &mut dyn Ui, host: Host) -> (Option<HostCtx<'a>>, HostPlan) {
     let Some(exe) = find_host(host, c.path_var.as_deref()) else { return (None, HostPlan::Missing) };
-    let h = HostCtx { host, exe, codex_home: &c.codex_home };
+    let h = HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout };
     let plan = match h.json(ui, false, &["plugin", "list", "--json"]) {
         Err(e) => HostPlan::Unreadable(e),
         Ok(v) if plugin_listed(&v) => HostPlan::Installed,
@@ -784,8 +814,8 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     o.say(&match &path {
         PathPlan::Done => format!("  3. Path: done, {dir} is on your user Path"),
         PathPlan::Unreadable(e) => format!("  3. Path: {e}; it will not be changed"),
-        PathPlan::Add(..) if c.no_path => "  3. Path: declined (--no-path)".to_string(),
-        PathPlan::Add(..) => {
+        PathPlan::Add if c.no_path => "  3. Path: declined (--no-path)".to_string(),
+        PathPlan::Add => {
             optional.push(("path", "Add MemBaton's folder to your user Path, so `membaton` runs in new terminals?".to_string()));
             format!("  3. Path: optional: add {entry} to your user Path{test}")
         }
@@ -835,12 +865,17 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
             mark(&mut o, "fail", "Path", format!("{e}; your Path was not changed. Next: add {dir} to your user Path in Settings, Environment Variables"));
             ok = false;
         }
-        PathPlan::Add(value, kind) => {
+        PathPlan::Add => {
             let accepted = !c.no_path && yes("path");
             let by_hand = format!("add {dir} to your user Path in Settings, Environment Variables");
             // this console lacks the new Path: `on_path` stays false, so the summary names the full path
             let ch = Change { name: "Path", what: &format!("add {entry} to your user Path"), by_hand: &by_hand, ok: &format!("added {dir}") };
-            ok &= reg_step(c, &mut o, &ch, accepted, &|| reg_write(ENV_KEY, "Path", value, *kind).map(|()| broadcast_env()));
+            // read again: a change made while the question waited is kept
+            let act = || match path_with(reg_read(ENV_KEY, "Path")?.as_ref().map(|(v, k)| (v.as_str(), *k)), &entry, &dir, &expand) {
+                Some((v, k)) => reg_write(ENV_KEY, "Path", &v, k).map(|()| broadcast_env()),
+                None => Ok(()),
+            };
+            ok &= reg_step(c, &mut o, &ch, accepted, &act);
         }
     }
     for (host, (h, plan)) in &hosts {
@@ -1085,12 +1120,12 @@ const REPO: &str = "wotjr1649/membaton";
 /// `gh attestation verify` as the installer runs it, when `gh auth status` succeeds; else said skipped.
 fn attest(c: &Ctx, ui: &mut dyn Ui, file: &Path) -> Result<(), String> {
     let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(gh, &s(&["auth", "status"])).ok) else {
+    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(gh, &s(&["auth", "status"]), c.command_timeout).ok) else {
         ui.say("The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.");
         return Ok(());
     };
     let workflow = format!("{REPO}/.github/workflows/release.yml");
-    let r = run(&gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]));
+    let r = run(&gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]), c.command_timeout);
     if !r.ok {
         return Err(format!("gh attestation verify failed: {}", r.err));
     }
@@ -1173,14 +1208,14 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let dir = upgrade::install_dir(&c.home).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let entry = if c.home.test { dir.clone() } else { PATH_ENTRY.to_string() };
     let mut o = Out { ui, home: &c.home, on_path: matches!(read_path(c, &dir, &entry), PathPlan::Done), marks: Vec::new() };
-    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home })).collect();
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout })).collect();
     if !found.is_empty() {
         let cmds: Vec<String> = found.iter().flat_map(|h| [format!("`{} plugin list --json`", h.host.cmd()), format!("`{} plugin marketplace list --json`", h.host.cmd())]).collect();
         o.say(&format!("Checking {} (read only: {}); this can take a minute.", found.iter().map(|h| h.host.label()).collect::<Vec<_>>().join(" and "), cmds.join(", ")));
     }
     let mut hosts: Vec<(Host, Option<HostCtx>, UpdatePlan)> = Vec::new();
     for host in [Host::Claude, Host::Codex] {
-        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home });
+        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home, limit: c.command_timeout });
         let plan = match &h {
             None => UpdatePlan::Missing,
             Some(h) => match h.json(&mut o, false, &["plugin", "list", "--json"]) {
@@ -1191,11 +1226,11 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         };
         hosts.push((host, h, plan));
     }
-    let var = match port_var_present(c) {
-        Ok(v) => v,
+    let (var, var_failed) = match port_var_present(c) {
+        Ok(v) => (v, false),
         Err(e) => {
             mark(&mut o, "fail", PORT_VAR, e);
-            false
+            (false, true)
         }
     };
     let live = live(c);
@@ -1235,7 +1270,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let yes = |id: &str| optional.iter().zip(&answers).any(|((i, _), a)| *i == id && *a);
 
     upgrade::reset_guard(&c.home);
-    let mut ok = true;
+    let mut ok = !var_failed;
     let mut updated: Vec<Host> = Vec::new();
     for (host, h, plan) in &hosts {
         let name = format!("{} plugin", host.label());
@@ -1344,20 +1379,21 @@ pub fn autostart(c: &Ctx, enable: bool) -> Result<String, String> {
 
 /// A detached `cmd.exe` deletes `path` once process `pid` has ended (up to about 10 minutes). A path with `%`, `!`
 /// or `"` is refused, so the caller names it instead.
-pub fn delete_after_exit(pid: u32, path: &Path) -> Result<(), String> {
+/// `with_parent`: also the folder's parent if empty (`%LOCALAPPDATA%\membaton`; never a test home, which is the parent there).
+pub fn delete_after_exit(pid: u32, path: &Path, with_parent: bool) -> Result<(), String> {
     let p = path.to_string_lossy();
     if p.contains(['%', '!', '"']) {
         return Err(format!("delete {p} yourself once this MemBaton has ended"));
     }
     // the folder goes too when that leaves it empty (rmdir is never recursive without /s)
     let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let parent = path.parent().and_then(Path::parent).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    let parent = path.parent().and_then(Path::parent).filter(|_| with_parent).map(|d| format!(" & rmdir \"{}\" 2>nul", d.display())).unwrap_or_default();
     let root = ensure::windows_dir()?;
     // System32 paths: a PATH with Git's tools would otherwise find a Unix `find`
     let sys = |exe: &str| format!("\"{}\"", Path::new(&root).join("System32").join(exe).display());
     let (tasklist, find, ping) = (sys("tasklist.exe"), sys("find.exe"), sys("PING.EXE"));
     let script = format!(
-        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & rmdir \"{dir}\" 2>nul & rmdir \"{parent}\" 2>nul & exit))"
+        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & rmdir \"{dir}\" 2>nul{parent} & exit))"
     );
     let start = |flags: u32| {
         Command::new(root.join(r"System32\cmd.exe"))
@@ -1455,10 +1491,11 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let running_installed = upgrade::same_file(&c.exe, &live);
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
     // the state, read only
-    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home })).collect();
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout })).collect();
     let mut hosts: Vec<(HostCtx, Option<String>)> = Vec::new();
     for h in found {
-        let listed = h.json(ui, false, &["plugin", "list", "--json"]).is_ok_and(|v| plugin_listed(&v));
+        // an unreadable list counts as listed: its uninstall is planned, and a failure is [fail]
+        let listed = h.json(ui, false, &["plugin", "list", "--json"]).map_or(true, |v| plugin_listed(&v));
         let m = h.marketplace(ui, false);
         if listed {
             hosts.push((h, m));
@@ -1480,7 +1517,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         _ => None,
     };
     let var = c.home.test || reg_read(ENV_KEY, PORT_VAR).is_ok_and(|v| v.is_some());
-    let daemon_runs = matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Running { .. }));
+    let daemon_runs = !matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Free));
     ui.say("Plan:");
     ui.say(&format!("  {CLOSE_SESSIONS}"));
     if live.is_file() {
@@ -1503,7 +1540,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
     if let Some(d) = &dir {
         let parent = d.parent().map(|p| p.display().to_string()).unwrap_or_default();
-        ui.say(&format!("  - Delete MemBaton's files in {} (membaton.exe, old copies, downloads, markers), then that folder and {parent} if empty", d.display()));
+        ui.say(&format!("  - Delete MemBaton's files in {} (membaton.exe, old copies, downloads, markers), then that folder{} if empty", d.display(), if c.home.test { String::new() } else { format!(" and {parent}") }));
     }
     ui.say(&if c.purge {
         format!("  - {}: its own question at the end; on yes it is deleted for good", c.home.dir.display())
@@ -1534,22 +1571,31 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             }
         }
     }
-    let mut stopped = true;
-    if let Ok(LockState::Running { port, .. }) = daemon::read_lock(&c.home.dir) {
-        stopped = auth::read_token(&c.home.dir).ok().is_some_and(|t| upgrade::shutdown(port, &t)) && upgrade::wait_free(&c.home, Duration::from_secs(10));
+    let stopped = match daemon::read_lock(&c.home.dir) {
+        Ok(LockState::Free) => true,
+        Ok(LockState::Running { port, .. }) => auth::read_token(&c.home.dir).ok().is_some_and(|t| upgrade::shutdown(port, &t)) && upgrade::wait_free(&c.home, Duration::from_secs(10)),
+        // still starting, or unreadable: not stopped
+        _ => false,
+    };
+    if !stopped || daemon_runs {
         ui.say(if stopped { "Stopped the daemon." } else { "The daemon did not stop; stop it with `membaton daemon stop` or end membaton.exe." });
-        ok &= stopped;
     }
+    ok &= stopped;
     if run_set {
         ok &= uninstall_change(c, ui, &format!("delete HKCU Run {RUN_VALUE}"), &format!("reg delete HKCU\\{RUN_KEY} /v {RUN_VALUE} /f"), &|| reg_delete(RUN_KEY, RUN_VALUE));
     }
     if let Some(d) = &dir {
         match &path_now {
-            Some((v, k)) => {
+            Some(_) => {
                 let by_hand = format!("remove {} from your user Path in Settings, Environment Variables", d.display());
-                let act = || match v {
-                    Some(v) => reg_write(ENV_KEY, "Path", v, *k),
-                    None => reg_delete(ENV_KEY, "Path"),
+                // read again: a change made while the question waited is kept
+                let act = || match reg_read(ENV_KEY, "Path")? {
+                    Some((cur, k)) => match path_without(&cur, &d.to_string_lossy(), &expand) {
+                        Some(Some(v)) => reg_write(ENV_KEY, "Path", &v, k),
+                        Some(None) => reg_delete(ENV_KEY, "Path"),
+                        None => Ok(()),
+                    },
+                    None => Ok(()),
                 };
                 ok &= uninstall_change(c, ui, "remove MemBaton's folder from your user Path", &by_hand, &|| act().map(|()| broadcast_env()));
             }
@@ -1585,7 +1631,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
                 continue;
             }
             if running_installed && renamed.as_deref() == Some(path.as_path()) {
-                match delete_after_exit(std::process::id(), &path) {
+                match delete_after_exit(std::process::id(), &path, !c.home.test) {
                     Ok(()) => ui.say(&format!("{} is deleted once this command ends, then its folder and {} if empty.", path.display(), d.parent().map(|p| p.display().to_string()).unwrap_or_default())),
                     Err(m) => ui.say(&format!("Please {m}.")),
                 }
@@ -1601,7 +1647,8 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         // never recursive: only an empty folder goes, then its parent if that is empty too
         if std::fs::remove_dir(d).is_ok() {
             ui.say(&format!("Deleted {}.", d.display()));
-            if let Some(p) = d.parent()
+            // a test home's install folder has the home itself as its parent
+            if let Some(p) = d.parent().filter(|_| !c.home.test)
                 && std::fs::remove_dir(p).is_ok()
             {
                 ui.say(&format!("Deleted {}.", p.display()));
@@ -1643,6 +1690,12 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         return false;
     }
     drop(lock);
+    if let Ok(target) = std::fs::read_link(&c.home.dir) {
+        // a junction or symbolic link: the link only, its target never followed
+        let gone = std::fs::remove_dir(&c.home.dir).is_ok();
+        ui.say(&format!("- {home} is a link to {}; {} the target was kept, not deleted.", target.display(), if gone { "removed the link only;" } else { "the link stays;" }));
+        return gone && ok;
+    }
     match remove_tree(&c.home.dir) {
         Ok(()) => {
             ui.say(&format!("- Deleted {home}."));

@@ -107,6 +107,7 @@ impl Lab {
             no_autostart: false,
             purge: false,
             download: None,
+            command_timeout: Duration::from_secs(60),
         }
     }
 
@@ -1020,7 +1021,7 @@ fn the_running_exe_is_deleted_by_cmd_after_its_process_ends() {
     let f = t.path().join("membaton.old-1.exe");
     std::fs::write(&f, b"x").unwrap();
     let mut child = std::process::Command::new("ping").args(["-n", "3", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-    setup::delete_after_exit(child.id(), &f).unwrap();
+    setup::delete_after_exit(child.id(), &f, false).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(f.exists(), "kept while the process runs");
     child.wait().unwrap();
@@ -1030,7 +1031,7 @@ fn the_running_exe_is_deleted_by_cmd_after_its_process_ends() {
         std::thread::sleep(Duration::from_millis(100));
     }
     for odd in ["50%", "a!b"] {
-        let e = setup::delete_after_exit(1, &t.path().join(odd).join("membaton.exe")).unwrap_err();
+        let e = setup::delete_after_exit(1, &t.path().join(odd).join("membaton.exe"), true).unwrap_err();
         assert!(e.starts_with("delete ") && e.contains(odd), "{e}");
     }
 }
@@ -1113,4 +1114,94 @@ fn win32_errors_read_as_system_text() {
         Err(e) => assert!(e.starts_with("cannot read HKCU\\Console ColorTable00: ") && e.ends_with(&named(1630)), "{e}"),
         Ok(v) => println!("skipped: HKCU\\Console ColorTable00 reads as {v:?}"),
     }
+}
+
+// ---- review fixes ----
+
+#[test]
+fn uninstall_plans_a_host_whose_list_fails_and_stops_a_hung_host_command() {
+    // an unreadable plugin list counts as listed: the uninstall is planned and run
+    let lab = Lab::new();
+    lab.installed_both();
+    std::fs::write(lab.hosts.path().join("claude-fail"), "plugin list").unwrap();
+    let mut ui = Script::default();
+    assert!(setup::uninstall(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(ui.has("  - Run `claude plugin uninstall membaton@wm`"), "{}", ui.text());
+    assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()), "{:?}", lab.calls());
+    // a host command that hangs is stopped at the limit and fails that step only
+    let lab = Lab::new();
+    lab.installed_both();
+    std::fs::write(lab.hosts.path().join("codex-hang"), "plugin remove").unwrap();
+    let c = Ctx { command_timeout: Duration::from_secs(2), ..lab.yes() };
+    let mut ui = Script::default();
+    let t = Instant::now();
+    assert!(!setup::uninstall(&c, &mut ui), "{}", ui.text());
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    assert!(ui.has("did not end within 2 s and was stopped") && ui.has("[fail] Codex plugin: not uninstalled"), "{}", ui.text());
+    assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()));
+}
+
+#[test]
+fn uninstall_counts_a_daemon_lock_that_is_not_free_as_not_stopped() {
+    let lab = Lab::new();
+    let held = daemon::acquire(lab.h.path()).unwrap().expect("daemon.lock");
+    assert_eq!(lab.h.lock(), LockState::Starting);
+    let mut ui = Script::default();
+    assert!(!setup::uninstall(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(ui.has("and stop the daemon") && ui.has("The daemon did not stop; stop it with"), "{}", ui.text());
+    drop(held);
+}
+
+#[test]
+fn purge_of_a_home_that_is_a_link_removes_only_the_link() {
+    let lab = Lab::new();
+    let t = TempDir::new("home-link");
+    let link = t.path().join("home");
+    let st = std::process::Command::new("cmd").arg("/c").arg("mklink").arg("/J").arg(&link).arg(lab.h.path()).stdout(std::process::Stdio::null()).status().unwrap();
+    assert!(st.success());
+    let c = Ctx { home: daemon::Home { dir: link.clone(), test: true }, purge: true, ..lab.yes() };
+    let mut ui = Script::console(&["y"]);
+    setup::uninstall(&c, &mut ui);
+    assert!(ui.has(&format!("is a link to {}", lab.h.path().display())) && ui.has("the target was kept, not deleted"), "{}", ui.text());
+    assert!(!ui.lines.iter().any(|l| l.starts_with("- Deleted")), "{}", ui.text());
+    assert!(!link.exists() && lab.h.path().join("token").is_file(), "the link only");
+}
+
+#[test]
+fn update_skips_an_older_release_and_reports_a_failed_handoff_or_a_hung_gh() {
+    // a plugin's release.json older than the installed exe: [skip]
+    let lab = Lab::new();
+    lab.installed_both();
+    cached_release(&lab, "0.0.1", b"old");
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(ui.has(&format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION)), "{}", ui.text());
+    // a verified download whose daemon ends at once: the handoff fails, the old exe is back
+    let new = fake_exe("9.0.0", "exit");
+    let lab = Lab::new();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    lab.installed_both();
+    cached_release(&lab, "9.0.0", &new);
+    let dl = lab.h.path().join("dl.bin");
+    std::fs::write(&dl, &new).unwrap();
+    let c = Ctx { download: Some(dl.clone()), ..lab.yes() };
+    let mut ui = Script::default();
+    assert!(!setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("[fail] exe: Could not install MemBaton 9.0.0"), "{}", ui.text());
+    assert!(std::fs::read(lab.install().join("membaton.exe")).unwrap() == fake_exe(daemon::VERSION, "ok"), "the old exe is back");
+    assert!(downloads(&lab).is_empty());
+    drop(g);
+    // gh that hangs: stopped at the limit, the step fails, the download is deleted
+    let lab = Lab::new();
+    lab.installed_both();
+    let new = fake_exe("9.0.0", "ok");
+    cached_release(&lab, "9.0.0", &new);
+    std::fs::write(&dl, &new).unwrap();
+    std::fs::copy(example("fake_host"), lab.hosts.path().join("gh.exe")).unwrap();
+    std::fs::write(lab.hosts.path().join("gh-hang"), "attestation").unwrap();
+    let c = Ctx { download: Some(dl.clone()), command_timeout: Duration::from_secs(2), ..lab.yes() };
+    let mut ui = Script::default();
+    assert!(!setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("gh attestation verify failed: it did not end within 2 s and was stopped") && downloads(&lab).is_empty(), "{}", ui.text());
 }
