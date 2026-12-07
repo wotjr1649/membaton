@@ -1,13 +1,13 @@
 # 0004 Delivery guarantee: Spec
 
-- Status: revision 3 (the first gate runs: Claude records plain-text hook output as `hook_success`), for audit cycle 2. Revision 2 had audit PASS (cycle 1 pass 2).
+- Status: revision 3 (the first gate runs: Claude records plain-text hook output as `hook_success`), for audit cycle 2 pass 2 (pass 1 REVISE: a JSON answer must not count through `hook_success`; applied). Revision 2 had audit PASS (cycle 1 pass 2).
 - Relies on: [injection.md](../../specs/injection.md) (nonce, blocks, cursor and ack, host limits), [hosts.md](../../specs/hosts.md) (hook process, 1.5 s), [scope-session.md](../../specs/scope-session.md) (registration, host process), [summarizer-runs.md](../../specs/summarizer-runs.md) (Stop handling, stand-in Stop, ended host process), [storage.md](../../specs/storage.md) (schema, migrations, prune and its holds), [U48](../../specs/decisions.md).
 
 ## 1. The host record
 
 An injection is delivered when one record of the session's transcript file, read as JSON lines, holds both its opening tag `<membaton-data nonce=N>` and its closing tag `</membaton-data nonce=N>` (injection.md) in one string. Only these records count; any other line, such as a tool result or the model's own text, never does.
 
-- Claude: `type` `attachment`, `attachment.type` `hook_additional_context` (a hook's JSON `additionalContext`, as plugin hooks were seen recording it) or `hook_success` (a hook's plain-text output, as the gate's settings hooks recorded it, the same text also seen in the request to the model), `attachment.hookEvent` `SessionStart` or `UserPromptSubmit`; the string is `attachment.content`, or one of its strings when it is a list.
+- Claude: `type` `attachment`, `attachment.type` `hook_additional_context` (a hook's JSON `additionalContext`, as plugin hooks were seen recording it) or `hook_success` (a hook's plain-text output, as the gate's settings hooks recorded it, the same text also seen in the request to the model; only when its `content` does not parse as a JSON object, so a JSON answer counts only through `hook_additional_context`), `attachment.hookEvent` `SessionStart` or `UserPromptSubmit`; the string is `attachment.content`, or one of its strings when it is a list.
 - Codex: `type` `response_item`, `payload.type` `message`, `payload.role` `developer`; the string is the `text` of a `payload.content` item whose entry at the same index of `payload.internal_chat_message_metadata_passthrough.content_item_metadata` has `provenance.hook` true.
 - These shapes are readings of this PC's records (private evidence); neither host calls them a stable interface. The gate (section 6) reruns after host updates; a changed shape shows as lost deliveries and their notice, never as silent success.
 
