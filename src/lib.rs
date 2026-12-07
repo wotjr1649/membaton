@@ -7,6 +7,7 @@ pub mod db;
 pub mod delivery;
 pub mod doctor;
 pub mod ensure;
+pub mod homefiles;
 pub mod hook;
 pub mod hookcli;
 pub mod hooklog;

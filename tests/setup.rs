@@ -718,6 +718,66 @@ fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
     assert!(lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
 }
 
+// ---- home files (spec 6a, U54) ----
+
+/// Every dotted key of a nested JSON object.
+fn dotted(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+    for (k, x) in v.as_object().unwrap() {
+        let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        if x.is_object() { dotted(x, &key, out) } else { out.push(key) }
+    }
+}
+
+#[test]
+fn setup_and_update_write_the_home_files_and_env_only_when_absent() {
+    let lab = Lab::new();
+    lab.installed_both();
+    let home = lab.h.path().to_path_buf();
+    std::fs::write(home.join("README.md"), b"old").unwrap();
+    std::fs::write(home.join("settings.example.json"), b"old").unwrap();
+    let mut ui = Script::default();
+    setup::setup(&lab.yes(), &mut ui);
+    assert!(ui.has("[ok] home files:"), "{}", ui.text());
+    assert_eq!(std::fs::read_to_string(home.join("README.md")).unwrap(), membaton::homefiles::README, "overwritten");
+    let example: serde_json::Value = serde_json::from_slice(&std::fs::read(home.join("settings.example.json")).unwrap()).unwrap();
+    let mut keys = Vec::new();
+    dotted(&example, "", &mut keys);
+    keys.sort();
+    let mut want: Vec<String> = membaton::settings::keys().map(String::from).collect();
+    want.sort();
+    assert_eq!(keys, want, "every key settings.md's table names, nested");
+    // loaded as settings.json it gives the defaults
+    let t = TempDir::new("example-as-settings");
+    std::fs::copy(home.join("settings.example.json"), t.path().join("settings.json")).unwrap();
+    let loaded = membaton::settings::load(t.path(), &|_| None);
+    let mut s = loaded.settings.clone();
+    for b in membaton::settings::BACKENDS {
+        assert_eq!(s.summarizer.model(b), membaton::settings::Settings::default().summarizer.model(b));
+    }
+    s.summarizer.models = Default::default();
+    assert_eq!(s, membaton::settings::Settings::default());
+    // shortcut: the spec's nulls are wrong values to settings.json (prune stops); reported in D5f's status
+    let mut errs: Vec<&str> = loaded.errors.iter().map(|e| e.split(':').next().unwrap()).collect();
+    errs.sort();
+    assert_eq!(errs, ["daemon.port", "git.path", "summarizer.claude_path", "summarizer.codex_path"]);
+    // .env: comment lines only, user-only (doctor's strict check), no temporary file left
+    let env = std::fs::read_to_string(home.join(".env")).unwrap();
+    assert!(env.lines().all(|l| l.starts_with('#')) && env.contains("# ANTHROPIC_API_KEY=") && env.contains("# CLAUDE_CODE_OAUTH_TOKEN="), "{env}");
+    assert_eq!(membaton::doctor::user_only(&home.join(".env")), Ok(true));
+    assert!(std::fs::read_dir(&home).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    // an existing .env is never touched; update rewrites the other two
+    std::fs::write(home.join(".env"), b"OPENAI_API_KEY=x\r\n# mine").unwrap();
+    std::fs::write(home.join("README.md"), b"old").unwrap();
+    let mut ui = Script::default();
+    setup::setup(&lab.yes(), &mut ui);
+    assert!(ui.has("kept your .env"), "{}", ui.text());
+    std::fs::write(home.join("settings.example.json"), b"old").unwrap();
+    assert!(setup::update(&lab.yes(), &mut Script::default()));
+    assert_eq!(std::fs::read(home.join(".env")).unwrap(), b"OPENAI_API_KEY=x\r\n# mine", "byte for byte");
+    assert_eq!(std::fs::read_to_string(home.join("README.md")).unwrap(), membaton::homefiles::README);
+    assert_ne!(std::fs::read(home.join("settings.example.json")).unwrap(), b"old");
+}
+
 // ---- uninstall ----
 
 #[test]
@@ -739,6 +799,9 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     std::fs::write(setup::record_path(&lab.h.home()), b"{}").unwrap();
     let config = lab.codex_home.path().join("config.toml");
     std::fs::write(&config, format!("{}\n[mcp_servers.membaton]\nurl = \"x\"\n", std::fs::read_to_string(&config).unwrap())).unwrap();
+    for n in ["README.md", "settings.example.json", ".env"] {
+        std::fs::write(lab.h.path().join(n), b"x").unwrap();
+    }
     // a daemon running the installed exe
     membaton::ensure::spawn_child(&lab.install().join("membaton.exe"), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
     let until = Instant::now() + Duration::from_secs(10);
@@ -757,6 +820,7 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     assert_eq!(names(&lab.install()), ["keep.txt"], "never recursive: other files stay");
     assert_eq!(names(&lab.bin()), ["notes.txt"]);
     assert!(lab.h.path().join("token").is_file(), "~/.membaton is kept");
+    assert!(["README.md", "settings.example.json", ".env"].iter().all(|n| lab.h.path().join(n).is_file()), "uninstall keeps the home files");
     assert!(!setup::record_path(&lab.h.home()).exists() && ui.has("Deleted the setup record."), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()) && lab.calls().contains(&"codex plugin remove membaton@wm".to_string()), "{:?}", lab.calls());
     for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "Delete the [mcp_servers.membaton] table from", "plugin marketplace remove wm", "opens a MemBaton setup window at its next session start (up to 3 times)", "rmdir /s /q"] {

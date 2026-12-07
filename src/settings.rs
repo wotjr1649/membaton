@@ -192,6 +192,11 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.claude_path", Kind::Exe, false),
 ];
 
+/// Every key settings.md's table names, dotted.
+pub fn keys() -> impl Iterator<Item = &'static str> {
+    KEYS.iter().map(|k| k.0)
+}
+
 fn spec(key: &str) -> Option<(Kind, bool)> {
     KEYS.iter().find(|k| k.0 == key).map(|k| (k.1, k.2))
 }

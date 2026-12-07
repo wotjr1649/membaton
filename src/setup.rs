@@ -8,7 +8,7 @@ use crate::client::{self, Probe};
 use crate::daemon::{self, Home, LockState};
 use crate::release::Version;
 use crate::upgrade::{self, Limits};
-use crate::{auth, ensure, port, settings};
+use crate::{auth, ensure, homefiles, port, settings};
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::process::CommandExt;
@@ -862,6 +862,7 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
     let mut ok = exe_step(c, &mut o);
     let installed = ok;
+    ok &= home_files_step(c, &mut o, true);
     match &path {
         PathPlan::Done => mark(&mut o, "ok", "Path", format!("{dir} is on your user Path")),
         PathPlan::Unreadable(e) => {
@@ -948,8 +949,31 @@ fn summary(o: &mut Out, c: &Ctx, present: &[Host]) {
         o.say(&format!("- {}", table_line(&t)));
     }
     if present.contains(&Host::Codex) {
-        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");    }
+        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");
+    }
     o.say("- Next: choose a summarizer. Run `membaton summarizer detect`.");
+}
+
+/// The home files (spec 6a): `README.md` and `settings.example.json` rewritten; with `env` (setup) `.env` made when
+/// absent.
+fn home_files_step(c: &Ctx, ui: &mut dyn Ui, env: bool) -> bool {
+    let dir = c.home.dir.display();
+    let r = homefiles::write(&c.home.dir).and_then(|()| if env { homefiles::create_env(&c.home.dir).map(Some) } else { Ok(None) });
+    match r {
+        Ok(env) => {
+            let env = match env {
+                Some(true) => "; created .env (comment lines only)",
+                Some(false) => "; kept your .env",
+                None => "",
+            };
+            mark(ui, "ok", "home files", format!("wrote README.md and settings.example.json in {dir}{env}"));
+            true
+        }
+        Err(e) => {
+            mark(ui, "fail", "home files", format!("{e}. Next: run `membaton doctor`"));
+            false
+        }
+    }
 }
 
 fn live(c: &Ctx) -> PathBuf {
@@ -1090,6 +1114,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         Ok(None) => ui.say(&format!("Sweep skipped: {BUSY}.")),
         Err(e) => ui.say(&format!("Sweep skipped: cannot open upgrade.lock: {e}")),
     }
+    ok &= home_files_step(c, ui, false);
     ui.say("Claude Code applies a plugin update at its next start. MemBaton itself updates at the next session start.");
     if let Some(t) = codex_table(&c.codex_home) {
         ui.say(&table_line(&t));

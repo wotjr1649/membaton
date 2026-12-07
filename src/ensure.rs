@@ -374,10 +374,16 @@ pub fn ensure_token(home: &Path) -> Result<String, String> {
     }
 }
 
-/// A new token file readable and writable by the current user only: a protected DACL with one entry.
-/// It is written whole under a temporary name and then hard-linked into place, which fails if the token
-/// file exists, so no process ever sees an empty or partial token.
+/// A new token file (see `create_private`).
 fn create_token(path: &Path) -> io::Result<String> {
+    let token = auth::hex(&auth::random_bytes(32));
+    create_private(path, token.as_bytes()).map(|()| token)
+}
+
+/// A new file readable and writable by the current user only: a protected DACL with one entry, set at creation.
+/// It is written whole under a temporary name and then hard-linked into place, which fails (`AlreadyExists`) if
+/// the file exists, so no process ever sees an empty or partial file and an existing one is never touched.
+pub fn create_private(path: &Path, content: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), auth::hex(&auth::random_bytes(4))));
     use std::io::Write;
     use std::os::windows::io::FromRawHandle;
@@ -388,7 +394,6 @@ fn create_token(path: &Path) -> io::Result<String> {
     let sid = crate::port::user_sid()?;
     // reading: the protected DACL `D:P(A;;FA;;;<user SID>)` grants the current user full access and nobody else.
     let sddl = wide(&format!("D:P(A;;FA;;;{sid})"));
-    let token = auth::hex(&auth::random_bytes(32));
     // SAFETY: the descriptor is freed after the call; the file handle moves into a File that closes it.
     let file = unsafe {
         let mut sd = std::ptr::null_mut();
@@ -405,11 +410,11 @@ fn create_token(path: &Path) -> io::Result<String> {
         std::fs::File::from_raw_handle(h)
     };
     let mut file = file;
-    let written = file.write_all(token.as_bytes()).and_then(|()| file.sync_all());
+    let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     let linked = written.and_then(|()| std::fs::hard_link(&tmp, path));
     let _ = std::fs::remove_file(&tmp);
-    linked.map(|()| token)
+    linked
 }
 
 /// `membaton ensure`: waits up to 3 seconds for the daemon.
