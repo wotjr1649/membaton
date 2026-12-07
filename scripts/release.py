@@ -3,11 +3,12 @@
 python -I scripts/release.py --check
     Validates the plugin files offline and that the repository uses the SHA-1 object format (U50): both manifests name membaton at Cargo.toml's version, and both
     release.json files are equal and valid (the rules of src/release.rs, with Cargo.toml's version and the
-    daemon API).
+    daemon API); scripts/installer.ps1 holds __VERSION__ and __SHA256__ exactly once each.
 python -I scripts/release.py X.Y.Z
     On commit A (main, clean, the version set), after the release workflow made the draft v<X.Y.Z>: downloads
-    the draft's membaton.exe and membaton.exe.sha256 into a new empty folder (never runs them), checks the hash
-    and the build attestation (signer workflow, main and commit A), then commits B on A changing only both
+    the draft's membaton.exe, membaton.exe.sha256 and install.ps1 into a new empty folder (never runs them), checks
+    the hash, that install.ps1 is the template with exactly the version and that hash filled in, and the build
+    attestation (signer workflow, main and commit A), then commits B on A changing only both
     release.json, and prints the user's next steps.
 """
 
@@ -29,6 +30,8 @@ MANIFESTS = {"plugin/claude": ".claude-plugin/plugin.json", "plugin/codex": ".co
 RELEASES = [f"{p}/release.json" for p in MANIFESTS]
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SHA = re.compile(r"[0-9a-f]{64}")
+INSTALLER = "scripts/installer.ps1"
+PLACEHOLDERS = (b"__VERSION__", b"__SHA256__")
 
 
 def url(version):
@@ -72,6 +75,19 @@ def release_errors(data, version, api):
     return errors
 
 
+def template_errors(template):
+    """Each placeholder must appear exactly once in the installer template."""
+    return [f"{INSTALLER}: {p.decode()} appears {template.count(p)} times, not once" for p in PLACEHOLDERS if template.count(p) != 1]
+
+
+def installer_errors(asset, template, version, sha):
+    """The asset must be the template with only its two placeholders replaced by the version and the exe's SHA-256."""
+    errors = template_errors(template)
+    if not errors and asset != template.replace(PLACEHOLDERS[0], version.encode()).replace(PLACEHOLDERS[1], sha.encode()):
+        errors.append(f"install.ps1 is not {INSTALLER} with only version {version} and SHA-256 {sha} filled in")
+    return errors
+
+
 def object_format():
     return subprocess.run(["git", "rev-parse", "--show-object-format"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
 
@@ -96,6 +112,7 @@ def check():
         errors.append("the two release.json files differ")
     for r, d in zip(RELEASES, data):
         errors += [f"{r}: {e}" for e in release_errors(d, version, api)]
+    errors += template_errors((ROOT / INSTALLER).read_bytes())
     return errors
 
 
@@ -141,12 +158,15 @@ def release(version):
 
     draft = find_draft(version)
     folder = Path(tempfile.mkdtemp(prefix="membaton-release-"))
-    for name in ("membaton.exe", "membaton.exe.sha256"):
+    for name in ("membaton.exe", "membaton.exe.sha256", "install.ps1"):
         download(draft, name, folder / name)
     exe, line = folder / "membaton.exe", (folder / "membaton.exe.sha256").read_bytes()
     digest = hashlib.sha256(exe.read_bytes()).hexdigest()
     if line != (digest + "\n").encode():
         sys.exit("membaton.exe.sha256 is not the exe's SHA-256 as 64 lowercase hex and a newline")
+    errors = installer_errors((folder / "install.ps1").read_bytes(), (ROOT / INSTALLER).read_bytes(), version, digest)
+    if errors:
+        sys.exit("\n".join(errors))
     run("gh", "attestation", "verify", str(exe), "-R", REPO, "--signer-workflow", WORKFLOW, "--source-ref", SOURCE_REF, "--source-digest", a)
 
     data = (json.dumps({"version": version, "api": daemon_api(), "url": url(version), "sha256": digest}, indent=2) + "\n").encode()

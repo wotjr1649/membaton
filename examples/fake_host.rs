@@ -37,11 +37,11 @@ fn main() {
             st["marketplace"] = json!(true);
             if a.ends_with("--json") { json!({"name": "wm", "source": "wotjr1649/marketplace"}) } else { json!("added") }
         }
-        "plugin install membaton@wm" | "plugin add membaton@wm" if flag(&st, "marketplace") => {
+        "plugin install membaton@wm --scope user" | "plugin add membaton@wm" if flag(&st, "marketplace") => {
             st["installed"] = json!(true);
             json!("installed")
         }
-        "plugin install membaton@wm" | "plugin add membaton@wm" => {
+        "plugin install membaton@wm --scope user" | "plugin add membaton@wm" => {
             eprintln!("unknown marketplace");
             std::process::exit(1);
         }

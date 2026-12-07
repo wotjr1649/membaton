@@ -134,7 +134,7 @@ fn setup_with_consent_installs_both_plugins_and_prints_the_codex_entry() {
             "claude plugin marketplace list --json",
             "claude plugin marketplace add wotjr1649/marketplace",
             "claude plugin marketplace list --json",
-            "claude plugin install membaton@wm",
+            "claude plugin install membaton@wm --scope user",
             "codex --version",
             "codex plugin list --json",
             "codex plugin marketplace list --json",
@@ -152,6 +152,9 @@ fn setup_with_consent_installs_both_plugins_and_prints_the_codex_entry() {
     assert!(ui.has("Test home: would add") && ui.has("Test home: would set HKCU Run"), "{}", ui.text());
     assert_eq!(ui.lines.last().unwrap(), "Next: choose a summarizer. Run `membaton summarizer detect`.");
     assert_eq!(ui.asked.len(), 2, "only the plugin questions with a test home: {:?}", ui.asked);
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(setup::record_path(&lab.h.home())).unwrap()).unwrap();
+    assert_eq!(record["version"], daemon::VERSION);
+    assert!(record["at_ms"].as_i64().unwrap() > 0);
 }
 
 #[test]
@@ -161,7 +164,7 @@ fn setup_without_consent_or_console_prints_the_commands() {
         let mut ui = Script::answering(&[answer, answer]);
         assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
         assert_eq!(lab.calls(), ["claude plugin list --json", "codex --version", "codex plugin list --json"], "{answer:?}");
-        assert!(ui.has("Claude Code: not installed. To install it: `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m>`"), "{}", ui.text());
+        assert!(ui.has("Claude Code: not installed. To install it: `claude plugin marketplace add wotjr1649/marketplace`, then `claude plugin install membaton@<m> --scope user`"), "{}", ui.text());
         assert!(ui.has("`codex plugin add membaton@<m>`"));
         assert!(ui.has("[mcp_servers.membaton]"), "the Codex entry is always printed");
     }
@@ -184,7 +187,7 @@ fn a_failing_host_command_does_not_stop_setup_but_fails_it() {
     lab.fail("claude", "plugin install");
     let mut ui = Script::answering(&[Some(true), Some(true)]);
     assert!(!setup::setup(&lab.ctx(), &mut ui));
-    assert!(ui.has("`claude plugin install membaton@wm` failed: simulated failure"), "{}", ui.text());
+    assert!(ui.has("`claude plugin install membaton@wm --scope user` failed: simulated failure"), "{}", ui.text());
     assert!(lab.calls().contains(&"codex plugin add membaton@wm".to_string()), "Codex still runs");
     assert!(ui.has("Next: choose a summarizer"));
 }
@@ -296,6 +299,61 @@ fn setup_takes_the_port_and_token_before_the_exe_and_a_step_1_stop_installs_noth
 }
 
 #[test]
+fn setup_writes_the_record_only_when_steps_1_and_2_succeed() {
+    // every consent refused: written all the same
+    let lab = Lab::new();
+    let mut ui = Script::answering(&[Some(false), Some(false)]);
+    assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(setup::record_path(&lab.h.home()).is_file(), "{}", ui.text());
+    // a step-1 stop: a daemon on another port
+    let lab = Lab::new();
+    let lock = daemon::acquire(lab.h.path()).unwrap().unwrap();
+    lock.publish(std::process::id(), free_port()).unwrap();
+    let mut ui = Script::default();
+    assert!(!setup::setup(&lab.ctx(), &mut ui));
+    assert!(!setup::record_path(&lab.h.home()).exists(), "{}", ui.text());
+    drop(lock);
+    // a step-2 failure: the helper copy cannot be replaced
+    let lab = Lab::new();
+    std::fs::create_dir_all(lab.bin()).unwrap();
+    let copy = lab.bin().join(format!("mcp-headers-codex-{}.exe", lab.h.port));
+    std::fs::write(&copy, b"in use").unwrap();
+    let busy = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(&copy).unwrap()
+    };
+    let mut ui = Script::default();
+    assert!(!setup::setup(&lab.ctx(), &mut ui));
+    drop(busy);
+    assert!(ui.has("the old copy is kept"), "{}", ui.text());
+    assert!(!setup::record_path(&lab.h.home()).exists(), "{}", ui.text());
+}
+
+#[test]
+fn session_start_says_setup_is_not_finished_only_for_the_installed_exe_without_the_record() {
+    let lab = Lab::bare();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    std::fs::create_dir_all(lab.install()).unwrap();
+    let installed = lab.install().join("membaton.exe");
+    std::fs::copy(EXE, &installed).unwrap();
+    let work = TempDir::new("work");
+    let input = json!({"session_id": "s-setup", "cwd": work.path()}).to_string();
+    let message = |exe: &Path| {
+        let mut c = command(exe, lab.h.path());
+        c.args(["hook", "claude", "session-start"]).env_remove("CLAUDE_PLUGIN_ROOT");
+        let o = run(c, input.as_bytes(), Duration::from_secs(30));
+        assert_eq!(o.code, Some(0), "{}", o.stderr);
+        serde_json::from_str::<serde_json::Value>(&o.stdout).ok().and_then(|v| v["systemMessage"].as_str().map(String::from)).unwrap_or_default()
+    };
+    assert!(message(&installed).contains(setup::NOT_FINISHED), "{}", lab.h.log());
+    assert!(!message(Path::new(EXE)).contains(setup::NOT_FINISHED), "not the installed exe");
+    std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
+    std::fs::write(setup::record_path(&lab.h.home()), r#"{"version":"0.1.0","at_ms":1}"#).unwrap();
+    assert!(!message(&installed).contains(setup::NOT_FINISHED), "with the record");
+}
+
+#[test]
 fn an_absent_registry_value_reads_as_none_not_as_an_error() {
     assert_eq!(setup::reg_read("Environment", "MEMBATON_SURELY_ABSENT_VALUE"), Ok(None));
     assert_eq!(setup::reg_read(r"Software\MemBaton-surely-absent-key", "x"), Ok(None));
@@ -386,6 +444,11 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     std::fs::create_dir_all(lab.bin()).unwrap();
     std::fs::write(lab.bin().join("mcp-headers-codex-43851.exe"), b"x").unwrap();
     std::fs::write(lab.bin().join("notes.txt"), b"x").unwrap();
+    for n in ["setup-window-1", "setup-window-2"] {
+        std::fs::write(lab.install().join(n), b"1").unwrap();
+    }
+    std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
+    std::fs::write(setup::record_path(&lab.h.home()), b"{}").unwrap();
     // a daemon running the installed exe
     membaton::ensure::spawn_child(&lab.install().join("membaton.exe"), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
     let until = Instant::now() + Duration::from_secs(10);
@@ -403,6 +466,7 @@ fn uninstall_renames_the_exe_before_the_stop_deletes_named_files_and_keeps_the_h
     assert_eq!(names(&lab.install()), ["keep.txt"], "never recursive: other files stay");
     assert_eq!(names(&lab.bin()), ["notes.txt"]);
     assert!(lab.h.path().join("token").is_file(), "~/.membaton is kept");
+    assert!(!setup::record_path(&lab.h.home()).exists() && ui.has("Deleted the setup record."), "{}", ui.text());
     assert!(lab.calls().contains(&"claude plugin uninstall membaton@wm".to_string()) && lab.calls().contains(&"codex plugin remove membaton@wm".to_string()), "{:?}", lab.calls());
     for s in ["Test home: would delete HKCU Run MemBaton", "Test home: would remove", "Test home: would delete the user variable MEMBATON_PORT", "[mcp_servers.membaton]", "plugin marketplace remove wm", "installs MemBaton again", "rmdir /s /q"] {
         assert!(ui.has(s), "{s}: {}", ui.text());

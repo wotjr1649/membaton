@@ -184,12 +184,16 @@ fn plugin_root(t: &Tmp, release: &str) -> PathBuf {
     root
 }
 
-fn install_cmd(ps: &Path, root: &Path, la: &Path, source: &Path, dir: Option<&Path>) -> Command {
+/// Always with a test `-Home` and `-DryWindow`: no test reads the real setup record or opens a window.
+fn install_cmd(ps: &Path, root: &Path, la: &Path, source: &Path, dir: Option<&Path>, home: &Path) -> Command {
     let mut c = Command::new(ps);
     c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(root.join(r"scripts\install.ps1"))
         .arg("-Source")
         .arg(source)
+        .arg("-Home")
+        .arg(home)
+        .arg("-DryWindow")
         .env("LOCALAPPDATA", la)
         .stdin(Stdio::null());
     if let Some(d) = dir {
@@ -232,6 +236,8 @@ struct Lab {
     la: PathBuf,
     dir: PathBuf,
     source: PathBuf,
+    /// The test home, with the setup record unless removed.
+    home: PathBuf,
 }
 
 impl Lab {
@@ -244,11 +250,25 @@ impl Lab {
         let root = plugin_root(&t, &rel);
         let la = t.0.join(LA_NAMES[0]);
         let dir = la.join(r"membaton\bin");
-        Lab { ps: ps.to_path_buf(), root, la, dir, source, _t: t }
+        let home = t.0.join("home");
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::write(home.join(r"state\setup.json"), r#"{"version":"0.1.0","at_ms":1}"#).unwrap();
+        Lab { ps: ps.to_path_buf(), root, la, dir, source, home, _t: t }
+    }
+
+    /// `-Elevated no`, so an elevated test run checks the windows too.
+    fn cmd(&self) -> Command {
+        self.cmd_as("no")
+    }
+
+    fn cmd_as(&self, elevated: &str) -> Command {
+        let mut c = install_cmd(&self.ps, &self.root, &self.la, &self.source, Some(&self.dir), &self.home);
+        c.args(["-Elevated", elevated]);
+        c
     }
 
     fn run(&self) -> Option<String> {
-        message(&install_cmd(&self.ps, &self.root, &self.la, &self.source, Some(&self.dir)).output().unwrap())
+        message(&self.cmd().output().unwrap())
     }
 }
 
@@ -314,7 +334,7 @@ fn install_ps1_refuses_a_localappdata_unlike_the_known_folder_in_utf8_json() {
     let Some(ps) = powershell() else { return skip("powershell.exe") };
     // A mismatching hash as well, so nothing could be installed even if the check were missing.
     let l = Lab::new(&ps, Some(&release_json(&"0".repeat(64))));
-    let o = install_cmd(&ps, &l.root, &l.la, &l.source, None).output().unwrap();
+    let o = install_cmd(&ps, &l.root, &l.la, &l.source, None, &l.home).output().unwrap();
     assert!(std::str::from_utf8(&o.stdout).is_ok(), "UTF-8 output");
     let m = message(&o).unwrap();
     assert!(m.starts_with("MemBaton could not be installed (LOCALAPPDATA ("), "{m}");
@@ -332,7 +352,7 @@ fn install_ps1_leaves_a_racing_exe_in_place_and_says_nothing() {
         let l = Lab::new(&ps, Some(&release_json(&sha)));
         std::fs::write(&l.source, &big).unwrap();
         std::fs::create_dir_all(&l.dir).unwrap();
-        let child = install_cmd(&ps, &l.root, &l.la, &l.source, Some(&l.dir)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let child = l.cmd().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let t0 = Instant::now();
         let mut raced = false;
         while t0.elapsed() < Duration::from_secs(60) {
@@ -361,6 +381,98 @@ fn install_ps1_hashes_with_pwsh_7s_module_path() {
     let module_path = String::from_utf8(o.stdout).unwrap();
     assert!(!module_path.is_empty());
     let l = Lab::new(&ps, None);
-    let o = install_cmd(&ps, &l.root, &l.la, &l.source, Some(&l.dir)).env("PSModulePath", &module_path).output().unwrap();
+    let o = l.cmd().env("PSModulePath", &module_path).output().unwrap();
     assert_eq!(message(&o), Some(format!("MemBaton {} {INSTALLED}", env!("CARGO_PKG_VERSION"))));
+}
+
+// ---- install.ps1 without the setup record (spec 3a) ----
+
+const OPENED: &str = "MemBaton setup opened in a new window; finish it there.";
+const IRM: &str = "MemBaton is not set up; run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.";
+
+fn marker(l: &Lab, n: u32) -> PathBuf {
+    l.dir.join(format!("setup-window-{n}"))
+}
+
+#[test]
+fn install_ps1_without_the_record_opens_at_most_3_windows_one_per_24_hours() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    let v = env!("CARGO_PKG_VERSION");
+    let l = Lab::new(&ps, None);
+    std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+    // window 1: the dry Start-Process command, a marker holding its time, no download
+    let before = now_ms();
+    let o = l.cmd().output().unwrap();
+    assert_eq!(message(&o).as_deref(), Some(OPENED));
+    let cmd = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(cmd.starts_with("Start-Process -FilePath ") && cmd.contains(r"WindowsPowerShell\v1.0\powershell.exe"), "{cmd}");
+    assert!(cmd.contains("-NoExit -NoProfile -ExecutionPolicy Bypass -File ") && cmd.contains(r#"scripts\install.ps1" -Window"#), "{cmd}");
+    let t: u128 = std::fs::read_to_string(marker(&l, 1)).unwrap().parse().unwrap();
+    assert!(t >= before && t <= now_ms(), "{t}");
+    assert!(!l.dir.join("membaton.exe").exists());
+    // setup was cancelled (no record): within 24 hours no window, the silent download
+    assert_eq!(l.run(), Some(format!("MemBaton {v} {INSTALLED}")));
+    assert!(!marker(&l, 2).exists());
+    // the next after 24 hours
+    std::fs::remove_file(l.dir.join("membaton.exe")).unwrap();
+    std::fs::write(marker(&l, 1), (now_ms() - 25 * 3_600_000).to_string()).unwrap();
+    assert_eq!(l.run().as_deref(), Some(OPENED));
+    assert!(marker(&l, 2).is_file());
+    // a time in the future counts as expired
+    std::fs::write(marker(&l, 2), (now_ms() + 3_600_000).to_string()).unwrap();
+    assert_eq!(l.run().as_deref(), Some(OPENED));
+    assert!(marker(&l, 3).is_file());
+    // after 3: no window, the installer named, the silent download still runs
+    std::fs::write(marker(&l, 3), (now_ms() - 25 * 3_600_000).to_string()).unwrap();
+    assert_eq!(l.run().as_deref(), Some(IRM));
+    assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), b"MZ fake release build");
+    assert!(!marker(&l, 4).exists());
+    // with the record: the silent download only
+    std::fs::remove_file(l.dir.join("membaton.exe")).unwrap();
+    for n in 1..=3 {
+        std::fs::remove_file(marker(&l, n)).unwrap();
+    }
+    std::fs::write(l.home.join(r"state\setup.json"), "{}").unwrap();
+    assert_eq!(l.run(), Some(format!("MemBaton {v} {INSTALLED}")));
+    assert!(!marker(&l, 1).exists());
+}
+
+#[test]
+fn install_ps1_opens_no_window_from_an_elevated_host() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    let l = Lab::new(&ps, None);
+    std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+    let o = l.cmd_as("yes").output().unwrap();
+    assert_eq!(message(&o).as_deref(), Some(IRM));
+    assert!(o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(names(&l.dir), ["membaton.exe"], "no marker; the silent download ran");
+}
+
+#[test]
+fn install_ps1_concurrent_callers_open_one_window() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    let l = Lab::new(&ps, None);
+    std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+    let children: Vec<_> = (0..4).map(|_| l.cmd().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+    let messages: Vec<Option<String>> = children.into_iter().map(|c| message(&c.wait_with_output().unwrap())).collect();
+    assert_eq!(messages.iter().filter(|m| m.as_deref() == Some(OPENED)).count(), 1, "{messages:?}");
+    assert!(names(&l.dir).iter().filter(|n| n.starts_with("setup-window-")).eq(["setup-window-1"].iter()), "{:?}", names(&l.dir));
+}
+
+#[test]
+fn install_ps1_window_mode_installs_the_exe_and_runs_setup() {
+    let Some(ps) = powershell() else { return skip("powershell.exe") };
+    let mut exe = std::fs::read(fake().with_file_name("fake_daemon.exe")).expect("examples/fake_daemon.exe");
+    exe.extend(br#"
+#FAKECFG{"version": "0.1.0"}"#);
+    let l = Lab::new(&ps, Some(&release_json(&sha256_hex(&exe))));
+    std::fs::write(&l.source, &exe).unwrap();
+    std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
+    let o = l.cmd().arg("-Window").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{out}");
+    assert!(out.contains("was installed in") && out.contains("Setup ended (exit code 0)"), "{out}");
+    assert_eq!(std::fs::read(l.dir.join("membaton.exe")).unwrap(), exe);
+    assert_eq!(std::fs::read_to_string(l.dir.join("setup-runs")).unwrap().trim(), "membaton.exe");
+    assert!(!marker(&l, 1).exists(), "the window itself opens no window");
 }

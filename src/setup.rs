@@ -26,6 +26,8 @@ pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "MemBaton";
 const ENV_KEY: &str = "Environment";
 pub const PORT_VAR: &str = "MEMBATON_PORT";
+/// Session-start's notice for an exe without the setup record (0003 spec section 3a).
+pub const NOT_FINISHED: &str = "MemBaton setup is not finished; run `membaton setup`.";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Where setup's lines go and where its questions are answered.
@@ -213,7 +215,7 @@ impl Host {
     fn install(self, m: &str) -> Vec<String> {
         let sel = format!("{PLUGIN}@{m}");
         match self {
-            Host::Claude => vec!["plugin".into(), "install".into(), sel],
+            Host::Claude => vec!["plugin".into(), "install".into(), sel, "--scope".into(), "user".into()],
             Host::Codex => vec!["plugin".into(), "add".into(), sel],
         }
     }
@@ -450,6 +452,22 @@ fn change(c: &Ctx, ui: &mut dyn Ui, what: &str, question: &str, by_hand: &str, a
 
 // ---- setup ----
 
+/// The setup record `state/setup.json` (`version`, `at_ms`): setup ran to its end with steps 1 and 2 done.
+pub fn record_path(home: &Home) -> PathBuf {
+    home.dir.join("state").join("setup.json")
+}
+
+/// `exe` is the installed exe and the setup record is missing.
+pub fn unfinished(home: &Home, exe: &Path) -> bool {
+    upgrade::install_dir(home).is_ok_and(|d| upgrade::same_file(exe, &d.join(upgrade::EXE))) && !record_path(home).is_file()
+}
+
+fn write_record(home: &Home) -> Result<(), String> {
+    let path = record_path(home);
+    let body = serde_json::json!({"version": daemon::VERSION, "at_ms": auth::now_ms()}).to_string();
+    std::fs::create_dir_all(home.dir.join("state")).and_then(|()| upgrade::write_atomic(&path, body.as_bytes())).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 /// Holds `upgrade.lock` for setup and uninstall: refused elevated, stopped while an update runs.
 fn begin(c: &Ctx, ui: &mut dyn Ui, name: &str) -> Option<std::fs::File> {
     if c.elevated {
@@ -480,6 +498,7 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
     };
     let mut ok = exe_step(c, ui);
     ok &= helper_step(c, ui, port);
+    let installed = ok;
     ok &= path_step(c, ui);
     for h in hosts(c, ui) {
         ok &= host_step(c, ui, &h, port);
@@ -493,6 +512,11 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         &|| reg_write(RUN_KEY, RUN_VALUE, &run_value(&live(c)), RegKind::Sz),
     );
     upgrade::sweep(&c.home);
+    // whatever the consents: only steps 1 and 2 decide (0003 spec section 3a)
+    if installed && let Err(e) = write_record(&c.home) {
+        ui.say(&format!("Could not record that setup ran: {e}"));
+        ok = false;
+    }
     ui.say("Next: choose a summarizer. Run `membaton summarizer detect`.");
     ok
 }
@@ -789,9 +813,10 @@ pub fn delete_after_exit(pid: u32, path: &Path) -> Result<(), String> {
     start(0x0100_0000).or_else(|_| start(0)).map(drop).map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}"))
 }
 
-/// The install folder's own files: the exe, renamed old exes, downloads and temporary copies.
+/// The install folder's own files: the exe, renamed old exes, downloads, temporary copies and the setup-window markers.
 fn named(name: &str) -> bool {
     name.eq_ignore_ascii_case(upgrade::EXE)
+        || name.starts_with("setup-window-")
         || (name.starts_with("membaton.") && (name.ends_with(".download") || name.ends_with(".tmp") || (name.contains(".old-") && name.ends_with(".exe"))))
 }
 
@@ -856,6 +881,14 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         ok &= change(c, ui, &format!("delete the user variable {PORT_VAR}"), &format!("Delete the user variable {PORT_VAR}?"), &format!("reg delete HKCU\\Environment /v {PORT_VAR} /f"), &|| {
             reg_delete(ENV_KEY, PORT_VAR).map(|()| broadcast_env())
         });
+    }
+    match std::fs::remove_file(record_path(&c.home)) {
+        Ok(()) => ui.say("Deleted the setup record."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            ui.say(&format!("Cannot delete {}: {e}", record_path(&c.home).display()));
+            ok = false;
+        }
     }
     for h in hosts(c, ui) {
         let label = h.host.label();

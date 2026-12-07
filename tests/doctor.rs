@@ -68,6 +68,8 @@ impl Lab {
             std::fs::create_dir_all(&v).unwrap();
             std::fs::write(v.join("release.json"), release_json(daemon::VERSION)).unwrap();
         }
+        std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
+        std::fs::write(setup::record_path(&lab.h.home()), r#"{"version":"0.1.0","at_ms":1}"#).unwrap();
         lab.env.insert("LOCALAPPDATA", local_app_data());
         lab.env.insert("MEMBATON_PORT", lab.h.port.to_string());
         lab.env.insert("CLAUDE_CONFIG_DIR", lab.claude_dir.path().to_string_lossy().into_owned());
@@ -107,6 +109,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
     assert_eq!(r.errors, 0, "{}", r.text());
     for (item, needle) in [
         ("[ok] exe:", "membaton "),
+        ("[ok] setup:", "the setup record exists"),
         ("[ok] leftovers:", "none"),
         ("[ok] LOCALAPPDATA:", "equals"),
         ("[ok] update:", "none tried"),
@@ -189,6 +192,16 @@ fn each_item_reports_its_error() {
     assert!(has(&r, "[error] daemon:", "pid 4242 holds daemon.lock but does not answer") && has(&r, "[error] daemon:", "taskkill /PID 4242"), "{}", r.text());
     assert!(has(&r, "[error] port:", &format!("the daemon runs on {other}")), "{}", r.text());
     drop(lock);
+}
+
+#[test]
+fn an_exe_without_the_setup_record_is_reported() {
+    let lab = Lab::good();
+    std::fs::remove_file(setup::record_path(&lab.h.home())).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] setup:", "setup is not finished; run `membaton setup`"), "{}", r.text());
+    std::fs::remove_file(lab.install().join("membaton.exe")).unwrap();
+    assert!(!lab.run().lines.iter().any(|l| l.contains("] setup:")), "no exe: only the exe item");
 }
 
 #[test]

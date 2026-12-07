@@ -1,12 +1,65 @@
-# MemBaton bootstrap (0003 spec section 3), run by the session-start hook while membaton.exe is missing.
-# Windows PowerShell. Prints one JSON systemMessage when it installs or fails, never starts the exe, always exits 0.
-# Test-only: -Source <file> replaces the download, -InstallDir replaces the install folder and its Known Folder check.
-param([string]$Source, [string]$InstallDir)
+# MemBaton bootstrap (0003 spec sections 3 and 3a), run by the session-start hook while membaton.exe is missing.
+# Windows PowerShell. Prints one JSON systemMessage, never starts the exe, always exits 0. Without the setup record
+# (~/.membaton/state/setup.json) it opens one normal console window running this script with -Window, which installs
+# the exe and runs `membaton setup` there; at most 3 windows, one per 24 hours (markers setup-window-<n>), none elevated.
+# Test-only: -Source <file> replaces the download, -InstallDir replaces the install folder and its Known Folder check,
+# -Home replaces ~/.membaton for the setup record, -Elevated yes|no replaces the host's elevation, -DryWindow writes the window's
+# Start-Process command to standard error instead of starting it.
+param([string]$Source, [string]$InstallDir, [Alias('Home')][string]$HomeDir, [switch]$Window, [string]$Elevated, [switch]$DryWindow)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 function Say([string]$text) { [Console]::Out.Write((ConvertTo-Json @{ systemMessage = $text } -Compress)) }
+$irm = 'MemBaton is not set up; run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.'
+$day = 86400000
+
+# Downloads (or copies -Source) to membaton.<pid>.download, checks it against release.json and moves it in without overwriting.
+function Install-Exe($r, [string]$dir, [string]$exe, [int]$maxTime) {
+  $script:tmp = Join-Path $dir "membaton.$PID.download"
+  if ($Source) { [IO.File]::Copy($Source, $script:tmp, $true) } else {
+    & "$env:SystemRoot\System32\curl.exe" -s -fL --proto =https --proto-redir =https --max-time $maxTime -o $script:tmp $r.url
+    if ($LASTEXITCODE -ne 0) { throw "the download failed (curl exit code $LASTEXITCODE)" }
+  }
+  # .NET rather than Get-FileHash: a PSModulePath inherited from pwsh 7 hides that script-module function from Windows PowerShell.
+  $fs = [IO.File]::OpenRead($script:tmp)
+  try { $h = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) } finally { $fs.Dispose() }
+  if ($h -cne $r.sha256) { throw 'the downloaded file does not match the SHA-256 in release.json' }
+  [IO.File]::Move($script:tmp, $exe)  # never overwrites
+  $script:tmp = $null
+}
+
+# The time a marker holds (Unix ms); its file time while a racing session has not written it yet.
+function Marker-Time([string]$path) {
+  $t = 0L
+  try { $text = [IO.File]::ReadAllText($path) } catch { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }  # being written
+  if ([long]::TryParse($text.Trim(), [ref]$t)) { return $t }
+  return ([DateTimeOffset](Get-Item -LiteralPath $path).LastWriteTimeUtc).ToUnixTimeMilliseconds()
+}
+
+# 'opened', 'wait' (within 24 hours of the last window, or another session took this one), 'limit' (3 opened) or 'failed'.
+function Open-Window([string]$dir, [long]$now) {
+  for ($n = 1; $n -le 3; $n++) {
+    $m = Join-Path $dir "setup-window-$n"
+    if (Test-Path -LiteralPath $m) { continue }
+    if ($n -gt 1) {
+      $t = Marker-Time (Join-Path $dir "setup-window-$($n - 1)")
+      if ($t -le $now -and $now - $t -lt $day) { return 'wait' }  # a future time counts as expired
+    }
+    try { $f = [IO.File]::Open($m, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write) } catch { return 'wait' }
+    try { $b = [Text.Encoding]::ASCII.GetBytes("$now"); $f.Write($b, 0, $b.Length) } finally { $f.Dispose() }
+    $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $a = "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""$PSCommandPath"" -Window"
+    foreach ($p in @(@('Source', $Source), @('InstallDir', $InstallDir), @('Home', $HomeDir))) {
+      if ($p[1]) { $a += " -$($p[0]) ""$($p[1])""" }
+    }
+    if ($DryWindow) { [Console]::Error.WriteLine("Start-Process -FilePath ""$ps"" -ArgumentList '$a'"); return 'opened' }
+    try { Start-Process -FilePath $ps -ArgumentList $a; return 'opened' } catch { return 'failed' }
+  }
+  return 'limit'
+}
+
 $tmp = $null
 $exe = $null
+$opened = $null
 try {
   if ($InstallDir) { $dir = $InstallDir } else {
     $la = "$env:LOCALAPPDATA".TrimEnd('\')
@@ -23,6 +76,23 @@ try {
   if ([string]$r.sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'release.json has an invalid sha256' }
   if ([string]$r.url -cne "https://github.com/wotjr1649/membaton/releases/download/v$v/membaton.exe") { throw 'release.json has a url not built from its version' }
   $exe = Join-Path $dir 'membaton.exe'
+  if ($Window) {
+    # the setup window: human text, no exit, so -NoExit keeps it open
+    try {
+      if (-not (Test-Path -LiteralPath $exe)) {
+        [IO.Directory]::CreateDirectory($dir) | Out-Null
+        Write-Host "Installing MemBaton $v ..."
+        Install-Exe $r $dir $exe 300
+        Write-Host "MemBaton $v was installed in $dir."
+      }
+      & $exe setup
+      Write-Host "Setup ended (exit code $LASTEXITCODE). You can close this window."
+    } catch {
+      if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+      Write-Host "MemBaton could not be installed ($($_.Exception.Message)); it tries again at the next session start."
+    }
+    return
+  }
   if (Test-Path -LiteralPath $exe) { exit 0 }
   [IO.Directory]::CreateDirectory($dir) | Out-Null
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -34,22 +104,31 @@ try {
       Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
     }
   }
-  $tmp = Join-Path $dir "membaton.$PID.download"
-  if ($Source) { [IO.File]::Copy($Source, $tmp, $true) } else {
-    & "$env:SystemRoot\System32\curl.exe" -s -fL --proto =https --proto-redir =https --max-time 7 -o $tmp $r.url
-    if ($LASTEXITCODE -ne 0) { throw "the download failed (curl exit code $LASTEXITCODE)" }
+  if ($HomeDir) { $memHome = $HomeDir } else { $memHome = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.membaton' }
+  if (-not (Test-Path -LiteralPath (Join-Path $memHome 'state\setup.json'))) {
+    if ($Elevated) { $admin = $Elevated -eq 'yes' } else {
+      $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    if ($admin) { $opened = 'limit' } else { $opened = Open-Window $dir $now }
   }
-  # .NET rather than Get-FileHash: a PSModulePath inherited from pwsh 7 hides that script-module function from Windows PowerShell.
-  $fs = [IO.File]::OpenRead($tmp)
-  try { $h = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) } finally { $fs.Dispose() }
-  if ($h -cne $r.sha256) { throw 'the downloaded file does not match the SHA-256 in release.json' }
-  [IO.File]::Move($tmp, $exe)  # never overwrites
-  $tmp = $null
-  Say "MemBaton $v was installed in %LOCALAPPDATA%\membaton\bin and starts with your next session; run ``membaton.exe setup`` there to finish."
+  if ($opened -eq 'opened') {
+    Say 'MemBaton setup opened in a new window; finish it there.'
+    exit 0
+  }
+  Install-Exe $r $dir $exe 7
+  if ($opened -eq 'limit') { Say $irm } else {
+    Say "MemBaton $v was installed in %LOCALAPPDATA%\membaton\bin and starts with your next session; run ``membaton.exe setup`` there to finish."
+  }
 } catch {
   if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  if ($Window) {
+    Write-Host "MemBaton could not be installed ($($_.Exception.Message)); it tries again at the next session start."
+    return
+  }
   if (-not ($exe -and (Test-Path -LiteralPath $exe))) {  # an exe placed by a racing session counts as installed
-    Say "MemBaton could not be installed ($($_.Exception.Message)); it tries again at the next session start."
+    if ($opened -eq 'limit') { Say $irm } else {
+      Say "MemBaton could not be installed ($($_.Exception.Message)); it tries again at the next session start."
+    }
   }
 }
 exit 0

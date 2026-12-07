@@ -101,6 +101,11 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
             Ok(v) => r.warn("exe", format!("{} reports {v:?}; this command is membaton {}", live.display(), daemon::VERSION)),
             Err(e) => r.error("exe", format!("{} does not run: {e}", live.display())),
         }
+        if setup::record_path(&c.home).is_file() {
+            r.ok("setup", "the setup record exists");
+        } else {
+            r.warn("setup", "the exe is installed but setup is not finished; run `membaton setup`");
+        }
     }
     let leftovers: Vec<String> = [Some(dir.clone()), Some(upgrade::helper_dir(&c.home))]
         .into_iter()

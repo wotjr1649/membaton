@@ -178,14 +178,18 @@ pub fn run(host: Host, event: &str) {
     };
     let mut upgrade_with = None;
     let mut update_notice = None;
+    let mut setup_notice = None;
     if event == "session-start" {
+        if std::env::current_exe().is_ok_and(|exe| crate::setup::unfinished(&home, &exe)) {
+            setup_notice = Some(crate::setup::NOT_FINISHED);
+        }
         let var = if host == Host::Claude { "CLAUDE_PLUGIN_ROOT" } else { "PLUGIN_ROOT" };
         let root = std::env::var_os(var).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         let check = upgrade::session_start_check(&home, root.as_deref(), running.as_deref(), &log);
         (update_notice, upgrade_with) = (check.notice, check.start);
     }
     // the notices share one systemMessage, separated by a space (sections 2 and 16)
-    let notices = [notice, start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notices = [notice, start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!notices.is_empty()).then_some(notices.as_str());
     let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
     let dropped = take_drop(&home.dir, &text);

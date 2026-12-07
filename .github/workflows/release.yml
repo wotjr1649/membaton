@@ -1,4 +1,4 @@
-# Builds a release draft of membaton.exe (0003 spec section 1). Started by the user on main; it pushes no
+# Builds a release draft of membaton.exe and its installer (0003 spec section 1). Started by the user on main; it pushes no
 # branch or tag: the user publishes the draft after scripts/release.py has committed B.
 name: release
 
@@ -45,6 +45,14 @@ jobs:
           Copy-Item target/release/membaton.exe dist/membaton.exe
           $h = (Get-FileHash -Algorithm SHA256 dist/membaton.exe).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$PWD/dist/membaton.exe.sha256", "$h`n")
+      - name: Installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # scripts/installer.ps1 with only its two placeholders filled (scripts/release.py checks both)
+          $h = [IO.File]::ReadAllText("$PWD/dist/membaton.exe.sha256").Trim()
+          $t = [IO.File]::ReadAllText("$PWD/scripts/installer.ps1")
+          [IO.File]::WriteAllText("$PWD/dist/install.ps1", $t.Replace('__VERSION__', $env:VERSION).Replace('__SHA256__', $h))
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -91,4 +99,4 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           $notes = "Built from commit $env:GITHUB_SHA (commit A). Publish it as tag v$env:VERSION on commit B, the commit scripts/release.py makes on A."
-          gh release create "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --draft --title "v$env:VERSION" --notes $notes dist/membaton.exe dist/membaton.exe.sha256
+          gh release create "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --draft --title "v$env:VERSION" --notes $notes dist/membaton.exe dist/membaton.exe.sha256 dist/install.ps1
