@@ -200,7 +200,7 @@ pub fn codex_approval_line(codex_home: &Path) -> Option<String> {
 
 /// The line setup's, `update`'s and uninstall's summaries and doctor give for a leftover Codex table (spec 4).
 pub fn table_line(path: &Path) -> String {
-    format!("Delete the [mcp_servers.membaton] table from {}; the plugin's MCP relay replaces it.", path.display())
+    format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", path.display())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

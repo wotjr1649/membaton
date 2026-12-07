@@ -448,7 +448,7 @@ fn an_old_codex_is_not_gated_and_a_leftover_table_is_named_in_the_summary() {
     let mut ui = Script::console(&[""]);
     assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
     assert!(ui.has("[ok] Codex plugin: installed"), "U22's gate is gone: {}", ui.text());
-    let line = format!("- Delete the [mcp_servers.membaton] table from {}; the plugin's MCP relay replaces it.", config.display());
+    let line = format!("- Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", config.display());
     assert!(ui.lines[ui.at("Next steps:")..].contains(&line), "{}", ui.text());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "[mcp_servers.membaton]\nurl = \"http://127.0.0.1:43851/mcp\"\n", "never edited (U42)");
 }
@@ -695,7 +695,7 @@ fn update_runs_each_host_s_commands_after_consent_and_resets_the_guard() {
     std::fs::write(&config, &text).unwrap();
     let mut ui = Script::default();
     assert!(setup::update(&lab.ctx(), &mut ui));
-    assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; the plugin's MCP relay replaces it.", config.display())), "{}", ui.text());
+    assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", config.display())), "{}", ui.text());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
     let lab = Lab::new();
     lab.installed_both();
