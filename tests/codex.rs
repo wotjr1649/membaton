@@ -572,6 +572,24 @@ fn elevated_summarizer_test_only_creates_the_link() {
     }
 }
 
+#[test]
+fn elevated_summarizer_test_without_codex_says_nothing_was_tested() {
+    let d = TempDir::new("elev-nc");
+    let home = d.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "daemon": {"port": 1}}).to_string()).unwrap();
+    let user = user_home(&d.path().join("user"));
+    let exe = Path::new(env!("CARGO_BIN_EXE_membaton"));
+    let h = Home { dir: home.clone(), test: true };
+    let msg = "From an elevated terminal only the codex login link is made; nothing was tested. Run `membaton summarizer test` from a normal terminal.";
+    for only in [None, Some("claude"), Some("openai")] {
+        let out = setup::cli_test(&h, exe, true, only, &user, None).unwrap();
+        assert!(out.ends_with(msg) && !out.contains("only created the login links"), "{only:?}: {out}");
+    }
+    assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
+    assert!(std::fs::symlink_metadata(codex::codex_home(&home).join("auth.json")).is_err(), "no link");
+}
+
 /// A test folder with a user Codex home and an npm folder whose `codex.cmd` shim bundles the fake.
 fn shim_tree(d: &Path) -> (PathBuf, PathBuf, OsString) {
     let user = user_home(&d.join("user-codex"));

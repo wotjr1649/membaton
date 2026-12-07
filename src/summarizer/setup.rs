@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const ELEVATED: &str = "This terminal runs elevated, so MemBaton only created the login links. Run `membaton summarizer test` again from a normal terminal: no daemon or summarizer may run elevated.";
+const ELEVATED_NO_CODEX: &str = "From an elevated terminal only the codex login link is made; nothing was tested. Run `membaton summarizer test` from a normal terminal.";
 const ELEVATED_NO_LINK: &str = "This terminal runs elevated, but MemBaton created no login link where the lines above say so, and did nothing else. Run `membaton summarizer test` again from a normal terminal: no daemon or summarizer may run elevated.";
 
 /// The one elevation check of the CLI: the process token is elevated. A token that cannot be read counts
@@ -76,7 +77,8 @@ pub fn cli_test(home: &Home, exe: &Path, elevated: bool, only: Option<&str>, use
         all &= ok;
     }
     if elevated {
-        out.push(if all { ELEVATED } else { ELEVATED_NO_LINK }.into());
+        let codex = tested.iter().any(|b| b == "codex");
+        out.push(if !codex { ELEVATED_NO_CODEX } else if all { ELEVATED } else { ELEVATED_NO_LINK }.into());
     }
     let text = out.join("\n");
     if all { Ok(text) } else { Err(text) }

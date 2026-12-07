@@ -1,5 +1,5 @@
 //! The hook CLI (M2c): output, ack, Claude's project directory and parent pair, the 1.5-second limit,
-//! the fake-listener tests, the proxy notice and the latency measurement.
+//! the fake-listener tests (the time limits are in `tests/hook_timing.rs`), the proxy notice and the latency measurement.
 // MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
 #![cfg(debug_assertions)]
 mod common;
@@ -128,35 +128,6 @@ fn bad_standard_input_exits_zero_with_no_output_and_one_log_line() {
         }
     }
     assert_eq!(h.lock(), LockState::Free, "no daemon was needed");
-}
-
-#[test]
-fn with_no_daemon_prompt_and_stop_end_within_1_5_seconds_with_no_output() {
-    let h = TestHome::new(true);
-    let g = Guard::new(h.path());
-    g.mark();
-    let (_t, r) = repo("hc4");
-    for event in ["prompt", "stop"] {
-        let o = hook(h.path(), "codex", event, &input("n1", &r));
-        assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{event}");
-        assert!(o.elapsed < Duration::from_millis(2200), "{event} {:?}", o.elapsed);
-        assert!(!h.log().is_empty());
-    }
-}
-
-#[test]
-fn a_stalling_listener_cannot_hold_prompt_or_stop_past_about_two_seconds() {
-    let fake = Listener::start(Mode::Stall);
-    let h = TestHome::on_port(fake.port, true);
-    let g = Guard::new(h.path());
-    g.mark();
-    let (_t, r) = repo("hc5");
-    for (host, event) in [("codex", "prompt"), ("codex", "stop"), ("claude", "prompt"), ("claude", "stop")] {
-        let o = hook(h.path(), host, event, &input("st", &r));
-        assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{host} {event}");
-        assert!(o.elapsed < Duration::from_millis(2200), "{host} {event} {:?}", o.elapsed);
-    }
-    fake.assert_no_token_sent();
 }
 
 #[test]
