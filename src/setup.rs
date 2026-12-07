@@ -177,27 +177,6 @@ pub fn codex_table(codex_home: &Path) -> Option<PathBuf> {
     found.then_some(path)
 }
 
-/// Codex asks before each call of a plugin's MCP tools, and `codex exec` cancels such calls (D5e). The setting the user may
-/// add, as setup's summary and doctor name it; `None` once `config.toml` sets an approval mode for the plugin's server.
-/// MemBaton writes none (U56, U42).
-pub fn codex_approval_line(codex_home: &Path) -> Option<String> {
-    let path = codex_home.join("config.toml");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut ours = false;
-    for line in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()) {
-        if line.starts_with('[') {
-            ours = line.starts_with("[plugins.\"membaton@") && line.replace(' ', "").ends_with(".mcp_servers.membaton]");
-        } else if ours && line.starts_with("default_tools_approval_mode") {
-            return None;
-        }
-    }
-    let m = codex_config_marketplace(&text).unwrap_or_else(|| "<m>".into());
-    Some(format!(
-        "Codex asks before each MemBaton tool call (`codex exec` cancels them). To allow them, add to {}:\n[plugins.\"membaton@{m}\".mcp_servers.membaton]\ndefault_tools_approval_mode = \"approve\"",
-        path.display()
-    ))
-}
-
 /// The line setup's, `update`'s and uninstall's summaries and doctor give for a leftover Codex table (spec 4).
 pub fn table_line(path: &Path) -> String {
     format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", path.display())
@@ -969,11 +948,7 @@ fn summary(o: &mut Out, c: &Ctx, present: &[Host]) {
         o.say(&format!("- {}", table_line(&t)));
     }
     if present.contains(&Host::Codex) {
-        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");
-        if let Some(l) = codex_approval_line(&c.codex_home) {
-            o.say(&format!("- {l}"));
-        }
-    }
+        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");    }
     o.say("- Next: choose a summarizer. Run `membaton summarizer detect`.");
 }
 
@@ -1109,7 +1084,12 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         }
     }
     upgrade::reset_guard(&c.home);
-    upgrade::sweep(&c.home);
+    // never beside an upgrader's swap (spec 7)
+    match upgrade::hold_lock(&c.home, Duration::from_secs(1)) {
+        Ok(Some(_lock)) => upgrade::sweep(&c.home),
+        Ok(None) => ui.say(&format!("Sweep skipped: {BUSY}.")),
+        Err(e) => ui.say(&format!("Sweep skipped: cannot open upgrade.lock: {e}")),
+    }
     ui.say("Claude Code applies a plugin update at its next start. MemBaton itself updates at the next session start.");
     if let Some(t) = codex_table(&c.codex_home) {
         ui.say(&table_line(&t));

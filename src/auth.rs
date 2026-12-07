@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Lifetime of a derived credential the header helper builds.
+/// Lifetime of a derived credential the MCP relay builds.
 pub const DERIVED_LIFETIME_MS: i64 = 3_600_000;
 /// The daemon rejects an `exp_ms` further ahead of its wall clock than lifetime + 5 minutes.
 pub const DERIVED_MAX_AHEAD_MS: i64 = DERIVED_LIFETIME_MS + 300_000;

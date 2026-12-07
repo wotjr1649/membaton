@@ -9,7 +9,7 @@ use crate::daemon::{self, Home};
 use crate::scope::Host;
 use crate::{auth, hooklog, mcp, proc, settings};
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,11 @@ pub const AFTER_SEND: i64 = -32005;
 /// How long a request waits for a daemon to answer; a notification waits `NOTIFICATION_WAIT`, then is dropped.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(8);
 pub const NOTIFICATION_WAIT: Duration = Duration::from_millis(500);
+/// How often a connection is tried while no daemon answers; also each connect's limit, because Windows reports a
+/// refused loopback connect only after about 2 s.
 const POLL: Duration = Duration::from_millis(100);
+/// The longest input line; a longer one gets -32600 and is skipped to its newline.
+pub const MAX_LINE: usize = 16 << 20;
 /// An idle connection this old is not reused.
 const IDLE: Duration = Duration::from_secs(5);
 /// One forwarded message, from the send to the end of its answer.
@@ -124,11 +128,15 @@ impl Relay {
     }
 
     /// The answers to one input line, in order.
-    pub fn handle(&self, line: &str) -> Vec<Value> {
-        let msg: Value = match serde_json::from_str(line) {
+    pub fn handle(&self, line: &[u8]) -> Vec<Value> {
+        let parsed = std::str::from_utf8(line).map_err(|e| e.to_string()).and_then(|t| Ok((t, serde_json::from_str::<Value>(t).map_err(|e| e.to_string())?)));
+        let (line, msg) = match parsed {
             Ok(v) => v,
             Err(e) => return vec![rpc_error(Value::Null, -32700, &format!("Parse error: {e}"))],
         };
+        if !msg.is_object() {
+            return vec![rpc_error(Value::Null, -32600, "Invalid Request: not a JSON object")];
+        }
         let id = msg.get("id").filter(|_| msg.get("method").is_some()).cloned();
         let method = msg["method"].as_str().unwrap_or("");
         let meta = msg.pointer(META_VERSION).and_then(Value::as_str);
@@ -225,9 +233,9 @@ impl Relay {
                     }
                 }
             }
-            let attempt = (Instant::now() + Duration::from_secs(1)).min(until.max(Instant::now() + POLL));
-            if let Ok(s) = client::connect(port, attempt) {
-                match client::prove(&s, port, token.as_deref(), attempt) {
+            let start = Instant::now();
+            if let Ok(s) = client::connect(port, start + POLL) {
+                match client::prove(&s, port, token.as_deref(), (start + Duration::from_secs(1)).min(until.max(start + POLL))) {
                     Probe::Ok(h) if h.api != daemon::API => return Err(Fail::OtherApi),
                     Probe::Ok(h) => {
                         if h.version != daemon::VERSION {
@@ -245,32 +253,49 @@ impl Relay {
             if now >= until {
                 return Err(if unproven { Fail::NotProven(port) } else { Fail::NoDaemon });
             }
-            std::thread::sleep(POLL.min(until - now));
+            std::thread::sleep((start + POLL).saturating_duration_since(now).min(until - now));
         }
     }
 }
 
 /// Reads standard input until its end; each line is handled on its own thread and its answers written as lines.
+/// At the end it returns at once: requests still in flight end with the process (their host is gone).
 pub fn run(host: Host, home: Result<Home, String>) {
     let relay = Arc::new(Relay::new(host, home));
     let out = Arc::new(Mutex::new(std::io::stdout()));
-    let mut workers = Vec::new();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
+    let emit = |out: &Mutex<std::io::Stdout>, v: &Value| {
+        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = writeln!(o, "{v}");
+        let _ = o.flush();
+    };
+    let mut input = std::io::stdin().lock();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if !matches!((&mut input).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            return;
+        }
+        if buf.len() > MAX_LINE && buf.last() != Some(&b'\n') {
+            emit(&out, &rpc_error(Value::Null, -32600, "Invalid Request: the line is longer than 16 MiB"));
+            loop {
+                buf.clear();
+                match (&mut input).take(1 << 20).read_until(b'\n', &mut buf) {
+                    Ok(n) if n > 0 && buf.last() == Some(&b'\n') => break,
+                    Ok(n) if n > 0 => {}
+                    _ => return,
+                }
+            }
+            continue;
+        }
+        let line = buf.trim_ascii().to_vec();
+        if line.is_empty() {
             continue;
         }
         let (relay, out) = (relay.clone(), out.clone());
-        workers.push(std::thread::spawn(move || {
-            for v in relay.handle(line.trim()) {
-                let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = writeln!(o, "{v}");
-                let _ = o.flush();
+        std::thread::spawn(move || {
+            for v in relay.handle(&line) {
+                emit(&out, &v);
             }
-        }));
-        workers.retain(|w| !w.is_finished());
-    }
-    for w in workers {
-        let _ = w.join();
+        });
     }
 }

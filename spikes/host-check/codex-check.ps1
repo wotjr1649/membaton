@@ -56,6 +56,7 @@ function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Te
 $approve = 'mcp_servers.mbspike.default_tools_approval_mode="approve"'
 $bearer = 'mcp_servers.mbspike.bearer_token_env_var="MBSPIKE_TOKEN"'
 
+# d0 and c8 skip the claude-mem row count: they load no user hooks or settings (test homes only), so they cannot write rows, and their runs must not open ~/.claude-mem.
 $cmBefore = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
 $procs = @(); $runs = @()
 try {
@@ -193,9 +194,6 @@ try {
       & codex plugin marketplace add $mkt 2>&1 | Out-File -Encoding utf8 (Join-Path $out 'c8-install.txt')
       & codex plugin add membaton@mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
       if ($LASTEXITCODE) { throw 'codex plugin add failed; see c8-install.txt' }
-      # Codex asks approval for each call of a plugin's MCP tools and codex exec cancels them (D5e): the setting setup names.
-      # A -c override of this key has no effect; the table in config.toml does.
-      Add-Content -Encoding utf8NoBOM -LiteralPath $cfgFile -Value ([Environment]::NewLine + '[plugins."membaton@mbtest".mcp_servers.membaton]' + [Environment]::NewLine + 'default_tools_approval_mode = "approve"')
       $savedLa = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $la
       try {
         $runs += Run-Codex 'c8-write' $hooks "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE."

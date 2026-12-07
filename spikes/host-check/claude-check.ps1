@@ -71,6 +71,7 @@ function Run-Claude($tag, $settings, $mcp, $prompt, [string[]]$Extra = @()) {
 function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Test-Path $f) -and ([double](Get-Content $f) -gt $tEnd + 3)) }
 $http = { param($path) @{ type = 'http'; url = "http://127.0.0.1:$port$path"; headers = @{ Authorization = 'Bearer ${MBSPIKE_TOKEN}' }; allowedEnvVars = @('MBSPIKE_TOKEN'); timeout = 10 } }
 
+# d0 and c8 skip the claude-mem row count: they load no user hooks or settings (test homes only), so they cannot write rows, and their runs must not open ~/.claude-mem.
 $cmBefore = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
 $runs = @()
 try {

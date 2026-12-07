@@ -3,7 +3,7 @@ mod common;
 
 use common::harness::{Env, TOKEN};
 use common::m2c::{self, Listener, Mode, TestHome};
-use membaton::{auth, daemon, mcp, relay};
+use membaton::{auth, daemon, mcp, proc, relay};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -43,8 +43,12 @@ impl Relay {
     }
 
     fn line(&mut self, l: &str) {
+        self.bytes(format!("{l}\n").as_bytes());
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
         let s = self.stdin.as_mut().unwrap();
-        writeln!(s, "{l}").unwrap();
+        s.write_all(b).unwrap();
         s.flush().unwrap();
     }
 
@@ -67,14 +71,15 @@ impl Relay {
         }
     }
 
-    /// Closes stdin; the relay must exit 0 soon.
-    fn close(mut self) {
+    /// Closes stdin; the relay must exit 0 soon. Returns how long it took.
+    fn close(mut self) -> Duration {
         drop(self.stdin.take());
-        let until = Instant::now() + Duration::from_secs(10);
+        let t0 = Instant::now();
+        let until = t0 + Duration::from_secs(10);
         loop {
             if let Some(s) = self.child.try_wait().unwrap() {
                 assert!(s.success(), "{s}");
-                return;
+                return t0.elapsed();
             }
             assert!(Instant::now() < until, "the relay did not exit at stdin EOF");
             std::thread::sleep(Duration::from_millis(20));
@@ -332,10 +337,79 @@ fn codex_gets_no_host_process_header_and_discover_sets_the_version() {
 #[test]
 fn stdout_carries_only_messages_and_a_bad_line_gets_a_parse_error() {
     let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
     let mut r = Relay::start("codex", home.path());
     r.line("not json");
     let e = r.next(Duration::from_secs(5));
     assert_eq!((error_code(&e), &e["id"]), (-32700, &Value::Null));
+    // invalid UTF-8 is a parse error too
+    r.bytes(b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/call\", \"params\": {\"name\": \"\xff\"}}\n");
+    let e = r.next(Duration::from_secs(5));
+    assert_eq!((error_code(&e), &e["id"]), (-32700, &Value::Null), "{e}");
+    // JSON that is not an object is an invalid request, never forwarded
+    for l in ["[1, 2]", "5", "\"tools/call\"", "null"] {
+        r.line(l);
+        let e = r.next(Duration::from_secs(5));
+        assert_eq!((error_code(&e), &e["id"]), (-32600, &Value::Null), "{l}: {e}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+    r.close();
+}
+
+#[test]
+fn a_line_over_16_mib_is_an_invalid_request_and_the_next_line_is_read() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    let mut big = vec![b'x'; relay::MAX_LINE + 10];
+    big.extend_from_slice(b"\n");
+    r.bytes(&big);
+    let e = r.next(Duration::from_secs(10));
+    assert_eq!((error_code(&e), &e["id"]), (-32600, &Value::Null), "{e}");
+    let t = r.ask(&req(2, "tools/list", json!({})));
+    assert!(t["result"]["tools"].is_array(), "{t}");
+    r.close();
+}
+
+#[test]
+fn the_relay_exits_at_eof_without_waiting_for_requests_in_flight() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    // no daemon: this request would poll for 8 s
+    r.send(&req(1, "tools/call", json!({"name": "memory_status"})));
+    std::thread::sleep(Duration::from_millis(300));
+    let took = r.close();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+#[test]
+fn a_connection_idle_5_seconds_is_replaced_by_a_new_proven_one() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    assert!(r.ask(&req(1, "tools/call", json!({"name": "memory_status"}))).get("result").is_some());
+    std::thread::sleep(Duration::from_millis(5300));
+    assert!(r.ask(&req(2, "tools/call", json!({"name": "memory_status"}))).get("result").is_some());
+    let q = fake.requests();
+    assert_eq!(q.iter().filter(|(_, r)| r.starts_with("GET /health")).count(), 2, "{q:?}");
+    let posts = fake.posts();
+    assert_ne!(posts[0].0, posts[1].0, "a new connection");
+    assert!(q.iter().any(|(c, r)| *c == posts[1].0 && r.starts_with("GET /health")), "the new one proved first");
+    r.close();
+}
+
+#[test]
+fn claude_s_host_process_header_is_the_relay_s_real_ancestor_chain() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("claude", home.path());
+    r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    // the relay's parent is this test process, then this process's own ancestors: nearest first, at most 8
+    let me = i64::from(std::process::id());
+    let mut want = vec![proc::Ancestor { pid: me, ctime: proc::creation_time(me).unwrap(), image: String::new() }];
+    want.extend(proc::ancestors(proc::MAX_WALK - 1));
+    let posts = fake.posts();
+    assert_eq!(header(&posts[0].1, "x-membaton-host-process"), Some(proc::host_process_header(&want).as_str()));
     r.close();
 }
 

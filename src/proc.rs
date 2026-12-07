@@ -155,7 +155,7 @@ fn parents() -> std::collections::HashMap<i64, i64> {
     map
 }
 
-/// The longest ancestor walk (the helper header's 8 pairs).
+/// The longest ancestor walk (the host-process header's 8 pairs).
 pub const MAX_WALK: usize = 8;
 
 /// The ancestors of this process (spec section 3), parent first.

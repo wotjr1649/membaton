@@ -211,11 +211,7 @@ fn enter_installs_both_plugins_with_ok_skip_lines_and_a_summary_without_a_codex_
     assert!(sum < next, "{}", ui.text());
     assert!(ui.lines[next..].iter().any(|l| l.contains("Open a new terminal")) && ui.lines[next..].iter().any(|l| l.contains("open /hooks and approve")));
     assert!(ui.lines[next..].iter().any(|l| l.contains("mcp__plugin_membaton_membaton__*")));
-    // Codex asks before each plugin tool call (D5e): the setting is named, never written
-    assert!(ui.lines[next..].iter().any(|l| l.starts_with("- Codex asks before each MemBaton tool call") && l.contains(".mcp_servers.membaton]\ndefault_tools_approval_mode = \"approve\"")), "{}", ui.text());
-    assert!(!std::fs::read_to_string(lab.codex_home.path().join("config.toml")).unwrap_or_default().contains("default_tools_approval_mode"));
-    let other = |l: &&String| !l.starts_with("- Codex asks before each MemBaton tool call");
-    assert!(!ui.lines.iter().filter(other).any(|l| l.contains("config.toml")) && !ui.has("[mcp_servers.membaton]") && !ui.has("helper"), "no Codex entry (U53): {}", ui.text());
+    assert!(!ui.has("config.toml") && !ui.has("[mcp_servers.membaton]") && !ui.has("helper"), "no Codex entry (U53): {}", ui.text());
     // the summarizer line is the last item of the same list
     assert_eq!(ui.lines.last().unwrap(), &format!("- Next: choose a summarizer. Run `{}`.", lab.full("summarizer detect")));
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(setup::record_path(&lab.h.home())).unwrap()).unwrap();
@@ -660,6 +656,16 @@ fn setup_and_update_delete_the_helper_copies_and_their_empty_folder() {
     assert!(setup::update(&lab.ctx(), &mut Script::default()));
     drop(busy);
     assert!(busy_copy.exists() && lab.bin().join("notes.txt").exists());
+    // update sweeps only under upgrade.lock: held elsewhere, it skips the sweep
+    let lab = Lab::new();
+    lab.installed_both();
+    std::fs::create_dir_all(lab.bin()).unwrap();
+    std::fs::write(lab.bin().join("mcp-headers-codex-43851.exe"), b"x").unwrap();
+    let held = upgrade::hold_lock(&lab.h.home(), Duration::ZERO).unwrap().unwrap();
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    drop(held);
+    assert!(lab.bin().join("mcp-headers-codex-43851.exe").exists() && ui.has(&format!("Sweep skipped: {}.", setup::BUSY)), "{}", ui.text());
 }
 
 // ---- update ----
