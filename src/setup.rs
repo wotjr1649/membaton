@@ -1297,18 +1297,20 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     for m in &marks {
         o.say(&format!("  {m}"));
     }
-    o.say("Next steps:");
-    if updated.contains(&Host::Claude) {
-        o.say("- Restart Claude Code: it applies the plugin update at its next start.");
+    let next: Vec<String> = [
+        updated.contains(&Host::Claude).then(|| "- Restart Claude Code: it applies the plugin update at its next start.".to_string()),
+        updated.contains(&Host::Codex).then(|| "- Start Codex, open /hooks and approve the MemBaton hooks again; Codex asks after each MemBaton update.".to_string()),
+        exe_updated.then(|| "- Start new sessions: running sessions keep the MCP relay of the MemBaton they started with until they end.".to_string()),
+        codex_table(&c.codex_home).map(|t| format!("- {}", table_line(&t))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !next.is_empty() {
+        o.say("Next steps:");
     }
-    if updated.contains(&Host::Codex) {
-        o.say("- Start Codex, open /hooks and approve the MemBaton hooks again; Codex asks after each MemBaton update.");
-    }
-    if exe_updated {
-        o.say("- Start new sessions: running sessions keep the MCP relay of the MemBaton they started with until they end.");
-    }
-    if let Some(t) = codex_table(&c.codex_home) {
-        o.say(&format!("- {}", table_line(&t)));
+    for l in &next {
+        o.say(l);
     }
     ok
 }

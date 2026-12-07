@@ -702,7 +702,7 @@ fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
     }
     assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());
     assert!(!ui.has("Start new sessions") && !ui.has("[mcp_servers.membaton]"), "{}", ui.text());
-    // c deselects each optional step
+    // c deselects each optional step; nothing done: no next steps
     let lab = Lab::new();
     lab.installed_both();
     let mut ui = Script::console(&["c", "n", "n", "n", "n"]);
@@ -712,6 +712,7 @@ fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
     for s in ["[skip] Claude Code plugin: not accepted. To update it yourself: `claude plugin marketplace update wm`, then `claude plugin update membaton@wm`", "[skip] Codex plugin: not accepted", "[skip] exe: not accepted", "[skip] MEMBATON_PORT"] {
         assert!(ui.has(s), "{s}: {}", ui.text());
     }
+    assert!(!ui.has("Next steps:"), "{}", ui.text());
     // q, the end of input and no console without --yes: nothing changed, exit 1
     for (console, answers, says) in [(true, &["q"][..], "membaton update cancelled; nothing was changed."), (true, &[][..], "membaton update cancelled; nothing was changed."), (false, &[][..], "No console to answer: nothing was changed.")] {
         let lab = Lab::new();
