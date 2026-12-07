@@ -369,6 +369,10 @@ fn hosts(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
         return r.ok("Codex", "not found on PATH");
     }
     plugin_item("Codex plugin", &c.codex_home.join("plugins").join("cache"), r);
+    match setup::codex_approval_line(&c.codex_home) {
+        Some(l) => r.warn("Codex approval", l),
+        None => r.ok("Codex approval", "config.toml sets the approval mode of MemBaton's tools"),
+    }
     r.ok("Codex hooks", "approve MemBaton's hooks in /hooks after each update; until then MCP calls fail with session_not_registered");
 }
 

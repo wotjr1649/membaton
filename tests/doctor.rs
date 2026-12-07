@@ -53,7 +53,7 @@ impl Lab {
         for h in ["claude", "codex"] {
             std::fs::copy(example("fake_host"), lab.hosts.path().join(format!("{h}.exe"))).unwrap();
         }
-        std::fs::write(lab.codex_home.path().join("config.toml"), "model = \"x\"\n[mcp_servers.other]\ncommand = \"x\"\n").unwrap();
+        std::fs::write(lab.codex_home.path().join("config.toml"), "model = \"x\"\n[mcp_servers.other]\ncommand = \"x\"\n[plugins.\"membaton@wm\".mcp_servers.membaton]\ndefault_tools_approval_mode = \"approve\"\n").unwrap();
         for cache in [lab.codex_home.path().join("plugins/cache"), lab.claude_dir.path().join("plugins/cache")] {
             let v = cache.join("wm").join("membaton").join(daemon::VERSION);
             std::fs::create_dir_all(&v).unwrap();
@@ -115,6 +115,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
+        ("[ok] Codex approval:", "sets the approval mode"),
         ("[ok] database:", "integrity ok, schema 3"),
         ("[ok] summarizer calls:", "0 today"),
         ("[warn] summarizer:", "no backend is listed"),
@@ -165,6 +166,7 @@ fn each_item_reports_its_error() {
         ("[warn] MEMBATON_PORT (this terminal):", "MemBaton no longer reads it"),
         ("[warn] leftovers:", "mcp-headers-codex-43851.exe"),
         ("[error] Codex config:", "Delete the [mcp_servers.membaton] table from"),
+        ("[warn] Codex approval:", "[plugins.\"membaton@<m>\".mcp_servers.membaton]"),
         ("[warn] Claude Code:", "has no MCP relay entry; run `"),
         ("[error] settings:", "prune stops"),
         ("[error] summarizer:", "codex is stopped: the login link is gone"),
@@ -288,6 +290,20 @@ fn the_registry_values_are_judged_without_a_registry() {
         let (errors, t) = line(&|r| doctor::port_var_check(item, Some(v), r));
         assert!(errors == 0 && t.starts_with("[warn] MEMBATON_PORT (user variable):"), "{t}");
     }
+}
+
+#[test]
+fn the_codex_approval_line_names_the_plugin_table_until_it_is_set() {
+    let t = TempDir::new("approval");
+    let line = |text: &str| {
+        std::fs::write(t.path().join("config.toml"), text).unwrap();
+        setup::codex_approval_line(t.path())
+    };
+    let l = line("[marketplaces.wm]\nsource = \"wotjr1649/marketplace\"\n").unwrap();
+    assert!(l.contains("[plugins.\"membaton@wm\".mcp_servers.membaton]\ndefault_tools_approval_mode = \"approve\""), "{l}");
+    assert!(line("[plugins.\"membaton@other\".mcp_servers.membaton]\nenabled = true\n").is_some(), "no approval mode yet");
+    assert!(line("[plugins.\"membaton@wm\".mcp_servers.membaton]\ndefault_tools_approval_mode = \"prompt\" # chosen\n").is_none(), "the user's choice");
+    assert!(line("[mcp_servers.membaton]\ndefault_tools_approval_mode = \"approve\"\n").is_some(), "0.1.x's table does not count");
 }
 
 #[test]
