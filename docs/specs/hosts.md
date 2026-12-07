@@ -8,7 +8,7 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
 
 1. Read `session_id`, `cwd`, `source` and `transcript_path` from the standard input JSON (at most 1 MB). The host fills these in, but Claude's `cwd` follows the model if it runs `cd` in Bash (docs). So scope is fixed at session registration, as in [scope-session.md](scope-session.md).
 2. `ensure` ([daemon.md](daemon.md)).
-3. POST to the daemon's `/hook/<event>` and write the result to standard output. If prompt or stop does not finish within 1.5 seconds in total, it ends with no output. After it finishes writing standard output, prompt reports the last `seq` shown through `/hook/ack` (cursor, [injection.md](injection.md)).
+3. POST to the daemon's `/hook/<event>` and write the result to standard output. If prompt or stop does not finish within 1.5 seconds in total, it ends with no output. After it finishes writing standard output, the hook reports through `/hook/ack` what the output showed: for prompt the last `seq` shown (cursor, [injection.md](injection.md)); for prompt and session-start the `lost` rows whose notice it wrote (`shown`, [delivery.md](delivery.md)). An ack carries `seq`, `shown` or both, and none is sent when there is nothing to report. A hook whose output was not written reports no `shown`, so the notice is shown again.
 4. A failure does not block the host. It ends with exit code 0 and logs to `~/.membaton/logs/hook.log`. The only output exceptions are the proxy notice of [network-auth.md](network-auth.md) and the summarizer notices of [summarizer-runs.md](summarizer-runs.md).
 
 ## Claude Code
@@ -23,7 +23,17 @@ Both hosts use a command hook (`membaton.exe hook <host> <event>`). There is no 
 ## Codex
 
 - Injection is plain text on standard output.
+- Codex runs SessionStart at a session's first prompt, not when the session opens (reading, from the delivery gate's runs; private evidence). A start injection is therefore served, and can be delivered, only once the session has had a prompt.
+- Codex's TUI runs every session's hooks in one shared app-server daemon process (its image lies under `\packages\app-server-daemon\`), so the hook's nearest `codex` ancestor is that daemon and not the session's own process ([scope-session.md](scope-session.md)). Reading, not checked by the delivery gate: those hooks run with the daemon's start-time environment; MemBaton reads no host variable whose difference matters there, because Codex's MCP client runs in the same process.
 - If the Codex hooks are not approved in `/hooks`, the session is not registered and every MCP call fails with `session_not_registered`; the error message points to hook approval.
+
+## What each host records of hook output
+
+The delivery check of [delivery.md](delivery.md) finds an injection in the session's transcript file, read as JSON lines. Only these records count, and the string searched is the one named:
+
+- Claude: `type` `attachment`, `attachment.type` `hook_additional_context` (a hook's JSON `additionalContext`, as plugin hooks were seen recording it) or `hook_success` (a hook's plain-text output, the same text also seen in the request to the model; only when its `content` does not parse as a JSON object, so a JSON answer counts only through `hook_additional_context`), and `attachment.hookEvent` `SessionStart` or `UserPromptSubmit`. The string is `attachment.content`, or one of its strings when it is a list. A shown notice is an `attachment` of type `hook_system_message`.
+- Codex: `type` `response_item`, `payload.type` `message`, `payload.role` `developer`. The string is the `text` of a `payload.content` item whose entry at the same index of `payload.internal_chat_message_metadata_passthrough.content_item_metadata` has `provenance.hook` true.
+- These shapes are readings of records seen on this PC (private evidence); neither host calls them a stable interface. `spikes/host-check/delivery-gate.py` checks them against real sessions, judging only by the host's record and never by the model's answer, and is rerun after host updates; a changed shape shows as lost deliveries and their notice, never as silent success.
 
 ## After compaction
 

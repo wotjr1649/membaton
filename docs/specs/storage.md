@@ -26,6 +26,7 @@ CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL,
   pending_ms INTEGER, retry_ms INTEGER, fails INTEGER NOT NULL DEFAULT 0,
   stop_seq INTEGER NOT NULL DEFAULT 0, turn_open INTEGER NOT NULL DEFAULT 0,
   stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, handoff INTEGER NOT NULL DEFAULT 0,
+  start_served INTEGER NOT NULL DEFAULT 0,                              -- 1 once a session-start answer was served (delivery.md)
   PRIMARY KEY(host, session_id));
 CREATE TABLE memory(
   id INTEGER PRIMARY KEY AUTOINCREMENT,                  -- never reused
@@ -67,11 +68,20 @@ CREATE TABLE metrics(at_ms INTEGER, host TEXT, session_id TEXT, point TEXT,
   items INTEGER, chars INTEGER, est_tokens INTEGER, latency_ms INTEGER);
 CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT,  -- summarizer-runs.md
   model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER);
+CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT NOT NULL,  -- delivery.md; no memory text
+  kind TEXT NOT NULL CHECK(kind IN ('start','prompt')), source TEXT,   -- source: the start hook's source, NULL for prompt and a late start
+  attempt INTEGER NOT NULL, served_ms INTEGER NOT NULL, due_ms INTEGER,  -- attempt 1 or 2; due_ms NULL until checkable
+  transcript_path TEXT, from_offset INTEGER NOT NULL DEFAULT 0,        -- the serving hook's transcript_path and that file's length then
+  from_seq INTEGER, upto_seq INTEGER,                                   -- prompt: the cursor when served and served_seq
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn')),
+  shown INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(host, session_id, nonce));
 CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_rowid='id');
 -- memory_fts sync triggers (ai/ad/au). Turn on the FTS5 'secure-delete' option (persisted in the DB)
 ```
 
-- The migration drops `session.start_head`, `session.start_status_hash` and `session.nudged` and adds the columns and `summary_log` of [summarizer-runs.md](summarizer-runs.md), after the backup of [daemon.md](daemon.md). Existing session rows get `summary_offset` NULL (set by an UPDATE after the column is added): the first hook that stores their transcript path sets the offset to the end of the file's last complete line (after the last LF), so history from before the upgrade is not summarized.
+- The schema 2 migration drops `session.start_head`, `session.start_status_hash` and `session.nudged` and adds the columns and `summary_log` of [summarizer-runs.md](summarizer-runs.md), after the backup of [daemon.md](daemon.md). Existing session rows get `summary_offset` NULL (set by an UPDATE after the column is added): the first hook that stores their transcript path sets the offset to the end of the file's last complete line (after the last LF), so history from before the upgrade is not summarized.
+- Schema 3 (the delivery guarantee, [delivery.md](delivery.md)) adds the table `delivery` and the column `session.start_served`, after one `VACUUM INTO` backup as above, and sets `start_served = 1` on every existing session, so none gets a second start injection. The version is checked again inside the write transaction, so two processes that open the old schema migrate it once.
 - There are two memory kinds, decision and checkpoint. The 24-hour `event` kind is left out of the PoC.
 - `event_id` is a retransmission-prevention key, not a kind. Its form is `^[A-Za-z0-9._:-]{1,64}$`. If the same `event_id` with the same `payload_sha` (SHA-256 of the sanitized content) arrives again in the same project, the first result is returned; if the content differs, a conflict is returned. `payload_sha` is the SHA-256 of a JSON array of the stored (sanitized, then redacted) fields: a decision's topic, title, body and evidence; a checkpoint's goal, body and sorted unique `source_ids`. `expected_revision` is not included. A superseded or expired row answers a retransmission of its `event_id` with its own id and revision until it is physically deleted; after that the `event_id` is new.
 - `topic_key` normalization: NFC, lowercase, each run of whitespace, `_`, `-`, `.`, `/` becomes a single `-`, leading and trailing `-` removed, at most 64 characters, starting with a letter or digit. Anything else is rejected. Letters and digits are Unicode letters and digits, the 64-character limit counts characters, and the stored key is the redacted normal form.
@@ -80,7 +90,7 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_r
 ## Lifetime rules
 
 1. The recall paths (search, id lookup, injection, delta, checkpoint source check) all go through one Rust function. The condition is `state='active' AND expires_ms > :now AND project_id = :bound_project`. `:now` is the value obtained by the clock rule in item 7. The time of every write (`occurred_ms`, `created_ms`, `verified_ms`, `state_changed_ms`) is also stamped with `:now`. Forgotten rows are seen only through management paths outside recall.
-2. Reads do not change memory. The injection record is left only in `metrics` and `session`.
+2. Reads do not change memory. The injection record is left only in `metrics`, `session` and the delivery ledger (nonces and seq bounds, no text; a block sent again is rendered from live memory, so forget and purge apply to the ledger unchanged).
 3. Decision write. It is done in one transaction, in the order below.
    1. Find the active row (the head) of the same `(project_id, topic_key)`.
    2. The retransmission check comes first: if an `event_id` tombstone exists or the row with that `event_id` is forgotten, return `forgotten`. If a row with the same `event_id` is live, finish with the retransmission rule of [Data model](#data-model) (same content: the first result; different: conflict). An expired head is treated as absent in the checks below (only the revision number continues). While a forward jump is pending, the rejection checks of steps 2 and 3 judge whether a `trust='user'` head or a tombstone (`until_ms`) is still live against `hw` instead of `:now`, so a jump cannot unlock them. Every other check, including the revision comparison and steps 5 and 7, uses `:now`, so a write after a real long gap starts a new chain instead of inheriting an expired head's dates. Until the jump is accepted, an agent write to a topic whose user-trust head or tombstone has really expired is still rejected; this is accepted, and `membaton prune` ends it at once by accepting the jump.
@@ -119,7 +129,7 @@ CREATE VIRTUAL TABLE memory_fts USING fts5(fts_text, content='memory', content_r
      - The monotonic clock is not used (whether sleep time is included differs by platform).
      - "Latest" and "oldest" are decided by `seq`, not by time (checkpoint selection, delta, limit eviction).
    - Physical deletion targets: rows for which `retention.grace` has passed since expiry or a state change. Nothing is deleted before `prune_hold_until_ms`. If any row was deleted, FTS5 `optimize` and `wal_checkpoint(TRUNCATE)`.
-   - Auxiliary tables: `metrics`, `summary_log` and `session` rows older than 30 days, `scope` rows with no references, `tombstone` rows whose `until_ms` has passed. No auxiliary row is deleted while a forward jump is pending or before `prune_hold_until_ms`.
+   - Auxiliary tables: `metrics`, `summary_log` and `session` rows older than 30 days, `delivery` rows served more than 7 days ago, `scope` rows with no references, `tombstone` rows whose `until_ms` has passed. No auxiliary row is deleted while a forward jump is pending or before `prune_hold_until_ms`.
    - If the settings file is broken, prune stops ([settings.md](settings.md)).
 8. Checkpoint limit: limits and eviction count only live rows. When a worktree exceeds `limits.checkpoints_per_worktree`, that worktree's oldest checkpoint (smallest `seq`) is changed to forgotten (`forget_root_id` NULL). The latest handoff is not rejected.
 9. Changing a retention period in settings applies from new records on.

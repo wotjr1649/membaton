@@ -1,6 +1,6 @@
 # Injection
 
-This file is the contract for the checkpoint fields and limits, the sanitization of stored strings, and what MemBaton injects into a host session at session start, after compaction and on every prompt.
+This file is the contract for the checkpoint fields and limits, the sanitization of stored strings, and what MemBaton injects into a host session at session start, after compaction and on every prompt. Whether an injection reached the session, and sending it again, are in [delivery.md](delivery.md).
 
 ## Checkpoint contract
 
@@ -23,7 +23,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 ## Injection contract
 
 - Tokens are estimated. Each Hangul syllable (U+AC00 to U+D7A3) counts 1 token, and the other characters count `ceil(n / 3.5)` together.
-- Host limits: the actual budget is `min(inject.session_start.max_tokens, host limit)`. For Claude it is 9,000 characters of output (below the host's 10,000-character limit), for Codex an estimated 2,200 tokens (below the default 2,500-token limit). It is not exceeded even if the setting is larger. Claude's 9,000-character limit counts the characters of the whole output.
+- Host limits: the actual budget is `min(inject.session_start.max_tokens, host limit)`. For Claude it is 9,000 characters of output (below the host's 10,000-character limit), for Codex an estimated 2,200 tokens (below the default 2,500-token limit). It is not exceeded even if the setting is larger. The limit counts the whole printed output, not the injection alone: for Claude its characters, including the JSON form of a notice and its escapes; for Codex its estimated tokens. A session-start answer counts the daemon's notice in it, and a prompt answer counts the lost notice and every part ([delivery.md](delivery.md)).
 
 ### Sanitization and data block
 
@@ -47,7 +47,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - Decision order: within each of the two groups, latest `verified_ms` first.
 - If the budget is exceeded, reduce in this order: (1) block 4, (2) agent decisions, oldest first, (3) CLI decisions, oldest first, (4) the checkpoint's `why`, `verified`, `changed`, in that order, cutting the line end with "…". `goal`, `open` and `next` stay to the end and are output even when they alone exceed a low `inject.session_start.max_tokens`; they total at most 1,170 characters, so the host limit still holds. The number of reduced decisions is reported in one line "N more decisions (use memory_recall)"; it counts every live decision not listed and is left out when there is none. At the default, step (4) is not reached; it is used only when the budget is lowered.
 - Arithmetic: one decision line is about 45 tokens (a 40-character title and the label). With the median checkpoint (about 490 tokens) about 13 decision lines fit; with a checkpoint filled to the limit at 56% Hangul (about 860 tokens), about 6 lines; with an all-Hangul 1,170-character checkpoint (about 1,050 tokens), about 2 lines. This matches the premise that the decision list shrinks only when the checkpoint is large.
-- After session start, set `cursor_seq` to the current maximum `seq`, never back.
+- After session start, set `cursor_seq` to the current maximum `seq`, never back. A late start injection ([delivery.md](delivery.md)) does the same.
 - Every session-start injection writes one metrics row, an empty injection too.
 
 ### Every prompt
@@ -56,6 +56,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - If there are more, append "N more at the next prompt". The cursor moves only through `/hook/ack`, which the hook process sends after it has finished writing standard output: `cursor_seq = max(cursor_seq, min(ack, served_seq))`. `served_seq` is recorded in the session row when the delta is served. The ack is sent with a separate 300 ms limit, and that time is reserved within the hook's 1.5-second budget. If there is no ack, the items appear again at the next prompt (duplicates are possible, losses are not).
 - A checkpoint of this worktree from another session above `cursor_seq` is shown in full instead of its title (block 2 format with its head line), counted as one item; when there are several, only the newest is shown in full. This brings a summary written on a handoff ([summarizer-runs.md](summarizer-runs.md)) to a session that had already started.
 - Delta lines show the full title. If there is no delta, nothing is output (and no metrics row is written). A value of 0 turns it off.
+- The delta shares the answer with the lost notice, a late start injection and injections sent again, all within the host limit; a delta that does not fit waits, and alone in the answer it shrinks to the items that fit ([delivery.md](delivery.md)). Its `served_seq` is then the last item shown, so the rest follows at the next prompt.
 
 ### Labels
 
@@ -65,4 +66,4 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 
 ### Common
 
-- At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block.
+- At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block. Every data block served also gets a row in the delivery ledger ([delivery.md](delivery.md)): its nonce and seq bounds, no text. A block sent again writes no `metrics` row.

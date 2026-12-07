@@ -1,0 +1,59 @@
+# Delivery
+
+The contract for knowing that an injection reached its host session, and for what MemBaton does when it did not: the ledger of served data blocks, the check against the host's own record, sending again, and the notice ([U48](decisions.md)). What the host writes is in [hosts.md](hosts.md); the injection itself is in [injection.md](injection.md).
+
+## What counts as delivered
+
+- An injection is delivered when one record of the session's transcript file, read as JSON lines, holds both its opening tag `<membaton-data nonce=N>` and its closing tag `</membaton-data nonce=N>` ([injection.md](injection.md)) in one string, and the record is a host record of hook output ([hosts.md](hosts.md)). Any other line, such as a tool result or the model's own text, never counts, and the model's answer is never read. Whether the model uses delivered context is not guaranteed here.
+- A changed record shape shows as lost deliveries and their notice, never as silent success ([hosts.md](hosts.md)).
+
+## The ledger
+
+- Each data block the daemon serves gets one row in the `delivery` table ([storage.md](storage.md)); the row holds no memory text: a block sent again is rendered from live memory, so forget and purge ([storage.md](storage.md)) apply to it unchanged. A session-start or prompt answer without a block gets no row.
+- `kind`: `start` (a session-start injection; `source` is the start hook's `source`, NULL when it was served by a prompt hook) or `prompt` (a delta, `from_seq` the cursor when served and `upto_seq` the served seq). `attempt` is 1, or 2 for a block sent again.
+- A row is inserted `pending`, in the transaction that serves the answer, with the serving hook's `transcript_path` (only an absolute path; else none) and that file's length then (0 when the file is absent), read before the connection is taken.
+- `due_ms`, the time from which a row may be checked: a row served by a prompt hook (a delta, a block sent again, a late start) is due when served, since the host writes its record at the start of that turn; a row served by a session-start hook is due when the same session's next prompt hook arrives, and stays NULL until then.
+- `start_served` (session row, [storage.md](storage.md)) is 1 once a session-start answer, with or without a block, or a late start has been served, and 0 for a session registered by its prompt hook.
+- `state`:
+
+| State | Meaning |
+| --- | --- |
+| `pending` | Served, not yet checked |
+| `delivered` | Found in the host's record |
+| `missed` | Not found at the first attempt: it is sent again at the session's next prompt |
+| `resent` | A `missed` row whose block was sent again (the new row has `attempt` 2) |
+| `lost` | Not found after being sent again |
+| `unverifiable` | Cannot be checked: no path was recorded, or its file is missing or unreadable at the check |
+| `unchecked` | A `start` row never due 24 hours after it was served (the session never had a prompt) |
+| `withdrawn` | A `missed` row with nothing of it still live when sent again (forgotten, purged or expired) |
+
+- `shown` is 0 or 1: whether the notice for a `lost` row was written to the user (below).
+- Rows older than 7 days are deleted with the auxiliary rows ([storage.md](storage.md)).
+
+## The check
+
+- It runs in the background, never in a hook's path and never holding the database connection while reading a file.
+- When: 2 seconds after each Stop the daemon handles (Stop, Claude's `StopFailure`, Codex's `Interrupt`) and after each stand-in Stop ([summarizer-runs.md](summarizer-runs.md)), on that session's due `pending` rows served before that Stop; and at each 30-second scheduler check, on rows due at least 60 seconds earlier. The 2 seconds are a reading that both hosts have written the turn's input records by then; a late write shows as `missed` and a duplicate, not as a loss.
+- What: it reads the row's file from `from_offset` (from 0 when the file is shorter) to its end, at most 64 MiB, and applies the rule above. Found: `delivered`. No path, or a file that is missing or unreadable: `unverifiable` (doctor counts a missing file apart). Otherwise `missed` for attempt 1 and `lost` for attempt 2.
+- The scheduler also turns a `start` row not due 24 hours after it was served into `unchecked`.
+
+## The prompt answer
+
+All parts go into one answer within the host limit of [injection.md](injection.md), counted on the whole printed output including the notice; the parts, joined by a line feed, are, in this order:
+
+1. A late start injection, when `start_served = 0` (the session was registered by its prompt hook, or its session-start never reached the daemon): the session-start injection of [injection.md](injection.md), recorded as a `start` row with `source` NULL, moving the cursor as a session start does. The prompt answer runs no git: its branch is the one read at the session's registration, else `(unknown)` ([injection.md](injection.md) checkpoint selection).
+2. Each `missed` row, oldest first, rendered again from live memory under a new nonce: a `start` row as the session-start injection now; a `prompt` row as the delta items with `from_seq < seq <= upto_seq` that are still live, whatever their number. It is recorded as a `pending` row with attempt 2 and the old row becomes `resent`, or `withdrawn` when nothing of it is still live. The cursor and `served_seq` do not move.
+3. The delta of [injection.md](injection.md), with no seq (so no ack) when it does not fit. With no other part in the answer it shrinks to the most items that fit, at least one, so a delta too large for the host limit does not stall the session.
+
+- A start part is also within `inject.session_start.max_tokens`, and is rendered with the budget left after the earlier parts and the notice ([injection.md](injection.md) reduction order). A part that does not fit stays where it is (a `start_served = 0` session, a `missed` row, the delta) and waits for a later prompt, when the notice is gone.
+- A session-start answer counts the daemon's notice (the summarizer notices and the lost notice) in the host limit; the hook's own short notices (proxy, start failure, update) are not counted.
+
+## The notice
+
+- An answer for a session with `lost` rows not yet `shown` carries "MemBaton's memory did not reach this session after it was sent again (checked in the host's record). Run `membaton doctor`." as `systemMessage`: at a prompt in the JSON form `{"systemMessage": …, "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": …}}` (`additionalContext` only with text); at a session start joined with the other notices as in [network-auth.md](network-auth.md).
+- The answer lists those rows. The hook sends them as `shown` in its ack after writing its output ([hosts.md](hosts.md); prompt and session-start alike), and only that ack sets `shown`, so a hook killed before writing shows the notice again next time.
+- The cursor and ack rules of [injection.md](injection.md) stay: a delta's cursor moves by its ack, so a delta sent again may show twice, and nothing is lost.
+
+## Doctor
+
+- For the last 7 days: `delivery: S served, D delivered, R missed, L lost, U unverifiable (M with a missing file), P unchecked`, with a warning line when L > 0 (naming the newest lost row's host and time), when M > 0, when a `missed` row is older than 24 hours, and when rows due over 10 minutes ago are still `pending`; otherwise ok.

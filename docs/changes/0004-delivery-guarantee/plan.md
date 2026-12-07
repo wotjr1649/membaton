@@ -1,6 +1,6 @@
 # 0004 Delivery guarantee: Plan
 
-- Status: revision 2; audit PASS (cycle 1 pass 2); under U49 its code follows.
+- Status: closed; E1 to E8 done ([status.md](status.md)). Spec revision 3 has audit PASS.
 
 | Step | Work | Check |
 | --- | --- | --- |

@@ -13,6 +13,7 @@ The contract for `~/.membaton/settings.json`: its format, validation, environmen
     - If the settings in that folder have no `daemon.port`, the daemon and `ensure` refuse to start. Otherwise it would use the per-user port, which can be the real daemon's.
   - `MEMBATON_TEST_NO_REDACT=1`: turns redaction off.
   - `MEMBATON_TEST_CLOCK_OFFSET_MS`: a value added to the wall clock.
+  - A file `test-drop` in the test home (not a variable) holds a count: that many of the hook's next outputs holding a data block are not written, one less each time, so the delivery gate can force a loss ([delivery.md](delivery.md)). Release builds ignore it.
   - The daemon started by `ensure` has the minimal environment, so it does not receive `MEMBATON_TEST_NO_REDACT` or `MEMBATON_TEST_CLOCK_OFFSET_MS` (`MEMBATON_TEST_HOME` reaches it as `--home`). Tests that need them start the daemon directly with `membaton daemon run`.
 
 The "Yes" in the "Environment variable" column also has an effect only in the process that reads that key. `inject.*` is read by the daemon, so it has an effect only when the daemon is started directly.
