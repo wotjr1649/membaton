@@ -1,0 +1,4 @@
+# The exe needs no Visual C++ redistributable (0003 spec section 1): the C runtime is linked statically, and the cc
+# crate builds bundled C code (SQLite) with /MT.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

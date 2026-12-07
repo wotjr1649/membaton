@@ -73,3 +73,52 @@ fn read_rejects_an_oversized_file_and_a_missing_one() {
     assert!(release::read(&f).unwrap_err().starts_with("release.json cannot be read"));
     std::fs::remove_dir(&dir).unwrap();
 }
+
+/// The DLL names in a PE32+ file's import and delay-import directories.
+fn pe_imports(b: &[u8]) -> Vec<String> {
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let pe = u32_at(0x3C);
+    assert_eq!(&b[pe..pe + 4], b"PE\0\0");
+    let (sections, opt_size, opt) = (u16_at(pe + 6), u16_at(pe + 20), pe + 24);
+    assert_eq!(u16_at(opt), 0x20B, "PE32+");
+    let table = opt + opt_size;
+    let offset = |rva: usize| {
+        (0..sections)
+            .map(|i| table + i * 40)
+            .find_map(|s| {
+                let (va, size, raw) = (u32_at(s + 12), u32_at(s + 8).max(u32_at(s + 16)), u32_at(s + 20));
+                (rva >= va && rva < va + size).then(|| rva - va + raw)
+            })
+            .expect("an RVA inside a section")
+    };
+    let name = |rva: usize| {
+        let o = offset(rva);
+        String::from_utf8_lossy(&b[o..o + b[o..].iter().position(|&c| c == 0).unwrap()]).into_owned()
+    };
+    let mut out = Vec::new();
+    // data directory 1 (imports, 20-byte descriptors, name at +12) and 13 (delay imports, 32 bytes, name at +4)
+    for (dir, size, at) in [(1, 20, 12), (13, 32, 4)] {
+        let rva = u32_at(opt + 112 + dir * 8);
+        if rva == 0 {
+            continue;
+        }
+        let mut d = offset(rva);
+        while b[d..d + size].iter().any(|&c| c != 0) {
+            out.push(name(u32_at(d + at)));
+            d += size;
+        }
+    }
+    out
+}
+
+#[test]
+fn the_exe_needs_no_visual_cpp_runtime() {
+    let imports = pe_imports(&std::fs::read(env!("CARGO_BIN_EXE_membaton")).unwrap());
+    assert!(imports.iter().any(|n| n.eq_ignore_ascii_case("KERNEL32.dll")), "{imports:?}");
+    let crt: Vec<&String> = imports.iter().filter(|n| {
+        let n = n.to_ascii_lowercase();
+        n.starts_with("vcruntime") || n.starts_with("msvcp") || n.starts_with("api-ms-win-crt-")
+    }).collect();
+    assert!(crt.is_empty(), "the exe imports the C runtime {crt:?}: .cargo/config.toml must keep +crt-static");
+}
