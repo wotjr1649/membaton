@@ -281,6 +281,11 @@ class Gate:
         settings = {"hooks": {"SessionStart": [{"matcher": "startup|resume|clear|compact", "hooks": [h("session-start", 10)]}],
                               "UserPromptSubmit": [{"hooks": [h("prompt", 5)]}], "Stop": [{"hooks": [h("stop", 5)]}]}}
         (self.work / ".claude" / "settings.json").write_text(json.dumps(settings, indent=1), encoding="utf-8")
+        if self.host == "codex":
+            # trust this run's folder up front (test CODEX_HOME only): its dialog once led into the session picker
+            key = str(self.work).lower().replace("'", "")
+            with open(self.a.codex_home / "config.toml", "a", encoding="utf-8") as f:
+                f.write(f"\n[projects.'{key}']\ntrust_level = \"trusted\"\n")
         self.run_exe("daemon", "stop")
         self.stopped = self.stop_codex_daemons()
         r = self.run_exe("ensure")
@@ -321,6 +326,8 @@ class Gate:
                 return v
             if pane:  # dialogs before the first hook: each kind answered once
                 scr = pane_screen(pane, 60)
+                if "Working directory · resume" in scr:  # Codex reopened an older thread: not this session's start
+                    raise RuntimeError("Codex showed the resume directory picker")
                 if "trust" not in answered and re.search(r"(?i)\btrust\b", scr) and re.search(r"(?i)\byes\b", scr):
                     # Claude's dialog puts the cursor on "No, exit" first: move to "Yes" before confirming
                     if re.search(r"❯\s*No\b", scr):
