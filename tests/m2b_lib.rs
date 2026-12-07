@@ -65,7 +65,8 @@ fn without_any_git_scopes_are_unavailable_but_the_marker_lookup_works() {
     let sc = Scoper::new(none, dir.path().join("home"));
     assert!(sc.identify(&repo.to_string_lossy()).is_none(), "a Git scope needs git");
     let marked = dir.path().join("marked");
-    std::fs::create_dir_all(marked.join("sub")).unwrap();
+    std::fs::create_dir_all(marked.join("sub/.membaton")).unwrap();
+    assert!(sc.identify(&marked.join("sub").to_string_lossy()).is_none(), "a .membaton folder is no marker");
     std::fs::write(marked.join(".membaton"), "").unwrap();
     let s = sc.identify(&marked.join("sub").to_string_lossy()).unwrap();
     assert!(!s.git);

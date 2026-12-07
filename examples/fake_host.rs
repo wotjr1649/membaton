@@ -1,6 +1,7 @@
 // Test-only fake claude.exe / codex.exe for the setup, update and uninstall tests (0003 plan D4). Copy it into a
 // folder as claude.exe or codex.exe. It appends "<stem> <args>" to calls.txt there and keeps its plugin state in
-// <stem>-state.json: {"marketplace": bool, "installed": bool, "version": "0.174.0"}. A file <stem>-fail whose text
+// <stem>-state.json: {"marketplace": bool, "installed": bool, "version": "0.174.0", "stale": bool, "stays_stale": bool}
+// (stale: the listed marketplace lacks the plugin, so install says "not found" until a refresh clears it, unless stays_stale). A file <stem>-fail whose text
 // is part of the joined arguments makes that call fail with exit code 1.
 use serde_json::{Value, json};
 use std::io::Write;
@@ -33,16 +34,22 @@ fn main() {
         }),
         "plugin marketplace list --json" if claude => json!(if flag(&st, "marketplace") { json!([{"name": "wm", "source": "github", "repo": "wotjr1649/marketplace"}]) } else { json!([]) }),
         "plugin marketplace list --json" => json!({"marketplaces": if flag(&st, "marketplace") { json!([{"name": "wm", "root": "C:\\fake\\wm"}]) } else { json!([]) }}),
+        "plugin marketplace update wm" | "plugin marketplace upgrade wm" => {
+            if !flag(&st, "stays_stale") {
+                st["stale"] = json!(false);
+            }
+            json!("refreshed")
+        }
         a if a.starts_with("plugin marketplace add ") => {
             st["marketplace"] = json!(true);
             if a.ends_with("--json") { json!({"name": "wm", "source": "wotjr1649/marketplace"}) } else { json!("added") }
         }
-        "plugin install membaton@wm --scope user" | "plugin add membaton@wm" if flag(&st, "marketplace") => {
+        "plugin install membaton@wm --scope user" | "plugin add membaton@wm" if flag(&st, "marketplace") && !flag(&st, "stale") => {
             st["installed"] = json!(true);
             json!("installed")
         }
         "plugin install membaton@wm --scope user" | "plugin add membaton@wm" => {
-            eprintln!("unknown marketplace");
+            eprintln!("{}", if flag(&st, "stale") { "plugin membaton not found in marketplace wm" } else { "unknown marketplace" });
             std::process::exit(1);
         }
         "plugin uninstall membaton@wm" | "plugin remove membaton@wm" => {

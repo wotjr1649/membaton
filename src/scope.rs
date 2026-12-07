@@ -208,7 +208,8 @@ impl Scoper {
             }
             None => {
                 let start = dunce::canonicalize(path).ok()?;
-                let dir = start.ancestors().find(|d| d.join(MARKER).exists())?;
+                // a file only: a folder of that name, such as the home `~/.membaton`, is no marker (0003 D5d)
+                let dir = start.ancestors().find(|d| d.join(MARKER).is_file())?;
                 let wt = display_path(&dir.to_string_lossy());
                 // Reading: the marker plays the role of the git common dir, so the two ids differ.
                 let pr = format!("{}/{MARKER}", wt.trim_end_matches('/'));

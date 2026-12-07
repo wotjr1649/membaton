@@ -307,6 +307,11 @@ impl Host {
         }
     }
 
+    /// The refresh of a listed marketplace: the first of `update`'s commands.
+    fn refresh(self, m: &str) -> Vec<String> {
+        self.update(m).remove(0)
+    }
+
     fn update(self, m: &str) -> Vec<Vec<String>> {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         match self {
@@ -705,7 +710,7 @@ fn read_host<'a>(c: &'a Ctx, ui: &mut dyn Ui, host: Host) -> (Option<HostCtx<'a>
 fn install_cmds(h: &HostCtx, m: Option<&str>) -> String {
     let install = format!("`{}`", shown(h.host, &h.host.install(m.unwrap_or("<m>"))));
     match m {
-        Some(_) => install,
+        Some(m) => format!("`{}`, then {install}", shown(h.host, &h.host.refresh(m))),
         None => format!("`{}`, then {install} (the marketplace name it reports)", shown(h.host, &h.add_args())),
     }
 }
@@ -1068,19 +1073,38 @@ fn host_step(ui: &mut dyn Ui, host: Host, h: Option<&HostCtx>, plan: &HostPlan, 
             true
         }
         HostPlan::Install(m) => {
-            let m = match m.clone().map(Ok).unwrap_or_else(|| h.add_marketplace(ui)) {
-                Ok(m) => m,
-                Err(e) => {
-                    mark(ui, "fail", &name, format!("{e}. Next: run it yourself, then `membaton setup` again"));
-                    return false;
+            // a listed marketplace is refreshed first: its snapshot may predate MemBaton's entry (spec 5 step 4)
+            let mut refresh = None;
+            let m = match m {
+                Some(m) => {
+                    let args = h.host.refresh(m);
+                    let r = h.run(ui, &args);
+                    if !r.ok {
+                        mark(ui, "fail", &name, format!("`{}` failed: {}. Next: run it yourself, then `membaton setup` again", shown(h.host, &args), r.err));
+                        return false;
+                    }
+                    refresh = Some(shown(h.host, &args));
+                    m.clone()
                 }
+                None => match h.add_marketplace(ui) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        mark(ui, "fail", &name, format!("{e}. Next: run it yourself, then `membaton setup` again"));
+                        return false;
+                    }
+                },
             };
             let args = h.host.install(&m);
             let r = h.run(ui, &args);
+            let cmd = shown(h.host, &args);
             if r.ok {
-                mark(ui, "ok", &name, format!("installed (ran `{}`)", shown(h.host, &args)));
+                let ran = refresh.map(|f| format!("`{f}`, then ")).unwrap_or_default();
+                mark(ui, "ok", &name, format!("installed (ran {ran}`{cmd}`)"));
+            } else if let Some(f) = refresh {
+                // the refresh succeeded and the host still fails the install: the plugin is not in the marketplace it holds
+                mark(ui, "fail", &name, format!("`{cmd}` failed after `{f}` succeeded: {}. Next: run `{f}`, then `{cmd}` yourself, then `membaton setup` again", r.err));
             } else {
-                mark(ui, "fail", &name, format!("`{}` failed: {}. Next: run it yourself, then `membaton setup` again", shown(h.host, &args), r.err));
+                mark(ui, "fail", &name, format!("`{cmd}` failed: {}. Next: run it yourself, then `membaton setup` again", r.err));
             }
             r.ok
         }

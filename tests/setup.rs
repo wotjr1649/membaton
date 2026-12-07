@@ -366,6 +366,80 @@ fn a_failing_host_command_names_its_cause_and_next_action_and_fails_setup_withou
     assert!(setup::record_path(&lab.h.home()).is_file(), "steps 1 and 2 succeeded");
 }
 
+// ---- D5d: a listed marketplace is refreshed before the install ----
+
+fn stale(lab: &Lab, host: &str, extra: serde_json::Value) {
+    let mut s = json!({"marketplace": true, "stale": true});
+    s.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    lab.state(host, s);
+}
+
+#[test]
+fn a_listed_marketplace_is_refreshed_announced_and_named_in_the_plan_before_the_install_and_an_unlisted_one_is_added() {
+    let lab = Lab::new();
+    stale(&lab, "claude", json!({}));
+    let mut ui = Script::console(&[""]);
+    assert!(setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    let apply = [
+        "claude plugin marketplace update wm",
+        "claude plugin install membaton@wm --scope user",
+        "codex plugin marketplace add wotjr1649/marketplace --json",
+        "codex plugin add membaton@wm",
+    ];
+    assert_eq!(lab.calls(), [&READS[..], &apply[..]].concat(), "Claude refreshes then installs, Codex (unlisted) adds and never refreshes");
+    let checking = ui.at("Checking Claude Code and Codex (read only: ");
+    assert!(ui.lines[checking].contains("`claude plugin marketplace list --json`"), "{}", ui.lines[checking]);
+    assert!(ui.has("  4. Claude Code plugin: optional: run `claude plugin marketplace update wm`, then `claude plugin install membaton@wm --scope user`"), "{}", ui.text());
+    assert!(ui.has("  5. Codex plugin: optional: run `codex plugin marketplace add wotjr1649/marketplace`, then `codex plugin add membaton@<m>`"), "{}", ui.text());
+    assert!(ui.at("Running `claude plugin marketplace update wm` (this can take a minute)") < ui.at("Running `claude plugin install membaton@wm --scope user`"), "{}", ui.text());
+    assert!(ui.has("[ok] Claude Code plugin: installed (ran `claude plugin marketplace update wm`, then `claude plugin install membaton@wm --scope user`)"), "{}", ui.text());
+    assert!(ui.has("[ok] Codex plugin: installed (ran `codex plugin add membaton@wm`)"), "{}", ui.text());
+}
+
+#[test]
+fn codex_upgrades_its_listed_marketplace_by_the_hosts_own_name_and_yes_without_a_console_prints_the_refresh() {
+    let lab = Lab::new();
+    lab.codex_config();
+    stale(&lab, "codex", json!({}));
+    let mut ui = Script::default();
+    assert!(setup::setup(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(ui.has("  5. Codex plugin: optional: run `codex plugin marketplace upgrade wm`, then `codex plugin add membaton@wm`"), "{}", ui.text());
+    assert!(ui.asked.is_empty() && ui.has("--yes or MEMBATON_YES=1: proceeding with this plan."), "{}", ui.text());
+    let calls = lab.calls();
+    let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c}: {calls:?}"));
+    assert!(at("codex plugin marketplace upgrade wm") < at("codex plugin add membaton@wm"), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("codex plugin marketplace add")), "{calls:?}");
+    assert!(ui.has("[ok] Codex plugin: installed (ran `codex plugin marketplace upgrade wm`, then `codex plugin add membaton@wm`)"), "{}", ui.text());
+}
+
+#[test]
+fn a_failing_refresh_fails_with_cause_and_next_action_and_skips_that_host_s_install() {
+    let lab = Lab::new();
+    stale(&lab, "claude", json!({}));
+    lab.fail("claude", "plugin marketplace update");
+    let mut ui = Script::console(&["y"]);
+    assert!(!setup::setup(&lab.ctx(), &mut ui));
+    let fail = format!("[fail] Claude Code plugin: `claude plugin marketplace update wm` failed: simulated failure. Next: run it yourself, then `{}` again", lab.full("setup"));
+    assert!(ui.has(&fail), "{}", ui.text());
+    assert!(ui.lines[ui.at("Summary:")..].iter().any(|l| l.contains(&fail)), "the summary holds the failure");
+    assert!(!lab.calls().iter().any(|c| c.starts_with("claude plugin install")), "{:?}", lab.calls());
+    assert!(lab.calls().contains(&"codex plugin add membaton@wm".to_string()), "Codex still runs");
+}
+
+#[test]
+fn a_refresh_that_succeeds_while_the_install_says_not_found_fails_naming_both_commands() {
+    let lab = Lab::new();
+    stale(&lab, "claude", json!({"stays_stale": true}));
+    let mut ui = Script::console(&["y"]);
+    assert!(!setup::setup(&lab.ctx(), &mut ui), "{}", ui.text());
+    let refresh = "claude plugin marketplace update wm";
+    let install = "claude plugin install membaton@wm --scope user";
+    let fail = format!("[fail] Claude Code plugin: `{install}` failed after `{refresh}` succeeded: plugin membaton not found in marketplace wm. Next: run `{refresh}`, then `{install}` yourself, then `{}` again", lab.full("setup"));
+    assert!(ui.has(&fail), "{}", ui.text());
+    let calls = lab.calls();
+    assert!(calls.contains(&refresh.to_string()) && calls.contains(&install.to_string()), "{calls:?}");
+}
+
 #[test]
 fn codex_without_the_helper_variables_is_skipped() {
     let lab = Lab::new();

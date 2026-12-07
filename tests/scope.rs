@@ -71,6 +71,9 @@ fn non_git_folder_uses_the_membaton_marker() {
     std::fs::create_dir_all(plain.join("deep/er")).unwrap();
     let sc = scoper(&t.path().join("home"));
     assert_eq!(sc.identify(&s(&plain.join("deep/er"))), None);
+    // a folder named .membaton (like the home ~/.membaton) is no marker
+    std::fs::create_dir_all(plain.join("deep/.membaton")).unwrap();
+    assert_eq!(scoper(&t.path().join("home")).identify(&s(&plain.join("deep/er"))), None);
     std::fs::write(plain.join(".membaton"), "").unwrap();
     let sc = scoper(&t.path().join("home"));
     let a = sc.identify(&s(&plain.join("deep/er"))).unwrap();
