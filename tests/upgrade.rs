@@ -89,7 +89,7 @@ impl Lab {
     }
 
     fn upgrade_with(&self, new: &[u8], l: &Limits) -> Run {
-        let (rel, exe) = self.release("0.2.0", new, new);
+        let (rel, exe) = self.release("9.2.0", new, new);
         upgrade::run(&self.home(), &rel, Some(&exe), l)
     }
 
@@ -157,15 +157,15 @@ fn an_update_hands_over_on_the_same_port_and_sweeps_the_helper_copies() {
     std::fs::write(&copy, b"old helper").unwrap();
     lab.start_old();
     assert_eq!(lab.answering().as_deref(), Some("0.1.0"));
-    let new = fake("0.2.0", "ok", 0);
+    let new = fake("9.2.0", "ok", 0);
     let r = lab.upgrade(&new);
     assert!(Lab::done("updated")(&r), "{r:?}");
-    assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
-    assert_eq!(lab.live_version(), "membaton 0.2.0");
+    assert_eq!(lab.answering().as_deref(), Some("9.2.0"));
+    assert_eq!(lab.live_version(), "membaton 9.2.0");
     assert!(!copy.exists() && !helpers.exists(), "0.1.x's helper copy and its empty folder are swept");
     let g = lab.guard();
-    assert_eq!((g.target.as_deref(), g.outcome.as_deref(), g.attempts.len()), (Some("0.2.0"), Some("updated"), 1));
-    assert!(lab.h.log().contains("0.2.0 updated"), "{}", lab.h.log());
+    assert_eq!((g.target.as_deref(), g.outcome.as_deref(), g.attempts.len()), (Some("9.2.0"), Some("updated"), 1));
+    assert!(lab.h.log().contains("9.2.0 updated"), "{}", lab.h.log());
     assert!(!upgrade::lock_held(&lab.home()), "upgrade.lock is released");
 }
 
@@ -173,7 +173,7 @@ fn an_update_hands_over_on_the_same_port_and_sweeps_the_helper_copies() {
 fn a_new_daemon_that_exits_at_once_is_rolled_back_and_the_old_one_started() {
     let lab = Lab::new("ok");
     lab.start_old();
-    let r = lab.upgrade(&fake("0.2.0", "exit", 0));
+    let r = lab.upgrade(&fake("9.2.0", "exit", 0));
     assert!(Lab::done("rolled_back")(&r), "{r:?}");
     assert!(cause(&r).contains("exit code 1"), "{r:?}");
     assert_eq!(lab.live_version(), "membaton 0.1.0", "the old exe is swapped back");
@@ -185,7 +185,7 @@ fn a_new_daemon_that_exits_at_once_is_rolled_back_and_the_old_one_started() {
 fn a_new_daemon_that_never_answers_is_ended_by_its_image_and_rolled_back() {
     let lab = Lab::new("ok");
     lab.start_old();
-    let r = lab.upgrade(&fake("0.2.0", "silent", 0));
+    let r = lab.upgrade(&fake("9.2.0", "silent", 0));
     assert!(Lab::done("rolled_back")(&r), "{r:?}");
     assert!(cause(&r).contains("did not answer /health"), "{r:?}");
     assert_eq!(lab.answering().as_deref(), Some("0.1.0"));
@@ -197,9 +197,9 @@ fn a_migration_longer_than_the_start_wait_is_waited_for() {
     let lab = Lab::new("ok");
     lab.start_old();
     let l = Limits { start: Duration::from_millis(500), ..limits() };
-    let r = lab.upgrade_with(&fake("0.2.0", "ok", 1500), &l);
+    let r = lab.upgrade_with(&fake("9.2.0", "ok", 1500), &l);
     assert!(Lab::done("updated")(&r), "{r:?}");
-    assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
+    assert_eq!(lab.answering().as_deref(), Some("9.2.0"));
 }
 
 #[test]
@@ -207,18 +207,18 @@ fn a_daemon_still_migrating_at_the_cap_is_left_running_with_the_new_exe() {
     let lab = Lab::new("ok");
     lab.start_old();
     let l = Limits { migrate: Duration::from_secs(1), ..limits() };
-    let r = lab.upgrade_with(&fake("0.2.0", "ok", 8000), &l);
+    let r = lab.upgrade_with(&fake("9.2.0", "ok", 8000), &l);
     assert!(Lab::done("failed_after_migration")(&r), "{r:?}");
     assert_eq!(cause(&r), "the migration still runs");
     assert_eq!(lab.h.lock(), LockState::Starting, "the migrating daemon is not ended");
-    assert_eq!(lab.live_version(), "membaton 0.2.0", "the new exe stays");
+    assert_eq!(lab.live_version(), "membaton 9.2.0", "the new exe stays");
 }
 
 #[test]
 fn a_lock_freed_without_a_port_fails_with_the_exit_code_read_through_the_handle() {
     let lab = Lab::new("ok");
     lab.start_old();
-    let r = lab.upgrade(&fake("0.2.0", "freed", 0));
+    let r = lab.upgrade(&fake("9.2.0", "freed", 0));
     assert!(Lab::done("rolled_back")(&r), "{r:?}");
     assert!(cause(&r).contains("exit code 4"), "{r:?}");
     assert_eq!(lab.answering().as_deref(), Some("0.1.0"));
@@ -229,7 +229,7 @@ fn a_daemon_still_migrating_at_the_first_wait_cap_stops_the_handoff() {
     let lab = Lab::new("ok");
     let held = daemon::acquire(lab.h.path()).unwrap().unwrap();
     let l = Limits { migrate: Duration::from_secs(1), ..limits() };
-    let r = lab.upgrade_with(&fake("0.2.0", "ok", 0), &l);
+    let r = lab.upgrade_with(&fake("9.2.0", "ok", 0), &l);
     assert!(Lab::done("failed_after_migration")(&r), "{r:?}");
     assert!(lab.starts().is_empty(), "nothing started: {:?}", lab.starts());
     assert_eq!(lab.h.lock(), LockState::Starting);
@@ -245,7 +245,7 @@ fn a_daemon_lock_held_empty_before_the_handoff_is_waited_for() {
         std::thread::sleep(Duration::from_millis(1500));
         drop(held);
     });
-    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
     t.join().unwrap();
     assert!(Lab::done("updated")(&r), "{r:?}");
 }
@@ -258,10 +258,10 @@ fn a_schema_change_before_the_failure_keeps_the_new_exe_and_records_the_backup()
     let backup = lab.h.path().join("membaton.db.v1-5.bak");
     std::fs::write(&backup, b"x").unwrap();
     lab.start_old();
-    let r = lab.upgrade(&fake("0.2.0", "schema", 0));
+    let r = lab.upgrade(&fake("9.2.0", "schema", 0));
     assert!(Lab::done("failed")(&r), "{r:?}");
     assert!(cause(&r).contains("the database schema changed, so the new version stays"), "{r:?}");
-    assert_eq!(lab.live_version(), "membaton 0.2.0");
+    assert_eq!(lab.live_version(), "membaton 9.2.0");
     assert_eq!(lab.guard().backup.as_deref(), Some(backup.to_string_lossy().as_ref()));
     assert_eq!(upgrade::schema_version(&db).as_deref(), Some("99"));
 }
@@ -270,7 +270,7 @@ fn a_schema_change_before_the_failure_keeps_the_new_exe_and_records_the_backup()
 fn a_port_taken_during_the_handoff_swaps_back_and_starts_nothing() {
     let lab = Lab::new("ok");
     let _taken = membaton::port::bind_exclusive(lab.h.port).unwrap();
-    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
     assert!(Lab::done("failed")(&r), "{r:?}");
     assert!(cause(&r).starts_with(&format!("port {} is in use (connections still closing, or another program)", lab.h.port)), "{r:?}");
     assert_eq!(lab.live_version(), "membaton 0.1.0");
@@ -283,7 +283,7 @@ fn a_port_taken_during_the_handoff_swaps_back_and_starts_nothing() {
 fn an_old_daemon_that_does_not_stop_fails_the_update_and_nothing_starts() {
     let lab = Lab::new("stubborn");
     lab.start_old();
-    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
     assert!(Lab::done("failed")(&r), "{r:?}");
     assert_eq!(cause(&r), "the running daemon did not stop");
     assert_eq!(lab.live_version(), "membaton 0.1.0");
@@ -292,12 +292,12 @@ fn an_old_daemon_that_does_not_stop_fails_the_update_and_nothing_starts() {
 
 #[test]
 fn a_newer_running_daemon_is_never_replaced() {
-    let lab = Lab::with_old("0.3.0", "ok");
+    let lab = Lab::with_old("9.3.0", "ok");
     lab.start_old();
-    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
     assert!(Lab::done("failed")(&r), "{r:?}");
-    assert_eq!(cause(&r), "a newer daemon 0.3.0 runs");
-    assert_eq!(lab.answering().as_deref(), Some("0.3.0"));
+    assert_eq!(cause(&r), "a newer daemon 9.3.0 runs");
+    assert_eq!(lab.answering().as_deref(), Some("9.3.0"));
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn an_older_or_equal_release_and_a_held_lock_try_nothing() {
         assert!(matches!(&r, Run::Skipped(c) if c.contains("is not newer")), "{r:?}");
     }
     let _held = upgrade::hold_lock(&lab.home(), Duration::ZERO).unwrap().unwrap();
-    let r = lab.upgrade(&fake("0.2.0", "ok", 0));
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
     assert!(matches!(&r, Run::Skipped(c) if c.contains("upgrade.lock is held")), "{r:?}");
     assert_eq!(lab.guard(), Guard::default(), "no attempt recorded");
     assert_eq!(lab.live_version(), "membaton 0.1.0");
@@ -319,15 +319,15 @@ fn an_older_or_equal_release_and_a_held_lock_try_nothing() {
 #[test]
 fn a_download_with_the_wrong_hash_or_version_is_refused_and_removed() {
     let lab = Lab::new("ok");
-    let new = fake("0.2.0", "ok", 0);
-    let (rel, exe) = lab.release("0.2.0", &new, b"something else");
+    let new = fake("9.2.0", "ok", 0);
+    let (rel, exe) = lab.release("9.2.0", &new, b"something else");
     let r = upgrade::run(&lab.home(), &rel, Some(&exe), &limits());
     assert_eq!(cause(&r), "the download does not match the SHA-256 in release.json");
-    let wrong = fake("0.2.1", "ok", 0);
-    let (rel, exe) = lab.release("0.2.0", &wrong, &wrong);
+    let wrong = fake("9.2.1", "ok", 0);
+    let (rel, exe) = lab.release("9.2.0", &wrong, &wrong);
     upgrade::reset_guard(&lab.home());
     let r = upgrade::run(&lab.home(), &rel, Some(&exe), &limits());
-    assert!(cause(&r).contains("reports \"membaton 0.2.1\""), "{r:?}");
+    assert!(cause(&r).contains("reports \"membaton 9.2.1\""), "{r:?}");
     assert_eq!(lab.live_version(), "membaton 0.1.0");
     let left: Vec<_> = std::fs::read_dir(lab.dir()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["membaton.exe"], "no download left");
@@ -356,8 +356,8 @@ fn the_image_test_matches_only_a_process_running_the_current_exe() {
 fn the_detached_upgrader_hands_over_with_breakaway() {
     let lab = Lab::new("ok");
     lab.start_old();
-    let new = fake("0.2.0", "ok", 0);
-    let (rel, exe) = lab.release("0.2.0", &new, &new);
+    let new = fake("9.2.0", "ok", 0);
+    let (rel, exe) = lab.release("9.2.0", &new, &new);
     let mut args = upgrade::upgrader_args(&lab.home(), &rel);
     args.extend(["--source".to_string(), exe.to_string_lossy().into_owned()]);
     let env = upgrade::upgrader_env(ensure::daemon_env().unwrap(), &|_| None);
@@ -368,7 +368,7 @@ fn the_detached_upgrader_hands_over_with_breakaway() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(lab.guard().outcome.as_deref(), Some("updated"), "{:?} {}", lab.guard(), lab.h.log());
-    assert_eq!(lab.answering().as_deref(), Some("0.2.0"));
+    assert_eq!(lab.answering().as_deref(), Some("9.2.0"));
 }
 
 // ---- the daemon's bind ----
@@ -535,17 +535,17 @@ fn the_guard_limits_a_target_and_starts_over_for_a_newer_one() {
     let v = |s| Version::parse(s).unwrap();
     let min = 60_000;
     let mut g = Guard::default();
-    assert!(upgrade::guard_allows(&g, v("0.2.0"), 0));
-    upgrade::record_attempt(&mut g, v("0.2.0"), 0);
-    assert!(!upgrade::guard_allows(&g, v("0.2.0"), 9 * min), "once per 10 minutes");
-    assert!(upgrade::guard_allows(&g, v("0.2.0"), 10 * min));
-    upgrade::record_attempt(&mut g, v("0.2.0"), 10 * min);
-    upgrade::record_attempt(&mut g, v("0.2.0"), 20 * min);
-    assert!(!upgrade::guard_allows(&g, v("0.2.0"), 60 * min), "3 times in all");
+    assert!(upgrade::guard_allows(&g, v("9.2.0"), 0));
+    upgrade::record_attempt(&mut g, v("9.2.0"), 0);
+    assert!(!upgrade::guard_allows(&g, v("9.2.0"), 9 * min), "once per 10 minutes");
+    assert!(upgrade::guard_allows(&g, v("9.2.0"), 10 * min));
+    upgrade::record_attempt(&mut g, v("9.2.0"), 10 * min);
+    upgrade::record_attempt(&mut g, v("9.2.0"), 20 * min);
+    assert!(!upgrade::guard_allows(&g, v("9.2.0"), 60 * min), "3 times in all");
     assert!(!upgrade::guard_allows(&g, v("0.1.9"), 60 * min), "an older target waits for a reset");
-    assert!(upgrade::guard_allows(&g, v("0.2.1"), 60 * min), "a newer target starts over");
-    upgrade::record_attempt(&mut g, v("0.2.1"), 60 * min);
-    assert_eq!((g.target.as_deref(), g.attempts.len()), (Some("0.2.1"), 1));
+    assert!(upgrade::guard_allows(&g, v("9.2.1"), 60 * min), "a newer target starts over");
+    upgrade::record_attempt(&mut g, v("9.2.1"), 60 * min);
+    assert_eq!((g.target.as_deref(), g.attempts.len()), (Some("9.2.1"), 1));
     let h = TestHome::new(true);
     upgrade::write_guard(&h.home(), &g).unwrap();
     assert_eq!(upgrade::read_guard(&h.home()), g);
