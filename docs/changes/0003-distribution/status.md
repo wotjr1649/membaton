@@ -8,3 +8,4 @@
 - Checks after the fixes: clippy clean; cargo test 456 passed; breakaway script and c8 on both hosts pass; `release.py --check` passes (private evidence).
 - Open questions for the user: none.
 - Next action: the user runs the open D8 items (release 0.2.1 first, for the update run); then status becomes closed.
+- Release 0.2.1 published (A e398ba0, B 23dc5a3; private evidence): job-stopped host commands, plan numbering, D9 documents; marketplace updated. Next action: the user's open D8 runs (a real `membaton update` to 0.2.1 first), then 0003 closes.
