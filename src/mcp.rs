@@ -121,7 +121,7 @@ impl Mcp {
     }
 
     /// Binds the call, then runs `f` on a blocking thread.
-    async fn run(&self, ctx: RequestContext<RoleServer>, f: impl FnOnce(&Core, &Session) -> ToolOut + Send + 'static) -> CallToolResult {
+    async fn run(&self, tool: &'static str, ctx: RequestContext<RoleServer>, f: impl FnOnce(&Core, &Session) -> ToolOut + Send + 'static) -> CallToolResult {
         // a header that is not UTF-8 counts as malformed (an empty value)
         let header = ctx
             .extensions
@@ -131,8 +131,11 @@ impl Mcp {
         let sid = ctx.meta.get("sessionId").and_then(Value::as_str).map(String::from);
         let core = self.core.clone();
         let out = tokio::task::spawn_blocking(move || {
-            let ses = core.bind(header.as_deref(), sid.as_deref())?;
-            f(&core, &ses)
+            let t0 = std::time::Instant::now();
+            let bound = core.bind(header.as_deref(), sid.as_deref());
+            let out = bound.as_ref().map_err(Clone::clone).and_then(|ses| f(&core, ses));
+            core.record_mcp_call(tool, bound.as_ref().ok(), &out, t0);
+            out
         })
         .await
         .unwrap_or_else(|e| Err(format!("internal error: {e}")));
@@ -215,7 +218,7 @@ impl Mcp {
         description = "Search or list this project's live memory. With query: ranked search (use Korean and English keywords in separate calls). Without query: newest first, e.g. kinds=[\"checkpoint\"] with since for a period view. Returns id, kind, title and a 200-character preview; memory_get reads the whole item."
     )]
     async fn memory_recall(&self, Parameters(a): Parameters<RecallArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run(ctx, move |core, ses| {
+        self.run("memory_recall", ctx, move |core, ses| {
             let limit = a.limit.unwrap_or(5);
             if !(1..=10).contains(&limit) {
                 return Err("limit must be from 1 to 10".into());
@@ -249,7 +252,7 @@ impl Mcp {
 
     #[tool(description = "Read one memory item by id: its body, evidence and the titles of its sources.")]
     async fn memory_get(&self, Parameters(a): Parameters<GetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run(ctx, move |core, ses| {
+        self.run("memory_get", ctx, move |core, ses| {
             let conn = core.conn();
             let Some((r, titles)) = policy::get(&conn, &ses.project_id, a.id, policy::wall_ms()).map_err(db_err)? else {
                 return Err(format!("not found: {}", a.id));
@@ -271,7 +274,7 @@ impl Mcp {
         description = "Create or update a project decision identified by topic_key; a new write supersedes the old revision. Pass expected_revision to avoid overwriting a concurrent change. Not for secrets."
     )]
     async fn decision_upsert(&self, Parameters(a): Parameters<UpsertArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run(ctx, move |core, ses| {
+        self.run("decision_upsert", ctx, move |core, ses| {
             let git = core.git_state(ses).map_err(db_err)?;
             let mut conn = core.conn();
             let d = DecisionInput {
@@ -291,7 +294,7 @@ impl Mcp {
         description = "Save a handoff for this worktree: goal, changed, why, verified, open, next. Fields are short; an over-long field is rejected with how much to cut. source_ids lists the memory ids it builds on."
     )]
     async fn work_checkpoint(&self, Parameters(a): Parameters<CheckpointArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run(ctx, move |core, ses| {
+        self.run("work_checkpoint", ctx, move |core, ses| {
             let git = core.git_state(ses).map_err(db_err)?;
             let mut conn = core.conn();
             fn refs(v: &[String]) -> Vec<&str> {
@@ -317,7 +320,7 @@ impl Mcp {
         description = "Forget a wrong or stale item: a checkpoint by id, or a decision by id or topic_key (its whole chain). Checkpoints built on it are forgotten too and listed in the result. Decisions entered through the CLI cannot be forgotten here."
     )]
     async fn memory_forget(&self, Parameters(a): Parameters<ForgetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run(ctx, move |core, ses| {
+        self.run("memory_forget", ctx, move |core, ses| {
             let target = match (a.id, a.topic_key.as_deref()) {
                 (Some(id), None) => Target::Id(id),
                 (None, Some(t)) => Target::Topic(t),

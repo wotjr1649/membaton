@@ -133,6 +133,13 @@ fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, caps
     list(line, "Next", &c.next);
 }
 
+/// A checkpoint row in the start block's format, nothing cut (`membaton show`).
+pub fn checkpoint_block(r: &Row) -> String {
+    let mut out = Vec::new();
+    checkpoint_lines(&mut |l| out.push(l.to_string()), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
+    out.join("\n")
+}
+
 /// Blocks 1-4 of the session-start injection, before and during truncation.
 #[derive(Debug, Clone, Default)]
 pub struct Assembly {

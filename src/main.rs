@@ -109,6 +109,8 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Show one memory item of this project in full, whatever its state
+    Show { id: i64 },
     /// Forget a memory by id or topic (restorable during retention.grace); --purge deletes it for good after its own question
     Forget {
         #[arg(required_unless_present = "topic")]
@@ -288,6 +290,7 @@ fn main() -> ExitCode {
             });
         }
         Cmd::List { all } => return memory(|call, ui, cwd, _| memcli::list(call, ui, cwd, all)),
+        Cmd::Show { id } => return memory(|call, ui, cwd, _| memcli::show(call, ui, cwd, id)),
         Cmd::Forget { id, topic, purge } => {
             return memory(|call, ui, cwd, home| {
                 let body = memcli::target(cwd, id, topic.as_deref());

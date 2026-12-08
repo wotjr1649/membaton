@@ -96,6 +96,18 @@ fn retention_apply_asks_its_own_question() {
 }
 
 #[test]
+fn show_prints_the_state_line_the_text_evidence_and_sources() {
+    let mut call = |op: &str, body: Value| {
+        assert_eq!((op, body["id"].as_i64()), ("show", Some(7)));
+        Ok(json!({"id": 7, "kind": "decision", "state": "forgotten", "trust": "user", "revision": 2, "expires_ms": 0, "topic": null,
+            "text": "title\nbody", "evidence": "{\"k\":1}", "sources": ["src one"]}))
+    };
+    let mut ui = Script::default();
+    assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
+    assert_eq!(ui.lines, ["7 decision forgotten user r2 expires 1970-01-01 topic -", "title\nbody", "Evidence: {\"k\":1}", "Sources:", "- src one"]);
+}
+
+#[test]
 fn a_404_names_the_daemon_without_memory_commands() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();

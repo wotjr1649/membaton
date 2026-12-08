@@ -251,9 +251,20 @@ pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
 pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<(Row, Vec<String>)>> {
     let now = clock(conn, w)?.now;
     let Some(r) = live(conn, project, now, "m.id = ?3", &[&id])?.pop() else { return Ok(None) };
-    let mut st = conn.prepare("SELECT source_title FROM memory_source WHERE memory_id=?1 ORDER BY source_id")?;
-    let titles = st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let titles = source_titles(conn, id)?;
     Ok(Some((r, titles)))
+}
+
+/// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state, and its source titles.
+pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<(Row, Vec<String>)>> {
+    let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
+    let titles = source_titles(conn, id)?;
+    Ok(Some((r, titles)))
+}
+
+fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare("SELECT source_title FROM memory_source WHERE memory_id=?1 ORDER BY source_id")?;
+    st.query_map([id], |r| r.get(0))?.collect()
 }
 
 // ---- keys ----

@@ -73,6 +73,27 @@ pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, S
     Ok(true)
 }
 
+/// `membaton show <id>` (0009 spec section 8): the state line, the whole body, then evidence and source titles.
+pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, String> {
+    let v = call("show", json!({"cwd": cwd, "id": id}))?;
+    let topic = s(&v, "topic");
+    let topic = if topic.is_empty() { "-" } else { topic };
+    ui.say(&format!(
+        "{} {} {} {} r{} expires {} topic {topic}",
+        v["id"], s(&v, "kind"), s(&v, "state"), s(&v, "trust"), v["revision"], inject::ymd(v["expires_ms"].as_i64().unwrap_or(0))
+    ));
+    ui.say(s(&v, "text"));
+    if let Some(e) = v["evidence"].as_str() {
+        ui.say(&format!("Evidence: {e}"));
+    }
+    let sources = v["sources"].as_array().cloned().unwrap_or_default();
+    if !sources.is_empty() {
+        ui.say("Sources:");
+        sources.iter().for_each(|t| ui.say(&format!("- {}", t.as_str().unwrap_or(""))));
+    }
+    Ok(true)
+}
+
 pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> {
     let v = call("forget", body)?;
     let root = &v["root_id"];

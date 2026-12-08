@@ -161,6 +161,28 @@ impl Core {
         Ok(HookResponse { output, seq, log, notice, lost })
     }
 
+    /// One `metrics` row per MCP `tools/call` (0009 spec section 8): the session is None when the call was refused
+    /// before binding; items 1 for a result, 0 for a tool error. A failed insert never changes the call's answer.
+    pub fn record_mcp_call(&self, tool: &str, ses: Option<&Session>, out: &Result<String, String>, t0: Instant) {
+        if !self.settings.metrics_enabled {
+            return;
+        }
+        let text = out.as_ref().unwrap_or_else(|e| e);
+        let _ = self.conn().execute(
+            "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                policy::wall_ms(),
+                ses.map(|s| s.host.as_str()),
+                ses.map(|s| s.session_id.as_str()),
+                format!("mcp:{tool}"),
+                i64::from(out.is_ok()),
+                text.chars().count() as i64,
+                inject::est_tokens(text) as i64,
+                t0.elapsed().as_millis() as i64
+            ],
+        );
+    }
+
     // ---- MCP binding ----
 
     /// Binds an MCP call to one session (section 4). The error text begins `session_not_registered`.
@@ -184,6 +206,7 @@ impl Core {
 
 pub const NO_PROJECT: &str = "no MemBaton project here (no Git repository or .membaton marker)";
 pub const NOT_FOUND: &str = "not found: no such id or topic in this project";
+pub const NOT_FOUND_ID: &str = "not found: no such id in this project";
 pub const CHANGED: &str = "the rows changed since the plan; run the command again";
 
 /// What one tick did.
@@ -307,7 +330,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "list" | "forget" | "restore" | "purge-plan" | "purge" => {}
+            "decision-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         let sc = self.scoper.identify(b["cwd"].as_str().unwrap_or("")).ok_or(NO_PROJECT)?;
@@ -356,6 +379,21 @@ impl Core {
                     })
                     .collect();
                 Ok(json!({"rows": rows}))
+            }
+            "show" => {
+                let id = b["id"].as_i64().ok_or("give an id")?;
+                let (r, sources) = policy::show(&self.conn(), p, id).map_err(db)?.ok_or(NOT_FOUND_ID)?;
+                let text = if r.kind == "checkpoint" { crate::inject::checkpoint_block(&r) } else { format!("{}\n{}", r.title, r.body) };
+                let evidence = r.evidence.as_deref().and_then(|e| serde_json::from_str::<Value>(e).ok()).map(|e| e.to_string());
+                let mut v = item(&r);
+                v["trust"] = json!(r.trust);
+                v["revision"] = json!(r.revision);
+                v["expires_ms"] = json!(r.expires_ms);
+                v["topic"] = json!(r.topic_key);
+                v["text"] = json!(text);
+                v["evidence"] = json!(evidence);
+                v["sources"] = json!(sources);
+                Ok(v)
             }
             "forget" => {
                 let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, s, w).map_err(db)?;

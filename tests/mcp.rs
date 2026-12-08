@@ -230,6 +230,45 @@ fn another_projects_ids_and_source_ids_behave_as_not_found() {
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2);
 }
 
+#[test]
+fn each_tool_call_writes_one_metrics_row() {
+    let env = Env::start();
+    let (_t, r) = repo("m9");
+    codex(&env, "mx", &r);
+    let rows = |sql: &str| -> Vec<(Option<String>, Option<String>, i64, i64)> {
+        env.db()
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let q = "SELECT host, session_id, items, est_tokens FROM metrics WHERE point = 'mcp:work_checkpoint' ORDER BY at_ms, rowid";
+    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "one"}), None, Some("mx"));
+    // a tool error counts 0 items; a refusal before binding has no host or session
+    let (err, _) = env.call(Era::Init, "work_checkpoint", json!({"goal": "x".repeat(121)}), None, Some("mx"));
+    assert!(err);
+    rejected(&env, Era::Discover, None, Some("unregistered"));
+    let got = rows(q);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!((got[0].0.as_deref(), got[0].1.as_deref(), got[0].2), (Some("codex"), Some("mx"), 1));
+    assert!(got[0].3 > 0);
+    assert_eq!((got[1].1.as_deref(), got[1].2), (Some("mx"), 0));
+    assert_eq!((got[2].0.clone(), got[2].1.clone(), got[2].2), (None, None, 0));
+    env.call_ok(Era::Init, "memory_recall", json!({}), None, Some("mx"));
+    assert_eq!(rows("SELECT host, session_id, items, est_tokens FROM metrics WHERE point = 'mcp:memory_recall'").len(), 1);
+}
+
+#[test]
+fn no_metrics_rows_when_metrics_are_off() {
+    let env = Env::start_with(json!({"metrics": {"enabled": false}}));
+    let (_t, r) = repo("m10");
+    codex(&env, "mo", &r);
+    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "one"}), None, Some("mo"));
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM metrics"), 0);
+}
+
 fn utc(ms: i64) -> String {
     let (s, days) = (ms.div_euclid(1000), ms.div_euclid(86_400_000));
     let z = days + 719_468;

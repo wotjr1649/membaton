@@ -382,6 +382,58 @@ fn admin_memory_routes() {
 }
 
 #[test]
+fn admin_show_route() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let (p, other) = (project(), project());
+    let (cwd, ocwd) = (p.path().to_string_lossy().to_string(), other.path().to_string_lossy().to_string());
+    let a = ok(&h, "decision-add", json!({"cwd": cwd, "topic": "Auth Rule", "title": "use tokens", "body": "the whole body, not cut"}));
+    let id = a["id"].as_i64().unwrap();
+    let body = json!({"cwd": cwd, "id": id});
+    assert_eq!(req(h.port, "POST", "/admin/memory/show", &[("Content-Type", "application/json")], &body.to_string()).status, 401, "no token");
+    assert_eq!(admin(&h, "show", &cred(), &body).0, 401, "a derived MCP credential is refused");
+    let v = ok(&h, "show", body.clone());
+    assert_eq!((v["kind"].as_str(), v["state"].as_str(), v["trust"].as_str(), v["topic"].as_str()), (Some("decision"), Some("active"), Some("user"), Some("auth-rule")));
+    assert_eq!(v["text"], "use tokens\nthe whole body, not cut");
+    // a forgotten row is still shown; an unknown id and another project's id are the same answer
+    ok(&h, "forget", json!({"cwd": cwd, "id": id}));
+    assert_eq!(ok(&h, "show", body.clone())["state"], "forgotten");
+    let want = (400, Some(mcore::NOT_FOUND_ID));
+    let (s, v) = admin(&h, "show", TOKEN, &json!({"cwd": cwd, "id": id + 99}));
+    assert_eq!((s, v["error"].as_str()), want);
+    let (s, v) = admin(&h, "show", TOKEN, &json!({"cwd": ocwd, "id": id}));
+    assert_eq!((s, v["error"].as_str()), want, "another project's id");
+    let (s, v) = admin(&h, "show", TOKEN, &json!({"cwd": cwd}));
+    assert_eq!((s, v["error"].as_str()), (400, Some("give an id")));
+}
+
+#[test]
+fn show_prints_a_checkpoint_whole_with_evidence_and_sources() {
+    use common::{gs, origin, written};
+    let h = home(false);
+    let core = core_in(&h);
+    let p = project();
+    let cwd = p.path().to_string_lossy().to_string();
+    let sc = core.scoper.identify(&cwd).unwrap();
+    let dec = core.admin_memory("decision-add", &json!({"cwd": cwd, "topic": "t", "title": "source decision", "body": "b"}), policy::wall_ms()).unwrap()["id"].as_i64().unwrap();
+    let git = gs("main", Some('a'));
+    let mut o = origin(Trust::Agent, "s1", &git);
+    o.project_id = &sc.project_id;
+    o.worktree_id = &sc.worktree_id;
+    let long = "x".repeat(250);
+    let c = policy::CheckpointInput {
+        goal: "the goal", changed: &[&long], why: "because", verified: &["a failed attempt"], open: &["running"], next: &["do this"], source_ids: &[dec], event_id: None,
+    };
+    let (id, _) = written(policy::write_checkpoint(&mut core.conn(), &o, &c, &Settings::default(), policy::wall_ms()).unwrap());
+    core.conn().execute("UPDATE memory SET evidence='{\"k\": 1}' WHERE id=?1", [id]).unwrap();
+    let v = core.admin_memory("show", &json!({"cwd": cwd, "id": id}), policy::wall_ms()).unwrap();
+    let text = v["text"].as_str().unwrap();
+    assert!(text.starts_with("[codex · ") && text.contains(&format!("Goal: the goal\nChanged:\n- {long}\nWhy: because")), "{text}");
+    assert!(text.contains("Open:\n- running\nNext:\n- do this"), "{text}");
+    assert_eq!((v["evidence"].as_str(), v["sources"].clone()), (Some("{\"k\":1}"), json!(["source decision"])));
+}
+
+#[test]
 fn admin_decision_add_redacts_and_rejects() {
     let h = home(true);
     let _d = Daemon::start(&h);
@@ -548,6 +600,10 @@ fn memory_commands_outputs_and_exit_codes() {
     assert!(code == Some(0) && out.contains(&format!("forgot: {id} (root {id})")) && out.contains(&format!("restore with `membaton restore {id}` until ")), "{out}");
     let (_, out, _) = run(&["list", "--all"]);
     assert!(out.contains(&format!("{id} decision forgotten user r1 expires ")) && out.contains(&format!("root {id} restorable until ")), "{out}");
+    let (code, out, _) = run(&["show", &id.to_string()]);
+    assert!(code == Some(0) && out.starts_with(&format!("{id} decision forgotten user r1 expires ")) && out.ends_with("use tokens\nthe body"), "{out}");
+    let (code, _, err) = run(&["show", "999999"]);
+    assert!(code == Some(1) && err.contains("not found: no such id in this project"), "{err}");
     assert_eq!(run(&["restore", &id.to_string()]).1, format!("restored: {id}"));
     let (code, _, err) = run(&["restore", "999999"]);
     assert!(code == Some(1) && err.contains("not found"), "{err}");
