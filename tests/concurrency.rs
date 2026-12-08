@@ -504,3 +504,129 @@ fn taskkill_during_writes_leaves_a_sound_database() {
     }
     done("taskkill", t0);
 }
+
+/// 0005 plan L7: the tick in a loop on a shared in-process `Core` (a test home, no daemon) while 20 clients run
+/// hook prompts and the MCP tools' write and recall paths; due rows are added between ticks, so prune really deletes
+/// and its file cleanup runs.
+#[test]
+#[ignore = "0005 L7 load run, about a minute in a debug build: cargo test --test concurrency tick_ -- --ignored"]
+fn tick_in_a_loop_beside_hook_and_mcp_clients() {
+    use membaton::core::Core;
+    use membaton::hook::HookRequest;
+    use membaton::policy::{self, CheckpointInput, Origin, Outcome, PruneOutcome, Trust};
+    use membaton::scope::{Git, GitState, Host};
+    use membaton::search::{self, Params};
+    use membaton::settings::Settings;
+    use std::sync::Arc;
+    let _g = serial();
+    let t0 = Instant::now();
+    let home = TempDir::new("l7");
+    let (_t, r) = repo("l7");
+    let s = Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() };
+    let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), Git::new("git"), home.path().join("user")).unwrap());
+    let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
+    let hook = |sid: &str, event: &str| {
+        let req = HookRequest { host: "codex".into(), event: event.into(), session_id: sid.into(), cwd: r.to_string_lossy().into(), ..HookRequest::default() };
+        let t = Instant::now();
+        let resp = core.hook(Host::Codex, &req);
+        assert!(resp.log.is_none(), "{event} by {sid}: {:?}", resp.log);
+        t.elapsed()
+    };
+    for c in 0..CLIENTS {
+        hook(&format!("t{c:02}"), "session-start");
+    }
+    // seed rows in another project: SEED live checkpoints, DUE0 of them due (expired past grace) at once
+    const SEED: usize = 3000;
+    const DUE0: usize = 1000;
+    let now = policy::wall_ms();
+    let unknown = GitState::unknown();
+    let seed_origin = Origin { project_id: "seed-p", worktree_id: "seed-w", host: "codex", session_id: None, trust: Trust::Agent, git: &unknown, daemon_token: None };
+    let seeds: Vec<i64> = (0..SEED)
+        .map(|i| {
+            let goal = format!("seed {}", word(i));
+            let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+            match policy::write_checkpoint(&mut core.conn(), &seed_origin, &input, &s, now).unwrap() {
+                Outcome::Written { id, .. } => id,
+                o => panic!("{o:?}"),
+            }
+        })
+        .collect();
+    let expire = |ids: &[i64]| {
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        core.conn().execute(&format!("UPDATE memory SET expires_ms = ?1 WHERE id IN ({list})"), [policy::wall_ms() - 8 * policy::DAY]).unwrap();
+    };
+    expire(&seeds[..DUE0]);
+    let stop = AtomicBool::new(false);
+    let hook_slowest = AtomicU64::new(0);
+    let (due, deleted, ticks, slowest_tick) = std::thread::scope(|sc| {
+        let ticker = sc.spawn(|| {
+            let (mut due, mut deleted, mut ticks, mut slowest) = (DUE0, 0usize, 0usize, Duration::ZERO);
+            let mut next = DUE0;
+            loop {
+                let last = stop.load(Ordering::SeqCst);
+                if !last && next < SEED {
+                    let k = (next + 50).min(SEED);
+                    expire(&seeds[next..k]);
+                    due += k - next;
+                    next = k;
+                }
+                let t = Instant::now();
+                let tick = core.tick(&mh, policy::wall_ms());
+                slowest = slowest.max(t.elapsed());
+                ticks += 1;
+                match tick.prune {
+                    Some(PruneOutcome::Done { deleted: n, complete: true }) => deleted += n,
+                    other => panic!("tick {ticks}: {other:?}"),
+                }
+                if last {
+                    return (due, deleted, ticks, slowest);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        clients(CLIENTS, |c| {
+            let sid = format!("t{c:02}");
+            for i in 0..100usize {
+                let h = hook(&sid, "prompt");
+                hook_slowest.fetch_max(h.as_millis() as u64, Ordering::SeqCst);
+                // what the MCP tools do: bind, read git without the connection, write, then recall
+                let t = Instant::now();
+                let ses = core.bind(None, Some(&sid)).unwrap();
+                let git = core.git_state(&ses).unwrap();
+                let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some(&sid), trust: Trust::Agent, git: &git, daemon_token: Some(&core.token) };
+                let tag = format!("c{c:02} i{i:03} {}", word(c * 1000 + i));
+                let out = if i.is_multiple_of(2) {
+                    let d = policy::DecisionInput { topic_key: &format!("l7-{c:02}-{i:03}"), title: &format!("title {tag}"), body: "body", evidence: None, expected_revision: None, event_id: None };
+                    policy::write_decision(&mut core.conn(), &o, &d, &s, policy::wall_ms()).unwrap()
+                } else {
+                    let goal = format!("goal {tag}");
+                    let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+                    policy::write_checkpoint(&mut core.conn(), &o, &input, &s, policy::wall_ms()).unwrap()
+                };
+                let Outcome::Written { id, .. } = out else { panic!("{tag}: {out:?}") };
+                let conn = core.conn();
+                let n = policy::clock(&conn, policy::wall_ms()).unwrap().now;
+                let hits = search::search(&conn, &word(c * 1000 + i), &Params { project_id: &ses.project_id, now_ms: n, limit: 5 }).unwrap();
+                drop(conn);
+                assert!(hits.iter().any(|h| h.id == id), "recall {tag}");
+                SLOWEST_MS.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
+            }
+        });
+        stop.store(true, Ordering::SeqCst);
+        ticker.join().unwrap()
+    });
+    let db = core.conn();
+    let left = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(deleted, due, "the ticks deleted every due row");
+    assert_eq!(left("SELECT count(*) FROM memory WHERE project_id='seed-p'"), (SEED - due) as i64, "and nothing else of the seed");
+    assert_eq!(left("SELECT count(*) FROM memory WHERE project_id<>'seed-p'"), (CLIENTS * 100) as i64, "every client write is kept");
+    let ic: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ic, "ok");
+    drop(db);
+    let log = std::fs::read_to_string(home.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
+    let hs = hook_slowest.load(Ordering::SeqCst);
+    eprintln!("M3 L7 tick: {ticks} ticks, {deleted} rows deleted, slowest tick {slowest_tick:?}, slowest hook {hs} ms");
+    assert!(hs < 30_000, "a hook waited {hs} ms");
+    done("L7 tick", t0);
+}
