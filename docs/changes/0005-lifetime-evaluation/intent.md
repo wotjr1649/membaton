@@ -1,6 +1,6 @@
 # 0005 Lifetime and evaluation: Intent
 
-- Status: revision 4 (adversarial review findings applied). Revision 3 had audit PASS (cycle 1 pass 2).
+- Status: revision 5; audit PASS and adversarial review applied ([status.md](status.md)).
 - Opened from [U45](../../specs/decisions.md) (0005 = lifetime and evaluation as handed on by [0001](../0001-membaton-poc/status.md), plus `retention apply`) and [U59](../../specs/decisions.md) (0005 before 0006; its first release carries the narrowed Codex `/hooks` wording and the leftover-exe sweep). Product code waits for the user after audit PASS (U59).
 
 ## Problem
@@ -27,7 +27,7 @@ Users of both hosts (injection preface, the new CLI); the daemon (admin routes, 
 
 ## Not in scope
 
-Real-use measurement and the handoff evaluation (0006). A browsing UI for memory, `search`, `inspect` and `export` from the CLI (deferred to 0009). Settings editing (`config get|set`, dropped). Spec section 1 gives each reason. Lindera itself: if bigram falls short, 0005 records the result and the user decides. Promotion of memories to instruction files (on hold, U58). No schema change.
+Real-use measurement and the handoff evaluation (0006). A browsing UI for memory, `search`, `inspect` and `export` from the CLI (deferred to 0009). Settings editing (`config get|set`, dropped). Spec section 1 gives each reason. Lindera itself: it goes to the user only if recall@5, counting lexical misses as hits, is below 0.85 (spec 7). Promotion of memories to instruction files (on hold, U58). No schema change.
 
 ## Success criteria
 
