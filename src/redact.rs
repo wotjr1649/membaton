@@ -33,6 +33,11 @@ fn slack(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'-' }
 fn upper_digit(b: u8) -> bool { b.is_ascii_uppercase() || b.is_ascii_digit() }
 fn hex(b: u8) -> bool { b.is_ascii_hexdigit() }
 fn dotted(b: u8) -> bool { urlsafe(b) || b == b'.' }
+fn alnum_us(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn urlsafe_eq(b: u8) -> bool { urlsafe(b) || b == b'=' }
+fn hex_dash(b: u8) -> bool { hex(b) || b == b'-' }
+fn b64(b: u8) -> bool { b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') }
+fn b64_us(b: u8) -> bool { b64(b) || b == b'_' }
 
 struct Prefix {
     prefix: &'static str,
@@ -49,7 +54,7 @@ const ANY: usize = usize::MAX;
 
 /// The API key prefix list. The tail is the maximal run of the charset after the prefix.
 const PREFIXES: &[Prefix] = &[
-    p("sk-", urlsafe, 20, ANY, true), // OpenAI, Anthropic (sk-ant-), OpenRouter (sk-or-)
+    p("sk-", urlsafe, 20, ANY, true), // OpenAI, Anthropic (sk-ant-), and other vendors' sk-or-style keys
     p("ghp_", alnum, 36, ANY, false), // GitHub tokens
     p("gho_", alnum, 36, ANY, false),
     p("ghu_", alnum, 36, ANY, false),
@@ -88,6 +93,33 @@ const PREFIXES: &[Prefix] = &[
     p("SG.", dotted, 60, ANY, false), // SendGrid
     p("shpat_", hex, 32, 32, false), // Shopify
     p("dop_v1_", hex, 64, 64, false), // DigitalOcean
+    p("doo_v1_", hex, 64, 64, false),
+    p("dor_v1_", hex, 64, 64, false),
+    p("xoxe-", slack, 10, ANY, false), // Slack refresh token
+    p("whsec_", alnum, 32, ANY, false), // Stripe webhook signing secret (the publishable pk_ keys are public by design)
+    p("gldt-", urlsafe, 20, ANY, true), // GitLab deploy and runner tokens
+    p("glrt-", urlsafe, 20, ANY, true),
+    p("dckr_pat_", urlsafe, 27, ANY, false), // Docker
+    p("lin_api_", alnum, 40, 40, false), // Linear
+    p("ntn_", alnum, 46, ANY, false), // Notion
+    p("secret_", alnum, 43, 43, false),
+    p("shpca_", hex, 32, 32, false), // Shopify
+    p("shppa_", hex, 32, 32, false),
+    p("shpss_", hex, 32, 32, false),
+    p("dapi", hex, 32, 32, false), // Databricks
+    p("hvs.", urlsafe, 90, ANY, false), // Vault
+    p("hvb.", urlsafe, 138, ANY, false),
+    p("rc_live_", urlsafe, 24, ANY, false), // RunCrate
+    p("sbp_", hex, 40, 40, false), // Supabase
+    p("sntryu_", hex, 64, 64, false), // Sentry
+    p("sntrys_", b64_us, 64, ANY, false),
+    p("glsa_", alnum_us, 41, 41, false), // Grafana
+    p("glc_", b64, 32, ANY, false),
+    p("PMAK-", hex_dash, 59, 59, false), // Postman
+    p("pul-", hex, 40, 40, false), // Pulumi
+    p("dp.pt.", alnum, 43, 43, false), // Doppler
+    p("HRKU-AA", urlsafe, 58, ANY, false), // Heroku
+    p("ATATT3", urlsafe_eq, 186, ANY, false), // Atlassian
 ];
 
 fn boundary_before(b: &[u8], i: usize) -> bool {
@@ -179,7 +211,7 @@ fn find_conn_strings(s: &str, out: &mut Vec<Match>) {
 
 // ---- key names, .env lines, daemon token ----
 
-const KEYWORDS: &[&str] = &["password", "passwd", "secret", "token", "api_key", "api-key", "apikey", "비밀번호", "암호", "토큰"];
+const KEYWORDS: &[&str] = &["password", "passwd", "_pwd", "secret", "secretaccesskey", "secret_access_key", "token", "api_key", "api-key", "apikey", "비밀번호", "암호", "토큰"];
 
 fn is_quote(c: char) -> bool {
     matches!(c, '"' | '\'' | '`')
@@ -213,6 +245,113 @@ fn find_keyword_values(s: &str, out: &mut Vec<Match>) {
             if value.chars().count() >= 8 && !value.starts_with("[REDACTED") {
                 out.push(Match { start: j, end: j + len, rule: "keyword" });
             }
+        }
+    }
+}
+
+/// `pos` moved past the characters that satisfy `f`.
+fn skip_while(s: &str, mut pos: usize, f: impl Fn(char) -> bool) -> usize {
+    while let Some(c) = s[pos..].chars().next().filter(|&c| f(c)) {
+        pos += c.len_utf8();
+    }
+    pos
+}
+
+/// `Cookie:` and `Set-Cookie:` values, a session credential whatever the cookie is named. After a colon the value is a
+/// `name=value` list; after `=` it needs 8 characters. It runs to the end of the line or a quote.
+fn find_cookies(s: &str, out: &mut Vec<Match>) {
+    let lower = s.to_ascii_lowercase();
+    for (a, _) in lower.match_indices("cookie") {
+        if !boundary_before(s.as_bytes(), a) {
+            continue;
+        }
+        let mut j = a + 6;
+        if s[j..].starts_with(is_quote) {
+            j += 1;
+        }
+        j = skip_while(s, j, |c| c == ' ' || c == '\t');
+        let Some(sep) = s[j..].chars().next().filter(|c| matches!(c, ':' | '=')) else { continue };
+        j = skip_while(s, j + 1, |c| c == ' ' || c == '\t');
+        j = skip_while(s, j, is_quote);
+        let len = s[j..].find(['\n', '\r', '"', '\'', '`', '<', '\\']).unwrap_or(s.len() - j);
+        let (v, n) = (&s[j..j + len], s[j..j + len].chars().count());
+        if n >= 4 && (v.contains('=') || (sep == '=' && n >= 8)) && !v.starts_with("[REDACTED") {
+            out.push(Match { start: j, end: j + len, rule: "cookie" });
+        }
+    }
+}
+
+/// `Authorization: Bearer <value>` and `Basic <value>` (also as a quoted JSON key).
+fn find_authorization(s: &str, out: &mut Vec<Match>) {
+    let lower = s.to_ascii_lowercase();
+    for (a, _) in lower.match_indices("authorization") {
+        let mut j = skip_while(s, a + 13, is_quote);
+        j = skip_while(s, j, |c| c == ' ' || c == '\t');
+        if !s[j..].starts_with([':', '=']) {
+            continue;
+        }
+        j = skip_while(s, j + 1, |c| c == ' ' || c == '\t');
+        j = skip_while(s, j, is_quote);
+        let Some(scheme) = ["bearer", "basic"].into_iter().find(|w| lower[j..].starts_with(w)) else { continue };
+        let from = skip_while(s, j + scheme.len(), |c| c == ' ' || c == '\t');
+        if from == j + scheme.len() {
+            continue;
+        }
+        let len = s[from..].find(|c: char| c.is_whitespace() || is_quote(c) || c == '\\').unwrap_or(s.len() - from);
+        if len >= 8 && !s[from..].starts_with("[REDACTED") {
+            out.push(Match { start: from, end: from + len, rule: "authorization" });
+        }
+    }
+}
+
+/// `--token abc123...`, `--client-secret ...`, `--api-key ...` with a space (the `=` form is the keyword rule's): a value of
+/// 8 or more characters holding a digit, so prose after a flag name stays.
+fn find_cli_flags(s: &str, out: &mut Vec<Match>) {
+    let b = s.as_bytes();
+    for (a, _) in s.match_indices("--") {
+        if a > 0 && !(b[a - 1].is_ascii_whitespace() || is_quote(b[a - 1] as char)) {
+            continue;
+        }
+        let name_len = b[a + 2..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b'_').count();
+        let name = s[a + 2..a + 2 + name_len].to_ascii_lowercase();
+        if !["token", "secret", "api-key", "api_key", "apikey"].iter().any(|k| name.ends_with(k)) {
+            continue;
+        }
+        let sp = b[a + 2 + name_len..].iter().take_while(|c| **c == b' ' || **c == b'\t').count();
+        if sp == 0 || sp > 8 {
+            continue;
+        }
+        let j = skip_while(s, a + 2 + name_len + sp, is_quote);
+        let len = s[j..].find(|c: char| c.is_whitespace() || is_quote(c)).unwrap_or(s.len() - j);
+        let v = &s[j..j + len];
+        if v.len() >= 8 && !v.starts_with('-') && v.bytes().any(|c| c.is_ascii_digit()) && !v.starts_with("[REDACTED") {
+            out.push(Match { start: j, end: j + len, rule: "cli-flag" });
+        }
+    }
+}
+
+/// Slack and Discord webhook URLs: the last path segment is the secret.
+fn find_webhooks(s: &str, out: &mut Vec<Match>) {
+    let path_at = |from: usize| s[from..].find(|c: char| c.is_whitespace() || is_quote(c) || matches!(c, '<' | '?' | '#' | '\\')).map_or(s.len(), |e| from + e);
+    for (a, _) in s.match_indices("hooks.slack.com/") {
+        let end = path_at(a + 16);
+        let segs: Vec<&str> = s[a + 16..end].split('/').collect();
+        let last = segs[segs.len() - 1];
+        if segs.len() >= 4 && matches!(segs[0], "services" | "workflows" | "triggers") && last.len() >= 20 && last.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            out.push(Match { start: end - last.len(), end, rule: "webhook" });
+        }
+    }
+    for (a, _) in s.match_indices("/webhooks/") {
+        // discord.com/api[/vN]/webhooks/<id>/<token>
+        let head = &s[..a];
+        let head = head.rsplit_once("/v").filter(|(_, v)| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).map_or(head, |(h, _)| h);
+        if !(head.ends_with("discord.com/api") || head.ends_with("discordapp.com/api")) {
+            continue;
+        }
+        let end = path_at(a + 10);
+        let segs: Vec<&str> = s[a + 10..end].split('/').collect();
+        if segs.len() >= 2 && (17..=20).contains(&segs[0].len()) && segs[0].bytes().all(|c| c.is_ascii_digit()) && segs[1].len() >= 60 && segs[1].bytes().all(urlsafe) {
+            out.push(Match { start: a + 10 + segs[0].len() + 1, end: a + 10 + segs[0].len() + 1 + segs[1].len(), rule: "webhook" });
         }
     }
 }
@@ -345,6 +484,10 @@ pub fn find(s: &str, o: &Opts) -> Vec<Match> {
     find_pem(s, &mut m);
     find_conn_strings(s, &mut m);
     find_keyword_values(s, &mut m);
+    find_cookies(s, &mut m);
+    find_authorization(s, &mut m);
+    find_cli_flags(s, &mut m);
+    find_webhooks(s, &mut m);
     find_env_lines(s, &mut m);
     find_daemon_token(s, o.daemon_token, &mut m);
     if o.entropy {

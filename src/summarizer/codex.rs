@@ -35,7 +35,7 @@ pub const NO_PRIVILEGE: &str = "this terminal may not create symbolic links";
 
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
-/// The `features.*` keys turned off: claude-mem's list as S1a ran it (0001 evidence, S1a).
+/// The `features.*` keys turned off: the list S1a ran (0001 evidence, S1a).
 const FEATURES: [&str; 29] = [
     "apps", "artifact", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "chronicle", "code_mode",
     "code_mode_only", "computer_use", "current_time_reminder", "default_mode_request_user_input", "deferred_executor", "goals",
@@ -562,7 +562,7 @@ impl Session {
 
 /// `thread/start`: ephemeral, read-only, approvals on request (all declined), no base instructions, and a
 /// config that turns off project instruction files, environment context, hooks, notifications, web search,
-/// agents, skills, the servers of step 2 and the features claude-mem turns off.
+/// agents, skills, the servers of step 2 and the `FEATURES` keys.
 fn thread_params(req: &Request, work: &str, servers: &[String]) -> Value {
     let hooks: serde_json::Map<String, Value> = HOOK_EVENTS.iter().map(|e| (e.to_string(), json!([]))).collect();
     let mut cfg = json!({

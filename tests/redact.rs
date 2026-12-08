@@ -261,3 +261,105 @@ fn no_false_positives_over_this_repositorys_docs() {
     }
     assert!(bad.is_empty(), "redactions of UUIDs, paths, URLs, branch names or kebab keys:\n{}", bad.join("\n"));
 }
+
+/// The vendor prefixes and key shapes added after comparing the list with another tool's (0009 B9): each is found by
+/// the prefix rule and its whole token replaced; ordinary text near it is kept.
+#[test]
+fn added_vendor_prefixes() {
+    let rep = |s: &str, n: usize| s.repeat(n);
+    let hexs = rep("0123456789abcdef", 4);
+    let cases = [
+        "xoxe-1234567890-abcdefghij".to_string(),
+        format!("whsec_{}", rep("aB3dE6gH", 4)),
+        "gldt-abcd1234efgh5678ijkl".to_string(),
+        "glrt-abcd1234efgh5678ijkl".to_string(),
+        format!("dckr_pat_{}", rep("Ab1_", 7)),
+        format!("lin_api_{}", rep("a1B2c3D4e5", 4)),
+        format!("ntn_{}", rep("a1B2c3D4e5", 5)),
+        format!("secret_{}aB3", rep("aB3dE6gH9j", 4)),
+        format!("doo_v1_{hexs}"),
+        format!("dor_v1_{hexs}"),
+        format!("shpca_{}", &hexs[..32]),
+        format!("shppa_{}", &hexs[..32]),
+        format!("shpss_{}", &hexs[..32]),
+        format!("dapi{}", &hexs[..32]),
+        format!("hvs.{}", rep("aB3-dE6_", 12)),
+        format!("hvb.{}", rep("aB3-dE6_", 18)),
+        format!("rc_live_{}", rep("aB3dE6gH", 3)),
+        format!("sbp_{}", &hexs[..40]),
+        format!("sntryu_{hexs}"),
+        format!("sntrys_{}", rep("aB3+dE6/", 8)),
+        format!("glsa_{}_deadbeef", rep("aB3dE6gH", 4)),
+        format!("glc_{}", rep("aB3dE6gH", 5)),
+        format!("PMAK-{}-{}", &hexs[..24], &hexs[..34]),
+        format!("pul-{}", &hexs[..40]),
+        format!("dp.pt.{}", rep("aB3dE6gH9j", 4) + "aB3"),
+        format!("HRKU-AA{}", rep("aB3-dE6_", 8)),
+        format!("ATATT3{}", rep("aB3-dE6_", 24)),
+    ];
+    for k in &cases {
+        let text = format!("key {k}, ok");
+        assert!(find(&text, T).iter().any(|m| m.rule == "prefix" && text[m.start..m.end] == *k), "prefix rule missed {k}");
+        assert_eq!(red(&text), format!("key {MARKER}, ok"), "{k}");
+    }
+    for ok in [
+        "dapi is the short name of the API doc, dapifoo bar",
+        "the secret_santa_gift_exchange_is_on_friday_next_week",
+        "ntn_ and glc_ and sbp_ are prefixes only",
+        "https://hvs.example.com/path and pul-request-review-notes-for-the-release",
+        "dp.pt.example; rc_live_ tag; xoxe- alone; whsec_ alone",
+        "토큰 설계 문서와 비밀번호 정책을 정리했다. 쿠키 정책: 세션 만료는 30분이다",
+    ] {
+        kept(ok);
+    }
+}
+
+#[test]
+fn cookie_authorization_flag_pwd_and_aws_key_shapes() {
+    assert_eq!(red("Cookie: sessionid=abc123def456; theme=dark\nnext"), format!("Cookie: {MARKER}\nnext"));
+    assert_eq!(red("Set-Cookie: sid=zzzz9999; Path=/"), format!("Set-Cookie: {MARKER}"));
+    assert_eq!(red(r#"{"cookie": "sid=zzzz9999"}"#), format!(r#"{{"cookie": "{MARKER}"}}"#));
+    assert_eq!(red("cookie=abcd1234efgh"), format!("cookie={MARKER}"));
+    assert_eq!(red("Authorization: Bearer abcdef123456 -v"), format!("Authorization: Bearer {MARKER} -v"));
+    assert_eq!(red("authorization: Basic dXNlcjpwYXNzd29yZA=="), format!("authorization: Basic {MARKER}"));
+    assert_eq!(red(r#"{"Authorization": "Bearer abc12345xyz"}"#), format!(r#"{{"Authorization": "Bearer {MARKER}"}}"#));
+    assert_eq!(red("curl --api-key a1b2c3d4e5f6 https://x"), format!("curl --api-key {MARKER} https://x"));
+    assert_eq!(red("run --client-secret 'p4ssw0rdvalue' now"), format!("run --client-secret '{MARKER}' now"));
+    assert_eq!(red("db_pwd=hunter2hunter2"), format!("db_pwd={MARKER}"));
+    for (text, secret) in [
+        ("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+        (r#"{"SecretAccessKey": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}"#, "wJalrXUtnFEMI"),
+        ("aws_session_token = IQoJb3JpZ2luX2VjEXAMPLE", "IQoJb3Jp"),
+        // split so the repository's own secret scan does not read the fixture as a token
+        (concat!(r#"{"SessionToken": "IQoJb3JpZ2luX2Vj"#, r#"EXAMPLE"}"#), "IQoJb3Jp"),
+    ] {
+        gone(text, secret);
+    }
+    // ordinary text, Korean included, is kept
+    for ok in [
+        "Cookie: chocolate chip is the flavour",
+        "cookies: we use two of them",
+        "Authorization: required for the admin pages",
+        "Authorization: Bearer scheme is described in the doc",
+        "use --token to pass it, or --token refresh-flow-notes",
+        "pwd: /home/user/project and OLDPWD notes",
+        "the secret access key rotation policy",
+        "쿠키: 세션 만료 설정 문서 / 인증 헤더: 설명",
+    ] {
+        kept(ok);
+    }
+}
+
+#[test]
+fn slack_and_discord_webhook_urls_lose_their_last_segment() {
+    // assembled at run time so push protection does not read the fake fixture as a live webhook
+    let slack = format!("https://hooks.slack.com/services/{}/{}/{}", "T01234567", "B01234567", "AbCdEfGhIjKlMnOpQrStUvWx");
+    assert_eq!(red(&format!("post to {slack} now")), format!("post to https://hooks.slack.com/services/T01234567/B01234567/{MARKER} now"));
+    let hook_id = "AbCdEf_hIjKlMn-pQrStUvWxYz".repeat(3);
+    let discord = format!("https://discord.com/api/v10/webhooks/123456789012345678/{hook_id}");
+    assert_eq!(red(&format!("hook {discord}")), format!("hook https://discord.com/api/v10/webhooks/123456789012345678/{MARKER}"));
+    assert_eq!(red("https://discordapp.com/api/webhooks/123456789012345678/".to_string().as_str()), "https://discordapp.com/api/webhooks/123456789012345678/");
+    for ok in ["https://hooks.slack.com/services/ is the documented prefix", "https://hooks.slack.com/services/T0/B0/short", "see /webhooks/ in the router"] {
+        kept(ok);
+    }
+}

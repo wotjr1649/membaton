@@ -17,7 +17,7 @@ The full list is in [overview](docs/specs/overview.md#constraints); these bind e
 
 - No ChromaDB, vector store, embeddings or OpenRouter. LLM calls go only through the [summarizer backends](docs/specs/summarizer-backends.md).
 - MemBaton never writes Claude Code or Codex configuration files; it may run the hosts' official commands (such as plugin install) only after the user's consent.
-- Never print, log, commit or copy a token, a host login file or an `.env` value. Tests and spikes never open the real `~/.membaton`.
+- Never print, log, commit or copy a token, a host login file or an `.env` value. Tests and spikes never open the real `~/.membaton` or another tool's data (for example `~/.claude-mem`).
 
 ## Build and test
 

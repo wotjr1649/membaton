@@ -1,5 +1,6 @@
 # Codex host check (plan M0b B0, B2, B3, B4, B5). Runs codex exec with CODEX_HOME set to the test-only home
-# (plan M0b B0), so the user's own hooks and claude-mem are not involved. One-time setup by the user:
+# (plan M0b B0), so the user's own hooks are not involved. Every run records the hook commands the JSON stream reports as loaded
+# (summary.json) and fails when one is not this run's own hook. One-time setup by the user:
 #   CODEX_HOME=<test home> codex login, then create an empty file .membaton-test-home in that folder.
 # Usage: pwsh -File spikes/host-check/codex-check.ps1 [-CodexHome <dir>] [-Set m0b|m0c]
 # -Set m0c runs the plan M0c checks C1, C2, C4 and C5 instead of the M0b runs; -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1;
@@ -33,8 +34,20 @@ $env:MBSPIKE_TOKEN = 'm0-spike-token'
 function FreePort { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
 function StartPy([string[]]$a) { Start-Process $py -ArgumentList (@('-I') + $a) -PassThru -WindowStyle Hidden }
 function Toml($s) { '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"' }  # TOML basic string
-$countSql = 'import sqlite3,os,json;p=os.path.join(os.path.expanduser("~"),".claude-mem","claude-mem.db").replace(chr(92),"/");c=sqlite3.connect("file:"+p+"?mode=ro",uri=True);print(json.dumps({t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("sdk_sessions","session_summaries")}))'
-function ClaudeMemRows { if (Test-Path (Join-Path $env:USERPROFILE '.claude-mem\claude-mem.db')) { & $py -I -c $countSql } else { 'no claude-mem database' } }
+# The hook commands the host's JSON stream reports (any "command" or "commandWindows" value on a line that names a hook). Each must
+# lie under this run's folder: that is the test's own hook (a probe or the MemBaton test build). Any other one fails the run.
+function LoadedHooks([string[]]$files) {
+  $cmds = [Collections.Generic.SortedSet[string]]::new()
+  foreach ($f in $files) {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    foreach ($line in [IO.File]::ReadLines($f)) {
+      if ($line -notmatch '(?i)hook') { continue }
+      foreach ($m in [regex]::Matches($line, '"command(?:Windows)?"\s*:\s*("(?:[^"\\]|\\.)*")')) { [void]$cmds.Add(($m.Groups[1].Value | ConvertFrom-Json)) }
+    }
+  }
+  $mine = $out.ToLowerInvariant().Replace('\', '/')
+  [pscustomobject]@{ commands = @($cmds); foreign = @($cmds | Where-Object { -not $_.ToLowerInvariant().Replace('\', '/').Contains($mine) }) }
+}
 # Hooks: commandWindows in the pwsh form & '…' (spec section 3), paths with a space and Hangul.
 function Hook($ev, $tag, [string]$opt = '') {
   $cw = "& '$py' -I '$probe' hook $tag '$out' $opt"
@@ -56,8 +69,6 @@ function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Te
 $approve = 'mcp_servers.mbspike.default_tools_approval_mode="approve"'
 $bearer = 'mcp_servers.mbspike.bearer_token_env_var="MBSPIKE_TOKEN"'
 
-# d0 and c8 skip the claude-mem row count: they load no user hooks or settings (test homes only), so they cannot write rows, and their runs must not open ~/.claude-mem.
-$cmBefore = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
 $procs = @(); $runs = @()
 try {
   $port = FreePort
@@ -513,8 +524,8 @@ try {
   foreach ($p in $procs) { taskkill /T /F /PID $p.Id 2>$null | Out-Null }
   # The heartbeat ends by itself after 60 seconds; it is not killed by pid, which could have been reused.
 }
-$cmAfter = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
-@{ runs = $runs; helper_spawn_survived = $helperSpawnSurvived; claude_mem_before = $cmBefore; claude_mem_after = $cmAfter } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $out 'summary.json')
-Write-Host "claude-mem rows before: $cmBefore"
-Write-Host "claude-mem rows after:  $cmAfter"
+$hooks = LoadedHooks (Get-ChildItem -LiteralPath $out -Filter '*.jsonl' | Where-Object { $_.Name -notmatch '^(requests|proxy)' } | ForEach-Object FullName)
+@{ runs = $runs; helper_spawn_survived = $helperSpawnSurvived; loaded_hook_commands = $hooks.commands; foreign_hook_commands = $hooks.foreign } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $out 'summary.json')
+Write-Host "Loaded hook commands: $($hooks.commands.Count), not this run's own: $($hooks.foreign.Count)"
 Write-Host "Result folder: $out"
+if ($hooks.foreign.Count) { throw "A loaded hook command is not this run's own hook: see foreign_hook_commands in summary.json" }

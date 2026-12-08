@@ -1,7 +1,8 @@
 # Claude Code host check (plan M0 Q8/Q9, M0b B1, B4, B5). Run in a pwsh 7 terminal where claude is logged in
 # (this environment's Bash is not):  pwsh -File spikes/host-check/claude-check.ps1 [-Model haiku]
 # User settings and plugins are not loaded (--setting-sources project, --strict-mcp-config); everything comes from files
-# in the result folder under %LOCALAPPDATA%\membaton-test. Claude configuration files are not changed.
+# in the result folder under %LOCALAPPDATA%\membaton-test (a new test folder per run; project settings only). Claude configuration files are not changed.
+# Every run records the hook commands the stream reports as loaded (summary.json) and fails when one is not this run's own hook.
 # -Prepare writes the files for the manual interactive check (model cd, /clear, systemMessage on screen) and prints
 # the claude arguments and the command that stops the spike server afterwards.
 # Manual parts, not covered by the run: that interactive check, and the local-marketplace plugin install (0001 evidence, B1 (5)).
@@ -35,8 +36,20 @@ function Helper($form, [string]$opt = '', [string]$label = $form) {
     'cmd'  { "`"$py`" -I `"$probe`" helper $label `"$out`" $opt" }
   }
 }
-$countSql = 'import sqlite3,os,json;p=os.path.join(os.path.expanduser("~"),".claude-mem","claude-mem.db").replace(chr(92),"/");c=sqlite3.connect("file:"+p+"?mode=ro",uri=True);print(json.dumps({t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("sdk_sessions","session_summaries")}))'
-function ClaudeMemRows { if (Test-Path (Join-Path $env:USERPROFILE '.claude-mem\claude-mem.db')) { & $py -I -c $countSql } else { 'no claude-mem database' } }
+# The hook commands the host's JSON stream reports (any "command" or "commandWindows" value on a line that names a hook). Each must
+# lie under this run's folder: that is the test's own hook (a probe or the MemBaton test build). Any other one fails the run.
+function LoadedHooks([string[]]$files) {
+  $cmds = [Collections.Generic.SortedSet[string]]::new()
+  foreach ($f in $files) {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    foreach ($line in [IO.File]::ReadLines($f)) {
+      if ($line -notmatch '(?i)hook') { continue }
+      foreach ($m in [regex]::Matches($line, '"command(?:Windows)?"\s*:\s*("(?:[^"\\]|\\.)*")')) { [void]$cmds.Add(($m.Groups[1].Value | ConvertFrom-Json)) }
+    }
+  }
+  $mine = $out.ToLowerInvariant().Replace('\', '/')
+  [pscustomobject]@{ commands = @($cmds); foreign = @($cmds | Where-Object { -not $_.ToLowerInvariant().Replace('\', '/').Contains($mine) }) }
+}
 function StartPy([string[]]$a) { Start-Process $py -ArgumentList (@('-I') + $a) -PassThru -WindowStyle Hidden }
 
 $port = FreePort
@@ -71,8 +84,6 @@ function Run-Claude($tag, $settings, $mcp, $prompt, [string[]]$Extra = @()) {
 function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Test-Path $f) -and ([double](Get-Content $f) -gt $tEnd + 3)) }
 $http = { param($path) @{ type = 'http'; url = "http://127.0.0.1:$port$path"; headers = @{ Authorization = 'Bearer ${MBSPIKE_TOKEN}' }; allowedEnvVars = @('MBSPIKE_TOKEN'); timeout = 10 } }
 
-# d0 and c8 skip the claude-mem row count: they load no user hooks or settings (test homes only), so they cannot write rows, and their runs must not open ~/.claude-mem.
-$cmBefore = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
 $runs = @()
 try {
   if ($Set -eq 'm0b') {
@@ -379,8 +390,8 @@ try {
   foreach ($p in $procs) { taskkill /T /F /PID $p.Id 2>$null | Out-Null }
   # The heartbeats end by themselves after 60 seconds; they are not killed by pid, which could have been reused.
 }
-$cmAfter = if ($Set -notin 'd0', 'c8') { ClaudeMemRows } else { "not read ($Set)" }
-Save @{ runs = $runs; hook_spawn_survived = $hookSpawnSurvived; helper_spawn_survived = $helperSpawnSurvived; claude_mem_before = $cmBefore; claude_mem_after = $cmAfter } 'summary.json' | Out-Null
-Write-Host "claude-mem rows before: $cmBefore"
-Write-Host "claude-mem rows after:  $cmAfter"
+$hooks = LoadedHooks (Get-ChildItem -LiteralPath $out -Filter '*-stream.jsonl' | ForEach-Object FullName)
+Save @{ runs = $runs; hook_spawn_survived = $hookSpawnSurvived; helper_spawn_survived = $helperSpawnSurvived; loaded_hook_commands = $hooks.commands; foreign_hook_commands = $hooks.foreign } 'summary.json' | Out-Null
+Write-Host "Loaded hook commands: $($hooks.commands.Count), not this run's own: $($hooks.foreign.Count)"
 Write-Host "Result folder: $out"
+if ($hooks.foreign.Count) { throw "A loaded hook command is not this run's own hook: see foreign_hook_commands in summary.json" }
