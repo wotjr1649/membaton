@@ -769,12 +769,14 @@ fn clean(core: &Core, s: &str) -> String {
     redact::redact(&sanitize::sanitize(s, true), &Opts { entropy: true, daemon_token: Some(&core.token) })
 }
 
-/// The previous checkpoint: what section 8 would inject for `stop_worktree` and `stop_branch`.
-fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<String> {
+/// The previous checkpoint: what section 8 would inject for `stop_worktree` and `stop_branch`, and whether it is a
+/// checkpoint of this session (a new write then supersedes the session's earlier `sum-` rows, 0009 spec section 6).
+fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool)> {
     let conn = core.conn();
     let now = policy::clock(&conn, w)?.now;
     let (c, _) = inject::pick_checkpoint(&conn, &p.project_id, &p.stop_worktree, &p.stop_branch, now)?;
-    let Some(r) = c else { return Ok("(none)".into()) };
+    let Some(r) = c else { return Ok(("(none)".into(), false)) };
+    let own = r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str());
     let c = policy::Checkpoint::from_row(&r);
     let mut out = vec![format!("Goal: {}", c.goal)];
     for (name, items) in [("Changed", &c.changed), ("Tried", &c.verified), ("Open", &c.open), ("Next", &c.next)] {
@@ -786,7 +788,7 @@ fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<String> {
     if !c.why.is_empty() {
         out.push(format!("Why: {}", c.why));
     }
-    Ok(clean(core, &out.join("\n")))
+    Ok((clean(core, &out.join("\n")), own))
 }
 
 /// One `summary_log` row.
@@ -827,8 +829,9 @@ struct Fin {
     clear: Option<bool>,
     fails: Fails,
     rows: Vec<LogRow>,
-    /// A checkpoint to write; the first row becomes `written` or `rejected`.
-    write: Option<(Answer, String)>,
+    /// A checkpoint to write, its event id and whether it supersedes the session's earlier `sum-` rows; the first row
+    /// becomes `written` or `rejected`.
+    write: Option<(Answer, String, bool)>,
     /// A setup error: the backend stops with this cause.
     stop: Option<&'static str>,
     /// A usage limit, with the reset time the backend gave: the backend pauses.
@@ -885,7 +888,8 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     if session.is_empty() {
         return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w);
     }
-    let input = format!("Previous checkpoint:\n{}\n\nSession transcript since then:\n{session}", previous(core, p, w)?);
+    let (prev, own) = previous(core, p, w)?;
+    let input = format!("Previous checkpoint:\n{prev}\n\nSession transcript since then:\n{session}");
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
     let mut called = false;
@@ -944,7 +948,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
         let fin = match judge(&reply) {
             Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
-            Ok(a) => Fin { write: Some((fit(&a), event_id(p.host, &p.session_id, &input))), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
+            Ok(a) => Fin { write: Some((fit(&a), event_id(p.host, &p.session_id, &input), own)), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
                 if f == Failure::Unusable {
@@ -1014,7 +1018,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         .optional()?;
     let mut rows = f.rows;
     if let Some((seq_now, path_now, fails)) = cur {
-        if let Some((a, eid)) = &f.write {
+        if let Some((a, eid, supersede)) = &f.write {
             let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
             let o = Origin {
                 project_id: &p.project_id,
@@ -1030,7 +1034,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             }
             let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
             let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: Some(eid) };
-            if !matches!(policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w)?, Outcome::Written { .. }) {
+            if !matches!(policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, *supersede)?, Outcome::Written { .. }) {
                 rows[0].outcome = "rejected";
             }
         }

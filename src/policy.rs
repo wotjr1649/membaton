@@ -618,12 +618,26 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
     Ok(out)
 }
 
-/// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one).
-pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
-    match prepare_checkpoint(o, c) {
-        Ok(p) => store_checkpoint(tx, o, &p, c.event_id, s, w),
-        Err(r) => Ok(r),
+/// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one). `supersede`:
+/// the previous-checkpoint input of this summarizer write was a checkpoint of the same session, so the session's earlier
+/// `sum-` checkpoints of the worktree become `superseded` in the same transaction (0009 spec section 6). A replay supersedes nothing.
+pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: bool) -> rusqlite::Result<Outcome> {
+    let p = match prepare_checkpoint(o, c) {
+        Ok(p) => p,
+        Err(r) => return Ok(r),
+    };
+    let out = store_checkpoint(tx, o, &p, c.event_id, s, w)?;
+    if supersede
+        && let Outcome::Written { id, replayed: false, .. } = out
+    {
+        tx.execute(
+            "UPDATE memory SET state='superseded', state_changed_ms=?6
+             WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint' AND state='active'
+               AND substr(event_id, 1, 4)='sum-' AND id <> ?5",
+            params![o.project_id, o.worktree_id, o.host, o.session_id, id, clock(tx, w)?.now],
+        )?;
     }
+    Ok(out)
 }
 
 /// A checkpoint that passed its checks: sanitized, redacted, with its body and payload hash.

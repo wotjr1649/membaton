@@ -231,6 +231,22 @@ fn another_projects_ids_and_source_ids_behave_as_not_found() {
 }
 
 #[test]
+fn the_summarizers_event_id_prefix_is_refused_over_mcp() {
+    let env = Env::start();
+    let (_t, r) = repo("m11");
+    codex(&env, "ms", &r);
+    for era in ERAS {
+        let (err, text) = env.call(era, "work_checkpoint", json!({"goal": "x", "event_id": "sum-0123456789abcdef01234567"}), None, Some("ms"));
+        assert!(err && text.contains("must not begin with sum-"), "{text}");
+    }
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0);
+    // another prefix, and sum- inside an id, are fine
+    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "x", "event_id": "mine-1"}), None, Some("ms"));
+    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "y", "event_id": "a-sum-1"}), None, Some("ms"));
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 2);
+}
+
+#[test]
 fn each_tool_call_writes_one_metrics_row() {
     let env = Env::start();
     let (_t, r) = repo("m9");

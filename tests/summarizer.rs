@@ -1285,6 +1285,33 @@ fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
     assert_eq!(lab.hook(Host::Claude, "prompt", "B", None, t + 8 * MIN).output, "");
 }
 
+#[test]
+fn a_run_supersedes_its_sessions_earlier_summaries_only_when_its_previous_input_was_its_own() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
+    let states = || lab.checkpoints().into_iter().map(|r| r.state).collect::<Vec<_>>();
+    append(&ta, &[xu("one")]);
+    lab.pending(Host::Codex, "A", &ta, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(states(), ["active"], "no previous checkpoint: nothing to supersede");
+    append(&ta, &[xu("two")]);
+    lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(states(), ["superseded", "active"], "the previous input was A's own row");
+    // B's previous input is A's row: B supersedes nothing, and A's row stays
+    append(&tb, &[xu("b work")]);
+    lab.pending(Host::Codex, "B", &tb, t + 14 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(states(), ["superseded", "active", "active"]);
+    // A's previous input is now B's row (the latest): A supersedes nothing either
+    append(&ta, &[xu("three")]);
+    lab.stop(Host::Codex, "A", &ta, t + 21 * MIN);
+    lab.check(t + 27 * MIN);
+    assert_eq!(states(), ["superseded", "active", "active", "active"]);
+    assert_eq!(lab.outcomes(), ["written"; 4]);
+}
+
 // ---- .env and settings (bullet 8) ----
 
 #[test]

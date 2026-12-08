@@ -610,3 +610,94 @@ fn retention_apply_is_refused_during_a_jump_or_a_hold() {
     walk(&d.conn, w + D);
     assert!(matches!(policy::retention_apply(&mut d.conn, &st(), w + D, None).unwrap(), RetentionOutcome::Plan(_)));
 }
+
+// ---- 0009 supersession of automatic checkpoints ----
+
+/// A summarizer-style write in its own transaction: event id `eid` (also the goal), session `sess`, worktree `wt`.
+fn sum_cp(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: bool, w: i64) -> Outcome {
+    let g = gs(branch, Some('a'));
+    let mut o = origin(Trust::Agent, sess, &g);
+    o.worktree_id = wt;
+    let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, &[]) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &o, &input, &st(), w, supersede).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+fn sum_id(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: bool, w: i64) -> i64 {
+    written(sum_cp(c, sess, wt, branch, eid, supersede, w)).0
+}
+
+#[test]
+fn a_summarizer_write_supersedes_only_the_sessions_earlier_sum_rows_of_the_worktree() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let agent = agent_cp(c, "agent row", &[], &st(), T0);
+    let (b1, c1) = (sum_id(c, "s2", "w", "main", "sum-b1", false, T0), sum_id(c, "s1", "w2", "main", "sum-c1", false, T0));
+    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", false, T0);
+    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", true, T0 + 1);
+    assert_eq!((state(c, a1), state(c, a2)), ("superseded".into(), "active".into()));
+    assert_eq!(row(c, a1).state_changed_ms, Some(T0 + 1));
+    for id in [agent, b1, c1] {
+        assert_eq!(state(c, id), "active", "an agent row, another session's and another worktree's rows stay");
+    }
+    // a write without the flag (its previous checkpoint was another session's) supersedes nothing
+    let a3 = sum_id(c, "s1", "w", "main", "sum-a3", false, T0 + 2);
+    assert_eq!((state(c, a2), state(c, a3)), ("active".into(), "active".into()));
+    let a4 = sum_id(c, "s1", "w", "main", "sum-a4", true, T0 + 3);
+    assert_eq!([a2, a3, a4].map(|id| state(c, id)), ["superseded", "superseded", "active"]);
+    // a retransmitted event id is a replay: it supersedes nothing, and the newest row stays
+    assert!(matches!(sum_cp(c, "s1", "w", "main", "sum-a1", true, T0 + 4), Outcome::Written { replayed: true, id, .. } if id == a1));
+    assert_eq!(state(c, a4), "active");
+    // the superseded rows leave recall, id lookup and injection; the live ones stay
+    let live: Vec<String> = policy::live(c, "p", T0 + 5, "m.kind = 'checkpoint'", &[]).unwrap().into_iter().map(|r| r.title).collect();
+    assert_eq!(live, ["agent row", "sum-b1", "sum-c1", "sum-a4"]);
+    assert!(!visible(c, a1, T0 + 5) && !visible(c, a2, T0 + 5) && visible(c, a4, T0 + 5));
+    assert_eq!(membaton::search::list(c, &membaton::search::Params { project_id: "p", now_ms: T0 + 5, limit: 10 }, &membaton::search::Filter { kinds: &[], worktree_id: None, since_ms: None }).unwrap().len(), 4);
+}
+
+#[test]
+fn a_superseded_checkpoint_leaves_injection_and_delta() {
+    use membaton::inject::{self, StartCtx};
+    use membaton::scope::Host;
+    let mut d = db();
+    let c = &mut d.conn;
+    // the older row is on branch feat, the newer on main: before 0009 a session on feat got the older one in full
+    sum_id(c, "s1", "w", "feat", "sum-old", false, T0);
+    sum_id(c, "s1", "w", "main", "sum-new", true, T0 + 1);
+    c.execute(
+        "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq)
+         VALUES ('claude', 'viewer', 'w', 'p', 'x', 0, 0, 0, 0)",
+        [],
+    )
+    .unwrap();
+    let ses = membaton::scope::load_session(c, Host::Claude, "viewer").unwrap().unwrap();
+    let git = gs("feat", Some('a'));
+    let text = inject::session_start(c, &StartCtx { session: &ses, git: &git, settings: &st() }, Default::default(), None, None, T0 + 2).unwrap();
+    assert!(text.contains("Goal: sum-new") && !text.contains("sum-old"), "{text}");
+    // the delta shows only live rows of other sessions
+    let ans = inject::prompt_answer(c, &inject::PromptCtx { session: &ses, settings: &st(), git: None, record: Default::default() }, T0 + 3).unwrap();
+    assert!(!ans.output.contains("sum-old"), "{}", ans.output);
+}
+
+#[test]
+fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", false, T0);
+    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", true, T0 + 1);
+    // an agent cannot reach it (not live); the CLI forgets it and restore returns it to superseded
+    assert_eq!(forget(c, Target::Id(a1), Trust::Agent, T0 + 2), ForgetOutcome::NotFound);
+    let ForgetOutcome::Done { root_id, .. } = forget(c, Target::Id(a1), Trust::User, T0 + 2) else { panic!("forgotten") };
+    assert_eq!((state(c, a1), row(c, a1).forgotten_from.as_deref()), ("forgotten".into(), Some("superseded")));
+    assert_eq!(policy::restore(c, "p", root_id, &st(), T0 + 3).unwrap(), RestoreOutcome::Restored(vec![a1]));
+    assert_eq!(state(c, a1), "superseded");
+    // prune deletes it after retention.grace from the supersession, and keeps the live row
+    walk(&d.conn, T0 + 6 * D);
+    policy::prune(&mut d.conn, &loaded(st()), T0 + 6 * D, false).unwrap();
+    assert!(exists(&d.conn, a1) && exists(&d.conn, a2));
+    walk(&d.conn, T0 + 8 * D);
+    policy::prune(&mut d.conn, &loaded(st()), T0 + 8 * D, false).unwrap();
+    assert!(!exists(&d.conn, a1) && exists(&d.conn, a2));
+}

@@ -312,6 +312,10 @@ impl Mcp {
     )]
     async fn work_checkpoint(&self, Parameters(a): Parameters<CheckpointArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("work_checkpoint", ctx, move |core, ses| {
+            // the summarizer's own event ids: an agent's checkpoint is never superseded (0009 spec section 6)
+            if a.event_id.as_deref().is_some_and(|e| e.starts_with("sum-")) {
+                return Err("event_id must not begin with sum- (reserved for the summarizer)".into());
+            }
             let git = core.git_state(ses).map_err(db_err)?;
             let mut conn = core.conn();
             fn refs(v: &[String]) -> Vec<&str> {
