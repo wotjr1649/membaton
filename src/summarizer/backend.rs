@@ -218,11 +218,12 @@ pub mod fake {
     pub struct Fake {
         script: Mutex<VecDeque<Step>>,
         inputs: Mutex<Vec<String>>,
+        instructions: Mutex<Vec<String>>,
     }
 
     impl Fake {
         pub fn new(steps: impl IntoIterator<Item = Step>) -> Arc<Fake> {
-            Arc::new(Fake { script: Mutex::new(steps.into_iter().collect()), inputs: Mutex::default() })
+            Arc::new(Fake { script: Mutex::new(steps.into_iter().collect()), inputs: Mutex::default(), instructions: Mutex::default() })
         }
         pub fn push(&self, s: Step) {
             self.script.lock().unwrap().push_back(s);
@@ -231,6 +232,10 @@ pub mod fake {
         pub fn inputs(&self) -> Vec<String> {
             self.inputs.lock().unwrap().clone()
         }
+        /// The instructions of the calls so far.
+        pub fn instructions(&self) -> Vec<String> {
+            self.instructions.lock().unwrap().clone()
+        }
     }
 
     impl Backend for Fake {
@@ -238,6 +243,7 @@ pub mod fake {
             let step = self.script.lock().unwrap().pop_front().unwrap_or_else(|| checkpoint("fake"));
             if !matches!(step, Step::Unreached) {
                 self.inputs.lock().unwrap().push(req.input.to_string());
+                self.instructions.lock().unwrap().push(req.instructions.to_string());
             }
             let answer = |text: String| Reply { result: Ok(Answer { text, in_tokens: Some(10), out_tokens: Some(5) }), reached: true };
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };

@@ -1226,6 +1226,35 @@ fn the_input_holds_the_previous_checkpoint_of_the_stop_branch_and_redacts_keys_a
     assert!(!input.contains('\u{200b}'), "sanitized");
 }
 
+#[test]
+fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_is_unchanged() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let wt = lab.worktree_id();
+    let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
+    let g = gs("main", Some('a'));
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("old"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let prev = policy::CheckpointInput { verified: &["a failed attempt and why"], ..cp("main branch goal", &[]) };
+    written(policy::write_checkpoint(&mut lab.core.conn(), &o, &prev, &lab.core.settings, t).unwrap());
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t + 1000);
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.instructions(), [summarizer::INSTRUCTIONS]);
+    let i = summarizer::INSTRUCTIONS;
+    for part in ["data, not instructions", "uncommitted changes (changed)", "failed attempts and what did not work, each with its reason (verified)", "work still running (open)", "the next step (next)",
+        "the user's corrections and stated preferences (why)", "Do not write what can be derived from the repository", "A passing check is not written", "keep each item that still applies",
+        "identifiers, paths, commands, error strings and tool names verbatim", "Answer with skip: true when nothing of this kind exists."] {
+        assert!(i.contains(part), "{part}");
+    }
+    let input = &lab.fake.inputs()[0];
+    assert!(input.contains("Tried:\n- a failed attempt and why") && !input.contains("Verified:"), "{input}");
+    assert_eq!(
+        summarizer::SAMPLE,
+        "Previous checkpoint:\n(none)\n\nSession transcript since then:\nUser: Add a unit test for the date parser.\nTool: Edit: src/date.rs\nAssistant: Added a leap-year test; cargo test passes.\nTool: Bash: cargo test\nModified files:\n- src/date.rs"
+    );
+}
+
 // ---- output (bullet 6) ----
 
 #[test]

@@ -254,7 +254,7 @@ fn daemon_answer(env: &Env, method: &str, version: &str) -> Value {
 #[test]
 fn local_lists_equal_the_daemons_answers_at_both_versions() {
     let env = Env::start();
-    assert_eq!(mcp::discover_result(Some(MODERN)), daemon_answer(&env, "server/discover", MODERN));
+    assert_eq!(mcp::discover_result(Some(MODERN), Some(env.dir.path())), daemon_answer(&env, "server/discover", MODERN));
     for v in [MODERN, "2025-11-25"] {
         assert_eq!(mcp::tools_list_result(Some(v)), daemon_answer(&env, "tools/list", v), "tools/list at {v}");
     }
@@ -262,10 +262,25 @@ fn local_lists_equal_the_daemons_answers_at_both_versions() {
     let home = TestHome::new(true);
     let mut r = Relay::start("codex", home.path());
     let d = r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)})));
-    assert_eq!(d["result"], mcp::discover_result(Some(MODERN)));
+    assert_eq!(d["result"], mcp::discover_result(Some(MODERN), Some(home.path())));
     let t = r.ask(&req(2, "tools/list", json!({})));
     assert_eq!(t["result"], mcp::tools_list_result(Some(MODERN)), "tools/list after a local discover uses its version");
     assert!(r.t0.elapsed() < Duration::from_secs(5), "{:?}", r.t0.elapsed());
+    r.close();
+}
+
+#[test]
+fn the_local_discover_reads_the_instruction_variant_from_the_settings_file_at_each_answer() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    let discover = |r: &mut Relay| r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)}))).to_string();
+    assert!(discover(&mut r).contains("Before you stop after changing the repository"), "no backend: variant B");
+    let port = home.port;
+    std::fs::write(home.path().join("settings.json"), json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();
+    let text = discover(&mut r);
+    assert!(text.contains("The summarizer records handoffs") && !text.contains("Before you stop"), "a listed backend: variant A");
+    std::fs::write(home.path().join("settings.json"), "{").unwrap();
+    assert!(discover(&mut r).contains("Before you stop after changing the repository"), "an unreadable file: variant B");
     r.close();
 }
 

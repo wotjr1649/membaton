@@ -16,7 +16,8 @@ pub const CLAUDE_MAX_CHARS: usize = 9000;
 pub const CODEX_MAX_TOKENS: usize = 2200;
 pub const DECISION_TITLE_CHARS: usize = 40;
 
-const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.";
+/// The sentence on the labels, rendered only when a decision line carries one (0009 spec section 7).
+pub const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.";
 
 /// One Hangul syllable is 1 token; 3.5 other characters are 1 token (rounded up).
 pub fn est_tokens(s: &str) -> usize {
@@ -128,7 +129,7 @@ fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, caps
     if let Some(why) = capped(std::slice::from_ref(&c.why), caps[0]).first().filter(|w| !w.is_empty()) {
         line(&format!("Why: {}", why.replace('\n', "\n  ")));
     }
-    list(line, "Verified", &capped(&c.verified, caps[1]));
+    list(line, "Tried", &capped(&c.verified, caps[1]));
     list(line, "Open", &c.open);
     list(line, "Next", &c.next);
 }
@@ -168,11 +169,17 @@ impl Assembly {
     }
 
     pub fn render(&self) -> String {
-        let mut b = String::from(PREFACE);
+        let labelled = self.cli.iter().chain(&self.agent).any(|l| l.ends_with(" [reverify]") || l.ends_with(" [expiring]"));
+        let mut b = String::new();
         let mut line = |s: &str| {
-            b.push('\n');
+            if !b.is_empty() {
+                b.push('\n');
+            }
             b.push_str(s);
         };
+        if labelled {
+            line(PREFACE);
+        }
         if let Some((head, c)) = &self.checkpoint {
             checkpoint_lines(&mut line, head, c, &self.caps);
             if let Some(o) = &self.other_branch {

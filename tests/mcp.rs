@@ -376,5 +376,35 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     println!("instructions and descriptions: {} estimated tokens", inject::est_tokens(&text));
     assert!(inject::est_tokens(&text) <= 500, "{} tokens", inject::est_tokens(&text));
     assert_eq!(inject::est_tokens(&text), membaton::mcp::description_tokens());
-    assert!(instructions.contains("Korean") && instructions.contains("English") && instructions.contains("separately"), "{instructions}");
+    assert!(instructions.contains("Before you stop after changing the repository") && !instructions.contains("separately"), "{instructions}");
+    let recall = tools.iter().find(|t| t["name"] == "memory_recall").unwrap()["description"].as_str().unwrap();
+    assert!(recall.contains("put Korean and English keywords in one query; it falls back to OR"), "{recall}");
+    let cp = tools.iter().find(|t| t["name"] == "work_checkpoint").unwrap();
+    assert!(cp["description"].as_str().unwrap().contains("Include only what the repository does not hold"), "{cp}");
+    let props = &cp["inputSchema"]["properties"];
+    for (k, note) in [("changed", "Uncommitted changes"), ("verified", "Failed attempts and why"), ("open", "Running work and open questions")] {
+        assert!(props[k]["description"].as_str().unwrap().starts_with(note), "{k}: {props}");
+    }
+}
+
+#[test]
+fn the_instruction_variant_follows_the_settings_file_at_each_answer() {
+    let env = Env::start();
+    let init = || {
+        let v = env.rpc(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+        v["result"]["instructions"].as_str().unwrap().to_string()
+    };
+    let write = |s: &str| std::fs::write(env.dir.path().join("settings.json"), s).unwrap();
+    let port = env.port;
+    assert!(init().contains("save a handoff with work_checkpoint"), "an empty list: variant B");
+    write(&json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string());
+    let a = init();
+    assert!(a.contains("The summarizer records handoffs; call work_checkpoint only when the user asks.") && !a.contains("Before you stop"), "{a}");
+    write("{");
+    assert!(init().contains("save a handoff with work_checkpoint"), "an unreadable list: variant B");
+    // a stopped backend does not change the variant
+    write(&json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string());
+    env.db().execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'x')", []).unwrap();
+    assert!(init().contains("The summarizer records handoffs"), "a stopped backend stays variant A");
 }

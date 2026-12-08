@@ -146,7 +146,7 @@ impl Relay {
                     if let Some(p) = meta {
                         *self.protocol.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
                     }
-                    Some(mcp::discover_result(meta))
+                    Some(mcp::discover_result(meta, self.home.as_ref().ok().map(|h| h.dir.as_path())))
                 }
                 "tools/list" => Some(mcp::tools_list_result(meta.map(String::from).or_else(|| self.protocol()).as_deref())),
                 _ => None,
