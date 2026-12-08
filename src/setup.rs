@@ -62,6 +62,12 @@ impl Ui for Console {
     }
 }
 
+/// The answer to a question that only an affirmative answer passes (uninstall's `--purge`, the memory CLI's purge and
+/// retention apply): `y` or `yes`, any case; anything else, or the end of input, is no.
+pub fn confirmed(answer: Option<String>) -> bool {
+    answer.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Proceed,
@@ -1728,7 +1734,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         return ok;
     }
     let q = format!("Delete {home} for good? Its memory database, token, .env keys and logs cannot be restored. [y/N] ");
-    if !ui.read(&q).is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes")) {
+    if !confirmed(ui.read(&q)) {
         ui.say(&format!("- Kept {home}."));
         return ok;
     }

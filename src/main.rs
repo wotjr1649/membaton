@@ -3,7 +3,7 @@ use membaton::daemon::{self, LockState};
 use membaton::scope::Host;
 use membaton::summarizer::{codex, detect, setup as sumsetup};
 use membaton::setup;
-use membaton::{auth, client, ensure, hookcli, relay, upgrade};
+use membaton::{auth, client, ensure, hookcli, memcli, relay, upgrade};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -97,6 +97,53 @@ enum Cmd {
     Summarizer {
         #[command(subcommand)]
         action: SummarizerCmd,
+    },
+    /// Decisions you enter yourself (agents cannot change them)
+    Decision {
+        #[command(subcommand)]
+        action: DecisionCmd,
+    },
+    /// List this project's memory, newest first
+    List {
+        /// Also forgotten, superseded and expired rows not yet pruned
+        #[arg(long)]
+        all: bool,
+    },
+    /// Forget a memory by id or topic (restorable during retention.grace); --purge deletes it for good after its own question
+    Forget {
+        #[arg(required_unless_present = "topic")]
+        id: Option<i64>,
+        /// The decision topic instead of an id (it stays in shell history)
+        #[arg(long, conflicts_with = "id")]
+        topic: Option<String>,
+        /// Delete the rows permanently after a question that --yes and MEMBATON_YES do not answer
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Restore the rows one forget hid, by its root id
+    Restore { root: i64 },
+    /// Delete memory past retention.grace now, accept a pending clock jump and finish an incomplete file cleanup
+    Prune,
+    /// Retention commands
+    Retention {
+        #[command(subcommand)]
+        action: RetentionCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecisionCmd {
+    /// Add a decision, or replace the one on this topic; `-` as body reads it from standard input
+    Add { topic: String, title: String, body: String },
+}
+
+#[derive(Subcommand)]
+enum RetentionCmd {
+    /// Recompute the expiry of live memory with the current retention.* (prints the plan, then asks)
+    Apply {
+        /// Print the plan only
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -234,6 +281,22 @@ fn main() -> ExitCode {
         }
         Cmd::Summarizer { action: SummarizerCmd::Test { backend } } => return summarizer_test(backend.as_deref()),
         Cmd::Summarizer { action: SummarizerCmd::Detect } => return summarizer_detect(),
+        Cmd::Decision { action: DecisionCmd::Add { topic, title, body } } => {
+            return memory(|call, ui, cwd, _| {
+                let body = if body == "-" { std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?.trim_end().to_string() } else { body };
+                memcli::decision_add(call, ui, cwd, &topic, &title, &body)
+            });
+        }
+        Cmd::List { all } => return memory(|call, ui, cwd, _| memcli::list(call, ui, cwd, all)),
+        Cmd::Forget { id, topic, purge } => {
+            return memory(|call, ui, cwd, home| {
+                let body = memcli::target(cwd, id, topic.as_deref());
+                if purge { memcli::purge(call, ui, body, &memcli::backups(&home.dir)) } else { memcli::forget(call, ui, body) }
+            });
+        }
+        Cmd::Restore { root } => return memory(|call, ui, cwd, _| memcli::restore(call, ui, cwd, root)),
+        Cmd::Prune => return memory(|call, ui, _, _| memcli::prune(call, ui)),
+        Cmd::Retention { action: RetentionCmd::Apply { dry_run } } => return memory(|call, ui, _, _| memcli::retention_apply(call, ui, dry_run)),
     };
     let result = daemon::resolve_home(arg).and_then(|home| match action {
         DaemonCmd::Run { bind_retry_ms } => daemon::run(&home, Duration::from_millis(bind_retry_ms)).map(|()| String::new()),
@@ -325,6 +388,27 @@ fn summarizer_detect() -> ExitCode {
             println!("{text}");
             ExitCode::SUCCESS
         }
+        Err(e) => {
+            eprintln!("membaton: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A memory command (0005 spec section 2): `ensure`, the `/health` proof, then the master token to the admin routes;
+/// exit 1 on any refusal or failure, with the cause on one line.
+fn memory(f: impl FnOnce(memcli::Call, &mut dyn setup::Ui, &str, &daemon::Home) -> Result<bool, String>) -> ExitCode {
+    let run = || -> Result<bool, String> {
+        let home = daemon::resolve_home(None)?;
+        ensure::ensure_cli(&home, &upgrade::start_exe(&home)?)?;
+        let (_, port, token, h) = running(&home)?.ok_or("the daemon is not running")?;
+        let cwd = std::env::current_dir().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+        let mut call = |op: &str, body: serde_json::Value| memcli::admin(port, &token, &h.version, op, &body);
+        f(&mut call, &mut setup::Console, &cwd, &home)
+    };
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("membaton: {e}");
             ExitCode::FAILURE

@@ -1,0 +1,185 @@
+//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `forget [--purge]`, `restore`,
+//! `prune` and `retention apply`, each a request to the running daemon's `/admin/memory/<op>`.
+
+use crate::setup::{self, Ui};
+use crate::summarizer::utc;
+use crate::{client, inject, policy};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Duration;
+
+/// One admin memory request (op, JSON body): the answer, or the cause on one line.
+pub type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Result<Value, String>;
+
+/// `POST /admin/memory/<op>` with the master token; a 404 means the running daemon (`version`) lacks the routes.
+pub fn admin(port: u16, token: &str, version: &str, op: &str, body: &Value) -> Result<Value, String> {
+    let auth = format!("Bearer {token}");
+    let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+    let r = client::request(port, "POST", &format!("/admin/memory/{op}"), &headers, body.to_string().as_bytes(), Duration::from_secs(60))
+        .map_err(|e| format!("request to the daemon failed: {e}"))?;
+    match r.status {
+        200 => Ok(r.json()),
+        404 => Err(format!("the running daemon {version} has no memory commands; run `membaton daemon stop`, then try again")),
+        s => Err(r.json()["error"].as_str().map_or_else(|| format!("the daemon answered HTTP {s}"), String::from)),
+    }
+}
+
+/// The body naming a target by id or topic in the CLI's folder.
+pub fn target(cwd: &str, id: Option<i64>, topic: Option<&str>) -> Value {
+    json!({"cwd": cwd, "id": id, "topic": topic})
+}
+
+/// The migration backups `membaton.db.v<n>-<ms>.bak` beside the database.
+pub fn backups(home: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("membaton.db.v") && n.ends_with(".bak"))
+        .collect();
+    v.sort();
+    v
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+
+fn ids(v: &Value) -> String {
+    v.as_array().map_or_else(String::new, |a| a.iter().map(Value::to_string).collect::<Vec<_>>().join(", "))
+}
+
+pub fn decision_add(call: Call, ui: &mut dyn Ui, cwd: &str, topic: &str, title: &str, body: &str) -> Result<bool, String> {
+    let v = call("decision-add", json!({"cwd": cwd, "topic": topic, "title": title, "body": body}))?;
+    ui.say(&format!("decision {} topic {} revision {}", v["id"], s(&v, "topic"), v["revision"]));
+    Ok(true)
+}
+
+pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, String> {
+    let v = call("list", json!({"cwd": cwd, "all": all}))?;
+    let rows = v["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        ui.say("(none)");
+    }
+    for r in &rows {
+        let mut line = format!("{} {} {} {} r{} expires {}", r["id"], s(r, "kind"), s(r, "state"), s(r, "trust"), r["revision"], inject::ymd(r["expires_ms"].as_i64().unwrap_or(0)));
+        if s(r, "state") == "forgotten" {
+            line += &r["forget_root_id"].as_i64().map_or(" evicted".into(), |x| format!(" root {x}"));
+            line += &r["restorable_until"].as_i64().map_or(" not restorable".into(), |u| format!(" restorable until {} UTC", utc(u)));
+        }
+        ui.say(&format!("{line} {}", s(r, "title")));
+    }
+    Ok(true)
+}
+
+pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> {
+    let v = call("forget", body)?;
+    let root = &v["root_id"];
+    ui.say(&format!("forgot: {} (root {root})", ids(&v["forgotten"])));
+    for c in v["cascade"].as_array().into_iter().flatten() {
+        ui.say(&format!("cascade: {} {}", c["id"], s(c, "title")));
+    }
+    if let Some(u) = v["restore_until"].as_i64() {
+        ui.say(&format!("restore with `membaton restore {root}` until {} UTC", utc(u)));
+    }
+    Ok(true)
+}
+
+pub fn restore(call: Call, ui: &mut dyn Ui, cwd: &str, root: i64) -> Result<bool, String> {
+    let v = call("restore", json!({"cwd": cwd, "root_id": root}))?;
+    ui.say(&format!("restored: {}", ids(&v["restored"])));
+    Ok(true)
+}
+
+/// `forget --purge`: the plan, then its own question (U56: `--yes` and `MEMBATON_YES` do not answer it, and without
+/// a console nothing is deleted), then the delete bound to the planned ids.
+// reading: a "no" or the end of input deletes nothing and exits 1, as the command's deletion did not happen.
+pub fn purge(call: Call, ui: &mut dyn Ui, body: Value, backups: &[String]) -> Result<bool, String> {
+    let plan = call("purge-plan", body.clone())?;
+    let rows = plan["rows"].as_array().cloned().unwrap_or_default();
+    let console = ui.console();
+    ui.say("Rows to delete:");
+    for r in &rows {
+        // without a console no titles, so an agent's shell does not copy them into its transcript
+        let title = if console { format!(" {}", s(r, "title")) } else { String::new() };
+        ui.say(&format!("{} {} {}{title}", r["id"], s(r, "kind"), s(r, "state")));
+    }
+    let named = if backups.is_empty() { String::new() } else { format!(": {}", backups.join(", ")) };
+    ui.say(&format!("Values in host conversation records and in backups cannot be erased{named}"));
+    if let Some(u) = plan["tombstone_until"].as_i64() {
+        ui.say(&format!("The topic key and event ids stay in tombstones until {} UTC to block re-writes", utc(u)));
+    }
+    if !console {
+        ui.say("No console to answer the question; nothing deleted.");
+        return Ok(false);
+    }
+    if !setup::confirmed(ui.read("Delete these rows permanently? [y/N] ")) {
+        ui.say("Nothing deleted.");
+        return Ok(false);
+    }
+    let mut del = body;
+    del["planned"] = json!(rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>());
+    let v = call("purge", del)?;
+    ui.say(&format!("deleted: {}", ids(&v["deleted"])));
+    if v["complete"] != true {
+        return Err(policy::PURGE_INCOMPLETE.into());
+    }
+    Ok(true)
+}
+
+/// `membaton prune` (0005 spec section 4).
+pub fn prune(call: Call, ui: &mut dyn Ui) -> Result<bool, String> {
+    let v = call("prune", json!({}))?;
+    if let Some(j) = v["accepted_ms"].as_i64() {
+        ui.say(&format!("accepted a clock jump of {:+} days", (j as f64 / policy::DAY as f64).round() as i64));
+    }
+    let ok = if let Some(stop) = v["stopped"].as_str() {
+        ui.say(stop);
+        false
+    } else if let Some(u) = v["held_until"].as_i64() {
+        ui.say(&format!("held until {} UTC after a clock jump; nothing deleted", utc(u)));
+        true
+    } else {
+        ui.say(&format!("deleted {} rows", v["deleted"]));
+        true
+    };
+    if v["complete"] != true {
+        ui.say("file cleanup incomplete: close other programs that have the DB open and run `membaton prune` again");
+        return Ok(false);
+    }
+    ui.say("file cleanup complete");
+    Ok(ok)
+}
+
+fn say_plan(ui: &mut dyn Ui, p: &Value) {
+    for k in ["decision", "checkpoint"] {
+        let c = &p[k];
+        ui.say(&format!("{k}: {} earlier, {} later, {} hidden at once", c["earlier"], c["later"], c["hidden"]));
+    }
+}
+
+/// `membaton retention apply [--dry-run]` (0005 spec section 5): the plan, then its own question, answered as purge's.
+pub fn retention_apply(call: Call, ui: &mut dyn Ui, dry_run: bool) -> Result<bool, String> {
+    let plan = call("retention-plan", json!({}))?;
+    say_plan(ui, &plan);
+    if dry_run {
+        return Ok(true);
+    }
+    if plan == json!(policy::RetentionPlan::default()) {
+        ui.say("Nothing to change.");
+        return Ok(true);
+    }
+    if !ui.console() {
+        ui.say("No console to answer the question; nothing changed.");
+        return Ok(false);
+    }
+    if !setup::confirmed(ui.read("Apply? Rows hidden by it cannot be brought back. [y/N] ")) {
+        ui.say("Nothing changed.");
+        return Ok(false);
+    }
+    let v = call("retention-apply", json!({"plan": plan}))?;
+    ui.say("Applied:");
+    say_plan(ui, &v);
+    Ok(true)
+}

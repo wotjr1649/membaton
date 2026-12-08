@@ -13,6 +13,7 @@ pub mod hookcli;
 pub mod hooklog;
 pub mod inject;
 pub mod mcp;
+pub mod memcli;
 pub mod policy;
 pub mod port;
 pub mod proc;

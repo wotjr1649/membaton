@@ -11,6 +11,7 @@ use membaton::policy::{self, PruneOutcome, Trust};
 use membaton::settings::Settings;
 use membaton::{auth, client, port, upgrade};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -513,4 +514,55 @@ fn tick_sweeps_only_while_upgrade_lock_is_free() {
     assert!(!core.tick(&mh, common::T0).swept && old.exists(), "held: no sweep");
     drop(held);
     assert!(core.tick(&mh, common::T0).swept && !old.exists(), "free: swept");
+}
+
+// ---- 0005 L3: the memory commands through the debug exe ----
+
+fn in_dir(h: &Home, dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let mut c = membaton(h.dir.path(), args);
+    c.current_dir(dir).envs(vars.iter().copied());
+    let o = finish(c);
+    (o.status.code(), String::from_utf8_lossy(&o.stdout).trim().to_string(), String::from_utf8_lossy(&o.stderr).trim().to_string())
+}
+
+#[test]
+fn memory_commands_outputs_and_exit_codes() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let p = project();
+    let run = |args: &[&str]| in_dir(&h, p.path(), args, &[]);
+    let (code, out, err) = run(&["decision", "add", "Auth Rule", "use tokens", "the body"]);
+    assert!(code == Some(0) && out.ends_with("topic auth-rule revision 1"), "{out} {err}");
+    let id: i64 = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    // the body from standard input
+    let mut c = membaton(h.dir.path(), &["decision", "add", "db", "from stdin", "-"]);
+    c.current_dir(p.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"read from stdin\n").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(count(&h, "SELECT count(*) FROM memory WHERE body='read from stdin'"), 1);
+    let (code, out, _) = run(&["list"]);
+    assert!(code == Some(0) && out.lines().any(|l| l.starts_with(&format!("{id} decision active user r1 expires ")) && l.ends_with("use tokens")), "{out}");
+    let (code, out, _) = run(&["forget", &id.to_string()]);
+    assert!(code == Some(0) && out.contains(&format!("forgot: {id} (root {id})")) && out.contains(&format!("restore with `membaton restore {id}` until ")), "{out}");
+    let (_, out, _) = run(&["list", "--all"]);
+    assert!(out.contains(&format!("{id} decision forgotten user r1 expires ")) && out.contains(&format!("root {id} restorable until ")), "{out}");
+    assert_eq!(run(&["restore", &id.to_string()]).1, format!("restored: {id}"));
+    let (code, _, err) = run(&["restore", "999999"]);
+    assert!(code == Some(1) && err.contains("not found"), "{err}");
+    let (code, out, _) = run(&["prune"]);
+    assert!(code == Some(0) && out.contains("deleted 0 rows") && out.ends_with("file cleanup complete"), "{out}");
+    let (code, out, _) = run(&["retention", "apply", "--dry-run"]);
+    assert!(code == Some(0) && out.contains("decision: 0 earlier, 0 later, 0 hidden at once"), "{out}");
+    // purge: --yes is no answer (not an option of forget), nor is MEMBATON_YES; without a console nothing is deleted
+    let (code, _, _) = run(&["forget", "--purge", &id.to_string(), "--yes"]);
+    assert_ne!(code, Some(0));
+    let (code, out, _) = in_dir(&h, p.path(), &["forget", "--purge", &id.to_string()], &[("MEMBATON_YES", "1")]);
+    assert!(code == Some(1) && out.contains("No console") && out.contains(&format!("{id} decision active")) && !out.contains("use tokens"), "{out}");
+    assert_eq!(count(&h, &format!("SELECT count(*) FROM memory WHERE id={id}")), 1, "nothing deleted");
+    // no project in the folder
+    let none = TempDir::new("noscope");
+    let (code, _, err) = in_dir(&h, none.path(), &["list"], &[]);
+    assert!(code == Some(1) && err.contains(mcore::NO_PROJECT), "{err}");
 }
