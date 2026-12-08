@@ -1,9 +1,10 @@
 # 0005 Lifetime and evaluation: Status
 
-- State: open; intent, spec and plan revision 5 have audit PASS; implementation started at the user's request after an adversarial review.
-- Scope: [spec.md](spec.md) section 1 lists what 0005 builds, drops and defers, with reasons. Core: the memory CLI (`decision add`, `list`, `forget [--purge]`, `restore`, `prune`, `retention apply`) through new admin routes, the daemon's hourly prune and sweep tick, the preface and Codex `/hooks` wording fixes, and the evaluations with criteria declared before measurement.
-- Audit cycle 1: pass 1 REVISE from both reviewers (facts: 4 major, 7 minor; scope and security: 6 major, 8 minor; no blocker), applied in revision 2; pass 2 PASS with 9 minor corrections, applied in revision 3.
-- Adversarial review before implementation: REVISE (3 major: settings changed without a restart, topic secrets in tombstones, the Korean verdict's confounds; 7 minor), applied in revision 4; its check PASS with 8 minor corrections, applied in revision 5.
-- Open questions for the user: none. Lindera goes to the user only if recall@5, counting lexical misses as hits, is below 0.85 (spec 7).
-- Built: L1 to L4 (commits 4dbb5a7 to b6c69bc; full `cargo test` and clippy pass per the implementer, rerun at L7). L5: the Korean fixtures (105 topics from `git log` and decisions.md, since `git log` alone gave 64 distinct ones; 105 records; 80 queries) committed before any measurement.
-- Next action: L6 evaluations, then L7.
+- State: open; intent, spec and plan revision 5 have audit PASS (cycle 1) and an adversarial review applied; L1 to L7 built and checked. Not released.
+- Scope: [spec.md](spec.md) section 1. Built: the memory CLI (`decision add`, `list`, `forget [--purge]`, `restore`, `prune`, `retention apply`) through `/admin/memory/<op>`, the daemon's start and hourly prune and sweep tick, the preface and Codex `/hooks` wording, doctor's lines.
+- Audit: cycle 1 pass 1 REVISE (10 major), pass 2 PASS (9 minor applied); adversarial review REVISE (3 major), its check PASS (8 minor applied).
+- Checks: full `cargo test` (478 passed), clippy, the M3 load tests with the new in-process tick run, the breakaway script (Korean measurement now excluded from it, like the load tests): all pass.
+- Evaluations (spec 7): lifetime, expiry canary, purge with redaction off and on, Korean records without redaction: pass. Korean search: bigram recall@5 0.90 (criterion 0.85), so Lindera is not built. The fixtures' topics come from `git log` and decisions.md (`git log` alone gave 64 distinct ones).
+- Found: (1) search latency at 10,000 rows p95 about 7.3 s against the 50 ms target (recorded, as spec 7 says; the search code predates 0005). (2) Under the load run's extreme tick (rows due every 20 ms) the slowest hook was 3.9 to 5.1 s, against about 0.7 s without the tick; an hourly tick on a real database deletes far fewer rows.
+- Open questions for the user: whether to fix (1) and (2) before the release; the release itself (L8).
+- Next action: the user decides on the findings and the release; then L8 (release, real-PC check) and L9 (closing).
