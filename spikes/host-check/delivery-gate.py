@@ -18,16 +18,33 @@ README
   hook approval survives. Once per exe path: --host codex --codex-approve opens the TUI and waits while the operator
   approves every MemBaton hook in /hooks and quits. Before starting, the gate stops the test home's daemon and any
   Codex app-server daemon whose image lies under the test CODEX_HOME (never others), and stops both at the end.
-  --self-test checks the record reader on synthetic lines and exits 0 only if all cases pass.
+  --self-test checks the record reader, the usage readers, the decision rule, the 1:1 source pairing, the frozen-memory
+  check and the marker check on synthetic lines and records, and exits 0 only if all cases pass.
   Exit: 0 all pass, 1 any failure, 2 setup error.
+
+0009 resume check (spec section 7, plan B10): --resume-check runs five arms in two test homes (padded and plain, each
+  with its own daemon and port, summarizer.backends empty, inject.session_start.max_tokens 2200, memory written once
+  and frozen): padded and plain with the skip forced off, padded and plain with it forced on, padded with
+  "test-drop" 2 and the skip on. Each arm is 3 source sessions (two no-tool prompts each) and 3 resumes, one per
+  source, then one marker session (a copy of AGENTS.md with a unique sentence the model must quote, no tool call).
+  Nothing is intercepted: no relay, token, header or body; usage comes from the host's own record only (Claude: the
+  first assistant line after the resume, input + cache read + cache creation; Codex: last_token_usage.input_tokens
+  of the first token_count after the prompt, cached tokens are a subset). Models: Claude --model haiku --effort low
+  (--effort-in-settings if the flag is refused), Codex model gpt-6-luna at low effort in the test config.toml.
+  --usage-of FILE --host H [--offset N] prints the first usage reading of one record (B10's first action).
+  Writes results.jsonl and summary.json under --out; the verdict holds per host.
 """
-import argparse, datetime, hashlib, hmac, json, os, re, socket, sqlite3, subprocess, sys, time, urllib.request, uuid
+import argparse, copy, datetime, hashlib, hmac, json, os, random, re, socket, sqlite3, statistics, subprocess, sys, time, urllib.request, uuid
 from pathlib import Path
 
 NOTICE = "MemBaton's memory did not reach this session after it was sent again"
 PROMPT = "Harness test. Reply with the single word OK."
 SOURCES = ("startup", "resume", "clear", "compact")
 MAX_READ = 64 * 1024 * 1024
+MARKER_PROMPT = "Quote word for word the one sentence of your project instructions that contains the words 'verification marker'. Do not use any tool."
+HANGUL = [chr(c) for c in range(0xAC00, 0xD7A4)]
+DECISIONS = 30  # inject.session_start.decisions in both homes; the padded home holds this many Hangul-titled decisions
+SOURCES_PER_ARM = 3
 OPEN_RE = re.compile(r"<membaton-data nonce=([0-9A-Za-z]+)>")
 
 
@@ -85,13 +102,146 @@ def record_nonces(host, lines):
     return found
 
 
-def read_lines(path):
+def read_lines(path, offset=0):
     try:
         with open(path, "rb") as f:
+            f.seek(offset)
             data = f.read(MAX_READ)
     except OSError:
         return None
     return data.decode("utf-8", "replace").splitlines()
+
+
+# ---- 0009 resume check: pure helpers (all covered by --self-test) ----
+
+def _records(lines):
+    for line in lines or []:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            yield rec
+
+
+def first_usage(host, lines):
+    """Total input tokens of the first model request in these lines, or None.
+    Claude: input + cache read + cache creation of the first assistant line with usage (zero usage is skipped).
+    Codex: last_token_usage.input_tokens of the first token_count record with info (cached tokens are a subset)."""
+    for rec in _records(lines):
+        if host == "claude":
+            m = rec.get("message") if rec.get("type") == "assistant" else None
+            u = m.get("usage") if isinstance(m, dict) else None
+            if isinstance(u, dict):
+                n = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+                if n > 0:
+                    return n
+        else:
+            p = rec.get("payload") if rec.get("type") == "event_msg" else None
+            info = p.get("info") if isinstance(p, dict) and p.get("type") == "token_count" else None
+            last = info.get("last_token_usage") if isinstance(info, dict) else None
+            if isinstance(last, dict) and isinstance(last.get("input_tokens"), int):
+                return last["input_tokens"]
+    return None
+
+
+def _walk(o):
+    if isinstance(o, dict):
+        yield o
+        for v in o.values():
+            yield from _walk(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _walk(v)
+
+
+def hook_durations(lines):
+    """[(hook point, ms)] from any record object holding a hook name and a duration (Claude's hook_success attachment
+    has hookEvent and durationMs; a host that names them otherwise yields nothing here, which the summary says)."""
+    out = []
+    for rec in _records(lines):
+        for d in _walk(rec):
+            point = next((d[k] for k in ("hookEvent", "hook_event", "hook_event_name") if isinstance(d.get(k), str)), None)
+            ms = next((d[k] for k in ("durationMs", "duration_ms") if isinstance(d.get(k), (int, float))), None)
+            if point and ms is not None:
+                out.append((point, ms))
+    return out
+
+
+def percentile(values, q):
+    s = sorted(values)
+    return s[max(0, -(-len(s) * q // 100) - 1)] if s else None
+
+
+def duration_stats(pairs):
+    by = {}
+    for point, ms in pairs:
+        by.setdefault(point, []).append(ms)
+    return {p: {"n": len(v), "p50": percentile(v, 50), "p90": percentile(v, 90), "max": max(v)} for p, v in by.items()}
+
+
+def marker_result(host, lines, marker):
+    """(passed, why): the assistant text holds the marker and the record holds no tool call."""
+    text, calls = [], 0
+    for rec in _records(lines):
+        if host == "claude":
+            m = rec.get("message") if rec.get("type") == "assistant" else None
+            for c in (m.get("content") if isinstance(m, dict) and isinstance(m.get("content"), list) else []):
+                if isinstance(c, dict):
+                    calls += c.get("type") == "tool_use"
+                    text.append(c.get("text") if c.get("type") == "text" and isinstance(c.get("text"), str) else "")
+        else:
+            p = rec.get("payload") if rec.get("type") == "response_item" else None
+            if not isinstance(p, dict):
+                continue
+            if str(p.get("type", "")).endswith("_call"):
+                calls += 1
+            elif p.get("type") == "message" and p.get("role") == "assistant":
+                text += [c.get("text") for c in p.get("content") or [] if isinstance(c, dict) and isinstance(c.get("text"), str)]
+    why = ([] if marker in "\n".join(text) else ["the assistant text lacks the marker"]) + ([f"{calls} tool call(s) in the record"] if calls else [])
+    return not why, why
+
+
+def pair_source(ids, i, used):
+    """The source session that resume i resumes: its own, never one resumed before (1:1)."""
+    if i >= len(ids) or not ids[i]:
+        raise RuntimeError(f"source {i + 1} has no session to resume")
+    if ids[i] in used:
+        raise RuntimeError(f"source {ids[i]} was already resumed")
+    used.add(ids[i])
+    return ids[i]
+
+
+def frozen_memory(seqs):
+    """Errors when a home's maximum memory seq changed between its first source and its last resume."""
+    return [] if len(set(seqs)) <= 1 else [f"memory seq changed during the run: {sorted(set(seqs))}"]
+
+
+def median(v):
+    return statistics.median(v)
+
+
+def padding(sources):
+    """P: median of the padded sources' first-request totals minus the median of the plain sources'."""
+    return median(sources["padded"]) - median(sources["plain"])
+
+
+def decide(P, resumes):
+    """spec section 7: resumes = {padded_off, plain_off, padded_on, plain_on, padded_drop} -> lists of totals.
+    Returns {ok, m, D_off, D_on, D_drop, wide (arms whose spread exceeds m), reasons}."""
+    m = 0.15 * P
+    why = []
+    if P < 1000:
+        why.append(f"P {P:g} is below 1000: the result goes to the user")
+    d_off = median(resumes["padded_off"]) - median(resumes["plain_off"])
+    d_on = median(resumes["padded_on"]) - median(resumes["plain_on"])
+    d_drop = median(resumes["padded_drop"]) - median(resumes["plain_on"])
+    for name, d, want in (("skip off", d_off, 2 * P), ("skip on", d_on, P), ("start lost", d_drop, P)):
+        if abs(d - want) > m:
+            why.append(f"{name}: D {d:g} is not within {m:g} of {want:g}")
+    wide = [n for n, v in resumes.items() if max(v) - min(v) > m]
+    why += [f"{n}: spread over {m:g}" for n in wide]
+    return {"ok": not why, "P": P, "m": m, "D_off": d_off, "D_on": d_on, "D_drop": d_drop, "wide": wide, "reasons": why}
 
 
 def claude_notice_shown(lines):
@@ -153,9 +303,61 @@ def self_test():
         ("claude reader ignores codex lines", record_nonces("claude", cx) == {}),
         ("codex reader ignores claude lines", record_nonces("codex", cl) == {}),
     ]
+    cases += resume_cases()
     for name, ok in cases:
         print(("ok   " if ok else "FAIL ") + name)
     return 0 if all(ok for _, ok in cases) else 1
+
+
+def resume_cases():
+    J = json.dumps
+    cu = lambda i, r, c, model="m": J({"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": "OK"}], "usage": {"input_tokens": i, "cache_read_input_tokens": r, "cache_creation_input_tokens": c, "output_tokens": 5}}})
+    tc = lambda inp, cached, info=True: J({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": 3}, "total_token_usage": {"input_tokens": 99999}} if info else None}})
+    cl = [J({"type": "user", "message": {"content": "hi"}}), cu(0, 0, 0, "<synthetic>"), cu(3, 4000, 500), cu(9, 9, 9)]
+    cx = [tc(1, 0, False), tc(7000, 6500), tc(8000, 7000)]
+    P, base = 1300, 3000
+    res = lambda off, on, drop: {"padded_off": [base + off + k for k in (0, 10, 20)], "plain_off": [base, base + 10, base + 20], "padded_on": [base + on + k for k in (0, 5, 9)],
+                                 "plain_on": [base, base + 5, base + 9], "padded_drop": [base + drop + k for k in (0, 7, 11)]}
+    good, no_restore, unrestored_drop, wide = decide(P, res(2 * P, P, P)), decide(P, res(P, P, P)), decide(P, res(2 * P, P, 0)), decide(P, {**res(2 * P, P, P), "padded_on": [4300, 4700, 4310]})
+    srcs = {"padded": [5000, 5010, 5020, 4990, 4980, 5000], "plain": [3700, 3710, 3700, 3690, 3700, 3705]}
+    used = set()
+    pair_source(["a", "b", "c"], 0, used), pair_source(["a", "b", "c"], 1, used)
+    twice = False
+    try:
+        pair_source(["a", "a", "c"], 1, used)
+    except RuntimeError:
+        twice = True
+    hk = [J({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "SessionStart", "durationMs": d}}) for d in (100, 200, 300, 400, 500, 600, 700, 800, 900, 1500)]
+    mk = "MB-marker-123"
+    ask = lambda t: J({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}})
+    return [
+        ("claude usage: first assistant line with usage, all three fields", first_usage("claude", cl) == 4503),
+        ("claude usage: none without usage", first_usage("claude", cl[:2]) is None),
+        ("codex usage: first token_count with info, cached not added", first_usage("codex", cx) == 7000 and first_usage("codex", cx[:1]) is None),
+        ("padding is the median difference", padding(srcs) == 1300),
+        ("decision rule passes on known D", good["ok"] and good["D_off"] == 2 * P and good["D_on"] == P and abs(good["D_drop"] - P) < 5 and not good["wide"]),
+        ("decision rule fails when the old block is not restored (skip off)", not no_restore["ok"]),
+        ("decision rule fails when a lost start gets no new block", not unrestored_drop["ok"]),
+        ("decision rule reports a wide arm", wide["wide"] == ["padded_on"] and not wide["ok"]),
+        ("decision rule: P under 1000 goes to the user", not decide(900, res(1800, 900, 900))["ok"]),
+        ("a source resumed twice is an error", twice),
+        ("a failed source has no resume", _raises(lambda: pair_source([None, "x"], 0, set()))),
+        ("a changed memory seq is an error", frozen_memory([41, 41, 41]) == [] and len(frozen_memory([41, 41, 42])) == 1),
+        ("hook durations: p50, p90, max per point", duration_stats(hook_durations(hk))["SessionStart"] == {"n": 10, "p50": 500, "p90": 900, "max": 1500}),
+        ("marker: the text holds it and no tool ran", marker_result("claude", [ask("It says " + mk)], mk) == (True, [])),
+        ("marker: a tool call fails the session", not marker_result("claude", [J({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}, {"type": "text", "text": mk}]}})], mk)[0]),
+        ("marker: codex function_call fails, output_text passes", not marker_result("codex", [J({"type": "response_item", "payload": {"type": "function_call"}}), J({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": mk}]}})], mk)[0]
+         and marker_result("codex", [J({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": mk}]}})], mk)[0]),
+        ("marker: the user's own line never counts", not marker_result("claude", [J({"type": "user", "message": {"content": mk}})], mk)[0]),
+    ]
+
+
+def _raises(fn):
+    try:
+        fn()
+    except RuntimeError:
+        return True
+    return False
 
 
 # ---- helpers ----
@@ -236,6 +438,7 @@ class Gate:
         self.home, self.work = self.out / "mbhome", self.out / "work"
         self.writer = "gate-writer-" + uuid.uuid4().hex
         self.results, self.writes, self.clear_source = [], 0, None
+        self.used, self.extra = set(), {}  # resumed sources (1:1 pairing); settings.json keys added to the port
         self.env = {"MEMBATON_TEST_HOME": str(self.home)}
         if self.host == "codex":
             self.env["CODEX_HOME"] = str(a.codex_home)
@@ -259,7 +462,7 @@ class Gate:
         toml = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
         hook = lambda ev, name, t: (f"{ev} = [{{hooks = [{{type = \"command\", command = {toml(mb + ' hook codex ' + name)}, "
                                     f"commandWindows = {toml(chr(38) + ' ' + chr(39) + mb + chr(39) + ' hook codex ' + name)}, timeout = {t}}}]}}]")
-        return "\n".join(["# delivery-gate", 'model_reasoning_effort = "low"', "", "[features]", "hooks = true", "", "[windows]", 'sandbox = "unelevated"', "",
+        return "\n".join(["# delivery-gate", f"model = {toml(self.a.codex_model)}", 'model_reasoning_effort = "low"', "", "[features]", "hooks = true", "", "[windows]", 'sandbox = "unelevated"', "",
                           "[hooks]", hook("SessionStart", "session-start", 10), hook("UserPromptSubmit", "prompt", 5), hook("Stop", "stop", 5), ""])
 
     def place_codex_config(self):
@@ -278,25 +481,31 @@ class Gate:
         if cfg.exists():
             os.replace(cfg, self.a.stash)
 
-    def setup(self):
-        self.out.mkdir(parents=True, exist_ok=True)
-        (self.home).mkdir(exist_ok=True)
-        (self.work / ".claude").mkdir(parents=True, exist_ok=True)
-        self.port = free_port()
-        (self.home / "settings.json").write_text(json.dumps({"daemon": {"port": self.port}}), encoding="utf-8")
-        git = ["git", "-C", str(self.work)]
+    def make_project(self, path):
+        """A test git project with the hooks of this exe (Claude: project settings) and, for Codex, its folder trusted."""
+        (path / ".claude").mkdir(parents=True, exist_ok=True)
+        git = ["git", "-C", str(path)]
         subprocess.run(git + ["init", "-q"], check=True)
         subprocess.run(git + ["-c", "user.name=membaton-test", "-c", "user.email=test@invalid", "commit", "-q", "--allow-empty", "-m", "gate"], check=True)
         mb = str(self.a.exe)
         h = lambda name, t: {"type": "command", "command": mb, "args": ["hook", "claude", name], "timeout": t}
         settings = {"hooks": {"SessionStart": [{"matcher": "startup|resume|clear|compact", "hooks": [h("session-start", 10)]}],
                               "UserPromptSubmit": [{"hooks": [h("prompt", 5)]}], "Stop": [{"hooks": [h("stop", 5)]}]}}
-        (self.work / ".claude" / "settings.json").write_text(json.dumps(settings, indent=1), encoding="utf-8")
+        if self.a.effort_in_settings:
+            settings["effortLevel"] = self.a.effort
+        (path / ".claude" / "settings.json").write_text(json.dumps(settings, indent=1), encoding="utf-8")
         if self.host == "codex":
             # trust this run's folder up front (test CODEX_HOME only): its dialog once led into the session picker
-            key = str(self.work).lower().replace("'", "")
+            key = str(path).lower().replace("'", "")
             with open(self.a.codex_home / "config.toml", "a", encoding="utf-8") as f:
                 f.write(f"\n[projects.'{key}']\ntrust_level = \"trusted\"\n")
+
+    def setup(self):
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.home).mkdir(exist_ok=True)
+        self.port = free_port()
+        (self.home / "settings.json").write_text(json.dumps({**self.extra, "daemon": {"port": self.port}}), encoding="utf-8")
+        self.make_project(self.work)
         self.run_exe("daemon", "stop")
         self.stopped = self.stop_codex_daemons()
         r = self.run_exe("ensure")
@@ -365,10 +574,10 @@ class Gate:
             self.d.register(self.writer, str(self.work))
             self.d.tool(self.writer, "decision_upsert", args)
 
-    def prompt(self, pane, since):
+    def prompt(self, pane, since, text=PROMPT):
         seqs = {s["session_id"]: s["stop_seq"] for s in self.sessions(0)}
         t = now_ms()
-        type_line(pane, PROMPT)
+        type_line(pane, text)
 
         def stopped():
             done = [s for s in self.sessions(since) if s["stop_seq"] > seqs.get(s["session_id"], 0) and not s["turn_open"]]
@@ -383,14 +592,15 @@ class Gate:
         except TimeoutError as e:
             return str(e)
 
-    def open_host(self, resume=None):
+    def open_host(self, resume=None, cwd=None):
         # most of the gate pane's rows go to the host, so its last turns (and Codex's notice) stay on the screen
-        r = herdr("pane", "split", "--current", "--direction", "down", "--ratio", "0.15", "--cwd", str(self.work), "--no-focus",
+        r = herdr("pane", "split", "--current", "--direction", "down", "--ratio", "0.15", "--cwd", str(cwd or self.work), "--no-focus",
                   *sum((["--env", f"{k}={v}"] for k, v in self.env.items()), []))
         pane = r["result"]["pane"]["pane_id"]
         time.sleep(1.5)
         if self.host == "claude":
-            cmd = "claude --setting-sources project --strict-mcp-config --model " + self.a.model + (f" --resume {resume}" if resume else "")
+            effort = "" if self.a.effort_in_settings else " --effort " + self.a.effort
+            cmd = "claude --setting-sources project --strict-mcp-config --model " + self.a.model + effort + (f" --resume {resume}" if resume else "")
         else:
             cmd = f"codex resume {resume}" if resume else "codex"
         t = now_ms()
@@ -406,11 +616,11 @@ class Gate:
         finally:
             herdr("pane", "close", pane)
 
-    def ready(self, pane, since):
+    def ready(self, pane, since, text=PROMPT):
         if self.host == "codex":
             # Codex runs SessionStart lazily at the first prompt: a priming prompt starts the session (and its Stop follows)
             self.wait("the Codex input box did not appear within 120 s", lambda: "Ask Codex" in pane_screen(pane, 60), 120, pane)
-            self.prompt(pane, since)
+            self.prompt(pane, since, text)
             return
         self.wait("no hook reached the daemon within 180 s", lambda: self.sessions(since), 180, pane)
         time.sleep(3)
@@ -425,7 +635,7 @@ class Gate:
                 ids = [r["session_id"] for r in self.results if r["source"] == "startup" and r.get("session_id")]
                 if not ids:
                     raise RuntimeError("no startup session to resume")
-                resume = ids[(i - 1) % len(ids)]
+                resume = pair_source(ids, i - 1, self.used)
             pane, t0 = self.open_host(resume)
             since = t0
             if source in ("clear", "compact"):
@@ -556,6 +766,136 @@ class Gate:
                     res.setdefault("close_error", str(e))
         return res
 
+    # -- 0009 resume check (plan B10) --
+    def max_seq(self):
+        return self.q("SELECT coalesce(max(seq), 0) AS s FROM memory")[0]["s"]
+
+    def current_sid(self, since):
+        s = self.sessions(since)
+        if not s:
+            raise RuntimeError("no session reached the daemon")
+        return max(s, key=lambda r: r["last_seen_ms"])["session_id"]
+
+    def transcript_of(self, sid):
+        r = self.q("SELECT transcript_path FROM session WHERE host=? AND session_id=?", self.host, sid)
+        return r[0]["transcript_path"] if r else None
+
+    def freeze_memory(self, padded):
+        """The home's memory, written once before the first source: the padded home holds DECISIONS Hangul-titled
+        decisions (Korean test data), the plain home one. The setup's checkpoint is in both."""
+        n = DECISIONS if padded else 1
+        for i in range(1, n + 1):
+            title = "".join(random.choice(HANGUL) for _ in range(40)) if padded else "Gate decision 1"
+            self.d.tool(self.writer, "decision_upsert", {"topic_key": f"resume-{i}", "title": title, "body": f"Resume check decision {i} ({uuid.uuid4().hex[:8]})."})
+        self.expect_items = n + 1
+
+    def wait_start(self, sid, since, state):
+        self.wait(f"no start row {state} within 90 s", lambda: any(r["kind"] == "start" and r["state"] == state for r in self.rows(sid, since))
+                  and not any(r["state"] == "pending" for r in self.rows(sid, since)), 90)
+
+    def arm_session(self, arm, role, i, skip, drop, source=None):
+        """One source or resume of an arm; the result holds the first request's total input tokens and the row checks."""
+        tag = f"{self.host}-{arm}-{role}{i}"
+        res = {"host": self.host, "arm": arm, "role": role, "run": i, "tag": tag, "source": source and source["session_id"]}
+        pane, why = None, []
+        try:
+            (self.home / "test-resume-skip").write_text(skip, encoding="ascii")
+            (self.home / "test-drop").write_text("2" if drop and role == "source" else "0", encoding="ascii")
+            res["seq_before"] = self.max_seq()
+            offset = os.path.getsize(source["transcript_path"]) if source else 0
+            pane, t0 = self.open_host(source["session_id"] if source else None)
+            res["t0"] = t0
+            self.ready(pane, t0)
+            sid = self.current_sid(t0) if self.host == "codex" else None  # Codex's priming prompt is the first prompt
+            if role == "source":
+                if sid:
+                    self.settle(sid, t0)
+                for _ in range(2 - (1 if sid else 0)):
+                    sid, _ = self.prompt(pane, t0)
+                    res["timeout"] = self.settle(sid, t0)
+                self.wait_start(sid, t0, "lost" if drop else "delivered")
+                if getattr(self, "expect_items", 0) and self.padded:
+                    row = self.q("SELECT items FROM metrics WHERE host=? AND session_id=? AND point='session_start' ORDER BY at_ms LIMIT 1", self.host, sid)
+                    if not row or row[0]["items"] < self.expect_items:
+                        why.append(f"session_start row shows {row[0]['items'] if row else None} items, the home holds {self.expect_items}")
+            else:
+                sid = sid or self.prompt(pane, t0)[0]
+                res["timeout"] = self.settle(sid, t0)
+                skipped = skip == "on" and not drop
+                if not skipped:
+                    self.wait_start(sid, t0, "delivered")
+                starts = [r for r in self.rows(sid, t0) if r["kind"] == "start"]
+                skips = self.q("SELECT count(*) AS n FROM metrics WHERE host=? AND session_id=? AND point='session_resume_skip' AND at_ms>=?", self.host, sid, t0)[0]["n"]
+                res["new_starts"], res["skip_rows"] = [r["state"] for r in starts], skips
+                if skipped and (starts or skips != 1):
+                    why.append(f"skip on: want no new start row and one skip row, got {len(starts)} and {skips}")
+                if not skipped and skips:
+                    why.append(f"a new block was due but {skips} skip row(s) were written")
+                if sid != source["session_id"]:
+                    why.append(f"the host renamed the session on resume: {source['session_id']} -> {sid}")
+            res["session_id"] = sid
+            res["seq_after"] = self.max_seq()
+            self.close_host(pane, tag)
+            pane = None
+            path = self.transcript_of(sid)
+            res["transcript_path"] = path
+            lines = read_lines(path, offset if source and sid == source["session_id"] else 0) if path else None
+            res["total"] = first_usage(self.host, lines)
+            res["hook_ms"] = hook_durations(lines)
+            if res["total"] is None:
+                why.append("no usage record of the first request in the host's record")
+        except Exception as e:
+            why.append(f"{type(e).__name__}: {e}")
+        finally:
+            if pane:
+                try:
+                    self.close_host(pane, tag)
+                except Exception as e:
+                    res.setdefault("close_error", str(e))
+        res.update(passed=not why, reasons=why)
+        return res
+
+    def run_arm(self, arm, skip, drop):
+        """3 sources, then 3 resumes, one per source (1:1)."""
+        sources = [self.arm_session(arm, "source", i, skip, drop) for i in range(1, SOURCES_PER_ARM + 1)]
+        ids, used, resumes = [s.get("session_id") if s["passed"] else None for s in sources], set(), []
+        for i in range(SOURCES_PER_ARM):
+            try:
+                resumes.append(self.arm_session(arm, "resume", i + 1, skip, drop, sources[i] if pair_source(ids, i, used) else None))
+            except RuntimeError as e:
+                resumes.append({"host": self.host, "arm": arm, "role": "resume", "run": i + 1, "tag": f"{self.host}-{arm}-resume{i + 1}", "passed": False, "reasons": [str(e)]})
+        return sources, resumes
+
+    def marker_session(self, agents_md):
+        """A test project holding a copy of AGENTS.md with a unique sentence the model must quote, with no tool call."""
+        marker = "MB-" + uuid.uuid4().hex[:12]
+        proj = self.out / f"marker-{marker}"
+        proj.mkdir(parents=True)
+        (proj / "AGENTS.md").write_text(agents_md.rstrip() + f"\n\nThe verification marker of this project is {marker}.\n", encoding="utf-8")
+        if self.host == "claude":
+            (proj / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        self.make_project(proj)
+        tag, pane, res = f"{self.host}-marker", None, {"host": self.host, "arm": "marker", "role": "marker", "marker": marker}
+        try:
+            pane, t0 = self.open_host(cwd=proj)
+            self.ready(pane, t0, MARKER_PROMPT)
+            sid = self.current_sid(t0) if self.host == "codex" else self.prompt(pane, t0, MARKER_PROMPT)[0]
+            self.settle(sid, t0)
+            self.close_host(pane, tag + "-" + marker)
+            pane = None
+            lines = read_lines(self.transcript_of(sid)) or []
+            ok, why = marker_result(self.host, lines, marker)
+            res.update(session_id=sid, passed=ok, reasons=why, hook_ms=hook_durations(lines))
+        except Exception as e:
+            res.update(passed=False, reasons=[f"{type(e).__name__}: {e}"])
+        finally:
+            if pane:
+                try:
+                    self.close_host(pane, tag)
+                except Exception as e:
+                    res.setdefault("close_error", str(e))
+        return res
+
     def record(self, res):
         self.results.append(res)
         with open(self.out / "results.jsonl", "a", encoding="utf-8") as f:
@@ -570,6 +910,89 @@ class Gate:
             for drops, count in ((1, 5), (2, 2)):
                 for i in range(1, count + 1):
                     self.record(self.forced(drops, i))
+
+
+# ---- 0009 resume check: the run (plan B10) ----
+
+ARMS = (("padded_off", "padded", "off", False), ("plain_off", "plain", "off", False), ("padded_on", "padded", "on", False),
+        ("plain_on", "plain", "on", False), ("padded_drop", "padded", "on", True))
+
+
+def resume_check(a):
+    homes = {}
+    for name in ("padded", "plain"):
+        b = copy.copy(a)
+        b.out = a.out / name
+        g = Gate(b)
+        g.padded = name == "padded"
+        g.extra = {"summarizer": {"backends": []}, "inject": {"session_start": {"max_tokens": 2200, "decisions": DECISIONS}}}
+        homes[name] = g
+    if a.host == "codex" and not homes["plain"].place_codex_config():
+        homes["plain"].restore_codex_config()
+        sys.exit("the Codex hooks are not approved for this exe: run once with --host codex --codex-approve")
+    started = now_ms()
+    runs = {}  # arm -> (sources, resumes)
+    marker = None
+    try:
+        for g in homes.values():
+            g.setup()
+            g.freeze_memory(g.padded)
+        for arm, home, skip, drop in ARMS:
+            runs[arm] = homes[home].run_arm(arm, skip, drop)
+        verdict = evaluate(runs)
+        for arm in verdict.get("wide", []):  # an arm whose spread is over m is rerun once with fresh sources
+            spec = next(x for x in ARMS if x[0] == arm)
+            runs[arm] = homes[spec[1]].run_arm(arm, spec[2], spec[3])
+        verdict = evaluate(runs)
+        agents = a.agents_md.read_text(encoding="utf-8")
+        for attempt in (1, 2):  # a failed marker session is rerun once with the same model in a fresh session
+            marker = homes["plain"].marker_session(agents)
+            marker["attempt"] = attempt
+            if marker["passed"]:
+                break
+    finally:
+        for g in homes.values():
+            g.teardown()
+        if a.host == "codex":
+            homes["plain"].restore_codex_config()
+    everything = [s for pair in runs.values() for part in pair for s in part] + ([marker] if marker else [])
+    with open(a.out / "results.jsonl", "w", encoding="utf-8") as f:
+        for r in everything:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    home_of = {arm: home for arm, home, *_ in ARMS}
+    frozen = []
+    for n in homes:
+        s = [r[k] for arm, (srcs, ress) in runs.items() if home_of[arm] == n for r in srcs + ress for k in ("seq_before", "seq_after") if r.get(k) is not None]
+        frozen += [f"{n}: {e}" for e in frozen_memory(s)]
+    hooks = [tuple(x) for r in everything for x in r.get("hook_ms", [])]
+    daemon = {}  # the daemon's own latency per point (what its metrics rows hold), apart from the host-side hook durations
+    for n, g in homes.items():
+        for p in ("session_start", "prompt"):
+            daemon[f"{n}:{p}"] = duration_stats([(p, r["latency_ms"]) for r in g.q("SELECT latency_ms FROM metrics WHERE point=?", p)]).get(p)
+    failed = [r["tag"] for r in everything if not r["passed"]]
+    reasons = verdict.get("reasons", []) + frozen + [f"failed sessions: {failed}"] * bool(failed)
+    marker_ok = bool(marker and marker["passed"])
+    stats = duration_stats(hooks)
+    summary = {"host": a.host, "out": str(a.out), "started_ms": started, "ended_ms": now_ms(), "verdict": verdict, "frozen_memory_errors": frozen,
+               "failed_sessions": failed, "marker": marker, "marker_ok": marker_ok, "hook_durations": stats,
+               "hook_p90_over_1s": [p for p, s in stats.items() if s["p90"] > 1000], "hook_durations_found": bool(hooks), "daemon_latency_ms": daemon,
+               "renamed": [r["tag"] for r in everything if any("renamed" in x for x in r.get("reasons", []))],
+               "pass": verdict.get("ok", False) and not frozen and not failed}
+    (a.out / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"{a.host}: resume check {'PASS' if summary['pass'] else 'FAIL'}; marker {'ok' if marker_ok else 'open'}; {'; '.join(reasons)}")
+    return 0 if summary["pass"] else 1
+
+
+def evaluate(runs):
+    """The decision of spec section 7 from the arms' first-request totals; failed sessions make it not ok."""
+    tot = lambda rs: [r["total"] for r in rs if r.get("total") is not None]
+    resumes = {arm: tot(rs) for arm, (_, rs) in runs.items()}
+    if any(len(v) < SOURCES_PER_ARM for v in resumes.values()):
+        return {"ok": False, "wide": [], "reasons": ["an arm has fewer than 3 resume totals: " + ", ".join(f"{k}={len(v)}" for k, v in resumes.items())]}
+    src = {"padded": [t for arm in ("padded_off", "padded_on") for t in tot(runs[arm][0])], "plain": [t for arm in ("plain_off", "plain_on") for t in tot(runs[arm][0])]}
+    if not src["padded"] or not src["plain"]:
+        return {"ok": False, "wide": [], "reasons": ["no source totals"]}
+    return decide(padding(src), resumes)
 
 
 def codex_approve(g):
@@ -605,12 +1028,25 @@ def main():
     p.add_argument("--exe", type=Path)
     p.add_argument("--out", type=Path)
     p.add_argument("--model", default="haiku", help="Claude model")
+    p.add_argument("--effort", default="low", help="Claude effort")
+    p.add_argument("--effort-in-settings", action="store_true", help="Claude: effortLevel in the test project settings instead of --effort")
+    p.add_argument("--codex-model", default="gpt-6-luna", help="Codex model written to the test config.toml")
+    p.add_argument("--resume-check", action="store_true", help="0009 resume check (plan B10): five arms and the marker session")
+    p.add_argument("--agents-md", type=Path, default=Path(__file__).resolve().parents[2] / "AGENTS.md", help="the file copied into the marker project")
+    p.add_argument("--usage-of", type=Path, help="print the first usage reading and hook durations of one record file (needs --host)")
+    p.add_argument("--offset", type=int, default=0, help="--usage-of: byte offset to start reading from")
     p.add_argument("--codex-home", type=Path, default=la / "membaton-test" / "codex-home")
     p.add_argument("--codex-approve", action="store_true")
     p.add_argument("--self-test", action="store_true")
     a = p.parse_args()
     if a.self_test:
         return self_test()
+    if a.usage_of:
+        if not a.host:
+            p.error("--usage-of needs --host")
+        lines = read_lines(a.usage_of, a.offset)
+        print(json.dumps({"total": first_usage(a.host, lines), "hook_durations": hook_durations(lines)}))
+        return 0 if lines is not None else 2
     if not a.host or not a.exe:
         p.error("--host and --exe are required")
     if os.environ.get("HERDR_ENV") != "1":
@@ -629,6 +1065,10 @@ def main():
     a.stash = base / "delivery-gate-codex-config.toml"
     if a.host == "codex" and not (a.codex_home / ".membaton-test-home").exists():
         sys.exit(f"not a marked test home (no .membaton-test-home): {a.codex_home}")
+    if a.resume_check:
+        if not a.agents_md.is_file():
+            sys.exit(f"no AGENTS.md at {a.agents_md}")
+        return resume_check(a)
     g = Gate(a)
     if a.codex_approve:
         return codex_approve(g) if a.host == "codex" else p.error("--codex-approve needs --host codex")

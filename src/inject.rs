@@ -5,7 +5,7 @@ use crate::policy::{self, Checkpoint, Row};
 use crate::sanitize;
 use crate::scope::{GitState, Host, Session, UNKNOWN_BRANCH};
 use crate::settings::Settings;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 use std::cmp::Reverse;
 use std::time::Instant;
@@ -18,6 +18,38 @@ pub const DECISION_TITLE_CHARS: usize = 40;
 
 /// The sentence on the labels, rendered only when a decision line carries one (0009 spec section 7).
 pub const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.";
+
+/// Resume rule per host (0009 spec section 7): false until that host's real-host check passes.
+pub const RESUME_SKIP_CLAUDE: bool = false;
+pub const RESUME_SKIP_CODEX: bool = false;
+
+/// The resume switch of `host`: the build constant; debug builds let `<home>/test-resume-skip` (`on` or `off`) force it.
+pub fn resume_switch(host: Host, home: &std::path::Path) -> bool {
+    if cfg!(debug_assertions) {
+        match std::fs::read_to_string(home.join("test-resume-skip")).as_deref().map(str::trim) {
+            Ok("on") => return true,
+            Ok("off") => return false,
+            _ => {}
+        }
+    }
+    match host {
+        Host::Claude => RESUME_SKIP_CLAUDE,
+        Host::Codex => RESUME_SKIP_CODEX,
+    }
+}
+
+/// A `resume` start whose newest `start` ledger row is `delivered` in this same transcript needs no new block.
+fn resume_skips(conn: &Connection, ses: &Session, rec: Record, source: Option<&str>, on: bool) -> rusqlite::Result<bool> {
+    let (true, Some("resume"), Some(path)) = (on, source, rec.path) else { return Ok(false) };
+    let newest: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT state, transcript_path FROM delivery WHERE host=?1 AND session_id=?2 AND kind='start' ORDER BY served_ms DESC, rowid DESC LIMIT 1",
+            params![ses.host.as_str(), ses.session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(newest.is_some_and(|(state, p)| state == "delivered" && p.as_deref() == Some(path)))
+}
 
 /// One Hangul syllable is 1 token; 3.5 other characters are 1 token (rounded up).
 pub fn est_tokens(s: &str) -> usize {
@@ -324,12 +356,19 @@ fn record(tx: &Transaction, s: &Settings, ses: &Session, at: i64, point: &str, (
 /// Session start and right after compaction: the injection text (empty when there is nothing),
 /// then `cursor_seq` moves to the current maximum seq and the metrics row is written. A data block gets its
 /// ledger row (0004 section 2) with the hook's `source`; the session is marked `start_served`.
+/// With `skip_on` a resume start the ledger shows delivered is answered with nothing (no block, ledger row or cursor
+/// move) and one `session_resume_skip` metrics row.
 /// `notice` is the daemon's notice for this answer: the host limit counts the whole printed output with it
 /// (shortcut: the hook's own rare notices, proxy, start failure and update, are not counted; they are short).
-pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: Option<&str>, notice: Option<&str>, w: i64) -> rusqlite::Result<String> {
+pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: Option<&str>, notice: Option<&str>, skip_on: bool, w: i64) -> rusqlite::Result<String> {
     let t0 = Instant::now();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = policy::clock(&tx, w)?.now;
+    if resume_skips(&tx, cx.session, rec, source, skip_on)? {
+        record(&tx, cx.settings, cx.session, now, "session_resume_skip", (0, ""), t0)?;
+        tx.commit()?;
+        return Ok(String::new());
+    }
     let (items, text) = match assemble(&tx, cx, now)? {
         Some(mut a) => {
             let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };

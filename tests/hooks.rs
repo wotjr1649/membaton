@@ -307,3 +307,30 @@ fn stop_prints_nothing_and_never_registers_a_session() {
     assert!(log(&ghost).contains("unknown session") && out(&ghost).is_empty());
     assert_eq!(count(&env.db(), "SELECT count(*) FROM session WHERE session_id='ghost'"), 0);
 }
+
+#[test]
+fn the_debug_override_file_switches_the_resume_rule_at_each_session_start_answer() {
+    let env = Env::start();
+    let (t, r) = repo("h9");
+    let tp = t.path().join("t.jsonl").to_string_lossy().into_owned();
+    std::fs::write(&tp, "").unwrap();
+    env.hook_ok("session-start", &hreq("codex", "session-start", "A", &r));
+    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "cache", "title": "Use Redis for the cache", "body": "decided"}), None, Some("A"));
+    let start = |source: &str| {
+        let mut q = hreq("codex", "session-start", "B", &r);
+        (q["source"], q["transcript_path"]) = (json!(source), json!(tp));
+        env.hook_ok("session-start", &q)
+    };
+    assert!(out(&start("startup")).starts_with("<membaton-data nonce="));
+    env.db().execute("UPDATE delivery SET state='delivered' WHERE session_id='B'", []).unwrap();
+    let switch = |v: &str| std::fs::write(env.dir.path().join("test-resume-skip"), v).unwrap();
+    // no file: the build constant (false) keeps today's behaviour
+    assert!(out(&start("resume")).starts_with("<membaton-data nonce="));
+    env.db().execute("UPDATE delivery SET state='delivered' WHERE session_id='B'", []).unwrap();
+    switch("on");
+    assert_eq!(out(&start("resume")), "");
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM metrics WHERE session_id='B' AND point='session_resume_skip'"), 1);
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM delivery WHERE session_id='B' AND kind='start'"), 2, "a skip writes no ledger row");
+    switch("off");
+    assert!(out(&start("resume")).starts_with("<membaton-data nonce="));
+}

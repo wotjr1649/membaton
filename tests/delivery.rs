@@ -625,3 +625,128 @@ fn a_codex_hook_under_the_shared_app_server_records_no_host_process_and_clears_a
     assert!(through(&t.path().join("tui").join("codex.exe")).0.is_some(), "a TUI's own codex process is recorded");
     assert_eq!(through(&t.path().join("packages").join("app-server-daemon").join("codex.exe")), (None, None), "the shared daemon is not, and the stored one is cleared");
 }
+
+// ---- 0009 B8: the resume rule ----
+
+impl Rig {
+    /// A session-start with this `source` (and transcript, the session's own when None).
+    fn start_from(&self, host: Host, sid: &str, source: &str, tp: Option<PathBuf>, w: i64) -> HookResponse {
+        let mut r = self.req(host, "session-start", sid);
+        r.source = Some(source.into());
+        if let Some(p) = tp {
+            r.transcript_path = Some(p.to_string_lossy().into_owned());
+        }
+        self.send(host, &r, w)
+    }
+
+    /// Forces the resume switch of this rig's home (`test-resume-skip`).
+    fn resume_switch(&self, v: &str) {
+        std::fs::write(self.dir.path().join("home").join("test-resume-skip"), v).unwrap();
+    }
+
+    fn skips(&self, sid: &str) -> i64 {
+        count(&self.core.conn(), &format!("SELECT count(*) FROM metrics WHERE session_id='{sid}' AND point='session_resume_skip' AND items=0"))
+    }
+}
+
+#[test]
+fn a_resume_start_is_skipped_only_when_the_newest_start_row_is_delivered_in_the_same_transcript() {
+    for host in [Host::Claude, Host::Codex] {
+        let rig = Rig::new();
+        let t = rig.t;
+        rig.resume_switch("on");
+        rig.decide("a", "first decision", t);
+        let start = rig.start_from(host, "S", "startup", None, t + 1000).output;
+        rig.hook(host, "prompt", "S", t + 1500);
+        append(&rig.tp("S"), &[rec(host, "SessionStart", &start)]);
+        rig.check(host, "S", t + 3000);
+        assert_eq!(rig.rows("S"), [led("start", "delivered", 1, 0)]);
+        let cursor = rig.session_value("S", "cursor_seq");
+        rig.decide("b", "decision of another session", t + 4000);
+        // delivered, same transcript: nothing is sent, no ledger row, the cursor stays, one metrics row
+        let skipped = rig.start_from(host, "S", "resume", None, t + 5000);
+        assert_eq!((skipped.output.as_str(), skipped.seq), ("", None), "{host:?}");
+        assert_eq!((rig.rows("S"), rig.session_value("S", "cursor_seq"), rig.session_value("S", "start_served")), (vec![led("start", "delivered", 1, 0)], cursor, 1));
+        assert_eq!((rig.skips("S"), count(&rig.core.conn(), "SELECT count(*) FROM metrics WHERE session_id='S' AND point='session_start'")), (1, 1));
+        // the next prompt's delta carries what the others wrote since the cursor
+        let p = rig.hook(host, "prompt", "S", t + 6000).output;
+        assert!(p.contains("decision of another session") && !p.contains("first decision"), "{p}");
+        // compact and clear are never skipped; a resume after them sees that newer start row (still pending)
+        for (i, src) in ["compact", "clear"].into_iter().enumerate() {
+            let a = rig.start_from(host, "S", src, None, t + 7000 + i as i64 * 1000).output;
+            assert!(a.starts_with("<membaton-data nonce="), "{src}: {a}");
+        }
+        assert_eq!(rig.skips("S"), 1);
+    }
+}
+
+#[test]
+fn a_resume_start_is_sent_unless_the_ledger_proves_delivery() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Claude);
+    rig.resume_switch("on");
+    rig.decide("a", "first decision", t);
+    let sent = |a: &HookResponse| a.output.starts_with("<membaton-data nonce=");
+    // every other state of the newest start row, a new session, another transcript and deleted rows
+    for (i, state) in ["pending", "missed", "lost", "unverifiable", "unchecked"].into_iter().enumerate() {
+        let (sid, w) = (format!("S{i}"), t + 1000 + i as i64 * 10_000);
+        rig.start_from(h, &sid, "startup", None, w);
+        rig.core.conn().execute("UPDATE delivery SET state=?2 WHERE session_id=?1", params![sid, state]).unwrap();
+        assert!(sent(&rig.start_from(h, &sid, "resume", None, w + 1000)), "{state}");
+    }
+    assert!(sent(&rig.start_from(h, "new", "resume", None, t + 70_000)), "a session new to the daemon");
+    rig.start_from(h, "T", "startup", None, t + 80_000);
+    rig.core.conn().execute("UPDATE delivery SET state='delivered' WHERE session_id='T'", []).unwrap();
+    assert!(sent(&rig.start_from(h, "T", "resume", Some(rig.dir.path().join("other.jsonl")), t + 81_000)), "another transcript");
+    rig.start_from(h, "U", "startup", None, t + 90_000);
+    rig.core.conn().execute("UPDATE delivery SET state='delivered' WHERE session_id='U'", []).unwrap();
+    rig.core.conn().execute("DELETE FROM delivery WHERE session_id='U'", []).unwrap();
+    assert!(sent(&rig.start_from(h, "U", "resume", None, t + 91_000)), "rows deleted");
+    // the newest start row decides: a delivered one followed by a missed one is sent
+    rig.start_from(h, "V", "startup", None, t + 100_000);
+    rig.core.conn().execute("UPDATE delivery SET state='delivered' WHERE session_id='V'", []).unwrap();
+    rig.start_from(h, "V", "compact", None, t + 101_000);
+    rig.core.conn().execute("UPDATE delivery SET state='missed' WHERE session_id='V' AND state='pending'", []).unwrap();
+    assert!(sent(&rig.start_from(h, "V", "resume", None, t + 102_000)), "newest row missed");
+    assert_eq!(count(&rig.core.conn(), "SELECT count(*) FROM metrics WHERE point='session_resume_skip'"), 0);
+}
+
+#[test]
+fn with_the_switch_off_or_unset_a_resume_start_always_sends_a_block() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Codex);
+    rig.decide("a", "first decision", t);
+    for (i, v) in [Some("off"), None].into_iter().enumerate() {
+        match v {
+            Some(v) => rig.resume_switch(v),
+            None => std::fs::remove_file(rig.dir.path().join("home").join("test-resume-skip")).unwrap(),
+        }
+        let (sid, w) = (format!("S{i}"), t + 1000 + i as i64 * 10_000);
+        let start = rig.start_from(h, &sid, "startup", None, w).output;
+        append(&rig.tp(&sid), &[rec(h, "SessionStart", &start)]);
+        rig.check(h, &sid, w + 3000);
+        assert!(rig.start_from(h, &sid, "resume", None, w + 4000).output.starts_with("<membaton-data nonce="), "{v:?}");
+        assert_eq!(rig.rows(&sid).len(), 2);
+    }
+    assert_eq!(rig.skips("S0") + rig.skips("S1"), 0);
+}
+
+#[test]
+fn a_skipped_resume_still_carries_the_lost_notice_and_leaves_doctors_ledger_counts_alone() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Claude);
+    rig.resume_switch("on");
+    rig.decide("a", "first decision", t);
+    let start = rig.start_from(h, "S", "startup", None, t + 1000).output;
+    rig.hook(h, "prompt", "S", t + 1500);
+    append(&rig.tp("S"), &[rec(h, "SessionStart", &start)]);
+    rig.check(h, "S", t + 3000);
+    // an unshown lost row of an earlier block (a delta) is still announced on the skipped start
+    rig.core.conn().execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state, shown) VALUES ('claude', 'S', 'lostnonce', 'prompt', 2, ?1, 'lost', 0)", [t + 2000]).unwrap();
+    let before = rig.rows("S");
+    let a = rig.start_from(h, "S", "resume", None, t + 5000);
+    assert_eq!(a.output, "");
+    assert_eq!(a.lost, ["lostnonce"]);
+    assert!(a.notice.as_deref().is_some_and(|n| n.contains("did not reach")), "{:?}", a.notice);
+    assert_eq!(rig.rows("S"), before, "a skip writes no ledger row, so no start row is counted served, missed or unchecked");
+}

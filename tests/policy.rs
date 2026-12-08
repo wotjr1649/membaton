@@ -674,7 +674,7 @@ fn a_superseded_checkpoint_leaves_injection_and_delta() {
     .unwrap();
     let ses = membaton::scope::load_session(c, Host::Claude, "viewer").unwrap().unwrap();
     let git = gs("feat", Some('a'));
-    let text = inject::session_start(c, &StartCtx { session: &ses, git: &git, settings: &st() }, Default::default(), None, None, T0 + 2).unwrap();
+    let text = inject::session_start(c, &StartCtx { session: &ses, git: &git, settings: &st() }, Default::default(), None, None, false, T0 + 2).unwrap();
     assert!(text.contains("Goal: sum-new") && !text.contains("sum-old"), "{text}");
     // the delta shows only live rows of other sessions
     let ans = inject::prompt_answer(c, &inject::PromptCtx { session: &ses, settings: &st(), git: None, record: Default::default() }, T0 + 3).unwrap();

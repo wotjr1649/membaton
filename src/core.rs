@@ -146,7 +146,7 @@ impl Core {
                 let lost = delivery::lost_unshown(&self.conn(), ses)?;
                 let lost_notice = (!lost.is_empty()).then(|| delivery::LOST_NOTICE.to_string());
                 notice = [summarizer::notices(self, host, w)?, lost_notice].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
-                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), w)?, None, lost)
+                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, lost)
             }
             "prompt" => {
                 // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
