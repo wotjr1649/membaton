@@ -64,6 +64,7 @@ impl Ui for Console {
 
 /// The answer to a question that only an affirmative answer passes (uninstall's `--purge`, the memory CLI's purge and
 /// retention apply): `y` or `yes`, any case; anything else, or the end of input, is no.
+// reading: U56's "only y proceeds" is uninstall's existing test, which also takes "yes"
 pub fn confirmed(answer: Option<String>) -> bool {
     answer.is_some_and(|a| matches!(a.to_ascii_lowercase().as_str(), "y" | "yes"))
 }

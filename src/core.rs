@@ -214,6 +214,7 @@ impl Core {
     /// The tick (0005 spec section 3): prune without accepting a jump, then the sweep under `upgrade.lock`. The
     /// daemon calls it right after it starts serving and then every hour.
     pub fn tick(&self, home: &Home, w: i64) -> Tick {
+        // reading: lines read "<time> daemon tick prune: <what>"; the clock-day skip is a hold, logged once
         let log = |cause: &str| hooklog::append(&home.dir, "daemon", "tick", cause);
         let prune = match self.tick_prune(w) {
             Ok((o, cond)) => {
@@ -289,6 +290,7 @@ impl Core {
                 });
             }
             "retention-plan" | "retention-apply" => {
+                // reading: retention apply refuses on the same settings condition as prune, start-load errors included
                 if let Some(stop) = self.settings_stop() {
                     return Err(if stop.ends_with('`') { format!("{stop}, then try again") } else { stop });
                 }
@@ -316,6 +318,7 @@ impl Core {
             (None, Some(t)) => Ok(Target::Topic(t)),
             _ => Err("give an id or a topic".to_string()),
         };
+        // reading: injection cuts decision titles only; checkpoint goals print whole
         let title = |r: &Row| if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
         let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
         match op {

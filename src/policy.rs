@@ -243,6 +243,7 @@ pub fn list(conn: &Connection, project: &str, all: bool, w: i64) -> rusqlite::Re
 /// When prune may delete a forgotten row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
 /// None for a limit eviction (no root), which is never restored.
 pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
+    // reading: a row without state_changed_ms counts from created_ms, as prune does
     r.forget_root_id.map(|_| r.state_changed_ms.unwrap_or(r.created_ms).min(r.expires_ms) + ms(s.retention_grace))
 }
 
@@ -1037,6 +1038,7 @@ pub enum PruneOutcome {
 /// cleanup runs on every path, so it finishes what an earlier incomplete purge left (0005 spec section 4).
 pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> rusqlite::Result<PruneOutcome> {
     let cleanup = |conn: &Connection, ran: bool| if accept || ran { finish_delete(conn) } else { Ok(true) };
+    // reading: a settings stop comes before the clock rule, so it accepts no jump
     if !loaded.prune_allowed() {
         return Ok(PruneOutcome::Stopped { complete: cleanup(conn, false)? });
     }
@@ -1060,7 +1062,7 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM delivery WHERE served_ms < ?1", [n.now - crate::delivery::KEEP])?;
-    // tombstones hold purged topic keys and event ids, so their deletion is cleaned from the files too
+    // reading: `deleted` counts memory rows; deleted tombstones (purged topic keys, event ids) also start the cleanup
     let tombs = tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
     tx.execute(
         "DELETE FROM scope WHERE id NOT IN (SELECT project_id FROM memory UNION SELECT worktree_id FROM memory
