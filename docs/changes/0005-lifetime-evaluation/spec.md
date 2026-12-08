@@ -1,6 +1,6 @@
 # 0005 Lifetime and evaluation: Spec
 
-- Status: revision 5; audit PASS (cycle 1), then an adversarial review (3 major applied) whose check passed with 8 minor corrections applied.
+- Status: closed on 2026-12-08; revision 5 had audit PASS (cycle 1) and an adversarial review applied. Its contracts now live in the specs it relies on, which describe the built behaviour; this file stays as the change's record.
 - Relies on: [storage.md](../../specs/storage.md) (lifetime rules 1 to 9), [network-auth.md](../../specs/network-auth.md) (master token, trust by path, redaction), [scope-session.md](../../specs/scope-session.md) (scope identification), [daemon.md](../../specs/daemon.md) (ensure, version and `api`), [cli.md](../../specs/cli.md), [settings.md](../../specs/settings.md) (`retention.*`, prune stop, test-only variables), [search.md](../../specs/search.md), [injection.md](../../specs/injection.md) (preface, labels), [distribution.md](../../specs/distribution.md) (setup, update, uninstall's `--purge` question, sweep, doctor), [D4](../../specs/decisions.md), [U43](../../specs/decisions.md), [U45](../../specs/decisions.md), [U54](../../specs/decisions.md), [U56](../../specs/decisions.md), [U58](../../specs/decisions.md), [U59](../../specs/decisions.md).
 
 ## 1. What 0005 builds, drops or defers

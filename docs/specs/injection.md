@@ -62,7 +62,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 
 - Label boundaries are inclusive.
 - `[reverify]`: `inject.stale.reverify_after` (default 60 days) has passed since verification.
-- `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The preface states once "Items marked [expiring] are candidates for a person to decide whether to move into AGENTS.md.". The agent is not told to write it again.
+- `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The agent is not told to write it again; promotion to instruction files is on hold ([U58](decisions.md)).
 
 ### Common
 

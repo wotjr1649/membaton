@@ -4,7 +4,7 @@ The contract for how a project and worktree scope is derived from a path, how a 
 
 ## Work scope
 
-1. Obtain the worktree and the repository with `git -c core.fsmonitor=false -c core.hooksPath=NUL --no-optional-locks -C <path> rev-parse --path-format=absolute --show-toplevel --git-common-dir`. git runs from the fixed path of [daemon.md](daemon.md) with `CREATE_NO_WINDOW`. Only host-supplied values are used as the path (the hook's `cwd` for Codex, `CLAUDE_PROJECT_DIR` of the hook for Claude). That git follows the repository's own configuration (filters etc.) is treated as the same trust level as the host itself using git in that repository.
+1. Obtain the worktree and the repository with `git -c core.fsmonitor=false -c core.hooksPath=NUL --no-optional-locks -C <path> rev-parse --path-format=absolute --show-toplevel --git-common-dir`. git runs from the fixed path of [daemon.md](daemon.md) with `CREATE_NO_WINDOW`. Only host-supplied values are used as the path (the hook's `cwd` for Codex, `CLAUDE_PROJECT_DIR` of the hook for Claude), and one a person supplies: the current folder of a memory command ([cli.md](cli.md)), whose scope the daemon identifies by the same rules and whose scope rows it records as registration does, without a session. That git follows the repository's own configuration (filters etc.) is treated as the same trust level as the host itself using git in that repository.
 2. Normalize the path with `dunce`, change the separator to `/` and the drive letter to uppercase, then apply NFC and case folding, and use the first 16 bytes of SHA-256 as the ID.
    - `project_id`: based on `--git-common-dir`
    - `worktree_id`: based on `--show-toplevel`

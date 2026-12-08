@@ -1,6 +1,6 @@
 # 0005 Lifetime and evaluation: Plan
 
-- Status: revision 5; audit PASS and adversarial review applied ([status.md](status.md)). No product code before audit PASS, and after it only when the user asks (U59).
+- Status: closed on 2026-12-08 after L9; revision 5 had audit PASS and an adversarial review applied ([status.md](status.md)). Built on `main`; local commits only.
 
 | Step | Work | Check |
 | --- | --- | --- |
@@ -13,7 +13,7 @@
 | L7 | Full `cargo test`, clippy, M3 load tests (`jobrun --timeout 3600 -- cargo test --test concurrency -- --ignored`; policy, scope, core and daemon change), plus one in-process load run: a thread calls the tick in a loop on a shared `Core` while hook and MCP clients run, `python -I scripts/run_breakaway_tests.py` from a terminal that allows breakaway (the daemon start changes) | All pass |
 | L7b | Search join order fix with a query-plan test; Korean measurement again; hook latency under one realistic tick (release build, a few hundred due rows) | Recall unchanged; hook within its 1.5 s budget, else the user decides on batched deletion |
 | L8 | Release when the user asks (version, notes, marketplace as 0003 does); real-PC check by the user: `decision add`, `list`, `forget`, `restore` on a test topic, `membaton prune`, doctor's lines, the new preface and wording | Private evidence, summarized in `status.md` |
-| L9 | Closing (spec 8): contracts into `docs/specs/`, the U43 note | Links checked |
+| L9 (done 2026-12-08) | Closing (spec 8): contracts into `docs/specs/`, the U43 note | Links checked |
 
 ## Risks
 

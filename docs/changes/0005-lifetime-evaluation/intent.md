@@ -1,6 +1,6 @@
 # 0005 Lifetime and evaluation: Intent
 
-- Status: revision 5; audit PASS and adversarial review applied ([status.md](status.md)).
+- Status: closed on 2026-12-08 (plan step L9); revision 5 had audit PASS and an adversarial review applied ([status.md](status.md)). Its contracts are in [docs/specs/](../../specs/), and U43 is marked narrowed by U59 in [decisions.md](../../specs/decisions.md).
 - Opened from [U45](../../specs/decisions.md) (0005 = lifetime and evaluation as handed on by [0001](../0001-membaton-poc/status.md), plus `retention apply`) and [U59](../../specs/decisions.md) (0005 before 0006; its first release carries the narrowed Codex `/hooks` wording and the leftover-exe sweep). Product code waits for the user after audit PASS (U59).
 
 ## Problem
@@ -31,7 +31,7 @@ Real-use measurement and the handoff evaluation (0006). A browsing UI for memory
 
 ## Success criteria
 
-- [ ] Spec audit PASS; code with tests; full `cargo test`, clippy, the M3 load tests, the breakaway script.
-- [ ] The evaluations of spec section 7 run with their declared criteria, results in private evidence and summarized in `status.md`.
-- [ ] A release carrying the change, made when the user asks; a real-PC check of the new commands recorded.
-- [ ] Closing: proven contracts moved into `docs/specs/`; decisions.md marks U43 narrowed by U59 and records the observation.
+- [x] Spec audit PASS; code with tests; full `cargo test`, clippy, the M3 load tests, the breakaway script.
+- [x] The evaluations of spec section 7 run with their declared criteria, results in private evidence and summarized in `status.md`.
+- [x] A release carrying the change, made when the user asks; a real-PC check of the new commands recorded.
+- [x] Closing: proven contracts moved into `docs/specs/`; decisions.md marks U43 narrowed by U59 and records the observation.
