@@ -664,7 +664,9 @@ fn a_resume_start_is_skipped_only_when_the_newest_start_row_is_delivered_in_the_
         let cursor = rig.session_value("S", "cursor_seq");
         rig.decide("b", "decision of another session", t + 4000);
         // delivered, same transcript: nothing is sent, no ledger row, the cursor stays, one metrics row
-        let skipped = rig.start_from(host, "S", "resume", None, t + 5000);
+        // Codex names the same rollout `\\?\C:\...` on resume: still the same transcript
+        let verbatim = PathBuf::from(format!(r"\\?\{}", rig.tp("S").display()));
+        let skipped = rig.start_from(host, "S", "resume", Some(verbatim), t + 5000);
         assert_eq!((skipped.output.as_str(), skipped.seq), ("", None), "{host:?}");
         assert_eq!((rig.rows("S"), rig.session_value("S", "cursor_seq"), rig.session_value("S", "start_served")), (vec![led("start", "delivered", 1, 0)], cursor, 1));
         assert_eq!((rig.skips("S"), count(&rig.core.conn(), "SELECT count(*) FROM metrics WHERE session_id='S' AND point='session_start'")), (1, 1));

@@ -354,6 +354,7 @@ def resume_cases():
         ("marker: codex function_call fails, output_text passes", not marker_result("codex", [J({"type": "response_item", "payload": {"type": "function_call"}}), J({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": mk}]}})], mk)[0]
          and marker_result("codex", [J({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": mk}]}})], mk)[0]),
         ("marker: the user's own line never counts", not marker_result("claude", [J({"type": "user", "message": {"content": mk}})], mk)[0]),
+        ("a verbatim rollout path is the same record", plain("\\\\?\\C:\\a.jsonl") == plain("C:\\a.jsonl") and plain("\\\\?\\UNC\\s\\a") != "UNC\\s\\a"),
     ]
 
 
@@ -375,6 +376,12 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def plain(p):
+    r"""Codex names a rollout `\\?\C:\...` on resume and `C:\...` at startup."""
+    s = str(p)
+    return s[4:] if s.startswith("\\\\?\\") and not s.startswith("\\\\?\\UNC\\") else s
 
 
 def herdr(*args):
@@ -851,7 +858,7 @@ class Gate:
             path = self.transcript_of(sid)
             res["transcript_path"] = path
             # the byte offset belongs to the source's record file: a resumed session in a new file reads from its start
-            lines = read_lines(path, offset if source and str(path) == str(source["transcript_path"]) else 0) if path else None
+            lines = read_lines(path, offset if source and plain(path) == plain(source["transcript_path"]) else 0) if path else None
             res["total"] = first_usage(self.host, lines)
             res["hook_ms"] = hook_durations(lines)
             if extra := self.extra_starts(res["hook_ms"]):

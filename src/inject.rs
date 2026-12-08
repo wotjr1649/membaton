@@ -19,9 +19,9 @@ pub const DECISION_TITLE_CHARS: usize = 40;
 /// The sentence on the labels, rendered only when a decision line carries one (0009 spec section 7).
 pub const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.";
 
-/// Resume rule per host (0009 spec section 7): false until that host's real-host check passes (Claude: plan B10, D_off = 2P).
+/// Resume rule per host (0009 spec section 7): false until that host's real-host check passes (plan B10, both hosts: D_off = 2P, D_on = D_drop = P).
 pub const RESUME_SKIP_CLAUDE: bool = true;
-pub const RESUME_SKIP_CODEX: bool = false;
+pub const RESUME_SKIP_CODEX: bool = true;
 
 /// The resume switch of `host`: the build constant; debug builds let `<home>/test-resume-skip` (`on` or `off`) force it.
 pub fn resume_switch(host: Host, home: &std::path::Path) -> bool {

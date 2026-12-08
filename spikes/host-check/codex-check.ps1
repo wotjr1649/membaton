@@ -11,7 +11,7 @@
 # -Set cold runs the 0003 D8 Codex cold start (U17): three runs of an optimized build with a new test home each, no daemon
 # before the first turn; also from a shell whose job allows breakaway.
 # -Set d0 [-Part all|cli|h5|h3|h1|h4|h6] runs the 0003 D0 host checks (see that block); -Part h6 is interactive (the Codex TUI).
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'cold', 'd0')][string]$Set = 'm0b',
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [string]$Model = 'gpt-6-luna', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'cold', 'd0')][string]$Set = 'm0b',
       [ValidateSet('all', 'cli', 'h5', 'h3', 'h1', 'h1cfg', 'h4', 'h6')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -50,7 +50,7 @@ function Hook($ev, $tag, [string]$opt = '') {
 function Helper($label, [string]$opt = '') { 'mcp_servers.mbspike.http_headers_helper=' + (Toml "`"$py`" -I `"$probe`" helper $label `"$out`" $opt") }
 function Run-Codex($tag, [string[]]$cfg, $prompt) {
   $a = @('exec', '--dangerously-bypass-hook-trust', '--skip-git-repo-check', '--ephemeral', '--json', '-s', 'workspace-write',
-         '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"', '-c', "model_reasoning_effort=`"$Effort`"")
+         '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"', '-c', "model_reasoning_effort=`"$Effort`"", '-c', "model=`"$Model`"")
   foreach ($c in $cfg) { $a += @('-c', $c) }
   $t0 = Get-Date
   & codex @a $prompt > (Join-Path $out "$tag.jsonl") 2> (Join-Path $out "$tag.err")
@@ -313,7 +313,7 @@ try {
       foreach ($k in $set.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $set[$k]) }
       try {
         $a = @('exec') + @(if (-not $NoBypass) { '--dangerously-bypass-hook-trust' }) + @('--skip-git-repo-check', '--ephemeral', '--json', '-s', 'workspace-write',
-          '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"', '-c', "model_reasoning_effort=""$Effort""")
+          '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"', '-c', "model_reasoning_effort=""$Effort""", '-c', "model=""$Model""")
         foreach ($c in $Cfg) { $a += @('-c', $c) }
         $t0 = Get-Date
         & $codexExe @a $Prompt > (Join-Path $out "$Tag.jsonl") 2> (Join-Path $out "$Tag.err")
@@ -468,7 +468,7 @@ try {
         Add-Content -LiteralPath $cfgFile -Encoding utf8NoBOM -Value (@('[mcp_servers.membaton]', "url = ""http://127.0.0.1:$port/mcp""", ('http_headers_helper = ' + (Toml $copy)),
           'http_headers_helper_env_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "MEMBATON_TEST_HOME"]', 'default_tools_approval_mode = "approve"') -join "`n")
         $a = @('exec', '--skip-git-repo-check', '--ephemeral', '--json', '-s', 'workspace-write', '-C', (Join-Path $out 'work'), '-c', 'windows.sandbox="unelevated"',
-          '-c', "model_reasoning_effort=""$Effort""", '-c', 'features.hooks=false',
+          '-c', "model_reasoning_effort=""$Effort""", '-c', "model=""$Model""", '-c', 'features.hooks=false',
           'Harness test. 1) Call the membaton memory_recall tool once with query d0 and print its exact result or exact error. 2) Then run the shell command  Start-Sleep -Seconds 45  3) Reply DONE.')
         $script:codexJob = Start-ThreadJob -ScriptBlock { param($exe, $a, $o) & $exe @a > $o 2>&1 } -ArgumentList $codexExe, $a, (Join-Path $out 'h4-codex.jsonl')
         $ok = Wait-D0Client $port @('codex') 150
