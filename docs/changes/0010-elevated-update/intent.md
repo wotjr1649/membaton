@@ -1,0 +1,25 @@
+# 0010 Elevated terminals and a question-free update: Intent
+
+- Status: audit PASS on 2026-12-09 ([status.md](status.md)).
+
+## Problem
+
+- On this PC every terminal runs elevated (UAC on, Admin Approval Mode, elevation without a prompt, the same account). Setup, `update`, uninstall, `autostart`, `install.ps1` and the plugins' setup window refuse an elevated process, and `summarizer test` only makes the codex link there, so the user cannot run them from any of their terminals, and an agent cannot run the real-PC checks.
+- No decision records why elevation was refused. The one stated reason is that no daemon or summarizer child runs elevated ([summarizer-backends.md](../../specs/summarizer-backends.md)); yet a daemon started by an elevated host's hook already runs elevated, so the CLI refusal does not deliver it. The real hazard is a different account: with another administrator's credentials or Windows Administrator Protection, the elevated process has its own profile and registry hive, so an install would land in that account. The `LOCALAPPDATA` check does not catch it, because both its values then belong to that account.
+- `membaton update` changes only an installation that already exists, yet it waits for Enter after its plan (and changes nothing without a console). The extra step adds nothing that its printed plan does not already give.
+- Left open by 0009: on the real PC, a delta line and Codex (resume, hook approval) were not seen; two tests failed once each in CI or a full run with no known cause.
+
+## Outcome
+
+1. No command refuses an elevated process for being elevated. Each refuses when the process's user is not the user of the desktop session, naming both accounts, and always refuses a service account (SYSTEM, LocalService, NetworkService).
+2. `summarizer test` runs in full from an elevated terminal (the link and the daemon call); a daemon started elevated runs the summarizer unchanged.
+3. `membaton update` prints its plan and proceeds without a question, with or without a console; `--yes` is accepted and has no effect. Setup and uninstall keep their question.
+4. Files an elevated process creates in `~/.membaton` pass doctor's checks, or doctor and the writers are fixed so they do.
+5. The intermittent test failures are explained and fixed, or each is recorded with its evidence.
+6. Release 0.5.0, then the real-PC checks run from this PC's elevated terminal: update without a question, a delta line, Codex resume and hook approval.
+
+## Not in scope
+
+- Running the daemon or the summarizer at a lowered integrity or with a restricted token.
+- Options to skip single update steps.
+- Any change to the user's Codex or Claude Code configuration.

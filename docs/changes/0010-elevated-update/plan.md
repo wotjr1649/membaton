@@ -1,0 +1,16 @@
+# 0010 Elevated terminals and a question-free update: Plan
+
+- Status: audit PASS (U15) on 2026-12-09 ([status.md](status.md)). Built on `main`; release by U49-style authorization (user decision of 2026-12-09).
+- Each step changes the spec first when a contract moves, then the code, then its checks. Private evidence goes to git-ignored `artifacts/0010/`. Proven contracts move into [docs/specs/](../../specs/) at C8 as [spec.md](spec.md) section 8 lists.
+
+| Step | Work | Check |
+| --- | --- | --- |
+| C0 | Audit of [spec.md](spec.md) and this plan to PASS (U15). No product code before PASS | `status.md` records audit PASS |
+| C1 | Account check (spec 2): `other_account()` (SID compare, service accounts, fail-open reads) in a small module; the `windows-sys` feature; `Ctx.elevated` replaced by the injected check result in `src/setup.rs`; `src/main.rs` wiring for setup, update, uninstall, autostart, `summarizer test`; `is_elevated` kept for detect only, an unreadable token meaning not elevated | Unit tests: equal SIDs pass, different fail, unresolvable name passes, service SID fails; `tests/setup.rs`: each command refused with an injected other account, before any change; the elevated-refusal tests rewritten; the elevated skip in `the_cli_takes_yes_membaton_yes_and_the_no_flags` removed; `tests/doctor.rs` context field; a real call in this shell passes |
+| C2 | Elevation removed (spec 3): `summarizer test` path in `src/summarizer/setup.rs` (one path, three messages deleted), `scripts/installer.ps1` (check, parameter, header), both plugins' `scripts/install.ps1` (check, parameter, both "normal PowerShell" texts), README | `tests/codex.rs`, `tests/backends.rs`, `tests/detect.rs`: elevated tests rewritten (an elevated run makes the link and calls the daemon); `tests/installer.rs`, `tests/hook_lines.rs`: `-Elevated` removed, a window opens from an elevated host, the two texts |
+| C3 | `update` without a question (spec 4) in `src/setup.rs`: "Plan:" header, no "optional:", `decide_or_stop` and the "not accepted" branches removed for update (`step_choice` stays for setup) | `tests/setup.rs` update tests rewritten: without a console it runs every step; with a console it reads no input; `--yes` same result; setup and uninstall still ask |
+| C4 | Doctor ACL (spec 5) | The existing `user_only` assertions pass in this elevated shell; cited in private evidence |
+| C5 | Intermittent tests (spec 6): the two test fixes and the demonstration | The summarizer demonstration fails before the fix; each test passes 50 times alone and beside its full binary; a memcli failure not reproduced is recorded as a preventive fix |
+| C6 | Full `cargo test` and `cargo clippy --all-targets`; the breakaway script and host-check c8 (C1 to C3 touch `src/setup.rs`), from a terminal whose job allows breakaway. No database or tick code changes, so the load tests are not required; if one does change, they run (`cargo test --test concurrency -- --ignored`, 3,600 s) | All pass; c8 results in private evidence |
+| C7 | Release 0.5.0, then the real-PC checks and the two mixed-integrity observations of spec 7 | Private evidence, summary in `status.md` |
+| C8 | Close: spec section 8 into the contracts and decisions.md; 0009 resumes (B13) | `status.md` closed; 0009 State back to implementing |
