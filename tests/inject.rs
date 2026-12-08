@@ -391,6 +391,26 @@ fn only_the_newest_checkpoint_of_all_targets_is_shown_in_full() {
 }
 
 #[test]
+fn older_checkpoints_in_a_delta_are_one_line_each_and_the_newest_stays_in_full() {
+    let mut d = db();
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    let s = Settings { prompt_delta_max_items: 3, ..Default::default() };
+    start(&mut d.conn, &ses, &gs("main", None), &s, T0);
+    let at = Cp { wt: "w", sid: "other", git: gs("main", Some('a')) };
+    let mut put = |goal: &str, next: &[&str]| write_cp(&mut d.conn, &at, &policy::CheckpointInput { next, ..cp(goal, &[]) }, &s, T0);
+    let (one, two) = (put("first goal", &["step one", "step two"]), put("second goal", &[]));
+    let three = put("newest goal", &["final step\nsecond line"]);
+    others_write(&mut d.conn, 1, T0);
+    let text = delta(&mut d.conn, &ses, &s).unwrap().text;
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&format!("- [checkpoint · codex · #{one}] first goal | next: step one").as_str()), "{text}");
+    assert!(lines.contains(&format!("- [checkpoint · codex · #{two}] second goal").as_str()), "no | next without a next item: {text}");
+    assert!(!text.contains("step two"), "only the first next item: {text}");
+    assert!(text.contains("\nGoal: newest goal\n") && text.contains("Next:\n- final step\n  second line") && !text.contains(&format!("#{three}")), "{text}");
+    assert!(text.contains("1 more at the next prompt") && !text.contains("delta 0"), "three items, two of them one line each: {text}");
+}
+
+#[test]
 fn delta_targets_other_sessions_in_this_project_and_worktree() {
     let mut d = db();
     let ses = session(&d.conn, Host::Codex, "me", "w");

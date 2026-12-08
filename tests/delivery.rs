@@ -122,14 +122,28 @@ impl Rig {
         a
     }
 
-    /// A decision written by another session of the same project.
-    fn decide(&self, topic: &str, title: &str, w: i64) -> i64 {
+    /// The other session of the same project and worktree, registered at `w` when it is new.
+    fn other(&self, w: i64) -> scope::Session {
         if scope::load_session(&self.core.conn(), Host::Codex, "other").unwrap().is_none() {
             let mut r = self.req(Host::Codex, "session-start", "other");
             r.transcript_path = None;
             self.send(Host::Codex, &r, w);
         }
-        let ses = scope::load_session(&self.core.conn(), Host::Codex, "other").unwrap().unwrap();
+        scope::load_session(&self.core.conn(), Host::Codex, "other").unwrap().unwrap()
+    }
+
+    /// A checkpoint written by the other session.
+    fn checkpoint(&self, goal: &str, next: &[&str], w: i64) -> i64 {
+        let ses = self.other(w);
+        let g = GitState::new("main", None);
+        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None };
+        let c = policy::CheckpointInput { next, ..cp(goal, &[]) };
+        written(policy::write_checkpoint(&mut self.core.conn(), &o, &c, &Settings::default(), w).unwrap()).0
+    }
+
+    /// A decision written by another session of the same project.
+    fn decide(&self, topic: &str, title: &str, w: i64) -> i64 {
+        let ses = self.other(w);
         let g = GitState::new("main", None);
         let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None };
         written(policy::write_decision(&mut self.core.conn(), &o, &dec(topic, title), &Settings::default(), w).unwrap()).0
@@ -354,6 +368,20 @@ fn a_missed_injection_is_rendered_again_from_live_memory_under_a_new_nonce_then_
     rig.check(h, "S", t + 6000);
     assert_eq!(rig.state(&n[0]), "delivered");
     assert_eq!(rig.state(&n[1]), "delivered");
+}
+
+#[test]
+fn a_resent_delta_renders_the_same_checkpoint_lines() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Codex);
+    rig.hook(h, "session-start", "S", t + 1000);
+    let (a, b) = (rig.checkpoint("older goal", &["first step", "second step"], t + 2000), rig.checkpoint("newest goal", &["last step"], t + 2100));
+    let line = format!("- [checkpoint · codex · #{a}] older goal | next: first step");
+    let p1 = rig.hook(h, "prompt", "S", t + 3000);
+    assert!(p1.output.contains(&line) && p1.output.contains("\nGoal: newest goal") && !p1.output.contains(&format!("#{b}")), "{}", p1.output);
+    rig.check(h, "S", t + 4000);
+    let p2 = rig.hook(h, "prompt", "S", t + 5000);
+    assert!(p2.output.contains(&line) && p2.output.contains("\nGoal: newest goal") && !p2.output.contains("second step"), "{}", p2.output);
 }
 
 #[test]

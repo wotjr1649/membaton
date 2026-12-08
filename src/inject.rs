@@ -403,6 +403,10 @@ fn render_delta(rows: &[Row], max: usize) -> Option<Delta> {
     for (i, r) in shown.iter().enumerate() {
         if Some(i) == full {
             checkpoint_lines(&mut |l| b.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
+        } else if r.kind == "checkpoint" {
+            // one line: the goal and the first next step; the id opens the rest (memory_get, membaton show)
+            let next = Checkpoint::from_row(r).next.first().map(|n| format!(" | next: {}", n.replace('\n', " "))).unwrap_or_default();
+            b.push_str(&format!("\n- [checkpoint · {} · #{}] {}{next}", r.host, r.id, r.title));
         } else {
             b.push_str(&format!("\n- [{} · {}] {}", r.kind, r.host, r.title));
         }
