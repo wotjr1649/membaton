@@ -171,6 +171,52 @@ impl Git {
             _ => GitState::unknown(),
         }
     }
+
+    /// The paths of `git status --porcelain=v1 --untracked-files=all` (staged, unstaged, untracked; a rename gives its
+    /// new path), unquoted (`-z`); None on any failure.
+    pub fn status_paths(&self, wt: &Path) -> Option<Vec<String>> {
+        let out = self.ok(wt, &["-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        let mut entries = out.split('\0').filter(|e| !e.is_empty());
+        let mut paths = Vec::new();
+        while let Some(e) = entries.next() {
+            let renamed = e.as_bytes().iter().take(2).any(|b| matches!(b, b'R' | b'C'));
+            if let Some(p) = e.get(3..) {
+                paths.push(p.to_string());
+            }
+            if renamed {
+                entries.next(); // the old path
+            }
+        }
+        Some(paths)
+    }
+
+    /// Subject and changed paths of the commits `git log` prints for `range` (newest first, at most `max`); None on failure.
+    pub fn commits(&self, wt: &Path, max: usize, range: &[&str]) -> Option<Vec<(String, Vec<String>)>> {
+        let n = max.to_string();
+        let mut args = vec!["-c", "core.quotePath=false", "log", "--name-only", "--format=%x00%s", "-n", &n];
+        args.extend(range);
+        let out = self.ok(wt, &args)?;
+        Some(
+            out.split('\0')
+                .filter(|c| !c.is_empty())
+                .map(|c| {
+                    let mut l = c.lines();
+                    (l.next().unwrap_or("").to_string(), l.filter(|p| !p.is_empty()).map(String::from).collect())
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether `sha` is an ancestor of HEAD.
+    pub fn is_ancestor(&self, wt: &Path, sha: &str) -> bool {
+        self.run(wt, &["merge-base", "--is-ancestor", sha, "HEAD"]).is_some_and(|r| r.0)
+    }
+
+    /// The commits reachable from `sha` and from no remote-tracking branch; None on failure.
+    pub fn unpushed(&self, wt: &Path, sha: &str) -> Option<u64> {
+        self.ok(wt, &["rev-list", "--count", sha, "--not", "--remotes"])?.trim().parse().ok()
+    }
+
 }
 
 /// Scope identification with a per-path-string cache (section 4 items 1-4).

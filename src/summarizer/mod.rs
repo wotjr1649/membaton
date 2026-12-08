@@ -15,14 +15,14 @@ use crate::core::Core;
 use crate::hook::HookRequest;
 use crate::policy::{self, CheckpointInput, Origin, Outcome, Trust, DAY, HOUR};
 use crate::redact::{self, Opts};
-use crate::scope::{GitState, Host, Session, UNKNOWN_BRANCH};
+use crate::scope::{self, GitState, Host, Session, UNKNOWN_BRANCH};
 use crate::settings::{self, BACKENDS, SummarizerSettings, vendor};
 use crate::{db, hooklog, inject, proc, sanitize};
 use backend::{Backend, Failure, Reply, Request};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -36,6 +36,11 @@ const MINUTE: i64 = 60_000;
 /// Runs per check at most; the next check continues.
 // shortcut: a bound against a run that never clears its session; raise if a backlog ever needs more.
 const RUNS_PER_CHECK: usize = 100;
+
+/// Spec section 3 caps: uncommitted paths, commits, and commit paths in the input.
+const FACT_PATHS: usize = 50;
+const FACT_COMMITS: usize = 20;
+const FACT_COMMIT_PATHS: usize = 60;
 
 pub const NO_BACKEND: &str = "MemBaton writes no checkpoints by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
 
@@ -705,6 +710,7 @@ struct Pending {
     handoff: bool,
     turn_open: bool,
     last_seen_ms: i64,
+    started_ms: i64,
 }
 
 /// The first due session: handoff first, then by `stop_seq`. Not due: no branch read stored yet, or a
@@ -714,7 +720,7 @@ fn next_due(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<Opt
         let conn = core.conn();
         let mut st = conn.prepare(
             "SELECT host, session_id, project_id, transcript_path, summary_offset, stop_seq, stop_worktree, stop_branch,
-               stop_head, handoff, turn_open, last_seen_ms FROM session
+               stop_head, handoff, turn_open, last_seen_ms, started_ms FROM session
              WHERE pending_ms IS NOT NULL AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL
                AND stop_worktree IS NOT NULL AND (retry_ms IS NULL OR retry_ms <= ?1 OR retry_ms > ?1 + ?2)
              ORDER BY handoff DESC, stop_seq",
@@ -733,6 +739,7 @@ fn next_due(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<Opt
                 handoff: r.get::<_, i64>(9)? != 0,
                 turn_open: r.get::<_, i64>(10)? != 0,
                 last_seen_ms: r.get(11)?,
+                started_ms: r.get(12)?,
             })
         })?
         .collect::<Result<_, _>>()?
@@ -770,12 +777,13 @@ fn clean(core: &Core, s: &str) -> String {
 }
 
 /// The previous checkpoint: what section 8 would inject for `stop_worktree` and `stop_branch`, and whether it is a
-/// checkpoint of this session (a new write then supersedes the session's earlier `sum-` rows, 0009 spec section 6).
-fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool)> {
+/// checkpoint of this session (a new write then supersedes the session's earlier `sum-` rows, 0009 spec section 6), and
+/// its `head_sha` (the anchor of the commit list).
+fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool, Option<String>)> {
     let conn = core.conn();
     let now = policy::clock(&conn, w)?.now;
     let (c, _) = inject::pick_checkpoint(&conn, &p.project_id, &p.stop_worktree, &p.stop_branch, now)?;
-    let Some(r) = c else { return Ok(("(none)".into(), false)) };
+    let Some(r) = c else { return Ok(("(none)".into(), false, None)) };
     let own = r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str());
     let c = policy::Checkpoint::from_row(&r);
     let mut out = vec![format!("Goal: {}", c.goal)];
@@ -788,7 +796,124 @@ fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool)
     if !c.why.is_empty() {
         out.push(format!("Why: {}", c.why));
     }
-    Ok((clean(core, &out.join("\n")), own))
+    Ok((clean(core, &out.join("\n")), own, r.head_sha.clone()))
+}
+
+/// The git facts of a run (0009 spec section 3), cleaned like the rest of the input. A field is None after a failed call.
+struct Facts {
+    /// Every path of `git status`; the input shows at most 50.
+    uncommitted: Option<Vec<String>>,
+    /// Subject and paths of the commits of the session window (at most 20 commits).
+    commits: Option<Vec<(String, Vec<String>)>>,
+    /// Commits of `stop_head` that no remote holds; None when unknown (a failed call or a NULL `stop_head`).
+    unpushed: Option<u64>,
+    /// A call ran and failed: the path check is skipped.
+    failed: bool,
+}
+
+/// The facts at run time, run outside the database connection. The commit anchor is the previous checkpoint's
+/// `head_sha` when it is an ancestor of HEAD, else the session's start.
+fn git_facts(core: &Core, p: &Pending, wt: Option<&Path>, prev_head: Option<&str>) -> Facts {
+    let Some(wt) = wt else { return Facts { uncommitted: None, commits: None, unpushed: None, failed: true } };
+    let g = &core.scoper.git;
+    let cleaned = |v: Vec<String>| v.iter().map(|x| clean(core, x)).collect::<Vec<_>>();
+    let uncommitted = g.status_paths(wt).map(cleaned);
+    let range = match prev_head.filter(|h| g.is_ancestor(wt, h)) {
+        Some(h) => vec![format!("{h}..HEAD")],
+        None => vec![format!("--since=@{}", p.started_ms.div_euclid(1000)), "HEAD".into()],
+    };
+    let commits = g.commits(wt, FACT_COMMITS, &range.iter().map(String::as_str).collect::<Vec<_>>()).map(|v| v.into_iter().map(|(s, paths)| (clean(core, &s), cleaned(paths))).collect());
+    let unpushed = p.stop_head.as_deref().and_then(|h| g.unpushed(wt, h));
+    let failed = uncommitted.is_none() || commits.is_none() || (p.stop_head.is_some() && unpushed.is_none());
+    Facts { uncommitted, commits, unpushed, failed }
+}
+
+impl Facts {
+    /// The input part: a failed call leaves its line out; the pushed line says "unknown" instead.
+    fn render(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(u) = &self.uncommitted {
+            if u.is_empty() {
+                out.push("Uncommitted: none".to_string());
+            } else {
+                out.push("Uncommitted:".into());
+                out.extend(u.iter().take(FACT_PATHS).map(|x| format!("- {x}")));
+            }
+        }
+        if let Some(c) = &self.commits {
+            if c.is_empty() {
+                out.push("Commits in this window: none".into());
+            } else {
+                out.push("Commits in this window:".into());
+                let mut room = FACT_COMMIT_PATHS;
+                for (subject, paths) in c {
+                    out.push(format!("- {subject}"));
+                    let shown = paths.len().min(room);
+                    room -= shown;
+                    out.extend(paths[..shown].iter().map(|x| format!("  {x}")));
+                }
+            }
+        }
+        out.push(match self.unpushed {
+            Some(0) => "Pushed: yes".into(),
+            Some(n) => format!("Pushed: no, {n} commits are on no remote"),
+            None => "Pushed: unknown".into(),
+        });
+        out.join("\n")
+    }
+}
+
+/// The path check after an answer (0009 spec section 3): a path-like token that exists nowhere is removed from the
+/// fields, its item stays.
+struct PathCheck {
+    root: PathBuf,
+    /// Paths of the commit list.
+    known: HashSet<String>,
+    /// The parsed session items, the previous checkpoint and the git facts.
+    seen: String,
+}
+
+impl PathCheck {
+    fn keeps(&self, raw: &str, path: &str) -> bool {
+        self.seen.contains(raw) || self.seen.contains(path) || self.known.contains(path) || self.root.join(path).exists()
+    }
+
+    fn text(&self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut dropped = false;
+        for piece in s.split_inclusive(char::is_whitespace) {
+            let tok = piece.trim_end_matches(char::is_whitespace);
+            if path_form(tok).is_some_and(|(raw, path)| !self.keeps(&raw, &path)) {
+                dropped = true;
+                // a removed token takes its space, never a line break
+                out.push_str(&piece[tok.len()..].replace(' ', ""));
+            } else {
+                out.push_str(piece);
+            }
+        }
+        if dropped { out.trim_end().to_string() } else { out }
+    }
+
+    fn check(&self, a: Answer) -> Answer {
+        let list = |v: &[String]| v.iter().map(|s| self.text(s)).filter(|s| !s.trim().is_empty()).collect();
+        Answer { goal: self.text(&a.goal), changed: list(&a.changed), why: self.text(&a.why), verified: list(&a.verified), open: list(&a.open), next: list(&a.next), ..a }
+    }
+}
+
+/// A token's path form: (without quotes, brackets, trailing punctuation and a `:line[:col]` suffix, and with `/`
+/// for `\`), when it is path-like: no `://`, and its last segment ends in a dot and 1 to 8 letters or digits with a letter.
+fn path_form(tok: &str) -> Option<(String, String)> {
+    let mut t = tok.trim_start_matches(['"', '\'', '`', '(', '[', '{', '<']).trim_end_matches(['"', '\'', '`', '.', ',', ';', ':', '!', '?', ')', ']', '}', '>']);
+    for _ in 0..2 {
+        match t.rsplit_once(':') {
+            Some((l, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => t = l,
+            _ => break,
+        }
+    }
+    let path = t.replace('\\', "/");
+    let ext = path.rsplit('/').next()?.rsplit_once('.')?.1;
+    (!path.contains("://") && (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic()))
+        .then(|| (t.to_string(), path))
 }
 
 /// One `summary_log` row.
@@ -888,8 +1013,17 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     if session.is_empty() {
         return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w);
     }
-    let (prev, own) = previous(core, p, w)?;
-    let input = format!("Previous checkpoint:\n{prev}\n\nSession transcript since then:\n{session}");
+    let (prev, own, prev_head) = previous(core, p, w)?;
+    let wt = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
+    let facts = git_facts(core, p, wt.as_deref().map(Path::new), prev_head.as_deref());
+    let facts_text = facts.render();
+    let input = format!("Previous checkpoint:\n{prev}\n\nSession transcript since then:\n{session}\n\nGit facts:\n{facts_text}");
+    // a failed git call skips the path check
+    let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
+        root: PathBuf::from(wt),
+        known: facts.commits.iter().flatten().flat_map(|(_, v)| v.iter().cloned()).collect(),
+        seen: format!("{}\n{prev}\n{facts_text}", transcript::joined(&part)),
+    });
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
     let mut called = false;
@@ -948,7 +1082,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
         let fin = match judge(&reply) {
             Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
-            Ok(a) => Fin { write: Some((fit(&a), event_id(p.host, &p.session_id, &input), own)), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
+            Ok(a) => Fin { write: Some((fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a))), event_id(p.host, &p.session_id, &input), own)), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
                 if f == Failure::Unusable {

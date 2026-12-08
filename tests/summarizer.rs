@@ -9,7 +9,7 @@ use common::*;
 use membaton::core::Core;
 use membaton::hook::{HookRequest, HookResponse};
 use membaton::policy::{self, Target, Trust};
-use membaton::scope::{self, Git, Host};
+use membaton::scope::{self, Git, GitState, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{self, Backend, Reply, Request};
 use membaton::summarizer::{self, api, claude, transcript};
@@ -69,9 +69,13 @@ impl Lab {
     }
 
     fn with_git(sum: Value, g: Git) -> Lab {
+        Lab::build(sum, g, new_repo)
+    }
+
+    fn build(sum: Value, g: Git, setup: fn(&Path)) -> Lab {
         let dir = TempDir::new("sum");
         let repo = dir.path().join("repo");
-        new_repo(&repo);
+        setup(&repo);
         std::fs::create_dir_all(dir.path().join("home")).unwrap();
         std::fs::write(dir.path().join("home").join("settings.json"), json!({"summarizer": sum}).to_string()).unwrap();
         let t = policy::wall_ms();
@@ -89,7 +93,11 @@ impl Lab {
 
     /// A daemon restart: a new core on the same home, with the same fake.
     fn reopen(&mut self) {
-        let g = self.core.scoper.git.clone();
+        self.reopen_with(self.core.scoper.git.clone());
+    }
+
+    /// A restart with another git (a broken one makes every git call fail).
+    fn reopen_with(&mut self, g: Git) {
         self.core = open(self.dir.path(), g);
         for b in settings::BACKENDS {
             self.core.summarizer.set_test_backend(b, self.fake.clone());
@@ -1310,6 +1318,196 @@ fn a_run_supersedes_its_sessions_earlier_summaries_only_when_its_previous_input_
     lab.check(t + 27 * MIN);
     assert_eq!(states(), ["superseded", "active", "active", "active"]);
     assert_eq!(lab.outcomes(), ["written"; 4]);
+}
+
+// ---- 0009 B6: git facts in the input and the path check ----
+
+/// A commit whose committer date is `secs`.
+fn commit_at(dir: &Path, name: &str, secs: i64) {
+    std::fs::write(dir.join(name), name).unwrap();
+    git(dir, &["add", name]);
+    let d = format!("{secs} +0000");
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=MemBaton Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=NUL", "-C"])
+        .arg(dir)
+        .args(["commit", "-q", "-m", name])
+        .env("GIT_COMMITTER_DATE", &d)
+        .env("GIT_AUTHOR_DATE", &d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+/// An agent checkpoint of `session` on main whose HEAD is `head`.
+fn prior(lab: &Lab, session: &str, goal: &str, next: &[&str], head: &str) {
+    let (wt, project) = (lab.worktree_id(), scope::scope_id(&lab.repo.join(".git").to_string_lossy()));
+    let g = GitState::new("main", Some(head.to_string()));
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+    written(policy::write_checkpoint(&mut lab.core.conn(), &o, &policy::CheckpointInput { next, ..cp(goal, &[]) }, &lab.core.settings, lab.t).unwrap());
+}
+
+/// A bare remote named origin, with main pushed and set as upstream.
+fn add_remote(lab: &Lab) {
+    let bare = lab.dir.path().join("remote.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare"]);
+    git(&lab.repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git(&lab.repo, &["push", "-q", "-u", "origin", "main"]);
+}
+
+fn answer(goal: &str, changed: &[&str], why: &str, verified: &[&str], open: &[&str], next: &[&str]) -> Step {
+    Step::Answer(json!({"skip": false, "goal": goal, "changed": changed, "why": why, "verified": verified, "open": open, "next": next}).to_string())
+}
+
+/// The pending session A (Codex) of `lab`, run at the idle time; the first call's input.
+fn run_a(lab: &Lab, tp: &Path) -> String {
+    lab.pending(Host::Codex, "A", tp, lab.t);
+    lab.check(lab.t + 6 * MIN);
+    lab.fake.inputs().remove(0)
+}
+
+#[test]
+fn the_input_lists_uncommitted_paths_commits_since_the_anchor_and_the_pushed_state() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let first = git(&lab.repo, &["rev-parse", "HEAD"]);
+    prior(&lab, "old", "earlier goal", &[], &first);
+    commit(&lab.repo, "second.rs");
+    std::fs::write(lab.repo.join("한글 파일.txt"), "x").unwrap();
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    let input = run_a(&lab, &tp);
+    // the Hangul name is not escaped, the commit list starts after the previous checkpoint's head, no remote holds HEAD
+    assert!(
+        input.contains("\n\nGit facts:\nUncommitted:\n- 한글 파일.txt\nCommits in this window:\n- second.rs\n  second.rs\nPushed: no, 2 commits are on no remote"),
+        "{input}"
+    );
+    assert!(!input.contains("- first") && !input.contains("\\355"), "{input}");
+    // pushed; the run's own checkpoint (head = HEAD) is now the anchor, so the window holds no commit
+    add_remote(&lab);
+    append(&tp, &[xu("more")]);
+    lab.stop(Host::Codex, "A", &tp, lab.t + 7 * MIN);
+    lab.check(lab.t + 13 * MIN);
+    let input = &lab.fake.inputs()[1];
+    assert!(input.contains("\nCommits in this window: none\nPushed: yes"), "{input}");
+}
+
+#[test]
+fn without_an_ancestor_anchor_the_commits_are_those_not_older_than_the_session_start() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let start = lab.t + 10 * MIN;
+    commit_at(&lab.repo, "before.rs", start / 1000 - 3600);
+    commit_at(&lab.repo, "during.rs", start / 1000 + 60);
+    // a previous checkpoint whose head is no commit of this repository is no anchor
+    prior(&lab, "old", "earlier goal", &[], &"1".repeat(40));
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.pending(Host::Codex, "A", &tp, start);
+    lab.check(start + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.contains("Commits in this window:\n- during.rs\n  during.rs\nPushed:"), "{input}");
+    assert!(!input.contains("before.rs") && !input.contains("- first"), "{input}");
+}
+
+#[test]
+fn the_git_facts_keep_their_caps() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let first = git(&lab.repo, &["rev-parse", "HEAD"]);
+    prior(&lab, "old", "earlier goal", &[], &first);
+    for i in 0..25 {
+        for j in 0..5 {
+            std::fs::write(lab.repo.join(format!("c{i:02}_{j}.txt")), "x").unwrap();
+        }
+        git(&lab.repo, &["add", "-A"]);
+        git(&lab.repo, &["commit", "-q", "-m", &format!("c{i:02}")]);
+    }
+    for i in 0..60 {
+        std::fs::write(lab.repo.join(format!("u{i:02}.txt")), "x").unwrap();
+    }
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    let input = run_a(&lab, &tp);
+    let count = |p: &str| input.lines().filter(|l| l.starts_with(p)).count();
+    assert_eq!(count("- u"), 50, "uncommitted paths");
+    assert_eq!(count("- c"), 20, "commits");
+    assert!(input.contains("- c24\n") && input.contains("- c05\n") && !input.contains("- c04\n"), "the newest 20");
+    assert_eq!(count("  c"), 60, "commit paths");
+}
+
+#[test]
+fn a_failed_git_call_leaves_its_line_out_and_skips_the_path_check() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.pending(Host::Codex, "A", &tp, lab.t);
+    // a git that never starts: every call fails
+    lab.reopen_with(Git::new(lab.dir.path().join("no-such-git.exe")));
+    lab.fake.push(answer("goal", &["edited src/ghost.rs"], "", &[], &[], &[]));
+    lab.check(lab.t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.ends_with("\n\nGit facts:\nPushed: unknown"), "{input}");
+    assert_eq!(policy::Checkpoint::from_row(&lab.checkpoints()[0]).changed, ["edited src/ghost.rs"], "no path check");
+    // one failed call: the pushed state of a head git does not know
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.pending(Host::Codex, "A", &tp, lab.t);
+    lab.sql(&format!("UPDATE session SET stop_head='{}'", "1".repeat(40)));
+    lab.reopen();
+    lab.fake.push(answer("goal", &["edited src/ghost.rs"], "", &[], &[], &[]));
+    lab.check(lab.t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.contains("Uncommitted: none\nCommits in this window:") && input.ends_with("Pushed: unknown"), "{input}");
+    assert_eq!(policy::Checkpoint::from_row(&lab.checkpoints()[0]).changed, ["edited src/ghost.rs"], "no path check after a failed call");
+}
+
+#[test]
+fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let first = git(&lab.repo, &["rev-parse", "HEAD"]);
+    prior(&lab, "old", "earlier goal", &["write src/carry.rs"], &first);
+    commit(&lab.repo, "real.rs");
+    commit(&lab.repo, "gone.rs");
+    git(&lab.repo, &["rm", "-q", "gone.rs"]);
+    git(&lab.repo, &["commit", "-q", "-m", "remove gone.rs"]);
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("plan to add src/plan.rs"), xa("done")]);
+    lab.fake.push(answer(
+        "Fix \"src/ghost.rs\" now",
+        &[
+            "edited src/ghost.rs and kept going",
+            "real.rs:12 exists",
+            "removed gone.rs earlier",
+            "add src/plan.rs next",
+            "carry src/carry.rs over",
+        ],
+        "because src/ghost.rs:3:9 was wrong",
+        &[],
+        &["see https://example.com/a.html and 1.0 and origin/main", "backslash src\\ghost.rs here"],
+        &["src/ghost.rs"],
+    ));
+    run_a(&lab, &tp);
+    let c = policy::Checkpoint::from_row(&lab.checkpoints().pop().unwrap());
+    assert_eq!(c.goal, "Fix now");
+    assert_eq!(
+        c.changed,
+        [
+            "edited and kept going",
+            "real.rs:12 exists",
+            "removed gone.rs earlier",
+            "add src/plan.rs next",
+            "carry src/carry.rs over",
+        ]
+    );
+    assert_eq!(c.open, ["see https://example.com/a.html and 1.0 and origin/main", "backslash here"]);
+    assert_eq!(c.why, "because was wrong");
+    assert!(c.next.is_empty(), "an item left empty is dropped");
+    // an agent's work_checkpoint is never checked
+    let wt = lab.worktree_id();
+    let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
+    let g = gs("main", Some('a'));
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("agent"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let (id, _) = written(policy::write_checkpoint(&mut lab.core.conn(), &o, &cp("see src/ghost.rs", &[]), &lab.core.settings, lab.t).unwrap());
+    assert_eq!(policy::Checkpoint::from_row(&policy::row_any(&lab.core.conn(), &project, id).unwrap().unwrap()).goal, "see src/ghost.rs");
 }
 
 // ---- .env and settings (bullet 8) ----
