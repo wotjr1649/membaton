@@ -3,3 +3,5 @@
 /docs/shared-chat/
 # Private working records (evidence, audit history); never published.
 /artifacts/
+# Python bytecode from local spikes.
+__pycache__/
