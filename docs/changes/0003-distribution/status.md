@@ -6,4 +6,4 @@
 - Found: Codex kept the MemBaton hooks trusted across 0.2.0 to 0.2.1 (their command text did not change), so update's and doctor's "approve the hooks again after each update" overstates it; to be narrowed to "when Codex asks". The leftover old exe is swept at daemon start, setup and update; at the handoff's daemon start the old exe was still in use, and doctor names only update and setup.
 - D8's last real run: after a new logon, `where.exe membaton` in a new terminal found `%LOCALAPPDATA%\membaton\bin\membaton.exe` through the `REG_EXPAND_SZ` Path entry (PowerShell's bare `where` is the Where-Object alias and prints nothing).
 - Open questions for the user: none.
-- Next action: 0006 real-use measurement opens (U58); the narrowed Codex hooks wording and the leftover-exe sweep go with the next release.
+- Next action: 0005 lifetime and evaluation opens before 0006 (U59), carrying the narrowed Codex hooks wording and the leftover-exe sweep in its first release.
