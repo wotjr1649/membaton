@@ -16,8 +16,7 @@ pub const CLAUDE_MAX_CHARS: usize = 9000;
 pub const CODEX_MAX_TOKENS: usize = 2200;
 pub const DECISION_TITLE_CHARS: usize = 40;
 
-const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.
-Items marked [expiring] are candidates for a person to decide whether to move into AGENTS.md.";
+const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.";
 
 /// One Hangul syllable is 1 token; 3.5 other characters are 1 token (rounded up).
 pub fn est_tokens(s: &str) -> usize {

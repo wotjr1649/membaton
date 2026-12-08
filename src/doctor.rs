@@ -55,7 +55,7 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
     port_var(c, env, &mut r);
     hosts(c, env, &mut r);
     for e in &loaded.errors {
-        r.error("settings", format!("{e}; prune stops until it is fixed"));
+        r.error("settings", format!("{e}; prune stops until it is fixed and the daemon restarted (`membaton daemon stop`)"));
     }
     for w in &loaded.warnings {
         r.warn("settings", w);
@@ -117,7 +117,13 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
     if leftovers.is_empty() {
         r.ok("leftovers", "none");
     } else {
-        r.warn("leftovers", format!("{} (the next update or `membaton setup` removes them)", leftovers.join(", ")));
+        r.warn(
+            "leftovers",
+            format!(
+                "{} (the daemon's hourly sweep removes an old exe once no session uses it, 0.1.x helper copies, and a download once it is an hour old; `membaton update` and setup also sweep)",
+                leftovers.join(", ")
+            ),
+        );
     }
     use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
     match (env("LOCALAPPDATA"), daemon::known_folder(&FOLDERID_LocalAppData, "LocalAppData")) {
@@ -368,7 +374,8 @@ fn hosts(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
     if codex::find_codex(path).is_none() {
         return r.ok("Codex", "not found on PATH");
     }
-    plugin_item("Codex plugin", &c.codex_home.join("plugins").join("cache"), r);    r.ok("Codex hooks", "approve MemBaton's hooks in /hooks after each update; until then MCP calls fail with session_not_registered");
+    plugin_item("Codex plugin", &c.codex_home.join("plugins").join("cache"), r);
+    r.ok("Codex hooks", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered");
 }
 
 // ---- the database and the summarizer ----
@@ -392,6 +399,7 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     if let Some(since) = num("jump_since_ms") {
         r.warn("clock", format!("the clock went back at {} UTC; times use the high-water mark until it catches up", crate::summarizer::utc(since)));
     }
+    r.ok("last prune", num("last_prune_ms").map_or_else(|| "not yet".into(), |t| format!("{} UTC", crate::summarizer::utc(t))));
     if let Some(until) = num("prune_hold_until_ms").filter(|&u| u > now) {
         r.warn("prune", format!("held until {} UTC after a clock jump", crate::summarizer::utc(until)));
     }

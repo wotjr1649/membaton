@@ -119,6 +119,8 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
         ("[ok] database:", "integrity ok, schema 3"),
+        ("[ok] last prune:", "not yet"),
+        ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[ok] summarizer calls:", "0 today"),
         ("[warn] summarizer:", "no backend is listed"),
         ("[ok] delivery:", "0 served, 0 delivered, 0 missed, 0 lost, 0 unverifiable (0 with a missing file), 0 unchecked"),
@@ -154,6 +156,7 @@ fn each_item_reports_its_error() {
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"backends": ["codex"], "daily_calls": -1}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     conn.execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'the login link is gone')", []).unwrap();
+    conn.execute("INSERT INTO meta(k, v) VALUES ('last_prune_ms', '1800000000000')", []).unwrap();
     drop(conn);
     // the port held by another program
     let taken = membaton::port::bind_exclusive(lab.h.port).unwrap();
@@ -161,6 +164,8 @@ fn each_item_reports_its_error() {
     for (item, needle) in [
         ("[error] exe:", "an update was cut off"),
         ("[warn] leftovers:", "membaton.old-5.exe"),
+        ("[warn] leftovers:", "(the daemon's hourly sweep removes an old exe once no session uses it, 0.1.x helper copies, and a download once it is an hour old; "),
+        ("[ok] last prune:", &format!("{} UTC", membaton::summarizer::utc(1_800_000_000_000))),
         ("[error] LOCALAPPDATA:", "differs from the Known Folder"),
         ("[warn] update:", "9.0.0 failed: the download failed"),
         ("[error] daemon starts:", "it was started 5 times in 10 minutes"),
@@ -168,7 +173,7 @@ fn each_item_reports_its_error() {
         ("[warn] MEMBATON_PORT (this terminal):", "MemBaton no longer reads it"),
         ("[warn] leftovers:", "mcp-headers-codex-43851.exe"),
         ("[error] Codex config:", "Delete the [mcp_servers.membaton] table from"),        ("[warn] Claude Code:", "has no MCP relay entry; run `"),
-        ("[error] settings:", "prune stops"),
+        ("[error] settings:", "prune stops until it is fixed and the daemon restarted ("),
         ("[error] summarizer:", "codex is stopped: the login link is gone"),
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());

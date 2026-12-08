@@ -689,7 +689,7 @@ fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
     assert_eq!(ui.asked, [UPDATE_Q]);
     for s in [
         "  1. Claude Code plugin: optional: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start)",
-        "  2. Codex plugin: optional: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks again)",
+        "  2. Codex plugin: optional: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks if Codex asks)",
         &format!("  3. Exe: optional: keep MemBaton {}", daemon::VERSION),
         "  4. MEMBATON_PORT: optional: delete the user variable",
         "  5. Home files: write README.md and settings.example.json",
@@ -700,7 +700,7 @@ fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
     want.extend(["claude plugin marketplace update wm", "claude plugin update membaton@wm", "codex plugin marketplace upgrade wm"]);
     assert_eq!(lab.calls(), want);
     assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
-    for s in ["[ok] Claude Code plugin: updated", "[ok] Codex plugin: updated", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "open /hooks and approve"] {
+    for s in ["[ok] Claude Code plugin: updated", "[ok] Codex plugin: updated", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "- If Codex asks, open /hooks and approve the MemBaton hooks again."] {
         assert!(ui.has(s), "{s}: {}", ui.text());
     }
     assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());

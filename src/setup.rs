@@ -1006,7 +1006,7 @@ fn summary(o: &mut Out, c: &Ctx, present: &[Host]) {
         o.say(&format!("- {}", table_line(&t)));
     }
     if present.contains(&Host::Codex) {
-        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; Codex asks again after each MemBaton update.");
+        o.say("- Start Codex, open /hooks and approve the MemBaton hooks; approve them again whenever Codex asks.");
     }
     o.say("- Next: choose a summarizer. Run `membaton summarizer detect`.");
 }
@@ -1300,7 +1300,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
             (UpdatePlan::Update(m), Some(_)) => {
                 optional.push((if *host == Host::Claude { "claude" } else { "codex" }, format!("Update the MemBaton plugin for {label}?")));
                 let cmds = host.update(m).iter().map(|a| format!("`{}`", shown(*host, a))).collect::<Vec<_>>().join(", then ");
-                let when = if *host == Host::Claude { "Claude Code applies it at its next start" } else { "at once; approve the hooks in /hooks again" };
+                let when = if *host == Host::Claude { "Claude Code applies it at its next start" } else { "at once; approve the hooks in /hooks if Codex asks" };
                 format!("optional: run {cmds} ({when})")
             }
             (UpdatePlan::Update(_), None) => unreachable!("a host to update was found"),
@@ -1393,7 +1393,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
     let next: Vec<String> = [
         updated.contains(&Host::Claude).then(|| "- Restart Claude Code: it applies the plugin update at its next start.".to_string()),
-        updated.contains(&Host::Codex).then(|| "- Start Codex, open /hooks and approve the MemBaton hooks again; Codex asks after each MemBaton update.".to_string()),
+        updated.contains(&Host::Codex).then(|| "- If Codex asks, open /hooks and approve the MemBaton hooks again.".to_string()),
         exe_updated.then(|| "- Start new sessions: running sessions keep the MCP relay of the MemBaton they started with until they end.".to_string()),
         codex_table(&c.codex_home).map(|t| format!("- {}", table_line(&t))),
     ]
