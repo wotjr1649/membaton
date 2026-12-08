@@ -15,7 +15,7 @@ use crate::core::Core;
 use crate::hook::HookRequest;
 use crate::policy::{self, CheckpointInput, Origin, Outcome, Trust, DAY, HOUR};
 use crate::redact::{self, Opts};
-use crate::scope::{self, GitState, Host, Session, UNKNOWN_BRANCH};
+use crate::scope::{self, GitState, Host, NO_GIT_BRANCH, Session, UNKNOWN_BRANCH};
 use crate::settings::{self, BACKENDS, SummarizerSettings, vendor};
 use crate::{db, hooklog, inject, proc, sanitize};
 use backend::{Backend, Failure, Reply, Request};
@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use transcript::Window;
+use transcript::{Part, Window};
 
 /// The scheduler checks this often, and after every hook.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -37,6 +37,9 @@ const MINUTE: i64 = 60_000;
 // shortcut: a bound against a run that never clears its session; raise if a backlog ever needs more.
 const RUNS_PER_CHECK: usize = 100;
 
+/// The rule skip's switch (0009 spec section 4): off in the first release, so the rule only measures. The functions that
+/// read it take it as a parameter; debug builds can change it per daemon (`State::set_rule_on`).
+const SKIP_RULE_ON: bool = false;
 /// Spec section 3 caps: uncommitted paths, commits, and commit paths in the input.
 const FACT_PATHS: usize = 50;
 const FACT_COMMITS: usize = 20;
@@ -219,6 +222,8 @@ pub struct State {
     measured: Mutex<HashMap<(&'static str, String), u64>>,
     #[cfg(debug_assertions)]
     test_backends: Mutex<HashMap<String, Arc<dyn Backend>>>,
+    #[cfg(debug_assertions)]
+    rule_on: std::sync::atomic::AtomicBool,
 }
 
 impl State {
@@ -231,7 +236,23 @@ impl State {
             measured: Mutex::default(),
             #[cfg(debug_assertions)]
             test_backends: Mutex::default(),
+            #[cfg(debug_assertions)]
+            rule_on: std::sync::atomic::AtomicBool::new(SKIP_RULE_ON),
         }
+    }
+
+    /// The rule skip's switch: `SKIP_RULE_ON` (debug builds: unless a test set it).
+    fn rule_on(&self) -> bool {
+        #[cfg(debug_assertions)]
+        return self.rule_on.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        SKIP_RULE_ON
+    }
+
+    /// Debug builds only: the rule skip's switch for this daemon.
+    #[cfg(debug_assertions)]
+    pub fn set_rule_on(&self, on: bool) {
+        self.rule_on.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn settings(&self) -> SummarizerSettings {
@@ -863,6 +884,83 @@ impl Facts {
     }
 }
 
+/// The rule skip's first failed condition (1 to 8, 0009 spec section 4), None when all hold. A git failure, a time-out
+/// or any other uncertainty fails the condition it touches; conditions are tried in order.
+fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &Facts, w: i64) -> rusqlite::Result<Option<u8>> {
+    let g = &core.scoper.git;
+    let dir = wt.map(Path::new);
+    let attached = p.stop_head.is_some() && ![UNKNOWN_BRANCH, NO_GIT_BRANCH].contains(&p.stop_branch.as_str()) && !p.stop_branch.starts_with("(detached@");
+    let stashed = || dir.and_then(|d| g.has_stash(d));
+    let ignored = || {
+        let rel = part.files.iter().map(|f| relative_to(wt?, f)).collect::<Option<Vec<_>>>()?;
+        g.any_ignored(dir?, &rel.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let own_live = || -> rusqlite::Result<bool> {
+        let conn = core.conn();
+        let now = policy::clock(&conn, w)?.now;
+        let live = policy::live(&conn, &p.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&p.stop_worktree])?;
+        Ok(live.iter().any(|r| r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str())))
+    };
+    Ok(Some(if part.files.is_empty() {
+        1
+    } else if part.items.iter().any(|i| i.starts_with("Tool failed:")) {
+        2
+    } else if !(attached && dir.is_some_and(|d| g.branch(d).branch == p.stop_branch && g.has_upstream(d))) {
+        3
+    } else if !(facts.uncommitted.as_ref().is_some_and(Vec::is_empty) && stashed() == Some(false)) {
+        4
+    } else if facts.unpushed != Some(0) {
+        5
+    } else if part.files.len() >= transcript::FILES_MAX || ignored() != Some(false) {
+        6
+    } else if own_live()? {
+        7
+    } else if !facts.commits.as_ref().is_some_and(|c| !c.is_empty()) {
+        8
+    } else {
+        return Ok(None);
+    }))
+}
+
+/// The verdict: skip only with the switch on and every condition holding.
+fn rule_skip(on: bool, failed: Option<u8>) -> bool {
+    on && failed.is_none()
+}
+
+/// `file` as a path inside the worktree (forward slashes, relative), None when it lies outside.
+fn relative_to(wt: &str, file: &str) -> Option<String> {
+    let f = file.replace('\\', "/");
+    let rel = if f.starts_with('/') || f.as_bytes().get(1) == Some(&b':') {
+        let prefix = format!("{}/", wt.trim_end_matches('/'));
+        f.to_lowercase().starts_with(&prefix.to_lowercase()).then(|| f.chars().skip(prefix.chars().count()).collect::<String>())?
+    } else {
+        f
+    };
+    let mut parts = Vec::new();
+    for s in rel.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// One `metrics` row of the shadow rule: point `skip_rule:yes` or `skip_rule:no:<n>`, no items.
+fn record_rule(core: &Core, p: &Pending, failed: Option<u8>, at: i64, t0: Instant) {
+    if !core.settings.metrics_enabled {
+        return;
+    }
+    let point = failed.map_or("skip_rule:yes".to_string(), |n| format!("skip_rule:no:{n}"));
+    let _ = core.conn().execute(
+        "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
+        params![at, p.host.as_str(), p.session_id, point, t0.elapsed().as_millis() as i64],
+    );
+}
+
 /// The path check after an answer (0009 spec section 3): a path-like token that exists nowhere is removed from the
 /// fields, its item stays.
 struct PathCheck {
@@ -1014,10 +1112,18 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w);
     }
     let (prev, own, prev_head) = previous(core, p, w)?;
+    let t0 = Instant::now();
     let wt = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
     let facts = git_facts(core, p, wt.as_deref().map(Path::new), prev_head.as_deref());
     let facts_text = facts.render();
     let input = format!("Previous checkpoint:\n{prev}\n\nSession transcript since then:\n{session}\n\nGit facts:\n{facts_text}");
+    // the rule skip's verdict, once per run, before the first call (0009 spec section 4)
+    let failed = rule_failed(core, p, wt.as_deref(), &part, &facts, w)?;
+    record_rule(core, p, failed, now(), t0);
+    if rule_skip(core.summarizer.rule_on(), failed) {
+        let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
+        return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]), w);
+    }
     // a failed git call skips the path check
     let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
         root: PathBuf::from(wt),

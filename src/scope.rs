@@ -217,6 +217,24 @@ impl Git {
         self.ok(wt, &["rev-list", "--count", sha, "--not", "--remotes"])?.trim().parse().ok()
     }
 
+    /// Whether the current branch has an upstream.
+    pub fn has_upstream(&self, wt: &Path) -> bool {
+        self.run(wt, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).is_some_and(|r| r.0)
+    }
+
+    /// Whether `refs/stash` exists; None when git did not run.
+    pub fn has_stash(&self, wt: &Path) -> Option<bool> {
+        self.run(wt, &["rev-parse", "-q", "--verify", "refs/stash"]).map(|r| r.0)
+    }
+
+    /// Whether any of the (worktree-relative) paths is git-ignored; None on failure. `-v -n` prints one line per path, so
+    /// an empty answer is an error (exit 128), and a line not starting with "::" has a matching ignore rule.
+    pub fn any_ignored(&self, wt: &Path, paths: &[&str]) -> Option<bool> {
+        let mut args = vec!["check-ignore", "-v", "-n", "--"];
+        args.extend(paths);
+        let (_, out) = self.run(wt, &args)?;
+        (!out.is_empty()).then(|| out.lines().any(|l| !l.starts_with("::")))
+    }
 }
 
 /// Scope identification with a per-path-string cache (section 4 items 1-4).

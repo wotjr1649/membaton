@@ -72,6 +72,14 @@ impl Lab {
         Lab::build(sum, g, new_repo)
     }
 
+    /// A folder with a marker file and no git (a marker scope).
+    fn marker(sum: Value) -> Lab {
+        Lab::build(sum, Git::new(real_git()), |repo| {
+            std::fs::create_dir_all(repo).unwrap();
+            std::fs::write(repo.join(scope::MARKER), "").unwrap();
+        })
+    }
+
     fn build(sum: Value, g: Git, setup: fn(&Path)) -> Lab {
         let dir = TempDir::new("sum");
         let repo = dir.path().join("repo");
@@ -1322,6 +1330,11 @@ fn a_run_supersedes_its_sessions_earlier_summaries_only_when_its_previous_input_
 
 // ---- 0009 B6: git facts in the input and the path check ----
 
+fn xpatch(paths: &[&str]) -> Value {
+    let changes: serde_json::Map<String, Value> = paths.iter().map(|p| (p.to_string(), json!({}))).collect();
+    json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "FileChange", "changes": changes}}})
+}
+
 /// A commit whose committer date is `secs`.
 fn commit_at(dir: &Path, name: &str, secs: i64) {
     std::fs::write(dir.join(name), name).unwrap();
@@ -1508,6 +1521,216 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
     let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("agent"), trust: Trust::Agent, git: &g, daemon_token: None };
     let (id, _) = written(policy::write_checkpoint(&mut lab.core.conn(), &o, &cp("see src/ghost.rs", &[]), &lab.core.settings, lab.t).unwrap());
     assert_eq!(policy::Checkpoint::from_row(&policy::row_any(&lab.core.conn(), &project, id).unwrap().unwrap()).goal, "see src/ghost.rs");
+}
+
+// ---- 0009 B7: the rule skip, in shadow mode ----
+
+/// A session that is clean by every condition: main pushed with an upstream, a commit made after the previous checkpoint
+/// and pushed, one modified file, nothing live for the session. Not yet stopped.
+struct Scn {
+    lab: Lab,
+    tp: PathBuf,
+}
+
+fn scn() -> Scn {
+    scn_with(json!({"backends": ["anthropic"]}))
+}
+
+fn scn_with(sum: Value) -> Scn {
+    let lab = Lab::new(sum);
+    add_remote(&lab);
+    let first = git(&lab.repo, &["rev-parse", "HEAD"]);
+    prior(&lab, "old", "earlier goal", &[], &first);
+    commit(&lab.repo, "work.rs");
+    git(&lab.repo, &["push", "-q"]);
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("add work.rs"), xpatch(&["work.rs"]), xa("done")]);
+    Scn { lab, tp }
+}
+
+impl Scn {
+    fn stop(&self) {
+        self.lab.pending(Host::Codex, "A", &self.tp, self.lab.t);
+    }
+
+    fn go(&self) {
+        self.lab.check(self.lab.t + 6 * MIN);
+    }
+
+    /// The `skip_rule:*` points of the metrics rows, with the row's host, session and items.
+    fn points(&self) -> Vec<(String, String, String, i64)> {
+        let c = self.lab.core.conn();
+        let mut st = c.prepare("SELECT point, host, session_id, items FROM metrics WHERE point LIKE 'skip_rule:%' ORDER BY rowid").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// Stop, run, and the one verdict.
+    fn verdict(&self) -> String {
+        self.stop();
+        self.go();
+        self.one()
+    }
+
+    fn one(&self) -> String {
+        let p = self.points();
+        assert_eq!(p.len(), 1, "one row per run: {p:?}");
+        assert_eq!((p[0].1.as_str(), p[0].2.as_str(), p[0].3), ("codex", "A", 0));
+        p.into_iter().next().unwrap().0
+    }
+
+    fn sha(&self) -> String {
+        git(&self.lab.repo, &["rev-parse", "HEAD"])
+    }
+}
+
+#[test]
+fn a_clean_pushed_committed_session_gives_yes_and_in_shadow_the_backend_is_still_called() {
+    let s = scn();
+    assert_eq!(s.verdict(), "skip_rule:yes");
+    assert_eq!(s.lab.fake.inputs().len(), 1);
+    assert_eq!(s.lab.outcomes(), ["written"]);
+    assert_eq!(s.lab.checkpoints().len(), 2);
+}
+
+#[test]
+fn each_of_the_first_three_conditions_failing_alone_gives_its_number() {
+    // 1: no modified file
+    let s = scn();
+    std::fs::write(&s.tp, "").unwrap();
+    append(&s.tp, &[xu("talk"), xa("done")]);
+    assert_eq!(s.verdict(), "skip_rule:no:1");
+    // 2: a failed tool result
+    let s = scn();
+    append(&s.tp, &[xcmd("cargo test", 1, "error: boom")]);
+    assert_eq!(s.verdict(), "skip_rule:no:2");
+    // 3: no upstream
+    let s = scn();
+    git(&s.lab.repo, &["branch", "-q", "--unset-upstream"]);
+    assert_eq!(s.verdict(), "skip_rule:no:3");
+    // 3: a detached HEAD at the Stop
+    let s = scn();
+    git(&s.lab.repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(s.verdict(), "skip_rule:no:3");
+    // 3: a NULL stop_head
+    let s = scn();
+    s.stop();
+    s.lab.sql("UPDATE session SET stop_head=NULL");
+    s.go();
+    assert_eq!(s.one(), "skip_rule:no:3");
+    // 3: a branch switched after the Stop
+    let s = scn();
+    s.stop();
+    git(&s.lab.repo, &["checkout", "-q", "-b", "other"]);
+    s.go();
+    assert_eq!(s.one(), "skip_rule:no:3");
+    // 3: a git time-out
+    let mut s = scn();
+    s.stop();
+    s.lab.reopen_with(Git { path: real_git(), timeout: Duration::ZERO });
+    s.go();
+    assert_eq!(s.one(), "skip_rule:no:3");
+    // 3: a marker scope
+    let lab = Lab::marker(json!({"backends": ["anthropic"]}));
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("add work.rs"), xpatch(&["work.rs"]), xa("done")]);
+    let s = Scn { lab, tp };
+    assert_eq!(s.verdict(), "skip_rule:no:3");
+}
+
+#[test]
+fn each_of_conditions_4_and_5_failing_alone_gives_its_number() {
+    // 4: a modified tracked file, an untracked file, a stash
+    let s = scn();
+    std::fs::write(s.lab.repo.join("first"), "changed").unwrap();
+    assert_eq!(s.verdict(), "skip_rule:no:4");
+    let s = scn();
+    std::fs::write(s.lab.repo.join("new.txt"), "x").unwrap();
+    assert_eq!(s.verdict(), "skip_rule:no:4");
+    let s = scn();
+    std::fs::write(s.lab.repo.join("first"), "changed").unwrap();
+    git(&s.lab.repo, &["stash", "-q"]);
+    assert_eq!(git(&s.lab.repo, &["status", "--porcelain"]), "", "a clean tree with a stash");
+    assert_eq!(s.verdict(), "skip_rule:no:4");
+    // 5: one commit ahead of every remote at the Stop
+    let s = scn();
+    commit(&s.lab.repo, "local.rs");
+    assert_eq!(s.verdict(), "skip_rule:no:5");
+    // work pushed after the Stop counts as pushed
+    let s = scn();
+    s.stop();
+    git(&s.lab.repo, &["checkout", "-q", "main"]);
+    s.go();
+    assert_eq!(s.one(), "skip_rule:yes");
+}
+
+#[test]
+fn each_of_conditions_6_to_8_failing_alone_gives_its_number() {
+    // 6: a git-ignored modified file
+    let s = scn();
+    std::fs::write(s.lab.repo.join(".gitignore"), "ignored.log\n").unwrap();
+    git(&s.lab.repo, &["add", ".gitignore"]);
+    git(&s.lab.repo, &["commit", "-q", "-m", "ignore"]);
+    git(&s.lab.repo, &["push", "-q"]);
+    std::fs::write(s.lab.repo.join("ignored.log"), "x").unwrap();
+    std::fs::write(&s.tp, "").unwrap();
+    append(&s.tp, &[xu("log"), xpatch(&["ignored.log"]), xa("done")]);
+    assert_eq!(s.verdict(), "skip_rule:no:6");
+    // 6: a modified file outside the worktree
+    let s = scn();
+    std::fs::write(&s.tp, "").unwrap();
+    let outside = s.lab.dir.path().join("elsewhere.txt").to_string_lossy().replace('\\', "/");
+    append(&s.tp, &[xu("outside"), xpatch(&[&outside]), xa("done")]);
+    assert_eq!(s.verdict(), "skip_rule:no:6");
+    // 6: a modified list at its cap
+    let s = scn();
+    std::fs::write(&s.tp, "").unwrap();
+    let names: Vec<String> = (0..50).map(|i| format!("f{i:02}.rs")).collect();
+    append(&s.tp, &[xu("many"), xpatch(&names.iter().map(String::as_str).collect::<Vec<_>>()), xa("done")]);
+    assert_eq!(s.verdict(), "skip_rule:no:6");
+    // 7: a live checkpoint of this session
+    let s = scn();
+    prior(&s.lab, "A", "own goal", &[], &git(&s.lab.repo, &["rev-parse", "HEAD~1"]));
+    assert_eq!(s.verdict(), "skip_rule:no:7");
+    // 8: no commit since the previous checkpoint
+    let s = scn();
+    prior(&s.lab, "old2", "later goal", &[], &s.sha());
+    assert_eq!(s.verdict(), "skip_rule:no:8");
+}
+
+#[test]
+fn with_the_switch_on_a_skip_writes_skipped_clean_and_nothing_else() {
+    let s = scn_with(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
+    s.lab.core.summarizer.set_rule_on(true);
+    assert_eq!(s.verdict(), "skip_rule:yes");
+    let l = &s.lab;
+    assert!(l.fake.inputs().is_empty(), "no backend call");
+    assert_eq!(l.checkpoints().len(), 1, "no checkpoint");
+    assert_eq!(l.log(), [("A".to_string(), "skipped_clean".to_string(), None)]);
+    assert_eq!(rows(l), [row("claude", "haiku", "skipped_clean", false)], "the backend the run would have called first");
+    let ses = l.ses(Host::Codex, "A");
+    assert_eq!((ses.offset, ses.pending, ses.fails, ses.retry, ses.handoff), (Some(len(&s.tp)), None, 0, None, 0));
+    assert!(!summarizer::cap_reached(&l.core.conn(), &l.core.summarizer.settings(), l.t + 6 * MIN).unwrap(), "no cap effect");
+    assert_eq!(l.meta("summary_vendor_open"), None, "no vendor episode");
+    // no new content: nothing more happens
+    s.go();
+    assert_eq!((l.fake.inputs().len(), l.log().len()), (0, 1));
+    // a failing condition with the switch on still calls the backend
+    let s = scn();
+    s.lab.core.summarizer.set_rule_on(true);
+    std::fs::write(s.lab.repo.join("new.txt"), "x").unwrap();
+    assert_eq!(s.verdict(), "skip_rule:no:4");
+    assert_eq!((s.lab.fake.inputs().len(), s.lab.outcomes()), (1, vec!["written".to_string()]));
+}
+
+#[test]
+fn with_metrics_off_no_rule_row_is_written() {
+    let mut s = scn();
+    std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    s.lab.reopen();
+    s.stop();
+    s.go();
+    assert_eq!(s.points(), []);
+    assert_eq!(s.lab.fake.inputs().len(), 1, "the run still happened");
 }
 
 // ---- .env and settings (bullet 8) ----

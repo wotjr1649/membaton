@@ -16,7 +16,7 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 const TEXT_MAX: usize = 2000;
 const TOOL_MAX: usize = 200;
 const FAILED_MAX: usize = 300;
-const FILES_MAX: usize = 50;
+pub const FILES_MAX: usize = 50;
 const INTERRUPTED: &str = "[Request interrupted by user";
 
 /// End of the file's last complete line (just after its last LF); 0 when it has none.
