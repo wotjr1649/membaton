@@ -6,7 +6,10 @@ mod common;
 
 use common::TempDir;
 use membaton::daemon::{self, LockState};
-use membaton::{auth, client, port};
+use membaton::core::{self as mcore, Core};
+use membaton::policy::{self, PruneOutcome, Trust};
+use membaton::settings::Settings;
+use membaton::{auth, client, port, upgrade};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -310,4 +313,204 @@ fn daemon_status_and_stop() {
     assert!(d.wait_exit(), "the daemon ended");
     assert_eq!(cli(&h, &["daemon", "status"]).1, "not running");
     assert_eq!(cli(&h, &["daemon", "stop"]).1, "not running");
+}
+
+// ---- 0005 L2: the admin memory routes and the tick ----
+
+/// A folder with a `.membaton` marker file: a non-Git MemBaton project.
+fn project() -> TempDir {
+    let d = TempDir::new("proj");
+    std::fs::write(d.path().join(".membaton"), "").unwrap();
+    d
+}
+
+fn admin(h: &Home, op: &str, auth: &str, body: &Value) -> (u16, Value) {
+    let a = bearer(auth);
+    let r = req(h.port, "POST", &format!("/admin/memory/{op}"), &[("Authorization", &a), ("Content-Type", "application/json")], &body.to_string());
+    (r.status, r.json())
+}
+
+fn ok(h: &Home, op: &str, body: Value) -> Value {
+    let (s, v) = admin(h, op, TOKEN, &body);
+    assert_eq!(s, 200, "{op}: {v}");
+    v
+}
+
+fn count(h: &Home, sql: &str) -> i64 {
+    rusqlite::Connection::open(h.dir.path().join("membaton.db")).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn admin_memory_routes() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let p = project();
+    let cwd = p.path().to_string_lossy().to_string();
+    let body = json!({"cwd": cwd});
+    assert_eq!(req(h.port, "POST", "/admin/memory/list", &[("Content-Type", "application/json")], &body.to_string()).status, 401, "no token");
+    assert_eq!(admin(&h, "list", &TOKEN.replace('a', "b"), &body).0, 401, "wrong token");
+    assert_eq!(admin(&h, "list", &cred(), &body).0, 401, "a derived MCP credential is refused");
+    let (s, v) = admin(&h, "nope", TOKEN, &body);
+    assert!(s == 400 && v["error"].as_str().unwrap().contains("unknown"), "{s} {v}");
+    let none = TempDir::new("noscope");
+    let (s, v) = admin(&h, "list", TOKEN, &json!({"cwd": none.path()}));
+    assert_eq!((s, v["error"].as_str()), (400, Some(mcore::NO_PROJECT)));
+    // each route with the token
+    let a = ok(&h, "decision-add", json!({"cwd": cwd, "topic": "Auth Rule", "title": "use tokens", "body": "b"}));
+    assert_eq!((a["topic"].as_str(), a["revision"].as_i64()), (Some("auth-rule"), Some(1)));
+    assert_eq!(count(&h, "SELECT count(*) FROM scope"), 2, "the scope rows are recorded without a session");
+    assert_eq!(count(&h, "SELECT count(*) FROM memory WHERE trust='user' AND host='cli' AND session_id IS NULL"), 1);
+    let id = a["id"].as_i64().unwrap();
+    assert_eq!(ok(&h, "list", json!({"cwd": cwd}))["rows"][0]["id"], id);
+    let f = ok(&h, "forget", json!({"cwd": cwd, "id": id}));
+    assert!(f["root_id"] == id && f["restore_until"].is_i64(), "{f}");
+    assert_eq!(ok(&h, "list", json!({"cwd": cwd}))["rows"], json!([]));
+    let all = ok(&h, "list", json!({"cwd": cwd, "all": true}));
+    assert!(all["rows"][0]["forget_root_id"] == id && all["rows"][0]["restorable_until"].is_i64(), "{all}");
+    assert_eq!(ok(&h, "restore", json!({"cwd": cwd, "root_id": id}))["restored"], json!([id]));
+    let plan = ok(&h, "purge-plan", json!({"cwd": cwd, "topic": "auth rule"}));
+    assert!(plan["rows"][0]["id"] == id && plan["tombstone_until"].is_i64(), "{plan}");
+    assert_eq!(count(&h, "SELECT count(*) FROM memory"), 1, "the plan deletes nothing");
+    let (s, v) = admin(&h, "purge", TOKEN, &json!({"cwd": cwd, "topic": "auth rule", "planned": [id, id + 1]}));
+    assert_eq!((s, v["error"].as_str()), (400, Some(mcore::CHANGED)));
+    assert_eq!(ok(&h, "purge", json!({"cwd": cwd, "topic": "auth rule", "planned": [id]}))["deleted"], json!([id]));
+    assert_eq!(count(&h, "SELECT count(*) FROM memory"), 0);
+    assert_eq!(ok(&h, "prune", json!({}))["complete"], true);
+    let plan = ok(&h, "retention-plan", json!({}));
+    assert_eq!(ok(&h, "retention-apply", json!({"plan": plan})), plan);
+}
+
+#[test]
+fn admin_decision_add_redacts_and_rejects() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let p = project();
+    let cwd = p.path().to_string_lossy().to_string();
+    let a = ok(&h, "decision-add", json!({"cwd": cwd, "topic": "db", "title": "credentials", "body": "password: Zq8vN3kLp0Xw7Ty"}));
+    let body: String = rusqlite::Connection::open(h.dir.path().join("membaton.db"))
+        .unwrap()
+        .query_row("SELECT body FROM memory WHERE id=?1", [a["id"].as_i64().unwrap()], |r| r.get(0))
+        .unwrap();
+    assert!(body.contains("[REDACTED]") && !body.contains("Zq8vN3kLp0Xw7Ty"), "{body}");
+    let (s, v) = admin(&h, "decision-add", TOKEN, &json!({"cwd": cwd, "topic": "-bad!", "title": "t", "body": "b"}));
+    assert_eq!((s, v["error"].as_str()), (400, Some("invalid topic_key")));
+    for (title, body) in [("x".repeat(81), "b".to_string()), ("t".to_string(), "b".repeat(2001))] {
+        let (s, v) = admin(&h, "decision-add", TOKEN, &json!({"cwd": cwd, "topic": "ok", "title": title, "body": body}));
+        assert!(s == 400 && v["error"].as_str().unwrap().starts_with("too long"), "{v}");
+    }
+}
+
+#[test]
+fn retention_apply_is_refused_when_the_files_retention_differs() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {"decision": "30d"}}).to_string()).unwrap();
+    let want = "settings.json changed since the daemon started; run `membaton daemon stop`, then try again";
+    for (op, body) in [("retention-plan", json!({})), ("retention-apply", json!({"plan": policy::RetentionPlan::default()}))] {
+        let (s, v) = admin(&h, op, TOKEN, &body);
+        assert_eq!((s, v["error"].as_str()), (400, Some(want)), "{op}");
+    }
+}
+
+fn core_in(h: &Home) -> Core {
+    Core::open(h.dir.path(), TOKEN.into(), Settings::default(), membaton::scope::Git::new("git"), h.dir.path().join("user")).unwrap()
+}
+
+fn mhome(h: &Home) -> daemon::Home {
+    daemon::Home { dir: h.dir.path().to_path_buf(), test: true }
+}
+
+fn log_text(h: &Home) -> String {
+    std::fs::read_to_string(h.dir.path().join("logs").join("hook.log")).unwrap_or_default()
+}
+
+fn old_checkpoint(core: &Core, at: i64, to: i64) {
+    use common::{cp, gs, origin, walk, written};
+    let mut c = core.conn();
+    walk(&c, at);
+    written(policy::write_checkpoint(&mut c, &origin(Trust::Agent, "s1", &gs("main", Some('a'))), &cp("old", &[]), &Settings::default(), at).unwrap());
+    walk(&c, to);
+}
+
+#[test]
+fn tick_prunes_and_logs_each_condition_once() {
+    use common::{D, H, T0, walk};
+    let h = home(true);
+    let core = core_in(&h);
+    let mh = mhome(&h);
+    policy::clock(&core.conn(), T0).unwrap();
+    old_checkpoint(&core, T0, T0 + 38 * D);
+    let t = core.tick(&mh, T0 + 38 * D);
+    assert!(matches!(t.prune, Some(PruneOutcome::Done { deleted: 1, complete: true })) && t.swept, "{t:?}");
+    assert!(matches!(core.tick(&mh, T0 + 38 * D).prune, Some(PruneOutcome::Done { deleted: 0, .. })), "a second tick deletes nothing");
+    assert_eq!(log_text(&h).matches("prune: deleted 1 rows").count(), 1);
+    // a broken file, then a changed retention.*, stop it
+    let sp = h.dir.path().join("settings.json");
+    let good = std::fs::read_to_string(&sp).unwrap();
+    for bad in ["{".to_string(), json!({"daemon": {"port": h.port}, "retention": {"grace": "1d"}}).to_string()] {
+        std::fs::write(&sp, &bad).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(core.tick(&mh, T0 + 38 * D).prune, Some(PruneOutcome::Stopped { .. })));
+        }
+        std::fs::write(&sp, &good).unwrap();
+        assert!(matches!(core.tick(&mh, T0 + 38 * D).prune, Some(PruneOutcome::Done { .. })));
+    }
+    let log = log_text(&h);
+    assert_eq!(log.matches("tick prune: stopped: settings error").count(), 1, "{log}");
+    assert_eq!(log.matches("tick prune: ended: stopped: settings error").count(), 1, "{log}");
+    assert_eq!(log.matches("tick prune: stopped: settings.json changed since the daemon started").count(), 1, "{log}");
+    // a clock more than a day off skips prune without recording a jump
+    let off = T0 + 40 * D;
+    for _ in 0..2 {
+        assert!(core.tick(&mh, off).prune.is_none());
+    }
+    assert!(membaton::db::meta_get(&core.conn(), "jump_since_ms").unwrap().is_none());
+    assert_eq!(log_text(&h).matches("prune: skipped: the clock is more than a day").count(), 1);
+    // an accepted jump: two identical held ticks log one line, and its end one more
+    policy::accept_jump(&core.conn(), off).unwrap();
+    for w in [off + H, off + 2 * H] {
+        assert!(matches!(core.tick(&mh, w).prune, Some(PruneOutcome::Held { .. })));
+    }
+    walk(&core.conn(), off + D + H);
+    core.tick(&mh, off + D + H);
+    let log = log_text(&h);
+    assert_eq!(log.matches("tick prune: held until").count(), 1, "{log}");
+    assert_eq!(log.matches("tick prune: ended: held until").count(), 1, "{log}");
+    // a cleanup blocked by a reader in another program
+    old_checkpoint(&core, off + D + H, off + 40 * D);
+    let reader = rusqlite::Connection::open(h.dir.path().join("membaton.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
+    assert!(matches!(core.tick(&mh, off + 40 * D).prune, Some(PruneOutcome::Done { deleted: 1, complete: false })));
+    drop(reader);
+    assert_eq!(log_text(&h).matches("prune: file cleanup incomplete").count(), 1);
+    // a database error
+    core.conn().execute_batch("DROP TABLE summary_log").unwrap();
+    assert!(core.tick(&mh, off + 40 * D).prune.is_none());
+    assert_eq!(log_text(&h).matches("prune: failed: database error").count(), 1);
+}
+
+#[test]
+fn tick_stops_after_a_start_load_with_errors() {
+    let h = home(true);
+    let mut core = core_in(&h);
+    core.start_errors = vec!["retention.grace: expected a duration".into()];
+    assert!(matches!(core.tick(&mhome(&h), common::T0).prune, Some(PruneOutcome::Stopped { .. })));
+    assert!(log_text(&h).contains("prune: stopped: settings error; fix it, then run `membaton daemon stop`"));
+}
+
+#[test]
+fn tick_sweeps_only_while_upgrade_lock_is_free() {
+    let h = home(true);
+    let core = core_in(&h);
+    let mh = mhome(&h);
+    let inst = upgrade::install_dir(&mh).unwrap();
+    std::fs::create_dir_all(&inst).unwrap();
+    std::fs::write(inst.join(upgrade::EXE), "").unwrap();
+    let old = inst.join("membaton.old-1.exe");
+    std::fs::write(&old, "").unwrap();
+    let held = daemon::hold(&upgrade::lock_path(&mh)).unwrap().unwrap();
+    assert!(!core.tick(&mh, common::T0).swept && old.exists(), "held: no sweep");
+    drop(held);
+    assert!(core.tick(&mh, common::T0).swept && !old.exists(), "free: swept");
 }

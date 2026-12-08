@@ -65,7 +65,7 @@ pub fn prompt_output(notice: Option<&str>, text: &str) -> String {
     json!({"systemMessage": n, "hookSpecificOutput": h}).to_string()
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {

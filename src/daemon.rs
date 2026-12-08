@@ -7,7 +7,7 @@ use crate::mcp::Mcp;
 use crate::scope::Host;
 use crate::{auth, git, port, settings, summarizer};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
@@ -241,7 +241,8 @@ fn bind_with_retry(port: u16, retry: Duration) -> io::Result<std::net::TcpListen
 /// logged to `hook.log` and ends the process with `EXIT_BIND_REFUSED`.
 pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
-    let settings = settings::load_from_env(&home.dir).settings;
+    let loaded = settings::load_from_env(&home.dir);
+    let settings = loaded.settings.clone();
     let port = effective_port(home, &settings)?;
     // a reader (read_lock, is_held) holds the lock byte for a moment: retry for 200 ms before giving up
     let until = std::time::Instant::now() + Duration::from_millis(200);
@@ -258,7 +259,8 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     }
     // reading: with neither the registry nor git.path, the daemon still starts and Git scopes are unavailable.
     let git = git::daemon_git(settings.git_path.as_deref());
-    let core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?)?;
+    let mut core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?)?;
+    core.start_errors = loaded.errors;
     let listener = match bind_with_retry(port, bind_retry) {
         Ok(l) => l,
         Err(e) if matches!(e.raw_os_error(), Some(10013 | 10048)) => {
@@ -273,7 +275,7 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     let core = Arc::new(core);
     summarizer::spawn(core.clone());
-    let served = rt.block_on(serve(listener, token, port, core));
+    let served = rt.block_on(serve(listener, token, port, core, home.clone()));
     drop(lock);
     served
 }
@@ -285,8 +287,17 @@ struct App {
     core: Arc<Core>,
 }
 
-async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: Arc<Core>) -> Result<(), String> {
+async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: Arc<Core>, home: Home) -> Result<(), String> {
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+    // the tick: once right after the listener serves, then hourly (0005 spec section 3)
+    let tick_core = core.clone();
+    tokio::spawn(async move {
+        loop {
+            let (c, h) = (tick_core.clone(), home.clone());
+            let _ = tokio::task::spawn_blocking(move || c.tick(&h, crate::policy::wall_ms())).await;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -303,6 +314,7 @@ async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: 
         .route("/hook/stop", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "stop", b)))
         .route("/hook/ack", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "ack", b)))
         .route("/admin/summarizer/test", post(summarizer_test))
+        .route("/admin/memory/{op}", post(admin_memory))
         .layer(DefaultBodyLimit::max(hook::MAX_BODY))
         .route_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -407,6 +419,21 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
 async fn summarizer_test(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let core = app.core.clone();
     match tokio::task::spawn_blocking(move || summarizer::setup::admin_test(&core, &body)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// `/admin/memory/<op>` (0005 spec section 2), master token only like every `/admin` path; 400 for an unknown op,
+/// a malformed body or a refusal, with the cause in `error`.
+async fn admin_memory(State(app): State<Arc<App>>, UrlPath(op): UrlPath<String>, body: Bytes) -> Response {
+    let v: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(e),
+    };
+    let core = app.core.clone();
+    match tokio::task::spawn_blocking(move || core.admin_memory(&op, &v, crate::policy::wall_ms())).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => bad_request(e),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),

@@ -7,10 +7,13 @@
 use crate::delivery::{self, Record};
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
+use crate::daemon::{self, Home};
+use crate::policy::{DecisionInput, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
-use crate::settings::Settings;
-use crate::{db, policy, proc, summarizer};
+use crate::settings::{self, Loaded, Settings};
+use crate::{db, hooklog, policy, proc, summarizer, upgrade};
 use rusqlite::Connection;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,6 +33,10 @@ pub struct Core {
     /// Per worktree path; see `git_state`.
     git_states: Mutex<HashMap<String, GitSlot>>,
     pub summarizer: summarizer::State,
+    /// The errors of the daemon's start load of settings.json (`daemon::run` sets them): prune stops while any is there.
+    pub start_errors: Vec<String>,
+    /// The hold or stop the tick logged last, so each is logged once when it begins and once when it ends.
+    tick_state: Mutex<Option<String>>,
 }
 
 impl Core {
@@ -38,7 +45,7 @@ impl Core {
         let mut conn = db::open(&dir.join("membaton.db")).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, start_errors: Vec::new(), tick_state: Mutex::default() })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -171,6 +178,221 @@ impl Core {
                 "session_not_registered: this Codex session is not registered; the Codex hooks must be approved in /hooks so that the SessionStart hook registers it".into(),
             ),
             Err(BindError::Db(e)) => Err(format!("database error: {e}")),
+        }
+    }
+}
+
+pub const NO_PROJECT: &str = "no MemBaton project here (no Git repository or .membaton marker)";
+pub const NOT_FOUND: &str = "not found: no such id or topic in this project";
+pub const CHANGED: &str = "the rows changed since the plan; run the command again";
+
+/// What one tick did.
+#[derive(Debug)]
+pub struct Tick {
+    /// None: skipped because the wall clock is more than a day from the high-water mark, or a database error.
+    pub prune: Option<PruneOutcome>,
+    /// The sweep ran (`upgrade.lock` was free).
+    pub swept: bool,
+}
+
+impl Core {
+    /// Prune's settings condition (0005 spec section 3): None when the start load had no error and the file, reloaded
+    /// only to check it, loads without error and with the same `retention.*`; else why prune stops.
+    // reading: the stop names no error text; doctor's settings lines show them.
+    pub fn settings_stop(&self) -> Option<String> {
+        if !self.start_errors.is_empty() {
+            return Some("settings error; fix it, then run `membaton daemon stop`".into());
+        }
+        let file = settings::load_from_env(&self.summarizer.home);
+        if !file.errors.is_empty() {
+            return Some("settings error".into());
+        }
+        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace);
+        (r(&file.settings) != r(&self.settings)).then(|| "settings.json changed since the daemon started; run `membaton daemon stop`".into())
+    }
+
+    /// The tick (0005 spec section 3): prune without accepting a jump, then the sweep under `upgrade.lock`. The
+    /// daemon calls it right after it starts serving and then every hour.
+    pub fn tick(&self, home: &Home, w: i64) -> Tick {
+        let log = |cause: &str| hooklog::append(&home.dir, "daemon", "tick", cause);
+        let prune = match self.tick_prune(w) {
+            Ok((o, cond)) => {
+                let mut last = self.tick_state.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != cond {
+                    match (&cond, last.as_deref()) {
+                        (Some(c), _) => log(&format!("prune: {c}")),
+                        (None, Some(p)) => log(&format!("prune: ended: {p}")),
+                        (None, None) => {}
+                    }
+                    *last = cond;
+                }
+                if let Some(PruneOutcome::Done { deleted, complete }) = &o {
+                    if *deleted > 0 {
+                        log(&format!("prune: deleted {deleted} rows"));
+                    }
+                    if !complete {
+                        log("prune: file cleanup incomplete: another program has the database open");
+                    }
+                }
+                o
+            }
+            Err(e) => {
+                log(&format!("prune: failed: database error: {e}"));
+                None
+            }
+        };
+        let swept = match daemon::hold(&upgrade::lock_path(home)) {
+            Ok(Some(_held)) => {
+                upgrade::sweep(home);
+                true
+            }
+            _ => false,
+        };
+        Tick { prune, swept }
+    }
+
+    /// The tick's prune and the hold or stop it is in, if any.
+    fn tick_prune(&self, w: i64) -> rusqlite::Result<(Option<PruneOutcome>, Option<String>)> {
+        if let Some(stop) = self.settings_stop() {
+            return Ok((Some(PruneOutcome::Stopped { complete: true }), Some(format!("stopped: {stop}"))));
+        }
+        let mut conn = self.conn();
+        let hw = db::meta_get(&conn, "high_water_ms")?.and_then(|v| v.parse::<i64>().ok());
+        if hw.is_some_and(|h| (w - h).abs() > policy::DAY) {
+            // the clock rule is not called, so no jump is recorded and acceptance still needs an hour of use
+            return Ok((None, Some("skipped: the clock is more than a day from the high-water mark".into())));
+        }
+        let loaded = Loaded { settings: self.settings.clone(), errors: vec![], warnings: vec![] };
+        let o = policy::prune(&mut conn, &loaded, w, false)?;
+        let cond = match &o {
+            PruneOutcome::Held { until: Some(u), .. } => Some(format!("held until {} UTC after a clock jump", summarizer::utc(*u))),
+            PruneOutcome::Held { .. } => Some("held: a clock jump is pending".into()),
+            _ => None,
+        };
+        Ok((Some(o), cond))
+    }
+
+    /// `/admin/memory/<op>` (0005 spec section 2): the memory CLI's operations, with `trust='user'`, host `cli` and
+    /// no session. `cwd` in the body is the CLI's folder, whose scope is identified and recorded as registration does.
+    pub fn admin_memory(&self, op: &str, b: &Value, w: i64) -> Result<Value, String> {
+        let db = |e: rusqlite::Error| format!("database error: {e}");
+        let s = &self.settings;
+        match op {
+            "prune" => {
+                let stop = self.settings_stop();
+                let loaded = Loaded { settings: s.clone(), errors: stop.iter().cloned().collect(), warnings: vec![] };
+                let o = policy::prune(&mut self.conn(), &loaded, w, true).map_err(db)?;
+                return Ok(match o {
+                    PruneOutcome::Stopped { complete } => json!({"stopped": stop, "complete": complete}),
+                    PruneOutcome::Held { until, accepted, complete, .. } => json!({"held_until": until, "accepted_ms": accepted, "complete": complete}),
+                    PruneOutcome::Done { deleted, complete } => json!({"deleted": deleted, "complete": complete}),
+                });
+            }
+            "retention-plan" | "retention-apply" => {
+                if let Some(stop) = self.settings_stop() {
+                    return Err(if stop.ends_with('`') { format!("{stop}, then try again") } else { stop });
+                }
+                let expected: Option<RetentionPlan> = match op {
+                    "retention-apply" => Some(serde_json::from_value(b["plan"].clone()).map_err(|e| format!("bad plan: {e}"))?),
+                    _ => None,
+                };
+                let o = policy::retention_apply(&mut self.conn(), s, w, expected.as_ref()).map_err(db)?;
+                return match o {
+                    RetentionOutcome::ClockJump { until } => {
+                        Err(format!("the clock jumped; run `membaton prune` and try again after {} UTC", summarizer::utc(until)))
+                    }
+                    RetentionOutcome::Changed => Err(CHANGED.into()),
+                    RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
+                };
+            }
+            "decision-add" | "list" | "forget" | "restore" | "purge-plan" | "purge" => {}
+            _ => return Err(format!("unknown memory operation {op}")),
+        }
+        let sc = self.scoper.identify(b["cwd"].as_str().unwrap_or("")).ok_or(NO_PROJECT)?;
+        scope::record_scope(&mut self.conn(), &sc, w).map_err(db)?;
+        let p = sc.project_id.as_str();
+        let target = || match (b["id"].as_i64(), b["topic"].as_str()) {
+            (Some(id), None) => Ok(Target::Id(id)),
+            (None, Some(t)) => Ok(Target::Topic(t)),
+            _ => Err("give an id or a topic".to_string()),
+        };
+        let title = |r: &Row| if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
+        let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
+        match op {
+            "decision-add" => {
+                // the identified scope's worktree path, read without the connection held
+                let git = self.scoper.state(&sc.worktree_path);
+                let o = Origin { project_id: p, worktree_id: &sc.worktree_id, host: "cli", session_id: None, trust: Trust::User, git: &git, daemon_token: Some(&self.token) };
+                let str = |k: &str| b[k].as_str().unwrap_or("");
+                let d = DecisionInput { topic_key: str("topic"), title: str("title"), body: str("body"), evidence: None, expected_revision: None, event_id: None };
+                let mut conn = self.conn();
+                match policy::write_decision(&mut conn, &o, &d, s, w).map_err(db)? {
+                    Outcome::Written { id, revision, .. } => {
+                        let topic = policy::row_any(&conn, p, id).map_err(db)?.and_then(|r| r.topic_key);
+                        Ok(json!({"id": id, "topic": topic, "revision": revision}))
+                    }
+                    Outcome::TooLong(ex) => Err(format!("too long: {}", ex.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))),
+                    Outcome::Rejected(m) => Err(m),
+                    other => Err(format!("not written: {other:?}")),
+                }
+            }
+            "list" => {
+                let (now, rows) = policy::list(&self.conn(), p, b["all"].as_bool().unwrap_or(false), w).map_err(db)?;
+                let rows: Vec<Value> = rows
+                    .iter()
+                    .map(|r| {
+                        let mut v = item(r);
+                        v["trust"] = json!(r.trust);
+                        v["revision"] = json!(r.revision);
+                        v["expires_ms"] = json!(r.expires_ms);
+                        if r.state == "forgotten" {
+                            v["forget_root_id"] = json!(r.forget_root_id);
+                            v["restorable_until"] = json!(policy::restorable_until(r, s).filter(|&u| u > now));
+                        }
+                        v
+                    })
+                    .collect();
+                Ok(json!({"rows": rows}))
+            }
+            "forget" => {
+                let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, s, w).map_err(db)?;
+                match o {
+                    ForgetOutcome::Done { root_id, forgotten, cascade } => {
+                        let since: Option<i64> = self
+                            .conn()
+                            .query_row("SELECT min(state_changed_ms) FROM memory WHERE forget_root_id=?1 AND state='forgotten'", [root_id], |r| r.get(0))
+                            .map_err(db)?;
+                        let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
+                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "restore_until": since.map(|x| x + policy::ms(s.retention_grace))}))
+                    }
+                    ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
+                    ForgetOutcome::NotAllowed(m) => Err(m),
+                }
+            }
+            "restore" => {
+                let root = b["root_id"].as_i64().ok_or("give the forget root id")?;
+                let o = policy::restore(&mut self.conn(), p, root, s, w).map_err(db)?;
+                match o {
+                    RestoreOutcome::Restored(ids) => Ok(json!({"restored": ids})),
+                    RestoreOutcome::NotFound => Err(format!("not found: no forgotten rows with root {root} in this project")),
+                    RestoreOutcome::GraceOver => Err("the grace period is over; not restored".into()),
+                    RestoreOutcome::ActiveExists(m) => Err(m),
+                }
+            }
+            "purge-plan" => {
+                let o = policy::purge_plan(&mut self.conn(), p, target()?, s, w).map_err(db)?;
+                let plan = o.ok_or(NOT_FOUND)?;
+                Ok(json!({"rows": plan.rows.iter().map(item).collect::<Vec<_>>(), "tombstone_until": plan.tombstone_until}))
+            }
+            _ => {
+                let planned: Vec<i64> = serde_json::from_value(b["planned"].clone()).map_err(|_| "give the planned ids")?;
+                let o = policy::purge_planned(&mut self.conn(), p, target()?, &planned, s, w).map_err(db)?;
+                match o {
+                    PurgeOutcome::NotFound => Err(NOT_FOUND.into()),
+                    PurgeOutcome::Changed => Err(CHANGED.into()),
+                    PurgeOutcome::Done(x) => Ok(json!({"deleted": x.deleted, "complete": x.complete})),
+                }
+            }
         }
     }
 }
