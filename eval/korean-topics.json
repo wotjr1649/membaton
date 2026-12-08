@@ -1,0 +1,422 @@
+[
+ {
+  "id": "T001",
+  "topic": "Merge host checks into spikes/host-check (M0b, M0c)"
+ },
+ {
+  "id": "T002",
+  "topic": "Implement the M1 core library (schema, scope, lifetime, settings, redaction, search, injection)"
+ },
+ {
+  "id": "T003",
+  "topic": "Build M2a: daemon transport, authentication, single instance and port functions"
+ },
+ {
+  "id": "T004",
+  "topic": "Build M2b: hook routes, session binding, MCP tools and the M1 leftovers"
+ },
+ {
+  "id": "T005",
+  "topic": "Build M2c: header helper, Codex helper copy, hook CLI and ensure"
+ },
+ {
+  "id": "T006",
+  "topic": "Build M3: concurrency and failure tests, git read outside the connection mutex"
+ },
+ {
+  "id": "T007",
+  "topic": "M3s-a: drop merge-base check and Stop nudge, migrate schema to 2"
+ },
+ {
+  "id": "T008",
+  "topic": "plan: define M3s slices (M3s-a built, M3s-b core, M3s-c backends)"
+ },
+ {
+  "id": "T009",
+  "topic": "evidence: S1a linked-home run"
+ },
+ {
+  "id": "T010",
+  "topic": "M3s-b: summarizer core against a fake backend"
+ },
+ {
+  "id": "T011",
+  "topic": "plan: split M3s-c into c1-c3, doctor summarizer lines to M4; evidence: Codex npm shim layout"
+ },
+ {
+  "id": "T012",
+  "topic": "M3s-c1: codex summarizer backend, Codex home link and catalog, summarizer test"
+ },
+ {
+  "id": "T013",
+  "topic": "evidence: M3s-c1 rerun with features.plugins=false, no plugin clone"
+ },
+ {
+  "id": "T014",
+  "topic": "evidence: state what was not checked after removing the link"
+ },
+ {
+  "id": "T015",
+  "topic": "spikes: S1b claude -p check and S1d API check scripts"
+ },
+ {
+  "id": "T016",
+  "topic": "evidence: S1b, S1d and c8 after M3s; S1b script: --own-config run"
+ },
+ {
+  "id": "T017",
+  "topic": "evidence: S1b rerun with CLAUDE_CONFIG_DIR; summarizer answer handling and cost from the web"
+ },
+ {
+  "id": "T018",
+  "topic": "intent: U32 summarizer backends, fallback, budgets and setup CLI"
+ },
+ {
+  "id": "T019",
+  "topic": "S1e: link check spike, exhaustion error sources; intent U34"
+ },
+ {
+  "id": "T020",
+  "topic": "S1e-1 spike: remove the partial folder and explain when links cannot be created"
+ },
+ {
+  "id": "T021",
+  "topic": "S1e-1: Claude writes through config links; login through a credentials link works"
+ },
+ {
+  "id": "T022",
+  "topic": "evidence: M3s-c2 and M3s-c3 real runs"
+ },
+ {
+  "id": "T023",
+  "topic": "spike: link-path, rejected-token and Claude-folder secret checks"
+ },
+ {
+  "id": "T024",
+  "topic": "docs: move implemented 0001 contracts to docs/specs"
+ },
+ {
+  "id": "T025",
+  "topic": "Add CLAUDE.md importing AGENTS.md; README says why"
+ },
+ {
+  "id": "T026",
+  "topic": "0002: user approval of intent, spec and plan at 2a80a08"
+ },
+ {
+  "id": "T027",
+  "topic": "fallback_run.ps1: pipe hook input as UTF-8 without a BOM"
+ },
+ {
+  "id": "T028",
+  "topic": "0003 D0: Claude H5 catalog uses a local repository path"
+ },
+ {
+  "id": "T029",
+  "topic": "0003 D0: Claude user runs summarized"
+ },
+ {
+  "id": "T030",
+  "topic": "0003 D0: codex d0 set removes leftovers of an interrupted run"
+ },
+ {
+  "id": "T031",
+  "topic": "0003 D1: release.json validation and the plugin folders"
+ },
+ {
+  "id": "T032",
+  "topic": "0003 D2: hook launch and the bootstrap"
+ },
+ {
+  "id": "T033",
+  "topic": "0003 D3: update, handoff and ensure"
+ },
+ {
+  "id": "T034",
+  "topic": "0003 D4: default port, setup, update, uninstall and autostart"
+ },
+ {
+  "id": "T035",
+  "topic": "0003 D5: membaton doctor (read-only checks, exit 1 on an error)"
+ },
+ {
+  "id": "T036",
+  "topic": "0003 D5: doctor reads the system proxy with WinHTTP calls; registry judgments tested"
+ },
+ {
+  "id": "T037",
+  "topic": "0003 D7: release workflow (draft, attestation) and scripts/release.py"
+ },
+ {
+  "id": "T038",
+  "topic": "0003 D8: breakaway run recorded; codex-check cold-start set"
+ },
+ {
+  "id": "T039",
+  "topic": "0004 E1-E4: delivery ledger, host-record check, resend and notice, Codex app-server rule; API 2; delivery gate script"
+ },
+ {
+  "id": "T040",
+  "topic": "0004 gate: Codex priming prompt (lazy SessionStart); spec 6 states it"
+ },
+ {
+  "id": "T041",
+  "topic": "0004 gate: pre-trust the Codex run folder; fail fast on the resume picker"
+ },
+ {
+  "id": "T042",
+  "topic": "0004 gate: larger host pane so the Codex notice stays on screen; read the visible screen; keep per-prompt screens as evidence"
+ },
+ {
+  "id": "T043",
+  "topic": "tests: compare the token DACL trustee as a full SID (SDDL abbreviates the built-in Administrator as LA on CI)"
+ },
+ {
+  "id": "T044",
+  "topic": "docs: commit ids after the SHA-1 conversion (U50)"
+ },
+ {
+  "id": "T045",
+  "topic": "0003 D8: release v0.1.0 from the SHA-1 repository, both hosts verified, marketplace entry published"
+ },
+ {
+  "id": "T046",
+  "topic": "0003 D5b: one-line installer, setup record, plugin-first window, setup once (U51)"
+ },
+ {
+  "id": "T047",
+  "topic": "0003 D5c: setup plan screen, single consent, step lines, summary, unattended flags, window text, race fix (U52)"
+ },
+ {
+  "id": "T048",
+  "topic": "tests: a failing exe is a real PE, so no shell falls back to ShellExecute and its blocking dialog"
+ },
+ {
+  "id": "T049",
+  "topic": "0003 spec 5 step 4: refresh a listed marketplace before installing (D5d)"
+ },
+ {
+  "id": "T050",
+  "topic": "0003 D5d: only a .membaton file is a scope marker"
+ },
+ {
+  "id": "T051",
+  "topic": "install.ps1: a racing session's fresh marker reads as now, never as a future (expired) time"
+ },
+ {
+  "id": "T052",
+  "topic": "D5e: stdio MCP relay and both plugins' relay entries"
+ },
+ {
+  "id": "T053",
+  "topic": "D5e: name Codex's per-call approval setting in setup's summary and doctor"
+ },
+ {
+  "id": "T054",
+  "topic": "D5e: the Codex entry declares its tool approval mode (U57)"
+ },
+ {
+  "id": "T055",
+  "topic": "D5f: home files (U54)"
+ },
+ {
+  "id": "T056",
+  "topic": "Link the C runtime statically: the exe needs no Visual C++ redistributable"
+ },
+ {
+  "id": "T057",
+  "topic": "D5g: update prints no empty next-steps header"
+ },
+ {
+  "id": "T058",
+  "topic": "0003: null settings load as defaults, exact Path round trip, daemon start line, sandbox plan row"
+ },
+ {
+  "id": "T059",
+  "topic": "relay test: wait for the fake daemon's close instead of 200 ms"
+ },
+ {
+  "id": "T060",
+  "topic": "Host and gh commands at their time limit are stopped with every process they started (Job object)"
+ },
+ {
+  "id": "T061",
+  "topic": "update: number the plan's steps consecutively when the MEMBATON_PORT step is absent"
+ },
+ {
+  "id": "T062",
+  "topic": "U58: hold promotion and user-wide memory; local memory first"
+ },
+ {
+  "id": "T063",
+  "topic": "Close 0003: new-logon Path check passed; residual risks named"
+ },
+ {
+  "id": "T064",
+  "topic": "Default retention"
+ },
+ {
+  "id": "T065",
+  "topic": "Settings are a sparse `~/.membaton/settings.json`. Only changed keys are stored"
+ },
+ {
+  "id": "T066",
+  "topic": "Settings are user-global only"
+ },
+ {
+  "id": "T067",
+  "topic": "Execution structure"
+ },
+ {
+  "id": "T068",
+  "topic": "Korean search"
+ },
+ {
+  "id": "T069",
+  "topic": "Session-start injection"
+ },
+ {
+  "id": "T070",
+  "topic": "Delta from other sessions on every prompt"
+ },
+ {
+  "id": "T071",
+  "topic": "The Stop hook nudges for a checkpoint once"
+ },
+ {
+  "id": "T072",
+  "topic": "claude-mem is turned off only in the verification project"
+ },
+ {
+  "id": "T073",
+  "topic": "Partly replaced by U42. `setup` only prints configuration snippets"
+ },
+ {
+  "id": "T074",
+  "topic": "Recovery grace period for superseded and forgotten items"
+ },
+ {
+  "id": "T075",
+  "topic": "Additional features"
+ },
+ {
+  "id": "T076",
+  "topic": "Features left out"
+ },
+ {
+  "id": "T077",
+  "topic": "OpenRouter is not used"
+ },
+ {
+  "id": "T078",
+  "topic": "Keep both the injection total budget of 1,200 tokens and the checkpoint limit of 1,170 characters, and set the order of cutting"
+ },
+ {
+  "id": "T079",
+  "topic": "Build the bigram and `instr` baseline first"
+ },
+ {
+  "id": "T080",
+  "topic": "A decision written by an agent is shared with the project immediately, guarded by sanitization, limits and blocking of endless extension"
+ },
+ {
+  "id": "T081",
+  "topic": "The 24-hour `event` kind is dropped from the PoC. The memory kinds are only decisions and checkpoints"
+ },
+ {
+  "id": "T082",
+  "topic": "Its local plugin is replaced by the published plugins of U41 and U42; the scope rules stand"
+ },
+ {
+  "id": "T083",
+  "topic": "All repository documents are in English"
+ },
+ {
+  "id": "T084",
+  "topic": "Host, tool and crate version numbers appear only in evidence.md, once per group of observations"
+ },
+ {
+  "id": "T085",
+  "topic": "Product output (injection labels and text, notices, error and status values) is in English"
+ },
+ {
+  "id": "T086",
+  "topic": "An audit pass 2 that finds no blocker or major, and only minor defects each with a stated smallest correction, ends in PASS once those corre"
+ },
+ {
+  "id": "T087",
+  "topic": "Its per-user port is replaced by U46, which keeps the checks and move as the fallback"
+ },
+ {
+  "id": "T088",
+  "topic": "Stage assignments for M1 items no stage named"
+ },
+ {
+  "id": "T089",
+  "topic": "Summarizer behaviour"
+ },
+ {
+  "id": "T090",
+  "topic": "Summarizer details"
+ },
+ {
+  "id": "T091",
+  "topic": "Its claude login without a token is replaced by U34 and then by U38. Replaces the claude part of U32: the claude backend uses `CLAUDE_CODE_O"
+ },
+ {
+  "id": "T092",
+  "topic": "Re-baselining to the devflow document model"
+ },
+ {
+  "id": "T093",
+  "topic": "The user opened 0002 with these adjustments to the former revision 18 scope of U33: the token-refresh check S1e-1b belongs to 0002 and runs "
+ },
+ {
+  "id": "T094",
+  "topic": "MemBaton is published for anyone to install on their own PC and use as a personal tool with their own Claude and Codex subscriptions or API "
+ },
+ {
+  "id": "T095",
+  "topic": "Backend choice (0007)"
+ },
+ {
+  "id": "T096",
+  "topic": "Codex hooks are plugin hooks"
+ },
+ {
+  "id": "T097",
+  "topic": "Successor changes"
+ },
+ {
+  "id": "T098",
+  "topic": "`setup` adds `%LOCALAPPDATA%\\membaton\\bin` to the user's PATH after consent, and `uninstall` removes it"
+ },
+ {
+  "id": "T099",
+  "topic": "Process authorization from here to 0003's first release"
+ },
+ {
+  "id": "T100",
+  "topic": "Repository object format (0003)"
+ },
+ {
+  "id": "T101",
+  "topic": "Install entry (0003)"
+ },
+ {
+  "id": "T102",
+  "topic": "`~/.membaton` gets its files at setup"
+ },
+ {
+  "id": "T103",
+  "topic": "Answers to revision 12's questions after the stdio relay spike"
+ },
+ {
+  "id": "T104",
+  "topic": "The user asked that no host configuration need a hand edit, and that this PC's install simply be removed and installed again once the relay "
+ },
+ {
+  "id": "T105",
+  "topic": "Order after 0003 closed (amends U58's next change)"
+ }
+]

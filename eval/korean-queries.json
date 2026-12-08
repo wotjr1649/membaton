@@ -1,0 +1,482 @@
+[
+ {
+  "q": "호스트 점검 스크립트를 하나로 합친 작업",
+  "topic": "T001",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "핵심 라이브러리 구현 스키마 범위 검색",
+  "topic": "T002",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "데몬 통신 인증과 단일 인스턴스 처리",
+  "topic": "T003",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "훅 경로와 세션 연결을 만든 단계",
+  "topic": "T004",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "헤더 도우미와 훅 명령줄 도구를 만든 일",
+  "topic": "T005",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "동시성 실패 테스트를 추가했던 기록",
+  "topic": "T006",
+  "verb": true,
+  "particle": false
+ },
+ {
+  "q": "병합 기준 검사를 없애고 스키마를 올린 작업",
+  "topic": "T007",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "요약기 작업을 조각으로 나눈 계획",
+  "topic": "T008",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "연결된 홈 폴더로 돌려본 증거",
+  "topic": "T009",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "가짜 백엔드로 요약기 핵심을 검증한 단계",
+  "topic": "T010",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "코덱스 패키지 실행 래퍼 구조를 확인한 증거",
+  "topic": "T011",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "코덱스 요약 백엔드와 홈 링크 만들기",
+  "topic": "T012",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "플러그인 기능을 끈 채 다시 돌린 결과",
+  "topic": "T013",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "링크를 지운 뒤 확인하지 못한 것들",
+  "topic": "T014",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "클로드 비대화 모드 점검 스크립트 추가",
+  "topic": "T015",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "설정 폴더를 따로 지정해서 재실행한 기록",
+  "topic": "T016",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "요약 답변 처리와 웹에서 본 비용",
+  "topic": "T017",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "요약 백엔드 대체 수단과 예산 설정 의도",
+  "topic": "T018",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "링크 생성 점검과 고갈 오류의 출처",
+  "topic": "T019",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "만들다 만 폴더를 지우고 링크 실패 이유를 설명",
+  "topic": "T020",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "클로드가 링크를 통해 설정을 쓰는지 확인",
+  "topic": "T021",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "실제로 돌려본 요약 단계 두 개의 증거",
+  "topic": "T022",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "거부된 토큰과 링크 경로 비밀 검사",
+  "topic": "T023",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "구현이 끝난 계약을 스펙 폴더로 옮긴 일",
+  "topic": "T024",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "에이전트 지침을 불러오는 파일을 새로 만든 이유",
+  "topic": "T025",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "사용자가 의도와 명세와 계획을 승인한 시점",
+  "topic": "T026",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "바이트 순서 표시 없이 입력을 넘기게 한 수정",
+  "topic": "T027",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "클로드 카탈로그가 로컬 저장소 경로를 쓰는 이유",
+  "topic": "T028",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "클로드 사용자 실행을 요약하기로 한 결정",
+  "topic": "T029",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "중단된 실행의 찌꺼기를 지우는 코덱스 설정",
+  "topic": "T030",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "릴리스 파일 검증과 플러그인 폴더 구성",
+  "topic": "T031",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "훅이 시작되는 방식과 부트스트랩",
+  "topic": "T032",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "업데이트 후 인계와 데몬 보장 단계",
+  "topic": "T033",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "기본 포트와 자동 시작 제거 동작",
+  "topic": "T034",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "읽기 전용 진단 명령이 오류일 때 실패 종료",
+  "topic": "T035",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "진단 도구가 시스템 프록시를 읽는 방법",
+  "topic": "T036",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "릴리스 워크플로 초안과 증명 스크립트",
+  "topic": "T037",
+  "verb": false,
+  "particle": false
+ },
+ {
+  "q": "프로세스 분리 실행 기록과 콜드 스타트 점검",
+  "topic": "T038",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "전달 장부와 재전송 알림 규칙",
+  "topic": "T039",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "코덱스 첫 프롬프트로 세션 시작을 지연시킨 결정",
+  "topic": "T040",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "코덱스 실행 폴더를 미리 신뢰하도록 한 작업",
+  "topic": "T041",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "화면에 알림이 남도록 창을 키운 이유",
+  "topic": "T042",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "토큰 권한 수탁자를 전체 식별자로 비교하게 바꾼 테스트",
+  "topic": "T043",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "해시 방식 변환 뒤에 커밋 번호를 고친 문서",
+  "topic": "T044",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "첫 릴리스를 내고 두 호스트를 검증한 기록",
+  "topic": "T045",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "한 줄 설치 스크립트와 설정 한 번만 실행",
+  "topic": "T046",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "설정 계획 화면과 한 번의 동의 절차",
+  "topic": "T047",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "실패하는 실행 파일이 진짜 실행 형식이어야 하는 이유",
+  "topic": "T048",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "설치 전에 등록된 마켓플레이스를 새로 고치는 단계",
+  "topic": "T049",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "범위 표시로 인정되는 파일은 하나뿐",
+  "topic": "T050",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "경쟁 세션의 새 표식을 미래로 읽은 수정",
+  "topic": "T051",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "표준 입출력 중계와 플러그인 항목",
+  "topic": "T052",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "코덱스 호출별 승인 설정을 요약에 표시",
+  "topic": "T053",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "코덱스 항목이 도구 승인 방식을 선언하게 한 결정",
+  "topic": "T054",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "홈 디렉터리 파일 생성 결정",
+  "topic": "T055",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "시각 런타임을 정적으로 연결해 재배포 패키지가 필요 없게",
+  "topic": "T056",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "업데이트가 빈 다음 단계 제목을 안 찍게 고침",
+  "topic": "T057",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "널 설정을 기본값으로 읽도록 한 수정",
+  "topic": "T058",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "중계 테스트가 고정 대기 대신 종료를 기다리게",
+  "topic": "T059",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "시간 제한에 걸린 명령과 하위 프로세스를 함께 종료",
+  "topic": "T060",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "포트 단계가 없을 때 계획 번호를 이어 붙이기",
+  "topic": "T061",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "승격 보류와 사용자 전체 기억을 로컬 우선으로",
+  "topic": "T062",
+  "verb": false,
+  "particle": true
+ },
+ {
+  "q": "새 로그온 경로 확인이 통과한 마감",
+  "topic": "T063",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "기본 보존 기간은 얼마로 정했나",
+  "topic": "T064",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "바뀐 키만 저장하는 듬성한 설정 파일",
+  "topic": "T065",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "설정은 사용자 전역으로만 둔다",
+  "topic": "T066",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "한국어 검색을 어떻게 처리하기로 했나",
+  "topic": "T068",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "세션 시작할 때 기억을 주입하는 방식",
+  "topic": "T069",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "프롬프트마다 다른 세션의 변경분을 보여주는 기능",
+  "topic": "T070",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "중단 훅이 체크포인트를 한 번만 권하는 동작",
+  "topic": "T071",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "검증 프로젝트에서만 다른 기억 도구를 끄기로 한 것",
+  "topic": "T072",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "삭제된 항목을 복구할 수 있는 유예 기간",
+  "topic": "T074",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "벡터 저장소 없이 가기로 한 결정",
+  "topic": "T076",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "외부 라우팅 서비스는 쓰지 않는다",
+  "topic": "T077",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "주입 토큰 총량과 글자 수 제한의 자르는 순서",
+  "topic": "T078",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "에이전트가 쓴 결정을 프로젝트에 바로 공유하는 방식",
+  "topic": "T080",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "문서는 전부 영어로 쓴다는 결정",
+  "topic": "T083",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "감사 두 번째 단계에서 사소한 결함만 나오면 통과",
+  "topic": "T086",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "손으로 설정 안 고쳐도 되게 해달라고 요청한 일",
+  "topic": "T104",
+  "verb": true,
+  "particle": true
+ },
+ {
+  "q": "설치 진입점에 대한 결정",
+  "topic": "T101",
+  "verb": false,
+  "particle": true
+ }
+]

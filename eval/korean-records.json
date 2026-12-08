@@ -1,0 +1,1403 @@
+[
+ {
+  "id": "T001",
+  "kind": "checkpoint",
+  "goal": "호스트 점검 스크립트를 spikes/host-check 한곳으로 합침",
+  "changed": [
+   "M0b, M0c 점검을 spikes/host-check로 이동",
+   "중복 스크립트 제거"
+  ],
+  "why": "점검이 두 곳에 흩어져 있어 실행 방법이 갈렸음",
+  "verified": [
+   "claude-check.ps1 경로 참조 확인"
+  ],
+  "open": [
+   "Codex 쪽 cold-start 세트는 아직 분리됨"
+  ],
+  "next": [
+   "M1 코어 라이브러리 착수"
+  ]
+ },
+ {
+  "id": "T002",
+  "kind": "checkpoint",
+  "goal": "M1 코어 라이브러리 구현: 스키마, 스코프, 수명, 설정, 마스킹, 검색, 주입",
+  "changed": [
+   "src/db.rs 스키마와 마이그레이션",
+   "src/scope.rs, src/policy.rs 추가",
+   "검색과 주입 모듈 작성"
+  ],
+  "why": "데몬을 올리기 전에 저장소 계층을 단독으로 검증하기 위해",
+  "verified": [
+   "cargo test 코어 단위 테스트 통과"
+  ],
+  "open": [
+   "한국어 검색 품질은 평가 전"
+  ],
+  "next": [
+   "M2a 데몬 전송 계층 구현"
+  ]
+ },
+ {
+  "id": "T003",
+  "kind": "checkpoint",
+  "goal": "M2a: 데몬 전송, 인증, 단일 인스턴스, 포트 함수 구현",
+  "changed": [
+   "로컬 HTTP 리스너와 토큰 인증",
+   "단일 인스턴스 잠금",
+   "포트 선택 함수"
+  ],
+  "why": "사용자당 데몬 하나만 떠야 하고 다른 프로세스의 접근을 막아야 함",
+  "verified": [
+   "토큰 없는 요청이 거부됨",
+   "두 번째 데몬이 즉시 종료됨"
+  ],
+  "open": [
+   "포트 충돌 시 이동 규칙 미확정"
+  ],
+  "next": [
+   "M2b 훅 라우트 구현"
+  ]
+ },
+ {
+  "id": "T004",
+  "kind": "checkpoint",
+  "goal": "M2b: 훅 라우트, 세션 바인딩, MCP 도구와 M1 잔여 항목 완성",
+  "changed": [
+   "훅 라우트 추가",
+   "세션 바인딩 구현",
+   "MCP 도구 등록"
+  ],
+  "why": "호스트가 데몬과 대화하려면 라우트와 세션 식별이 먼저 필요함",
+  "verified": [
+   "라우트별 통합 테스트 통과"
+  ],
+  "open": [
+   "Codex 세션 식별 방식 재확인 필요"
+  ],
+  "next": [
+   "M2c 헬퍼와 hook CLI 구현"
+  ]
+ },
+ {
+  "id": "T005",
+  "kind": "checkpoint",
+  "goal": "M2c: 헤더 헬퍼, Codex 헬퍼 복사본, hook CLI, ensure 구현",
+  "changed": [
+   "헤더 헬퍼 작성",
+   "Codex용 헬퍼 복사",
+   "src/ensure.rs 데몬 기동"
+  ],
+  "why": "훅이 데몬을 자동으로 띄우고 인증 헤더를 붙여야 함",
+  "verified": [
+   "ensure로 데몬 기동 확인"
+  ],
+  "open": [
+   "breakaway 테스트는 별도 터미널 필요"
+  ],
+  "next": [
+   "M3 동시성 테스트로 진행"
+  ]
+ },
+ {
+  "id": "T006",
+  "kind": "checkpoint",
+  "goal": "M3: 동시성과 실패 테스트, git 읽기를 연결 뮤텍스 밖으로 이동",
+  "changed": [
+   "tests/concurrency.rs 추가",
+   "git 읽기를 뮤텍스 바깥으로"
+  ],
+  "why": "git 호출이 느릴 때 DB 연결 전체가 막히는 문제가 있었음",
+  "verified": [
+   "부하 테스트에서 교착 없이 통과"
+  ],
+  "open": [
+   "부하 테스트가 길어 CI에서는 ignore"
+  ],
+  "next": [
+   "요약기 슬라이스 계획 정리"
+  ]
+ },
+ {
+  "id": "T007",
+  "kind": "checkpoint",
+  "goal": "M3s-a: merge-base 검사와 Stop 넛지 제거, 스키마 2로 마이그레이션",
+  "changed": [
+   "merge-base 검사 삭제",
+   "Stop 훅 넛지 제거",
+   "스키마 버전 2 마이그레이션"
+  ],
+  "why": "merge-base는 오탐이 많았고 Stop 넛지는 사용자 결정으로 폐기됨",
+  "verified": [
+   "기존 DB가 2로 올라가는지 테스트"
+  ],
+  "open": [
+   "구버전 DB 롤백 경로 없음"
+  ],
+  "next": [
+   "M3s-b 요약기 코어 구현"
+  ]
+ },
+ {
+  "id": "T008",
+  "kind": "checkpoint",
+  "goal": "M3s 슬라이스를 a, b, c로 나누는 계획 문서 작성",
+  "changed": [
+   "plan.md에 M3s-a 완료, M3s-b 코어, M3s-c 백엔드 정의"
+  ],
+  "why": "요약기 작업이 커서 한 번에 검증하기 어려움",
+  "verified": [
+   "plan 문서 내 슬라이스 순서 점검"
+  ],
+  "open": [
+   "백엔드 종류 수는 미정"
+  ],
+  "next": [
+   "M3s-b 시작"
+  ]
+ },
+ {
+  "id": "T009",
+  "kind": "checkpoint",
+  "goal": "S1a linked-home 실행 증거 기록",
+  "changed": [
+   "evidence에 S1a 실행 결과 추가"
+  ],
+  "why": "링크된 홈에서 호스트가 동작하는지 근거가 필요했음",
+  "verified": [
+   "링크 홈에서 호스트 기동 확인"
+  ],
+  "open": [
+   "다른 드라이브 링크는 미확인"
+  ],
+  "next": [
+   "S1b 점검 스크립트 작성"
+  ]
+ },
+ {
+  "id": "T010",
+  "kind": "checkpoint",
+  "goal": "M3s-b: 가짜 백엔드로 요약기 코어 검증",
+  "changed": [
+   "요약기 코어 모듈",
+   "fake backend 테스트 하네스"
+  ],
+  "why": "실제 LLM 호출 없이 흐름과 예산 로직을 먼저 확인하려고",
+  "verified": [
+   "fake 백엔드로 요약 저장 흐름 통과"
+  ],
+  "open": [
+   "타임아웃 처리 세부 미정"
+  ],
+  "next": [
+   "M3s-c를 c1~c3로 쪼개기"
+  ]
+ },
+ {
+  "id": "T011",
+  "kind": "checkpoint",
+  "goal": "M3s-c를 c1~c3로 분할하고 doctor의 요약기 줄은 M4로 이관",
+  "changed": [
+   "plan 분할 갱신",
+   "Codex npm shim 배치 증거 기록"
+  ],
+  "why": "백엔드마다 검증 비용이 달라 나눠야 함",
+  "verified": [
+   "Codex npm shim 경로 확인"
+  ],
+  "open": [
+   "doctor 출력 형식 미정"
+  ],
+  "next": [
+   "M3s-c1 Codex 백엔드 구현"
+  ]
+ },
+ {
+  "id": "T012",
+  "kind": "checkpoint",
+  "goal": "M3s-c1: codex 요약 백엔드, Codex 홈 링크와 카탈로그, 요약기 테스트",
+  "changed": [
+   "codex 백엔드 추가",
+   "Codex 홈 링크 생성",
+   "카탈로그 파일 작성"
+  ],
+  "why": "사용자 설정을 건드리지 않고 Codex로 요약을 돌리기 위해",
+  "verified": [
+   "요약기 테스트 통과"
+  ],
+  "open": [
+   "플러그인 클론이 남는 현상"
+  ],
+  "next": [
+   "features.plugins=false로 재실행"
+  ]
+ },
+ {
+  "id": "T013",
+  "kind": "checkpoint",
+  "goal": "M3s-c1 재실행: features.plugins=false로 플러그인 클론이 안 생기는지 확인",
+  "changed": [
+   "evidence에 재실행 기록"
+  ],
+  "why": "이전 실행에서 불필요한 플러그인 클론이 남았음",
+  "verified": [
+   "재실행 후 클론 폴더 없음"
+  ],
+  "open": [
+   "다른 feature 플래그 영향은 미확인"
+  ],
+  "next": [
+   "c2 백엔드 진행"
+  ]
+ },
+ {
+  "id": "T014",
+  "kind": "checkpoint",
+  "goal": "링크 제거 후 확인하지 못한 항목을 evidence에 명시",
+  "changed": [
+   "evidence에 미확인 항목 문단 추가"
+  ],
+  "why": "확인한 것과 안 한 것을 섞어 쓰면 오해를 부름",
+  "verified": [
+   "문서 문구 재검토"
+  ],
+  "open": [
+   "링크 제거 시 원본 보존 여부는 미확인"
+  ],
+  "next": [
+   "S1e 링크 점검 스파이크"
+  ]
+ },
+ {
+  "id": "T015",
+  "kind": "checkpoint",
+  "goal": "S1b claude -p 점검과 S1d API 점검 스크립트 추가",
+  "changed": [
+   "spikes에 S1b, S1d 스크립트"
+  ],
+  "why": "요약기 백엔드 후보를 실제로 돌려 볼 수단이 필요함",
+  "verified": [
+   "스크립트 구문 검사만 수행"
+  ],
+  "open": [
+   "Claude 로그인 터미널에서 실행 필요"
+  ],
+  "next": [
+   "herdr 창에서 실제 실행"
+  ]
+ },
+ {
+  "id": "T016",
+  "kind": "checkpoint",
+  "goal": "M3s 이후 S1b, S1d, c8 증거 갱신과 S1b의 --own-config 실행",
+  "changed": [
+   "evidence 갱신",
+   "S1b에 --own-config 모드"
+  ],
+  "why": "요약기 변경 뒤에도 호스트 동작이 유지되는지 확인해야 함",
+  "verified": [
+   "c8 통과",
+   "S1b own-config 응답 수신"
+  ],
+  "open": [
+   "S1d 비용 수치 정리 필요"
+  ],
+  "next": [
+   "CLAUDE_CONFIG_DIR로 재실행"
+  ]
+ },
+ {
+  "id": "T017",
+  "kind": "checkpoint",
+  "goal": "S1b를 CLAUDE_CONFIG_DIR로 재실행하고 답변 처리와 비용 조사",
+  "changed": [
+   "S1b 재실행 증거",
+   "요약 답변 처리 규칙 메모"
+  ],
+  "why": "사용자 홈과 분리된 설정으로도 동작해야 함",
+  "verified": [
+   "재실행 성공"
+  ],
+  "open": [
+   "웹에서 가져온 비용 수치는 변동 가능"
+  ],
+  "next": [
+   "intent에 U32 반영"
+  ]
+ },
+ {
+  "id": "T018",
+  "kind": "checkpoint",
+  "goal": "intent 문서에 U32 요약 백엔드, 폴백, 예산, setup CLI 반영",
+  "changed": [
+   "0002 intent 갱신"
+  ],
+  "why": "사용자 결정을 코드보다 먼저 문서로 고정하는 규칙 때문",
+  "verified": [
+   "intent와 decisions 링크 일치 확인"
+  ],
+  "open": [
+   "폴백 순서 세부"
+  ],
+  "next": [
+   "spec 초안 작성"
+  ]
+ },
+ {
+  "id": "T019",
+  "kind": "checkpoint",
+  "goal": "S1e 링크 점검 스파이크와 고갈 오류 출처 조사, U34 intent 작성",
+  "changed": [
+   "S1e 스파이크",
+   "intent U34 추가"
+  ],
+  "why": "링크 생성 실패 원인을 구분해야 안내 문구를 쓸 수 있음",
+  "verified": [
+   "오류 출처 분류표 작성"
+  ],
+  "open": [
+   "일부 오류 코드는 재현 못함"
+  ],
+  "next": [
+   "S1e-1로 부분 폴더 정리"
+  ]
+ },
+ {
+  "id": "T020",
+  "kind": "checkpoint",
+  "goal": "S1e-1: 부분 폴더를 지우고 링크를 못 만드는 경우를 설명",
+  "changed": [
+   "스파이크가 실패 시 부분 폴더 삭제",
+   "안내 문구 추가"
+  ],
+  "why": "실패한 시도가 남기는 찌꺼기가 다음 실행을 망쳤음",
+  "verified": [
+   "실패 후 폴더 정리 확인"
+  ],
+  "open": [
+   "권한 부족 케이스 문구"
+  ],
+  "next": [
+   "Claude 설정 링크 쓰기 검사"
+  ]
+ },
+ {
+  "id": "T021",
+  "kind": "checkpoint",
+  "goal": "S1e-1: Claude가 설정 링크를 통해 쓰는지, 자격 링크로 로그인이 되는지 확인",
+  "changed": [
+   "evidence에 두 확인 결과"
+  ],
+  "why": "링크 방식이 실제 Claude 동작을 깨지 않는지 알아야 함",
+  "verified": [
+   "링크 통한 쓰기 성공",
+   "자격 링크 로그인 성공"
+  ],
+  "open": [
+   "토큰 갱신 동작은 S1e-1b에서"
+  ],
+  "next": [
+   "S1e-1b 실행"
+  ]
+ },
+ {
+  "id": "T022",
+  "kind": "checkpoint",
+  "goal": "M3s-c2, c3 실제 실행 결과를 evidence에 기록",
+  "changed": [
+   "c2, c3 실행 로그 요약"
+  ],
+  "why": "가짜 백엔드가 아닌 실제 백엔드 증거가 필요함",
+  "verified": [
+   "c2, c3 모두 요약 응답 수신"
+  ],
+  "open": [
+   "비용 상한 동작 미검증"
+  ],
+  "next": [
+   "M3s 닫기 점검"
+  ]
+ },
+ {
+  "id": "T023",
+  "kind": "checkpoint",
+  "goal": "링크 경로, 거부된 토큰, Claude 폴더 비밀 점검 스파이크",
+  "changed": [
+   "spikes 점검 3종 추가"
+  ],
+  "why": "비밀이 링크 경로로 새지 않는지 확인하려고",
+  "verified": [
+   "거부 토큰이 저장되지 않음"
+  ],
+  "open": [
+   "Windows 버전별 차이"
+  ],
+  "next": [
+   "결과를 evidence에 요약"
+  ]
+ },
+ {
+  "id": "T024",
+  "kind": "checkpoint",
+  "goal": "구현이 끝난 0001 계약을 docs/specs로 이동",
+  "changed": [
+   "docs/specs/*.md로 계약 이동",
+   "changes 문서에 링크 교체"
+  ],
+  "why": "닫힌 변경의 계약은 한곳에서 관리해야 함",
+  "verified": [
+   "링크 깨짐 없음"
+  ],
+  "open": [
+   "decisions 번호 참조 재점검"
+  ],
+  "next": [
+   "0002 열기"
+  ]
+ },
+ {
+  "id": "T025",
+  "kind": "checkpoint",
+  "goal": "CLAUDE.md가 AGENTS.md를 가져오게 하고 README에 이유 기록",
+  "changed": [
+   "CLAUDE.md 추가",
+   "README 설명 추가"
+  ],
+  "why": "두 호스트가 같은 지침을 읽게 하기 위해",
+  "verified": [
+   "Claude가 @AGENTS.md를 로드함"
+  ],
+  "open": [],
+  "next": [
+   "지침 변경 시 한 파일만 수정"
+  ]
+ },
+ {
+  "id": "T026",
+  "kind": "checkpoint",
+  "goal": "0002의 intent, spec, plan을 2a80a08 기준으로 사용자 승인 기록",
+  "changed": [
+   "status.md에 승인 기록"
+  ],
+  "why": "승인 없이는 코드를 쓰지 않는 규칙",
+  "verified": [
+   "승인 커밋 해시 일치"
+  ],
+  "open": [
+   "audit 결과 반영 여부"
+  ],
+  "next": [
+   "0002 구현 시작"
+  ]
+ },
+ {
+  "id": "T027",
+  "kind": "checkpoint",
+  "goal": "fallback_run.ps1이 훅 입력을 BOM 없는 UTF-8로 넘기도록 수정",
+  "changed": [
+   "fallback_run.ps1 인코딩 처리"
+  ],
+  "why": "BOM이 붙으면 JSON 파싱이 실패했음",
+  "verified": [
+   "한글 입력으로 훅 실행 성공"
+  ],
+  "open": [
+   "다른 스크립트의 인코딩은 미점검"
+  ],
+  "next": [
+   "hook CLI 쪽도 점검"
+  ]
+ },
+ {
+  "id": "T028",
+  "kind": "decision",
+  "topic_key": "0003-d0-claude-catalog-local-path",
+  "title": "Claude H5 카탈로그는 로컬 저장소 경로를 쓴다",
+  "body": "D0 단계의 Claude H5 카탈로그는 원격 URL이 아니라 로컬 저장소 경로를 가리킨다. 릴리스 전에도 오프라인으로 검증할 수 있기 때문이다."
+ },
+ {
+  "id": "T029",
+  "kind": "decision",
+  "topic_key": "0003-d0-claude-user-runs-summarized",
+  "title": "D0에서 Claude 사용자 실행은 요약해서 남긴다",
+  "body": "Claude 로그인이 필요한 실행은 사용자가 직접 하고, 결과는 status.md에 요약만 적는다. 원본 로그는 git에 안 올리는 artifacts에 둔다."
+ },
+ {
+  "id": "T030",
+  "kind": "decision",
+  "topic_key": "codex-d0-interrupted-cleanup",
+  "title": "codex d0 세트는 중단된 실행의 잔재를 지운다",
+  "body": "d0 세트를 시작할 때 이전에 중단된 실행이 남긴 폴더와 링크를 먼저 정리한다. 잔재가 있으면 다음 결과가 오염되기 때문이다."
+ },
+ {
+  "id": "T031",
+  "kind": "checkpoint",
+  "goal": "0003 D1: release.json 검증과 플러그인 폴더 구성",
+  "changed": [
+   "release.json 검증 로직",
+   "플러그인 폴더 레이아웃"
+  ],
+  "why": "배포물이 잘못되면 설치 단계에서 막아야 함",
+  "verified": [
+   "잘못된 release.json 거부 테스트 통과"
+  ],
+  "open": [
+   "서명 검증은 D7"
+  ],
+  "next": [
+   "D2 훅 기동과 부트스트랩"
+  ]
+ },
+ {
+  "id": "T032",
+  "kind": "checkpoint",
+  "goal": "0003 D2: 훅 실행과 부트스트랩 구현",
+  "changed": [
+   "훅 launcher",
+   "bootstrap 단계 추가"
+  ],
+  "why": "플러그인이 데몬 없이도 첫 훅에서 스스로 준비되어야 함",
+  "verified": [
+   "빈 상태에서 첫 훅이 데몬을 띄움"
+  ],
+  "open": [
+   "느린 디스크에서의 시간 제한"
+  ],
+  "next": [
+   "D3 업데이트와 ensure"
+  ]
+ },
+ {
+  "id": "T033",
+  "kind": "checkpoint",
+  "goal": "0003 D3: update, handoff, ensure 동작 구현",
+  "changed": [
+   "update 명령",
+   "핸드오프 처리",
+   "ensure 연동"
+  ],
+  "why": "실행 중인 데몬을 새 버전으로 안전하게 넘겨야 함",
+  "verified": [
+   "업데이트 중 훅이 실패하지 않음"
+  ],
+  "open": [
+   "롤백 경로"
+  ],
+  "next": [
+   "D4 setup과 autostart"
+  ]
+ },
+ {
+  "id": "T034",
+  "kind": "checkpoint",
+  "goal": "0003 D4: 기본 포트, setup, update, uninstall, autostart",
+  "changed": [
+   "기본 포트 정의",
+   "setup과 uninstall 명령",
+   "autostart 등록"
+  ],
+  "why": "사용자가 설치부터 제거까지 한 CLI로 끝낼 수 있게 하려고",
+  "verified": [
+   "setup 후 uninstall로 원상 복구"
+  ],
+  "open": [
+   "autostart 방식 재검토 여지"
+  ],
+  "next": [
+   "D5 doctor 구현"
+  ]
+ },
+ {
+  "id": "T035",
+  "kind": "checkpoint",
+  "goal": "0003 D5: membaton doctor 구현 (읽기 전용, 오류 시 exit 1)",
+  "changed": [
+   "doctor 명령",
+   "점검 항목 출력"
+  ],
+  "why": "문제 진단이 파일을 바꾸면 안 됨",
+  "verified": [
+   "오류 상황에서 exit 1 확인"
+  ],
+  "open": [
+   "요약기 점검 줄은 M4"
+  ],
+  "next": [
+   "프록시 판정 추가"
+  ]
+ },
+ {
+  "id": "T036",
+  "kind": "checkpoint",
+  "goal": "doctor가 WinHTTP로 시스템 프록시를 읽게 하고 레지스트리 판정 테스트",
+  "changed": [
+   "WinHTTP 호출 추가",
+   "레지스트리 판정 테스트"
+  ],
+  "why": "프록시 환경에서 연결 실패 원인을 알려주려고",
+  "verified": [
+   "판정 테스트 통과"
+  ],
+  "open": [
+   "PAC 스크립트는 미지원"
+  ],
+  "next": [
+   "D7 릴리스 워크플로"
+  ]
+ },
+ {
+  "id": "T037",
+  "kind": "checkpoint",
+  "goal": "0003 D7: 릴리스 워크플로(draft, attestation)와 scripts/release.py",
+  "changed": [
+   "GitHub 워크플로",
+   "scripts/release.py"
+  ],
+  "why": "릴리스를 재현 가능하고 증명 가능하게 만들려고",
+  "verified": [
+   "draft 릴리스 생성 확인"
+  ],
+  "open": [
+   "attestation 검증 절차 문서화"
+  ],
+  "next": [
+   "D8 breakaway 실행"
+  ]
+ },
+ {
+  "id": "T038",
+  "kind": "checkpoint",
+  "goal": "0003 D8: breakaway 실행을 기록하고 codex-check cold-start 세트 추가",
+  "changed": [
+   "breakaway 결과 기록",
+   "codex-check 세트"
+  ],
+  "why": "Cargo 작업 객체 밖에서만 실제 데몬 테스트가 가능함",
+  "verified": [
+   "run_breakaway_tests.py 통과"
+  ],
+  "open": [
+   "Claude 쪽 cold-start"
+  ],
+  "next": [
+   "v0.1.0 릴리스 준비"
+  ]
+ },
+ {
+  "id": "T039",
+  "kind": "checkpoint",
+  "goal": "0004 E1~E4: 전달 장부, 호스트 기록 확인, 재전송과 알림, Codex app-server 규칙, API 2",
+  "changed": [
+   "delivery ledger 추가",
+   "재전송과 notice",
+   "delivery gate 스크립트"
+  ],
+  "why": "주입이 실제로 전달됐는지 알 수 있어야 함",
+  "verified": [
+   "gate 스크립트 통과"
+  ],
+  "open": [
+   "app-server 경로 실사용 검증"
+  ],
+  "next": [
+   "gate에서 Codex 프라이밍 점검"
+  ]
+ },
+ {
+  "id": "T040",
+  "kind": "checkpoint",
+  "goal": "0004 gate: Codex 프라이밍 프롬프트(지연 SessionStart)와 spec 6 명시",
+  "changed": [
+   "프라이밍 프롬프트 작성",
+   "spec 6 갱신"
+  ],
+  "why": "Codex는 첫 프롬프트 전에 훅이 늦게 돌아 주입이 비었음",
+  "verified": [
+   "프라이밍 후 주입 확인"
+  ],
+  "open": [
+   "다른 버전의 Codex 동작"
+  ],
+  "next": [
+   "실행 폴더 사전 신뢰 처리"
+  ]
+ },
+ {
+  "id": "T041",
+  "kind": "checkpoint",
+  "goal": "0004 gate: Codex 실행 폴더를 미리 신뢰 처리하고 resume 선택창에서 빠르게 실패",
+  "changed": [
+   "폴더 pre-trust",
+   "resume picker 감지"
+  ],
+  "why": "신뢰 질문과 선택창에서 게이트가 멈췄음",
+  "verified": [
+   "두 경우 모두 멈추지 않고 종료"
+  ],
+  "open": [
+   "신뢰 목록 정리 방식"
+  ],
+  "next": [
+   "호스트 창 크기 조정"
+  ]
+ },
+ {
+  "id": "T042",
+  "kind": "checkpoint",
+  "goal": "0004 gate: 더 큰 호스트 창, 보이는 화면 읽기, 프롬프트별 화면을 증거로 보관",
+  "changed": [
+   "창 크기 확대",
+   "화면 읽기 로직",
+   "화면 캡처 보관"
+  ],
+  "why": "작은 창에서는 Codex 알림이 화면 밖으로 밀렸음",
+  "verified": [
+   "알림이 화면에 남는 것을 확인"
+  ],
+  "open": [
+   "창 크기 의존성"
+  ],
+  "next": [
+   "게이트 전체 재실행"
+  ]
+ },
+ {
+  "id": "T043",
+  "kind": "checkpoint",
+  "goal": "테스트에서 토큰 DACL 트러스티를 전체 SID로 비교",
+  "changed": [
+   "SID 비교로 변경"
+  ],
+  "why": "CI에서 SDDL이 내장 Administrator를 LA로 줄여 써서 실패했음",
+  "verified": [
+   "CI 재실행 통과"
+  ],
+  "open": [],
+  "next": [
+   "다른 SDDL 문자열 비교 점검"
+  ]
+ },
+ {
+  "id": "T044",
+  "kind": "checkpoint",
+  "goal": "SHA-1 변환 뒤 문서의 커밋 id 갱신 (U50)",
+  "changed": [
+   "문서 내 커밋 해시 교체"
+  ],
+  "why": "저장소 객체 형식을 바꾸면서 기존 해시가 무효가 됨",
+  "verified": [
+   "참조한 해시가 git에 존재함"
+  ],
+  "open": [
+   "artifacts 쪽 옛 해시"
+  ],
+  "next": [
+   "v0.1.0 릴리스"
+  ]
+ },
+ {
+  "id": "T045",
+  "kind": "checkpoint",
+  "goal": "SHA-1 저장소에서 v0.1.0 릴리스, 두 호스트 검증, 마켓플레이스 항목 게시",
+  "changed": [
+   "v0.1.0 태그",
+   "마켓플레이스 항목"
+  ],
+  "why": "첫 공개 릴리스로 설치 경로를 실제로 확인하려고",
+  "verified": [
+   "Claude와 Codex 모두 설치 확인"
+  ],
+  "open": [
+   "다음 릴리스 절차"
+  ],
+  "next": [
+   "원클릭 설치기 작업"
+  ]
+ },
+ {
+  "id": "T046",
+  "kind": "checkpoint",
+  "goal": "0003 D5b: 한 줄 설치기, setup 기록, 플러그인 우선 구간, setup 1회 (U51)",
+  "changed": [
+   "install.ps1",
+   "setup 기록 파일"
+  ],
+  "why": "처음 쓰는 사람이 한 줄로 설치하게 하려고",
+  "verified": [
+   "새 환경에서 한 줄 설치 성공"
+  ],
+  "open": [
+   "오프라인 설치"
+  ],
+  "next": [
+   "setup 화면 개선"
+  ]
+ },
+ {
+  "id": "T047",
+  "kind": "checkpoint",
+  "goal": "0003 D5c: setup 계획 화면, 단일 동의, 단계 줄, 요약, 무인 플래그, 경쟁 상태 수정 (U52)",
+  "changed": [
+   "계획 화면",
+   "동의 한 번",
+   "무인 플래그"
+  ],
+  "why": "여러 번 묻는 동의가 번거롭고 레이스가 있었음",
+  "verified": [
+   "무인 모드로 끝까지 실행"
+  ],
+  "open": [
+   "창 문구 최종본"
+  ],
+  "next": [
+   "D5d 마켓플레이스 갱신"
+  ]
+ },
+ {
+  "id": "T048",
+  "kind": "checkpoint",
+  "goal": "테스트의 실패용 exe를 진짜 PE로 만들어 ShellExecute 대화상자를 피함",
+  "changed": [
+   "테스트용 PE 생성"
+  ],
+  "why": "가짜 파일이면 셸이 ShellExecute로 넘어가 차단 대화상자가 떴음",
+  "verified": [
+   "대화상자 없이 테스트 통과"
+  ],
+  "open": [],
+  "next": [
+   "다른 가짜 exe 테스트 점검"
+  ]
+ },
+ {
+  "id": "T049",
+  "kind": "checkpoint",
+  "goal": "0003 spec 5 4단계: 설치 전에 등록된 마켓플레이스를 새로 고침 (D5d)",
+  "changed": [
+   "설치 전 refresh 단계"
+  ],
+  "why": "오래된 마켓플레이스 캐시에서 구버전이 설치되었음",
+  "verified": [
+   "refresh 후 최신 플러그인 설치"
+  ],
+  "open": [
+   "오프라인일 때 동작"
+  ],
+  "next": [
+   "스코프 마커 규칙 정리"
+  ]
+ },
+ {
+  "id": "T050",
+  "kind": "checkpoint",
+  "goal": "0003 D5d: .membaton 파일만 스코프 마커로 인정",
+  "changed": [
+   "스코프 마커 판정 수정"
+  ],
+  "why": "비슷한 이름의 폴더까지 마커로 오인했음",
+  "verified": [
+   "폴더는 마커로 안 읽힘"
+  ],
+  "open": [
+   "기존 마커 마이그레이션"
+  ],
+  "next": [
+   "install.ps1 마커 시간 처리"
+  ]
+ },
+ {
+  "id": "T051",
+  "kind": "checkpoint",
+  "goal": "install.ps1: 경쟁 중인 세션의 새 마커는 미래가 아니라 지금으로 읽기",
+  "changed": [
+   "마커 시각 보정"
+  ],
+  "why": "미래 시각이 되면 마커가 만료된 것으로 처리됐음",
+  "verified": [
+   "경쟁 상황 재현 테스트 통과"
+  ],
+  "open": [
+   "시계가 크게 틀린 PC"
+  ],
+  "next": [
+   "D5e 릴레이 작업"
+  ]
+ },
+ {
+  "id": "T052",
+  "kind": "checkpoint",
+  "goal": "D5e: stdio MCP 릴레이와 두 플러그인의 릴레이 항목",
+  "changed": [
+   "src/relay.rs",
+   "플러그인 mcp 항목"
+  ],
+  "why": "호스트가 stdio로 MCP를 붙이므로 데몬 HTTP를 중계해야 함",
+  "verified": [
+   "양쪽 호스트에서 도구 목록 조회"
+  ],
+  "open": [
+   "breakaway 테스트 필요"
+  ],
+  "next": [
+   "Codex 승인 모드 안내"
+  ]
+ },
+ {
+  "id": "T053",
+  "kind": "checkpoint",
+  "goal": "D5e: setup 요약과 doctor에 Codex의 호출별 승인 설정 이름 표시",
+  "changed": [
+   "setup 요약 문구",
+   "doctor 줄 추가"
+  ],
+  "why": "사용자가 승인 팝업이 왜 뜨는지 몰랐음",
+  "verified": [
+   "출력 문구 확인"
+  ],
+  "open": [
+   "설정 이름 변경 가능성"
+  ],
+  "next": [
+   "Codex 항목 승인 모드 선언"
+  ]
+ },
+ {
+  "id": "T054",
+  "kind": "decision",
+  "topic_key": "codex-entry-tool-approval-mode",
+  "title": "Codex 항목은 도구 승인 모드를 선언한다 (U57)",
+  "body": "Codex 플러그인의 MCP 항목에 도구 승인 모드를 명시해서 호출마다 묻는 일을 줄인다. 사용자 설정 파일은 건드리지 않고 플러그인 안에서만 선언한다."
+ },
+ {
+  "id": "T055",
+  "kind": "checkpoint",
+  "goal": "D5f: 홈 파일 생성 (U54)",
+  "changed": [
+   "~/.membaton 초기 파일 생성 로직"
+  ],
+  "why": "setup 때 필요한 파일이 한번에 만들어져야 함",
+  "verified": [
+   "빈 홈에서 파일 생성 확인"
+  ],
+  "open": [
+   "기존 파일 덮어쓰기 금지 확인"
+  ],
+  "next": [
+   "정적 링크 작업"
+  ]
+ },
+ {
+  "id": "T056",
+  "kind": "decision",
+  "topic_key": "static-crt-no-vc-redist",
+  "title": "C 런타임을 정적으로 링크한다",
+  "body": "exe가 Visual C++ 재배포 패키지 없이 실행되도록 C 런타임을 정적 링크한다. 깨끗한 Windows 11에서도 바로 동작해야 하기 때문이다."
+ },
+ {
+  "id": "T057",
+  "kind": "checkpoint",
+  "goal": "D5g: update가 빈 다음 단계 머리글을 출력하지 않게 수정",
+  "changed": [
+   "빈 목록이면 머리글 생략"
+  ],
+  "why": "내용 없는 Next steps 줄이 혼란을 줬음",
+  "verified": [
+   "update 출력 확인"
+  ],
+  "open": [],
+  "next": [
+   "포트 단계 번호 수정"
+  ]
+ },
+ {
+  "id": "T058",
+  "kind": "checkpoint",
+  "goal": "0003 잡다한 수정: null 설정은 기본값, Path 왕복 정확성, 데몬 시작 줄, 샌드박스 계획 행",
+  "changed": [
+   "null 설정 처리",
+   "Path 왕복 테스트",
+   "계획 행 추가"
+  ],
+  "why": "작은 결함들이 릴리스 점검에서 나옴",
+  "verified": [
+   "관련 단위 테스트 통과"
+  ],
+  "open": [
+   "샌드박스 행 문구"
+  ],
+  "next": [
+   "릴레이 테스트 안정화"
+  ]
+ },
+ {
+  "id": "T059",
+  "kind": "checkpoint",
+  "goal": "릴레이 테스트가 200ms 대기 대신 가짜 데몬의 close를 기다리게 수정",
+  "changed": [
+   "고정 sleep을 close 대기로 교체"
+  ],
+  "why": "느린 CI에서 간헐적으로 실패했음",
+  "verified": [
+   "반복 실행 20회 통과"
+  ],
+  "open": [],
+  "next": [
+   "다른 sleep 기반 테스트 점검"
+  ]
+ },
+ {
+  "id": "T060",
+  "kind": "checkpoint",
+  "goal": "호스트와 gh 명령이 시간 제한에 걸리면 시작한 모든 프로세스를 함께 종료 (Job 객체)",
+  "changed": [
+   "Job 객체로 프로세스 트리 종료"
+  ],
+  "why": "타임아웃 뒤 자식 프로세스가 남았음",
+  "verified": [
+   "타임아웃 후 잔여 프로세스 없음"
+  ],
+  "open": [
+   "Job 중첩 환경"
+  ],
+  "next": [
+   "breakaway 테스트와 충돌 점검"
+  ]
+ },
+ {
+  "id": "T061",
+  "kind": "checkpoint",
+  "goal": "update 계획 단계 번호를 MEMBATON_PORT 단계가 없을 때도 연속으로 매김",
+  "changed": [
+   "번호 계산 수정"
+  ],
+  "why": "단계가 빠지면 번호가 건너뛰었음",
+  "verified": [
+   "단계 있음, 없음 둘 다 확인"
+  ],
+  "open": [],
+  "next": [
+   "setup 쪽도 동일 점검"
+  ]
+ },
+ {
+  "id": "T062",
+  "kind": "decision",
+  "topic_key": "u58-hold-promotion-user-wide",
+  "title": "U58: 승격과 사용자 전체 메모리는 보류, 로컬 우선",
+  "body": "프로젝트 간 승격과 사용자 전체 메모리는 보류한다. 먼저 로컬 메모리를 완성하고 나서 다음 변경에서 다시 논의한다."
+ },
+ {
+  "id": "T063",
+  "kind": "checkpoint",
+  "goal": "0003 닫기: 새 로그온 Path 확인 통과, 남은 위험 명시",
+  "changed": [
+   "status.md를 closed로",
+   "잔여 위험 목록"
+  ],
+  "why": "새 로그온에서도 Path가 적용되는지가 마지막 관문이었음",
+  "verified": [
+   "새 로그온 Path 확인 통과"
+  ],
+  "open": [
+   "프록시 환경의 설치",
+   "PAC 미지원"
+  ],
+  "next": [
+   "다음 변경은 사용자가 지정"
+  ]
+ },
+ {
+  "id": "T064",
+  "kind": "decision",
+  "topic_key": "default-retention",
+  "title": "기본 보관 기간",
+  "body": "메모리 항목의 기본 보관 기간을 정해 두고 그 뒤에는 만료 처리한다. 기간은 settings로 바꿀 수 있다."
+ },
+ {
+  "id": "T065",
+  "kind": "decision",
+  "topic_key": "settings-sparse-json",
+  "title": "설정은 바뀐 키만 저장하는 sparse JSON",
+  "body": "~/.membaton/settings.json에는 기본값과 다른 키만 기록한다. 기본값이 바뀌면 사용자 파일을 고치지 않아도 새 기본값이 적용된다."
+ },
+ {
+  "id": "T066",
+  "kind": "decision",
+  "topic_key": "settings-user-global-only",
+  "title": "설정은 사용자 전역에만 둔다",
+  "body": "프로젝트별 설정 파일은 두지 않고 사용자 전역 settings만 읽는다. 저장소에 설정이 섞여 공유되는 사고를 막기 위해서다."
+ },
+ {
+  "id": "T067",
+  "kind": "decision",
+  "topic_key": "execution-structure",
+  "title": "실행 구조",
+  "body": "사용자당 데몬 하나가 DB를 소유하고, 훅 CLI와 MCP 릴레이는 그 데몬에 요청만 보낸다. 호스트 쪽 프로세스는 상태를 갖지 않는다."
+ },
+ {
+  "id": "T068",
+  "kind": "decision",
+  "topic_key": "korean-search",
+  "title": "한국어 검색",
+  "body": "한국어 검색은 형태소 분석기 없이 시작한다. 글자 바이그램과 instr 기준선을 먼저 만들고 평가한 뒤 개선 여부를 정한다."
+ },
+ {
+  "id": "T069",
+  "kind": "decision",
+  "topic_key": "session-start-injection",
+  "title": "세션 시작 주입",
+  "body": "세션이 시작될 때 프로젝트 결정과 최근 체크포인트를 토큰 예산 안에서 주입한다. 예산을 넘으면 정해진 순서대로 잘라낸다."
+ },
+ {
+  "id": "T070",
+  "kind": "decision",
+  "topic_key": "prompt-delta-from-other-sessions",
+  "title": "프롬프트마다 다른 세션의 변경분을 주입",
+  "body": "다른 세션이 새로 저장한 항목이 있으면 매 프롬프트에서 변경분만 주입한다. 변경이 없으면 아무것도 넣지 않아 토큰을 아낀다."
+ },
+ {
+  "id": "T071",
+  "kind": "decision",
+  "topic_key": "stop-hook-nudge-once",
+  "title": "Stop 훅은 체크포인트를 한 번만 재촉한다",
+  "body": "변경이 있는데 체크포인트가 없으면 Stop 훅이 한 번만 저장을 요청한다. 반복 재촉은 사용자를 방해하므로 막는다. (이후 M3s-a에서 제거됨)"
+ },
+ {
+  "id": "T072",
+  "kind": "decision",
+  "topic_key": "claude-mem-off-in-verification-project",
+  "title": "claude-mem은 검증 프로젝트에서만 끈다",
+  "body": "검증 중 다른 메모리 도구의 영향을 배제하기 위해 claude-mem을 검증 프로젝트에서만 끈다. 사용자의 전역 설정은 바꾸지 않는다."
+ },
+ {
+  "id": "T073",
+  "kind": "decision",
+  "topic_key": "setup-prints-snippets-partly-replaced",
+  "title": "setup은 설정 스니펫만 출력한다 (U42로 일부 대체)",
+  "body": "원래 setup은 설정 스니펫을 출력만 했다. 이후 U42로 사용자 동의가 있으면 호스트의 공식 명령을 실행하는 방식으로 일부 바뀌었다."
+ },
+ {
+  "id": "T074",
+  "kind": "decision",
+  "topic_key": "recovery-grace-superseded-forgotten",
+  "title": "대체되거나 잊힌 항목의 복구 유예 기간",
+  "body": "대체되었거나 forget 처리된 항목은 유예 기간 동안 DB에 남겨 복구할 수 있게 한다. 기간이 지나면 정리한다."
+ },
+ {
+  "id": "T075",
+  "kind": "decision",
+  "topic_key": "additional-features",
+  "title": "추가 기능",
+  "body": "PoC 범위를 넘는 기능은 사용자가 따로 열 때까지 추가하지 않는다. 필요해 보이는 기능은 목록에만 적어 둔다."
+ },
+ {
+  "id": "T076",
+  "kind": "decision",
+  "topic_key": "features-left-out",
+  "title": "제외한 기능",
+  "body": "벡터 저장소, 임베딩, OpenRouter 같은 기능은 의도적으로 제외했다. 다시 넣으려면 새 사용자 결정이 필요하다."
+ },
+ {
+  "id": "T077",
+  "kind": "decision",
+  "topic_key": "no-openrouter",
+  "title": "OpenRouter는 쓰지 않는다",
+  "body": "LLM 호출은 정해진 요약 백엔드로만 나가고 OpenRouter 같은 중계 서비스는 쓰지 않는다. 사용자가 백엔드를 고르기 전에는 요약기가 꺼져 있다."
+ },
+ {
+  "id": "T078",
+  "kind": "decision",
+  "topic_key": "injection-budget-1200-checkpoint-1170",
+  "title": "주입 총 1,200토큰, 체크포인트 1,170자 유지, 자르는 순서 지정",
+  "body": "총 주입 예산 1,200토큰과 체크포인트 1,170자 한도를 둘 다 유지한다. 넘칠 때는 정한 순서대로 덜 중요한 부분부터 자른다."
+ },
+ {
+  "id": "T079",
+  "kind": "decision",
+  "topic_key": "bigram-instr-baseline-first",
+  "title": "바이그램과 instr 기준선을 먼저 만든다",
+  "body": "한국어 검색은 가장 단순한 글자 바이그램과 instr 방식을 기준선으로 먼저 구현한다. 평가에서 부족할 때만 다른 방식을 검토한다."
+ },
+ {
+  "id": "T080",
+  "kind": "decision",
+  "topic_key": "agent-decision-shared-immediately",
+  "title": "에이전트가 쓴 결정은 즉시 프로젝트와 공유",
+  "body": "에이전트가 저장한 결정은 승인 없이 바로 프로젝트에 공유된다. 대신 새니타이즈, 길이 제한, 끝없는 연장 차단으로 위험을 막는다."
+ },
+ {
+  "id": "T081",
+  "kind": "decision",
+  "topic_key": "drop-event-kind-from-poc",
+  "title": "24시간 event 종류는 PoC에서 뺀다",
+  "body": "PoC의 메모리 종류는 결정과 체크포인트 둘뿐이다. 24시간짜리 event 종류는 복잡도만 늘려서 제외한다."
+ },
+ {
+  "id": "T082",
+  "kind": "decision",
+  "topic_key": "local-plugin-replaced-scope-rules-stand",
+  "title": "로컬 플러그인은 게시된 플러그인으로 대체, 스코프 규칙은 유지",
+  "body": "로컬 플러그인은 U41과 U42의 게시된 플러그인으로 바뀌었다. 스코프 규칙은 그대로 유효하다."
+ },
+ {
+  "id": "T083",
+  "kind": "decision",
+  "topic_key": "repo-docs-in-english",
+  "title": "저장소 문서는 모두 영어",
+  "body": "저장소의 모든 문서와 코드 주석은 영어로 쓴다. 한국어 테스트, 검색, 마스킹 데이터만 예외다."
+ },
+ {
+  "id": "T084",
+  "kind": "decision",
+  "topic_key": "version-numbers-only-in-evidence",
+  "title": "버전 번호는 evidence.md에만 적는다",
+  "body": "호스트, 도구, crate 버전 번호는 관측 묶음마다 한 번만 evidence.md에 적는다. 공개 문서에는 쓰지 않아 낡은 정보가 남지 않게 한다."
+ },
+ {
+  "id": "T085",
+  "kind": "decision",
+  "topic_key": "product-output-in-english",
+  "title": "제품 출력은 영어",
+  "body": "주입 라벨과 본문, 알림, 오류와 상태 값 같은 제품 출력은 영어로 한다. 호스트와 사용자 모두 같은 문구로 점검할 수 있다."
+ },
+ {
+  "id": "T086",
+  "kind": "decision",
+  "topic_key": "audit-pass2-minor-ends-pass",
+  "title": "감사 2차에서 minor만 남으면 보정 후 PASS",
+  "body": "2차 감사에서 blocker나 major가 없고 minor 결함마다 최소 보정안이 있으면, 보정을 적용하고 diff를 확인한 뒤 PASS로 닫는다."
+ },
+ {
+  "id": "T087",
+  "kind": "decision",
+  "topic_key": "per-user-port-replaced-by-u46",
+  "title": "사용자별 포트는 U46으로 대체",
+  "body": "사용자별 포트 방식은 U46으로 바뀌었다. 기존 점검과 이동 규칙은 폴백으로 남긴다."
+ },
+ {
+  "id": "T088",
+  "kind": "decision",
+  "topic_key": "m1-unassigned-stage-assignment",
+  "title": "단계가 없던 M1 항목의 배정",
+  "body": "어느 단계에도 이름이 없던 M1 항목을 각 단계에 나눠 배정했다. 누락된 항목이 없도록 목록으로 확인했다."
+ },
+ {
+  "id": "T089",
+  "kind": "decision",
+  "topic_key": "summarizer-behaviour",
+  "title": "요약기 동작",
+  "body": "요약기는 사용자가 백엔드를 고르기 전까지 꺼져 있고, 켜지면 예산 안에서만 호출한다. 실패하면 요약 없이 원문을 그대로 쓴다."
+ },
+ {
+  "id": "T090",
+  "kind": "decision",
+  "topic_key": "summarizer-details",
+  "title": "요약기 세부 사항",
+  "body": "요약 입력은 마스킹을 거친 뒤에만 백엔드로 보낸다. 응답은 길이와 형식을 검사해서 통과한 것만 저장한다."
+ },
+ {
+  "id": "T091",
+  "kind": "decision",
+  "topic_key": "claude-backend-oauth-token-replaced",
+  "title": "claude 백엔드의 토큰 없는 로그인은 U34, U38로 대체",
+  "body": "토큰 없는 claude 로그인 방식은 U34 이후 U38로 바뀌었다. claude 백엔드는 CLAUDE_CODE_OAUTH_TOKEN을 쓰도록 U32의 해당 부분을 바꾼다."
+ },
+ {
+  "id": "T092",
+  "kind": "decision",
+  "topic_key": "rebaseline-devflow-document-model",
+  "title": "devflow 문서 모델로 재정리",
+  "body": "기존 문서를 devflow 문서 모델에 맞춰 intent, spec, plan, status로 다시 나눈다. 계약은 docs/specs에 한곳으로 모은다."
+ },
+ {
+  "id": "T093",
+  "kind": "decision",
+  "topic_key": "0002-opened-with-adjustments",
+  "title": "0002는 조정된 범위로 열림",
+  "body": "사용자가 U33의 이전 범위에서 토큰 갱신 점검 S1e-1b를 0002에 넣고 그 안에서 실행하도록 조정해 0002를 열었다."
+ },
+ {
+  "id": "T094",
+  "kind": "decision",
+  "topic_key": "public-personal-tool-own-subscriptions",
+  "title": "개인 도구로 공개, 각자의 구독이나 API 키 사용",
+  "body": "MemBaton은 누구나 자기 PC에 설치해 개인 도구로 쓰도록 공개한다. 각자의 Claude와 Codex 구독 또는 API 키를 쓰며 서비스는 운영하지 않는다."
+ },
+ {
+  "id": "T095",
+  "kind": "decision",
+  "topic_key": "backend-choice-0007",
+  "title": "백엔드 선택 (0007)",
+  "body": "요약 백엔드 선택은 0007에서 사용자가 직접 고른다. 고르기 전에는 모든 LLM 호출이 꺼진 상태를 유지한다."
+ },
+ {
+  "id": "T096",
+  "kind": "decision",
+  "topic_key": "codex-hooks-are-plugin-hooks",
+  "title": "Codex 훅은 플러그인 훅이다",
+  "body": "Codex 훅은 사용자 설정 파일이 아니라 플러그인에 담아 배포한다. 그래야 MemBaton이 호스트 설정 파일을 직접 쓰지 않는다."
+ },
+ {
+  "id": "T097",
+  "kind": "decision",
+  "topic_key": "successor-changes",
+  "title": "후속 변경",
+  "body": "0003 이후 변경은 U45에 적힌 ID 순서대로 사용자가 하나씩 연다. 열린 변경은 status.md가 closed나 paused가 아닌 디렉터리다."
+ },
+ {
+  "id": "T098",
+  "kind": "decision",
+  "topic_key": "setup-adds-path-uninstall-removes",
+  "title": "setup은 동의 후 PATH에 bin 추가, uninstall이 제거",
+  "body": "setup은 사용자 동의를 받은 뒤 %LOCALAPPDATA%\\membaton\\bin을 사용자 PATH에 넣고, uninstall이 그것을 지운다."
+ },
+ {
+  "id": "T099",
+  "kind": "decision",
+  "topic_key": "process-authorization-until-0003-release",
+  "title": "0003 첫 릴리스까지의 작업 권한",
+  "body": "0003 첫 릴리스까지 작업 진행 권한을 사용자가 정해 주었다. 범위 밖의 공유 시스템 변경은 그때마다 따로 묻는다."
+ },
+ {
+  "id": "T100",
+  "kind": "decision",
+  "topic_key": "repo-object-format-0003",
+  "title": "저장소 객체 형식 (0003)",
+  "body": "저장소를 SHA-1 객체 형식으로 바꾸기로 했다. 변환 뒤 문서의 커밋 id는 새 해시로 갱신한다."
+ },
+ {
+  "id": "T101",
+  "kind": "decision",
+  "topic_key": "install-entry-0003",
+  "title": "설치 진입점 (0003)",
+  "body": "설치는 한 줄 install.ps1로 시작한다. 스크립트가 setup을 한 번 호출하고 사용자 동의는 한 번만 받는다."
+ },
+ {
+  "id": "T102",
+  "kind": "decision",
+  "topic_key": "home-files-created-at-setup",
+  "title": "~/.membaton 파일은 setup 때 만든다",
+  "body": "홈 폴더의 파일은 setup이 만든다. 데몬이나 훅이 처음 실행될 때 몰래 만들지 않는다."
+ },
+ {
+  "id": "T103",
+  "kind": "decision",
+  "topic_key": "stdio-relay-spike-answers-rev12",
+  "title": "stdio 릴레이 스파이크 뒤 12차 질문에 대한 답",
+  "body": "stdio 릴레이 스파이크 결과를 보고 12차 개정의 질문에 사용자가 답했다. 호스트는 stdio로 붙고 데몬 HTTP는 릴레이가 중계한다."
+ },
+ {
+  "id": "T104",
+  "kind": "decision",
+  "topic_key": "no-hand-edit-reinstall-after-relay",
+  "title": "호스트 설정을 손으로 고치지 않게 하고, 릴레이 뒤 재설치",
+  "body": "사용자는 호스트 설정을 손으로 편집하지 않아도 되길 원했다. 릴레이가 준비되면 이 PC의 설치를 지우고 다시 설치한다."
+ },
+ {
+  "id": "T105",
+  "kind": "decision",
+  "topic_key": "order-after-0003-closed",
+  "title": "0003 종료 뒤 순서 (U58 수정)",
+  "body": "0003이 닫힌 뒤의 다음 변경 순서를 U58에서 고쳤다. 다음 ID는 사용자가 하나씩 연다."
+ }
+]
