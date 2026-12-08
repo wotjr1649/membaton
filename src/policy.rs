@@ -7,7 +7,7 @@ use crate::sanitize::{self, CheckpointFields, Excess};
 use crate::scope::{GitState, sha256_hex};
 use crate::settings::{Loaded, Settings};
 use crate::{db, search};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1006,7 +1006,8 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
 pub const CLEANUP_BUSY: Duration = Duration::from_millis(200);
 
 /// FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` after a physical deletion, with the busy timeout at
-/// `CLEANUP_BUSY` and back at 5 s on every path; false when the cleanup was blocked.
+/// `CLEANUP_BUSY` and back at 5 s on every path; false when the cleanup was blocked or failed, so the caller's
+/// incomplete message (run `membaton prune`) follows a deletion that already committed.
 pub fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
     conn.busy_timeout(CLEANUP_BUSY)?;
     let done = (|| -> rusqlite::Result<bool> {
@@ -1015,10 +1016,7 @@ pub fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
         Ok(busy == 0)
     })();
     conn.busy_timeout(Duration::from_secs(5))?;
-    match done {
-        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => Ok(false),
-        other => other,
-    }
+    Ok(done.unwrap_or(false))
 }
 
 // ---- prune ----
