@@ -28,7 +28,7 @@ The daemon adds one input part after the session part, with git outside the data
 - Commits: subject and changed paths (`git log --name-only`) of the commits of the session window, at most 20 commits and 60 paths. The session row stores no start HEAD, so the anchor is the `head_sha` of the previous checkpoint of this worktree and branch (the one the run already loads), when it is an ancestor of HEAD; otherwise the commits not older than the session's `started_ms`.
 - Pushed: whether the run's `stop_head` is on a remote (`git rev-list --count <stop_head> --not --remotes` is 0); the count otherwise; "unknown" after a git failure or a NULL `stop_head`. A failed call leaves its line out and the run goes on.
 
-Commit subjects are other people's text; the instruction's first line covers them. After the answer, each path-like token in the fields is checked (summarizer output only, not an agent's `work_checkpoint`; skipped when any call above failed). First it loses surrounding quotes, backticks and trailing punctuation and a `:<line>[:<col>]` suffix, and `\` reads as `/`. It is path-like when it has no `://` and its last segment ends in a dot and 1 to 8 letters or digits with at least one letter. It is kept when the path exists in the worktree, is in the commit path list, or appears verbatim in the parsed session items (before the input's total cut), the previous checkpoint's part or the git facts; otherwise the token is removed and its item stays.
+Commit subjects are other people's text; the instruction's first line covers them. After the answer, each path-like token in the fields is checked (summarizer output only, not an agent's `work_checkpoint`; skipped when any call above failed). First it loses surrounding quotes, backticks and trailing punctuation and a `:<line>[:<col>]` suffix, and `\` reads as `/`. It is path-like when it holds a `/`, has no `://` and its last segment ends in a dot and 1 to 8 letters or digits with at least one letter. It is kept when the path exists in the worktree, is in the commit path list, or appears verbatim in the parsed session items (before the input's total cut), the previous checkpoint's part or the git facts; otherwise the token is removed and its item stays.
 
 ## 4. Rule skip, in shadow mode first
 
@@ -108,7 +108,7 @@ One new test file holds three limits, each printing its measure: instruction (lo
 | --- | --- |
 | Which writes supersede (6) | Only a summarizer write whose previous-checkpoint input was this session's checkpoint supersedes that session's `sum-` rows; otherwise they stay live until they expire. |
 | Merge without drops | Instruction only; nothing in code checks that a merge keeps items. |
-| Path check (3) | A token without an extension (`origin/main`, a directory) is never checked or removed. |
+| Path check (3) | A token without a `/` or without an extension (`README.md`, `Node.js`, `e.g.`, `origin/main`, a directory) is never checked or removed: prose words are not lost, and a made-up bare file name stays. |
 | MCP call counts display | Read by the private script only; no doctor line. |
 
 Known limits, which the shadow period measures: conversation-only decisions and corrections, and files written by shell commands (not in the modified list). Commits by another session or the user in the window (before or after the Stop) count as this session's. A repository with no upstream, a window without a commit, and a git time-out never skip.

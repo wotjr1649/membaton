@@ -1010,7 +1010,8 @@ fn path_form(tok: &str) -> Option<(String, String)> {
     }
     let path = t.replace('\\', "/");
     let ext = path.rsplit('/').next()?.rsplit_once('.')?.1;
-    (!path.contains("://") && (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic()))
+    // a bare name (`Node.js`, `e.g.`) is prose as often as a path: only tokens with a separator are checked
+    (path.contains('/') && !path.contains("://") && (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()) && ext.bytes().any(|b| b.is_ascii_alphabetic()))
         .then(|| (t.to_string(), path))
 }
 

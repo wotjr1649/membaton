@@ -1495,7 +1495,7 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
         ],
         "because src/ghost.rs:3:9 was wrong",
         &[],
-        &["see https://example.com/a.html and 1.0 and origin/main", "backslash src\\ghost.rs here"],
+        &["see https://example.com/a.html and 1.0 and origin/main, Node.js e.g. ghost.rs", "backslash src\\ghost.rs here"],
         &["src/ghost.rs"],
     ));
     run_a(&lab, &tp);
@@ -1511,7 +1511,7 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
             "carry src/carry.rs over",
         ]
     );
-    assert_eq!(c.open, ["see https://example.com/a.html and 1.0 and origin/main", "backslash here"]);
+    assert_eq!(c.open, ["see https://example.com/a.html and 1.0 and origin/main, Node.js e.g. ghost.rs", "backslash here"]);
     assert_eq!(c.why, "because was wrong");
     assert!(c.next.is_empty(), "an item left empty is dropped");
     // an agent's work_checkpoint is never checked
