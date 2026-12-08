@@ -1,7 +1,8 @@
 //! Concurrency and failure tests (M3): many clients against one real daemon, event_id retransmission,
 //! same-topic contention, and a hard kill during writes followed by an integrity check and a restart.
-// MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
-#![cfg(debug_assertions)]
+// MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home, so the daemon
+// tests are debug-only. The in-process tick runs (0005 L7) also run in release builds, for their timings.
+#![cfg_attr(not(debug_assertions), allow(dead_code, unused_imports))]
 mod common;
 
 use common::harness::*;
@@ -146,6 +147,7 @@ fn done(name: &str, t0: Instant) {
     assert!(slowest < 30_000, "a call waited {slowest} ms");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "M3 load test, about 4 minutes in a debug build: cargo test --test concurrency -- --ignored"]
 fn twenty_clients_write_two_hundred_times_each() {
@@ -203,6 +205,7 @@ fn twenty_clients_write_two_hundred_times_each() {
     done("20x200", t0);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "M3 load test, about 4 minutes in a debug build: cargo test --test concurrency -- --ignored"]
 fn event_id_retransmission_under_contention() {
@@ -293,6 +296,7 @@ fn assert_chain_of(env: &Env, project: &str, topic: &str, n: i64) {
     assert_eq!(ch.last().unwrap().1, "active", "the live head is revision {n}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "M3 load test, about 4 minutes in a debug build: cargo test --test concurrency -- --ignored"]
 fn same_topic_contention() {
@@ -398,6 +402,7 @@ fn reap_and_wait_free(env: &mut Env) {
     }
 }
 
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "M3 load test, about 4 minutes in a debug build: cargo test --test concurrency -- --ignored"]
 fn taskkill_during_writes_leaves_a_sound_database() {
@@ -505,128 +510,210 @@ fn taskkill_during_writes_leaves_a_sound_database() {
     done("taskkill", t0);
 }
 
-/// 0005 plan L7: the tick in a loop on a shared in-process `Core` (a test home, no daemon) while 20 clients run
-/// hook prompts and the MCP tools' write and recall paths; due rows are added between ticks, so prune really deletes
-/// and its file cleanup runs.
-#[test]
-#[ignore = "0005 L7 load run, about a minute in a debug build: cargo test --test concurrency tick_ -- --ignored"]
-fn tick_in_a_loop_beside_hook_and_mcp_clients() {
-    use membaton::core::Core;
-    use membaton::hook::HookRequest;
-    use membaton::policy::{self, CheckpointInput, Origin, Outcome, PruneOutcome, Trust};
-    use membaton::scope::{Git, GitState, Host};
-    use membaton::search::{self, Params};
-    use membaton::settings::Settings;
-    use std::sync::Arc;
-    let _g = serial();
-    let t0 = Instant::now();
-    let home = TempDir::new("l7");
-    let (_t, r) = repo("l7");
-    let s = Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() };
-    let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), Git::new("git"), home.path().join("user")).unwrap());
-    let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
-    let hook = |sid: &str, event: &str| {
-        let req = HookRequest { host: "codex".into(), event: event.into(), session_id: sid.into(), cwd: r.to_string_lossy().into(), ..HookRequest::default() };
-        let t = Instant::now();
-        let resp = core.hook(Host::Codex, &req);
-        assert!(resp.log.is_none(), "{event} by {sid}: {:?}", resp.log);
-        t.elapsed()
-    };
-    for c in 0..CLIENTS {
-        hook(&format!("t{c:02}"), "session-start");
+// ---- 0005 L7: the tick on a shared in-process Core beside 20 clients ----
+
+use membaton::core::Core;
+use membaton::hook::HookRequest;
+use membaton::policy::{self, CheckpointInput, Origin, Outcome, PruneOutcome, Trust};
+use membaton::scope::{Git, GitState, Host};
+use membaton::search::{self as msearch, Params};
+use membaton::settings::Settings;
+use std::sync::Arc;
+
+/// A shared `Core` on a test home (no daemon), 20 registered Codex sessions in a real repository, and `seed` live
+/// checkpoints in another project that a test makes due.
+struct L7 {
+    core: Arc<Core>,
+    mh: daemon::Home,
+    s: Settings,
+    r: PathBuf,
+    seeds: Vec<i64>,
+    /// Client iterations finished.
+    progress: AtomicUsize,
+    _dirs: (TempDir, TempDir),
+}
+
+impl L7 {
+    fn new(tag: &str, seed: usize) -> L7 {
+        let home = TempDir::new(tag);
+        let (t, r) = repo(tag);
+        let s = Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() };
+        let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), Git::new("git"), home.path().join("user")).unwrap());
+        let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
+        let mut l = L7 { core, mh, s, r, seeds: Vec::new(), progress: AtomicUsize::new(0), _dirs: (home, t) };
+        for c in 0..CLIENTS {
+            l.hook(&format!("t{c:02}"), "session-start");
+        }
+        let now = policy::wall_ms();
+        let unknown = GitState::unknown();
+        let o = Origin { project_id: "seed-p", worktree_id: "seed-w", host: "codex", session_id: None, trust: Trust::Agent, git: &unknown, daemon_token: None };
+        l.seeds = (0..seed)
+            .map(|i| {
+                let goal = format!("seed {}", word(i));
+                let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+                match policy::write_checkpoint(&mut l.core.conn(), &o, &input, &l.s, now).unwrap() {
+                    Outcome::Written { id, .. } => id,
+                    o => panic!("{o:?}"),
+                }
+            })
+            .collect();
+        l
     }
-    // seed rows in another project: SEED live checkpoints, DUE0 of them due (expired past grace) at once
-    const SEED: usize = 3000;
-    const DUE0: usize = 1000;
-    let now = policy::wall_ms();
-    let unknown = GitState::unknown();
-    let seed_origin = Origin { project_id: "seed-p", worktree_id: "seed-w", host: "codex", session_id: None, trust: Trust::Agent, git: &unknown, daemon_token: None };
-    let seeds: Vec<i64> = (0..SEED)
-        .map(|i| {
-            let goal = format!("seed {}", word(i));
-            let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
-            match policy::write_checkpoint(&mut core.conn(), &seed_origin, &input, &s, now).unwrap() {
-                Outcome::Written { id, .. } => id,
-                o => panic!("{o:?}"),
-            }
-        })
-        .collect();
-    let expire = |ids: &[i64]| {
+
+    /// One hook call that must answer without a log line; its start and end.
+    fn hook(&self, sid: &str, event: &str) -> (Instant, Instant) {
+        let req = HookRequest { host: "codex".into(), event: event.into(), session_id: sid.into(), cwd: self.r.to_string_lossy().into(), ..HookRequest::default() };
+        let t = Instant::now();
+        let resp = self.core.hook(Host::Codex, &req);
+        assert!(resp.log.is_none(), "{event} by {sid}: {:?}", resp.log);
+        (t, Instant::now())
+    }
+
+    /// Makes these seed rows due: expired past the grace period.
+    fn expire(&self, ids: &[i64]) {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        core.conn().execute(&format!("UPDATE memory SET expires_ms = ?1 WHERE id IN ({list})"), [policy::wall_ms() - 8 * policy::DAY]).unwrap();
-    };
-    expire(&seeds[..DUE0]);
-    let stop = AtomicBool::new(false);
-    let hook_slowest = AtomicU64::new(0);
-    let (due, deleted, ticks, slowest_tick) = std::thread::scope(|sc| {
-        let ticker = sc.spawn(|| {
-            let (mut due, mut deleted, mut ticks, mut slowest) = (DUE0, 0usize, 0usize, Duration::ZERO);
-            let mut next = DUE0;
-            loop {
-                let last = stop.load(Ordering::SeqCst);
-                if !last && next < SEED {
-                    let k = (next + 50).min(SEED);
-                    expire(&seeds[next..k]);
-                    due += k - next;
-                    next = k;
-                }
-                let t = Instant::now();
-                let tick = core.tick(&mh, policy::wall_ms());
-                slowest = slowest.max(t.elapsed());
-                ticks += 1;
-                match tick.prune {
-                    Some(PruneOutcome::Done { deleted: n, complete: true }) => deleted += n,
-                    other => panic!("tick {ticks}: {other:?}"),
-                }
-                if last {
-                    return (due, deleted, ticks, slowest);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        });
+        self.core.conn().execute(&format!("UPDATE memory SET expires_ms = ?1 WHERE id IN ({list})"), [policy::wall_ms() - 8 * policy::DAY]).unwrap();
+    }
+
+    /// One tick, which must prune and finish its cleanup; the rows it deleted.
+    fn tick(&self) -> usize {
+        match self.core.tick(&self.mh, policy::wall_ms()).prune {
+            Some(PruneOutcome::Done { deleted, complete: true }) => deleted,
+            other => panic!("tick: {other:?}"),
+        }
+    }
+
+    /// 20 clients, 100 iterations each: a prompt hook, then what the MCP tools do (bind, git without the connection,
+    /// a decision or checkpoint write, a recall that finds it). Every prompt hook's start and end.
+    fn clients(&self) -> Vec<(Instant, Instant)> {
         clients(CLIENTS, |c| {
             let sid = format!("t{c:02}");
+            let mut hooks = Vec::new();
             for i in 0..100usize {
-                let h = hook(&sid, "prompt");
-                hook_slowest.fetch_max(h.as_millis() as u64, Ordering::SeqCst);
-                // what the MCP tools do: bind, read git without the connection, write, then recall
+                hooks.push(self.hook(&sid, "prompt"));
                 let t = Instant::now();
+                let core = &self.core;
                 let ses = core.bind(None, Some(&sid)).unwrap();
                 let git = core.git_state(&ses).unwrap();
                 let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some(&sid), trust: Trust::Agent, git: &git, daemon_token: Some(&core.token) };
                 let tag = format!("c{c:02} i{i:03} {}", word(c * 1000 + i));
                 let out = if i.is_multiple_of(2) {
                     let d = policy::DecisionInput { topic_key: &format!("l7-{c:02}-{i:03}"), title: &format!("title {tag}"), body: "body", evidence: None, expected_revision: None, event_id: None };
-                    policy::write_decision(&mut core.conn(), &o, &d, &s, policy::wall_ms()).unwrap()
+                    policy::write_decision(&mut core.conn(), &o, &d, &self.s, policy::wall_ms()).unwrap()
                 } else {
                     let goal = format!("goal {tag}");
                     let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
-                    policy::write_checkpoint(&mut core.conn(), &o, &input, &s, policy::wall_ms()).unwrap()
+                    policy::write_checkpoint(&mut core.conn(), &o, &input, &self.s, policy::wall_ms()).unwrap()
                 };
                 let Outcome::Written { id, .. } = out else { panic!("{tag}: {out:?}") };
                 let conn = core.conn();
                 let n = policy::clock(&conn, policy::wall_ms()).unwrap().now;
-                let hits = search::search(&conn, &word(c * 1000 + i), &Params { project_id: &ses.project_id, now_ms: n, limit: 5 }).unwrap();
+                let hits = msearch::search(&conn, &word(c * 1000 + i), &Params { project_id: &ses.project_id, now_ms: n, limit: 5 }).unwrap();
                 drop(conn);
                 assert!(hits.iter().any(|h| h.id == id), "recall {tag}");
                 SLOWEST_MS.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
+                self.progress.fetch_add(1, Ordering::SeqCst);
+            }
+            hooks
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// The pass conditions: the due rows and nothing else deleted, every client write kept, integrity ok, no failed
+    /// or incomplete tick in hook.log.
+    fn check(&self, due: usize, deleted: usize) {
+        let db = self.core.conn();
+        let n = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(deleted, due, "the ticks deleted every due row");
+        assert_eq!(n("SELECT count(*) FROM memory WHERE project_id='seed-p'"), (self.seeds.len() - due) as i64, "and nothing else of the seed");
+        assert_eq!(n("SELECT count(*) FROM memory WHERE project_id<>'seed-p'"), (CLIENTS * 100) as i64, "every client write is kept");
+        let ic: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(ic, "ok");
+        let log = std::fs::read_to_string(self.mh.dir.join("logs").join("hook.log")).unwrap_or_default();
+        assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
+    }
+}
+
+fn slowest(hooks: &[(Instant, Instant)]) -> Duration {
+    hooks.iter().map(|(a, b)| *b - *a).max().unwrap_or_default()
+}
+
+/// 0005 plan L7: the tick in a loop (every 20 ms) beside the clients; due rows are added between ticks, so prune
+/// really deletes and its file cleanup runs.
+#[test]
+#[ignore = "0005 L7 load run, about two minutes in a debug build: cargo test --test concurrency tick_ -- --ignored"]
+fn tick_in_a_loop_beside_hook_and_mcp_clients() {
+    let _g = serial();
+    let t0 = Instant::now();
+    const SEED: usize = 3000;
+    let l = L7::new("l7", SEED);
+    l.expire(&l.seeds[..1000]);
+    let stop = AtomicBool::new(false);
+    let (hooks, (due, deleted, ticks, slowest_tick)) = std::thread::scope(|sc| {
+        let ticker = sc.spawn(|| {
+            let (mut due, mut deleted, mut ticks, mut slowest) = (1000, 0usize, 0usize, Duration::ZERO);
+            loop {
+                let last = stop.load(Ordering::SeqCst);
+                if !last && due < SEED {
+                    let k = (due + 50).min(SEED);
+                    l.expire(&l.seeds[due..k]);
+                    due = k;
+                }
+                let t = Instant::now();
+                deleted += l.tick();
+                slowest = slowest.max(t.elapsed());
+                ticks += 1;
+                if last {
+                    return (due, deleted, ticks, slowest);
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
         });
+        let hooks = l.clients();
         stop.store(true, Ordering::SeqCst);
-        ticker.join().unwrap()
+        (hooks, ticker.join().unwrap())
     });
-    let db = core.conn();
-    let left = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(deleted, due, "the ticks deleted every due row");
-    assert_eq!(left("SELECT count(*) FROM memory WHERE project_id='seed-p'"), (SEED - due) as i64, "and nothing else of the seed");
-    assert_eq!(left("SELECT count(*) FROM memory WHERE project_id<>'seed-p'"), (CLIENTS * 100) as i64, "every client write is kept");
-    let ic: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
-    assert_eq!(ic, "ok");
-    drop(db);
-    let log = std::fs::read_to_string(home.path().join("logs").join("hook.log")).unwrap_or_default();
-    assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
-    let hs = hook_slowest.load(Ordering::SeqCst);
-    eprintln!("M3 L7 tick: {ticks} ticks, {deleted} rows deleted, slowest tick {slowest_tick:?}, slowest hook {hs} ms");
-    assert!(hs < 30_000, "a hook waited {hs} ms");
+    l.check(due, deleted);
+    let hs = slowest(&hooks);
+    eprintln!("M3 L7 tick: {ticks} ticks, {deleted} rows deleted, slowest tick {slowest_tick:?}, slowest hook {hs:?}");
+    assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
     done("L7 tick", t0);
+}
+
+/// 0005 L7b: one realistic tick (the daemon ticks hourly) partway through the clients' run, with 500 rows due then.
+#[test]
+#[ignore = "0005 L7b load run: cargo test --release --test concurrency one_tick -- --ignored --nocapture"]
+fn one_tick_with_500_due_rows_beside_hook_and_mcp_clients() {
+    let _g = serial();
+    let t0 = Instant::now();
+    const DUE: usize = 500;
+    let l = L7::new("l7b", 2 * DUE);
+    let (hooks, (from, to, deleted)) = std::thread::scope(|sc| {
+        let ticker = sc.spawn(|| {
+            // reading: "partway" is once the clients have finished half their iterations
+            while l.progress.load(Ordering::SeqCst) < CLIENTS * 50 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            l.expire(&l.seeds[..DUE]);
+            let from = Instant::now();
+            let deleted = l.tick();
+            (from, Instant::now(), deleted)
+        });
+        let hooks = l.clients();
+        (hooks, ticker.join().unwrap())
+    });
+    l.check(DUE, deleted);
+    let overlap: Vec<_> = hooks.iter().copied().filter(|(a, b)| *a < to && *b > from).collect();
+    let hs = slowest(&hooks);
+    eprintln!(
+        "M3 L7b: slowest prompt hook {hs:?}; slowest overlapping the tick {:?} ({} overlapped); tick {:?}, {deleted} rows deleted; {} prompt hooks",
+        slowest(&overlap),
+        overlap.len(),
+        to - from,
+        hooks.len()
+    );
+    assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
+    done("L7b tick", t0);
 }
