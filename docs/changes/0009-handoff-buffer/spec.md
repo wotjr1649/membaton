@@ -1,6 +1,6 @@
 # 0009 Handoff buffer: Spec
 
-- Status: drafting; audit 3 HOLD (0 blocker, 1 major, 4 minor) corrected, audit 4 pending. Section 12 lists the defaults taken without a user decision.
+- Status: implementing; audit PASS (U15) on 2026-12-09, implementation review 1 fixed (rules in sections 3, 4, 6 and 12). Section 12 lists the defaults taken without a user decision.
 - Relies on: [summarizer-runs.md](../../specs/summarizer-runs.md), [mcp-tools.md](../../specs/mcp-tools.md), [injection.md](../../specs/injection.md), [delivery.md](../../specs/delivery.md), [scope-session.md](../../specs/scope-session.md), [storage.md](../../specs/storage.md), [cli.md](../../specs/cli.md), [daemon.md](../../specs/daemon.md), [hosts.md](../../specs/hosts.md), [settings.md](../../specs/settings.md), [overview.md](../../specs/overview.md), [U15](../../specs/decisions.md), [U60](../../specs/decisions.md).
 
 ## 1. What 0009 builds
@@ -28,7 +28,7 @@ The daemon adds one input part after the session part, with git outside the data
 - Commits: subject and changed paths (`git log --name-only`) of the commits of the session window, at most 20 commits and 60 paths. The session row stores no start HEAD, so the anchor is the `head_sha` of the previous checkpoint of this worktree and branch (the one the run already loads), when it is an ancestor of HEAD; otherwise the commits not older than the session's `started_ms`.
 - Pushed: whether the run's `stop_head` is on a remote (`git rev-list --count <stop_head> --not --remotes` is 0); the count otherwise; "unknown" after a git failure or a NULL `stop_head`. A failed call leaves its line out and the run goes on.
 
-Commit subjects are other people's text; the instruction's first line covers them. After the answer, each path-like token in the fields is checked (summarizer output only, not an agent's `work_checkpoint`; skipped when any call above failed). First it loses surrounding quotes, backticks and trailing punctuation and a `:<line>[:<col>]` suffix, and `\` reads as `/`. It is path-like when it holds a `/`, has no `://` and its last segment ends in a dot and 1 to 8 letters or digits with at least one letter. It is kept when the path exists in the worktree, is in the commit path list, or appears verbatim in the parsed session items (before the input's total cut), the previous checkpoint's part or the git facts; otherwise the token is removed and its item stays.
+Commit subjects are other people's text; the instruction's first line covers them. After the answer, each path-like token in the fields is checked (summarizer output only, not an agent's `work_checkpoint`; skipped when any call above failed). First it loses surrounding quotes, backticks and trailing punctuation and a `:<line>[:<col>]` suffix, and `\` reads as `/`, in the compared texts too. It is path-like when it holds a `/`, has no `://` and its last segment ends in a dot and 1 to 8 letters or digits with at least one letter. It is kept when the path exists in the worktree (only a relative path without `..` segments is tested), is in the commit path list, or occurs in the parsed session items (before the input's total cut), the previous checkpoint's part or the git facts (a relative path occurs in an absolute one); otherwise the token is removed and its item stays.
 
 ## 4. Rule skip, in shadow mode first
 
@@ -43,7 +43,7 @@ The verdict is computed once per run, after the input parts are assembled and be
 7. This session has no live checkpoint of this worktree (an agent's or an earlier summary), so the model closes its next steps.
 8. The session made at least one commit (the commit list of section 3 is not empty), so a window with no commit is never skipped.
 
-**Shadow.** In the first release `SKIP_RULE_ON` is false: the run goes on to the backend as today, and the daemon writes one `metrics` row per run (host, session, items 0) with point `skip_rule:yes` or `skip_rule:no:<n>`, n being the first failed condition. With `metrics.enabled` off nothing is recorded and the rule is not switched on. A row joins its run by host and session: the session's first `summary_log` row at or after the row's `at_ms`, and the checkpoint created in that run.
+**Shadow.** In the first release `SKIP_RULE_ON` is false: the run goes on to the backend as today, and the daemon writes one `metrics` row per run whose outcome moves the session's summary offset, in that outcome's transaction (a run that fails and is retried writes none, so a retry never counts twice; host, session, items 0), with point `skip_rule:yes` or `skip_rule:no:<n>`, n being the first failed condition. With `metrics.enabled` off nothing is recorded and the rule is not switched on. A row joins its run by host and session: the session's first `summary_log` row at or after the row's `at_ms`, and the checkpoint created in that run.
 
 **Switch-on.** After 2 weeks or 30 `skip_rule:yes` runs, whichever comes first, with zero false skips. A false skip is a `skip_rule:yes` run whose model outcome is `written` and whose checkpoint has a line the private script (section 11) finds restated by neither commits nor documents, and the user, shown only the ids, confirms with `membaton show` to be a failed attempt, running work, a next step or a correction. With zero, the agent proposes the constant change for a release the user asks for (below 10 candidates the user is asked first); with any, the rule stays off and the case goes to the user.
 
@@ -61,7 +61,7 @@ The verdict is computed once per run, after the input parts are assembled and be
 
 ## 6. Supersession of automatic checkpoints
 
-[storage.md](../../specs/storage.md), Lifetime rules item 4 gains: in the transaction that writes a summarizer checkpoint whose previous-checkpoint input was a checkpoint of the same `(host, session_id)`, every active checkpoint of that session and the same `worktree_id` whose `event_id` starts with `sum-` becomes `superseded` (`state_changed_ms` = now). In any other case (the previous checkpoint was another session's, or an agent writes) nothing is superseded. `work_checkpoint` over MCP rejects an `event_id` beginning `sum-`, so an agent's checkpoint is never superseded.
+[storage.md](../../specs/storage.md), Lifetime rules item 4 gains: in the transaction that writes a summarizer checkpoint whose previous-checkpoint input was a summarizer checkpoint (`event_id` starts with `sum-`) of the same `(host, session_id)`, every active checkpoint of that session and the same `worktree_id` whose `event_id` starts with `sum-` becomes `superseded` (`state_changed_ms` = now). In any other case (the previous checkpoint was another session's or an agent's, or an agent writes) nothing is superseded. `work_checkpoint` over MCP rejects an `event_id` beginning `sum-`, so an agent's checkpoint is never superseded.
 
 Superseded rows leave recall, injection and deltas; prune deletes them after `retention.grace` (item 7); forget and restore (item 5) already handle `superseded`. It does not cascade.
 
@@ -106,7 +106,7 @@ One new test file holds three limits, each printing its measure: instruction (lo
 
 | Item | Default |
 | --- | --- |
-| Which writes supersede (6) | Only a summarizer write whose previous-checkpoint input was this session's checkpoint supersedes that session's `sum-` rows; otherwise they stay live until they expire. |
+| Which writes supersede (6) | Only a summarizer write whose previous-checkpoint input was this session's own summarizer (`sum-`) checkpoint supersedes that session's `sum-` rows; after an agent's checkpoint of the session the earlier summaries were never merged and stay live until they expire. |
 | Merge without drops | Instruction only; nothing in code checks that a merge keeps items. |
 | Path check (3) | A token without a `/` or without an extension (`README.md`, `Node.js`, `e.g.`, `origin/main`, a directory) is never checked or removed: prose words are not lost, and a made-up bare file name stays. |
 | MCP call counts display | Read by the private script only; no doctor line. |

@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use transcript::{Part, Window};
@@ -805,7 +805,7 @@ fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool,
     let now = policy::clock(&conn, w)?.now;
     let (c, _) = inject::pick_checkpoint(&conn, &p.project_id, &p.stop_worktree, &p.stop_branch, now)?;
     let Some(r) = c else { return Ok(("(none)".into(), false, None)) };
-    let own = r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str());
+    let own = r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str()) && r.event_id.as_deref().is_some_and(|e| e.starts_with("sum-"));
     let c = policy::Checkpoint::from_row(&r);
     let mut out = vec![format!("Goal: {}", c.goal)];
     for (name, items) in [("Changed", &c.changed), ("Tried", &c.verified), ("Open", &c.open), ("Next", &c.next)] {
@@ -949,16 +949,12 @@ fn relative_to(wt: &str, file: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-/// One `metrics` row of the shadow rule: point `skip_rule:yes` or `skip_rule:no:<n>`, no items.
-fn record_rule(core: &Core, p: &Pending, failed: Option<u8>, at: i64, t0: Instant) {
-    if !core.settings.metrics_enabled {
-        return;
-    }
-    let point = failed.map_or("skip_rule:yes".to_string(), |n| format!("skip_rule:no:{n}"));
-    let _ = core.conn().execute(
-        "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
-        params![at, p.host.as_str(), p.session_id, point, t0.elapsed().as_millis() as i64],
-    );
+/// The shadow rule's `metrics` row (point `skip_rule:yes` or `skip_rule:no:<n>`, no items), written by `finish` when
+/// the run's outcome moves the offset: the point, `at_ms` and the latency.
+type RuleRow = (String, i64, i64);
+
+fn rule_row(failed: Option<u8>, at: i64, t0: Instant) -> RuleRow {
+    (failed.map_or("skip_rule:yes".to_string(), |n| format!("skip_rule:no:{n}")), at, t0.elapsed().as_millis() as i64)
 }
 
 /// The path check after an answer (0009 spec section 3): a path-like token that exists nowhere is removed from the
@@ -973,7 +969,9 @@ struct PathCheck {
 
 impl PathCheck {
     fn keeps(&self, raw: &str, path: &str) -> bool {
-        self.seen.contains(raw) || self.seen.contains(path) || self.known.contains(path) || self.root.join(path).exists()
+        // an absolute token or one with `..` names a place outside the worktree
+        let inside = Path::new(path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        self.seen.contains(raw) || self.seen.contains(path) || self.known.contains(path) || (inside && self.root.join(path).exists())
     }
 
     fn text(&self, s: &str) -> String {
@@ -1056,6 +1054,8 @@ struct Fin {
     /// A checkpoint to write, its event id and whether it supersedes the session's earlier `sum-` rows; the first row
     /// becomes `written` or `rejected`.
     write: Option<(Answer, String, bool)>,
+    /// The shadow rule's row, written when `offset` moves.
+    rule: Option<RuleRow>,
     /// A setup error: the backend stops with this cause.
     stop: Option<&'static str>,
     /// A usage limit, with the reset time the backend gave: the backend pauses.
@@ -1064,7 +1064,7 @@ struct Fin {
 
 impl Fin {
     fn new(offset: Option<u64>, clear: Option<bool>, fails: Fails, rows: Vec<LogRow>) -> Fin {
-        Fin { offset, clear, fails, rows, write: None, stop: None, limit: None }
+        Fin { offset, clear, fails, rows, write: None, rule: None, stop: None, limit: None }
     }
     /// Offset, pending and `fails` unchanged; the backend stops.
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
@@ -1120,16 +1120,17 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     let input = format!("Previous checkpoint:\n{prev}\n\nSession transcript since then:\n{session}\n\nGit facts:\n{facts_text}");
     // the rule skip's verdict, once per run, before the first call (0009 spec section 4)
     let failed = rule_failed(core, p, wt.as_deref(), &part, &facts, w)?;
-    record_rule(core, p, failed, now(), t0);
+    let rule = core.settings.metrics_enabled.then(|| rule_row(failed, now(), t0));
     if rule_skip(core.summarizer.rule_on(), failed) {
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
-        return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]), w);
+        return finish(core, s, &first, p, Fin { rule, ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]) }, w);
     }
     // a failed git call skips the path check
     let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
         root: PathBuf::from(wt),
         known: facts.commits.iter().flatten().flat_map(|(_, v)| v.iter().cloned()).collect(),
-        seen: format!("{}\n{prev}\n{facts_text}", transcript::joined(&part)),
+        // `\` reads as `/` here too: host tool lines hold absolute backslash paths, the answer a relative form
+        seen: format!("{}\n{prev}\n{facts_text}", transcript::joined(&part)).replace('\\', "/"),
     });
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
@@ -1187,7 +1188,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let (reply, latency) = call(&input);
         let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency);
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
-        let fin = match judge(&reply) {
+        let mut fin = match judge(&reply) {
             Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
             Ok(a) => Fin { write: Some((fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a))), event_id(p.host, &p.session_id, &input), own)), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
@@ -1218,6 +1219,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 Fin::new(None, None, Fails::Bump, vec![row("failed")])
             }
         };
+        fin.rule = rule.clone();
         // a setup error or a usage limit of this backend: the same run calls the next available one
         let mut next = fin.stop.is_some() || fin.limit.is_some();
         // the run's outcome stands, then that backend stops (unless the outcome already stopped it)
@@ -1300,6 +1302,12 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             && path_now.as_deref() == Some(p.path.as_str())
         {
             tx.execute("UPDATE session SET summary_offset=?3 WHERE host=?1 AND session_id=?2", params![h, sid, o as i64])?;
+            if let Some((point, at, latency)) = &f.rule {
+                tx.execute(
+                    "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
+                    params![at, h, sid, point, latency],
+                )?;
+            }
         }
         // pending stays when a Stop arrived during the run or the 8 MB limit cut the content
         if clear == Some(false) && seq_now == p.stop_seq {

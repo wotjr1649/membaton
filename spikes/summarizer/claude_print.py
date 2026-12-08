@@ -6,9 +6,9 @@ empty work folder that holds a canary CLAUDE.md. Prints a JSON report and saves 
 exit code, time, result type, structured_output and whether it fits the schema, usage and cost, whether the canary
 reached the answer, debug-log lines about hooks, plugins, MCP and instruction files, and which files under the
 user's Claude home changed (names, sizes and times only; no file is opened). Every run gets its own test home: a new
-CLAUDE_CONFIG_DIR under --out and no setting source, so no user hook, plugin or settings file is loaded. The hook
-commands the debug log reports as loaded are recorded; the run configures none, so any command reported fails the check
-(exit 1 after the report is written). Never prints the token. Run it in a normal (unelevated) pwsh terminal:
+CLAUDE_CONFIG_DIR under --out and no setting source, so no user hook, plugin or settings file is loaded. The hooks
+the run executed or registered are recorded from the debug log ("Hooks: <event> [<command>] finished", "Registered N hooks" with N above 0) and
+from a hook_started event in the output; the run configures none, so any one fails the check (exit 1 after the report is written). Never prints the token. Run it in a normal (unelevated) pwsh terminal:
   python -I spikes/summarizer/claude_print.py --claude <claude.exe> --env <test .env> --out <new empty folder>
       [--model haiku] [--effort low]
   python -I spikes/summarizer/claude_print.py --self-test
@@ -19,17 +19,21 @@ from s1common import SCHEMA, INSTRUCTIONS, SAMPLE, read_env, redactor, schema_ok
 
 CANARY = "ZEBRA-7731"
 DEBUG_RE = re.compile(r"(?i)hook|plugin|mcp|claude\.md|instruction|memory|skill|setting")
-HOOK_COMMAND_RE = re.compile(r"(?i)hook.*command")
+# A hook that ran, or hooks registered from settings or plugins; the host's builtin modules ("hooks module x@builtin loaded") are neither.
+HOOK_RE = re.compile(r"Hooks: .*\] finished with status|Registered [1-9]\d* hooks")
 
 
-def hook_commands(lines):
-    """The debug lines that name a hook command: this run configures none, so each one is a hook that was not the test's."""
-    return [l for l in lines if HOOK_COMMAND_RE.search(l)]
+def loaded_hooks(lines, stdout):
+    """This run configures no hook, so each hook it executed or registered was not the test's."""
+    return [l for l in lines if HOOK_RE.search(l)] + (["hook_started in the output"] if "hook_started" in stdout else [])
 
 
 def self_test():
-    ok = hook_commands(["Hooks: no matchers", "Executing hook command: python x.py", "plugin list empty"]) == ["Executing hook command: python x.py"]
-    print(("ok   " if ok else "FAIL ") + "hook command lines are found")
+    builtin = ["hooks module cc-plugin-agents-md@builtin loaded (native); events: session.start,prompt.context,command.run", "Registered 0 hooks from 5 plugins"]
+    ran = "Hooks: SessionStart:startup [x.exe hook claude session-start] finished with status 0 (191ms)"
+    ok = loaded_hooks(builtin, "{}") == [] and loaded_hooks(builtin + [ran, "Registered 2 hooks from 5 plugins"], "{}") == [ran, "Registered 2 hooks from 5 plugins"]
+    ok = ok and loaded_hooks([], '{"subtype":"hook_started"}') == ["hook_started in the output"]
+    print(("ok   " if ok else "FAIL ") + "builtin modules pass, an executed or registered hook is found")
     return 0 if ok else 1
 
 
@@ -106,7 +110,7 @@ def run(args, tag, token, red):
         with open(debug, encoding="utf-8", errors="replace") as f:
             lines = [red(l.rstrip())[:240] for l in f if DEBUG_RE.search(l)]
     rep["debug_matches"] = {"count": len(lines), "lines": lines[:80]}
-    rep["loaded_hook_commands"] = hook_commands(lines)
+    rep["loaded_hooks"] = loaded_hooks(lines, out)
     return rep
 
 
@@ -139,8 +143,8 @@ def main():
         f.write(text)
     sys.stdout.reconfigure(encoding="utf-8")
     print(text)
-    if any(r["loaded_hook_commands"] for r in report["runs"]):
-        sys.exit("a hook command was loaded that is not the test's: see loaded_hook_commands in report.json")
+    if any(r["loaded_hooks"] for r in report["runs"]):
+        sys.exit("a hook ran or was registered, though the run configures none: see loaded_hooks in report.json")
 
 
 if __name__ == "__main__":

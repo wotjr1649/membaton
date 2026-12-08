@@ -2,7 +2,7 @@
 # (this environment's Bash is not):  pwsh -File spikes/host-check/claude-check.ps1 [-Model haiku]
 # User settings and plugins are not loaded (--setting-sources project, --strict-mcp-config); everything comes from files
 # in the result folder under %LOCALAPPDATA%\membaton-test (a new test folder per run; project settings only). Claude configuration files are not changed.
-# Every run records the hook commands the stream reports as loaded (summary.json) and fails when one is not this run's own hook.
+# Every run records the hooks the stream reports as started (summary.json) and fails when more start than the run configured.
 # -Prepare writes the files for the manual interactive check (model cd, /clear, systemMessage on screen) and prints
 # the claude arguments and the command that stops the spike server afterwards.
 # Manual parts, not covered by the run: that interactive check, and the local-marketplace plugin install (0001 evidence, B1 (5)).
@@ -36,19 +36,32 @@ function Helper($form, [string]$opt = '', [string]$label = $form) {
     'cmd'  { "`"$py`" -I `"$probe`" helper $label `"$out`" $opt" }
   }
 }
-# The hook commands the host's JSON stream reports (any "command" or "commandWindows" value on a line that names a hook). Each must
-# lie under this run's folder: that is the test's own hook (a probe or the MemBaton test build). Any other one fails the run.
+# The stream reports each started hook as {"subtype":"hook_started","hook_event":"SessionStart",...} (no command text; other events only
+# with --include-hook-events). A run configures the hooks of its own <tag>-settings.json and, when the test copy of the plugin exists,
+# those of its hooks.json: more started hooks of an event than that make the run fail (a user or plugin hook was loaded).
 function LoadedHooks([string[]]$files) {
-  $cmds = [Collections.Generic.SortedSet[string]]::new()
+  $plug = Join-Path $out 'plugin-claude\hooks\hooks.json'
+  $started = [ordered]@{}; $foreign = @()
   foreach ($f in $files) {
-    if (-not (Test-Path -LiteralPath $f)) { continue }
+    $name = [IO.Path]::GetFileName($f) -replace '-stream\.jsonl$'
+    $want = @{}
+    foreach ($c in (Join-Path $out "$name-settings.json"), $plug) {
+      if (-not (Test-Path -LiteralPath $c)) { continue }
+      $h = (Get-Content -Raw -LiteralPath $c | ConvertFrom-Json).hooks
+      if ($h) { foreach ($p in $h.PSObject.Properties) { $want[$p.Name] += @($p.Value | ForEach-Object { $_.hooks }).Count } }
+    }
+    $got = @{}
     foreach ($line in [IO.File]::ReadLines($f)) {
-      if ($line -notmatch '(?i)hook') { continue }
-      foreach ($m in [regex]::Matches($line, '"command(?:Windows)?"\s*:\s*("(?:[^"\\]|\\.)*")')) { [void]$cmds.Add(($m.Groups[1].Value | ConvertFrom-Json)) }
+      if ($line -notmatch '"subtype"\s*:\s*"hook_started"') { continue }
+      $ev = [string](($line | ConvertFrom-Json).hook_event)
+      $got[$ev] += 1
+    }
+    foreach ($ev in $got.Keys) {
+      $started["$name $ev"] = $got[$ev]
+      if ($got[$ev] -gt [int]$want[$ev]) { $foreign += "$name ${ev}: $($got[$ev]) started, $([int]$want[$ev]) configured" }
     }
   }
-  $mine = $out.ToLowerInvariant().Replace('\', '/')
-  [pscustomobject]@{ commands = @($cmds); foreign = @($cmds | Where-Object { -not $_.ToLowerInvariant().Replace('\', '/').Contains($mine) }) }
+  [pscustomobject]@{ started = $started; foreign = $foreign }
 }
 function StartPy([string[]]$a) { Start-Process $py -ArgumentList (@('-I') + $a) -PassThru -WindowStyle Hidden }
 
@@ -391,7 +404,7 @@ try {
   # The heartbeats end by themselves after 60 seconds; they are not killed by pid, which could have been reused.
 }
 $hooks = LoadedHooks (Get-ChildItem -LiteralPath $out -Filter '*-stream.jsonl' | ForEach-Object FullName)
-Save @{ runs = $runs; hook_spawn_survived = $hookSpawnSurvived; helper_spawn_survived = $helperSpawnSurvived; loaded_hook_commands = $hooks.commands; foreign_hook_commands = $hooks.foreign } 'summary.json' | Out-Null
-Write-Host "Loaded hook commands: $($hooks.commands.Count), not this run's own: $($hooks.foreign.Count)"
+Save @{ runs = $runs; hook_spawn_survived = $hookSpawnSurvived; helper_spawn_survived = $helperSpawnSurvived; started_hooks = $hooks.started; foreign_hooks = $hooks.foreign } 'summary.json' | Out-Null
+Write-Host "Started hooks: $($hooks.started.Count) events, beyond this run's own configuration: $($hooks.foreign.Count)"
 Write-Host "Result folder: $out"
-if ($hooks.foreign.Count) { throw "A loaded hook command is not this run's own hook: see foreign_hook_commands in summary.json" }
+if ($hooks.foreign.Count) { throw "A started hook is not this run's own: see foreign_hooks in summary.json" }

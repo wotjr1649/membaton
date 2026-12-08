@@ -11,7 +11,10 @@ README
   Stop and for the session's delivery rows to leave "pending" (at most 90 s), then judges the rows (spec 6) and its
   own reading of the host record (spec 1). The model's answer is never read. --forced adds 5 sessions whose hook
   drops its first data-block output and 2 that drop the first and the resend (debug-only "test-drop" file).
-  Claude: --setting-sources project and the project's .claude/settings.json hooks (session persistence on).
+  Claude: --setting-sources project and the project's .claude/settings.json hooks (session persistence on). The sessions
+  run in the real Claude home: each leaves a transcript under ~/.claude/projects and a trust entry in ~/.claude.json
+  (about 31 sessions per run); a session fails when more than one SessionStart hook ran in its record. --exe must lie in a
+  debug build folder (MEMBATON_TEST_HOME is honored by debug builds only).
   Codex: the test CODEX_HOME (%LOCALAPPDATA%\membaton-test\codex-home, marked by .membaton-test-home). Its
   config.toml must be absent at the start (as for codex-check.ps1); the gate writes it from the stash
   %LOCALAPPDATA%\membaton-test\delivery-gate-codex-config.toml and moves it back there at the end, so the TUI's
@@ -34,7 +37,7 @@ README
   --usage-of FILE --host H [--offset N] prints the first usage reading of one record (B10's first action).
   Writes results.jsonl and summary.json under --out; the verdict holds per host.
 """
-import argparse, copy, datetime, hashlib, hmac, json, os, random, re, socket, sqlite3, statistics, subprocess, sys, time, urllib.request, uuid
+import argparse, copy, datetime, hashlib, hmac, json, os, random, re, socket, sqlite3, statistics, subprocess, sys, time, types, urllib.request, uuid
 from pathlib import Path
 
 NOTICE = "MemBaton's memory did not reach this session after it was sent again"
@@ -344,6 +347,8 @@ def resume_cases():
         ("a failed source has no resume", _raises(lambda: pair_source([None, "x"], 0, set()))),
         ("a changed memory seq is an error", frozen_memory([41, 41, 41]) == [] and len(frozen_memory([41, 41, 42])) == 1),
         ("hook durations: p50, p90, max per point", duration_stats(hook_durations(hk))["SessionStart"] == {"n": 10, "p50": 500, "p90": 900, "max": 1500}),
+        ("a second SessionStart hook is flagged for Claude only", Gate.extra_starts(types.SimpleNamespace(host="claude"), [("SessionStart", 5), ("SessionStart", 7)]) is not None
+         and Gate.extra_starts(types.SimpleNamespace(host="claude"), [("SessionStart", 5), ("Stop", 7)]) is None and Gate.extra_starts(types.SimpleNamespace(host="codex"), [("SessionStart", 5)] * 2) is None),
         ("marker: the text holds it and no tool ran", marker_result("claude", [ask("It says " + mk)], mk) == (True, [])),
         ("marker: a tool call fails the session", not marker_result("claude", [J({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}, {"type": "text", "text": mk}]}})], mk)[0]),
         ("marker: codex function_call fails, output_text passes", not marker_result("codex", [J({"type": "response_item", "payload": {"type": "function_call"}}), J({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": mk}]}})], mk)[0]
@@ -499,6 +504,12 @@ class Gate:
             key = str(path).lower().replace("'", "")
             with open(self.a.codex_home / "config.toml", "a", encoding="utf-8") as f:
                 f.write(f"\n[projects.'{key}']\ntrust_level = \"trusted\"\n")
+
+    def extra_starts(self, hook_ms):
+        """Claude's record holds one hook_success attachment per SessionStart hook that ran; the test project configures one,
+        so more means a user or plugin hook was loaded (Codex's record names no hook events)."""
+        n = sum(1 for point, _ in hook_ms if point == "SessionStart")
+        return f"{n} SessionStart hooks ran, the test project configures one" if self.host == "claude" and n > 1 else None
 
     def setup(self):
         self.out.mkdir(parents=True, exist_ok=True)
@@ -839,9 +850,12 @@ class Gate:
             pane = None
             path = self.transcript_of(sid)
             res["transcript_path"] = path
-            lines = read_lines(path, offset if source and sid == source["session_id"] else 0) if path else None
+            # the byte offset belongs to the source's record file: a resumed session in a new file reads from its start
+            lines = read_lines(path, offset if source and str(path) == str(source["transcript_path"]) else 0) if path else None
             res["total"] = first_usage(self.host, lines)
             res["hook_ms"] = hook_durations(lines)
+            if extra := self.extra_starts(res["hook_ms"]):
+                why.append(extra)
             if res["total"] is None:
                 why.append("no usage record of the first request in the host's record")
         except Exception as e:
@@ -885,7 +899,9 @@ class Gate:
             pane = None
             lines = read_lines(self.transcript_of(sid)) or []
             ok, why = marker_result(self.host, lines, marker)
-            res.update(session_id=sid, passed=ok, reasons=why, hook_ms=hook_durations(lines))
+            hook_ms = hook_durations(lines)
+            extra = self.extra_starts(hook_ms)
+            res.update(session_id=sid, passed=ok and not extra, reasons=why + ([extra] if extra else []), hook_ms=hook_ms)
         except Exception as e:
             res.update(passed=False, reasons=[f"{type(e).__name__}: {e}"])
         finally:
@@ -1054,6 +1070,9 @@ def main():
     a.exe = a.exe.resolve()
     if not a.exe.is_file():
         sys.exit(f"no exe at {a.exe}")
+    # MEMBATON_TEST_HOME is honored by debug builds only: any other exe would stop and restart the real daemon
+    if a.exe.parent.name != "debug":
+        sys.exit(f"--exe must be a debug build (a target/debug folder): {a.exe}")
     base = (la / "membaton-test").resolve()
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     a.out = (a.out or base / f"gate-{a.host}-{stamp}").resolve()

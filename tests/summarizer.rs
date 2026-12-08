@@ -1328,6 +1328,23 @@ fn a_run_supersedes_its_sessions_earlier_summaries_only_when_its_previous_input_
     assert_eq!(lab.outcomes(), ["written"; 4]);
 }
 
+#[test]
+fn a_run_after_its_sessions_agent_checkpoint_supersedes_no_summary() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let ta = lab.transcript("a");
+    append(&ta, &[xu("one")]);
+    lab.pending(Host::Codex, "A", &ta, t);
+    lab.check(t + 6 * MIN);
+    // the agent's own checkpoint of the same session becomes the next run's previous input; the summary was never merged
+    prior(&lab, "A", "agent goal", &[], &git(&lab.repo, &["rev-parse", "HEAD"]));
+    append(&ta, &[xu("two")]);
+    lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    let states = lab.checkpoints().into_iter().map(|r| r.state).collect::<Vec<_>>();
+    assert_eq!(states, ["active"; 3]);
+}
+
 // ---- 0009 B6: git facts in the input and the path check ----
 
 fn xpatch(paths: &[&str]) -> Value {
@@ -1476,25 +1493,28 @@ fn a_failed_git_call_leaves_its_line_out_and_skips_the_path_check() {
 #[test]
 fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    // real.rs exists but is in no commit of the window; gone.rs is in one and then deleted
+    std::fs::create_dir_all(lab.repo.join("src")).unwrap();
+    commit(&lab.repo, "src/real.rs");
     let first = git(&lab.repo, &["rev-parse", "HEAD"]);
     prior(&lab, "old", "earlier goal", &["write src/carry.rs"], &first);
-    commit(&lab.repo, "real.rs");
-    commit(&lab.repo, "gone.rs");
-    git(&lab.repo, &["rm", "-q", "gone.rs"]);
+    commit(&lab.repo, "src/gone.rs");
+    git(&lab.repo, &["rm", "-q", "src/gone.rs"]);
     git(&lab.repo, &["commit", "-q", "-m", "remove gone.rs"]);
+    std::fs::write(lab.repo.parent().unwrap().join("outside.rs"), "x").unwrap();
     let tp = lab.transcript("a");
-    append(&tp, &[xu("plan to add src/plan.rs"), xa("done")]);
+    append(&tp, &[xu("plan to add src/plan.rs; also tried D:\\repo\\scripts\\try_fix.py"), xa("done")]);
     lab.fake.push(answer(
         "Fix \"src/ghost.rs\" now",
         &[
             "edited src/ghost.rs and kept going",
-            "real.rs:12 exists",
-            "removed gone.rs earlier",
+            "src/real.rs:12 exists",
+            "removed src/gone.rs earlier",
             "add src/plan.rs next",
             "carry src/carry.rs over",
         ],
         "because src/ghost.rs:3:9 was wrong",
-        &[],
+        &["tried scripts/try_fix.py: wrong encoding", "outside ../outside.rs and C:/Windows/win.ini"],
         &["see https://example.com/a.html and 1.0 and origin/main, Node.js e.g. ghost.rs", "backslash src\\ghost.rs here"],
         &["src/ghost.rs"],
     ));
@@ -1505,12 +1525,13 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
         c.changed,
         [
             "edited and kept going",
-            "real.rs:12 exists",
-            "removed gone.rs earlier",
+            "src/real.rs:12 exists",
+            "removed src/gone.rs earlier",
             "add src/plan.rs next",
             "carry src/carry.rs over",
         ]
     );
+    assert_eq!(c.verified, ["tried scripts/try_fix.py: wrong encoding", "outside and"]);
     assert_eq!(c.open, ["see https://example.com/a.html and 1.0 and origin/main, Node.js e.g. ghost.rs", "backslash here"]);
     assert_eq!(c.why, "because was wrong");
     assert!(c.next.is_empty(), "an item left empty is dropped");
@@ -1581,6 +1602,18 @@ impl Scn {
     fn sha(&self) -> String {
         git(&self.lab.repo, &["rev-parse", "HEAD"])
     }
+}
+
+#[test]
+fn a_retried_run_writes_one_rule_row_and_only_when_its_outcome_moves_the_offset() {
+    let s = scn();
+    s.lab.fake.push(Step::Other);
+    s.stop();
+    s.go();
+    assert_eq!(s.points(), [], "a failed run writes no row");
+    s.lab.check(s.lab.t + 12 * MIN);
+    assert_eq!(s.one(), "skip_rule:yes");
+    assert_eq!(s.lab.outcomes(), ["failed", "written"]);
 }
 
 #[test]
@@ -1657,8 +1690,9 @@ fn each_of_conditions_4_and_5_failing_alone_gives_its_number() {
     assert_eq!(s.verdict(), "skip_rule:no:5");
     // work pushed after the Stop counts as pushed
     let s = scn();
+    commit(&s.lab.repo, "late.rs");
     s.stop();
-    git(&s.lab.repo, &["checkout", "-q", "main"]);
+    git(&s.lab.repo, &["push", "-q"]);
     s.go();
     assert_eq!(s.one(), "skip_rule:yes");
 }

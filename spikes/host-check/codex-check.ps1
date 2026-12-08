@@ -1,6 +1,6 @@
 # Codex host check (plan M0b B0, B2, B3, B4, B5). Runs codex exec with CODEX_HOME set to the test-only home
-# (plan M0b B0), so the user's own hooks are not involved. Every run records the hook commands the JSON stream reports as loaded
-# (summary.json) and fails when one is not this run's own hook. One-time setup by the user:
+# (plan M0b B0), so the user's own hooks are not involved. The run fails when a config layer (CODEX_HOME, the work folder) defines a hook
+# (summary.json). One-time setup by the user:
 #   CODEX_HOME=<test home> codex login, then create an empty file .membaton-test-home in that folder.
 # Usage: pwsh -File spikes/host-check/codex-check.ps1 [-CodexHome <dir>] [-Set m0b|m0c]
 # -Set m0c runs the plan M0c checks C1, C2, C4 and C5 instead of the M0b runs; -Set c4x runs C4 with only HTTPS_PROXY, then only ALL_PROXY; -Set c4n repeats both with NO_PROXY=127.0.0.1;
@@ -34,19 +34,12 @@ $env:MBSPIKE_TOKEN = 'm0-spike-token'
 function FreePort { $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p }
 function StartPy([string[]]$a) { Start-Process $py -ArgumentList (@('-I') + $a) -PassThru -WindowStyle Hidden }
 function Toml($s) { '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"' }  # TOML basic string
-# The hook commands the host's JSON stream reports (any "command" or "commandWindows" value on a line that names a hook). Each must
-# lie under this run's folder: that is the test's own hook (a probe or the MemBaton test build). Any other one fails the run.
-function LoadedHooks([string[]]$files) {
-  $cmds = [Collections.Generic.SortedSet[string]]::new()
-  foreach ($f in $files) {
-    if (-not (Test-Path -LiteralPath $f)) { continue }
-    foreach ($line in [IO.File]::ReadLines($f)) {
-      if ($line -notmatch '(?i)hook') { continue }
-      foreach ($m in [regex]::Matches($line, '"command(?:Windows)?"\s*:\s*("(?:[^"\\]|\\.)*")')) { [void]$cmds.Add(($m.Groups[1].Value | ConvertFrom-Json)) }
-    }
-  }
-  $mine = $out.ToLowerInvariant().Replace('\', '/')
-  [pscustomobject]@{ commands = @($cmds); foreign = @($cmds | Where-Object { -not $_.ToLowerInvariant().Replace('\', '/').Contains($mine) }) }
+# Codex's JSON stream does not report hooks, so the proof is structural: a run reads hooks from its config layers only (CODEX_HOME and the
+# work folder), and neither may define one; the run's own hooks are -c flags. Any hooks.json or [hooks] table there fails the run.
+function LoadedHooks {
+  $layers = foreach ($d in $CodexHome, (Join-Path $out 'work\.codex')) { Join-Path $d 'hooks.json'; Join-Path $d 'config.toml' }
+  $foreign = @($layers | Where-Object { (Test-Path -LiteralPath $_) -and ($_ -like '*hooks.json' -or (Select-String -LiteralPath $_ -Pattern '^\s*(\[+hooks\b|hooks\s*[.=])' -Quiet)) })
+  [pscustomobject]@{ foreign = $foreign }
 }
 # Hooks: commandWindows in the pwsh form & '…' (spec section 3), paths with a space and Hangul.
 function Hook($ev, $tag, [string]$opt = '') {
@@ -524,8 +517,8 @@ try {
   foreach ($p in $procs) { taskkill /T /F /PID $p.Id 2>$null | Out-Null }
   # The heartbeat ends by itself after 60 seconds; it is not killed by pid, which could have been reused.
 }
-$hooks = LoadedHooks (Get-ChildItem -LiteralPath $out -Filter '*.jsonl' | Where-Object { $_.Name -notmatch '^(requests|proxy)' } | ForEach-Object FullName)
-@{ runs = $runs; helper_spawn_survived = $helperSpawnSurvived; loaded_hook_commands = $hooks.commands; foreign_hook_commands = $hooks.foreign } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $out 'summary.json')
-Write-Host "Loaded hook commands: $($hooks.commands.Count), not this run's own: $($hooks.foreign.Count)"
+$hooks = LoadedHooks
+@{ runs = $runs; helper_spawn_survived = $helperSpawnSurvived; foreign_hook_layers = $hooks.foreign } | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM (Join-Path $out 'summary.json')
+Write-Host "Config layers that define a hook: $($hooks.foreign.Count)"
 Write-Host "Result folder: $out"
-if ($hooks.foreign.Count) { throw "A loaded hook command is not this run's own hook: see foreign_hook_commands in summary.json" }
+if ($hooks.foreign.Count) { throw "A config layer defines a hook that is not this run's own: see foreign_hook_layers in summary.json" }
