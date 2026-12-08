@@ -1,6 +1,6 @@
 # 0005 Lifetime and evaluation: Intent
 
-- Status: revision 3; audit PASS (cycle 1 pass 2).
+- Status: revision 4 (adversarial review findings applied). Revision 3 had audit PASS (cycle 1 pass 2).
 - Opened from [U45](../../specs/decisions.md) (0005 = lifetime and evaluation as handed on by [0001](../0001-membaton-poc/status.md), plus `retention apply`) and [U59](../../specs/decisions.md) (0005 before 0006; its first release carries the narrowed Codex `/hooks` wording and the leftover-exe sweep). Product code waits for the user after audit PASS (U59).
 
 ## Problem
