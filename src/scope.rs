@@ -367,7 +367,7 @@ pub struct Registered {
     pub start_git: Option<GitState>,
 }
 
-fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> {
+pub fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> {
     for (id, kind, path) in [(&s.project_id, "project", &s.project_path), (&s.worktree_id, "worktree", &s.worktree_path)] {
         conn.execute(
             "INSERT INTO scope(id, kind, project_id, display_path, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -376,6 +376,14 @@ fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> 
         )?;
     }
     Ok(())
+}
+
+/// Records a scope's rows without a session, as registration does: the memory CLI's folder (0005 spec section 2).
+pub fn record_scope(conn: &mut Connection, s: &Scope, w: i64) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = policy::clock(&tx, w)?.now;
+    upsert_scope(&tx, s, now)?;
+    tx.commit()
 }
 
 /// Registers a session (session-start, or a prompt hook for an unknown session) or refreshes a

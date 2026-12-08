@@ -7,7 +7,7 @@ use crate::sanitize::{self, CheckpointFields, Excess};
 use crate::scope::{GitState, sha256_hex};
 use crate::settings::{Loaded, Settings};
 use crate::{db, search};
-use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -229,6 +229,21 @@ pub fn live(conn: &Connection, project: &str, now: i64, cond: &str, args: &[&dyn
 /// Any row of the project regardless of state: CLI management paths only.
 pub fn row_any(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
     Ok(rows(conn, "m.project_id = ?1 AND m.id = ?2", &[&project, &id])?.pop())
+}
+
+/// `membaton list` (0005 spec section 2): the project's rows newest `seq` first, with `:now`. Without `all` the
+/// rows recall sees; with it every row still in the database.
+pub fn list(conn: &Connection, project: &str, all: bool, w: i64) -> rusqlite::Result<(i64, Vec<Row>)> {
+    let now = clock(conn, w)?.now;
+    let mut v = if all { rows(conn, "m.project_id = ?1", &[&project])? } else { live(conn, project, now, "1", &[])? };
+    v.reverse();
+    Ok((now, v))
+}
+
+/// When prune may delete a forgotten row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
+/// None for a limit eviction (no root), which is never restored.
+pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
+    r.forget_root_id.map(|_| r.state_changed_ms.unwrap_or(r.created_ms).min(r.expires_ms) + ms(s.retention_grace))
 }
 
 /// `memory_get`: a live row of the bound project and its copied source titles.
@@ -850,12 +865,13 @@ pub enum RestoreOutcome {
     ActiveExists(String),
 }
 
-/// `membaton restore <forget_root_id>` (CLI, within the grace period).
-pub fn restore(conn: &mut Connection, root_id: i64, s: &Settings, w: i64) -> rusqlite::Result<RestoreOutcome> {
+/// `membaton restore <forget_root_id>` (CLI, within the grace period), limited to the project: a root of
+/// another project is not found.
+pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings, w: i64) -> rusqlite::Result<RestoreOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<RestoreOutcome> {
-        let rs = rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten'", &[&root_id])?;
+        let rs = rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten' AND m.project_id = ?2", &[&root_id, &project])?;
         if rs.is_empty() {
             return Ok(RestoreOutcome::NotFound);
         }
@@ -905,18 +921,72 @@ pub struct Purged {
 
 pub const PURGE_INCOMPLETE: &str = "Data may remain in the DB files (.db, -wal). Close other programs that have the DB open and run `membaton prune`.";
 
+/// What `forget --purge` would delete (0005 spec section 2), deleting nothing: the chain and every dependent
+/// checkpoint in any state; `tombstone_until` when the target leaves a topic or event tombstone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgePlan {
+    pub rows: Vec<Row>,
+    pub tombstone_until: Option<i64>,
+}
+
+pub fn purge_plan(conn: &mut Connection, project: &str, target: Target, s: &Settings, w: i64) -> rusqlite::Result<Option<PurgePlan>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock(&tx, w)?.now;
+    let plan = match resolve(&tx, project, &target, Trust::User, now)? {
+        None => None,
+        Some(f) => {
+            let deps = dependents(&tx, project, &f)?;
+            let keys = f.topic.is_some() || f.chain.iter().chain(&deps).any(|r| r.event_id.is_some());
+            let mut rows = f.chain;
+            rows.extend(deps);
+            Some(PurgePlan { rows, tombstone_until: keys.then(|| now + ms(s.retention_grace)) })
+        }
+    };
+    tx.commit()?;
+    Ok(plan)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    NotFound,
+    /// The rows to delete differ from the planned ids; nothing was deleted.
+    Changed,
+    Done(Purged),
+}
+
 /// Section 6 item 6, `forget --purge` (CLI only): physically deletes the chain and every dependent
 /// checkpoint regardless of state, and the `memory_source` rows pointing at them; leaves tombstones.
-/// Stopping the daemon's own read connections is the caller's part.
 pub fn purge(conn: &mut Connection, project: &str, target: Target, s: &Settings, w: i64) -> rusqlite::Result<Option<Purged>> {
+    Ok(match purge_inner(conn, project, target, None, s, w)? {
+        PurgeOutcome::Done(p) => Some(p),
+        _ => None,
+    })
+}
+
+/// `purge` bound to a plan: deletes only when the set computed in the delete transaction equals `planned`.
+pub fn purge_planned(conn: &mut Connection, project: &str, target: Target, planned: &[i64], s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
+    purge_inner(conn, project, target, Some(planned), s, w)
+}
+
+fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Option<&[i64]>, s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let Some(f) = resolve(&tx, project, &target, Trust::User, now)? else {
         tx.commit()?;
-        return Ok(None);
+        return Ok(PurgeOutcome::NotFound);
     };
     let deps = dependents(&tx, project, &f)?;
     let ids: Vec<i64> = f.chain.iter().chain(&deps).map(|r| r.id).collect();
+    let sorted = |v: &[i64]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if planned.is_some_and(|p| sorted(p) != sorted(&ids)) {
+        tx.commit()?; // keeps the clock state
+        return Ok(PurgeOutcome::Changed);
+    }
     tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
     tx.execute(
         &format!(
@@ -928,38 +998,57 @@ pub fn purge(conn: &mut Connection, project: &str, target: Target, s: &Settings,
     )?;
     tx.execute(&format!("DELETE FROM memory WHERE id IN ({})", id_list(&ids)), [])?;
     tx.commit()?;
-    Ok(Some(Purged { deleted: ids, complete: finish_delete(conn)? }))
+    Ok(PurgeOutcome::Done(Purged { deleted: ids, complete: finish_delete(conn)? }))
 }
 
-/// FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` after a physical deletion; false when the
-/// checkpoint was blocked.
-fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    Ok(busy == 0)
+/// The busy timeout of the file cleanup, so a reader in another program blocks hooks at most this long.
+pub const CLEANUP_BUSY: Duration = Duration::from_millis(200);
+
+/// FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` after a physical deletion, with the busy timeout at
+/// `CLEANUP_BUSY` and back at 5 s on every path; false when the cleanup was blocked.
+pub fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.busy_timeout(CLEANUP_BUSY)?;
+    let done = (|| -> rusqlite::Result<bool> {
+        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
+    })();
+    conn.busy_timeout(Duration::from_secs(5))?;
+    match done {
+        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => Ok(false),
+        other => other,
+    }
 }
 
 // ---- prune ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PruneOutcome {
-    /// The settings file is broken or has a wrong value (section 10).
-    Stopped,
-    /// A jump is pending, or the hold after an accepted jump has not passed: nothing is deleted.
-    Held(Now),
+    /// The settings file is broken or has a wrong value (section 10). `complete`: the cleanup `accept` runs.
+    Stopped { complete: bool },
+    /// A jump is pending, or the hold after an accepted jump has not passed: nothing is deleted. `until`:
+    /// `prune_hold_until_ms` while the hold runs; `accepted`: the size (`w - hw`) of a jump accepted now.
+    Held { now: Now, until: Option<i64>, accepted: Option<i64>, complete: bool },
+    /// `deleted`: memory rows.
     Done { deleted: usize, complete: bool },
 }
 
-/// Section 6 item 7. `accept` is `membaton prune` from the CLI: a pending jump is accepted first.
+/// Section 6 item 7. `accept` is `membaton prune` from the CLI: a pending jump is accepted first, and the file
+/// cleanup runs on every path, so it finishes what an earlier incomplete purge left (0005 spec section 4).
 pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> rusqlite::Result<PruneOutcome> {
+    let cleanup = |conn: &Connection, ran: bool| if accept || ran { finish_delete(conn) } else { Ok(true) };
     if !loaded.prune_allowed() {
-        return Ok(PruneOutcome::Stopped);
+        return Ok(PruneOutcome::Stopped { complete: cleanup(conn, false)? });
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let hw = meta_i64(&tx, "high_water_ms")?;
     let n = if accept { accept_jump(&tx, w)? } else { clock(&tx, w)? };
-    if n.jump || meta_i64(&tx, "prune_hold_until_ms")?.is_some_and(|h| n.now < h) {
+    let hold = meta_i64(&tx, "prune_hold_until_ms")?.filter(|&h| n.now < h);
+    if n.jump || hold.is_some() {
         tx.commit()?;
-        return Ok(PruneOutcome::Held(n));
+        // accept_jump accepts whenever the wall clock is more than a day from the high-water mark
+        let accepted = hw.filter(|&h| accept && (w - h).abs() > DAY).map(|h| w - h);
+        return Ok(PruneOutcome::Held { now: n, until: hold, accepted, complete: cleanup(conn, false)? });
     }
     let grace = ms(loaded.settings.retention_grace);
     let deleted = tx.execute(
@@ -971,7 +1060,8 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM delivery WHERE served_ms < ?1", [n.now - crate::delivery::KEEP])?;
-    tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
+    // tombstones hold purged topic keys and event ids, so their deletion is cleaned from the files too
+    let tombs = tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
     tx.execute(
         "DELETE FROM scope WHERE id NOT IN (SELECT project_id FROM memory UNION SELECT worktree_id FROM memory
            WHERE worktree_id IS NOT NULL UNION SELECT project_id FROM session UNION SELECT worktree_id FROM session)",
@@ -979,6 +1069,79 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     )?;
     meta_put(&tx, "last_prune_ms", Some(n.now))?;
     tx.commit()?;
-    let complete = if deleted > 0 { finish_delete(conn)? } else { true };
-    Ok(PruneOutcome::Done { deleted, complete })
+    Ok(PruneOutcome::Done { deleted, complete: cleanup(conn, deleted + tombs > 0)? })
+}
+
+// ---- retention apply ----
+
+/// Rows of one kind whose expiry `retention apply` moves: earlier (still live), later, or hidden at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Shift {
+    pub earlier: usize,
+    pub later: usize,
+    pub hidden: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetentionPlan {
+    pub decision: Shift,
+    pub checkpoint: Shift,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetentionOutcome {
+    /// A pending jump or an active hold; `until`: when to try again.
+    ClockJump { until: i64 },
+    /// The recount differs from the plan; nothing was changed.
+    Changed,
+    Plan(RetentionPlan),
+    Applied(RetentionPlan),
+}
+
+/// `membaton retention apply` (0005 spec section 5): recomputes `expires_ms` of every active row whose
+/// `expires_ms > :now` by the write rules with `s`; a result at or before `:now` is stored as `:now`. Without
+/// `apply` it only counts; with it, it applies in one transaction only when the recount equals `apply`.
+pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Option<&RetentionPlan>) -> rusqlite::Result<RetentionOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = clock(&tx, w)?;
+    let hold = meta_i64(&tx, "prune_hold_until_ms")?.filter(|&h| n.now < h);
+    if n.jump || hold.is_some() {
+        tx.commit()?;
+        // reading: for a pending jump, "after" names the end of the hold `membaton prune` would start now
+        return Ok(RetentionOutcome::ClockJump { until: hold.unwrap_or(w + DAY) });
+    }
+    let mut plan = RetentionPlan::default();
+    let mut changes = Vec::new();
+    for r in rows(&tx, "m.state = 'active' AND m.expires_ms > ?1", &[&n.now])? {
+        let decision = r.kind == "decision";
+        let new = if decision {
+            (r.verified_ms + ms(s.retention_decision)).min(r.chain_created_ms + DECISION_ABS_LIMIT)
+        } else {
+            r.occurred_ms + ms(s.retention_checkpoint)
+        }
+        .max(n.now);
+        if new == r.expires_ms {
+            continue;
+        }
+        let k = if decision { &mut plan.decision } else { &mut plan.checkpoint };
+        // reading: the three counts are disjoint; a row hidden at once is not also counted as earlier
+        match new {
+            x if x == n.now => k.hidden += 1,
+            x if x < r.expires_ms => k.earlier += 1,
+            _ => k.later += 1,
+        }
+        changes.push((r.id, new));
+    }
+    let out = match apply {
+        None => RetentionOutcome::Plan(plan),
+        Some(p) if *p != plan => RetentionOutcome::Changed,
+        Some(_) => {
+            for (id, new) in &changes {
+                tx.execute("UPDATE memory SET expires_ms=?2 WHERE id=?1", params![id, new])?;
+            }
+            RetentionOutcome::Applied(plan)
+        }
+    };
+    tx.commit()?;
+    Ok(out)
 }

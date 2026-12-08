@@ -16,7 +16,7 @@ fn prune(c: &mut Connection, w: i64) -> PruneOutcome {
 }
 
 fn held(o: &PruneOutcome) -> bool {
-    matches!(o, PruneOutcome::Held(_))
+    matches!(o, PruneOutcome::Held { .. })
 }
 
 fn cp_at(c: &mut Connection, goal: &str, s: &Settings, w: i64) -> i64 {
@@ -235,7 +235,7 @@ fn after_a_real_35_day_gap_rejections_hold_until_membaton_prune() {
 fn prune_stops_on_broken_settings() {
     let mut d = db();
     let l = Loaded { settings: Settings::default(), errors: vec!["settings.json: invalid JSON".into()], warnings: vec![] };
-    assert_eq!(policy::prune(&mut d.conn, &l, T0, false).unwrap(), PruneOutcome::Stopped);
+    assert_eq!(policy::prune(&mut d.conn, &l, T0, false).unwrap(), PruneOutcome::Stopped { complete: true });
 }
 
 #[test]

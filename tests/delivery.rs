@@ -236,10 +236,10 @@ fn ledger_rows_are_deleted_after_7_days_under_the_prune_holds() {
     let left = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM delivery", [], |r| r.get(0)).unwrap() };
     let loaded = settings::Loaded { settings: Settings::default(), errors: vec![], warnings: vec![] };
     d.conn.execute("INSERT INTO meta(k, v) VALUES ('prune_hold_until_ms', ?1)", [(T0 + H).to_string()]).unwrap();
-    assert!(matches!(policy::prune(&mut d.conn, &loaded, T0, false).unwrap(), policy::PruneOutcome::Held(_)));
+    assert!(matches!(policy::prune(&mut d.conn, &loaded, T0, false).unwrap(), policy::PruneOutcome::Held { .. }));
     assert_eq!(left(&d.conn), 2, "nothing before prune_hold_until_ms");
     d.conn.execute("DELETE FROM meta WHERE k='prune_hold_until_ms'", []).unwrap();
-    assert!(matches!(policy::prune(&mut d.conn, &loaded, T0 + 3 * D, false).unwrap(), policy::PruneOutcome::Held(_)));
+    assert!(matches!(policy::prune(&mut d.conn, &loaded, T0 + 3 * D, false).unwrap(), policy::PruneOutcome::Held { .. }));
     assert_eq!(left(&d.conn), 2, "nothing while a forward jump is pending");
     assert!(matches!(policy::prune(&mut d.conn, &loaded, T0, false).unwrap(), policy::PruneOutcome::Done { .. }));
     let kept: String = d.conn.query_row("SELECT group_concat(nonce) FROM delivery", [], |r| r.get(0)).unwrap();

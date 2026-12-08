@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, RestoreOutcome, Target, Trust};
+use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Shift, Target, Trust};
 use membaton::scope::GitState;
 use membaton::settings::{Loaded, Settings};
 use rusqlite::Connection;
@@ -132,7 +132,7 @@ fn forget_cascades_and_restore_recovers() {
     let r = row(&d.conn, c1);
     assert_eq!((r.forgotten_from.as_deref(), r.forget_root_id), (Some("active"), Some(dec_id)));
     // restore within the grace period: back to active, tombstone gone
-    assert_eq!(policy::restore(&mut d.conn, root_id, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![dec_id, c1]));
+    assert_eq!(policy::restore(&mut d.conn, "p", root_id, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![dec_id, c1]));
     assert!(visible(&d.conn, dec_id, T0 + 2 * H) && visible(&d.conn, c1, T0 + 2 * H));
     written(agent_dec(&mut d.conn, "auth", "rule 2", &g, T0 + 3 * H));
 }
@@ -143,7 +143,7 @@ fn restore_after_the_grace_period_is_refused() {
     let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
     forget(&mut d.conn, Target::Id(dec_id), Trust::Agent, T0);
     walk(&d.conn, T0 + 8 * D);
-    assert_eq!(policy::restore(&mut d.conn, dec_id, &st(), T0 + 8 * D).unwrap(), RestoreOutcome::GraceOver);
+    assert_eq!(policy::restore(&mut d.conn, "p", dec_id, &st(), T0 + 8 * D).unwrap(), RestoreOutcome::GraceOver);
 }
 
 #[test]
@@ -307,15 +307,15 @@ fn restore_follows_forgotten_from_and_refuses_over_a_new_active() {
     let ForgetOutcome::Done { root_id, .. } = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0) else { panic!() };
     assert_eq!(root_id, v2);
     assert_eq!(row(&d.conn, v1).forgotten_from.as_deref(), Some("superseded"));
-    assert!(matches!(policy::restore(&mut d.conn, root_id, &st(), T0 + H).unwrap(), RestoreOutcome::Restored(_)));
+    assert!(matches!(policy::restore(&mut d.conn, "p", root_id, &st(), T0 + H).unwrap(), RestoreOutcome::Restored(_)));
     assert_eq!((state(&d.conn, v1), state(&d.conn, v2)), ("superseded".into(), "active".into()));
     // forget again; a person writes the topic anew during the grace period
     let ForgetOutcome::Done { root_id, .. } = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0 + H) else { panic!() };
     written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &g), &dec("auth", "new"), &st(), T0 + 2 * H).unwrap());
-    assert!(matches!(policy::restore(&mut d.conn, root_id, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::ActiveExists(_)));
+    assert!(matches!(policy::restore(&mut d.conn, "p", root_id, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::ActiveExists(_)));
     assert_eq!(state(&d.conn, v2), "forgotten");
     // a limit eviction (root NULL) is never restored
-    assert_eq!(policy::restore(&mut d.conn, 424_242, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::NotFound);
+    assert_eq!(policy::restore(&mut d.conn, "p", 424_242, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::NotFound);
 }
 
 #[test]
@@ -462,4 +462,151 @@ fn agent_decision_limit_counts_only_agent_rows() {
     written(w(&mut d.conn, Trust::User, "u"));
     assert!(matches!(w(&mut d.conn, Trust::Agent, "c"), Outcome::Rejected(_)));
     written(w(&mut d.conn, Trust::Agent, "a")); // an existing topic is not a new topic
+}
+
+// ---- 0005 L1 ----
+
+#[test]
+fn restore_of_another_projects_root_is_not_found() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let other = policy::Origin { project_id: "q", ..origin(Trust::Agent, "s9", &g) };
+    let (q, _) = written(policy::write_decision(&mut d.conn, &other, &dec("auth", "q rule"), &st(), T0).unwrap());
+    assert!(matches!(policy::forget(&mut d.conn, "q", Target::Id(q), Trust::User, &st(), T0).unwrap(), ForgetOutcome::Done { .. }));
+    assert_eq!(policy::restore(&mut d.conn, "p", q, &st(), T0 + H).unwrap(), RestoreOutcome::NotFound);
+    assert!(matches!(policy::restore(&mut d.conn, "q", q, &st(), T0 + H).unwrap(), RestoreOutcome::Restored(_)));
+}
+
+#[test]
+fn list_forms_and_restorable_until() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..st() };
+    let (a, _) = written(agent_dec(&mut d.conn, "a", "kept", &g, T0));
+    let (b, _) = written(agent_dec(&mut d.conn, "b", "forgotten", &g, T0));
+    let c = agent_cp(&mut d.conn, "evicted", &[], &st(), T0);
+    let e = agent_cp(&mut d.conn, "expired, then forgotten", &[], &short, T0);
+    forget(&mut d.conn, Target::Id(b), Trust::User, T0 + 2 * H);
+    forget(&mut d.conn, Target::Id(e), Trust::User, T0 + 2 * H);
+    d.conn
+        .execute("UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?2 WHERE id=?1", rusqlite::params![c, T0 + 2 * H])
+        .unwrap();
+    let ids = |v: &[policy::Row]| v.iter().map(|r| r.id).collect::<Vec<_>>();
+    let (_, live) = policy::list(&d.conn, "p", false, T0 + 3 * H).unwrap();
+    assert_eq!(ids(&live), vec![a]);
+    let (now, all) = policy::list(&d.conn, "p", true, T0 + 3 * H).unwrap();
+    assert_eq!(now, T0 + 3 * H);
+    assert_eq!(ids(&all), vec![e, c, b, a], "newest seq first");
+    let until = |id: i64| policy::restorable_until(all.iter().find(|r| r.id == id).unwrap(), &st());
+    assert_eq!(until(b), Some(T0 + 2 * H + 7 * D), "state change + grace");
+    assert_eq!(until(e), Some(T0 + H + 7 * D), "expiry before the forget: expiry + grace");
+    assert_eq!(until(c), None, "an eviction is not restorable");
+    assert_eq!(until(a), None);
+}
+
+#[test]
+fn purge_plan_rows_equal_the_deleted_rows_and_a_later_row_refuses_the_delete() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let (v1, _) = written(agent_dec(&mut d.conn, "auth", "v1", &g, T0));
+    let (v2, _) = written(agent_dec(&mut d.conn, "auth", "v2", &g, T0));
+    let c1 = agent_cp(&mut d.conn, "cites v2", &[v2], &st(), T0);
+    let plan_ids = |d: &mut Db| {
+        let p = policy::purge_plan(&mut d.conn, "p", Target::Topic("auth"), &st(), T0).unwrap().unwrap();
+        let mut ids: Vec<i64> = p.rows.iter().map(|r| r.id).collect();
+        ids.sort_unstable();
+        (ids, p.tombstone_until)
+    };
+    let (planned, until) = plan_ids(&mut d);
+    assert_eq!(planned, vec![v1, v2, c1]);
+    assert_eq!(until, Some(T0 + 7 * D));
+    assert!(exists(&d.conn, v1), "the plan deletes nothing");
+    let c2 = agent_cp(&mut d.conn, "also cites v2", &[v2], &st(), T0);
+    assert_eq!(policy::purge_planned(&mut d.conn, "p", Target::Topic("auth"), &planned, &st(), T0).unwrap(), PurgeOutcome::Changed);
+    assert!(exists(&d.conn, v1) && exists(&d.conn, c2), "a refused delete deletes nothing");
+    let (planned, _) = plan_ids(&mut d);
+    let PurgeOutcome::Done(p) = policy::purge_planned(&mut d.conn, "p", Target::Topic("auth"), &planned, &st(), T0).unwrap() else { panic!() };
+    let mut deleted = p.deleted.clone();
+    deleted.sort_unstable();
+    assert_eq!(deleted, planned);
+    assert!(p.complete && planned.iter().all(|&id| !exists(&d.conn, id)));
+    assert_eq!(policy::purge_planned(&mut d.conn, "p", Target::Id(v1), &[v1], &st(), T0).unwrap(), PurgeOutcome::NotFound);
+}
+
+#[test]
+fn accept_prune_completes_after_a_blocked_purge_on_the_done_held_and_stopped_paths() {
+    for path in ["done", "held", "stopped"] {
+        let mut d = db();
+        let (a, _) = written(agent_dec(&mut d.conn, "a", "secret", &gs("main", Some('a')), T0));
+        let file = d.conn.path().unwrap().to_string();
+        let reader = Connection::open(&file).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
+        let p = policy::purge(&mut d.conn, "p", Target::Id(a), &st(), T0).unwrap().unwrap();
+        assert!(!p.complete, "{path}: an open read transaction blocks the cleanup");
+        let busy: i64 = d.conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(busy, 5000, "the busy timeout is back at 5 s after a failed cleanup");
+        drop(reader);
+        let o = match path {
+            "done" => policy::prune(&mut d.conn, &loaded(st()), T0, true).unwrap(),
+            "held" => {
+                policy::clock(&d.conn, T0 + 3 * D).unwrap();
+                policy::prune(&mut d.conn, &loaded(st()), T0 + 3 * D, true).unwrap()
+            }
+            _ => policy::prune(&mut d.conn, &Loaded { settings: st(), errors: vec!["broken".into()], warnings: vec![] }, T0, true).unwrap(),
+        };
+        let ok = match &o {
+            PruneOutcome::Done { deleted: 0, complete } => path == "done" && *complete,
+            PruneOutcome::Held { accepted: Some(j), complete, .. } => path == "held" && *j == 3 * D && *complete,
+            PruneOutcome::Stopped { complete } => path == "stopped" && *complete,
+            _ => false,
+        };
+        assert!(ok, "{path}: {o:?}");
+        assert_eq!(std::fs::metadata(format!("{file}-wal")).map_or(0, |m| m.len()), 0, "{path}: the WAL is truncated");
+    }
+}
+
+#[test]
+fn retention_apply_shortens_lengthens_clamps_and_leaves_other_rows() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..st() };
+    let (a, _) = written(agent_dec(&mut d.conn, "a", "rule", &g, T0));
+    let (v1, _) = written(agent_dec(&mut d.conn, "s", "v1", &g, T0));
+    let (v2, _) = written(agent_dec(&mut d.conn, "s", "v2", &g, T0));
+    let (f, _) = written(agent_dec(&mut d.conn, "f", "forgotten", &g, T0));
+    forget(&mut d.conn, Target::Id(f), Trust::User, T0);
+    let c1 = agent_cp(&mut d.conn, "old", &[], &st(), T0);
+    let e = agent_cp(&mut d.conn, "expired", &[], &short, T0);
+    let now = T0 + 10 * D;
+    walk(&d.conn, now);
+    let c2 = agent_cp(&mut d.conn, "new", &[], &st(), now);
+    let before: Vec<i64> = [v1, f, e].iter().map(|&id| row(&d.conn, id).expires_ms).collect();
+    let s2 = Settings { retention_decision: std::time::Duration::from_secs(120 * 86_400), retention_checkpoint: std::time::Duration::from_secs(7 * 86_400), ..st() };
+    let want = RetentionPlan { decision: Shift { earlier: 0, later: 2, hidden: 0 }, checkpoint: Shift { earlier: 1, later: 0, hidden: 1 } };
+    assert_eq!(policy::retention_apply(&mut d.conn, &s2, now, None).unwrap(), RetentionOutcome::Plan(want));
+    assert_eq!(row(&d.conn, a).expires_ms, T0 + 90 * D, "the plan changes nothing");
+    let wrong = RetentionPlan { checkpoint: Shift { hidden: 2, ..want.checkpoint }, ..want };
+    assert_eq!(policy::retention_apply(&mut d.conn, &s2, now, Some(&wrong)).unwrap(), RetentionOutcome::Changed);
+    assert_eq!(row(&d.conn, c1).expires_ms, T0 + 30 * D, "a refused apply changes nothing");
+    assert_eq!(policy::retention_apply(&mut d.conn, &s2, now, Some(&want)).unwrap(), RetentionOutcome::Applied(want));
+    assert_eq!(row(&d.conn, a).expires_ms, T0 + 120 * D, "lengthened");
+    assert_eq!(row(&d.conn, v2).expires_ms, T0 + 120 * D);
+    assert_eq!(row(&d.conn, c1).expires_ms, now, "clamped to now: hidden at once");
+    assert!(!visible(&d.conn, c1, now));
+    assert_eq!(row(&d.conn, c2).expires_ms, now + 7 * D, "shortened");
+    let after: Vec<i64> = [v1, f, e].iter().map(|&id| row(&d.conn, id).expires_ms).collect();
+    assert_eq!(after, before, "superseded, forgotten and expired rows are untouched");
+    assert_eq!(policy::retention_apply(&mut d.conn, &s2, now, None).unwrap(), RetentionOutcome::Plan(RetentionPlan::default()));
+}
+
+#[test]
+fn retention_apply_is_refused_during_a_jump_or_a_hold() {
+    let mut d = db();
+    let w = T0 + 3 * D;
+    assert_eq!(policy::retention_apply(&mut d.conn, &st(), w, None).unwrap(), RetentionOutcome::ClockJump { until: w + D });
+    policy::prune(&mut d.conn, &loaded(st()), w, true).unwrap();
+    assert_eq!(policy::retention_apply(&mut d.conn, &st(), w + H, None).unwrap(), RetentionOutcome::ClockJump { until: w + D });
+    walk(&d.conn, w + D);
+    assert!(matches!(policy::retention_apply(&mut d.conn, &st(), w + D, None).unwrap(), RetentionOutcome::Plan(_)));
 }
