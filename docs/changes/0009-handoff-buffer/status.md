@@ -6,4 +6,6 @@
 - Drafted: [intent.md](intent.md), [spec.md](spec.md) and [plan.md](plan.md) from the user's decisions of 2026-12-08 and 2026-12-09. Three defaults remain in spec section 12.
 - Plan order: `membaton show` (B1) precedes the baseline script (B2); the release (B12) precedes the post-release measurement (B13).
 - Audit 3 (private report): the major (the drop arm's source could not reach `lost` with one prompt) is applied: two no-tool prompts per source in every arm. Minors 1-4 applied (Hangul padding titles with P recomputed, one session count, frozen-memory check in the gate run, `test-resume-skip` named and settings.md listed).
-- Next action: B1, when the user starts implementation.
+- Implementation (2026-12-09): B1, B3, B4 and B5 committed locally; full `cargo test` and clippy pass. One test range widened with its reason (tests/inject.rs, no label sentence).
+- User decisions (2026-12-09): the baseline is the pre-release rows measured in B13 (no database copy); a failed marker session is rerun once, then reported; real-host checks use Haiku and Luna at low effort.
+- Next action: B6 and B7, then B8, B9 and the B2 script.

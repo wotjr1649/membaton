@@ -57,7 +57,7 @@ Numbered then, one row each:
 ## Success criteria
 
 - [ ] Spec audit PASS (one audit); code with tests; full `cargo test`, clippy, the M3 load tests and the breakaway script where [AGENTS.md](../../../AGENTS.md) requires them.
-- [ ] Restated lines of new checkpoints (created after the release; at least 20 rows, else the result goes to the user) at most 30% in the private script's measure, against the baseline taken first; the shadow verdicts and calls counted; no hook p90 above 1.0 s.
+- [ ] Restated lines of new checkpoints (created after the release; at least 20 rows, else the result goes to the user) at most 30% in the private script's measure, against the baseline of pre-release checkpoints measured in the same run; the shadow verdicts and calls counted; no hook p90 above 1.0 s.
 - [ ] A real-host check passes per host before that host's resume skip is on: by the token differential of spec section 7 (no interception), the old block is restored with the skip off, re-sent and not duplicated with it on, and a new block is sent when the start was lost. A host that does not pass keeps today's behavior.
 - [ ] The fixed-cost gate passes; the independence test passes.
 - [ ] The rule skip is switched on after the shadow criteria, or stays off with the reason recorded.
