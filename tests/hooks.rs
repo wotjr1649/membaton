@@ -324,7 +324,7 @@ fn the_debug_override_file_switches_the_resume_rule_at_each_session_start_answer
     assert!(out(&start("startup")).starts_with("<membaton-data nonce="));
     env.db().execute("UPDATE delivery SET state='delivered' WHERE session_id='B'", []).unwrap();
     let switch = |v: &str| std::fs::write(env.dir.path().join("test-resume-skip"), v).unwrap();
-    // no file: the build constant (false) keeps today's behaviour
+    // no file: Codex's build constant (false) keeps today's behaviour
     assert!(out(&start("resume")).starts_with("<membaton-data nonce="));
     env.db().execute("UPDATE delivery SET state='delivered' WHERE session_id='B'", []).unwrap();
     switch("on");
