@@ -25,6 +25,7 @@ From [0001's spec](../0001-membaton-poc/spec.md) (sections 6, 10, 11 and 13) and
 | `PURGE_INCOMPLETE` naming a missing command | Fixed by building `prune` and section 4 | U59 |
 | Preface line on `[expiring]` and AGENTS.md | Builds the removal (section 6) | U59, U58 |
 | Codex `/hooks` wording; leftover-exe sweep | Builds (section 6, section 3) | U59 |
+| Search latency found by section 7 (the planner re-ran the FTS match per memory row) | Builds the fix: the FTS match drives the join (`CROSS JOIN`), with a query-plan test; section 7 measured again | 0005 evaluation, user decision |
 | Real-use measurement | None | 0006 (U58, U59) |
 | 0001 sections 7 and 8: checkpoint rejection rate, period views, token calibration, "inject only into the main agent" | None | 0001 status hands them to real-use measurement, now 0006 |
 | 0001 item 7: doctor warns in the jump state | Already built | `src/doctor.rs` clock and prune lines |

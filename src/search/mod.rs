@@ -62,15 +62,18 @@ pub fn index_row(title: &str, body: &str) -> (String, String) {
 const OUTER: &str = "m.project_id = :project AND m.state = 'active' AND m.expires_ms > :now";
 const COLS: &str = "m.id, m.seq, m.title, m.kind, m.body";
 
-fn run_fts(conn: &Connection, q: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
-    let sql = format!(
-        "SELECT {COLS} FROM memory m
-         JOIN (SELECT rowid AS id, bm25(memory_fts) AS rank FROM memory_fts WHERE memory_fts MATCH :q) f
-           ON f.id = m.id
+fn fts_sql(f: &Filter) -> String {
+    format!(
+        // CROSS JOIN keeps the FTS match outside, run once; a plain JOIN let SQLite re-run it per memory row.
+        "SELECT {COLS} FROM (SELECT rowid AS id, bm25(memory_fts) AS rank FROM memory_fts WHERE memory_fts MATCH :q) f
+         CROSS JOIN memory m ON m.id = f.id
          WHERE {} ORDER BY f.rank, m.seq DESC LIMIT :limit",
         f.sql()
-    );
-    collect(conn, &sql, p, f, Some(q))
+    )
+}
+
+fn run_fts(conn: &Connection, q: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
+    collect(conn, &fts_sql(f), p, f, Some(q))
 }
 
 fn run_instr(conn: &Connection, q: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
@@ -128,4 +131,25 @@ pub fn search_with(conn: &Connection, query: &str, p: &Params, f: &Filter) -> ru
 pub fn list(conn: &Connection, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
     let sql = format!("SELECT {COLS} FROM memory m WHERE {} ORDER BY m.seq DESC LIMIT :limit", f.sql());
     collect(conn, &sql, p, f, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The FTS match must run once and drive the join: with `memory` outside, SQLite re-ran it per row
+    /// (0005 evaluation: seconds at 10,000 rows).
+    #[test]
+    fn fts_match_drives_the_join() {
+        let c = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", fts_sql(&Filter::default()));
+        let plan: Vec<String> = c
+            .prepare(&sql)
+            .unwrap()
+            .query_map(rusqlite::named_params! {":q": "x", ":project": "p", ":now": 0, ":wt": None::<String>, ":since": None::<i64>, ":limit": 5}, |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan[0].contains("memory_fts"), "{plan:?}");
+    }
 }
