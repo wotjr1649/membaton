@@ -1,0 +1,9 @@
+# 0009 Handoff buffer: Status
+
+- State: drafting (2026-12-09); audit 1 HOLD (0 blocker, 3 major, 13 minor), audit 2 HOLD (0 blocker, 1 major, 7 minor) and audit 3 HOLD (0 blocker, 1 major, 4 minor) corrected; audit 4 found 0 blocker, 0 major, 3 minor; corrections applied and their diff checked: audit PASS (U15) on 2026-12-09.
+- Audit 2 (private report): the major (B10's arms were undefined) is applied: each resume has its own fresh source, memory is frozen per arm in a padded and an unpadded test home, P is derived from the host start-block limits, medians with m = 0.15P, the drop arm is judged against the unpadded skip-on arm, and ledger and metrics rows must agree with the token difference. Minors 1-7 applied (P within host limits, Codex token field, ledger evidence, marker turn without a tool call, path check on parsed items, condition 8 wording and limit, contract list).
+- User decisions (2026-12-09): skip condition 8 (the session made a commit); the resume check compares total input tokens of the first request after resume under the plan login with no relay and nothing intercepted; the AGENTS.md loading check uses a unique marker sentence the model quotes.
+- Drafted: [intent.md](intent.md), [spec.md](spec.md) and [plan.md](plan.md) from the user's decisions of 2026-12-08 and 2026-12-09. Three defaults remain in spec section 12.
+- Plan order: `membaton show` (B1) precedes the baseline script (B2); the release (B12) precedes the post-release measurement (B13).
+- Audit 3 (private report): the major (the drop arm's source could not reach `lost` with one prompt) is applied: two no-tool prompts per source in every arm. Minors 1-4 applied (Hangul padding titles with P recomputed, one session count, frozen-memory check in the gate run, `test-resume-skip` named and settings.md listed).
+- Next action: B1, when the user starts implementation.
