@@ -87,6 +87,17 @@ impl Env {
         self.wait_health()
     }
 
+    /// Stops the daemon child (killed and reaped), so a test can change the database with no daemon running.
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// The daemon's extra environment for the next `restart`.
+    pub fn set_vars(&mut self, vars: &[(&str, &str)]) {
+        self.vars = vars.iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.dir.path().join("membaton.db")
     }
