@@ -3,7 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -95,6 +95,13 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   PRIMARY KEY(host, session_id, nonce));
 ";
 
+/// Schema 3 to 4 (0011): the id of the checkpoint a served block carried whole; NULL for every row before and for any block that did not.
+/// A fresh database runs it right after `DELIVERY`, so the column sits last in both.
+const MIGRATE_4: &str = "
+ALTER TABLE delivery ADD COLUMN memory_id INTEGER;
+UPDATE meta SET v='4' WHERE k='schema_version';
+";
+
 /// Schema 2 to 3 (0004): every existing session has had its start injection, so none gets a second one.
 const MIGRATE_3: &str = "
 ALTER TABLE session ADD COLUMN start_served INTEGER NOT NULL DEFAULT 0;
@@ -138,6 +145,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(SUMMARY_LOG)?;
         tx.execute_batch(DELIVERY)?;
+        tx.execute_batch(MIGRATE_4)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -149,14 +157,14 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     } else {
         match meta_get(&conn, "schema_version")?.as_deref() {
             Some(SCHEMA_VERSION) => {}
-            Some("1" | "2") => migrate(&mut conn, path)?,
+            Some("1" | "2" | "3") => migrate(&mut conn, path)?,
             _ => return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
         }
     }
     Ok(conn)
 }
 
-/// The forward-only migration from schema 1 or 2, after one `VACUUM INTO` backup next to the database
+/// The forward-only migration from schema 1, 2 or 3, after one `VACUUM INTO` backup next to the database
 /// (spec sections 1 and 5). The version is checked again inside the write transaction, so a process
 /// that opened the old schema at the same time migrates nothing twice.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -171,6 +179,9 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     if meta_get(&tx, "schema_version")?.as_deref() == Some("2") {
         tx.execute_batch(MIGRATE_3)?;
         tx.execute_batch(DELIVERY)?;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("3") {
+        tx.execute_batch(MIGRATE_4)?;
     }
     tx.commit()
 }

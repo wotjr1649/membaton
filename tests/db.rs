@@ -35,7 +35,8 @@ fn open_sets_pragmas_schema_and_meta() {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
     }
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("3"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("4"));
+    assert_eq!(columns(&c, "delivery").last().map(|c| c.0.as_str()), Some("memory_id"), "the ledger column is last");
     assert_eq!(db::meta_get(&c, "tokenizer_version").unwrap().as_deref(), Some("1"));
     assert_eq!(db::meta_get(&c, "next_seq").unwrap().as_deref(), Some("1"));
     // the FTS5 secure-delete option is persisted in the database
@@ -142,7 +143,7 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     let fresh = columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "session");
     let p = dir.path().join("m.db");
     {
-        // a schema 1 database: schema 3 differs only in the session table, summary_log and delivery
+        // a schema 1 database: schema 4 differs only in the session table, summary_log and delivery
         let c = db::open(&p).unwrap();
         c.execute_batch(&format!("DROP TABLE session; DROP TABLE summary_log; DROP TABLE delivery; {V1_SESSION}")).unwrap();
         c.execute("UPDATE meta SET v='1' WHERE k='schema_version'", []).unwrap();
@@ -157,7 +158,8 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     }
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("3"), "1 to 2 to 3 in one migration");
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("4"), "1 to 2 to 3 to 4 in one migration");
+    assert_eq!(columns(&c, "delivery"), columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "delivery"), "the chain ends with the schema's ledger");
     assert_eq!(columns(&c, "session"), fresh, "the migrated table is the schema's, column for column");
     let names: Vec<String> = fresh.iter().map(|c| c.0.clone()).collect();
     for gone in ["start_head", "start_status_hash", "nudged"] {
@@ -191,4 +193,31 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     c.execute("UPDATE meta SET v='9' WHERE k='schema_version'", []).unwrap();
     drop(c);
     assert!(db::open(&p).is_err());
+}
+
+#[test]
+fn schema_3_migrates_to_4_after_one_backup_and_old_ledger_rows_keep_null() {
+    let dir = TempDir::new("db");
+    let fresh = columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "delivery");
+    let p = dir.path().join("m.db");
+    {
+        let c = db::open(&p).unwrap();
+        c.execute_batch("ALTER TABLE delivery DROP COLUMN memory_id; UPDATE meta SET v='3' WHERE k='schema_version';").unwrap();
+        c.execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms) VALUES ('codex', 's', 'n', 'start', 1, 5)", []).unwrap();
+    }
+    let c = db::open(&p).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("4"));
+    assert_eq!(columns(&c, "delivery"), fresh, "the migrated table is the schema's, column for column");
+    let id: Option<i64> = c.query_row("SELECT memory_id FROM delivery WHERE nonce='n'", [], |r| r.get(0)).unwrap();
+    assert_eq!(id, None, "no backfill");
+    drop(c);
+    let b = backups(dir.path());
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert!(b[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v3-"), "{b:?}");
+    let old = Connection::open(&b[0]).unwrap();
+    assert_eq!(db::meta_get(&old, "schema_version").unwrap().as_deref(), Some("3"));
+    assert!(columns(&old, "delivery").iter().all(|c| c.0 != "memory_id"));
+    drop(old);
+    drop(db::open(&p).unwrap());
+    assert_eq!(backups(dir.path()).len(), 1, "no second backup");
 }

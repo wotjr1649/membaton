@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 3"),
+        ("[ok] database:", "integrity ok, schema 4"),
         ("[ok] last prune:", "not yet"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[ok] summarizer calls:", "0 today"),

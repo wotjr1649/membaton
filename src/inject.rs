@@ -173,11 +173,19 @@ pub fn checkpoint_block(r: &Row) -> String {
     out.join("\n")
 }
 
+/// The characters of why, verified and changed, the fields the caps limit.
+fn field_chars(c: &Checkpoint) -> [usize; 3] {
+    let chars = |v: &[String]| v.iter().map(|s| s.chars().count()).sum::<usize>();
+    [c.why.chars().count(), chars(&c.verified), chars(&c.changed)]
+}
+
 /// Blocks 1-4 of the session-start injection, before and during truncation.
 #[derive(Debug, Clone, Default)]
 pub struct Assembly {
     /// Block 2: head line and fields.
     pub checkpoint: Option<(String, Checkpoint)>,
+    /// The id of block 2's checkpoint.
+    pub checkpoint_id: Option<i64>,
     /// `[other branch: name] goal`, appended to block 2 and never truncated.
     pub other_branch: Option<String>,
     /// Block 3 lines, latest `verified_ms` first.
@@ -194,6 +202,13 @@ pub struct Assembly {
 impl Assembly {
     pub fn is_empty(&self) -> bool {
         self.checkpoint.is_none() && self.cli.is_empty() && self.agent.is_empty() && self.other_worktrees.is_empty() && self.omitted == 0
+    }
+
+    /// The checkpoint's id when no cap shortened why, verified or changed: the block carries it whole (0011 spec 2).
+    pub fn whole_id(&self) -> Option<i64> {
+        let (_, c) = self.checkpoint.as_ref()?;
+        let uncut = self.caps.iter().zip(field_chars(c)).all(|(cap, n)| cap.is_none_or(|k| k >= n));
+        uncut.then_some(self.checkpoint_id).flatten()
     }
 
     pub fn items(&self) -> usize {
@@ -253,12 +268,7 @@ impl Assembly {
                 return;
             }
             let Some((_, c)) = &self.checkpoint else { return };
-            let chars = |v: &[String]| v.iter().map(|s| s.chars().count()).sum::<usize>();
-            let full = match i {
-                0 => c.why.chars().count(),
-                1 => chars(&c.verified),
-                _ => chars(&c.changed),
-            };
+            let full = field_chars(c)[i];
             // the largest cap that fits (fits is monotone in the cap)
             let (mut lo, mut hi) = (0, full);
             while lo < hi {
@@ -287,6 +297,7 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     let (chosen, newer) = pick_checkpoint(conn, &ses.project_id, &ses.worktree_id, &cx.git.branch, now)?;
     if let Some(c) = &chosen {
         a.checkpoint = Some((head_line(c), Checkpoint::from_row(c)));
+        a.checkpoint_id = Some(c.id);
     }
     if let Some(l) = newer {
         a.other_branch = Some(format!("[other branch: {}] {}", l.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), l.title));
@@ -369,15 +380,15 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
         tx.commit()?;
         return Ok(String::new());
     }
-    let (items, text) = match assemble(&tx, cx, now)? {
+    let (items, text, memory_id) = match assemble(&tx, cx, now)? {
         Some(mut a) => {
             let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };
             a.fit_to(&|t| b.fits(t) && host_fits(b.host, &crate::hookcli::session_start_output(notice, t)));
-            (a.items(), a.render())
+            (a.items(), a.render(), a.whole_id())
         }
-        None => (0, String::new()),
+        None => (0, String::new(), None),
     };
-    delivery::insert(&tx, cx.session, &text, &Entry { kind: "start", source, attempt: 1, due: false, seqs: None }, rec, w)?;
+    delivery::insert(&tx, cx.session, &text, &Entry { kind: "start", source, attempt: 1, due: false, seqs: None, memory_id }, rec, w)?;
     started(&tx, cx.session)?;
     record(&tx, cx.settings, cx.session, now, "session_start", (items, &text), t0)?;
     tx.commit()?;
@@ -420,7 +431,7 @@ fn delta_rows(conn: &Connection, ses: &Session, now: i64, from: i64, upto: i64) 
 /// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq,
 /// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
 /// host limit never stalls the session.
-fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta)>> {
+fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta, Option<i64>)>> {
     let max = s.prompt_delta_max_items as usize;
     if max == 0 {
         return Ok(None);
@@ -428,11 +439,11 @@ fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn
     let rows = delta_rows(conn, ses, now, cursor(conn, ses)?, i64::MAX)?;
     let most = rows.len().min(max);
     let least = if alone { 1 } else { most };
-    Ok((least..=most).rev().filter_map(|k| render_delta(&rows, k).map(|d| (k, d))).find(|(_, d)| fits(&d.text)))
+    Ok((least..=most).rev().filter_map(|k| render_delta(&rows, k).map(|(d, id)| (k, d, id))).find(|(_, d, _)| fits(&d.text)))
 }
 
-/// The delta block of `rows` (ascending seq): the first `max` titles, None when there is none.
-fn render_delta(rows: &[Row], max: usize) -> Option<Delta> {
+/// The delta block of `rows` (ascending seq): the first `max` titles, None when there is none, and the id of the checkpoint it shows whole.
+fn render_delta(rows: &[Row], max: usize) -> Option<(Delta, Option<i64>)> {
     let shown = &rows[..rows.len().min(max)];
     let served = shown.last()?.seq;
     // the newest checkpoint of this worktree is shown in full (block 2 with its head line): a handoff summary;
@@ -453,7 +464,7 @@ fn render_delta(rows: &[Row], max: usize) -> Option<Delta> {
     if rows.len() > max {
         b.push_str(&format!("\n{} more at the next prompt", rows.len() - max));
     }
-    Some(Delta { text: sanitize::data_block(&b), served_seq: served })
+    Some((Delta { text: sanitize::data_block(&b), served_seq: served }, full.map(|i| shown[i].id)))
 }
 
 /// The prompt hook's answer (0004 section 3).
@@ -493,10 +504,10 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
         host_fits(ses.host, &prompt_output(notice, &all.join("\n")))
     };
     // injection.md's session-start injection, with the budget left after the earlier parts
-    let start_part = |parts: &[String], git: &GitState| -> rusqlite::Result<Option<(usize, String)>> {
+    let start_part = |parts: &[String], git: &GitState| -> rusqlite::Result<Option<(usize, String, Option<i64>)>> {
         let Some(mut a) = assemble(&tx, &StartCtx { session: ses, git, settings: s }, now)? else { return Ok(None) };
         a.fit_to(&|t| est_tokens(t) <= s.session_start_max_tokens as usize && fits(parts, t));
-        Ok(Some((a.items(), a.render())))
+        Ok(Some((a.items(), a.render(), a.whole_id())))
     };
     let start_served: bool = tx.query_row(
         "SELECT start_served FROM session WHERE host=?1 AND session_id=?2",
@@ -509,8 +520,8 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
                 started(&tx, ses)?;
                 record(&tx, s, ses, now, "session_start", (0, ""), t0)?;
             }
-            Some((items, t)) if fits(&parts, &t) => {
-                delivery::insert(&tx, ses, &t, &Entry { kind: "start", source: None, attempt: 1, due: true, seqs: None }, cx.record, w)?;
+            Some((items, t, memory_id)) if fits(&parts, &t) => {
+                delivery::insert(&tx, ses, &t, &Entry { kind: "start", source: None, attempt: 1, due: true, seqs: None, memory_id }, cx.record, w)?;
                 started(&tx, ses)?;
                 record(&tx, s, ses, now, "session_start", (items, &t), t0)?;
                 parts.push(t);
@@ -521,16 +532,16 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
     for m in delivery::missed(&tx, ses)? {
         let text = match (m.kind.as_str(), m.from_seq.zip(m.upto_seq)) {
             ("start", _) => match cx.git {
-                Some(git) => start_part(&parts, git)?.map(|(_, t)| t),
+                Some(git) => start_part(&parts, git)?.map(|(_, t, id)| (t, id)),
                 None => continue,
             },
-            (_, Some((from, upto))) => render_delta(&delta_rows(&tx, ses, now, from, upto)?, usize::MAX).map(|d| d.text),
+            (_, Some((from, upto))) => render_delta(&delta_rows(&tx, ses, now, from, upto)?, usize::MAX).map(|(d, id)| (d.text, id)),
             _ => None,
         };
         match text {
             None => delivery::set_state(&tx, ses, &m.nonce, "withdrawn")?,
-            Some(t) if fits(&parts, &t) => {
-                let e = Entry { kind: &m.kind, source: m.source.as_deref(), attempt: 2, due: true, seqs: m.from_seq.zip(m.upto_seq) };
+            Some((t, memory_id)) if fits(&parts, &t) => {
+                let e = Entry { kind: &m.kind, source: m.source.as_deref(), attempt: 2, due: true, seqs: m.from_seq.zip(m.upto_seq), memory_id };
                 delivery::insert(&tx, ses, &t, &e, cx.record, w)?;
                 delivery::set_state(&tx, ses, &m.nonce, "resent")?;
                 parts.push(t);
@@ -539,13 +550,13 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
         }
     }
     let mut seq = None;
-    if let Some((items, d)) = delta(&tx, ses, s, now, &|t| fits(&parts, t), parts.is_empty())? {
+    if let Some((items, d, memory_id)) = delta(&tx, ses, s, now, &|t| fits(&parts, t), parts.is_empty())? {
         let from = cursor(&tx, ses)?;
         tx.execute(
             "UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2",
             params![ses.host.as_str(), ses.session_id, d.served_seq],
         )?;
-        delivery::insert(&tx, ses, &d.text, &Entry { kind: "prompt", source: None, attempt: 1, due: true, seqs: Some((from, d.served_seq)) }, cx.record, w)?;
+        delivery::insert(&tx, ses, &d.text, &Entry { kind: "prompt", source: None, attempt: 1, due: true, seqs: Some((from, d.served_seq)), memory_id }, cx.record, w)?;
         record(&tx, s, ses, now, "prompt", (items, &d.text), t0)?;
         seq = Some(d.served_seq);
         parts.push(d.text);

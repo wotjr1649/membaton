@@ -53,14 +53,16 @@ pub struct Entry<'a> {
     pub due: bool,
     /// `prompt`: the cursor when served and `served_seq`.
     pub seqs: Option<(i64, i64)>,
+    /// The checkpoint the block carried whole (0011 spec 2); None for any other block.
+    pub memory_id: Option<i64>,
 }
 
 /// One `pending` row for the data block that opens `text`, inside the transaction that serves it.
 pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Record, w: i64) -> rusqlite::Result<()> {
     let Some(nonce) = nonce_of(text) else { return Ok(()) };
     conn.execute(
-        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, memory_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             ses.host.as_str(),
             ses.session_id,
@@ -73,7 +75,8 @@ pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Reco
             rec.path,
             rec.offset,
             e.seqs.map(|s| s.0),
-            e.seqs.map(|s| s.1)
+            e.seqs.map(|s| s.1),
+            e.memory_id
         ],
     )?;
     Ok(())

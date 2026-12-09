@@ -134,11 +134,14 @@ impl Rig {
 
     /// A checkpoint written by the other session.
     fn checkpoint(&self, goal: &str, next: &[&str], w: i64) -> i64 {
+        self.checkpoint_with(&policy::CheckpointInput { next, ..cp(goal, &[]) }, w)
+    }
+
+    fn checkpoint_with(&self, c: &policy::CheckpointInput, w: i64) -> i64 {
         let ses = self.other(w);
         let g = GitState::new("main", None);
         let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None };
-        let c = policy::CheckpointInput { next, ..cp(goal, &[]) };
-        written(policy::write_checkpoint(&mut self.core.conn(), &o, &c, &Settings::default(), w).unwrap()).0
+        written(policy::write_checkpoint(&mut self.core.conn(), &o, c, &Settings::default(), w).unwrap()).0
     }
 
     /// A decision written by another session of the same project.
@@ -153,6 +156,13 @@ impl Rig {
         let c = self.core.conn();
         let mut st = c.prepare("SELECT kind, state, attempt, shown FROM delivery WHERE session_id=?1 ORDER BY served_ms, rowid").unwrap();
         st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// (kind, attempt, memory_id) of a session's rows, oldest first.
+    fn ids(&self, sid: &str) -> Vec<(String, i64, Option<i64>)> {
+        let c = self.core.conn();
+        let mut st = c.prepare("SELECT kind, attempt, memory_id FROM delivery WHERE session_id=?1 ORDER BY served_ms, rowid").unwrap();
+        st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
     }
 
     fn state(&self, nonce: &str) -> String {
@@ -184,12 +194,13 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
         c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','old','w','p','x',0,0,0,0)", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("3"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("4"));
     let served = |sid: &str| -> i64 { c.query_row("SELECT start_served FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap() };
     assert_eq!(served("old"), 1, "an existing session gets no second start injection");
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();
     assert_eq!(served("new"), 0);
     assert_eq!(c.query_row("SELECT count(*) FROM delivery", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    c.prepare("SELECT memory_id FROM delivery").unwrap(); // schema 4: the ledger column
     drop(c);
     let backups: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bak")).collect();
     assert_eq!(backups.len(), 1, "{backups:?}");
@@ -382,6 +393,92 @@ fn a_resent_delta_renders_the_same_checkpoint_lines() {
     rig.check(h, "S", t + 4000);
     let p2 = rig.hook(h, "prompt", "S", t + 5000);
     assert!(p2.output.contains(&line) && p2.output.contains("\nGoal: newest goal") && !p2.output.contains("second step"), "{}", p2.output);
+}
+
+// ---- 0011 H1: the id of the checkpoint a block carried whole ----
+
+#[test]
+fn a_block_with_the_whole_checkpoint_stores_its_id_at_start_late_start_resend_and_delta() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Codex);
+    rig.checkpoint("older goal", &[], t);
+    let newest = rig.checkpoint("newest goal", &["step"], t + 10);
+    let start = rig.hook(h, "session-start", "S", t + 1000).output;
+    assert!(start.contains("Goal: newest goal"), "{start}");
+    assert_eq!(rig.ids("S"), [("start".into(), 1, Some(newest))], "the id names the checkpoint shown");
+    // a late start: the first prompt carries the start block
+    let late = rig.hook(h, "prompt", "L", t + 2000).output;
+    assert!(late.contains("Goal: newest goal"), "{late}");
+    assert_eq!(rig.ids("L"), [("start".into(), 1, Some(newest))]);
+    // a start sent again
+    rig.hook(h, "prompt", "S", t + 2500); // the prompt makes the start row due
+    rig.check(h, "S", t + 3000);
+    rig.hook(h, "prompt", "S", t + 4000);
+    assert_eq!(rig.ids("S"), [("start".into(), 1, Some(newest)), ("start".into(), 2, Some(newest))]);
+    // a delta, then the delta sent again
+    let delta_cp = rig.checkpoint("delta goal", &[], t + 5000);
+    let p = rig.hook(h, "prompt", "S", t + 6000).output;
+    assert!(p.contains("Goal: delta goal"), "{p}");
+    rig.check(h, "S", t + 7000);
+    rig.hook(h, "prompt", "S", t + 8000);
+    let ids = rig.ids("S");
+    assert_eq!(ids[2..], [("prompt".into(), 1, Some(delta_cp)), ("prompt".into(), 2, Some(delta_cp))], "{ids:?}");
+}
+
+#[test]
+fn a_start_that_cut_a_field_stores_null_and_so_does_a_resend_that_has_less_room() {
+    let long = |c: char, n: usize| c.to_string().repeat(n);
+    let (why, verified, changed) = (long('w', 190), long('v', 190), long('c', 290));
+    let (v, c) = ([verified.as_str()], [changed.as_str()]);
+    let input = policy::CheckpointInput { why: &why, verified: &v, changed: &c, ..cp("goal", &[]) };
+    // a low start budget: the reduction cuts why, verified and changed, at a start and at a late start
+    let rig = Rig::with(Settings { session_start_max_tokens: 100, ..Default::default() });
+    let (t, h) = (rig.t, Host::Codex);
+    rig.checkpoint_with(&input, t);
+    let start = rig.hook(h, "session-start", "S", t + 1000).output;
+    assert!(start.contains("Goal: goal") && start.contains('…'), "{start}");
+    rig.hook(h, "prompt", "L", t + 2000);
+    assert_eq!((rig.ids("S"), rig.ids("L")), ([("start".into(), 1, None)].to_vec(), [("start".into(), 1, None)].to_vec()));
+    // whole at the first send, cut at the resend under a lower budget
+    let rig = Rig::new();
+    let t = rig.t;
+    let id = rig.checkpoint_with(&input, t);
+    let first = rig.hook(h, "session-start", "S", t + 1000).output;
+    assert!(first.contains(&why), "whole at the first send");
+    rig.hook(h, "prompt", "S", t + 1500); // the prompt makes the start row due
+    rig.check(h, "S", t + 2000);
+    let ses = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap();
+    let git = GitState::new("main", None);
+    let s = Settings { session_start_max_tokens: 100, ..Default::default() };
+    let cx = inject::PromptCtx { session: &ses, settings: &s, git: Some(&git), record: Default::default() };
+    let a = inject::prompt_answer(&mut rig.core.conn(), &cx, t + 3000).unwrap();
+    assert!(a.output.contains('…'), "{}", a.output);
+    assert_eq!(rig.ids("S"), [("start".into(), 1, Some(id)), ("start".into(), 2, None)]);
+}
+
+#[test]
+fn a_delta_without_a_whole_checkpoint_stores_null() {
+    let s = Settings { prompt_delta_max_items: 1, ..Default::default() };
+    let rig = Rig::with(s);
+    let (t, h) = (rig.t, Host::Codex);
+    rig.hook(h, "session-start", "S", t);
+    // decisions only
+    rig.decide("a", "only a decision", t + 1000);
+    rig.hook(h, "prompt", "S", t + 2000);
+    // a decision, then a checkpoint past max_items
+    rig.decide("b", "decision before", t + 3000);
+    rig.checkpoint("past the limit", &[], t + 3100);
+    rig.hook(h, "prompt", "S", t + 4000);
+    // two checkpoints, the newest past max_items: the older one is a line
+    rig.hook(h, "prompt", "T", t + 4500);
+    let first = rig.checkpoint("first", &["a"], t + 5000);
+    rig.checkpoint("second", &["b"], t + 5100);
+    let p = rig.hook(h, "prompt", "T", t + 6000).output;
+    assert!(p.contains(&format!("#{first}")) && !p.contains("Goal:"), "{p}");
+    for sid in ["S", "T"] {
+        let prompts: Vec<_> = rig.ids(sid).into_iter().filter(|r| r.0 == "prompt").collect();
+        assert!(!prompts.is_empty() && prompts.iter().all(|r| r.2.is_none()), "{sid}: {:?}", rig.ids(sid));
+    }
 }
 
 #[test]

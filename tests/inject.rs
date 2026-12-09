@@ -314,6 +314,29 @@ fn session_start_moves_the_cursor_and_records_metrics() {
     assert_eq!(start(&mut d.conn, &other, &gs("main", None), &Settings::default(), T0), "");
 }
 
+#[test]
+fn whole_id_needs_every_cap_absent_or_at_least_its_field() {
+    let a = Assembly { checkpoint_id: Some(7), ..base_assembly() };
+    assert_eq!(a.whole_id(), Some(7));
+    let with = |caps| Assembly { caps, ..a.clone() }.whole_id();
+    assert_eq!(with([Some(200), Some(180), Some(300)]), Some(7), "a cap equal to the field's characters cuts nothing");
+    assert_eq!(with([Some(500), None, Some(301)]), Some(7));
+    for caps in [[Some(199), None, None], [None, Some(179), None], [None, None, Some(299)], [Some(0); 3]] {
+        assert_eq!(with(caps), None, "{caps:?}");
+    }
+    assert_eq!(Assembly { checkpoint_id: None, ..a.clone() }.whole_id(), None);
+    assert_eq!(Assembly { checkpoint: None, checkpoint_id: Some(7), ..a.clone() }.whole_id(), None);
+    // through the reduction: dropping decisions keeps the checkpoint whole, one character off why does not
+    let only = Assembly { cli: vec![], agent: vec![], other_worktrees: vec![], ..a };
+    let len = only.render().chars().count();
+    let mut whole = only.clone();
+    whole.fit_to(&|t| t.chars().count() <= len);
+    assert_eq!(whole.whole_id(), Some(7));
+    let mut cut = only.clone();
+    cut.fit_to(&|t| t.chars().count() < len);
+    assert!(cut.caps[0].is_some_and(|k| k < 200) && cut.whole_id().is_none(), "{:?}", cut.caps);
+}
+
 // ---- Cursor ----
 
 fn others_write(c: &mut Connection, n: usize, w: i64) -> Vec<i64> {
