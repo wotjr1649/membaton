@@ -1,9 +1,10 @@
 //! SQLite storage: pragmas, schema and meta keys (spec section 5).
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "4";
+pub const SCHEMA_VERSION: &str = "5";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -95,6 +96,31 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   PRIMARY KEY(host, session_id, nonce));
 ";
 
+/// Schema 4 to 5 (0012), first phase: the reverse lookups of `DESCENDANTS` and the topic reach.
+const MIGRATE_5_INDEXES: &str = "
+CREATE INDEX memory_source_by_source ON memory_source(source_id);
+CREATE INDEX memory_source_by_topic ON memory_source(source_topic) WHERE source_topic IS NOT NULL;
+";
+
+/// Schema 4 to 5, last phase, after the reduction and the missing-source cleanup. `next_seq` is raised above every
+/// ledger rowid (receipt numbers come from it), never lowered; existing ledger rows keep their rowid.
+const MIGRATE_5: &str = "
+ALTER TABLE memory ADD COLUMN retired_ms INTEGER;
+ALTER TABLE session ADD COLUMN recv_rowid INTEGER;
+UPDATE meta SET v = max(CAST(v AS INTEGER), (SELECT ifnull(max(rowid), 0) + 1 FROM delivery)) WHERE k='next_seq';
+UPDATE meta SET v='5' WHERE k='schema_version';
+";
+
+/// The ancestors of row `:id` (0012 spec 3), as a CTE `up(id)`: a missing id ends its path.
+pub const ANCESTORS: &str = "WITH RECURSIVE up(id) AS (SELECT source_id FROM memory_source WHERE memory_id = :id
+  UNION SELECT s.source_id FROM memory_source s JOIN up ON s.memory_id = up.id)";
+
+/// The descendants of the rows `:ids` (a JSON array) and, unless `:topic` is NULL, of that topic (0012 spec 3),
+/// as a CTE `down(id)`; callers limit it to the project's checkpoints.
+pub const DESCENDANTS: &str = "WITH RECURSIVE down(id) AS (SELECT memory_id FROM memory_source
+  WHERE source_id IN (SELECT value FROM json_each(:ids)) OR (:topic IS NOT NULL AND source_topic = :topic)
+  UNION SELECT s.memory_id FROM memory_source s JOIN down ON s.source_id = down.id)";
+
 /// Schema 3 to 4 (0011): the id of the checkpoint a served block carried whole; NULL for every row before and for any block that did not.
 /// A fresh database runs it right after `DELIVERY`, so the column sits last in both.
 const MIGRATE_4: &str = "
@@ -146,6 +172,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         tx.execute_batch(SUMMARY_LOG)?;
         tx.execute_batch(DELIVERY)?;
         tx.execute_batch(MIGRATE_4)?;
+        migrate_5(&tx)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -157,14 +184,14 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     } else {
         match meta_get(&conn, "schema_version")?.as_deref() {
             Some(SCHEMA_VERSION) => {}
-            Some("1" | "2" | "3") => migrate(&mut conn, path)?,
+            Some("1" | "2" | "3" | "4") => migrate(&mut conn, path)?,
             _ => return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
         }
     }
     Ok(conn)
 }
 
-/// The forward-only migration from schema 1, 2 or 3, after one `VACUUM INTO` backup next to the database
+/// The forward-only migration from schema 1, 2, 3 or 4, after one `VACUUM INTO` backup next to the database
 /// (spec sections 1 and 5). The version is checked again inside the write transaction, so a process
 /// that opened the old schema at the same time migrates nothing twice.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -183,7 +210,58 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     if meta_get(&tx, "schema_version")?.as_deref() == Some("3") {
         tx.execute_batch(MIGRATE_4)?;
     }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("4") {
+        migrate_5(&tx)?;
+    }
     tx.commit()
+}
+
+/// Schema 4 to 5 (0012 spec 3) inside the caller's transaction: indexes, closure reduction, missing-source cleanup,
+/// then the columns, `next_seq` and the version. A fresh database runs it too; its reduction finds nothing.
+fn migrate_5(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(MIGRATE_5_INDEXES)?;
+    reduce_closures(conn)?;
+    trim_missing_sources(conn)?;
+    conn.execute_batch(MIGRATE_5)
+}
+
+/// Turns each checkpoint's 0011 closure into direct provenance (0012 spec 3, migration phase 2). Checkpoints are taken
+/// in descending id, so every source (always older) still holds its pre-reduction closure when read. Each checkpoint's
+/// rows are walked by `source_id` descending: a row whose source is covered is deleted; otherwise it stays and, when its
+/// source exists, that source's rows join the covered set. Rows naming missing sources stay for the cleanup.
+pub fn reduce_closures(conn: &Connection) -> rusqlite::Result<()> {
+    let xs: Vec<i64> = conn
+        .prepare("SELECT id FROM memory WHERE kind='checkpoint' ORDER BY id DESC")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut rows_of = conn.prepare("SELECT source_id FROM memory_source WHERE memory_id=?1 ORDER BY source_id DESC")?;
+    let mut exists = conn.prepare("SELECT EXISTS(SELECT 1 FROM memory WHERE id=?1)")?;
+    let mut delete = conn.prepare("DELETE FROM memory_source WHERE memory_id=?1 AND source_id=?2")?;
+    for x in xs {
+        let mut covered = HashSet::new();
+        let sources: Vec<i64> = rows_of.query_map([x], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for s in sources {
+            if covered.contains(&s) {
+                delete.execute([x, s])?;
+            } else if exists.query_row([s], |r| r.get::<_, bool>(0))? {
+                covered.extend(rows_of.query_map([s], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The missing-source cleanup (0012 spec 3): of the rows naming a source that no longer exists, each checkpoint keeps
+/// per topic only its anchor with the greatest `source_id`, and only its 10 ghosts (no topic) with the greatest
+/// `source_id`. Rows naming existing sources are never removed. Returns the rows deleted.
+pub fn trim_missing_sources(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM memory_source WHERE rowid IN (SELECT r FROM (SELECT s.rowid AS r, s.source_topic AS t,
+           row_number() OVER (PARTITION BY s.memory_id, s.source_topic ORDER BY s.source_id DESC) AS n
+           FROM memory_source s WHERE NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = s.source_id))
+         WHERE n > CASE WHEN t IS NULL THEN 10 ELSE 1 END)",
+        [],
+    )
 }
 
 pub fn meta_get(conn: &Connection, k: &str) -> rusqlite::Result<Option<String>> {

@@ -37,6 +37,16 @@ pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, 
     conn.last_insert_rowid()
 }
 
+/// Turns a fresh database back into schema 4 by dropping what schema 5 added, for migration fixtures.
+pub fn to_schema_4(conn: &Connection) {
+    conn.execute_batch(
+        "DROP INDEX memory_source_by_source; DROP INDEX memory_source_by_topic;
+         ALTER TABLE memory DROP COLUMN retired_ms; ALTER TABLE session DROP COLUMN recv_rowid;
+         UPDATE meta SET v='4' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 pub mod harness;
 pub mod m2c;
 

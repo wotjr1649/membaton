@@ -1,6 +1,6 @@
 # 0012 Lineage: Plan
 
-- Status: drafting, not audited. Built on `main`; local commits only until the user asks for a release.
+- Status: spec audit PASS (status.md); defaults confirmed (U81). Built on `main`; local commits only until the user asks for a release.
 - Each step changes the spec first when a contract moves, then the code, then its checks. Private evidence goes to git-ignored `artifacts/0012/`. Proven contracts move into [docs/specs/](../../specs/) at P10 as spec section 10 lists.
 
 | Step | Work | Check |

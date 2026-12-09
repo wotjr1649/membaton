@@ -4,4 +4,5 @@
 - Scope: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md) (U78, U79, U80); freshness is 0013, validation and per-item provenance 0014.
 - Roles: a Claude subagent wrote the spec and plan; Codex audited.
 - P0: the defaults of spec section 9 confirmed by the user (U81).
-- Next action: P1 (schema 5 migration), implemented by a Claude subagent and reviewed by Codex, as plan.md lists.
+- P1 schema 5: migration with backup, newest-first reduction, missing-source cleanup, `next_seq` raise, recursive queries; full cargo test (572 passed), clippy clean, load tests 6 passed; Codex ACCEPT after one test gap was closed (review-P1.md).
+- Next action: P2 (direct provenance in policy.rs), then P3 to P6, each reviewed by Codex.
