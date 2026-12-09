@@ -8,4 +8,4 @@
 - Real PC: 0.4.0 installed by `membaton update`; doctor, `show`, scoping and a Claude resume skip checked; a delta line and Codex were checked later under 0010.
 - B13 (numbers only, split at this PC's switch to 0.4.0): restated lines 72% of 1,227 before, 73% of 429 after, criterion at most 30%: not met. The rule skip gave 0 skip verdicts in 37 runs and stays off.
 - Closing: contracts moved into `docs/specs/` (spec section 13); decisions U63 to U69.
-- Next action: the two open real-PC checks of 0010 (U68), then change 0011 memory hygiene (U69), opened after asking the user.
+- Next action: change 0011 memory hygiene (U69), opened after asking the user; the two real-PC checks of 0010 that U68 put first passed (0010 status).
