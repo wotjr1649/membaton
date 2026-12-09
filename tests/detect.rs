@@ -210,7 +210,8 @@ fn summarizer_test_over_the_list_makes_the_codex_link_calls_the_daemon_and_exits
     // codex works, openai has no key: the text holds both, the run fails
     let out = setup::cli_test(&home, exe, None, &user_codex, Some(&path)).unwrap_err();
     assert!(out.contains("[codex]") && out.contains("[openai]") && out.contains("tokens: ") && out.contains("summarizer test failed"), "{out}");
-    assert!(!out.contains("normal terminal") && !out.contains("elevated"), "no message about elevation: {out}");
+    // the no-privilege fallback names an elevated terminal as one way to get the link; that is not a message about this process's elevation
+    assert!(!out.contains("normal terminal") && (out.contains(codex::NO_PRIVILEGE) || !out.contains("elevated")), "no message about elevation: {out}");
     if out.contains(codex::NO_PRIVILEGE) {
         eprintln!("SKIP link creation: this process may not create symbolic links");
     } else {

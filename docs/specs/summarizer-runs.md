@@ -75,7 +75,7 @@ The write, the offset and the state change of a run happen in one transaction. "
 | Git facts | What git says of the worktree at run time ([Git facts](#git-facts)), after the session part | 50 uncommitted paths, 20 commits, 60 commit paths |
 
 - Everything but the previous checkpoint and the git facts is the session part. Left out of it: thinking and reasoning, images, system and developer messages, hook output and attachments (MemBaton's own injection included), the hosts' environment and instruction-file preambles, successful tool output, and subagent side chains.
-- An item over its limit keeps its first 60% and last 30% with a `[… n characters left out …]` marker. A session part over 24,000 characters keeps its first 30% and last 60% with the same marker, so the latest work stays whole.
+- An item over its limit keeps its first 60% and last 30% with a `[… n characters left out …]` marker; the marker is not counted in the limit. A session part over 24,000 characters keeps its first 30% and last 60% with the same marker, so the latest work stays whole.
 - Every string goes through the sanitization of [injection.md](injection.md) and the redaction of [network-auth.md](network-auth.md) (with the daemon token) before it is assembled.
 - Claude and Codex transcripts are JSON lines with host-specific record types; unknown records are skipped. A run that finds no known record in more than 64 KB of new content logs `format_unknown`.
 - The instruction is one text for every backend. It tells the model, in this order:

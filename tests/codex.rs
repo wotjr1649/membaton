@@ -557,7 +557,8 @@ fn summarizer_test_makes_the_codex_link_then_calls_the_daemon_whatever_the_eleva
     let cli = Path::new(env!("CARGO_BIN_EXE_membaton"));
     let out = setup::cli_test(&home, cli, None, &user, Some(&path)).unwrap();
     assert!(out.contains("[codex]") && out.contains("tokens: 321 in, 45 out"), "{out}");
-    assert!(!out.contains("normal terminal") && !out.contains("elevated"), "no message about elevation: {out}");
+    // the no-privilege fallback names an elevated terminal as one way to get the link; that is not a message about this process's elevation
+    assert!(!out.contains("normal terminal") && (out.contains(codex::NO_PRIVILEGE) || !out.contains("elevated")), "no message about elevation: {out}");
     let starts = || fake_log(&exe).into_iter().filter(|v| v.get("launch").is_some()).count();
     assert_eq!(starts(), 1, "the daemon called the backend");
     let link = codex::codex_home(&home.dir).join("auth.json");

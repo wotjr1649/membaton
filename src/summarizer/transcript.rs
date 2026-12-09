@@ -200,29 +200,34 @@ fn elem<'a>(t: &'a str, tag: &str) -> Option<&'a str> {
     (!inner.contains(&open) && !inner.contains(&close)).then_some(inner)
 }
 
-/// `s` without its `<result>`, `<note>` and `<usage>` spans (to the end when one is not closed).
-fn without_payload(s: &str) -> String {
+/// `s` begins with `<tag>`: the end of that element past its matching close, so a nested element of the same name
+/// cannot end it early; None when it is not closed.
+fn matching_end(s: &str, tag: &str) -> Option<usize> {
+    let (open, close, mut depth, mut j) = (format!("<{tag}>"), format!("</{tag}>"), 0usize, 0);
+    loop {
+        match (s[j..].find(&open), s[j..].find(&close)) {
+            (Some(o), Some(c)) if o < c => (depth, j) = (depth + 1, j + o + open.len()),
+            (Some(o), None) => (depth, j) = (depth + 1, j + o + open.len()),
+            (_, Some(c)) => {
+                (depth, j) = (depth - 1, j + c + close.len());
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            (None, None) => return None,
+        }
+    }
+}
+
+/// `s` without its `<result>`, `<note>` and `<usage>` spans; None when one is not closed (an incomplete record).
+fn without_payload(s: &str) -> Option<String> {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((i, tag)) = ["result", "note", "usage"].iter().filter_map(|t| rest.find(&format!("<{t}>")).map(|i| (i, *t))).min() {
         out.push_str(&rest[..i]);
-        // Skip to the matching close, so a nested payload element cannot end the span early.
-        let (open, close, mut depth, mut j) = (format!("<{tag}>"), format!("</{tag}>"), 0usize, i);
-        rest = loop {
-            match (rest[j..].find(&open), rest[j..].find(&close)) {
-                (Some(o), Some(c)) if o < c => (depth, j) = (depth + 1, j + o + open.len()),
-                (Some(o), None) => (depth, j) = (depth + 1, j + o + open.len()),
-                (_, Some(c)) => {
-                    (depth, j) = (depth - 1, j + c + close.len());
-                    if depth == 0 {
-                        break &rest[j..];
-                    }
-                }
-                (None, None) => break "",
-            }
-        };
+        rest = &rest[i + matching_end(&rest[i..], tag)?..];
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// The first `<tag>…</tag>` in `s`.
@@ -240,7 +245,11 @@ fn host_record(s: &str) -> Rec {
     if ["local-command-stderr", "local-command-caveat"].iter().any(|g| elem(t, g).is_some()) {
         return Rec::Left;
     }
-    if let Some(i) = elem(t, "task-notification").map(without_payload)
+    // the text's own first and last tags bound it; then only closed payload spans inside it go, so a notification
+    // quoted in a result neither hides nor fakes the outer close
+    if let Some(i) = t.strip_prefix("<task-notification>").and_then(|r| r.strip_suffix("</task-notification>")).and_then(without_payload)
+        && !i.contains("<task-notification>")
+        && !i.contains("</task-notification>")
         && let (Some(st), Some(su)) = (field(&i, "status"), field(&i, "summary"))
     {
         return Rec::Tool(format!("task {}: {}", st.trim(), su.trim()));
@@ -249,11 +258,11 @@ fn host_record(s: &str) -> Rec {
         return Rec::Tool(format!("shell: {}", c.trim()));
     }
     // successful output alone, or with its stderr element, is not input
-    if let Some(i) = t.find("</bash-stdout>") {
-        let (out, rest) = t.split_at(i + "</bash-stdout>".len());
-        if elem(out, "bash-stdout").is_some() && (rest.trim().is_empty() || elem(rest.trim(), "bash-stderr").is_some()) {
-            return Rec::Left;
-        }
+    if t.starts_with("<bash-stdout>")
+        && let Some(e) = matching_end(t, "bash-stdout")
+        && (t[e..].trim().is_empty() || elem(t[e..].trim(), "bash-stderr").is_some())
+    {
+        return Rec::Left;
     }
     Rec::Typed
 }

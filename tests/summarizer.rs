@@ -1179,6 +1179,8 @@ fn claude_harness_envelopes_are_tool_lines_or_left_out_and_anything_else_stays_t
         "<bash-stdout>ok output</bash-stdout>",
         "<bash-stdout>ok output</bash-stdout><bash-stderr>warn</bash-stderr>",
         "\n <bash-stdout>ok output</bash-stdout>\n<bash-stderr></bash-stderr>\n",
+        // output that quotes its own tags ends at the matching close
+        "<bash-stdout>RESULT-BODY <bash-stdout>quoted</bash-stdout> tail</bash-stdout><bash-stderr>w</bash-stderr>",
     ];
     let typed = [
         "see <bash-input>ls</bash-input> here",
@@ -1191,6 +1193,16 @@ fn claude_harness_envelopes_are_tool_lines_or_left_out_and_anything_else_stays_t
         "<bash-stdout>out</bash-stdout><bash-input>ls</bash-input>",
         "<local-command-caveat>unfinished",
         "I discuss <local-command-stderr>x</local-command-stderr> tags",
+        // incomplete outer envelopes whose last close belongs to a quoted inner one, sibling records, trailing prose
+        "<task-notification><status>completed</status><summary>Review finished</summary><result>KEPT-BODY <task-notification><status>completed</status><summary>quoted fixture</summary></task-notification>",
+        "<task-notification><status>completed</status><summary>s</summary><result>r body</task-notification>",
+        "<task-notification><status>a</status><summary>one</summary></task-notification><task-notification><status>b</status><summary>two</summary></task-notification>",
+        "<task-notification><status>done</status><summary>s</summary><result><task-notification>x</task-notification></result></task-notification> and my note",
+        "<bash-stdout>out <bash-stdout>quoted</bash-stdout> no outer close",
+        "<task-notification><status>completed</status><summary>Review finished</summary></task-notification><result>Keep my correction</result>",
+        "<task-notification><status>completed</status><summary>Review finished</summary></task-notification><note>Keep my correction</note>",
+        "<task-notification><status>completed</status><summary>Review finished</summary></task-notification><usage>Keep my correction</usage>",
+        "<bash-stdout>a <bash-stdout>b</bash-stdout> c</bash-stdout> 한글 note 🙂",
     ];
     // the notification's own status and summary, in either order, never those inside result, note or usage;
     // a well-formed memory block inside the line is removed from the tool line too
@@ -1201,6 +1213,8 @@ fn claude_harness_envelopes_are_tool_lines_or_left_out_and_anything_else_stays_t
         ("<task-notification><summary>second</summary><note><status>n</status><summary>NOTE-BODY</summary></note><usage><status>u</status></usage><status>done</status></task-notification>".to_string(), "Tool: task done: second"),
         (format!("<task-notification><status>completed</status><summary>ran {blk} ok</summary></task-notification>"), "Tool: task completed: ran  ok"),
         (format!("<bash-input>echo {blk} done</bash-input>"), "Tool: shell: echo  done"),
+        // a result quoting a whole notification does not make the envelope incomplete
+        ("<task-notification><status>completed</status><summary>Review finished</summary><result>RESULT-BODY <task-notification><status>completed</status><summary>quoted fixture</summary></task-notification></result></task-notification>".to_string(), "Tool: task completed: Review finished"),
     ];
     let result_only = "<task-notification><result><status>completed</status><summary>RESULT-ONLY</summary></result></task-notification>";
     let mut want = vec!["Tool: task completed: Agent \"lint\" finished".to_string(), "Tool: shell: cargo test".to_string()];

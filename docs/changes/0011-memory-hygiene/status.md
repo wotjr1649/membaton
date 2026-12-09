@@ -1,6 +1,6 @@
 # 0011 Memory hygiene: Status
 
-- State: released as 0.5.2 on 2026-12-09 and installed on the real PC; H13 measurement open.
+- State: released as 0.5.2 on 2026-12-09 and installed on the real PC; H13 measurement open; a 0.5.3 fix (U77) in progress.
 - Spec audit PASS (U15) after audits 1 and 2 and pass checks 2 and 3 (artifacts/0011/audit-1.md to audit-3.md); the restatement filter moved to 0012 (U75); defaults confirmed in U76.
 - Roles: Claude subagents implemented; Codex reviewed each step: H1 accepted, H2 to H9 accepted after fixes for 6 major findings.
 - H10: full cargo test and clippy clean; the load tests passed (6 tests).
@@ -8,4 +8,5 @@
 - Evidence (private): `artifacts/0011/`, `artifacts/research/memory-review/`.
 - Release: workflow passed on its first run; release.py verified hash, installer and attestation; marketplace updated. Two intermittent kill tests were fixed in the test helper first (an exited process kept by another handle).
 - Real PC (read only): `update` moved both plugins and the exe to 0.5.2; doctor: daemon 0.5.2, database schema 4 with integrity ok, the `.v3-*.bak` backup present, no decisions line (none due).
-- Next action: H13 queries at most 6 days apart from 2026-12-09, reported at 20 summarizer checkpoints or 2 weeks; then close 0011 and open 0012 after asking the user.
+- Residual review (U77, private `artifacts/0012/`): a task notification or shell output quoting its own tag entered as user text; fixed in the parser with boundary tests, Codex ACCEPT after two rounds (two regressions of the first fix caught); two elevation assertions narrowed for the no-symlink fallback; full `cargo test` and clippy clean. Real PC since 0.5.2: 16 summaries, all with sources, 0 H13 violations.
+- Next action: release 0.5.3 once the user says so; H13 report at 20 summarizer checkpoints (U77), then close 0011 and open 0012.
