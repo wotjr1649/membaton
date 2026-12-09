@@ -1,6 +1,6 @@
 # 0010 Elevated terminals and a question-free update: Status
 
-- State: implementing (2026-12-09); audit PASS (U15) after audits 1 and 2. 0009 is paused meanwhile; its B13 resumes when 0010 closes.
+- State: implementing (2026-12-09); audit PASS (U15): sections 1 to 9 after audits 1 and 2, sections 10 to 12 after audit 3 and two pass audits. 0009 is paused meanwhile; its B13 resumes when 0010 closes.
 - User decisions (2026-12-09):
   - Elevation: no command refuses a terminal for being elevated (setup, update, uninstall, autostart, `summarizer test`, `install.ps1`, the plugins' setup window). They refuse only a process whose account differs from the desktop session's (spec section 2).
   - A daemon started elevated runs the summarizer as it is. Its accepted threat (audit 1, M2): unelevated processes of the same user can change what it runs, so they can get code run elevated through it; Admin Approval Mode is not a security boundary.
@@ -11,4 +11,5 @@
 - C1 to C6 done: account check, elevation removed, update without a question, tests rewritten; C4 shown by existing tests run elevated; C5: the summarizer test failure reproduced (transcript time 2 s late) and fixed, the memcli one not reproduced (preventive fix), 50 runs each pass. Full `cargo test`, clippy, the breakaway script and c8 on both hosts pass.
 - C7 (private evidence): 0.5.0 released 2026-12-09 (CI passed on its first run), marketplace updated. Real PC from the elevated agent shell: the 0.5.0 installer handed over to `update`, which asked nothing and installed 0.5.0 (an installed 0.4.0 still refuses elevation, so 0.4.0 users in elevated terminals go through the installer once); a second `update` asked nothing; doctor ok. Then, through the user's panes: no /hooks re-approval in Codex, a delta line in Claude, a Codex resume without a second start block; the user's unelevated `update` beside an elevated daemon asked nothing (no exe handoff to exercise). Not observable: an elevated session closing under an unelevated daemon.
 - User decisions after the real-PC checks (2026-12-09): an elevated process starts MemBaton processes unelevated, falling back to elevated with a warning (spec 10; refusing only on PCs with a UAC prompt was rejected as unequal); `update` compares first and says "up to date" (spec 11), and setup and uninstall ask nothing with nothing to do (spec 12); release 0.5.1. The user's Codex `sandbox_mode` stays as it is.
-- Next action: C9, audit 3 of spec sections 10 to 12.
+- Audit 3 (private report): HOLD, 4 major (console window unverified; tests on an elevated PC; setup's nothing-to-do condition; the first 0.5.1 daemon started by 0.5.0 code), 11 minor; pass audit HOLD, 1 major (the upgrader in the unelevated start's job cannot break away), 2 minor. Spike re-runs confirmed both; all corrections applied. Second pass: PASS (U15) with 3 minor, applied.
+- Next action: C10, the unelevated start.

@@ -1,6 +1,6 @@
 # 0010 Elevated terminals and a question-free update: Intent
 
-- Status: outcomes 1 to 6 audit PASS on 2026-12-09 and released as 0.5.0; outcomes 7 to 9 (added after the real-PC checks) await audit 3 ([status.md](status.md)).
+- Status: outcomes 1 to 6 audit PASS on 2026-12-09 and released as 0.5.0; outcomes 7 to 9 (added after the real-PC checks) audit PASS after audit 3 and two pass audits ([status.md](status.md)).
 
 ## Problem
 
@@ -14,7 +14,7 @@
 
 1. No command refuses an elevated process for being elevated. Each refuses when the process's user is not the user of the desktop session, naming both accounts, and always refuses a service account (SYSTEM, LocalService, NetworkService).
 2. `summarizer test` runs in full from an elevated terminal (the link and the daemon call); a daemon started elevated runs the summarizer unchanged.
-3. `membaton update` prints its plan and proceeds without a question, with or without a console; `--yes` is accepted and has no effect. Setup and uninstall keep their question.
+3. `membaton update` prints its plan and proceeds without a question, with or without a console; `--yes` is accepted and has no effect. Setup and uninstall keep their question (except outcome 8).
 4. Files an elevated process creates in `~/.membaton` pass doctor's checks, or doctor and the writers are fixed so they do.
 5. The intermittent test failures are explained and fixed, or each is recorded with its evidence.
 6. Release 0.5.0, then the real-PC checks run from this PC's elevated terminal: update without a question, a delta line, Codex resume and hook approval.
