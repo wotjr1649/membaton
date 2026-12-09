@@ -31,7 +31,7 @@ Replaces the "Previous checkpoint" row of summarizer-runs.md (Input). Chosen onc
 
 | Event | Effect on derived checkpoints |
 | --- | --- |
-| Forget a checkpoint | Every dependent whose closure holds it and whose state is `active` or `superseded` becomes `forgotten` with the same root and `forgotten_from` its state, however far down the chain, the session's latest handoff included. `active` is a state, not a time: an expired row not yet pruned is forgotten like any other. The cascade list of CLI and MCP names the formerly active ones, as today; the CLI also prints the superseded ids (MCP's live-only output is unchanged). A row already forgotten keeps its root |
+| Forget a checkpoint | Every dependent whose closure holds it and whose state is `active` or `superseded` becomes `forgotten` with the same root and `forgotten_from` its state, however far down the chain, the session's latest handoff included. `active` is a state, not a time: an expired row not yet pruned is forgotten like any other. The cascade list of CLI and MCP names the formerly active ones, as today; the CLI also prints the superseded ids (MCP's live-only output is unchanged). A row already forgotten keeps its root. When the cascade forgot any checkpoint, the CLI then prints one guidance line: "These later checkpoints may also hold later work. `membaton restore <root>` undoes the whole forget, the forgotten text included; to keep only the later work, ask an agent in that session for a new handoff; for a secret, use `forget --purge`." (no line when nothing cascaded; MCP output unchanged) |
 | Restore | Each row returns to its `forgotten_from` state (a superseded one to `superseded`) with the existing grace rule; its event tombstone is removed with it. A restored row whose ancestor is still forgotten under another root is not eligible, though injection and recall show it as today |
 | Purge | Unchanged: the row, every dependent in any state and the `memory_source` rows pointing at them are deleted, so no orphan descendant remains |
 | Supersession | Deletes no `memory_source` row and cascades nothing; a superseded row stays a source of its descendants until pruned |
@@ -105,7 +105,7 @@ Numbers only, from read-only count queries and ids; no memory body is read for m
 
 | Item | Default |
 | --- | --- |
-| Reach of forget (3) | A forgotten ancestor forgets every active and superseded dependent, the live latest handoff included; restorable within the grace period. Per-item deletion is not built |
+| Reach of forget (3) | Decided by the user on 2026-12-09 (U76): a forgotten ancestor hides every active and superseded dependent, the live latest handoff included, restorable within the grace period, with the guidance line; dependency is per checkpoint, so later work in a dependent is hidden too until restored or written again. Per-item preservation is judged with 0012 |
 | Restore order (3) | Restore does not re-check ancestors; eligibility keeps such a row from being a source. A descendant restored after its forgotten ancestor was pruned (the ancestor had expired before it was forgotten, the descendant was forgotten under an earlier root) is eligible; accepted |
 | Received handoff (2) | Only a `delivered` row with a whole-checkpoint `memory_id` counts; a forgotten, pruned or ineligible one is skipped (decided by the orchestrating agent on 2026-12-09) |
 | Own previous (2) | The latest by `seq` on any branch, an agent's row included; if ineligible, rules 2 and 3 |
