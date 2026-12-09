@@ -33,6 +33,12 @@ The delivery check of [delivery.md](delivery.md) finds an injection in the sessi
 - Codex: `type` `response_item`, `payload.type` `message`, `payload.role` `developer`. The string is the `text` of a `payload.content` item whose entry at the same index of `payload.internal_chat_message_metadata_passthrough.content_item_metadata` has `provenance.hook` true.
 - These shapes are readings of records seen on this PC (private evidence); neither host calls them a stable interface. `spikes/host-check/delivery-gate.py` checks them against real sessions, judging only by the host's record and never by the model's answer, and is rerun after host updates; a changed shape shows as lost deliveries and their notice, never as silent success.
 
+## Resume
+
+- A resumed session sends session-start with `source = resume`. Both hosts restore the earlier start block into the resumed conversation, so a new block is a second copy: the daemon sends none when the earlier one was delivered for the same transcript ([injection.md](injection.md), A resumed session). Confirmed for both hosts by comparing the input tokens of the first request after a resume with the skip off (the old block restored and a new one added), with it on (the old block restored, none added) and with the start lost (a new block sent); the host's own records were read and nothing was intercepted (private evidence).
+- Codex names the resumed session's rollout with a Windows verbatim prefix (`\\?\C:\...`) where its first start named it `C:\...`, so the paths are compared without that prefix ([delivery.md](delivery.md)).
+- `compact` and `clear` starts are never skipped. A host that gives a resumed conversation a new session id is not affected: it is a new session to MemBaton and gets a block.
+
 ## After compaction
 
 - After compaction Codex runs SessionStart with `source = compact` and the same `session_id`, so Codex is re-injected after compaction. Claude runs SessionStart with `source = compact`, the same `session_id` and the same `CLAUDE_PROJECT_DIR` after a manual `/compact` (automatic compaction was not run).

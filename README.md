@@ -1,6 +1,6 @@
 # MemBaton
 
-MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid. It grew out of a ChatGPT conversation and is a proof of concept.
+MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid. The memory is a small handoff buffer: it carries only the work state that the repository and git do not hold, such as uncommitted changes, failed attempts, running work and the next step. It grew out of a ChatGPT conversation and is a proof of concept.
 
 Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the checkpoint summarizer with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `prune` and `retention apply`. Not built yet: real-use measurement.
 

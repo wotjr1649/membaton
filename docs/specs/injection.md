@@ -9,7 +9,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 | goal | 120 characters |
 | changed | up to 5 items, 300 characters |
 | why | 200 characters |
-| verified | up to 3 commands and results, 200 characters |
+| verified | up to 3 items (failed attempts and why), 200 characters |
 | open | up to 3 items, 150 characters |
 | next | up to 3 items, 200 characters |
 | Total | 1,170 characters |
@@ -17,6 +17,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - The character count is the number of Unicode scalar values after [sanitization](#sanitization-and-data-block) and NFC normalization.
 - If a limit is exceeded, the save is rejected and the response says how many characters to cut from which field. A checkpoint field's limit is the sum over its items. Empty fields are accepted.
 - The checkpoint's `title` is `goal`.
+- `verified` keeps its column, schema key and limit, and is printed under the label "Tried:": in the start block, in a delta's full checkpoint, in the summarizer's rendering of the previous checkpoint ([summarizer-runs.md](summarizer-runs.md)) and in `membaton show` ([cli.md](cli.md)). Rows written before 0.4.0 hold verified commands and show under the same label until they expire; there is no migration.
 - Basis: the per-field p50-p90 lengths of the 7,686 claude-mem summaries on this PC. Some fields are below p90, so some rejections are expected.
 - The summarizer ([summarizer-runs.md](summarizer-runs.md)) writes checkpoints with these fields and limits; it fits its own over-limit output as that file states.
 
@@ -37,7 +38,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 
 | Order | Block | Default limit |
 | --- | --- | --- |
-| 1 | Preface (data-block notice, one line on the meaning of the labels) | about 60 tokens |
+| 1 | Preface: the data block's first line, and the sentence on the labels only when a rendered decision line carries one ([Labels](#labels)) | about 60 tokens |
 | 2 | One full checkpoint of this worktree. Head line `[host · date · branch@sha7]` (the date in UTC as `YYYY-MM-DD`, and `-` for a missing sha) | [Checkpoint contract](#checkpoint-contract) limit (1,170 characters) |
 | 3 | Decision title list. "Decisions entered through the CLI", then "Decisions written by agents". Titles are cut to 40 characters (a longer title becomes its first 39 characters and "…") and only the label is appended after | `inject.session_start.decisions` (15 lines) is the limit, a total over both groups, CLI first; ties sort by `verified_ms`, then seq, newest first |
 | 4 | The goal of the latest checkpoint of other worktrees (`[other worktree]`) | 3 lines |
@@ -48,14 +49,21 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - If the budget is exceeded, reduce in this order: (1) block 4, (2) agent decisions, oldest first, (3) CLI decisions, oldest first, (4) the checkpoint's `why`, `verified`, `changed`, in that order, cutting the line end with "…". `goal`, `open` and `next` stay to the end and are output even when they alone exceed a low `inject.session_start.max_tokens`; they total at most 1,170 characters, so the host limit still holds. The number of reduced decisions is reported in one line "N more decisions (use memory_recall)"; it counts every live decision not listed and is left out when there is none. At the default, step (4) is not reached; it is used only when the budget is lowered.
 - Arithmetic: one decision line is about 45 tokens (a 40-character title and the label). With the median checkpoint (about 490 tokens) about 13 decision lines fit; with a checkpoint filled to the limit at 56% Hangul (about 860 tokens), about 6 lines; with an all-Hangul 1,170-character checkpoint (about 1,050 tokens), about 2 lines. This matches the premise that the decision list shrinks only when the checkpoint is large.
 - After session start, set `cursor_seq` to the current maximum `seq`, never back. A late start injection ([delivery.md](delivery.md)) does the same.
-- Every session-start injection writes one metrics row, an empty injection too.
+- Every session-start injection writes one metrics row, an empty injection too, except the resume case below, which writes the row of its own point.
+
+### A resumed session
+
+- A session-start whose `source` is `resume` gets no block when the newest `start` row of this `(host, session_id)` in the delivery ledger (greatest `served_ms`, then rowid) is `delivered` and its `transcript_path` equals the hook's. Both hosts restore the earlier start block into the resumed conversation ([hosts.md](hosts.md), Resume), so a second block would only add its tokens. The paths are compared as stored, without a Windows verbatim prefix ([delivery.md](delivery.md)).
+- Then the daemon assembles and sends no block and writes no ledger row; `cursor_seq` and `start_served` stay; the summarizer and lost notices ([summarizer-runs.md](summarizer-runs.md), [delivery.md](delivery.md)) are still carried; one `metrics` row with point `session_resume_skip` and 0 items is written. The first prompt's delta shows what other sessions wrote since the cursor.
+- In every other case the block is sent: no start row, a start row in any other state, another transcript, rows deleted after 7 days, a session new to the daemon. A `compact` or `clear` start is never skipped.
+- The skip is on for both hosts (build constants `RESUME_SKIP_CLAUDE` and `RESUME_SKIP_CODEX`). A host that gives a resumed conversation a new session id is never affected. Debug builds let a test force the state ([settings.md](settings.md)).
 
 ### Every prompt
 
-- Shows the deltas left by other sessions as titles, in ascending `seq` order, up to `inject.prompt_delta.max_items` items. Targets: `seq > cursor_seq`, same project, not written by this session, and either a decision or a checkpoint of the same worktree.
+- Shows the changes left by other sessions, in ascending `seq` order, up to `inject.prompt_delta.max_items` items. Targets: `seq > cursor_seq`, same project, not written by this session, and either a decision or a checkpoint of the same worktree.
 - If there are more, append "N more at the next prompt". The cursor moves only through `/hook/ack`, which the hook process sends after it has finished writing standard output: `cursor_seq = max(cursor_seq, min(ack, served_seq))`. `served_seq` is recorded in the session row when the delta is served. The ack is sent with a separate 300 ms limit, and that time is reserved within the hook's 1.5-second budget. If there is no ack, the items appear again at the next prompt (duplicates are possible, losses are not).
-- A checkpoint of this worktree from another session above `cursor_seq` is shown in full instead of its title (block 2 format with its head line), counted as one item; when there are several, only the newest is shown in full. This brings a summary written on a handoff ([summarizer-runs.md](summarizer-runs.md)) to a session that had already started.
-- Delta lines show the full title. If there is no delta, nothing is output (and no metrics row is written). A value of 0 turns it off.
+- Of the checkpoints of this worktree from other sessions above `cursor_seq`, the newest is shown in full (block 2 format with its head line), counted as one item, when it is among the items shown; otherwise it comes in full at a later prompt. This brings a summary written on a handoff ([summarizer-runs.md](summarizer-runs.md)) to a session that had already started. Every other checkpoint is one line, `- [checkpoint · <host> · #<id>] <goal> | next: <first next item>` (no `| next` when `next` is empty), one item each; the id opens the rest with `memory_get` or `membaton show` ([cli.md](cli.md)). A decision is one line `- [decision · <host>] <title>`.
+- A delta line shows the full title. A delta sent again renders the same lines. If there is no delta, nothing is output (and no metrics row is written). A value of 0 turns it off.
 - The delta shares the answer with the lost notice, a late start injection and injections sent again, all within the host limit; a delta that does not fit waits, and alone in the answer it shrinks to the items that fit ([delivery.md](delivery.md)). Its `served_seq` is then the last item shown, so the rest follows at the next prompt.
 
 ### Labels
@@ -63,6 +71,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - Label boundaries are inclusive.
 - `[reverify]`: `inject.stale.reverify_after` (default 60 days) has passed since verification.
 - `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The agent is not told to write it again; promotion to instruction files is on hold ([U58](decisions.md)).
+- The preface sentence "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon." is rendered only when a decision line of the block, after the reduction above, carries one of these labels. A block with no label has no such sentence.
 
 ### Common
 

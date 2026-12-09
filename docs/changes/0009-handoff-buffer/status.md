@@ -1,14 +1,11 @@
 # 0009 Handoff buffer: Status
 
-- State: implementing (2026-12-09), resumed after 0010 closed (it paused 0009 by the user's decision); only B13 remains; audit PASS (U15) on 2026-12-09 after audits 1 to 4 (spec.md Status).
-- Audit history (private reports): audit 1 HOLD (3 major, 13 minor), audit 2 HOLD (1 major, 7 minor), audit 3 HOLD (1 major, 4 minor), audit 4 PASS (3 minor); every finding applied and its diff checked.
-- Drafted: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md). Three defaults remain in spec section 12.
-- User decisions (2026-12-09): skip condition 8 (a commit was made); the resume check compares total input tokens of the first request after resume under the plan login, nothing intercepted; the AGENTS.md check uses a unique marker sentence; the baseline is the pre-release rows measured in B13 (no database copy); a failed marker session is rerun once, then reported; real-host checks use Haiku and Luna at low effort.
-- Plan order: `membaton show` (B1) precedes the baseline script (B2); the release (B12) precedes the post-release measurement (B13).
-- Implementation: B1, B3 to B9 done and committed locally. B6's later change (only path tokens with a `/` are checked, ea81900, spec section 3) is checked by the review below and its tests.
-- Implementation review 1 (private report): 0 blocker, 2 major, 10 minor, all fixed in "0009: fix implementation review 1" with spec sections 3, 4, 6 and 12 updated first (path compare reads `\` as `/` and tests only worktree-relative paths; the shadow row is written when the offset moves; a summary is superseded only after a `sum-` previous input). B9's hook proof now counts `hook_started` events (Claude) or looks for hooks in config layers (Codex).
-- B10 (2026-12-09, Haiku and Luna at low effort, plan login, nothing intercepted): both hosts restore the earlier start block on resume. Claude P 2,878, D off 5,755, on 2,878, drop 2,877; Codex P 2,766, D off 5,526, on 2,766, drop 2,764; marker sessions passed; both resume constants set true. Codex's first run was void: it names the rollout `\\?\C:\...` on resume, so the gate read the source's request and the rule never skipped; the path is now normalized (spec section 7) and the rerun passed. Hook durations: Claude SessionStart p90 256 ms; Codex hook times are not in its records.
-- B11: full `cargo test`, clippy, concurrency load tests, breakaway tests and host-check c8 on both hosts pass. `tests/memcli.rs` `a_404_names_the_daemon_without_memory_commands` (from 0005) failed once in a full run and passed on rerun.
-- B12: 0.4.0 released 2026-12-09 (rule skip in shadow, resume skip on for both hosts); the CI tests failed once on `one_call_after_the_idle_time_written_with_the_stop_values` (not reproduced locally) and passed on rerun. Real-PC check by the user pending.
-- Real PC (2026-12-09): 0.4.0 installed by the user's `membaton update`; doctor ok, `show` and project scoping ok, a Claude resume skipped with its ledger and metrics rows, shadow verdicts and new summaries recorded. Not checked there: a delta line, Codex.
-- Next action: B13 within 30 days of 2026-12-09, split at this PC's switch to 0.4.0 (private evidence).
+- State: closed (2026-12-09) with the restatement criterion unmet (U68).
+- Audit: spec audit PASS (U15) on 2026-12-09 after audits 1 to 4; implementation review 1 fixed (private reports).
+- Released in 0.4.0: the handoff-buffer instruction, git facts and the path check in the summarizer's input, the rule skip in shadow mode (off), `membaton show`, per-tool MCP counts, the one-line delta, the "Tried:" label, supersession of a session's automatic checkpoints, the resume skip on both hosts.
+- B10: both hosts restore the earlier start block on resume; the resume skip saves about 2,900 tokens per resume (Claude 2,877, Codex 2,764); Claude SessionStart p90 256 ms.
+- B11, B12: full tests, clippy, load tests, the breakaway script and host-check c8 passed; two intermittent CI failures passed on rerun.
+- Real PC: 0.4.0 installed by `membaton update`; doctor, `show`, scoping and a Claude resume skip checked; a delta line and Codex were checked later under 0010.
+- B13 (numbers only, split at this PC's switch to 0.4.0): restated lines 72% of 1,227 before, 73% of 429 after, criterion at most 30%: not met. The rule skip gave 0 skip verdicts in 37 runs and stays off.
+- Closing: contracts moved into `docs/specs/` (spec section 13); decisions U63 to U69.
+- Next action: the two open real-PC checks of 0010 (U68), then change 0011 memory hygiene (U69), opened after asking the user.
