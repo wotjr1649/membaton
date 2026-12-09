@@ -1,10 +1,9 @@
 # 0011 Memory hygiene: Status
 
-- State: spec audit PASS (U15) on 2026-12-09, after audit 1 (HOLD: 6 major, 4 minor), audit 2 (HOLD: 1 major, 2 minor) and two pass checks (artifacts/0011/audit-1.md to audit-3.md); implementation (H1) next.
-- Opened 2026-12-09 in the order of U68, U74 and U75 (after 0010, before 0012 and 0006). The write-time restatement filter moved to 0012 (U75).
-- Scope: U72's inheritance and supersession with sources, forget and purge reaching superseded descendants, U69's harness records, decision criterion, the doctor warning and dropped-item counts, the Codex fallback note.
-- One schema change, justified in spec 2: `delivery.memory_id` (schema 4), set only when a block carried the whole checkpoint.
-- Defaults: forget's reach with its guidance line, schema 4 and the task line confirmed by the user (U76, pass-checked after the audit); the others of spec 11 stay as audited defaults.
-- Roles: Claude implements; Codex reviews each step's diff.
-- Evidence (private): `artifacts/research/memory-review/`, `artifacts/0011/`.
-- Next action: H1, then H2 to H10; release 0.5.2 only when the user says so.
+- State: implemented and verified (H1 to H11) on 2026-12-09; release 0.5.2 (H12) waits for the user.
+- Spec audit PASS (U15) after audits 1 and 2 and pass checks 2 and 3 (artifacts/0011/audit-1.md to audit-3.md); the restatement filter moved to 0012 (U75); defaults confirmed in U76.
+- Roles: Claude subagents implemented; Codex reviewed each step: H1 accepted, H2 to H9 accepted after fixes for 6 major findings.
+- H10: full cargo test and clippy clean; the load tests passed (6 tests).
+- H11: on real Codex sessions in a test home, a second session started from the first's handoff (delivered, memory_id set), its summary named it as source, a resumed session superseded its previous summary, forget cascaded to the superseded row with the guidance line, and restore returned each row to its earlier state. Claude part not run (host-neutral logic; Claude records unit-tested).
+- Evidence (private): `artifacts/0011/`, `artifacts/research/memory-review/`.
+- Next action: release 0.5.2 when the user says so (H12), then the read-only real-PC check; H13 measurement queries at most 6 days apart from the release.
