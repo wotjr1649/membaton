@@ -1,6 +1,6 @@
 # 0010 Elevated terminals and a question-free update: Plan
 
-- Status: audit PASS (U15) on 2026-12-09 ([status.md](status.md)). Built on `main`; release by U49-style authorization (user decision of 2026-12-09).
+- Status: C0 to C7 audit PASS (U15) on 2026-12-09; C9 to C12 await audit 3 ([status.md](status.md)). Built on `main`; release by U49-style authorization (user decision of 2026-12-09).
 - Each step changes the spec first when a contract moves, then the code, then its checks. Private evidence goes to git-ignored `artifacts/0010/`. Proven contracts move into [docs/specs/](../../specs/) at C8 as [spec.md](spec.md) section 8 lists.
 
 | Step | Work | Check |
@@ -13,4 +13,8 @@
 | C5 | Intermittent tests (spec 6): the two test fixes and the demonstration | The summarizer demonstration fails before the fix; each test passes 50 times alone and beside its full binary; a memcli failure not reproduced is recorded as a preventive fix |
 | C6 | Full `cargo test` and `cargo clippy --all-targets`; the breakaway script and host-check c8 (C1 to C3 touch `src/setup.rs`), from a terminal whose job allows breakaway. No database or tick code changes, so the load tests are not required; if one does change, they run (`cargo test --test concurrency -- --ignored`, 3,600 s) | All pass; c8 results in private evidence |
 | C7 | Release 0.5.0, then the real-PC checks and the two mixed-integrity observations of spec 7 | Private evidence, summary in `status.md` |
+| C9 | Audit 3 of spec sections 10 to 12 and their edits to PASS (U15). No product code for them before PASS | `status.md` records audit 3 PASS |
+| C10 | Unelevated start (spec 10): `src/ensure.rs` `spawn_child` (shell token, checks, `CreateProcessWithTokenW`, fallback and its log line); the daemon's own elevation in `/health`; session-start's message; doctor's warning | Unit tests: the health field absent unelevated; the fallback (a command line over 1,024 characters) still starts the process. The breakaway script, run from this PC's elevated shell, asserts the daemon `ensure` started is not elevated and reads the token an elevated test created; c8 on both hosts |
+| C11 | `update` compares (spec 11); setup and uninstall with nothing to do (spec 12), in `src/setup.rs` | `tests/setup.rs` with an injected catalog (a test-only source, as `download` is): up to date runs no host command and prints the one line; older runs the commands and reports old to new; unreadable catalog updates as before with its cause; a host that still lists the old version fails; home files unchanged are not written; setup all done asks nothing even with a console; uninstall with nothing installed asks nothing |
+| C12 | Full `cargo test` and clippy; release 0.5.1; the real-PC checks of spec 7 for 0.5.1 | As C6 and C7 |
 | C8 | Close: spec section 8 into the contracts and decisions.md; 0009 resumes (B13) | `status.md` closed; 0009 State back to implementing |
