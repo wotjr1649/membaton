@@ -406,7 +406,7 @@ fn schema_4_closures_reduce_to_direct_provenance_phase_by_phase() {
     assert_eq!(held(&c, i("Q")).len(), 13);
 
     // phase 3: per checkpoint one missing-source anchor per topic, every row naming an existing source, at most 10 ghosts
-    db::trim_missing_sources(&c).unwrap();
+    db::trim_missing_sources(&c, None).unwrap();
     let trimmed = source_rows(&c);
     let naming_existing = |s: &Sources| -> Sources { s.iter().filter(|r| existing.contains(&r.1)).cloned().collect() };
     assert_eq!(naming_existing(&trimmed), naming_existing(&reduced), "rows naming existing sources are never removed");

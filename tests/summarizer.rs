@@ -2944,7 +2944,7 @@ fn a_three_run_chain_records_every_ancestor_and_after_a_forget_the_next_input_la
         lab.check(t + (n * 7 + 6) * MIN);
     }
     let ids: Vec<i64> = lab.checkpoints().iter().map(|r| r.id).collect();
-    assert_eq!(sources_of(&lab, ids[2]), [ids[0], ids[1]], "every ancestor, one row each");
+    assert_eq!(sources_of(&lab, ids[2]), [ids[1]], "the direct source only; the forget below reaches ids[0] through it");
     assert_eq!(sources_of(&lab, ids[1]), [ids[0]]);
     assert!(lab.fake.inputs()[2].contains("SECRETONE kept"), "before the forget the run merges it");
     // the incident: forgetting the first row forgets what was built on it, so the next run starts from nothing
@@ -2962,11 +2962,11 @@ fn a_three_run_chain_records_every_ancestor_and_after_a_forget_the_next_input_la
 fn a_session_that_received_b_and_sees_its_ancestor_forgotten_gets_none_not_b() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    // A -> B -> C: B inherits A, C supersedes B and holds A in its closure
+    // A -> B -> C: B inherits A, C supersedes B and holds B, reaching A through it
     let a = sum_row(&lab, "claude", "x", "AGoal", &[], None);
     let b = sum_row(&lab, "codex", "s1", "BGoal", &[a], None);
     let c = sum_row(&lab, "codex", "s1", "CGoal", &[b], Some(seq_of(&lab, b)));
-    assert_eq!((state_of(&lab, b), sources_of(&lab, c)), ("superseded".into(), vec![a, b]));
+    assert_eq!((state_of(&lab, b), sources_of(&lab, c)), ("superseded".into(), vec![b]));
     served(&lab, "R", "n1", 1000, "delivered", Some(b));
     forget_row(&lab, a);
     assert_eq!([b, c].map(|i| state_of(&lab, i)), ["forgotten", "forgotten"]);

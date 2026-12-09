@@ -221,7 +221,7 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
 fn migrate_5(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(MIGRATE_5_INDEXES)?;
     reduce_closures(conn)?;
-    trim_missing_sources(conn)?;
+    trim_missing_sources(conn, None)?;
     conn.execute_batch(MIGRATE_5)
 }
 
@@ -253,13 +253,19 @@ pub fn reduce_closures(conn: &Connection) -> rusqlite::Result<()> {
 
 /// The missing-source cleanup (0012 spec 3): of the rows naming a source that no longer exists, each checkpoint keeps
 /// per topic only its anchor with the greatest `source_id`, and only its 10 ghosts (no topic) with the greatest
-/// `source_id`. Rows naming existing sources are never removed. Returns the rows deleted.
-pub fn trim_missing_sources(conn: &Connection) -> rusqlite::Result<usize> {
+/// `source_id`. Rows naming existing sources are never removed. `only`: the checkpoints to trim, None for all.
+/// Returns the rows deleted.
+pub fn trim_missing_sources(conn: &Connection, only: Option<&[i64]>) -> rusqlite::Result<usize> {
+    let only = only.map_or(String::new(), |ids| {
+        format!(" AND s.memory_id IN ({})", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","))
+    });
     conn.execute(
-        "DELETE FROM memory_source WHERE rowid IN (SELECT r FROM (SELECT s.rowid AS r, s.source_topic AS t,
-           row_number() OVER (PARTITION BY s.memory_id, s.source_topic ORDER BY s.source_id DESC) AS n
-           FROM memory_source s WHERE NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = s.source_id))
-         WHERE n > CASE WHEN t IS NULL THEN 10 ELSE 1 END)",
+        &format!(
+            "DELETE FROM memory_source WHERE rowid IN (SELECT r FROM (SELECT s.rowid AS r, s.source_topic AS t,
+               row_number() OVER (PARTITION BY s.memory_id, s.source_topic ORDER BY s.source_id DESC) AS n
+               FROM memory_source s WHERE NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = s.source_id){only})
+             WHERE n > CASE WHEN t IS NULL THEN 10 ELSE 1 END)"
+        ),
         [],
     )
 }

@@ -210,18 +210,19 @@ fn an_agent_cannot_supersede_or_forget_a_user_decision() {
 // ---- Lifetime 2 ----
 
 #[test]
-fn source_closure_keeps_the_cascade_after_an_intermediate_checkpoint_is_deleted() {
+fn a_pruned_intermediate_checkpoint_passes_its_parent_to_its_child_and_the_cascade_holds() {
     for purge in [false, true] {
         let mut d = db();
         let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
         let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &st(), T0);
         walk(&d.conn, T0 + 29 * D);
         let c2 = agent_cp(&mut d.conn, "c2", &[c1], &st(), T0 + 29 * D);
-        assert_eq!(sources(&d.conn, c2), vec![(dec_id, "rule".to_string()), (c1, "c1".to_string())]);
+        assert_eq!(sources(&d.conn, c2), vec![(c1, "c1".to_string())], "direct sources only");
         walk(&d.conn, T0 + 38 * D);
         policy::prune(&mut d.conn, &loaded(st()), T0 + 38 * D, false).unwrap();
         assert!(!exists(&d.conn, c1), "c1 expired at day 30 and its grace ended at day 37");
         assert!(exists(&d.conn, c2) && exists(&d.conn, dec_id));
+        assert_eq!(sources(&d.conn, c2), vec![(dec_id, "rule".to_string()), (c1, "c1".to_string())], "c1's parent relinked, c1's title kept");
         if purge {
             let p = policy::purge(&mut d.conn, "p", Target::Topic("auth"), &st(), T0 + 38 * D).unwrap().unwrap();
             assert_eq!(p.deleted, vec![dec_id, c2]);
@@ -714,8 +715,8 @@ fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
 
 // ---- 0011: cascade to superseded dependents, eligibility, source titles ----
 
-/// A -> B -> C: A a decision, B a summary built on A, C a summary of the same session built on B that supersedes it, so C's
-/// closure holds A and B.
+/// A -> B -> C: A a decision, B a summary built on A, C a summary of the same session built on B that supersedes it; C
+/// holds B and reaches A through it.
 fn chain(c: &mut Connection) -> (i64, i64, i64) {
     let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
     let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a], None), T0)).0;
@@ -729,7 +730,7 @@ fn forgetting_an_ancestor_forgets_a_superseded_dependent_and_restore_and_purge_f
     let c = &mut d.conn;
     let (a, b, cc) = chain(c);
     assert_eq!(state(c, b), "superseded");
-    assert_eq!(sources(c, cc).iter().map(|s| s.0).collect::<Vec<_>>(), [a, b]);
+    assert_eq!(sources(c, cc).iter().map(|s| s.0).collect::<Vec<_>>(), [b]);
     let out = forget(c, Target::Id(a), Trust::User, T0 + H);
     assert_eq!(out, ForgetOutcome::Done { root_id: a, forgotten: vec![a], cascade: vec![(cc, "sum-c".into())], superseded: vec![b] });
     let rb = row(c, b);
@@ -764,15 +765,25 @@ fn a_restored_row_with_a_still_forgotten_ancestor_shows_but_is_not_eligible_unti
     let c = &mut d.conn;
     let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
     let b = agent_cp(c, "b", &[a], &st(), T0);
+    // C holds B alone, so A is two edges away
+    let cc = agent_cp(c, "c", &[b], &st(), T0);
+    assert_eq!(sources(c, cc), [(b, "b".to_string())]);
     let ForgetOutcome::Done { root_id: rb, .. } = forget(c, Target::Id(b), Trust::User, T0 + H) else { panic!() };
     let ForgetOutcome::Done { root_id: ra, cascade, .. } = forget(c, Target::Id(a), Trust::User, T0 + H) else { panic!() };
-    assert!(cascade.is_empty(), "b was already forgotten");
-    assert_eq!(policy::restore(c, "p", rb, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![b]));
+    assert!(cascade.is_empty(), "b and c were already forgotten");
+    assert_eq!(policy::restore(c, "p", rb, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![b, cc]));
     assert_eq!(state(c, b), "active");
+    assert_eq!((state(c, cc), state(c, a)), ("active".to_string(), "forgotten".to_string()));
     assert!(visible(c, b, T0 + 2 * H), "recall shows it as today");
     assert!(policy::eligible_source(c, "p", b).unwrap().is_none());
+    assert!(policy::eligible_source(c, "p", cc).unwrap().is_none(), "a forgotten ancestor two edges away blocks C");
+    let refused = sum_from(c, "s1", "w", "main", "sum-g1", (&[cc], None), T0 + 2 * H);
+    assert!(matches!(&refused, Outcome::Rejected(m) if m.contains(&cc.to_string())), "{refused:?}");
     assert!(matches!(policy::restore(c, "p", ra, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(_)));
     assert!(policy::eligible_source(c, "p", b).unwrap().is_some());
+    assert!(policy::eligible_source(c, "p", cc).unwrap().is_some());
+    let accepted = sum_from(c, "s1", "w", "main", "sum-g2", (&[cc], None), T0 + 2 * H);
+    assert!(matches!(accepted, Outcome::Written { .. }), "{accepted:?}");
 }
 
 #[test]
@@ -836,21 +847,28 @@ fn source_titles_are_distinct_the_newest_ten_oldest_first_with_a_count_of_the_re
     let ids: Vec<i64> = (1..=12).map(|i| written(agent_dec(c, &format!("t{i}"), &format!("title {i}"), &g, T0)).0).collect();
     let titles = |c: &Connection, id: i64| {
         let (_, s) = policy::show(c, "p", id).unwrap().unwrap();
-        assert_eq!(policy::get(c, "p", id, T0).unwrap().unwrap().1, s, "memory_get and show share the helper");
+        let w = membaton::db::meta_get(c, "high_water_ms").unwrap().unwrap().parse().unwrap();
+        assert_eq!(policy::get(c, "p", id, w).unwrap().unwrap().1, s, "memory_get and show share the helper");
         (s.titles, s.more)
     };
     let few = agent_cp(c, "few", &ids[..10], &st(), T0);
     assert_eq!(titles(c, few), ((1..=10).map(|i| format!("title {i}")).collect::<Vec<_>>(), 0), "none when 10 or fewer");
     let cp12 = agent_cp(c, "cp12", &ids, &st(), T0);
     assert_eq!(titles(c, cp12), ((3..=12).map(|i| format!("title {i}")).collect::<Vec<_>>(), 2));
-    // the closure counts: a checkpoint built on cp12 holds its 12 titles and cp12's own
-    let top = agent_cp(c, "top", &[cp12], &st(), T0);
+    // a checkpoint built on cp12 holds cp12 alone; once cp12 is pruned it holds cp12's 12 relinked sources and cp12's title
+    walk(c, T0 + 29 * D);
+    let top = agent_cp(c, "top", &[cp12], &st(), T0 + 29 * D);
+    assert_eq!(titles(c, top), (vec!["cp12".to_string()], 0));
+    walk(c, T0 + 38 * D);
+    policy::prune(c, &loaded(st()), T0 + 38 * D, false).unwrap();
+    assert!(!exists(c, cp12));
     assert_eq!(titles(c, top), ((4..=12).map(|i| format!("title {i}")).chain(["cp12".to_string()]).collect::<Vec<_>>(), 3));
     // a title shared by two sources is listed once, placed by its newest source
-    let d1 = written(agent_dec(c, "d1", "dup", &g, T0)).0;
-    let o = written(agent_dec(c, "d3", "other", &g, T0)).0;
-    let d2 = written(agent_dec(c, "d2", "dup", &g, T0)).0;
-    let dup = agent_cp(c, "dups", &[d1, o, d2], &st(), T0);
+    let w = T0 + 38 * D;
+    let d1 = written(agent_dec(c, "d1", "dup", &g, w)).0;
+    let o = written(agent_dec(c, "d3", "other", &g, w)).0;
+    let d2 = written(agent_dec(c, "d2", "dup", &g, w)).0;
+    let dup = agent_cp(c, "dups", &[d1, o, d2], &st(), w);
     assert_eq!(titles(c, dup), (vec!["other".to_string(), "dup".to_string()], 0));
 }
 
@@ -901,4 +919,219 @@ fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
     // without a retired row the limit still evicts the oldest
     write2(c, "sum-c", None);
     assert_eq!(row(c, other).state, "forgotten");
+}
+
+// ---- 0012: direct provenance, prune relink ----
+
+fn ancestors(c: &Connection, id: i64) -> Vec<i64> {
+    let mut s = c.prepare(&format!("{} SELECT id FROM up ORDER BY id", membaton::db::ANCESTORS)).unwrap();
+    s.query_map(rusqlite::named_params! {":id": id}, |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn topic_of(c: &Connection, memory_id: i64, source_id: i64) -> Option<String> {
+    c.query_row("SELECT source_topic FROM memory_source WHERE memory_id=?1 AND source_id=?2", [memory_id, source_id], |r| r.get(0)).unwrap()
+}
+
+/// Rows naming any of `ids` by `source_id`, or naming `topic`.
+fn naming(c: &Connection, ids: &[i64], topic: &str) -> i64 {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    c.query_row(&format!("SELECT count(*) FROM memory_source WHERE source_id IN ({list}) OR source_topic = ?1"), [topic], |r| r.get(0)).unwrap()
+}
+
+/// Marks `id` superseded at `at`, as a summary's supersession does, so prune deletes it after the grace period.
+fn supersede_at(c: &Connection, id: i64, at: i64) {
+    c.execute("UPDATE memory SET state='superseded', state_changed_ms=?2 WHERE id=?1", [id, at]).unwrap();
+}
+
+fn prune_at(c: &mut Connection, w: i64) -> usize {
+    walk(c, w);
+    match policy::prune(c, &loaded(st()), w, false).unwrap() {
+        PruneOutcome::Done { deleted, .. } => deleted,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn wide() -> Settings {
+    Settings { checkpoints_per_worktree: 100, ..st() }
+}
+
+#[test]
+fn a_checkpoint_stores_one_row_per_direct_source_and_reach_is_recursive() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+    let b = agent_cp(c, "b", &[a], &st(), T0);
+    let cc = agent_cp(c, "c", &[b], &st(), T0);
+    let s = written(sum_from(c, "s1", "w", "main", "sum-s", (&[cc, a], None), T0)).0;
+    assert_eq!(sources(c, b), [(a, "rule".to_string())]);
+    assert_eq!(sources(c, cc), [(b, "b".to_string())]);
+    assert_eq!(sources(c, s), [(a, "rule".to_string()), (cc, "c".to_string())]);
+    assert_eq!(ancestors(c, s), [a, b, cc]);
+    let o = forget(c, Target::Id(a), Trust::User, T0 + H);
+    assert_eq!(o, ForgetOutcome::Done { root_id: a, forgotten: vec![a], cascade: vec![(b, "b".into()), (cc, "c".into()), (s, "sum-s".into())], superseded: vec![] });
+}
+
+#[test]
+fn prune_links_a_pruned_rows_existing_parents_to_its_children_also_for_two_adjacent_rows() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let mut chain = |n: usize, tag: &str| {
+        let mut ids: Vec<i64> = vec![];
+        for i in 0..n {
+            let src: Vec<i64> = ids.last().copied().into_iter().collect();
+            ids.push(agent_cp(c, &format!("{tag}{i}"), &src, &wide(), T0));
+        }
+        ids
+    };
+    let y = chain(3, "y");
+    let x = chain(4, "x");
+    for id in [y[1], x[1], x[2]] {
+        supersede_at(c, id, T0);
+    }
+    assert_eq!(prune_at(c, T0 + 8 * D), 3, "y1, and x1 with x2 in one pass");
+    assert_eq!(sources(c, y[2]), [(y[0], "y0".to_string()), (y[1], "y1".to_string())], "the middle row's parent linked, the child's row naming it kept");
+    assert_eq!(sources(c, x[3]), [(x[0], "x0".to_string()), (x[2], "x2".to_string())], "x1's parent reached x3 through x2");
+    assert_eq!(ancestors(c, x[3]), [x[0], x[2]]);
+    let o = forget(c, Target::Id(x[0]), Trust::User, T0 + 8 * D);
+    assert!(matches!(&o, ForgetOutcome::Done { cascade, .. } if cascade == &vec![(x[3], "x3".to_string())]), "{o:?}");
+    let o = forget(c, Target::Id(y[0]), Trust::User, T0 + 8 * D);
+    assert!(matches!(&o, ForgetOutcome::Done { cascade, .. } if cascade == &vec![(y[2], "y2".to_string())]), "{o:?}");
+}
+
+/// A1: D (topic auth) -> B -> C with D pruned first and B later, both in one prune, and the schema 4 migration between
+/// the two prunes; then a new revision D2 of auth: forget and purge of the topic reach C as the 0011 closure did.
+#[test]
+fn a_pruned_decision_keeps_its_topic_reach_across_separate_prunes_one_prune_and_the_migration() {
+    let g = gs("main", Some('a'));
+    for way in ["separate", "one pass", "migrated"] {
+        let dir = TempDir::new("pol-a1");
+        let path = dir.path().join("m.db");
+        let mut c = membaton::db::open(&path).unwrap();
+        policy::clock(&c, T0).unwrap();
+        let dd = written(agent_dec(&mut c, "auth", "d", &g, T0)).0;
+        let (b_at, c_at) = if way == "one pass" { (T0 + 60 * D, T0 + 89 * D) } else { (T0 + 80 * D, T0 + 100 * D) };
+        walk(&c, b_at);
+        let b = agent_cp(&mut c, "b", &[dd], &st(), b_at);
+        match way {
+            "separate" => assert_eq!(prune_at(&mut c, T0 + 98 * D), 1, "D first"),
+            "migrated" => {
+                // the 0011 prune deleted D without a relink
+                walk(&c, T0 + 98 * D);
+                c.execute("DELETE FROM memory WHERE id=?1", [dd]).unwrap();
+            }
+            _ => {}
+        }
+        walk(&c, c_at);
+        let cc = agent_cp(&mut c, "c", &[b], &st(), c_at);
+        match way {
+            "one pass" => assert_eq!(prune_at(&mut c, T0 + 98 * D), 2, "D and B in one pass"),
+            "separate" => {
+                assert!(!exists(&c, dd) && exists(&c, b));
+                assert_eq!(prune_at(&mut c, T0 + 118 * D), 1, "B later");
+            }
+            _ => {
+                // 0011 copied B's rows into C's closure; then the schema 4 database is migrated before B's prune
+                c.execute("INSERT INTO memory_source SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id=?2", [cc, b]).unwrap();
+                assert_eq!(sources(&c, cc), [(dd, "d".to_string()), (b, "b".to_string())]);
+                to_schema_4(&c);
+                drop(c);
+                c = membaton::db::open(&path).unwrap();
+                assert_eq!(sources(&c, cc), [(b, "b".to_string())], "the migration reduced C's closure");
+                assert_eq!(prune_at(&mut c, T0 + 118 * D), 1, "B after the migration");
+            }
+        }
+        assert!(!exists(&c, dd) && !exists(&c, b) && exists(&c, cc), "{way}");
+        assert_eq!(sources(&c, cc), [(dd, "d".to_string()), (b, "b".to_string())], "{way}: a topic anchor and B's title");
+        assert_eq!(topic_of(&c, cc, dd).as_deref(), Some("auth"));
+        let w = T0 + 118 * D;
+        walk(&c, w);
+        let d2 = written(agent_dec(&mut c, "auth", "d2", &g, w)).0;
+        let o = forget(&mut c, Target::Topic("auth"), Trust::User, w);
+        assert_eq!(o, ForgetOutcome::Done { root_id: d2, forgotten: vec![d2], cascade: vec![(cc, "c".into())], superseded: vec![] }, "{way}");
+        assert_eq!(policy::restore(&mut c, "p", d2, &st(), w).unwrap(), RestoreOutcome::Restored(vec![cc, d2]), "{way}");
+        assert_eq!([d2, cc].map(|i| state(&c, i)), ["active", "active"]);
+        let p = policy::purge(&mut c, "p", Target::Topic("auth"), &st(), w).unwrap().unwrap();
+        assert_eq!(p.deleted, vec![d2, cc], "{way}");
+        assert_eq!(naming(&c, &[dd, b, cc, d2], "auth"), 0, "{way}: no row names a deleted row or the topic");
+    }
+}
+
+/// A2: R0 -> R1 ... R12 -> C pruned newest first, one row per pass.
+#[test]
+fn a_chain_pruned_newest_first_keeps_its_frontier_parent_and_reach_after_every_pass() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let mut r = vec![agent_cp(c, "r0", &[], &wide(), T0)];
+    for i in 1..=12 {
+        let p = *r.last().unwrap();
+        r.push(agent_cp(c, &format!("r{i}"), &[p], &wide(), T0));
+    }
+    let top = agent_cp(c, "c", &[r[12]], &wide(), T0);
+    for k in (1..=12).rev() {
+        let w = T0 + 8 * D + (13 - k as i64) * H;
+        supersede_at(c, r[k], T0);
+        assert_eq!(prune_at(c, w), 1);
+        let held: Vec<i64> = sources(c, top).iter().map(|s| s.0).collect();
+        let (live, ghosts): (Vec<i64>, Vec<i64>) = held.iter().partition(|&&i| exists(c, i));
+        assert_eq!(live, [r[k - 1]], "after pruning r{k} C holds its surviving frontier parent");
+        assert_eq!(ghosts.len(), (13 - k).min(10), "at most 10 ghosts");
+        assert_eq!(held.contains(&r[0]), k == 1, "a row naming R0 only after the last pass");
+        assert!(ancestors(c, top).contains(&r[0]), "C reaches R0");
+        assert!(policy::eligible_source(c, "p", top).unwrap().is_some() && policy::eligible_source(c, "p", r[0]).unwrap().is_some());
+        let mut reach: Vec<i64> = r[1..k].to_vec();
+        reach.push(top);
+        let ForgetOutcome::Done { root_id, cascade, .. } = forget(c, Target::Id(r[0]), Trust::User, w) else { panic!() };
+        assert_eq!(cascade.iter().map(|x| x.0).collect::<Vec<_>>(), reach);
+        assert!(policy::eligible_source(c, "p", top).unwrap().is_none());
+        assert!(matches!(policy::restore(c, "p", root_id, &st(), w).unwrap(), RestoreOutcome::Restored(_)));
+        let plan = policy::purge_plan(c, "p", Target::Id(r[0]), &st(), w).unwrap().unwrap();
+        assert_eq!(plan.rows.iter().map(|x| x.id).collect::<Vec<_>>(), [vec![r[0]], reach].concat());
+    }
+    let p = policy::purge(c, "p", Target::Id(r[0]), &st(), T0 + 9 * D).unwrap().unwrap();
+    assert_eq!(p.deleted, vec![r[0], top]);
+    assert_eq!(naming(c, &r, ""), 0, "no row names a deleted row");
+}
+
+/// B1: C relinked over several pruned revisions of topic auth and an existing forgotten one.
+#[test]
+fn a_child_relinked_over_pruned_revisions_keeps_one_anchor_and_the_existing_forgotten_revision() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let user = |c: &mut Connection, title: &str, w: i64| written(policy::write_decision(c, &origin(Trust::User, "cli", &g), &dec("auth", title), &st(), w).unwrap()).0;
+    let a1 = user(c, "a1", T0);
+    let a2 = user(c, "a2", T0);
+    walk(c, T0 + 50 * D);
+    let a3 = user(c, "a3", T0 + 50 * D); // expires at day 140; a1 and a2 at day 90
+    walk(c, T0 + 60 * D);
+    let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a1, a2, a3], None), T0 + 60 * D)).0;
+    walk(c, T0 + 89 * D);
+    let cc = written(sum_from(c, "s1", "w", "main", "sum-c", (&[b], None), T0 + 89 * D)).0;
+    // C forgotten under its own root, then the topic (a1 to a3, and B in the cascade), then C restored alone
+    let w = T0 + 91 * D;
+    walk(c, w);
+    forget(c, Target::Id(cc), Trust::User, w);
+    let o = forget(c, Target::Topic("auth"), Trust::User, w);
+    assert_eq!(o, ForgetOutcome::Done { root_id: a3, forgotten: vec![a1, a2, a3], cascade: vec![(b, "sum-b".into())], superseded: vec![] });
+    assert_eq!(policy::restore(c, "p", cc, &st(), w).unwrap(), RestoreOutcome::Restored(vec![cc]));
+    // a1, a2 and B expired at day 90; a3, forgotten at day 91, stays until day 98
+    let w = T0 + 97 * D + 12 * H;
+    assert_eq!(prune_at(c, w), 3);
+    assert!(exists(c, a3) && state(c, a3) == "forgotten");
+    assert_eq!(sources(c, cc), [(a2, "a2".to_string()), (a3, "a3".to_string()), (b, "sum-b".to_string())], "one anchor, the existing forgotten revision and B");
+    assert_eq!([a2, a3].map(|s| topic_of(c, cc, s)), [Some("auth".to_string()), Some("auth".to_string())]);
+    let (_, titles) = policy::show(c, "p", cc).unwrap().unwrap();
+    assert_eq!((titles.titles, titles.more), (vec!["a2".to_string(), "a3".to_string(), "sum-b".to_string()], 0));
+    assert!(policy::eligible_source(c, "p", cc).unwrap().is_none(), "its forgotten ancestor still blocks it");
+    assert_eq!(policy::restore(c, "p", a3, &st(), w).unwrap(), RestoreOutcome::Restored(vec![a3]));
+    assert!(policy::eligible_source(c, "p", cc).unwrap().is_some());
+    // a new revision, then forget and purge of the topic reach C
+    let a4 = user(c, "a4", w);
+    let o = forget(c, Target::Topic("auth"), Trust::User, w);
+    assert_eq!(o, ForgetOutcome::Done { root_id: a4, forgotten: vec![a3, a4], cascade: vec![(cc, "sum-c".into())], superseded: vec![] });
+    assert_eq!(policy::restore(c, "p", a4, &st(), w).unwrap(), RestoreOutcome::Restored(vec![a3, cc, a4]));
+    assert_eq!([a3, a4, cc].map(|i| state(c, i)), ["superseded", "active", "active"]);
+    let p = policy::purge(c, "p", Target::Topic("auth"), &st(), w).unwrap().unwrap();
+    assert_eq!(p.deleted, vec![a3, a4, cc]);
+    assert_eq!(naming(c, &[a1, a2, a3, a4, b, cc], "auth"), 0, "no row names a deleted row or the topic");
 }

@@ -7,7 +7,7 @@ use crate::sanitize::{self, CheckpointFields, Excess};
 use crate::scope::{GitState, sha256_hex};
 use crate::settings::{Loaded, Settings};
 use crate::{db, search};
-use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params};
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -283,21 +283,29 @@ fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Sources> {
     Ok(Sources { titles, more })
 }
 
-/// An eligible source (0011 spec 3): a row of the project that is `active` or `superseded` (expired or not) and has no
-/// ancestor in its closure that still exists `forgotten` with a root. A limit eviction (no root) does not count, and a
-/// missing ancestor is ignored.
+/// An eligible source (0012 spec 3): a row of the project that is `active` or `superseded` (expired or not) and has no
+/// ancestor that still exists `forgotten` with a root. A limit eviction (no root) does not count, and a missing
+/// ancestor ends its path.
 pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
     let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
     if !matches!(r.state.as_str(), "active" | "superseded") {
         return Ok(None);
     }
-    let blocked: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memory_source s JOIN memory a ON a.id = s.source_id
-           WHERE s.memory_id = ?1 AND a.state = 'forgotten' AND a.forget_root_id IS NOT NULL)",
-        [id],
-        |r| r.get(0),
-    )?;
+    let up = ancestors(conn, id)?;
+    let blocked = !rows(conn, &format!("m.id IN ({}) AND m.state = 'forgotten' AND m.forget_root_id IS NOT NULL", id_list(&up)), &[])?.is_empty();
     Ok((!blocked).then_some(r))
+}
+
+/// The ids of row `id`'s ancestors (0012 spec 3), missing ones included.
+fn ancestors(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut st = conn.prepare_cached(&format!("{} SELECT id FROM up", db::ANCESTORS))?;
+    st.query_map(named_params! {":id": id}, |r| r.get(0))?.collect()
+}
+
+/// The ids of the rows descending from the rows `ids` and, unless None, from topic `topic` (0012 spec 3), in any state.
+fn descendants(conn: &Connection, ids: &[i64], topic: Option<&str>) -> rusqlite::Result<Vec<i64>> {
+    let mut st = conn.prepare_cached(&format!("{} SELECT id FROM down", db::DESCENDANTS))?;
+    st.query_map(named_params! {":ids": format!("[{}]", id_list(ids)), ":topic": topic}, |r| r.get(0))?.collect()
 }
 
 // ---- keys ----
@@ -767,20 +775,12 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
         payload_sha: payload,
     };
     let (id, seq) = insert(tx, o, &new, n.now)?;
-    // direct sources first (they keep their current title), then the sources' own closure
+    // direct sources only (0012 spec 3); reach is recursive
     for r in &src {
         tx.execute(
             "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(memory_id, source_id) DO NOTHING",
             params![id, r.id, r.topic_key, r.title],
-        )?;
-    }
-    for r in &src {
-        tx.execute(
-            "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
-             SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id = ?2
-             ON CONFLICT(memory_id, source_id) DO NOTHING",
-            params![id, r.id],
         )?;
     }
     Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
@@ -860,18 +860,11 @@ fn id_list(ids: &[i64]) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// Checkpoints whose stored source closure points at the chain (by id) or its topic, in any state.
+/// The project's checkpoints descending from the chain (by id) or its topic, in any state.
 fn dependents(tx: &Transaction, project: &str, f: &Found) -> rusqlite::Result<Vec<Row>> {
     let ids: Vec<i64> = f.chain.iter().map(|r| r.id).collect();
-    rows(
-        tx,
-        &format!(
-            "m.project_id = ?1 AND m.kind = 'checkpoint' AND m.id IN (SELECT memory_id FROM memory_source
-               WHERE source_id IN ({}) OR (?2 IS NOT NULL AND source_topic = ?2))",
-            id_list(&ids)
-        ),
-        &[&project, &f.topic],
-    )
+    let down = descendants(tx, &ids, f.topic.as_deref())?;
+    rows(tx, &format!("m.project_id = ?1 AND m.kind = 'checkpoint' AND m.id IN ({})", id_list(&down)), &[&project])
 }
 
 fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64, until: i64) -> rusqlite::Result<()> {
@@ -1123,11 +1116,11 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
         return Ok(PruneOutcome::Held { now: n, until: hold, accepted, complete: cleanup(conn, false)? });
     }
     let grace = ms(loaded.settings.retention_grace);
-    let deleted = tx.execute(
-        "DELETE FROM memory WHERE expires_ms + ?1 <= ?2
-           OR (state <> 'active' AND coalesce(state_changed_ms, created_ms) + ?1 <= ?2)",
-        params![grace, n.now],
-    )?;
+    // the rows this prune deletes, as a condition on alias `a` with ?1 grace and ?2 now
+    let gone = |a: &str| format!("({a}.expires_ms + ?1 <= ?2 OR ({a}.state <> 'active' AND coalesce({a}.state_changed_ms, {a}.created_ms) + ?1 <= ?2))");
+    let children = relink(&tx, &gone, grace, n.now)?;
+    let deleted = tx.execute(&format!("DELETE FROM memory WHERE {}", gone("memory")), params![grace, n.now])?;
+    db::trim_missing_sources(&tx, Some(&children))?;
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
@@ -1142,6 +1135,31 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     meta_put(&tx, "last_prune_ms", Some(n.now))?;
     tx.commit()?;
     Ok(PruneOutcome::Done { deleted, complete: cleanup(conn, deleted + tombs > 0)? })
+}
+
+/// Prune relink (0012 spec 3): each row the prune deletes, in ascending `seq`, gives each child (a row naming it) every
+/// parent of its own that exists and survives this prune, and every parent row with a topic (an anchor). A parent this
+/// prune deletes is older, so its own parents already reached the row. The child keeps its row naming the deleted one.
+/// Returns the children: the checkpoints the missing-source cleanup then trims.
+fn relink(tx: &Transaction, gone: &dyn Fn(&str) -> String, grace: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
+    let ids: Vec<i64> = tx
+        .prepare(&format!("SELECT m.id FROM memory m WHERE {} ORDER BY m.seq", gone("m")))?
+        .query_map(params![grace, now], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut link = tx.prepare(&format!(
+        "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
+         SELECT c.memory_id, p.source_id, p.source_topic, p.source_title
+         FROM memory_source c JOIN memory_source p ON p.memory_id = c.source_id
+         WHERE c.source_id = ?3 AND (p.source_topic IS NOT NULL OR EXISTS(SELECT 1 FROM memory e WHERE e.id = p.source_id AND NOT {}))
+         ON CONFLICT(memory_id, source_id) DO NOTHING",
+        gone("e")
+    ))?;
+    for m in &ids {
+        link.execute(params![grace, now, m])?;
+    }
+    tx.prepare(&format!("SELECT DISTINCT memory_id FROM memory_source WHERE source_id IN ({})", id_list(&ids)))?
+        .query_map([], |r| r.get(0))?
+        .collect()
 }
 
 // ---- retention apply ----

@@ -5,4 +5,5 @@
 - Roles: a Claude subagent wrote the spec and plan; Codex audited.
 - P0: the defaults of spec section 9 confirmed by the user (U81).
 - P1 schema 5: migration with backup, newest-first reduction, missing-source cleanup, `next_seq` raise, recursive queries; full cargo test (572 passed), clippy clean, load tests 6 passed; Codex ACCEPT after one test gap was closed (review-P1.md).
-- Next action: P2 (direct provenance in policy.rs), then P3 to P6, each reviewed by Codex.
+- P2 direct provenance: direct-only writes, recursive eligibility, forget and purge reach, prune relink with topic anchors; full cargo test (578 passed), clippy clean, load tests 6 passed; Codex ACCEPT after one test gap was closed (review-P2.md).
+- Next action: P3 (inherited inputs), then P4 to P6, each reviewed by Codex.
