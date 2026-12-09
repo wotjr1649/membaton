@@ -213,12 +213,15 @@ impl Rig {
     }
 }
 
-/// The process has gone (the pid no longer opens), waiting up to 3 seconds.
+/// The process has ended (exited, or its pid no longer opens) within 3 seconds.
 fn gone(pid: i64) -> bool {
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
-        if membaton::proc::creation_time(pid).is_none() {
-            return true;
+        // ended, not only closed: a handle another process holds keeps an exited process's object, and its pid, alive
+        match membaton::proc::creation_time(pid) {
+            None => return true,
+            Some(c) if membaton::proc::has_ended(pid, c) => return true,
+            Some(_) => {}
         }
         std::thread::sleep(Duration::from_millis(50));
     }
