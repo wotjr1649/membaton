@@ -1296,11 +1296,61 @@ fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
     assert_eq!(c.verified, items(2, 50));
     assert_eq!(c.open, items(3, 10), "items beyond the count are dropped");
     assert_eq!(c.next, [items(2, 90), vec![format!("2{}…", "x".repeat(18))]].concat(), "the item crossing 200 is cut");
+    // dropped: 4 changed items (400) and 1 open item (10); cut: goal (80), why (100), next (70)
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 5, 410), ("fit:cut".to_string(), 3, 250)]);
     // B's next prompt shows it in full, once
     let d = lab.hook(Host::Claude, "prompt", "B", None, t + 7 * MIN);
     assert!(d.output.contains("\n[codex · ") && d.output.contains(&format!("Goal: {}", c.goal)), "{}", d.output);
     membaton::inject::ack(&lab.core.conn(), Host::Claude, "B", d.seq.unwrap()).unwrap();
     assert_eq!(lab.hook(Host::Claude, "prompt", "B", None, t + 8 * MIN).output, "");
+}
+
+/// One run of A with this answer, in a lab with the given settings.
+fn fit_run(lab: &Lab, answer: Value) {
+    let t = lab.t;
+    pend(lab, "A", "work", t);
+    lab.fake.push(Step::Answer(answer.to_string()));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+}
+
+#[test]
+fn one_character_left_drops_the_item_and_nothing_lost_writes_no_fit_row() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    // 199 characters used, so 1 is left: the next item is dropped whole, not cut to "…"
+    fit_run(&lab, json!({"skip": false, "goal": "g", "changed": [], "why": "w", "verified": ["a".repeat(199), "bcd"], "open": [], "next": []}));
+    let c = policy::Checkpoint::from_row(&lab.checkpoints()[0]);
+    assert_eq!(c.verified, ["a".repeat(199)]);
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 3)]);
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    fit_run(&lab, json!({"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": []}));
+    assert_eq!(fit_rows(&lab), []);
+}
+
+#[test]
+fn with_metrics_off_no_fit_row_is_written() {
+    let mut s = scn();
+    std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    s.lab.reopen();
+    fit_run(&s.lab, json!({"skip": false, "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}));
+    assert_eq!(fit_rows(&s.lab), []);
+}
+
+#[test]
+fn a_replay_writes_no_fit_row() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let long = json!({"skip": false, "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}).to_string();
+    let tp = pend(&lab, "A", "work", t);
+    lab.fake.push(Step::Answer(long.clone()));
+    lab.check(t + 6 * MIN);
+    assert_eq!(fit_rows(&lab), [("fit:cut".to_string(), 1, 80)]);
+    lab.sql("UPDATE memory SET expires_ms=1");
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.fake.push(Step::Answer(long));
+    lab.check(t + 13 * MIN);
+    assert_eq!((lab.checkpoints().len(), fit_rows(&lab).len()), (1, 1));
 }
 
 #[test]
@@ -2655,6 +2705,13 @@ fn prev_points(lab: &Lab) -> Vec<String> {
     let c = lab.core.conn();
     let mut st = c.prepare("SELECT point FROM metrics WHERE point LIKE 'prev:%' ORDER BY rowid").unwrap();
     st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The `fit:*` points of the metrics rows with their items and chars, oldest first.
+fn fit_rows(lab: &Lab) -> Vec<(String, i64, i64)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT point, items, chars FROM metrics WHERE point LIKE 'fit:%' ORDER BY rowid").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
 }
 
 fn forget_row(lab: &Lab, id: i64) -> policy::ForgetOutcome {

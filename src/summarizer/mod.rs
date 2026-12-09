@@ -90,42 +90,67 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
     serde_json::from_str(text).ok()
 }
 
-fn fit_text(s: &str, multiline: bool, max: usize) -> String {
+/// What fitting lost: items dropped whole and items cut to end in "…" (text fields included), with their characters.
+#[derive(Default, Debug, PartialEq)]
+pub struct Loss {
+    pub dropped: (i64, i64),
+    pub cut: (i64, i64),
+}
+
+fn fit_text(s: &str, multiline: bool, max: usize, loss: &mut Loss) -> String {
     let s = sanitize::sanitize(s, multiline);
-    if s.chars().count() <= max { s } else { s.chars().take(max - 1).chain(['…']).collect() }
+    let n = s.chars().count();
+    if n <= max {
+        return s;
+    }
+    loss.cut = (loss.cut.0 + 1, loss.cut.1 + (n - max) as i64);
+    s.chars().take(max - 1).chain(['…']).collect()
 }
 
 /// Items beyond the count are dropped; then the item that crosses the character limit is cut to end in
-/// "…" and the rest dropped.
-fn fit_list(v: &[String], items: usize, max: usize) -> Vec<String> {
+/// "…" (only when at least 2 characters of room remain, else it is dropped) and the rest dropped.
+fn fit_list(v: &[String], items: usize, max: usize, loss: &mut Loss) -> Vec<String> {
     let mut left = max;
     let mut out = Vec::new();
-    for s in v.iter().take(items).map(|s| sanitize::sanitize(s, true)) {
+    let all: Vec<String> = v.iter().enumerate().map(|(i, s)| if i < items { sanitize::sanitize(s, true) } else { s.clone() }).collect();
+    for (i, s) in all.iter().enumerate().take(items) {
         let n = s.chars().count();
         if n <= left {
             left -= n;
-            out.push(s);
-        } else {
-            if left > 0 {
-                out.push(s.chars().take(left - 1).chain(['…']).collect());
-            }
-            break;
+            out.push(s.clone());
+            continue;
         }
+        let rest = if left >= 2 {
+            out.push(s.chars().take(left - 1).chain(['…']).collect());
+            loss.cut = (loss.cut.0 + 1, loss.cut.1 + (n - left) as i64);
+            i + 1
+        } else {
+            i
+        };
+        for s in &all[rest..] {
+            loss.dropped = (loss.dropped.0 + 1, loss.dropped.1 + s.chars().count() as i64);
+        }
+        return out;
+    }
+    for s in all.iter().skip(items) {
+        loss.dropped = (loss.dropped.0 + 1, loss.dropped.1 + s.chars().count() as i64);
     }
     out
 }
 
 /// Fits a `skip: false` answer to the section 7 limits (summarizer output only; MCP writes are rejected).
-pub fn fit(a: &Answer) -> Answer {
-    Answer {
+pub fn fit(a: &Answer) -> (Answer, Loss) {
+    let l = &mut Loss::default();
+    let fitted = Answer {
         skip: false,
-        goal: fit_text(&a.goal, false, 120),
-        changed: fit_list(&a.changed, 5, 300),
-        why: fit_text(&a.why, true, 200),
-        verified: fit_list(&a.verified, 3, 200),
-        open: fit_list(&a.open, 3, 150),
-        next: fit_list(&a.next, 3, 200),
-    }
+        goal: fit_text(&a.goal, false, 120, l),
+        changed: fit_list(&a.changed, 5, 300, l),
+        why: fit_text(&a.why, true, 200, l),
+        verified: fit_list(&a.verified, 3, 200, l),
+        open: fit_list(&a.open, 3, 150, l),
+        next: fit_list(&a.next, 3, 200, l),
+    };
+    (fitted, std::mem::take(l))
 }
 
 /// `sum-<first 24 hex characters of SHA-256(host|session_id|input)>`
@@ -1102,6 +1127,7 @@ struct Fin {
 /// A checkpoint to write, its event id, its previous checkpoint (the only direct source) and the `seq` bound of its supersession.
 struct Write {
     answer: Answer,
+    loss: Loss,
     event_id: String,
     prev: Option<i64>,
     bound: Option<i64>,
@@ -1240,7 +1266,10 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
         let mut fin = match judge(&reply) {
             Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
-            Ok(a) => Fin { write: Some(Write { answer: fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a))), event_id: event_id(p.host, &p.session_id, &input), prev: prev.id, bound: prev.bound }), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
+            Ok(a) => {
+                let (answer, loss) = fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a)));
+                Fin { write: Some(Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), prev: prev.id, bound: prev.bound }), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) }
+            }
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
                 if f == Failure::Unusable {
@@ -1319,7 +1348,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         };
         if gone {
             rows[0].outcome = "source_gone";
-        } else if let Some(Write { answer: a, event_id: eid, prev, bound }) = &f.write {
+        } else if let Some(Write { answer: a, loss, event_id: eid, prev, bound }) = &f.write {
             let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
             let o = Origin {
                 project_id: &p.project_id,
@@ -1336,8 +1365,20 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
             let sources: Vec<i64> = prev.iter().copied().collect();
             let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &sources, event_id: Some(eid) };
-            if !matches!(policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, *bound)?, Outcome::Written { .. }) {
-                rows[0].outcome = "rejected";
+            match policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, *bound)? {
+                Outcome::Written { replayed, .. } => {
+                    if core.settings.metrics_enabled && !replayed {
+                        for (point, (items, chars)) in [("fit:dropped", loss.dropped), ("fit:cut", loss.cut)] {
+                            if items > 0 {
+                                tx.execute(
+                                    "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL)",
+                                    params![w, h, sid, point, items, chars],
+                                )?;
+                            }
+                        }
+                    }
+                }
+                _ => rows[0].outcome = "rejected",
             }
         }
         let (mut clear, fails_mode, offset, metrics) = if gone { (None, Fails::Keep, None, vec![]) } else { (f.clear, f.fails, f.offset, f.metrics) };
