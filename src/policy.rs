@@ -248,7 +248,7 @@ pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
 }
 
 /// `memory_get`: a live row of the bound project and its copied source titles.
-pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<(Row, Vec<String>)>> {
+pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
     let now = clock(conn, w)?.now;
     let Some(r) = live(conn, project, now, "m.id = ?3", &[&id])?.pop() else { return Ok(None) };
     let titles = source_titles(conn, id)?;
@@ -256,15 +256,48 @@ pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Resul
 }
 
 /// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state, and its source titles.
-pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<(Row, Vec<String>)>> {
+pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
     let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
     let titles = source_titles(conn, id)?;
     Ok(Some((r, titles)))
 }
 
-fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Vec<String>> {
-    let mut st = conn.prepare("SELECT source_title FROM memory_source WHERE memory_id=?1 ORDER BY source_id")?;
-    st.query_map([id], |r| r.get(0))?.collect()
+/// The source titles shown for a checkpoint (0011 spec 3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sources {
+    /// Distinct titles of the closure: the 10 whose newest `source_id` is greatest, oldest first.
+    pub titles: Vec<String>,
+    /// Distinct titles beyond those.
+    pub more: usize,
+}
+
+const SOURCE_TITLES: usize = 10;
+
+/// The one helper behind `memory_get` and `membaton show`; a title is the copy in `memory_source`, so a pruned source still shows.
+fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Sources> {
+    let mut st = conn.prepare("SELECT source_title FROM memory_source WHERE memory_id=?1 GROUP BY source_title ORDER BY max(source_id) DESC")?;
+    let mut titles: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let more = titles.len().saturating_sub(SOURCE_TITLES);
+    titles.truncate(SOURCE_TITLES);
+    titles.reverse();
+    Ok(Sources { titles, more })
+}
+
+/// An eligible source (0011 spec 3): a row of the project that is `active` or `superseded` (expired or not) and has no
+/// ancestor in its closure that still exists `forgotten` with a root. A limit eviction (no root) does not count, and a
+/// missing ancestor is ignored.
+pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<Row>> {
+    let Some(r) = row_any(conn, project, id)? else { return Ok(None) };
+    if !matches!(r.state.as_str(), "active" | "superseded") {
+        return Ok(None);
+    }
+    let blocked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_source s JOIN memory a ON a.id = s.source_id
+           WHERE s.memory_id = ?1 AND a.state = 'forgotten' AND a.forget_root_id IS NOT NULL)",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok((!blocked).then_some(r))
 }
 
 // ---- keys ----
@@ -613,28 +646,29 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
         Err(r) => return Ok(r),
     };
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let out = store_checkpoint(&tx, o, &p, c.event_id, s, w)?;
+    let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, false)?;
     tx.commit()?;
     Ok(out)
 }
 
-/// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one). `supersede`:
-/// the previous-checkpoint input of this summarizer write was a checkpoint of the same session, so the session's earlier
-/// `sum-` checkpoints of the worktree become `superseded` in the same transaction (0009 spec section 6). A replay supersedes nothing.
-pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: bool) -> rusqlite::Result<Outcome> {
+/// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one), with the
+/// provenance check of its sources (`eligible_source`, 0011 spec 3) instead of the MCP's live check. `bound`: the `seq` of
+/// the session's own previous checkpoint (rule 1); every active checkpoint of the session and worktree with a `seq` at most
+/// that becomes `superseded` in the same transaction (0011 spec 4). None, and a replay, supersede nothing.
+pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, bound: Option<i64>) -> rusqlite::Result<Outcome> {
     let p = match prepare_checkpoint(o, c) {
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
-    let out = store_checkpoint(tx, o, &p, c.event_id, s, w)?;
-    if supersede
+    let out = store_checkpoint(tx, o, &p, c.event_id, s, w, true)?;
+    if let Some(bound) = bound
         && let Outcome::Written { id, replayed: false, .. } = out
     {
         tx.execute(
-            "UPDATE memory SET state='superseded', state_changed_ms=?6
+            "UPDATE memory SET state='superseded', state_changed_ms=?7
              WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint' AND state='active'
-               AND substr(event_id, 1, 4)='sum-' AND id <> ?5",
-            params![o.project_id, o.worktree_id, o.host, o.session_id, id, clock(tx, w)?.now],
+               AND seq <= ?6 AND id <> ?5",
+            params![o.project_id, o.worktree_id, o.host, o.session_id, id, bound, clock(tx, w)?.now],
         )?;
     }
     Ok(out)
@@ -695,7 +729,7 @@ fn prepare_checkpoint(o: &Origin, c: &CheckpointInput) -> Result<PreparedCheckpo
     Ok(PreparedCheckpoint { cp, body, payload, sources })
 }
 
-fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_id: Option<&str>, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_id: Option<&str>, s: &Settings, w: i64, provenance: bool) -> rusqlite::Result<Outcome> {
     let n = clock(tx, w)?;
     let (cp, body, payload) = (&p.cp, &p.body, &p.payload);
     if let Some(r) = replay(tx, o.project_id, event_id, payload, n.hw)? {
@@ -703,9 +737,10 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
     }
     let mut src = Vec::new();
     for id in &p.sources {
-        match live(tx, o.project_id, n.now, "m.id = ?3", &[id])?.pop() {
+        let found = if provenance { eligible_source(tx, o.project_id, *id)? } else { live(tx, o.project_id, n.now, "m.id = ?3", &[id])?.pop() };
+        match found {
             Some(r) => src.push(r),
-            None => return Ok(Outcome::Rejected(format!("source {id} is not a live item of this project"))),
+            None => return Ok(Outcome::Rejected(format!("source {id} is not {} item of this project", if provenance { "an eligible" } else { "a live" }))),
         }
     }
     let new = NewRow {
@@ -774,7 +809,8 @@ pub enum Target<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetOutcome {
     /// `forgotten`: chain rows changed now; `cascade`: dependent checkpoints forgotten (id, title).
-    Done { root_id: i64, forgotten: Vec<i64>, cascade: Vec<(i64, String)> },
+    /// `superseded`: superseded dependents forgotten with them (0011 spec 3); the MCP result lists live rows only.
+    Done { root_id: i64, forgotten: Vec<i64>, cascade: Vec<(i64, String)>, superseded: Vec<i64> },
     NotFound,
     NotAllowed(String),
 }
@@ -869,13 +905,17 @@ pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust
             mark(r)?;
             forgotten.push(r.id);
         }
-        let mut cascade = Vec::new();
-        for r in deps.iter().filter(|r| r.state == "active") {
+        let (mut cascade, mut superseded) = (Vec::new(), Vec::new());
+        for r in deps.iter().filter(|r| r.state != "forgotten") {
             mark(r)?;
-            cascade.push((r.id, r.title.clone()));
+            if r.state == "active" {
+                cascade.push((r.id, r.title.clone()));
+            } else {
+                superseded.push(r.id);
+            }
         }
         tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
-        Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade })
+        Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade, superseded })
     })()?;
     tx.commit()?;
     Ok(out)

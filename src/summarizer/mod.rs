@@ -797,15 +797,52 @@ fn clean(core: &Core, s: &str) -> String {
     redact::redact(&sanitize::sanitize(s, true), &Opts { entropy: true, daemon_token: Some(&core.token) })
 }
 
-/// The previous checkpoint: what section 8 would inject for `stop_worktree` and `stop_branch`, and whether it is a
-/// checkpoint of this session (a new write then supersedes the session's earlier `sum-` rows, 0009 spec section 6), and
-/// its `head_sha` (the anchor of the commit list).
-fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool, Option<String>)> {
+/// The previous checkpoint of a run (0011 spec 2), chosen once when the input is assembled.
+struct Prev {
+    /// The cleaned rendering, "(none)" for rule 3.
+    text: String,
+    /// The metrics point: `prev:own`, `prev:received` or `prev:none`.
+    point: &'static str,
+    /// The only direct source of the write (rules 1 and 2).
+    id: Option<i64>,
+    /// Rule 1 only: the `seq` bounding the supersession of the session's earlier checkpoints.
+    bound: Option<i64>,
+    /// Rule 1 only: the anchor of the commit list.
+    head_sha: Option<String>,
+}
+
+/// The first rule that finds an eligible row (0011 spec 2): the session's own latest live checkpoint of `stop_worktree`; else
+/// the newest handoff the session was served whole (its `delivered` ledger rows); else none.
+fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Prev> {
     let conn = core.conn();
     let now = policy::clock(&conn, w)?.now;
-    let (c, _) = inject::pick_checkpoint(&conn, &p.project_id, &p.stop_worktree, &p.stop_branch, now)?;
-    let Some(r) = c else { return Ok(("(none)".into(), false, None)) };
-    let own = r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str()) && r.event_id.as_deref().is_some_and(|e| e.starts_with("sum-"));
+    let host = p.host.as_str();
+    let own = policy::live(&conn, &p.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5", &[&p.stop_worktree, &host, &p.session_id])?.pop();
+    let own = match own {
+        Some(r) => policy::eligible_source(&conn, &p.project_id, r.id)?,
+        None => None,
+    };
+    let (row, point) = match own {
+        Some(r) => (Some(r), "prev:own"),
+        None => {
+            let ids: Vec<i64> = {
+                let mut st = conn.prepare(
+                    "SELECT memory_id FROM delivery WHERE host=?1 AND session_id=?2 AND state='delivered' AND memory_id IS NOT NULL
+                     ORDER BY served_ms DESC, rowid DESC",
+                )?;
+                st.query_map(params![host, p.session_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+            };
+            let mut found = None;
+            for id in ids {
+                found = policy::eligible_source(&conn, &p.project_id, id)?.filter(|r| r.kind == "checkpoint" && r.worktree_id.as_deref() == Some(p.stop_worktree.as_str()));
+                if found.is_some() {
+                    break;
+                }
+            }
+            (found, "prev:received")
+        }
+    };
+    let Some(r) = row else { return Ok(Prev { text: "(none)".into(), point: "prev:none", id: None, bound: None, head_sha: None }) };
     let c = policy::Checkpoint::from_row(&r);
     let mut out = vec![format!("Goal: {}", c.goal)];
     for (name, items) in [("Changed", &c.changed), ("Tried", &c.verified), ("Open", &c.open), ("Next", &c.next)] {
@@ -817,7 +854,8 @@ fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<(String, bool,
     if !c.why.is_empty() {
         out.push(format!("Why: {}", c.why));
     }
-    Ok((clean(core, &out.join("\n")), own, r.head_sha.clone()))
+    let own = point == "prev:own";
+    Ok(Prev { text: clean(core, &out.join("\n")), point, id: Some(r.id), bound: own.then_some(r.seq), head_sha: if own { r.head_sha.clone() } else { None } })
 }
 
 /// The git facts of a run (0009 spec section 3), cleaned like the rest of the input. A field is None after a failed call.
@@ -1051,20 +1089,27 @@ struct Fin {
     clear: Option<bool>,
     fails: Fails,
     rows: Vec<LogRow>,
-    /// A checkpoint to write, its event id and whether it supersedes the session's earlier `sum-` rows; the first row
-    /// becomes `written` or `rejected`.
-    write: Option<(Answer, String, bool)>,
-    /// The shadow rule's row, written when `offset` moves.
-    rule: Option<RuleRow>,
+    /// A checkpoint to write; the first row becomes `written`, `rejected` or, when its previous checkpoint is gone, `source_gone`.
+    write: Option<Write>,
+    /// The run's `metrics` rows (the shadow rule's and the previous checkpoint's), written when `offset` moves.
+    metrics: Vec<RuleRow>,
     /// A setup error: the backend stops with this cause.
     stop: Option<&'static str>,
     /// A usage limit, with the reset time the backend gave: the backend pauses.
     limit: Option<Option<i64>>,
 }
 
+/// A checkpoint to write, its event id, its previous checkpoint (the only direct source) and the `seq` bound of its supersession.
+struct Write {
+    answer: Answer,
+    event_id: String,
+    prev: Option<i64>,
+    bound: Option<i64>,
+}
+
 impl Fin {
     fn new(offset: Option<u64>, clear: Option<bool>, fails: Fails, rows: Vec<LogRow>) -> Fin {
-        Fin { offset, clear, fails, rows, write: None, rule: None, stop: None, limit: None }
+        Fin { offset, clear, fails, rows, write: None, metrics: vec![], stop: None, limit: None }
     }
     /// Offset, pending and `fails` unchanged; the backend stops.
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
@@ -1112,25 +1157,30 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     if session.is_empty() {
         return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w);
     }
-    let (prev, own, prev_head) = previous(core, p, w)?;
+    let prev = previous(core, p, w)?;
     let t0 = Instant::now();
     let wt = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
-    let facts = git_facts(core, p, wt.as_deref().map(Path::new), prev_head.as_deref());
+    let facts = git_facts(core, p, wt.as_deref().map(Path::new), prev.head_sha.as_deref());
     let facts_text = facts.render();
-    let input = format!("Previous checkpoint:\n{prev}\n\nSession transcript since then:\n{session}\n\nGit facts:\n{facts_text}");
+    let input = format!("Previous checkpoint:\n{}\n\nSession transcript since then:\n{session}\n\nGit facts:\n{facts_text}", prev.text);
     // the rule skip's verdict, once per run, before the first call (0009 spec section 4)
     let failed = rule_failed(core, p, wt.as_deref(), &part, &facts, w)?;
-    let rule = core.settings.metrics_enabled.then(|| rule_row(failed, now(), t0));
+    let metrics: Vec<RuleRow> = if core.settings.metrics_enabled {
+        let rule = rule_row(failed, now(), t0);
+        vec![(prev.point.to_string(), rule.1, rule.2), rule]
+    } else {
+        vec![]
+    };
     if rule_skip(core.summarizer.rule_on(), failed) {
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
-        return finish(core, s, &first, p, Fin { rule, ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]) }, w);
+        return finish(core, s, &first, p, Fin { metrics, ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]) }, w);
     }
     // a failed git call skips the path check
     let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
         root: PathBuf::from(wt),
         known: facts.commits.iter().flatten().flat_map(|(_, v)| v.iter().cloned()).collect(),
         // `\` reads as `/` here too: host tool lines hold absolute backslash paths, the answer a relative form
-        seen: format!("{}\n{prev}\n{facts_text}", transcript::joined(&part)).replace('\\', "/"),
+        seen: format!("{}\n{}\n{facts_text}", transcript::joined(&part), prev.text).replace('\\', "/"),
     });
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
@@ -1190,7 +1240,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
         let mut fin = match judge(&reply) {
             Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
-            Ok(a) => Fin { write: Some((fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a))), event_id(p.host, &p.session_id, &input), own)), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
+            Ok(a) => Fin { write: Some(Write { answer: fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a))), event_id: event_id(p.host, &p.session_id, &input), prev: prev.id, bound: prev.bound }), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) },
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
                 if f == Failure::Unusable {
@@ -1219,7 +1269,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 Fin::new(None, None, Fails::Bump, vec![row("failed")])
             }
         };
-        fin.rule = rule.clone();
+        fin.metrics = metrics.clone();
         // a setup error or a usage limit of this backend: the same run calls the next available one
         let mut next = fin.stop.is_some() || fin.limit.is_some();
         // the run's outcome stands, then that backend stops (unless the outcome already stopped it)
@@ -1261,7 +1311,15 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         .optional()?;
     let mut rows = f.rows;
     if let Some((seq_now, path_now, fails)) = cur {
-        if let Some((a, eid, supersede)) = &f.write {
+        // the previous checkpoint is read again: if it is gone or no longer eligible, nothing is written and the run changes
+        // nothing about the session, so the next check runs it again with a previous checkpoint chosen anew
+        let gone = match &f.write {
+            Some(Write { prev: Some(id), .. }) => policy::eligible_source(&tx, &p.project_id, *id)?.is_none(),
+            _ => false,
+        };
+        if gone {
+            rows[0].outcome = "source_gone";
+        } else if let Some(Write { answer: a, event_id: eid, prev, bound }) = &f.write {
             let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
             let o = Origin {
                 project_id: &p.project_id,
@@ -1276,13 +1334,14 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 v.iter().map(String::as_str).collect()
             }
             let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-            let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: Some(eid) };
-            if !matches!(policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, *supersede)?, Outcome::Written { .. }) {
+            let sources: Vec<i64> = prev.iter().copied().collect();
+            let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &sources, event_id: Some(eid) };
+            if !matches!(policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, *bound)?, Outcome::Written { .. }) {
                 rows[0].outcome = "rejected";
             }
         }
-        let mut clear = f.clear;
-        match f.fails {
+        let (mut clear, fails_mode, offset, metrics) = if gone { (None, Fails::Keep, None, vec![]) } else { (f.clear, f.fails, f.offset, f.metrics) };
+        match fails_mode {
             Fails::Reset => {
                 tx.execute("UPDATE session SET fails=0, retry_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
             }
@@ -1298,11 +1357,11 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             }
             Fails::Keep => {}
         }
-        if let Some(o) = f.offset
+        if let Some(o) = offset
             && path_now.as_deref() == Some(p.path.as_str())
         {
             tx.execute("UPDATE session SET summary_offset=?3 WHERE host=?1 AND session_id=?2", params![h, sid, o as i64])?;
-            if let Some((point, at, latency)) = &f.rule {
+            for (point, at, latency) in &metrics {
                 tx.execute(
                     "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)",
                     params![at, h, sid, point, latency],
@@ -1313,7 +1372,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         if clear == Some(false) && seq_now == p.stop_seq {
             tx.execute("UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
         }
-        if f.stop.is_none() {
+        if f.stop.is_none() && !gone {
             tx.execute("UPDATE session SET handoff=0 WHERE host=?1 AND session_id=?2", params![h, sid])?;
         }
     }

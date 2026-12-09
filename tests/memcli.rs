@@ -108,6 +108,37 @@ fn show_prints_the_state_line_the_text_evidence_and_sources() {
 }
 
 #[test]
+fn show_prints_how_many_more_source_titles_exist() {
+    let mut call = |_: &str, _: Value| {
+        Ok(json!({"id": 7, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 0, "topic": null,
+            "text": "t", "evidence": null, "sources": ["a", "b"], "sources_more": 2}))
+    };
+    let mut ui = Script::default();
+    assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
+    assert_eq!(&ui.lines[2..], ["Sources:", "- a", "- b", "+2 more"]);
+}
+
+#[test]
+fn forget_prints_the_superseded_ids_and_one_guidance_line_only_after_a_cascade() {
+    let run = |answer: Value| {
+        let mut call = |_: &str, _: Value| Ok(answer.clone());
+        let mut ui = Script::default();
+        assert!(memcli::forget(&mut call, &mut ui, json!({"cwd": "D:/p"})).unwrap());
+        ui.lines
+    };
+    let guidance = "These later checkpoints may also hold later work. `membaton restore 5` undoes the whole forget, the forgotten text included; to keep only the later work, ask an agent in that session for a new handoff; for a secret, use `forget --purge`.";
+    let lines = run(json!({"root_id": 5, "forgotten": [5], "cascade": [{"id": 8, "title": "later"}], "superseded": [6, 7], "restore_until": 1_800_000_000_000i64}));
+    assert_eq!(lines[0], "forgot: 5 (root 5)");
+    assert!(lines.contains(&"cascade: 8 later".to_string()) && lines.contains(&"cascade (superseded): 6, 7".to_string()), "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| *l == guidance).count(), 1, "{lines:?}");
+    // only superseded dependents also count as a cascade
+    assert!(run(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [6]})).contains(&guidance.to_string()));
+    // no cascade: no line
+    let lines = run(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [], "restore_until": null}));
+    assert_eq!(lines, ["forgot: 5 (root 5)"]);
+}
+
+#[test]
 fn a_404_names_the_daemon_without_memory_commands() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();

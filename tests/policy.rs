@@ -123,7 +123,7 @@ fn forget_cascades_and_restore_recovers() {
     let c1 = agent_cp(&mut d.conn, "used the rule", &[dec_id], &st(), T0);
     let unrelated = agent_cp(&mut d.conn, "unrelated", &[], &st(), T0);
     let out = forget(&mut d.conn, Target::Topic("AUTH"), Trust::Agent, T0 + H);
-    let ForgetOutcome::Done { root_id, forgotten, cascade } = out else { panic!("{out:?}") };
+    let ForgetOutcome::Done { root_id, forgotten, cascade, .. } = out else { panic!("{out:?}") };
     assert_eq!(root_id, dec_id);
     assert_eq!(forgotten, vec![dec_id]);
     assert_eq!(cascade, vec![(c1, "used the rule".to_string())]);
@@ -295,7 +295,7 @@ fn copied_source_title_remains_after_the_source_is_pruned() {
     policy::prune(&mut d.conn, &loaded(st()), T0 + 98 * D, false).unwrap();
     assert!(!exists(&d.conn, dec_id));
     let (_, titles) = policy::get(&d.conn, "p", c, T0 + 98 * D).unwrap().unwrap();
-    assert_eq!(titles, vec!["the rule".to_string()]);
+    assert_eq!(titles.titles, vec!["the rule".to_string()]);
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn a_second_forget_finishes_without_a_tombstone_conflict() {
     let (id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
     assert!(matches!(forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0), ForgetOutcome::Done { .. }));
     let o = forget(&mut d.conn, Target::Topic("auth"), Trust::User, T0 + D);
-    assert_eq!(o, ForgetOutcome::Done { root_id: id, forgotten: vec![], cascade: vec![] });
+    assert_eq!(o, ForgetOutcome::Done { root_id: id, forgotten: vec![], cascade: vec![], superseded: vec![] });
     let until: i64 = d.conn.query_row("SELECT until_ms FROM tombstone WHERE key_type='topic'", [], |r| r.get(0)).unwrap();
     assert_eq!(until, T0 + 8 * D); // extended
 }
@@ -613,46 +613,54 @@ fn retention_apply_is_refused_during_a_jump_or_a_hold() {
 
 // ---- 0009 supersession of automatic checkpoints ----
 
-/// A summarizer-style write in its own transaction: event id `eid` (also the goal), session `sess`, worktree `wt`.
-fn sum_cp(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: bool, w: i64) -> Outcome {
+/// A summarizer-style write in its own transaction: event id `eid` (also the goal), session `sess`, worktree `wt`, `sources` as
+/// its direct sources (provenance check) and `bound` the `seq` of its own previous checkpoint (None: rule 2 or 3).
+fn sum_from(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, (sources, bound): (&[i64], Option<i64>), w: i64) -> Outcome {
     let g = gs(branch, Some('a'));
     let mut o = origin(Trust::Agent, sess, &g);
     o.worktree_id = wt;
-    let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, &[]) };
+    let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, sources) };
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    let out = policy::write_checkpoint_in(&tx, &o, &input, &st(), w, supersede).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &o, &input, &st(), w, bound).unwrap();
     tx.commit().unwrap();
     out
 }
 
-fn sum_id(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: bool, w: i64) -> i64 {
-    written(sum_cp(c, sess, wt, branch, eid, supersede, w)).0
+fn sum_cp(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, bound: Option<i64>, w: i64) -> Outcome {
+    sum_from(c, sess, wt, branch, eid, (&[], bound), w)
+}
+
+fn sum_id(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, bound: Option<i64>, w: i64) -> i64 {
+    written(sum_cp(c, sess, wt, branch, eid, bound, w)).0
 }
 
 #[test]
-fn a_summarizer_write_supersedes_only_the_sessions_earlier_sum_rows_of_the_worktree() {
+fn a_summarizer_write_supersedes_the_sessions_rows_up_to_its_previous_seq() {
     let mut d = db();
     let c = &mut d.conn;
     let agent = agent_cp(c, "agent row", &[], &st(), T0);
-    let (b1, c1) = (sum_id(c, "s2", "w", "main", "sum-b1", false, T0), sum_id(c, "s1", "w2", "main", "sum-c1", false, T0));
-    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", false, T0);
-    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", true, T0 + 1);
-    assert_eq!((state(c, a1), state(c, a2)), ("superseded".into(), "active".into()));
+    let (b1, c1) = (sum_id(c, "s2", "w", "main", "sum-b1", None, T0), sum_id(c, "s1", "w2", "main", "sum-c1", None, T0));
+    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", None, T0);
+    // a row of the session written after the previous checkpoint was read (during the run) is above the bound
+    let during = agent_cp(c, "written during the run", &[], &st(), T0);
+    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", Some(row(c, a1).seq), T0 + 1);
+    assert_eq!((state(c, agent), state(c, a1), state(c, a2)), ("superseded".into(), "superseded".into(), "active".into()), "agent and summary rows at or below the bound");
     assert_eq!(row(c, a1).state_changed_ms, Some(T0 + 1));
-    for id in [agent, b1, c1] {
-        assert_eq!(state(c, id), "active", "an agent row, another session's and another worktree's rows stay");
+    for id in [b1, c1, during] {
+        assert_eq!(state(c, id), "active", "another session's, another worktree's and a later row stay");
     }
-    // a write without the flag (its previous checkpoint was another session's) supersedes nothing
-    let a3 = sum_id(c, "s1", "w", "main", "sum-a3", false, T0 + 2);
+    // rules 2 and 3 (no bound) supersede nothing
+    let a3 = sum_id(c, "s1", "w", "main", "sum-a3", None, T0 + 2);
     assert_eq!((state(c, a2), state(c, a3)), ("active".into(), "active".into()));
-    let a4 = sum_id(c, "s1", "w", "main", "sum-a4", true, T0 + 3);
-    assert_eq!([a2, a3, a4].map(|id| state(c, id)), ["superseded", "superseded", "active"]);
-    // a retransmitted event id is a replay: it supersedes nothing, and the newest row stays
-    assert!(matches!(sum_cp(c, "s1", "w", "main", "sum-a1", true, T0 + 4), Outcome::Written { replayed: true, id, .. } if id == a1));
-    assert_eq!(state(c, a4), "active");
+    let late = agent_cp(c, "late agent row", &[], &st(), T0);
+    let a4 = sum_id(c, "s1", "w", "main", "sum-a4", Some(row(c, a3).seq), T0 + 3);
+    assert_eq!([a2, a3, during, a4, late].map(|id| state(c, id)), ["superseded", "superseded", "superseded", "active", "active"], "the bound is a3's seq: the later agent row stays");
+    // a retransmitted event id is a replay: it supersedes nothing, whatever the bound
+    assert!(matches!(sum_cp(c, "s1", "w", "main", "sum-a1", Some(i64::MAX), T0 + 4), Outcome::Written { replayed: true, id, .. } if id == a1));
+    assert_eq!((state(c, a4), state(c, late)), ("active".into(), "active".into()));
     // the superseded rows leave recall, id lookup and injection; the live ones stay
     let live: Vec<String> = policy::live(c, "p", T0 + 5, "m.kind = 'checkpoint'", &[]).unwrap().into_iter().map(|r| r.title).collect();
-    assert_eq!(live, ["agent row", "sum-b1", "sum-c1", "sum-a4"]);
+    assert_eq!(live, ["sum-b1", "sum-c1", "late agent row", "sum-a4"]);
     assert!(!visible(c, a1, T0 + 5) && !visible(c, a2, T0 + 5) && visible(c, a4, T0 + 5));
     assert_eq!(membaton::search::list(c, &membaton::search::Params { project_id: "p", now_ms: T0 + 5, limit: 10 }, &membaton::search::Filter { kinds: &[], worktree_id: None, since_ms: None }).unwrap().len(), 4);
 }
@@ -664,8 +672,8 @@ fn a_superseded_checkpoint_leaves_injection_and_delta() {
     let mut d = db();
     let c = &mut d.conn;
     // the older row is on branch feat, the newer on main: before 0009 a session on feat got the older one in full
-    sum_id(c, "s1", "w", "feat", "sum-old", false, T0);
-    sum_id(c, "s1", "w", "main", "sum-new", true, T0 + 1);
+    let old = sum_id(c, "s1", "w", "feat", "sum-old", None, T0);
+    sum_id(c, "s1", "w", "main", "sum-new", Some(row(c, old).seq), T0 + 1);
     c.execute(
         "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq)
          VALUES ('claude', 'viewer', 'w', 'p', 'x', 0, 0, 0, 0)",
@@ -687,8 +695,8 @@ fn a_superseded_checkpoint_leaves_injection_and_delta() {
 fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
     let mut d = db();
     let c = &mut d.conn;
-    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", false, T0);
-    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", true, T0 + 1);
+    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", None, T0);
+    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", Some(row(c, a1).seq), T0 + 1);
     // an agent cannot reach it (not live); the CLI forgets it and restore returns it to superseded
     assert_eq!(forget(c, Target::Id(a1), Trust::Agent, T0 + 2), ForgetOutcome::NotFound);
     let ForgetOutcome::Done { root_id, .. } = forget(c, Target::Id(a1), Trust::User, T0 + 2) else { panic!("forgotten") };
@@ -702,4 +710,146 @@ fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
     walk(&d.conn, T0 + 8 * D);
     policy::prune(&mut d.conn, &loaded(st()), T0 + 8 * D, false).unwrap();
     assert!(!exists(&d.conn, a1) && exists(&d.conn, a2));
+}
+
+// ---- 0011: cascade to superseded dependents, eligibility, source titles ----
+
+/// A -> B -> C: A a decision, B a summary built on A, C a summary of the same session built on B that supersedes it, so C's
+/// closure holds A and B.
+fn chain(c: &mut Connection) -> (i64, i64, i64) {
+    let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+    let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a], None), T0)).0;
+    let cc = written(sum_from(c, "s1", "w", "main", "sum-c", (&[b], Some(row(c, b).seq)), T0 + 1)).0;
+    (a, b, cc)
+}
+
+#[test]
+fn forgetting_an_ancestor_forgets_a_superseded_dependent_and_restore_and_purge_follow() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let (a, b, cc) = chain(c);
+    assert_eq!(state(c, b), "superseded");
+    assert_eq!(sources(c, cc).iter().map(|s| s.0).collect::<Vec<_>>(), [a, b]);
+    let out = forget(c, Target::Id(a), Trust::User, T0 + H);
+    assert_eq!(out, ForgetOutcome::Done { root_id: a, forgotten: vec![a], cascade: vec![(cc, "sum-c".into())], superseded: vec![b] });
+    let rb = row(c, b);
+    assert_eq!((rb.state.as_str(), rb.forgotten_from.as_deref(), rb.forget_root_id), ("forgotten", Some("superseded"), Some(a)));
+    assert_eq!((row(c, cc).forgotten_from.as_deref(), row(c, cc).forget_root_id), (Some("active"), Some(a)));
+    assert_eq!(policy::restore(c, "p", a, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![a, b, cc]));
+    assert_eq!([a, b, cc].map(|i| state(c, i)), ["active", "superseded", "active"]);
+    // purge of A deletes B, C and the memory_source rows of both
+    let p = policy::purge(c, "p", Target::Id(a), &st(), T0 + 3 * H).unwrap().unwrap();
+    assert_eq!(p.deleted, vec![a, b, cc]);
+    assert!(![a, b, cc].iter().any(|&i| exists(c, i)), "a purged ancestor leaves no dependent");
+    let n: i64 = c.query_row("SELECT count(*) FROM memory_source WHERE memory_id IN (?1, ?2) OR source_id IN (?1, ?2, ?3)", [b, cc, a], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn a_dependent_already_forgotten_keeps_its_root() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let (a, b, cc) = chain(c);
+    forget(c, Target::Id(cc), Trust::User, T0 + H);
+    let out = forget(c, Target::Id(a), Trust::User, T0 + 2 * H);
+    assert_eq!(out, ForgetOutcome::Done { root_id: a, forgotten: vec![a], cascade: vec![], superseded: vec![b] });
+    assert_eq!((row(c, cc).forget_root_id, row(c, b).forget_root_id), (Some(cc), Some(a)));
+    assert_eq!(policy::restore(c, "p", a, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::Restored(vec![a, b]));
+    assert_eq!(state(c, cc), "forgotten");
+}
+
+#[test]
+fn a_restored_row_with_a_still_forgotten_ancestor_shows_but_is_not_eligible_until_its_ancestor_returns() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+    let b = agent_cp(c, "b", &[a], &st(), T0);
+    let ForgetOutcome::Done { root_id: rb, .. } = forget(c, Target::Id(b), Trust::User, T0 + H) else { panic!() };
+    let ForgetOutcome::Done { root_id: ra, cascade, .. } = forget(c, Target::Id(a), Trust::User, T0 + H) else { panic!() };
+    assert!(cascade.is_empty(), "b was already forgotten");
+    assert_eq!(policy::restore(c, "p", rb, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![b]));
+    assert_eq!(state(c, b), "active");
+    assert!(visible(c, b, T0 + 2 * H), "recall shows it as today");
+    assert!(policy::eligible_source(c, "p", b).unwrap().is_none());
+    assert!(matches!(policy::restore(c, "p", ra, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(_)));
+    assert!(policy::eligible_source(c, "p", b).unwrap().is_some());
+}
+
+#[test]
+fn eviction_and_prune_of_an_ancestor_do_not_block_and_an_expired_active_row_is_forgotten_in_the_cascade() {
+    let mut d = db();
+    // a limit-evicted ancestor (no root) does not block
+    let s = Settings { checkpoints_per_worktree: 1, ..st() };
+    let c1 = agent_cp(&mut d.conn, "c1", &[], &s, T0);
+    let c2 = agent_cp(&mut d.conn, "c2", &[c1], &s, T0);
+    assert_eq!((row(&d.conn, c1).state.as_str(), row(&d.conn, c1).forget_root_id), ("forgotten", None));
+    assert!(policy::eligible_source(&d.conn, "p", c2).unwrap().is_some());
+    // a pruned ancestor does not block
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
+    walk(&d.conn, T0 + 80 * D);
+    let c3 = agent_cp(&mut d.conn, "c3", &[dec_id], &st(), T0 + 80 * D);
+    walk(&d.conn, T0 + 98 * D);
+    policy::prune(&mut d.conn, &loaded(st()), T0 + 98 * D, false).unwrap();
+    assert!(!exists(&d.conn, dec_id));
+    assert!(policy::eligible_source(&d.conn, "p", c3).unwrap().is_some());
+    // an expired row whose state is still active is forgotten and listed in the cascade
+    let e = written(agent_dec(&mut d.conn, "other", "other rule", &gs("main", Some('a')), T0 + 98 * D)).0;
+    let c4 = agent_cp(&mut d.conn, "c4", &[e], &st(), T0 + 98 * D);
+    walk(&d.conn, T0 + 129 * D);
+    assert!(!visible(&d.conn, c4, T0 + 129 * D) && state(&d.conn, c4) == "active");
+    let out = forget(&mut d.conn, Target::Id(e), Trust::User, T0 + 129 * D);
+    assert!(matches!(&out, ForgetOutcome::Done { cascade, superseded, .. } if cascade == &vec![(c4, "c4".to_string())] && superseded.is_empty()), "{out:?}");
+}
+
+#[test]
+fn the_provenance_check_accepts_superseded_and_refuses_forgotten_ineligible_and_missing_sources() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let x1 = sum_id(c, "s1", "w", "main", "sum-x1", None, T0);
+    sum_id(c, "s1", "w", "main", "sum-x2", Some(row(c, x1).seq), T0);
+    assert_eq!(state(c, x1), "superseded");
+    assert!(matches!(sum_from(c, "s1", "w", "main", "sum-y", (&[x1], None), T0 + 1), Outcome::Written { .. }), "superseded is accepted");
+    // the MCP check is unchanged: live sources only
+    let o = policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &g), &cp("z", &[x1]), &st(), T0 + 1).unwrap();
+    assert!(matches!(&o, Outcome::Rejected(m) if m.contains(&x1.to_string())), "{o:?}");
+    // forgotten, ineligible (a forgotten ancestor, its own row restored) and missing
+    let a = written(agent_dec(c, "auth", "rule", &g, T0)).0;
+    let b = agent_cp(c, "b", &[a], &st(), T0);
+    let ForgetOutcome::Done { root_id: rb, .. } = forget(c, Target::Id(b), Trust::User, T0 + H) else { panic!() };
+    let ForgetOutcome::Done { root_id: ra, .. } = forget(c, Target::Id(a), Trust::User, T0 + H) else { panic!() };
+    let refused = |c: &mut Connection, id: i64, eid: &str| matches!(sum_from(c, "s1", "w", "main", eid, (&[id], None), T0 + 2 * H), Outcome::Rejected(_));
+    assert!(refused(c, b, "sum-f1"), "forgotten");
+    policy::restore(c, "p", rb, &st(), T0 + 2 * H).unwrap();
+    assert!(refused(c, b, "sum-f2"), "active but its ancestor is forgotten");
+    assert!(refused(c, 999_999, "sum-f3"), "missing");
+    policy::restore(c, "p", ra, &st(), T0 + 2 * H).unwrap();
+    let w = sum_from(c, "s1", "w", "main", "sum-f4", (&[b], None), T0 + 2 * H);
+    assert!(matches!(w, Outcome::Written { .. }), "{w:?}");
+}
+
+#[test]
+fn source_titles_are_distinct_the_newest_ten_oldest_first_with_a_count_of_the_rest() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let ids: Vec<i64> = (1..=12).map(|i| written(agent_dec(c, &format!("t{i}"), &format!("title {i}"), &g, T0)).0).collect();
+    let titles = |c: &Connection, id: i64| {
+        let (_, s) = policy::show(c, "p", id).unwrap().unwrap();
+        assert_eq!(policy::get(c, "p", id, T0).unwrap().unwrap().1, s, "memory_get and show share the helper");
+        (s.titles, s.more)
+    };
+    let few = agent_cp(c, "few", &ids[..10], &st(), T0);
+    assert_eq!(titles(c, few), ((1..=10).map(|i| format!("title {i}")).collect::<Vec<_>>(), 0), "none when 10 or fewer");
+    let cp12 = agent_cp(c, "cp12", &ids, &st(), T0);
+    assert_eq!(titles(c, cp12), ((3..=12).map(|i| format!("title {i}")).collect::<Vec<_>>(), 2));
+    // the closure counts: a checkpoint built on cp12 holds its 12 titles and cp12's own
+    let top = agent_cp(c, "top", &[cp12], &st(), T0);
+    assert_eq!(titles(c, top), ((4..=12).map(|i| format!("title {i}")).chain(["cp12".to_string()]).collect::<Vec<_>>(), 3));
+    // a title shared by two sources is listed once, placed by its newest source
+    let d1 = written(agent_dec(c, "d1", "dup", &g, T0)).0;
+    let o = written(agent_dec(c, "d3", "other", &g, T0)).0;
+    let d2 = written(agent_dec(c, "d2", "dup", &g, T0)).0;
+    let dup = agent_cp(c, "dups", &[d1, o, d2], &st(), T0);
+    assert_eq!(titles(c, dup), (vec!["other".to_string(), "dup".to_string()], 0));
 }

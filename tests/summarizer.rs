@@ -1221,14 +1221,15 @@ fn item_and_total_limits_with_their_markers() {
 }
 
 #[test]
-fn the_input_holds_the_previous_checkpoint_of_the_stop_branch_and_redacts_keys_and_the_daemon_token() {
+fn the_input_holds_the_sessions_own_previous_checkpoint_not_another_sessions_and_redacts_keys_and_the_daemon_token() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let wt = lab.worktree_id();
     let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
-    for (branch, goal) in [("main", "main branch goal"), ("feature", "newer feature goal")] {
+    // the session's own latest checkpoint on any branch, then another session's newest one
+    for (session, branch, goal) in [("A", "main", "own main goal"), ("A", "feature", "own newest goal"), ("old", "main", "newer goal of another session")] {
         let g = gs(branch, Some('a'));
-        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("old"), trust: Trust::Agent, git: &g, daemon_token: None };
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
         written(policy::write_checkpoint(&mut lab.core.conn(), &o, &cp(goal, &[]), &lab.core.settings, t).unwrap());
     }
     let tp = lab.transcript("a");
@@ -1237,8 +1238,8 @@ fn the_input_holds_the_previous_checkpoint_of_the_stop_branch_and_redacts_keys_a
     lab.pending(Host::Codex, "A", &tp, t + 1000);
     lab.check(t + 7 * MIN);
     let input = &lab.fake.inputs()[0];
-    assert!(input.starts_with("Previous checkpoint:\nGoal: main branch goal"), "same branch first: {input}");
-    assert!(!input.contains("newer feature goal"));
+    assert!(input.starts_with("Previous checkpoint:\nGoal: own newest goal"), "the session's own latest: {input}");
+    assert!(!input.contains("own main goal") && !input.contains("another session"));
     assert!(!input.contains(key) && !input.contains(DTOKEN) && input.contains("[REDACTED]"), "{input}");
     assert!(!input.contains('\u{200b}'), "sanitized");
 }
@@ -1250,7 +1251,7 @@ fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_i
     let wt = lab.worktree_id();
     let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
     let g = gs("main", Some('a'));
-    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("old"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("A"), trust: Trust::Agent, git: &g, daemon_token: None };
     let prev = policy::CheckpointInput { verified: &["a failed attempt and why"], ..cp("main branch goal", &[]) };
     written(policy::write_checkpoint(&mut lab.core.conn(), &o, &prev, &lab.core.settings, t).unwrap());
     let tp = lab.transcript("a");
@@ -1303,7 +1304,7 @@ fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
 }
 
 #[test]
-fn a_run_supersedes_its_sessions_earlier_summaries_only_when_its_previous_input_was_its_own() {
+fn a_run_supersedes_its_sessions_earlier_rows_only_when_its_previous_checkpoint_was_its_own() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
@@ -1315,35 +1316,38 @@ fn a_run_supersedes_its_sessions_earlier_summaries_only_when_its_previous_input_
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
     lab.check(t + 13 * MIN);
-    assert_eq!(states(), ["superseded", "active"], "the previous input was A's own row");
-    // B's previous input is A's row: B supersedes nothing, and A's row stays
+    assert_eq!(states(), ["superseded", "active"], "the previous checkpoint was A's own row");
+    // B has no checkpoint of its own and received none: B supersedes nothing, and A's row stays
     append(&tb, &[xu("b work")]);
     lab.pending(Host::Codex, "B", &tb, t + 14 * MIN);
     lab.check(t + 20 * MIN);
     assert_eq!(states(), ["superseded", "active", "active"]);
-    // A's previous input is now B's row (the latest): A supersedes nothing either
+    assert!(lab.fake.inputs()[2].starts_with("Previous checkpoint:\n(none)\n"), "another session's newer row is never read");
+    // A's previous checkpoint is still A's own row, not B's newer one: it supersedes its own and leaves B's
     append(&ta, &[xu("three")]);
     lab.stop(Host::Codex, "A", &ta, t + 21 * MIN);
     lab.check(t + 27 * MIN);
-    assert_eq!(states(), ["superseded", "active", "active", "active"]);
+    assert_eq!(states(), ["superseded", "superseded", "active", "active"]);
     assert_eq!(lab.outcomes(), ["written"; 4]);
 }
 
 #[test]
-fn a_run_after_its_sessions_agent_checkpoint_supersedes_no_summary() {
+fn a_run_after_its_sessions_agent_checkpoint_merges_it_and_supersedes_it_with_the_earlier_summary() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let ta = lab.transcript("a");
     append(&ta, &[xu("one")]);
     lab.pending(Host::Codex, "A", &ta, t);
     lab.check(t + 6 * MIN);
-    // the agent's own checkpoint of the same session becomes the next run's previous input; the summary was never merged
+    // the agent's own checkpoint of the same session is the next run's previous checkpoint (the latest by seq)
     prior(&lab, "A", "agent goal", &[], &git(&lab.repo, &["rev-parse", "HEAD"]));
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
     lab.check(t + 13 * MIN);
-    let states = lab.checkpoints().into_iter().map(|r| r.state).collect::<Vec<_>>();
-    assert_eq!(states, ["active"; 3]);
+    assert!(lab.fake.inputs()[1].starts_with("Previous checkpoint:\nGoal: agent goal"), "{}", lab.fake.inputs()[1]);
+    let rows = lab.checkpoints();
+    assert_eq!(rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["superseded", "superseded", "active"]);
+    assert_eq!(sources_of(&lab, rows[2].id), [rows[1].id], "the agent row is the direct source and the only one");
 }
 
 // ---- 0009 B6: git facts in the input and the path check ----
@@ -1401,7 +1405,7 @@ fn run_a(lab: &Lab, tp: &Path) -> String {
 fn the_input_lists_uncommitted_paths_commits_since_the_anchor_and_the_pushed_state() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let first = git(&lab.repo, &["rev-parse", "HEAD"]);
-    prior(&lab, "old", "earlier goal", &[], &first);
+    prior(&lab, "A", "earlier goal", &[], &first);
     commit(&lab.repo, "second.rs");
     std::fs::write(lab.repo.join("한글 파일.txt"), "x").unwrap();
     let tp = lab.transcript("a");
@@ -1429,7 +1433,7 @@ fn without_an_ancestor_anchor_the_commits_are_those_not_older_than_the_session_s
     commit_at(&lab.repo, "before.rs", start / 1000 - 3600);
     commit_at(&lab.repo, "during.rs", start / 1000 + 60);
     // a previous checkpoint whose head is no commit of this repository is no anchor
-    prior(&lab, "old", "earlier goal", &[], &"1".repeat(40));
+    prior(&lab, "A", "earlier goal", &[], &"1".repeat(40));
     let tp = lab.transcript("a");
     append(&tp, &[xu("work"), xa("done")]);
     lab.pending(Host::Codex, "A", &tp, start);
@@ -1443,7 +1447,7 @@ fn without_an_ancestor_anchor_the_commits_are_those_not_older_than_the_session_s
 fn the_git_facts_keep_their_caps() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let first = git(&lab.repo, &["rev-parse", "HEAD"]);
-    prior(&lab, "old", "earlier goal", &[], &first);
+    prior(&lab, "A", "earlier goal", &[], &first);
     for i in 0..25 {
         for j in 0..5 {
             std::fs::write(lab.repo.join(format!("c{i:02}_{j}.txt")), "x").unwrap();
@@ -1498,7 +1502,7 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
     std::fs::create_dir_all(lab.repo.join("src")).unwrap();
     commit(&lab.repo, "src/real.rs");
     let first = git(&lab.repo, &["rev-parse", "HEAD"]);
-    prior(&lab, "old", "earlier goal", &["write src/carry.rs"], &first);
+    prior(&lab, "A", "earlier goal", &["write src/carry.rs"], &first);
     commit(&lab.repo, "src/gone.rs");
     git(&lab.repo, &["rm", "-q", "src/gone.rs"]);
     git(&lab.repo, &["commit", "-q", "-m", "remove gone.rs"]);
@@ -1600,9 +1604,6 @@ impl Scn {
         p.into_iter().next().unwrap().0
     }
 
-    fn sha(&self) -> String {
-        git(&self.lab.repo, &["rev-parse", "HEAD"])
-    }
 }
 
 #[test]
@@ -1727,9 +1728,12 @@ fn each_of_conditions_6_to_8_failing_alone_gives_its_number() {
     prior(&s.lab, "A", "own goal", &[], &git(&s.lab.repo, &["rev-parse", "HEAD~1"]));
     assert_eq!(s.verdict(), "skip_rule:no:7");
     // 8: no commit since the previous checkpoint
+    // (the previous checkpoint is not the session's own, so its window opens at the session's start: a start after the last commit)
     let s = scn();
-    prior(&s.lab, "old2", "later goal", &[], &s.sha());
-    assert_eq!(s.verdict(), "skip_rule:no:8");
+    s.stop();
+    s.lab.sql("UPDATE session SET started_ms = started_ms + 3600000");
+    s.go();
+    assert_eq!(s.one(), "skip_rule:no:8");
 }
 
 #[test]
@@ -2601,4 +2605,314 @@ fn a_credentials_json_that_cannot_be_deleted_stops_claude_before_a_call_after_on
     lab.check(t + 20 * MIN);
     assert_eq!(rows(&lab).last(), Some(&row("claude", "haiku", "written", true)));
     assert_eq!(lab.meta("summary_stop_cause_claude"), None);
+}
+
+// ---- 0011: the previous checkpoint, its sources and source_gone ----
+
+fn project_of(lab: &Lab) -> String {
+    scope::scope_id(&lab.repo.join(".git").to_string_lossy())
+}
+
+/// A summarizer-style checkpoint of `host` and `session` in the lab's worktree, built on `sources` (the provenance check) and
+/// superseding the session's rows up to `bound`; its id. The goal is a word: it also makes the event id.
+fn sum_row(lab: &Lab, host: &str, session: &str, goal: &str, sources: &[i64], bound: Option<i64>) -> i64 {
+    let (wt, project) = (lab.worktree_id(), project_of(lab));
+    let g = gs("main", Some('a'));
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host, session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+    let eid = format!("e-{goal}");
+    let input = policy::CheckpointInput { event_id: Some(&eid), ..cp(goal, sources) };
+    let mut conn = lab.core.conn();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, bound).unwrap();
+    tx.commit().unwrap();
+    written(out).0
+}
+
+fn seq_of(lab: &Lab, id: i64) -> i64 {
+    lab.core.conn().query_row("SELECT seq FROM memory WHERE id=?1", [id], |r| r.get(0)).unwrap()
+}
+
+fn state_of(lab: &Lab, id: i64) -> String {
+    lab.core.conn().query_row("SELECT state FROM memory WHERE id=?1", [id], |r| r.get(0)).unwrap()
+}
+
+fn sources_of(lab: &Lab, id: i64) -> Vec<i64> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT source_id FROM memory_source WHERE memory_id=?1 ORDER BY source_id").unwrap();
+    st.query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// A ledger row of a Codex session; `memory_id` is the checkpoint the block carried whole.
+fn served(lab: &Lab, session: &str, nonce: &str, at: i64, state: &str, memory_id: Option<i64>) {
+    let m = memory_id.map_or("NULL".to_string(), |m| m.to_string());
+    lab.sql(&format!(
+        "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state, memory_id) VALUES ('codex', '{session}', '{nonce}', 'start', 1, {at}, '{state}', {m})"
+    ));
+}
+
+/// The `prev:*` points of the metrics rows, oldest first.
+fn prev_points(lab: &Lab) -> Vec<String> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT point FROM metrics WHERE point LIKE 'prev:%' ORDER BY rowid").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn forget_row(lab: &Lab, id: i64) -> policy::ForgetOutcome {
+    policy::forget(&mut lab.core.conn(), &project_of(lab), Target::Id(id), Trust::User, &lab.core.settings, lab.t).unwrap()
+}
+
+/// A Codex session with one typed turn, pending at `at`; its transcript.
+fn pend(lab: &Lab, sid: &str, text: &str, at: i64) -> PathBuf {
+    let tp = lab.transcript(sid);
+    append(&tp, &[xu(text)]);
+    lab.pending(Host::Codex, sid, &tp, at);
+    tp
+}
+
+#[test]
+fn the_previous_checkpoint_is_the_sessions_own_before_the_one_it_received_before_none() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // a parallel session's newest checkpoint is never read, however new
+    let other = sum_row(&lab, "claude", "other", "OtherGoal", &[], None);
+    let ta = pend(&lab, "A", "one", t);
+    lab.fake.push(fake::checkpoint("AOne"));
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n"), "{}", lab.fake.inputs()[0]);
+    assert_eq!(state_of(&lab, other), "active", "rule 3 supersedes nothing");
+    // A's own row beats a handoff A received
+    served(&lab, "A", "n1", 1000, "delivered", Some(other));
+    append(&ta, &[xu("two")]);
+    lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
+    lab.fake.push(fake::checkpoint("ATwo"));
+    lab.check(t + 13 * MIN);
+    let input = &lab.fake.inputs()[1];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: AOne") && !input.contains("OtherGoal"), "{input}");
+    let ids: Vec<i64> = lab.checkpoints().iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!([ids[1], ids[2]].map(|i| state_of(&lab, i)), ["superseded", "active"]);
+    assert_eq!(sources_of(&lab, ids[2]), [ids[1]], "the previous checkpoint is the only direct source");
+    // a session with no row of its own gets the handoff it received, and supersedes nothing
+    pend(&lab, "B", "b work", t + 14 * MIN);
+    served(&lab, "B", "n2", 1000, "delivered", Some(other));
+    lab.check(t + 20 * MIN);
+    let input = &lab.fake.inputs()[2];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: OtherGoal"), "{input}");
+    let rows = lab.checkpoints();
+    assert_eq!(sources_of(&lab, rows[3].id), [other]);
+    assert_eq!([other, ids[2]].map(|i| state_of(&lab, i)), ["active", "active"]);
+    assert_eq!(prev_points(&lab), ["prev:none", "prev:own", "prev:received"]);
+}
+
+#[test]
+fn a_received_row_counts_only_when_delivered_whole_of_this_worktree_and_eligible_and_the_newest_wins() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let x = sum_row(&lab, "claude", "x", "XGoal", &[], None);
+    let y = sum_row(&lab, "claude", "y", "YGoal", &[], None);
+    let forgotten = sum_row(&lab, "claude", "f", "FGoal", &[], None);
+    forget_row(&lab, forgotten);
+    let elsewhere = sum_row(&lab, "claude", "z", "ZGoal", &[], None);
+    lab.sql(&format!("UPDATE memory SET worktree_id='elsewhere' WHERE id={elsewhere}"));
+    // newest first: missing, another worktree, forgotten, missed, pending, no id, then the one valid row
+    for (n, (at, state, id)) in [(7000, "delivered", 999_999), (6000, "delivered", elsewhere), (5000, "delivered", forgotten), (4000, "missed", y), (3000, "pending", y)].into_iter().enumerate() {
+        served(&lab, "R", &format!("r{n}"), at, state, Some(id));
+    }
+    served(&lab, "R", "r5", 2000, "delivered", None);
+    served(&lab, "R", "r6", 1000, "delivered", Some(x));
+    pend(&lab, "R", "work", t);
+    lab.check(t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: XGoal"), "{input}");
+    // two valid rows: the newer `served_ms` wins, and at the same time the later row
+    served(&lab, "S", "s0", 2000, "delivered", Some(x));
+    served(&lab, "S", "s1", 3000, "delivered", Some(y));
+    served(&lab, "S", "s2", 3000, "delivered", Some(x));
+    pend(&lab, "S", "work", t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert!(lab.fake.inputs()[1].starts_with("Previous checkpoint:\nGoal: XGoal"), "the later row of the same time");
+    served(&lab, "T", "t0", 3000, "delivered", Some(x));
+    served(&lab, "T", "t1", 4000, "delivered", Some(y));
+    pend(&lab, "T", "work", t + 14 * MIN);
+    lab.check(t + 20 * MIN);
+    assert!(lab.fake.inputs()[2].starts_with("Previous checkpoint:\nGoal: YGoal"), "the newest served_ms");
+    assert_eq!(prev_points(&lab), ["prev:received"; 3]);
+}
+
+#[test]
+fn a_three_run_chain_records_every_ancestor_and_after_a_forget_the_next_input_lacks_the_text() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let ta = pend(&lab, "A", "one", t);
+    lab.fake.push(answer("GoalOne", &["SECRETONE kept"], "", &[], &[], &[]));
+    lab.check(t + 6 * MIN);
+    for (n, goal) in [(2, "GoalTwo"), (3, "GoalThree")] {
+        append(&ta, &[xu(&format!("turn {n}"))]);
+        lab.stop(Host::Codex, "A", &ta, t + (n * 7) * MIN);
+        lab.fake.push(answer(goal, &["SECRETONE kept"], "", &[], &[], &[]));
+        lab.check(t + (n * 7 + 6) * MIN);
+    }
+    let ids: Vec<i64> = lab.checkpoints().iter().map(|r| r.id).collect();
+    assert_eq!(sources_of(&lab, ids[2]), [ids[0], ids[1]], "every ancestor, one row each");
+    assert_eq!(sources_of(&lab, ids[1]), [ids[0]]);
+    assert!(lab.fake.inputs()[2].contains("SECRETONE kept"), "before the forget the run merges it");
+    // the incident: forgetting the first row forgets what was built on it, so the next run starts from nothing
+    let policy::ForgetOutcome::Done { cascade, superseded, .. } = forget_row(&lab, ids[0]) else { panic!() };
+    assert_eq!((cascade.len(), superseded), (1, vec![ids[1]]));
+    append(&ta, &[xu("turn 4")]);
+    lab.stop(Host::Codex, "A", &ta, t + 50 * MIN);
+    lab.check(t + 56 * MIN);
+    let input = &lab.fake.inputs()[3];
+    assert!(input.starts_with("Previous checkpoint:\n(none)\n") && !input.contains("SECRETONE"), "{input}");
+    assert_eq!(prev_points(&lab), ["prev:none", "prev:own", "prev:own", "prev:none"]);
+}
+
+#[test]
+fn a_session_that_received_b_and_sees_its_ancestor_forgotten_gets_none_not_b() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // A -> B -> C: B inherits A, C supersedes B and holds A in its closure
+    let a = sum_row(&lab, "claude", "x", "AGoal", &[], None);
+    let b = sum_row(&lab, "codex", "s1", "BGoal", &[a], None);
+    let c = sum_row(&lab, "codex", "s1", "CGoal", &[b], Some(seq_of(&lab, b)));
+    assert_eq!((state_of(&lab, b), sources_of(&lab, c)), ("superseded".into(), vec![a, b]));
+    served(&lab, "R", "n1", 1000, "delivered", Some(b));
+    forget_row(&lab, a);
+    assert_eq!([b, c].map(|i| state_of(&lab, i)), ["forgotten", "forgotten"]);
+    pend(&lab, "R", "work", t);
+    lab.check(t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with("Previous checkpoint:\n(none)\n") && !input.contains("BGoal") && !input.contains("AGoal"), "{input}");
+    assert_eq!(prev_points(&lab), ["prev:none"]);
+}
+
+#[test]
+fn a_restored_row_with_a_still_forgotten_ancestor_is_skipped_at_selection() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let anc = sum_row(&lab, "claude", "x", "AncGoal", &[], None);
+    let own = sum_row(&lab, "codex", "A", "OwnGoal", &[anc], None);
+    let policy::ForgetOutcome::Done { root_id: own_root, .. } = forget_row(&lab, own) else { panic!() };
+    forget_row(&lab, anc);
+    policy::restore(&mut lab.core.conn(), &project_of(&lab), own_root, &lab.core.settings, lab.t).unwrap();
+    assert_eq!(state_of(&lab, own), "active");
+    pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n"), "{}", lab.fake.inputs()[0]);
+    assert_eq!(state_of(&lab, own), "active", "no previous checkpoint: nothing superseded");
+}
+
+/// A backend that runs `hook` once at its first call (the run is then in flight), then answers as the fake does.
+struct Hooked {
+    fake: Arc<Fake>,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Backend for Hooked {
+    fn call(&self, req: &Request) -> Reply {
+        if let Some(h) = self.hook.lock().unwrap().take() {
+            h();
+        }
+        self.fake.call(req)
+    }
+}
+
+/// Sets `hook` to run during the next call of any backend.
+fn during_the_call(lab: &Lab, hook: impl FnOnce() + Send + 'static) {
+    let b = Arc::new(Hooked { fake: lab.fake.clone(), hook: Mutex::new(Some(Box::new(hook))) });
+    for name in settings::BACKENDS {
+        lab.core.summarizer.set_test_backend(name, b.clone());
+    }
+}
+
+/// Runs session A's turn (pending, then one check) with `hook` running during the call; the run's outcome and the session.
+fn in_flight(lab: &Lab, hook: impl FnOnce(Arc<Core>) + Send + 'static) -> Ses {
+    let core = Arc::downgrade(&lab.core);
+    during_the_call(lab, move || hook(core.upgrade().unwrap()));
+    pend(lab, "A", "work", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    lab.ses(Host::Codex, "A")
+}
+
+fn forget_in(core: &Core, project: &str, id: i64) {
+    policy::forget(&mut core.conn(), project, Target::Id(id), Trust::User, &core.settings, policy::wall_ms()).unwrap();
+}
+
+#[test]
+fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_lacks_the_text() {
+    // the run's previous checkpoint is its own C (A -> B -> C), or a received B; the cap of one call keeps the next run for later
+    for received in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+        let project = project_of(&lab);
+        let anc = sum_row(&lab, "claude", "x", "AncestorText", &[], None);
+        let b = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "BText", &[anc], None);
+        let c = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "CText", &[b], Some(seq_of(&lab, b)));
+        if received {
+            served(&lab, "A", "n1", 1000, "delivered", Some(b));
+        }
+        let before = lab.checkpoints().len();
+        let ses = in_flight(&lab, move |core| forget_in(&core, &project, anc));
+        assert!(lab.fake.inputs()[0].contains(if received { "BText" } else { "CText" }), "{received}: the run started from its previous checkpoint");
+        assert_eq!(lab.log(), [("A".to_string(), "source_gone".to_string(), lab.log()[0].2)]);
+        assert!(lab.log()[0].2.is_some(), "the call counts toward the cap");
+        assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), lab.t + 6 * MIN).unwrap());
+        assert_eq!(lab.checkpoints().len(), before, "nothing written");
+        assert_eq!([b, c].map(|i| state_of(&lab, i)), ["forgotten", "forgotten"]);
+        assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, None, true), "offset, pending, fails and retry_ms stay");
+        assert_eq!(prev_points(&lab), Vec::<String>::new(), "no offset move, no prev row");
+        // the next day's run chooses anew: the text is gone from its input
+        lab.check(lab.t + 25 * 60 * MIN);
+        assert_eq!(lab.outcomes(), ["source_gone", "written"]);
+        let input = &lab.fake.inputs()[1];
+        assert!(input.starts_with("Previous checkpoint:\n(none)\n") && !input.contains("Text\n") && !input.contains("AncestorText"), "{input}");
+        assert_eq!(prev_points(&lab), ["prev:none"]);
+    }
+}
+
+#[test]
+fn a_purge_during_a_run_gives_source_gone_and_a_received_source_superseded_during_a_run_is_accepted() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let project = project_of(&lab);
+    let own = sum_row(&lab, "codex", "A", "OwnText", &[], None);
+    in_flight(&lab, move |core| {
+        policy::purge(&mut core.conn(), &project, Target::Id(own), &core.settings, policy::wall_ms()).unwrap().unwrap();
+    });
+    // the purged previous checkpoint ends the first run; the same pass runs the session again from nothing
+    assert_eq!(lab.outcomes(), ["source_gone", "written"]);
+    assert!(lab.fake.inputs()[0].contains("OwnText") && lab.fake.inputs()[1].starts_with("Previous checkpoint:\n(none)\n"));
+    assert_eq!(prev_points(&lab), ["prev:none"]);
+
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let b = sum_row(&lab, "codex", "s1", "BText", &[], None);
+    served(&lab, "A", "n1", 1000, "delivered", Some(b));
+    in_flight(&lab, move |core| {
+        core.conn().execute("UPDATE memory SET state='superseded' WHERE id=?1", [b]).unwrap();
+    });
+    assert_eq!(lab.outcomes(), ["written"], "a superseded source is still a source");
+    let rows = lab.checkpoints();
+    assert_eq!(sources_of(&lab, rows[1].id), [b]);
+    assert_eq!(prev_points(&lab), ["prev:received"]);
+}
+
+#[test]
+fn a_replay_writes_no_checkpoint_while_the_offset_and_the_prev_row_still_move() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = pend(&lab, "A", "work", t);
+    lab.fake.push(fake::checkpoint("Same"));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.checkpoints().len(), 1);
+    // the row leaves recall, so the previous checkpoint is none again; the window is read again: the same input, the same event id
+    lab.sql("UPDATE memory SET expires_ms=1");
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.fake.push(fake::checkpoint("Same"));
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.fake.inputs()[0], lab.fake.inputs()[1]);
+    let rows = lab.checkpoints();
+    assert_eq!((rows.len(), rows[0].state.as_str()), (1, "active"), "no new checkpoint, nothing superseded");
+    assert_eq!(lab.outcomes(), ["written", "written"]);
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
+    assert!(lab.ses(Host::Codex, "A").pending.is_none());
+    assert_eq!(prev_points(&lab), ["prev:none", "prev:none"]);
 }

@@ -271,7 +271,7 @@ impl Mcp {
     async fn memory_get(&self, Parameters(a): Parameters<GetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_get", ctx, move |core, ses| {
             let conn = core.conn();
-            let Some((r, titles)) = policy::get(&conn, &ses.project_id, a.id, policy::wall_ms()).map_err(db_err)? else {
+            let Some((r, src)) = policy::get(&conn, &ses.project_id, a.id, policy::wall_ms()).map_err(db_err)? else {
                 return Err(format!("not found: {}", a.id));
             };
             let body = if r.kind == "checkpoint" {
@@ -281,8 +281,12 @@ impl Mcp {
                 Value::String(r.body.clone())
             };
             let evidence = r.evidence.as_deref().and_then(|e| serde_json::from_str::<Value>(e).ok());
-            Ok(json!({"id": r.id, "kind": r.kind, "topic_key": r.topic_key, "title": r.title, "revision": r.revision,
-                      "body": body, "evidence": evidence, "sources": titles}).to_string())
+            let mut v = json!({"id": r.id, "kind": r.kind, "topic_key": r.topic_key, "title": r.title, "revision": r.revision,
+                               "body": body, "evidence": evidence, "sources": src.titles});
+            if src.more > 0 {
+                v["sources_more"] = json!(src.more);
+            }
+            Ok(v.to_string())
         })
         .await
     }

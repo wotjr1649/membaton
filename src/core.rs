@@ -392,19 +392,20 @@ impl Core {
                 v["topic"] = json!(r.topic_key);
                 v["text"] = json!(text);
                 v["evidence"] = json!(evidence);
-                v["sources"] = json!(sources);
+                v["sources"] = json!(sources.titles);
+                v["sources_more"] = json!(sources.more);
                 Ok(v)
             }
             "forget" => {
                 let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, s, w).map_err(db)?;
                 match o {
-                    ForgetOutcome::Done { root_id, forgotten, cascade } => {
+                    ForgetOutcome::Done { root_id, forgotten, cascade, superseded } => {
                         let since: Option<i64> = self
                             .conn()
                             .query_row("SELECT min(state_changed_ms) FROM memory WHERE forget_root_id=?1 AND state='forgotten'", [root_id], |r| r.get(0))
                             .map_err(db)?;
                         let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
-                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "restore_until": since.map(|x| x + policy::ms(s.retention_grace))}))
+                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace))}))
                     }
                     ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
                     ForgetOutcome::NotAllowed(m) => Err(m),

@@ -231,6 +231,26 @@ fn another_projects_ids_and_source_ids_behave_as_not_found() {
 }
 
 #[test]
+fn memory_get_lists_ten_source_titles_and_the_count_of_the_rest_only_when_above_zero() {
+    let env = Env::start();
+    let (_t, r) = repo("m12");
+    codex(&env, "gs", &r);
+    let ids: Vec<Value> = (1..=12)
+        .map(|i| env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": format!("t{i}"), "title": format!("title {i}"), "body": "b"}), None, Some("gs"))["id"].clone())
+        .collect();
+    let get = |ids: &[Value]| {
+        let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "built", "source_ids": ids}), None, Some("gs"));
+        env.call_ok(Era::Init, "memory_get", json!({"id": c["id"]}), None, Some("gs"))
+    };
+    let few = get(&ids[..10]);
+    assert_eq!(few["sources"].as_array().unwrap().len(), 10);
+    assert!(few.get("sources_more").is_none(), "{few}");
+    let many = get(&ids);
+    let expect: Vec<String> = (3..=12).map(|i| format!("title {i}")).collect();
+    assert_eq!((many["sources"].clone(), many["sources_more"].clone()), (json!(expect), json!(2)));
+}
+
+#[test]
 fn the_summarizers_event_id_prefix_is_refused_over_mcp() {
     let env = Env::start();
     let (_t, r) = repo("m11");
