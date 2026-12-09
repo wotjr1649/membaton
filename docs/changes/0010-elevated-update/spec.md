@@ -1,6 +1,6 @@
 # 0010 Elevated terminals and a question-free update: Spec
 
-- Status: sections 1 to 9 audit PASS (U15) on 2026-12-09 after audits 1 and 2, released as 0.5.0; sections 10 to 12 (user decisions of 2026-12-09, after the real-PC checks) and their edits to sections 1, 3, 7, 8 and 9 audit PASS (U15) on 2026-12-09 after audit 3 and two pass audits ([status.md](status.md)). Section 9 lists the defaults taken without a user decision.
+- Status: closed (2026-12-09); sections 1 to 9 audit PASS (U15) on 2026-12-09 after audits 1 and 2, released as 0.5.0; sections 10 to 12 (user decisions of 2026-12-09, after the real-PC checks) and their edits to sections 1, 3, 7, 8 and 9 audit PASS (U15) on 2026-12-09 after audit 3 and two pass audits ([status.md](status.md)). Section 9 lists the defaults taken without a user decision.
 - Relies on: [distribution.md](../../specs/distribution.md), [summarizer-backends.md](../../specs/summarizer-backends.md), [hosts.md](../../specs/hosts.md), [cli.md](../../specs/cli.md), [network-auth.md](../../specs/network-auth.md), [settings.md](../../specs/settings.md) (`MEMBATON_TEST_HOME`), [decisions.md](../../specs/decisions.md) (U49, U51, U52, U55, U56).
 
 ## 1. What 0010 builds

@@ -1,6 +1,6 @@
 # 0009 Handoff buffer: Status
 
-- State: paused (2026-12-09) while 0010 runs, by the user's decision; only B13 remains. Implementing until then; audit PASS (U15) on 2026-12-09 after audits 1 to 4 (spec.md Status).
+- State: implementing (2026-12-09), resumed after 0010 closed (it paused 0009 by the user's decision); only B13 remains; audit PASS (U15) on 2026-12-09 after audits 1 to 4 (spec.md Status).
 - Audit history (private reports): audit 1 HOLD (3 major, 13 minor), audit 2 HOLD (1 major, 7 minor), audit 3 HOLD (1 major, 4 minor), audit 4 PASS (3 minor); every finding applied and its diff checked.
 - Drafted: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md). Three defaults remain in spec section 12.
 - User decisions (2026-12-09): skip condition 8 (a commit was made); the resume check compares total input tokens of the first request after resume under the plan login, nothing intercepted; the AGENTS.md check uses a unique marker sentence; the baseline is the pre-release rows measured in B13 (no database copy); a failed marker session is rerun once, then reported; real-host checks use Haiku and Luna at low effort.

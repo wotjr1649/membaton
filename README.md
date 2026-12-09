@@ -4,7 +4,7 @@ MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex sh
 
 Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the checkpoint summarizer with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `prune` and `retention apply`. Not built yet: real-use measurement.
 
-Install in PowerShell; it checks the download and asks before each change:
+Install in PowerShell; it checks the download and, when something would change, asks first:
 
 ```powershell
 irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex

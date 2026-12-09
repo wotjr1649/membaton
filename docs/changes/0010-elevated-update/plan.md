@@ -1,6 +1,6 @@
 # 0010 Elevated terminals and a question-free update: Plan
 
-- Status: C0 to C7 audit PASS (U15) on 2026-12-09; C9 to C12 audit PASS after audit 3 and two pass audits ([status.md](status.md)). Built on `main`; release by U49-style authorization (user decision of 2026-12-09).
+- Status: closed (2026-12-09); C0 to C7 audit PASS (U15) on 2026-12-09; C9 to C12 audit PASS after audit 3 and two pass audits ([status.md](status.md)). Built on `main`; release by U49-style authorization (user decision of 2026-12-09).
 - Each step changes the spec first when a contract moves, then the code, then its checks. Private evidence goes to git-ignored `artifacts/0010/`. Proven contracts move into [docs/specs/](../../specs/) at C8 as [spec.md](spec.md) section 8 lists.
 
 | Step | Work | Check |

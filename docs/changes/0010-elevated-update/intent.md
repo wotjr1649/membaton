@@ -1,6 +1,6 @@
 # 0010 Elevated terminals and a question-free update: Intent
 
-- Status: outcomes 1 to 6 audit PASS on 2026-12-09 and released as 0.5.0; outcomes 7 to 9 (added after the real-PC checks) audit PASS after audit 3 and two pass audits ([status.md](status.md)).
+- Status: closed (2026-12-09); outcomes 1 to 6 audit PASS on 2026-12-09 and released as 0.5.0; outcomes 7 to 9 (added after the real-PC checks) audit PASS after audit 3 and two pass audits ([status.md](status.md)).
 
 ## Problem
 
