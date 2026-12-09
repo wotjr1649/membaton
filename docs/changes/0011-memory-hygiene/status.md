@@ -1,13 +1,11 @@
 # 0011 Memory hygiene: Status
 
-- State: released as 0.5.2 and, with the residual fix (U77), as 0.5.3 on 2026-12-09; H13 report open.
-- Spec audit PASS (U15) after audits 1 and 2 and pass checks 2 and 3 (artifacts/0011/audit-1.md to audit-3.md); the restatement filter moved to 0012 (U75); defaults confirmed in U76.
-- Roles: Claude subagents implemented; Codex reviewed each step: H1 accepted, H2 to H9 accepted after fixes for 6 major findings.
-- H10: full cargo test and clippy clean; the load tests passed (6 tests).
-- H11: on real Codex sessions in a test home, a second session started from the first's handoff (delivered, memory_id set), its summary named it as source, a resumed session superseded its previous summary, forget cascaded to the superseded row with the guidance line, and restore returned each row to its earlier state. Claude part not run (host-neutral logic; Claude records unit-tested).
-- Evidence (private): `artifacts/0011/`, `artifacts/research/memory-review/`.
-- Release: workflow passed on its first run; release.py verified hash, installer and attestation; marketplace updated. Two intermittent kill tests were fixed in the test helper first (an exited process kept by another handle).
-- Real PC (read only): `update` moved both plugins and the exe to 0.5.2; doctor: daemon 0.5.2, database schema 4 with integrity ok, the `.v3-*.bak` backup present, no decisions line (none due).
-- Residual review (U77, private `artifacts/0012/`): a task notification or shell output quoting its own tag entered as user text; fixed in the parser with boundary tests, Codex ACCEPT after two rounds (two regressions of the first fix caught); two elevation assertions narrowed for the no-symlink fallback; full `cargo test` and clippy clean. Real PC since 0.5.2: 16 summaries, all with sources, 0 H13 violations.
-- Release 0.5.3: workflow passed on its first run; release.py verified hash, installer and attestation; marketplace updated.
-- Next action: the user runs `membaton update`; then the H13 report (23 summarizer checkpoints so far, threshold 20), close 0011 (spec section 12) and open 0012 (U77).
+- State: closed on 2026-12-10; released as 0.5.2 and, with the residual fix (U77), as 0.5.3.
+- Spec audit PASS (U15) after audits 1 and 2 and pass checks 2 and 3; the restatement filter moved to 0013 (U75, U77); defaults confirmed in U76.
+- Roles: Claude subagents implemented; Codex reviewed each step and the residual fix (ACCEPT after fixes).
+- H10: full cargo test and clippy clean; the load tests passed. H11: on real Codex sessions in a test home, a received handoff was named as source, a resumed session superseded its previous summary, forget cascaded with the guidance line and restore returned each row; Claude part not run (host-neutral logic, unit-tested).
+- Releases 0.5.2 and 0.5.3: workflows passed on their first run; release.py verified hash, installer and attestation; marketplace updated; the real PC runs 0.5.3 (doctor: daemon and both plugins 0.5.3, schema 4, integrity ok).
+- H13 (real PC, read only, ids and counts; the query passed a 12-case synthetic fixture first): 37 summarizer checkpoints since 0.5.2, all with a source (20 own, 17 received), 0 violations, 0 unknowns; no dropped or cut items, no `source_gone` or rejected runs; 1 active checkpoint per session and worktree for every session since 0.5.2 (older sessions keep their piles until expiry).
+- Contracts moved into docs/specs/ as spec section 12 lists; Codex reviewed the move.
+- Evidence (private): `artifacts/0011/` (h13-report.md, review-close.md), `artifacts/0012/` (residual review).
+- Next action: open 0012 freshness (U77, U78) from `artifacts/0012/draft-intent.md`; its four open questions go to the user before the spec.

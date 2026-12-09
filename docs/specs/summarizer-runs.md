@@ -56,7 +56,9 @@ The write, the offset and the state change of a run happen in one transaction. "
 | Usage limit ([summarizer-backends.md](summarizer-backends.md); Limits) | Unchanged | Stays | Unchanged | `limited` |
 | Setup error (below) | Unchanged | Stays | Unchanged | `setup_error` |
 | Missing transcript | Unchanged | Clear pending | Reset | No row (logged) |
+| The previous checkpoint is gone or no longer an eligible source when an outcome that moves the offset is applied (below) | Unchanged | Stays; `handoff` stays | Unchanged | `source_gone` |
 
+- `source_gone`: in the write transaction, before anything else, the previous checkpoint of [Previous checkpoint](#previous-checkpoint) (rules 1 and 2) is read again ([storage.md](storage.md), Lifetime rules item 4: eligible source). If it is missing or no longer eligible (forgotten, purged or its closure now holds a forgotten ancestor), nothing is written, no `metrics` row is written, and the run changes nothing about the session; the first `summary_log` row of the call gets this outcome. The next scheduler check runs the session again with a previous checkpoint chosen anew (no backoff), so forgotten text is not merged in. The call counts toward the daily cap.
 - A session whose `retry_ms` is in the future is not due; a `retry_ms` more than 60 minutes ahead of the current time counts as due (a clock that jumped).
 - So an open, idle session is summarized once, and again only after a Stop adds content.
 - A run reads complete lines only (up to the last LF), at most 8 MB from `summary_offset`. A file shorter than `summary_offset` (rewritten) restarts the offset at 0. When the 8 MB window was cut (more content follows), the run sends what it has, or with an empty session part moves the offset to the window's last LF without a call, and the session stays pending. A window with no LF skips to the next LF and counts that line as left out; if the file has no later LF yet, the run moves nothing, clears pending and waits for the next Stop.
@@ -66,7 +68,7 @@ The write, the offset and the state change of a run happen in one transaction. "
 
 | Part | Content | Limit |
 | --- | --- | --- |
-| Previous checkpoint | The checkpoint [injection.md](injection.md) would inject for `stop_worktree` and `stop_branch` (same branch first), in its checkpoint fields ([injection.md](injection.md)) | The checkpoint limit ([injection.md](injection.md)) |
+| Previous checkpoint | The session's own latest live checkpoint of `stop_worktree`, else the handoff the session received whole, else "(none)" ([Previous checkpoint](#previous-checkpoint)), in its checkpoint fields ([injection.md](injection.md)) | The checkpoint limit ([injection.md](injection.md)) |
 | User prompts | Text the user typed | 2,000 characters each |
 | Assistant text | The model's visible replies | 2,000 characters each |
 | Tool calls | One line: the tool name and its main argument (the path for file tools, the command for shell tools, otherwise the compact JSON input) | 200 characters each |
@@ -74,7 +76,7 @@ The write, the offset and the state change of a run happen in one transaction. "
 | Modified files | Paths from file-writing tool calls and patch headers, without duplicates | 50 paths |
 | Git facts | What git says of the worktree at run time ([Git facts](#git-facts)), after the session part | 50 uncommitted paths, 20 commits, 60 commit paths |
 
-- Everything but the previous checkpoint and the git facts is the session part. Left out of it: thinking and reasoning, images, system and developer messages, hook output and attachments (MemBaton's own injection included), the hosts' environment and instruction-file preambles, successful tool output, and subagent side chains.
+- Everything but the previous checkpoint and the git facts is the session part. Left out of it: thinking and reasoning, images, system and developer messages, hook output and attachments (MemBaton's own injection included), the hosts' environment and instruction-file preambles, successful tool output, subagent side chains, and the harness records and embedded data blocks of [Harness records](#harness-records).
 - An item over its limit keeps its first 60% and last 30% with a `[… n characters left out …]` marker; the marker is not counted in the limit. A session part over 24,000 characters keeps its first 30% and last 60% with the same marker, so the latest work stays whole.
 - Every string goes through the sanitization of [injection.md](injection.md) and the redaction of [network-auth.md](network-auth.md) (with the daemon token) before it is assembled.
 - Claude and Codex transcripts are JSON lines with host-specific record types; unknown records are skipped. A run that finds no known record in more than 64 KB of new content logs `format_unknown`.
@@ -88,11 +90,41 @@ The write, the offset and the state change of a run happen in one transaction. "
   7. Answer `skip: true` when nothing of this kind exists.
 - The instruction alone did not reduce restatement: in the closing measurement of the handoff-buffer change the share of restated lines in new checkpoints was 73%, against 72% before the change (goal: at most 30%; [U68](decisions.md)).
 
+### Previous checkpoint
+
+Chosen once per run, when the input is assembled, by the first rule that finds an eligible row ([storage.md](storage.md), Lifetime rules item 4):
+
+| Rule | Previous checkpoint | `metrics` point |
+| --- | --- | --- |
+| 1 | The session's own: the live checkpoint ([storage.md](storage.md), Lifetime rules item 1) with the greatest `seq` whose `host` and `session_id` are the run's and whose `worktree_id` is `stop_worktree`, an agent's `work_checkpoint` or a summary, on any branch. If it is not eligible, rule 1 finds nothing | `prev:own` |
+| 2 | The handoff the session received whole: its `delivery` rows newest first (`served_ms`, then rowid; [delivery.md](delivery.md)); the first in state `delivered` whose `memory_id` is set and names an eligible checkpoint of `stop_worktree`, `active` or `superseded`, expired or not: what the session was shown, even if its author has since summarized again | `prev:received` |
+| 3 | None, rendered "(none)" | `prev:none` |
+
+- A checkpoint of another session that this session was not served whole is never read, however new. Injection's choice by branch ([injection.md](injection.md), Session start) is not used here.
+- The summarizer's write passes the previous checkpoint's id as its only direct `source_ids` (rules 1 and 2; none for rule 3); the write path copies the closure, and a written checkpoint supersedes the session's earlier ones under rule 1 only ([storage.md](storage.md), Lifetime rules item 4).
+- Rule 1 anchors the commit window of the git facts ([Git facts](#git-facts)); a received handoff predates the session, so rules 2 and 3 do not.
+- With `metrics.enabled` on, each run that assembles an input (a non-empty session part; an empty one ends the run first, [What a run changes](#what-a-run-changes)) writes one `metrics` row with its point and 0 items, in the transaction of the outcome that moves the session's offset, with the time and latency of the shadow row of [Rule skip](#rule-skip).
+
+### Harness records
+
+Claude writes some of the host's own records as user text. Besides the prefixes of the first row, a text is a host record only when, after trimming white space, it is a complete envelope: the opening tag first, its closing tag last, and the inner fields below present. Anything else, a bare or truncated tag included, is typed text and stays "User:".
+
+| Text, trimmed | Result |
+| --- | --- |
+| Starts with `<command-name>`, `<local-command-stdout>`, `<system-reminder>` or the interrupt marker | Left out |
+| `<local-command-stderr>` or `<local-command-caveat>`, one element | Left out |
+| `<task-notification>` as the text's own first and last tag, holding a `<status>` and a `<summary>` element | One tool line `Tool: task <status>: <summary>`, within the tool-line limit. Its `<result>`, `<note>` and `<usage>` spans are removed first, each closed by its matching tag (a nested element of the same name cannot end it early; an unclosed span makes the text typed), and no other `<task-notification>` tag may remain, so a notification quoted in a result neither hides nor fakes the outer close |
+| `<bash-input>`, one element | One tool line `Tool: shell: <command>`, within the tool-line limit, as Codex's shell line |
+| `<bash-stdout>` (closed by its matching tag), alone or followed only by one `<bash-stderr>` element | Left out: successful output is not input |
+| Every other text, `<pasted_content>` included | Kept as "User:" |
+
+- Embedded data block, a separate step on every User and Assistant text of both hosts and on the tool lines above: a block is removed only when it opens with `<membaton-data nonce=N>`, N being 16 lowercase hexadecimal digits (as the nonce of [injection.md](injection.md) is written), and the first later `</membaton-data nonce=N>` with the same N closes it. The span from the opening tag to the closing tag is removed; the typed text around it stays. A literal tag in a discussion, a tag with another nonce shape, a mismatched or missing closing tag and a truncated block are text and stay. Rules quoted in a conversation are not banned ([U69](decisions.md)); a pasted block that is well formed is memory returning, not a quote.
+
 ### Git facts
 
 - One input part headed `Git facts:`, read by the daemon at run time outside the database connection, each git call under the 2-second limit of [scope-session.md](scope-session.md) (item 6) and run with `-c core.quotePath=false`. Its strings go through the same sanitization and redaction as the rest of the input. A failed call leaves its line out and the run goes on.
 - `Uncommitted:` the paths of `git status --porcelain=v1 --untracked-files=all` (staged, unstaged and untracked; no content), at most 50; `Uncommitted: none` when there are none.
-- `Commits in this window:` the subject and changed paths of `git log --name-only`, at most 20 commits and 60 paths in all; `none` when there are none. The session row stores no start HEAD, so the window starts after the `head_sha` of the previous checkpoint (the one the run already loads) when that sha is an ancestor of HEAD, and otherwise at the session's `started_ms`.
+- `Commits in this window:` the subject and changed paths of `git log --name-only`, at most 20 commits and 60 paths in all; `none` when there are none. The session row stores no start HEAD, so the window starts after the `head_sha` of the session's own previous checkpoint (rule 1; a received handoff predates the session) when that sha is an ancestor of HEAD, and otherwise at the session's `started_ms`.
 - `Pushed:` `yes` when the run's `stop_head` is on a remote-tracking branch (`git rev-list --count <stop_head> --not --remotes` prints 0), `no, <n> commits are on no remote` otherwise, and `unknown` after a failed call or with a NULL `stop_head`. This line is always printed.
 - Commit subjects are other people's text; the instruction's first rule covers them.
 
@@ -101,8 +133,9 @@ The write, the offset and the state change of a run happen in one transaction. "
 
 - The answer is this JSON object, every field present (the backends pass it as a JSON Schema without additional properties): `{"skip": bool, "goal": string, "changed": [string], "why": string, "verified": [string], "open": [string], "next": [string]}`.
 - Path check: before fitting, each path-like token in the fields is checked. It applies to summarizer output only (never to an agent's `work_checkpoint`) and is left out when the worktree path is unknown or any git call of the facts failed. A token first loses surrounding quotes, backticks, brackets and trailing punctuation and a `:<line>[:<col>]` suffix, and `\` reads as `/`, in the compared texts too. It is path-like when it holds a `/`, has no `://` and its last segment ends in a dot and 1 to 8 letters or digits with at least one letter; a token without a `/` or whose last segment has no extension (`README.md`, `Node.js`, `e.g.`, `origin/main`, a directory) is never checked, so prose words are not lost and a made-up bare file name stays. It is kept when the path exists in the worktree (only a relative path without `..` segments is tested), is in the commit path list, or occurs in the session part before its total cut (items and modified files), the previous checkpoint or the git facts (a relative path occurs in an absolute one). Otherwise the token is removed and its item stays, unless nothing is left of the item, which is then dropped.
-- With `skip` false, the daemon fits the fields to the checkpoint limits of [injection.md](injection.md): items beyond a field's count are dropped, then a field still over its limit is cut to it ending in "…" (the per-field limits add up to the total). This applies only to summarizer output; MCP writes are still rejected, never cut.
-- The checkpoint is written through the same path as `work_checkpoint` ([storage.md](storage.md), [injection.md](injection.md) and [network-auth.md](network-auth.md)): `trust='agent'`, the session's host and `session_id`, the worktree `stop_worktree` and its project, `branch` and `head_sha` from `stop_branch` and `stop_head` (the values at the Stop, not at the run), no `source_ids`, and `event_id` `sum-<first 24 hex characters of SHA-256(host|session_id|input)>`.
+- With `skip` false, the daemon fits the fields to the checkpoint limits of [injection.md](injection.md): items beyond a field's count are dropped, then the item that crosses a list field's limit is cut to it ending in "…" and the rest of the list dropped, and a text field (`goal`, `why`) still over its limit is cut to it ending in "…" (the per-field limits add up to the total). A list item is cut only when at least 2 characters of room remain (one character and "…"); with 1 left it is dropped, so no item is only "…". This applies only to summarizer output; MCP writes are still rejected, never cut.
+- With `metrics.enabled` on, the transaction that writes a checkpoint (not a replay) adds a `metrics` row `fit:dropped` (items: dropped whole, by count or by the field limit; chars: their characters) and `fit:cut` (items: fields and items cut and ended in "…", text fields included; chars: characters removed), each only when its items are above 0 ([storage.md](storage.md)).
+- The checkpoint is written through the same path as `work_checkpoint` ([storage.md](storage.md), [injection.md](injection.md) and [network-auth.md](network-auth.md)): `trust='agent'`, the session's host and `session_id`, the worktree `stop_worktree` and its project, `branch` and `head_sha` from `stop_branch` and `stop_head` (the values at the Stop, not at the run), `source_ids` as [Previous checkpoint](#previous-checkpoint) gives, and `event_id` `sum-<first 24 hex characters of SHA-256(host|session_id|input)>`.
 
 
 ## Rule skip
@@ -119,7 +152,7 @@ A rule can skip a run without a model call. It is off: the build constant `SKIP_
   7. This session has no live checkpoint of this worktree (an agent's or an earlier summary), so the model closes its next steps.
   8. The commit list of the facts is not empty, so a window with no commit is never skipped.
 - Conditions 1, 2 and 6 read the parsed session items before the input's total cut.
-- Shadow record: with `metrics.enabled` on, the run writes one `metrics` row ([storage.md](storage.md)), point `skip_rule:yes` or `skip_rule:no:<n>` (n the failed condition), 0 items, with its latency (from reading the previous checkpoint to the verdict), in the transaction of the outcome that moves the session's `summary_offset`. A run that fails and is retried writes none, so a retry never counts twice. A row joins its run by host and session: the session's first `summary_log` row at or after the row's `at_ms`.
+- Shadow record: with `metrics.enabled` on, a run that assembles an input writes one `metrics` row ([storage.md](storage.md)), point `skip_rule:yes` or `skip_rule:no:<n>` (n the failed condition), 0 items, with its latency (from reading the previous checkpoint to the verdict), in the transaction of the outcome that moves the session's `summary_offset`, together with the run's previous-checkpoint row ([Previous checkpoint](#previous-checkpoint)). A run that fails and is retried writes none, so a retry never counts twice. A row joins its run by host and session: the session's first `summary_log` row at or after the row's `at_ms`.
 - With the constant on, a `skip` verdict has the effects of the model's `skip` (What a run changes): one `summary_log` row with outcome `skipped_clean`, the backend the run would have called first and no latency, so it counts toward neither the daily cap nor a vendor episode; no checkpoint is written and no model is called.
 
 ## Limits, setup errors and notices

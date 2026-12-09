@@ -75,4 +75,4 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 
 ### Common
 
-- At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block. Every data block served also gets a row in the delivery ledger ([delivery.md](delivery.md)): its nonce and seq bounds, no text. A block sent again writes no `metrics` row.
+- At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block. Every data block served also gets a row in the delivery ledger ([delivery.md](delivery.md)): its nonce, seq bounds and, when the block carried a checkpoint whole, that checkpoint's id (`memory_id`), no text. A block sent again writes no `metrics` row.
