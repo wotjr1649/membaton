@@ -1,0 +1,110 @@
+# 0012 Lineage: Spec
+
+- Status: drafting; not audited. Section 9 lists the defaults taken without a user decision; the decisions it builds on are U78 to U80.
+- Relies on: [summarizer-runs.md](../../specs/summarizer-runs.md), [storage.md](../../specs/storage.md), [delivery.md](../../specs/delivery.md), [mcp-tools.md](../../specs/mcp-tools.md), [cli.md](../../specs/cli.md), [distribution.md](../../specs/distribution.md) (doctor), [daemon.md](../../specs/daemon.md) (backup), [decisions.md](../../specs/decisions.md) (U15, U63 to U80).
+
+## 1. What 0012 builds
+
+Scope: [intent.md](intent.md); procedure: [plan.md](plan.md). By U80 this change comes first, so source growth is bounded before 0013 (freshness: deterministic state, incremental runs, catch-up, compaction hooks, U73's start-block mark) makes runs more frequent; 0014 holds read-time validation, per-item provenance and the restatement filter.
+
+One schema change (schema 5, section 3), one CLI command, one MCP parameter, no new setting, no new crate. Hook and relay messages are unchanged, so `api` stays. Version 0.6.0, released only when the user says so.
+
+## 2. The inputs a run inherits
+
+Replaces "Previous checkpoint" of summarizer-runs.md (Input) and amends 0011's rules 1 and 2. Chosen once per run, when the input is assembled. Eligible is storage.md's eligible source (section 3 below gives its new query); a row with `retired_ms` set (section 4) is never chosen.
+
+| Part | Rows | When |
+| --- | --- | --- |
+| S, own summary | The session's live checkpoint of `stop_worktree` (same `host`, `session_id`) with the greatest `seq` whose `event_id` begins `sum-`; if it is not eligible there is no S | Always tried |
+| A, own agent checkpoints | The session's live checkpoints of `stop_worktree` whose `event_id` is NULL or does not begin `sum-` (`work_checkpoint` rows), eligible ones only, the 3 with the greatest `seq`, whatever their `seq` against S | Always tried |
+| R, received handoff (U80) | The session's `delivery` rows in state `delivered` with `memory_id` set, newest first by `rowid` (not `served_ms`, RC6); the first whose `memory_id` names an eligible checkpoint of `stop_worktree`, `active` or `superseded` | Used as the previous checkpoint when S and A are empty (rule 2); with S or A, added only when it is another session's and is none of S, A or their ancestors (section 3); otherwise left out |
+
+- Rule 3 (nothing found) is unchanged: "(none)". `delivery` is a rowid table that is never vacuumed in place, so `rowid` follows insertion; a clock step cannot reorder it.
+- Input layout: `Previous checkpoint:` with S (rule 1), R (rule 2) or "(none)" (also when only A exists); then each A, oldest first, under `Agent checkpoint (this session, not yet merged):`; then R, when added to an own part, under `Handoff received from another session:`; then the session part and git facts as today. Each checkpoint is rendered whole, as today. At most 5 checkpoints, about 6,000 characters; they are not counted in the session part's limit.
+- Instruction rule 4 becomes, in the one instruction text: "Merge with the previous checkpoint and every agent checkpoint: keep each item of them that still applies; drop one only when the transcript or the git facts show it done, wrong or committed. From a handoff received from another session keep only what this session's transcript takes up."
+- **Sources.** The write's direct `source_ids` are the ids of S, each A and R, whichever are in the input (none for rule 3). In the write transaction each is read again; if any is missing or no longer eligible the outcome is `source_gone` (section 6). A retire during the run does not make a source ineligible.
+- **Supersession** (replaces the bound of storage.md item 4): a written summarizer checkpoint (not a replay) with S or A supersedes exactly S, each A, and every other `active` own checkpoint of the worktree whose `event_id` begins `sum-` and whose `seq` is at most S's. Own agent rows beyond the 3 taken, rows written after the input was assembled and R stay live; the next run takes them. With rule 2 or 3 nothing is superseded.
+- **Git anchor**: the commit window starts after the `head_sha` of the own input (S or A) with the greatest `seq`; for rules 2 and 3 at `started_ms`, as today.
+- **Metrics** (with `metrics.enabled`, written with the run's other rows): the point stays `prev:own` (S or A present), `prev:received` or `prev:none`; plus `prev:agent` with items = the number of A rows, when above 0, and `prev:received_new` with items 1 when R was added to an own part.
+- **Reach (U80, accepted).** R becomes a source of this session's next summary, so forgetting R later also hides that summary and its descendants, across sessions and hosts.
+- The case of RC3: summary S1 holds a correction, then the agent writes A1 without sources. The next run reads S1 and A1, records both as sources and supersedes both; the correction stays in the input until the model drops it as done or wrong. The case of RC5: session X has S1 and is then served B1 whole from session Y; X's next run reads S1 and B1, and the run after it does not add B1 again (B1 is then an ancestor).
+
+## 3. Direct provenance (schema 5)
+
+Replaces the closure copy of storage.md items 4 to 7 (U79). Reach of forget, restore and purge is unchanged.
+
+- **Write.** `memory_source` gets one row per direct source (title and topic copied, as today); the sources' own rows are no longer copied. MCP `work_checkpoint` keeps its rule (live sources, at most 50).
+- **Indexes.** `CREATE INDEX memory_source_by_source ON memory_source(source_id)` and `CREATE INDEX memory_source_by_topic ON memory_source(source_topic) WHERE source_topic IS NOT NULL`.
+- **Ancestors** of a row x: `WITH RECURSIVE up(id) AS (SELECT source_id FROM memory_source WHERE memory_id = :x UNION SELECT s.source_id FROM memory_source s JOIN up ON s.memory_id = up.id)`. A missing id ends its path (its own rows were deleted with it). **Eligible source**: `active` or `superseded`, and no ancestor exists in state `forgotten` with a `forget_root_id`.
+- **Descendants** of a forget or purge target (its chain ids T and, for a decision, its topic t): `WITH RECURSIVE down(id) AS (SELECT memory_id FROM memory_source WHERE source_id IN (T) OR (:t IS NOT NULL AND source_topic = :t) UNION SELECT s.memory_id FROM memory_source s JOIN down ON s.source_id = down.id)`, limited to the project's checkpoints. Forget marks those in state `active` or `superseded` as today; purge deletes all of them and the `memory_source` rows naming any deleted row by `source_id` or the topic, as today. Restore is unchanged.
+- **Prune relink.** In prune's transaction, before its `DELETE`, each memory row the prune will delete is taken in ascending `seq`: for every child c (a row with `source_id` = m) and every parent p of m (m's own rows) whose source exists and is not deleted by this prune, insert `(c, p.source_id, p.source_topic, p.source_title)` with `ON CONFLICT(memory_id, source_id) DO NOTHING`. A parent this prune also deletes is skipped: being older, its parents already reached m. The child's row naming m stays, so a pruned source's title still shows; m's own rows go with m (`ON DELETE CASCADE`). Purge needs no relink, since it deletes every descendant.
+- **Bound.** A checkpoint holds its direct sources (pruned ones included) and the existing rows that were its ancestors only through pruned rows. Every row is pruned after its retention and grace, so that set is bounded by the rows the database still holds, not by the lineage's history; the 0011 closure held every ancestor forever.
+- **Titles** (`membaton show`, `memory_get`): the helper is unchanged but now reads direct, relinked and pruned direct sources, not the closure.
+- **Migration** (schema 4 to 5), after the one `VACUUM INTO` backup of [daemon.md](../../specs/daemon.md) (`.v4-<ms>.bak`), in the write transaction that checks the version again: (1) `CREATE TEMP TABLE redundant AS SELECT x.memory_id, x.source_id FROM memory_source x WHERE EXISTS (SELECT 1 FROM memory_source xt JOIN memory_source ts ON ts.memory_id = xt.source_id WHERE xt.memory_id = x.memory_id AND xt.source_id <> x.source_id AND ts.source_id = x.source_id)`, computed on the stored closure before any delete; (2) delete those rows from `memory_source`; (3) the two indexes; (4) `ALTER TABLE memory ADD COLUMN retired_ms INTEGER`; (5) `schema_version` 5. Schemas 1 to 3 run their earlier steps first; a fresh database runs the step after its DDL, as schema 4 does. A row keeps a source that no other of its existing sources holds; an existing ancestor E stays reachable through the row's existing source of greatest `seq` that held E, by induction on `seq`. An older executable refuses a schema 5 database.
+
+## 4. Retire
+
+Decided by U78 and U79. Retire marks an outdated checkpoint `superseded` without a cascade.
+
+- `memory.retired_ms INTEGER`: NULL, or the `:now` of the retire. A retired row is a superseded row for recall, injection, deltas, eligibility (it stays an eligible source of its descendants), prune and forget.
+- **CLI** `membaton retire <id>` (admin route `retire`, `trust='user'`): the target must be a checkpoint of the project in state `active`, expired or not. One transaction: `state='superseded'`, `state_changed_ms` and `retired_ms` = `:now`; no tombstone, no `memory_source` change, no other row touched. Prints "retired <id>; no other checkpoint changed; undo with `membaton restore <id>` until <UTC>" (the `list` rule: `min(state_changed_ms, expires_ms) + retention.grace`). Refusals, exit 1: not found; a decision ("retire takes a checkpoint; give a decision a new revision or forget it"); any other state ("<id> is not active").
+- **MCP** `memory_forget` gains `retire?: bool`. With `retire: true` it needs `id` (with `topic_key`: "retire takes a checkpoint id"), and the target must be a live checkpoint (the agent path sees live rows only); the effect is the CLI's; the result is `{"retired": <id>}`. Without it the tool behaves as today.
+- **Description** of `memory_forget` becomes: "Forget a wrong or secret item: a checkpoint by id, or a decision by id or topic_key (whole chain); checkpoints built on it are forgotten too. For an outdated checkpoint, retire: true retires only it. CLI decisions cannot be forgotten here." (about 3 estimated tokens more than today's) The parameter's document: "true: retire this outdated checkpoint alone (no cascade)". The total of mcp-tools.md stays at most 500 estimated tokens (495 at 0011 H7, so about 498); `tests/fixed_cost.rs` measures it, and if it passes 500 this description is shortened, never the limit raised.
+- **Restore** `membaton restore <id>`: the forget-root rule first, as today; when no forgotten row has that root, a checkpoint of the project in state `superseded` with `retired_ms` set, before `min(state_changed_ms, expires_ms) + retention.grace`, returns to `active` (`retired_ms` NULL, `state_changed_ms` `:now`) and prints "restored <id>"; past that, "the grace period is over"; otherwise not found. A retired row later forgotten returns by its forget root to `superseded`, still retired.
+- `list --all` adds "retired, restorable until <UTC>" (or "not restorable") to a retired row.
+
+## 5. Two-step forget
+
+Decided by U80, on the CLI and MCP alike; replaces nothing of forget's effect (storage.md item 5), only when it runs.
+
+- **Affected set**: the rows a forget would newly mark, that is its chain rows not yet forgotten and the descendants (section 3) in state `active` or `superseded`. **Others**: the affected rows outside the chain.
+- With no other row, forget runs at once, as today; a token given then is ignored.
+- Otherwise a call without a token, or with one that does not match, changes nothing and returns the plan: n (the number of others), their ids ascending (at most 20, then the number of the rest) and the token.
+- **Token**: the first 16 lowercase hexadecimal characters of SHA-256 over the UTF-8 text `forget|<project_id>|<target>|<id>:<state>,…`, where `<target>` is `id:<n>` or `topic:<normalized topic>` and the list is the whole affected set, chain included, ascending by id, each with its current state. It holds no secret and is not stored: the forget transaction recomputes it and marks rows only when it equals the given one, so a row added to, gone from or changed in state within the set yields a new plan instead.
+- **CLI** `forget <id>|--topic <topic> [--confirm <token>]`. A plan prints, exit 1 (nothing changed): "This forget would also hide <n> other checkpoint(s): <ids>" (then " +<N> more"), "For an outdated checkpoint use `membaton retire <id>`; it hides nothing else." and "To forget them all, run the same command with --confirm <token>". A token that no longer matches first prints "The checkpoints changed since the plan; nothing was forgotten.". A forget that runs prints today's output, exit 0. `--confirm` with `--purge` is refused ("--confirm does not apply to --purge", exit 1); purge keeps its own plan and question.
+- **MCP** `memory_forget` gains `confirm?: string` (parameter document, not counted in the budget: "the token of an earlier plan; the forget runs only while the checkpoints it hides are unchanged"). A plan is a result, not a tool error: `{"forgotten": [], "would_hide": n, "ids": [...], "more": N, "confirm": "<token>", "changed": <bool>, "next": "Call again with confirm to forget them all; for an outdated checkpoint use retire: true."}`, `changed` true when a given token did not match. With `retire: true`, `confirm` is ignored. The description of section 4 is unchanged; the result carries the steps.
+
+## 6. `source_gone` backoff and doctor
+
+- A `source_gone` outcome also sets `retry_ms` = the time + 5, 15 or 60 minutes for the 1st, 2nd and 3rd or later consecutive `source_gone` of the session: its `summary_log` rows with that outcome since its last row with outcome `written`, `skip`, `skipped_clean` or `rejected`, this one included. Offset, pending, `handoff` and `fails` stay; it never clears pending.
+- `membaton doctor` adds "[warn] summarizer: <n> runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)" only when n is above 0, from the `summary_log` rows it already reads.
+
+## 7. Measurement after release
+
+Ids and counts only, read-only queries, kept private; reported once 20 summarizer checkpoints or 2 weeks exist after the release.
+
+| Measure | How | Aim |
+| --- | --- | --- |
+| Provenance size | `memory_source` rows: total and per checkpoint (max, median), in the `.v4-*.bak` backup and the live database after migration, then at each report | total below the backup's; reported |
+| Inheritance | Counts of `prev:own`, `prev:received`, `prev:none`, `prev:agent`, `prev:received_new`; summarizer checkpoints with more than one direct source | reported |
+| Retire and forget | Rows with `retired_ms` set; forgets by root with their cascade size (no memory text is read); `source_gone` rows | reported |
+
+## 8. Load test of a long lineage
+
+An `#[ignore]`d test in `tests/concurrency.rs`, synthetic, with the test clock:
+
+- Lineage: 2,000 checkpoints across two sessions and both hosts, each with the previous as direct source (as summaries), every 10th also with row k/10 of a second lineage of 200 (a merge) and every 50th with a decision as source.
+- Before any prune: forget of the first row marks every descendant; restore returns them; an overlapping root (forget row 500, then row 1, restore row 500's root) leaves row 500's descendants `active` but not eligible; purge of row 1 deletes every descendant and every `memory_source` row naming a deleted row; forget of the decision's topic reaches its descendants.
+- A fresh database with the same shape but no decisions, where main rows 2 to 1,900 and merged-lineage rows 1 to 190 are superseded and pruned past grace (row 1 stays active): every surviving checkpoint has the same set of existing ancestors before and after the prune; row 1,901 holds exactly the rows naming 1,900 and 1; no surviving checkpoint holds more than 3 `memory_source` rows; forget of row 1 reaches rows 1,901 to 2,000.
+- Each forget, restore and purge finishes within 2,000 ms and the eligibility check of the newest row within 100 ms in a debug build; the times are printed and recorded in private evidence.
+
+## 9. Defaults taken without a user decision
+
+Decided and not listed here: the split and order (U80), the merge of an agent checkpoint and the previous summary (U79), a received handoff merged and recorded as a source with the wider forget reach (U80), direct provenance with relinking (U79), retire without a cascade through the CLI and `memory_forget` (U78, U79), the two-step forget (U80).
+
+| Item | Default |
+| --- | --- |
+| Agent rows (2) | The 3 newest live own agent rows per run; more stay live and enter the next run; none is superseded unread |
+| Which received handoff (2) | Only the newest delivered whole row by `rowid`, added to an own part when it is not yet an ancestor of S or A; so a handoff served before the previous run and never merged (rows before 0.6.0) is merged once. The instruction keeps only what the session takes up |
+| Retired rows (2, 4) | Never chosen as inputs; a retire during a run is not `source_gone` |
+| Supersession (2) | Exactly the inputs read plus older own summaries; never R |
+| Relink (3) | Existing parents only, oldest pruned row first; a child keeps its row naming the pruned source, for the title |
+| Retire scope (4) | Checkpoints only; `active` rows (expired allowed) on the CLI, live rows over MCP; undone by `restore <id>` within grace; `list --all` marks it |
+| Token and plan (5) | 16 hexadecimal characters of SHA-256, recomputed, not stored; a plan exits 1 on the CLI; at most 20 ids listed |
+| `source_gone` (6) | 5, 15, 60 minutes by consecutive count; pending kept |
+| Load bounds (8) | At most 3 rows per surviving checkpoint after the prune of section 8; 2,000 ms per operation, 100 ms per eligibility check, debug build |
+| Version (1) | 0.6.0 |
+
+## 10. Contracts changed at closing
+
+summarizer-runs.md (Input: inherited parts, instruction rule 4; Previous checkpoint; What a run changes: `source_gone` backoff), storage.md (`memory_source` comment and indexes, `memory.retired_ms`, schema 5; items 4 to 7: direct sources, recursive reach, eligibility, supersession, prune relink, titles; retire and restore; metrics points `prev:agent`, `prev:received_new`), mcp-tools.md (`memory_forget` row, `retire` and `confirm`, description), cli.md (`retire`, `restore <id>`, `forget --confirm`, `list`), distribution.md (doctor line), decisions.md (the defaults of section 9 the user confirms).
