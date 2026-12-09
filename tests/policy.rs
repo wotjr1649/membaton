@@ -853,3 +853,52 @@ fn source_titles_are_distinct_the_newest_ten_oldest_first_with_a_count_of_the_re
     let dup = agent_cp(c, "dups", &[d1, o, d2], &st(), T0);
     assert_eq!(titles(c, dup), (vec!["other".to_string(), "dup".to_string()], 0));
 }
+
+#[test]
+fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
+    // the limit-1 worktree: the agent's own previous row A is superseded (and stays eligible), not evicted
+    let s = Settings { checkpoints_per_worktree: 1, ..st() };
+    let write = |c: &mut Connection, eid: &str, sources: &[i64], bound: Option<i64>, w: i64| {
+        let g = gs("main", Some('a'));
+        let o = origin(Trust::Agent, "s1", &g);
+        let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, sources) };
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &s, w, bound).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    let mut d = db();
+    let c = &mut d.conn;
+    let a = agent_cp(c, "A", &[], &s, T0);
+    // a rejected write changes nothing
+    assert!(matches!(write(c, "sum-bad", &[999_999], Some(row(c, a).seq), T0 + 1), Outcome::Rejected(_)));
+    assert_eq!(state(c, a), "active");
+    let b = written(write(c, "sum-b", &[a], Some(row(c, a).seq), T0 + 2)).0;
+    let ra = row(c, a);
+    assert_eq!((ra.state.as_str(), ra.forget_root_id), ("superseded", None));
+    assert!(policy::eligible_source(c, "p", a).unwrap().is_some());
+    assert_eq!(sources(c, b), vec![(a, "A".to_string())]);
+    // a replay changes neither row
+    assert!(matches!(write(c, "sum-b", &[a], Some(i64::MAX), T0 + 3), Outcome::Written { replayed: true, id, .. } if id == b));
+    assert_eq!((state(c, a), state(c, b)), ("superseded".into(), "active".into()));
+
+    // a full worktree: another session's older row survives once the writer's own previous row retires
+    let s2 = Settings { checkpoints_per_worktree: 2, ..st() };
+    let mut d = db();
+    let c = &mut d.conn;
+    let other = written(policy::write_checkpoint(c, &origin(Trust::Agent, "s2", &gs("main", Some('a'))), &cp("other", &[]), &s2, T0).unwrap()).0;
+    let a = agent_cp(c, "A", &[], &s2, T0);
+    let g = gs("main", Some('a'));
+    let write2 = |c: &mut Connection, eid: &str, bound: Option<i64>| {
+        let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, &[]) };
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &origin(Trust::Agent, "s1", &g), &input, &s2, T0 + 1, bound).unwrap();
+        tx.commit().unwrap();
+        written(out).0
+    };
+    let b = write2(c, "sum-b", Some(row(c, a).seq));
+    assert_eq!([other, a, b].map(|i| state(c, i)), ["active", "superseded", "active"]);
+    // without a retired row the limit still evicts the oldest
+    write2(c, "sum-c", None);
+    assert_eq!(row(c, other).state, "forgotten");
+}

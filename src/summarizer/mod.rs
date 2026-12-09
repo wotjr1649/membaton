@@ -1114,6 +1114,9 @@ struct Fin {
     clear: Option<bool>,
     fails: Fails,
     rows: Vec<LogRow>,
+    /// The previous checkpoint the run's input was built on (the only direct source of a write): read again in `finish` before
+    /// the window is consumed, whatever the outcome.
+    prev: Option<i64>,
     /// A checkpoint to write; the first row becomes `written`, `rejected` or, when its previous checkpoint is gone, `source_gone`.
     write: Option<Write>,
     /// The run's `metrics` rows (the shadow rule's and the previous checkpoint's), written when `offset` moves.
@@ -1124,18 +1127,17 @@ struct Fin {
     limit: Option<Option<i64>>,
 }
 
-/// A checkpoint to write, its event id, its previous checkpoint (the only direct source) and the `seq` bound of its supersession.
+/// A checkpoint to write, its event id and the `seq` bound of its supersession.
 struct Write {
     answer: Answer,
     loss: Loss,
     event_id: String,
-    prev: Option<i64>,
     bound: Option<i64>,
 }
 
 impl Fin {
     fn new(offset: Option<u64>, clear: Option<bool>, fails: Fails, rows: Vec<LogRow>) -> Fin {
-        Fin { offset, clear, fails, rows, write: None, metrics: vec![], stop: None, limit: None }
+        Fin { offset, clear, fails, rows, prev: None, write: None, metrics: vec![], stop: None, limit: None }
     }
     /// Offset, pending and `fails` unchanged; the backend stops.
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
@@ -1199,7 +1201,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     };
     if rule_skip(core.summarizer.rule_on(), failed) {
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
-        return finish(core, s, &first, p, Fin { metrics, ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]) }, w);
+        return finish(core, s, &first, p, Fin { metrics, prev: prev.id, ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]) }, w);
     }
     // a failed git call skips the path check
     let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
@@ -1268,7 +1270,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
             Ok(a) => {
                 let (answer, loss) = fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a)));
-                Fin { write: Some(Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), prev: prev.id, bound: prev.bound }), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) }
+                Fin { write: Some(Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), bound: prev.bound }), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) }
             }
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
@@ -1299,6 +1301,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             }
         };
         fin.metrics = metrics.clone();
+        fin.prev = prev.id;
         // a setup error or a usage limit of this backend: the same run calls the next available one
         let mut next = fin.stop.is_some() || fin.limit.is_some();
         // the run's outcome stands, then that backend stops (unless the outcome already stopped it)
@@ -1340,15 +1343,16 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         .optional()?;
     let mut rows = f.rows;
     if let Some((seq_now, path_now, fails)) = cur {
-        // the previous checkpoint is read again: if it is gone or no longer eligible, nothing is written and the run changes
-        // nothing about the session, so the next check runs it again with a previous checkpoint chosen anew
-        let gone = match &f.write {
-            Some(Write { prev: Some(id), .. }) => policy::eligible_source(&tx, &p.project_id, *id)?.is_none(),
+        // the previous checkpoint is read again before the window is consumed (a write, a skip or a rejection): if it is gone
+        // or no longer eligible, nothing is written and the run changes nothing about the session, so the next check runs it
+        // again with a previous checkpoint chosen anew
+        let gone = match f.prev {
+            Some(id) if f.offset.is_some() => policy::eligible_source(&tx, &p.project_id, id)?.is_none(),
             _ => false,
         };
         if gone {
             rows[0].outcome = "source_gone";
-        } else if let Some(Write { answer: a, loss, event_id: eid, prev, bound }) = &f.write {
+        } else if let Some(Write { answer: a, loss, event_id: eid, bound }) = &f.write {
             let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
             let o = Origin {
                 project_id: &p.project_id,
@@ -1363,7 +1367,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 v.iter().map(String::as_str).collect()
             }
             let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-            let sources: Vec<i64> = prev.iter().copied().collect();
+            let sources: Vec<i64> = f.prev.into_iter().collect();
             let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &sources, event_id: Some(eid) };
             match policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, *bound)? {
                 Outcome::Written { replayed, .. } => {

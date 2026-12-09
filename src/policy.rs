@@ -647,6 +647,9 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
     };
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, false)?;
+    if let Outcome::Written { replayed: false, .. } = out {
+        evict(&tx, o, s, clock(&tx, w)?.now)?;
+    }
     tx.commit()?;
     Ok(out)
 }
@@ -654,7 +657,8 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
 /// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one), with the
 /// provenance check of its sources (`eligible_source`, 0011 spec 3) instead of the MCP's live check. `bound`: the `seq` of
 /// the session's own previous checkpoint (rule 1); every active checkpoint of the session and worktree with a `seq` at most
-/// that becomes `superseded` in the same transaction (0011 spec 4). None, and a replay, supersede nothing.
+/// that becomes `superseded` in the same transaction (0011 spec 4); the limit eviction runs after it, so a retired row is
+/// superseded, not evicted, and counts no more toward the limit. None, and a replay, supersede and evict nothing.
 pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, bound: Option<i64>) -> rusqlite::Result<Outcome> {
     let p = match prepare_checkpoint(o, c) {
         Ok(p) => p,
@@ -670,6 +674,9 @@ pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s:
                AND seq <= ?6 AND id <> ?5",
             params![o.project_id, o.worktree_id, o.host, o.session_id, id, bound, clock(tx, w)?.now],
         )?;
+    }
+    if let Outcome::Written { replayed: false, .. } = out {
+        evict(tx, o, s, clock(tx, w)?.now)?;
     }
     Ok(out)
 }
@@ -775,7 +782,6 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
             params![id, r.id],
         )?;
     }
-    evict(tx, o, s, n.now)?;
     Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
 }
 

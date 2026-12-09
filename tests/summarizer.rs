@@ -3091,3 +3091,45 @@ fn a_replay_writes_no_checkpoint_while_the_offset_and_the_prev_row_still_move() 
     assert!(lab.ses(Host::Codex, "A").pending.is_none());
     assert_eq!(prev_points(&lab), ["prev:none", "prev:none"]);
 }
+
+#[test]
+fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
+    // a forget or a purge during the call, then a valid skip answer or an input fault that the fixed sample clears
+    for (purge, step) in [(false, Step::Skip), (true, Step::Skip), (false, Step::InputFault), (true, Step::InputFault)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 3}));
+        let t = lab.t;
+        let project = project_of(&lab);
+        let own = sum_row(&lab, "codex", "A", "OwnText", &[], None);
+        lab.fake.push(step.clone());
+        let core = Arc::downgrade(&lab.core);
+        during_the_call(&lab, move || {
+            let core = core.upgrade().unwrap();
+            if purge {
+                policy::purge(&mut core.conn(), &project, Target::Id(own), &core.settings, policy::wall_ms()).unwrap().unwrap();
+            } else {
+                forget_in(&core, &project, own);
+            }
+        });
+        pend(&lab, "A", "work", t);
+        lab.sql(&format!("UPDATE session SET fails=2, retry_ms={}, handoff=1", t));
+        let before = lab.ses(Host::Codex, "A");
+        lab.core.summarizer.wake();
+        // one call only: the cap of the day ends the pass after the first run
+        lab.set(json!({"backends": ["anthropic"], "daily_calls": 1}));
+        lab.check(t + 6 * MIN);
+        let ses = lab.ses(Host::Codex, "A");
+        let tag = format!("purge {purge}, {step:?}");
+        assert_eq!(lab.outcomes()[0], "source_gone", "{tag}: {:?}", lab.outcomes());
+        assert_eq!((ses.offset, ses.pending, ses.fails, ses.retry, ses.handoff), (before.offset, before.pending, 2, Some(t), 1), "{tag}: the session is unchanged");
+        assert_eq!(prev_points(&lab), Vec::<String>::new(), "{tag}");
+        assert_eq!(lab.checkpoints().len(), usize::from(!purge), "{tag}: nothing written");
+        // the next run chooses anew and the window is still there
+        lab.set(json!({"backends": ["anthropic"], "daily_calls": 5}));
+        lab.fake.push(Step::Skip);
+        lab.check(t + 7 * MIN);
+        let input = lab.fake.inputs().pop().unwrap();
+        assert!(input.starts_with("Previous checkpoint:\n(none)\n") && input.contains("User: work"), "{tag}: {input}");
+        assert_eq!(prev_points(&lab), ["prev:none"], "{tag}");
+        assert_eq!(lab.ses(Host::Codex, "A").pending, None, "{tag}");
+    }
+}
