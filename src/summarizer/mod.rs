@@ -103,7 +103,8 @@ fn fit_text(s: &str, multiline: bool, max: usize, loss: &mut Loss) -> String {
     if n <= max {
         return s;
     }
-    loss.cut = (loss.cut.0 + 1, loss.cut.1 + (n - max) as i64);
+    // The ellipsis replaces one kept character, so max - 1 originals stay.
+    loss.cut = (loss.cut.0 + 1, loss.cut.1 + (n - (max - 1)) as i64);
     s.chars().take(max - 1).chain(['…']).collect()
 }
 
@@ -122,7 +123,7 @@ fn fit_list(v: &[String], items: usize, max: usize, loss: &mut Loss) -> Vec<Stri
         }
         let rest = if left >= 2 {
             out.push(s.chars().take(left - 1).chain(['…']).collect());
-            loss.cut = (loss.cut.0 + 1, loss.cut.1 + (n - left) as i64);
+            loss.cut = (loss.cut.0 + 1, loss.cut.1 + (n - (left - 1)) as i64);
             i + 1
         } else {
             i

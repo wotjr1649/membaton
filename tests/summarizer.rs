@@ -1197,6 +1197,7 @@ fn claude_harness_envelopes_are_tool_lines_or_left_out_and_anything_else_stays_t
     let blk = "<membaton-data nonce=0123456789abcdef>OLD-CONTEXT</membaton-data nonce=0123456789abcdef>";
     let tools = [
         ("<task-notification><task-id>x</task-id><result><status>failed</status><summary>RESULT-BODY</summary></result><status>completed</status><summary>build finished</summary></task-notification>".to_string(), "Tool: task completed: build finished"),
+        ("<task-notification><task-id>x</task-id><result><result>inner</result><status>failed</status><summary>RESULT-BODY</summary></result><status>completed</status><summary>build finished</summary></task-notification>".to_string(), "Tool: task completed: build finished"),
         ("<task-notification><summary>second</summary><note><status>n</status><summary>NOTE-BODY</summary></note><usage><status>u</status></usage><status>done</status></task-notification>".to_string(), "Tool: task done: second"),
         (format!("<task-notification><status>completed</status><summary>ran {blk} ok</summary></task-notification>"), "Tool: task completed: ran  ok"),
         (format!("<bash-input>echo {blk} done</bash-input>"), "Tool: shell: echo  done"),
@@ -1415,7 +1416,7 @@ fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
     assert_eq!(c.open, items(3, 10), "items beyond the count are dropped");
     assert_eq!(c.next, [items(2, 90), vec![format!("2{}…", "x".repeat(18))]].concat(), "the item crossing 200 is cut");
     // dropped: 4 changed items (400) and 1 open item (10); cut: goal (80), why (100), next (70)
-    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 5, 410), ("fit:cut".to_string(), 3, 250)]);
+    assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 5, 410), ("fit:cut".to_string(), 3, 253)]);
     // B's next prompt shows it in full, once
     let d = lab.hook(Host::Claude, "prompt", "B", None, t + 7 * MIN);
     assert!(d.output.contains("\n[codex · ") && d.output.contains(&format!("Goal: {}", c.goal)), "{}", d.output);
@@ -1462,7 +1463,7 @@ fn a_replay_writes_no_fit_row() {
     let tp = pend(&lab, "A", "work", t);
     lab.fake.push(Step::Answer(long.clone()));
     lab.check(t + 6 * MIN);
-    assert_eq!(fit_rows(&lab), [("fit:cut".to_string(), 1, 80)]);
+    assert_eq!(fit_rows(&lab), [("fit:cut".to_string(), 1, 81)]);
     lab.sql("UPDATE memory SET expires_ms=1");
     lab.sql("UPDATE session SET summary_offset=0");
     lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);

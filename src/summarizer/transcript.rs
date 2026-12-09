@@ -205,7 +205,21 @@ fn without_payload(s: &str) -> String {
     let (mut out, mut rest) = (String::new(), s);
     while let Some((i, tag)) = ["result", "note", "usage"].iter().filter_map(|t| rest.find(&format!("<{t}>")).map(|i| (i, *t))).min() {
         out.push_str(&rest[..i]);
-        rest = rest[i..].split_once(&format!("</{tag}>")).map_or("", |(_, r)| r);
+        // Skip to the matching close, so a nested payload element cannot end the span early.
+        let (open, close, mut depth, mut j) = (format!("<{tag}>"), format!("</{tag}>"), 0usize, i);
+        rest = loop {
+            match (rest[j..].find(&open), rest[j..].find(&close)) {
+                (Some(o), Some(c)) if o < c => (depth, j) = (depth + 1, j + o + open.len()),
+                (Some(o), None) => (depth, j) = (depth + 1, j + o + open.len()),
+                (_, Some(c)) => {
+                    (depth, j) = (depth - 1, j + c + close.len());
+                    if depth == 0 {
+                        break &rest[j..];
+                    }
+                }
+                (None, None) => break "",
+            }
+        };
     }
     out.push_str(rest);
     out
