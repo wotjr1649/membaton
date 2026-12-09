@@ -1,16 +1,16 @@
 # MemBaton installer (0003 spec section 3a), a release asset: irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex
-# Windows PowerShell or pwsh, in a normal (not elevated) console; the release build fills in the version and SHA-256 below.
+# Windows PowerShell or pwsh, elevated or not (membaton refuses another account itself); the release build fills in the version and SHA-256 below.
 # It installs or keeps membaton.exe in %LOCALAPPDATA%\membaton\bin and runs `membaton setup` in this console, or
 # `membaton update` when the setup record exists. It never sets MEMBATON_YES: setup's plan is the user's to accept. Through iex it takes no parameters and never calls exit (that would close the user's console):
 # $LASTEXITCODE is setup's or update's exit code, 1 on a failure before them.
 # Test-only, run as a file: -Source <file> replaces the download, -InstallDir replaces the install folder and its Known
-# Folder check, -Home replaces ~/.membaton for the setup record, -Elevated yes|no replaces the console's elevation.
+# Folder check, -Home replaces ~/.membaton for the setup record.
 & {
-  param([string]$Source, [string]$InstallDir, [Alias('Home')][string]$HomeDir, [string]$Elevated)
+  param([string]$Source, [string]$InstallDir, [Alias('Home')][string]$HomeDir)
   # this block's own scope: no preference or variable reaches the user's session
   $ErrorActionPreference = 'Stop'
   $asFile = [bool]$PSCommandPath  # empty for a block that came through iex
-  if (-not $asFile) { $Source = $InstallDir = $HomeDir = $Elevated = '' }
+  if (-not $asFile) { $Source = $InstallDir = $HomeDir = '' }
   $version = '__VERSION__'
   $sha256 = '__SHA256__'
   $repo = 'wotjr1649/membaton'
@@ -31,10 +31,6 @@
   $code = 1
   $tmp = $null
   try {
-    if ($Elevated) { $admin = $Elevated -eq 'yes' } else {
-      $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    }
-    if ($admin) { throw 'refused: run it from a PowerShell without administrator rights' }
     if ($InstallDir) { $dir = $InstallDir } else {
       $la = "$env:LOCALAPPDATA".TrimEnd('\')
       $kf = [Environment]::GetFolderPath('LocalApplicationData').TrimEnd('\')

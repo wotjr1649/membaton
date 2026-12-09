@@ -1,5 +1,5 @@
 //! `membaton summarizer detect` (0002 section 6) and the parts of `membaton summarizer test` that need no daemon
-//! (0002 section 5): no list, the list error, and the elevated run over a list. Fake `codex.exe` and `claude.exe`
+//! (0002 section 5): no list, the list error, and a run over a list. Fake `codex.exe` and `claude.exe`
 //! (the examples, which log every launch next to themselves) stand on `PATH` and in the settings; the user's login
 //! files deny `FILE_READ_DATA` to the test user, so any read fails. Claude logs in only with the token (U38), so the
 //! user's Claude folder plays no part. No test touches the real homes.
@@ -8,6 +8,7 @@
 mod common;
 
 use common::TempDir;
+use common::harness::Env;
 use membaton::daemon::Home;
 use membaton::summarizer::{claude, codex, detect, setup};
 use membaton::settings;
@@ -194,29 +195,31 @@ fn summarizer_test_without_a_valid_list_exits_1_and_contacts_no_daemon() {
 }
 
 #[test]
-fn elevated_summarizer_test_over_the_list_only_makes_the_links_and_exits_1_when_one_is_missing() {
+fn summarizer_test_over_the_list_makes_the_codex_link_calls_the_daemon_and_exits_1_when_one_fails() {
     let t = TempDir::new("elevlist");
-    let home = t.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), json!({"daemon": {"port": 1}, "summarizer": {"backends": ["codex", "openai"]}}).to_string()).unwrap();
     let bin = t.path().join("bin");
-    fakes(&bin);
+    let (codex_exe, _) = fakes(&bin);
     let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
     let user_codex = t.path().join("user-codex");
     unreadable(&user_codex.join("auth.json"));
-    let h = Home { dir: home.clone(), test: true };
+    let cache = json!({"etag": "e", "models": [{"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "apply_patch_tool_type": "freeform", "priority": 3}]});
+    std::fs::write(user_codex.join("models_cache.json"), cache.to_string()).unwrap();
+    let env = Env::start_env(json!({"summarizer": {"backends": ["codex", "openai"]}}), &[("PATH", path.as_os_str())]);
+    let home = Home { dir: env.dir.path().to_path_buf(), test: true };
     let exe = Path::new(env!("CARGO_BIN_EXE_membaton"));
-    let r = setup::cli_test(&h, exe, true, None, &user_codex, Some(&path));
-    let out = r.clone().unwrap_or_else(|e| e);
-    assert!(out.contains("[codex]") && out.contains("[openai]") && out.contains("from a normal terminal"), "{out}");
-    assert_eq!(r.is_ok(), !out.contains(codex::NO_PRIVILEGE), "exit 0 only when every link was made: {out}");
-    // claude: no link to make (U38), so nothing is made and the run succeeds
-    let r = setup::cli_test(&h, exe, true, Some("claude"), &user_codex, Some(&path));
-    let out = r.clone().unwrap();
-    assert!(out.contains("[claude]") && out.contains("from a normal terminal") && !out.contains("created no login link"), "{out}");
-    assert!(!claude::claude_home(&home).exists(), "no Claude link: {out}");
-    assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
-    let s = settings::load(&home, &|_| None).settings.summarizer;
-    assert_eq!((s.codex_path, s.claude_path), (None, None), "only the links");
-    assert!(!launched(&[&bin]), "no backend was called");
+    // codex works, openai has no key: the text holds both, the run fails
+    let out = setup::cli_test(&home, exe, None, &user_codex, Some(&path)).unwrap_err();
+    assert!(out.contains("[codex]") && out.contains("[openai]") && out.contains("tokens: ") && out.contains("summarizer test failed"), "{out}");
+    assert!(!out.contains("normal terminal") && !out.contains("elevated"), "no message about elevation: {out}");
+    if out.contains(codex::NO_PRIVILEGE) {
+        eprintln!("SKIP link creation: this process may not create symbolic links");
+    } else {
+        assert!(codex::is_link_to(&codex::codex_home(&home.dir).join("auth.json"), &user_codex.join("auth.json")), "{out}");
+    }
+    assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.codex_path.as_deref(), Some(&*codex_exe.to_string_lossy()), "the path found on PATH is recorded");
+    assert!(launched(&[&bin]), "the daemon called codex");
+    // claude: no link to make (U38); the daemon is called
+    let out = setup::cli_test(&home, exe, Some("claude"), &user_codex, Some(&path)).unwrap_or_else(|e| e);
+    assert!(out.contains("[claude]") && !out.contains("normal terminal"), "{out}");
+    assert!(!claude::claude_home(&home.dir).join(".credentials.json").exists(), "no Claude link: {out}");
 }

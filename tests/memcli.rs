@@ -116,6 +116,9 @@ fn a_404_names_the_daemon_without_memory_commands() {
         let mut buf = [0u8; 4096];
         let _ = s.read(&mut buf);
         s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").unwrap();
+        // closing with unread request bytes would reset the connection on Windows, which can beat the 404 to the client
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = std::io::copy(&mut s, &mut std::io::sink());
     });
     let e = memcli::admin(port, "tok", "0.2.1", "list", &json!({})).unwrap_err();
     server.join().unwrap();

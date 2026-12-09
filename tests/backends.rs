@@ -419,29 +419,6 @@ fn delete_cred_removes_a_file_a_file_link_or_a_directory_link_unfollowed_and_ref
 }
 
 #[test]
-fn elevated_summarizer_test_for_claude_makes_no_link_and_deletes_nothing() {
-    let d = TempDir::new("clelev");
-    let home = d.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["claude"]}, "daemon": {"port": 1}}).to_string()).unwrap();
-    let cred = claude::claude_home(&home).join(".credentials.json");
-    std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
-    std::fs::write(&cred, "a login").unwrap();
-    let bin = d.path().join("bin");
-    install_fake(&bin);
-    let path = std::env::join_paths([&bin, &PathBuf::from(system32())]).unwrap();
-    let h = Home { dir: home.clone(), test: true };
-    let r = setup::cli_test(&h, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &d.path().join("no-codex"), Some(&path));
-    let out = r.clone().unwrap_or_else(|e| e);
-    assert!(r.is_ok() && out.contains("[claude]") && out.contains("from a normal terminal"), "{out}");
-    assert_eq!(std::fs::read_to_string(&cred).unwrap(), "a login", "the CLI deletes nothing");
-    assert_eq!(std::fs::read_dir(cred.parent().unwrap()).unwrap().count(), 1, "and makes no link");
-    assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
-    assert_eq!(settings::load(&home, &|_| None).settings.summarizer.claude_path, None);
-    assert!(!bin.join("fake_claude.log").exists(), "claude was not run");
-}
-
-#[test]
 fn summarizer_test_for_claude_fills_claude_path_runs_one_sample_and_reports_a_deleted_login() {
     let t = TempDir::new("clcli");
     let bin = t.path().join("bin");
@@ -453,7 +430,7 @@ fn summarizer_test_for_claude_fills_claude_path_runs_one_sample_and_reports_a_de
     let cred = claude::claude_home(&home.dir).join(".credentials.json");
     std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
     std::fs::write(&cred, "a separate login").unwrap();
-    let test = || setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &t.path().join("no-codex"), Some(&path));
+    let test = || setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), None, &t.path().join("no-codex"), Some(&path));
     let out = test().unwrap();
     assert!(out.contains(&format!("summarizer.claude_path set to {}", exe.display())), "{out}");
     assert!(out.contains("tokens: 1766 in, 737 out") && out.contains(claude::LOGIN_DELETED), "{out}");
@@ -780,7 +757,7 @@ fn summarizer_test_runs_each_listed_backend_in_order_or_only_the_named_one_and_f
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
     let no_claude = t.path().join("no-claude");
     std::fs::create_dir_all(&no_claude).unwrap();
-    let test = |only: Option<&str>| setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, only, &t.path().join("no-codex"), Some(&path));
+    let test = |only: Option<&str>| setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), only, &t.path().join("no-codex"), Some(&path));
     let tested = |db: &rusqlite::Connection| -> Vec<(String, String)> {
         db.prepare("SELECT backend, outcome FROM summary_log ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
     };
@@ -800,7 +777,7 @@ fn summarizer_test_runs_each_listed_backend_in_order_or_only_the_named_one_and_f
     stub.reply(401, json!({"type": "error", "error": {"type": "authentication_error"}}));
     let out = test(None).unwrap_err();
     assert!(out.contains("tokens: 1766 in, 737 out") && out.contains(Api::Anthropic.refused()), "{out}");
-    assert!(setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, Some("ollama"), &no_claude, Some(&path)).is_err());
+    assert!(setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), Some("ollama"), &no_claude, Some(&path)).is_err());
     // the list error: no backend is tested without --backend; with it the test runs and leaves the error in place
     let n = stub.got().len();
     std::fs::write(home.dir.join("settings.json"), json!({"daemon": {"port": env.port}, "summarizer": {"backends": ["anthropic", "anthropic"]}}).to_string()).unwrap();

@@ -383,6 +383,7 @@ fn one_call_after_the_idle_time_written_with_the_stop_values() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("add the parser"), xa("done")]);
+    set_mtime(&tp, t); // idleness reads the real file time; a slow runner must not delay it past `t`
     lab.pending(Host::Codex, "A", &tp, t);
     let head = git(&lab.repo, &["rev-parse", "HEAD"]);
     lab.check(t + 4 * MIN);

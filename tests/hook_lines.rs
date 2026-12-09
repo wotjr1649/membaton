@@ -266,15 +266,8 @@ impl Lab {
         Lab { ps: ps.to_path_buf(), root, la, dir, source, home, _t: t }
     }
 
-    /// `-Elevated no`, so an elevated test run checks the windows too.
     fn cmd(&self) -> Command {
-        self.cmd_as("no")
-    }
-
-    fn cmd_as(&self, elevated: &str) -> Command {
-        let mut c = install_cmd(&self.ps, &self.root, &self.la, &self.source, Some(&self.dir), &self.home);
-        c.args(["-Elevated", elevated]);
-        c
+        install_cmd(&self.ps, &self.root, &self.la, &self.source, Some(&self.dir), &self.home)
     }
 
     fn run(&self) -> Option<String> {
@@ -398,7 +391,7 @@ fn install_ps1_hashes_with_pwsh_7s_module_path() {
 // ---- install.ps1 without the setup record (spec 3a) ----
 
 const OPENED: &str = "MemBaton setup opened in a new window; finish it there.";
-const IRM: &str = "MemBaton is not set up; run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.";
+const IRM: &str = "MemBaton is not set up; run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in PowerShell.";
 
 fn marker(l: &Lab, n: u32) -> PathBuf {
     l.dir.join(format!("setup-window-{n}"))
@@ -447,14 +440,17 @@ fn install_ps1_without_the_record_opens_at_most_3_windows_one_per_24_hours() {
 }
 
 #[test]
-fn install_ps1_opens_no_window_from_an_elevated_host() {
+fn install_ps1_opens_the_window_whatever_the_host_s_elevation() {
     let Some(ps) = powershell() else { return skip("powershell.exe") };
     let l = Lab::new(&ps, None);
     std::fs::remove_file(l.home.join(r"state\setup.json")).unwrap();
-    let o = l.cmd_as("yes").output().unwrap();
-    assert_eq!(message(&o).as_deref(), Some(IRM));
-    assert!(o.stderr.is_empty(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert_eq!(names(&l.dir), ["membaton.exe"], "no marker; the silent download ran");
+    // the script has no elevation check and no -Elevated parameter (this test process may itself be elevated); -DryWindow as the other window tests
+    let script = std::fs::read_to_string(l.root.join(r"scripts\install.ps1")).unwrap();
+    assert!(!script.contains("Elevated") && !script.contains("IsInRole"), "an elevation check is back");
+    let o = l.cmd().output().unwrap();
+    assert_eq!(message(&o).as_deref(), Some(OPENED));
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("Start-Process -FilePath "), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(marker(&l, 1).is_file());
 }
 
 #[test]
@@ -510,7 +506,7 @@ const WINDOW_FIRST: [&str; 2] = [
     "MemBaton is not set up yet; a MemBaton plugin opened this window to set it up.",
     "It installs membaton.exe and shows a plan: Enter to proceed, c to choose, q to cancel.",
 ];
-const IRM_AGAIN: &str = "You can also run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.";
+const IRM_AGAIN: &str = "You can also run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in PowerShell.";
 
 fn left(n: u32) -> String {
     if n == 0 { "No setup window opens after this one.".into() } else { format!("If setup does not finish, a later session start opens this window again, at most {n} more time(s), one per 24 hours.") }

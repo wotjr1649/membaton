@@ -8,4 +8,5 @@
   - Also in scope: the two real-PC checks 0009 left open, the intermittent test failures, the doctor ACL question. Process: from audit PASS to release without per-step approval (as U49). Release 0.5.0.
 - Checked before drafting (private evidence): the running daemon is not elevated, but relays and host sessions are mixed; in the Codex fallback home the summarizer's thread settings override a user `danger-full-access` config.
 - Audits (private reports): 1 HOLD (2 major: name compare instead of SIDs; incomplete safety statement for an elevated daemon; 9 minor); 2 PASS with 2 minor (intent names the service-account refusal; the memcli cause marked likely); all applied and their diff checked.
-- Next action: C1.
+- C1 to C6 done: account check, elevation removed, update without a question, tests rewritten; C4 shown by existing tests run elevated; C5: the summarizer test failure reproduced (transcript time 2 s late) and fixed, the memcli one not reproduced (preventive fix), 50 runs each pass. Full `cargo test`, clippy, the breakaway script and c8 on both hosts pass.
+- Next action: C7, release 0.5.0, then the real-PC checks.

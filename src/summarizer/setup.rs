@@ -15,12 +15,8 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const ELEVATED: &str = "This terminal runs elevated, so MemBaton only created the login links. Run `membaton summarizer test` again from a normal terminal: no daemon or summarizer may run elevated.";
-const ELEVATED_NO_CODEX: &str = "From an elevated terminal only the codex login link is made; nothing was tested. Run `membaton summarizer test` from a normal terminal.";
-const ELEVATED_NO_LINK: &str = "This terminal runs elevated, but MemBaton created no login link where the lines above say so, and did nothing else. Run `membaton summarizer test` again from a normal terminal: no daemon or summarizer may run elevated.";
-
-/// The one elevation check of the CLI: the process token is elevated. A token that cannot be read counts
-/// as elevated, so the CLI then starts nothing.
+/// Whether the process token is elevated, for `summarizer detect`'s symbolic-link line only (0010: no command
+/// refuses elevation). A token that cannot be read counts as not elevated, so detect claims no link ability.
 pub fn is_elevated() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -29,14 +25,14 @@ pub fn is_elevated() -> bool {
     unsafe {
         let mut h = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) == 0 {
-            return true;
+            return false;
         }
         let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut n = 0u32;
         let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
         let ok = GetTokenInformation(h, TokenElevation, (&raw mut e).cast(), size, &mut n) != 0;
         CloseHandle(h);
-        !ok || e.TokenIsElevated != 0
+        ok && e.TokenIsElevated != 0
     }
 }
 
@@ -53,11 +49,10 @@ fn describe(login: &Login, cause: Option<&str>) -> String {
 }
 
 /// `membaton summarizer test` (0002 section 5): each listed backend in list order, or only `only`, listed or not.
-/// `main` passes the elevation check, the user's Codex home (its `CODEX_HOME`, otherwise `%USERPROFILE%\.codex`) and
-/// its `PATH`; `exe` starts the daemon when none answers. Elevated, it only creates the Codex login link and neither
-/// starts nor calls the daemon; it makes no Claude link and deletes nothing (U38). Ok when
-/// every tested backend succeeded (or, elevated, every link was made); the text is the same either way.
-pub fn cli_test(home: &Home, exe: &Path, elevated: bool, only: Option<&str>, user_codex_home: &Path, path_var: Option<&OsStr>) -> Result<String, String> {
+/// `main` passes the user's Codex home (its `CODEX_HOME`, otherwise `%USERPROFILE%\.codex`) and its `PATH` after the
+/// account check; `exe` starts the daemon when none answers. It makes no Claude link and deletes nothing (U38).
+/// Elevated or not it runs the same way (0010). Ok when every tested backend succeeded; the text is the same either way.
+pub fn cli_test(home: &Home, exe: &Path, only: Option<&str>, user_codex_home: &Path, path_var: Option<&OsStr>) -> Result<String, String> {
     let s = settings::load(&home.dir, &|_| None).settings.summarizer;
     let tested: Vec<String> = match (only, &s.backends) {
         (Some(b), _) if settings::BACKENDS.contains(&b) => vec![b.to_string()],
@@ -73,24 +68,19 @@ pub fn cli_test(home: &Home, exe: &Path, elevated: bool, only: Option<&str>, use
     let mut daemon = None;
     for b in &tested {
         out.push(format!("[{b}]"));
-        let ok = test_one(home, exe, elevated, &s, b, user_codex_home, path_var, &mut daemon, &mut out);
+        let ok = test_one(home, exe, &s, b, user_codex_home, path_var, &mut daemon, &mut out);
         all &= ok;
-    }
-    if elevated {
-        let codex = tested.iter().any(|b| b == "codex");
-        out.push(if !codex { ELEVATED_NO_CODEX } else if all { ELEVATED } else { ELEVATED_NO_LINK }.into());
     }
     let text = out.join("\n");
     if all { Ok(text) } else { Err(text) }
 }
 
-/// One backend of `cli_test`: its login link and executable path, then (not elevated) one sample through the daemon.
-/// Lines go to `out`; true when it succeeded (elevated: when its link, if any, was made).
+/// One backend of `cli_test`: its login link and executable path, then one sample through the daemon.
+/// Lines go to `out`; true when it succeeded.
 #[allow(clippy::too_many_arguments)]
 fn test_one(
     home: &Home,
     exe: &Path,
-    elevated: bool,
     s: &settings::SummarizerSettings,
     b: &str,
     user_codex_home: &Path,
@@ -110,9 +100,6 @@ fn test_one(
                 Err(e) => return fail(out, e),
             };
             out.push(describe(&login, cause));
-            if elevated {
-                return matches!(login, Login::Link(_));
-            }
             body["codex_home"] = login.to_json();
             if s.codex_path.is_none() {
                 let Some(p) = codex::find_codex(path_var) else {
@@ -125,21 +112,17 @@ fn test_one(
                 out.push(format!("summarizer.codex_path set to {p}"));
             }
         }
-        // the token in .env is the only Claude login, so there is no link to make, elevated or not (U38)
-        "claude" if !elevated => {
-            if s.claude_path.is_none() {
-                let Some(p) = claude::find_claude(path_var) else {
-                    return fail(out, "No claude.exe on PATH; set summarizer.claude_path to claude.exe.".into());
-                };
-                let p = p.to_string_lossy();
-                if let Err(e) = settings::set(&home.dir, "summarizer.claude_path", &p) {
-                    return fail(out, e);
-                }
-                out.push(format!("summarizer.claude_path set to {p}"));
+        // the token in .env is the only Claude login, so there is no link to make (U38)
+        "claude" if s.claude_path.is_none() => {
+            let Some(p) = claude::find_claude(path_var) else {
+                return fail(out, "No claude.exe on PATH; set summarizer.claude_path to claude.exe.".into());
+            };
+            let p = p.to_string_lossy();
+            if let Err(e) = settings::set(&home.dir, "summarizer.claude_path", &p) {
+                return fail(out, e);
             }
+            out.push(format!("summarizer.claude_path set to {p}"));
         }
-        // claude and the API backends have no login link to make
-        _ if elevated => return true,
         _ => {}
     }
     let ready = match daemon.get_or_insert_with(|| match ensure::ensure(home, exe, Duration::from_secs(3)) {

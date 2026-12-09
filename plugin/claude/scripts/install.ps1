@@ -2,15 +2,15 @@
 # Windows PowerShell. Prints one JSON systemMessage, never starts the exe, always exits 0. Without the setup record
 # (~/.membaton/state/setup.json) it opens one normal console window running this script with -Window, which installs
 # the exe and runs `membaton setup` there (curl's progress bar shown, an exe placed meanwhile by another session used); at
-# most 3 windows, one per 24 hours (markers setup-window-<n>), none elevated.
+# most 3 windows, one per 24 hours (markers setup-window-<n>).
 # Test-only: -Source <file> replaces the download, -InstallDir replaces the install folder and its Known Folder check,
-# -Home replaces ~/.membaton for the setup record, -Elevated yes|no replaces the host's elevation, -DryWindow writes the window's
+# -Home replaces ~/.membaton for the setup record, -DryWindow writes the window's
 # Start-Process command to standard error instead of starting it.
-param([string]$Source, [string]$InstallDir, [Alias('Home')][string]$HomeDir, [switch]$Window, [string]$Elevated, [switch]$DryWindow)
+param([string]$Source, [string]$InstallDir, [Alias('Home')][string]$HomeDir, [switch]$Window, [switch]$DryWindow)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 function Say([string]$text) { [Console]::Out.Write((ConvertTo-Json @{ systemMessage = $text } -Compress)) }
-$irm = 'MemBaton is not set up; run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in a normal PowerShell.'
+$irm = 'MemBaton is not set up; run `irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex` in PowerShell.'
 $day = 86400000
 
 # Downloads (or copies -Source) to membaton.<pid>.download, checks it against release.json and moves it in without overwriting.
@@ -89,7 +89,7 @@ try {
     # the windows left after this one: 3 less the markers
     $left = [Math]::Max(0, 3 - @(Get-ChildItem -LiteralPath $dir -File -Filter 'setup-window-*' -ErrorAction SilentlyContinue).Count)
     if ($left) { $again = "If setup does not finish, a later session start opens this window again, at most $left more time(s), one per 24 hours." } else { $again = 'No setup window opens after this one.' }
-    $again += " You can also run ``irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex`` in a normal PowerShell."
+    $again += " You can also run ``irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 | iex`` in PowerShell."
     Write-Host 'MemBaton is not set up yet; a MemBaton plugin opened this window to set it up.'
     Write-Host 'It installs membaton.exe and shows a plan: Enter to proceed, c to choose, q to cancel.'
     Write-Host $again
@@ -142,10 +142,7 @@ try {
     }
   }
   if (-not (Test-Path -LiteralPath $record)) {
-    if ($Elevated) { $admin = $Elevated -eq 'yes' } else {
-      $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    }
-    if ($admin) { $opened = 'limit' } else { $opened = Open-Window $dir }
+    $opened = Open-Window $dir
   }
   if ($opened -eq 'opened') {
     Say 'MemBaton setup opened in a new window; finish it there.'

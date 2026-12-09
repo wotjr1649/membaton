@@ -62,6 +62,9 @@ impl Script {
     }
 }
 
+/// The account check's refusal as the commands print it (0010 spec section 2).
+const OTHER: &str = r"refused: this terminal runs as PC\admin, but PC\js is signed in; run it from PC\js's own terminal";
+
 /// A test home with an installed exe of this version (so setup keeps it), fake hosts and a Codex home.
 struct Lab {
     h: TestHome,
@@ -99,7 +102,7 @@ impl Lab {
             home: self.h.home(),
             exe: PathBuf::from(EXE),
             path_var: Some(self.hosts.path().as_os_str().to_owned()),
-            elevated: false,
+            other_account: None,
             codex_home: self.codex_home.path().to_path_buf(),
             limits: Limits { migrate: s(10), stop: s(5), start: s(10), health: s(10), retry: s(1), bind_retry: s(1), breakaway: false },
             yes: false,
@@ -322,9 +325,6 @@ fn without_a_console_optional_steps_are_skipped_unless_yes_and_the_no_flags_decl
 
 #[test]
 fn the_cli_takes_yes_membaton_yes_and_the_no_flags() {
-    if membaton::summarizer::setup::is_elevated() {
-        return println!("skipped: an elevated test run (setup refuses elevated)");
-    }
     let go = |lab: &Lab, yes: Option<&str>, args: &[&str]| {
         let mut c = command(EXE, lab.h.path());
         let path = std::env::join_paths([lab.hosts.path().to_path_buf(), Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32")]).unwrap();
@@ -465,17 +465,20 @@ fn setup_refuses_a_localappdata_other_than_the_known_folder() {
 }
 
 #[test]
-fn setup_and_uninstall_refuse_elevated_and_stop_while_an_update_runs() {
+fn setup_update_and_uninstall_refuse_another_account_and_stop_while_an_update_runs() {
     let lab = Lab::new();
     let mut c = lab.ctx();
-    c.elevated = true;
-    for run in [setup::setup as fn(&Ctx, &mut dyn Ui) -> bool, setup::uninstall] {
-        let mut ui = Script::default();
+    c.other_account = Some(OTHER.into());
+    let before = lab.snapshot();
+    for (name, run) in [("setup", setup::setup as fn(&Ctx, &mut dyn Ui) -> bool), ("update", setup::update), ("uninstall", setup::uninstall)] {
+        let mut ui = Script::console(&[""]);
         assert!(!run(&c, &mut ui));
-        assert!(ui.text().ends_with("refused: run it from a terminal without administrator rights."), "{}", ui.text());
+        assert_eq!(ui.lines, [format!("membaton {name}: {OTHER}.")], "refused before anything else");
+        assert!(ui.asked.is_empty());
     }
+    assert!(lab.snapshot() == before, "nothing changed");
     let held = upgrade::hold_lock(&lab.h.home(), Duration::ZERO).unwrap().unwrap();
-    for run in [setup::setup as fn(&Ctx, &mut dyn Ui) -> bool, setup::uninstall] {
+    for run in [setup::setup as fn(&Ctx, &mut dyn Ui) -> bool, setup::update, setup::uninstall] {
         let mut ui = Script::default();
         assert!(!run(&lab.ctx(), &mut ui));
         assert!(ui.text().ends_with("an update is running; try again later."), "{}", ui.text());
@@ -675,78 +678,59 @@ fn setup_and_update_delete_the_helper_copies_and_their_empty_folder() {
 
 // ---- update ----
 
-/// The plan question of update.
-const UPDATE_Q: &str = "Press Enter to update, c to choose steps, q to quit: ";
-
 #[test]
-fn update_prints_its_plan_asks_once_and_runs_the_accepted_steps() {
-    let lab = Lab::new();
-    lab.installed_both();
-    let g = upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1, 2, 3], ..upgrade::Guard::default() };
-    upgrade::write_guard(&lab.h.home(), &g).unwrap();
-    let mut ui = Script::console(&[""]);
-    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert_eq!(ui.asked, [UPDATE_Q]);
-    for s in [
-        "  1. Claude Code plugin: optional: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start)",
-        "  2. Codex plugin: optional: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks if Codex asks)",
-        &format!("  3. Exe: optional: keep MemBaton {}", daemon::VERSION),
-        "  4. MEMBATON_PORT: optional: delete the user variable",
-        "  5. Home files: write README.md and settings.example.json",
-    ] {
-        assert!(ui.has(s), "{s}: {}", ui.text());
+fn update_prints_its_plan_asks_nothing_and_runs_every_step() {
+    // with and without a console, with and without --yes: the same plan, no question, every step run
+    for (console, yes) in [(false, false), (true, false), (false, true), (true, true)] {
+        let lab = Lab::new();
+        lab.installed_both();
+        let g = upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1, 2, 3], ..upgrade::Guard::default() };
+        upgrade::write_guard(&lab.h.home(), &g).unwrap();
+        let mut ui = Script { console, ..Script::default() };
+        let c = if yes { lab.yes() } else { lab.ctx() };
+        assert!(setup::update(&c, &mut ui), "{}", ui.text());
+        assert!(ui.asked.is_empty(), "console {console}, yes {yes}: {:?}", ui.asked);
+        for s in [
+            "  1. Claude Code plugin: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start)",
+            "  2. Codex plugin: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks if Codex asks)",
+            &format!("  3. Exe: keep MemBaton {}", daemon::VERSION),
+            "  4. MEMBATON_PORT: delete the user variable",
+            "  5. Home files: write README.md and settings.example.json",
+        ] {
+            assert!(ui.has(s), "{s}: {}", ui.text());
+        }
+        assert!(ui.has("Plan:") && ui.at("Plan:") < ui.at("  1. Claude Code plugin"), "{}", ui.text());
+        for s in ["optional", "Plan (", "not accepted", "cancelled", "No console", "proceeding with this plan", "--yes"] {
+            assert!(!ui.has(s), "{s}: {}", ui.text());
+        }
+        let mut want: Vec<&str> = READS.to_vec();
+        want.extend(["claude plugin marketplace update wm", "claude plugin update membaton@wm", "codex plugin marketplace upgrade wm"]);
+        assert_eq!(lab.calls(), want, "console {console}, yes {yes}");
+        assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
+        for s in ["[ok] Claude Code plugin: updated", "[ok] Codex plugin: updated", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "- If Codex asks, open /hooks and approve the MemBaton hooks again."] {
+            assert!(ui.has(s), "{s}: {}", ui.text());
+        }
+        assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());
+        assert!(!ui.has("Start new sessions") && !ui.has("[mcp_servers.membaton]"), "{}", ui.text());
     }
-    let mut want: Vec<&str> = READS.to_vec();
-    want.extend(["claude plugin marketplace update wm", "claude plugin update membaton@wm", "codex plugin marketplace upgrade wm"]);
-    assert_eq!(lab.calls(), want);
-    assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
-    for s in ["[ok] Claude Code plugin: updated", "[ok] Codex plugin: updated", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "- If Codex asks, open /hooks and approve the MemBaton hooks again."] {
-        assert!(ui.has(s), "{s}: {}", ui.text());
-    }
-    assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());
-    assert!(!ui.has("Start new sessions") && !ui.has("[mcp_servers.membaton]"), "{}", ui.text());
     // MEMBATON_PORT absent: no deletion step and no gap in the numbers
     let lab = Lab::new();
     lab.installed_both();
     std::fs::write(lab.h.path().join("test-no-port-var"), "").unwrap();
-    let mut ui = Script::console(&[""]);
+    let mut ui = Script::console(&[]);
     assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
     let nums: Vec<&str> = ui.lines.iter().filter_map(|l| l.strip_prefix("  ")?.split_once(". ").map(|(n, _)| n)).collect();
     assert_eq!(nums, ["1", "2", "3", "4"], "{}", ui.text());
-    assert!(ui.has("  4. Home files:") && !ui.has("MEMBATON_PORT: optional"), "{}", ui.text());
-    // c deselects each optional step; nothing done: no next steps
-    let lab = Lab::new();
-    lab.installed_both();
-    let mut ui = Script::console(&["c", "n", "n", "n", "n"]);
-    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
-    assert_eq!(ui.asked.len(), 5, "{:?}", ui.asked);
-    assert_eq!(lab.calls(), READS, "nothing run when deselected");
-    for s in ["[skip] Claude Code plugin: not accepted. To update it yourself: `claude plugin marketplace update wm`, then `claude plugin update membaton@wm`", "[skip] Codex plugin: not accepted", "[skip] exe: not accepted", "[skip] MEMBATON_PORT"] {
-        assert!(ui.has(s), "{s}: {}", ui.text());
-    }
-    assert!(!ui.has("Next steps:"), "{}", ui.text());
-    // q, the end of input and no console without --yes: nothing changed, exit 1
-    for (console, answers, says) in [(true, &["q"][..], "membaton update cancelled; nothing was changed."), (true, &[][..], "membaton update cancelled; nothing was changed."), (false, &[][..], "No console to answer: nothing was changed.")] {
-        let lab = Lab::new();
-        lab.installed_both();
-        upgrade::write_guard(&lab.h.home(), &g).unwrap();
-        let before = lab.snapshot();
-        let mut ui = Script { console, ..Script::console(answers) };
-        assert!(!setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
-        assert!(ui.has(says) && ui.has("  5. Home files:"), "{says}: {}", ui.text());
-        assert_eq!(lab.calls(), READS);
-        assert!(lab.snapshot() == before, "{says}: nothing changed");
-    }
-    // --yes: no question, with or without a console; a leftover Codex table is named, never edited
+    assert!(ui.has("  4. Home files:") && !ui.has("MEMBATON_PORT:") && ui.asked.is_empty(), "{}", ui.text());
+    // a leftover Codex table is named, never edited
     let lab = Lab::new();
     lab.installed_both();
     let config = lab.codex_home.path().join("config.toml");
     let text = format!("{}\n[mcp_servers.membaton]\nurl = \"x\"\n", std::fs::read_to_string(&config).unwrap());
     std::fs::write(&config, &text).unwrap();
     let mut ui = Script::console(&[]);
-    assert!(setup::update(&lab.yes(), &mut ui), "{}", ui.text());
-    assert!(ui.asked.is_empty() && ui.has("--yes or MEMBATON_YES=1: proceeding with this plan."), "{}", ui.text());
-    assert!(lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(ui.asked.is_empty() && lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
     assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", config.display())), "{}", ui.text());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
 }
@@ -776,7 +760,7 @@ fn update_installs_the_exe_from_a_newer_running_file_or_the_newest_checked_relea
     let mut ui = Script::default();
     assert!(setup::update(&lab.yes(), &mut ui), "{}", ui.text());
     let live = lab.install().join("membaton.exe");
-    assert!(ui.has(&format!("  3. Exe: optional: install MemBaton {} from {EXE}", daemon::VERSION)), "{}", ui.text());
+    assert!(ui.has(&format!("  3. Exe: install MemBaton {} from {EXE}", daemon::VERSION)), "{}", ui.text());
     assert!(ui.has(&format!("[ok] exe: Installed MemBaton {} as {}; its daemon runs.", daemon::VERSION, live.display())), "{}", ui.text());
     assert!(ui.at("[ok] Codex plugin") < ui.at("[ok] exe:") && ui.has("- Start new sessions"), "{}", ui.text());
     assert!(std::fs::read(&live).unwrap() == std::fs::read(EXE).unwrap(), "the running file installed");
@@ -795,7 +779,7 @@ fn update_installs_the_exe_from_a_newer_running_file_or_the_newest_checked_relea
     let c = Ctx { download: Some(dl.clone()), ..lab.yes() };
     let mut ui = Script::default();
     assert!(setup::update(&c, &mut ui), "{}", ui.text());
-    assert!(ui.has("  3. Exe: optional: download MemBaton 9.0.0 from https://github.com/wotjr1649/membaton/releases/download/v9.0.0/membaton.exe"), "{}", ui.text());
+    assert!(ui.has("  3. Exe: download MemBaton 9.0.0 from https://github.com/wotjr1649/membaton/releases/download/v9.0.0/membaton.exe"), "{}", ui.text());
     assert!(ui.has("The build attestation was verified with gh.") && ui.has("[ok] exe: Installed MemBaton 9.0.0"), "{}", ui.text());
     assert!(lab.calls().iter().any(|c| c.starts_with("gh attestation verify ") && c.ends_with(" -R wotjr1649/membaton --signer-workflow wotjr1649/membaton/.github/workflows/release.yml --source-ref refs/heads/main")), "{:?}", lab.calls());
     assert!(std::fs::read(lab.install().join("membaton.exe")).unwrap() == new, "the release installed");
@@ -1054,8 +1038,9 @@ fn autostart_run_value_and_refusals() {
     assert_eq!(setup::autostart(&lab.ctx(), true).unwrap_err(), "autostart is refused with a test home");
     let mut c = lab.ctx();
     c.home.test = false;
-    c.elevated = true;
-    assert_eq!(setup::autostart(&c, false).unwrap_err(), "autostart refused: run it from a terminal without administrator rights");
+    c.other_account = Some(OTHER.into());
+    assert_eq!(setup::autostart(&c, false).unwrap_err(), format!("autostart {OTHER}"));
+    assert_eq!(setup::autostart(&c, true).unwrap_err(), format!("autostart {OTHER}"));
 }
 
 // ---- the port and the variables ----

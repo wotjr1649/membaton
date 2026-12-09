@@ -542,52 +542,49 @@ fn a_file_change_item_is_an_input_fault_settled_by_the_sample() {
 // ---- membaton summarizer test ----
 
 #[test]
-fn elevated_summarizer_test_only_creates_the_link() {
+fn summarizer_test_makes_the_codex_link_then_calls_the_daemon_whatever_the_elevation() {
     eprintln!("this test process is elevated: {}", setup::is_elevated());
-    let d = TempDir::new("elev");
-    let home = d.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["codex"]}, "daemon": {"port": 1}}).to_string()).unwrap();
+    let d = TempDir::new("link-call");
     let user = user_home(&d.path().join("user"));
     let npm = d.path().join("bin");
-    install_fake(&npm);
+    let exe = install_fake(&npm);
     let path = std::env::join_paths([&npm, &PathBuf::from(system32())]).unwrap();
-    let r = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &user, Some(&path));
-    let out = r.clone().unwrap_or_else(|e| e);
-    assert!(out.contains("from a normal terminal"), "{out}");
-    assert_eq!(r.is_ok(), !out.contains(codex::NO_PRIVILEGE), "exit 0 only when the link was made: {out}");
-    // without a link the message says none was made
-    let keyring = d.path().join("keyring");
-    std::fs::create_dir_all(&keyring).unwrap();
-    let none = setup::cli_test(&Home { dir: home.clone(), test: true }, Path::new(env!("CARGO_BIN_EXE_membaton")), true, None, &keyring, Some(&path)).unwrap_err();
-    assert!(none.contains(codex::NO_AUTH) && none.contains("created no login link") && none.contains("from a normal terminal"), "{none}");
-    assert!(!out.contains("created no login link") || out.contains(codex::NO_PRIVILEGE), "{out}");
-    assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
-    assert_eq!(settings::load(&home, &|_| None).settings.summarizer.codex_path, None, "only the link");
-    let link = codex::codex_home(&home).join("auth.json");
+    let env = Env::start_env(json!({"summarizer": {"backends": ["codex"]}}), &[("PATH", path.as_os_str())]);
+    let home = Home { dir: env.dir.path().to_path_buf(), test: true };
+    let cli = Path::new(env!("CARGO_BIN_EXE_membaton"));
+    let out = setup::cli_test(&home, cli, None, &user, Some(&path)).unwrap();
+    assert!(out.contains("[codex]") && out.contains("tokens: 321 in, 45 out"), "{out}");
+    assert!(!out.contains("normal terminal") && !out.contains("elevated"), "no message about elevation: {out}");
+    let starts = || fake_log(&exe).into_iter().filter(|v| v.get("launch").is_some()).count();
+    assert_eq!(starts(), 1, "the daemon called the backend");
+    let link = codex::codex_home(&home.dir).join("auth.json");
     if out.contains(codex::NO_PRIVILEGE) {
         eprintln!("SKIP link creation: this process may not create symbolic links");
     } else {
         assert!(codex::is_link_to(&link, &user.join("auth.json")), "{out}");
     }
+    // a user Codex home without a login: the cause is said and the daemon is called all the same
+    let keyring = d.path().join("keyring");
+    std::fs::create_dir_all(&keyring).unwrap();
+    std::fs::copy(user.join("models_cache.json"), keyring.join("models_cache.json")).unwrap();
+    let out = setup::cli_test(&home, cli, None, &keyring, Some(&path)).unwrap();
+    assert!(out.contains(codex::NO_AUTH) && out.contains("tokens: 321 in, 45 out"), "{out}");
+    assert_eq!(starts(), 2);
 }
 
 #[test]
-fn elevated_summarizer_test_without_codex_says_nothing_was_tested() {
-    let d = TempDir::new("elev-nc");
-    let home = d.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "daemon": {"port": 1}}).to_string()).unwrap();
+fn summarizer_test_without_codex_in_the_list_makes_no_codex_link_and_still_calls_the_daemon() {
+    let d = TempDir::new("no-codex-link");
     let user = user_home(&d.path().join("user"));
-    let exe = Path::new(env!("CARGO_BIN_EXE_membaton"));
-    let h = Home { dir: home.clone(), test: true };
-    let msg = "From an elevated terminal only the codex login link is made; nothing was tested. Run `membaton summarizer test` from a normal terminal.";
-    for only in [None, Some("claude"), Some("openai")] {
-        let out = setup::cli_test(&h, exe, true, only, &user, None).unwrap();
-        assert!(out.ends_with(msg) && !out.contains("only created the login links"), "{only:?}: {out}");
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
+    let home = Home { dir: env.dir.path().to_path_buf(), test: true };
+    let cli = Path::new(env!("CARGO_BIN_EXE_membaton"));
+    for only in [None, Some("openai")] {
+        let out = setup::cli_test(&home, cli, only, &user, None).unwrap_err();
+        assert!(out.contains("summarizer test failed") && !out.contains("nothing was tested") && !out.contains("normal terminal"), "{only:?}: {out}");
     }
-    assert!(!home.join("daemon.lock").exists() && !home.join("token").exists(), "the daemon was neither started nor called");
-    assert!(std::fs::symlink_metadata(codex::codex_home(&home).join("auth.json")).is_err(), "no link");
+    assert!(std::fs::symlink_metadata(codex::codex_home(&home.dir).join("auth.json")).is_err(), "no link");
+    assert!(env.db().query_row("SELECT count(*) FROM summary_log", [], |r| r.get::<_, i64>(0)).unwrap() >= 1, "the daemon was called");
 }
 
 /// A test folder with a user Codex home and an npm folder whose `codex.cmd` shim bundles the fake.
@@ -613,7 +610,7 @@ fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_throug
     let (user, exe, path) = shim_tree(t.path());
     let env = Env::start_env(json!({"summarizer": {"backends": ["codex"]}}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let home = Home { dir: env.dir.path().to_path_buf(), test: true };
-    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), false, None, &user, Some(&path)).unwrap();
+    let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), None, &user, Some(&path)).unwrap();
     assert!(out.contains(&format!("summarizer.codex_path set to {}", exe.display())), "{out}");
     assert!(out.contains("tokens: 321 in, 45 out") && out.contains("\"goal\":\"fake goal\""), "{out}");
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.codex_path.as_deref(), Some(&*exe.to_string_lossy()));

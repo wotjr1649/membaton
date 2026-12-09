@@ -59,8 +59,7 @@ fn shells() -> Vec<PathBuf> {
     found
 }
 
-/// A filled installer for VERSION and the source's hash, an install folder, a test home, `-Elevated no` unless
-/// given and a PATH holding only System32 and the gh folder (so no real gh runs).
+/// A filled installer for VERSION and the source's hash, an install folder, a test home and a PATH holding only System32 and the gh folder (so no real gh runs).
 struct Lab {
     t: TempDir,
     ps: PathBuf,
@@ -88,10 +87,6 @@ impl Lab {
     }
 
     fn cmd(&self) -> Command {
-        self.cmd_as("no")
-    }
-
-    fn cmd_as(&self, elevated: &str) -> Command {
         let mut c = Command::new(&self.ps);
         c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&self.script)
@@ -101,7 +96,6 @@ impl Lab {
             .arg(&self.dir)
             .arg("-Home")
             .arg(&self.home)
-            .args(["-Elevated", elevated])
             .env("PATH", std::env::join_paths([self.gh.clone(), system32()]).unwrap())
             .env(membaton::daemon::TEST_HOME_VAR, &self.home)
             .stdin(Stdio::null());
@@ -233,14 +227,15 @@ fn over_an_older_exe_setup_or_update_runs_from_the_verified_download() {
 }
 
 #[test]
-fn the_installer_refuses_elevated_a_differing_localappdata_and_a_hash_mismatch() {
+fn the_installer_does_not_check_elevation_and_refuses_a_differing_localappdata_and_a_hash_mismatch() {
     for ps in shells() {
         let what = ps.display().to_string();
+        // no elevation check, whatever this test process's rights: the install and the setup run go through
+        let l0 = Lab::new(&ps);
+        let (code, out) = l0.run();
+        assert_eq!(code, Some(0), "{what}: {out}");
+        assert!(!out.contains("administrator") && l0.setup_runs().len() == 1, "{what}: {out}");
         let l = Lab::new(&ps);
-        let (code, out) = l.cmd_as("yes").output().map(|o| (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned())).unwrap();
-        assert_eq!(code, Some(1), "{what}: {out}");
-        assert!(out.contains("MemBaton could not be installed: refused: run it from a PowerShell without administrator rights"), "{what}: {out}");
-        assert!(!l.dir.exists(), "{what}");
         // LOCALAPPDATA unlike the Known Folder (no -InstallDir)
         let la = l.t.path().join("la");
         let o = Command::new(&ps)
@@ -250,7 +245,6 @@ fn the_installer_refuses_elevated_a_differing_localappdata_and_a_hash_mismatch()
             .arg(&l.source)
             .arg("-Home")
             .arg(&l.home)
-            .args(["-Elevated", "no"])
             .env("LOCALAPPDATA", &la)
             .env("PATH", system32())
             .stdin(Stdio::null())
@@ -325,14 +319,14 @@ fn through_invoke_expression_setup_s_exit_code_is_lastexitcode_and_the_console_s
     // iex clears the test-only parameters, which would send the install to the real %LOCALAPPDATA% (the Known Folder
     // check cannot be pointed elsewhere): the line that clears them is replaced by this test's folders, so the rest
     // of the script runs exactly as through iex ($PSCommandPath empty: no exit, a returned code).
-    const CLEAR: &str = "if (-not $asFile) { $Source = $InstallDir = $HomeDir = $Elevated = '' }";
+    const CLEAR: &str = "if (-not $asFile) { $Source = $InstallDir = $HomeDir = '' }";
     for ps in shells() {
         for code in [0, 3] {
             let what = format!("{} setup exit {code}", ps.display());
             let l = Lab::with_source(&ps, &fake_exe(VERSION, code));
             let text = std::fs::read_to_string(&l.script).unwrap();
             assert!(text.contains(CLEAR), "the template's clearing line changed");
-            let set = format!("$Source = '{}'; $InstallDir = '{}'; $HomeDir = '{}'; $Elevated = 'no'", l.source.display(), l.dir.display(), l.home.display());
+            let set = format!("$Source = '{}'; $InstallDir = '{}'; $HomeDir = '{}'", l.source.display(), l.dir.display(), l.home.display());
             let script = l.t.path().join("iex.ps1");
             std::fs::write(&script, text.replace(CLEAR, &set)).unwrap();
             let line = format!(

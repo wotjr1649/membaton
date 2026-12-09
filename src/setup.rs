@@ -1,5 +1,5 @@
 //! `setup`, `update`, `uninstall` and `autostart` (0003 spec sections 4 to 6). Setup reads the state, prints its
-//! plan and asks one question (U52); uninstall's and `update`'s consents are `y`/`N` console questions. `--yes` or
+//! plan and asks one question (U52); uninstall asks it too, `update` asks none (0010). `--yes` or
 //! `MEMBATON_YES=1` consents; without them and without a console the answer is no and the command is printed. With a
 //! test home, the Run, `Path` and `MEMBATON_PORT` changes are printed instead of made. MemBaton no longer reads
 //! `MEMBATON_PORT` (U56): setup, `update` and uninstall only delete it.
@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 pub const MARKETPLACE: &str = "wotjr1649/marketplace";
 pub const PLUGIN: &str = "membaton";
 pub const BUSY: &str = "an update is running; try again later";
-pub const ELEVATED: &str = "refused: run it from a terminal without administrator rights";
 /// The user `Path` entry setup adds (U47).
 pub const PATH_ENTRY: &str = r"%LOCALAPPDATA%\membaton\bin";
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -140,10 +139,11 @@ pub struct Ctx {
     pub exe: PathBuf,
     /// `PATH` for finding the hosts.
     pub path_var: Option<OsString>,
-    pub elevated: bool,
+    /// The account check's refusal (0010 spec section 2), `None` when the process may proceed.
+    pub other_account: Option<String>,
     pub codex_home: PathBuf,
     pub limits: Limits,
-    /// `--yes` or `MEMBATON_YES=1`: consent to the printed plan and to uninstall's and `update`'s questions.
+    /// `--yes` or `MEMBATON_YES=1`: consent to setup's plan and uninstall's question; `update` asks nothing and ignores it.
     pub yes: bool,
     /// setup's `--no-path` and `--no-autostart`.
     pub no_path: bool,
@@ -603,10 +603,10 @@ fn write_record(home: &Home) -> Result<(), String> {
     std::fs::create_dir_all(home.dir.join("state")).and_then(|()| upgrade::write_atomic(&path, body.as_bytes())).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Holds `upgrade.lock` for setup and uninstall: refused elevated, stopped while an update runs.
+/// Holds `upgrade.lock` for setup, `update` and uninstall: refused for another account, stopped while an update runs.
 fn begin(c: &Ctx, ui: &mut dyn Ui, name: &str) -> Option<std::fs::File> {
-    if c.elevated {
-        ui.say(&format!("membaton {name}: {ELEVATED}."));
+    if let Some(m) = &c.other_account {
+        ui.say(&format!("membaton {name}: {m}."));
         return None;
     }
     match upgrade::hold_lock(&c.home, Duration::from_secs(1)) {
@@ -1226,28 +1226,7 @@ enum UpdatePlan {
     Update(String),
 }
 
-/// `update`'s consents: `--yes`, else setup's question; without a console nothing changes.
-fn decide_or_stop(c: &Ctx, ui: &mut dyn Ui, optional: &[(&str, String)], name: &str) -> Option<Vec<bool>> {
-    if c.yes {
-        ui.say("--yes or MEMBATON_YES=1: proceeding with this plan.");
-        return Some(vec![true; optional.len()]);
-    }
-    if !ui.console() {
-        ui.say(&format!("No console to answer: nothing was changed. `membaton {name} --yes` accepts this plan without a question."));
-        return None;
-    }
-    let answers = match plan_choice_for(ui, name) {
-        Choice::Proceed => Some(vec![true; optional.len()]),
-        Choice::Cancel => None,
-        Choice::Choose => optional.iter().map(|(_, q)| step_choice(ui, q)).collect(),
-    };
-    if answers.is_none() {
-        ui.say(&format!("membaton {name} cancelled; nothing was changed."));
-    }
-    answers
-}
-
-/// `membaton update` (0003 spec section 7, U55): the plan and setup's question, then the plugins, the exe under
+/// `membaton update` (0003 spec section 7, U55; 0010 spec section 4): the plan, without a question, then the plugins, the exe under
 /// `upgrade.lock` (held throughout, so the sweep never runs beside an upgrader), the `MEMBATON_PORT` deletion, the
 /// sweep and the home files, and a summary.
 pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
@@ -1289,8 +1268,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let live = live(c);
     let current = Version::current();
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
-    let mut optional: Vec<(&str, String)> = Vec::new();
-    o.say("Plan (optional steps default to yes):");
+    o.say("Plan:");
     for (i, (host, h, plan)) in hosts.iter().enumerate() {
         let label = host.label();
         let text = match (plan, h) {
@@ -1299,29 +1277,24 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
             (UpdatePlan::Unreadable(e), _) => format!("cannot tell: {e}"),
             (UpdatePlan::NoMarketplace, _) => format!("cannot update: the marketplace {MARKETPLACE} is not added; run `membaton setup`"),
             (UpdatePlan::Update(m), Some(_)) => {
-                optional.push((if *host == Host::Claude { "claude" } else { "codex" }, format!("Update the MemBaton plugin for {label}?")));
                 let cmds = host.update(m).iter().map(|a| format!("`{}`", shown(*host, a))).collect::<Vec<_>>().join(", then ");
                 let when = if *host == Host::Claude { "Claude Code applies it at its next start" } else { "at once; approve the hooks in /hooks if Codex asks" };
-                format!("optional: run {cmds} ({when})")
+                format!("run {cmds} ({when})")
             }
             (UpdatePlan::Update(_), None) => unreachable!("a host to update was found"),
         };
         o.say(&format!("  {}. {label} plugin: {text}", i + 1));
     }
-    optional.push(("exe", "Update the MemBaton program?".to_string()));
     o.say(&match exe_source(c) {
-        ExeSource::Running => format!("  3. Exe: optional: install MemBaton {current} from {} as {}, restarting its daemon", c.exe.display(), live.display()),
-        ExeSource::Release(r) => format!("  3. Exe: optional: download MemBaton {} from {}, check its SHA-256, version and (when gh is signed in) build attestation, install it as {} and restart its daemon", r.version, r.url, live.display()),
-        ExeSource::Keep(v) => format!("  3. Exe: optional: keep MemBaton {} unless an updated plugin names a newer release, which is then downloaded and checked", v.map_or("(not installed)".to_string(), |v| v.to_string())),
+        ExeSource::Running => format!("  3. Exe: install MemBaton {current} from {} as {}, restarting its daemon", c.exe.display(), live.display()),
+        ExeSource::Release(r) => format!("  3. Exe: download MemBaton {} from {}, check its SHA-256, version and (when gh is signed in) build attestation, install it as {} and restart its daemon", r.version, r.url, live.display()),
+        ExeSource::Keep(v) => format!("  3. Exe: keep MemBaton {} unless an updated plugin names a newer release, which is then downloaded and checked", v.map_or("(not installed)".to_string(), |v| v.to_string())),
     });
     if var {
-        optional.push(("var", format!("Delete the user variable {PORT_VAR}, which MemBaton no longer reads?")));
-        o.say(&format!("  4. {PORT_VAR}: optional: delete the user variable, which MemBaton no longer reads{test}"));
+        o.say(&format!("  4. {PORT_VAR}: delete the user variable, which MemBaton no longer reads{test}"));
     }
     // numbered on: an absent MEMBATON_PORT step leaves no gap
     o.say(&format!("  {}. Home files: write README.md and settings.example.json in {}", if var { 5 } else { 4 }, c.home.dir.display()));
-    let Some(answers) = decide_or_stop(c, &mut o, &optional, "update") else { return false };
-    let yes = |id: &str| optional.iter().zip(&answers).any(|((i, _), a)| *i == id && *a);
 
     upgrade::reset_guard(&c.home);
     let mut ok = !var_failed;
@@ -1331,10 +1304,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         match (plan, h) {
             (UpdatePlan::Update(m), Some(h)) => {
                 let cmds = host.update(m);
-                if !yes(if *host == Host::Claude { "claude" } else { "codex" }) {
-                    let by_hand = cmds.iter().map(|a| format!("`{}`", shown(*host, a))).collect::<Vec<_>>().join(", then ");
-                    mark(&mut o, "skip", &name, format!("not accepted. To update it yourself: {by_hand}"));
-                } else if cmds.iter().all(|a| h.step(&mut o, a)) {
+                if cmds.iter().all(|a| h.step(&mut o, a)) {
                     mark(&mut o, "ok", &name, "updated");
                     updated.push(*host);
                 } else {
@@ -1355,9 +1325,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
     // after the plugins: an updated plugin may name a newer release
     let mut exe_updated = false;
-    if !yes("exe") {
-        mark(&mut o, "skip", "exe", "not accepted");
-    } else {
+    {
         let (outcome, what) = match exe_source(c) {
             ExeSource::Running => (Some(upgrade::install_copy(&c.home, &c.exe, &c.limits)), current),
             ExeSource::Release(r) => match fetch(c, &mut o, &r) {
@@ -1383,7 +1351,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         }
     }
     if var {
-        ok &= port_var_step(c, &mut o, yes("var"));
+        ok &= port_var_step(c, &mut o, true);
     }
     upgrade::sweep(&c.home);
     ok &= home_files_step(c, &mut o, false);
@@ -1416,8 +1384,8 @@ pub fn autostart(c: &Ctx, enable: bool) -> Result<String, String> {
     if c.home.test {
         return Err("autostart is refused with a test home".into());
     }
-    if c.elevated {
-        return Err(format!("autostart {ELEVATED}"));
+    if let Some(m) = &c.other_account {
+        return Err(format!("autostart {m}"));
     }
     if !enable {
         reg_delete(RUN_KEY, RUN_VALUE)?;

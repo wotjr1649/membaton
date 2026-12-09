@@ -77,7 +77,7 @@ impl Lab {
             home: self.h.home(),
             exe: PathBuf::from(EXE),
             path_var: Some(self.hosts.path().as_os_str().to_owned()),
-            elevated: false,
+            other_account: None,
             codex_home: self.codex_home.path().to_path_buf(),
             limits: Limits { migrate: s(5), stop: s(5), start: s(5), health: s(5), retry: s(1), bind_retry: s(1), breakaway: false },
             yes: false,

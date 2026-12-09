@@ -336,7 +336,7 @@ fn with_ctx(flags: Flags, f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
             home,
             exe: std::env::current_exe().map_err(|e| e.to_string())?,
             path_var: std::env::var_os("PATH"),
-            elevated: sumsetup::is_elevated(),
+            other_account: membaton::account::other_account(),
             codex_home: user_codex_home()?,
             limits: upgrade::Limits::default(),
             yes: flags.yes || std::env::var("MEMBATON_YES").is_ok_and(|v| v == "1"),
@@ -365,8 +365,11 @@ fn user_codex_home() -> Result<PathBuf, String> {
 /// `summarizer test`: the user's Codex home and `PATH` come from this terminal's environment.
 fn summarizer_test(backend: Option<&str>) -> ExitCode {
     let result = daemon::resolve_home(None).and_then(|home| {
+        if let Some(m) = membaton::account::other_account() {
+            return Err(format!("summarizer test {m}"));
+        }
         let exe = upgrade::start_exe(&home)?;
-        sumsetup::cli_test(&home, &exe, sumsetup::is_elevated(), backend, &user_codex_home()?, std::env::var_os("PATH").as_deref())
+        sumsetup::cli_test(&home, &exe, backend, &user_codex_home()?, std::env::var_os("PATH").as_deref())
     });
     match result {
         Ok(text) => {
