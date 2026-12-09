@@ -292,7 +292,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Create or update a project decision identified by topic_key; a new write supersedes the old revision. Pass expected_revision to avoid overwriting a concurrent change. Not for secrets."
+        description = "Create or update a decision by topic_key; a new write supersedes the old revision. Only what AGENTS.md, CLAUDE.md, docs and code do not already state; name the path instead. Not for secrets."
     )]
     async fn decision_upsert(&self, Parameters(a): Parameters<UpsertArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("decision_upsert", ctx, move |core, ses| {

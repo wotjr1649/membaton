@@ -404,3 +404,114 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     }
     assert_eq!(r.errors, 0, "{}", r.text());
 }
+
+/// 0011 spec section 8: the decisions line, through the function with a given `now` and settings.
+mod decisions_line {
+    use super::*;
+    use common::{D, T0};
+    use membaton::settings::Settings;
+    use rusqlite::Connection;
+
+    fn conn() -> (TempDir, Connection) {
+        let d = TempDir::new("doctor-decisions");
+        let c = membaton::db::open(&d.path().join("m.db")).unwrap();
+        (d, c)
+    }
+
+    fn project(c: &Connection, id: &str, path: &str) {
+        c.execute("INSERT INTO scope(id, kind, project_id, display_path, last_seen_ms) VALUES (?1, 'project', ?1, ?2, 0)", rusqlite::params![id, path]).unwrap();
+    }
+
+    /// An active decision with `seq` as its topic; returns its id.
+    fn dec(c: &Connection, project: &str, seq: i64, title: &str, expires: i64, verified: i64) -> i64 {
+        let id = common::insert_decision(c, project, seq, &format!("t{seq}"), title, "body", expires);
+        c.execute("UPDATE memory SET verified_ms = ?2 WHERE id = ?1", rusqlite::params![id, verified]).unwrap();
+        id
+    }
+
+    fn line(c: &Connection, now: i64, s: &Settings) -> Option<String> {
+        let mut r = Report::default();
+        doctor::decisions(c, now, s, &mut r);
+        assert!(r.lines.len() <= 1, "{}", r.text());
+        r.lines.pop()
+    }
+
+    #[test]
+    fn only_expiring_or_long_unverified_active_decisions_are_named_by_id_and_date_without_a_title() {
+        let (_d, c) = conn();
+        project(&c, "p", "D:/alpha");
+        let (now, fresh) = (T0, T0 - D);
+        let soon = dec(&c, "p", 1, "SECRET-TITLE-1", now + 14 * D, fresh); // exactly the window
+        let late = dec(&c, "p", 2, "SECRET-TITLE-2", now + 14 * D + 1, fresh);
+        let old = dec(&c, "p", 3, "SECRET-TITLE-3", now + 300 * D, now - 60 * D); // exactly the limit
+        let newer = dec(&c, "p", 4, "SECRET-TITLE-4", now + 300 * D, now - 60 * D + 1);
+        let at_now = dec(&c, "p", 5, "SECRET-TITLE-5", now, now - 90 * D);
+        let gone = dec(&c, "p", 6, "SECRET-TITLE-6", now + D, fresh);
+        c.execute("UPDATE memory SET state = 'forgotten' WHERE id = ?1", [gone]).unwrap();
+        let expired = dec(&c, "p", 7, "SECRET-TITLE-7", now - D, now - 90 * D);
+        dec(&c, "p", 8, "SECRET-TITLE-8", now + 300 * D, fresh); // healthy
+        let cp = dec(&c, "p", 9, "SECRET-TITLE-9", now + D, fresh);
+        c.execute("UPDATE memory SET kind = 'checkpoint', topic_key = NULL, worktree_id = 'w' WHERE id = ?1", [cp]).unwrap();
+        let l = line(&c, now, &Settings::default()).unwrap();
+        let expect = format!(
+            "[warn] decisions: 2 near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. D:/alpha: {soon} (expires {}), {old} (expires {})",
+            membaton::inject::ymd(now + 14 * D),
+            membaton::inject::ymd(now + 300 * D)
+        );
+        assert_eq!(l, expect);
+        assert!(!l.contains("SECRET-TITLE"));
+        let _ = (late, newer, at_now, expired);
+        // no line when nothing qualifies
+        c.execute("UPDATE memory SET state = 'forgotten' WHERE id IN (?1, ?2)", [soon, old]).unwrap();
+        assert_eq!(line(&c, now, &Settings::default()), None);
+    }
+
+    #[test]
+    fn doctor_prints_the_line_from_the_home_database() {
+        let lab = Lab::good();
+        let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+        project(&c, "p", "D:/alpha");
+        let now = membaton::auth::now_ms();
+        let id = dec(&c, "p", 1, "SECRET-TITLE", now + D, now);
+        drop(c);
+        let r = lab.run();
+        assert!(has(&r, "[warn] decisions:", &format!("D:/alpha: {id} (expires ")) && !r.text().contains("SECRET-TITLE"), "{}", r.text());
+        assert_eq!(r.errors, 0, "{}", r.text());
+    }
+
+    #[test]
+    fn the_inject_stale_settings_decide_and_the_caps_are_five_projects_by_five_ids() {
+        let (_d, c) = conn();
+        let now = T0;
+        let day = |n: i64| now + n * D;
+        project(&c, "pa", "D:/alpha");
+        dec(&c, "pa", 1, "t", day(20), now);
+        assert_eq!(line(&c, now, &Settings::default()), None, "20 days is outside the default 14-day window");
+        let wide = Settings { stale_promote_before_expiry: std::time::Duration::from_secs(30 * 86_400), ..Settings::default() };
+        assert!(line(&c, now, &wide).unwrap().contains("1 near expiry"));
+        // 7 projects: alpha holds 8 decisions (7 qualify), each other one; ids by expiry then id, projects by display path
+        for (i, name) in ["g", "f", "e", "d", "c", "b"].iter().enumerate() {
+            project(&c, name, &format!("D:/{name}"));
+            dec(&c, name, 10 + i as i64, "t", day(1 + i as i64), now);
+        }
+        for k in 0..7 {
+            dec(&c, "pa", 100 + k, "t", day(7 - k), now); // 7 more in alpha
+        }
+        let l = line(&c, now, &Settings::default()).unwrap();
+        assert!(l.contains("13 near expiry"), "{l}");
+        let tail = l.split("in its project. ").nth(1).unwrap();
+        let projects: Vec<&str> = tail.split("; ").collect();
+        // 5 projects printed (alpha, b, c, d, e), f and g are cut; alpha shows 5 of its 7 ids; "+M more" is 13 minus the 9 ids printed
+        assert_eq!(projects.len(), 6, "{l}");
+        assert!(projects[0].starts_with("D:/alpha: ") && projects[0].matches(" (expires ").count() == 5 && projects[4].starts_with("D:/e: ") && projects[5] == "+4 more", "{l}");
+        // alpha alone: 5 of its 8 ids, soonest first
+        let (_d2, c2) = conn();
+        project(&c2, "pa", "D:/alpha");
+        let ids2: Vec<i64> = (0..8).map(|k| dec(&c2, "pa", 1 + k, "t", day(8 - k), now)).collect();
+        let l2 = line(&c2, now, &Settings::default()).unwrap();
+        let want: Vec<String> = ids2.iter().rev().take(5).map(|id| id.to_string()).collect();
+        let got: Vec<String> = l2.split("D:/alpha: ").nth(1).unwrap().split(", ").take(5).map(|s| s.split(' ').next().unwrap().to_string()).collect();
+        assert_eq!(got, want, "{l2}");
+        assert!(l2.ends_with(", +3 more") || l2.ends_with("; +3 more"), "{l2}");
+    }
+}

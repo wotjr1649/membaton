@@ -774,3 +774,14 @@ fn a_codex_answer_that_does_not_fit_the_schema_takes_the_input_fault_path() {
     assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
     assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(backend::SAMPLE_UNUSABLE));
 }
+
+/// 0011 spec section 9: both fallback messages say that the user's home AGENTS.md loads; the link message does not.
+#[test]
+fn both_fallback_messages_name_the_home_instructions_and_the_link_message_does_not() {
+    let home = PathBuf::from(r"C:\user-codex");
+    let fb = Login::Fallback(home.clone());
+    for out in [setup::describe(&fb, Some(codex::NO_PRIVILEGE)), setup::describe(&fb, Some(codex::NO_AUTH))] {
+        assert!(out.contains("That folder's AGENTS.md, if it exists, then loads as the summarizer's instructions; the link avoids that."), "{out}");
+    }
+    assert!(!setup::describe(&Login::Link(home), None).contains("AGENTS.md"));
+}

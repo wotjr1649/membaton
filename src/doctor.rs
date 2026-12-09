@@ -431,6 +431,41 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         r.warn("summarizer", format!("{rejected} checkpoint(s) rejected in the last 7 days"));
     }
     delivery(&conn, now, r);
+    decisions(&conn, now, s, r);
+}
+
+/// Active decisions that expire within `inject.stale.promote_before_expiry` or were verified `reverify_after` ago, both
+/// inclusive as injection labels them (0011 spec section 8): ids, expiry dates and display paths, never a title or body.
+pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    const CAP: usize = 5;
+    let (soon, old) = (crate::policy::ms(s.stale_promote_before_expiry), crate::policy::ms(s.stale_reverify_after));
+    let rows: rusqlite::Result<Vec<(String, i64, i64)>> = conn
+        .prepare(
+            "SELECT coalesce(s.display_path, m.project_id), m.id, m.expires_ms FROM memory m LEFT JOIN scope s ON s.id = m.project_id AND s.kind = 'project'
+             WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?1 AND (m.expires_ms - ?1 <= ?2 OR ?1 - m.verified_ms >= ?3)
+             ORDER BY 1, m.project_id, m.expires_ms, m.id",
+        )
+        .and_then(|mut st| st.query_map(rusqlite::params![now, soon, old], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
+    let Ok(rows) = rows else { return };
+    if rows.is_empty() {
+        return;
+    }
+    let mut shown = 0;
+    let mut projects: Vec<String> = Vec::new();
+    for chunk in rows.chunk_by(|a, b| a.0 == b.0).take(CAP) {
+        let ids: Vec<String> = chunk.iter().take(CAP).map(|(_, id, at)| format!("{id} (expires {})", crate::inject::ymd(*at))).collect();
+        shown += ids.len();
+        projects.push(format!("{}: {}", chunk[0].0, ids.join(", ")));
+    }
+    let more = if shown < rows.len() { format!("; +{} more", rows.len() - shown) } else { String::new() };
+    r.warn(
+        "decisions",
+        format!(
+            "{} near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. {}{more}",
+            rows.len(),
+            projects.join("; ")
+        ),
+    );
 }
 
 /// The delivery ledger of the last 7 days (0004 section 3); nothing before the daemon migrated the database.

@@ -156,6 +156,10 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// A User or Assistant text: well-formed embedded data blocks are removed first.
+    fn text(&mut self, label: &str, s: &str) {
+        self.item(label, &without_blocks(s), TEXT_MAX);
+    }
     fn item(&mut self, label: &str, s: &str, max: usize) {
         let c = (self.clean)(s);
         if !c.trim().is_empty() {
@@ -182,9 +186,91 @@ fn flag(r: &Value, k: &str) -> bool {
     r.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// A typed user prompt: not a slash-command echo, local command output, reminder or interrupt marker.
-fn typed(s: &str) -> bool {
-    !["<command-name>", "<local-command-stdout>", "<system-reminder>", INTERRUPTED].iter().any(|p| s.trim_start().starts_with(p))
+/// What a Claude user text is (0011 spec section 5).
+enum Rec {
+    Typed,
+    Left,
+    Tool(String),
+}
+
+/// `t` is exactly one `<tag>…</tag>` element; its inner text.
+fn elem<'a>(t: &'a str, tag: &str) -> Option<&'a str> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let inner = t.strip_prefix(open.as_str())?.strip_suffix(close.as_str())?;
+    (!inner.contains(&open) && !inner.contains(&close)).then_some(inner)
+}
+
+/// `s` without its `<result>`, `<note>` and `<usage>` spans (to the end when one is not closed).
+fn without_payload(s: &str) -> String {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some((i, tag)) = ["result", "note", "usage"].iter().filter_map(|t| rest.find(&format!("<{t}>")).map(|i| (i, *t))).min() {
+        out.push_str(&rest[..i]);
+        rest = rest[i..].split_once(&format!("</{tag}>")).map_or("", |(_, r)| r);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The first `<tag>…</tag>` in `s`.
+fn field(s: &str, tag: &str) -> Option<String> {
+    let rest = &s[s.find(&format!("<{tag}>"))? + tag.len() + 2..];
+    Some(rest[..rest.find(&format!("</{tag}>"))?].to_string())
+}
+
+/// A host record only when it is a complete envelope; a bare or truncated tag is typed text.
+fn host_record(s: &str) -> Rec {
+    let t = s.trim();
+    if ["<command-name>", "<local-command-stdout>", "<system-reminder>", INTERRUPTED].iter().any(|p| t.starts_with(p)) {
+        return Rec::Left;
+    }
+    if ["local-command-stderr", "local-command-caveat"].iter().any(|g| elem(t, g).is_some()) {
+        return Rec::Left;
+    }
+    if let Some(i) = elem(t, "task-notification").map(without_payload)
+        && let (Some(st), Some(su)) = (field(&i, "status"), field(&i, "summary"))
+    {
+        return Rec::Tool(format!("task {}: {}", st.trim(), su.trim()));
+    }
+    if let Some(c) = elem(t, "bash-input") {
+        return Rec::Tool(format!("shell: {}", c.trim()));
+    }
+    // successful output alone, or with its stderr element, is not input
+    if let Some(i) = t.find("</bash-stdout>") {
+        let (out, rest) = t.split_at(i + "</bash-stdout>".len());
+        if elem(out, "bash-stdout").is_some() && (rest.trim().is_empty() || elem(rest.trim(), "bash-stderr").is_some()) {
+            return Rec::Left;
+        }
+    }
+    Rec::Typed
+}
+
+/// `s` without its well-formed `<membaton-data nonce=N>…</membaton-data nonce=N>` spans (N: 16 lowercase hex
+/// digits); anything else, a literal tag, another nonce shape, a missing or mismatched close, stays.
+fn without_blocks(s: &str) -> String {
+    const OPEN: &str = "<membaton-data nonce=";
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some(i) = rest.find(OPEN) {
+        let after = &rest[i + OPEN.len()..];
+        let span = after
+            .get(..16)
+            .filter(|n| n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && after[16..].starts_with('>'))
+            .and_then(|n| {
+                let close = format!("</membaton-data nonce={n}>");
+                after.find(&close).map(|j| j + close.len())
+            });
+        match span {
+            Some(len) => {
+                out.push_str(&rest[..i]);
+                rest = &after[len..];
+            }
+            None => {
+                out.push_str(&rest[..i + OPEN.len()]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn claude_record(b: &mut Builder, r: &Value) {
@@ -198,16 +284,17 @@ fn claude_record(b: &mut Builder, r: &Value) {
     let content = &r["message"]["content"];
     match t {
         "user" if !flag(r, "isMeta") && !flag(r, "isCompactSummary") => {
-            if let Some(s) = content.as_str().filter(|s| typed(s)) {
-                b.item("User", s, TEXT_MAX);
+            let user = |b: &mut Builder, s: &str| match host_record(s) {
+                Rec::Typed => b.text("User", s),
+                Rec::Left => {}
+                Rec::Tool(l) => b.item("Tool", &without_blocks(&l), TOOL_MAX),
+            };
+            if let Some(s) = content.as_str() {
+                user(b, s);
             }
             for blk in content.as_array().into_iter().flatten() {
                 match blk["type"].as_str() {
-                    Some("text") => {
-                        if let Some(s) = blk["text"].as_str().filter(|s| typed(s)) {
-                            b.item("User", s, TEXT_MAX);
-                        }
-                    }
+                    Some("text") => user(b, blk["text"].as_str().unwrap_or("")),
                     Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"])),
                     _ => {}
                 }
@@ -220,9 +307,12 @@ fn claude_record(b: &mut Builder, r: &Value) {
             }
         }
         "assistant" if !flag(r, "isApiErrorMessage") => {
+            if let Some(s) = content.as_str() {
+                b.text("Assistant", s);
+            }
             for blk in content.as_array().into_iter().flatten() {
                 match blk["type"].as_str() {
-                    Some("text") => b.item("Assistant", blk["text"].as_str().unwrap_or(""), TEXT_MAX),
+                    Some("text") => b.text("Assistant", blk["text"].as_str().unwrap_or("")),
                     Some("tool_use") => b.item("Tool", &tool_line(blk["name"].as_str().unwrap_or("?"), &blk["input"]), TOOL_MAX),
                     _ => {} // thinking, images
                 }
@@ -243,8 +333,8 @@ fn codex_record(b: &mut Builder, r: &Value) {
     }
     let it = &r["payload"]["item"];
     match it["type"].as_str().unwrap_or("") {
-        "UserMessage" => b.item("User", &text_of(&it["content"]), TEXT_MAX),
-        "AgentMessage" => b.item("Assistant", &text_of(&it["content"]), TEXT_MAX),
+        "UserMessage" => b.text("User", &text_of(&it["content"])),
+        "AgentMessage" => b.text("Assistant", &text_of(&it["content"])),
         "CommandExecution" => {
             b.item("Tool", &tool_line("shell", it), TOOL_MAX);
             let code = it["exit_code"].as_i64();

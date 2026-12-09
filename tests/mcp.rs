@@ -444,3 +444,14 @@ fn the_instruction_variant_follows_the_settings_file_at_each_answer() {
     env.db().execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'x')", []).unwrap();
     assert!(init().contains("The summarizer records handoffs"), "a stopped backend stays variant A");
 }
+
+/// 0011 spec section 7: the decision_upsert description names the criterion and no longer the revision parameter.
+#[test]
+fn the_decision_upsert_description_names_the_criterion() {
+    let text = membaton::mcp::description_text();
+    assert!(
+        text.contains("Create or update a decision by topic_key; a new write supersedes the old revision. Only what AGENTS.md, CLAUDE.md, docs and code do not already state; name the path instead. Not for secrets."),
+        "{text}"
+    );
+    assert!(!text.contains("Pass expected_revision"));
+}
