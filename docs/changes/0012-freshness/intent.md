@@ -20,7 +20,7 @@
 4. Compaction: Claude's PreCompact prints a fixed keep-instruction and raises the session's run priority; Codex's PreCompact only raises it (its output is ignored); SessionStart with source compact injects the prepared handoff on both hosts, each checked in a test home first.
 5. Inheritance: an agent checkpoint and the previous summary are both inputs until merged (no correction is retired unmerged); a handoff served whole after the session's previous run is an input too; receipt order is by ledger order, not wall clock.
 6. Closure bound: a measured limit on memory_source per checkpoint that keeps forget and purge reach (for example, a lineage root id instead of a copied ancestor list), with a reverse index; a load test of a long lineage with prune, forget, overlapping restore and purge.
-7. Retire (U78): `membaton retire <id>` and an MCP path mark an outdated checkpoint superseded without a cascade; `forget` prints the number of checkpoints it will hide and asks before it runs on a console.
+7. Retire (U78): `membaton retire <id>` and a `retire` option of MCP `memory_forget` mark an outdated checkpoint superseded without a cascade; `forget` prints the number of checkpoints it will hide and asks before it runs on a console.
 8. Cost stays bounded: per-session minimum interval, the daily cap, no repeated summarize jobs, source_gone with a backoff and shown in doctor.
 
 ## Not in scope
@@ -28,9 +28,9 @@
 - Read-time validation (U72), per-item provenance (U76) and the restatement filter (U75): 0013 (U77).
 - The correction memory of U70; the paired comparison 0006.
 
-## Open questions for the spec (to ask the user)
+## Decided (U79)
 
-- Run trigger values: size threshold and maximum wait during an open turn; minimum interval.
-- Whether a merge of the agent checkpoint and the previous summary is one summarizer call or a deterministic union of items.
-- The closure representation: lineage root plus depth, or a capped list with a lineage id.
-- Whether `retire` is also an MCP tool (fixed-cost gate of 0009) or CLI only.
+- Triggers: 10,000 characters or 20 minutes during an open turn, at most one run per session per 10 minutes; in-turn runs stop at 80% of the daily cap.
+- Merge: the agent checkpoint and the previous summary go into the next summarizer call together.
+- Provenance: direct sources with a reverse index; recursive descendants; a pruned middle row's parents are linked to its children.
+- Retire: CLI `membaton retire <id>` and a `retire` option of MCP `memory_forget`; no new tool.
