@@ -658,7 +658,8 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
 /// provenance check of its sources (`eligible_source`, 0011 spec 3) instead of the MCP's live check. `bound`: the `seq` of
 /// the session's own previous checkpoint (rule 1); every active checkpoint of the session and worktree with a `seq` at most
 /// that becomes `superseded` in the same transaction (0011 spec 4); the limit eviction runs after it, so a retired row is
-/// superseded, not evicted, and counts no more toward the limit. None, and a replay, supersede and evict nothing.
+/// superseded, not evicted, and counts no more toward the limit. None supersedes nothing (the eviction still runs);
+/// a replay supersedes and evicts nothing.
 pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, bound: Option<i64>) -> rusqlite::Result<Outcome> {
     let p = match prepare_checkpoint(o, c) {
         Ok(p) => p,

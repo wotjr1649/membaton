@@ -1415,7 +1415,8 @@ fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
     assert_eq!(c.verified, items(2, 50));
     assert_eq!(c.open, items(3, 10), "items beyond the count are dropped");
     assert_eq!(c.next, [items(2, 90), vec![format!("2{}…", "x".repeat(18))]].concat(), "the item crossing 200 is cut");
-    // dropped: 4 changed items (400) and 1 open item (10); cut: goal (80), why (100), next (70)
+    // dropped: 4 changed items (400) and 1 open item (10); cut: goal (81), why (101), next (71), each counting the
+    // original character the ellipsis replaces
     assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 5, 410), ("fit:cut".to_string(), 3, 253)]);
     // B's next prompt shows it in full, once
     let d = lab.hook(Host::Claude, "prompt", "B", None, t + 7 * MIN);
