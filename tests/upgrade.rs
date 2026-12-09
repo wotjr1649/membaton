@@ -371,6 +371,34 @@ fn the_detached_upgrader_hands_over_with_breakaway() {
     assert_eq!(lab.answering().as_deref(), Some("9.2.0"));
 }
 
+/// 0010 section 10 from an elevated caller: the upgrader starts with the shell's token, in a job without limits, and its
+/// handoff starts the new daemon there without the breakaway flag (the Jobs rule).
+#[test]
+#[ignore]
+fn an_elevated_start_runs_the_upgrader_unelevated_and_its_handoff_starts_the_daemon() {
+    if !elevated_or_skip("an_elevated_start_runs_the_upgrader_unelevated_and_its_handoff_starts_the_daemon") {
+        return;
+    }
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let new = fake("9.2.0", "ok", 0);
+    let (rel, exe) = lab.release("9.2.0", &new, &new);
+    let mut args = upgrade::upgrader_args(&lab.home(), &rel);
+    args.extend(["--source".to_string(), exe.to_string_lossy().into_owned()]);
+    let env = upgrade::upgrader_env(ensure::daemon_env().unwrap(), &|_| None);
+    ensure::spawn_detached(Path::new(EXE), &args, &env).expect("breakaway allowed: run this from scripts/run_breakaway_tests.py");
+    let until = Instant::now() + Duration::from_secs(60);
+    while lab.guard().outcome.is_none() {
+        assert!(Instant::now() < until, "no outcome: {}", lab.h.log());
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(lab.guard().outcome.as_deref(), Some("updated"), "{:?} {}", lab.guard(), lab.h.log());
+    assert_eq!(lab.answering().as_deref(), Some("9.2.0"));
+    assert!(!lab.h.log().contains("unelevated start failed"), "the upgrader started elevated: {}", lab.h.log());
+    let pid: u32 = lab.starts().iter().find(|l| l.contains(" 9.2.0 ")).and_then(|l| l.split(' ').next()?.parse().ok()).expect("the new daemon's start");
+    assert!(!process_elevated(pid), "the new daemon runs elevated");
+}
+
 // ---- the daemon's bind ----
 
 #[test]

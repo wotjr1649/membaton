@@ -4,7 +4,11 @@
 
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows_sys::Win32::Security::{GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Security::{
+    GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenElevationType,
+    TokenElevationTypeFull, TokenUser,
+};
 use windows_sys::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -58,6 +62,58 @@ unsafe fn sid_string(sid: PSID) -> Option<String> {
         let out = from_wide(s);
         LocalFree(s.cast());
         Some(out)
+    }
+}
+
+/// Whether a token's `TokenElevationType` marks the process as elevated for 0010 section 10: only
+/// `TokenElevationTypeFull` (Limited and Default are not).
+pub fn is_full(t: TOKEN_ELEVATION_TYPE) -> bool {
+    t == TokenElevationTypeFull
+}
+
+/// The `TokenElevationType` of this process; `None` when it cannot be read.
+pub fn elevation_type() -> Option<TOKEN_ELEVATION_TYPE> {
+    // SAFETY: the token handle is closed after one query into a value of the size passed.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let r = token_elevation_type(token);
+        CloseHandle(token);
+        r
+    }
+}
+
+/// # Safety
+/// `token` is a token handle opened with `TOKEN_QUERY`.
+pub unsafe fn token_elevation_type(token: HANDLE) -> Option<TOKEN_ELEVATION_TYPE> {
+    let (mut t, mut n): (TOKEN_ELEVATION_TYPE, u32) = (0, 0);
+    // SAFETY: one query into a value of the size passed.
+    (unsafe { GetTokenInformation(token, TokenElevationType, (&raw mut t).cast(), size_of::<TOKEN_ELEVATION_TYPE>() as u32, &mut n) } != 0).then_some(t)
+}
+
+/// # Safety
+/// `token` is a token handle opened with `TOKEN_QUERY`.
+pub unsafe fn token_elevated(token: HANDLE) -> Option<bool> {
+    let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut n = 0u32;
+    // SAFETY: one query into a TOKEN_ELEVATION of the size passed.
+    (unsafe { GetTokenInformation(token, TokenElevation, (&raw mut e).cast(), size_of::<TOKEN_ELEVATION>() as u32, &mut n) } != 0).then_some(e.TokenIsElevated != 0)
+}
+
+/// # Safety
+/// `token` is a token handle opened with `TOKEN_QUERY`.
+pub unsafe fn token_sid(token: HANDLE) -> Option<String> {
+    // SAFETY: valid pointers and sizes; the buffer outlives every use of the SID in it.
+    unsafe {
+        let mut len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)]; // u64 keeps TOKEN_USER aligned
+        if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+            return None;
+        }
+        sid_string((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid)
     }
 }
 
@@ -137,6 +193,14 @@ mod tests {
         for s in SERVICE_SIDS {
             assert_eq!(verdict(s, "NT AUTHORITY\\SYSTEM", None).as_deref(), Some(SERVICE));
         }
+    }
+
+    #[test]
+    fn only_a_full_token_counts_as_elevated() {
+        use windows_sys::Win32::Security::{TokenElevationTypeDefault, TokenElevationTypeLimited};
+        assert!(is_full(TokenElevationTypeFull));
+        assert!(!is_full(TokenElevationTypeLimited));
+        assert!(!is_full(TokenElevationTypeDefault));
     }
 
     #[test]

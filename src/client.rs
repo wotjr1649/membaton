@@ -157,6 +157,8 @@ fn read_response(mut r: impl BufRead) -> io::Result<Response> {
 pub struct Health {
     pub version: String,
     pub api: u64,
+    /// `"elevated": true` (0010 section 10); absent means false.
+    pub elevated: bool,
 }
 
 /// What a `/health` request found.
@@ -189,7 +191,7 @@ pub fn prove(s: &TcpStream, port: u16, token: Option<&str>, until: Instant) -> P
     let v = r.json();
     match token {
         Some(t) if r.status == 200 && v["proof"].as_str() == Some(crate::auth::health_proof(t, &c).as_str()) => {
-            Probe::Ok(Health { version: v["version"].as_str().unwrap_or("").to_string(), api: v["api"].as_u64().unwrap_or(0) })
+            Probe::Ok(Health { version: v["version"].as_str().unwrap_or("").to_string(), api: v["api"].as_u64().unwrap_or(0), elevated: v["elevated"].as_bool().unwrap_or(false) })
         }
         Some(_) => Probe::WrongProof(format!("the answer on port {port} has no valid proof (HTTP {})", r.status)),
         None => Probe::WrongProof(format!("something answers on port {port}, but there is no token file to check its proof")),

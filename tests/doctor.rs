@@ -131,6 +131,27 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
     assert_eq!(daemon::read_lock(lab.h.path()).unwrap(), daemon::LockState::Free, "doctor starts no daemon");
 }
 
+/// 0010 section 10: a running daemon that reports `"elevated": true` (here through `test-elevated`) is a warning.
+#[test]
+fn a_daemon_running_as_administrator_is_a_warning() {
+    let lab = Lab::good();
+    let g = Guard::new(lab.h.path());
+    g.mark();
+    membaton::ensure::spawn_child(Path::new(EXE), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !matches!(lab.h.lock(), daemon::LockState::Running { .. }) {
+        assert!(std::time::Instant::now() < until, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let r = lab.run();
+    assert!(has(&r, "[ok] daemon:", "pid ") && !has(&r, "[warn] daemon:", ""), "{}", r.text());
+    std::fs::write(lab.h.path().join("test-elevated"), "").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[ok] daemon:", "pid "), "{}", r.text());
+    assert!(has(&r, "[warn] daemon:", "runs as administrator. Run `") && has(&r, "[warn] daemon:", " daemon stop`; the next hook starts it unelevated (hook.log names a cause if that fails)"), "{}", r.text());
+    assert_eq!(r.errors, 0, "{}", r.text());
+}
+
 #[test]
 fn each_item_reports_its_error() {
     let mut lab = Lab::good();

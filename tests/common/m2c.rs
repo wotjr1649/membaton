@@ -191,6 +191,58 @@ impl Drop for Guard {
     }
 }
 
+// ---- the elevated tests (0010 section 10) ----
+
+/// Whether this test process runs elevated (`TokenElevationTypeFull`); otherwise prints that `test` skipped.
+pub fn elevated_or_skip(test: &str) -> bool {
+    let full = membaton::account::elevation_type().is_some_and(membaton::account::is_full);
+    if !full {
+        println!("{test}: skipped, this process is not elevated (TokenElevationTypeFull)");
+    }
+    full
+}
+
+/// Whether the process `pid` runs with an elevated token (`TokenElevation`).
+pub fn process_elevated(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: both handles are checked and closed once.
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        assert!(!p.is_null(), "OpenProcess({pid}): {}", std::io::Error::last_os_error());
+        let mut t = std::ptr::null_mut();
+        let opened = OpenProcessToken(p, TOKEN_QUERY, &mut t) != 0;
+        CloseHandle(p);
+        assert!(opened, "OpenProcessToken({pid}): {}", std::io::Error::last_os_error());
+        let e = membaton::account::token_elevated(t);
+        CloseHandle(t);
+        e.expect("TokenElevation")
+    }
+}
+
+/// How many visible top-level windows belong to the process `pid`.
+pub fn visible_windows(pid: u32) -> usize {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    unsafe extern "system" fn each(w: HWND, l: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `l` points to the (pid, count) pair below, which outlives EnumWindows.
+        unsafe {
+            let s = &mut *(l as *mut (u32, usize));
+            let mut p = 0u32;
+            GetWindowThreadProcessId(w, &mut p);
+            if p == s.0 && IsWindowVisible(w) != 0 {
+                s.1 += 1;
+            }
+        }
+        1
+    }
+    let mut s = (pid, 0usize);
+    // SAFETY: the callback only reads its window and writes the pair.
+    unsafe { EnumWindows(Some(each), (&raw mut s) as LPARAM) };
+    s.1
+}
+
 // ---- fake listeners ----
 
 pub enum Mode {

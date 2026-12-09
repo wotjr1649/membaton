@@ -270,11 +270,15 @@ fn daemon_state(c: &Ctx, token: Option<&str>, r: &mut Report) -> Result<Option<u
             Err(())
         }
         Ok(LockState::Running { pid, port }) => {
-            match client::probe(port, token, Instant::now() + Duration::from_secs(3)) {
+            let probe = client::probe(port, token, Instant::now() + Duration::from_secs(3));
+            match &probe {
                 Probe::Ok(h) if h.version == daemon::VERSION && h.api == daemon::API => r.ok("daemon", format!("pid {pid} on port {port}, version {} api {}", h.version, h.api)),
                 Probe::Ok(h) => r.warn("daemon", format!("pid {pid} runs version {} api {}; this command is {} api {} (the next session start replaces an older one)", h.version, h.api, daemon::VERSION, daemon::API)),
                 Probe::WrongProof(e) => r.error("daemon", format!("port {port} answers without the right proof ({e}): another program holds it, or the token changed")),
                 Probe::NoAnswer(e) => r.error("daemon", format!("pid {pid} holds daemon.lock but does not answer on port {port} ({e}); end it with `taskkill /PID {pid}`, then run `membaton ensure`")),
+            }
+            if matches!(&probe, Probe::Ok(h) if h.elevated) {
+                r.warn("daemon", "runs as administrator. Run `membaton daemon stop`; the next hook starts it unelevated (hook.log names a cause if that fails)");
             }
             Ok(Some(port))
         }

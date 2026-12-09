@@ -283,12 +283,17 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
 struct App {
     token: String,
     port: u16,
+    /// The daemon's own elevation, read at start (0010 section 10); `None` in a test home, where `test-elevated` decides.
+    elevated: Option<bool>,
+    home: PathBuf,
     stop: tokio::sync::Notify,
     core: Arc<Core>,
 }
 
 async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: Arc<Core>, home: Home) -> Result<(), String> {
     let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+    let elevated = (!home.test).then(|| crate::account::elevation_type().is_some_and(crate::account::is_full));
+    let dir = home.dir.clone();
     // the tick: once right after the listener serves, then hourly (0005 spec section 3)
     let tick_core = core.clone();
     tokio::spawn(async move {
@@ -305,7 +310,7 @@ async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: 
     let mcp_stop = config.cancellation_token.clone();
     let mcp_core = core.clone();
     let mcp = StreamableHttpService::new(move || Ok(Mcp::new(mcp_core.clone())), Arc::new(LocalSessionManager::default()), config);
-    let app = Arc::new(App { token, port, stop: tokio::sync::Notify::new(), core });
+    let app = Arc::new(App { token, port, elevated, home: dir, stop: tokio::sync::Notify::new(), core });
     let router = axum::Router::new()
         .route("/health", get(health))
         .route("/admin/shutdown", post(shutdown))
@@ -361,7 +366,11 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
 async fn health(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
     match q.get("c") {
         Some(c) if auth::is_hex(c, 32) => {
-            Json(json!({"ok": true, "version": VERSION, "api": API, "proof": auth::health_proof(&app.token, c)})).into_response()
+            let mut v = json!({"ok": true, "version": VERSION, "api": API, "proof": auth::health_proof(&app.token, c)});
+            if app.elevated.unwrap_or_else(|| app.home.join("test-elevated").exists()) {
+                v["elevated"] = json!(true);
+            }
+            Json(v).into_response()
         }
         _ => (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "c must be 32 hex characters"}))).into_response(),
     }

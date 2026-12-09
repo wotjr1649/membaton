@@ -55,6 +55,43 @@ fn ensure_with_the_real_breakaway_start() {
     assert!(matches!(h.lock(), LockState::Running { .. }));
 }
 
+/// 0010 section 10 from an elevated caller: the daemon `ensure` starts runs with the shell's unelevated token, shows no
+/// window and proves the token this elevated test created.
+#[test]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+fn an_elevated_ensure_starts_an_unelevated_daemon_without_a_window() {
+    if !elevated_or_skip("an_elevated_ensure_starts_an_unelevated_daemon_without_a_window") {
+        return;
+    }
+    let h = TestHome::new(false);
+    let g = Guard::new(h.path());
+    g.mark();
+    let o = ensure::ensure(&h.home(), exe(), Duration::from_secs(8));
+    // Ready: its /health proof checked out under the token this process created
+    assert!(matches!(o, Outcome::Ready(_)), "{o:?} {}", h.log());
+    let LockState::Running { pid, .. } = h.lock() else { panic!("no daemon holds the lock") };
+    assert!(!process_elevated(pid), "the daemon runs elevated; {}", h.log());
+    assert_eq!(visible_windows(pid), 0, "the daemon has a visible window");
+    assert!(!h.log().contains("unelevated start failed"), "{}", h.log());
+}
+
+/// A command line over the 1,024 characters `CreateProcessWithTokenW` takes: logged, then started as before.
+#[test]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+fn a_command_line_over_1024_characters_falls_back_and_still_starts() {
+    if !elevated_or_skip("a_command_line_over_1024_characters_falls_back_and_still_starts") {
+        return;
+    }
+    let h = TestHome::new(false);
+    let cmd = ensure::windows_dir().unwrap().join("System32").join("cmd.exe");
+    // `rem` ignores the rest; `--home` names the hook.log the fallback writes to
+    let args = ["/d", "/c", "rem", "--home", &h.path().to_string_lossy(), &"x".repeat(1100)].map(String::from);
+    let child = ensure::spawn_child(&cmd, &args, &ensure::daemon_env().unwrap(), true).expect("the fallback start");
+    assert_eq!(child.wait(Duration::from_secs(10)), Some(0));
+    assert_last_log(&h.log(), "membaton", "start", "unelevated start failed: CreateProcessWithTokenW: ");
+    assert!(h.log().contains("; starting elevated"), "{}", h.log());
+}
+
 #[test]
 fn the_daemon_arguments_carry_home_only_for_a_test_home() {
     let test = Home { dir: "C:\\x y\\home".into(), test: true };
@@ -254,7 +291,7 @@ fn health_probe_outcomes_and_one_total_deadline() {
     let wrong = Listener::start(Mode::WrongProof);
     assert!(matches!(client::probe(wrong.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)));
     let knows = Listener::start(Mode::Knows { api: 7 });
-    assert_eq!(client::probe(knows.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::Ok(client::Health { version: "0.0.1".into(), api: 7 }));
+    assert_eq!(client::probe(knows.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::Ok(client::Health { version: "0.0.1".into(), api: 7, elevated: false }));
     assert!(matches!(client::probe(knows.port, None, Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)), "no token, no proof");
     assert!(matches!(client::probe(knows.port, Some(&TOKEN.replace('a', "b")), Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)));
 }

@@ -277,7 +277,104 @@ impl Drop for Child {
     }
 }
 
-/// `spawn_with`, keeping the process handle (the upgrader's handoff reads the exit code through it).
+/// Whether this process is in a job that neither allows breakaway nor kills on close (0010 section 10, Jobs): such a
+/// job, as the unelevated start's, cannot end the child and refuses `CREATE_BREAKAWAY_FROM_JOB`. Only the immediate job is read.
+fn in_job_without_breakaway() -> bool {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a BOOL and a JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
+    unsafe {
+        let mut in_job = 0;
+        if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0 || in_job == 0 {
+            return false;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info) as u32;
+        if QueryInformationJobObject(std::ptr::null_mut(), JobObjectExtendedLimitInformation, (&raw mut info).cast(), size, std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        info.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) == 0
+    }
+}
+
+/// Starts the process with the desktop shell's unelevated token (0010 section 10, How); the error names the failed step.
+fn spawn_unelevated(exe_w: &[u16], cmd: &mut [u16], block: &[u16], cwd: *const u16) -> Result<Child, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: an owned handle, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let os = |step: &str| format!("{step}: {}", io::Error::last_os_error());
+    // SAFETY: every pointer passed lives through its call; each opened handle is closed by its Owned.
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_null() {
+            return Err("GetShellWindow: no shell window".into());
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, &mut pid);
+        if pid == 0 {
+            return Err(os("GetWindowThreadProcessId"));
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(os("OpenProcess"));
+        }
+        let process = Owned(process);
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process.0, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token) == 0 {
+            return Err(os("OpenProcessToken"));
+        }
+        let token = Owned(token);
+        let me = crate::port::user_sid().map_err(|e| format!("the caller's SID: {e}"))?;
+        if crate::account::token_sid(token.0).is_none_or(|s| !s.eq_ignore_ascii_case(&me)) {
+            return Err("TokenUser: the shell runs as another account".into());
+        }
+        if crate::account::token_elevated(token.0) != Some(false) {
+            return Err("TokenElevation: the shell's token is elevated or unreadable".into());
+        }
+        let mut primary = std::ptr::null_mut();
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID;
+        if DuplicateTokenEx(token.0, access, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut primary) == 0 {
+            return Err(os("DuplicateTokenEx"));
+        }
+        let primary = Owned(primary);
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        if CreateProcessWithTokenW(primary.0, 0, exe_w.as_ptr(), cmd.as_mut_ptr(), flags, block.as_ptr().cast(), cwd, &si, &mut pi) == 0 {
+            return Err(os("CreateProcessWithTokenW"));
+        }
+        CloseHandle(pi.hThread);
+        Ok(Child(pi.hProcess))
+    }
+}
+
+/// The `hook.log` home of a start: the child's `--home`, else this process's home.
+fn log_home(args: &[String]) -> Option<PathBuf> {
+    match args.iter().position(|a| a == "--home") {
+        Some(i) => args.get(i + 1).map(PathBuf::from),
+        None => daemon::resolve_home(None).ok().map(|h| h.dir),
+    }
+}
+
+/// `spawn_with`, keeping the process handle (the upgrader's handoff reads the exit code through it). With `breakaway` an
+/// elevated caller (`TokenElevationTypeFull`) starts the process unelevated, falling back to the start below (0010 section 10).
 pub fn spawn_child(exe: &Path, args: &[String], env: &[(String, String)], breakaway: bool) -> io::Result<Child> {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
@@ -292,6 +389,18 @@ pub fn spawn_child(exe: &Path, args: &[String], env: &[(String, String)], breaka
     let mut cmd = wide(&std::iter::once(exe.to_string_lossy().into_owned()).chain(args.iter().cloned()).map(|a| quote(&a)).collect::<Vec<_>>().join(" "));
     let block = env_block(env);
     let windir = env.iter().find(|(n, _)| n == "SystemRoot").map(|(_, v)| wide(v));
+    if breakaway && crate::account::elevation_type().is_some_and(crate::account::is_full) {
+        let cwd = windir.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
+        match spawn_unelevated(&exe_w, &mut cmd.clone(), &block, cwd) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                if let Some(home) = log_home(args) {
+                    crate::hooklog::append(&home, "membaton", "start", &format!("unelevated start failed: {e}; starting elevated"));
+                }
+            }
+        }
+    }
+    let breakaway = breakaway && !in_job_without_breakaway();
     let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
     // SAFETY: every pointer passed lives through its call; handles are closed on every path.
     unsafe {

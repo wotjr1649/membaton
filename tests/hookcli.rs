@@ -193,6 +193,22 @@ fn a_proxy_variable_shows_no_notice_and_old_markers_go() {
     assert!(names.contains("keep-me") && names.iter().any(|n| n.starts_with("notice-")), "{names:?}");
 }
 
+/// 0010 section 10: the notice at each session start while the daemon reports itself elevated.
+#[test]
+fn session_start_warns_at_each_start_while_the_daemon_runs_elevated() {
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
+    let (_t, r) = repo("hc11");
+    let home = env.dir.path();
+    assert_eq!(session_start(home, "codex", "e1", &r, &[]).stdout, "");
+    std::fs::write(home.join("test-elevated"), "").unwrap();
+    for (host, sid) in [("codex", "e2"), ("codex", "e2"), ("claude", "e3")] {
+        let o = session_start(home, host, sid, &r, &[]);
+        assert_eq!(serde_json::from_str::<Value>(&o.stdout).unwrap(), json!({"systemMessage": membaton::hookcli::ELEVATED_NOTICE}), "{host} {sid}");
+    }
+    std::fs::remove_file(home.join("test-elevated")).unwrap();
+    assert_eq!(session_start(home, "codex", "e4", &r, &[]).stdout, "");
+}
+
 #[test]
 fn the_start_failure_notice_is_shown_once_per_session() {
     let fake = Listener::start(Mode::WrongProof);

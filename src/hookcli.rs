@@ -163,11 +163,11 @@ pub fn run(host: Host, event: &str) {
     let answer = exchange(&home, &req, wait, timed, t0);
     let mut start_notice = None;
     let (output, seq, conn, daemon_notice, running, lost) = match answer {
-        Ok((r, port, token, version)) => {
+        Ok((r, port, token, health)) => {
             if let Some(l) = &r.log {
                 log(l);
             }
-            (r.output, r.seq, Some((port, token)), r.notice, Some(version), r.lost)
+            (r.output, r.seq, Some((port, token)), r.notice, Some(health), r.lost)
         }
         Err(e) => {
             log(&e.cause);
@@ -190,11 +190,12 @@ pub fn run(host: Host, event: &str) {
         }
         let var = if host == Host::Claude { "CLAUDE_PLUGIN_ROOT" } else { "PLUGIN_ROOT" };
         let root = std::env::var_os(var).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-        let check = upgrade::session_start_check(&home, root.as_deref(), running.as_deref(), &log);
+        let check = upgrade::session_start_check(&home, root.as_deref(), running.as_ref().map(|h| h.version.as_str()), &log);
         (update_notice, upgrade_with) = (check.notice, check.start);
     }
     // the notices share one systemMessage, separated by a space (sections 2 and 16)
-    let notices = [start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let elevated = (event == "session-start" && running.as_ref().is_some_and(|h| h.elevated)).then_some(ELEVATED_NOTICE);
+    let notices = [start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice.as_deref(), elevated].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!notices.is_empty()).then_some(notices.as_str());
     let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
     let dropped = take_drop(&home.dir, &text);
@@ -236,8 +237,8 @@ impl From<String> for Failure {
     }
 }
 
-/// `ensure`, then the POST with the master token; also the answering daemon's version.
-fn exchange(home: &Home, req: &HookRequest, wait: Duration, timed: bool, t0: Instant) -> Result<(HookResponse, u16, String, String), Failure> {
+/// `ensure`, then the POST with the master token; also the answering daemon's `/health`.
+fn exchange(home: &Home, req: &HookRequest, wait: Duration, timed: bool, t0: Instant) -> Result<(HookResponse, u16, String, client::Health), Failure> {
     let exe = upgrade::start_exe(home)?;
     let ready = match ensure::ensure(home, &exe, wait) {
         Outcome::Ready(r) => r,
@@ -246,8 +247,11 @@ fn exchange(home: &Home, req: &HookRequest, wait: Duration, timed: bool, t0: Ins
     let reserve = if req.event == "prompt" { ACK_LIMIT } else { Duration::ZERO };
     let until = if timed { t0 + DEADLINE - reserve } else { Instant::now() + Duration::from_secs(5) };
     let r = post(ready.port, &ready.token, &req.event, req, until)?;
-    Ok((r, ready.port, ready.token, ready.health.version))
+    Ok((r, ready.port, ready.token, ready.health))
 }
+
+/// Session-start's notice while the daemon reports `"elevated": true` (0010 section 10).
+pub const ELEVATED_NOTICE: &str = "The MemBaton daemon runs as administrator. Run `membaton daemon stop`; the next hook starts it unelevated (hook.log names a cause if that fails).";
 
 /// Why the daemon could not start, as the start-failure notice names it.
 #[derive(Debug, Clone, PartialEq, Eq)]

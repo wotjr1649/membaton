@@ -246,11 +246,26 @@ fn health_proof_without_authentication() {
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["api"], daemon::API);
     assert_eq!(v["proof"], auth::health_proof(TOKEN, c));
-    assert_eq!(client::health(h.port, TOKEN).unwrap(), client::Health { version: env!("CARGO_PKG_VERSION").into(), api: daemon::API });
+    assert_eq!(client::health(h.port, TOKEN).unwrap(), client::Health { version: env!("CARGO_PKG_VERSION").into(), api: daemon::API, elevated: false });
     assert!(client::health(h.port, &TOKEN.replace('a', "b")).is_err(), "a proof under another token fails");
     for bad in ["/health", "/health?c=", "/health?c=00112233445566778899aabbccddeef", "/health?c=00112233445566778899aabbccddeeff0", "/health?c=0011223344556677889zaabbccddeeff"] {
         assert_eq!(req(h.port, "GET", bad, &[], "").status, 400, "{bad}");
     }
+}
+
+/// 0010 section 10: a test home reads no token; `"elevated": true` only while `test-elevated` exists.
+#[test]
+fn health_reports_elevated_only_while_the_test_file_exists() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let get = || req(h.port, "GET", "/health?c=00112233445566778899aabbccddeeff", &[], "").json();
+    assert!(get().get("elevated").is_none(), "absent, also from an elevated shell");
+    assert!(!client::health(h.port, TOKEN).unwrap().elevated);
+    std::fs::write(h.dir.path().join("test-elevated"), "").unwrap();
+    assert_eq!(get()["elevated"], true);
+    assert!(client::health(h.port, TOKEN).unwrap().elevated);
+    std::fs::remove_file(h.dir.path().join("test-elevated")).unwrap();
+    assert!(get().get("elevated").is_none());
 }
 
 #[test]
