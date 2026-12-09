@@ -1,5 +1,5 @@
 //! The home files (0003 spec section 6a, U54): `README.md` and `settings.example.json`, written by setup and
-//! `update`; `.env`, created by setup only when absent. MemBaton never reads the first two and never writes into an
+//! `update`, only when their content differs; `.env`, created by setup only when absent. MemBaton never reads the first two and never writes into an
 //! existing `.env`.
 
 use crate::{ensure, upgrade};
@@ -75,14 +75,22 @@ pub const ENV: &str = "\
 # CLAUDE_CODE_OAUTH_TOKEN=
 ";
 
-/// `README.md` and `settings.example.json`, each by temporary file and rename, overwriting.
-pub fn write(home: &Path) -> Result<(), String> {
+/// The two files whose content in `home` differs from what MemBaton writes, with that content.
+pub fn pending(home: &Path) -> Vec<(&'static str, String)> {
     let example = serde_json::to_string_pretty(&example()).unwrap_or_default() + "\n";
-    for (name, body) in [("README.md", README), ("settings.example.json", example.as_str())] {
+    [("README.md", README.to_string()), ("settings.example.json", example)].into_iter().filter(|(name, body)| std::fs::read(home.join(name)).ok().as_deref() != Some(body.as_bytes())).collect()
+}
+
+/// `README.md` and `settings.example.json`, each by temporary file and rename, only when its content differs; the names
+/// written.
+pub fn write(home: &Path) -> Result<Vec<&'static str>, String> {
+    let mut written = Vec::new();
+    for (name, body) in pending(home) {
         let path = home.join(name);
         std::fs::create_dir_all(home).and_then(|()| upgrade::write_atomic(&path, body.as_bytes())).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        written.push(name);
     }
-    Ok(())
+    Ok(written)
 }
 
 /// `.env` with comment lines only and a user-only ACL, when absent; false when it existed (left as it is).

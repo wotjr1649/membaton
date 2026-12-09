@@ -344,6 +344,7 @@ fn with_ctx(flags: Flags, f: impl FnOnce(&setup::Ctx) -> bool) -> ExitCode {
             no_autostart: flags.no_autostart,
             purge: flags.purge,
             download: None,
+            catalog: None,
             command_timeout: Duration::from_secs(300),
         })
     });

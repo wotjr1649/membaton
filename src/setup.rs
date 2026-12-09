@@ -152,6 +152,8 @@ pub struct Ctx {
     pub purge: bool,
     /// Tests only: this file instead of `update`'s curl download.
     pub download: Option<PathBuf>,
+    /// Tests only: a folder holding the two hosts' catalog files (`.claude-plugin/marketplace.json`, `.agents/plugins/marketplace.json`) instead of curl.
+    pub catalog: Option<PathBuf>,
     /// The limit of each host and `gh` command (spec 5: 5 minutes).
     pub command_timeout: Duration,
 }
@@ -894,9 +896,22 @@ pub fn setup(c: &Ctx, ui: &mut dyn Ui) -> bool {
         optional.push(("autostart", "Start the MemBaton daemon when you sign in to Windows?".to_string()));
         format!("  6. Autostart: optional: set HKCU\\{RUN_KEY} {RUN_VALUE} to {run}{test}")
     });
-    let Some(answers) = decide(c, &mut o, &optional) else {
-        o.say("Setup cancelled; nothing was changed.");
-        return false;
+    let idle = !port.store
+        && !port.var
+        && c.home.dir.join("token").is_file()
+        && matches!(exe, ExeState::Runs | ExeState::Keep(_))
+        && (matches!(path, PathPlan::Done) || (c.no_path && matches!(path, PathPlan::Add)))
+        && hosts.iter().all(|(_, (_, plan))| matches!(plan, HostPlan::Missing | HostPlan::Installed))
+        && (autostart_done || c.no_autostart);
+    let answers = if idle {
+        o.say("MemBaton is already set up; nothing to change.");
+        Vec::new()
+    } else {
+        let Some(a) = decide(c, &mut o, &optional) else {
+            o.say("Setup cancelled; nothing was changed.");
+            return false;
+        };
+        a
     };
     let yes = |id: &str| optional.iter().zip(&answers).any(|((i, _), a)| *i == id && *a);
 
@@ -1016,15 +1031,16 @@ fn summary(o: &mut Out, c: &Ctx, present: &[Host]) {
 /// absent.
 fn home_files_step(c: &Ctx, ui: &mut dyn Ui, env: bool) -> bool {
     let dir = c.home.dir.display();
-    let r = homefiles::write(&c.home.dir).and_then(|()| if env { homefiles::create_env(&c.home.dir).map(Some) } else { Ok(None) });
+    let r = homefiles::write(&c.home.dir).and_then(|w| if env { homefiles::create_env(&c.home.dir).map(|e| (w, Some(e))) } else { Ok((w, None)) });
     match r {
-        Ok(env) => {
+        Ok((written, env)) => {
+            let what = if written.is_empty() { "up to date".to_string() } else { format!("wrote {}", written.join(" and ")) };
             let env = match env {
                 Some(true) => "; created .env (comment lines only)",
                 Some(false) => "; kept your .env",
                 None => "",
             };
-            mark(ui, "ok", "home files", format!("wrote README.md and settings.example.json in {dir}{env}"));
+            mark(ui, "ok", "home files", format!("{what} in {dir}{env}"));
             true
         }
         Err(e) => {
@@ -1217,18 +1233,94 @@ fn fetch(c: &Ctx, ui: &mut dyn Ui, rel: &Release) -> Result<PathBuf, String> {
     })
 }
 
+/// How a host's installed plugin compares with the catalog's newest.
+enum Compare {
+    Current(Version),
+    Older(Version, Version),
+    Unknown(String),
+}
+
 /// A host's plugin as `update` reads it.
 enum UpdatePlan {
     Missing,
     NotInstalled,
     Unreadable(String),
     NoMarketplace,
-    Update(String),
+    Current(Version),
+    Update(String, Compare),
 }
 
-/// `membaton update` (0003 spec section 7, U55; 0010 spec section 4): the plan, without a question, then the plugins, the exe under
-/// `upgrade.lock` (held throughout, so the sweep never runs beside an upgrader), the `MEMBATON_PORT` deletion, the
-/// sweep and the home files, and a summary.
+/// The `membaton` entry of a host's `plugin list --json`: an object of the top-level array or of `installed` (0010 spec section 11).
+fn plugin_entry(v: &Value) -> Option<&Value> {
+    let named = |s: &str| s == PLUGIN || s.starts_with("membaton@");
+    v.get("installed").unwrap_or(v).as_array()?.iter().find(|e| ["id", "pluginId", "name"].iter().any(|k| e.get(k).and_then(Value::as_str).is_some_and(named)))
+}
+
+fn plugin_version(v: &Value) -> Option<Version> {
+    plugin_entry(v)?.get("version")?.as_str().and_then(Version::parse)
+}
+
+fn catalog_file(host: Host) -> &'static str {
+    match host {
+        Host::Claude => ".claude-plugin/marketplace.json",
+        Host::Codex => ".agents/plugins/marketplace.json",
+    }
+}
+
+/// The `membaton` entry's `source.ref` in a catalog, without its leading `v`.
+fn catalog_version(v: &Value) -> Option<Version> {
+    match v {
+        Value::Array(a) => a.iter().find_map(catalog_version),
+        Value::Object(m) => {
+            if m.get("name").and_then(Value::as_str) == Some(PLUGIN)
+                && let Some(r) = m.get("source").and_then(|s| s.get("ref")).and_then(Value::as_str)
+            {
+                return Version::parse(r.strip_prefix('v').unwrap_or(r));
+            }
+            m.values().find_map(catalog_version)
+        }
+        _ => None,
+    }
+}
+
+/// The newest plugin version in a host's catalog: read-only, from `c.catalog` in a test, else by curl (never in a test home).
+fn newest(c: &Ctx, host: Host) -> Result<Version, String> {
+    let rel = catalog_file(host);
+    let text = if let Some(dir) = &c.catalog {
+        std::fs::read_to_string(dir.join(rel)).map_err(|e| format!("cannot read the catalog {rel}: {e}"))?
+    } else if c.home.test {
+        return Err("no catalog in a test home".into());
+    } else {
+        let curl = ensure::windows_dir()?.join(r"System32\curl.exe");
+        let out = Command::new(curl)
+            .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "1M", "--max-time", "30"])
+            .arg(format!("https://raw.githubusercontent.com/{MARKETPLACE}/HEAD/{rel}"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("cannot run curl.exe: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("cannot fetch the catalog {rel} (curl exit code {})", out.status.code().unwrap_or(-1)));
+        }
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    serde_json::from_str::<Value>(&text).ok().and_then(|v| catalog_version(&v)).ok_or_else(|| format!("the catalog {rel} names no MemBaton version"))
+}
+
+fn compare(c: &Ctx, host: Host, list: &Value) -> Compare {
+    let Some(old) = plugin_version(list) else { return Compare::Unknown("the plugin list names no readable MemBaton version".into()) };
+    match newest(c, host) {
+        Ok(new) if old >= new => Compare::Current(old),
+        Ok(new) => Compare::Older(old, new),
+        Err(e) => Compare::Unknown(e),
+    }
+}
+
+/// `membaton update` (0003 spec section 7, U55; 0010 spec sections 4 and 11): reads what is newest, prints the plan without a
+/// question, then updates what is older: the plugins, the exe under `upgrade.lock` (held throughout, so the sweep never
+/// runs beside an upgrader), the `MEMBATON_PORT` deletion, the sweep and the home files, and a summary. With nothing to do
+/// it says so and ends.
 pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     if !c.home.test
         && let Err(e) = known_local_app_data().and_then(|k| localappdata_check(std::env::var("LOCALAPPDATA").ok().as_deref(), &k))
@@ -1253,7 +1345,14 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
             Some(h) => match h.json(&mut o, false, &["plugin", "list", "--json"]) {
                 Err(e) => UpdatePlan::Unreadable(e),
                 Ok(v) if !plugin_listed(&v) => UpdatePlan::NotInstalled,
-                Ok(_) => h.marketplace(&mut o, false).map_or(UpdatePlan::NoMarketplace, UpdatePlan::Update),
+                Ok(v) => {
+                    let cmp = compare(c, host, &v);
+                    // a missing marketplace is a failure even for a current plugin (0010 spec section 11)
+                    h.marketplace(&mut o, false).map_or(UpdatePlan::NoMarketplace, |m| match cmp {
+                        Compare::Current(old) => UpdatePlan::Current(old),
+                        cmp => UpdatePlan::Update(m, cmp),
+                    })
+                }
             },
         };
         hosts.push((host, h, plan));
@@ -1268,6 +1367,18 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let live = live(c);
     let current = Version::current();
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
+    let src = exe_source(c);
+    let files = homefiles::pending(&c.home.dir);
+    if !var && !var_failed && files.is_empty() && matches!(src, ExeSource::Keep(Some(_))) && hosts.iter().all(|(_, _, p)| matches!(p, UpdatePlan::Missing | UpdatePlan::NotInstalled | UpdatePlan::Current(_))) {
+        let mut parts: Vec<String> = hosts.iter().filter_map(|(host, _, p)| if let UpdatePlan::Current(v) = p { Some(format!("{} plugin {v}", host.label())) } else { None }).collect();
+        if let ExeSource::Keep(Some(v)) = &src {
+            parts.push(format!("exe {v}"));
+        }
+        upgrade::reset_guard(&c.home);
+        upgrade::sweep(&c.home);
+        o.say(&format!("MemBaton is up to date: {}.", parts.join(", ")));
+        return true;
+    }
     o.say("Plan:");
     for (i, (host, h, plan)) in hosts.iter().enumerate() {
         let label = host.label();
@@ -1276,16 +1387,21 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
             (UpdatePlan::NotInstalled, _) => "skip, the MemBaton plugin is not installed (`membaton setup` installs it)".to_string(),
             (UpdatePlan::Unreadable(e), _) => format!("cannot tell: {e}"),
             (UpdatePlan::NoMarketplace, _) => format!("cannot update: the marketplace {MARKETPLACE} is not added; run `membaton setup`"),
-            (UpdatePlan::Update(m), Some(_)) => {
+            (UpdatePlan::Current(v), _) => format!("up to date ({v})"),
+            (UpdatePlan::Update(m, cmp), Some(_)) => {
                 let cmds = host.update(m).iter().map(|a| format!("`{}`", shown(*host, a))).collect::<Vec<_>>().join(", then ");
                 let when = if *host == Host::Claude { "Claude Code applies it at its next start" } else { "at once; approve the hooks in /hooks if Codex asks" };
-                format!("run {cmds} ({when})")
+                match cmp {
+                    Compare::Older(old, new) => format!("{old} to {new}: run {cmds} ({when})"),
+                    Compare::Unknown(why) => format!("run {cmds} ({when}) (cannot compare: {why})"),
+                    Compare::Current(_) => unreachable!("a current plugin has no update"),
+                }
             }
-            (UpdatePlan::Update(_), None) => unreachable!("a host to update was found"),
+            (UpdatePlan::Update(..), None) => unreachable!("a host to update was found"),
         };
         o.say(&format!("  {}. {label} plugin: {text}", i + 1));
     }
-    o.say(&match exe_source(c) {
+    o.say(&match &src {
         ExeSource::Running => format!("  3. Exe: install MemBaton {current} from {} as {}, restarting its daemon", c.exe.display(), live.display()),
         ExeSource::Release(r) => format!("  3. Exe: download MemBaton {} from {}, check its SHA-256, version and (when gh is signed in) build attestation, install it as {} and restart its daemon", r.version, r.url, live.display()),
         ExeSource::Keep(v) => format!("  3. Exe: keep MemBaton {} unless an updated plugin names a newer release, which is then downloaded and checked", v.map_or("(not installed)".to_string(), |v| v.to_string())),
@@ -1294,7 +1410,8 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         o.say(&format!("  4. {PORT_VAR}: delete the user variable, which MemBaton no longer reads{test}"));
     }
     // numbered on: an absent MEMBATON_PORT step leaves no gap
-    o.say(&format!("  {}. Home files: write README.md and settings.example.json in {}", if var { 5 } else { 4 }, c.home.dir.display()));
+    let n = if var { 5 } else { 4 };
+    o.say(&if files.is_empty() { format!("  {n}. Home files: up to date in {}", c.home.dir.display()) } else { format!("  {n}. Home files: write README.md and settings.example.json in {}", c.home.dir.display()) });
 
     upgrade::reset_guard(&c.home);
     let mut ok = !var_failed;
@@ -1302,10 +1419,16 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     for (host, h, plan) in &hosts {
         let name = format!("{} plugin", host.label());
         match (plan, h) {
-            (UpdatePlan::Update(m), Some(h)) => {
-                let cmds = host.update(m);
-                if cmds.iter().all(|a| h.step(&mut o, a)) {
-                    mark(&mut o, "ok", &name, "updated");
+            (UpdatePlan::Current(v), _) => mark(&mut o, "ok", &name, format!("up to date ({v})")),
+            (UpdatePlan::Update(m, cmp), Some(h)) => {
+                if host.update(m).iter().all(|a| h.step(&mut o, a)) {
+                    let now = h.json(&mut o, false, &["plugin", "list", "--json"]).ok().and_then(|v| plugin_version(&v));
+                    let text = match (cmp, now) {
+                        (Compare::Older(old, new), Some(n)) if n >= *new => format!("updated {old} to {n}"),
+                        (_, Some(n)) => format!("ran the update; it lists {n}"),
+                        (_, None) => "ran the update; its plugin list names no readable version".to_string(),
+                    };
+                    mark(&mut o, "ok", &name, text);
                     updated.push(*host);
                 } else {
                     mark(&mut o, "fail", &name, format!("its update failed (above). Next: run `membaton update` again, or check `{} plugin list`", host.cmd()));
@@ -1538,8 +1661,14 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
         },
         _ => None,
     };
-    let var = c.home.test || reg_read(ENV_KEY, PORT_VAR).is_ok_and(|v| v.is_some());
+    let var = port_var_present(c).unwrap_or(false);
     let daemon_runs = !matches!(daemon::read_lock(&c.home.dir), Ok(LockState::Free));
+    // shortcut: a test home never counts the Run value or the Path entry, which it only prints; a real run reads them
+    let files = live.is_file() || dir.as_ref().is_some_and(|d| std::fs::read_dir(d).is_ok_and(|r| r.flatten().any(|e| named(&e.file_name().to_string_lossy()))));
+    if !c.purge && !files && !daemon_runs && !(run_set && !c.home.test) && path_now.is_none() && !var && !record_path(&c.home).is_file() && hosts.is_empty() {
+        ui.say("MemBaton is not installed; nothing to remove.");
+        return ok;
+    }
     ui.say("Plan:");
     ui.say(&format!("  {CLOSE_SESSIONS}"));
     if live.is_file() {

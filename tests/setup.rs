@@ -110,6 +110,7 @@ impl Lab {
             no_autostart: false,
             purge: false,
             download: None,
+            catalog: None,
             command_timeout: Duration::from_secs(60),
         }
     }
@@ -691,8 +692,8 @@ fn update_prints_its_plan_asks_nothing_and_runs_every_step() {
         assert!(setup::update(&c, &mut ui), "{}", ui.text());
         assert!(ui.asked.is_empty(), "console {console}, yes {yes}: {:?}", ui.asked);
         for s in [
-            "  1. Claude Code plugin: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start)",
-            "  2. Codex plugin: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks if Codex asks)",
+            "  1. Claude Code plugin: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start) (cannot compare: no catalog in a test home)",
+            "  2. Codex plugin: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks if Codex asks) (cannot compare: no catalog in a test home)",
             &format!("  3. Exe: keep MemBaton {}", daemon::VERSION),
             "  4. MEMBATON_PORT: delete the user variable",
             "  5. Home files: write README.md and settings.example.json",
@@ -704,10 +705,11 @@ fn update_prints_its_plan_asks_nothing_and_runs_every_step() {
             assert!(!ui.has(s), "{s}: {}", ui.text());
         }
         let mut want: Vec<&str> = READS.to_vec();
-        want.extend(["claude plugin marketplace update wm", "claude plugin update membaton@wm", "codex plugin marketplace upgrade wm"]);
+        // each host's list is read again after its commands
+        want.extend(["claude plugin marketplace update wm", "claude plugin update membaton@wm", "claude plugin list --json", "codex plugin marketplace upgrade wm", "codex plugin list --json"]);
         assert_eq!(lab.calls(), want, "console {console}, yes {yes}");
         assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
-        for s in ["[ok] Claude Code plugin: updated", "[ok] Codex plugin: updated", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "- If Codex asks, open /hooks and approve the MemBaton hooks again."] {
+        for s in ["[ok] Claude Code plugin: ran the update; it lists 0.1.0", "[ok] Codex plugin: ran the update; it lists 0.1.0", &format!("[skip] exe: no newer MemBaton than the installed {}", daemon::VERSION), "MEMBATON_PORT: test home: would delete", "- Restart Claude Code", "- If Codex asks, open /hooks and approve the MemBaton hooks again."] {
             assert!(ui.has(s), "{s}: {}", ui.text());
         }
         assert!(ui.at("[ok] Codex plugin") < ui.at("[skip] exe:") && ui.at("[skip] exe:") < ui.at("Summary:"), "plugins before the exe: {}", ui.text());
@@ -733,6 +735,287 @@ fn update_prints_its_plan_asks_nothing_and_runs_every_step() {
     assert!(ui.asked.is_empty() && lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
     assert!(ui.has(&format!("Delete the [mcp_servers.membaton] table from {}; while it exists Codex runs it instead of the plugin's MCP relay and shows no MemBaton tools.", config.display())), "{}", ui.text());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+}
+
+
+/// A folder with both hosts' catalog files naming MemBaton at `claude` and `codex` (with the `v` the marketplace writes), and
+/// the fake hosts told to raise their plugin to those versions; the context reads the folder instead of curl.
+fn catalog(lab: &Lab, claude: &str, codex: &str) -> (TempDir, Ctx) {
+    let dir = TempDir::new("catalog");
+    for (host, rel, ver) in [("claude", ".claude-plugin/marketplace.json", claude), ("codex", ".agents/plugins/marketplace.json", codex)] {
+        let f = dir.path().join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let entry = json!({"name": "membaton", "source": {"source": "git-subdir", "path": format!("plugin/{host}"), "ref": format!("v{ver}"), "sha": "abc"}});
+        std::fs::write(f, json!({"name": "wm", "plugins": [{"name": "other", "source": {"ref": "v9.9.9"}}, entry]}).to_string()).unwrap();
+        std::fs::write(lab.hosts.path().join(format!("{host}-latest")), ver).unwrap();
+    }
+    let c = Ctx { catalog: Some(dir.path().to_path_buf()), ..lab.ctx() };
+    (dir, c)
+}
+
+/// Both plugins installed at these versions, no `MEMBATON_PORT`, the home files as MemBaton writes them: nothing for `update` to do.
+fn current_lab(claude: &str, codex: &str) -> Lab {
+    let lab = Lab::new();
+    lab.state("claude", json!({"marketplace": true, "installed": true, "plugin_version": claude}));
+    lab.state("codex", json!({"marketplace": true, "installed": true, "plugin_version": codex}));
+    lab.codex_config();
+    std::fs::write(lab.h.path().join("test-no-port-var"), "").unwrap();
+    membaton::homefiles::write(lab.h.path()).unwrap();
+    lab
+}
+
+type Change<'a> = (&'a str, &'a dyn Fn(&Lab, &mut Ctx));
+
+const LISTS: [&str; 4] = ["claude plugin list --json", "claude plugin marketplace list --json", "codex plugin list --json", "codex plugin marketplace list --json"];
+
+#[test]
+fn update_with_everything_current_says_so_runs_no_host_command_and_still_resets_the_guard_and_sweeps() {
+    // installed at or above the newest, in the top-level array (Claude Code) and in installed[] (Codex)
+    for (installed, newest) in [("0.5.0", "0.5.0"), ("0.6.0", "0.5.0")] {
+        let lab = current_lab(installed, installed);
+        let (_dir, c) = catalog(&lab, newest, newest);
+        upgrade::write_guard(&lab.h.home(), &upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1], ..upgrade::Guard::default() }).unwrap();
+        std::fs::create_dir_all(lab.bin()).unwrap();
+        std::fs::write(lab.bin().join("mcp-headers-codex-43851.exe"), b"x").unwrap();
+        let modified = |n: &str| std::fs::metadata(lab.h.path().join(n)).unwrap().modified().unwrap();
+        let (r, s) = (modified("README.md"), modified("settings.example.json"));
+        let mut ui = Script::console(&[]);
+        assert!(setup::update(&c, &mut ui), "{}", ui.text());
+        assert_eq!(ui.lines.last().unwrap(), &format!("MemBaton is up to date: Claude Code plugin {installed}, Codex plugin {installed}, exe {}.", daemon::VERSION));
+        assert!(ui.asked.is_empty() && !ui.has("Plan:") && !ui.has("Summary:") && !ui.has("Next steps:"), "{}", ui.text());
+        assert_eq!(lab.calls(), LISTS, "no update command, no re-read");
+        assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
+        assert!(!lab.bin().exists(), "the sweep ran");
+        assert!((modified("README.md"), modified("settings.example.json")) == (r, s), "files that match are not written");
+    }
+    // a host without the plugin or not on PATH is left out; an exe line alone is still the line
+    let lab = current_lab("0.5.0", "0.5.0");
+    lab.state("codex", json!({"marketplace": true, "installed": false}));
+    let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert_eq!(ui.lines.last().unwrap(), &format!("MemBaton is up to date: Claude Code plugin 0.5.0, exe {}.", daemon::VERSION));
+    let none = TempDir::new("no-hosts-update");
+    let c = Ctx { path_var: Some(none.path().as_os_str().to_owned()), ..lab.ctx() };
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert_eq!(ui.lines, [format!("MemBaton is up to date: exe {}.", daemon::VERSION)]);
+}
+
+#[test]
+fn update_with_something_to_change_prints_the_plan_even_when_the_plugins_are_current() {
+    // MEMBATON_PORT present, a home file that differs, a newer cached release, an unreadable list, a missing marketplace
+    let cases: [Change; 5] = [
+        ("port", &|lab, _| std::fs::remove_file(lab.h.path().join("test-no-port-var")).unwrap()),
+        ("file", &|lab, _| std::fs::write(lab.h.path().join("README.md"), b"old").unwrap()),
+        ("release", &|lab, _| cached_release(lab, "9.0.0", b"new")),
+        ("unreadable", &|lab, _| std::fs::write(lab.hosts.path().join("claude-fail"), "plugin list").unwrap()),
+        ("marketplace", &|lab, _| lab.state("claude", json!({"installed": true, "plugin_version": "0.5.0"}))),
+    ];
+    for (case, change) in cases {
+        let lab = current_lab("0.5.0", "0.5.0");
+        change(&lab, &mut lab.ctx());
+        let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+        // never the network: the newer release's download is a missing file
+        let c = Ctx { download: Some(lab.h.path().join("no-such-download")), ..c };
+        let mut ui = Script::default();
+        let ok = setup::update(&c, &mut ui);
+        assert!(ui.has("Plan:") && ui.has("Summary:") && !ui.has("MemBaton is up to date"), "{case}: {}", ui.text());
+        assert_eq!(ok, !matches!(case, "unreadable" | "marketplace" | "release"), "{case}: {}", ui.text());
+        match case {
+            "file" => assert!(ui.has("[ok] home files: wrote README.md in"), "{}", ui.text()),
+            "unreadable" => assert!(ui.has("[fail] Claude Code plugin:") && ui.has("  2. Codex plugin: up to date (0.5.0)"), "{}", ui.text()),
+            "marketplace" => assert!(ui.has("[fail] Claude Code plugin: the marketplace wotjr1649/marketplace is not added"), "{}", ui.text()),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn update_runs_the_commands_only_for_an_older_plugin_and_reports_old_to_new() {
+    let lab = current_lab("0.5.0", "0.3.0");
+    let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("  1. Claude Code plugin: up to date (0.5.0)"), "{}", ui.text());
+    assert!(ui.has("  2. Codex plugin: 0.3.0 to 0.5.0: run `codex plugin marketplace upgrade wm` (at once; approve the hooks in /hooks if Codex asks)"), "{}", ui.text());
+    assert!(ui.has("[ok] Claude Code plugin: up to date (0.5.0)") && ui.has("[ok] Codex plugin: updated 0.3.0 to 0.5.0"), "{}", ui.text());
+    assert_eq!(lab.calls(), [&LISTS[..], &["codex plugin marketplace upgrade wm", "codex plugin list --json"][..]].concat());
+    // the next steps only for the host that changed
+    let next = ui.at("Next steps:");
+    assert!(ui.lines[next..].iter().any(|l| l.contains("open /hooks")) && !ui.has("Restart Claude Code"), "{}", ui.text());
+    // both older: both run, both next steps
+    let lab = current_lab("0.4.0", "0.3.0");
+    let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("  1. Claude Code plugin: 0.4.0 to 0.5.0: run `claude plugin marketplace update wm`, then `claude plugin update membaton@wm` (Claude Code applies it at its next start)"), "{}", ui.text());
+    assert!(ui.has("[ok] Claude Code plugin: updated 0.4.0 to 0.5.0") && ui.has("[ok] Codex plugin: updated 0.3.0 to 0.5.0"), "{}", ui.text());
+    assert!(ui.has("- Restart Claude Code") && ui.has("- If Codex asks, open /hooks"), "{}", ui.text());
+    // a host that keeps listing the old version after its commands: said so, still the commands' success
+    let lab = current_lab("0.4.0", "0.3.0");
+    std::fs::write(lab.hosts.path().join("claude-stays-old"), "").unwrap();
+    let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("[ok] Claude Code plugin: ran the update; it lists 0.4.0") && ui.has("[ok] Codex plugin: updated 0.3.0 to 0.5.0"), "{}", ui.text());
+    assert!(ui.has("- Restart Claude Code"), "Claude Code may list the new version only after its next start: {}", ui.text());
+    // a failing command is still [fail]
+    let lab = current_lab("0.4.0", "0.5.0");
+    lab.fail("claude", "plugin update");
+    let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(!setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("[fail] Claude Code plugin: its update failed (above)") && !ui.has("Restart Claude Code"), "{}", ui.text());
+}
+
+#[test]
+fn update_that_cannot_compare_updates_as_before_and_names_the_cause() {
+    let lab = current_lab("0.4.0", "0.4.0");
+    let (dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    // an unreadable catalog file and one without a MemBaton version
+    std::fs::remove_file(dir.path().join(".claude-plugin/marketplace.json")).unwrap();
+    std::fs::write(dir.path().join(".agents/plugins/marketplace.json"), r#"{"plugins": [{"name": "membaton", "source": {"ref": "main"}}]}"#).unwrap();
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("then `claude plugin update membaton@wm` (Claude Code applies it at its next start) (cannot compare: cannot read the catalog .claude-plugin/marketplace.json: "), "{}", ui.text());
+    assert!(ui.has("(at once; approve the hooks in /hooks if Codex asks) (cannot compare: the catalog .agents/plugins/marketplace.json names no MemBaton version)"), "{}", ui.text());
+    assert!(lab.calls().contains(&"claude plugin update membaton@wm".to_string()) && lab.calls().contains(&"codex plugin marketplace upgrade wm".to_string()), "{:?}", lab.calls());
+    // the host raised its plugin, but the newest is unknown: no claim that it lists the newest
+    assert!(ui.has("[ok] Claude Code plugin: ran the update; it lists ") && ui.has("[ok] Codex plugin: ran the update; it lists "), "{}", ui.text());
+    // an installed version that is no version: no catalog read at all
+    let lab = current_lab("unknown", "0.5.0");
+    let (_dir, c) = catalog(&lab, "0.5.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("(cannot compare: the plugin list names no readable MemBaton version)") && ui.has("  2. Codex plugin: up to date (0.5.0)"), "{}", ui.text());
+}
+
+#[test]
+fn the_plugin_entry_is_found_in_both_list_shapes_and_the_catalog_ref_loses_its_v() {
+    // update's plan shows what was read: a Claude Code array with other plugins first, and Codex's installed[]
+    let lab = current_lab("0.5.0", "0.5.0");
+    let (_dir, c) = catalog(&lab, "0.6.0", "0.5.0");
+    let mut ui = Script::default();
+    assert!(setup::update(&c, &mut ui), "{}", ui.text());
+    assert!(ui.has("  1. Claude Code plugin: 0.5.0 to 0.6.0: run") && ui.has("  2. Codex plugin: up to date (0.5.0)"), "{}", ui.text());
+}
+
+#[test]
+fn update_writes_a_home_file_only_when_its_content_differs() {
+    let lab = Lab::new();
+    lab.installed_both();
+    let home = lab.h.path();
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(ui.has("[ok] home files: wrote README.md and settings.example.json in"), "{}", ui.text());
+    let modified = |n: &str| std::fs::metadata(home.join(n)).unwrap().modified().unwrap();
+    let (r, s) = (modified("README.md"), modified("settings.example.json"));
+    std::thread::sleep(Duration::from_millis(50));
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(ui.has("[ok] home files: up to date in") && ui.has("Home files: up to date in"), "{}", ui.text());
+    assert!((modified("README.md"), modified("settings.example.json")) == (r, s), "unchanged files are not written");
+    std::fs::write(home.join("settings.example.json"), b"old").unwrap();
+    let mut ui = Script::default();
+    assert!(setup::update(&lab.ctx(), &mut ui), "{}", ui.text());
+    assert!(ui.has("[ok] home files: wrote settings.example.json in") && modified("README.md") == r, "{}", ui.text());
+    // setup shares the step
+    let mut ui = Script::default();
+    assert!(setup::setup(&lab.yes(), &mut ui), "{}", ui.text());
+    assert!(ui.has("[ok] home files: up to date in"), "{}", ui.text());
+}
+
+// ---- setup and uninstall with nothing to do (0010 spec section 12) ----
+
+/// Everything setup would check is done: the token, the port, the exe, both plugins, and `--no-path --no-autostart`.
+fn done_lab() -> (Lab, Ctx) {
+    let lab = Lab::new();
+    lab.installed_both();
+    std::fs::write(lab.h.path().join("test-no-port-var"), "").unwrap();
+    let c = Ctx { no_path: true, no_autostart: true, ..lab.ctx() };
+    (lab, c)
+}
+
+#[test]
+fn setup_with_nothing_to_do_prints_its_line_instead_of_a_question_and_still_writes_the_record() {
+    for (console, yes) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (lab, c) = done_lab();
+        let c = Ctx { yes, ..c };
+        upgrade::write_guard(&lab.h.home(), &upgrade::Guard { target: Some("9.0.0".into()), attempts: vec![1], ..upgrade::Guard::default() }).unwrap();
+        let mut ui = Script { console, ..Script::default() };
+        assert!(setup::setup(&c, &mut ui), "console {console}, yes {yes}: {}", ui.text());
+        assert!(ui.asked.is_empty(), "{:?}", ui.asked);
+        assert!(ui.has("Plan (") && ui.has("  4. Claude Code plugin: done, installed"), "{}", ui.text());
+        assert!(ui.at("  6. Autostart") < ui.at("MemBaton is already set up; nothing to change."), "{}", ui.text());
+        for s in ["--yes or MEMBATON_YES=1", "No console to answer", "Setup cancelled"] {
+            assert!(!ui.has(s), "{s}: {}", ui.text());
+        }
+        assert!(setup::record_path(&lab.h.home()).is_file(), "the missing record is written");
+        assert_eq!(upgrade::read_guard(&lab.h.home()), upgrade::Guard::default());
+        assert_eq!(lab.calls(), ["claude plugin list --json", "codex plugin list --json"], "no host change");
+    }
+}
+
+#[test]
+fn setup_keeps_its_question_when_anything_would_change() {
+    // each change alone: MEMBATON_PORT, the Path, autostart, a plugin to install, no token, an unreadable host
+    let cases: [Change; 6] = [
+        ("port", &|lab, _| std::fs::remove_file(lab.h.path().join("test-no-port-var")).unwrap()),
+        ("path", &|_, c| c.no_path = false),
+        ("autostart", &|_, c| c.no_autostart = false),
+        ("plugin", &|lab, _| lab.state("codex", json!({"marketplace": true, "installed": false}))),
+        ("token", &|lab, _| std::fs::remove_file(lab.h.path().join("token")).unwrap()),
+        ("unreadable", &|lab, _| lab.fail("claude", "plugin list")),
+    ];
+    for (case, change) in cases {
+        let (lab, mut c) = done_lab();
+        change(&lab, &mut c);
+        let mut ui = Script::console(&["q"]);
+        setup::setup(&c, &mut ui);
+        assert_eq!(ui.asked.len(), 1, "{case}: {}", ui.text());
+        assert!(!ui.has("MemBaton is already set up"), "{case}: {}", ui.text());
+    }
+}
+
+#[test]
+fn uninstall_with_nothing_installed_asks_nothing_and_says_so() {
+    let lab = Lab::bare();
+    std::fs::write(lab.h.path().join("test-no-port-var"), "").unwrap();
+    // the hosts exist but hold no MemBaton plugin
+    for console in [true, false] {
+        let mut ui = Script { console, ..Script::default() };
+        assert!(setup::uninstall(&lab.ctx(), &mut ui), "{}", ui.text());
+        assert_eq!(ui.lines.last().unwrap(), "MemBaton is not installed; nothing to remove.");
+        assert!(ui.asked.is_empty() && !ui.has("Plan:") && !ui.has("No console"), "{}", ui.text());
+    }
+    assert!(lab.calls().iter().all(|c| c.contains(" list --json")), "{:?}", lab.calls());
+    // anything to remove keeps the plan and its question: the record, a marker, the plugin, a purge
+    let cases: [Change; 5] = [
+        ("record", &|lab, _| {
+            std::fs::create_dir_all(lab.h.path().join("state")).unwrap();
+            std::fs::write(setup::record_path(&lab.h.home()), b"{}").unwrap();
+        }),
+        ("marker", &|lab, _| {
+            std::fs::create_dir_all(lab.install()).unwrap();
+            std::fs::write(lab.install().join("setup-window-1"), b"1").unwrap();
+        }),
+        ("exe", &|lab, _| {
+            std::fs::create_dir_all(lab.install()).unwrap();
+            std::fs::write(lab.install().join("membaton.exe"), fake_exe(daemon::VERSION, "ok")).unwrap();
+        }),
+        ("plugin", &|lab, _| lab.state("claude", json!({"marketplace": true, "installed": true}))),
+        ("purge", &|_, c| c.purge = true),
+    ];
+    for (case, change) in cases {
+        let lab = Lab::bare();
+        std::fs::write(lab.h.path().join("test-no-port-var"), "").unwrap();
+        let mut c = lab.ctx();
+        change(&lab, &mut c);
+        let mut ui = Script::console(&["q"]);
+        assert!(!setup::uninstall(&c, &mut ui), "{case}: {}", ui.text());
+        assert!(ui.has("Plan:") && ui.asked.len() == 1 && !ui.has("not installed; nothing to remove"), "{case}: {}", ui.text());
+    }
 }
 
 /// A Codex plugin copy naming a release whose download is `bytes`.

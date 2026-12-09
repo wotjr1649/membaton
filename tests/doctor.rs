@@ -85,6 +85,7 @@ impl Lab {
             no_autostart: false,
             purge: false,
             download: None,
+            catalog: None,
             command_timeout: Duration::from_secs(60),
         }
     }
