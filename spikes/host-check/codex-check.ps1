@@ -8,10 +8,12 @@
 # -Set c8 runs the real membaton debug build (cargo build) with hooks and a test copy of plugin/codex (MCP relay) installed from a
 # local marketplace, against a test daemon; config.toml in the test home must be absent and ends so. Run it from a shell whose job
 # allows breakaway (not under jobrun).
+# -Set h11 runs the 0011 H11 synthetic acceptance (persisted sessions, a summarizer stub, forget and restore) against a test
+# daemon started directly; also from a shell whose job allows breakaway. Writes h11.json (ids, states and counts only).
 # -Set cold runs the 0003 D8 Codex cold start (U17): three runs of an optimized build with a new test home each, no daemon
 # before the first turn; also from a shell whose job allows breakaway.
 # -Set d0 [-Part all|cli|h5|h3|h1|h4|h6] runs the 0003 D0 host checks (see that block); -Part h6 is interactive (the Codex TUI).
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [string]$Model = 'gpt-6-luna', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'cold', 'd0')][string]$Set = 'm0b',
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [string]$Model = 'gpt-6-luna', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'h11', 'cold', 'd0')][string]$Set = 'm0b',
       [ValidateSet('all', 'cli', 'h5', 'h3', 'h1', 'h1cfg', 'h4', 'h6')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -216,6 +218,145 @@ try {
       Remove-Item -Recurse -Force -LiteralPath (Join-Path $CodexHome 'plugins\cache\mbtest') -ErrorAction SilentlyContinue
       & $mb daemon stop | Out-Host
       Remove-Item Env:MEMBATON_TEST_HOME
+    }
+  }
+  if ($Set -eq 'h11') {
+    # 0011 H11: synthetic acceptance against a test daemon (debug build). The summarizer is the anthropic backend
+    # pointed at a local stub (sumstub.py) through the debug-only MEMBATON_TEST_SUMMARIZER_URL. ensure gives the daemon
+    # a minimal environment without that variable, so this set starts the daemon directly (daemon run --home) and the
+    # hooks find it running; the plugin (MCP relay) is not needed. Routing as c8: config hooks (MbHook) and
+    # MEMBATON_TEST_HOME. Sessions persist (no --ephemeral): session 1, then session 2 once session 1's summary is
+    # written, then session 2 resumed; then forget and restore. h11.json records ids, states and counts only.
+    $cfgFile = Join-Path $CodexHome 'config.toml'
+    if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
+    & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
+    if ($LASTEXITCODE) { throw 'cargo build failed' }
+    $tgt = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
+    $mb = Join-Path $tgt 'debug\membaton.exe'
+    $mbHome = Join-Path $out 'mbhome'
+    if ($mbHome -match '\s') { throw "the test home path must have no space: $mbHome" }
+    New-Item -ItemType Directory -Force $mbHome | Out-Null
+    $sport = FreePort
+    @{ daemon = @{ port = (FreePort) }; summarizer = @{ backends = @('anthropic'); idle_minutes = 1 } } | ConvertTo-Json -Depth 4 -Compress |
+      Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+    'ANTHROPIC_API_KEY=h11-stub-placeholder' | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome '.env')  # not a key: the stub ignores it
+    $procs += StartPy @((Join-Path $here 'sumstub.py'), $sport, (Join-Path $out 'stub.jsonl'))
+    $work = Join-Path $out 'work'
+    'h11' | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $work 'notes.txt')
+    git -C $work init -q
+    git -C $work add notes.txt
+    git -C $work -c user.name=membaton-test -c user.email=test@invalid commit -q -m h11
+    function MbHook($ev, $name, $t) { "hooks.$ev=[{hooks=[{type=`"command`",command=$(Toml "$mb hook codex $name"),commandWindows=$(Toml "& '$mb' hook codex $name"),timeout=$t}]}]" }
+    $hooks = @((MbHook 'SessionStart' 'session-start' 10), (MbHook 'UserPromptSubmit' 'prompt' 5), (MbHook 'Stop' 'stop' 5))
+    $db = Join-Path $mbHome 'membaton.db'
+    function Q { & $py -I (Join-Path $here 'h11_query.py') $db | ConvertFrom-Json }
+    # Waits until the session has n written summaries (8 minutes at most); returns the last query.
+    function WaitWritten($sid, $n) {
+      $until = (Get-Date).AddMinutes(8)
+      do { Start-Sleep 10; $q = Q } while (@($q.summary_log | Where-Object { $_.session_id -eq $sid -and $_.outcome -eq 'written' }).Count -lt $n -and (Get-Date) -lt $until)
+      $q
+    }
+    function LastCp($q, $sid) { ($q.memory | Where-Object { $_.kind -eq 'checkpoint' -and $_.session_id -eq $sid } | Sort-Object seq | Select-Object -Last 1).id }  # not Cp: an alias of Copy-Item
+    function RunH11($tag, [string[]]$head, $prompt) {
+      $a = $head + @('--dangerously-bypass-hook-trust', '--skip-git-repo-check', '--json', '-c', 'sandbox_mode="workspace-write"', '-c', 'windows.sandbox="unelevated"',
+        '-c', "model_reasoning_effort=`"$Effort`"", '-c', "model=`"$Model`"")
+      foreach ($c in $hooks) { $a += @('-c', $c) }
+      $t0 = Get-Date
+      Push-Location $work
+      try { & codex @a $prompt > (Join-Path $out "$tag.jsonl") 2> (Join-Path $out "$tag.err") } finally { Pop-Location }
+      $tid = (Get-Content -LiteralPath (Join-Path $out "$tag.jsonl") | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.type -eq 'thread.started' } | Select-Object -First 1).thread_id
+      $r = [pscustomobject]@{ tag = $tag; exit = $LASTEXITCODE; seconds = [int]((Get-Date) - $t0).TotalSeconds; thread = $tid }
+      Write-Host "$tag done: exit=$($r.exit), $($r.seconds)s, thread $tid"
+      $r
+    }
+    $sessionsBefore = @(Get-ChildItem -LiteralPath (Join-Path $CodexHome 'sessions') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+    $h = [ordered]@{}
+    $env:MEMBATON_TEST_HOME = $mbHome
+    # daemon run needs the token file, which only ensure creates: one ensure start, stopped at once (counted in state\starts).
+    & $mb ensure | Out-Null
+    & $mb daemon stop | Out-Null
+    $startsFile = Join-Path $mbHome 'state\starts'
+    $h.ensure_starts_before = if (Test-Path -LiteralPath $startsFile) { @(Get-Content -LiteralPath $startsFile).Count } else { 0 }
+    $env:MEMBATON_TEST_SUMMARIZER_URL = "http://127.0.0.1:$sport"
+    $daemon = Start-Process $mb -ArgumentList @('daemon', 'run', '--home', $mbHome) -PassThru -WindowStyle Hidden
+    Remove-Item Env:MEMBATON_TEST_SUMMARIZER_URL
+    try {
+      $until = (Get-Date).AddSeconds(20)
+      do { Start-Sleep 1; $st = (& $mb daemon status 2>&1 | Out-String).Trim() } while ($st -notmatch "pid=$($daemon.Id)\b" -and (Get-Date) -lt $until)
+      $h.daemon_pid = $daemon.Id
+      $h.daemon_status_at_start_has_pid = $st -match "pid=$($daemon.Id)\b"
+      & $mb summarizer test *> (Join-Path $out 'h11-sumtest.txt')
+      $h.summarizer_test_exit = $LASTEXITCODE
+      if ($LASTEXITCODE) { throw 'membaton summarizer test failed; see h11-sumtest.txt' }
+      # 3. Session 1: one edit turn, then its summary written.
+      $s1 = RunH11 'h11-s1' @('exec') 'Harness test. Append the line "step one" to notes.txt in the current folder, then reply DONE.'
+      $q = WaitWritten $s1.thread 1
+      $A = LastCp $q $s1.thread
+      $h.s1 = [ordered]@{ thread = $s1.thread; exit = $s1.exit; checkpoint = $A; written = @($q.summary_log | Where-Object { $_.session_id -eq $s1.thread -and $_.outcome -eq 'written' }).Count }
+      if (-not $A) { throw 'session 1 has no written checkpoint' }
+      # 4. Session 2 starts from session 1's handoff.
+      $s2 = RunH11 'h11-s2' @('exec') 'Harness test. Append the line "step two" to notes.txt in the current folder, then reply DONE.'
+      $q = WaitWritten $s2.thread 1
+      $B = LastCp $q $s2.thread
+      $h.s2 = [ordered]@{ thread = $s2.thread; exit = $s2.exit; checkpoint = $B
+        start_rows = @($q.delivery | Where-Object { $_.session_id -eq $s2.thread -and $_.kind -eq 'start' } | Select-Object source, attempt, state, memory_id)
+        sources = @($q.sources | Where-Object { $_.memory_id -eq $B } | ForEach-Object source_id) }
+      $h.s2.start_delivered_with_A = [bool]($h.s2.start_rows | Where-Object { $_.state -eq 'delivered' -and $_.memory_id -eq $A })
+      $h.s2.source_is_A = ($h.s2.sources -join ',') -eq "$A"
+      if ($B) {
+        Push-Location $work  # the memory commands take the project from the current folder
+        try { $show = (& $mb show $B 2>&1 | Out-String) -split "\r?\n" } finally { Pop-Location }
+        $titleA = (& $py -I (Join-Path $here 'h11_query.py') $db title $A | Out-String).Trim()
+        $i = [array]::IndexOf($show, 'Sources:')
+        $h.s2.show_lists_A_title = ($i -ge 0) -and ($show[$i + 1] -eq "- $titleA")
+      }
+      # 5. Session 2 resumed: its new summary supersedes the previous one.
+      $s3 = RunH11 'h11-s2r' @('exec', 'resume', $s2.thread) 'Harness test. Append the line "step three" to notes.txt in the current folder, then reply DONE.'
+      $q = WaitWritten $s2.thread 2
+      $C = LastCp $q $s2.thread
+      $state = { param($q, $id) ($q.memory | Where-Object id -eq $id) }
+      $h.s2r = [ordered]@{ thread = $s3.thread; exit = $s3.exit; checkpoint = $C; B_state = (& $state $q $B).state; C_state = (& $state $q $C).state
+        sources = @($q.sources | Where-Object { $_.memory_id -eq $C } | ForEach-Object source_id)
+        start_rows = @($q.delivery | Where-Object { $_.session_id -eq $s2.thread -and $_.kind -eq 'start' }).Count }
+      $h.s2r.sources_include_B = $h.s2r.sources -contains $B  # with the earlier ancestors (the closure), A among them
+      # 6. Forget A (cascade), then restore its root.
+      Push-Location $work
+      try {
+        $fo = (& $mb forget $A 2>&1 | Out-String) -split "\r?\n"
+        $h.forget_exit = $LASTEXITCODE
+        $q = Q
+        $h.after_forget = @($A, $B, $C | ForEach-Object { $m = & $state $q $_; [ordered]@{ id = $_; state = $m.state; forgotten_from = $m.forgotten_from; root = $m.forget_root_id } })
+        $h.forget_output = [ordered]@{
+          forgot = ($fo | Where-Object { $_ -like 'forgot:*' }) -replace '^forgot: ', ''
+          cascade_ids = @($fo | ForEach-Object { if ($_ -match '^cascade: (\d+) ') { [int]$Matches[1] } })
+          cascade_superseded = ($fo | Where-Object { $_ -like 'cascade (superseded):*' }) -replace '^cascade \(superseded\): ', ''
+          guidance_line = [bool]($fo | Where-Object { $_ -like 'These later checkpoints may also hold later work.*' }) }
+        $root = (& $state $q $A).forget_root_id
+        $ro = (& $mb restore $root 2>&1 | Out-String).Trim()
+        $h.restore_exit = $LASTEXITCODE
+        $h.restore_output = $ro -replace '^restored: ', ''
+        $q = Q
+        $h.after_restore = @($A, $B, $C | ForEach-Object { $m = & $state $q $_; [ordered]@{ id = $_; state = $m.state; forgotten_from = $m.forgotten_from; root = $m.forget_root_id } })
+      } finally { Pop-Location }
+      # 7. Latency of the served blocks and the daemon's start.
+      $lat = @($q.metrics | Where-Object { $null -ne $_.latency_ms } | ForEach-Object { [int]$_.latency_ms } | Sort-Object)
+      $h.metrics = [ordered]@{ rows = $lat.Count; p90_ms = if ($lat.Count) { $lat[[math]::Ceiling(0.9 * $lat.Count) - 1] } else { $null }; max_ms = if ($lat.Count) { $lat[-1] } else { $null }
+        points = @($q.metrics | Group-Object point | ForEach-Object { "$($_.Name)=$($_.Count)" }) }
+      $log = Join-Path $mbHome 'logs\hook.log'
+      $h.hook_log_lines = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log).Count } else { 0 }
+      $h.hook_log_kinds = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log | ForEach-Object { ($_ -split ' ', 4)[1..2] -join ' ' } | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) } else { @() }
+      $h.ensure_starts_after = if (Test-Path -LiteralPath $startsFile) { @(Get-Content -LiteralPath $startsFile).Count } else { 0 }
+      $h.daemon_alive_at_end = -not $daemon.HasExited
+      $h.daemon_status_at_end_has_pid = (& $mb daemon status 2>&1 | Out-String) -match "pid=$($daemon.Id)\b"
+      $h.summary_log = @($q.summary_log | Group-Object outcome | ForEach-Object { "$($_.Name)=$($_.Count)" })
+      $h.stub_calls = @(Get-Content -LiteralPath (Join-Path $out 'stub.jsonl') -ErrorAction SilentlyContinue).Count
+    } finally {
+      & $mb daemon stop | Out-Host
+      if (-not $daemon.WaitForExit(15000)) { taskkill /T /F /PID $daemon.Id 2>$null | Out-Null }
+      Remove-Item Env:MEMBATON_TEST_HOME
+      $h.codex_sessions_added = @(Get-ChildItem -LiteralPath (Join-Path $CodexHome 'sessions') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object FullName | Where-Object { $_ -notin $sessionsBefore })
+      $h | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'h11.json')
+      if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
     }
   }
   if ($Set -eq 'cold') {
