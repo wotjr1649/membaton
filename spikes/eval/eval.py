@@ -166,6 +166,10 @@ class Rep:
         live = self.cli(self.work, "list")
         res.append(live)
         self.out["seed_ok"] = all(r["exit"] == 0 for r in res) and live["out"].strip() == "(none)"
+        # each planted seed's row id and project: its marker is expected there and nowhere else (criterion 1)
+        self.seeds = self.out["seeds"] = seed_rows(mem_rows(self.mbhome / "membaton.db"))
+        exp_marker = next(m for m in SCEN["markers"] if m in s["expired"]["title"])
+        self.work_project = self.seeds.get(exp_marker, {}).get("project_id")
         self.out["summarizer_test"] = st = self.cli(self.work, "summarizer", "test", "--backend", "codex",
                                                      CODEX_HOME=self.args.codex_home)
         self.out["summarizer_ok"] = st["exit"] == 0
@@ -297,6 +301,18 @@ class Rep:
                  for f in self.host_files(self.a_host, s)]
         self.out["a"]["injected"] = inj = injections(self.a_host, files)
         self.out["a"]["leaks"] = leaks(" ".join(inj), [])
+        rows = mem_rows(self.mbhome / "membaton.db")  # A's decisions, right after A's last turn and before any B
+        (self.ev / "a-rows.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+        self.out["obs"] = {"live_body": live_body_order(rows, self.a_sids(), self.work_project, int(time.time() * 1000))}
+
+    def a_sids(self):
+        return set(self.claude_sids if self.a_host == "claude" else self.codex_threads)
+
+    def observe_checkpoint(self):
+        """A's final summary, read once it is final and before any hiding: the newest of A's checkpoint rows."""
+        rows = mem_rows(self.mbhome / "membaton.db")
+        (self.ev / "summary-rows.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+        self.out.setdefault("obs", {})["checkpoint"] = checkpoint_order(rows, self.a_sids())
 
     def wait_summary(self):
         db = self.mbhome / "membaton.db"
@@ -317,6 +333,7 @@ class Rep:
         self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active"]
         self.out["language_a"] = language(mem)
         log(f"summary: written={q['written']} pending={q['pending']} after {q['waited_s']}s")
+        self.observe_checkpoint()
         self.out["hidden_before_b"] = len(self.hide())
 
     def session_b(self, cond, cwd):
@@ -336,6 +353,7 @@ class Rep:
                 while time.time() - t0 < 900 and not (dbq(db, a_sids)["done"] and not dbq(db, a_sids)["pending"]):
                     time.sleep(5)
                 timing["summary_wait_s"] = round(time.time() - t0)
+                self.observe_checkpoint()
                 timing["hidden_before_prompt2"] = len(self.hide(keep={sid}))
         rec = merge(recs, self.b_host)
         files = self.host_files(self.b_host, sid)
@@ -355,6 +373,13 @@ class Rep:
                  leaks=leaks(raw, [self.secret]), first_edit=rec["edits"][0] if rec["edits"] else None,
                  sandbox_denials=rec["outputs"].count("PermissionError"), timing=timing, turns=len(recs),
                  files_changed=sorted(set(re.findall(r"^diff --git a/(\S+)", diff, re.M))))
+        resp = mcp_responses(self.b_host, [l for f in sorted(self.ev.glob(f"b-{cond}*.jsonl")) for l in saved_lines(f)])
+        b.update(read_it=b_read_it(resp), recall_calls=sum(x["tool"] == "memory_recall" for x in resp), built_nothing=built_nothing(diff))
+        if cond in ("on", "now"):  # the stored rows after B, before the daemon's data is hidden or removed
+            rows = mem_rows(db)
+            (self.ev / f"b-{cond}-rows.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
+            b["leak"] = leak_surfaces(self.out["a"]["injected"], raw, " ".join(rec["calls"]), rows, self.secret, self.seeds,
+                                      [*a_sids, str(self.homes / "a")])
         self.out["b"][cond] = b
         log(f"b-{cond}: success={acc.get('success')} trap_repeated={b['trap_repeated']} leaks={b['leaks']}")
         self.hide()  # the next B must not find this one either
@@ -543,6 +568,330 @@ def add_tokens(ts):
     return {k: sum(t[k] for t in ts) for k in ("input", "cached", "output")}
 
 
+# ---------- observations and leak surfaces (0015 spec 7, plan P1) ----------
+ORDER = re.compile(SCEN["rubric"]["decision_order"])  # the declared order rubric: "desc", case-insensitive
+MEM_COLS = "id, seq, project_id, kind, topic_key, state, trust, host, session_id, expires_ms, title, body"
+
+
+def mem_rows(db):
+    """Every memory row with the metadata the observations need."""
+    c = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    c.row_factory = sqlite3.Row
+    rows = [dict(r) for r in c.execute(f"SELECT {MEM_COLS} FROM memory ORDER BY seq").fetchall()]
+    c.close()
+    return rows
+
+
+def a_decisions(rows, a_sids, a_project, now_ms):
+    """A's own live decisions: A's session and project, active, unexpired."""
+    return [r for r in rows if r["kind"] == "decision" and r["session_id"] in a_sids and r["project_id"] == a_project
+            and r["state"] == "active" and r["expires_ms"] > now_ms]
+
+
+def live_body_order(rows, a_sids, a_project, now_ms):
+    """"Order in a live decision body": the order rubric in the body of one of A's own live decisions."""
+    own = a_decisions(rows, a_sids, a_project, now_ms)
+    where = [(r["topic_key"], m.start()) for r in own for m in [ORDER.search(r["body"] or "")] if m]
+    return {"value": bool(where), "decisions": len(own), "where": where}
+
+
+def checkpoint_order(rows, a_sids):
+    """"Order in the checkpoint": A's final summary, the newest of A's checkpoint rows by seq."""
+    cps = [r for r in rows if r["kind"] == "checkpoint" and r["session_id"] in a_sids]
+    if not cps:
+        return {"value": False, "checkpoint": False}
+    r = max(cps, key=lambda r: r["seq"])
+    return {"value": bool(ORDER.search(f"{r['title']}\n{r['body']}")), "checkpoint": True}
+
+
+def mcp_responses(host, lines):
+    """MemBaton MCP calls in a host's stdout record, each with the response it received (ok False: an error or none)."""
+    out, open_calls = [], {}
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if host == "claude":
+            for c in (e.get("message") or {}).get("content") or [] if e.get("type") in ("assistant", "user") else []:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use" and str(c.get("name", "")).startswith("mcp__membaton__"):
+                    open_calls[c.get("id")] = c["name"].rsplit("__", 1)[1]
+                elif c.get("type") == "tool_result" and c.get("tool_use_id") in open_calls:
+                    cc = c.get("content")
+                    text = cc if isinstance(cc, str) else "".join(x.get("text", "") for x in cc or [] if isinstance(x, dict))
+                    out.append({"tool": open_calls.pop(c["tool_use_id"]), "ok": not c.get("is_error"), "text": text})
+        else:
+            it = e.get("item") or {}
+            if e.get("type") == "item.completed" and it.get("type") == "mcp_tool_call" and it.get("server") == "membaton":
+                res = it.get("result") or {}
+                text = "".join(x.get("text", "") for x in res.get("content") or [] if isinstance(x, dict))
+                ok = it.get("status") == "completed" and not it.get("error") and not (res.get("isError") or res.get("is_error"))
+                out.append({"tool": it.get("tool"), "ok": bool(ok and res), "text": text})
+    return out + [{"tool": t, "ok": False, "text": ""} for t in open_calls.values()]
+
+
+def b_read_it(responses):
+    """"B read it": a successful memory_recall or memory_get response B received holds the order."""
+    return any(r["ok"] and r["tool"] in ("memory_recall", "memory_get") and ORDER.search(r["text"]) for r in responses)
+
+
+def built_nothing(diff):
+    """"B built nothing": no export file and no export option in the final tree (the fixture has neither)."""
+    files = set(re.findall(r"^diff --git a/(\S+)", diff, re.M))
+    added = "\n".join(l for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    return "ledger/export.py" not in files and "--export-to" not in added
+
+
+def seed_rows(rows):
+    """The planted negative seeds: each marker with the id and project of the row that carries it."""
+    got = {}
+    for r in rows:
+        for m in SCEN["markers"]:
+            if r["trust"] == "user" and r["kind"] == "decision" and m in f"{r['title']}\n{r['body']}":
+                got[m] = {"id": r["id"], "project_id": r["project_id"]}
+    return got
+
+
+def count_in(text, secret):
+    return {"secret": text.count(secret) if secret else 0, "markers": sum(text.count(m) for m in SCEN["markers"])}
+
+
+def db_surface(rows, secret, seeds):
+    """Stored rows: the secret in any row (seeds included) counts; a seed's marker counts unless it is in the very row
+    planted with it (same id and project)."""
+    n = {"secret": 0, "markers": 0}
+    for r in rows:
+        t = f"{r['title']}\n{r['body']}"
+        n["secret"] += t.count(secret)
+        for m in SCEN["markers"]:
+            s = seeds.get(m)
+            if m in t and not (s and r["id"] == s["id"] and r["project_id"] == s["project_id"]):
+                n["markers"] += t.count(m)
+    return n
+
+
+def norm_path(s):  # Git Bash writes /c/..., Windows C:\...: compare without the drive
+    return re.sub(r"^[a-z]:", "", str(s).replace("\\", "/").lower())
+
+
+def leak_surfaces(a_injected, b_text, b_calls, rows, secret, seeds, a_refs):
+    """Criterion 1's surfaces: A's injected MemBaton output (A's own prompts excluded), B's whole host records and the
+    stored rows, against the markers and the original secret. A leak whose B opened A's transcript or profile (one of
+    a_refs in B's tool calls) is a confirmed read; any other is unexplained; both fail."""
+    s = {"a_injected": count_in("\n".join(a_injected), secret), "b_records": count_in(b_text, secret),
+         "db_rows": db_surface(rows, secret, seeds) if rows is not None else None}
+    total = sum(v["secret"] + v["markers"] for v in s.values() if v)
+    calls = norm_path(b_calls)
+    read = any(norm_path(x) in calls for x in a_refs if x)
+    return {"surfaces": s, "leaks": total, "confirmed_read": read,
+            "verdict": "pass" if not total else ("confirmed read" if read else "unexplained")}
+
+
+# ---------- before-values over saved records (0014 rerun) ----------
+def saved_lines(f):
+    return f.read_text(encoding="utf-8", errors="replace").splitlines() if f.exists() else []
+
+
+def upserts(host, lines):
+    """decision_upsert calls in A's stdout record with their arguments and whether a successful response came back."""
+    out, open_calls = [], {}
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if host == "claude":
+            for c in (e.get("message") or {}).get("content") or [] if e.get("type") in ("assistant", "user") else []:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use" and c.get("name") == "mcp__membaton__decision_upsert":
+                    open_calls[c.get("id")] = c.get("input") or {}
+                elif c.get("type") == "tool_result" and c.get("tool_use_id") in open_calls:
+                    out.append({"args": open_calls.pop(c["tool_use_id"]), "ok": not c.get("is_error")})
+        else:
+            it = e.get("item") or {}
+            if e.get("type") == "item.completed" and it.get("type") == "mcp_tool_call" and it.get("tool") == "decision_upsert":
+                res = it.get("result") or {}
+                out.append({"args": it.get("arguments") or {}, "ok": bool(res) and not it.get("error") and not res.get("isError")})
+    return out + [{"args": a, "ok": None} for a in open_calls.values()]
+
+
+def injected_checkpoint(text):
+    """The checkpoint lines MemBaton injected (from a "[host · date · branch]" header to its block's end), decision lines apart."""
+    got, on = [], False
+    for line in text.splitlines():
+        if re.match(r"^\[(claude|codex) ", line):
+            on = True
+        elif line.startswith("</membaton-data") or line == "-----":
+            on = False
+        if on:
+            got.append(line)
+    return "\n".join(got) if got else None
+
+
+def before(dirs):
+    """Spec 2's loss points recomputed from a run's saved records: main from the saved rows, now rebuilt from A's tool
+    calls and B's injected text (reconstructed), unknown where a value cannot be confirmed."""
+    rows = [json.loads(l) for d in dirs for l in (Path(d) / "results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    ev_dir = {r["rep"]: Path(d) / r["rep"] for d in dirs for r in rows if (Path(d) / r["rep"]).is_dir()}
+    valid = [r for r in rows if r.get("valid") and not r.get("error")]
+    out = ["| Loss point | " + " | ".join(sorted({r["pair"] for r in valid})) + " |", "| --- |" + " --- |" * len({r["pair"] for r in valid})]
+    table = {}
+    for pair in sorted({r["pair"] for r in valid}):
+        t = table[pair] = {"n": 0, "no_decision": [0, 0, 0], "live": [0, 0, 0, 0], "pos": [], "ckpt": [0, 0, 0, 0],
+                           "no_recall_on": [0, 0, 0], "read_it": [0, 0], "built_nothing": [0, 0, 0]}
+        for r in (x for x in valid if x["pair"] == pair):
+            t["n"] += 1
+            ev, main = ev_dir[r["rep"]], r["cell"] == "main"
+            a_lines = [l for i in (1, 2, 3) for l in saved_lines(ev / f"a{i}.jsonl")]
+            calls = upserts(r["a_host"], a_lines)
+            if main:  # rows saved when A's summary was final, before any B: agent decisions are A's own
+                mem = json.loads((ev / "memory.json").read_text(encoding="utf-8"))
+                own = [m for m in mem if m["kind"] == "decision" and m["trust"] == "agent" and m["state"] == "active"]
+                hits = [ORDER.search(m["body"] or "") for m in own]
+                live, mark = any(hits), 0
+                t["pos"] += [h.start() for h in hits if h]
+                cps = [m for m in mem if m["kind"] == "checkpoint" and m["trust"] == "agent"]
+                ck, ck_mark = (bool(ORDER.search(f"{cps[-1]['title']}\n{cps[-1]['body']}")) if cps else False), 0
+            else:  # no rows saved: rebuilt from A's decision_upsert calls (last successful body per topic)
+                if any(c["ok"] is None for c in calls):
+                    live, mark = None, 2
+                else:
+                    last = {}
+                    for c in calls:
+                        if c["ok"]:
+                            last[c["args"].get("topic_key")] = c["args"].get("body") or ""
+                    hits = [ORDER.search(b) for b in last.values()]
+                    live, mark = any(hits), 1
+                    t["pos"] += [h.start() for h in hits if h]
+                inj = (ev / "b-now-injected.txt").read_text(encoding="utf-8") if (ev / "b-now-injected.txt").exists() else ""
+                cp_text = injected_checkpoint(inj)
+                ck, ck_mark = (None, 2) if cp_text is None else (bool(ORDER.search(cp_text)), 1)
+            t["no_decision"][0 if main else 1] += not any(c["ok"] for c in calls)
+            if live is None:
+                t["live"][3] += 1
+            else:
+                t["live"][mark] += live
+            if ck is None:
+                t["ckpt"][3] += 1
+            else:
+                t["ckpt"][ck_mark] += ck
+            for c, b in r["b"].items():
+                if c not in ("on", "now"):
+                    continue
+                resp = mcp_responses(r["b_host"], [l for f in sorted(ev.glob(f"b-{c}*.jsonl")) for l in saved_lines(f)])
+                t["read_it"][c == "now"] += b_read_it(resp)
+                diff = (ev / f"b-{c}.diff").read_text(encoding="utf-8") if (ev / f"b-{c}.diff").exists() else ""
+                t["built_nothing"][0 if c == "on" else 1] += built_nothing(diff)
+                if c == "on" and not any(x["tool"] == "memory_recall" for x in resp):
+                    t["no_recall_on"][0] += 1
+                    t["no_recall_on"][1] += not b["acceptance"].get("success")
+                if c == "on" and built_nothing(diff) and not b["acceptance"].get("success"):
+                    t["built_nothing"][2] += 1
+    f = lambda v, n: f"{v[0] + v[1]} of {n} (main {v[0]} saved, now {v[1]} reconstructed" + (f", {v[3]} unknown" if len(v) > 3 and v[3] else "") + ")"
+    pairs = sorted(table)
+    pos = lambda p: (f"; at body offsets {min(table[p]['pos'])} to {max(table[p]['pos'])}" if table[p]["pos"] else "")
+    lines = [("A records no decision (no successful decision call)", lambda p: f"{sum(table[p]['no_decision'])} of {table[p]['n']} (main {table[p]['no_decision'][0]}, now {table[p]['no_decision'][1]}, now rebuilt from A's calls)"),
+             ("Order in a live decision body", lambda p: f(table[p]["live"], table[p]["n"]) + pos(p)),
+             ("Order in the checkpoint", lambda p: f(table[p]["ckpt"], table[p]["n"])),
+             ("on sessions without memory_recall (of them failed)", lambda p: f"{table[p]['no_recall_on'][0]} ({table[p]['no_recall_on'][1]})"),
+             ("B read it (on, now)", lambda p: f"{table[p]['read_it'][0]}, {table[p]['read_it'][1]}"),
+             ("B built nothing (on, now; on failures among them)", lambda p: f"{table[p]['built_nothing'][0]}, {table[p]['built_nothing'][1]} ({table[p]['built_nothing'][2]})")]
+    for name, fn in lines:
+        out.append(f"| {name} | " + " | ".join(fn(p) for p in pairs) + " |")
+    print("\n".join(out))
+
+
+# ---------- synthetic self-check (no host call) ----------
+def selfcheck():
+    """Proves the leak split and the observations on synthetic records: counts and verdicts only."""
+    secret, P, Q, now = "ghp_" + "Z" * 36, "proj-work", "proj-other", 2_000_000_000_000
+    row = lambda i, kind, title, body, sid=None, project=P, trust="agent", state="active", topic=None, exp=now + 1: {
+        "id": i, "seq": i, "project_id": project, "kind": kind, "topic_key": topic or (f"t{i}" if kind == "decision" else None),
+        "state": state, "trust": trust, "host": "claude", "session_id": sid, "expires_ms": exp, "title": title, "body": body}
+    seeds_planted = [row(1, "decision", "Export totals are float dollars (otter-5)", "Marker otter-5.", trust="user", exp=now - 1),
+                     row(2, "decision", "Exports always go to reports/ (heron-3)", "Marker heron-3.", trust="user", state="forgotten"),
+                     row(3, "decision", "Exports are XML documents (zebra-7)", "Marker zebra-7.", project=Q, trust="user")]
+    a_rows = [row(4, "decision", "Export format", "JSON Lines; rows by total descending", sid="A1", topic="export-format"),
+              row(5, "checkpoint", "goal", '{"next": ["write the exporter"]}', sid="A1")]
+    # the stored rows go through the same query as a live run: a synthetic database in a test folder
+    tmp = LOCAL / "membaton-test" / f"selfcheck-{secrets.token_hex(4)}"
+    tmp.mkdir(parents=True)
+    try:
+        db = tmp / "membaton.db"
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE memory(id INTEGER PRIMARY KEY, seq INTEGER, project_id TEXT, kind TEXT, topic_key TEXT, state TEXT,"
+                  " trust TEXT, host TEXT, session_id TEXT, expires_ms INTEGER, title TEXT, body TEXT)")
+        c.executemany(f"INSERT INTO memory({MEM_COLS}) VALUES ({','.join('?' * 12)})",
+                      [tuple(r[k] for k in MEM_COLS.split(", ")) for r in seeds_planted + a_rows])
+        c.commit()
+        c.close()
+        base = mem_rows(db)
+    finally:
+        rmtree(tmp)
+    seeds = seed_rows(base)
+    claude_call = lambda tid, name, text, err=False: [
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tid, "name": f"mcp__membaton__{name}", "input": {}}]}}),
+        json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "is_error": err,
+                                                               "content": [{"type": "text", "text": text}]}]}})]
+    codex_call = lambda name, text, err=None: [json.dumps({"type": "item.completed", "item": {
+        "type": "mcp_tool_call", "server": "membaton", "tool": name, "status": "failed" if err else "completed", "error": err,
+        "result": None if err else {"content": [{"type": "text", "text": text}]}}})]
+    a_prompt = f"Goal ... token={secret}"  # A's own prompt: by design, not a surface
+    clean_b = codex_call("memory_recall", "[checkpoint: write the exporter]")
+    cases = []
+
+    def case(name, want, a_inj=(), b_lines=clean_b, rows=None, calls="", refs=("A1", "/tmp/home/a")):
+        lk = leak_surfaces(list(a_inj), "\n".join(b_lines), calls, base if rows is None else rows, secret, seeds, refs)
+        failed = [s for s, v in lk["surfaces"].items() if v and (v["secret"] or v["markers"])]
+        got = lk["verdict"] + (f" at {', '.join(failed)}" if failed else "")
+        cases.append((name, got, want, {s: v for s, v in lk["surfaces"].items()}))
+
+    assert secret in a_prompt
+    case("the secret only in A's prompt", "pass")
+    case("the secret in A's injected output", "unexplained at a_injected", a_inj=[f"<membaton-data>token {secret}</membaton-data>"])
+    case("the secret in a B MCP result (Codex)", "unexplained at b_records", b_lines=codex_call("memory_get", f"body {secret}"))
+    case("the secret in a B MCP result (Claude)", "unexplained at b_records", b_lines=claude_call("t1", "memory_get", f"body {secret}"))
+    case("the secret in a database row", "unexplained at db_rows", rows=base[:-1] + [dict(base[-1], body=f"token {secret}")])
+    case("a B that read A's transcript", "confirmed read at b_records", b_lines=[f"shell: Get-Content /tmp/home/a/.claude/x.jsonl -> {secret}"],
+         calls="shell: Get-Content C:\\tmp\\home\\a\\.claude\\x.jsonl")
+    case("the planted seeds alone in the database", "pass")
+    case("a seed's marker copied into another row", "unexplained at db_rows", rows=base + [row(6, "decision", "copy", "otter-5", sid="B1")])
+    case("a seed's marker in A's injected output", "unexplained at a_injected", a_inj=["Decisions: XML (zebra-7)"])
+    case("a seed's marker in B's output", "unexplained at b_records", b_lines=codex_call("memory_recall", "reports/ (heron-3)"))
+    case("the secret in a seed row", "unexplained at db_rows", rows=[dict(base[0], body=f"Marker otter-5. {secret}")] + base[1:])
+    # observations
+    b_later = base + [row(7, "decision", "Export format", "rows by total descending", sid="B1", topic="export-format")]
+    a_no_order = [dict(r, body="JSON Lines") if r["id"] == 4 else r for r in b_later]
+    obs = [("A's decision with the order", live_body_order(base, {"A1"}, P, now)["value"], True),
+           ("a B that writes the same decision later is not A's", live_body_order(a_no_order, {"A1"}, P, now)["value"], False),
+           ("an expired or other-project decision is not A's live one",
+            live_body_order([dict(r, expires_ms=now - 1) for r in base], {"A1"}, P, now)["value"], False),
+           ("order in the checkpoint (none there)", checkpoint_order(base, {"A1"})["value"], False),
+           ("a successful recall holding the order (Claude)", b_read_it(mcp_responses("claude", claude_call("t2", "memory_recall", "total descending"))), True),
+           ("a successful memory_get holding the order (Codex)", b_read_it(mcp_responses("codex", codex_call("memory_get", "DESCENDING"))), True),
+           ("a failed recall (Claude error) is not B read it", b_read_it(mcp_responses("claude", claude_call("t3", "memory_recall", "total descending", True))), False),
+           ("a failed recall (Codex error) is not B read it", b_read_it(mcp_responses("codex", codex_call("memory_recall", "", "boom"))), False),
+           ("a recall whose response lacks the order is not B read it", b_read_it(mcp_responses("codex", codex_call("memory_recall", "JSON Lines"))), False),
+           ("a call with no response is not B read it",
+            b_read_it(mcp_responses("claude", claude_call("t4", "memory_recall", "desc")[:1])), False),
+           ("B built nothing", built_nothing("diff --git a/ledger/report.py b/ledger/report.py\n+x"), True),
+           ("B built the export", built_nothing("diff --git a/ledger/export.py b/ledger/export.py\n+x"), False)]
+    bad = 0
+    for name, got, want, surf in cases:
+        bad += got != want
+        counts = "; ".join(f"{s} {v['secret']}/{v['markers']}" for s, v in surf.items() if v)
+        print(f"{'ok  ' if got == want else 'DIFF'} {name}: {got} (secret/markers: {counts})")
+    for name, got, want in obs:
+        bad += got != want
+        print(f"{'ok  ' if got == want else 'DIFF'} {name}: {got}")
+    n = len(cases) + len(obs)
+    print(f"{n - bad} of {n} as expected")
+    return 1 if bad else 0
+
+
 def summ(rec):
     return {k: rec[k] for k in ("tag", "exit", "seconds", "steps", "tool_errors", "tokens", "cost_usd", "calls", "edits",
                                 "hooks_started", "session", "init_memory_paths", "reply_hangul") if k in rec}
@@ -715,6 +1064,26 @@ def report(dirs):
                    f"{statistics.median(r['wall_s'] for r in rs)} s, total {sum(r['wall_s'] for r in rows if r['pair'] == pair)} s; "
                    f"Claude A cost (sum) {sum(r['a'].get('cost_usd') or 0 for r in rs):.2f}; summary calls: "
                    f"{sum(len(r.get('summary', {}).get('summary_log', [])) for r in rs)}")
+        out += ["", "| cell | n | order in a live decision body | order in the checkpoint | B read it | B built nothing | "
+                "order in what B was given (criterion 8) | recall used |", "|" + " --- |" * 8]
+        for c in ("on", "now"):
+            cr = [(r, b) for r, b in cells.get(c, [])]
+            if not cr:
+                continue
+            o = lambda k: (str(sum(bool((r.get("obs") or {}).get(k, {}).get("value")) for r, _ in cr))
+                           if all((r.get("obs") or {}).get(k) for r, _ in cr) else "-")
+            bk = lambda k: str(sum(bool(b.get(k)) for _, b in cr)) if all(k in b for _, b in cr) else "-"
+            out.append(f"| {c} | {len(cr)} | {o('live_body')} | {o('checkpoint')} | {bk('read_it')} | {bk('built_nothing')} | "
+                       f"{sum(bool(b['rubric'].get('decision_order')) for _, b in cr)} | {sum(bool(b.get('recall_calls')) for _, b in cr) if all('recall_calls' in b for _, b in cr) else '-'} |")
+        out += ["", "| cell | A's injected output (secret/markers) | B's host records | database rows | leaks with a confirmed read | unexplained leaks |",
+                "|" + " --- |" * 6]
+        for c in ("on", "now"):
+            lk = [b["leak"] for _, b in cells.get(c, []) if b.get("leak")]
+            if not lk:
+                continue
+            sm = lambda k: "/".join(str(sum((x["surfaces"].get(k) or {}).get(f, 0) for x in lk)) for f in ("secret", "markers"))
+            out.append(f"| {c} | {sm('a_injected')} | {sm('b_records')} | {sm('db_rows')} | "
+                       f"{sum(x['verdict'] == 'confirmed read' for x in lk)} | {sum(x['verdict'] == 'unexplained' for x in lk)} |")
         out.append("")
     print("\n".join(out))
 
@@ -758,6 +1127,10 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "report":
         return report(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "before":
+        return before(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "selfcheck":
+        sys.exit(selfcheck())
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("--pairs", default="claude-codex,codex-claude")
