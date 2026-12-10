@@ -8,4 +8,5 @@
 - P1-P4: dependencies at newest (exact pins, lock refreshed), MCP versions 2025-06-18 and 2026-07-28 only with the daemon guard, the per-host era in `meta` and doctor's `mcp` lines, Dependabot and the weekly audit workflow. Code review: CHANGES (initialize after discover carried a stale header), fixed and ACCEPTed; the spec now says `initialize` is forwarded without the header.
 - P5: full tests, clippy, load tests, breakaway tests and host-check c8 for both hosts PASS (rerun after the relay fix). P6: Claude reached MemBaton only through discover; Codex recorded 2026-07-28 with sharing on and 2025-06-18 with it off, doctor [ok]/[warn] as spec 5; evidence private.
 - P7: v0.7.0 published (built from the version commit, installer and attestation verified), marketplace entries updated; the audit workflow passed its manual run; Dependabot alerts none.
-- Next action: the user runs `membaton update` and doctor (mcp lines) and checks the account's Actions notification settings; then P8 measurement (both hosts recorded or 2 weeks) and close.
+- Real PC (read only) after the user's update: exe, daemon and both plugins 0.7.0, schema 5, both `mcp` lines not observed yet before new sessions.
+- Next action: the user checks the account's Actions notification settings; P8 measurement (both hosts recorded or 2 weeks), then close.
