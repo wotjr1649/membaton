@@ -1,6 +1,6 @@
 # 0013 Dependencies and MCP: Spec
 
-- Status: sections 1 to 9 passed their audit and shipped as 0.7.0; section 10 (U85, 0.7.1) is new, for its spec audit. The decisions it builds on are U82 to U85.
+- Status: closed (U88). Sections 1 to 9 shipped first, section 10 (U85) in the follow-up release; the contracts moved into `docs/specs/` as section 9 lists. The decisions it builds on are U82 to U85.
 - Relies on: [network-auth.md](../../specs/network-auth.md) (MCP, MCP relay), [scope-session.md](../../specs/scope-session.md) (binding), [storage.md](../../specs/storage.md) (`meta`), [distribution.md](../../specs/distribution.md) (Release, Doctor), [decisions.md](../../specs/decisions.md) (U15, U24, U66, U82 to U85).
 - Crate, tool and host version numbers stay in the private evidence (`artifacts/0013-deps/`: `analysis.md`, `dep-trial.md`, the spike records), as AGENTS.md requires; this spec names releases by their role ("the newest release").
 
@@ -62,6 +62,8 @@ Four direct dependencies move, two GitHub files are added, the MCP server suppor
 ## 7. Measurement after release
 
 Read only on the user's PC, reported once both hosts have a recorded era or 2 weeks have passed: doctor's two `mcp` lines; the first scheduled `audit.yml` run's outcome; the first Dependabot pull requests (number, grouping, pins still exact). Kept private.
+
+- **Measured at closing (2026-12-10)**, on the user's PC after updating to the release with section 10, read only: Claude Code's `mcp` line is `[ok]` at 2026-07-28; Codex has no MemBaton tool call observed yet; no `mcp-refused` line. `audit.yml`'s manual run passed and no scheduled run has happened yet; there is no Dependabot pull request and no alert yet. The user closed the change without the two-week wait ([U88](../../specs/decisions.md)): the Codex era line after a real Codex MemBaton tool call and the first scheduled audit run, read from the Actions tab, are checked in 0014. Details private.
 
 ## 8. Defaults (confirmed in U84)
 
