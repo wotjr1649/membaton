@@ -16,12 +16,12 @@ axum = "=0.8.9"
 clap = { version = "=4.6.10", features = ["derive"] }
 dunce = "=1.0.5"
 hmac = "=0.13.0"
-rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-streamable-http-server", "macros"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "=1.2.3"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 sha2 = "=0.11.3"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "time", "sync"] }
 unicode-normalization = "=0.1.26"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
