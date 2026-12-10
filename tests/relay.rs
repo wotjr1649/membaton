@@ -110,7 +110,7 @@ fn error_code(v: &Value) -> i64 {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Post {
-    /// Answers with JSON (initialize negotiates 2025-06-18); a notification gets 202.
+    /// Answers with JSON (initialize echoes the requested version, else 2025-06-18); a notification gets 202.
     Json,
     /// Answers as an event stream.
     Sse,
@@ -120,6 +120,8 @@ enum Post {
     Drop,
     /// Answers 500.
     Status500,
+    /// Answers 400 with a -32022 body, as the daemon's guard does.
+    Status400,
     /// Waits a second, then answers.
     Slow,
 }
@@ -210,7 +212,11 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
             reply(&mut w, 202, "application/json", "");
             continue;
         };
-        let result = if body["method"] == "initialize" { json!({"protocolVersion": "2025-06-18"}) } else { json!({"method": body["method"]}) };
+        let result = if body["method"] == "initialize" {
+            json!({"protocolVersion": body["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18")})
+        } else {
+            json!({"method": body["method"]})
+        };
         let answer = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
         match post {
             Post::Json => reply(&mut w, 200, "application/json", &answer),
@@ -223,6 +229,7 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
             }
             Post::Drop => return,
             Post::Status500 => reply(&mut w, 500, "text/plain", &"x".repeat(300)),
+            Post::Status400 => reply(&mut w, 400, "application/json", &json!({"jsonrpc": "2.0", "id": null, "error": mcp::unsupported_error("2025-11-25")}).to_string()),
             Post::Slow => {
                 std::thread::sleep(Duration::from_secs(1));
                 reply(&mut w, 200, "application/json", &answer);
@@ -237,16 +244,21 @@ fn post_body(r: &str) -> Value {
 
 // ---- the tests ----
 
-/// The daemon's answer to one request at a protocol version.
+/// The daemon's answer to one request at a protocol version: its result, or for a version outside the two the error
+/// of its 400.
 fn daemon_answer(env: &Env, method: &str, version: &str) -> Value {
     let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
-    let modern = version == MODERN;
-    let params = if modern { json!({"_meta": meta(version)}) } else { json!({}) };
+    let inline = version != "2025-06-18";
+    let params = if inline { json!({"_meta": meta(version)}) } else { json!({}) };
     let mut h = vec![("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", version)];
-    if modern {
+    if inline {
         h.push(("Mcp-Method", method));
     }
     let r = env.raw("POST", "/mcp", &h, req(1, method, params).to_string().as_bytes());
+    if !mcp::is_supported(version) {
+        assert_eq!(r.status, 400, "{}", r.text());
+        return r.json()["error"].clone();
+    }
     assert_eq!(r.status, 200, "{}", r.text());
     r.json()["result"].clone()
 }
@@ -255,9 +267,16 @@ fn daemon_answer(env: &Env, method: &str, version: &str) -> Value {
 fn local_lists_equal_the_daemons_answers_at_both_versions() {
     let env = Env::start();
     assert_eq!(mcp::discover_result(Some(MODERN), Some(env.dir.path())), daemon_answer(&env, "server/discover", MODERN));
-    for v in [MODERN, "2025-11-25"] {
+    for v in [MODERN, "2025-06-18"] {
         assert_eq!(mcp::tools_list_result(Some(v)), daemon_answer(&env, "tools/list", v), "tools/list at {v}");
     }
+    // an unsupported _meta version: the relay's local -32022 is the daemon's
+    let mut r = Relay::start("codex", env.dir.path());
+    for method in ["server/discover", "tools/list"] {
+        let e = r.ask(&req(1, method, json!({"_meta": meta("2025-11-25")})));
+        assert_eq!((&e["id"], &e["error"]), (&json!(1), &daemon_answer(&env, method, "2025-11-25")), "{method}: {e}");
+    }
+    r.close();
     // a cold start: no daemon on the port, the lists still come at once
     let home = TestHome::new(true);
     let mut r = Relay::start("codex", home.path());
@@ -543,6 +562,60 @@ fn calls_run_concurrently() {
     assert_eq!(ids, [1, 2, 3, 4, 5]);
     assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
     assert_eq!(fake.posts().len(), 5);
+    r.close();
+}
+
+/// 0013 spec section 4: on the local path an unsupported _meta version gets -32022 unsent, and is not kept.
+#[test]
+fn the_local_path_refuses_an_unsupported_version_without_sending_it() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)})));
+    let e = r.ask(&req(2, "tools/call", json!({"name": "memory_status", "_meta": meta("2025-11-25")})));
+    assert_eq!((&e["id"], &e["error"]), (&json!(2), &mcp::unsupported_error("2025-11-25")), "{e}");
+    let e = r.ask(&req(3, "server/discover", json!({"_meta": meta("2025-11-25")})));
+    assert_eq!(error_code(&e), -32022, "{e}");
+    let t = r.ask(&req(4, "tools/list", json!({})));
+    assert_eq!(t["result"], mcp::tools_list_result(Some(MODERN)), "the earlier supported version stays");
+    assert_eq!(fake.requests().iter().filter(|(_, q)| q.starts_with("GET /health")).count(), 1, "the call's connection was proven");
+    assert!(fake.posts().is_empty(), "{:?}", fake.posts());
+    r.close();
+}
+
+/// 0013 spec section 4: on the forwarding path a daemon of another version decides; its answers reach the host as
+/// they are and a forwarded initialize sets the version of later requests.
+#[test]
+fn the_forwarding_path_applies_no_list_of_its_own() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, "0.0.0-other", Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    let old = "2025-11-25";
+    let i = r.ask(&req(2, "initialize", json!({"protocolVersion": old, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})));
+    assert_eq!(i, json!({"jsonrpc": "2.0", "id": 2, "result": {"protocolVersion": old}}));
+    r.ask(&req(3, "tools/call", json!({"name": "memory_status"})));
+    for (id, method) in [(4, "server/discover"), (5, "tools/list"), (6, "tools/call")] {
+        let a = r.ask(&req(id, method, json!({"name": "memory_status", "_meta": meta(old)})));
+        assert_eq!(a, json!({"jsonrpc": "2.0", "id": id, "result": {"method": method}}));
+    }
+    let posts = fake.posts();
+    let methods: Vec<Value> = posts.iter().map(|(_, p)| post_body(p)["method"].clone()).collect();
+    assert_eq!(methods, ["tools/call", "initialize", "tools/call", "server/discover", "tools/list", "tools/call"]);
+    for (_, p) in &posts[2..] {
+        assert_eq!(header(p, "mcp-protocol-version"), Some(old), "{p}");
+    }
+    r.close();
+    // its 400 shows as -32005 with the body's start
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, "0.0.0-other", Post::Status400);
+    let mut r = Relay::start("codex", home.path());
+    r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    let e = r.ask(&req(2, "server/discover", json!({"_meta": meta(old)})));
+    assert_eq!(error_code(&e), relay::AFTER_SEND, "{e}");
+    let m = e["error"]["message"].as_str().unwrap();
+    assert!(m.contains("HTTP 400") && m.contains("-32022"), "{m}");
+    assert_eq!(fake.posts().len(), 2);
     r.close();
 }
 

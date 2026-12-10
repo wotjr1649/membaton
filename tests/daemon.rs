@@ -166,28 +166,85 @@ fn mcp_contract_server_discover_2026_07_28() {
         "io.modelcontextprotocol/clientCapabilities": {}}}});
     let r = mcp(h.port, &cred(), Some("2026-07-28"), &body, &[("Mcp-Method", "server/discover")]);
     let v = assert_stateless_json(&r);
-    let versions: Vec<&str> = v["result"]["supportedVersions"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(versions.contains(&"2026-07-28") && versions.contains(&"2025-11-25") && versions.contains(&"2025-06-18"), "{v}");
+    assert_eq!(v["result"]["supportedVersions"], json!(["2025-06-18", "2026-07-28"]), "{v}");
     assert_eq!(v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "membaton");
 }
 
+/// 0013 spec section 4: `initialize` answers 2025-06-18, the one supported version with a handshake, whatever it offers.
 #[test]
-fn mcp_contract_initialize_2025_11_25_and_2025_06_18() {
+fn mcp_contract_initialize_answers_2025_06_18() {
     let h = home(true);
     let _d = Daemon::start(&h);
     let c = cred();
-    for version in ["2025-11-25", "2025-06-18"] {
+    for version in ["2025-06-18", "2025-11-25", "2024-11-05", "2026-07-28", "2099-01-01"] {
         let v = assert_stateless_json(&mcp(h.port, &c, None, &initialize(version), &[]));
-        assert_eq!(v["result"]["protocolVersion"], version, "{v}");
+        assert_eq!(v["result"]["protocolVersion"], "2025-06-18", "{version}: {v}");
         assert_eq!(v["result"]["serverInfo"]["name"], "membaton");
-        let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        assert_eq!(mcp(h.port, &c, Some(version), &note, &[]).status, 202);
-        // No session id and no per-request _meta (Codex's 2025-06-18 form): the plan's stateless
-        // settings, including stateless_protocol_metadata_required = false.
-        let v = assert_stateless_json(&mcp(h.port, &c, Some(version), &tools_list(), &[]));
-        // M2b: the five tools of spec section 9 (M2a answered with an empty list).
-        assert_eq!(tool_names(&v), ["decision_upsert", "memory_forget", "memory_get", "memory_recall", "work_checkpoint"], "{v}");
     }
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(mcp(h.port, &c, Some("2025-06-18"), &note, &[]).status, 202);
+    // No session id and no per-request _meta (Codex's 2025-06-18 form): the plan's stateless
+    // settings, including stateless_protocol_metadata_required = false.
+    let v = assert_stateless_json(&mcp(h.port, &c, Some("2025-06-18"), &tools_list(), &[]));
+    // M2b: the five tools of spec section 9 (M2a answered with an empty list).
+    assert_eq!(tool_names(&v), ["decision_upsert", "memory_forget", "memory_get", "memory_recall", "work_checkpoint"], "{v}");
+}
+
+fn discover_at(version: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": {"name": "contract-test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {}}}})
+}
+
+fn unsupported(requested: &str) -> Value {
+    json!({"code": -32022, "message": "Unsupported protocol version", "data": {"requested": requested, "supported": ["2025-06-18", "2026-07-28"]}})
+}
+
+/// 0013 spec section 4: over HTTP, rmcp's transport refuses a `_meta` version without its header, and the guard any
+/// header outside the two; the two pass.
+#[test]
+fn unsupported_versions_are_refused_by_rmcp_s_transport_or_the_guard() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let c = cred();
+    let r = mcp(h.port, &c, None, &discover_at("2025-11-25"), &[]);
+    assert_eq!((r.status, r.json()["error"]["code"].as_i64()), (400, Some(-32020)), "{}", r.text());
+    let r = mcp(h.port, &c, Some("2025-11-25"), &discover_at("2025-11-25"), &[("Mcp-Method", "server/discover")]);
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert_eq!(r.json(), json!({"jsonrpc": "2.0", "id": null, "error": unsupported("2025-11-25")}));
+    for v in ["2024-11-05", "2025-03-26", "2099-01-01"] {
+        let r = mcp(h.port, &c, Some(v), &tools_list(), &[]);
+        assert_eq!((r.status, &r.json()["error"]), (400, &unsupported(v)), "{v}: {}", r.text());
+    }
+    assert_eq!(tool_names(&assert_stateless_json(&mcp(h.port, &c, Some("2025-06-18"), &tools_list(), &[]))).len(), 5);
+    assert_stateless_json(&mcp(h.port, &c, Some("2026-07-28"), &discover_at("2026-07-28"), &[("Mcp-Method", "server/discover")]));
+}
+
+/// 0013 spec section 4: rmcp's handler itself refuses a full `_meta` outside the narrowed list with -32022 naming the
+/// two (no HTTP, so neither rmcp's header check nor the guard runs).
+#[test]
+fn the_handler_refuses_a_version_outside_the_list_with_minus_32022() {
+    use rmcp::ServiceExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let h = home(true);
+    let core = std::sync::Arc::new(core_in(&h));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let svc = tokio::spawn(membaton::mcp::Mcp::new(core).serve(server));
+        let (r, mut w) = tokio::io::split(client);
+        let mut lines = BufReader::new(r).lines();
+        let mut ask = async |v: &str| {
+            w.write_all(format!("{}\n", discover_at(v)).as_bytes()).await.unwrap();
+            serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()
+        };
+        let a = ask("2025-11-25").await;
+        assert_eq!(a["error"], unsupported("2025-11-25"), "{a}");
+        let a = ask("2026-07-28").await;
+        assert_eq!(a["result"]["supportedVersions"], json!(["2025-06-18", "2026-07-28"]), "{a}");
+        svc.abort();
+    });
 }
 
 #[test]
@@ -303,13 +360,13 @@ fn request_succeeds_after_a_daemon_restart() {
     let h = home(true);
     let c = cred();
     let mut d = Daemon::start(&h);
-    assert_stateless_json(&mcp(h.port, &c, None, &initialize("2025-11-25"), &[]));
+    assert_stateless_json(&mcp(h.port, &c, None, &initialize("2025-06-18"), &[]));
     let (ok, out, err) = cli(&h, &["daemon", "stop"]);
     assert!(ok && out.starts_with("stopped"), "{out} {err}");
     assert!(d.wait_exit());
     let _d2 = Daemon::start(&h);
     // Same credential, no session id, a new connection: no session error.
-    let v = assert_stateless_json(&mcp(h.port, &c, Some("2025-11-25"), &tools_list(), &[]));
+    let v = assert_stateless_json(&mcp(h.port, &c, Some("2025-06-18"), &tools_list(), &[]));
     assert_eq!(tool_names(&v).len(), 5, "{v}");
 }
 

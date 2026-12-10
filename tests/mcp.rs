@@ -389,7 +389,7 @@ fn since_parsing() {
 fn schemas_name_no_scope_and_the_description_budget_holds() {
     let env = Env::start();
     let v = env.rpc(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
     let instructions = v["result"]["instructions"].as_str().unwrap().to_string();
     let v = env.rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
     let tools = v["result"]["tools"].as_array().unwrap();
@@ -430,7 +430,7 @@ fn the_instruction_variant_follows_the_settings_file_at_each_answer() {
     let env = Env::start();
     let init = || {
         let v = env.rpc(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
         v["result"]["instructions"].as_str().unwrap().to_string()
     };
     let write = |s: &str| std::fs::write(env.dir.path().join("settings.json"), s).unwrap();

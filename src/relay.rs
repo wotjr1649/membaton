@@ -108,6 +108,11 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// The local path's -32022 for a `_meta` version outside `mcp::SUPPORTED` (0013 spec section 4).
+fn unsupported(id: Value, requested: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": mcp::unsupported_error(requested)})
+}
+
 impl Relay {
     pub fn new(host: Host, home: Result<Home, String>) -> Relay {
         let walk = if host == Host::Claude { proc::ancestors(proc::MAX_WALK) } else { Vec::new() };
@@ -141,9 +146,16 @@ impl Relay {
         let method = msg["method"].as_str().unwrap_or("");
         let meta = msg.pointer(META_VERSION).and_then(Value::as_str);
         if !self.forward_lists.load(Ordering::SeqCst) {
+            // the local path keeps no unsupported version; the forwarding path leaves the choice to the daemon
+            if matches!(method, "server/discover" | "tools/list")
+                && let (Some(p), Some(id)) = (meta, &id)
+                && !mcp::is_supported(p)
+            {
+                return vec![unsupported(id.clone(), p)];
+            }
             let local = match method {
                 "server/discover" => {
-                    if let Some(p) = meta {
+                    if let Some(p) = meta.filter(|p| mcp::is_supported(p)) {
                         *self.protocol.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
                     }
                     Some(mcp::discover_result(meta, self.home.as_ref().ok().map(|h| h.dir.as_path())))
@@ -157,9 +169,13 @@ impl Relay {
         }
         match self.forward(&msg, line, id.is_some()) {
             Ok(out) => {
-                if method == "initialize"
-                    && let Some(p) = out.iter().find_map(|o| o.pointer("/result/protocolVersion")).and_then(Value::as_str)
-                {
+                let kept = match method {
+                    "initialize" => out.iter().find_map(|o| o.pointer("/result/protocolVersion")).and_then(Value::as_str),
+                    // a forwarded discover: the request's version, once the daemon answered it with a result
+                    "server/discover" => meta.filter(|_| out.iter().any(|o| o.get("result").is_some())),
+                    _ => None,
+                };
+                if let Some(p) = kept {
                     *self.protocol.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
                 }
                 out
@@ -180,6 +196,14 @@ impl Relay {
     fn forward(&self, msg: &Value, body: &str, request: bool) -> Result<Vec<Value>, Fail> {
         let home = self.home.as_ref().map_err(|e| Fail::NoHome(e.clone()))?;
         let mut conn = self.connection(home, if request { REQUEST_WAIT } else { NOTIFICATION_WAIT })?;
+        // the local path, proven to a daemon of this version: an unsupported _meta version is refused unsent
+        if request
+            && !self.forward_lists.load(Ordering::SeqCst)
+            && let Some(p) = msg.pointer(META_VERSION).and_then(Value::as_str).filter(|p| !mcp::is_supported(p))
+        {
+            self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(conn);
+            return Ok(vec![unsupported(msg["id"].clone(), p)]);
+        }
         let cred = format!("Bearer {}", auth::derive(&conn.token, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
         let mut h: Vec<(&str, &str)> = vec![("Authorization", &cred), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
         let protocol = msg.pointer(META_VERSION).and_then(Value::as_str).map(String::from).or_else(|| self.protocol()).filter(|p| header_safe(p));

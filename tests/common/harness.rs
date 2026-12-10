@@ -146,7 +146,7 @@ impl Env {
             meta.insert("sessionId".into(), json!(s));
         }
         let version = match era {
-            Era::Init => "2025-11-25",
+            Era::Init => "2025-06-18",
             Era::Discover => {
                 meta.insert("io.modelcontextprotocol/protocolVersion".into(), json!("2026-07-28"));
                 meta.insert("io.modelcontextprotocol/clientInfo".into(), json!({"name": "m2b-test", "version": "1"}));
@@ -182,7 +182,7 @@ impl Env {
     /// A JSON-RPC request without tool binding (initialize, tools/list).
     pub fn rpc(&self, body: &Value) -> Value {
         let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
-        let headers = [("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", "2025-11-25")];
+        let headers = [("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", "2025-06-18")];
         self.raw("POST", "/mcp", &headers, body.to_string().as_bytes()).json()
     }
 }
@@ -217,7 +217,7 @@ impl Drop for Env {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Era {
-    /// `initialize` era (2025-11-25, also what Codex's 2025-06-18 looks like to the daemon).
+    /// `initialize` era (2025-06-18, Codex's fallback).
     Init,
     /// `server/discover` era (2026-07-28).
     Discover,

@@ -18,8 +18,22 @@ use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
+
+/// The protocol versions MemBaton serves, oldest first as rmcp orders them (0013 spec section 4, U83).
+pub const SUPPORTED: &[ProtocolVersion] = &[ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2026_07_28];
+
+pub fn is_supported(version: &str) -> bool {
+    SUPPORTED.iter().any(|v| v.as_str() == version)
+}
+
+/// rmcp's -32022 error object for `requested`, naming `SUPPORTED`: the relay's local answer and the daemon's header guard.
+pub fn unsupported_error(requested: &str) -> Value {
+    let requested: ProtocolVersion = serde_json::from_value(json!(requested)).expect("any string is a protocol version");
+    serde_json::to_value(rmcp::ErrorData::unsupported_protocol_version(requested, SUPPORTED)).expect("an rmcp error serializes")
+}
 
 /// The header the MCP relay adds for Claude (0003 spec section 4).
 pub const HOST_PROCESS_HEADER: &str = "x-membaton-host-process";
@@ -389,6 +403,10 @@ impl ServerHandler for Mcp {
     fn get_info(&self) -> ServerConfig {
         server_config(Some(&self.core.summarizer.home))
     }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(SUPPORTED)
+    }
 }
 
 /// What `initialize` and `server/discover` describe; `home` picks the instruction variant.
@@ -413,7 +431,7 @@ fn shaped(mut r: ServerResult, protocol: Option<&str>) -> serde_json::Value {
 
 /// The daemon's `server/discover` result (rmcp's default `discover`), which the MCP relay answers locally.
 pub fn discover_result(protocol: Option<&str>, home: Option<&Path>) -> serde_json::Value {
-    shaped(ServerResult::DiscoverResult(DiscoverResult::from_server_info(ProtocolVersion::KNOWN_VERSIONS.to_vec(), server_config(home))), protocol)
+    shaped(ServerResult::DiscoverResult(DiscoverResult::from_server_info(SUPPORTED.to_vec(), server_config(home))), protocol)
 }
 
 /// The daemon's `tools/list` result (`#[tool_handler]`'s `list_tools`), which the MCP relay answers locally.
