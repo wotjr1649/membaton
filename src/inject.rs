@@ -461,11 +461,12 @@ fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn
     let rows = delta_rows(conn, ses, now, cursor(conn, ses)?, i64::MAX)?;
     let most = rows.len().min(max);
     let least = if alone { 1 } else { most };
-    Ok((least..=most).rev().filter_map(|k| render_delta(&rows, k).map(|(d, id)| (k, d, id))).find(|(_, d, _)| fits(&d.text)))
+    Ok((least..=most).rev().filter_map(|k| render_delta(&rows, k, true).map(|(d, id)| (k, d, id))).find(|(_, d, _)| fits(&d.text)))
 }
 
-/// The delta block of `rows` (ascending seq): the first `max` titles, None when there is none, and the id of the checkpoint it shows whole.
-fn render_delta(rows: &[Row], max: usize) -> Option<(Delta, Option<i64>)> {
+/// The delta block of `rows` (ascending seq): the first `max` titles (decisions with their previews when `previews`), None
+/// when there is none, and the id of the checkpoint it shows whole.
+fn render_delta(rows: &[Row], max: usize, previews: bool) -> Option<(Delta, Option<i64>)> {
     let shown = &rows[..rows.len().min(max)];
     let served = shown.last()?.seq;
     // the newest checkpoint of this worktree is shown in full (block 2 with its head line): a handoff summary;
@@ -480,7 +481,8 @@ fn render_delta(rows: &[Row], max: usize) -> Option<(Delta, Option<i64>)> {
             let next = Checkpoint::from_row(r).next.first().map(|n| format!(" | next: {}", n.replace('\n', " "))).unwrap_or_default();
             b.push_str(&format!("\n- [checkpoint · {} · #{}] {}{next}", r.host, r.id, r.title));
         } else {
-            b.push_str(&format!("\n{}", with_preview(&format!("- [{} · {}] {}", r.kind, r.host, r.title), Some(&preview(&r.body)))));
+            let line = format!("- [{} · {}] {}", r.kind, r.host, r.title);
+            b.push_str(&format!("\n{}", if previews { with_preview(&line, Some(&preview(&r.body))) } else { line }));
         }
     }
     if rows.len() > max {
@@ -557,7 +559,15 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
                 Some(git) => start_part(&parts, git)?.map(|(_, t, id)| (t, id)),
                 None => continue,
             },
-            (_, Some((from, upto))) => render_delta(&delta_rows(&tx, ses, now, from, upto)?, usize::MAX).map(|(d, id)| (d.text, id)),
+            (_, Some((from, upto))) => {
+                // the whole range again; titles only when its previews do not fit (a range an older version sent without them)
+                let rows = delta_rows(&tx, ses, now, from, upto)?;
+                match render_delta(&rows, usize::MAX, true) {
+                    Some((d, _)) if !fits(&parts, &d.text) => render_delta(&rows, usize::MAX, false),
+                    whole => whole,
+                }
+                .map(|(d, id)| (d.text, id))
+            }
             _ => None,
         };
         match text {

@@ -537,6 +537,50 @@ fn a_body_with_a_secret_a_forged_heading_and_a_closing_tag_stays_inside_one_bloc
     assert_eq!(inner(&p.text), inner(&again), "resent delta: the same lines");
 }
 
+#[test]
+fn a_missed_delta_that_does_not_fit_with_previews_is_resent_with_titles_only() {
+    let mut d = db();
+    let s = Settings { prompt_delta_max_items: 10, ..Default::default() };
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    start(&mut d.conn, &ses, &gs("main", None), &s, T0);
+    let from = reload(&d.conn, &ses).cursor_seq;
+    let g = gs("main", Some('a'));
+    let titles: Vec<String> = (0..10).map(|i| format!("{i:02}") + &"결".repeat(78)).collect();
+    for (i, t) in titles.iter().enumerate() {
+        let (k, b) = (format!("t{i}"), "요".repeat(240));
+        let mut input = dec(&k, t);
+        input.body = &b;
+        written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "writer", &g), &input, &s, T0).unwrap());
+    }
+    // an older version served the 10 titles in one delta, the hook acked it, and the host record lacks it
+    let upto = policy::max_seq(&d.conn).unwrap();
+    d.conn.execute("UPDATE session SET served_seq=?1, cursor_seq=?1 WHERE session_id='me'", [upto]).unwrap();
+    d.conn
+        .execute(
+            "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, from_seq, upto_seq, state) VALUES ('codex', 'me', 'old', 'prompt', 1, ?1, ?1, ?2, ?3, 'missed')",
+            rusqlite::params![T0, from, upto],
+        )
+        .unwrap();
+    let a = inject::prompt_answer(&mut d.conn, &inject::PromptCtx { session: &ses, settings: &s, git: None, record: Default::default() }, T0 + 1000).unwrap();
+    for (i, t) in titles.iter().enumerate() {
+        assert!(a.output.lines().any(|l| l == format!("- [decision · codex] {t}")), "title {i} resent without a preview");
+    }
+    assert!(est_tokens(&a.output) <= inject::CODEX_MAX_TOKENS, "within the Codex limit");
+    assert_eq!(a.seq, None, "a resend has no ack");
+    type Led = (String, i64, String, Option<i64>, Option<i64>);
+    let rows: Vec<Led> = d
+        .conn
+        .prepare("SELECT nonce, attempt, state, from_seq, upto_seq FROM delivery WHERE session_id='me' AND kind='prompt' ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(rows.len() == 2 && rows[0].0 == "old" && rows[0].2 == "resent", "the old row resent");
+    assert!(rows[1].1 == 2 && rows[1].3 == Some(from) && rows[1].4 == Some(upto), "attempt 2 over the same range");
+    assert_eq!(reload(&d.conn, &ses).cursor_seq, upto, "the cursor kept");
+}
+
 // ---- Cursor ----
 
 fn others_write(c: &mut Connection, n: usize, w: i64) -> Vec<i64> {
