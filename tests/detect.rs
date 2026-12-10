@@ -173,6 +173,10 @@ fn detect_verdicts_follow_the_token_alone_for_claude_and_the_executable_for_code
     assert!(!ready(&out, "claude") && !ready(&out, "codex") && out.contains(r#"{"backends": ["anthropic"]}"#), "{out}");
     std::fs::remove_file(home.join(".env")).unwrap();
     assert!(detect::report(&home, &no_codex, None, true).contains("No backend is ready yet."));
+    // empty or blank values are not set (0014 spec 9)
+    std::fs::write(home.join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=\nANTHROPIC_API_KEY=\" \"\nOPENAI_API_KEY=''\n").unwrap();
+    let out = detect::report(&home, &no_codex, Some(&path), true);
+    assert!(!ready(&out, "claude") && !ready(&out, "anthropic") && !ready(&out, "openai") && out.contains(".env names CLAUDE_CODE_OAUTH_TOKEN: no"), "empty values are not ready");
 }
 
 #[test]

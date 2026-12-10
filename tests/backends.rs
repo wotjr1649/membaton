@@ -248,6 +248,10 @@ fn claude_without_the_token_is_the_setup_error_and_starts_no_process() {
     assert_eq!(rig.call(), no_token, "no .env");
     rig.env_file("ANTHROPIC_API_KEY=sk-ant-other\n");
     assert_eq!(rig.call(), no_token, "another key only");
+    for (text, case) in [("CLAUDE_CODE_OAUTH_TOKEN=\n", "empty"), ("CLAUDE_CODE_OAUTH_TOKEN=\" \"\n", "blank in quotes"), ("CLAUDE_CODE_OAUTH_TOKEN=''\n", "empty quotes")] {
+        rig.env_file(text);
+        assert_eq!(rig.call(), no_token, "{case}");
+    }
     // a .credentials.json in MemBaton's Claude folder is no login either
     let cred = claude::claude_home(&rig.home).join(".credentials.json");
     std::fs::create_dir_all(cred.parent().unwrap()).unwrap();
@@ -599,11 +603,13 @@ fn the_status_comes_from_the_write_out_line_and_the_rules_apply_in_order() {
     // nothing listening: no status
     let closed = format!("http://127.0.0.1:{}", common::harness::free_port());
     assert_eq!(call_api(an, &closed, "x", "low").result, Err(Failure::Transient("no HTTP status".into())));
-    // a missing key reaches nothing
-    let keys = backend::Keys::default();
+    // a missing, empty or blank key reaches nothing
     let schema = summarizer::schema();
-    let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", timeout: Duration::from_secs(30), keys: &keys };
-    assert_eq!(api::with_base(oa, &stub.url).call(&req), Reply { result: Err(Failure::Setup(oa.no_key())), reached: false });
+    for (api, text) in [(oa, ""), (an, "ANTHROPIC_API_KEY=\" \"\n"), (oa, "OPENAI_API_KEY=''\n"), (an, "ANTHROPIC_API_KEY=\n")] {
+        let keys = backend::parse_env(text);
+        let req = Request { instructions: "i", input: "x", schema: &schema, model: "m", effort: "low", timeout: Duration::from_secs(30), keys: &keys };
+        assert_eq!(api::with_base(api, &stub.url).call(&req), Reply { result: Err(Failure::Setup(api.no_key())), reached: false });
+    }
 }
 
 #[test]

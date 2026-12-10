@@ -404,12 +404,14 @@ pub fn load_from_env(home: &Path) -> Loaded {
 }
 
 /// Used by `summarizer test` to store an executable path: validates `text` for `key`, merges it into the file (only the changed
-/// keys are stored) and replaces the file atomically (temporary file, then rename).
+/// keys are stored) and replaces the file atomically (temporary file, then rename), all under `settings.json.lock` (0014 spec 8).
 /// A broken existing file is never overwritten.
 pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {
     let (kind, _) = spec(key).ok_or_else(|| format!("unknown key {key}"))?;
     let v = from_text(kind, text);
     check(kind, &v).map_err(|e| format!("{key}: {e}"))?;
+    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
+    let _lock = lock(home)?;
     let path = settings_path(home);
     let mut root = match std::fs::read_to_string(&path) {
         Ok(t) => match serde_json::from_str::<Value>(t.strip_prefix('\u{feff}').unwrap_or(&t)) {
@@ -430,8 +432,7 @@ pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {
     }
     node.insert(parts[parts.len() - 1].to_string(), v);
     let body = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(home).map_err(|e| e.to_string())?;
-    let tmp = home.join("settings.json.tmp");
+    let tmp = home.join(format!("settings.json.{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
@@ -443,4 +444,18 @@ pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
+}
+
+/// The exclusive lock on `settings.json.lock` (kept, never deleted), retried every 50 ms up to 5 seconds; released when dropped.
+fn lock(home: &Path) -> Result<std::fs::File, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(f) = crate::daemon::hold(&home.join("settings.json.lock")).map_err(|e| format!("settings.json.lock: {e}"))? {
+            return Ok(f);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("settings.json is being changed by another MemBaton command; try again".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

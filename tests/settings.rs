@@ -1,7 +1,9 @@
 mod common;
 use common::TempDir;
 use membaton::settings::*;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn no_env(_: &str) -> Option<String> {
     None
@@ -40,7 +42,7 @@ fn sparse_storage_and_atomic_write() {
     assert_eq!(v, serde_json::json!({"retention": {"checkpoint": "2d"}, "daemon": {"port": 41234}}));
     // no temporary file is left behind
     let names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-    assert_eq!(names, ["settings.json"]);
+    assert_eq!(names, ["settings.json", "settings.json.lock"]);
     let l = load(d.path(), &no_env);
     assert_eq!((l.settings.retention_checkpoint, l.settings.daemon_port), (days(2), Some(41234)));
     assert_eq!(l.settings.retention_decision, days(90)); // untouched keys keep their default
@@ -269,3 +271,90 @@ fn every_list_error_reason_and_the_vendor_rule() {
         assert!(!r.contains("ollama") && !r.contains("yes"));
     }
 }
+
+// ---- 0014 spec 8: one writer at a time ----
+
+const BUSY: &str = "settings.json is being changed by another MemBaton command; try again";
+
+/// A child process of the tests below (this test executable run again): with SET_KEY it sets that key 50 times
+/// (SET_UNIT after each number); with SET_HOLD it holds the lock, writes "held", sleeps that many ms and exits.
+#[test]
+#[ignore = "a child process of the settings lock tests"]
+fn settings_child() {
+    let Some(home) = std::env::var_os("SET_HOME").map(PathBuf::from) else { return };
+    if let Ok(ms) = std::env::var("SET_HOLD") {
+        let _held = membaton::daemon::hold(&home.join("settings.json.lock")).unwrap().unwrap();
+        std::fs::write(home.join("held"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+        std::process::exit(0);
+    }
+    let (key, unit) = (std::env::var("SET_KEY").unwrap(), std::env::var("SET_UNIT").unwrap());
+    for n in 1..=50 {
+        set(&home, &key, &format!("{n}{unit}")).unwrap();
+    }
+}
+
+fn child(home: &Path, vars: &[(&str, &str)]) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "settings_child", "--ignored", "--test-threads=1"])
+        .env("SET_HOME", home)
+        .envs(vars.iter().copied())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn json_of(home: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(settings_path(home)).unwrap()).unwrap()
+}
+
+#[test]
+fn two_processes_setting_keys_at_once_keep_every_last_value() {
+    let d = TempDir::new("set");
+    set(d.path(), "metrics.enabled", "false").unwrap();
+    let kids = [child(d.path(), &[("SET_KEY", "retention.checkpoint"), ("SET_UNIT", "h")]), child(d.path(), &[("SET_KEY", "retention.decision"), ("SET_UNIT", "d")])];
+    for mut k in kids {
+        assert!(k.wait().unwrap().success(), "a writer failed");
+    }
+    assert_eq!(json_of(d.path()), serde_json::json!({"metrics": {"enabled": false}, "retention": {"checkpoint": "50h", "decision": "50d"}}));
+    let mut names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["settings.json", "settings.json.lock"], "no temporary file left");
+}
+
+#[test]
+fn a_lock_held_past_5_seconds_gives_the_fixed_error_and_leaves_the_file() {
+    let d = TempDir::new("set");
+    set(d.path(), "metrics.enabled", "false").unwrap();
+    let before = std::fs::read(settings_path(d.path())).unwrap();
+    let held = membaton::daemon::hold(&d.path().join("settings.json.lock")).unwrap().unwrap();
+    let t0 = Instant::now();
+    assert_eq!(set(d.path(), "retention.grace", "3d"), Err(BUSY.to_string()));
+    assert!((Duration::from_secs(5)..Duration::from_secs(10)).contains(&t0.elapsed()), "about 5 seconds");
+    assert_eq!(std::fs::read(settings_path(d.path())).unwrap(), before);
+    drop(held);
+    set(d.path(), "retention.grace", "3d").unwrap();
+}
+
+#[test]
+fn after_a_lock_holder_exits_or_is_killed_the_next_writer_proceeds() {
+    for kill in [false, true] {
+        let d = TempDir::new("set");
+        let mut k = child(d.path(), &[("SET_HOLD", if kill { "60000" } else { "1000" })]);
+        let t0 = Instant::now();
+        while !d.path().join("held").exists() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "the holder started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if kill {
+            k.kill().unwrap();
+        }
+        let t1 = Instant::now();
+        set(d.path(), "retention.grace", "3d").unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(5), "kill {kill}: proceeds once the holder is gone");
+        assert!(k.wait().unwrap().success() != kill, "kill {kill}: the holder's exit");
+        assert_eq!(json_of(d.path()), serde_json::json!({"retention": {"grace": "3d"}}));
+    }
+}
+

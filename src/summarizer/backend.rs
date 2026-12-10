@@ -150,7 +150,7 @@ impl std::fmt::Debug for Keys {
 }
 
 /// `NAME=value` lines; blank lines and lines starting with `#` are skipped, and one pair of
-/// surrounding quotes is removed.
+/// surrounding quotes is removed. A value that is then empty or blank counts as absent (0014 spec 9).
 pub fn parse_env(text: &str) -> Keys {
     let mut k = Keys::default();
     for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
@@ -166,7 +166,7 @@ pub fn parse_env(text: &str) -> Keys {
             .find_map(|(a, b)| v.strip_prefix(*a).and_then(|x| x.strip_suffix(*b)).filter(|_| v.len() >= 2))
             .unwrap_or(v);
         match KEY_NAMES.iter().position(|n| *n == name) {
-            Some(i) => k.values[i] = Some(v.to_string()),
+            Some(i) => k.values[i] = (!v.trim().is_empty()).then(|| v.to_string()),
             None if !k.ignored.iter().any(|n| n == name) => k.ignored.push(name.to_string()),
             None => {}
         }

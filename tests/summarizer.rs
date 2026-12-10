@@ -2172,7 +2172,10 @@ fn env_parsing_keeps_three_names_and_never_shows_values() {
     assert_eq!((k.get("ANTHROPIC_API_KEY"), k.get("OPENAI_API_KEY"), k.get("CLAUDE_CODE_OAUTH_TOKEN")), (Some("sk-ant-1"), Some("sk-2"), Some("tok=3")));
     assert_eq!(k.ignored, ["OTHER"]);
     let shown = format!("{k:?}");
-    assert!(!shown.contains("sk-ant-1") && !shown.contains("sk-2") && !shown.contains("tok=3") && shown.contains("ANTHROPIC_API_KEY"), "{shown}");
+    assert!(!shown.contains("sk-ant-1") && !shown.contains("sk-2") && !shown.contains("tok=3") && shown.contains("ANTHROPIC_API_KEY"), "Debug shows names, not values");
+    // an empty or blank value, quoted or not, is absent (0014 spec 9)
+    let k = backend::parse_env("CLAUDE_CODE_OAUTH_TOKEN=\nANTHROPIC_API_KEY=\" \"\nOPENAI_API_KEY=''\n");
+    assert!(k.present().is_empty() && k.ignored.is_empty(), "no key present");
 }
 
 /// Records which keys each call saw (names only).
