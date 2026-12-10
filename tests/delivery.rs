@@ -365,7 +365,7 @@ fn missed_rows_of_a_session_silent_for_24_hours_or_without_a_row_are_abandoned_a
         rig.decide(&format!("b-{sid}"), &format!("delta of {sid}"), t + 500);
         rig.hook(h, "prompt", sid, last);
         rig.check(h, sid, last);
-        assert_eq!(rig.rows(sid), [led("start", "missed", 1, 0), led("prompt", "missed", 1, 0)], "{sid}");
+        assert!(rig.rows(sid) == [led("start", "missed", 1, 0), led("prompt", "missed", 1, 0)], "every session starts with a missed start and prompt");
     }
     rig.core
         .conn()

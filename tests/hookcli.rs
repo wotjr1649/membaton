@@ -146,7 +146,7 @@ fn claude_subagent_starts_and_stops_send_nothing_and_log_one_line_without_the_id
     for (event, ev, source) in [("session-start", "SessionStart", Some("compact")), ("session-start", "SessionStart", Some("startup")), ("stop", "Stop", None), ("stop", "StopFailure", None)] {
         let lines = h.log().lines().count();
         let o = go("claude", event, &body(json!(id), ev, source));
-        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""), "{ev} {source:?}");
+        assert!(o.code == Some(0) && o.stdout.is_empty() && o.stderr.is_empty(), "{ev} {source:?}: exit 0 with no output");
         assert_eq!(h.log().lines().count(), lines + 1, "{ev} {source:?}: one line");
         assert_last_log(&h.log(), "claude", event, &format!("subagent {event}: not handled"));
     }
@@ -154,11 +154,11 @@ fn claude_subagent_starts_and_stops_send_nothing_and_log_one_line_without_the_id
     assert!(fake.requests().is_empty(), "no request");
     assert_eq!(h.lock(), LockState::Free, "no daemon was started");
     // an empty or non-string agent_id, and Codex input with one, reach the daemon as today
-    for (host, agent) in [("claude", json!("")), ("claude", json!(7)), ("claude", Value::Null), ("codex", json!(id))] {
+    for (host, agent, case) in [("claude", json!(""), "empty"), ("claude", json!(7), "number"), ("claude", Value::Null, "null"), ("codex", json!(id), "string")] {
         for (event, ev) in [("session-start", "SessionStart"), ("stop", "Stop")] {
             let before = fake.requests().len();
             go(host, event, &body(agent.clone(), ev, Some("compact")));
-            assert!(fake.requests().len() > before, "{host} {agent} {event}");
+            assert!(fake.requests().len() > before, "{host} {case} agent_id {event}: the daemon gets the request");
             assert_last_log(&h.log(), host, event, "proof");
         }
     }

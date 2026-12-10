@@ -65,10 +65,11 @@ pub fn assert_last_log(log: &str, host: &str, what: &str, needle: &str) {
     let mut p = line.splitn(4, ' ');
     let (t, h, w, cause) = (p.next().unwrap(), p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
     let b = t.as_bytes();
-    assert!(t.len() == 20 && b[4] == b'-' && b[10] == b'T' && b[13] == b':' && t.ends_with('Z'), "UTC ISO time: {line}");
-    assert_eq!((h, w), (host, what), "{line}");
-    assert!(cause.contains(needle), "cause {needle:?} in {line}");
-    assert!(!line.contains(TOKEN) && !line.contains("mcp1."), "no credential in the log: {line}");
+    // fixed messages: a failing line may hold what the check forbids
+    assert!(t.len() == 20 && b[4] == b'-' && b[10] == b'T' && b[13] == b':' && t.ends_with('Z'), "the last hook.log line starts with a UTC ISO time");
+    assert!(h == host && w == what, "the last hook.log line names the expected host and event");
+    assert!(cause.contains(needle), "the last hook.log line has the expected cause");
+    assert!(!line.contains(TOKEN) && !line.contains("mcp1."), "no credential in the last hook.log line");
 }
 
 /// Environment variables every test command starts without.
@@ -314,7 +315,7 @@ impl Listener {
     /// No request carried an Authorization header or the token's text.
     pub fn assert_no_token_sent(&self) {
         for r in self.requests() {
-            assert!(!r.to_ascii_lowercase().contains("authorization") && !r.contains(TOKEN), "the listener received a credential: {r}");
+            assert!(!r.to_ascii_lowercase().contains("authorization") && !r.contains(TOKEN), "the listener received a credential");
         }
     }
 }
