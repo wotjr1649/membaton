@@ -15,6 +15,8 @@
 3. MCP (U83): 2026-07-28 is the default; the 2025-11-25 Claude claims and every other advertised legacy version are removed; `initialize` stays only at 2025-06-18 for Codex sessions without connection sharing or with a reused legacy connection.
 4. The era each host actually negotiated is recorded and shown by doctor, with the reason and the official Codex command when Codex is on 2025-06-18; the Claude and Codex era spikes are kept as reruns after host updates. No Codex setting is offered or changed.
 
+5. Follow-up before closing (U85, 0.7.1): the supported list derived from rmcp (its versions without `initialize`, plus 2025-06-18), conformance tests for every advertised version, refused versions shown by doctor, and a forwarded HTTP 400 JSON-RPC error passed through unchanged by the relay.
+
 ## Not in scope
 
-- Freshness (0014) and validation with per-item provenance (0015).
+- Defect fixes (0014, 0015), freshness (0016), validation with per-item provenance (0017).
