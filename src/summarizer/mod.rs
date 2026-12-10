@@ -1233,9 +1233,10 @@ fn violating(core: &Core, a: &Answer) -> Vec<&'static str> {
     policy::checkpoint_stored_text(&c, Some(&core.token)).map_or(Vec::new(), |t| core.language.violating(&t))
 }
 
-/// Leaves out every item holding a character of `scripts`: list items dropped, `goal` and `why` emptied. Returns how many.
-fn leave_out(a: &mut Answer, scripts: &[&str]) -> i64 {
-    let bad = |s: &str| s.chars().any(|c| language::script_of(c).is_some_and(|x| scripts.contains(&x)));
+/// Leaves out every item whose stored (cleaned) form holds a character of `scripts`: list items dropped, `goal` and `why`
+/// emptied. Returns how many.
+fn leave_out(core: &Core, a: &mut Answer, scripts: &[&str]) -> i64 {
+    let bad = |s: &str| clean(core, s).chars().any(|c| language::script_of(c).is_some_and(|x| scripts.contains(&x)));
     let mut n = 0;
     for t in [&mut a.goal, &mut a.why] {
         if bad(t) {
@@ -1433,7 +1434,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 }
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
-                let left_out = bad.first().map(|&script| (script, leave_out(&mut answer, &bad)));
+                let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
                 let write = Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), own: prev.own.clone(), s_seq: prev.s_seq, left_out };
                 Fin { write: Some(write), fin_row, stop, limit, ..Fin::new(Some(end), Some(keep), Fails::Reset, rows) }
             }

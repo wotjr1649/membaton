@@ -4102,3 +4102,24 @@ fn with_metrics_off_or_a_replayed_write_no_fit_language_row_is_added() {
     assert_eq!((lab.checkpoints().len(), fit_rows(&lab).iter().filter(|r| r.0 == "fit:language").count()), (1, 1));
     assert_eq!(hook_log(&lab).matches("items left out").count(), 1);
 }
+
+#[test]
+fn an_item_whose_foreign_letters_sit_only_in_a_redacted_value_is_kept() {
+    // A: English and a password value holding one Katakana letter (redacted when stored); B: three Katakana letters
+    let a = "check the login password=Zq7\u{30C6}rT9vW2xK";
+    for corrective in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": if corrective { 10 } else { 1 }}));
+        lab.fake.push(answer("english goal", &[a, &format!("{JP} item")], "w", &[], &[], &["n"]));
+        if corrective {
+            lab.fake.push(Step::Skip);
+        }
+        pend(&lab, "A", "work", lab.t);
+        lab.check(lab.t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), if corrective { 2 } else { 1 }, "corrective {corrective}: calls made");
+        let c = newest_cp(&lab);
+        let kept = c.changed.len() == 1 && c.changed[0].starts_with("check the login") && c.changed[0] != a && !c.changed[0].contains('\u{30C6}');
+        assert!(kept, "corrective {corrective}: A kept in its redacted form, B dropped");
+        assert!(fit_rows(&lab).contains(&("fit:language".to_string(), 1, 0)), "corrective {corrective}: fit:language items 1");
+    }
+}
+
