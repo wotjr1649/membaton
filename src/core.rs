@@ -45,7 +45,7 @@ pub struct Core {
 impl Core {
     /// Opens the database in `dir` (`membaton.db`), reindexing if the tokenizer version changed.
     pub fn open(dir: &Path, token: String, settings: Settings, git: Git, user_home: PathBuf) -> Result<Core, String> {
-        let mut conn = db::open(&dir.join("membaton.db")).map_err(|e| format!("cannot open the database: {e}"))?;
+        let mut conn = db::open_with(&dir.join("membaton.db"), Some(&token)).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
         Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default() })

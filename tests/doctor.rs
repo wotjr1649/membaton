@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 5"),
+        ("[ok] database:", "integrity ok, schema 6"),
         ("[ok] last prune:", "not yet"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[ok] summarizer calls:", "0 today"),
@@ -617,4 +617,18 @@ mod decisions_line {
         assert_eq!(got, want, "{l2}");
         assert!(l2.ends_with(", +3 more") || l2.ends_with("; +3 more"), "{l2}");
     }
+}
+
+#[test]
+fn a_scrub_cleanup_left_open_is_a_warning_until_it_completes() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    // the report names the installed exe in place of `membaton`
+    let warning = "a removed event id may remain in the database files; run `";
+    assert!(!has(&lab.run(), "[warn] database:", warning));
+    conn.execute("INSERT INTO meta(k, v) VALUES ('scrub_cleanup', '1')", []).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] database:", warning), "{}", r.text());
+    assert!(membaton::policy::finish_delete(&conn).unwrap());
+    assert!(!has(&lab.run(), "[warn] database:", warning), "a complete cleanup clears the key");
 }

@@ -36,7 +36,7 @@ fn open_sets_pragmas_schema_and_meta() {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
     }
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
     assert_eq!(columns(&c, "memory").last().map(|c| c.0.as_str()), Some("retired_ms"));
     assert_eq!(columns(&c, "session").last().map(|c| c.0.as_str()), Some("recv_rowid"));
     for i in ["memory_source_by_source", "memory_source_by_topic"] {
@@ -166,7 +166,7 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     }
     assert!(backups(dir.path()).is_empty());
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"), "1 to 2 to 3 to 4 to 5 in one migration");
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"), "1 to 2 to 3 to 4 to 5 to 6 in one migration");
     assert_eq!(columns(&c, "delivery"), columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "delivery"), "the chain ends with the schema's ledger");
     assert_eq!(columns(&c, "session"), fresh, "the migrated table is the schema's, column for column");
     let names: Vec<String> = fresh.iter().map(|c| c.0.clone()).collect();
@@ -215,7 +215,7 @@ fn schema_3_migrates_to_4_after_one_backup_and_old_ledger_rows_keep_null() {
         c.execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms) VALUES ('codex', 's', 'n', 'start', 1, 5)", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
     assert_eq!(columns(&c, "delivery"), fresh, "the migrated table is the schema's, column for column");
     let id: Option<i64> = c.query_row("SELECT memory_id FROM delivery WHERE nonce='n'", [], |r| r.get(0)).unwrap();
     assert_eq!(id, None, "no backfill");
@@ -424,9 +424,12 @@ fn schema_4_closures_reduce_to_direct_provenance_phase_by_phase() {
 
     // the migration on open: one backup, then the same rows as the phases
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
     assert_eq!(source_rows(&c), trimmed, "the migration runs exactly the phases, deterministically");
     assert_eq!(strings(&c, CORE), core, "states, roots, payload_sha and event_id unchanged");
+    // 0014: the open scrubs the raw event key into its digest
+    let digest = membaton::policy::event_key("sum-2");
+    let tombs: Vec<String> = tombs.iter().map(|t| t.replace("\"sum-2\"", &format!("\"{digest}\""))).collect();
     assert_eq!(strings(&c, "SELECT json_array(project_id, key_type, key, at_ms, until_ms) FROM tombstone"), tombs);
     let retired: i64 = c.query_row("SELECT count(*) FROM memory WHERE retired_ms IS NOT NULL", [], |r| r.get(0)).unwrap();
     assert_eq!(retired, 0);
@@ -471,7 +474,7 @@ fn a_failed_schema_5_migration_leaves_schema_4_whole_and_the_next_open_migrates(
         c.execute_batch("ALTER TABLE session DROP COLUMN recv_rowid;").unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
     assert_eq!(held(&c, id["D"]), [id["C"]]);
 }
 
@@ -581,4 +584,281 @@ fn the_recursive_queries_return_exact_rows_once() {
     assert_eq!(down_raw(&c, &format!("[{w},{l1}]"), None), [l1, l2, y, y2], "a seed that is also a descendant comes back once");
     assert_eq!(up_raw(&c, x2), [x1, t]);
     assert_eq!(down_raw(&c, "[]", None), Vec::<i64>::new(), "no seed, no rows");
+}
+
+// ---- 0014 P2: the event_id scrub at open and schema 6 ----
+
+use membaton::policy::{self, event_key, is_event_key};
+
+const DTOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// A synthetic secret of a known prefix that the key redaction finds without the token.
+const SYNTH: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+/// A valid event id that starts like a digest.
+const LOOKALIKE: &str = "sha256:abababababababababababababababababababab";
+const RAW: &str = "evt-raw-1";
+
+/// A database at `p` turned back into schema `n` (1 to 5) from a fresh one.
+fn at_schema(p: &std::path::Path, n: u8) -> Connection {
+    let c = db::open(p).unwrap();
+    match n {
+        5 => to_schema_5(&c),
+        _ => to_schema_4(&c),
+    }
+    match n {
+        3 => c.execute_batch("ALTER TABLE delivery DROP COLUMN memory_id; UPDATE meta SET v='3' WHERE k='schema_version';").unwrap(),
+        2 => c.execute_batch("ALTER TABLE session DROP COLUMN start_served; DROP TABLE delivery; UPDATE meta SET v='2' WHERE k='schema_version';").unwrap(),
+        1 => c.execute_batch(&format!("DROP TABLE session; DROP TABLE summary_log; DROP TABLE delivery; {V1_SESSION} UPDATE meta SET v='1' WHERE k='schema_version';")).unwrap(),
+        _ => {}
+    }
+    c
+}
+
+fn tomb(c: &Connection, project: &str, key: &str, until: i64) {
+    c.execute("INSERT INTO tombstone VALUES (?1, 'event', ?2, 10, ?3)", params![project, key, until]).unwrap();
+}
+
+/// A memory row with this event id (the columns of every schema).
+fn memory_with(c: &Connection, seq: i64, event_id: &str) -> i64 {
+    let id = insert_decision(c, "p", seq, &format!("topic-{seq}"), "title", "body", i64::MAX);
+    c.execute("UPDATE memory SET event_id=?1 WHERE id=?2", params![event_id, id]).unwrap();
+    id
+}
+
+/// The raw rows the scrub works on: a raw tombstone of RAW beside an existing digest of it, the same raw id in another
+/// project, a raw tombstone of an id that starts like a digest, and secret-shaped ids in memory. Returns (token row,
+/// synthetic row, kept row).
+fn seed_raw(c: &Connection) -> (i64, i64, i64) {
+    tomb(c, "p", RAW, T0 + 5 * D);
+    tomb(c, "p", &event_key(RAW), T0 + 9 * D);
+    tomb(c, "q", RAW, T0 + 7 * D);
+    tomb(c, "p", LOOKALIKE, T0 + 9 * D);
+    (memory_with(c, 1, DTOKEN), memory_with(c, 2, SYNTH), memory_with(c, 3, "keep-1"))
+}
+
+fn event_tombs(c: &Connection) -> Vec<(String, String, i64)> {
+    let mut st = c.prepare("SELECT project_id, key, until_ms FROM tombstone WHERE key_type='event' ORDER BY project_id, key").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn event_id_of(c: &Connection, id: i64) -> Option<String> {
+    c.query_row("SELECT event_id FROM memory WHERE id=?1", [id], |r| r.get(0)).unwrap()
+}
+
+/// No raw value in the database, its `-wal` or a backup (hit counts only).
+fn no_raw_values(dir: &std::path::Path) {
+    for (name, v) in [("the daemon token", DTOKEN), ("the synthetic secret", SYNTH), ("the raw id", RAW), ("the look-alike id", LOOKALIKE)] {
+        assert_eq!(hits(dir, "m.db", v), 0, "{name} remains in a database file");
+    }
+}
+
+fn assert_scrubbed(c: &Connection, rows: (i64, i64, i64)) {
+    assert_eq!(
+        event_tombs(c),
+        {
+            let mut want = vec![("p".to_string(), event_key(RAW), T0 + 9 * D), ("p".into(), event_key(LOOKALIKE), T0 + 9 * D), ("q".into(), event_key(RAW), T0 + 7 * D)];
+            want.sort();
+            want
+        },
+        "one digest per project, the larger until_ms, projects never merged"
+    );
+    assert!(event_tombs(c).iter().all(|t| is_event_key(&t.1)));
+    assert_eq!((event_id_of(c, rows.0), event_id_of(c, rows.1), event_id_of(c, rows.2).as_deref()), (None, None, Some("keep-1")));
+    assert_eq!(db::meta_get(c, "scrub_cleanup").unwrap(), None, "the cleanup completed");
+}
+
+#[test]
+fn the_scrub_runs_on_every_supported_schema_before_the_backup() {
+    for n in 1..=5u8 {
+        let dir = TempDir::new("scrub");
+        let p = dir.path().join("m.db");
+        let rows = {
+            let c = at_schema(&p, n);
+            seed_raw(&c)
+        };
+        let mut c = db::open_with(&p, Some(DTOKEN)).unwrap();
+        assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"), "schema {n}");
+        assert_scrubbed(&c, rows);
+        assert_eq!(backups(dir.path()).len(), 1, "schema {n}: one migration backup");
+        no_raw_values(dir.path());
+        // the look-alike id was converted whole: within its grace its replay answers forgotten
+        policy::clock(&c, T0).unwrap();
+        let g = gs("main", None);
+        let mut d = dec("other", "x");
+        d.event_id = Some(LOOKALIKE);
+        assert_eq!(policy::write_decision(&mut c, &origin(policy::Trust::Agent, "s", &g), &d, &Default::default(), T0).unwrap(), policy::Outcome::Forgotten, "schema {n}");
+        // a second open changes nothing
+        drop(c);
+        let c = db::open_with(&p, Some(DTOKEN)).unwrap();
+        assert_scrubbed(&c, rows);
+        assert_eq!(backups(dir.path()).len(), 1);
+    }
+}
+
+#[test]
+fn a_fresh_database_is_schema_6_and_accepts_abandoned() {
+    let dir = TempDir::new("fresh6");
+    let c = db::open_with(&dir.path().join("m.db"), Some(DTOKEN)).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_eq!(db::meta_get(&c, "scrub_cleanup").unwrap(), None, "nothing scrubbed");
+    c.execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('codex', 's', 'n', 'start', 1, 5, 'abandoned')", []).unwrap();
+    assert!(c.execute("UPDATE delivery SET state='nonsense'", []).is_err(), "the CHECK still holds");
+    assert!(backups(dir.path()).is_empty());
+}
+
+fn file_bytes(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&p).unwrap())).collect()
+}
+
+#[test]
+fn a_future_schema_is_refused_with_its_files_unchanged() {
+    let dir = TempDir::new("future");
+    let p = dir.path().join("m.db");
+    {
+        let c = db::open(&p).unwrap();
+        seed_raw(&c);
+        c.execute("UPDATE meta SET v='7' WHERE k='schema_version'", []).unwrap();
+    }
+    let before = file_bytes(dir.path());
+    assert!(hits(dir.path(), "m.db", RAW) > 0 && hits(dir.path(), "m.db", DTOKEN) > 0, "the byte search finds what is there");
+    assert!(db::open_with(&p, Some(DTOKEN)).is_err());
+    assert_eq!(file_bytes(dir.path()), before, "no scrub, backup or write");
+    assert!(backups(dir.path()).is_empty());
+}
+
+#[test]
+fn a_reader_blocking_the_cleanup_leaves_the_key_for_the_next_open_or_prune() {
+    for by_prune in [false, true] {
+        let dir = TempDir::new("blocked");
+        let p = dir.path().join("m.db");
+        let rows = {
+            let c = db::open(&p).unwrap();
+            seed_raw(&c)
+        };
+        let reader = Connection::open(&p).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
+        let mut c = db::open_with(&p, Some(DTOKEN)).unwrap();
+        assert_eq!(db::meta_get(&c, "scrub_cleanup").unwrap().as_deref(), Some("1"), "the cleanup could not finish");
+        drop(reader);
+        if by_prune {
+            let loaded = membaton::settings::Loaded { settings: Default::default(), errors: vec![], warnings: vec![] };
+            policy::prune(&mut c, &loaded, T0, true).unwrap();
+        } else {
+            drop(c);
+            c = db::open_with(&p, Some(DTOKEN)).unwrap();
+        }
+        assert_scrubbed(&c, rows);
+        no_raw_values(dir.path());
+    }
+}
+
+#[test]
+fn a_crash_after_the_scrub_commit_is_finished_by_the_next_open() {
+    let dir = TempDir::new("crash");
+    let p = dir.path().join("m.db");
+    let rows = {
+        let c = at_schema(&p, 5);
+        seed_raw(&c)
+    };
+    // the process ends right after the scrub's commit: no cleanup, no migration
+    let c = db::open_until_scrub(&p, Some(DTOKEN)).unwrap();
+    assert_eq!(db::meta_get(&c, "scrub_cleanup").unwrap().as_deref(), Some("1"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+    drop(c);
+    assert!(backups(dir.path()).is_empty());
+    let c = db::open_with(&p, Some(DTOKEN)).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_scrubbed(&c, rows);
+    assert_eq!(backups(dir.path()).len(), 1);
+    no_raw_values(dir.path());
+}
+
+#[test]
+fn two_openers_at_once_scrub_and_migrate_once() {
+    let dir = TempDir::new("twice");
+    let p = dir.path().join("m.db");
+    let rows = {
+        let c = at_schema(&p, 5);
+        c.execute("INSERT INTO delivery(rowid, host, session_id, nonce, kind, attempt, served_ms) VALUES (40, 'codex', 's', 'n', 'start', 1, 5)", []).unwrap();
+        seed_raw(&c)
+    };
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let open = || {
+            gate.wait();
+            db::open_with(&p, Some(DTOKEN)).map(drop)
+        };
+        let (a, b) = (s.spawn(open), s.spawn(open));
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+    });
+    let c = db::open_with(&p, Some(DTOKEN)).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_scrubbed(&c, rows);
+    assert_eq!(strings(&c, "SELECT rowid || nonce FROM delivery"), ["40n"]);
+    assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup");
+    no_raw_values(dir.path());
+}
+
+/// Every ledger column with its rowid, as text.
+const LEDGER: &str = "SELECT json_array(rowid, host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset,
+  from_seq, upto_seq, state, shown, memory_id) FROM delivery ORDER BY rowid";
+
+#[test]
+fn schema_6_rebuilds_the_ledger_keeping_rowids_receipts_and_next_seq() {
+    let dir = TempDir::new("ledger6");
+    let fresh = columns(&db::open(&dir.path().join("fresh.db")).unwrap(), "delivery");
+    let p = dir.path().join("m.db");
+    let before = {
+        let c = at_schema(&p, 5);
+        for (rowid, nonce, state) in [(3, "a", "missed"), (50, "b", "delivered")] {
+            c.execute(
+                "INSERT INTO delivery(rowid, host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset,
+                   from_seq, upto_seq, state, shown, memory_id) VALUES (?1, 'claude', 's', ?2, 'start', 'resume', 2, 5, 6, 'C:/t.jsonl', 7, 8, 9, ?3, 1, 11)",
+                params![rowid, nonce, state],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, served_seq, hook_seq, recv_rowid)
+                   VALUES ('claude', 's', 'w', 'p', 'C:/r', 1, 2, 30, 31, 32, 50)", []).unwrap();
+        c.execute("UPDATE meta SET v='60' WHERE k='next_seq'", []).unwrap();
+        (strings(&c, LEDGER), strings(&c, "SELECT json_array(cursor_seq, served_seq, hook_seq, recv_rowid) FROM session"))
+    };
+    let c = db::open(&p).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_eq!((strings(&c, LEDGER), strings(&c, "SELECT json_array(cursor_seq, served_seq, hook_seq, recv_rowid) FROM session")), before);
+    assert_eq!(db::meta_get(&c, "next_seq").unwrap().as_deref(), Some("60"), "next_seq never lowered");
+    assert_eq!(columns(&c, "delivery"), fresh, "the rebuilt table is the schema's, column for column");
+    c.execute("UPDATE delivery SET state='abandoned' WHERE rowid=3", []).unwrap();
+    c.execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms) VALUES ('claude', 's', 'c', 'prompt', 1, 5)", []).unwrap();
+    let next: i64 = c.query_row("SELECT max(rowid) FROM delivery", [], |r| r.get(0)).unwrap();
+    assert_eq!(next, 51, "new rows continue after the kept rowids");
+    let b = backups(dir.path());
+    assert_eq!(b.len(), 1);
+    assert!(b[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v5-"), "{b:?}");
+}
+
+#[test]
+fn a_failed_migration_rolls_back_and_keeps_the_committed_scrub() {
+    let dir = TempDir::new("failed6");
+    let p = dir.path().join("m.db");
+    let rows = {
+        let c = at_schema(&p, 5);
+        c.execute("INSERT INTO delivery(rowid, host, session_id, nonce, kind, attempt, served_ms) VALUES (9, 'codex', 's', 'n', 'start', 1, 5)", []).unwrap();
+        // the rebuild's first statement fails
+        c.execute_batch("CREATE TABLE delivery_6(x);").unwrap();
+        seed_raw(&c)
+    };
+    assert!(db::open_with(&p, Some(DTOKEN)).is_err());
+    {
+        let c = Connection::open(&p).unwrap();
+        assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"), "rolled back");
+        assert_eq!(strings(&c, "SELECT rowid || nonce FROM delivery"), ["9n"]);
+        assert!(c.execute("UPDATE delivery SET state='abandoned'", []).is_err(), "the schema 5 ledger");
+        assert_scrubbed(&c, rows);
+        c.execute_batch("DROP TABLE delivery_6;").unwrap();
+    }
+    let c = db::open_with(&p, Some(DTOKEN)).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_eq!(strings(&c, "SELECT rowid || nonce FROM delivery"), ["9n"]);
 }

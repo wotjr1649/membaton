@@ -1164,7 +1164,7 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let open = t.elapsed();
     eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
     assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
-    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
 
     // exactly the direct sources remain
     let mut want = BTreeSet::new();

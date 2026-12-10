@@ -412,6 +412,9 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     if let Some(until) = num("prune_hold_until_ms").filter(|&u| u > now) {
         r.warn("prune", format!("held until {} UTC after a clock jump", crate::summarizer::utc(until)));
     }
+    if meta(&conn, "scrub_cleanup").is_some() {
+        r.warn("database", "a removed event id may remain in the database files; run `membaton prune`");
+    }
     let list = s.summarizer.backends.clone().unwrap_or_default();
     for b in &list {
         if let Some(cause) = meta(&conn, &format!("summary_stop_cause_{b}")) {

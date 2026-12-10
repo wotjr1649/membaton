@@ -37,8 +37,30 @@ pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, 
     conn.last_insert_rowid()
 }
 
+/// Turns a fresh database back into schema 5: the ledger rebuilt as schema 5 had it (no `abandoned`), rows and rowids kept.
+pub fn to_schema_5(conn: &Connection) {
+    conn.execute_batch(
+        "CREATE TABLE delivery_5(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT NOT NULL,
+           kind TEXT NOT NULL CHECK(kind IN ('start','prompt')), source TEXT, attempt INTEGER NOT NULL,
+           served_ms INTEGER NOT NULL, due_ms INTEGER, transcript_path TEXT, from_offset INTEGER NOT NULL DEFAULT 0,
+           from_seq INTEGER, upto_seq INTEGER,
+           state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn')),
+           shown INTEGER NOT NULL DEFAULT 0,
+           memory_id INTEGER,
+           PRIMARY KEY(host, session_id, nonce));
+         INSERT INTO delivery_5(rowid, host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset,
+           from_seq, upto_seq, state, shown, memory_id) SELECT rowid, host, session_id, nonce, kind, source, attempt, served_ms, due_ms,
+           transcript_path, from_offset, from_seq, upto_seq, state, shown, memory_id FROM delivery;
+         DROP TABLE delivery;
+         ALTER TABLE delivery_5 RENAME TO delivery;
+         UPDATE meta SET v='5' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Turns a fresh database back into schema 4 by dropping what schema 5 added, for migration fixtures.
 pub fn to_schema_4(conn: &Connection) {
+    to_schema_5(conn);
     conn.execute_batch(
         "DROP INDEX memory_source_by_source; DROP INDEX memory_source_by_topic;
          ALTER TABLE memory DROP COLUMN retired_ms; ALTER TABLE session DROP COLUMN recv_rowid;
@@ -59,6 +81,17 @@ use membaton::settings::Settings;
 pub const T0: i64 = 1_800_000_000_000;
 pub const H: i64 = policy::HOUR;
 pub const D: i64 = policy::DAY;
+
+/// How many times `needle` occurs in the files of `dir` whose name starts with `prefix` (the database, its `-wal` and its
+/// backups); a count, so a failure never prints the value.
+pub fn hits(dir: &Path, prefix: &str, needle: &str) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+        .map(|p| std::fs::read(&p).unwrap_or_default().windows(needle.len()).filter(|w| *w == needle.as_bytes()).count())
+        .sum()
+}
 
 /// A database in a temporary directory; the connection closes before the directory is removed.
 pub struct Db {

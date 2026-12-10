@@ -343,6 +343,28 @@ pub fn valid_event_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
+pub const SECRET_EVENT_ID: &str = "event_id looks like a secret; use a non-secret id";
+
+/// The `event_id` check of both write paths and of the scrub at open (0014 spec 3): the form, and no change by the
+/// topic key's redaction (entropy off, with the daemon token). No prefix is exempt.
+pub fn event_id_problem(e: &str, token: Option<&str>) -> Option<&'static str> {
+    if !valid_event_id(e) {
+        return Some("event_id must match ^[A-Za-z0-9._:-]{1,64}$");
+    }
+    (redact::redact(e, &Opts { entropy: false, daemon_token: token }) != e).then_some(SECRET_EVENT_ID)
+}
+
+/// The tombstone key of an event id (0014 spec 3.1): `sha256:` and the 64 lowercase hex digits of its SHA-256.
+pub fn event_key(event_id: &str) -> String {
+    format!("sha256:{}", sha256_hex(event_id.as_bytes()))
+}
+
+/// Whether a tombstone key is a digest: exactly `sha256:` and 64 lowercase hex digits, 71 characters, which no valid
+/// event id (at most 64) can be.
+pub fn is_event_key(k: &str) -> bool {
+    k.len() == 71 && k.strip_prefix("sha256:").is_some_and(|h| h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 fn stored_topic(s: &str, token: Option<&str>) -> Option<String> {
     normalize_topic_key(s).map(|t| redact::redact(&t, &Opts { entropy: false, daemon_token: token }))
 }
@@ -517,7 +539,7 @@ fn tombstone_live(tx: &Connection, project: &str, key_type: &str, key: &str, at:
 /// The retransmission check, done before every other check. `guard` is `hw` (section 6 item 3.2).
 fn replay(tx: &Transaction, project: &str, event_id: Option<&str>, payload: &str, guard: i64) -> rusqlite::Result<Option<Outcome>> {
     let Some(e) = event_id else { return Ok(None) };
-    if tombstone_live(tx, project, "event", e, guard)? {
+    if tombstone_live(tx, project, "event", &event_key(e), guard)? {
         return Ok(Some(Outcome::Forgotten));
     }
     let found = tx
@@ -540,9 +562,8 @@ fn replay(tx: &Transaction, project: &str, event_id: Option<&str>, payload: &str
     }))
 }
 
-fn bad_event_id(e: Option<&str>) -> Option<Outcome> {
-    e.filter(|e| !valid_event_id(e))
-        .map(|_| Outcome::Rejected("event_id must match ^[A-Za-z0-9._:-]{1,64}$".into()))
+fn bad_event_id(e: Option<&str>, token: Option<&str>) -> Option<Outcome> {
+    e.and_then(|e| event_id_problem(e, token)).map(|m| Outcome::Rejected(m.into()))
 }
 
 /// Section 6 item 3: decision write (supersede) in one transaction, after git ran.
@@ -550,7 +571,7 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
     let Some(topic) = stored_topic(d.topic_key, o.daemon_token) else {
         return Ok(Outcome::Rejected("invalid topic_key".into()));
     };
-    if let Some(r) = bad_event_id(d.event_id) {
+    if let Some(r) = bad_event_id(d.event_id, o.daemon_token) {
         return Ok(r);
     }
     let title = sanitize::sanitize(d.title, false);
@@ -700,7 +721,7 @@ struct PreparedCheckpoint {
 }
 
 fn prepare_checkpoint(o: &Origin, c: &CheckpointInput) -> Result<PreparedCheckpoint, Outcome> {
-    if let Some(r) = bad_event_id(c.event_id) {
+    if let Some(r) = bad_event_id(c.event_id, o.daemon_token) {
         return Err(r);
     }
     let multi = |v: &[&str]| -> Vec<String> { v.iter().map(|x| sanitize::sanitize(x, true)).collect() };
@@ -919,7 +940,7 @@ fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64
         put("topic", t)?;
     }
     for e in f.chain.iter().chain(deps).filter_map(|r| r.event_id.as_deref()) {
-        put("event", e)?;
+        put("event", &event_key(e))?;
     }
     Ok(())
 }
@@ -1041,8 +1062,8 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
                 "UPDATE memory SET state=forgotten_from, forgotten_from=NULL, forget_root_id=NULL, state_changed_ms=?2 WHERE id=?1",
                 params![r.id, now],
             )?;
-            let mut keys: Vec<(&str, &str)> = r.event_id.as_deref().map(|e| ("event", e)).into_iter().collect();
-            keys.extend(r.topic_key.as_deref().map(|t| ("topic", t)));
+            let mut keys: Vec<(&str, String)> = r.event_id.as_deref().map(|e| ("event", event_key(e))).into_iter().collect();
+            keys.extend(r.topic_key.clone().map(|t| ("topic", t)));
             for (kind, key) in keys {
                 tx.execute(
                     "DELETE FROM tombstone WHERE project_id=?1 AND key_type=?2 AND key=?3",
@@ -1151,12 +1172,16 @@ pub const CLEANUP_BUSY: Duration = Duration::from_millis(200);
 
 /// FTS5 `optimize` and `wal_checkpoint(TRUNCATE)` after a physical deletion, with the busy timeout at
 /// `CLEANUP_BUSY` and back at 5 s on every path; false when the cleanup was blocked or failed, so the caller's
-/// incomplete message (run `membaton prune`) follows a deletion that already committed.
+/// incomplete message (run `membaton prune`) follows a deletion that already committed. A complete cleanup also
+/// clears `meta.scrub_cleanup` (0014 spec 3.2), whichever path ran it.
 pub fn finish_delete(conn: &Connection) -> rusqlite::Result<bool> {
     conn.busy_timeout(CLEANUP_BUSY)?;
     let done = (|| -> rusqlite::Result<bool> {
         conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')", [])?;
         let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy == 0 && db::meta_get(conn, "scrub_cleanup")?.is_some() {
+            conn.execute("DELETE FROM meta WHERE k='scrub_cleanup'", [])?;
+        }
         Ok(busy == 0)
     })();
     conn.busy_timeout(Duration::from_secs(5))?;

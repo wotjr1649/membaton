@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "5";
+pub const SCHEMA_VERSION: &str = "6";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -91,9 +91,29 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   kind TEXT NOT NULL CHECK(kind IN ('start','prompt')), source TEXT, attempt INTEGER NOT NULL,
   served_ms INTEGER NOT NULL, due_ms INTEGER, transcript_path TEXT, from_offset INTEGER NOT NULL DEFAULT 0,
   from_seq INTEGER, upto_seq INTEGER,
-  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn')),
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 5 to 6 (0014 spec 3.2): `delivery` rebuilt with `abandoned` in its state `CHECK`, every column and `rowid` (the
+/// receipt numbers that `session.recv_rowid` holds) copied as is; `next_seq` is not touched.
+const MIGRATE_6: &str = "
+CREATE TABLE delivery_6(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('start','prompt')), source TEXT, attempt INTEGER NOT NULL,
+  served_ms INTEGER NOT NULL, due_ms INTEGER, transcript_path TEXT, from_offset INTEGER NOT NULL DEFAULT 0,
+  from_seq INTEGER, upto_seq INTEGER,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
+  shown INTEGER NOT NULL DEFAULT 0,
+  memory_id INTEGER,
+  PRIMARY KEY(host, session_id, nonce));
+INSERT INTO delivery_6(rowid, host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset,
+  from_seq, upto_seq, state, shown, memory_id)
+  SELECT rowid, host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset,
+  from_seq, upto_seq, state, shown, memory_id FROM delivery;
+DROP TABLE delivery;
+ALTER TABLE delivery_6 RENAME TO delivery;
+UPDATE meta SET v='6' WHERE k='schema_version';
 ";
 
 /// Schema 4 to 5 (0012), first phase: the reverse lookups of `DESCENDANTS` and the topic reach.
@@ -156,18 +176,39 @@ ALTER TABLE session ADD COLUMN handoff INTEGER NOT NULL DEFAULT 0;
 UPDATE meta SET v='2' WHERE k='schema_version';
 ";
 
-/// Opens (creating if needed) the database at `path` with the section 5 pragmas.
+/// Opens (creating if needed) the database at `path` with the section 5 pragmas; `open_with` without the daemon token.
 /// The clock-rule meta keys (high_water_ms and the like) are created by the clock code, not here.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    open_with(path, None)
+}
+
+/// Opens the database in the order of 0014 spec 3.2: identify without writing (an unknown schema is refused untouched),
+/// create a fresh database, scrub `event_id` values (`token`: the daemon token, which the check looks for), finish the
+/// scrub's file cleanup while `meta.scrub_cleanup` is set, then migrate, so the migration backup holds no scrubbed value.
+pub fn open_with(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
+    let mut conn = open_until_scrub(path, token)?;
+    if meta_get(&conn, "scrub_cleanup")?.is_some() {
+        // incomplete: the key stays and the next open or `membaton prune` retries
+        crate::policy::finish_delete(&conn)?;
+    }
+    if meta_get(&conn, "schema_version")?.as_deref() != Some(SCHEMA_VERSION) {
+        migrate(&mut conn, path)?;
+    }
+    Ok(conn)
+}
+
+/// The first steps of `open_with`: identification, the pragmas, a fresh database's creation and the scrub. Tests call it
+/// alone for a process that ends right after the scrub's commit.
+#[doc(hidden)]
+pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if has_meta(&conn)? && !matches!(meta_get(&conn, "schema_version")?.as_deref(), Some("1" | "2" | "3" | "4" | "5" | SCHEMA_VERSION)) {
+        return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into()));
+    }
     conn.execute_batch(PRAGMAS)?;
-    let has_meta: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_meta {
-        let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_meta(&tx)? {
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(SUMMARY_LOG)?;
         tx.execute_batch(DELIVERY)?;
@@ -180,25 +221,67 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         ] {
             tx.execute("INSERT INTO meta(k, v) VALUES (?1, ?2)", params![k, v])?;
         }
-        tx.commit()?;
-    } else {
-        match meta_get(&conn, "schema_version")?.as_deref() {
-            Some(SCHEMA_VERSION) => {}
-            Some("1" | "2" | "3" | "4") => migrate(&mut conn, path)?,
-            _ => return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
-        }
     }
+    tx.commit()?;
+    scrub(&mut conn, token)?;
     Ok(conn)
 }
 
-/// The forward-only migration from schema 1, 2, 3 or 4, after one `VACUUM INTO` backup next to the database
-/// (spec sections 1 and 5). The version is checked again inside the write transaction, so a process
-/// that opened the old schema at the same time migrates nothing twice.
+fn has_meta(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')", [], |r| r.get(0))
+}
+
+/// The scrub (0014 spec 3.2 step 2), idempotent, in one immediate transaction: every `event` tombstone whose key is not a
+/// digest gets the digest of its whole key (an existing digest row of the same project keeps the larger `until_ms`), and
+/// every `memory.event_id` the write check rejects becomes NULL. A change sets `meta.scrub_cleanup`.
+fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
+    use crate::policy::{event_id_problem, event_key, is_event_key};
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let raw: Vec<(String, String, i64, i64)> = tx
+        .prepare("SELECT project_id, key, at_ms, until_ms FROM tombstone WHERE key_type='event'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)))?
+        .filter(|r| r.as_ref().map_or(true, |r| !is_event_key(&r.1)))
+        .collect::<Result<_, _>>()?;
+    for (project, key, at, until) in &raw {
+        tx.execute(
+            "INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES (?1, 'event', ?2, ?3, ?4)
+             ON CONFLICT(project_id, key_type, key) DO UPDATE SET until_ms = max(until_ms, excluded.until_ms)",
+            params![project, event_key(key), at, until],
+        )?;
+        tx.execute("DELETE FROM tombstone WHERE project_id=?1 AND key_type='event' AND key=?2", params![project, key])?;
+    }
+    let bad: Vec<i64> = tx
+        .prepare("SELECT id, event_id FROM memory WHERE event_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(|r| r.map(|(id, e)| event_id_problem(&e, token).map(|_| id)).transpose())
+        .collect::<Result<_, _>>()?;
+    for id in &bad {
+        tx.execute("UPDATE memory SET event_id=NULL WHERE id=?1", [id])?;
+    }
+    if !raw.is_empty() || !bad.is_empty() {
+        tx.execute("INSERT INTO meta(k, v) VALUES ('scrub_cleanup', '1') ON CONFLICT(k) DO UPDATE SET v=excluded.v", [])?;
+    }
+    tx.commit()
+}
+
+/// The forward-only migration from schema 1 to 5, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
+/// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     let from = meta_get(conn, "schema_version")?.unwrap_or_default();
-    let backup = format!("{}.v{from}-{}.bak", path.display(), crate::policy::wall_ms());
-    conn.execute("VACUUM INTO ?1", [backup])?;
+    let stem = format!("{}.v{from}-{}", path.display(), crate::policy::wall_ms());
+    // an empty file reserves the name, so two openers in one millisecond never collide; VACUUM INTO fills it
+    let taken = |b: &String| matches!(std::fs::OpenOptions::new().write(true).create_new(true).open(b), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
+    // another failure to create it leaves VACUUM INTO to report the error
+    let backup = (0..).map(|i| if i == 0 { format!("{stem}.bak") } else { format!("{stem}-{i}.bak") }).find(|b| !taken(b)).expect("a free backup name");
+    if let Err(e) = conn.execute("VACUUM INTO ?1", [&backup]) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(e);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if meta_get(&tx, "schema_version")?.as_deref() == Some(SCHEMA_VERSION) {
+        let _ = std::fs::remove_file(&backup);
+    }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("1") {
         tx.execute_batch(MIGRATE_2)?;
         tx.execute_batch(SUMMARY_LOG)?;
@@ -212,6 +295,9 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("4") {
         migrate_5(&tx)?;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("5") {
+        tx.execute_batch(MIGRATE_6)?;
     }
     tx.commit()
 }

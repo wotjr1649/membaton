@@ -1397,3 +1397,112 @@ fn the_agent_refusals_hold_on_the_plan_and_on_the_confirming_call() {
     }
     assert_eq!(state(c, u), "active");
 }
+
+// ---- 0014 P2: event_id redaction and digest tombstones (spec 3.1) ----
+
+const DTOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// A synthetic secret of a known prefix that the key redaction finds without the token.
+const SYNTH: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+
+fn with_token(g: &GitState) -> policy::Origin<'_> {
+    policy::Origin { daemon_token: Some(DTOKEN), ..origin(Trust::Agent, "s1", g) }
+}
+
+fn dec_e<'a>(topic: &'a str, title: &'a str, e: &'a str) -> policy::DecisionInput<'a> {
+    policy::DecisionInput { event_id: Some(e), ..dec(topic, title) }
+}
+
+fn cp_e<'a>(goal: &'a str, src: &'a [i64], e: &'a str) -> policy::CheckpointInput<'a> {
+    policy::CheckpointInput { event_id: Some(e), ..cp(goal, src) }
+}
+
+fn memory_rows(c: &Connection) -> i64 {
+    c.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn event_ids_that_redaction_would_change_are_rejected_on_both_paths() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let o = with_token(&g);
+    let secret = Outcome::Rejected(policy::SECRET_EVENT_ID.into());
+    // no prefix is exempt: a sum- id that holds a key is rejected too
+    for (case, e) in [("daemon token", DTOKEN), ("synthetic secret", SYNTH), ("sum- with a key", "sum-sk-abcdefghijklmnopqrst0123456789")] {
+        assert_eq!(policy::write_decision(&mut d.conn, &o, &dec_e("t", "x", e), &st(), T0).unwrap(), secret, "{case}");
+        assert_eq!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("x", &[], e), &st(), T0).unwrap(), secret, "{case}");
+    }
+    assert_eq!(memory_rows(&d.conn), 0, "nothing stored");
+    // a plain id and the summarizer's own form pass
+    let summarizer = membaton::summarizer::event_id(membaton::scope::Host::Codex, "s", "input");
+    for (i, e) in ["evt-1", summarizer.as_str()].into_iter().enumerate() {
+        written(policy::write_decision(&mut d.conn, &o, &dec_e(&format!("t{i}"), "x", e), &st(), T0).unwrap());
+        written(policy::write_checkpoint(&mut d.conn, &o, &cp_e(&format!("goal {i}"), &[], &format!("{e}c")), &st(), T0).unwrap());
+    }
+    assert_eq!(memory_rows(&d.conn), 4);
+}
+
+fn keys(c: &Connection) -> Vec<(String, String)> {
+    let mut s = c.prepare("SELECT key_type, key FROM tombstone ORDER BY key_type, key").unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn event_tombstones_hold_digests_for_forget_replay_and_restore() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let o = with_token(&g);
+    let (dec_id, _) = written(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "rule", "d-1"), &st(), T0).unwrap());
+    let src = [dec_id];
+    let (cascaded, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cp_e("built on the rule", &src, "c-2"), &st(), T0).unwrap());
+    let (lone, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cp_e("alone", &[], "c-1"), &st(), T0).unwrap());
+    forget(&mut d.conn, Target::Id(dec_id), Trust::Agent, T0 + H);
+    forget(&mut d.conn, Target::Id(lone), Trust::Agent, T0 + H);
+    let mut want: Vec<(String, String)> = ["c-1", "c-2", "d-1"].iter().map(|e| ("event".to_string(), policy::event_key(e))).collect();
+    want.push(("topic".into(), "auth".into()));
+    want.sort();
+    assert_eq!(keys(&d.conn), want, "digests for both kinds and the cascaded checkpoint; the topic tombstone unchanged");
+    assert!(keys(&d.conn).iter().filter(|k| k.0 == "event").all(|k| policy::is_event_key(&k.1)));
+    // the same ids replay forgotten
+    let t = T0 + 2 * H;
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "rule", "d-1"), &st(), t).unwrap(), Outcome::Forgotten);
+    assert_eq!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("built on the rule", &src, "c-2"), &st(), t).unwrap(), Outcome::Forgotten);
+    assert_eq!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("alone", &[], "c-1"), &st(), t).unwrap(), Outcome::Forgotten);
+    // restore removes the digests: the same payload replays the row, another payload is a conflict
+    assert_eq!(policy::restore(&mut d.conn, "p", dec_id, &st(), t).unwrap(), RestoreOutcome::Restored(vec![dec_id, cascaded]));
+    assert_eq!(policy::restore(&mut d.conn, "p", lone, &st(), t).unwrap(), RestoreOutcome::Restored(vec![lone]));
+    assert!(keys(&d.conn).is_empty(), "{:?}", keys(&d.conn).len());
+    let replayed = |o: Outcome, id: i64| matches!(o, Outcome::Written { id: x, replayed: true, .. } if x == id);
+    assert!(replayed(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "rule", "d-1"), &st(), t).unwrap(), dec_id));
+    assert!(replayed(policy::write_checkpoint(&mut d.conn, &o, &cp_e("built on the rule", &src, "c-2"), &st(), t).unwrap(), cascaded));
+    assert!(replayed(policy::write_checkpoint(&mut d.conn, &o, &cp_e("alone", &[], "c-1"), &st(), t).unwrap(), lone));
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "other", "d-1"), &st(), t).unwrap(), Outcome::EventConflict);
+    assert_eq!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("other", &src, "c-2"), &st(), t).unwrap(), Outcome::EventConflict);
+    assert_eq!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("other", &[], "c-1"), &st(), t).unwrap(), Outcome::EventConflict);
+}
+
+#[test]
+fn an_event_tombstone_past_its_grace_is_not_live() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let o = with_token(&g);
+    let (id, _) = written(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "rule", "g-1"), &st(), T0).unwrap());
+    policy::purge(&mut d.conn, "p", Target::Id(id), &st(), T0).unwrap().unwrap();
+    assert_eq!(policy::write_decision(&mut d.conn, &o, &dec_e("x", "y", "g-1"), &st(), T0 + H).unwrap(), Outcome::Forgotten);
+    walk(&d.conn, T0 + 8 * D);
+    written(policy::write_decision(&mut d.conn, &o, &dec_e("x", "y", "g-1"), &st(), T0 + 8 * D).unwrap());
+}
+
+#[test]
+fn a_purged_event_id_leaves_no_trace_in_the_database_files() {
+    let dir = TempDir::new("purge-e");
+    let mut c = membaton::db::open(&dir.path().join("m.db")).unwrap();
+    policy::clock(&c, T0).unwrap();
+    let g = gs("main", Some('a'));
+    let e = "purge-evt-7f3a9";
+    let (id, _) = written(policy::write_decision(&mut c, &with_token(&g), &dec_e("auth", "rule", e), &st(), T0).unwrap());
+    assert!(hits(dir.path(), "m.db", e) > 0, "the byte search finds the stored id");
+    let p = policy::purge(&mut c, "p", Target::Id(id), &st(), T0 + H).unwrap().unwrap();
+    assert!(p.complete);
+    assert_eq!(hits(dir.path(), "m.db", e), 0, "the purged id remains in .db or -wal");
+    assert!(keys(&c).contains(&("event".into(), policy::event_key(e))));
+}

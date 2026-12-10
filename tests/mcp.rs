@@ -493,3 +493,30 @@ fn memory_forget_plans_confirms_and_retires() {
         assert!(err && text == "not found", "{id}: {text}");
     }
 }
+
+// ---- 0014 P2: event_id redaction on both MCP writes (spec 3.1) ----
+
+#[test]
+fn secret_event_ids_are_rejected_on_both_writes_and_nothing_is_stored() {
+    let env = Env::start();
+    let (_t, r) = repo("m14");
+    codex(&env, "w", &r);
+    let fixed = membaton::policy::SECRET_EVENT_ID;
+    let synth = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+    for (case, e) in [("the daemon token", TOKEN), ("a synthetic secret", synth)] {
+        for (tool, args) in [("decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": e})), ("work_checkpoint", json!({"goal": "g", "event_id": e}))] {
+            let (err, text) = env.call(Era::Init, tool, args, None, Some("w"));
+            assert!(err && text == fixed, "{tool}, {case}: the fixed message expected");
+        }
+    }
+    // no prefix is exempt
+    let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": "sum-sk-abcdefghijklmnopqrst0123456789"}), None, Some("w"));
+    assert!(err && text == fixed, "a sum- id holding a key");
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0, "nothing stored");
+    // a plain id passes on both writes, a summarizer-form id on decision_upsert (work_checkpoint reserves sum-)
+    let summarizer = membaton::summarizer::event_id(membaton::scope::Host::Codex, "s", "input");
+    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": "evt-1"}), None, Some("w"));
+    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "u", "title": "x", "body": "b", "event_id": summarizer}), None, Some("w"));
+    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "g", "event_id": "evt-2"}), None, Some("w"));
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 3);
+}
