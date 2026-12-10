@@ -124,7 +124,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[ok] summarizer calls:", "0 today"),
         ("[warn] summarizer:", "no backend is listed"),
-        ("[ok] delivery:", "0 served, 0 delivered, 0 missed, 0 lost, 0 unverifiable (0 with a missing file), 0 unchecked"),
+        ("[ok] delivery:", "0 served, 0 delivered, 0 missed, 0 lost, 0 unverifiable (0 with a missing file), 0 unchecked, 0 abandoned"),
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
     }
@@ -402,6 +402,7 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
         ("g", "codex", "unchecked", now - 30 * h, None, None),
         ("h", "codex", "pending", now - 21 * 60_000, Some(now - 20 * 60_000), None),
         ("i", "codex", "delivered", now - 8 * d, Some(now - 8 * d), None),
+        ("j", "codex", "abandoned", now - 2 * d, Some(now - 2 * d), None),
     ] {
         c.execute(
             "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, transcript_path, state) VALUES (?1, 's', ?2, 'prompt', 1, ?3, ?4, ?5, ?6)",
@@ -412,14 +413,15 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     drop(c);
     let r = lab.run();
     for (item, needle) in [
-        ("[ok] delivery:", "8 served, 1 delivered, 1 missed, 2 lost, 2 unverifiable (1 with a missing file), 1 unchecked"),
+        ("[ok] delivery:", "9 served, 1 delivered, 1 missed, 2 lost, 2 unverifiable (1 with a missing file), 1 unchecked, 1 abandoned"),
         ("[warn] delivery:", &format!("2 injection(s) did not reach their session after being sent again; the newest: codex at {} UTC", membaton::summarizer::utc(now - 3 * h))),
         ("[warn] delivery:", "1 check(s) found the session's transcript file missing or unreadable"),
-        ("[warn] delivery:", "a missed injection is older than 24 hours"),
+        ("[warn] delivery:", "a missed injection of an active session is older than 24 hours: it waits to be sent again"),
         ("[warn] delivery:", "1 injection(s) due over 10 minutes ago are still unchecked"),
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
     }
+    assert!(!r.text().lines().any(|l| l.contains("[warn]") && l.contains("abandoned")), "no warning for abandoned rows\n{}", r.text());
     assert_eq!(r.errors, 0, "{}", r.text());
 }
 

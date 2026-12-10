@@ -19,6 +19,8 @@ pub const READ_MAX: u64 = 64 * 1024 * 1024;
 pub const AFTER_STOP: Duration = Duration::from_secs(2);
 /// The scheduler checks rows due at least this long ago.
 pub const SCHEDULER_LAG: i64 = 60_000;
+/// A `missed` row of a session without a hook this long becomes `abandoned` (0014 spec 6.2).
+pub const ABANDONED_AFTER: i64 = DAY;
 /// A start row not due this long after it was served (no prompt came) becomes `unchecked`.
 pub const UNCHECKED_AFTER: i64 = DAY;
 
@@ -170,9 +172,12 @@ pub fn record_strings(host: Host, v: &Value) -> Vec<&str> {
             if v["type"] != "response_item" || p["type"] != "message" || p["role"] != "developer" {
                 return Vec::new();
             }
-            let meta = &p["internal_chat_message_metadata_passthrough"]["content_item_metadata"];
+            let pass = &p["internal_chat_message_metadata_passthrough"];
+            let meta = &pass["content_item_metadata"];
+            // the older shape (VS Code-bundled Codex) has only the kinds; a record with metadata never falls back to them
+            let hook = |i: usize| if meta.is_null() { pass["content_item_kinds"][i] == "hooks.additional_context" } else { meta[i]["provenance"]["hook"] == true };
             let items = p["content"].as_array().into_iter().flatten().enumerate();
-            items.filter(|(i, _)| meta[*i]["provenance"]["hook"] == true).filter_map(|(_, c)| c["text"].as_str()).collect()
+            items.filter(|(i, _)| hook(*i)).filter_map(|(_, c)| c["text"].as_str()).collect()
         }
     }
 }
@@ -250,12 +255,19 @@ pub fn check_session(core: &Core, host: Host, session_id: &str, stop_ms: i64) ->
     check(core, "host=?1 AND session_id=?2 AND due_ms IS NOT NULL AND served_ms <= ?3", &[&host.as_str(), &session_id, &stop_ms])
 }
 
-/// The scheduler's part at wall clock `w`: start rows never due within 24 hours become `unchecked`, and rows
-/// due at least 60 seconds ago are checked.
+/// The scheduler's part at wall clock `w`: start rows never due within 24 hours become `unchecked`, `missed` rows of a
+/// session without a hook for 24 hours (or without a session row) become `abandoned`, and rows due at least 60 seconds
+/// ago are checked.
 pub fn scheduler(core: &Core, w: i64) -> rusqlite::Result<()> {
     core.conn().execute(
         "UPDATE delivery SET state='unchecked' WHERE state='pending' AND due_ms IS NULL AND served_ms <= ?1",
         [w - UNCHECKED_AFTER],
+    )?;
+    // one statement, so a hook (`last_seen_ms`) or a resend (the row no longer `missed`) before it wins
+    core.conn().execute(
+        "UPDATE delivery SET state='abandoned' WHERE state='missed' AND kind IN ('start', 'prompt')
+           AND NOT EXISTS(SELECT 1 FROM session s WHERE s.host=delivery.host AND s.session_id=delivery.session_id AND s.last_seen_ms > ?1)",
+        [w - ABANDONED_AFTER],
     )?;
     check(core, "due_ms <= ?1", &[&(w - SCHEDULER_LAG)])
 }

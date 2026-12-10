@@ -333,6 +333,66 @@ fn the_record_readers_count_only_hook_records_holding_both_tags_in_one_string() 
 // ---- E3: check, send again, tell ----
 
 #[test]
+fn the_older_codex_shape_counts_through_its_kinds_only_when_the_record_has_no_metadata() {
+    let n = "0123456789abcdef";
+    let block = format!("<membaton-data nonce={n}>\nx\n</membaton-data nonce={n}>");
+    let yes = |pass: Value| {
+        let v = json!({"type": "response_item", "payload": {"type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": "other"}, {"type": "input_text", "text": block}],
+            "internal_chat_message_metadata_passthrough": pass}});
+        delivery::line_delivers(Host::Codex, &v.to_string(), n)
+    };
+    let hook_kind = "hooks.additional_context";
+    // both public shapes: kinds only (the VS Code-bundled Codex), and metadata with kinds (the CLI)
+    assert!(yes(json!({"content_item_kinds": ["x", hook_kind]})), "kinds only");
+    assert!(yes(json!({"content_item_metadata": null, "content_item_kinds": ["x", hook_kind]})), "null metadata");
+    assert!(yes(json!({"content_item_metadata": [{}, {"provenance": {"hook": true}}], "content_item_kinds": ["x", hook_kind]})), "both keys");
+    assert!(!yes(json!({"content_item_kinds": ["x", "something_else"]})), "another kind");
+    assert!(!yes(json!({"content_item_kinds": [hook_kind, "x"]})), "the hook kind at another index than the tags");
+    assert!(!yes(json!({"content_item_metadata": [{}, {"provenance": {"hook": false}}], "content_item_kinds": ["x", hook_kind]})), "metadata never falls back");
+    assert!(!yes(json!({"content_item_metadata": [], "content_item_kinds": ["x", hook_kind]})), "empty metadata never falls back");
+}
+
+#[test]
+fn missed_rows_of_a_session_silent_for_24_hours_or_without_a_row_are_abandoned_and_never_sent_again() {
+    let rig = Rig::new();
+    let (t, h, day) = (rig.t, Host::Codex, policy::DAY);
+    rig.resume_switch("on");
+    rig.decide("a", "start decision", t);
+    // each session: a start and a prompt that never reach the host's record; the last hook at t + 1000 or t + 1001
+    for (sid, last) in [("S", t + 1000), ("M", t + 1001), ("H", t + 1000), ("R", t + 1000)] {
+        rig.hook(h, "session-start", sid, t);
+        rig.decide(&format!("b-{sid}"), &format!("delta of {sid}"), t + 500);
+        rig.hook(h, "prompt", sid, last);
+        rig.check(h, sid, last);
+        assert_eq!(rig.rows(sid), [led("start", "missed", 1, 0), led("prompt", "missed", 1, 0)], "{sid}");
+    }
+    rig.core
+        .conn()
+        .execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('codex', 'orphan', 'n-orphan', 'prompt', 1, ?1, 'missed')", [t])
+        .unwrap();
+    let w = t + 1000 + day;
+    // H: a hook just before the scheduler; R: a prompt that sends both again
+    rig.hook(h, "stop", "H", w);
+    let resent = rig.hook(h, "prompt", "R", w).output;
+    assert_eq!(nonces(&resent).len(), 2);
+    delivery::scheduler(&rig.core, w).unwrap();
+    let ab = [led("start", "abandoned", 1, 0), led("prompt", "abandoned", 1, 0)];
+    assert_eq!(rig.rows("S"), ab, "silent exactly 24 hours");
+    assert_eq!(rig.rows("M"), [led("start", "missed", 1, 0), led("prompt", "missed", 1, 0)], "24 hours minus 1 ms");
+    assert_eq!(rig.rows("H"), [led("start", "missed", 1, 0), led("prompt", "missed", 1, 0)], "a hook wins");
+    assert_eq!(rig.rows("R")[..2], [led("start", "resent", 1, 0), led("prompt", "resent", 1, 0)], "a resend wins");
+    assert_eq!(rig.state("n-orphan"), "abandoned", "no session row");
+    // a later prompt sends nothing again; a resume gets a start block, since the newest start row is not delivered
+    let p = rig.hook(h, "prompt", "S", w + 1000).output;
+    assert!(!p.contains("start decision") && !p.contains("delta of S"), "{p}");
+    assert_eq!(rig.rows("S")[..2], ab);
+    assert!(rig.rows("S").iter().all(|r| r.2 == 1), "no row sent again");
+    let r = rig.start_from(h, "S", "resume", None, w + 2000).output;
+    assert!(r.starts_with("<membaton-data nonce=") && r.contains("start decision"), "{r}");
+}
+
+#[test]
 fn an_injection_found_in_the_host_record_is_delivered_after_stop() {
     let rig = Rig::new();
     let t = rig.t;

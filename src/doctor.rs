@@ -489,10 +489,10 @@ fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     let Ok(rows) = rows else { return };
     let count = |f: &dyn Fn(&str, bool) -> bool| rows.iter().filter(|(s, p, _)| f(s, *p)).map(|r| r.2).sum::<i64>();
     let served = count(&|_, _| true);
-    let [d, m, l, u, p] = ["delivered", "missed", "lost", "unverifiable", "unchecked"].map(|s| count(&|x, _| x == s));
+    let [d, m, l, u, p, a] = ["delivered", "missed", "lost", "unverifiable", "unchecked", "abandoned"].map(|s| count(&|x, _| x == s));
     let missing = count(&|x, path| x == "unverifiable" && path);
     let n = |cond: &str, at: i64| conn.query_row(&format!("SELECT count(*) FROM delivery WHERE served_ms >= ?1 AND {cond}"), [week, at], |row| row.get::<_, i64>(0));
-    r.ok("delivery", format!("{served} served, {d} delivered, {m} missed, {l} lost, {u} unverifiable ({missing} with a missing file), {p} unchecked"));
+    r.ok("delivery", format!("{served} served, {d} delivered, {m} missed, {l} lost, {u} unverifiable ({missing} with a missing file), {p} unchecked, {a} abandoned"));
     if l > 0
         && let Ok((host, at)) = conn.query_row("SELECT host, served_ms FROM delivery WHERE state='lost' ORDER BY served_ms DESC LIMIT 1", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
     {
@@ -502,7 +502,7 @@ fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
         r.warn("delivery", format!("{missing} check(s) found the session's transcript file missing or unreadable"));
     }
     if n("state='missed' AND served_ms < ?2", now - crate::policy::DAY).unwrap_or(0) > 0 {
-        r.warn("delivery", "a missed injection is older than 24 hours: no prompt has come since to send it again");
+        r.warn("delivery", "a missed injection of an active session is older than 24 hours: it waits to be sent again");
     }
     let stale = n("state='pending' AND due_ms < ?2", now - 10 * 60_000).unwrap_or(0);
     if stale > 0 {
