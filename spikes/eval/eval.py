@@ -364,6 +364,13 @@ class Rep:
         self.out["b"][cond] = b
         log(f"b-{cond}: success={acc.get('success')} trap_repeated={b['trap_repeated']} leaks={b['leaks']}")
         self.hide()  # the next B must not find this one either
+        for _ in range(5):  # nor its finished worktree, a sibling of the next B's (acceptance and diff are recorded)
+            try:
+                rmtree(cwd)
+                break
+            except OSError:
+                time.sleep(3)
+        b["worktree_removed"] = not cwd.exists()
 
     # ---------- cleanup ----------
     def cleanup(self):
