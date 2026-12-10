@@ -1122,6 +1122,203 @@ fn a_file_shorter_than_the_offset_restarts_at_0_and_a_partial_last_line_is_not_c
     assert_eq!(lab.ses(Host::Codex, "A").offset, Some(full), "up to the last LF only");
 }
 
+// ---- 0014: the transcript path form and an unfinished last line ----
+
+fn append_bytes(p: &Path, b: &str) {
+    std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap().write_all(b.as_bytes()).unwrap();
+}
+
+/// A record split in two: the first part has no LF, the second ends the line.
+fn halves(r: &Value) -> (String, String) {
+    let s = r.to_string();
+    let (a, b) = s.split_at(s.len() / 2);
+    (a.to_string(), format!("{b}\n"))
+}
+
+fn recv_rowid(lab: &Lab, host: Host, sid: &str) -> Option<i64> {
+    lab.core.conn().query_row("SELECT recv_rowid FROM session WHERE host=?1 AND session_id=?2", [host.as_str(), sid], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn the_transcript_path_form_strips_only_a_drive_verbatim_prefix() {
+    let f = transcript::path_form;
+    assert_eq!(f(r"\\?\C:\x\a.jsonl"), Some(r"C:\x\a.jsonl"));
+    assert_eq!(f(r"\\?\d:\a.jsonl"), Some(r"d:\a.jsonl"));
+    for p in [r"C:\x\a.jsonl", r"\\?\UNC\server\share\a.jsonl", r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\a.jsonl", r"\\.\C:\a.jsonl", r"\\server\share\a.jsonl"] {
+        assert_eq!(f(p), Some(p), "{p}");
+    }
+    for p in ["a.jsonl", r"x\a.jsonl", r"\a.jsonl", "C:a.jsonl", ""] {
+        assert_eq!(f(p), None, "{p}");
+    }
+}
+
+#[test]
+fn a_codex_resume_with_the_verbatim_path_keeps_the_summary_state_in_both_orders() {
+    for verbatim_first in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let plain = tp.to_string_lossy().into_owned();
+        let verbatim = format!(r"\\?\{plain}");
+        let (first, later) = if verbatim_first { (Path::new(&verbatim), Path::new(&plain)) } else { (Path::new(&plain), Path::new(&verbatim)) };
+        append(&tp, &[xu("the pending turn"), xa("done")]);
+        set_mtime(&tp, t);
+        lab.pending(Host::Codex, "A", first, t);
+        let key = |s: Ses| (s.path, s.offset, s.pending, s.handoff);
+        let before = key(lab.ses(Host::Codex, "A"));
+        assert_eq!((before.0.as_deref(), before.1), (Some(plain.as_str()), Some(0)), "stored in the plain form from 0");
+        let recv = recv_rowid(&lab, Host::Codex, "A");
+        let mut r = lab.req(Host::Codex, "session-start", "A", Some(later));
+        r.source = Some("resume".into());
+        lab.core.hook_at(Host::Codex, &r, t + 1000);
+        assert_eq!((key(lab.ses(Host::Codex, "A")), recv_rowid(&lab, Host::Codex, "A")), (before, recv), "verbatim first: {verbatim_first}");
+        lab.check(t + 6 * MIN + 1000);
+        let inputs = lab.fake.inputs();
+        assert_eq!(inputs.len(), 1, "verbatim first: {verbatim_first}");
+        assert!(inputs[0].contains("the pending turn"));
+        assert_eq!(lab.checkpoints().len(), 1);
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
+        // a path to another file still starts after its last complete line
+        let other = lab.transcript("b");
+        append(&other, &[xu("history of another file")]);
+        let other_v = format!(r"\\?\{}", other.display());
+        lab.hook(Host::Codex, "prompt", "A", Some(Path::new(&other_v)), t + 7 * MIN);
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.path, s.offset), (Some(other.to_string_lossy().into_owned()), Some(len(&other))));
+    }
+}
+
+#[test]
+fn a_stored_drive_verbatim_transcript_path_is_rewritten_at_open_and_other_forms_stay() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("before the upgrade")]);
+    set_mtime(&tp, t);
+    lab.pending(Host::Codex, "A", &tp, t);
+    for sid in ["U", "V"] {
+        lab.hook(Host::Codex, "session-start", sid, Some(&tp), t);
+    }
+    let plain = tp.to_string_lossy().into_owned();
+    let (unc, vol) = (r"\\?\UNC\server\share\u.jsonl", r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\v.jsonl");
+    lab.core
+        .conn()
+        .execute(
+            "UPDATE session SET transcript_path = CASE session_id WHEN 'A' THEN ?1 WHEN 'U' THEN ?2 ELSE ?3 END",
+            [format!(r"\\?\{plain}"), unc.into(), vol.into()],
+        )
+        .unwrap();
+    let paths = |lab: &Lab| ["A", "U", "V"].map(|s| lab.ses(Host::Codex, s).path.unwrap());
+    let before = lab.ses(Host::Codex, "A");
+    lab.reopen();
+    assert_eq!(paths(&lab), [plain.clone(), unc.into(), vol.into()]);
+    assert_eq!(lab.ses(Host::Codex, "A"), Ses { path: Some(plain.clone()), ..before }, "only the path changes");
+    lab.reopen();
+    assert_eq!(paths(&lab), [plain.clone(), unc.into(), vol.into()], "idempotent");
+    // the plain path a later hook sends is the same transcript
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    lab.stop(Host::Codex, "A", &tp, t + 1000);
+    lab.check(t + 7 * MIN);
+    assert!(lab.fake.inputs()[0].contains("before the upgrade"));
+}
+
+#[test]
+fn an_unfinished_last_line_keeps_pending_until_it_is_completed_and_summarized() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, ta, tb) = (lab.t, lab.transcript("a"), lab.transcript("b"));
+    append(&ta, &[xu("the complete record")]);
+    let complete = len(&ta);
+    let (head, rest) = halves(&xu("the record finished later"));
+    append_bytes(&ta, &head);
+    set_mtime(&ta, t);
+    lab.pending(Host::Codex, "A", &ta, t);
+    // a handoff from another session of the worktree runs A at once
+    append(&tb, &[cu("B")]);
+    lab.hook(Host::Claude, "session-start", "B", Some(&tb), t + MIN);
+    lab.check(t + MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].contains("the complete record") && !inputs[0].contains("finished later"), "{}", inputs[0]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.handoff), (Some(complete), Some(t), 0), "the offset moves; pending stays");
+    // the host completes the line; the idle rule makes the session due again
+    append_bytes(&ta, &rest);
+    set_mtime(&ta, t + 2 * MIN);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "not idle yet");
+    lab.check(t + 7 * MIN + 1000);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].contains("the record finished later") && !inputs[1].contains("the complete record"), "{}", inputs[1]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending), (Some(len(&ta)), None));
+    assert_eq!(lab.checkpoints().len(), 2);
+}
+
+#[test]
+fn a_partial_line_alone_or_after_an_empty_part_makes_no_call_and_clears_after_the_idle_time() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (head, _) = halves(&xu("never completed"));
+    // N: only a partial line after the offset (Window::Nothing); E: a complete line whose parsed part is empty, then one
+    let (tn, te) = (lab.transcript("n"), lab.transcript("e"));
+    append_bytes(&tn, &head);
+    append(&te, &[json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hmm"}]}})]);
+    let e_complete = len(&te);
+    append_bytes(&te, &head);
+    for p in [&tn, &te] {
+        set_mtime(p, t);
+    }
+    lab.pending(Host::Codex, "N", &tn, t);
+    lab.pending(Host::Claude, "E", &te, t);
+    let tb = lab.transcript("b");
+    append(&tb, &[cu("B")]);
+    lab.hook(Host::Claude, "session-start", "B", Some(&tb), t + MIN);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty());
+    let (n, e) = (lab.ses(Host::Codex, "N"), lab.ses(Host::Claude, "E"));
+    assert_eq!((n.offset, n.pending, n.handoff), (Some(0), Some(t), 0), "fresh: pending kept, nothing moves");
+    assert_eq!((e.offset, e.pending, e.handoff), (Some(e_complete), Some(t), 0), "fresh: the offset moves past the empty part");
+    // never completed: the idle rule's run clears it, still without a call
+    lab.check(t + 4 * MIN);
+    assert_eq!((lab.ses(Host::Codex, "N").pending, lab.ses(Host::Claude, "E").pending), (Some(t), Some(t)), "not idle yet");
+    lab.check(t + 5 * MIN + 1000);
+    assert!(lab.fake.inputs().is_empty());
+    let (n, e) = (lab.ses(Host::Codex, "N"), lab.ses(Host::Claude, "E"));
+    assert_eq!((n.offset, n.pending, e.offset, e.pending), (Some(0), None, Some(e_complete), None));
+    assert!(lab.outcomes().is_empty());
+}
+
+#[test]
+fn an_unfinished_last_line_with_an_unreadable_time_clears_pending_and_a_stop_during_the_run_still_keeps_it() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (head, _) = halves(&xu("never completed"));
+    // a time before 1970 is one the daemon cannot read as milliseconds
+    let tu = lab.transcript("u");
+    append(&tu, &[xu("complete")]);
+    append_bytes(&tu, &head);
+    std::fs::File::options().write(true).open(&tu).unwrap().set_modified(UNIX_EPOCH - Duration::from_secs(86_400)).unwrap();
+    lab.pending(Host::Codex, "U", &tu, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let s = lab.ses(Host::Codex, "U");
+    assert_eq!((s.offset, s.pending), (Some(len(&tu) - head.len() as i64), None), "an unreadable time counts as old");
+    // an old unfinished line during a run that a Stop interrupts: the Stop keeps pending
+    let ts = lab.transcript("s");
+    append(&ts, &[xu("first turn")]);
+    append_bytes(&ts, &head);
+    set_mtime(&ts, t);
+    lab.pending(Host::Codex, "S", &ts, t);
+    let (core, req) = (lab.core.clone(), lab.req(Host::Codex, "stop", "S", Some(&ts)));
+    during(&lab, move || {
+        core.hook_at(Host::Codex, &req, t + 12 * MIN);
+    });
+    lab.check(t + 12 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    let s = lab.ses(Host::Codex, "S");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(len(&ts) - head.len() as i64), true));
+}
+
 // ---- input (bullet 5) ----
 
 fn parse(host: Host, recs: &[Value]) -> transcript::Part {

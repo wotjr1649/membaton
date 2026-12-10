@@ -37,9 +37,7 @@ pub struct Record<'a> {
 impl<'a> Record<'a> {
     /// Read before the connection is taken: an absolute path and its length (0 when the file is absent).
     pub fn of(path: Option<&'a str>) -> Record<'a> {
-        // Codex names the same rollout `\\?\C:\...` on resume and `C:\...` at startup: one form for comparison
-        // shortcut: a verbatim UNC path (`\\?\UNC\...`) keeps its prefix; strip it too if a host ever sends one.
-        let path = path.map(|p| p.strip_prefix(r"\\?\").filter(|q| !q.starts_with("UNC\\")).unwrap_or(p)).filter(|p| Path::new(p).is_absolute());
+        let path = path.and_then(crate::summarizer::transcript::path_form);
         Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64) }
     }
 }

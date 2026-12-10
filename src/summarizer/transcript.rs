@@ -36,16 +36,29 @@ pub fn last_lf_end(path: &Path) -> io::Result<u64> {
     Ok(0)
 }
 
+/// The form a host's transcript path is compared and stored in (0014 spec 4): `\\?\` is removed only before a drive
+/// letter (Codex names a rollout `\\?\C:\...` on resume and `C:\...` at startup); `\\?\UNC\`, other namespaces and plain
+/// paths stay as given. None for a relative path.
+pub fn path_form(p: &str) -> Option<&str> {
+    let p = match p.strip_prefix(r"\\?\") {
+        Some(q) if matches!(q.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic()) => q,
+        _ => p,
+    };
+    Path::new(p).is_absolute().then_some(p)
+}
+
 /// What a run reads from `offset`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Window {
     /// Complete lines from `start` (0 when the file got shorter than the offset) to `end`, just after
-    /// the last LF; `cut` when the 8 MB limit left content after the window.
-    Lines { start: u64, end: u64, text: Vec<u8>, cut: bool },
+    /// the last LF; `cut` when the 8 MB limit left content after the window; `tail` when, without a cut,
+    /// an unfinished line (bytes without an LF) follows `end`.
+    Lines { start: u64, end: u64, text: Vec<u8>, cut: bool, tail: bool },
     /// 8 MB without an LF: the line up to the next LF, ending at `end`, is left out.
     Skip { end: u64, cut: bool },
-    /// No complete line after the offset (and no later LF): nothing moves.
-    Nothing,
+    /// No complete line after the offset (and no later LF): nothing moves. `tail` when bytes without an LF,
+    /// within 8 MB, follow the offset.
+    Nothing { tail: bool },
 }
 
 /// Reads the window of a run. `NotFound` is a missing transcript; any other error (a file the host holds
@@ -62,10 +75,10 @@ pub fn read_window(path: &Path, offset: u64) -> io::Result<Window> {
     if let Some(i) = text.iter().rposition(|&b| b == b'\n') {
         text.truncate(i + 1);
         let end = start + i as u64 + 1;
-        return Ok(Window::Lines { start, end, text, cut: more });
+        return Ok(Window::Lines { start, end, text, cut: more, tail: !more && end < len });
     }
     if !more {
-        return Ok(Window::Nothing);
+        return Ok(Window::Nothing { tail: n > 0 });
     }
     // the over-long line: skip to the next LF, if the file has one yet
     let mut pos = start + n;
@@ -73,7 +86,7 @@ pub fn read_window(path: &Path, offset: u64) -> io::Result<Window> {
     loop {
         let got = f.read(&mut buf)?;
         if got == 0 {
-            return Ok(Window::Nothing);
+            return Ok(Window::Nothing { tail: false });
         }
         if let Some(i) = buf[..got].iter().position(|&b| b == b'\n') {
             let end = pos + i as u64 + 1;

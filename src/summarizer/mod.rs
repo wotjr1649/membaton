@@ -357,12 +357,6 @@ fn clear_claude(core: &Core, host: &str) -> Result<bool, &'static str> {
 
 // ---- hooks (section 16 "Session state") ----
 
-/// A transcript path is used only when it is absolute and names a regular file.
-fn usable_path(p: &str) -> bool {
-    let p = Path::new(p);
-    p.is_absolute() && p.is_file()
-}
-
 /// The summary state a hook records after registration (`new`: this hook registered the row):
 /// `transcript_path` and `summary_offset`,
 /// `turn_open`, Stop's `stop_seq`, `pending_ms` and cleared branch read, and the handoff mark of
@@ -374,7 +368,8 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     }
     // `[]` means no summarizer; under the list error Stop still sets pending
     let none = core.summarizer.settings().backends.is_ok_and(|l| l.is_empty());
-    let given = r.transcript_path.as_deref().filter(|p| usable_path(p));
+    // used only in its stored form, absolute, and naming a regular file
+    let given = r.transcript_path.as_deref().and_then(transcript::path_form).filter(|p| Path::new(p).is_file());
     let key = (ses.host.as_str(), ses.session_id.as_str());
     let (stored, offset): (Option<String>, Option<i64>) =
         core.conn().query_row("SELECT transcript_path, summary_offset FROM session WHERE host=?1 AND session_id=?2", key, |x| Ok((x.get(0)?, x.get(1)?)))?;
@@ -434,6 +429,24 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
             }
         }
         _ => {}
+    }
+    tx.commit()
+}
+
+/// At open: stored transcript paths put in `transcript::path_form` (0014 spec 4), so a `\\?\C:\...` stored before
+/// compares equal to the plain path of a later hook. Idempotent.
+pub fn path_forms(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let rows: Vec<(String, String, String)> = {
+        let mut st = tx.prepare(r"SELECT host, session_id, transcript_path FROM session WHERE substr(transcript_path, 1, 4) = '\\?\'")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    for (h, s, p) in rows {
+        if let Some(f) = transcript::path_form(&p)
+            && f != p
+        {
+            tx.execute("UPDATE session SET transcript_path=?3 WHERE host=?1 AND session_id=?2", params![h, s, f])?;
+        }
     }
     tx.commit()
 }
@@ -1155,7 +1168,8 @@ enum Fails {
 struct Fin {
     /// The new `summary_offset` (kept when the hook changed `transcript_path` during the run).
     offset: Option<u64>,
-    /// Clear pending; `Some(true)` when the 8 MB limit cut the content, which keeps it set.
+    /// Clear pending; `Some(true)` keeps it set: the 8 MB limit cut the content, or an unfinished last line was written
+    /// within `idle_minutes` (0014 spec 5), so the idle rule makes the session due again.
     clear: Option<bool>,
     fails: Fails,
     rows: Vec<LogRow>,
@@ -1211,7 +1225,10 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     // the rows of a run that ends before any call name the backend it would call first
     let first = first_available(&core.conn(), list, w)?.unwrap_or(&list[0]).to_string();
     let path = Path::new(&p.path);
-    let (end, text, cut) = match transcript::read_window(path, p.offset) {
+    let window = transcript::read_window(path, p.offset);
+    // read after the window: a line written since reads as fresh, never as old; an unreadable time counts as old
+    let fresh = mtime_ms(path).is_some_and(|m| w - m < i64::from(s.idle_minutes) * MINUTE);
+    let (end, text, keep) = match window {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             log(core, p.host.as_str(), "the transcript is missing; pending cleared");
             return finish(core, s, &first, p, Fin::new(None, Some(false), Fails::Reset, vec![]), w);
@@ -1221,9 +1238,9 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             let row = LogRow { outcome: "failed", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
             return finish(core, s, &first, p, Fin::new(None, None, Fails::Bump, vec![row]), w);
         }
-        Ok(Window::Nothing) => return finish(core, s, &first, p, Fin::new(None, Some(false), Fails::Reset, vec![]), w),
+        Ok(Window::Nothing { tail }) => return finish(core, s, &first, p, Fin::new(None, Some(tail && fresh), Fails::Reset, vec![]), w),
         Ok(Window::Skip { end, cut }) => return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w),
-        Ok(Window::Lines { end, text, cut, .. }) => (end, String::from_utf8_lossy(&text).into_owned(), cut),
+        Ok(Window::Lines { end, text, cut, tail, .. }) => (end, String::from_utf8_lossy(&text).into_owned(), cut || (tail && fresh)),
     };
     let part = transcript::parse(p.host, &text, &|x: &str| clean(core, x));
     if !part.known && text.len() > transcript::UNKNOWN_FORMAT_BYTES {
@@ -1231,7 +1248,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     }
     let session = transcript::render(&part);
     if session.is_empty() {
-        return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w);
+        return finish(core, s, &first, p, Fin::new(Some(end), Some(keep), Fails::Reset, vec![]), w);
     }
     let prev = previous(core, p, w)?;
     let t0 = Instant::now();
@@ -1265,7 +1282,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     };
     if rule_skip(core.summarizer.rule_on(), failed) {
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
-        return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row]) }, w);
+        return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..Fin::new(Some(end), Some(keep), Fails::Reset, vec![row]) }, w);
     }
     // a failed git call skips the path check
     let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
@@ -1331,10 +1348,10 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency);
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
         let mut fin = match judge(&reply) {
-            Ok(a) if a.skip => Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("skip")]),
+            Ok(a) if a.skip => Fin::new(Some(end), Some(keep), Fails::Reset, vec![row("skip")]),
             Ok(a) => {
                 let (answer, loss) = fit(&paths.as_ref().map_or(a.clone(), |c| c.check(a)));
-                Fin { write: Some(Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), own: prev.own.clone(), s_seq: prev.s_seq }), ..Fin::new(Some(end), Some(cut), Fails::Reset, vec![row("written")]) }
+                Fin { write: Some(Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), own: prev.own.clone(), s_seq: prev.s_seq }), ..Fin::new(Some(end), Some(keep), Fails::Reset, vec![row("written")]) }
             }
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
@@ -1345,7 +1362,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 let (sr, sl) = call(SAMPLE);
                 let rows = |outcome| vec![row(outcome), LogRow::of("sample", Some(SAMPLE), &sr, sl)];
                 match judge(&sr) {
-                    Ok(_) => Fin::new(Some(end), Some(cut), Fails::Reset, rows("rejected")),
+                    Ok(_) => Fin::new(Some(end), Some(keep), Fails::Reset, rows("rejected")),
                     Err(Failure::InputFault) => Fin::stopped(backend::sample_refused(b), rows("setup_error")),
                     Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, rows("setup_error")),
                     Err(Failure::Setup(c)) => Fin::stopped(c, rows("setup_error")),
@@ -1501,7 +1518,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 )?;
             }
         }
-        // pending stays when a Stop arrived during the run or the 8 MB limit cut the content
+        // pending stays when a Stop arrived during the run, the 8 MB limit cut the content or a fresh line is unfinished
         if clear == Some(false) && seq_now == p.stop_seq {
             tx.execute("UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
         }
