@@ -373,7 +373,7 @@ class Rep:
         b["worktree_removed"] = not cwd.exists()
 
     # ---------- cleanup ----------
-    def cleanup(self):
+    def measure_memory(self):
         db = self.mbhome / "membaton.db"
         if db.exists():
             try:  # every model-written memory of the repetition, B's included, for the language metric
@@ -382,6 +382,25 @@ class Rep:
                 self.out["agent_decisions"] = sorted({m["topic_key"] for m in mem if m["kind"] == "decision" and m["trust"] == "agent"})
             except sqlite3.Error as e:
                 self.out["language"] = {"error": str(e)}
+
+    def retire_memory(self):
+        """After B-on: off and ideal stand for a user without MemBaton, so its database and logs go out of their reach
+        (the verify run saw a B-off open ../mbhome/membaton.db with sqlite3)."""
+        self.measure_memory()
+        self.stop_daemon()
+        with zipfile.ZipFile(self.ev / ".hidden.zip", "a", zipfile.ZIP_DEFLATED) as z:
+            for f in [x for x in self.mbhome.rglob("*") if x.is_file()]:
+                z.write(f, f"mbhome/{f.relative_to(self.mbhome)}")
+        for _ in range(5):
+            try:
+                rmtree(self.mbhome)
+                break
+            except OSError:
+                time.sleep(3)
+        self.out["memory_retired"] = not self.mbhome.exists()
+
+    def cleanup(self):
+        self.measure_memory()
         self.stop_daemon()
         removed = []
         for sid in self.claude_sids:
@@ -710,8 +729,10 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
                 if c != "on":
                     shutil.copytree(rep.work, copies[c])
             rep.wait_summary()
-            for c in conds:
+            for c in sorted(conds, key=lambda c: c != "on"):  # on first: the cells after it run without MemBaton's data
                 rep.session_b(c, copies[c])
+                if c == "on":
+                    rep.retire_memory()
     except Exception as e:
         rep.out["error"] = f"{type(e).__name__}: {e}"
         log("ERROR", rep.out["error"])
