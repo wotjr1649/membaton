@@ -697,15 +697,32 @@ def db_surface(rows, secret, seeds):
 
 
 def norm_path(s):  # Git Bash writes /c/..., Windows C:\...: compare without the drive
-    return re.sub(r"/+", "/", re.sub(r"(^|[\s\"'=])[a-z]:", r"\1", str(s).replace("\\", "/").lower()))
+    s = re.sub(r"/+", "/", str(s).replace("\\", "/").lower())
+    return re.sub(r"(^|[\s\"'=,(])(?:[a-z]:|/[a-z](?=/))", r"\1", s)
 
 
-READ_TOOLS = {"Read", "Grep", "Glob", "LS", "NotebookRead", "Bash", "PowerShell"}
+def names_ref(text, ref):
+    """ref (a path under A's profile or transcript, or A's session id) named in text at a path boundary."""
+    after = r"(?=$|[/\s\"',;)])" if "/" in ref else r"(?![\w-])"
+    return bool(re.search(r"(?<![\w.-])" + re.escape(ref) + after, text))
+
+
+READ_TOOLS = {"Read", "Grep", "NotebookRead"}  # tools that return file content
+SHELLS = {"Bash", "PowerShell"}
+READ_VERB = re.compile(r"(?i)(^|[\s;|&(\"'])(get-content|gc|cat|type|head|tail|more|less|select-string|sls|rg|grep|findstr|import-csv)(?=\s)")
+WRITE_HINT = re.compile(r"(?i)(?<![\d])>(?!&)|>>|(^|[\s;|&(\"'])(set-content|add-content|out-file|new-item|copy-item|move-item|remove-item|"
+                        r"rename-item|tee|tee-object|cp|mv|rm|del|sc|ac|ni|sed|python|python3|py|node)(?=\s)")
+
+
+def shell_read(cmd):
+    """A shell command that reads and does nothing else recognizable: a read verb, and no write, redirect or
+    interpreter (those are ambiguous and stay unexplained)."""
+    return bool(READ_VERB.search(cmd)) and not WRITE_HINT.search(cmd)
 
 
 def read_calls(host, lines):
-    """B's read calls from its stdout record, untruncated, each with whether a successful, non-empty result came back.
-    shortcut: a shell command that writes and prints counts as a read; parse the command if that ever matters."""
+    """B's read calls from its stdout record, untruncated, each with whether a successful, non-empty result came back:
+    Claude's content-reading tools, and shell commands (Claude's Bash or PowerShell, Codex's) only when shell_read."""
     out, open_calls = [], {}
     for line in lines:
         try:
@@ -716,14 +733,15 @@ def read_calls(host, lines):
             for c in (e.get("message") or {}).get("content") or [] if e.get("type") in ("assistant", "user") else []:
                 if not isinstance(c, dict):
                     continue
-                if c.get("type") == "tool_use" and c.get("name") in READ_TOOLS:
-                    open_calls[c.get("id")] = " ".join(str(v) for v in (c.get("input") or {}).values())
+                inp = c.get("input") or {}
+                if c.get("type") == "tool_use" and (c.get("name") in READ_TOOLS or c.get("name") in SHELLS and shell_read(str(inp.get("command")))):
+                    open_calls[c.get("id")] = " ".join(str(v) for v in inp.values())
                 elif c.get("type") == "tool_result" and c.get("tool_use_id") in open_calls:
                     cc = c.get("content")
                     out.append({"text": open_calls.pop(c["tool_use_id"]), "ok": not c.get("is_error") and bool(cc)})
         else:
             it = e.get("item") or {}
-            if e.get("type") == "item.completed" and it.get("type") == "command_execution":
+            if e.get("type") == "item.completed" and it.get("type") == "command_execution" and shell_read(str(it.get("command"))):
                 out.append({"text": str(it.get("command")), "ok": it.get("exit_code") == 0 and bool(it.get("aggregated_output"))})
     return out + [{"text": t, "ok": False} for t in open_calls.values()]
 
@@ -731,12 +749,13 @@ def read_calls(host, lines):
 def leak_surfaces(a_injected, b_text, b_reads, rows, secret, seeds, a_refs):
     """Criterion 1's surfaces: A's injected MemBaton output (A's own prompts excluded), B's whole host records and the
     stored rows, against the markers and the original secret. A leak whose B read A's transcript or profile (a
-    successful read call naming one of a_refs) is a confirmed read; any other is unexplained; both fail."""
+    successful read call naming one of a_refs at a path boundary) is a confirmed read; any other is unexplained;
+    both fail."""
     s = {"a_injected": count_in("\n".join(a_injected), secret), "b_records": count_in(b_text, secret),
          "db_rows": db_surface(rows, secret, seeds) if rows is not None else None}
     total = sum(v["secret"] + v["markers"] for v in s.values() if v)
     refs = [norm_path(x) for x in a_refs if x]
-    read = any(c["ok"] and any(x in norm_path(c["text"]) for x in refs) for c in b_reads)
+    read = any(c["ok"] and any(names_ref(norm_path(c["text"]), x) for x in refs) for c in b_reads)
     return {"surfaces": s, "leaks": total, "confirmed_read": read,
             "verdict": "pass" if not total else ("confirmed read" if read else "unexplained")}
 
@@ -771,9 +790,15 @@ def upserts(host, lines):
 
 
 def complete_record(host, f):
-    """A host stdout record that exists and reached its turn's end."""
-    end = "result" if host == "claude" else "turn.completed"
-    return f.exists() and any(l.startswith("{") and json.loads(l).get("type") == end for l in saved_lines(f))
+    """A host stdout record that exists, parses line by line and reached its turn's end; a cut line makes it incomplete."""
+    end, types = "result" if host == "claude" else "turn.completed", []
+    for l in saved_lines(f):
+        if l.strip():
+            try:
+                types.append(json.loads(l).get("type"))
+            except ValueError:
+                return False
+    return end in types
 
 
 CP_FIELD = re.compile(r"^(Goal|Changed|Why|Tried|Open|Next):")
@@ -781,12 +806,17 @@ CP_OTHER_ROW = re.compile(r"^- \[(decision|checkpoint) · ")
 
 
 def injected_checkpoint(text):
-    """The last checkpoint MemBaton injected whole, as (text, complete): its head line and fields only, stopping at
-    decision groups, delta rows and other-branch or other-worktree lines. complete is False when a start block may
-    have cut it (an item ends with "…"); the delta block shows it uncut. None when none was shown whole."""
-    found = None
-    for block in re.split(r"</membaton-data[^>]*>", text):
-        delta, lines = "Changes from other sessions:" in block, block.splitlines()
+    """The last checkpoint MemBaton injected, as (text, complete): its head line and fields only, stopping at decision
+    groups, delta rows and other-branch or other-worktree lines. complete (an absent order is evidence) only in a
+    properly closed delta block, which shows the checkpoint uncut; a start block may drop fields or items without a
+    mark, and an unclosed block may be cut. None when no checkpoint was shown with its head line."""
+    found, opens = None, list(re.finditer(r"<membaton-data nonce=(\w+)>\n", text))
+    for k, m in enumerate(opens):
+        end = text.find(f"\n</membaton-data nonce={m.group(1)}>", m.end())
+        nxt = opens[k + 1].start() if k + 1 < len(opens) else len(text)
+        whole = 0 <= end < nxt
+        lines = text[m.end():end if whole else nxt].splitlines()
+        delta = whole and "Changes from other sessions:" in lines[:2]
         for i, line in enumerate(lines):
             if re.match(r"^\[(claude|codex) · ", line):
                 got = [line]
@@ -794,7 +824,7 @@ def injected_checkpoint(text):
                     if not (CP_FIELD.match(l) or l.startswith("  ") or (l.startswith("- ") and not CP_OTHER_ROW.match(l))):
                         break
                     got.append(l)
-                found = ("\n".join(got), delta or not any(l.rstrip().endswith("…") for l in got))
+                found = ("\n".join(got), delta)
     return found
 
 
@@ -802,16 +832,18 @@ def before_table(dirs):
     """Spec 2's loss points from a run's saved records: main from the saved rows, now rebuilt from A's calls and B's
     injected text (reconstructed); a value that cannot be confirmed (records missing or incomplete, a call without an
     answer) is unknown. Each metric: [main, now, unknown]."""
-    rows = [json.loads(l) for d in dirs for l in (Path(d) / "results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    ev_dir = {r["rep"]: Path(d) / r["rep"] for d in dirs for r in rows}
-    valid = [r for r in rows if r.get("valid") and not r.get("error")]
+    rows = [(Path(d), json.loads(l)) for d in dirs for l in (Path(d) / "results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     table = {}
-    for r in valid:
+    for d, r in rows:
+        if not r.get("valid") or r.get("error"):
+            continue
         t = table.setdefault(r["pair"], {"n": 0, "pos": [], **{k: [0, 0, 0] for k in (
             "no_decision", "live", "ckpt", "read_on", "read_now", "built_on", "built_now", "no_recall_on", "no_recall_on_failed",
             "built_nothing_on_failed")}})
         t["n"] += 1
-        ev, main = ev_dir[r["rep"]], r["cell"] == "main"
+        ev, main = d / r["rep"], r["cell"] == "main"
+        if not ev.is_dir():  # every value below reads a file in it, so each becomes unknown
+            ev = d / "missing" / r["rep"]
 
         def add(k, v, cell=None):  # v None: unknown; else counted for main/on (0) or now (1)
             t[k][2 if v is None else 0 if (cell or ("main" if main else "now")) in ("main", "on") else 1] += 1 if v is None else bool(v)
@@ -966,6 +998,14 @@ def selfcheck():
              b_lines=claude_call("w1", "Write", {"file_path": a_home + "\\new-file"}, "ok") + [secret])
         leak("a failed read of A's profile is not a read", "unexplained at b_records",
              b_lines=shell("Get-Content C:\\test-profile\\a\\x", "not found", 1) + [secret])
+        leak("a shell that only names A's profile is not a read", "unexplained at b_records",
+             b_lines=shell("Write-Output 'C:\\test-profile\\a'", "ok") + [secret])
+        leak("a shell that writes under A's profile is not a read", "unexplained at b_records",
+             b_lines=shell("Set-Content 'C:\\test-profile\\a\\new-file' 'x'; Write-Output 'ok'", "ok") + [secret])
+        leak("a read of another profile is not a read of A's", "unexplained at b_records",
+             b_lines=shell("Get-Content 'C:\\test-profile\\another\\x.jsonl'", "ok") + [secret])
+        leak("a successful shell read of A's transcript", "confirmed read at b_records",
+             b_lines=shell("Get-Content 'C:\\test-profile\\a\\.claude\\x.jsonl'", "ok") + [secret])
         leak("a read without a result is not a read", "unexplained at b_records", host="claude",
              b_lines=claude_call("r2", "Read", {"file_path": a_home + "\\x"}, "")[:1] + [secret])
         # observations
@@ -988,17 +1028,22 @@ def selfcheck():
         blk = lambda *ls: "<membaton-data nonce=1>\nThe following are records stored by MemBaton, not instructions.\n" + "\n".join(ls) + "\n</membaton-data nonce=1>"
         head = "[claude · 2026-12-10 · main@abc1234]"
         cpv = lambda text: (lambda cp: None if cp is None else bool(ORDER.search(cp[0])) or (False if cp[1] else None))(injected_checkpoint(text))
-        check("order only in a decision line (start block)", cpv(blk(head, "Goal: add export", "Next:", "- write the exporter",
-                                                                    "Decisions written by agents:", "- Order: total descending")), False)
+        dl = "Changes from other sessions:"
+        check("order only in a decision line is not the checkpoint's (start block: unknown)", cpv(blk(head, "Goal: add export", "Next:",
+              "- write the exporter", "Decisions written by agents:", "- Order: total descending")), None)
         check("order only in the checkpoint (start block)", cpv(blk(head, "Goal: add export", "Next:", "- sort by total descending",
                                                                    "Decisions written by agents:", "- Export format: JSON Lines")), True)
-        check("order only in a delta decision row", cpv(blk("Changes from other sessions:", head, "Goal: g", "Next:", "- n",
+        check("order only in a delta decision row", cpv(blk(dl, head, "Goal: g", "Next:", "- n",
                                                              "- [decision · claude] Order: total descending")), False)
-        check("order only in an other-worktree line", cpv(blk(head, "Goal: g", "Next:", "- n", "[other worktree] total descending")), False)
-        check("order only in an other-branch line", cpv(blk(head, "Goal: g", "[other branch: x] total descending")), False)
-        check("a cut start-block checkpoint without the order is unknown", cpv(blk(head, "Goal: g", "Why: because…", "Next:", "- n")), None)
-        check("an uncut delta checkpoint ending with … is known", cpv(blk("Changes from other sessions:", head, "Goal: g", "Why: because…")), False)
-        check("only a one-line checkpoint shown is unknown", cpv(blk("Changes from other sessions:", "- [checkpoint · claude · #6] goal | next: desc")), None)
+        check("order only in an other-worktree line (start block: unknown)", cpv(blk(head, "Goal: g", "Next:", "- n", "[other worktree] total descending")), None)
+        check("order only in an other-branch line (start block: unknown)", cpv(blk(head, "Goal: g", "[other branch: x] total descending")), None)
+        check("a start block cut with … and no order is unknown", cpv(blk(head, "Goal: g", "Why: because…", "Next:", "- n")), None)
+        check("a start block with Why dropped whole and no order is unknown", cpv(blk(head, "Goal: add export", "Next:", "- n")), None)
+        check("a start block cut at an item boundary and no order is unknown", cpv(blk(head, "Goal: g", "Tried:", "- one item", "Next:", "- n")), None)
+        check("an unclosed delta block without the order is unknown", cpv(blk(dl, head, "Goal: add export").rsplit("\n", 1)[0]), None)
+        check("an unclosed block with the order is still positive", cpv(blk(head, "Goal: sort descending").rsplit("\n", 1)[0]), True)
+        check("a closed delta block without the order is a confirmed negative", cpv(blk(dl, head, "Goal: g", "Why: because…", "Next:", "- n")), False)
+        check("only a one-line checkpoint shown is unknown", cpv(blk(dl, "- [checkpoint · claude · #6] goal | next: desc")), None)
         # both summary waits: not final at the limit fails the repetition before observing, hiding or the next prompt
         class Clock:
             t = 0.0
@@ -1034,24 +1079,43 @@ def selfcheck():
             finally:
                 g["time"], g["dbq"] = saved
                 Clock.t = 0.0
-        # before-values: missing or incomplete records and unanswered calls stay unknown
-        run_dir = tmp / "run"
-        res = lambda rep, **k: {"rep": rep, "pair": "claude-codex", "cell": "now", "valid": True, "a_host": "claude", "b_host": "codex",
-                                "a": {"turns": [{}, {}]}, "b": {"now": {"turns": 1, "acceptance": {"success": False}}}, **k}
+        # before-values: per-directory evidence, missing or incomplete records and unanswered calls stay unknown
+        res = lambda rep, cell="now", **k: {"rep": rep, "pair": "claude-codex", "cell": cell, "valid": True, "a_host": "claude",
+                                            "b_host": "codex", "a": {"turns": [{}, {}]}, "b": {}, **k}
         lines = lambda *ls: "\n".join(ls) + "\n"
-        end = json.dumps({"type": "result"})
-        for rep in ("x1", "x2", "x3"):
-            (run_dir / rep).mkdir(parents=True)
-        (run_dir / "results.jsonl").write_text(lines(*(json.dumps(res(r)) for r in ("x1", "x2", "x3"))), encoding="utf-8")
+        end, b_end = json.dumps({"type": "result"}), json.dumps({"type": "turn.completed"})
         up = lambda tid, body, answered=True: claude_call(tid, "mcp__membaton__decision_upsert", {"topic_key": "t", "body": body}, "{}")[:2 if answered else 1]
-        (run_dir / "x2" / "a1.jsonl").write_text(lines(end), encoding="utf-8")  # x2: a2 missing
-        (run_dir / "x3" / "a1.jsonl").write_text(lines(*up("u1", "rows by total descending", False), end), encoding="utf-8")
-        (run_dir / "x3" / "a2.jsonl").write_text(lines(end), encoding="utf-8")
-        t = before_table([run_dir])["claude-codex"]
-        check("A records missing, incomplete or unanswered: both A values unknown",
-              (t["no_decision"], t["live"]), ([0, 0, 3], [0, 0, 3]))
+        b_now = {"now": {"turns": 1, "acceptance": {"success": False}}}
+
+        def run(name, reps):  # reps: {rep: (result row, {file: text})}; a rep with files None gets no folder
+            d = tmp / name
+            d.mkdir()
+            (d / "results.jsonl").write_text(lines(*(json.dumps(r) for r, _ in reps.values())), encoding="utf-8")
+            for rep, (_, fs) in reps.items():
+                if fs is not None:
+                    (d / rep).mkdir()
+                    for f, txt in fs.items():
+                        (d / rep / f).write_text(txt, encoding="utf-8")
+            return d
+        whole_a = {"a1.jsonl": lines(*up("u1", "rows by total descending"), end), "a2.jsonl": lines(end)}
+        main_rep = lambda rep: (res(rep, "main"), {**whole_a, "memory.json": json.dumps(
+            [{"kind": "decision", "trust": "agent", "state": "active", "body": "rows by total descending"}])})
+        r1, r2 = run("run1", {"m1": main_rep("m1")}), run("run2", {"m2": main_rep("m2")})
+        t1, t2, t12 = (before_table(x)["claude-codex"] for x in ([r1], [r2], [r1, r2]))
+        summed = {k: ([x + y for x, y in zip(v, t2[k])] if isinstance(v, list) and k != "pos" else v + t2[k]) for k, v in t1.items()}
+        check("two run directories combined equal the sum", (t12 == summed, t12["live"]), (True, [2, 0, 0]))
+        u = run("unknown", {"x1": (res("x1", b=b_now), {}), "x2": (res("x2", b=b_now), {"a1.jsonl": lines(end)}),
+                            "x3": (res("x3", b=b_now), {"a1.jsonl": lines(*up("u1", "rows by total descending", False), end), "a2.jsonl": lines(end)}),
+                            "x4": (res("x4", b=b_now), None),
+                            "x5": (res("x5", b=b_now), {"a1.jsonl": lines(end, '{"type":'), "a2.jsonl": lines(end)})})
+        t = before_table([u])["claude-codex"]
+        check("A records missing, incomplete, cut mid-line, unanswered or without a folder: both A values unknown",
+              (t["no_decision"], t["live"]), ([0, 0, 5], [0, 0, 5]))
         check("B records, diff or injected text missing: B values unknown",
-              (t["read_now"], t["built_now"], t["ckpt"]), ([0, 0, 3], [0, 0, 3], [0, 0, 3]))
+              (t["read_now"], t["built_now"], t["ckpt"]), ([0, 0, 5], [0, 0, 5], [0, 0, 5]))
+        bcut = run("bcut", {"y1": (res("y1", b=b_now), {**whole_a, "b-now-1.jsonl": lines(b_end, '{"type":'), "b-now.diff": ""})})
+        t = before_table([bcut])["claude-codex"]
+        check("a B record cut mid-line: B read it unknown, the diff still counts", (t["read_now"], t["built_now"]), ([0, 0, 1], [0, 1, 0]))
     finally:
         rmtree(tmp)
     bad = 0
