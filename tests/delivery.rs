@@ -850,3 +850,57 @@ fn a_skipped_resume_still_carries_the_lost_notice_and_leaves_doctors_ledger_coun
     assert!(a.notice.as_deref().is_some_and(|n| n.contains("did not reach")), "{:?}", a.notice);
     assert_eq!(rig.rows("S"), before, "a skip writes no ledger row, so no start row is counted served, missed or unchecked");
 }
+
+
+// ---- 0012 spec 2: receipt order ----
+
+#[test]
+fn every_ledger_row_gets_a_receipt_number_above_every_earlier_row_and_every_seq_issued_before() {
+    for h in [Host::Claude, Host::Codex] {
+        let rig = Rig::new();
+        let t = rig.t;
+        rig.checkpoint("goal", &["step"], t);
+        let rowids = || -> Vec<i64> {
+            let c = rig.core.conn();
+            let mut st = c.prepare("SELECT rowid FROM delivery ORDER BY rowid").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let mut seen = rowids();
+        let mut step = |label: &str, f: &dyn Fn()| {
+            let issued = policy::max_seq(&rig.core.conn()).unwrap();
+            f();
+            let all = rowids();
+            let new: Vec<i64> = all.iter().filter(|n| !seen.contains(n)).copied().collect();
+            assert!(!new.is_empty(), "{h:?} {label}: a new row");
+            for n in &new {
+                assert!(*n > issued && seen.iter().all(|s| n > s), "{h:?} {label}: {n} after {seen:?}, next_seq issued up to {issued}");
+            }
+            seen = all;
+        };
+        step("start", &|| {
+            rig.hook(h, "session-start", "S", t + 1000);
+        });
+        step("late start", &|| {
+            rig.hook(h, "prompt", "L", t + 2000);
+        });
+        step("resent start", &|| {
+            rig.hook(h, "prompt", "S", t + 2500);
+            rig.check(h, "S", t + 3000);
+            rig.hook(h, "prompt", "S", t + 4000);
+        });
+        step("delta", &|| {
+            rig.checkpoint("delta goal", &[], t + 5000);
+            rig.hook(h, "prompt", "S", t + 6000);
+        });
+        step("resent delta", &|| {
+            rig.check(h, "S", t + 7000);
+            rig.hook(h, "prompt", "S", t + 8000);
+        });
+        let kinds: Vec<(String, i64)> = rig.ids("S").into_iter().map(|(k, a, _)| (k, a)).collect();
+        assert_eq!(kinds, [("start".into(), 1), ("start".into(), 2), ("prompt".into(), 1), ("prompt".into(), 2)], "{h:?}");
+        // a memory row written later takes a greater number still
+        let later = rig.checkpoint("later", &[], t + 9000);
+        let seq: i64 = rig.core.conn().query_row("SELECT seq FROM memory WHERE id=?1", [later], |r| r.get(0)).unwrap();
+        assert!(seq > *seen.last().unwrap());
+    }
+}

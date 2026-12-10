@@ -6,4 +6,5 @@
 - P0: the defaults of spec section 9 confirmed by the user (U81).
 - P1 schema 5: migration with backup, newest-first reduction, missing-source cleanup, `next_seq` raise, recursive queries; full cargo test (572 passed), clippy clean, load tests 6 passed; Codex ACCEPT after one test gap was closed (review-P1.md).
 - P2 direct provenance: direct-only writes, recursive eligibility, forget and purge reach, prune relink with topic anchors; full cargo test (578 passed), clippy clean, load tests 6 passed; Codex ACCEPT after one test gap was closed (review-P2.md).
-- Next action: P3 (inherited inputs), then P4 to P6, each reviewed by Codex.
+- P3 inherited inputs: S, up to 3 agent rows and a newly received handoff merged; durable receipt numbers from `next_seq`; `recv_rowid` on written and skip; full cargo test (595 passed), clippy clean, load tests 6 passed; Codex ACCEPT after one test gap was closed (review-P3.md).
+- Next action: P4 and P5 (retire, two-step forget), P6 (`source_gone` backoff), each reviewed by Codex.

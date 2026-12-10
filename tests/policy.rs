@@ -615,49 +615,51 @@ fn retention_apply_is_refused_during_a_jump_or_a_hold() {
 // ---- 0009 supersession of automatic checkpoints ----
 
 /// A summarizer-style write in its own transaction: event id `eid` (also the goal), session `sess`, worktree `wt`, `sources` as
-/// its direct sources (provenance check) and `bound` the `seq` of its own previous checkpoint (None: rule 2 or 3).
-fn sum_from(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, (sources, bound): (&[i64], Option<i64>), w: i64) -> Outcome {
+/// its direct sources (provenance check) and `supersede` the rows it supersedes (empty: rule 2 or 3).
+fn sum_from(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, (sources, supersede): (&[i64], &[i64]), w: i64) -> Outcome {
     let g = gs(branch, Some('a'));
     let mut o = origin(Trust::Agent, sess, &g);
     o.worktree_id = wt;
     let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, sources) };
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    let out = policy::write_checkpoint_in(&tx, &o, &input, &st(), w, bound).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &o, &input, &st(), w, supersede).unwrap();
     tx.commit().unwrap();
     out
 }
 
-fn sum_cp(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, bound: Option<i64>, w: i64) -> Outcome {
-    sum_from(c, sess, wt, branch, eid, (&[], bound), w)
+fn sum_cp(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: &[i64], w: i64) -> Outcome {
+    sum_from(c, sess, wt, branch, eid, (&[], supersede), w)
 }
 
-fn sum_id(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, bound: Option<i64>, w: i64) -> i64 {
-    written(sum_cp(c, sess, wt, branch, eid, bound, w)).0
+fn sum_id(c: &mut Connection, sess: &str, wt: &str, branch: &str, eid: &str, supersede: &[i64], w: i64) -> i64 {
+    written(sum_cp(c, sess, wt, branch, eid, supersede, w)).0
 }
 
 #[test]
-fn a_summarizer_write_supersedes_the_sessions_rows_up_to_its_previous_seq() {
+fn a_summarizer_write_supersedes_exactly_the_rows_it_is_given_while_still_active() {
     let mut d = db();
     let c = &mut d.conn;
     let agent = agent_cp(c, "agent row", &[], &st(), T0);
-    let (b1, c1) = (sum_id(c, "s2", "w", "main", "sum-b1", None, T0), sum_id(c, "s1", "w2", "main", "sum-c1", None, T0));
-    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", None, T0);
-    // a row of the session written after the previous checkpoint was read (during the run) is above the bound
+    let (b1, c1) = (sum_id(c, "s2", "w", "main", "sum-b1", &[], T0), sum_id(c, "s1", "w2", "main", "sum-c1", &[], T0));
+    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", &[], T0);
+    // a row of the session written after the inputs were read (during the run) is not in the set
     let during = agent_cp(c, "written during the run", &[], &st(), T0);
-    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", Some(row(c, a1).seq), T0 + 1);
-    assert_eq!((state(c, agent), state(c, a1), state(c, a2)), ("superseded".into(), "superseded".into(), "active".into()), "agent and summary rows at or below the bound");
+    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", &[agent, a1], T0 + 1);
+    assert_eq!((state(c, agent), state(c, a1), state(c, a2)), ("superseded".into(), "superseded".into(), "active".into()), "the agent and summary rows of the set");
     assert_eq!(row(c, a1).state_changed_ms, Some(T0 + 1));
     for id in [b1, c1, during] {
         assert_eq!(state(c, id), "active", "another session's, another worktree's and a later row stay");
     }
-    // rules 2 and 3 (no bound) supersede nothing
-    let a3 = sum_id(c, "s1", "w", "main", "sum-a3", None, T0 + 2);
+    // rules 2 and 3 (an empty set) supersede nothing
+    let a3 = sum_id(c, "s1", "w", "main", "sum-a3", &[], T0 + 2);
     assert_eq!((state(c, a2), state(c, a3)), ("active".into(), "active".into()));
     let late = agent_cp(c, "late agent row", &[], &st(), T0);
-    let a4 = sum_id(c, "s1", "w", "main", "sum-a4", Some(row(c, a3).seq), T0 + 3);
-    assert_eq!([a2, a3, during, a4, late].map(|id| state(c, id)), ["superseded", "superseded", "superseded", "active", "active"], "the bound is a3's seq: the later agent row stays");
-    // a retransmitted event id is a replay: it supersedes nothing, whatever the bound
-    assert!(matches!(sum_cp(c, "s1", "w", "main", "sum-a1", Some(i64::MAX), T0 + 4), Outcome::Written { replayed: true, id, .. } if id == a1));
+    // a row of the set that is no longer active (here a1, already superseded) keeps its state and timestamp
+    let a4 = sum_id(c, "s1", "w", "main", "sum-a4", &[a1, a2, a3, during], T0 + 3);
+    assert_eq!([a2, a3, during, a4, late].map(|id| state(c, id)), ["superseded", "superseded", "superseded", "active", "active"], "the later agent row is not in the set and stays");
+    assert_eq!(row(c, a1).state_changed_ms, Some(T0 + 1));
+    // a retransmitted event id is a replay: it supersedes nothing, whatever the set
+    assert!(matches!(sum_cp(c, "s1", "w", "main", "sum-a1", &[a4, late], T0 + 4), Outcome::Written { replayed: true, id, .. } if id == a1));
     assert_eq!((state(c, a4), state(c, late)), ("active".into(), "active".into()));
     // the superseded rows leave recall, id lookup and injection; the live ones stay
     let live: Vec<String> = policy::live(c, "p", T0 + 5, "m.kind = 'checkpoint'", &[]).unwrap().into_iter().map(|r| r.title).collect();
@@ -673,8 +675,8 @@ fn a_superseded_checkpoint_leaves_injection_and_delta() {
     let mut d = db();
     let c = &mut d.conn;
     // the older row is on branch feat, the newer on main: before 0009 a session on feat got the older one in full
-    let old = sum_id(c, "s1", "w", "feat", "sum-old", None, T0);
-    sum_id(c, "s1", "w", "main", "sum-new", Some(row(c, old).seq), T0 + 1);
+    let old = sum_id(c, "s1", "w", "feat", "sum-old", &[], T0);
+    sum_id(c, "s1", "w", "main", "sum-new", &[old], T0 + 1);
     c.execute(
         "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq)
          VALUES ('claude', 'viewer', 'w', 'p', 'x', 0, 0, 0, 0)",
@@ -696,8 +698,8 @@ fn a_superseded_checkpoint_leaves_injection_and_delta() {
 fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
     let mut d = db();
     let c = &mut d.conn;
-    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", None, T0);
-    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", Some(row(c, a1).seq), T0 + 1);
+    let a1 = sum_id(c, "s1", "w", "main", "sum-a1", &[], T0);
+    let a2 = sum_id(c, "s1", "w", "main", "sum-a2", &[a1], T0 + 1);
     // an agent cannot reach it (not live); the CLI forgets it and restore returns it to superseded
     assert_eq!(forget(c, Target::Id(a1), Trust::Agent, T0 + 2), ForgetOutcome::NotFound);
     let ForgetOutcome::Done { root_id, .. } = forget(c, Target::Id(a1), Trust::User, T0 + 2) else { panic!("forgotten") };
@@ -719,8 +721,8 @@ fn forget_restore_and_prune_handle_a_superseded_checkpoint() {
 /// holds B and reaches A through it.
 fn chain(c: &mut Connection) -> (i64, i64, i64) {
     let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
-    let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a], None), T0)).0;
-    let cc = written(sum_from(c, "s1", "w", "main", "sum-c", (&[b], Some(row(c, b).seq)), T0 + 1)).0;
+    let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a], &[]), T0)).0;
+    let cc = written(sum_from(c, "s1", "w", "main", "sum-c", (&[b], &[b]), T0 + 1)).0;
     (a, b, cc)
 }
 
@@ -777,12 +779,12 @@ fn a_restored_row_with_a_still_forgotten_ancestor_shows_but_is_not_eligible_unti
     assert!(visible(c, b, T0 + 2 * H), "recall shows it as today");
     assert!(policy::eligible_source(c, "p", b).unwrap().is_none());
     assert!(policy::eligible_source(c, "p", cc).unwrap().is_none(), "a forgotten ancestor two edges away blocks C");
-    let refused = sum_from(c, "s1", "w", "main", "sum-g1", (&[cc], None), T0 + 2 * H);
+    let refused = sum_from(c, "s1", "w", "main", "sum-g1", (&[cc], &[]), T0 + 2 * H);
     assert!(matches!(&refused, Outcome::Rejected(m) if m.contains(&cc.to_string())), "{refused:?}");
     assert!(matches!(policy::restore(c, "p", ra, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(_)));
     assert!(policy::eligible_source(c, "p", b).unwrap().is_some());
     assert!(policy::eligible_source(c, "p", cc).unwrap().is_some());
-    let accepted = sum_from(c, "s1", "w", "main", "sum-g2", (&[cc], None), T0 + 2 * H);
+    let accepted = sum_from(c, "s1", "w", "main", "sum-g2", (&[cc], &[]), T0 + 2 * H);
     assert!(matches!(accepted, Outcome::Written { .. }), "{accepted:?}");
 }
 
@@ -817,10 +819,10 @@ fn the_provenance_check_accepts_superseded_and_refuses_forgotten_ineligible_and_
     let mut d = db();
     let c = &mut d.conn;
     let g = gs("main", Some('a'));
-    let x1 = sum_id(c, "s1", "w", "main", "sum-x1", None, T0);
-    sum_id(c, "s1", "w", "main", "sum-x2", Some(row(c, x1).seq), T0);
+    let x1 = sum_id(c, "s1", "w", "main", "sum-x1", &[], T0);
+    sum_id(c, "s1", "w", "main", "sum-x2", &[x1], T0);
     assert_eq!(state(c, x1), "superseded");
-    assert!(matches!(sum_from(c, "s1", "w", "main", "sum-y", (&[x1], None), T0 + 1), Outcome::Written { .. }), "superseded is accepted");
+    assert!(matches!(sum_from(c, "s1", "w", "main", "sum-y", (&[x1], &[]), T0 + 1), Outcome::Written { .. }), "superseded is accepted");
     // the MCP check is unchanged: live sources only
     let o = policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &g), &cp("z", &[x1]), &st(), T0 + 1).unwrap();
     assert!(matches!(&o, Outcome::Rejected(m) if m.contains(&x1.to_string())), "{o:?}");
@@ -829,13 +831,13 @@ fn the_provenance_check_accepts_superseded_and_refuses_forgotten_ineligible_and_
     let b = agent_cp(c, "b", &[a], &st(), T0);
     let ForgetOutcome::Done { root_id: rb, .. } = forget(c, Target::Id(b), Trust::User, T0 + H) else { panic!() };
     let ForgetOutcome::Done { root_id: ra, .. } = forget(c, Target::Id(a), Trust::User, T0 + H) else { panic!() };
-    let refused = |c: &mut Connection, id: i64, eid: &str| matches!(sum_from(c, "s1", "w", "main", eid, (&[id], None), T0 + 2 * H), Outcome::Rejected(_));
+    let refused = |c: &mut Connection, id: i64, eid: &str| matches!(sum_from(c, "s1", "w", "main", eid, (&[id], &[]), T0 + 2 * H), Outcome::Rejected(_));
     assert!(refused(c, b, "sum-f1"), "forgotten");
     policy::restore(c, "p", rb, &st(), T0 + 2 * H).unwrap();
     assert!(refused(c, b, "sum-f2"), "active but its ancestor is forgotten");
     assert!(refused(c, 999_999, "sum-f3"), "missing");
     policy::restore(c, "p", ra, &st(), T0 + 2 * H).unwrap();
-    let w = sum_from(c, "s1", "w", "main", "sum-f4", (&[b], None), T0 + 2 * H);
+    let w = sum_from(c, "s1", "w", "main", "sum-f4", (&[b], &[]), T0 + 2 * H);
     assert!(matches!(w, Outcome::Written { .. }), "{w:?}");
 }
 
@@ -876,12 +878,12 @@ fn source_titles_are_distinct_the_newest_ten_oldest_first_with_a_count_of_the_re
 fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
     // the limit-1 worktree: the agent's own previous row A is superseded (and stays eligible), not evicted
     let s = Settings { checkpoints_per_worktree: 1, ..st() };
-    let write = |c: &mut Connection, eid: &str, sources: &[i64], bound: Option<i64>, w: i64| {
+    let write = |c: &mut Connection, eid: &str, sources: &[i64], supersede: &[i64], w: i64| {
         let g = gs("main", Some('a'));
         let o = origin(Trust::Agent, "s1", &g);
         let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, sources) };
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let out = policy::write_checkpoint_in(&tx, &o, &input, &s, w, bound).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &s, w, supersede).unwrap();
         tx.commit().unwrap();
         out
     };
@@ -889,15 +891,15 @@ fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
     let c = &mut d.conn;
     let a = agent_cp(c, "A", &[], &s, T0);
     // a rejected write changes nothing
-    assert!(matches!(write(c, "sum-bad", &[999_999], Some(row(c, a).seq), T0 + 1), Outcome::Rejected(_)));
+    assert!(matches!(write(c, "sum-bad", &[999_999], &[a], T0 + 1), Outcome::Rejected(_)));
     assert_eq!(state(c, a), "active");
-    let b = written(write(c, "sum-b", &[a], Some(row(c, a).seq), T0 + 2)).0;
+    let b = written(write(c, "sum-b", &[a], &[a], T0 + 2)).0;
     let ra = row(c, a);
     assert_eq!((ra.state.as_str(), ra.forget_root_id), ("superseded", None));
     assert!(policy::eligible_source(c, "p", a).unwrap().is_some());
     assert_eq!(sources(c, b), vec![(a, "A".to_string())]);
     // a replay changes neither row
-    assert!(matches!(write(c, "sum-b", &[a], Some(i64::MAX), T0 + 3), Outcome::Written { replayed: true, id, .. } if id == b));
+    assert!(matches!(write(c, "sum-b", &[a], &[a, b], T0 + 3), Outcome::Written { replayed: true, id, .. } if id == b));
     assert_eq!((state(c, a), state(c, b)), ("superseded".into(), "active".into()));
 
     // a full worktree: another session's older row survives once the writer's own previous row retires
@@ -907,17 +909,17 @@ fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
     let other = written(policy::write_checkpoint(c, &origin(Trust::Agent, "s2", &gs("main", Some('a'))), &cp("other", &[]), &s2, T0).unwrap()).0;
     let a = agent_cp(c, "A", &[], &s2, T0);
     let g = gs("main", Some('a'));
-    let write2 = |c: &mut Connection, eid: &str, bound: Option<i64>| {
+    let write2 = |c: &mut Connection, eid: &str, supersede: &[i64]| {
         let input = policy::CheckpointInput { event_id: Some(eid), ..cp(eid, &[]) };
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let out = policy::write_checkpoint_in(&tx, &origin(Trust::Agent, "s1", &g), &input, &s2, T0 + 1, bound).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &origin(Trust::Agent, "s1", &g), &input, &s2, T0 + 1, supersede).unwrap();
         tx.commit().unwrap();
         written(out).0
     };
-    let b = write2(c, "sum-b", Some(row(c, a).seq));
+    let b = write2(c, "sum-b", &[a]);
     assert_eq!([other, a, b].map(|i| state(c, i)), ["active", "superseded", "active"]);
     // without a retired row the limit still evicts the oldest
-    write2(c, "sum-c", None);
+    write2(c, "sum-c", &[]);
     assert_eq!(row(c, other).state, "forgotten");
 }
 
@@ -962,7 +964,7 @@ fn a_checkpoint_stores_one_row_per_direct_source_and_reach_is_recursive() {
     let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
     let b = agent_cp(c, "b", &[a], &st(), T0);
     let cc = agent_cp(c, "c", &[b], &st(), T0);
-    let s = written(sum_from(c, "s1", "w", "main", "sum-s", (&[cc, a], None), T0)).0;
+    let s = written(sum_from(c, "s1", "w", "main", "sum-s", (&[cc, a], &[]), T0)).0;
     assert_eq!(sources(c, b), [(a, "rule".to_string())]);
     assert_eq!(sources(c, cc), [(b, "b".to_string())]);
     assert_eq!(sources(c, s), [(a, "rule".to_string()), (cc, "c".to_string())]);
@@ -1104,9 +1106,9 @@ fn a_child_relinked_over_pruned_revisions_keeps_one_anchor_and_the_existing_forg
     walk(c, T0 + 50 * D);
     let a3 = user(c, "a3", T0 + 50 * D); // expires at day 140; a1 and a2 at day 90
     walk(c, T0 + 60 * D);
-    let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a1, a2, a3], None), T0 + 60 * D)).0;
+    let b = written(sum_from(c, "s1", "w", "main", "sum-b", (&[a1, a2, a3], &[]), T0 + 60 * D)).0;
     walk(c, T0 + 89 * D);
-    let cc = written(sum_from(c, "s1", "w", "main", "sum-c", (&[b], None), T0 + 89 * D)).0;
+    let cc = written(sum_from(c, "s1", "w", "main", "sum-c", (&[b], &[]), T0 + 89 * D)).0;
     // C forgotten under its own root, then the topic (a1 to a3, and B in the cascade), then C restored alone
     let w = T0 + 91 * D;
     walk(c, w);

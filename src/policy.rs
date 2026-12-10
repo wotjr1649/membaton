@@ -663,25 +663,22 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
 }
 
 /// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one), with the
-/// provenance check of its sources (`eligible_source`, 0011 spec 3) instead of the MCP's live check. `bound`: the `seq` of
-/// the session's own previous checkpoint (rule 1); every active checkpoint of the session and worktree with a `seq` at most
-/// that becomes `superseded` in the same transaction (0011 spec 4); the limit eviction runs after it, so a retired row is
-/// superseded, not evicted, and counts no more toward the limit. None supersedes nothing (the eviction still runs);
-/// a replay supersedes and evicts nothing.
-pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, bound: Option<i64>) -> rusqlite::Result<Outcome> {
+/// provenance check of its sources (`eligible_source`) instead of the MCP's live check. `supersede`: the rows of the project
+/// this write supersedes (0012 spec 2), each only while still `active`, in the same transaction; the limit eviction runs after
+/// it, so a superseded row is not evicted and counts no more toward the limit. Empty supersedes nothing (the eviction still
+/// runs); a replay supersedes and evicts nothing.
+pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: &[i64]) -> rusqlite::Result<Outcome> {
     let p = match prepare_checkpoint(o, c) {
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
     let out = store_checkpoint(tx, o, &p, c.event_id, s, w, true)?;
-    if let Some(bound) = bound
+    if !supersede.is_empty()
         && let Outcome::Written { id, replayed: false, .. } = out
     {
         tx.execute(
-            "UPDATE memory SET state='superseded', state_changed_ms=?7
-             WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint' AND state='active'
-               AND seq <= ?6 AND id <> ?5",
-            params![o.project_id, o.worktree_id, o.host, o.session_id, id, bound, clock(tx, w)?.now],
+            &format!("UPDATE memory SET state='superseded', state_changed_ms=?3 WHERE project_id=?1 AND id IN ({}) AND state='active' AND id <> ?2", id_list(supersede)),
+            params![o.project_id, id, clock(tx, w)?.now],
         )?;
     }
     if let Outcome::Written { replayed: false, .. } = out {

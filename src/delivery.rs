@@ -57,12 +57,13 @@ pub struct Entry<'a> {
     pub memory_id: Option<i64>,
 }
 
-/// One `pending` row for the data block that opens `text`, inside the transaction that serves it.
+/// One `pending` row for the data block that opens `text`, inside the transaction that serves it. Its `rowid` is its
+/// receipt number (0012 spec 2), from `meta.next_seq`, so it is never reused, even after prune.
 pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Record, w: i64) -> rusqlite::Result<()> {
     let Some(nonce) = nonce_of(text) else { return Ok(()) };
     conn.execute(
-        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, memory_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, memory_id, rowid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             ses.host.as_str(),
             ses.session_id,
@@ -76,7 +77,8 @@ pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Reco
             rec.offset,
             e.seqs.map(|s| s.0),
             e.seqs.map(|s| s.1),
-            e.memory_id
+            e.memory_id,
+            crate::policy::next_seq(conn)?
         ],
     )?;
     Ok(())

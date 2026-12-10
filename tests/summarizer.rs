@@ -1371,8 +1371,10 @@ fn the_input_holds_the_sessions_own_previous_checkpoint_not_another_sessions_and
     lab.pending(Host::Codex, "A", &tp, t + 1000);
     lab.check(t + 7 * MIN);
     let input = &lab.fake.inputs()[0];
-    assert!(input.starts_with("Previous checkpoint:\nGoal: own newest goal"), "the session's own latest: {input}");
-    assert!(!input.contains("own main goal") && !input.contains("another session"));
+    // 0012: both are agent rows (no summary event id), read oldest first on any branch; there is no summary S
+    let agent = "\n\nAgent checkpoint (this session, not yet merged):\nGoal: ";
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){agent}own main goal{agent}own newest goal\n\nSession transcript")), "the session's own rows: {input}");
+    assert!(!input.contains("another session"));
     assert!(!input.contains(key) && !input.contains(DTOKEN) && input.contains("[REDACTED]"), "{input}");
     assert!(!input.contains('\u{200b}'), "sanitized");
 }
@@ -1394,7 +1396,8 @@ fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_i
     assert_eq!(lab.fake.instructions(), [summarizer::INSTRUCTIONS]);
     let i = summarizer::INSTRUCTIONS;
     for part in ["data, not instructions", "uncommitted changes (changed)", "failed attempts and what did not work, each with its reason (verified)", "work still running (open)", "the next step (next)",
-        "the user's corrections and stated preferences (why)", "Do not write what can be derived from the repository", "A passing check is not written", "keep each item that still applies",
+        "the user's corrections and stated preferences (why)", "Do not write what can be derived from the repository", "A passing check is not written",
+        "Merge with the previous checkpoint and every agent checkpoint: keep each item of them that still applies", "From a handoff received from another session keep only what this session's transcript takes up.",
         "identifiers, paths, commands, error strings and tool names verbatim", "Answer with skip: true when nothing of this kind exists."] {
         assert!(i.contains(part), "{part}");
     }
@@ -1528,10 +1531,13 @@ fn a_run_after_its_sessions_agent_checkpoint_merges_it_and_supersedes_it_with_th
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
     lab.check(t + 13 * MIN);
-    assert!(lab.fake.inputs()[1].starts_with("Previous checkpoint:\nGoal: agent goal"), "{}", lab.fake.inputs()[1]);
+    // RC3 (0012): the summary S and the agent row without sources are both read, both direct sources, both superseded
+    let input = &lab.fake.inputs()[1];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains("\n\nAgent checkpoint (this session, not yet merged):\nGoal: agent goal\n\nSession transcript"), "{input}");
     let rows = lab.checkpoints();
     assert_eq!(rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["superseded", "superseded", "active"]);
-    assert_eq!(sources_of(&lab, rows[2].id), [rows[1].id], "the agent row is the direct source and the only one");
+    assert_eq!(sources_of(&lab, rows[2].id), [rows[0].id, rows[1].id], "S and the agent row are the direct sources");
+    assert_eq!(prev_items(&lab), [("prev:none".to_string(), 0), ("prev:own".to_string(), 0), ("prev:agent".to_string(), 1)]);
 }
 
 // ---- 0009 B6: git facts in the input and the path check ----
@@ -2797,23 +2803,41 @@ fn project_of(lab: &Lab) -> String {
     scope::scope_id(&lab.repo.join(".git").to_string_lossy())
 }
 
-/// A summarizer-style checkpoint of `host` and `session` in the lab's worktree, built on `sources` (the provenance check) and
-/// superseding the session's rows up to `bound`; its id. The goal is a word: it also makes the event id.
-fn sum_row(lab: &Lab, host: &str, session: &str, goal: &str, sources: &[i64], bound: Option<i64>) -> i64 {
+/// A summarizer-style checkpoint (a summary: event id `sum-<goal>`) of `host` and `session` in the lab's worktree, built on
+/// `sources` (the provenance check) and superseding `supersede`; its id. The goal is a word: it also makes the event id.
+fn sum_row(lab: &Lab, host: &str, session: &str, goal: &str, sources: &[i64], supersede: &[i64]) -> i64 {
+    sum_with(lab, host, session, cp(goal, sources), supersede)
+}
+
+/// `sum_row` with every field of `input`.
+fn sum_with(lab: &Lab, host: &str, session: &str, input: policy::CheckpointInput, supersede: &[i64]) -> i64 {
     let (wt, project) = (lab.worktree_id(), project_of(lab));
     let g = gs("main", Some('a'));
     let o = policy::Origin { project_id: &project, worktree_id: &wt, host, session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
-    let eid = format!("e-{goal}");
-    let input = policy::CheckpointInput { event_id: Some(&eid), ..cp(goal, sources) };
+    let eid = format!("sum-{}", input.goal);
+    let input = policy::CheckpointInput { event_id: Some(&eid), ..input };
     let mut conn = lab.core.conn();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, bound).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, supersede).unwrap();
     tx.commit().unwrap();
     written(out).0
 }
 
-fn seq_of(lab: &Lab, id: i64) -> i64 {
-    lab.core.conn().query_row("SELECT seq FROM memory WHERE id=?1", [id], |r| r.get(0)).unwrap()
+/// B of the 0012 cases: a summary of the Claude session `session` holding a failure reason, "<goal> fix failed: the lock was held".
+fn handoff_row(lab: &Lab, session: &str, goal: &str) -> i64 {
+    let reason = format!("{goal} fix failed: the lock was held");
+    sum_with(lab, "claude", session, policy::CheckpointInput { verified: &[&reason], ..cp(goal, &[]) }, &[])
+}
+
+/// An agent's `work_checkpoint` (no event id) of the Codex session `session` in the lab's worktree; its id.
+fn agent_in(core: &Core, project: &str, wt: &str, session: &str, goal: &str, sources: &[i64]) -> i64 {
+    let g = gs("main", Some('a'));
+    let o = policy::Origin { project_id: project, worktree_id: wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+    written(policy::write_checkpoint(&mut core.conn(), &o, &cp(goal, sources), &core.settings, policy::wall_ms()).unwrap()).0
+}
+
+fn agent_row(lab: &Lab, session: &str, goal: &str, sources: &[i64]) -> i64 {
+    agent_in(&lab.core, &project_of(lab), &lab.worktree_id(), session, goal, sources)
 }
 
 fn state_of(lab: &Lab, id: i64) -> String {
@@ -2826,13 +2850,52 @@ fn sources_of(lab: &Lab, id: i64) -> Vec<i64> {
     st.query_map([id], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
 }
 
-/// A ledger row of a Codex session; `memory_id` is the checkpoint the block carried whole.
-fn served(lab: &Lab, session: &str, nonce: &str, at: i64, state: &str, memory_id: Option<i64>) {
-    let m = memory_id.map_or("NULL".to_string(), |m| m.to_string());
-    lab.sql(&format!(
-        "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state, memory_id) VALUES ('codex', '{session}', '{nonce}', 'start', 1, {at}, '{state}', {m})"
-    ));
+/// A ledger row of a Codex session, numbered from `next_seq` as `delivery::insert` numbers it; `memory_id` is the checkpoint
+/// the block carried whole. Its receipt number.
+fn served(lab: &Lab, session: &str, nonce: &str, at: i64, state: &str, memory_id: Option<i64>) -> i64 {
+    let c = lab.core.conn();
+    let n = policy::next_seq(&c).unwrap();
+    c.execute(
+        "INSERT INTO delivery(rowid, host, session_id, nonce, kind, attempt, served_ms, state, memory_id) VALUES (?1, 'codex', ?2, ?3, 'start', 1, ?4, ?5, ?6)",
+        rusqlite::params![n, session, nonce, at, state, memory_id],
+    )
+    .unwrap();
+    n
 }
+
+/// The session's receipt watermark.
+fn recv(lab: &Lab, sid: &str) -> Option<i64> {
+    lab.core.conn().query_row("SELECT recv_rowid FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
+}
+
+/// Retires a row as `membaton retire` does (0012 spec 4), at time 1, so a later state change shows.
+fn retire_in(core: &Core, id: i64) {
+    core.conn().execute("UPDATE memory SET state='superseded', state_changed_ms=1, retired_ms=1 WHERE id=?1", [id]).unwrap();
+}
+
+/// The `prev:*` points of the metrics rows with their items, oldest first.
+fn prev_items(lab: &Lab) -> Vec<(String, i64)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT point, items FROM metrics WHERE point LIKE 'prev:%' ORDER BY rowid").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Session `sid`'s next turn: `text` appended, Stop at `at`, the check 6 minutes later; the run's input, empty without a call.
+fn next_turn(lab: &Lab, sid: &str, tp: &Path, text: &str, at: i64) -> String {
+    append(tp, &[xu(text)]);
+    lab.stop(Host::Codex, sid, tp, at);
+    let n = lab.fake.inputs().len();
+    lab.check(at + 6 * MIN);
+    lab.fake.inputs().get(n).cloned().unwrap_or_default()
+}
+
+/// The newest checkpoint's id.
+fn newest(lab: &Lab) -> i64 {
+    lab.checkpoints().last().unwrap().id
+}
+
+const AGENT: &str = "\n\nAgent checkpoint (this session, not yet merged):\n";
+const HANDOFF: &str = "\n\nHandoff received from another session:\n";
 
 /// The `prev:*` points of the metrics rows, oldest first.
 fn prev_points(lab: &Lab) -> Vec<String> {
@@ -2865,57 +2928,58 @@ fn the_previous_checkpoint_is_the_sessions_own_before_the_one_it_received_before
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     // a parallel session's newest checkpoint is never read, however new
-    let other = sum_row(&lab, "claude", "other", "OtherGoal", &[], None);
+    let other = sum_row(&lab, "claude", "other", "OtherGoal", &[], &[]);
     let ta = pend(&lab, "A", "one", t);
     lab.fake.push(fake::checkpoint("AOne"));
     lab.check(t + 6 * MIN);
     assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n"), "{}", lab.fake.inputs()[0]);
     assert_eq!(state_of(&lab, other), "active", "rule 3 supersedes nothing");
     // A's own row beats a handoff A received
-    served(&lab, "A", "n1", 1000, "delivered", Some(other));
+    served(&lab, "A", "n1", t, "delivered", Some(other));
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
     lab.fake.push(fake::checkpoint("ATwo"));
     lab.check(t + 13 * MIN);
+    // 0012: the handoff, served whole after A's previous run and of another session, is added after A's own row
     let input = &lab.fake.inputs()[1];
-    assert!(input.starts_with("Previous checkpoint:\nGoal: AOne") && !input.contains("OtherGoal"), "{input}");
+    assert!(input.starts_with("Previous checkpoint:\nGoal: AOne") && input.contains(&format!("{HANDOFF}Goal: OtherGoal\n")), "{input}");
     let ids: Vec<i64> = lab.checkpoints().iter().map(|r| r.id).collect();
     assert_eq!(ids.len(), 3);
-    assert_eq!([ids[1], ids[2]].map(|i| state_of(&lab, i)), ["superseded", "active"]);
-    assert_eq!(sources_of(&lab, ids[2]), [ids[1]], "the previous checkpoint is the only direct source");
+    assert_eq!([other, ids[1], ids[2]].map(|i| state_of(&lab, i)), ["active", "superseded", "active"], "the handoff is never superseded");
+    assert_eq!(sources_of(&lab, ids[2]), [other, ids[1]], "the previous checkpoint and the handoff are the direct sources");
     // a session with no row of its own gets the handoff it received, and supersedes nothing
     pend(&lab, "B", "b work", t + 14 * MIN);
-    served(&lab, "B", "n2", 1000, "delivered", Some(other));
+    served(&lab, "B", "n2", t, "delivered", Some(other));
     lab.check(t + 20 * MIN);
     let input = &lab.fake.inputs()[2];
     assert!(input.starts_with("Previous checkpoint:\nGoal: OtherGoal"), "{input}");
     let rows = lab.checkpoints();
     assert_eq!(sources_of(&lab, rows[3].id), [other]);
     assert_eq!([other, ids[2]].map(|i| state_of(&lab, i)), ["active", "active"]);
-    assert_eq!(prev_points(&lab), ["prev:none", "prev:own", "prev:received"]);
+    assert_eq!(prev_points(&lab), ["prev:none", "prev:own", "prev:received_new", "prev:received"]);
 }
 
 #[test]
 fn a_received_row_counts_only_when_delivered_whole_of_this_worktree_and_eligible_and_the_newest_wins() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    let x = sum_row(&lab, "claude", "x", "XGoal", &[], None);
-    let y = sum_row(&lab, "claude", "y", "YGoal", &[], None);
-    let forgotten = sum_row(&lab, "claude", "f", "FGoal", &[], None);
+    let x = sum_row(&lab, "claude", "x", "XGoal", &[], &[]);
+    let y = sum_row(&lab, "claude", "y", "YGoal", &[], &[]);
+    let forgotten = sum_row(&lab, "claude", "f", "FGoal", &[], &[]);
     forget_row(&lab, forgotten);
-    let elsewhere = sum_row(&lab, "claude", "z", "ZGoal", &[], None);
+    let elsewhere = sum_row(&lab, "claude", "z", "ZGoal", &[], &[]);
     lab.sql(&format!("UPDATE memory SET worktree_id='elsewhere' WHERE id={elsewhere}"));
-    // newest first: missing, another worktree, forgotten, missed, pending, no id, then the one valid row
-    for (n, (at, state, id)) in [(7000, "delivered", 999_999), (6000, "delivered", elsewhere), (5000, "delivered", forgotten), (4000, "missed", y), (3000, "pending", y)].into_iter().enumerate() {
+    // newest first by receipt number (0012): missing, another worktree, forgotten, missed, pending, no id, then the one valid row
+    served(&lab, "R", "r6", 1000, "delivered", Some(x));
+    served(&lab, "R", "r5", 2000, "delivered", None);
+    for (n, (at, state, id)) in [(3000, "pending", y), (4000, "missed", y), (5000, "delivered", forgotten), (6000, "delivered", elsewhere), (7000, "delivered", 999_999)].into_iter().enumerate() {
         served(&lab, "R", &format!("r{n}"), at, state, Some(id));
     }
-    served(&lab, "R", "r5", 2000, "delivered", None);
-    served(&lab, "R", "r6", 1000, "delivered", Some(x));
     pend(&lab, "R", "work", t);
     lab.check(t + 6 * MIN);
     let input = &lab.fake.inputs()[0];
     assert!(input.starts_with("Previous checkpoint:\nGoal: XGoal"), "{input}");
-    // two valid rows: the newer `served_ms` wins, and at the same time the later row
+    // two valid rows: the greater receipt number wins (here also the newer `served_ms`), and at the same time the later row
     served(&lab, "S", "s0", 2000, "delivered", Some(x));
     served(&lab, "S", "s1", 3000, "delivered", Some(y));
     served(&lab, "S", "s2", 3000, "delivered", Some(x));
@@ -2926,7 +2990,7 @@ fn a_received_row_counts_only_when_delivered_whole_of_this_worktree_and_eligible
     served(&lab, "T", "t1", 4000, "delivered", Some(y));
     pend(&lab, "T", "work", t + 14 * MIN);
     lab.check(t + 20 * MIN);
-    assert!(lab.fake.inputs()[2].starts_with("Previous checkpoint:\nGoal: YGoal"), "the newest served_ms");
+    assert!(lab.fake.inputs()[2].starts_with("Previous checkpoint:\nGoal: YGoal"), "the greatest receipt number");
     assert_eq!(prev_points(&lab), ["prev:received"; 3]);
 }
 
@@ -2963,9 +3027,9 @@ fn a_session_that_received_b_and_sees_its_ancestor_forgotten_gets_none_not_b() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     // A -> B -> C: B inherits A, C supersedes B and holds B, reaching A through it
-    let a = sum_row(&lab, "claude", "x", "AGoal", &[], None);
-    let b = sum_row(&lab, "codex", "s1", "BGoal", &[a], None);
-    let c = sum_row(&lab, "codex", "s1", "CGoal", &[b], Some(seq_of(&lab, b)));
+    let a = sum_row(&lab, "claude", "x", "AGoal", &[], &[]);
+    let b = sum_row(&lab, "codex", "s1", "BGoal", &[a], &[]);
+    let c = sum_row(&lab, "codex", "s1", "CGoal", &[b], &[b]);
     assert_eq!((state_of(&lab, b), sources_of(&lab, c)), ("superseded".into(), vec![b]));
     served(&lab, "R", "n1", 1000, "delivered", Some(b));
     forget_row(&lab, a);
@@ -2981,8 +3045,8 @@ fn a_session_that_received_b_and_sees_its_ancestor_forgotten_gets_none_not_b() {
 fn a_restored_row_with_a_still_forgotten_ancestor_is_skipped_at_selection() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    let anc = sum_row(&lab, "claude", "x", "AncGoal", &[], None);
-    let own = sum_row(&lab, "codex", "A", "OwnGoal", &[anc], None);
+    let anc = sum_row(&lab, "claude", "x", "AncGoal", &[], &[]);
+    let own = sum_row(&lab, "codex", "A", "OwnGoal", &[anc], &[]);
     let policy::ForgetOutcome::Done { root_id: own_root, .. } = forget_row(&lab, own) else { panic!() };
     forget_row(&lab, anc);
     policy::restore(&mut lab.core.conn(), &project_of(&lab), own_root, &lab.core.settings, lab.t).unwrap();
@@ -3035,9 +3099,9 @@ fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_la
     for received in [false, true] {
         let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
         let project = project_of(&lab);
-        let anc = sum_row(&lab, "claude", "x", "AncestorText", &[], None);
-        let b = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "BText", &[anc], None);
-        let c = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "CText", &[b], Some(seq_of(&lab, b)));
+        let anc = sum_row(&lab, "claude", "x", "AncestorText", &[], &[]);
+        let b = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "BText", &[anc], &[]);
+        let c = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "CText", &[b], &[b]);
         if received {
             served(&lab, "A", "n1", 1000, "delivered", Some(b));
         }
@@ -3064,7 +3128,7 @@ fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_la
 fn a_purge_during_a_run_gives_source_gone_and_a_received_source_superseded_during_a_run_is_accepted() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let project = project_of(&lab);
-    let own = sum_row(&lab, "codex", "A", "OwnText", &[], None);
+    let own = sum_row(&lab, "codex", "A", "OwnText", &[], &[]);
     in_flight(&lab, move |core| {
         policy::purge(&mut core.conn(), &project, Target::Id(own), &core.settings, policy::wall_ms()).unwrap().unwrap();
     });
@@ -3074,7 +3138,7 @@ fn a_purge_during_a_run_gives_source_gone_and_a_received_source_superseded_durin
     assert_eq!(prev_points(&lab), ["prev:none"]);
 
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let b = sum_row(&lab, "codex", "s1", "BText", &[], None);
+    let b = sum_row(&lab, "codex", "s1", "BText", &[], &[]);
     served(&lab, "A", "n1", 1000, "delivered", Some(b));
     in_flight(&lab, move |core| {
         core.conn().execute("UPDATE memory SET state='superseded' WHERE id=?1", [b]).unwrap();
@@ -3115,7 +3179,7 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 3}));
         let t = lab.t;
         let project = project_of(&lab);
-        let own = sum_row(&lab, "codex", "A", "OwnText", &[], None);
+        let own = sum_row(&lab, "codex", "A", "OwnText", &[], &[]);
         lab.fake.push(step.clone());
         let core = Arc::downgrade(&lab.core);
         during_the_call(&lab, move || {
@@ -3148,4 +3212,441 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         assert_eq!(prev_points(&lab), ["prev:none"], "{tag}");
         assert_eq!(lab.ses(Host::Codex, "A").pending, None, "{tag}");
     }
+}
+
+
+// ---- 0012 spec 2: the inputs a run inherits ----
+
+#[test]
+fn of_four_agent_rows_the_three_newest_are_read_and_the_fourth_stays_active_and_is_read_next() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let a: Vec<i64> = (1..=4).map(|i| agent_row(&lab, "A", &format!("Agent{i}"), &[])).collect();
+    let tp = pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Agent2{AGENT}Goal: Agent3{AGENT}Goal: Agent4\n\nSession transcript")), "{input}");
+    assert!(!input.contains("Agent1"), "{input}");
+    let s1 = newest(&lab);
+    assert_eq!(sources_of(&lab, s1), a[1..].to_vec());
+    assert_eq!(a.iter().map(|&i| state_of(&lab, i)).collect::<Vec<_>>(), ["active", "superseded", "superseded", "superseded"]);
+    assert_eq!(prev_items(&lab), [("prev:own".to_string(), 0), ("prev:agent".to_string(), 3)]);
+    // the next run reads the fourth beside the summary and supersedes both
+    let input = next_turn(&lab, "A", &tp, "more", t + 7 * MIN);
+    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{AGENT}Goal: Agent1\n\nSession transcript")), "{input}");
+    let s2 = newest(&lab);
+    assert_eq!(sources_of(&lab, s2), [a[0], s1]);
+    assert_eq!([a[0], s1, s2].map(|i| state_of(&lab, i)), ["superseded", "superseded", "active"]);
+    assert_eq!(prev_items(&lab)[2..], [("prev:own".to_string(), 0), ("prev:agent".to_string(), 1)]);
+}
+
+#[test]
+fn an_agent_row_written_during_the_run_stays_live_and_is_read_next() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (project, wt) = (project_of(&lab), lab.worktree_id());
+    let s = sum_row(&lab, "codex", "A", "OwnGoal", &[], &[]);
+    in_flight(&lab, move |core| {
+        agent_in(&core, &project, &wt, "A", "DuringGoal", &[]);
+    });
+    assert_eq!(lab.outcomes(), ["written"]);
+    let during = lab.checkpoints().iter().find(|r| r.title == "DuringGoal").unwrap().id;
+    let s1 = newest(&lab);
+    assert_eq!([s, during, s1].map(|i| state_of(&lab, i)), ["superseded", "active", "active"]);
+    assert_eq!(sources_of(&lab, s1), [s]);
+    let input = next_turn(&lab, "A", &lab.transcript("A"), "more", lab.t + 7 * MIN);
+    assert!(input.contains(&format!("{AGENT}Goal: DuringGoal\n")), "{input}");
+    assert_eq!(state_of(&lab, during), "superseded");
+}
+
+#[test]
+fn rc5_a_handoff_served_whole_after_the_previous_run_is_read_once_and_becomes_a_direct_source() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = pend(&lab, "X", "one", t);
+    lab.check(t + 6 * MIN);
+    let s1 = newest(&lab);
+    let b = handoff_row(&lab, "Y", "BGoal");
+    let n = served(&lab, "X", "nb", t, "delivered", Some(b));
+    assert_eq!(recv(&lab, "X"), None);
+    let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+    assert!(
+        input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{HANDOFF}Goal: BGoal\nTried:\n- BGoal fix failed: the lock was held\n\nSession transcript")),
+        "{input}"
+    );
+    let s2 = newest(&lab);
+    assert_eq!(sources_of(&lab, s2), [s1, b]);
+    assert_eq!([s1, b].map(|i| state_of(&lab, i)), ["superseded", "active"], "R is never superseded");
+    assert_eq!(recv(&lab, "X"), Some(n));
+    assert_eq!(prev_items(&lab)[1..], [("prev:own".to_string(), 0), ("prev:received_new".to_string(), 1)]);
+    // merged once: the next run omits it
+    let input = next_turn(&lab, "X", &tp, "three", t + 14 * MIN);
+    assert!(!input.contains("BGoal"), "{input}");
+    assert_eq!(sources_of(&lab, newest(&lab)), [s2]);
+}
+
+#[test]
+fn a3_r_a_handoff_an_agent_row_cited_before_it_was_served_is_read_once_served_also_after_a_relink() {
+    for prune in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let y0 = handoff_row(&lab, "Y", "YOlder");
+        let b = handoff_row(&lab, "Y", "BGoal");
+        let tp = pend(&lab, "X", "one", t);
+        lab.check(t + 6 * MIN);
+        let s1 = newest(&lab);
+        // X's agent cites B before B is served to X; X's run merges S1 and A into S2 without reading B
+        let a = agent_row(&lab, "X", "AGoal", &[b]);
+        let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+        assert!(input.contains(&format!("{AGENT}Goal: AGoal\n")) && !input.contains("BGoal"), "{prune}: {input}");
+        let s2 = newest(&lab);
+        assert_eq!(sources_of(&lab, s2), [s1, a]);
+        assert_eq!(recv(&lab, "X"), None);
+        if prune {
+            // S1 and A, the rows between B and S2, are pruned: S2 is relinked to B
+            lab.sql(&format!("UPDATE memory SET state_changed_ms=0 WHERE id IN ({s1}, {a})"));
+            policy::prune(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), t + 8 * MIN, false).unwrap();
+            assert!(policy::row_any(&lab.core.conn(), &project_of(&lab), a).unwrap().is_none());
+            assert!(sources_of(&lab, s2).contains(&b), "{:?}", sources_of(&lab, s2));
+        }
+        // B is served whole: provenance does not prove a merge, the watermark does
+        let n = served(&lab, "X", "nb", t, "delivered", Some(b));
+        let input = next_turn(&lab, "X", &tp, "three", t + 14 * MIN);
+        assert!(input.contains(&format!("{HANDOFF}Goal: BGoal\nTried:\n- BGoal fix failed: the lock was held\n")), "{prune}: {input}");
+        let s3 = newest(&lab);
+        assert_eq!(sources_of(&lab, s3), [b, s2], "{prune}");
+        assert_eq!([y0, b, s2, s3].map(|i| state_of(&lab, i)), ["active", "active", "superseded", "active"], "{prune}: S2 superseded, nothing of Y");
+        assert_eq!(recv(&lab, "X"), Some(n));
+        let input = next_turn(&lab, "X", &tp, "four", t + 21 * MIN);
+        assert!(!input.contains("BGoal"), "{prune}: {input}");
+    }
+}
+
+#[test]
+fn the_receipt_watermark_moves_on_written_and_skip_only() {
+    for case in ["written", "skip", "rejected", "source_gone"] {
+        // one call a day: a source_gone run is not run again in the same pass
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+        let project = project_of(&lab);
+        let own = sum_row(&lab, "codex", "A", "OwnGoal", &[], &[]);
+        let b = handoff_row(&lab, "Y", "BGoal");
+        let n = served(&lab, "A", "nb", lab.t, "delivered", Some(b));
+        match case {
+            "written" => lab.fake.push(fake::checkpoint("W")),
+            "skip" => lab.fake.push(Step::Skip),
+            "rejected" => lab.fake.push(Step::InputFault),
+            _ => {
+                let core = Arc::downgrade(&lab.core);
+                during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, own));
+            }
+        }
+        pend(&lab, "A", "work", lab.t);
+        lab.check(lab.t + 6 * MIN);
+        assert_eq!(lab.outcomes()[0], case);
+        assert!(lab.fake.inputs()[0].contains(&format!("{HANDOFF}Goal: BGoal\n")), "{case}: {}", lab.fake.inputs()[0]);
+        assert_eq!(recv(&lab, "A"), matches!(case, "written" | "skip").then_some(n), "{case}");
+    }
+    // skipped_clean: R read under rule 2, nothing kept
+    let s = scn();
+    s.lab.core.summarizer.set_rule_on(true);
+    let b = handoff_row(&s.lab, "Y", "BGoal");
+    served(&s.lab, "A", "nb", s.lab.t, "delivered", Some(b));
+    assert_eq!(s.verdict(), "skip_rule:yes");
+    assert_eq!(s.lab.outcomes(), ["skipped_clean"]);
+    assert_eq!(recv(&s.lab, "A"), None);
+}
+
+#[test]
+fn a_null_watermark_reads_the_newest_delivered_handoff_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = pend(&lab, "X", "one", t);
+    lab.check(t + 6 * MIN);
+    let b0 = handoff_row(&lab, "Y", "BOld");
+    let b1 = handoff_row(&lab, "Z", "BNew");
+    served(&lab, "X", "n0", t, "delivered", Some(b0));
+    let n1 = served(&lab, "X", "n1", t, "delivered", Some(b1));
+    // a session of a migrated database
+    lab.sql("UPDATE session SET recv_rowid=NULL WHERE session_id='X'");
+    let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BNew\n")) && !input.contains("BOld"), "{input}");
+    assert_eq!(recv(&lab, "X"), Some(n1));
+    let input = next_turn(&lab, "X", &tp, "three", t + 14 * MIN);
+    assert!(!input.contains("BNew") && !input.contains("BOld"), "{input}");
+}
+
+#[test]
+fn rule_2_reads_its_handoff_whatever_the_watermark_while_s_and_a_are_empty_and_supersedes_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let b = handoff_row(&lab, "Y", "BGoal");
+    let n = served(&lab, "X", "nb", t, "delivered", Some(b));
+    lab.fake.push(Step::Skip);
+    let tp = pend(&lab, "X", "one", t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\nGoal: BGoal\n"), "{}", lab.fake.inputs()[0]);
+    assert_eq!(recv(&lab, "X"), Some(n));
+    // an own summary that is no longer eligible (restored, its ancestor still forgotten) is no S: rule 2 again
+    let anc = sum_row(&lab, "claude", "Z", "AncGoal", &[], &[]);
+    let own = sum_row(&lab, "codex", "X", "OwnGoal", &[anc], &[]);
+    let policy::ForgetOutcome::Done { root_id, .. } = forget_row(&lab, own) else { panic!() };
+    forget_row(&lab, anc);
+    policy::restore(&mut lab.core.conn(), &project_of(&lab), root_id, &lab.core.settings, lab.t).unwrap();
+    let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+    assert!(input.starts_with("Previous checkpoint:\nGoal: BGoal\n") && !input.contains("OwnGoal") && !input.contains(HANDOFF), "{input}");
+    assert_eq!([b, own].map(|i| state_of(&lab, i)), ["active", "active"], "rule 2 supersedes nothing");
+    assert_eq!(sources_of(&lab, newest(&lab)), [b]);
+    assert_eq!(prev_points(&lab), ["prev:received", "prev:received"]);
+}
+
+#[test]
+fn a_handoff_of_this_session_not_delivered_or_of_another_worktree_is_not_added() {
+    for case in ["own", "missed", "worktree"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let tp = pend(&lab, "X", "one", t);
+        lab.check(t + 6 * MIN);
+        let s1 = newest(&lab);
+        let id = if case == "own" { s1 } else { handoff_row(&lab, "Y", "BGoal") };
+        if case == "worktree" {
+            lab.sql(&format!("UPDATE memory SET worktree_id='elsewhere' WHERE id={id}"));
+        }
+        served(&lab, "X", "nb", t, if case == "missed" { "missed" } else { "delivered" }, Some(id));
+        let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+        assert!(!input.contains(HANDOFF), "{case}: {input}");
+        assert_eq!(sources_of(&lab, newest(&lab)), [s1], "{case}");
+        assert_eq!(recv(&lab, "X"), None, "{case}");
+    }
+}
+
+#[test]
+fn rc6_the_greater_receipt_number_wins_whatever_served_ms_and_a_retired_handoff_is_skipped() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let x = handoff_row(&lab, "x", "XGoal");
+    let y = handoff_row(&lab, "y", "YGoal");
+    served(&lab, "R", "r0", t + 5000, "delivered", Some(y));
+    served(&lab, "R", "r1", t, "delivered", Some(x));
+    pend(&lab, "R", "work", t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\nGoal: XGoal\n"), "{}", lab.fake.inputs()[0]);
+    // a retired row is never chosen: the row before it is
+    retire_in(&lab.core, x);
+    served(&lab, "S", "s0", t, "delivered", Some(y));
+    served(&lab, "S", "s1", t, "delivered", Some(x));
+    pend(&lab, "S", "work", t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert!(lab.fake.inputs()[1].starts_with("Previous checkpoint:\nGoal: YGoal\n"), "{}", lab.fake.inputs()[1]);
+}
+
+#[test]
+fn a_retired_summary_is_not_read_and_keeps_its_timestamps() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let s = sum_row(&lab, "codex", "A", "OwnGoal", &[], &[]);
+    retire_in(&lab.core, s);
+    pend(&lab, "A", "work", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n\nSession transcript"), "{}", lab.fake.inputs()[0]);
+    assert_eq!(policy::row_any(&lab.core.conn(), &project_of(&lab), s).unwrap().unwrap().state_changed_ms, Some(1));
+}
+
+/// A lab whose session A has S, an agent row and a received handoff R, with one call a day; their ids.
+fn three_inputs() -> (Lab, [i64; 3]) {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let s = sum_row(&lab, "codex", "A", "OwnGoal", &[], &[]);
+    let a = agent_row(&lab, "A", "AgentGoal", &[]);
+    let b = handoff_row(&lab, "Y", "BGoal");
+    served(&lab, "A", "nb", lab.t, "delivered", Some(b));
+    (lab, [s, a, b])
+}
+
+#[test]
+fn forgetting_any_one_input_during_a_run_gives_source_gone_and_retiring_one_does_not() {
+    for target in 0..3 {
+        for step in [fake::checkpoint("W"), Step::Skip, Step::InputFault] {
+            let (lab, ids) = three_inputs();
+            let (project, id) = (project_of(&lab), ids[target]);
+            lab.fake.push(step.clone());
+            let core = Arc::downgrade(&lab.core);
+            during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, id));
+            pend(&lab, "A", "work", lab.t);
+            lab.check(lab.t + 6 * MIN);
+            let tag = format!("input {target}, {step:?}");
+            assert!(lab.fake.inputs()[0].contains("OwnGoal") && lab.fake.inputs()[0].contains("AgentGoal") && lab.fake.inputs()[0].contains("BGoal"), "{tag}");
+            assert_eq!(lab.outcomes()[0], "source_gone", "{tag}");
+            assert_eq!((lab.ses(Host::Codex, "A").offset, recv(&lab, "A"), lab.checkpoints().len()), (Some(0), None, 3), "{tag}: nothing written or moved");
+        }
+        // retired during the run: still an eligible source, and kept as it is
+        let (lab, ids) = three_inputs();
+        let id = ids[target];
+        let core = Arc::downgrade(&lab.core);
+        during_the_call(&lab, move || retire_in(&core.upgrade().unwrap(), id));
+        pend(&lab, "A", "work", lab.t);
+        lab.check(lab.t + 6 * MIN);
+        assert_eq!(lab.outcomes(), ["written"], "input {target}");
+        assert_eq!(sources_of(&lab, newest(&lab)), ids.to_vec());
+        let r = policy::row_any(&lab.core.conn(), &project_of(&lab), id).unwrap().unwrap();
+        assert_eq!((r.state.as_str(), r.state_changed_ms), ("superseded", Some(1)), "input {target}: a retired input keeps its timestamps");
+    }
+}
+
+fn ledger_rowid(lab: &Lab, sid: &str, memory_id: i64) -> i64 {
+    lab.core.conn().query_row("SELECT rowid FROM delivery WHERE session_id=?1 AND memory_id=?2", rusqlite::params![sid, memory_id], |r| r.get(0)).unwrap()
+}
+
+fn ledger_count(lab: &Lab) -> i64 {
+    lab.core.conn().query_row("SELECT count(*) FROM delivery", [], |r| r.get(0)).unwrap()
+}
+
+/// A prompt of X at `w` serving `b` whole in its delta, then recorded by the host: its receipt number.
+fn served_by_delta(lab: &Lab, tp: &Path, b: i64, goal: &str, w: i64) -> i64 {
+    let d = lab.hook(Host::Codex, "prompt", "X", Some(tp), w);
+    assert!(d.output.contains(&format!("Goal: {goal}")), "{}", d.output);
+    let n = ledger_rowid(lab, "X", b);
+    lab.sql(&format!("UPDATE delivery SET state='delivered' WHERE rowid={n}"));
+    n
+}
+
+#[test]
+fn after_ledger_prunes_and_a_restart_a_new_handoff_gets_a_greater_number_and_is_read_until_acknowledged() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    served(&lab, "Z", "z0", t, "pending", None);
+    let b1 = handoff_row(&lab, "Y1", "BOne");
+    let tp = pend(&lab, "X", "one", t);
+    // X's start block carried B1 whole and the host recorded it: rule 2, and the watermark moves
+    let n1 = ledger_rowid(&lab, "X", b1);
+    lab.sql(&format!("UPDATE delivery SET state='delivered' WHERE rowid={n1}"));
+    lab.check(t + 6 * MIN);
+    assert_eq!((prev_points(&lab), recv(&lab, "X")), (vec!["prev:received".to_string()], Some(n1)));
+    let s1 = newest(&lab);
+    // prune the ledger's greatest rows, then the whole ledger; next_seq stays
+    let next = lab.meta("next_seq");
+    let loaded = settings::load(&lab.home(), &|_| None);
+    lab.sql(&format!("UPDATE delivery SET served_ms=0 WHERE rowid >= {n1}"));
+    policy::prune(&mut lab.core.conn(), &loaded, t + 8 * MIN, false).unwrap();
+    assert_eq!((ledger_count(&lab), lab.meta("next_seq")), (1, next.clone()));
+    lab.sql("UPDATE delivery SET served_ms=0");
+    policy::prune(&mut lab.core.conn(), &loaded, t + 8 * MIN, false).unwrap();
+    assert_eq!((ledger_count(&lab), lab.meta("next_seq")), (0, next.clone()));
+    lab.reopen();
+    assert_eq!(state_of(&lab, s1), "active");
+    // a new whole handoff after the restart
+    let b2 = handoff_row(&lab, "Y2", "BTwo");
+    let n2 = served_by_delta(&lab, &tp, b2, "BTwo", t + 9 * MIN);
+    assert!(n2 > n1 && n2 >= next.unwrap().parse::<i64>().unwrap(), "{n2} {n1}");
+    // a rejected run reads it and keeps nothing: read again until a written run acknowledges it
+    lab.fake.push(Step::InputFault);
+    let input = next_turn(&lab, "X", &tp, "two", t + 10 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BTwo\nTried:\n- BTwo fix failed: the lock was held\n")), "{input}");
+    assert_eq!((lab.outcomes().last().unwrap().as_str(), recv(&lab, "X")), ("sample", Some(n1)));
+    let input = next_turn(&lab, "X", &tp, "three", t + 17 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BTwo\n")), "{input}");
+    assert_eq!(sources_of(&lab, newest(&lab)), [s1, b2]);
+    assert_eq!(recv(&lab, "X"), Some(n2));
+    let input = next_turn(&lab, "X", &tp, "four", t + 24 * MIN);
+    assert!(!input.contains("BTwo"), "{input}");
+}
+
+#[test]
+fn on_a_migrated_home_whose_legacy_ledger_ran_above_next_seq_a_new_handoff_still_gets_a_greater_number() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let b1 = handoff_row(&lab, "Y1", "BOne");
+    let tp = pend(&lab, "X", "one", t);
+    lab.check(t + 6 * MIN);
+    let s1 = newest(&lab);
+    // back to schema 4, with a legacy ledger row above next_seq that delivered B1 whole to X
+    let legacy = lab.meta("next_seq").unwrap().parse::<i64>().unwrap() + 500;
+    {
+        let c = rusqlite::Connection::open(lab.home().join("membaton.db")).unwrap();
+        to_schema_4(&c);
+        c.execute(
+            "INSERT INTO delivery(rowid, host, session_id, nonce, kind, attempt, served_ms, state, memory_id) VALUES (?1, 'codex', 'X', 'legacy', 'start', 1, ?2, 'delivered', ?3)",
+            rusqlite::params![legacy, t, b1],
+        )
+        .unwrap();
+    }
+    lab.reopen();
+    assert!(lab.meta("next_seq").unwrap().parse::<i64>().unwrap() > legacy);
+    assert_eq!(recv(&lab, "X"), None);
+    let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BOne\n")), "{input}");
+    assert_eq!(recv(&lab, "X"), Some(legacy));
+    let b2 = handoff_row(&lab, "Y2", "BTwo");
+    let n2 = served_by_delta(&lab, &tp, b2, "BTwo", t + 14 * MIN);
+    assert!(n2 > legacy, "{n2} {legacy}");
+    let input = next_turn(&lab, "X", &tp, "three", t + 15 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BTwo\n")) && !input.contains("BOne"), "{input}");
+    assert_eq!(recv(&lab, "X"), Some(n2));
+    assert!(state_of(&lab, s1) == "superseded");
+    let input = next_turn(&lab, "X", &tp, "four", t + 22 * MIN);
+    assert!(!input.contains("BTwo") && !input.contains("BOne"), "{input}");
+}
+
+#[test]
+fn a_handoff_whose_ledger_row_is_pruned_during_the_run_is_acknowledged_by_its_number() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = pend(&lab, "X", "one", t);
+    lab.check(t + 6 * MIN);
+    let b1 = handoff_row(&lab, "Y1", "BOne");
+    let n1 = served(&lab, "X", "n1", t, "delivered", Some(b1));
+    let (core, home) = (Arc::downgrade(&lab.core), lab.home());
+    during_the_call(&lab, move || {
+        let core = core.upgrade().unwrap();
+        core.conn().execute("UPDATE delivery SET served_ms=0 WHERE rowid=?1", [n1]).unwrap();
+        policy::prune(&mut core.conn(), &settings::load(&home, &|_| None), policy::wall_ms(), false).unwrap();
+    });
+    let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BOne\n")), "{input}");
+    assert_eq!(lab.outcomes().last().unwrap(), "written");
+    assert_eq!((ledger_count(&lab), recv(&lab, "X")), (0, Some(n1)), "R's row is gone; its number is stored");
+    let b2 = handoff_row(&lab, "Y2", "BTwo");
+    let n2 = served(&lab, "X", "n2", t, "delivered", Some(b2));
+    assert!(n2 > n1);
+    let input = next_turn(&lab, "X", &tp, "three", t + 14 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BTwo\n")) && !input.contains("BOne"), "{input}");
+}
+
+#[test]
+fn the_path_check_counts_every_inherited_part_and_the_newest_own_input_anchors_the_commit_window() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let first = git(&lab.repo, &["rev-parse", "HEAD"]);
+    let s = sum_with(&lab, "codex", "A", policy::CheckpointInput { next: &["write src/from_s.rs"], ..cp("SGoal", &[]) }, &[]);
+    lab.sql(&format!("UPDATE memory SET head_sha='{first}' WHERE id={s}"));
+    commit(&lab.repo, "second.rs");
+    prior(&lab, "A", "AGoal", &["write src/from_a.rs"], &git(&lab.repo, &["rev-parse", "HEAD"]));
+    commit(&lab.repo, "third.rs");
+    let b = sum_with(&lab, "claude", "Y", policy::CheckpointInput { next: &["write src/from_r.rs"], ..cp("BGoal", &[]) }, &[]);
+    served(&lab, "A", "nb", t, "delivered", Some(b));
+    lab.fake.push(answer("goal", &["keep src/from_s.rs", "keep src/from_a.rs", "keep src/from_r.rs", "drop src/ghost.rs"], "", &[], &[], &[]));
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    let input = run_a(&lab, &tp);
+    // the agent row is newer than S: its head starts the window
+    assert!(input.contains("\nCommits in this window:\n- third.rs\n  third.rs\nPushed:"), "{input}");
+    assert!(input.contains(&format!("{HANDOFF}Goal: BGoal\n")), "{input}");
+    let c = policy::Checkpoint::from_row(&lab.checkpoints().pop().unwrap());
+    assert_eq!(c.changed, ["keep src/from_s.rs", "keep src/from_a.rs", "keep src/from_r.rs", "drop"]);
+}
+
+#[test]
+fn a_write_supersedes_s_and_older_own_summaries_but_not_another_sessions() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    // exclusion controls older than S (seq below S's): another session of the same host and worktree, and this session's
+    // summary of another worktree
+    let other = sum_row(&lab, "codex", "B", "OtherSum", &[], &[]);
+    let elsewhere = sum_row(&lab, "codex", "A", "ElsewhereSum", &[], &[]);
+    lab.sql(&format!("UPDATE memory SET worktree_id='elsewhere' WHERE id={elsewhere}"));
+    let s0 = sum_row(&lab, "codex", "A", "OlderSum", &[], &[]);
+    let s1 = sum_row(&lab, "codex", "A", "NewerSum", &[], &[]);
+    let seq = |id: i64| -> i64 { lab.core.conn().query_row("SELECT seq FROM memory WHERE id=?1", [id], |r| r.get(0)).unwrap() };
+    assert!(seq(other) < seq(s1) && seq(elsewhere) < seq(s1));
+    pend(&lab, "A", "work", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: NewerSum\n") && !input.contains("OlderSum") && !input.contains("OtherSum") && !input.contains("ElsewhereSum"), "{input}");
+    assert_eq!([s0, s1, other, elsewhere].map(|i| state_of(&lab, i)), ["superseded", "superseded", "active", "active"]);
+    assert_eq!(sources_of(&lab, newest(&lab)), [s1], "only the inputs read are sources");
 }
