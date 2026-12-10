@@ -717,3 +717,508 @@ fn one_tick_with_500_due_rows_beside_hook_and_mcp_clients() {
     assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
     done("L7b tick", t0);
 }
+
+
+// ---- 0012 P7: the lineage load tests (0012 spec 8, the load bounds of spec 9) ----
+
+use membaton::policy::{DecisionInput, ForgetOutcome, RestoreOutcome, Target};
+use membaton::settings::Loaded;
+use rusqlite::{Connection, named_params, params};
+
+const MAIN: usize = 2000;
+const MERGED: usize = MAIN / 10;
+const DECISIONS: usize = MAIN / 50;
+/// Spec 9: per forget, restore or purge call, and per eligibility check, in a debug build.
+const OP_MS: f64 = 2000.0;
+const ELIGIBLE_MS: f64 = 100.0;
+
+/// One row of the P7 lineage, in write order: main row i, merged row k, or the decision of topic j.
+enum Node<'a> {
+    Main(usize, &'a [i64]),
+    Merged(usize, &'a [i64]),
+    Decision(usize),
+}
+
+/// Ids by number: main[i - 1] is main row i, merged[k - 1] merged row k, decisions[j - 1] the decision of topic j.
+struct Lineage {
+    main: Vec<i64>,
+    merged: Vec<i64>,
+    decisions: Vec<i64>,
+}
+
+impl Lineage {
+    /// Main rows a to b.
+    fn main(&self, a: usize, b: usize) -> Vec<i64> {
+        self.main[a - 1..b].to_vec()
+    }
+}
+
+/// Plan P7(a): each main row has the previous as direct source; every 10th also merged row i/10 (a lineage of 200,
+/// each with the previous), every 50th also the decision of a topic of its own. Merged row k and decision j are written
+/// just before the main row that takes them.
+fn lineage(mut put: impl FnMut(Node) -> i64) -> Lineage {
+    let mut l = Lineage { main: vec![], merged: vec![], decisions: vec![] };
+    for i in 1..=MAIN {
+        let mut src: Vec<i64> = l.main.last().copied().into_iter().collect();
+        if i % 10 == 0 {
+            let prev: Vec<i64> = l.merged.last().copied().into_iter().collect();
+            l.merged.push(put(Node::Merged(i / 10, &prev)));
+            src.push(*l.merged.last().unwrap());
+        }
+        if i % 50 == 0 {
+            l.decisions.push(put(Node::Decision(i / 50)));
+            src.push(*l.decisions.last().unwrap());
+        }
+        l.main.push(put(Node::Main(i, &src)));
+    }
+    l
+}
+
+fn topic(j: usize) -> String {
+    format!("lt-{j:02}")
+}
+
+/// Two sessions, one per host, take turns.
+fn host_of(n: usize) -> (&'static str, &'static str) {
+    if n % 2 == 1 { ("claude", "sa") } else { ("codex", "sb") }
+}
+
+fn wide() -> Settings {
+    Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() }
+}
+
+/// A database with the lineage written through the policy's write paths at T0; the connection closes first.
+struct Fx {
+    c: Connection,
+    l: Lineage,
+    _dir: TempDir,
+}
+
+fn written_lineage(tag: &str) -> Fx {
+    let dir = TempDir::new(tag);
+    let mut c = membaton::db::open(&dir.path().join("m.db")).unwrap();
+    policy::clock(&c, T0).unwrap();
+    let (s, g) = (wide(), gs("main", Some('a')));
+    let t = Instant::now();
+    let l = lineage(|n| {
+        let (wt, name, k, src) = match n {
+            Node::Main(i, src) => ("w", "main", i, src),
+            Node::Merged(k, src) => ("w2", "merged", k, src),
+            Node::Decision(j) => {
+                let (host, sid) = host_of(j);
+                let o = Origin { project_id: "p", worktree_id: "w", host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None };
+                let d = DecisionInput { topic_key: &topic(j), title: &format!("decision {j}"), body: "body", evidence: None, expected_revision: None, event_id: None };
+                return written(policy::write_decision(&mut c, &o, &d, &s, T0).unwrap()).0;
+            }
+        };
+        let (host, sid) = host_of(k);
+        let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None };
+        let goal = format!("{name} {k}");
+        let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: src, event_id: None };
+        written(policy::write_checkpoint(&mut c, &o, &input, &s, T0).unwrap()).0
+    });
+    let rows = count(&c, "SELECT count(*) FROM memory_source");
+    eprintln!("0012 P7 {tag}: lineage written in {:.1} s: {} memory rows, {rows} memory_source rows", t.elapsed().as_secs_f64(), count(&c, "SELECT count(*) FROM memory"));
+    assert_eq!(rows as usize, (MAIN - 1) + MERGED + DECISIONS + (MERGED - 1), "one row per direct source");
+    Fx { c, l, _dir: dir }
+}
+
+/// Runs f, prints its time and asserts the bound.
+fn timed<T>(what: &str, limit_ms: f64, f: impl FnOnce() -> T) -> T {
+    let t = Instant::now();
+    let v = f();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("0012 P7 {what}: {ms:.1} ms");
+    assert!(ms <= limit_ms, "{what} took {ms:.1} ms, over {limit_ms} ms");
+    v
+}
+
+/// A two-step forget by the CLI: the plan, then the confirmed forget, each timed. Returns the others and the root.
+fn forget_two_step(c: &mut Connection, t: Target, w: i64, what: &str) -> (Vec<i64>, i64) {
+    let s = wide();
+    let (others, token) = match timed(&format!("forget {what}, plan"), OP_MS, || policy::forget(c, "p", t, Trust::User, None, &s, w).unwrap()) {
+        ForgetOutcome::Plan { others, token, changed: false } => (others, token),
+        o => panic!("forget {what}: {o:?}"),
+    };
+    match timed(&format!("forget {what}, confirmed"), OP_MS, || policy::forget(c, "p", t, Trust::User, Some(&token), &s, w).unwrap()) {
+        ForgetOutcome::Done { root_id, cascade, superseded, .. } => {
+            assert!(superseded.is_empty());
+            assert_eq!(cascade.iter().map(|x| x.0).collect::<Vec<_>>(), others, "forget {what} marks what its plan listed");
+            (others, root_id)
+        }
+        o => panic!("forget {what}: {o:?}"),
+    }
+}
+
+/// A timed restore by root; the restored ids, ascending.
+fn restore_root(c: &mut Connection, root: i64, w: i64, what: &str) -> Vec<i64> {
+    match timed(&format!("restore {what}"), OP_MS, || policy::restore(c, "p", root, &wide(), w).unwrap()) {
+        RestoreOutcome::Restored(mut ids) => {
+            ids.sort_unstable();
+            ids
+        }
+        o => panic!("restore {what}: {o:?}"),
+    }
+}
+
+fn eligible(c: &Connection, id: i64, what: &str) -> bool {
+    timed(&format!("eligibility of {what}"), ELIGIBLE_MS, || policy::eligible_source(c, "p", id).unwrap().is_some())
+}
+
+fn id_set(ids: &[i64]) -> String {
+    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// Rows of ids that meet cond.
+fn rows_where(c: &Connection, ids: &[i64], cond: &str) -> usize {
+    count(c, &format!("SELECT count(*) FROM memory WHERE id IN ({}) AND {cond}", id_set(ids))) as usize
+}
+
+fn sorted(mut v: Vec<i64>) -> Vec<i64> {
+    v.sort_unstable();
+    v
+}
+
+fn up(c: &Connection, x: i64) -> BTreeSet<i64> {
+    let mut st = c.prepare_cached(&format!("{} SELECT up.id FROM up JOIN memory m ON m.id = up.id", membaton::db::ANCESTORS)).unwrap();
+    st.query_map(named_params! {":id": x}, |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn topic_down(c: &Connection, t: &str) -> BTreeSet<i64> {
+    let mut st = c.prepare_cached(&format!("{} SELECT id FROM down", membaton::db::DESCENDANTS)).unwrap();
+    st.query_map(named_params! {":ids": "[]", ":topic": t}, |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn held(c: &Connection, x: i64) -> Vec<i64> {
+    let mut st = c.prepare_cached("SELECT source_id FROM memory_source WHERE memory_id=?1 ORDER BY source_id").unwrap();
+    st.query_map([x], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The ids of x's ghosts (rows naming a missing source, without a topic), ascending.
+fn ghosts(c: &Connection, x: i64) -> Vec<i64> {
+    let mut st = c
+        .prepare_cached(
+            "SELECT source_id FROM memory_source s WHERE memory_id=?1 AND source_topic IS NULL
+               AND NOT EXISTS(SELECT 1 FROM memory m WHERE m.id = s.source_id) ORDER BY source_id",
+        )
+        .unwrap();
+    st.query_map([x], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The bound of spec 3 and spec 9 over every checkpoint: at most 3 rows naming an existing source without a topic
+/// (rows with a topic are its anchors, existing decision or not), at most 10 ghosts, one missing-source anchor per topic.
+/// The maxima per checkpoint: [plain rows, ghosts, missing anchors, rows naming existing decisions, all rows].
+fn bound(c: &Connection) -> [i64; 5] {
+    let mut st = c
+        .prepare_cached(
+            "SELECT s.memory_id, sum(m.id IS NOT NULL AND s.source_topic IS NULL), sum(m.id IS NULL AND s.source_topic IS NULL),
+               sum(m.id IS NULL AND s.source_topic IS NOT NULL), count(DISTINCT CASE WHEN m.id IS NULL THEN s.source_topic END),
+               sum(m.id IS NOT NULL AND s.source_topic IS NOT NULL), count(*)
+             FROM memory_source s LEFT JOIN memory m ON m.id = s.source_id GROUP BY s.memory_id",
+        )
+        .unwrap();
+    let mut max = [0i64; 5];
+    for r in st.query_map([], |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?])).unwrap() {
+        let [x, plain, ghosts, anchors, anchor_topics, decisions, all] = r.unwrap();
+        assert!(plain <= 3, "checkpoint {x} holds {plain} rows besides its ghosts and anchors");
+        assert!(ghosts <= 10, "checkpoint {x} holds {ghosts} ghosts");
+        assert_eq!(anchors, anchor_topics, "checkpoint {x}: one missing-source anchor per topic");
+        for (m, v) in max.iter_mut().zip([plain, ghosts, anchors, decisions, all]) {
+            *m = (*m).max(v);
+        }
+    }
+    max
+}
+
+fn loaded() -> Loaded {
+    Loaded { settings: wide(), errors: vec![], warnings: vec![] }
+}
+
+fn prune_at(c: &mut Connection, w: i64) -> usize {
+    walk(c, w);
+    match policy::prune(c, &loaded(), w, false).unwrap() {
+        PruneOutcome::Done { deleted, .. } => deleted,
+        o => panic!("prune: {o:?}"),
+    }
+}
+
+/// Plan P7(a): forget, restore, an overlapping root, topic forget and purge on the unpruned lineage, with exact sets.
+#[test]
+#[ignore = "0012 P7 load test: cargo test --test concurrency -- --ignored --nocapture"]
+fn lineage_a_forget_restore_overlap_topic_and_purge_of_2000_checkpoints() {
+    let _g = serial();
+    let t0 = Instant::now();
+    let Fx { _dir, l, mut c } = written_lineage("p7a");
+    let c = &mut c;
+    let w = T0 + H;
+    walk(c, w);
+    let all = l.main.clone();
+
+    // forget row 1 hides every main row; restore returns them
+    let (others, root) = forget_two_step(c, Target::Id(l.main[0]), w, "row 1");
+    assert_eq!((others, root), (l.main(2, MAIN), l.main[0]));
+    assert_eq!(rows_where(c, &all, &format!("state='forgotten' AND forgotten_from='active' AND forget_root_id={root}")), MAIN);
+    assert_eq!(rows_where(c, &[l.merged.clone(), l.decisions.clone()].concat(), "state='active'"), MERGED + DECISIONS, "nothing else");
+    assert_eq!(restore_root(c, root, w, "row 1"), all);
+    assert_eq!(rows_where(c, &all, "state='active' AND forget_root_id IS NULL"), MAIN);
+
+    // overlapping roots: forget row 500, then row 1; restoring row 500's root leaves its descendants active, not eligible
+    let (others, r500) = forget_two_step(c, Target::Id(l.main[499]), w, "row 500");
+    assert_eq!(others, l.main(501, MAIN));
+    let (others, r1) = forget_two_step(c, Target::Id(l.main[0]), w, "row 1 over row 500's root");
+    assert_eq!(others, l.main(2, 499), "rows already forgotten under row 500 are not others");
+    assert_eq!(rows_where(c, &l.main(500, MAIN), &format!("forget_root_id={r500}")), MAIN - 499);
+    assert_eq!(restore_root(c, r500, w, "row 500's root"), l.main(500, MAIN));
+    assert_eq!(rows_where(c, &l.main(500, MAIN), "state='active'"), MAIN - 499);
+    assert_eq!(rows_where(c, &l.main(1, 499), &format!("state='forgotten' AND forget_root_id={r1}")), 499);
+    assert!(!eligible(c, l.main[MAIN - 1], "row 2000 under row 1's root"));
+    assert!(!eligible(c, l.main[499], "row 500 under row 1's root"));
+    assert!(eligible(c, l.merged[MERGED - 1], "merged row 200"));
+    assert!(eligible(c, l.decisions[DECISIONS - 1], "decision 40"));
+    assert_eq!(restore_root(c, r1, w, "row 1 after row 500"), l.main(1, 499));
+    assert!(eligible(c, l.main[MAIN - 1], "row 2000, all restored"));
+
+    // forget of decision 20's topic reaches main rows 1000 to 2000
+    let (others, rt) = forget_two_step(c, Target::Topic(&topic(20)), w, "topic lt-20");
+    assert_eq!((others, rt), (l.main(1000, MAIN), l.decisions[19]));
+    assert_eq!(rows_where(c, &l.main(1, 999), "state='active'"), 999);
+    assert_eq!(restore_root(c, rt, w, "topic lt-20"), sorted([vec![l.decisions[19]], l.main(1000, MAIN)].concat()));
+    assert!(eligible(c, l.main[MAIN - 1], "row 2000 after the topic restore"));
+
+    // purge of row 1 deletes every main row and every row naming one
+    let rows_before = count(c, "SELECT count(*) FROM memory_source");
+    let p = timed("purge row 1", OP_MS, || policy::purge(c, "p", Target::Id(l.main[0]), &wide(), w).unwrap().unwrap());
+    assert_eq!(sorted(p.deleted), all);
+    assert!(p.complete);
+    assert_eq!(count(c, &format!("SELECT count(*) FROM memory_source WHERE source_id IN ({0}) OR memory_id IN ({0})", id_set(&all))), 0);
+    assert_eq!(count(c, "SELECT count(*) FROM memory") as usize, MERGED + DECISIONS);
+    let rows_after = count(c, "SELECT count(*) FROM memory_source");
+    assert_eq!(rows_after as usize, MERGED - 1, "the merged lineage's rows alone");
+    eprintln!("0012 P7 (a): memory_source rows {rows_before} before the purge, {rows_after} after; whole test {:.1} s", t0.elapsed().as_secs_f64());
+}
+
+/// The rows plan P7(b) and (c) prune: main rows 2 to 1,900 and merged rows 1 to 190.
+fn pruned(l: &Lineage) -> Vec<i64> {
+    sorted([l.main(2, 1900), l.merged[..190].to_vec()].concat())
+}
+
+/// What must survive a prune of pruned(l): every survivor's existing ancestors and the survivors each topic reaches.
+type Reach = (Vec<(i64, BTreeSet<i64>)>, Vec<BTreeSet<i64>>);
+
+fn reach_before(c: &Connection, l: &Lineage) -> Reach {
+    let gone: BTreeSet<i64> = pruned(l).into_iter().collect();
+    let survivors: Vec<i64> = [l.main.clone(), l.merged.clone()].concat().into_iter().filter(|x| !gone.contains(x)).collect();
+    let up_kept = survivors.iter().map(|&x| (x, up(c, x).into_iter().filter(|a| !gone.contains(a)).collect())).collect();
+    let topics = (1..=DECISIONS).map(|j| topic_down(c, &topic(j)).into_iter().filter(|a| !gone.contains(a)).collect()).collect();
+    (up_kept, topics)
+}
+
+/// After the prune: the same existing ancestors and topic reach, row 1,901's existing rows, and forget of row 1 and of
+/// topic lt-01 reach exactly main rows 1,901 to 2,000.
+fn check_after_prune(c: &mut Connection, l: &Lineage, before: &Reach, w: i64, tag: &str) {
+    for (x, want) in &before.0 {
+        assert_eq!(&up(c, *x), want, "{tag}: the existing ancestors of {x}");
+    }
+    for (j, want) in before.1.iter().enumerate() {
+        assert_eq!(&topic_down(c, &topic(j + 1)), want, "{tag}: the reach of topic {}", topic(j + 1));
+    }
+    let existing: Vec<i64> = held(c, l.main[1900]).into_iter().filter(|s| rows_where(c, &[*s], "1=1") == 1).collect();
+    assert_eq!(existing, sorted([vec![l.main[0]], l.decisions[..38].to_vec()].concat()), "{tag}: row 1,901 holds row 1 and the decisions of pruned rows");
+    assert!(eligible(c, l.main[MAIN - 1], &format!("row 2000 after {tag}")));
+    let (others, root) = forget_two_step(c, Target::Id(l.main[0]), w, &format!("row 1 after {tag}"));
+    assert_eq!(others, l.main(1901, MAIN));
+    restore_root(c, root, w, &format!("row 1 after {tag}"));
+    let (others, root) = forget_two_step(c, Target::Topic(&topic(1)), w, &format!("topic lt-01 after {tag}"));
+    assert_eq!(others, l.main(1901, MAIN));
+    restore_root(c, root, w, &format!("topic lt-01 after {tag}"));
+}
+
+/// Plan P7(b): main rows 2 to 1,900 and merged rows 1 to 190 pruned in one pass, row 1 active.
+#[test]
+#[ignore = "0012 P7 load test: cargo test --test concurrency -- --ignored --nocapture"]
+fn lineage_b_one_pass_prune_relinks_within_the_bound() {
+    let _g = serial();
+    let t0 = Instant::now();
+    let Fx { _dir, l, mut c } = written_lineage("p7b");
+    let c = &mut c;
+    let before = reach_before(c, &l);
+    let gone = pruned(&l);
+    c.execute(&format!("UPDATE memory SET state='superseded', state_changed_ms=?1 WHERE id IN ({})", id_set(&gone)), [T0]).unwrap();
+    let w = T0 + 8 * D;
+    let t = Instant::now();
+    let deleted = prune_at(c, w);
+    eprintln!("0012 P7 (b): one prune deleted {deleted} rows in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+    assert_eq!(deleted, gone.len());
+    assert_eq!(deleted, 1899 + 190);
+    assert_eq!(held(c, l.main[1900]), sorted([vec![l.main[0], l.main[1899]], l.decisions[..38].to_vec()].concat()), "row 1,901: the rows naming 1,900 and 1, and the topic anchors");
+    let max = bound(c);
+    eprintln!(
+        "0012 P7 (b): {} memory_source rows; per checkpoint at most {} plain rows, {} ghosts, {} missing anchors, {} rows naming existing decisions, {} rows",
+        count(c, "SELECT count(*) FROM memory_source"),
+        max[0], max[1], max[2], max[3], max[4]
+    );
+    check_after_prune(c, &l, &before, w, "the one-pass prune");
+    eprintln!("0012 P7 (b): whole test {:.1} s", t0.elapsed().as_secs_f64());
+}
+
+/// Plan P7(c): the same rows pruned newest first, one per pass, with the bound of spec 3 after every pass.
+#[test]
+#[ignore = "0012 P7 load test: cargo test --test concurrency -- --ignored --nocapture"]
+fn lineage_c_newest_first_separate_prunes_keep_the_bound_after_every_pass() {
+    let _g = serial();
+    let t0 = Instant::now();
+    let Fx { _dir, l, mut c } = written_lineage("p7c");
+    let c = &mut c;
+    let before = reach_before(c, &l);
+    let gone = pruned(&l);
+    let (mut slowest, mut max) = (0f64, [0i64; 5]);
+    let mut w = T0 + 8 * D;
+    // newest first, every pruned row is an ancestor of row 1,901, so its ghosts are the greatest ids pruned so far
+    let mut processed = vec![];
+    for &id in gone.iter().rev() {
+        c.execute("UPDATE memory SET state='superseded', state_changed_ms=?2 WHERE id=?1", [id, T0]).unwrap();
+        w += 60_000;
+        let t = Instant::now();
+        assert_eq!(prune_at(c, w), 1, "row {id}");
+        slowest = slowest.max(t.elapsed().as_secs_f64() * 1000.0);
+        for (m, v) in max.iter_mut().zip(bound(c)) {
+            *m = (*m).max(v);
+        }
+        processed.push(id);
+        assert_eq!(ghosts(c, l.main[1900]), sorted(processed[..processed.len().min(10)].to_vec()), "row 1,901 keeps the newest ghosts after pruning {id}");
+    }
+    eprintln!(
+        "0012 P7 (c): {} passes, slowest prune {slowest:.1} ms; {} memory_source rows; over all passes per checkpoint at most {} plain rows, {} ghosts, {} missing anchors, {} rows naming existing decisions, {} rows",
+        gone.len(),
+        count(c, "SELECT count(*) FROM memory_source"),
+        max[0], max[1], max[2], max[3], max[4]
+    );
+    assert_eq!(ghosts(c, l.main[1900]), gone[gone.len() - 10..], "row 1,901 keeps the 10 newest ghosts");
+    check_after_prune(c, &l, &before, w, "the separate prunes");
+    eprintln!("0012 P7 (c): whole test {:.1} s", t0.elapsed().as_secs_f64());
+}
+
+/// A schema 4 checkpoint as 0011 wrote it (tests/db.rs cp4): its direct sources, then each source's own rows.
+fn cp4(c: &Connection, seq: i64, wt: &str, name: &str, n: usize, sources: &[i64]) -> i64 {
+    let (host, sid) = host_of(n);
+    c.execute(
+        "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms,
+           host, session_id, occurred_ms, verified_ms, created_ms, expires_ms)
+         VALUES (?1, 'p', ?2, 'checkpoint', ?3, '{}', '', '', 'agent', 1, 0, ?4, ?5, 0, 0, 0, ?6)",
+        params![seq, wt, format!("{name} {n}"), host, sid, i64::MAX],
+    )
+    .unwrap();
+    let id = c.last_insert_rowid();
+    for s in sources {
+        c.execute("INSERT INTO memory_source SELECT ?1, id, topic_key, title FROM memory WHERE id=?2 ON CONFLICT DO NOTHING", [id, *s]).unwrap();
+    }
+    for s in sources {
+        c.execute(
+            "INSERT INTO memory_source SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id=?2 ON CONFLICT DO NOTHING",
+            [id, *s],
+        )
+        .unwrap();
+    }
+    id
+}
+
+fn query_plan(c: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> String {
+    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    st.query_map(p, |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join("; ")
+}
+
+/// Plan P7(d): the lineage of (a) as a schema 4 closure, migrated by a timed open, backup included.
+#[test]
+#[ignore = "0012 P7 load test: cargo test --test concurrency -- --ignored --nocapture"]
+fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
+    let _g = serial();
+    let dir = TempDir::new("p7d");
+    let p = dir.path().join("m.db");
+    let t = Instant::now();
+    let (l, generated) = {
+        let mut c = membaton::db::open(&p).unwrap();
+        to_schema_4(&c);
+        let tx = c.transaction().unwrap();
+        let mut seq = 0;
+        let l = lineage(|n| {
+            seq += 1;
+            match n {
+                Node::Main(i, src) => cp4(&tx, seq, "w", "main", i, src),
+                Node::Merged(k, src) => cp4(&tx, seq, "w2", "merged", k, src),
+                Node::Decision(j) => insert_decision(&tx, "p", seq, &topic(j), &format!("decision {j}"), "body", i64::MAX),
+            }
+        });
+        tx.execute("UPDATE meta SET v=?1 WHERE k='next_seq'", [seq + 1]).unwrap();
+        tx.commit().unwrap();
+        (l, count(&c, "SELECT count(*) FROM memory_source"))
+    };
+    // main row i holds i - 1 main rows, i/10 merged rows and i/50 decisions; merged row k holds k - 1 rows
+    let want: usize = (1..=MAIN).map(|i| i - 1 + i / 10 + i / 50).sum::<usize>() + (1..=MERGED).map(|k| k - 1).sum::<usize>();
+    assert_eq!((1..=MAIN).map(|i| i - 1).sum::<usize>(), 1_999_000, "the main chain alone");
+    assert_eq!(generated as usize, want);
+    let size = std::fs::metadata(&p).unwrap().len();
+    eprintln!("0012 P7 (d): schema 4 fixture of {generated} memory_source rows ({} MB) written in {:.1} s", size / 1_000_000, t.elapsed().as_secs_f64());
+
+    let t = Instant::now();
+    let c = membaton::db::open(&p).unwrap();
+    let open = t.elapsed();
+    eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
+    assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
+
+    // exactly the direct sources remain
+    let mut want = BTreeSet::new();
+    for i in 1..=MAIN {
+        let x = l.main[i - 1];
+        if i > 1 {
+            want.insert((x, l.main[i - 2], None));
+        }
+        if i % 10 == 0 {
+            want.insert((x, l.merged[i / 10 - 1], None));
+        }
+        if i % 50 == 0 {
+            want.insert((x, l.decisions[i / 50 - 1], Some(topic(i / 50))));
+        }
+    }
+    for k in 2..=MERGED {
+        want.insert((l.merged[k - 1], l.merged[k - 2], None));
+    }
+    let got: BTreeSet<(i64, i64, Option<String>)> = {
+        let mut st = c.prepare("SELECT memory_id, source_id, source_topic FROM memory_source").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(got.len(), (MAIN - 1) + MERGED + DECISIONS + (MERGED - 1));
+    assert_eq!(got, want, "the reduction keeps exactly the direct sources");
+    eprintln!("0012 P7 (d): {} memory_source rows after the migration", got.len());
+
+    // the migration's lookups (db::reduce_closures and db::trim_missing_sources) use the indexes
+    let rows_of = query_plan(&c, "SELECT source_id FROM memory_source WHERE memory_id=?1 ORDER BY source_id DESC", &[&1]);
+    let exists = query_plan(&c, "SELECT EXISTS(SELECT 1 FROM memory WHERE id=?1)", &[&1]);
+    let delete = query_plan(&c, "DELETE FROM memory_source WHERE memory_id=?1 AND source_id=?2", &[&1, &2]);
+    // shortcut: the cleanup's statement copied from db::trim_missing_sources (with no filter); update it with that code
+    let trim = query_plan(
+        &c,
+        "DELETE FROM memory_source WHERE rowid IN (SELECT r FROM (SELECT s.rowid AS r, s.source_topic AS t,
+           row_number() OVER (PARTITION BY s.memory_id, s.source_topic ORDER BY s.source_id DESC) AS n
+           FROM memory_source s WHERE NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = s.source_id))
+         WHERE n > CASE WHEN t IS NULL THEN 10 ELSE 1 END)",
+        &[],
+    );
+    for (name, plan) in [("rows of a checkpoint", &rows_of), ("source exists", &exists), ("row delete", &delete), ("missing-source cleanup", &trim)] {
+        eprintln!("0012 P7 (d) EXPLAIN QUERY PLAN {name}: {plan}");
+    }
+    for plan in [&rows_of, &delete] {
+        assert!(plan.contains("sqlite_autoindex_memory_source_1") && !plan.contains("SCAN memory_source") && !plan.contains("TEMP B-TREE"), "{plan}");
+    }
+    assert!(exists.contains("USING INTEGER PRIMARY KEY"), "{exists}");
+    assert!(trim.contains("SEARCH m USING INTEGER PRIMARY KEY"), "{trim}");
+    drop(c);
+
+    // one backup, holding the closures
+    let baks: Vec<PathBuf> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.to_string_lossy().ends_with(".bak")).collect();
+    assert_eq!(baks.len(), 1, "{baks:?}");
+    assert!(baks[0].file_name().unwrap().to_string_lossy().starts_with("m.db.v4-"), "{baks:?}");
+    let bak = Connection::open(&baks[0]).unwrap();
+    assert_eq!(count(&bak, "SELECT count(*) FROM memory_source"), generated);
+    eprintln!("0012 P7 (d): backup {} MB", std::fs::metadata(&baks[0]).unwrap().len() / 1_000_000);
+}
