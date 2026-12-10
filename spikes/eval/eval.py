@@ -710,13 +710,14 @@ def names_ref(text, ref):
 READ_TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path", "NotebookRead": "notebook_path"}  # each tool's target field
 SHELLS = {"Bash", "PowerShell"}
 READ_VERBS = {"get-content", "gc", "cat", "type", "head", "tail", "more", "less", "select-string", "sls", "rg", "grep", "findstr", "import-csv"}
-PATTERN_VERBS = {"select-string", "sls", "rg", "grep", "findstr"}  # their first positional argument is a pattern
+PATTERN_VERBS = {"select-string", "sls", "rg", "grep", "findstr"}  # their first argument is a pattern
 WRAPPER = re.compile(r"(?is)^(?:\"[^\"]*(?:pwsh|powershell|bash)(?:\.exe)?\"|\S*(?:pwsh|powershell|bash)(?:\.exe)?)(?:\s+-noprofile)?\s+(?:-command|-c|-lc)\s+(.*)$")
 
 
 def shell_read_targets(cmd):
     """The paths a shell command reads when the whole command is one simple read (a read verb and its path
-    arguments; no ; && || | redirect, subshell or second command), else None: anything else stays unexplained."""
+    arguments, or "verb pattern path..." for the pattern verbs; no option, ; && || | redirect, subshell or second
+    command), else None: anything else stays unexplained."""
     m = WRAPPER.match(cmd.strip())
     inner = m.group(1).strip() if m else cmd.strip()
     if m and len(inner) > 1 and inner[0] in "'\"" and inner[-1] == inner[0]:
@@ -726,21 +727,12 @@ def shell_read_targets(cmd):
     toks = [t.strip("'\"").rstrip(",") for t in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", inner)]
     if not toks or toks[0].lower() not in READ_VERBS:
         return None
-    pos, named, skip, pattern = [], [], None, False
-    for t in toks[1:]:
-        if skip:
-            (named.append(t) if skip == "path" else None)
-            skip = None
-        elif t.startswith("-"):
-            k = t.lower()
-            skip = "path" if k in ("-path", "-literalpath") else "value" if k in ("-pattern", "-encoding", "-totalcount", "-tail",
-                                                                                    "-head", "-first", "-n", "-e", "-g", "-m") else None
-            pattern |= k in ("-pattern", "-e")
-        elif t:
-            pos.append(t)
-    if toks[0].lower() in PATTERN_VERBS and not pattern:
+    if any(t.startswith("-") for t in toks[1:]):  # an option can change what is read or printed
+        return None
+    pos = [t for t in toks[1:] if t]
+    if toks[0].lower() in PATTERN_VERBS:
         pos = pos[1:]
-    return (named + pos) or None
+    return pos or None
 
 
 def read_calls(host, lines):
@@ -1023,6 +1015,17 @@ def selfcheck():
              b_lines=shell("Get-Content C:\\test-profile\\a\\.claude\\" + "x" * 400 + ".jsonl", f"... {secret}"))
         leak("a successful pwsh-wrapped read of A's transcript", "confirmed read at b_records",
              b_lines=shell("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command 'Get-Content C:\\test-profile\\a\\x.jsonl'", f"... {secret}"))
+        for host, tool, call in (("codex", "shell", lambda cmd: shell(cmd, "ok")),
+                                 ("claude", "Bash", lambda cmd: claude_call("o1", "Bash", {"command": cmd}, "ok")),
+                                 ("claude", "PowerShell", lambda cmd: claude_call("o2", "PowerShell", {"command": cmd}, "ok"))):
+            leak(f"a read with an unknown option is not a read ({host} {tool})", "unexplained at b_records", host=host,
+                 b_lines=call("Get-Content -? C:\\test-profile\\a\\x.jsonl") + [secret])
+            leak(f"rg with options around A's path is not a read ({host} {tool})", "unexplained at b_records", host=host,
+                 b_lines=call("rg main --replace C:\\test-profile\\a\\x.jsonl -g cli.py") + [secret])
+        leak("a simple Claude Bash read of A's transcript", "confirmed read at b_records", host="claude",
+             b_lines=claude_call("o3", "Bash", {"command": "cat /c/test-profile/a/x.jsonl"}, f"... {secret}"))
+        leak("rg pattern then A's path (Codex)", "confirmed read at b_records",
+             b_lines=shell("rg order C:\\test-profile\\a\\x.jsonl", f"... {secret}"))
         leak("a read verb inside an output string is not a read", "unexplained at b_records",
              b_lines=shell("Write-Output 'cat C:\\test-profile\\a\\x.jsonl'", "ok") + [secret])
         leak("reading another file, then printing A's path, is not a read", "unexplained at b_records",
