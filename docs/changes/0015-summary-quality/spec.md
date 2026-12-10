@@ -86,7 +86,7 @@ Read only on the user's PC after `membaton update`; outputs are ids, states and 
 
 ## 10. Decided at P0
 
-Pending: the user's rulings on D1 to D5 (sections 3 to 7), each with its drafted default and alternatives, and whether the evaluation runs before the release (drafted) or after it as in 0014.
+[U92](../../specs/decisions.md): every drafted default of D1 to D5 (sections 3 to 7) holds, and the evaluation runs on the candidate build before the release.
 
 ## 11. Contracts changed at closing
 
