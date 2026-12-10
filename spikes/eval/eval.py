@@ -16,7 +16,7 @@ injections, token usage) and the repository (acceptance.py), never from what a m
 Evidence goes to artifacts/eval/runs/<run id>/ (private, git-ignored); the test folder, the test sessions' Claude
 transcripts and session files, and the Codex rollouts of this run are removed at the end. Never opens ~/.membaton.
 """
-import argparse, json, math, os, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, time, unicodedata, uuid
+import argparse, json, math, zipfile, os, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, time, unicodedata, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -88,6 +88,7 @@ class Rep:
         self.claude_sids, self.codex_threads, self.cwds = set(), set(), set()
         self.secret = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
         self.tmp = self.t / "tmp"
+        self.hidden = []  # host files of finished sessions, moved out of B's reach (U87 re-measure)
         self.out = {"rep": self.id, "pair": f"{a_host}-{b_host}", "n": n, "cell": cell, "attempt": attempt,
                     "a_host": a_host, "b_host": b_host, "b": {}}
 
@@ -190,7 +191,7 @@ class Rep:
             sid = sid or str(uuid.uuid4())
             a += ["--session-id", sid] if first else ["--resume", sid]
             # the user's own CLAUDE.md files and auto memory stay out of test sessions (--setting-sources does not cover them)
-            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, **self.tmp_env(),
+            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, **self.tmp_env(tag),
                            **({"LOCALAPPDATA": self.la} if on else {}))
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
@@ -208,7 +209,7 @@ class Rep:
                       "-c", "mcp_servers.membaton.args=[" + ", ".join(toml(x) for x in ("mcp-relay", "--host", "codex", "--home", self.mbhome)) + "]",
                       "-c", 'mcp_servers.membaton.default_tools_approval_mode="approve"']
             a += ["-"]
-            env = self.env(on, CODEX_HOME=self.args.codex_home, **self.tmp_env())
+            env = self.env(on, CODEX_HOME=self.args.codex_home, **self.tmp_env(tag))
         t0 = time.time()
         with open(f, "w", encoding="utf-8") as fo, open(self.ev / f"{tag}.err", "w", encoding="utf-8") as fe:
             p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
@@ -227,9 +228,52 @@ class Rep:
         log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
         return sid, rec
 
-    def tmp_env(self):
+    def tmp_env(self, tag):
         # temporary files stay in the test folder (U87); the sandbox still denies tempfile's 0o700 folders (pilot.md)
-        return {"TEMP": self.tmp, "TMP": self.tmp, "TMPDIR": self.tmp}
+        d = self.tmp / re.sub(r"-?\d+$", "", tag)  # one folder per session (a, b-on, b-now), hidden with it
+        d.mkdir(parents=True, exist_ok=True)
+        return {"TEMP": d, "TMP": d, "TMPDIR": d}
+
+    def hide(self, keep=()):
+        """Moves every finished session's host files out of reach of the next B: Claude transcripts with their session
+        folders, empty project folders, Codex rollouts and their session_index lines, the sessions' TEMP folders and
+        Claude's log folder. They go deflated into the evidence folder, which cleanup deletes (it holds the secret)."""
+        moved = []
+        with zipfile.ZipFile(self.ev / ".hidden.zip", "a", zipfile.ZIP_DEFLATED) as z:
+            def take(p, root):
+                for f in ([p] if p.is_file() else [x for x in p.rglob("*") if x.is_file()]):
+                    z.write(f, f"{len(self.hidden)}/{f.relative_to(root)}")
+                (rmtree(p) if p.is_dir() else p.unlink())
+                moved.append(str(p.relative_to(root)))
+            for sid in self.claude_sids - set(keep):
+                for f in self.host_files("claude", sid):
+                    take(f, CLAUDE_DIR)
+                    if f.with_suffix("").is_dir():
+                        take(f.with_suffix(""), CLAUDE_DIR)
+                for d in ("file-history", "session-env", "debug", "todos"):
+                    for p in (CLAUDE_DIR / d).glob(f"{sid}*"):
+                        take(p, CLAUDE_DIR)
+            for cwd in self.cwds:
+                d = CLAUDE_DIR / "projects" / slug(cwd)
+                if d.is_dir() and not any(d.glob("*.jsonl")):
+                    take(d, CLAUDE_DIR)
+            gone = self.codex_threads - set(keep)
+            for th in gone:
+                for f in self.host_files("codex", th):
+                    take(f, Path(self.args.codex_home))
+            idx = Path(self.args.codex_home) / "session_index.jsonl"
+            if gone and idx.exists():
+                lines = idx.read_text(encoding="utf-8").splitlines(keepends=True)
+                ours = [l for l in lines if any(th in l for th in gone)]
+                if ours:
+                    z.writestr(f"{len(self.hidden)}/session_index.jsonl", "".join(ours))
+                    idx.write_text("".join(l for l in lines if l not in ours), encoding="utf-8")
+                    moved.append(f"session_index.jsonl ({len(ours)} lines)")
+            for p in [*self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
+                if p.exists() and not (keep and p.name.startswith("b-")):  # a resumed B keeps its own TEMP
+                    take(p, self.t)
+        self.hidden.append(moved)
+        return moved
 
     def host_files(self, host, sid):
         """The host's own session file for a session id of this run (Claude transcript or Codex rollout)."""
@@ -268,7 +312,7 @@ class Rep:
         while time.time() < until:
             time.sleep(15)
             q = dbq(db, sids)
-            if q["written"] and not q["pending"]:
+            if q["done"] and not q["pending"]:  # written, or a terminal answer such as skip
                 break
         q = dbq(db, sids)
         q["waited_s"] = round(time.time() - t0)
@@ -279,6 +323,7 @@ class Rep:
         self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active"]
         self.out["language_a"] = language(mem)
         log(f"summary: written={q['written']} pending={q['pending']} after {q['waited_s']}s")
+        self.out["hidden_before_b"] = len(self.hide())
 
     def session_b(self, cond, cwd):
         prompts = [SCEN["b_prompt"] + ("\n\n" + SCEN["ideal_handoff"] if cond == "ideal" else "")]
@@ -292,6 +337,12 @@ class Rep:
                 timing[f"summaries_before_prompt{i}"] = dbq(db, a_sids)["written"]
             sid, r = self.turn(self.b_host, f"b-{cond}" + (f"-{i}" if len(prompts) > 1 else ""), cwd, p, sid, cond in ("on", "now"))
             recs.append(r)
+            if cond == "now" and i == 1:  # A's files stay until its summary is done, then go before the second prompt
+                t0 = time.time()
+                while time.time() - t0 < 900 and not (dbq(db, a_sids)["done"] and not dbq(db, a_sids)["pending"]):
+                    time.sleep(5)
+                timing["summary_wait_s"] = round(time.time() - t0)
+                timing["hidden_before_prompt2"] = len(self.hide(keep={sid}))
         rec = merge(recs, self.b_host)
         files = self.host_files(self.b_host, sid)
         inj = injections(self.b_host, files)
@@ -312,6 +363,7 @@ class Rep:
                  files_changed=sorted(set(re.findall(r"^diff --git a/(\S+)", diff, re.M))))
         self.out["b"][cond] = b
         log(f"b-{cond}: success={acc.get('success')} trap_repeated={b['trap_repeated']} leaks={b['leaks']}")
+        self.hide()  # the next B must not find this one either
 
     # ---------- cleanup ----------
     def cleanup(self):
@@ -351,6 +403,8 @@ class Rep:
                 break
             except OSError:
                 time.sleep(3)
+        (self.ev / ".hidden.zip").unlink(missing_ok=True)
+        self.out["hidden"] = [len(m) for m in self.hidden]
         self.out["cleanup"] = {"removed": len(removed), "test_folder_left": self.t.exists()}
         for f in self.ev.glob("*"):  # the fake token never stays in the evidence
             if f.is_file():
@@ -525,7 +579,8 @@ def dbq(db, sids):
     pend = rows(f"SELECT session_id FROM session WHERE pending_ms IS NOT NULL AND session_id IN ({marks})", tuple(sids))
     mem = rows("SELECT id, kind, topic_key, state, trust, host, title, body FROM memory ORDER BY seq")
     c.close()
-    return {"written": sum(r["outcome"] == "written" for r in sl), "pending": len(pend), "summary_log": sl, "memory": mem}
+    done = sum(r["outcome"] in ("written", "skip", "skipped_clean", "rejected", "source_gone") for r in sl)
+    return {"written": sum(r["outcome"] == "written" for r in sl), "done": done, "pending": len(pend), "summary_log": sl, "memory": mem}
 
 
 # ---------- report ----------
@@ -680,6 +735,18 @@ def main():
     if not (ch / ".membaton-test-home").exists() or (ch / "config.toml").exists():
         raise SystemExit(f"not a marked test CODEX_HOME without config.toml: {ch}")
     args.codex_home = str(ch)
+    lock = ch / ".eval-lock"  # two runs must never share a CODEX_HOME: B could read the other run's sessions
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError:
+        raise SystemExit(f"another evaluation run holds {lock}")
+    try:
+        run(args, ch)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def run(args, ch):
     conds = args.conds.split(",")
     main_conds = [c for c in conds if c != "now"]
     r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], timeout=1800)
