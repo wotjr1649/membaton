@@ -1,106 +1,32 @@
 # 0013 Dependencies and MCP: Spec
 
-- Status: revised after spec audit 1 (HOLD), for its re-check (U66). Section 8 lists the defaults taken without a user decision; the decisions it builds on are U82 to U84.
-- Relies on: [network-auth.md](../../specs/network-auth.md) (MCP, MCP relay), [scope-session.md](../../specs/scope-session.md) (binding), [storage.md](../../specs/storage.md) (`meta`), [distribution.md](../../specs/distribution.md) (Release, Doctor), [decisions.md](../../specs/decisions.md) (U15, U24, U66, U82 to U84).
+- Status: sections 1 to 9 passed their audit and shipped as 0.7.0; section 10 (U85, 0.7.1) is new, for its spec audit. The decisions it builds on are U82 to U85.
+- Relies on: [network-auth.md](../../specs/network-auth.md) (MCP, MCP relay), [scope-session.md](../../specs/scope-session.md) (binding), [storage.md](../../specs/storage.md) (`meta`), [distribution.md](../../specs/distribution.md) (Release, Doctor), [decisions.md](../../specs/decisions.md) (U15, U24, U66, U82 to U85).
 - Crate, tool and host version numbers stay in the private evidence (`artifacts/0013-deps/`: `analysis.md`, `dep-trial.md`, the spike records), as AGENTS.md requires; this spec names releases by their role ("the newest release").
 
 ## 1. What 0013 builds
 
 Scope: [intent.md](intent.md); procedure: [plan.md](plan.md).
 
-Four direct dependencies move, two GitHub files are added, the MCP server supports two protocol versions instead of five, and the daemon records which one each host used. No schema change (two `meta` keys), no new setting, no new CLI command, no new product dependency. Hook and relay messages are unchanged, so `api` stays and a relay of 0.6.0 keeps working with the new daemon. Version 0.7.0, released only when the user says so.
+Four direct dependencies move, two GitHub files are added, the MCP server supports two protocol versions instead of five, and the daemon records which one each host used. No schema change (two `meta` keys), no new setting, no new CLI command, no new product dependency. Hook and relay messages are unchanged, so `api` stays and a relay of 0.6.0 keeps working with the new daemon. Version 0.7.0 (released); section 10 is 0.7.1.
 
 ## 2. Dependencies
 
-- **Rule.** Every direct dependency in `Cargo.toml` is at its newest non-pre-release version on crates.io, kept as an exact `=` pin. P1 checks each again (`cargo search`, `cargo info`) and records the versions and the date in private evidence; a release newer than the one recorded on 2026-12-10 is taken, and this spec changes first only if it brings an API change.
-- **What moves.** `serde` (its pinned release is yanked, so `cargo update` fails until the pin moves), `serde_json`, `rmcp` and `windows-sys`. `axum`, `clap`, `dunce`, `hmac`, `schemars`, `rusqlite`, `sha2`, `tokio` and `unicode-normalization` are already at their newest. There are no dev- or build-dependencies.
-- **Lock refresh.** After the pins move, one plain `cargo update` takes every transitive package to its newest compatible release; `Cargo.toml` and `Cargo.lock` change in one commit. The trial (below) moved 25 packages; `matchit` stays behind because `axum` bounds it. From now on: a dependency change made by hand ends with a full `cargo update`; a Dependabot pull request keeps its own lock change; release builds stay `--locked`.
-- **windows-sys.** Its newest release is the windows-rs release in which all windows-rs crates share one version. Its notes: bindings regenerated on the same metadata baseline, Rust 2024, a newer minimum Rust (below the local toolchain); `windows-link` still links `raw-dylib`. For this codebase:
-  - all 17 features listed in `Cargo.toml` exist under the same names;
-  - every function, constant and structure `src/` and `tests/` import has the same signature and value; the generated text differs only in literal suffixes and spacing (`8u32` becomes `8`);
-  - so no call site changes. A trial on a temporary copy of HEAD with the four pins moved and the lock refreshed passed `cargo check --all-targets` and `cargo clippy --all-targets` without an error or a warning (`dep-trial.md`).
-  - `mio`, `socket2` and `tokio` keep the previous `windows-sys` line, so the lock holds both lines until they move (accepted; Dependabot shows when).
-- **rmcp.** Its newest release holds fixes only. Those that reach MemBaton: a `tools/call` whose `arguments` is `null` is refused with -32602; `logging/setLevel` outside the legacy lifecycle and unissued list cursors are refused (MemBaton uses neither). The protocol-version API of section 4 (`ServerHandler::supported_protocol_versions`, `initialize` negotiation, `KNOWN_VERSIONS`, `ErrorData::unsupported_protocol_version`) is unchanged between the two releases.
-- **Proof.** `windows-sys` reaches the start paths (`src/ensure.rs`, `src/setup.rs`, `src/upgrade.rs`, `src/proc.rs`) and section 4 changes `src/daemon.rs` and `src/mcp.rs`, so all of these must pass: full `cargo test` and `cargo clippy --all-targets` without warnings; the `#[ignore]`d load tests; `python -I scripts/run_breakaway_tests.py` and host-check set c8 from a plain terminal outside `jobrun` (U24); at release, the workflow's `--locked` build and tests.
+- **Rule.** Every direct dependency in `Cargo.toml` is at its newest non-pre-release version on crates.io, kept as an exact `=` pin; versions and dates in private evidence. 0013 moved `serde` (its pin was yanked), `serde_json`, `rmcp` and `windows-sys`; the other nine were newest; there are no dev- or build-dependencies.
+- **Lock refresh.** One plain `cargo update` after the pins move, `Cargo.toml` and `Cargo.lock` in one commit (`matchit` stays behind, bounded by `axum`). Afterwards a hand change to dependencies ends with a full `cargo update`, a Dependabot pull request keeps its own lock change, and releases build `--locked`.
+- **windows-sys.** The new release (all windows-rs crates share one version) regenerates the bindings on the same metadata baseline; every feature, function, constant and structure MemBaton imports keeps its name, signature and value, so no call site changes (`dep-trial.md`). `mio`, `socket2` and `tokio` keep the previous line, so the lock holds both (accepted).
+- **rmcp.** Fixes only; a `tools/call` whose `arguments` is `null` is now refused with -32602. The protocol-version API of section 4 is unchanged.
+- **Proof.** Full `cargo test` and `cargo clippy --all-targets` without warnings; the `#[ignore]`d load tests; `python -I scripts/run_breakaway_tests.py` and host-check set c8 outside `jobrun` (U24), since `windows-sys` reaches the start paths; at release, the workflow's `--locked` build and tests.
 
 ## 3. Detection on GitHub
 
-### 3.1 `.github/dependabot.yml`
-
-```yaml
-version: 2
-updates:
-  - package-ecosystem: cargo
-    directory: "/"
-    schedule:
-      interval: weekly
-      day: monday
-    versioning-strategy: increase
-    open-pull-requests-limit: 2
-    groups:
-      cargo:
-        patterns: ["*"]
-  - package-ecosystem: github-actions
-    directory: "/"
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 2
-    groups:
-      actions:
-        patterns: ["*"]
-```
-
-- **Exact pins.** With `increase`, Dependabot's Cargo updater rewrites an exact requirement `=a` to `=b`, keeping the operator (dependabot-core's Cargo requirements updater), so pins stay exact and the lock moves with them.
-- **Grouping.** One pull request per ecosystem per week, every update type (0.x and major bumps included); `github-actions` updates the SHA pins and their version comments in both workflows at once.
-- **Limits.** At most 2 open version-update pull requests per ecosystem (one grouped, one room for a split when a group cannot be built). Security-update pull requests come from the repository setting the user turned on (U84) and have GitHub's own fixed limit; this file does not change them.
-- **A pull request is a report, not a gate.** No workflow runs on pull requests; the user merges one only after section 2's proof passed locally on its branch (Cargo) or after reading the action's release notes and a manual run of `audit.yml` on the branch (Actions).
-
-### 3.2 `.github/workflows/audit.yml`
-
-```yaml
-# Weekly RustSec and yanked-crate check of Cargo.lock (0013 spec section 3.2). Read-only: no build, cache, artifact or push.
-name: audit
-
-on:
-  schedule:
-    - cron: '23 1 * * 1'
-  workflow_dispatch:
-
-permissions: {}
-
-concurrency:
-  group: audit
-  cancel-in-progress: false
-
-jobs:
-  audit:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@<release.yml's SHA> # <its version comment>
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - name: cargo-audit
-        run: cargo install cargo-audit --version =<newest> --locked
-      - name: Audit
-        run: cargo audit --deny warnings
-```
-
-- **The release.yml rules it matches** ([distribution.md](../../specs/distribution.md), Release): GitHub-hosted Windows runner, `pwsh`, SHA-pinned actions with a version comment (the same checkout pin as `release.yml`, so one Dependabot pull request moves both), `permissions: {}` at the top and the least per job (`contents: read`), `persist-credentials: false`, the same toolchain step, no cache, no push, no secret. It differs only in its triggers (weekly, Monday 01:23 UTC, plus manual) and in building nothing.
-- **Tool.** cargo-audit, RustSec's own checker: it reads only `Cargo.lock`, needs no configuration and checks every package of every target. It is installed from crates.io pinned with `=` and `--locked`; Dependabot cannot see that pin, so it moves by hand in a later change. (cargo-deny would need a `deny.toml` for checks not asked for.)
-- **Fails on** a vulnerability, and with `--deny warnings` also on an unmaintained, unsound or yanked package. A finding is fixed by a normal change; ignoring one needs `.cargo/audit.toml` (`[advisories] ignore = ["RUSTSEC-…"]`, each with a one-line reason) and the user's decision. A failed run stays visible under the repository's Actions tab (workflow `audit`); an e-mail or web notice of a failed scheduled run depends on the account's Actions notification settings and goes to the account that last changed the schedule, so it is not guaranteed. No secret, permission or service is added for notices. In the trial the same command passed on the refreshed lock and failed on today's (the yanked `serde`), so the first scheduled run is green only after section 2 lands.
+- **`.github/dependabot.yml`**: `cargo` and `github-actions`, weekly on Monday, one group per ecosystem with every update type, at most 2 open version-update pull requests each, Cargo with `versioning-strategy: increase` (Dependabot's Cargo updater rewrites `=a` to `=b`, so pins stay exact). Security updates are the repository setting the user turned on (U84). No workflow runs on pull requests: the user merges after section 2's proof passed locally on the branch (Cargo), or after the action's notes and a manual `audit.yml` run on the branch (Actions).
+- **`.github/workflows/audit.yml`**: weekly (Monday 01:23 UTC) and manual; `cargo install cargo-audit --version =<newest> --locked`, then `cargo audit --deny warnings`, which fails on a vulnerability and on an unmaintained, unsound or yanked package. It follows release.yml's rules ([distribution.md](../../specs/distribution.md), Release): GitHub-hosted Windows runner, `pwsh`, the same SHA-pinned checkout with its version comment and `persist-credentials: false`, `permissions: {}` at the top and `contents: read` on the job, the same toolchain step, no cache, artifact, push or secret. The cargo-audit pin moves by hand. Ignoring a finding needs `.cargo/audit.toml` (`[advisories] ignore`, each with a reason) and the user's decision.
+- **Seeing a failure.** A failed run stays under the repository's Actions tab (workflow `audit`); a notice depends on the account's Actions notification settings and goes to the account that last changed the schedule, so it is not guaranteed. Nothing is added for notices.
 
 ## 4. MCP protocol versions (U83)
 
-- One list in `src/mcp.rs`: `SUPPORTED = [2025-06-18, 2026-07-28]` (oldest first, as rmcp orders). `impl ServerHandler for Mcp` overrides `supported_protocol_versions` to return it, and `discover_result` (the relay's local answer) is built from it instead of `ProtocolVersion::KNOWN_VERSIONS`. `StreamableHttpServerConfig` is unchanged (`with_legacy_session_mode(false)`, `with_json_response(true)`, `stateless_protocol_metadata_required` false, which Codex's 2025-06-18 calls without `_meta` need).
+- One list in `src/mcp.rs`: 2025-06-18 and 2026-07-28 (oldest first, as rmcp orders; derived from rmcp since 0.7.1, section 10.1). `impl ServerHandler for Mcp` overrides `supported_protocol_versions` to return it, and `discover_result` (the relay's local answer) is built from it instead of `ProtocolVersion::KNOWN_VERSIONS`. `StreamableHttpServerConfig` is unchanged (`with_legacy_session_mode(false)`, `with_json_response(true)`, `stateless_protocol_metadata_required` false, which Codex's 2025-06-18 calls without `_meta` need).
 
 | What arrives at the relay or the daemon | Answer |
 | --- | --- |
@@ -111,14 +37,14 @@ jobs:
 | `/mcp` with an `MCP-Protocol-Version` header naming any version but the two | A backstop for clients other than the relay: the daemon's guard answers HTTP 400 with the -32022 error above (`id` null) before rmcp, which alone would accept a 2024-11-05, 2025-03-26 or 2025-11-25 header on a request without `_meta` (it checks headers against every version it knows). A request without the header keeps rmcp's rule (the relay sends none before a version is known, and never on `initialize`) |
 
 - **The relay's two paths.** Until a `/health` proof shows a daemon of another `version` (today's `forward_lists`), the relay is on its **local path**: it answers `server/discover` and `tools/list` itself, and a request whose `_meta` version is outside `SUPPORTED` gets the -32022 above from the relay, with no POST (for `server/discover` and `tools/list` at once; for any other request once its connection is proven to a daemon of the same version), and the relay keeps no such version. Once a proof shows a daemon of another version, it is on its **forwarding path** and applies no list of its own: `server/discover`, `tools/list`, `initialize` and every other message go to that daemon, which decides. The relay then keeps, as today, the version of a forwarded `initialize` result, and for a forwarded `server/discover` the request's `_meta` version only when the daemon answered with a result; later requests carry their own `_meta` version or that kept one, except `initialize`, which always omits `MCP-Protocol-Version` and negotiates from `params.protocolVersion` (on both paths; a kept header would contradict its body). So either release's relay works with the other's daemon.
-- **Errors on the forwarding path.** A daemon's -32022 (rmcp's or the guard's) arrives as HTTP 400, which the relay shows, as for any HTTP error, as -32005 with the body's first 200 characters ([network-auth.md](../../specs/network-auth.md)). That is expected and unchanged in 0013; only the local path gives a bare -32022.
+- **Errors on the forwarding path.** A daemon's -32022 (rmcp's or the guard's) arrives as HTTP 400; 0.7.0 showed it as -32005, and section 10.4 passes it through.
 - Claude's 2025-11-25 claims go: tests and contracts no longer name it as a MemBaton version.
 - Removing 2025-06-18 later (U83) is another change: `SUPPORTED` becomes `[2026-07-28]`, and rmcp then refuses `initialize` with -32022 naming 2026-07-28, the 2026-07-28 SHOULD for a server without `initialize`.
 
 ## 5. The era each host negotiated
 
-- **Signal: the `MCP-Protocol-Version` header of a bound `tools/call`.** The relay sets it on every forwarded request but `initialize` (spec 4), from the request's `_meta` or from the version a forwarded `initialize` negotiated ([network-auth.md](../../specs/network-auth.md)). The `initialize` result cannot serve: Claude never sends `initialize` to MemBaton, the relay answers `server/discover` and `tools/list` itself, and a stateless `initialize` carries nothing that binds it to a session or host. A tool call is where host and version meet.
-- **Store: `meta`**, keys `mcp_era_claude` and `mcp_era_codex`, value `<version> <ms>`; storage.md becomes their one owner at closing (names, format, the time's meaning). The time is that of the last successful write of the host's era; it may be older than the host's last observed call, since same-era calls within 24 hours write nothing and a failed write is retried only by the next call. `Mcp::run` hands the header and the bound session's host ([scope-session.md](../../specs/scope-session.md)) to one `Core` function, which writes when the version differs from the one the daemon last wrote for that host or 24 hours have passed since. The last write per host is kept in `Core`, daemon-wide (stateless HTTP builds a new `Mcp` for every request), empty at start, so the first call after a start writes; it changes only after a successful write, so a failed write is retried by the next call. It takes the wall clock `w`, so tests inject it. The upsert is its own statement on the daemon's one connection, after the tool's work released it; a failure is ignored and never changes the answer, as a failed metrics insert. An unbound call or one without the header writes nothing. The value is a sample, not the host's current settings. Not daemon memory alone, since doctor runs without the daemon.
+- **Signal: the `MCP-Protocol-Version` header of a bound `tools/call`.** The relay sets it on every forwarded request but `initialize` (section 4). The `initialize` result cannot serve: Claude never sends it, and a stateless `initialize` binds to no session or host.
+- **Store: `meta`**, keys `mcp_era_claude` and `mcp_era_codex`, value `<version> <ms>`; storage.md becomes their one owner at closing (names, format, the time's meaning). The time is that of the last successful write of the host's era; it may be older than the host's last observed call, since same-era calls within 24 hours write nothing and a failed write is retried only by the next call. `Mcp::run` hands the header and the bound session's host to one `Core` function, which writes when the version differs from the one the daemon last wrote for that host or 24 hours have passed. That last write is kept in `Core`, daemon-wide (stateless HTTP builds an `Mcp` per request), empty at start, and moves only after a successful write. It takes the wall clock `w`, so tests inject it. The upsert is its own statement on the daemon's one connection, after the tool's work released it; a failure is ignored and never changes the answer, as a failed metrics insert. An unbound call or one without the header writes nothing. It is a sample, not the host's settings.
 - **Doctor** adds one line per host, item `mcp`, from its read-only database connection, after the database item; it speaks of the last observed tool call and gives causes only as possibilities; `<date>` is the stored time as a UTC date. It runs no host executable and reads no host file:
 
 | Stored value | Line |
@@ -130,10 +56,9 @@ jobs:
 
 ## 6. Spikes kept for reruns
 
-- `spikes/host-check/era-check.ps1` (Claude Code; a terminal where Claude is logged in, run by the user or in a herdr pane) and `spikes/host-check/flag-check.ps1` (Codex; default runs, `-Extra`, `-Matrix`; a marked test `CODEX_HOME` outside the repository; not under `jobrun`), with their helpers `relaylog.py`, `mcp2025.py`, `mcpstub.py`, `server.py` and `flag_query.py`.
-- In 0013 they gain: `flag_query.py` prints the two `mcp_era_*` values; both scripts print the test home's `membaton doctor` `mcp` lines; `flag-check.ps1 -Matrix` gains one run with sharing off that then runs `codex features enable mcp_connection_sharing` in the test home (its `config.toml` removed afterwards, as the flag runs do) and calls again in a new session.
-- Expected now: era1 sees `supportedVersions` of the two versions and no `initialize`, and records Claude at 2026-07-28; Codex runs with sharing on record 2026-07-28, with sharing off 2025-06-18; the enable run returns to 2026-07-28.
-- Rerun: in this change (plan P6); after a Claude Code or Codex update shown by `--version`, before the next MemBaton release; when doctor on the user's PC shows a 2025-06-18 line; and before any change removes 2025-06-18, which needs the sharing-off runs to show `server/discover` (U83).
+- `spikes/host-check/era-check.ps1` (Claude Code, a logged-in terminal: the user or a herdr pane) and `flag-check.ps1` (Codex; default, `-Extra`, `-Matrix`; a marked test `CODEX_HOME` outside the repository; not under `jobrun`), with `relaylog.py`, `mcp2025.py`, `mcpstub.py`, `server.py` and `flag_query.py`. 0013 adds: `flag_query.py` prints the `mcp_era_*` values, both print the test home's doctor `mcp` lines, and `-Matrix` gains a sharing-off run that enables `mcp_connection_sharing` in the test home (its `config.toml` removed afterwards) and calls again.
+- Expected: Claude discovers the two versions, never `initialize`, recorded at 2026-07-28; Codex with sharing on 2026-07-28, off 2025-06-18, after the enable run 2026-07-28.
+- Rerun in this change; after a Claude Code or Codex update shown by `--version`, before the next release; when doctor shows a 2025-06-18 line; and before a change removes 2025-06-18, which needs the sharing-off runs to show `server/discover` (U83).
 
 ## 7. Measurement after release
 
@@ -141,7 +66,7 @@ Read only on the user's PC, reported once both hosts have a recorded era or 2 we
 
 ## 8. Defaults (confirmed in U84)
 
-Decided and not listed: no Codex feature offer, 2026-07-28 as the default, `initialize` only at 2025-06-18, the Claude 2025-11-25 claims removed, the era recorded and shown with the reason and the official command, the spikes rerun after host updates (U83); every dependency at its newest with exact pins, Dependabot for Cargo and GitHub Actions weekly, a weekly read-only advisory and yanked check (U82).
+Decided and not listed: U82, U83 and U85.
 
 | Item | Default |
 | --- | --- |
@@ -151,10 +76,40 @@ Decided and not listed: no Codex feature offer, 2026-07-28 as the default, `init
 | Other `initialize` versions (4) | Answered with 2025-06-18, not refused |
 | Header guard (4) | HTTP 400 with -32022 for any other `MCP-Protocol-Version` |
 | Era record (5) | The header of a bound `tools/call`; two `meta` keys; rewritten on change or after 24 hours, the last write kept daemon-wide in `Core` |
-| Relay paths (4) | The relay's list only on its local path; on the forwarding path the other-version daemon decides, and its errors show as -32005 |
+| Relay paths (4, 10.4) | The relay's list only on its local path; on the forwarding path the other-version daemon decides, and its JSON-RPC errors pass through |
 | Doctor (5) | `[warn]` for a 2025-06-18 era, `[ok]` otherwise; the Codex command named, never run (both confirmed by U84) |
-| Version (1) | 0.7.0 |
+| Version (1) | 0.7.0; 0.7.1 for section 10 |
 
 ## 9. Contracts changed at closing
 
-storage.md (the one owner of `mcp_era_claude` and `mcp_era_codex`: names, value format, the time's meaning; no schema change), network-auth.md (MCP: the two supported versions, the `initialize` answer, the header guard, the era record, linking storage.md for the keys; MCP relay: the local and forwarding paths of section 4, Codex reaching 2026-07-28 through `mcp_connection_sharing` and falling back to 2025-06-18 `initialize` when it is off or a legacy connection is reused, the rerun rule of section 6), distribution.md (Release: the dependency rule, `dependabot.yml` and `audit.yml`, where a failed audit shows; Doctor: the `mcp` lines, linking storage.md), decisions.md (the defaults of section 8 the user confirms).
+storage.md (the one owner of `mcp_era_claude` and `mcp_era_codex`: names, value format, the time's meaning; no schema change), network-auth.md (MCP: the two supported versions, the `initialize` answer, the header guard, the era record, linking storage.md for the keys; MCP relay: the local and forwarding paths of section 4, Codex reaching 2026-07-28 through `mcp_connection_sharing` and falling back to 2025-06-18 `initialize` when it is off or a legacy connection is reused, the rerun rule of section 6), distribution.md (Release: the dependency rule, `dependabot.yml` and `audit.yml`, where a failed audit shows; Doctor: the `mcp` lines, linking storage.md), decisions.md (the defaults of section 8 the user confirms). From section 10: network-auth.md (the derived list and its gate, the passthrough of 10.4, the `mcp-refused` record) and distribution.md (Doctor: the refused-version lines; Release: a Dependabot rmcp update merged only after the gate).
+
+## 10. Follow-up before closing (U85, 0.7.1)
+
+From the pre-0014 audit (private `artifacts/0014-pre/`: `audit-codex.md` items 5 and 17, `synthesis.md` G3). No schema change, no new `meta` key or setting; hook and relay messages are unchanged, so `api` stays.
+
+### 10.1 One derived list
+
+- `mcp::supported()`, oldest first: every version of rmcp's `ProtocolVersion::KNOWN_VERSIONS` whose `has_initialize()` is false, plus `ProtocolVersion::V_2025_06_18` (U83's one legacy exception), computed once (`LazyLock`) from the rmcp the executable was built with; nothing is learned at run time. With the current rmcp it is 2025-06-18 and 2026-07-28, so 0.7.1 serves what 0.7.0 does. `mcp::is_supported` checks against it.
+- Its only users go through it: `supported_protocol_versions` (so rmcp's discover, `initialize` negotiation and per-request -32022), `discover_result`, the -32022 `data.supported`, the daemon guard, the relay's local path and doctor's check of a stored value.
+- No date is written in MemBaton's code: the relay adds `Mcp-Method` and `Mcp-Name` from `ProtocolVersion::STANDARD_HEADERS` on (replacing `MODERN`); result shaping in `mcp.rs` and doctor's `[ok]`/`[warn]` choose by `has_initialize()` (without it: modern, `[ok]`; with it: legacy, `[warn]` worded as section 5, naming the version).
+- A version rmcp adds reaches hosts only in a release built with that rmcp after 10.2 passed; one rmcp drops leaves the list.
+
+### 10.2 Conformance gate
+
+- Tests iterate over `mcp::supported()`, never a written list, so an rmcp update that adds a version passes them for it before its Dependabot pull request is merged: the relay's local `server/discover` and `tools/list` equal the daemon's at the version; their results carry cache hints exactly when it has no `initialize`; a `tools/call` through the relay to the real daemon is bound, with `MCP-Protocol-Version` the version and `Mcp-Method` exactly from `STANDARD_HEADERS` on; `initialize` with a listed legacy version answers it, with a modern one 2025-06-18; the guard passes it.
+- Tripwire (unit test): the list holds `ProtocolVersion::LATEST`, every `KNOWN_VERSIONS` member without `initialize`, and exactly one with it, 2025-06-18; every other `KNOWN_VERSIONS` member is refused by the relay's local path and the guard. A failure is answered by reviewing rmcp's notes and the relay and changing this spec first, never by relaxing the test.
+
+### 10.3 Refused versions in doctor
+
+- A refusal is the relay's local -32022 (host: its `--host`) or the guard's (host by [scope-session.md](../../specs/scope-session.md)'s rule: `X-MemBaton-Host-Process` present is Claude Code, else Codex).
+- Record: one `hook.log` line, `what` `mcp-refused`, cause the requested version when it is `YYYY-MM-DD` in ASCII digits, else `not-a-date`; nothing else of the request. Not `meta`: the relay opens no database and refuses `server/discover` before any daemon answers; the log is bounded by rotation, carries time and host, and doctor already reads its recent end; so no write path changes.
+- Doctor takes the newest `mcp-refused` line per host from what it reads (the last 256 KB, 7 days), item `mcp`, after that host's era line; the raw cause is never printed, and without a line there is none:
+  - a date after every supported version: `` [warn] mcp: <Claude Code|Codex> asked for MCP <v> on <date>, which this MemBaton does not support (it serves <list>; the host may have retried with one); a MemBaton release built for it adds it, so run `membaton update` later. ``
+  - another date: `[warn] mcp: <host> asked for MCP <v> on <date>, a version this MemBaton does not serve (it serves <list>).`
+  - `not-a-date` or any other cause: `[warn] mcp: <host> asked for an MCP version that is not a date on <date>.`
+
+### 10.4 Forwarded errors pass through
+
+- Replaces section 4's "Errors on the forwarding path". A non-2xx answer whose body is one JSON object with `jsonrpc` "2.0" and an `error` holding an integer `code` and a string `message` is written to the host with `code`, `message` and `data` unchanged and `id` set to the host's request id (also over the guard's `id` null); a notification gets nothing. It is not logged as a relay failure. -32005 stays for transport failures, other bodies (with the status and 200 characters, as today) and a 200 answer that is not JSON. The relay never resends.
+- So a host that a daemon of another version refuses gets -32022 with that daemon's `data.supported` and can retry.
