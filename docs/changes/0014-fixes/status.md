@@ -1,6 +1,6 @@
 # 0014 Fixes: Status
 
-- State: released; measurement pending.
+- State: closed on 2026-12-11 (U91), after the evaluation rerun, without the 7-day measurement.
 - Scope: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md) (U89, U90, with U85, U87 and U88).
 - Inputs: the pre-0014 audits, root-cause notes, compaction spike and reproductions (private, `artifacts/0014-pre/`); the handoff evaluation baseline (private, `artifacts/eval/`).
 - P0 decisions recorded as U90: drafted defaults confirmed, except that a summarizer answer still in a third language after one corrective call has only its offending items left out; the stale scope boundary, `settings.json` write races and empty `.env` keys joined the scope; the VS Code-bundled Codex shape is verified with fixtures only; the version is chosen at release.
@@ -9,5 +9,6 @@
 - Spec audit 3 (Codex): no major; minor 18 (no backend fallback after a failed corrective call) corrected and its diff checked: PASS (private `artifacts/0014-fixes/audit-3.md`).
 - Built P1-P7 (scope, event_id and schema 6, resume path and unfinished tail, legacy Codex shape and abandoned, subagent hooks, memory language, settings lock and empty .env); each step Codex-reviewed, findings fixed, whole-change review ACCEPT (upgrade from the released database checked). Full tests, clippy, load tests; breakaway, c8 both hosts and the compaction spike PASS. Evidence private (`artifacts/0014-fixes/`).
 - Released (the release build's test run caught a CI-only git config case in one test; fixed in the test). After the update: daemon and both plugins on the release, 0 missed, both hosts' MCP eras recorded.
-- P10 rerun (both directions, 8 each, B's home redirected; private `artifacts/eval/`): criteria 2, 3 and 5 fail in both directions (on 4/8 and 5/8 against off 0/8; ideal minus on 4 and 3); every failing B lacked the order decision, absent from the injected text. Immediate switch 7/8 and 8/8; memory language 0 of 115 rows; one secret leak in claude→codex, a harness side effect (B read A's transcript in a sibling test profile). Back to the user before P11.
-- Next action: the user's ruling on the P10 failures; then measure and close (P11).
+- P10 rerun (both directions, 8 each, B's home redirected; private `artifacts/eval/`): criteria 2, 3 and 5 fail in both directions (on 4/8 and 5/8 against off 0/8; ideal minus on 4 and 3); every failing B lacked the order decision, absent from the injected text. Immediate switch 7/8 and 8/8; memory language 0 of 115 rows; one secret leak in claude→codex, a harness side effect (B read A's transcript in a sibling test profile). The user kept the release and closed the change (U91).
+- Contracts moved (spec 13) to the specs it names; decisions U89 to U91.
+- Next action: open the summary-quality change (U89): the order decision reaching host B, measured with the same evaluation once the harness's leak path is closed; it carries spec 11 items 2 and 3 (7 days after the update) and the first scheduled `audit.yml` run.
