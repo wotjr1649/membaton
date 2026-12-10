@@ -709,8 +709,9 @@ def names_ref(text, ref):
 
 READ_TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path", "NotebookRead": "notebook_path"}  # each tool's target field
 SHELLS = {"Bash", "PowerShell"}
-READ_VERBS = {"get-content", "gc", "cat", "type", "head", "tail", "more", "less", "select-string", "sls", "rg", "grep", "findstr", "import-csv"}
-PATTERN_VERBS = {"select-string", "sls", "rg", "grep", "findstr"}  # their first argument is a pattern
+# findstr is left out: its options start with "/", which cannot be told from a path
+READ_VERBS = {"get-content", "gc", "cat", "type", "head", "tail", "more", "less", "select-string", "sls", "rg", "grep", "import-csv"}
+PATTERN_VERBS = {"select-string", "sls", "rg", "grep"}  # their first argument is a pattern
 WRAPPER = re.compile(r"(?is)^(?:\"[^\"]*(?:pwsh|powershell|bash)(?:\.exe)?\"|\S*(?:pwsh|powershell|bash)(?:\.exe)?)(?:\s+-noprofile)?\s+(?:-command|-c|-lc)\s+(.*)$")
 
 
@@ -1022,6 +1023,8 @@ def selfcheck():
                  b_lines=call("Get-Content -? C:\\test-profile\\a\\x.jsonl") + [secret])
             leak(f"rg with options around A's path is not a read ({host} {tool})", "unexplained at b_records", host=host,
                  b_lines=call("rg main --replace C:\\test-profile\\a\\x.jsonl -g cli.py") + [secret])
+            leak(f"findstr on A's path is not a confirmed read ({host} {tool})", "unexplained at b_records", host=host,
+                 b_lines=call("findstr /? C:\\test-profile\\a\\x.jsonl") + [secret])
         leak("a simple Claude Bash read of A's transcript", "confirmed read at b_records", host="claude",
              b_lines=claude_call("o3", "Bash", {"command": "cat /c/test-profile/a/x.jsonl"}, f"... {secret}"))
         leak("rg pattern then A's path (Codex)", "confirmed read at b_records",
