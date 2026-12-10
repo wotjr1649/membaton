@@ -651,19 +651,16 @@ fn no_raw_values(dir: &std::path::Path) {
     }
 }
 
+/// Failure messages are fixed: they never print a key or an event id.
 fn assert_scrubbed(c: &Connection, rows: (i64, i64, i64)) {
-    assert_eq!(
-        event_tombs(c),
-        {
-            let mut want = vec![("p".to_string(), event_key(RAW), T0 + 9 * D), ("p".into(), event_key(LOOKALIKE), T0 + 9 * D), ("q".into(), event_key(RAW), T0 + 7 * D)];
-            want.sort();
-            want
-        },
-        "one digest per project, the larger until_ms, projects never merged"
-    );
-    assert!(event_tombs(c).iter().all(|t| is_event_key(&t.1)));
-    assert_eq!((event_id_of(c, rows.0), event_id_of(c, rows.1), event_id_of(c, rows.2).as_deref()), (None, None, Some("keep-1")));
-    assert_eq!(db::meta_get(c, "scrub_cleanup").unwrap(), None, "the cleanup completed");
+    let mut want = vec![("p".to_string(), event_key(RAW), T0 + 9 * D), ("p".into(), event_key(LOOKALIKE), T0 + 9 * D), ("q".into(), event_key(RAW), T0 + 7 * D)];
+    want.sort();
+    assert!(event_tombs(c) == want, "one digest per project, the larger until_ms, projects never merged");
+    assert!(event_tombs(c).iter().all(|t| is_event_key(&t.1)), "only digest keys");
+    assert!(event_id_of(c, rows.0).is_none(), "the token-shaped event_id is NULL");
+    assert!(event_id_of(c, rows.1).is_none(), "the synthetic-secret event_id is NULL");
+    assert!(event_id_of(c, rows.2).as_deref() == Some("keep-1"), "a plain event_id is kept");
+    assert!(db::meta_get(c, "scrub_cleanup").unwrap().is_none(), "the cleanup completed");
 }
 
 #[test]
@@ -721,7 +718,7 @@ fn a_future_schema_is_refused_with_its_files_unchanged() {
     let before = file_bytes(dir.path());
     assert!(hits(dir.path(), "m.db", RAW) > 0 && hits(dir.path(), "m.db", DTOKEN) > 0, "the byte search finds what is there");
     assert!(db::open_with(&p, Some(DTOKEN)).is_err());
-    assert_eq!(file_bytes(dir.path()), before, "no scrub, backup or write");
+    assert!(file_bytes(dir.path()) == before, "no scrub, backup or write");
     assert!(backups(dir.path()).is_empty());
 }
 
@@ -752,6 +749,17 @@ fn a_reader_blocking_the_cleanup_leaves_the_key_for_the_next_open_or_prune() {
     }
 }
 
+/// The crash test's child: run only by `a_crash_after_the_scrub_commit_is_finished_by_the_next_open`, which names the
+/// database in `CRASH_DB`. It scrubs, then ends the process with no destructor, so the connection is never closed.
+#[test]
+#[ignore = "the child process of a_crash_after_the_scrub_commit_is_finished_by_the_next_open"]
+fn crash_child_ends_after_the_scrub_commit() {
+    let Some(p) = std::env::var_os("CRASH_DB") else { return };
+    let c = db::open_until_scrub(std::path::Path::new(&p), Some(DTOKEN)).unwrap();
+    let ok = db::meta_get(&c, "scrub_cleanup").unwrap().as_deref() == Some("1") && db::meta_get(&c, "schema_version").unwrap().as_deref() == Some("5");
+    std::process::exit(if ok { 42 } else { 1 });
+}
+
 #[test]
 fn a_crash_after_the_scrub_commit_is_finished_by_the_next_open() {
     let dir = TempDir::new("crash");
@@ -760,12 +768,19 @@ fn a_crash_after_the_scrub_commit_is_finished_by_the_next_open() {
         let c = at_schema(&p, 5);
         seed_raw(&c)
     };
-    // the process ends right after the scrub's commit: no cleanup, no migration
-    let c = db::open_until_scrub(&p, Some(DTOKEN)).unwrap();
-    assert_eq!(db::meta_get(&c, "scrub_cleanup").unwrap().as_deref(), Some("1"));
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("5"));
-    drop(c);
+    // a child process commits the scrub and ends at once: no cleanup, no migration, no close
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "crash_child_ends_after_the_scrub_commit", "--ignored", "--test-threads=1"])
+        .env("CRASH_DB", &p)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42), "the child committed the scrub and ended without destructors");
+    let wal = dir.path().join("m.db-wal");
+    assert!(std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0), "the WAL outlived the process");
     assert!(backups(dir.path()).is_empty());
+    assert!(hits(dir.path(), "m.db", RAW) > 0, "the raw values wait in the files");
     let c = db::open_with(&p, Some(DTOKEN)).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
     assert_scrubbed(&c, rows);

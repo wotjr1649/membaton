@@ -1460,7 +1460,7 @@ fn event_tombstones_hold_digests_for_forget_replay_and_restore() {
     let mut want: Vec<(String, String)> = ["c-1", "c-2", "d-1"].iter().map(|e| ("event".to_string(), policy::event_key(e))).collect();
     want.push(("topic".into(), "auth".into()));
     want.sort();
-    assert_eq!(keys(&d.conn), want, "digests for both kinds and the cascaded checkpoint; the topic tombstone unchanged");
+    assert!(keys(&d.conn) == want, "digests for both kinds and the cascaded checkpoint; the topic tombstone unchanged");
     assert!(keys(&d.conn).iter().filter(|k| k.0 == "event").all(|k| policy::is_event_key(&k.1)));
     // the same ids replay forgotten
     let t = T0 + 2 * H;
@@ -1470,7 +1470,7 @@ fn event_tombstones_hold_digests_for_forget_replay_and_restore() {
     // restore removes the digests: the same payload replays the row, another payload is a conflict
     assert_eq!(policy::restore(&mut d.conn, "p", dec_id, &st(), t).unwrap(), RestoreOutcome::Restored(vec![dec_id, cascaded]));
     assert_eq!(policy::restore(&mut d.conn, "p", lone, &st(), t).unwrap(), RestoreOutcome::Restored(vec![lone]));
-    assert!(keys(&d.conn).is_empty(), "{:?}", keys(&d.conn).len());
+    assert!(keys(&d.conn).is_empty(), "{} tombstones left after restore", keys(&d.conn).len());
     let replayed = |o: Outcome, id: i64| matches!(o, Outcome::Written { id: x, replayed: true, .. } if x == id);
     assert!(replayed(policy::write_decision(&mut d.conn, &o, &dec_e("auth", "rule", "d-1"), &st(), t).unwrap(), dec_id));
     assert!(replayed(policy::write_checkpoint(&mut d.conn, &o, &cp_e("built on the rule", &src, "c-2"), &st(), t).unwrap(), cascaded));

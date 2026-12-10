@@ -181,8 +181,9 @@ impl Git {
         match ran.code {
             Some(0) => {
                 let mut l = ran.out.lines().map(str::trim);
-                match (l.next(), l.next()) {
-                    (Some(top), Some(common)) if !top.is_empty() && !common.is_empty() => Located::Repo(top.into(), common.into()),
+                // exactly two non-empty lines: anything more is malformed output
+                match (l.next(), l.next(), l.next()) {
+                    (Some(top), Some(common), None) if !top.is_empty() && !common.is_empty() => Located::Repo(top.into(), common.into()),
                     _ => Located::NoAnswer,
                 }
             }
@@ -301,10 +302,12 @@ pub struct Scoper {
 pub struct NoAnswer;
 
 /// Per path string: the generation of the last applied lookup and its scope (None after a removal). Every lookup
-/// takes the next generation when it starts; a result older than the entry's is dropped (spec 2.2).
+/// takes the next generation when it starts; a result older than the entry's is dropped (spec 2.2). A removal's entry
+/// is kept only while a lookup is in flight: once none is, no older result can arrive, so those entries go.
 #[derive(Default)]
 struct Cache {
     generation: u64,
+    in_flight: usize,
     entries: HashMap<String, (u64, Option<Scope>)>,
 }
 
@@ -341,6 +344,7 @@ impl Scoper {
                 return Ok(Some(s.clone()));
             }
             c.generation += 1;
+            c.in_flight += 1;
             c.generation
         };
         let found = self.find(path);
@@ -358,7 +362,17 @@ impl Scoper {
             }
             _ => apply(path, None),
         }
+        c.in_flight -= 1;
+        if c.in_flight == 0 {
+            c.entries.retain(|_, e| e.1.is_some());
+        }
         found
+    }
+
+    /// The number of cache entries (tests: removals are not kept once no lookup is in flight).
+    #[doc(hidden)]
+    pub fn cache_len(&self) -> usize {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
     }
 
     fn find(&self, path: &str) -> Result<Option<Scope>, NoAnswer> {

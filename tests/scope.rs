@@ -321,8 +321,20 @@ fn git_without_an_answer_gives_no_scope_below_a_marker() {
     std::fs::write(parent.join(".membaton"), "").unwrap();
     let owner = bat(t.path(), "owner.bat", "@set GIT_TEST_ASSUME_DIFFERENT_OWNER=1\n@git %*\n");
     let malformed = bat(t.path(), "malformed.bat", "@echo only-one-line\n");
+    // another project's two paths, then a third line: not git's two-line answer
+    let other = t.path().join("other");
+    new_repo(&other);
+    let o = scope::display_path(&s(&other));
+    let three = bat(t.path(), "three.bat", &format!("@echo {o}\n@echo {o}/.git\n@echo extra\n"));
     let zero = Git { path: "git".into(), timeout: Duration::ZERO };
-    for (case, g, broken) in [("timeout", zero, false), ("safe.directory", Git::new(&owner), false), ("broken .git", Git::new("git"), true), ("malformed", Git::new(&malformed), false)] {
+    let cases = [
+        ("timeout", zero, false),
+        ("safe.directory", Git::new(&owner), false),
+        ("broken .git", Git::new("git"), true),
+        ("malformed", Git::new(&malformed), false),
+        ("three lines", Git::new(&three), false),
+    ];
+    for (case, g, broken) in cases {
         let folder = parent.join(case.replace([' ', '.'], "_"));
         if broken {
             std::fs::create_dir_all(&folder).unwrap();
@@ -544,4 +556,26 @@ fn a_registering_hook_without_git_is_followed_by_a_registering_later_hook() {
     let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0 + 1000);
     assert!(r.log.is_none(), "{:?}", r.log);
     assert_eq!(project_of(&core, "s"), Some(core.scoper.identify(&path).unwrap().project_id));
+}
+
+#[test]
+fn removals_are_not_kept_once_no_lookup_is_in_flight() {
+    let t = TempDir::new("reclaim");
+    let mut sc = Scoper::new(Git { path: "git".into(), timeout: Duration::ZERO }, t.path().join("home"));
+    for i in 0..200 {
+        let p = t.path().join(format!("f{i}"));
+        std::fs::create_dir_all(&p).unwrap();
+        assert_eq!(sc.fresh(&s(&p)), Err(NoAnswer));
+    }
+    assert_eq!(sc.cache_len(), 0, "200 sequential failures leave no entry");
+    // found scopes stay (under the path string and the worktree path); a later failure removes only its own
+    sc.git = Git::new("git");
+    let repo = t.path().join("r");
+    new_repo(&repo);
+    let found = sc.fresh(&s(&repo)).unwrap().unwrap();
+    assert_eq!(sc.cache_len(), 2);
+    sc.git.timeout = Duration::ZERO;
+    assert_eq!(sc.fresh(&s(&repo)), Err(NoAnswer));
+    assert_eq!(sc.cache_len(), 1, "the worktree path's entry stays");
+    assert_eq!(sc.identify(&found.worktree_path), Some(found));
 }
