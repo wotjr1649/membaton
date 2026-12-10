@@ -388,13 +388,13 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     let db = c.home.dir.join("membaton.db");
     if !db.is_file() {
         r.ok("database", "none yet");
-        return mcp_eras(None, r);
+        return mcp_eras(c, None, r);
     }
     let conn = match rusqlite::Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(c) => c,
         Err(e) => {
             r.error("database", format!("cannot open read-only: {e}"));
-            return mcp_eras(None, r);
+            return mcp_eras(c, None, r);
         }
     };
     match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
@@ -402,7 +402,7 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         Ok(v) => r.error("database", format!("integrity_check: {v}")),
         Err(e) => r.error("database", format!("integrity_check failed: {e}")),
     }
-    mcp_eras(Some(&conn), r);
+    mcp_eras(c, Some(&conn), r);
     let now = auth::now_ms();
     let num = |k: &str| meta(&conn, k).and_then(|v| v.parse::<i64>().ok());
     if let Some(since) = num("jump_since_ms") {
@@ -507,10 +507,13 @@ fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     }
 }
 
-/// One `mcp` line per host from `mcp_era_<host>` (0013 spec section 5); a value that is not a supported version and a
-/// time reads as not observed and is never printed.
-fn mcp_eras(conn: Option<&rusqlite::Connection>, r: &mut Report) {
-    for (key, name) in [("mcp_era_claude", "Claude Code"), ("mcp_era_codex", "Codex")] {
+/// One `mcp` line per host from `mcp_era_<host>` (0013 spec section 5), chosen by `has_initialize()` (10.1), each followed
+/// by the host's newest refused version, if any (10.3); a stored value or a refusal cause is never printed raw.
+fn mcp_eras(c: &Ctx, conn: Option<&rusqlite::Connection>, r: &mut Report) {
+    let log = log_tail(c);
+    let week_ago = crate::hooklog::line(auth::now_ms() - 7 * 86_400_000, "", "", "");
+    let list = crate::mcp::supported().iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+    for (key, host, name) in [("mcp_era_claude", "claude", "Claude Code"), ("mcp_era_codex", "codex", "Codex")] {
         let stored = conn.and_then(|c| meta(c, key));
         let era = stored
             .as_deref()
@@ -519,7 +522,9 @@ fn mcp_eras(conn: Option<&rusqlite::Connection>, r: &mut Report) {
             .and_then(|(v, t)| Some((v, crate::inject::ymd(t.parse().ok()?))));
         match era {
             None => r.ok("mcp", format!("{name}: no MemBaton tool call observed yet")),
-            Some(("2026-07-28", d)) => r.ok("mcp", format!("{name}'s last observed MemBaton tool call used MCP 2026-07-28 (recorded {d})")),
+            Some((v, d)) if !crate::mcp::protocol_version(v).has_initialize() => {
+                r.ok("mcp", format!("{name}'s last observed MemBaton tool call used MCP {v} (recorded {d})"))
+            }
             Some((v, d)) if name == "Codex" => r.warn(
                 "mcp",
                 format!(
@@ -527,6 +532,19 @@ fn mcp_eras(conn: Option<&rusqlite::Connection>, r: &mut Report) {
                 ),
             ),
             Some((v, d)) => r.warn("mcp", format!("{name}'s last observed MemBaton tool call used MCP {v} (recorded {d}), a version Claude Code did not use with MemBaton in its checks; MemBaton works on both.")),
+        }
+        let tag = format!(" {host} mcp-refused ");
+        let Some(l) = log.lines().rev().find(|l| l.contains(&tag) && *l >= week_ago.as_str()) else { continue };
+        let Some(date) = l.get(..10).filter(|d| crate::mcp::refusal_cause(d) == *d) else { continue };
+        let cause = l.split_once(&tag).map_or("", |(_, c)| c.trim());
+        let v = crate::mcp::refusal_cause(cause);
+        let newest = crate::mcp::supported().last().map_or("", |s| s.as_str());
+        if v == "not-a-date" {
+            r.warn("mcp", format!("{name} asked for an MCP version that is not a date on {date}."));
+        } else if v > newest {
+            r.warn("mcp", format!("{name} asked for MCP {v} on {date}, which this MemBaton does not support (it serves {list}; the host may have retried with one); a MemBaton release built for it adds it, so run `membaton update` later."));
+        } else {
+            r.warn("mcp", format!("{name} asked for MCP {v} on {date}, a version this MemBaton does not serve (it serves {list})."));
         }
     }
 }
@@ -570,16 +588,20 @@ fn summarizer(c: &Ctx, s: &settings::Settings, r: &mut Report) {
 
 /// Causes in the recent `hook.log`: the MCP relay's last failure, unbound Claude sessions and
 /// transcripts of unknown format.
-fn log_items(c: &Ctx, r: &mut Report) {
+/// The last 256 KB of `hook.log`, read as lossy UTF-8 (the log is bounded by rotation, but read only its end).
+fn log_tail(c: &Ctx) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    // the last 256 KB, read as lossy UTF-8 (the log is bounded by rotation, but read only its end)
     let mut bytes = Vec::new();
     if let Ok(mut f) = std::fs::File::open(c.home.dir.join("logs").join("hook.log")) {
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         let _ = f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024)));
         let _ = f.read_to_end(&mut bytes);
     }
-    let text = String::from_utf8_lossy(&bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn log_items(c: &Ctx, r: &mut Report) {
+    let text = log_tail(c);
     let lines: Vec<&str> = text.lines().rev().take(500).collect();
     let week_ago = crate::hooklog::line(auth::now_ms() - 7 * 86_400_000, "", "", "");
     if let Some(l) = lines.iter().find(|l| l.contains(" mcp-relay ") && **l >= week_ago.as_str()) {

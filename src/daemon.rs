@@ -360,11 +360,14 @@ async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Respons
             return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
         }
     }
-    // rmcp alone accepts a header naming any version it knows; this backstop holds clients to SUPPORTED (0013 spec 4)
+    // rmcp alone accepts a header naming any version it knows; this backstop holds clients to mcp::supported() (0013 spec 4)
     if path == "/mcp"
         && let Some(v) = h.get("mcp-protocol-version").map(|v| v.to_str().unwrap_or(""))
         && !crate::mcp::is_supported(v)
     {
+        // the host by scope-session.md's rule (spec 10.3)
+        let host = if h.contains_key(crate::mcp::HOST_PROCESS_HEADER) { "claude" } else { "codex" };
+        crate::hooklog::append(&app.home, host, "mcp-refused", crate::mcp::refusal_cause(v));
         return (StatusCode::BAD_REQUEST, Json(json!({"jsonrpc": "2.0", "id": null, "error": crate::mcp::unsupported_error(v)}))).into_response();
     }
     next.run(req).await

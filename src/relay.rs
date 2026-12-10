@@ -8,6 +8,7 @@ use crate::client::{self, Probe};
 use crate::daemon::{self, Home};
 use crate::scope::Host;
 use crate::{auth, hooklog, mcp, proc, settings};
+use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
@@ -34,7 +35,6 @@ const IDLE: Duration = Duration::from_secs(5);
 /// One forwarded message, from the send to the end of its answer.
 const EXCHANGE: Duration = Duration::from_secs(60);
 const META_VERSION: &str = "/params/_meta/io.modelcontextprotocol~1protocolVersion";
-const MODERN: &str = "2026-07-28";
 
 /// Why a message was not answered by the daemon; each names its cause and the next action (spec 4).
 #[derive(Debug)]
@@ -108,7 +108,23 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// The local path's -32022 for a `_meta` version outside `mcp::SUPPORTED` (0013 spec section 4).
+/// The `error` of a body that is one JSON-RPC error response (spec 10.4): `jsonrpc` "2.0", an `error` with an integer
+/// `code`, a string `message` and optional `data`, no top-level `result` or `method`; any `id`.
+fn rpc_error_body(text: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let e = v.get("error")?;
+    let ok = v["jsonrpc"] == "2.0" && v.get("result").is_none() && v.get("method").is_none() && e["code"].as_i64().is_some() && e["message"].is_string();
+    if !ok {
+        return None;
+    }
+    let mut out = json!({"code": e["code"], "message": e["message"]});
+    if let Some(d) = e.get("data") {
+        out["data"] = d.clone();
+    }
+    Some(out)
+}
+
+/// The local path's -32022 for a `_meta` version outside `mcp::supported()` (0013 spec section 4).
 fn unsupported(id: Value, requested: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": mcp::unsupported_error(requested)})
 }
@@ -151,7 +167,7 @@ impl Relay {
                 && let (Some(p), Some(id)) = (meta, &id)
                 && !mcp::is_supported(p)
             {
-                return vec![unsupported(id.clone(), p)];
+                return vec![self.refuse(id.clone(), p)];
             }
             let local = match method {
                 "server/discover" => {
@@ -188,6 +204,14 @@ impl Relay {
         }
     }
 
+    /// The local path's -32022, recorded as one `mcp-refused` hook.log line (spec 10.3).
+    fn refuse(&self, id: Value, requested: &str) -> Value {
+        if let Ok(h) = &self.home {
+            hooklog::append(&h.dir, self.host.as_str(), "mcp-refused", mcp::refusal_cause(requested));
+        }
+        unsupported(id, requested)
+    }
+
     fn protocol(&self) -> Option<String> {
         self.protocol.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -202,7 +226,7 @@ impl Relay {
             && let Some(p) = msg.pointer(META_VERSION).and_then(Value::as_str).filter(|p| !mcp::is_supported(p))
         {
             self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(conn);
-            return Ok(vec![unsupported(msg["id"].clone(), p)]);
+            return Ok(vec![self.refuse(msg["id"].clone(), p)]);
         }
         let cred = format!("Bearer {}", auth::derive(&conn.token, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
         let mut h: Vec<(&str, &str)> = vec![("Authorization", &cred), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
@@ -214,7 +238,7 @@ impl Relay {
         }
         let key = if method.starts_with("resources/") { "/params/uri" } else { "/params/name" };
         let name = msg.pointer(key).and_then(Value::as_str).filter(|n| header_safe(n));
-        if request && protocol.as_deref().is_some_and(|p| p >= MODERN) && header_safe(method) {
+        if request && protocol.as_deref().is_some_and(|p| p >= ProtocolVersion::STANDARD_HEADERS.as_str()) && header_safe(method) {
             h.push(("Mcp-Method", method));
             if let Some(n) = name {
                 h.push(("Mcp-Name", n));
@@ -239,6 +263,10 @@ impl Relay {
                 Ok(v) => Ok(vec![v]),
                 Err(e) => Err(Fail::AfterSend(format!("the answer is not JSON: {e}"))),
             },
+            s if !(200..300).contains(&s) && let Some(error) = rpc_error_body(&text) => {
+                // spec 10.4: the daemon's own JSON-RPC error, under the host's id; a notification gets nothing
+                Ok(if request { vec![json!({"jsonrpc": "2.0", "id": msg["id"], "error": error})] } else { Vec::new() })
+            }
             s => Err(Fail::AfterSend(format!("HTTP {s}: {}", text.chars().take(200).collect::<String>()))),
         }
     }

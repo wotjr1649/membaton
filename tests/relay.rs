@@ -1,9 +1,10 @@
 //! The stdio MCP relay (0003 spec section 4, plan D5e): local lists, forwarded headers, proofs, errors.
 mod common;
 
-use common::harness::{Env, TOKEN};
+use common::harness::{Env, TOKEN, hreq};
 use common::m2c::{self, Listener, Mode, TestHome};
 use membaton::{auth, daemon, mcp, proc, relay};
+use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -120,8 +121,8 @@ enum Post {
     Drop,
     /// Answers 500.
     Status500,
-    /// Answers 400 with a -32022 body, as the daemon's guard does.
-    Status400,
+    /// Answers 400 with this body.
+    Reject(&'static str),
     /// Waits a second, then answers.
     Slow,
 }
@@ -240,7 +241,7 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
             }
             Post::Drop => return,
             Post::Status500 => reply(&mut w, 500, "text/plain", &"x".repeat(300)),
-            Post::Status400 => reply(&mut w, 400, "application/json", &json!({"jsonrpc": "2.0", "id": null, "error": mcp::unsupported_error("2025-11-25")}).to_string()),
+            Post::Reject(b) => reply(&mut w, 400, "application/json", b),
             Post::Slow => {
                 std::thread::sleep(Duration::from_secs(1));
                 reply(&mut w, 200, "application/json", &answer);
@@ -262,7 +263,8 @@ fn post_body(r: &str) -> Value {
 /// of its 400.
 fn daemon_answer(env: &Env, method: &str, version: &str) -> Value {
     let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
-    let inline = version != "2025-06-18";
+    // discover is inline at every version; other requests only without `initialize`
+    let inline = !mcp::protocol_version(version).has_initialize() || method == "server/discover";
     let params = if inline { json!({"_meta": meta(version)}) } else { json!({}) };
     let mut h = vec![("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", version)];
     if inline {
@@ -625,15 +627,13 @@ fn the_forwarding_path_applies_no_list_of_its_own() {
         assert_eq!(header(p, "mcp-protocol-version"), Some(old), "{p}");
     }
     r.close();
-    // its 400 shows as -32005 with the body's start
+    // its 400 with a JSON-RPC error passes through under the host's id (spec 10.4)
     let home = TestHome::new(true);
-    let fake = Fake::start(home.port, "0.0.0-other", Post::Status400);
+    let fake = Fake::start(home.port, "0.0.0-other", Post::Reject(GUARD_400));
     let mut r = Relay::start("codex", home.path());
     r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
     let e = r.ask(&req(2, "server/discover", json!({"_meta": meta(old)})));
-    assert_eq!(error_code(&e), relay::AFTER_SEND, "{e}");
-    let m = e["error"]["message"].as_str().unwrap();
-    assert!(m.contains("HTTP 400") && m.contains("-32022"), "{m}");
+    assert_eq!(e, json!({"jsonrpc": "2.0", "id": 2, "error": guard_error()}), "{e}");
     r.ask(&req(3, "tools/call", json!({"name": "memory_status"})));
     let posts = fake.posts();
     assert_eq!(posts.len(), 3);
@@ -713,5 +713,155 @@ fn mcp_headers_is_a_stub_printing_bearer_invalid() {
         c.args(args);
         let o = m2c::run_short(c);
         assert_eq!((o.code, o.stdout.as_str()), (Some(0), r#"{"Authorization": "Bearer invalid"}"#), "{args:?}: {}", o.stderr);
+    }
+}
+
+// ---- 0013 spec section 10 ----
+
+/// A guard-like 400 body from a daemon that serves another list.
+const GUARD_400: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"2025-11-25","supported":["2099-01-01"]}}}"#;
+
+fn guard_error() -> Value {
+    serde_json::from_str::<Value>(GUARD_400).unwrap()["error"].clone()
+}
+
+fn has_hints(v: &Value) -> bool {
+    v.get("ttlMs").is_some() || v.get("cacheScope").is_some()
+}
+
+/// 10.2: for every version in `mcp::supported()`, the relay's local lists equal the daemon's, `tools/list` carries cache
+/// hints exactly without `initialize` (`server/discover` always), and a tools/call through the relay reaches the real daemon bound at that version.
+#[test]
+fn conformance_every_supported_version_through_the_relay() {
+    let env = Env::start();
+    let proj = common::TempDir::new("conf");
+    std::fs::write(proj.path().join(".membaton"), "").unwrap();
+    env.hook_ok("session-start", &hreq("codex", "session-start", "cx", proj.path()));
+    let mut r = Relay::start("codex", env.dir.path());
+    assert!(!mcp::supported().is_empty());
+    for pv in mcp::supported() {
+        let v = pv.as_str();
+        let d = r.ask(&req(1, "server/discover", json!({"_meta": meta(v)})));
+        assert_eq!(d["result"], daemon_answer(&env, "server/discover", v), "discover at {v}");
+        let l = r.ask(&req(2, "tools/list", json!({"_meta": meta(v)})));
+        assert_eq!(l["result"], daemon_answer(&env, "tools/list", v), "tools/list at {v}");
+        // tools/list carries cache hints exactly without initialize; discover always (rmcp's required fields)
+        assert_eq!((has_hints(&d["result"]), has_hints(&l["result"])), (true, !pv.has_initialize()), "cache hints at {v}: {d} {l}");
+        let mut m = meta(v);
+        m["sessionId"] = json!("cx");
+        let c = r.ask(&req(3, "tools/call", json!({"name": "memory_recall", "arguments": {}, "_meta": m})));
+        assert_eq!(c["result"]["isError"], json!(false), "bound at {v}: {c}");
+        let era: String = env.db().query_row("SELECT v FROM meta WHERE k='mcp_era_codex'", [], |row| row.get(0)).unwrap();
+        assert!(era.starts_with(&format!("{v} ")), "the header was {v}: {era}");
+    }
+    r.close();
+}
+
+/// 10.2: `Mcp-Method` and `Mcp-Name` go with a forwarded request exactly from `STANDARD_HEADERS` on.
+#[test]
+fn standard_headers_go_exactly_from_their_version_on() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    for pv in mcp::supported() {
+        r.ask(&req(1, "tools/call", json!({"name": "memory_status", "_meta": meta(pv.as_str())})));
+    }
+    let posts = fake.posts();
+    assert_eq!(posts.len(), mcp::supported().len());
+    for (pv, (_, p)) in mcp::supported().iter().zip(&posts) {
+        let standard = pv.as_str() >= ProtocolVersion::STANDARD_HEADERS.as_str();
+        assert_eq!(header(p, "mcp-protocol-version"), Some(pv.as_str()));
+        assert_eq!((header(p, "mcp-method"), header(p, "mcp-name")), if standard { (Some("tools/call"), Some("memory_status")) } else { (None, None) }, "{p}");
+    }
+    r.close();
+}
+
+/// 10.2 tripwire: the list holds rmcp's LATEST, every known version without `initialize` and exactly one with it,
+/// 2025-06-18; every other known version is refused by the relay's local path and the guard. A failure means: read
+/// rmcp's notes, review the relay and change the spec first; never relax this test.
+#[test]
+fn tripwire_the_supported_list_follows_rmcp() {
+    let list = mcp::supported();
+    assert!(list.contains(&ProtocolVersion::LATEST));
+    for v in ProtocolVersion::KNOWN_VERSIONS.iter().filter(|v| !v.has_initialize()) {
+        assert!(list.contains(v), "{v}");
+    }
+    let legacy: Vec<&ProtocolVersion> = list.iter().filter(|v| v.has_initialize()).collect();
+    assert_eq!(legacy, [&ProtocolVersion::V_2025_06_18]);
+    let env = Env::start();
+    let mut r = Relay::start("codex", env.dir.path());
+    let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
+    for v in ProtocolVersion::KNOWN_VERSIONS.iter().filter(|v| !list.contains(v)).map(|v| v.as_str()) {
+        let e = r.ask(&req(1, "server/discover", json!({"_meta": meta(v)})));
+        assert_eq!(error_code(&e), -32022, "relay at {v}: {e}");
+        let h = [("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", v)];
+        let g = env.raw("POST", "/mcp", &h, req(2, "tools/list", json!({})).to_string().as_bytes());
+        assert_eq!((g.status, g.json()["error"]["code"].as_i64()), (400, Some(-32022)), "guard at {v}");
+    }
+    r.close();
+}
+
+fn refused_lines(log: &str) -> Vec<String> {
+    log.lines().filter(|l| l.contains(" mcp-refused ")).map(|l| l.split_once(' ').unwrap().1.to_string()).collect()
+}
+
+/// 10.3: a local refusal leaves one `mcp-refused` line with the relay's host and a validated cause.
+#[test]
+fn a_local_refusal_leaves_one_mcp_refused_line() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("claude", home.path());
+    assert_eq!(error_code(&r.ask(&req(1, "server/discover", json!({"_meta": meta("2025-11-25")})))), -32022);
+    assert_eq!(error_code(&r.ask(&req(2, "tools/list", json!({"_meta": meta("v<1>")})))), -32022);
+    r.close();
+    assert_eq!(refused_lines(&home.log()), ["claude mcp-refused 2025-11-25", "claude mcp-refused not-a-date"]);
+}
+
+/// 10.3: a guard refusal leaves one `mcp-refused` line, Claude Code with `X-MemBaton-Host-Process`, else Codex.
+#[test]
+fn a_guard_refusal_leaves_one_mcp_refused_line() {
+    let env = Env::start();
+    let cred = format!("Bearer {}", auth::derive(TOKEN, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
+    let base = [("Authorization", cred.as_str()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+    let body = req(1, "tools/list", json!({})).to_string();
+    let mut h = base.to_vec();
+    h.extend([("MCP-Protocol-Version", "2025-11-25"), ("X-MemBaton-Host-Process", "1.2")]);
+    assert_eq!(env.raw("POST", "/mcp", &h, body.as_bytes()).status, 400);
+    let mut h = base.to_vec();
+    h.push(("MCP-Protocol-Version", "2025-11-25x"));
+    assert_eq!(env.raw("POST", "/mcp", &h, body.as_bytes()).status, 400);
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap();
+    assert_eq!(refused_lines(&log), ["claude mcp-refused 2025-11-25", "codex mcp-refused not-a-date"]);
+}
+
+/// 10.4: a non-2xx answer passes through only as one JSON-RPC error response, under the host's id and unlogged; a
+/// notification gets nothing; other bodies still give -32005.
+#[test]
+fn a_forwarded_json_rpc_error_passes_through_under_the_hosts_id() {
+    let with_id = r#"{"jsonrpc":"2.0","id":99,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"2025-11-25","supported":["2099-01-01"]}}}"#;
+    for body in [GUARD_400, with_id] {
+        let home = TestHome::new(true);
+        let _fake = Fake::start(home.port, "0.0.0-other", Post::Reject(body));
+        let mut r = Relay::start("codex", home.path());
+        let e = r.ask(&req(7, "tools/call", json!({"name": "memory_status"})));
+        assert_eq!(e, json!({"jsonrpc": "2.0", "id": 7, "error": guard_error()}), "{body}");
+        r.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}));
+        r.silent(Duration::from_millis(500));
+        r.close();
+        assert!(!home.log().contains(" mcp-relay "), "not a relay failure: {}", home.log());
+    }
+    for body in [
+        "not json",
+        r#"{"error":"x"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32022,"message":"m"}}"#,
+        r#"{"jsonrpc":"2.0","method":"x","error":{"code":-32022,"message":"m"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":"-32022","message":"m"}}"#,
+    ] {
+        let home = TestHome::new(true);
+        let _fake = Fake::start(home.port, "0.0.0-other", Post::Reject(body));
+        let mut r = Relay::start("codex", home.path());
+        let e = r.ask(&req(7, "tools/call", json!({"name": "memory_status"})));
+        assert_eq!(error_code(&e), relay::AFTER_SEND, "{body}: {e}");
+        assert!(e["error"]["message"].as_str().unwrap().contains("HTTP 400"), "{e}");
+        r.close();
     }
 }

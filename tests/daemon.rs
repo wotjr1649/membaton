@@ -201,6 +201,23 @@ fn unsupported(requested: &str) -> Value {
     json!({"code": -32022, "message": "Unsupported protocol version", "data": {"requested": requested, "supported": ["2025-06-18", "2026-07-28"]}})
 }
 
+/// 0013 spec 10.2, over every version in `mcp::supported()`: `initialize` answers a listed legacy version itself and a
+/// modern one with 2025-06-18, and the guard passes the version.
+#[test]
+fn conformance_initialize_and_the_guard_at_every_supported_version() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let c = cred();
+    for pv in membaton::mcp::supported() {
+        let v = pv.as_str();
+        let i = assert_stateless_json(&mcp(h.port, &c, None, &initialize(v), &[]));
+        let want = if pv.has_initialize() { v } else { "2025-06-18" };
+        assert_eq!(i["result"]["protocolVersion"], want, "initialize at {v}: {i}");
+        let d = assert_stateless_json(&mcp(h.port, &c, Some(v), &discover_at(v), &[("Mcp-Method", "server/discover")]));
+        assert!(d["result"]["supportedVersions"].as_array().unwrap().iter().any(|s| s == v), "the guard passed {v}: {d}");
+    }
+}
+
 /// 0013 spec section 4: over HTTP, rmcp's transport refuses a `_meta` version without its header, and the guard any
 /// header outside the two; the two pass.
 #[test]

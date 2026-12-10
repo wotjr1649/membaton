@@ -460,6 +460,54 @@ fn the_mcp_lines_show_each_host_s_last_recorded_era() {
     assert_eq!(lab.run().errors, 0);
 }
 
+/// 0013 spec 10.3: each host's newest `mcp-refused` line of the last 7 days follows its era line, in one of three
+/// wordings; the raw cause is never printed, and without such a line there is none.
+#[test]
+fn the_refused_version_lines_follow_each_host_s_era_line() {
+    let lab = Lab::good();
+    let logs = lab.h.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let now = membaton::auth::now_ms();
+    let write = |entries: &[(i64, &str, &str)]| {
+        let text: String = entries.iter().map(|(ago, host, cause)| membaton::hooklog::line(now - ago, host, "mcp-refused", cause)).collect();
+        std::fs::write(logs.join("hook.log"), text).unwrap();
+    };
+    let lines = |r: &Report| r.lines.iter().filter(|l| l.contains("] mcp: ")).cloned().collect::<Vec<_>>();
+    let list = membaton::mcp::supported().iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+    let (hour, day) = (3_600_000, 86_400_000);
+    let date = |ago: i64| membaton::inject::ymd(now - ago);
+    let none = |name: &str| format!("[ok] mcp: {name}: no MemBaton tool call observed yet");
+    // none: an empty log, and a line older than 7 days
+    assert_eq!(lines(&lab.run()), [none("Claude Code"), none("Codex")]);
+    write(&[(8 * day, "codex", "2099-01-01")]);
+    assert_eq!(lines(&lab.run()), [none("Claude Code"), none("Codex")]);
+    // the newest per host; a date after every supported version, and another date
+    write(&[(3 * hour, "codex", "2025-11-25"), (2 * hour, "claude", "2025-11-25"), (hour, "codex", "2099-01-01")]);
+    assert_eq!(
+        lines(&lab.run()),
+        [
+            none("Claude Code"),
+            format!("[warn] mcp: Claude Code asked for MCP 2025-11-25 on {}, a version this MemBaton does not serve (it serves {list}).", date(2 * hour)),
+            none("Codex"),
+            // doctor names the installed exe by its full path, as for every command it prints
+            setup::full_commands(&format!("[warn] mcp: Codex asked for MCP 2099-01-01 on {}, which this MemBaton does not support (it serves {list}; the host may have retried with one); a MemBaton release built for it adds it, so run `membaton update` later.", date(hour)), &lab.h.home()),
+        ]
+    );
+    // not a date, also a raw cause written by hand: never printed
+    write(&[(2 * hour, "claude", "not-a-date"), (hour, "codex", "v<script>9")]);
+    let r = lab.run();
+    assert_eq!(
+        lines(&r),
+        [
+            none("Claude Code"),
+            format!("[warn] mcp: Claude Code asked for an MCP version that is not a date on {}.", date(2 * hour)),
+            none("Codex"),
+            format!("[warn] mcp: Codex asked for an MCP version that is not a date on {}.", date(hour)),
+        ]
+    );
+    assert!(!r.text().contains("<script>"), "{}", r.text());
+}
+
 /// 0011 spec section 8: the decisions line, through the function with a given `now` and settings.
 mod decisions_line {
     use super::*;

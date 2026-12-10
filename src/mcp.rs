@@ -20,19 +20,38 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-/// The protocol versions MemBaton serves, oldest first as rmcp orders them (0013 spec section 4, U83).
-pub const SUPPORTED: &[ProtocolVersion] = &[ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2026_07_28];
+/// The protocol versions MemBaton serves, oldest first as rmcp orders them (0013 spec section 10.1): every version of the
+/// rmcp this exe was built with that has no `initialize`, plus 2025-06-18 (U83's one legacy exception).
+static SUPPORTED: LazyLock<Vec<ProtocolVersion>> = LazyLock::new(|| {
+    ProtocolVersion::KNOWN_VERSIONS.iter().filter(|v| !v.has_initialize() || **v == ProtocolVersion::V_2025_06_18).cloned().collect()
+});
 
-pub fn is_supported(version: &str) -> bool {
-    SUPPORTED.iter().any(|v| v.as_str() == version)
+pub fn supported() -> &'static [ProtocolVersion] {
+    &SUPPORTED
 }
 
-/// rmcp's -32022 error object for `requested`, naming `SUPPORTED`: the relay's local answer and the daemon's header guard.
+pub fn is_supported(version: &str) -> bool {
+    supported().iter().any(|v| v.as_str() == version)
+}
+
+/// `version` as rmcp's type (any string is one).
+pub fn protocol_version(version: &str) -> ProtocolVersion {
+    serde_json::from_value(json!(version)).expect("any string is a protocol version")
+}
+
+/// rmcp's -32022 error object for `requested`, naming `supported()`: the relay's local answer and the daemon's header guard.
 pub fn unsupported_error(requested: &str) -> Value {
-    let requested: ProtocolVersion = serde_json::from_value(json!(requested)).expect("any string is a protocol version");
-    serde_json::to_value(rmcp::ErrorData::unsupported_protocol_version(requested, SUPPORTED)).expect("an rmcp error serializes")
+    serde_json::to_value(rmcp::ErrorData::unsupported_protocol_version(protocol_version(requested), supported())).expect("an rmcp error serializes")
+}
+
+/// The `mcp-refused` hook.log cause for a refused version (spec 10.3): the version when it is `YYYY-MM-DD` in ASCII digits,
+/// else `not-a-date`.
+pub fn refusal_cause(version: &str) -> &str {
+    let b = version.as_bytes();
+    let date = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+    if date { version } else { "not-a-date" }
 }
 
 /// The header the MCP relay adds for Claude (0003 spec section 4).
@@ -411,7 +430,7 @@ impl ServerHandler for Mcp {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(SUPPORTED)
+        Cow::Borrowed(supported())
     }
 }
 
@@ -422,10 +441,15 @@ pub fn server_config(home: Option<&Path>) -> ServerConfig {
         .with_instructions(instructions(home))
 }
 
-/// A result shaped for the protocol version as rmcp's server handler shapes it: cache hints from 2026-07-28 on,
-/// the legacy shape before.
+/// Whether `protocol` is a version without `initialize`, whose results carry cache hints.
+fn modern(protocol: Option<&str>) -> bool {
+    protocol.is_some_and(|v| !protocol_version(v).has_initialize())
+}
+
+/// A result shaped for the protocol version as rmcp's server handler shapes it: cache hints for a version without
+/// `initialize`, the legacy shape otherwise.
 fn shaped(mut r: ServerResult, protocol: Option<&str>) -> serde_json::Value {
-    if protocol.is_some_and(|v| v >= ProtocolVersion::V_2026_07_28.as_str()) {
+    if modern(protocol) {
         r.fill_missing_cache_hints();
     } else {
         r.strip_result_type_for_legacy_peer();
@@ -437,12 +461,12 @@ fn shaped(mut r: ServerResult, protocol: Option<&str>) -> serde_json::Value {
 
 /// The daemon's `server/discover` result (rmcp's default `discover`), which the MCP relay answers locally.
 pub fn discover_result(protocol: Option<&str>, home: Option<&Path>) -> serde_json::Value {
-    shaped(ServerResult::DiscoverResult(DiscoverResult::from_server_info(SUPPORTED.to_vec(), server_config(home))), protocol)
+    shaped(ServerResult::DiscoverResult(DiscoverResult::from_server_info(supported().to_vec(), server_config(home))), protocol)
 }
 
 /// The daemon's `tools/list` result (`#[tool_handler]`'s `list_tools`), which the MCP relay answers locally.
 pub fn tools_list_result(protocol: Option<&str>) -> serde_json::Value {
-    let modern = protocol.is_some_and(|v| v >= ProtocolVersion::V_2026_07_28.as_str());
+    let modern = modern(protocol);
     let r = ListToolsResult {
         result_type: Some(ResultType::COMPLETE),
         tools: Mcp::tool_router().list_all(),
