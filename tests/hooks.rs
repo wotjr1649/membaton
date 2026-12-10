@@ -168,7 +168,7 @@ fn a_decision_whose_head_is_not_an_ancestor_is_not_labelled_reverify_over_http()
     git(&r, &["checkout", "-q", "--orphan", "other"]);
     commit(&r, "unrelated");
     let v = env.hook_ok("session-start", &hreq("codex", "session-start", "B", &r));
-    assert!(out(&v).lines().any(|l| l == "- Written at the first commit"), "{}", out(&v));
+    assert!(out(&v).lines().any(|l| l == "- Written at the first commit — b"), "{}", out(&v));
 }
 
 #[test]

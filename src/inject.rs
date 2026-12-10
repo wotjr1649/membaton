@@ -15,6 +15,8 @@ pub const CLAUDE_MAX_CHARS: usize = 9000;
 /// Codex: at most an estimated 2,200 tokens (below the default 2,500).
 pub const CODEX_MAX_TOKENS: usize = 2200;
 pub const DECISION_TITLE_CHARS: usize = 40;
+/// A decision line shows its body's start after the title (0015 spec 3).
+pub const DECISION_PREVIEW_CHARS: usize = 240;
 
 /// The sentence on the labels, rendered only when a decision line carries one (0009 spec section 7).
 pub const PREFACE: &str = "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon.";
@@ -105,6 +107,19 @@ pub fn cut(s: &str, max: usize) -> String {
     }
 }
 
+/// A decision body as one line, cut to `DECISION_PREVIEW_CHARS`.
+fn preview(body: &str) -> String {
+    cut(&body.replace('\n', " "), DECISION_PREVIEW_CHARS)
+}
+
+/// A decision line with its preview, if any: `- <title>[ labels] — <preview>`.
+fn with_preview(line: &str, preview: Option<&String>) -> String {
+    match preview.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{line} — {p}"),
+        None => line.to_string(),
+    }
+}
+
 /// Items limited to `cap` characters in total; the item that reaches the cap ends with "…".
 fn capped(items: &[String], cap: Option<usize>) -> Vec<String> {
     let Some(mut left) = cap else { return items.to_vec() };
@@ -191,6 +206,9 @@ pub struct Assembly {
     /// Block 3 lines, latest `verified_ms` first.
     pub cli: Vec<String>,
     pub agent: Vec<String>,
+    /// The previews of the first lines of `cli` and `agent`, one per line; the reduction drops the last (oldest) first.
+    pub cli_previews: Vec<String>,
+    pub agent_previews: Vec<String>,
     /// Block 4 lines, latest first.
     pub other_worktrees: Vec<String>,
     /// Decisions left out (line limit and budget): "N more decisions (use memory_recall)".
@@ -233,10 +251,10 @@ impl Assembly {
                 line(o);
             }
         }
-        for (name, lines) in [("Decisions entered through the CLI:", &self.cli), ("Decisions written by agents:", &self.agent)] {
+        for (name, lines, previews) in [("Decisions entered through the CLI:", &self.cli, &self.cli_previews), ("Decisions written by agents:", &self.agent, &self.agent_previews)] {
             if !lines.is_empty() {
                 line(name);
-                lines.iter().for_each(|l| line(l));
+                lines.iter().enumerate().for_each(|(i, l)| line(&with_preview(l, previews.get(i))));
             }
         }
         if self.omitted > 0 {
@@ -246,8 +264,8 @@ impl Assembly {
         sanitize::data_block(&b)
     }
 
-    /// Truncation order: (1) block 4, (2) agent decisions oldest first, (3) CLI decisions oldest
-    /// first, (4) the checkpoint's why, verified, changed. Goal, open and next stay; if they alone
+    /// Truncation order: (1) block 4, (2) previews, agent then CLI, oldest first, (3) agent decisions oldest first,
+    /// (4) CLI decisions oldest first, (5) the checkpoint's why, verified, changed. Goal, open and next stay; if they alone
     /// exceed a very low budget, the result stays over it.
     pub fn fit(&mut self, b: &Budget) {
         self.fit_to(&|t| b.fits(t));
@@ -257,6 +275,8 @@ impl Assembly {
     pub fn fit_to(&mut self, fits: &dyn Fn(&str) -> bool) {
         let ok = |a: &Assembly| fits(&a.render());
         while !ok(self) && self.other_worktrees.pop().is_some() {}
+        while !ok(self) && self.agent_previews.pop().is_some() {}
+        while !ok(self) && self.cli_previews.pop().is_some() {}
         while !ok(self) && self.agent.pop().is_some() {
             self.omitted += 1;
         }
@@ -316,8 +336,10 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         )
     };
     let limit = s.session_start_decisions as usize;
-    a.cli = ds.iter().filter(|r| r.trust == "user").take(limit).map(line).collect();
-    a.agent = ds.iter().filter(|r| r.trust == "agent").take(limit - a.cli.len()).map(line).collect();
+    let cli: Vec<&Row> = ds.iter().filter(|r| r.trust == "user").take(limit).collect();
+    let agent: Vec<&Row> = ds.iter().filter(|r| r.trust == "agent").take(limit - cli.len()).collect();
+    (a.cli, a.cli_previews) = (cli.iter().map(|r| line(r)).collect(), cli.iter().map(|r| preview(&r.body)).collect());
+    (a.agent, a.agent_previews) = (agent.iter().map(|r| line(r)).collect(), agent.iter().map(|r| preview(&r.body)).collect());
     a.omitted = ds.len() - a.cli.len() - a.agent.len();
 
     let others = policy::live(conn, &ses.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id <> ?3", &[&ses.worktree_id])?;
@@ -427,7 +449,7 @@ fn delta_rows(conn: &Connection, ses: &Session, now: i64, from: i64, upto: i64) 
     )
 }
 
-/// Every prompt: titles left by other sessions since the cursor, ascending seq, at most
+/// Every prompt: titles (a decision with its preview) left by other sessions since the cursor, ascending seq, at most
 /// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq,
 /// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
 /// host limit never stalls the session.
@@ -458,7 +480,7 @@ fn render_delta(rows: &[Row], max: usize) -> Option<(Delta, Option<i64>)> {
             let next = Checkpoint::from_row(r).next.first().map(|n| format!(" | next: {}", n.replace('\n', " "))).unwrap_or_default();
             b.push_str(&format!("\n- [checkpoint · {} · #{}] {}{next}", r.host, r.id, r.title));
         } else {
-            b.push_str(&format!("\n- [{} · {}] {}", r.kind, r.host, r.title));
+            b.push_str(&format!("\n{}", with_preview(&format!("- [{} · {}] {}", r.kind, r.host, r.title), Some(&preview(&r.body)))));
         }
     }
     if rows.len() > max {
