@@ -10,4 +10,5 @@
 - P7: v0.7.0 published (built from the version commit, installer and attestation verified), marketplace entries updated; the audit workflow passed its manual run; Dependabot alerts none.
 - Real PC (read only) after the user's update: exe, daemon and both plugins 0.7.0, schema 5, Claude Code recorded at MCP 2026-07-28 after a plugin reload; Codex not observed yet.
 - U85 follow-up: spec section 10 audit 2 PASS on 2026-12-10 after one re-check (private `artifacts/0013-deps/audit-2*.md`).
-- Next action: P10 code, P11 checks, P12 release 0.7.1 when the user says; then P8 and close. The user checks the account's Actions notification settings.
+- P10 (derived list, conformance gate, refused versions in doctor, error pass-through): code review CHANGES (a test gap) fixed and ACCEPTed. P11: full tests, clippy, load tests, breakaway and c8 for both hosts PASS; a relay sent 2099-01-01 shows doctor's refused-version line.
+- Next action: P12 release 0.7.1 when the user says; then P8 and close. The user checks the account's Actions notification settings.
