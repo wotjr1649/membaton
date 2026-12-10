@@ -1237,7 +1237,7 @@ fn an_unfinished_last_line_keeps_pending_until_it_is_completed_and_summarized() 
     lab.check(t + MIN);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 1);
-    assert!(inputs[0].contains("the complete record") && !inputs[0].contains("finished later"), "{}", inputs[0]);
+    assert!(inputs[0].contains("the complete record") && !inputs[0].contains("finished later"), "first window contains only the complete record");
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending, s.handoff), (Some(complete), Some(t), 0), "the offset moves; pending stays");
     // the host completes the line; the idle rule makes the session due again
@@ -1248,7 +1248,7 @@ fn an_unfinished_last_line_keeps_pending_until_it_is_completed_and_summarized() 
     lab.check(t + 7 * MIN + 1000);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 2);
-    assert!(inputs[1].contains("the record finished later") && !inputs[1].contains("the complete record"), "{}", inputs[1]);
+    assert!(inputs[1].contains("the record finished later") && !inputs[1].contains("the complete record"), "second window contains only the completed record");
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending), (Some(len(&ta)), None));
     assert_eq!(lab.checkpoints().len(), 2);

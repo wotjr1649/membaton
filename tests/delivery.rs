@@ -385,11 +385,11 @@ fn missed_rows_of_a_session_silent_for_24_hours_or_without_a_row_are_abandoned_a
     assert_eq!(rig.state("n-orphan"), "abandoned", "no session row");
     // a later prompt sends nothing again; a resume gets a start block, since the newest start row is not delivered
     let p = rig.hook(h, "prompt", "S", w + 1000).output;
-    assert!(!p.contains("start decision") && !p.contains("delta of S"), "{p}");
+    assert!(!p.contains("start decision") && !p.contains("delta of S"), "a later prompt sends no abandoned block again");
     assert_eq!(rig.rows("S")[..2], ab);
     assert!(rig.rows("S").iter().all(|r| r.2 == 1), "no row sent again");
     let r = rig.start_from(h, "S", "resume", None, w + 2000).output;
-    assert!(r.starts_with("<membaton-data nonce=") && r.contains("start decision"), "{r}");
+    assert!(r.starts_with("<membaton-data nonce=") && r.contains("start decision"), "a resume after abandoned rows gets a start block");
 }
 
 #[test]
