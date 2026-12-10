@@ -80,6 +80,24 @@ impl GitState {
     }
 }
 
+/// What `Git::locate` found for a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Located {
+    /// `(--show-toplevel, --git-common-dir)` as absolute paths.
+    Repo(String, String),
+    /// git answered "not a git repository", or there is no git: the marker lookup decides.
+    NotRepo,
+    /// git did not answer (past its limit, `safe.directory` or any other error, malformed output).
+    NoAnswer,
+}
+
+/// One finished git call.
+struct Ran {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
 /// git at a fixed path, every call under a time limit (2 seconds by default).
 #[derive(Debug, Clone)]
 pub struct Git {
@@ -94,24 +112,41 @@ impl Git {
 
     /// `(exit code 0, stdout)`, or None when git could not start or ran past the limit (it is killed).
     pub fn run(&self, dir: &Path, args: &[&str]) -> Option<(bool, String)> {
+        self.exec(dir, args, false).ok().flatten().map(|o| (o.code == Some(0), o.out))
+    }
+
+    /// One git call: Err when it did not start, None when it ran past the limit (it is killed). `locate` runs it
+    /// with `LC_ALL=C` and stderr captured (its first 4 KiB); every other call drops stderr.
+    fn exec(&self, dir: &Path, args: &[&str], locate: bool) -> std::io::Result<Option<Ran>> {
         let mut cmd = Command::new(&self.path);
         cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "--no-optional-locks", "-C"])
             .arg(dir)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if locate { Stdio::piped() } else { Stdio::null() });
+        if locate {
+            cmd.env("LC_ALL", "C");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let mut child = cmd.spawn().ok()?;
-        let mut out = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            out.read_to_end(&mut b).map(|_| b)
-        });
+        let mut child = cmd.spawn()?;
+        let drain = |r: Option<Box<dyn Read + Send>>, max: usize| {
+            std::thread::spawn(move || {
+                let (mut kept, mut buf) = (Vec::new(), [0u8; 8192]);
+                let Some(mut r) = r else { return kept };
+                // reads to the end, so git never blocks on a full pipe, keeping the first `max` bytes
+                while let Ok(n @ 1..) = r.read(&mut buf) {
+                    kept.extend_from_slice(&buf[..n.min(max.saturating_sub(kept.len()))]);
+                }
+                kept
+            })
+        };
+        let out = drain(child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>), usize::MAX);
+        let err = drain(child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>), 4096);
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -120,24 +155,40 @@ impl Git {
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None; // the reader thread ends when the pipe closes
+                    return Ok(None); // the reader threads end when the pipes close
                 }
             }
         };
-        let bytes = reader.join().ok()?.ok()?;
-        Some((status.success(), String::from_utf8_lossy(&bytes).into_owned()))
+        let (Ok(out), Ok(err)) = (out.join(), err.join()) else { return Ok(None) };
+        Ok(Some(Ran { code: status.code(), out: String::from_utf8_lossy(&out).into_owned(), err: String::from_utf8_lossy(&err).into_owned() }))
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> Option<String> {
         self.run(dir, args).filter(|r| r.0).map(|r| r.1)
     }
 
-    /// `(--show-toplevel, --git-common-dir)` as absolute paths.
-    pub fn locate(&self, path: &Path) -> Option<(String, String)> {
-        let out = self.ok(path, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])?;
-        let mut l = out.lines();
-        let (top, common) = (l.next()?.trim(), l.next()?.trim());
-        (!top.is_empty() && !common.is_empty()).then(|| (top.to_string(), common.to_string()))
+    /// Where `path` stands (spec 2.1): only git's own "not a git repository" answer, or no git at all (an empty
+    /// path, or one naming no program), is `NotRepo`; a timeout, any other error and malformed output are `NoAnswer`.
+    pub fn locate(&self, path: &Path) -> Located {
+        if self.path.as_os_str().is_empty() {
+            return Located::NotRepo;
+        }
+        let ran = match self.exec(path, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], true) {
+            Ok(Some(r)) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Located::NotRepo,
+            _ => return Located::NoAnswer,
+        };
+        match ran.code {
+            Some(0) => {
+                let mut l = ran.out.lines().map(str::trim);
+                match (l.next(), l.next()) {
+                    (Some(top), Some(common)) if !top.is_empty() && !common.is_empty() => Located::Repo(top.into(), common.into()),
+                    _ => Located::NoAnswer,
+                }
+            }
+            Some(128) if ran.err.starts_with("fatal: not a git repository") => Located::NotRepo,
+            _ => Located::NoAnswer,
+        }
     }
 
     /// Branch and HEAD; `(unknown)` and NULL on any failure (timeout, empty repository, safe.directory).
@@ -242,12 +293,24 @@ pub struct Scoper {
     pub git: Git,
     /// The user's home folder (Known Folder in production): no scope is created there.
     pub home: PathBuf,
-    cache: Mutex<HashMap<String, Scope>>,
+    cache: Mutex<Cache>,
+}
+
+/// git gave no answer for a path (spec 2.1): no scope for this call, nothing cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoAnswer;
+
+/// Per path string: the generation of the last applied lookup and its scope (None after a removal). Every lookup
+/// takes the next generation when it starts; a result older than the entry's is dropped (spec 2.2).
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    entries: HashMap<String, (u64, Option<Scope>)>,
 }
 
 impl Scoper {
     pub fn new(git: Git, home: impl Into<PathBuf>) -> Scoper {
-        Scoper { git, home: home.into(), cache: Mutex::new(HashMap::new()) }
+        Scoper { git, home: home.into(), cache: Mutex::default() }
     }
 
     /// No scope in the home folder or at a drive root.
@@ -256,24 +319,59 @@ impl Scoper {
         Path::new(display).parent().is_none() || fold(display) == fold(&display_path(&self.home.to_string_lossy()))
     }
 
-    /// The scope of a host-supplied path, or None (not Git and no marker, home folder, drive root).
-    /// Only found scopes are cached, so a folder that becomes a repository later is picked up.
+    /// The cached scope of a host-supplied path, looked up when none is cached; None when there is none (not Git and
+    /// no marker, home folder, drive root) or git did not answer. Only found scopes are served from the cache.
     pub fn identify(&self, path: &str) -> Option<Scope> {
+        self.lookup(path, false).ok().flatten()
+    }
+
+    /// A fresh lookup (spec 2.2: a new session's registration, a memory command): its result replaces the path's
+    /// cache entry; "none" and no answer remove it.
+    pub fn fresh(&self, path: &str) -> Result<Option<Scope>, NoAnswer> {
+        self.lookup(path, true)
+    }
+
+    fn lookup(&self, path: &str, fresh: bool) -> Result<Option<Scope>, NoAnswer> {
         if path.is_empty() {
-            return None;
+            return Ok(None);
         }
-        if let Some(s) = self.cache.lock().unwrap().get(path) {
-            return Some(s.clone());
+        let generation = {
+            let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !fresh && let Some((_, Some(s))) = c.entries.get(path) {
+                return Ok(Some(s.clone()));
+            }
+            c.generation += 1;
+            c.generation
+        };
+        let found = self.find(path);
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut apply = |key: &str, v: Option<Scope>| {
+            if c.entries.get(key).is_none_or(|e| e.0 < generation) {
+                c.entries.insert(key.to_string(), (generation, v));
+            }
+        };
+        match &found {
+            // also under the worktree's display path, which later lookups (`state`, `branch`) use
+            Ok(Some(s)) => {
+                apply(&s.worktree_path, Some(s.clone()));
+                apply(path, Some(s.clone()));
+            }
+            _ => apply(path, None),
         }
+        found
+    }
+
+    fn find(&self, path: &str) -> Result<Option<Scope>, NoAnswer> {
         let scope = match self.git.locate(Path::new(path)) {
-            Some((top, common)) => {
+            Located::Repo(top, common) => {
                 let (wt, pr) = (display_path(&top), display_path(&common));
                 Scope { project_id: scope_id(&pr), worktree_id: scope_id(&wt), project_path: pr, worktree_path: wt, git: true }
             }
-            None => {
-                let start = dunce::canonicalize(path).ok()?;
+            Located::NoAnswer => return Err(NoAnswer),
+            Located::NotRepo => {
+                let Ok(start) = dunce::canonicalize(path) else { return Ok(None) };
                 // a file only: a folder of that name, such as the home `~/.membaton`, is no marker (0003 D5d)
-                let dir = start.ancestors().find(|d| d.join(MARKER).is_file())?;
+                let Some(dir) = start.ancestors().find(|d| d.join(MARKER).is_file()) else { return Ok(None) };
                 let wt = display_path(&dir.to_string_lossy());
                 // Reading: the marker plays the role of the git common dir, so the two ids differ.
                 let pr = format!("{}/{MARKER}", wt.trim_end_matches('/'));
@@ -281,14 +379,7 @@ impl Scoper {
             }
         };
         // Reading: the home/root refusal of item 3 applies to Git worktrees too.
-        if self.refused(&scope.worktree_path) {
-            return None;
-        }
-        // also under the worktree's display path, which later lookups (`state`, `branch`) use
-        let mut c = self.cache.lock().unwrap();
-        c.insert(scope.worktree_path.clone(), scope.clone());
-        c.insert(path.to_string(), scope.clone());
-        Some(scope)
+        Ok((!self.refused(&scope.worktree_path)).then_some(scope))
     }
 
     /// Current branch and HEAD of a worktree path; `(none)` for a non-Git scope.
@@ -411,6 +502,8 @@ pub enum RegisterError {
     NoProjectDir,
     /// No scope can be created for the anchor path.
     NoScope,
+    /// git did not answer for the anchor path (spec 2.1): not registered now; a later hook registers the session.
+    NoAnswer,
     BadSessionId,
     Db(rusqlite::Error),
 }
@@ -470,14 +563,24 @@ pub struct Prepared {
     start: Option<GitState>,
 }
 
-/// The scope lookups (cached per path) and, when `new`, the branch of the worktree the session will
-/// take (section 3: scope and branch only).
+/// The scope lookups and, when `new`, the branch of the worktree the session will take (section 3: scope and
+/// branch only). A known session's `cwd` uses the cache; a new session looks up afresh, once per distinct path
+/// string (spec 2.2).
 pub fn prepare(scoper: &Scoper, call: &HookCall, new: bool) -> Prepared {
-    let cwd_scope = scoper.identify(call.cwd);
     if !new {
-        return Prepared { cwd_scope, base: None, start: None };
+        return Prepared { cwd_scope: scoper.identify(call.cwd), base: None, start: None };
     }
-    let base = anchor(call).and_then(|a| scoper.identify(a).ok_or(RegisterError::NoScope));
+    let anchor = anchor(call);
+    let found = anchor.as_ref().ok().map(|a| scoper.fresh(a));
+    let cwd_scope = match (&anchor, &found) {
+        (Ok(a), Some(f)) if *a == call.cwd => f.clone().ok().flatten(),
+        _ => scoper.fresh(call.cwd).ok().flatten(),
+    };
+    let base = anchor.and_then(|_| match found {
+        Some(Ok(Some(s))) => Ok(s),
+        Some(Err(NoAnswer)) => Err(RegisterError::NoAnswer),
+        _ => Err(RegisterError::NoScope),
+    });
     let start = base.as_ref().ok().map(|b| cwd_scope.as_ref().filter(|c| c.project_id == b.project_id).unwrap_or(b)).filter(|s| s.git).map(|s| scoper.git.branch(Path::new(&s.worktree_path)));
     Prepared { cwd_scope, base: Some(base), start }
 }

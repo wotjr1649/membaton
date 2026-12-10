@@ -36,8 +36,8 @@ pub fn choose_git(registry: Option<&str>, setting: Option<&str>) -> Option<PathB
         .or_else(|| setting.map(PathBuf::from).filter(|p| p.is_file()))
 }
 
-/// git for the daemon. With neither source, reading: an empty path that never starts, so every
-/// git call fails like a timeout and Git scopes are unavailable (the marker lookup still works).
+/// git for the daemon. With neither source, reading: an empty path, which `Git::locate` reads as no git (so the
+/// marker lookup still works) and every other git call as a failure; Git scopes are unavailable.
 pub fn daemon_git(setting: Option<&str>) -> Git {
     Git::new(choose_git(registry_install_path().as_deref(), setting).unwrap_or_default())
 }

@@ -52,7 +52,7 @@ fn git_is_found_through_the_registry_and_through_git_path() {
     // the chosen git runs
     let repo = dir.path().join("r");
     new_repo(&repo);
-    assert!(Git::new(&from_reg).locate(&repo).is_some());
+    assert!(matches!(Git::new(&from_reg).locate(&repo), membaton::scope::Located::Repo(..)));
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn without_any_git_scopes_are_unavailable_but_the_marker_lookup_works() {
     let repo = dir.path().join("r");
     new_repo(&repo);
     let none = Git::new(PathBuf::new());
-    assert!(none.locate(&repo).is_none() && none.run(&repo, &["status"]).is_none());
+    assert!(none.locate(&repo) == membaton::scope::Located::NotRepo && none.run(&repo, &["status"]).is_none(), "no git: the marker decides");
     let sc = Scoper::new(none, dir.path().join("home"));
     assert!(sc.identify(&repo.to_string_lossy()).is_none(), "a Git scope needs git");
     let marked = dir.path().join("marked");

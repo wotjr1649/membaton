@@ -163,6 +163,8 @@ fn fixture() -> Fixture {
     new_repo(&t.path().join("main"));
     git(&t.path().join("main"), &["worktree", "add", "-q", &s(&t.path().join("wt")), "-b", "feature"]);
     new_repo(&t.path().join("other"));
+    // the home folder exists, so git answers "not a git repository" there and the home refusal decides
+    std::fs::create_dir_all(t.path().join("home")).unwrap();
     let sc = scoper(&t.path().join("home"));
     Fixture { db: db(), t, sc }
 }
@@ -281,4 +283,265 @@ fn writes_from_two_claude_sessions_of_one_project_do_not_mix() {
     assert_ne!(ids[0].1.worktree_id, ids[1].1.worktree_id);
     let r = policy::row_any(&f.db.conn, &ids[1].1.project_id, ids[1].0).unwrap().unwrap();
     assert_eq!(r.branch.as_deref(), Some("feature"));
+}
+
+// ---- 0014 P1: git's three outcomes and fresh lookups (spec 2) ----
+
+use membaton::core::Core;
+use membaton::hook::HookRequest;
+use membaton::scope::{Located, NoAnswer};
+use membaton::settings::Settings;
+
+/// A batch file standing in for git.
+fn bat(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, body.replace('\n', "\r\n")).unwrap();
+    p
+}
+
+fn core_at(t: &TempDir, name: &str, g: Git) -> Core {
+    let dir = t.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    Core::open(&dir, "t".repeat(64), Settings::default(), g, t.path().join("home")).unwrap()
+}
+
+fn codex(event: &str, sid: &str, cwd: &str) -> HookRequest {
+    HookRequest { host: "codex".into(), event: event.into(), session_id: sid.into(), cwd: cwd.into(), ..Default::default() }
+}
+
+fn project_of(core: &Core, sid: &str) -> Option<String> {
+    scope::load_session(&core.conn(), Host::Codex, sid).unwrap().map(|s| s.project_id)
+}
+
+#[test]
+fn git_without_an_answer_gives_no_scope_below_a_marker() {
+    let t = TempDir::new("noanswer");
+    let parent = t.path().join("parent");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join(".membaton"), "").unwrap();
+    let owner = bat(t.path(), "owner.bat", "@set GIT_TEST_ASSUME_DIFFERENT_OWNER=1\n@git %*\n");
+    let malformed = bat(t.path(), "malformed.bat", "@echo only-one-line\n");
+    let zero = Git { path: "git".into(), timeout: Duration::ZERO };
+    for (case, g, broken) in [("timeout", zero, false), ("safe.directory", Git::new(&owner), false), ("broken .git", Git::new("git"), true), ("malformed", Git::new(&malformed), false)] {
+        let folder = parent.join(case.replace([' ', '.'], "_"));
+        if broken {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(".git"), "not a gitfile").unwrap();
+        } else {
+            new_repo(&folder);
+        }
+        let path = s(&folder);
+        assert_eq!(g.locate(&folder), Located::NoAnswer, "{case}");
+        let mut core = core_at(&t, case, g);
+        assert_eq!(core.scoper.fresh(&path), Err(NoAnswer), "{case}");
+        assert_eq!(core.scoper.identify(&path), None, "{case}: no marker scope");
+        let r = core.hook_at(Host::Codex, &codex("session-start", "s1", &path), T0);
+        assert_eq!((r.output.as_str(), r.log.as_deref()), ("", Some("scope unknown: git did not answer")), "{case}: no injection");
+        assert_eq!(project_of(&core, "s1"), None, "{case}: not registered");
+        // git answers again: the same Scoper finds the Git scope (nothing was cached) and a new session registers it
+        core.scoper.git = Git::new("git");
+        if broken {
+            std::fs::remove_file(folder.join(".git")).unwrap();
+            new_repo(&folder);
+        }
+        let found = core.scoper.identify(&path).unwrap_or_else(|| panic!("{case}: a scope after recovery"));
+        assert!(found.git && found.worktree_path.ends_with(&case.replace([' ', '.'], "_")), "{case}");
+        let r = core.hook_at(Host::Codex, &codex("session-start", "s2", &path), T0);
+        assert!(r.log.is_none(), "{case}: {:?}", r.log);
+        assert_eq!(project_of(&core, "s2"), Some(found.project_id), "{case}");
+    }
+}
+
+#[test]
+fn a_plain_folder_and_a_missing_git_get_the_marker() {
+    let t = TempDir::new("marker");
+    let parent = t.path().join("parent");
+    std::fs::create_dir_all(parent.join("plain/sub")).unwrap();
+    std::fs::write(parent.join(".membaton"), "").unwrap();
+    new_repo(&parent.join("repo"));
+    let sc = scoper(&t.path().join("home"));
+    assert_eq!(sc.git.locate(&parent.join("plain/sub")), Located::NotRepo);
+    let m = sc.fresh(&s(&parent.join("plain/sub"))).unwrap().unwrap();
+    assert!(!m.git && m.worktree_path.ends_with("/parent"));
+    let none = Scoper::new(Git::new(t.path().join("no/such/git.exe")), t.path().join("home"));
+    assert_eq!(none.git.locate(&parent.join("repo")), Located::NotRepo);
+    assert_eq!(none.fresh(&s(&parent.join("repo"))).unwrap(), Some(m));
+}
+
+#[test]
+fn new_sessions_and_memory_commands_see_a_boundary_created_later() {
+    let t = TempDir::new("fresh");
+    let parent = t.path().join("parent");
+    let child = parent.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(parent.join(".membaton"), "").unwrap();
+    let core = core_at(&t, "db", Git::new("git"));
+    let path = s(&child);
+    core.hook_at(Host::Codex, &codex("session-start", "a", &path), T0);
+    let parent_project = project_of(&core, "a").unwrap();
+    // the folder gets its own marker: new sessions with the same string and with an alias see it
+    std::fs::write(child.join(".membaton"), "").unwrap();
+    let own = core.scoper.fresh(&path).unwrap().unwrap();
+    assert_ne!(own.project_id, parent_project);
+    core.hook_at(Host::Codex, &codex("session-start", "b", &path), T0);
+    core.hook_at(Host::Codex, &codex("session-start", "c", &format!("{path}\\.")), T0);
+    assert_eq!((project_of(&core, "b"), project_of(&core, "c")), (Some(own.project_id.clone()), Some(own.project_id.clone())));
+    // a memory command identifies afresh too
+    let mut v = serde_json::json!({"cwd": path, "topic": "t", "title": "a title", "body": "a body"});
+    core.admin_memory("decision-add", &v, T0).unwrap();
+    let stored: String = core.conn().query_row("SELECT project_id FROM memory", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, own.project_id);
+    // the registered session keeps its project, also while its hooks race new sessions' registrations
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            for _ in 0..10 {
+                core.hook_at(Host::Codex, &codex("prompt", "a", &path), T0);
+            }
+        });
+        sc.spawn(|| {
+            for i in 0..5 {
+                core.hook_at(Host::Codex, &codex("session-start", &format!("n{i}"), &path), T0);
+            }
+        });
+    });
+    assert_eq!(project_of(&core, "a"), Some(parent_project));
+    for i in 0..5 {
+        assert_eq!(project_of(&core, &format!("n{i}")), Some(own.project_id.clone()), "n{i}");
+    }
+    // a nested repository
+    new_repo(&child);
+    core.hook_at(Host::Codex, &codex("session-start", "d", &path), T0);
+    let repo = core.scoper.identify(&path).unwrap();
+    assert!(repo.git);
+    assert_eq!(project_of(&core, "d"), Some(repo.project_id.clone()));
+    v["topic"] = serde_json::json!("u");
+    core.admin_memory("decision-add", &v, T0).unwrap();
+    let latest: String = core.conn().query_row("SELECT project_id FROM memory WHERE topic_key='u'", [], |r| r.get(0)).unwrap();
+    assert_eq!(latest, repo.project_id);
+}
+
+#[test]
+fn a_removed_marker_gives_the_next_boundary_or_none() {
+    let t = TempDir::new("removed");
+    let (grand, parent) = (t.path().join("grand"), t.path().join("grand/parent"));
+    let x = parent.join("x");
+    std::fs::create_dir_all(&x).unwrap();
+    std::fs::write(grand.join(".membaton"), "").unwrap();
+    std::fs::write(parent.join(".membaton"), "").unwrap();
+    let core = core_at(&t, "db", Git::new("git"));
+    let path = s(&x);
+    core.hook_at(Host::Codex, &codex("session-start", "a", &path), T0);
+    let first = core.scoper.identify(&path).unwrap();
+    assert!(first.worktree_path.ends_with("/parent"));
+    std::fs::remove_file(parent.join(".membaton")).unwrap();
+    core.hook_at(Host::Codex, &codex("session-start", "b", &path), T0);
+    let above = core.scoper.identify(&path).unwrap();
+    assert!(above.worktree_path.ends_with("/grand"), "{}", above.worktree_path);
+    assert_eq!(project_of(&core, "b"), Some(above.project_id));
+    assert_eq!(project_of(&core, "a"), Some(first.project_id), "a registered session keeps its project");
+    std::fs::remove_file(grand.join(".membaton")).unwrap();
+    let r = core.hook_at(Host::Codex, &codex("session-start", "c", &path), T0);
+    assert!(r.log.unwrap().starts_with("no scope for the project path"));
+    assert_eq!(project_of(&core, "c"), None);
+    assert_eq!(core.scoper.identify(&path), None, "a fresh none removed the cached scope");
+}
+
+/// A git stand-in whose first call after `hold` appears runs git, writes `held` and answers only once `go` appears.
+fn holding_git(dir: &Path) -> Git {
+    let body = "@echo off\nif not exist \"%~dp0hold\" goto plain\nren \"%~dp0hold\" holding >nul 2>&1 || goto plain\n\
+        git %* >\"%~dp0out.txt\" 2>\"%~dp0err.txt\"\nset rc=%errorlevel%\necho.>\"%~dp0held\"\n\
+        :wait\nif exist \"%~dp0go\" goto done\nping -n 2 127.0.0.1 >nul\ngoto wait\n\
+        :done\ntype \"%~dp0out.txt\"\ntype \"%~dp0err.txt\" 1>&2\nexit /b %rc%\n:plain\ngit %*\n";
+    Git { path: bat(dir, "hold-git.bat", body), timeout: Duration::from_secs(60) }
+}
+
+fn await_file(p: &Path) {
+    let t0 = Instant::now();
+    while !p.exists() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the held git call did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_older_lookup_never_overrides_a_newer_one() {
+    let t = TempDir::new("generation");
+    let stub = t.path().join("stub");
+    std::fs::create_dir_all(&stub).unwrap();
+    let sc = Scoper::new(holding_git(&stub), t.path().join("home"));
+    let arm = || {
+        for f in ["holding", "held", "go"] {
+            let _ = std::fs::remove_file(stub.join(f));
+        }
+        std::fs::write(stub.join("hold"), "").unwrap();
+    };
+    // an older positive finishing after a newer none is dropped
+    let f = t.path().join("f");
+    new_repo(&f);
+    let path = s(&f);
+    arm();
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| sc.fresh(&path));
+        await_file(&stub.join("held"));
+        std::fs::rename(f.join(".git"), f.join("git-off")).unwrap();
+        assert_eq!(sc.fresh(&path), Ok(None), "the newer lookup");
+        std::fs::write(stub.join("go"), "").unwrap();
+        assert!(older.join().unwrap().unwrap().is_some_and(|s| s.git), "the older lookup saw the repository");
+    });
+    assert_eq!(sc.identify(&path), None, "the newer none stays");
+    // an older none finishing after a newer positive is dropped
+    let g = t.path().join("g");
+    std::fs::create_dir_all(&g).unwrap();
+    let path = s(&g);
+    arm();
+    let newer = std::thread::scope(|scope| {
+        let older = scope.spawn(|| sc.fresh(&path));
+        await_file(&stub.join("held"));
+        new_repo(&g);
+        let newer = sc.fresh(&path).unwrap().unwrap();
+        std::fs::write(stub.join("go"), "").unwrap();
+        assert_eq!(older.join().unwrap(), Ok(None), "the older lookup saw no repository");
+        newer
+    });
+    std::fs::rename(g.join(".git"), g.join("git-off")).unwrap();
+    assert_eq!(sc.identify(&path), Some(newer), "the newer positive stays cached");
+}
+
+#[test]
+fn a_new_session_looks_up_one_path_string_once() {
+    let t = TempDir::new("once");
+    let repo = t.path().join("r");
+    new_repo(&repo);
+    let counting = bat(t.path(), "count.bat", "@echo %*>>\"%~dp0calls.txt\"\n@git %*\n");
+    let sc = Scoper::new(Git::new(&counting), t.path().join("home"));
+    let lookups = || std::fs::read_to_string(t.path().join("calls.txt")).unwrap_or_default().matches("--show-toplevel").count();
+    let path = s(&repo);
+    let call = HookCall { host: Host::Codex, session_id: "c", cwd: &path, claude_project_dir: None, parent: None, clear_host: false };
+    scope::prepare(&sc, &call, true);
+    assert_eq!(lookups(), 1, "Codex: the anchor is cwd");
+    let call = HookCall { host: Host::Claude, claude_project_dir: Some(&path), ..call };
+    scope::prepare(&sc, &call, true);
+    assert_eq!(lookups(), 2, "Claude with CLAUDE_PROJECT_DIR equal to cwd");
+    let sub = s(&repo.join("."));
+    let call = HookCall { cwd: &sub, ..call };
+    scope::prepare(&sc, &call, true);
+    assert_eq!(lookups(), 4, "two strings, two lookups");
+    scope::prepare(&sc, &call, false);
+    assert_eq!(lookups(), 4, "a known session's cwd uses the cache");
+}
+
+#[test]
+fn a_registering_hook_without_git_is_followed_by_a_registering_later_hook() {
+    let t = TempDir::new("late");
+    let repo = t.path().join("r");
+    new_repo(&repo);
+    let path = s(&repo);
+    let mut core = core_at(&t, "db", Git { path: "git".into(), timeout: Duration::ZERO });
+    let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0);
+    assert_eq!((r.output.as_str(), r.log.as_deref()), ("", Some("scope unknown: git did not answer")));
+    assert_eq!(project_of(&core, "s"), None);
+    core.scoper.git = Git::new("git");
+    let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0 + 1000);
+    assert!(r.log.is_none(), "{:?}", r.log);
+    assert_eq!(project_of(&core, "s"), Some(core.scoper.identify(&path).unwrap().project_id));
 }

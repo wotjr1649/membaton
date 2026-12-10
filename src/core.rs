@@ -123,6 +123,7 @@ impl Core {
         let reg = scope::register_prepared(&mut self.conn(), &self.scoper, &call, pre, w).map_err(|e| match e {
             RegisterError::NoProjectDir => HookFail::Log("CLAUDE_PROJECT_DIR is not set; session not registered".into()),
             RegisterError::NoScope => HookFail::Log("no scope for the project path (no Git repository, no .membaton marker, or the home folder); session not registered".into()),
+            RegisterError::NoAnswer => HookFail::Log("scope unknown: git did not answer".into()),
             RegisterError::BadSessionId => HookFail::Log("bad session_id".into()),
             RegisterError::Db(e) => HookFail::Db(e),
         })?;
@@ -353,7 +354,8 @@ impl Core {
             "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
-        let sc = self.scoper.identify(b["cwd"].as_str().unwrap_or("")).ok_or(NO_PROJECT)?;
+        // a fresh lookup (spec 2.2); no answer from git is no project for this call
+        let sc = self.scoper.fresh(b["cwd"].as_str().unwrap_or("")).ok().flatten().ok_or(NO_PROJECT)?;
         scope::record_scope(&mut self.conn(), &sc, w).map_err(db)?;
         let p = sc.project_id.as_str();
         let target = || match (b["id"].as_i64(), b["topic"].as_str()) {
