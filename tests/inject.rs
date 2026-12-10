@@ -382,7 +382,9 @@ fn previews(shown: &[bool]) -> usize {
 fn previews_leave_before_any_line_at_the_default_budget() {
     let s = Settings::default();
     let latin = |i: usize| format!("{i:02}") + &"x".repeat(38);
-    let hangul = |i: usize| format!("{i:02}") + &"결".repeat(38);
+    let hangul = |_: usize| "결".repeat(40);
+    // the block without its previews (spec 3's title-only totals)
+    let title_only = |t: &str| est_tokens(&t.lines().map(|l| l.split(" — ").next().unwrap_or_default()).collect::<Vec<_>>().join("\n"));
     let run = |title: &dyn Fn(usize) -> String, body: &str, s: &Settings| {
         let ds: Vec<_> = (0..15).map(|i| (Trust::Agent, title(i), body.to_string())).collect();
         start_with(median_fields(), &ds, s)
@@ -391,7 +393,8 @@ fn previews_leave_before_any_line_at_the_default_budget() {
     let text = run(&latin, &"y".repeat(240), &s);
     let (n, shown) = decision_lines(&text, "xxxx");
     let p = previews(&shown);
-    assert!(n == 15 && (5..=7).contains(&p), "Latin/Latin: {n} lines, {p} previews");
+    assert!(n == 15 && p == 6, "Latin/Latin: {n} lines, {p} previews");
+    assert_eq!(title_only(&text), 737, "Latin titles: title-only total");
     assert!(shown.iter().take(p).all(|x| *x), "Latin/Latin: the oldest previews leave first");
     assert!(!text.contains("more decisions"), "Latin/Latin: the N more line counts lines only");
     assert!(est_tokens(&text) <= 1200, "Latin/Latin: within the budget");
@@ -399,11 +402,13 @@ fn previews_leave_before_any_line_at_the_default_budget() {
     let text = run(&latin, &"요".repeat(240), &s);
     let (n, shown) = decision_lines(&text, "xxxx");
     println!("full previews kept: Latin/Latin {p}, Latin/Hangul {}", previews(&shown));
-    assert!(n == 15 && (1..=2).contains(&previews(&shown)), "Latin/Hangul: {n} lines, {} previews", previews(&shown));
+    assert!(n == 15 && previews(&shown) == 1, "Latin/Hangul: {n} lines, {} previews", previews(&shown));
+    assert_eq!(title_only(&text), 737, "Latin/Hangul: title-only total");
     // Hangul title and body: 15 lines, no preview
     let text = run(&hangul, &"요".repeat(240), &s);
     let (n, shown) = decision_lines(&text, "결결결");
     assert!(n == 15 && previews(&shown) == 0, "Hangul/Hangul: {n} lines, {} previews", previews(&shown));
+    assert_eq!(title_only(&text), 1166, "Hangul titles: title-only total");
     assert!(!text.contains("more decisions"), "Hangul/Hangul: no line left out");
     // a budget so low that lines go too: no preview left, and N more counts the lines
     let low = Settings { session_start_max_tokens: 600, ..Default::default() };

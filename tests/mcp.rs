@@ -429,6 +429,15 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert!(recall.contains("put Korean and English keywords in one query; it falls back to OR"), "{recall}");
     let cp = tools.iter().find(|t| t["name"] == "work_checkpoint").unwrap();
     assert_eq!(cp["inputSchema"]["properties"]["why"]["description"], "At most 400 characters.", "why at 400");
+    // decision_upsert's parameter documents (0015 spec 5): each number is its own constant
+    let up = &tools.iter().find(|t| t["name"] == "decision_upsert").unwrap()["inputSchema"]["properties"];
+    let doc = |k: &str| up[k]["description"].as_str().unwrap_or_default().to_string();
+    assert_eq!(doc("topic_key"), "Short stable key such as \"auth-session-storage\"; one decision per topic.", "topic_key document");
+    let (stored, shown, preview) = (membaton::sanitize::DECISION_TITLE_MAX, inject::DECISION_TITLE_CHARS, inject::DECISION_PREVIEW_CHARS);
+    let title = format!("At most {stored} characters. Other sessions see the title (cut to {shown} characters) and the body's first {preview}: state the decision itself, as in \"Report order: total descending, ties by name\".");
+    assert_eq!(doc("title"), title, "title document");
+    assert_eq!((stored, shown, preview), (80, 40, 240), "three numbers apart");
+    assert_eq!(doc("body"), "At most 2,000 characters; put the decision first.", "body document");
     assert!(cp["description"].as_str().unwrap().contains("Include only what the repository does not hold"), "{cp}");
     let props = &cp["inputSchema"]["properties"];
     for (k, note) in [("changed", "Uncommitted changes"), ("verified", "Failed attempts and why"), ("open", "Running work and open questions")] {

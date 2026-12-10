@@ -111,11 +111,11 @@ pub struct GetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct UpsertArgs {
-    /// Short stable key such as "auth-session-storage".
+    /// Short stable key such as "auth-session-storage"; one decision per topic.
     pub topic_key: String,
-    /// At most 80 characters.
+    /// At most 80 characters. Other sessions see the title (cut to 40 characters) and the body's first 240: state the decision itself, as in "Report order: total descending, ties by name".
     pub title: String,
-    /// At most 2,000 characters.
+    /// At most 2,000 characters; put the decision first.
     pub body: String,
     /// The revision you read; a different current revision is a conflict.
     pub expected_revision: Option<i64>,
