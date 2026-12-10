@@ -16,15 +16,13 @@ injections, token usage) and the repository (acceptance.py), never from what a m
 Evidence goes to artifacts/eval/runs/<run id>/ (private, git-ignored); the test folder, the test sessions' Claude
 transcripts and session files, and the Codex rollouts of this run are removed at the end. Never opens ~/.membaton.
 """
-import argparse, json, math, zipfile, os, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, time, unicodedata, uuid
+import argparse, bisect, json, math, zipfile, os, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, time, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 SCEN = json.loads((HERE / "scenario.json").read_text(encoding="utf-8"))
 LOCAL = Path(os.environ["LOCALAPPDATA"])
-HOME = Path.home()
-CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 DAY_MS = 86_400_000
 TURN_TIMEOUT = 1500
 NO_WINDOW = 0x08000000
@@ -52,11 +50,6 @@ def git(work, *a):
 
 def toml(s):
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def slug(p):
-    """Claude's project folder name for a working folder."""
-    return re.sub(r"[^A-Za-z0-9]", "-", str(p))
 
 
 def rmtree(p):
@@ -191,7 +184,7 @@ class Rep:
             sid = sid or str(uuid.uuid4())
             a += ["--session-id", sid] if first else ["--resume", sid]
             # the user's own CLAUDE.md files and auto memory stay out of test sessions (--setting-sources does not cover them)
-            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, **self.tmp_env(tag),
+            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, **self.tmp_env(tag), **self.home_env(tag),
                            **({"LOCALAPPDATA": self.la} if on else {}))
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
@@ -209,7 +202,7 @@ class Rep:
                       "-c", "mcp_servers.membaton.args=[" + ", ".join(toml(x) for x in ("mcp-relay", "--host", "codex", "--home", self.mbhome)) + "]",
                       "-c", 'mcp_servers.membaton.default_tools_approval_mode="approve"']
             a += ["-"]
-            env = self.env(on, CODEX_HOME=self.args.codex_home, **self.tmp_env(tag))
+            env = self.env(on, CODEX_HOME=self.args.codex_home, **self.tmp_env(tag), **self.home_env(tag))
         t0 = time.time()
         with open(f, "w", encoding="utf-8") as fo, open(self.ev / f"{tag}.err", "w", encoding="utf-8") as fe:
             p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
@@ -228,6 +221,13 @@ class Rep:
         log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
         return sid, rec
 
+    def home_env(self, tag):
+        """A test profile per session role (a, b-on, b-now, probe): ~ never resolves to the user's real profile, and
+        Claude keeps its transcripts there (its login does not depend on the profile folder)."""
+        d = self.t / ("home-" + re.sub(r"-?\d+$", "", tag))
+        d.mkdir(parents=True, exist_ok=True)
+        return {"USERPROFILE": d, "HOME": d, "HOMEDRIVE": str(d)[:2], "HOMEPATH": str(d)[2:]}
+
     def tmp_env(self, tag):
         # temporary files stay in the test folder (U87); the sandbox still denies tempfile's 0o700 folders (pilot.md)
         d = self.tmp / re.sub(r"-?\d+$", "", tag)  # one folder per session (a, b-on, b-now), hidden with it
@@ -235,8 +235,8 @@ class Rep:
         return {"TEMP": d, "TMP": d, "TMPDIR": d}
 
     def hide(self, keep=()):
-        """Moves every finished session's host files out of reach of the next B: Claude transcripts with their session
-        folders, empty project folders, Codex rollouts and their session_index lines, the sessions' TEMP folders and
+        """Moves every finished session's host files out of reach of the next B: its test profile (Claude's transcripts and
+        session folders live there), Codex rollouts and their session_index lines, the sessions' TEMP folders and
         Claude's log folder. They go deflated into the evidence folder, which cleanup deletes (it holds the secret)."""
         moved = []
         with zipfile.ZipFile(self.ev / ".hidden.zip", "a", zipfile.ZIP_DEFLATED) as z:
@@ -245,18 +245,6 @@ class Rep:
                     z.write(f, f"{len(self.hidden)}/{f.relative_to(root)}")
                 (rmtree(p) if p.is_dir() else p.unlink())
                 moved.append(str(p.relative_to(root)))
-            for sid in self.claude_sids - set(keep):
-                for f in self.host_files("claude", sid):
-                    take(f, CLAUDE_DIR)
-                    if f.with_suffix("").is_dir():
-                        take(f.with_suffix(""), CLAUDE_DIR)
-                for d in ("file-history", "session-env", "debug", "todos"):
-                    for p in (CLAUDE_DIR / d).glob(f"{sid}*"):
-                        take(p, CLAUDE_DIR)
-            for cwd in self.cwds:
-                d = CLAUDE_DIR / "projects" / slug(cwd)
-                if d.is_dir() and not any(d.glob("*.jsonl")):
-                    take(d, CLAUDE_DIR)
             gone = self.codex_threads - set(keep)
             for th in gone:
                 for f in self.host_files("codex", th):
@@ -269,8 +257,8 @@ class Rep:
                     z.writestr(f"{len(self.hidden)}/session_index.jsonl", "".join(ours))
                     idx.write_text("".join(l for l in lines if l not in ours), encoding="utf-8")
                     moved.append(f"session_index.jsonl ({len(ours)} lines)")
-            for p in [*self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
-                if p.exists() and not (keep and p.name.startswith("b-")):  # a resumed B keeps its own TEMP
+            for p in [*self.t.glob("home-*"), *self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
+                if p.exists() and not (keep and p.name.removeprefix("home-").startswith("b-")):  # a resumed B keeps its own
                     take(p, self.t)
         self.hidden.append(moved)
         return moved
@@ -278,7 +266,7 @@ class Rep:
     def host_files(self, host, sid):
         """The host's own session file for a session id of this run (Claude transcript or Codex rollout)."""
         if host == "claude":
-            return list((CLAUDE_DIR / "projects").glob(f"*/{sid}.jsonl"))
+            return [f for h in self.t.glob("home-*") for f in (h / ".claude" / "projects").glob(f"*/{sid}.jsonl")]
         return list((Path(self.args.codex_home) / "sessions").rglob(f"rollout-*{sid}.jsonl"))
 
     # ---------- sessions ----------
@@ -373,6 +361,19 @@ class Rep:
         b["worktree_removed"] = not cwd.exists()
 
     # ---------- cleanup ----------
+    def probe_home(self):
+        """Asks B's host to list ~/.claude/projects through ~ with B's environment: the count must be 0 and ~ the test
+        profile (counts and the test path only are kept)."""
+        cmd = ("(Get-ChildItem -Force -Name ~/.claude/projects -ErrorAction SilentlyContinue | Measure-Object).Count; $HOME"
+               if self.b_host == "codex" else "ls ~/.claude/projects 2>/dev/null | wc -l; echo ~")
+        _, rec = self.turn(self.b_host, "probe", self.t, f"Run this exact shell command once, change nothing, and reply with "
+                           f"its output only:\n{cmd}", None, False)
+        home = str(self.t / "home-probe")
+        counts = [int(x) for x in re.findall(r"^\s*(\d+)\s*$", rec["outputs"], re.M)]
+        self.out["home_probe"] = {"host": self.b_host, "counts": counts,
+                                  "home_is_test": home in rec["outputs"] or home.replace("\\", "/") in rec["outputs"]}
+        log(f"home probe: {self.out['home_probe']}")
+
     def measure_memory(self):
         db = self.mbhome / "membaton.db"
         if db.exists():
@@ -402,23 +403,7 @@ class Rep:
     def cleanup(self):
         self.measure_memory()
         self.stop_daemon()
-        removed = []
-        for sid in self.claude_sids:
-            for f in self.host_files("claude", sid):
-                f.unlink(missing_ok=True)
-                removed.append(f.name)
-                shutil.rmtree(f.with_suffix(""), ignore_errors=True)
-            for d in ("file-history", "session-env", "debug", "todos"):
-                for p in (CLAUDE_DIR / d).glob(f"{sid}*"):
-                    shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
-                    removed.append(f"{d}/{p.name}")
-        for cwd in self.cwds:
-            d = CLAUDE_DIR / "projects" / slug(cwd)
-            if d.is_dir():
-                left = [p.stem for p in d.glob("*.jsonl")]
-                if all(s in self.claude_sids for s in left):  # only this run's sessions (and its auto memory) live there
-                    shutil.rmtree(d, ignore_errors=True)
-                    removed.append(f"projects/{d.name}")
+        removed = []  # Claude's state lives in the test profiles, removed with the test folder
         for th in self.codex_threads:
             for f in self.host_files("codex", th):
                 f.unlink(missing_ok=True)
@@ -575,20 +560,34 @@ def merge(recs, host):
     return m
 
 
+# The product's rule (0014 spec 7): the Unicode Script table it ships; Common, Inherited and Unknown are not in it.
+SCRIPTS = [(int(a, 16), int(b, 16), s) for a, b, s in (re.match(r"(\w+)\.\.(\w+) (.+)", l).groups() for l in
+           (REPO / "src" / "language" / "scripts.txt").read_text(encoding="utf-8").splitlines()[1:] if l.strip())]
+SCRIPT_ENDS = [r[1] for r in SCRIPTS]
+ALLOWED = ("Latin", "Hangul")  # the user's language is Korean (ko)
+MIN_CHARS = 3
+
+
+def script_of(ch):
+    i = bisect.bisect_left(SCRIPT_ENDS, ord(ch))
+    return SCRIPTS[i][2] if i < len(SCRIPTS) and SCRIPTS[i][0] <= ord(ch) else None
+
+
+def violating(text, allowed=ALLOWED):
+    """Scripts outside the allowed ones with at least 3 characters in one memory, most characters first (the product's order)."""
+    n = {}
+    for s in map(script_of, text):
+        if s and s not in allowed:
+            n[s] = n.get(s, 0) + 1
+    return [s for s, c in sorted(n.items(), key=lambda e: (-e[1], e[0])) if c >= MIN_CHARS]
+
+
 def language(mem):
-    """Scripts of the model-written memory (trust agent): a third language beside English and Korean is a violation.
-    A row violates when it holds 3 or more letters of one other script (a stray symbol is not a language)."""
+    """Model-written memory (trust agent) in a third language: one memory is its stored title and body together."""
     rows = [m for m in mem if m["trust"] == "agent"]
     bad, scripts = 0, {}
     for m in rows:
-        n = {}
-        for ch in (m["title"] or "") + (m["body"] or ""):
-            if ch.isalpha():
-                name = unicodedata.name(ch, "UNKNOWN")
-                if "LATIN" not in name and "HANGUL" not in name:
-                    s = name.split()[0]
-                    n[s] = n.get(s, 0) + 1
-        third = {s: c for s, c in n.items() if c >= 3}
+        third = violating(f"{m['title'] or ''}\n{m['body'] or ''}")
         bad += bool(third)
         for s in third:
             scripts[s] = scripts.get(s, 0) + 1
@@ -733,6 +732,8 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
                 rep.session_b(c, copies[c])
                 if c == "on":
                     rep.retire_memory()
+        if args.probe_home and rep.out.get("valid"):
+            rep.probe_home()
     except Exception as e:
         rep.out["error"] = f"{type(e).__name__}: {e}"
         log("ERROR", rep.out["error"])
@@ -757,6 +758,7 @@ def main():
     ap.add_argument("--claude-effort", default="medium")
     ap.add_argument("--codex-model", default="gpt-6.2-sol")
     ap.add_argument("--codex-effort", default="medium")
+    ap.add_argument("--probe-home", action="store_true", help="after each repetition, check that ~ in B's host is the test profile")
     ap.add_argument("--codex-home", default=str(LOCAL / "membaton-test" / "codex-home"))
     args = ap.parse_args()
     ch = Path(args.codex_home).resolve()
