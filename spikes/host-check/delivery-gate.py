@@ -436,7 +436,7 @@ class Daemon:
         exp = now_ms() + 600_000
         cred = f"mcp1.{exp}." + hmac.new(self.token.encode(), f"membaton-mcp-v1|{exp}".encode(), hashlib.sha256).hexdigest()
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args, "_meta": {"sessionId": sid}}}
-        r = self.post("/mcp", body, cred, {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25"})
+        r = self.post("/mcp", body, cred, {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"})
         res = r.get("result") or {}
         if r.get("error") or res.get("isError"):
             raise RuntimeError(f"{name} failed: {json.dumps(r.get('error') or res.get('content'), ensure_ascii=False)[:300]}")

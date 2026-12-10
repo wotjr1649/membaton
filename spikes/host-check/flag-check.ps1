@@ -7,7 +7,10 @@
 # HTTP server; server/discover gets -32601) as a url server, the flag off, then on.
 # -Matrix instead runs mcp_2026_07_28 x mcp_connection_sharing (both servers), sharing off + flag on with the per-server
 # CODEX_MCP_PROTOCOL_VERSION=2026-07-28 env, then two default runs that call memory_recall twice around a 30 s sleep: the
-# test daemon restarted between the calls (restart-daemon), and the relay process tree killed between them (kill-relay).
+# test daemon restarted between the calls (restart-daemon), and the relay process tree killed between them (kill-relay), then
+# s0-file (mcp_connection_sharing off in the test config.toml by codex features disable) and s1-enable (codex features enable
+# mcp_connection_sharing, a new session); each -Matrix run records the test database's mcp_era_* values after it (0013 spec 6).
+# The default set and -Matrix end by printing the test home's membaton doctor mcp lines.
 # Usage: pwsh -File spikes/host-check/flag-check.ps1 [-CodexHome <dir>] [-Extra | -Matrix]
 param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [string]$Model = 'gpt-6-luna', [switch]$Extra, [switch]$Matrix)
 $ErrorActionPreference = 'Stop'
@@ -32,6 +35,13 @@ function TArr([string[]]$a) { '[' + (($a | ForEach-Object { Toml $_ }) -join ', 
 & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
 if ($LASTEXITCODE) { throw 'cargo build failed' }
 $mb = Join-Path $repo 'target\debug\membaton.exe'
+# The test home's doctor mcp lines (0013 spec 5); CLAUDE_CONFIG_DIR names a missing test folder, so doctor reads no Claude home.
+function DoctorMcp {
+  $saved = $env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR = Join-Path $out 'no-claude-config'
+  try { @(& $mb doctor 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match '^\[\w+\] mcp: ' }) } finally { $env:CLAUDE_CONFIG_DIR = $saved }
+}
+function Era { (& $py -I (Join-Path $here 'flag_query.py') (Join-Path $mbHome 'membaton.db') | ConvertFrom-Json).mcp_era }
+function Snap($r) { $r.era = Era; Write-Host "  era: $($r.era | ConvertTo-Json -Compress)"; $r }
 $mbHome = Join-Path $out 'mbhome'
 New-Item -ItemType Directory -Force $mbHome | Out-Null
 $sport = FreePort
@@ -102,13 +112,13 @@ try {
   if ($st -notmatch "pid=$($daemon.Id)\b") { throw "the test daemon did not start: $st" }
   $f.daemon_pid = $daemon.Id
   if ($Matrix) {
-    $runs += RunFlag 'f0-s1' @()
-    $runs += RunFlag 'f1-s1' @('--enable', 'mcp_2026_07_28')
-    $runs += RunFlag 'f0-s0' @('--disable', 'mcp_connection_sharing')
-    $runs += RunFlag 'f1-s0' @('--enable', 'mcp_2026_07_28', '--disable', 'mcp_connection_sharing')
-    $runs += RunFlag 'f1-s0-env' @('--enable', 'mcp_2026_07_28', '--disable', 'mcp_connection_sharing', '-c', 'mcp_servers.membaton.env={CODEX_MCP_PROTOCOL_VERSION="2026-07-28"}', '-c', 'mcp_servers.old2025.env={CODEX_MCP_PROTOCOL_VERSION="2026-07-28"}')
+    $runs += Snap (RunFlag 'f0-s1' @())
+    $runs += Snap (RunFlag 'f1-s1' @('--enable', 'mcp_2026_07_28'))
+    $runs += Snap (RunFlag 'f0-s0' @('--disable', 'mcp_connection_sharing'))
+    $runs += Snap (RunFlag 'f1-s0' @('--enable', 'mcp_2026_07_28', '--disable', 'mcp_connection_sharing'))
+    $runs += Snap (RunFlag 'f1-s0-env' @('--enable', 'mcp_2026_07_28', '--disable', 'mcp_connection_sharing', '-c', 'mcp_servers.membaton.env={CODEX_MCP_PROTOCOL_VERSION="2026-07-28"}', '-c', 'mcp_servers.old2025.env={CODEX_MCP_PROTOCOL_VERSION="2026-07-28"}'))
     $twice = 'Harness test. 1) Call the membaton memory_recall tool once with query flagcheck; report only whether it returned an error. 2) Run the shell command  Start-Sleep -Seconds 30  3) Call the membaton memory_recall tool once more with query flagcheck; report whether it returned an error and print the exact error text if any. Reply DONE.'
-    $runs += RunMid 'restart-daemon' @() $twice {
+    $runs += Snap (RunMid 'restart-daemon' @() $twice {
       $old = $script:daemon.Id
       $stopOut = (& $mb daemon stop 2>&1 | Out-String).Trim()
       [void]$script:daemon.WaitForExit(15000)
@@ -118,12 +128,23 @@ try {
       $u = (Get-Date).AddSeconds(20)
       do { Start-Sleep 1; $s = (& $mb daemon status 2>&1 | Out-String).Trim() } while ($s -notmatch "pid=$($script:daemon.Id)\b" -and (Get-Date) -lt $u)
       [ordered]@{ old_pid = $old; stop = $stopOut; new_pid = $script:daemon.Id; new_up = $s -match "pid=$($script:daemon.Id)\b"; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000 }
-    }
-    $runs += RunMid 'kill-relay' @() $twice {
+    })
+    $runs += Snap (RunMid 'kill-relay' @() $twice {
       $w = @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" | Where-Object { $_.CommandLine -like '*kill-relay-relay.jsonl*' })
       foreach ($p in $w) { taskkill /T /F /PID $p.ProcessId 2>$null | Out-Null }
       [ordered]@{ killed_wrappers = $w.Count; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000 }
-    }
+    })
+    # The sharing re-enable run (0013 spec 6): sharing off in config.toml, then Codex's own enable command and a new session.
+    $f.sharing_disable_output = @(& codex features disable mcp_connection_sharing 2>&1 | ForEach-Object { "$_" }); $f.sharing_disable_exit = $LASTEXITCODE
+    $f.config_after_sharing_disable = Get-Content -Raw -LiteralPath $cfgFile -ErrorAction SilentlyContinue
+    $runs += Snap (RunFlag 's0-file' @())
+    $f.doctor_mcp_sharing_off = DoctorMcp
+    $f.sharing_enable_output = @(& codex features enable mcp_connection_sharing 2>&1 | ForEach-Object { "$_" }); $f.sharing_enable_exit = $LASTEXITCODE
+    $f.config_after_sharing_enable = Get-Content -Raw -LiteralPath $cfgFile -ErrorAction SilentlyContinue
+    $runs += Snap (RunFlag 's1-enable' @())
+    Remove-Item -LiteralPath $cfgFile
+    $f.doctor_mcp = DoctorMcp
+    $f.doctor_mcp | ForEach-Object { Write-Host $_ }
     $f.db = & $py -I (Join-Path $here 'flag_query.py') (Join-Path $mbHome 'membaton.db') | ConvertFrom-Json
     return
   }
@@ -154,6 +175,8 @@ try {
   $f.features_list_after_disable = @(& codex features list 2>&1 | ForEach-Object { "$_" })
   $f.enable_again_output = @(& codex features enable mcp_2026_07_28 2>&1 | ForEach-Object { "$_" })
   $f.config_after_enable_again = Get-Content -Raw -LiteralPath $cfgFile -ErrorAction SilentlyContinue
+  $f.doctor_mcp = DoctorMcp
+  $f.doctor_mcp | ForEach-Object { Write-Host $_ }
   $f.db = & $py -I (Join-Path $here 'flag_query.py') (Join-Path $mbHome 'membaton.db') | ConvertFrom-Json
 } finally {
   if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }

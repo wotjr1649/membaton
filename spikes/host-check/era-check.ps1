@@ -4,7 +4,7 @@
 # relaylog.py, whose <case>-mcp.jsonl holds methods, ids, protocol versions and error codes (no content).
 #   era1: the debug membaton relay (--home <test home>) with the test plugin copy's hooks (they start the test daemon), as c8.
 #   era2: mcpstub.py legacy (server/discover -32601, initialize 2025-11-25).  era3: mcpstub.py modern (2026-07-28 only).
-# Needs target\debug\membaton.exe (cargo build first).
+# Needs target\debug\membaton.exe (cargo build first). Ends by printing the test home's membaton doctor mcp lines (doctor-mcp.txt).
 param([Parameter(Mandatory)][string]$Out, [string]$Model = 'haiku')
 $ErrorActionPreference = 'Stop'
 $Out = [IO.Path]::GetFullPath($Out)
@@ -58,6 +58,12 @@ try {
 } finally {
   $env:LOCALAPPDATA = $savedLa
   & $mb daemon stop | Out-Host
+  # The test home's doctor mcp lines (0013 spec 5); CODEX_HOME and CLAUDE_CONFIG_DIR name missing test folders, so doctor reads no host home.
+  $savedCodex = $env:CODEX_HOME; $savedClaude = $env:CLAUDE_CONFIG_DIR
+  $env:CODEX_HOME = Join-Path $Out 'no-codex-home'; $env:CLAUDE_CONFIG_DIR = Join-Path $Out 'no-claude-config'
+  try { $doc = @(& $mb doctor 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -match '^\[\w+\] mcp: ' }) } finally { $env:CODEX_HOME = $savedCodex; $env:CLAUDE_CONFIG_DIR = $savedClaude }
+  $doc | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $Out 'doctor-mcp.txt')
+  $doc | ForEach-Object { Write-Host $_ }
   Remove-Item Env:MEMBATON_TEST_HOME
 }
 Write-Host 'ERA-CHECK-END'
