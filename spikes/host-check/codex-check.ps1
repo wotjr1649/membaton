@@ -10,10 +10,12 @@
 # allows breakaway (not under jobrun).
 # -Set h11 runs the 0011 H11 synthetic acceptance (persisted sessions, a summarizer stub, forget and restore) against a test
 # daemon started directly; also from a shell whose job allows breakaway. Writes h11.json (ids, states and counts only).
+# -Set p8 runs the 0012 P8 synthetic acceptance: v0.5.3's h11 in a worktree for a schema 4 home, then the current build on it
+# (migration, RC3, RC5, retire, two-step forget on the CLI and over MCP); also breakaway. Writes p8.json (ids, states, counts).
 # -Set cold runs the 0003 D8 Codex cold start (U17): three runs of an optimized build with a new test home each, no daemon
 # before the first turn; also from a shell whose job allows breakaway.
 # -Set d0 [-Part all|cli|h5|h3|h1|h4|h6] runs the 0003 D0 host checks (see that block); -Part h6 is interactive (the Codex TUI).
-param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [string]$Model = 'gpt-6-luna', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'h11', 'cold', 'd0')][string]$Set = 'm0b',
+param([string]$CodexHome = (Join-Path $env:LOCALAPPDATA 'membaton-test\codex-home'), [string]$Effort = 'low', [string]$Model = 'gpt-6-luna', [ValidateSet('m0b', 'm0c', 'c4x', 'c4n', 'c7', 'c8', 'h11', 'p8', 'cold', 'd0')][string]$Set = 'm0b',
       [ValidateSet('all', 'cli', 'h5', 'h3', 'h1', 'h1cfg', 'h4', 'h6')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -356,6 +358,197 @@ try {
       Remove-Item Env:MEMBATON_TEST_HOME
       $h.codex_sessions_added = @(Get-ChildItem -LiteralPath (Join-Path $CodexHome 'sessions') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object FullName | Where-Object { $_ -notin $sessionsBefore })
       $h | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'h11.json')
+      if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
+    }
+  }
+  if ($Set -eq 'p8') {
+    # 0012 P8: synthetic acceptance (plan P8) against test daemons; from a shell whose job allows breakaway (not under jobrun).
+    # 1) The previous release (v0.5.3, the origin tag's commit) in a detached worktree with its own target folder under this
+    #    run's folder runs its own h11 set, which leaves a schema 4 test home with real closures (A; B from A; C from B and A).
+    # 2) The current debug build opens that home (daemon run --home, the stub as in h11): schema 5, the .v4-*.bak backup,
+    #    direct sources. 3) RC3 and RC5: session X (summary S), an agent work_checkpoint AG in X through the relay (as the
+    #    plugin entry would call it), session Y (summary BY), then X resumed: BY reaches X whole in a delta; X's next summary
+    #    S2 has S, AG and BY as direct sources, supersedes S and AG, not BY, and sets X's recv_rowid to BY's ledger row.
+    # 4) retire and restore of C. 5) forget of A through the CLI and of BY through MCP: a plan that changes nothing, then the
+    #    confirmed forget, then restore. p8.json records ids, states and counts only; the worktree and old target are removed.
+    $cfgFile = Join-Path $CodexHome 'config.toml'
+    if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
+    $oldRev = '992309e506699c025e0008b557b961e7a9ce06b5'  # v0.5.3
+    $oldSrc = Join-Path $out 'old-src'
+    $oldTgt = Join-Path $out 'old-target'
+    $p = [ordered]@{ old_rev = $oldRev }
+    $daemon = $null
+    $savedTgt = $env:CARGO_TARGET_DIR
+    git -C $repo worktree add -q --detach $oldSrc $oldRev
+    if ($LASTEXITCODE) { throw 'git worktree add failed' }
+    try {
+      # 1. The previous release's h11 flow.
+      $env:CARGO_TARGET_DIR = $oldTgt
+      try { & pwsh -NoProfile -File (Join-Path $oldSrc 'spikes\host-check\codex-check.ps1') -Set h11 -CodexHome $CodexHome -Model $Model -Effort $Effort *> (Join-Path $out 'p8-old.txt') }
+      finally { if ($savedTgt) { $env:CARGO_TARGET_DIR = $savedTgt } else { Remove-Item Env:CARGO_TARGET_DIR } }
+      $p.old_exit = $LASTEXITCODE
+      $m = Select-String -LiteralPath (Join-Path $out 'p8-old.txt') -Pattern '^Result folder: (.+)$' | Select-Object -Last 1
+      if (-not $m) { throw 'the old h11 run printed no result folder; see p8-old.txt' }
+      $old = $m.Matches[0].Groups[1].Value.Trim()
+      $p.old_folder = $old
+      if ($p.old_exit) { throw 'the old h11 run failed; see p8-old.txt' }
+      $h11 = Get-Content -Raw -LiteralPath (Join-Path $old 'h11.json') | ConvertFrom-Json
+      $A = $h11.s1.checkpoint; $B = $h11.s2.checkpoint; $C = $h11.s2r.checkpoint
+      $p.old = [ordered]@{ A = $A; B = $B; C = $C; codex_sessions_added = $h11.codex_sessions_added }
+      $mbHome = Join-Path $old 'mbhome'
+      $work = Join-Path $old 'work'
+      $db = Join-Path $mbHome 'membaton.db'
+      function Q { & $py -I (Join-Path $here 'p8_query.py') $db @args | ConvertFrom-Json }
+      function Src($q, $id) { @($q.sources | Where-Object memory_id -eq $id | ForEach-Object source_id | Sort-Object) -join ',' }
+      function St($q, $id) { $q.memory | Where-Object id -eq $id }
+      function States($q) { ($q.memory | ForEach-Object { "$($_.id):$($_.state):$($_.forgotten_from):$($_.forget_root_id):$([int]$_.retired)" }) -join ' ' }  # schema 4 has no retired_ms: null counts as 0
+      $pre = Q
+      $p.before = [ordered]@{ schema = $pre.schema_version; source_rows = @($pre.sources).Count; sources_B = Src $pre $B; sources_C = Src $pre $C }
+
+      # 2. The current build opens the schema 4 home.
+      & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
+      if ($LASTEXITCODE) { throw 'cargo build failed' }
+      $tgt = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
+      $mb = Join-Path $tgt 'debug\membaton.exe'
+      $sf = Join-Path $mbHome 'settings.json'
+      $s = Get-Content -Raw -LiteralPath $sf | ConvertFrom-Json -AsHashtable
+      $s.daemon.port = FreePort
+      $s | ConvertTo-Json -Depth 4 -Compress | Set-Content -Encoding utf8NoBOM -LiteralPath $sf
+      $sport = FreePort
+      $procs += StartPy @((Join-Path $here 'sumstub.py'), $sport, (Join-Path $out 'stub.jsonl'))
+      $env:MEMBATON_TEST_HOME = $mbHome
+      $env:MEMBATON_TEST_SUMMARIZER_URL = "http://127.0.0.1:$sport"
+      $daemon = Start-Process $mb -ArgumentList @('daemon', 'run', '--home', $mbHome) -PassThru -WindowStyle Hidden
+      Remove-Item Env:MEMBATON_TEST_SUMMARIZER_URL
+      $until = (Get-Date).AddSeconds(60)
+      do { Start-Sleep 1; $st = (& $mb daemon status 2>&1 | Out-String).Trim() } while ($st -notmatch "pid=$($daemon.Id)\b" -and (Get-Date) -lt $until)
+      if ($st -notmatch "pid=$($daemon.Id)\b") { throw 'the new daemon did not start' }
+      $p.daemon_pid = $daemon.Id
+      $mig = Q
+      $p.migrate = [ordered]@{ schema = $mig.schema_version; backups = @(Get-ChildItem -LiteralPath $mbHome -Filter 'membaton.db.v4-*.bak' | ForEach-Object Name)
+        source_rows = @($mig.sources).Count; sources_B = Src $mig $B; sources_C = Src $mig $C; states_unchanged = (States $pre) -eq (States $mig) }
+      $p.migrate.pass = $mig.schema_version -eq '5' -and $p.migrate.backups.Count -eq 1 -and $p.migrate.sources_B -eq "$A" -and $p.migrate.sources_C -eq "$B" -and $p.migrate.states_unchanged
+
+      # 3. RC3 and RC5.
+      function MbHook($ev, $name, $t) { "hooks.$ev=[{hooks=[{type=`"command`",command=$(Toml "$mb hook codex $name"),commandWindows=$(Toml "& '$mb' hook codex $name"),timeout=$t}]}]" }
+      $hooks = @((MbHook 'SessionStart' 'session-start' 10), (MbHook 'UserPromptSubmit' 'prompt' 5), (MbHook 'Stop' 'stop' 5))
+      function WaitWritten($sid, $n) {
+        $until = (Get-Date).AddMinutes(8)
+        do { Start-Sleep 10; $q = Q } while (@($q.summary_log | Where-Object { $_.session_id -eq $sid -and $_.outcome -eq 'written' }).Count -lt $n -and (Get-Date) -lt $until)
+        $q
+      }
+      function LastSum($q, $sid) { ($q.memory | Where-Object { $_.kind -eq 'checkpoint' -and $_.session_id -eq $sid -and $_.is_sum } | Sort-Object seq | Select-Object -Last 1).id }
+      function RunP8($tag, [string[]]$head, $prompt) {
+        $a = $head + @('--dangerously-bypass-hook-trust', '--skip-git-repo-check', '--json', '-c', 'sandbox_mode="workspace-write"', '-c', 'windows.sandbox="unelevated"',
+          '-c', "model_reasoning_effort=`"$Effort`"", '-c', "model=`"$Model`"")
+        foreach ($c in $hooks) { $a += @('-c', $c) }
+        $t0 = Get-Date
+        Push-Location $work
+        try { & codex @a $prompt > (Join-Path $out "$tag.jsonl") 2> (Join-Path $out "$tag.err") } finally { Pop-Location }
+        $tid = (Get-Content -LiteralPath (Join-Path $out "$tag.jsonl") | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.type -eq 'thread.started' } | Select-Object -First 1).thread_id
+        Write-Host "$tag done: exit=$LASTEXITCODE, $([int]((Get-Date) - $t0).TotalSeconds)s, thread $tid"
+        $tid
+      }
+      function Mcp($sid, $tool, [string[]]$kv) { & $py -I (Join-Path $here 'p8_mcp.py') $mb $mbHome $sid $tool @kv | ConvertFrom-Json }
+      $sessionsBefore = @(Get-ChildItem -LiteralPath (Join-Path $CodexHome 'sessions') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object FullName)
+      $X = RunP8 'p8-x' @('exec') 'Harness test. Append the line "p8 step one" to notes.txt in the current folder, then reply DONE.'
+      $q = WaitWritten $X 1
+      $S = LastSum $q $X
+      if (-not $S) { throw 'session X has no written summary' }
+      $ag = Mcp $X 'work_checkpoint' @('goal=P8 agent checkpoint')
+      $AG = $ag.result.id
+      if ($ag.error -or -not $AG) { throw "work_checkpoint failed: $($ag.result)" }
+      $Y = RunP8 'p8-y' @('exec') 'Harness test. Append the line "p8 step two" to notes.txt in the current folder, then reply DONE.'
+      $q = WaitWritten $Y 1
+      $BY = LastSum $q $Y
+      if (-not $BY) { throw 'session Y has no written summary' }
+      $Xr = RunP8 'p8-xr' @('exec', 'resume', $X) 'Harness test. Append the line "p8 step three" to notes.txt in the current folder, then reply DONE.'
+      $q = WaitWritten $X 2
+      $S2 = LastSum $q $X
+      $byRow = $q.delivery | Where-Object { $_.session_id -eq $X -and $_.memory_id -eq $BY } | Select-Object -Last 1
+      $p.rc = [ordered]@{ X = $X; Y = $Y; resumed_thread = $Xr; S = $S; S_sources = Src $q $S; AG = $AG; AG_sources = Src $q $AG; BY = $BY; BY_sources = Src $q $BY
+        S2 = $S2; S2_sources = Src $q $S2; S_state = (St $q $S).state; AG_state = (St $q $AG).state; BY_state = (St $q $BY).state; S2_state = (St $q $S2).state
+        BY_ledger_row = if ($byRow) { [ordered]@{ rowid = $byRow.rowid; kind = $byRow.kind; state = $byRow.state } } else { $null }
+        X_recv_rowid = ($q.sessions | Where-Object session_id -eq $X).recv_rowid
+        X_summary_log = @($q.summary_log | Where-Object session_id -eq $X | ForEach-Object outcome) }
+      $p.rc.rc3_pass = $S2 -and ((Src $q $S2) -split ',') -contains "$S" -and ((Src $q $S2) -split ',') -contains "$AG" -and $p.rc.S_state -eq 'superseded' -and $p.rc.AG_state -eq 'superseded' -and $p.rc.S2_state -eq 'active'
+      $p.rc.rc5_pass = $S2 -and $byRow -and $byRow.state -eq 'delivered' -and ((Src $q $S2) -split ',') -contains "$BY" -and $p.rc.BY_state -eq 'active' -and $p.rc.X_recv_rowid -eq $byRow.rowid
+      $p.codex_sessions_added = @(Get-ChildItem -LiteralPath (Join-Path $CodexHome 'sessions') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object FullName | Where-Object { $_ -notin $sessionsBefore })
+
+      Push-Location $work  # the memory commands take the project from the current folder
+      try {
+        # 4. retire and restore of the old handoff C.
+        $q0 = Q
+        $ro = (& $mb retire $C 2>&1 | Out-String).Trim()
+        $re = $LASTEXITCODE
+        $q1 = Q
+        $others = { param($q) ($q.memory | Where-Object id -ne $C | ForEach-Object { "$($_.id):$($_.state)" }) -join ' ' }
+        $rs = (& $mb restore $C 2>&1 | Out-String).Trim()
+        $rse = $LASTEXITCODE
+        $q2 = Q
+        $p.retire = [ordered]@{ C = $C; exit = $re; printed_retired_id = $ro -like "retired $C;*"; state = (St $q1 $C).state; retired = (St $q1 $C).retired
+          others_unchanged = (& $others $q0) -eq (& $others $q1); sources_unchanged = (Src $q0 $C) -eq (Src $q1 $C) -and @($q0.sources).Count -eq @($q1.sources).Count; tombstones = $q1.tombstones - $q0.tombstones
+          restore_exit = $rse; printed_restored_id = $rs -eq "restored $C"; state_after_restore = (St $q2 $C).state; retired_after_restore = (St $q2 $C).retired }
+        $p.retire.pass = $re -eq 0 -and $p.retire.state -eq 'superseded' -and $p.retire.retired -and $p.retire.others_unchanged -and $p.retire.sources_unchanged -and -not $p.retire.tombstones -and
+          $rse -eq 0 -and $p.retire.state_after_restore -eq 'active' -and -not $p.retire.retired_after_restore
+
+        # 5a. Cascading forget of A through the CLI: a plan, then --confirm.
+        $q0 = Q
+        $desc = @(& $py -I (Join-Path $here 'p8_query.py') $db desc $A | ConvertFrom-Json)
+        $expect = @($desc | Where-Object { (St $q0 $_).state -in 'active', 'superseded' } | Sort-Object)
+        $fo = (& $mb forget $A 2>&1 | Out-String) -split "\r?\n"
+        $fe = $LASTEXITCODE
+        $q1 = Q
+        $hide = $fo | Select-String '^This forget would also hide (\d+) other checkpoint\(s\): (.+)$' | Select-Object -First 1
+        $token = ($fo | Select-String '--confirm ([0-9a-f]{16})$' | Select-Object -First 1).Matches[0].Groups[1].Value
+        $fc = (& $mb forget $A --confirm $token 2>&1 | Out-String) -split "\r?\n"
+        $fce = $LASTEXITCODE
+        $q2 = Q
+        $marked = @($q2.memory | Where-Object { $_.state -eq 'forgotten' -and $_.forget_root_id -eq $A } | ForEach-Object id | Sort-Object)
+        $rs = (& $mb restore $A 2>&1 | Out-String).Trim()
+        $rse = $LASTEXITCODE
+        $q3 = Q
+        $p.forget_cli = [ordered]@{ target = $A; descendants = $desc; expected_others = $expect; plan_exit = $fe
+          plan_n = if ($hide) { [int]$hide.Matches[0].Groups[1].Value } else { $null }; plan_ids = if ($hide) { $hide.Matches[0].Groups[2].Value } else { $null }
+          token_len = $token.Length; plan_changed_nothing = (States $q0) -eq (States $q1) -and $q0.tombstones -eq $q1.tombstones
+          confirm_exit = $fce; forgot_line_ids = ($fc | Where-Object { $_ -like 'forgot:*' }) -replace '^forgot: ', ''
+          cascade_ids = @($fc | ForEach-Object { if ($_ -match '^cascade: (\d+) ') { [int]$Matches[1] } }); marked_with_root = $marked
+          restore_exit = $rse; restore_ids = $rs -replace '^restored: ', ''; restored_to_before = (States $q0) -eq (States $q3) }
+        $p.forget_cli.pass = $fe -eq 1 -and $p.forget_cli.plan_n -eq $expect.Count -and $p.forget_cli.plan_ids -eq ($expect -join ', ') -and $token.Length -eq 16 -and
+          $p.forget_cli.plan_changed_nothing -and $fce -eq 0 -and ($marked -join ',') -eq ((@($A) + $expect | Sort-Object) -join ',') -and $rse -eq 0 -and $p.forget_cli.restored_to_before
+
+        # 5b. Cascading forget of BY through MCP (bound to session X): a plan, then confirm.
+        $q0 = Q
+        $desc = @(& $py -I (Join-Path $here 'p8_query.py') $db desc $BY | ConvertFrom-Json)
+        $expect = @($desc | Where-Object { (St $q0 $_).state -in 'active', 'superseded' } | Sort-Object)
+        $plan = Mcp $X 'memory_forget' @("id=$BY")
+        $q1 = Q
+        $done = Mcp $X 'memory_forget' @("id=$BY", "confirm=$($plan.result.confirm)")
+        $q2 = Q
+        $marked = @($q2.memory | Where-Object { $_.state -eq 'forgotten' -and $_.forget_root_id -eq $BY } | ForEach-Object id | Sort-Object)
+        $rs = (& $mb restore $BY 2>&1 | Out-String).Trim()
+        $rse = $LASTEXITCODE
+        $q3 = Q
+        $p.forget_mcp = [ordered]@{ target = $BY; descendants = $desc; expected_others = $expect; plan_error = $plan.error; plan = $plan.result
+          plan_changed_nothing = (States $q0) -eq (States $q1) -and $q0.tombstones -eq $q1.tombstones
+          confirm_error = $done.error; confirmed = $done.result; marked_with_root = $marked; restore_exit = $rse; restored_to_before = (States $q0) -eq (States $q3) }
+        $p.forget_mcp.pass = -not $plan.error -and $plan.result.would_hide -eq $expect.Count -and (@($plan.result.ids) -join ',') -eq ($expect -join ',') -and -not $plan.result.changed -and
+          @($plan.result.forgotten).Count -eq 0 -and $p.forget_mcp.plan_changed_nothing -and -not $done.error -and (@($done.result.forgotten) -join ',') -eq "$BY" -and
+          ((@($done.result.cascade | ForEach-Object id) | Sort-Object) -join ',') -eq ($expect -join ',') -and ($marked -join ',') -eq ((@($BY) + $expect | Sort-Object) -join ',') -and
+          $rse -eq 0 -and $p.forget_mcp.restored_to_before
+      } finally { Pop-Location }
+      $q = Q
+      $p.end = [ordered]@{ schema = $q.schema_version; memory_rows = @($q.memory).Count; source_rows = @($q.sources).Count; tombstones = $q.tombstones
+        summary_log = @($q.summary_log | Group-Object outcome | ForEach-Object { "$($_.Name)=$($_.Count)" }); stub_calls = @(Get-Content -LiteralPath (Join-Path $out 'stub.jsonl') -ErrorAction SilentlyContinue).Count }
+    } finally {
+      if ($daemon) {
+        & $mb daemon stop | Out-Host
+        if (-not $daemon.WaitForExit(15000)) { taskkill /T /F /PID $daemon.Id 2>$null | Out-Null }
+      }
+      Remove-Item Env:MEMBATON_TEST_HOME -ErrorAction SilentlyContinue
+      git -C $repo worktree remove --force $oldSrc
+      Remove-Item -Recurse -Force -LiteralPath $oldTgt -ErrorAction SilentlyContinue
+      $p | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $out 'p8.json')
       if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
     }
   }
