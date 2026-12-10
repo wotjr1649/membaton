@@ -423,6 +423,43 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     assert_eq!(r.errors, 0, "{}", r.text());
 }
 
+/// 0013 spec section 5: one `mcp` line per host from `mcp_era_<host>`, the date in UTC; a value that is not a supported
+/// version and a time reads as not observed and is never printed.
+#[test]
+fn the_mcp_lines_show_each_host_s_last_recorded_era() {
+    let lab = Lab::good();
+    let put = |claude: &str, codex: &str| {
+        let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+        c.execute("DELETE FROM meta WHERE k LIKE 'mcp_era_%'", []).unwrap();
+        for (k, v) in [("mcp_era_claude", claude), ("mcp_era_codex", codex)] {
+            if !v.is_empty() {
+                c.execute("INSERT INTO meta(k, v) VALUES (?1, ?2)", [k, v]).unwrap();
+            }
+        }
+    };
+    let lines = |r: &Report| r.lines.iter().filter(|l| l.contains("] mcp: ")).cloned().collect::<Vec<_>>();
+    let none = |name: &str| format!("[ok] mcp: {name}: no MemBaton tool call observed yet");
+    // 1796947199000 is 2026-12-10T23:59:59Z, already the next day in a zone east of UTC
+    let modern = |name: &str| format!("[ok] mcp: {name}'s last observed MemBaton tool call used MCP 2026-07-28 (recorded 2026-12-10)");
+    let codex_old = "[warn] mcp: Codex's last observed MemBaton tool call used MCP 2025-06-18 (recorded 2026-12-10). Possible causes: Codex's mcp_connection_sharing feature is off (in your Codex config or by a Codex default), the session reused an older connection, or another Codex fallback condition (such as Windows process containment). MemBaton works on both. If sharing is off, you may run `codex features enable mcp_connection_sharing` and start a new Codex session; for the other causes that may not change the version. MemBaton changes no Codex setting.";
+    let claude_old = "[warn] mcp: Claude Code's last observed MemBaton tool call used MCP 2025-06-18 (recorded 2026-12-10), a version Claude Code did not use with MemBaton in its checks; MemBaton works on both.";
+    let r = lab.run();
+    assert_eq!(lines(&r), [none("Claude Code"), none("Codex")], "{}", r.text());
+    let at = r.lines.iter().position(|l| l.starts_with("[ok] database:")).unwrap();
+    assert!(r.lines[at + 1].starts_with("[ok] mcp: Claude Code"), "after the database item: {}", r.text());
+    put("2026-07-28 1796947199000", "2025-06-18 1796947199000");
+    assert_eq!(lines(&lab.run()), [modern("Claude Code"), codex_old.to_string()]);
+    put("2025-06-18 1796947199000", "2026-07-28 1796947199000");
+    assert_eq!(lines(&lab.run()), [claude_old.to_string(), modern("Codex")]);
+    for bad in ["2025-11-25 1796947199000", "2026-07-28", "2026-07-28 ", "2026-07-28 x1", "2026-07-28 -5", "2026-07-28 1 2", "garbled-value"] {
+        put(bad, bad);
+        let r = lab.run();
+        assert_eq!(lines(&r), [none("Claude Code"), none("Codex")], "{bad}");
+        assert!(!r.text().contains(bad.trim()), "{bad}: {}", r.text());
+    }
+    assert_eq!(lab.run().errors, 0);
+}
+
 /// 0011 spec section 8: the decisions line, through the function with a given `now` and settings.
 mod decisions_line {
     use super::*;

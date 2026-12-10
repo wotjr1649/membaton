@@ -387,17 +387,22 @@ fn hosts(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
 fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     let db = c.home.dir.join("membaton.db");
     if !db.is_file() {
-        return r.ok("database", "none yet");
+        r.ok("database", "none yet");
+        return mcp_eras(None, r);
     }
     let conn = match rusqlite::Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(c) => c,
-        Err(e) => return r.error("database", format!("cannot open read-only: {e}")),
+        Err(e) => {
+            r.error("database", format!("cannot open read-only: {e}"));
+            return mcp_eras(None, r);
+        }
     };
     match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
         Ok(v) if v == "ok" => r.ok("database", format!("integrity ok, schema {}", meta(&conn, "schema_version").unwrap_or_default())),
         Ok(v) => r.error("database", format!("integrity_check: {v}")),
         Err(e) => r.error("database", format!("integrity_check failed: {e}")),
     }
+    mcp_eras(Some(&conn), r);
     let now = auth::now_ms();
     let num = |k: &str| meta(&conn, k).and_then(|v| v.parse::<i64>().ok());
     if let Some(since) = num("jump_since_ms") {
@@ -499,6 +504,30 @@ fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     let stale = n("state='pending' AND due_ms < ?2", now - 10 * 60_000).unwrap_or(0);
     if stale > 0 {
         r.warn("delivery", format!("{stale} injection(s) due over 10 minutes ago are still unchecked: is the daemon running?"));
+    }
+}
+
+/// One `mcp` line per host from `mcp_era_<host>` (0013 spec section 5); a value that is not a supported version and a
+/// time reads as not observed and is never printed.
+fn mcp_eras(conn: Option<&rusqlite::Connection>, r: &mut Report) {
+    for (key, name) in [("mcp_era_claude", "Claude Code"), ("mcp_era_codex", "Codex")] {
+        let stored = conn.and_then(|c| meta(c, key));
+        let era = stored
+            .as_deref()
+            .and_then(|v| v.split_once(' '))
+            .filter(|(v, t)| crate::mcp::is_supported(v) && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(v, t)| Some((v, crate::inject::ymd(t.parse().ok()?))));
+        match era {
+            None => r.ok("mcp", format!("{name}: no MemBaton tool call observed yet")),
+            Some(("2026-07-28", d)) => r.ok("mcp", format!("{name}'s last observed MemBaton tool call used MCP 2026-07-28 (recorded {d})")),
+            Some((v, d)) if name == "Codex" => r.warn(
+                "mcp",
+                format!(
+                    "Codex's last observed MemBaton tool call used MCP {v} (recorded {d}). Possible causes: Codex's mcp_connection_sharing feature is off (in your Codex config or by a Codex default), the session reused an older connection, or another Codex fallback condition (such as Windows process containment). MemBaton works on both. If sharing is off, you may run `codex features enable mcp_connection_sharing` and start a new Codex session; for the other causes that may not change the version. MemBaton changes no Codex setting."
+                ),
+            ),
+            Some((v, d)) => r.warn("mcp", format!("{name}'s last observed MemBaton tool call used MCP {v} (recorded {d}), a version Claude Code did not use with MemBaton in its checks; MemBaton works on both.")),
+        }
     }
 }
 

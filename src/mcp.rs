@@ -157,12 +157,15 @@ impl Mcp {
 
     /// Binds the call, then runs `f` on a blocking thread.
     async fn run(&self, tool: &'static str, ctx: RequestContext<RoleServer>, f: impl FnOnce(&Core, &Session) -> ToolOut + Send + 'static) -> CallToolResult {
+        let parts = ctx.extensions.get::<Parts>();
         // a header that is not UTF-8 counts as malformed (an empty value)
-        let header = ctx
-            .extensions
-            .get::<Parts>()
-            .and_then(|p| p.headers.get(HOST_PROCESS_HEADER))
-            .map(|v| v.to_str().unwrap_or("").to_string());
+        let header = parts.and_then(|p| p.headers.get(HOST_PROCESS_HEADER)).map(|v| v.to_str().unwrap_or("").to_string());
+        // the version the call came with, for the era record (0013 spec section 5)
+        let version = parts
+            .and_then(|p| p.headers.get("mcp-protocol-version"))
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| is_supported(v))
+            .map(String::from);
         let sid = ctx.meta.get("sessionId").and_then(Value::as_str).map(String::from);
         let core = self.core.clone();
         let out = tokio::task::spawn_blocking(move || {
@@ -170,6 +173,9 @@ impl Mcp {
             let bound = core.bind(header.as_deref(), sid.as_deref());
             let out = bound.as_ref().map_err(Clone::clone).and_then(|ses| f(&core, ses));
             core.record_mcp_call(tool, bound.as_ref().ok(), &out, t0);
+            if let (Ok(ses), Some(v)) = (&bound, &version) {
+                core.record_mcp_era(ses.host, v, policy::wall_ms());
+            }
             out
         })
         .await

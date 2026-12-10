@@ -537,6 +537,91 @@ fn retention_apply_is_refused_when_the_files_retention_differs() {
     }
 }
 
+// ---- 0013 P3: the MCP era record ----
+
+fn era_of(db: &rusqlite::Connection, host: &str) -> Option<String> {
+    db.query_row("SELECT v FROM meta WHERE k=?1", [format!("mcp_era_{host}")], |r| r.get(0)).ok()
+}
+
+/// 0013 spec section 5, over real HTTP: a bound call writes its host's era; the same version in another request writes
+/// nothing new, a changed one rewrites, and a restarted daemon writes at its first call; an unbound call or one without
+/// the header writes nothing.
+#[test]
+fn bound_tool_calls_record_each_host_s_mcp_era() {
+    use common::harness::{Env, Era, Fake, claude_start, hreq};
+    let mut env = Env::start();
+    let proj = project();
+    env.hook_ok("session-start", &hreq("codex", "session-start", "cx", proj.path()));
+    let p = Fake::start();
+    env.hook_ok("session-start", &claude_start("cl", proj.path(), &p));
+    let (err, _) = env.call(Era::Discover, "memory_recall", json!({}), None, Some("nobody"));
+    assert!(err, "unbound");
+    let body = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "memory_recall", "arguments": {}, "_meta": {"sessionId": "cx"}}});
+    let c = bearer(&cred());
+    let r = env.raw("POST", "/mcp", &[("Authorization", &c), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")], body.to_string().as_bytes());
+    assert!(r.status == 200 && r.json()["result"]["isError"] != true, "bound, no header: {}", r.text());
+    assert_eq!((era_of(&env.db(), "claude"), era_of(&env.db(), "codex")), (None, None));
+    let recall = |env: &Env, era: Era, header: Option<&str>, session: Option<&str>| env.call_ok(era, "memory_recall", json!({}), header, session);
+    recall(&env, Era::Discover, Some(&p.pair()), None);
+    recall(&env, Era::Init, None, Some("cx"));
+    let (claude, codex) = (era_of(&env.db(), "claude").unwrap(), era_of(&env.db(), "codex").unwrap());
+    assert!(claude.starts_with("2026-07-28 ") && codex.starts_with("2025-06-18 "), "{claude} {codex}");
+    std::thread::sleep(Duration::from_millis(5));
+    recall(&env, Era::Discover, Some(&p.pair()), None);
+    recall(&env, Era::Init, None, Some("cx"));
+    assert_eq!((era_of(&env.db(), "claude"), era_of(&env.db(), "codex")), (Some(claude), Some(codex)), "same version: no write");
+    recall(&env, Era::Discover, None, Some("cx"));
+    let codex = era_of(&env.db(), "codex").unwrap();
+    assert!(codex.starts_with("2026-07-28 "), "{codex}");
+    std::thread::sleep(Duration::from_millis(5));
+    env.restart().unwrap();
+    recall(&env, Era::Discover, None, Some("cx"));
+    let after = era_of(&env.db(), "codex").unwrap();
+    assert!(after.starts_with("2026-07-28 ") && after != codex, "the first call after a restart writes: {codex} {after}");
+}
+
+/// 0013 spec section 5: a failed era write leaves the tool's answer as it is, and the next call writes.
+#[test]
+fn a_failed_era_write_changes_no_answer_and_the_next_call_writes() {
+    use common::harness::{Env, Era, hreq};
+    let env = Env::start();
+    let proj = project();
+    env.hook_ok("session-start", &hreq("codex", "session-start", "cx", proj.path()));
+    let block = "CREATE TRIGGER no_era BEFORE INSERT ON meta WHEN NEW.k LIKE 'mcp_era_%' BEGIN SELECT RAISE(ABORT, 'blocked'); END;";
+    env.db().execute_batch(block).unwrap();
+    let a = env.call(Era::Init, "memory_recall", json!({}), None, Some("cx"));
+    assert_eq!(era_of(&env.db(), "codex"), None);
+    env.db().execute_batch("DROP TRIGGER no_era;").unwrap();
+    let b = env.call(Era::Init, "memory_recall", json!({}), None, Some("cx"));
+    assert_eq!((a, b.0), (b.clone(), false), "the same answer, not an error");
+    assert!(era_of(&env.db(), "codex").unwrap().starts_with("2025-06-18 "));
+}
+
+/// 0013 spec section 5, `Core` with the wall clock injected: no write just under 24 hours, a write at 24 hours, hosts
+/// apart, and a failed write retried by the next call of the same version.
+#[test]
+fn the_era_is_rewritten_after_24_hours_and_after_a_failed_write() {
+    use membaton::scope::Host;
+    let h = home(true);
+    let core = core_in(&h);
+    let w0 = 1_800_000_000_000;
+    let era = |host: &str| era_of(&core.conn(), host);
+    core.record_mcp_era(Host::Codex, "2025-06-18", w0);
+    assert_eq!(era("codex"), Some(format!("2025-06-18 {w0}")));
+    core.record_mcp_era(Host::Codex, "2025-06-18", w0 + policy::DAY - 1);
+    assert_eq!(era("codex"), Some(format!("2025-06-18 {w0}")), "just under 24 hours");
+    core.record_mcp_era(Host::Codex, "2025-06-18", w0 + policy::DAY);
+    assert_eq!(era("codex"), Some(format!("2025-06-18 {}", w0 + policy::DAY)), "at 24 hours");
+    core.record_mcp_era(Host::Claude, "2026-07-28", w0 + 1);
+    assert_eq!((era("claude"), era("codex")), (Some(format!("2026-07-28 {}", w0 + 1)), Some(format!("2025-06-18 {}", w0 + policy::DAY))));
+    core.conn().execute_batch("CREATE TRIGGER no_era BEFORE INSERT ON meta WHEN NEW.k LIKE 'mcp_era_%' BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+    core.record_mcp_era(Host::Claude, "2025-06-18", w0 + 2);
+    assert_eq!(era("claude"), Some(format!("2026-07-28 {}", w0 + 1)), "the write failed");
+    core.conn().execute_batch("DROP TRIGGER no_era;").unwrap();
+    core.record_mcp_era(Host::Claude, "2025-06-18", w0 + 3);
+    assert_eq!(era("claude"), Some(format!("2025-06-18 {}", w0 + 3)), "retried by the next call");
+}
+
 fn core_in(h: &Home) -> Core {
     Core::open(h.dir.path(), TOKEN.into(), Settings::default(), membaton::scope::Git::new("git"), h.dir.path().join("user")).unwrap()
 }

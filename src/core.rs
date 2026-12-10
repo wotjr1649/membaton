@@ -37,6 +37,9 @@ pub struct Core {
     pub start_errors: Vec<String>,
     /// The hold or stop the tick logged last, so each is logged once when it begins and once when it ends.
     tick_state: Mutex<Option<String>>,
+    /// Per host, the MCP version and time this daemon last wrote to `mcp_era_<host>` (daemon-wide: stateless HTTP
+    /// builds a new `Mcp` for every request).
+    mcp_eras: Mutex<HashMap<&'static str, (String, i64)>>,
 }
 
 impl Core {
@@ -45,7 +48,7 @@ impl Core {
         let mut conn = db::open(&dir.join("membaton.db")).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, start_errors: Vec::new(), tick_state: Mutex::default() })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default() })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -181,6 +184,23 @@ impl Core {
                 t0.elapsed().as_millis() as i64
             ],
         );
+    }
+
+    /// Records the MCP version a bound tool call's host used (0013 spec section 5): `mcp_era_<host>` = `<version> <w>`,
+    /// written when the version differs from the one this daemon last wrote for the host or 24 hours have passed since.
+    /// The last write moves only on success, so a failed write is retried by the next call; it never changes an answer.
+    pub fn record_mcp_era(&self, host: Host, version: &str, w: i64) {
+        let mut last = self.mcp_eras.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get(host.as_str()).is_some_and(|(v, t)| v == version && w - t < policy::DAY) {
+            return;
+        }
+        let written = self.conn().execute(
+            "INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            rusqlite::params![format!("mcp_era_{}", host.as_str()), format!("{version} {w}")],
+        );
+        if written.is_ok() {
+            last.insert(host.as_str(), (version.to_string(), w));
+        }
     }
 
     // ---- MCP binding ----
