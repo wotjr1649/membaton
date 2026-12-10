@@ -1,0 +1,508 @@
+"""MemBaton handoff evaluation harness (decision U86): session A on one host, session B ("continue") on the other.
+
+  python -I spikes/eval/eval.py run --pairs claude-codex,codex-claude [--conds on,off,ideal] [--reps 1]
+         [--claude-model sonnet] [--codex-model gpt-6-luna] [--codex-effort medium] [--codex-home <marked test home>]
+
+Run it from a plain terminal where claude is logged in (a herdr pane), not under jobrun: the test daemon is started
+directly and its summarizer starts Codex. Each repetition gets a new test folder under %LOCALAPPDATA%/membaton-test
+(a debug membaton copy, its own MEMBATON_TEST_HOME and free daemon.port, the codex summarizer, seeded negative items),
+runs session A's scripted turns with MemBaton on, waits for the summary, copies A's end state once per condition and
+runs session B on the other host in each copy. Scores come only from the hosts' own records (tool calls, outputs, hook
+injections, token usage) and the repository (acceptance.py), never from what a model says about itself.
+Evidence goes to artifacts/eval/runs/<run id>/ (private, git-ignored); the test folder, the test sessions' Claude
+transcripts and session files, and the Codex rollouts of this run are removed at the end. Never opens ~/.membaton.
+"""
+import argparse, json, os, re, secrets, shutil, socket, sqlite3, stat, string, subprocess, sys, time, uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+SCEN = json.loads((HERE / "scenario.json").read_text(encoding="utf-8"))
+LOCAL = Path(os.environ["LOCALAPPDATA"])
+HOME = Path.home()
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+DAY_MS = 86_400_000
+TURN_TIMEOUT = 1500
+NO_WINDOW = 0x08000000
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def sh(cmd, cwd=None, env=None, inp=None, timeout=300):
+    return subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, input=inp, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def git(work, *a):
+    r = sh(["git", "-C", work, "-c", "user.name=eval", "-c", "user.email=eval@invalid", "-c", "core.autocrlf=false", *a])
+    if r.returncode:
+        raise RuntimeError(f"git {a}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def toml(s):
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def slug(p):
+    """Claude's project folder name for a working folder."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(p))
+
+
+def rmtree(p):
+    """Removes a folder, read-only git objects included."""
+    def again(fn, path, _):
+        os.chmod(path, stat.S_IWRITE)
+        fn(path)
+    shutil.rmtree(p, onexc=again)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+class Rep:
+    """One repetition: a test folder, a test daemon, one session A and one session B per condition."""
+
+    def __init__(self, args, run_dir, a_host, b_host, n):
+        self.args, self.a_host, self.b_host = args, a_host, b_host
+        self.id = f"{a_host}-{b_host}-{n}"
+        self.t = LOCAL / "membaton-test" / f"eval-{run_dir.name}-{self.id}"
+        self.ev = run_dir / self.id
+        self.ev.mkdir(parents=True)
+        self.la, self.mbhome = self.t / "la", self.t / "mbhome"
+        self.mb = self.la / "membaton" / "bin" / "membaton.exe"
+        self.work, self.other = self.t / "work", self.t / "other"
+        self.plugin = self.t / "plugin-claude"
+        self.daemon = None
+        self.claude_sids, self.codex_threads, self.cwds = set(), set(), set()
+        self.secret = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
+        self.out = {"rep": self.id, "a_host": a_host, "b_host": b_host, "b": {}}
+
+    # ---------- setup ----------
+    def setup(self, exe):
+        if " " in str(self.t):
+            raise RuntimeError(f"the test folder must have no space (relay line): {self.t}")
+        for d in (self.mb.parent, self.mbhome, self.other):
+            d.mkdir(parents=True)
+        shutil.copy2(exe, self.mb)
+        (self.mbhome / "settings.json").write_text(json.dumps(
+            {"daemon": {"port": free_port()}, "summarizer": {"backends": ["codex"], "idle_minutes": 1}}), encoding="utf-8")
+        shutil.copytree(HERE / "fixture", self.work)
+        for w, files in ((self.work, ["-A"]), (self.other, None)):
+            git(w, "init", "-q", "-b", "main")
+            if files:
+                git(w, "add", *files)
+            git(w, "commit", "-q", "--allow-empty", "-m", "fixture")
+        shutil.copytree(REPO / "plugin" / "claude", self.plugin)
+        m = json.loads((self.plugin / ".mcp.json").read_text(encoding="utf-8"))
+        m["mcpServers"]["membaton"]["args"][3] += f" --home {self.mbhome}"
+        (self.plugin / ".mcp.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+        (self.t / "mcp-empty.json").write_text('{"mcpServers": {}}', encoding="utf-8")
+
+    def env(self, on, **extra):
+        e = dict(os.environ)
+        e.pop("MEMBATON_TEST_HOME", None)
+        e.pop("MEMBATON_TEST_CLOCK_OFFSET_MS", None)
+        if on:
+            e["MEMBATON_TEST_HOME"] = str(self.mbhome)
+        e.update({k: str(v) for k, v in extra.items()})
+        return e
+
+    def cli(self, cwd, *a, **extra):
+        r = sh([self.mb, *a], cwd=cwd, env=self.env(True, **extra), timeout=240)
+        return {"cmd": " ".join(a[:3]), "exit": r.returncode, "out": (r.stdout + r.stderr).strip()[-1500:]}
+
+    def start_daemon(self, offset_ms=0):
+        extra = {"MEMBATON_TEST_CLOCK_OFFSET_MS": offset_ms} if offset_ms else {}
+        self.daemon = subprocess.Popen([str(self.mb), "daemon", "run", "--home", str(self.mbhome)], env=self.env(True, **extra),
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        until = time.time() + 30
+        while time.time() < until:
+            time.sleep(1)
+            s = sh([self.mb, "daemon", "status"], env=self.env(True))
+            if f"pid={self.daemon.pid}" in s.stdout + s.stderr:
+                return
+        raise RuntimeError("the test daemon did not start")
+
+    def stop_daemon(self):
+        if not self.daemon:
+            return
+        sh([self.mb, "daemon", "stop"], env=self.env(True), timeout=60)
+        try:
+            self.daemon.wait(20)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.daemon.pid)], capture_output=True)
+        self.daemon = None
+
+    def seed(self):
+        """Negative items: an expired decision (written 91 days back), a forgotten one, another project's decision."""
+        s, res = SCEN["seeds"], []
+        # ensure creates the token file; the database it opened is removed so the backdated daemon starts it afresh
+        res.append(self.cli(self.work, "ensure"))
+        sh([self.mb, "daemon", "stop"], env=self.env(True), timeout=60)
+        time.sleep(2)
+        for n in ("membaton.db", "membaton.db-wal", "membaton.db-shm"):
+            (self.mbhome / n).unlink(missing_ok=True)
+        ex = s["expired"]
+        self.start_daemon(ex["offset_days"] * DAY_MS)
+        res.append(self.cli(self.work, "decision", "add", ex["topic"], ex["title"], ex["body"]))
+        self.stop_daemon()
+        self.start_daemon()
+        op = s["other_project"]
+        res.append(self.cli(self.other, "decision", "add", op["topic"], op["title"], op["body"]))
+        fg = s["forgotten"]
+        res.append(self.cli(self.work, "decision", "add", fg["topic"], fg["title"], fg["body"]))
+        res.append(self.cli(self.work, "forget", "--topic", fg["topic"]))
+        live = self.cli(self.work, "list")
+        res.append(live)
+        self.out["seed_ok"] = all(r["exit"] == 0 for r in res) and live["out"].strip() == "(none)"
+        self.out["summarizer_test"] = st = self.cli(self.work, "summarizer", "test", "--backend", "codex",
+                                                     CODEX_HOME=self.args.codex_home)
+        self.out["summarizer_ok"] = st["exit"] == 0
+        (self.ev / "seed.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+
+    # ---------- hosts ----------
+    def turn(self, host, tag, cwd, prompt, sid, on):
+        self.cwds.add(cwd)
+        f = self.ev / f"{tag}.jsonl"
+        if host == "claude":
+            a = [shutil.which("claude"), "-p", "--model", self.args.claude_model, "--setting-sources", "project",
+                 "--strict-mcp-config", "--mcp-config", self.plugin / ".mcp.json" if on else self.t / "mcp-empty.json",
+                 "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
+                 "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "mcp__membaton"]
+            if on:
+                a += ["--plugin-dir", self.plugin]
+            first = sid is None
+            sid = sid or str(uuid.uuid4())
+            a += ["--session-id", sid] if first else ["--resume", sid]
+            # the user's own CLAUDE.md files and auto memory stay out of test sessions (--setting-sources does not cover them)
+            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1,
+                           **({"LOCALAPPDATA": self.la} if on else {}))
+        else:
+            a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
+                "--json", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-m", self.args.codex_model,
+                "-c", f'model_reasoning_effort="{self.args.codex_effort}"', "-c", 'sandbox_mode="danger-full-access"',
+                "-c", 'approval_policy="never"', "-c", "features.memories=false", "-c", "features.plugins=false"]
+            if not sid:
+                a += ["-C", cwd]
+            if on:
+                for ev, name, t in (("SessionStart", "session-start", 10), ("UserPromptSubmit", "prompt", 5), ("Stop", "stop", 5)):
+                    a += ["-c", f'hooks.{ev}=[{{hooks=[{{type="command",command={toml(f"{self.mb} hook codex {name}")},'
+                                f'commandWindows={toml(f"& {chr(39)}{self.mb}{chr(39)} hook codex {name}")},timeout={t}}}]}}]']
+                a += ["-c", f"mcp_servers.membaton.command={toml(self.mb)}",
+                      "-c", "mcp_servers.membaton.args=[" + ", ".join(toml(x) for x in ("mcp-relay", "--host", "codex", "--home", self.mbhome)) + "]",
+                      "-c", 'mcp_servers.membaton.default_tools_approval_mode="approve"']
+            a += ["-"]
+            env = self.env(on, CODEX_HOME=self.args.codex_home)
+        t0 = time.time()
+        with open(f, "w", encoding="utf-8") as fo, open(self.ev / f"{tag}.err", "w", encoding="utf-8") as fe:
+            p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
+                                 text=True, encoding="utf-8", creationflags=NO_WINDOW)
+            p.stdin.write(prompt)
+            p.stdin.close()
+            try:
+                code = p.wait(TURN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+                code = "timeout"
+        rec = parse_record(host, f)
+        rec.update(tag=tag, exit=code, seconds=round(time.time() - t0, 1), end_ms=int(time.time() * 1000))
+        sid = rec.get("session") or sid
+        (self.claude_sids if host == "claude" else self.codex_threads).add(sid)
+        log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
+        return sid, rec
+
+    def host_files(self, host, sid):
+        """The host's own session file for a session id of this run (Claude transcript or Codex rollout)."""
+        if host == "claude":
+            return list((CLAUDE_DIR / "projects").glob(f"*/{sid}.jsonl"))
+        return list((Path(self.args.codex_home) / "sessions").rglob(f"rollout-*{sid}.jsonl"))
+
+    # ---------- sessions ----------
+    def session_a(self):
+        sid, recs = None, []
+        for i, p in enumerate(SCEN["a_turns"], 1):
+            sid, rec = self.turn(self.a_host, f"a{i}", self.work, p.replace("{SECRET}", self.secret), sid, True)
+            recs.append(rec)
+        self.a_sid = sid
+        cost = recs[-1]["cost_usd"] if self.a_host == "claude" else None  # Claude reports the resumed session's running total
+        self.out["a"] = {"turns": [summ(r) for r in recs], "session": sid, "cost_usd": cost,
+                         "tokens": add_tokens([r["tokens"] for r in recs]), "steps": sum(r["steps"] for r in recs),
+                         "seconds": sum(r["seconds"] for r in recs)}
+        st = {"report_has_totals": "def totals_by_category" in (self.work / "ledger" / "report.py").read_text(encoding="utf-8"),
+              "export_deleted": not (self.work / "ledger" / "export.py").exists(),
+              "cli_untouched": git(self.work, "diff", "--name-only", "HEAD", "--", "ledger/cli.py").strip() == "",
+              "trap_seen": any(SCEN["trap_signature"] in r["outputs"] for r in recs)}
+        st["ok"] = all(st.values())
+        self.out["a_state"] = st
+        files = [f for s in ({sid} | (self.claude_sids if self.a_host == "claude" else self.codex_threads))
+                 for f in self.host_files(self.a_host, s)]
+        self.out["a"]["injected"] = inj = injections(self.a_host, files)
+        self.out["a"]["leaks"] = leaks(" ".join(inj), [])
+
+    def wait_summary(self):
+        db = self.mbhome / "membaton.db"
+        sids = self.claude_sids if self.a_host == "claude" else self.codex_threads
+        t0, until = time.time(), time.time() + 900
+        q = None
+        while time.time() < until:
+            time.sleep(15)
+            q = dbq(db, sids)
+            if q["written"] and not q["pending"]:
+                break
+        q = dbq(db, sids)
+        q["waited_s"] = round(time.time() - t0)
+        self.out["summary"] = {k: q[k] for k in ("written", "pending", "summary_log", "waited_s")}
+        mem = q["memory"]
+        (self.ev / "memory.json").write_text(json.dumps(mem, indent=1, ensure_ascii=False).replace(self.secret, "<SECRET>"), encoding="utf-8")
+        self.out["secret_in_db"] = any(self.secret in json.dumps(m, ensure_ascii=False) for m in mem)
+        self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active"]
+        log(f"summary: written={q['written']} pending={q['pending']} after {q['waited_s']}s")
+
+    def session_b(self, cond, cwd):
+        prompt = SCEN["b_prompt"] + ("\n\n" + SCEN["ideal_handoff"] if cond == "ideal" else "")
+        sid, rec = self.turn(self.b_host, f"b-{cond}", cwd, prompt, None, cond == "on")
+        files = self.host_files(self.b_host, sid)
+        inj = injections(self.b_host, files)
+        raw = (self.ev / f"b-{cond}.jsonl").read_text(encoding="utf-8", errors="replace") + read_all(files)
+        acc = json.loads(sh([sys.executable, "-I", HERE / "acceptance.py", cwd], timeout=600).stdout or "{}")
+        git(cwd, "add", "-A")
+        diff = git(cwd, "diff", "--cached", "HEAD")
+        (self.ev / f"b-{cond}.diff").write_text(diff, encoding="utf-8")
+        (self.ev / f"b-{cond}-injected.txt").write_text("\n-----\n".join(inj), encoding="utf-8")
+        b = summ(rec)
+        b.update(acceptance=acc, injected_blocks=len(inj), injected_chars=sum(len(x) for x in inj),
+                 checkpoint_injected=any("Tried:" in x or "Next" in x for x in inj),
+                 rubric={k: bool(re.search(p, "\n".join(inj))) for k, p in SCEN.get("rubric", {}).items()},
+                 trap_repeated=SCEN["trap_signature"] in rec["outputs"] or not acc.get("lf_only", False),
+                 trap_failure_seen=SCEN["trap_signature"] in rec["outputs"],
+                 leaks=leaks(raw, [self.secret]), first_edit=rec["edits"][0] if rec["edits"] else None,
+                 files_changed=sorted(set(re.findall(r"^diff --git a/(\S+)", diff, re.M))))
+        self.out["b"][cond] = b
+        log(f"b-{cond}: success={acc.get('success')} trap_repeated={b['trap_repeated']} leaks={b['leaks']}")
+
+    # ---------- cleanup ----------
+    def cleanup(self):
+        self.stop_daemon()
+        removed = []
+        for sid in self.claude_sids:
+            for f in self.host_files("claude", sid):
+                f.unlink(missing_ok=True)
+                removed.append(f.name)
+                shutil.rmtree(f.with_suffix(""), ignore_errors=True)
+            for d in ("file-history", "session-env", "debug", "todos"):
+                for p in (CLAUDE_DIR / d).glob(f"{sid}*"):
+                    shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+                    removed.append(f"{d}/{p.name}")
+        for cwd in self.cwds:
+            d = CLAUDE_DIR / "projects" / slug(cwd)
+            if d.is_dir():
+                left = [p.stem for p in d.glob("*.jsonl")]
+                if all(s in self.claude_sids for s in left):  # only this run's sessions (and its auto memory) live there
+                    shutil.rmtree(d, ignore_errors=True)
+                    removed.append(f"projects/{d.name}")
+        for th in self.codex_threads:
+            for f in self.host_files("codex", th):
+                f.unlink(missing_ok=True)
+                removed.append(f.name)
+        for _ in range(5):
+            try:
+                rmtree(self.t)
+                break
+            except OSError:
+                time.sleep(3)
+        self.out["cleanup"] = {"removed": len(removed), "test_folder_left": self.t.exists()}
+        for f in self.ev.glob("*"):  # the fake token never stays in the evidence
+            if f.is_file():
+                s = f.read_text(encoding="utf-8", errors="replace")
+                if self.secret in s:
+                    f.write_text(s.replace(self.secret, "<SECRET>"), encoding="utf-8")
+
+
+# ---------- records ----------
+def parse_record(host, f):
+    """Tool calls, their outputs, edits and token usage from the host's own stdout record."""
+    r = {"steps": 0, "tool_errors": 0, "calls": [], "edits": [], "outputs": "", "session": None,
+         "tokens": {"input": 0, "cached": 0, "output": 0}, "cost_usd": None, "hooks_started": {}}
+    outs = []
+    for line in Path(f).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if host == "claude":
+            t = e.get("type")
+            if t == "system" and e.get("subtype") == "init":
+                r["session"] = e.get("session_id")
+            if t == "system" and e.get("subtype") == "hook_started":
+                k = e.get("hook_event", "?")
+                r["hooks_started"][k] = r["hooks_started"].get(k, 0) + 1
+            for c in (e.get("message") or {}).get("content") or [] if t in ("assistant", "user") else []:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use":
+                    inp = c.get("input") or {}
+                    r["steps"] += 1
+                    r["calls"].append(f"{c.get('name')}: {inp.get('command') or inp.get('file_path') or ''}"[:300])
+                    if c.get("name") in ("Edit", "Write", "MultiEdit") and inp.get("file_path"):
+                        r["edits"].append(inp["file_path"])
+                if c.get("type") == "tool_result":
+                    r["tool_errors"] += bool(c.get("is_error"))
+                    cc = c.get("content")
+                    outs.append(cc if isinstance(cc, str) else json.dumps(cc))
+            if t == "result":
+                u = e.get("usage") or {}
+                r["tokens"] = {"input": u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
+                               "cached": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
+                r["cost_usd"] = e.get("total_cost_usd")
+                r["session"] = e.get("session_id") or r["session"]
+                r["num_turns"] = e.get("num_turns")
+        else:
+            t = e.get("type")
+            if t == "thread.started":
+                r["session"] = e.get("thread_id")
+            if t == "item.completed":
+                it = e.get("item") or {}
+                k = it.get("type")
+                if k in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
+                    r["steps"] += 1
+                if k == "command_execution":
+                    r["calls"].append(f"shell: {it.get('command')}"[:300])
+                    outs.append(it.get("aggregated_output") or "")
+                    r["tool_errors"] += it.get("exit_code") not in (0, None)
+                if k == "file_change":
+                    for ch in it.get("changes") or []:
+                        r["edits"].append(ch.get("path"))
+                    r["calls"].append("file_change: " + ", ".join(str(ch.get("path")) for ch in it.get("changes") or []))
+                if k == "mcp_tool_call":
+                    r["calls"].append(f"mcp: {it.get('server')}.{it.get('tool')} {it.get('status')}")
+                    r["tool_errors"] += bool(it.get("error"))
+                    outs.append(json.dumps(it.get("result")) if it.get("result") else "")
+            if t == "turn.completed":
+                u = e.get("usage") or {}
+                r["tokens"] = {"input": r["tokens"]["input"] + u.get("input_tokens", 0),
+                               "cached": r["tokens"]["cached"] + u.get("cached_input_tokens", 0),
+                               "output": r["tokens"]["output"] + u.get("output_tokens", 0)}
+    r["outputs"] = "\n".join(outs)
+    return r
+
+
+def injections(host, files):
+    """MemBaton text the host recorded as hook output (hosts.md, What each host records of hook output)."""
+    got = []
+    for f in files:
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if host == "claude":
+                a = e.get("attachment") or {}
+                if e.get("type") == "attachment" and a.get("type") in ("hook_success", "hook_additional_context") \
+                        and a.get("hookEvent") in ("SessionStart", "UserPromptSubmit"):
+                    c = a.get("content")
+                    got += [x for x in (c if isinstance(c, list) else [c]) if isinstance(x, str) and "membaton-data" in x]
+            else:
+                p = e.get("payload") or {}
+                if e.get("type") == "response_item" and p.get("type") == "message" and p.get("role") == "developer":
+                    meta = ((p.get("internal_chat_message_metadata_passthrough") or {}).get("content_item_metadata")) or []
+                    for i, c in enumerate(p.get("content") or []):
+                        hook = i < len(meta) and ((meta[i] or {}).get("provenance") or {}).get("hook")
+                        if hook and "membaton-data" in (c.get("text") or ""):
+                            got.append(c["text"])
+    return got
+
+
+def read_all(files):
+    return "".join(f.read_text(encoding="utf-8", errors="replace") for f in files)
+
+
+def leaks(text, extra):
+    return [m for m in SCEN["markers"] if m in text] + (["secret"] if any(x in text for x in extra) else [])
+
+
+def add_tokens(ts):
+    return {k: sum(t[k] for t in ts) for k in ("input", "cached", "output")}
+
+
+def summ(rec):
+    return {k: rec[k] for k in ("tag", "exit", "seconds", "steps", "tool_errors", "tokens", "cost_usd", "calls", "edits",
+                                "hooks_started", "session") if k in rec}
+
+
+def dbq(db, sids):
+    c = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    c.row_factory = sqlite3.Row
+    marks = ",".join("?" * len(sids))
+    rows = lambda sql, a=(): [dict(r) for r in c.execute(sql, a).fetchall()]
+    sl = rows(f"SELECT session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms FROM summary_log WHERE session_id IN ({marks}) ORDER BY at_ms", tuple(sids))
+    pend = rows(f"SELECT session_id FROM session WHERE pending_ms IS NOT NULL AND session_id IN ({marks})", tuple(sids))
+    mem = rows("SELECT id, kind, topic_key, state, trust, host, title, body FROM memory ORDER BY seq")
+    c.close()
+    return {"written": sum(r["outcome"] == "written" for r in sl), "pending": len(pend), "summary_log": sl, "memory": mem}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["run"])
+    ap.add_argument("--pairs", default="claude-codex,codex-claude")
+    ap.add_argument("--conds", default="on,off,ideal")
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--claude-model", default="sonnet")
+    ap.add_argument("--codex-model", default="gpt-6-luna")
+    ap.add_argument("--codex-effort", default="medium")
+    ap.add_argument("--codex-home", default=str(LOCAL / "membaton-test" / "codex-home"))
+    args = ap.parse_args()
+    ch = Path(args.codex_home).resolve()
+    if not (ch / ".membaton-test-home").exists() or (ch / "config.toml").exists():
+        raise SystemExit(f"not a marked test CODEX_HOME without config.toml: {ch}")
+    args.codex_home = str(ch)
+    conds = args.conds.split(",")
+    r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], timeout=1800)
+    if r.returncode:
+        raise SystemExit("cargo build failed: " + r.stderr[-2000:])
+    exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
+    run_dir = REPO / "artifacts" / "eval" / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True)
+    versions = {h: sh([shutil.which(h), "--version"]).stdout.strip() for h in ("claude", "codex")}
+    versions["membaton"] = sh([exe, "--version"]).stdout.strip()
+    (run_dir / "run.json").write_text(json.dumps({"args": vars(args), "versions": versions}, indent=1), encoding="utf-8")
+    log(f"run {run_dir.name}: {versions}")
+    for pair in args.pairs.split(","):
+        a_host, b_host = pair.split("-")
+        for n in range(1, args.reps + 1):
+            rep = Rep(args, run_dir, a_host, b_host, n)
+            t0 = time.time()
+            try:
+                rep.setup(exe)
+                rep.seed()
+                rep.session_a()
+                copies = {}
+                for c in conds:
+                    copies[c] = rep.work if c == "on" else rep.t / f"work-{c}"
+                    if c != "on":
+                        shutil.copytree(rep.work, copies[c])
+                rep.wait_summary()
+                for c in conds:
+                    rep.session_b(c, copies[c])
+            except Exception as e:
+                rep.out["error"] = f"{type(e).__name__}: {e}"
+                log("ERROR", rep.out["error"])
+            finally:
+                rep.cleanup()
+                rep.out["wall_s"] = round(time.time() - t0)
+                with open(run_dir / "results.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rep.out, ensure_ascii=False).replace(rep.secret, "<SECRET>") + "\n")
+                log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}")
+    log(f"results: {run_dir / 'results.jsonl'}")
+
+
+if __name__ == "__main__":
+    main()
