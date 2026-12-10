@@ -9,4 +9,5 @@
 - P5: full tests, clippy, load tests, breakaway tests and host-check c8 for both hosts PASS (rerun after the relay fix). P6: Claude reached MemBaton only through discover; Codex recorded 2026-07-28 with sharing on and 2025-06-18 with it off, doctor [ok]/[warn] as spec 5; evidence private.
 - P7: v0.7.0 published (built from the version commit, installer and attestation verified), marketplace entries updated; the audit workflow passed its manual run; Dependabot alerts none.
 - Real PC (read only) after the user's update: exe, daemon and both plugins 0.7.0, schema 5, Claude Code recorded at MCP 2026-07-28 after a plugin reload; Codex not observed yet.
-- Next action: the follow-up of U85 (intent outcome 5): spec and plan first, a spec re-audit, then code, release 0.7.1; P8 measurement and close after it. The user checks the account's Actions notification settings.
+- U85 follow-up: spec section 10 audit 2 PASS on 2026-12-10 after one re-check (private `artifacts/0013-deps/audit-2*.md`).
+- Next action: P10 code, P11 checks, P12 release 0.7.1 when the user says; then P8 and close. The user checks the account's Actions notification settings.
