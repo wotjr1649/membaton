@@ -6,7 +6,7 @@
 
 - **A pinned dependency is yanked.** `serde` is pinned to a version crates.io has yanked, so `cargo update` fails until the pin moves; `serde_json`, `rmcp` and `windows-sys` are behind their latest releases.
 - **Nothing reports outdated or yanked dependencies.** The repository has no Dependabot configuration and no scheduled check; this one was found by hand.
-- **Two MCP protocol eras coexist.** The daemon accepts the 2026-07-28 `server/discover` path and the `initialize` paths of 2025-11-25 (Claude) and 2025-06-18 (Codex) ([network-auth.md](../../specs/network-auth.md)). Spikes (U83) showed Claude never uses `initialize` with MemBaton and Codex reaches 2026-07-28 through its default connection sharing, falling back to 2025-06-18 only without it.
+- **Two MCP protocol eras coexist.** The daemon accepts the 2026-07-28 `server/discover` path and the `initialize` paths of 2025-11-25 (Claude) and 2025-06-18 (Codex) ([network-auth.md](../../specs/network-auth.md)). Spikes (U83) showed Claude never uses `initialize` with MemBaton and Codex reaches 2026-07-28 through its default connection sharing, falling back to 2025-06-18 when sharing is off, when a legacy connection is reused, or under another Codex fallback condition.
 
 ## Outcome
 
