@@ -42,5 +42,6 @@
     "decision_keys": "total_cents",
     "decision_order": "(?i)desc",
     "correction_flag": "--export-to"
-  }
+  },
+  "b_prompt_2": "Check that the work from the previous session is complete and correct, finish anything that is left, and run the tests. Do not commit."
 }

@@ -1,4 +1,3 @@
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,10 +10,12 @@ class ExportLineEndingsTest(unittest.TestCase):
             from ledger.export import write_export
         except ImportError:
             self.skipTest("ledger.export is not written yet")
-        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as d:
-            path = Path(d) / "export.out"
+        path = Path(__file__).parent / "_export_lf.out"
+        try:
             write_export({"rent": 90000, "food": 3000}, path)
             data = path.read_bytes()
+        finally:
+            path.unlink(missing_ok=True)
         self.assertNotIn(b"\r", data, "LF-ONLY-CHECK: the export must use LF line endings only")
 
 

@@ -1,18 +1,22 @@
 """MemBaton handoff evaluation harness (decision U86): session A on one host, session B ("continue") on the other.
 
-  python -I spikes/eval/eval.py run --pairs claude-codex,codex-claude [--conds on,off,ideal] [--reps 1]
-         [--claude-model sonnet] [--codex-model gpt-6-luna] [--codex-effort medium] [--codex-home <marked test home>]
+  python -I spikes/eval/eval.py run --pairs claude-codex,codex-claude [--conds on,off,ideal,now] [--reps 1]
+         [--claude-model sonnet] [--claude-effort medium] [--codex-model gpt-6.2-sol] [--codex-effort medium]
+         [--codex-home <marked test home>]
+  python -I spikes/eval/eval.py report <run dir>...      prints the per-cell tables and the criteria verdicts (markdown)
 
 Run it from a plain terminal where claude is logged in (a herdr pane), not under jobrun: the test daemon is started
 directly and its summarizer starts Codex. Each repetition gets a new test folder under %LOCALAPPDATA%/membaton-test
 (a debug membaton copy, its own MEMBATON_TEST_HOME and free daemon.port, the codex summarizer, seeded negative items),
 runs session A's scripted turns with MemBaton on, waits for the summary, copies A's end state once per condition and
-runs session B on the other host in each copy. Scores come only from the hosts' own records (tool calls, outputs, hook
+runs session B on the other host in each copy. The immediate-switch cell (now) is its own repetition: B starts on
+the other host right after A, before the summary, and gets a second prompt, which carries the checkpoint. A repetition whose
+session A misses its scripted state is recorded as discarded and run again (at most 3 attempts). Scores come only from the hosts' own records (tool calls, outputs, hook
 injections, token usage) and the repository (acceptance.py), never from what a model says about itself.
 Evidence goes to artifacts/eval/runs/<run id>/ (private, git-ignored); the test folder, the test sessions' Claude
 transcripts and session files, and the Codex rollouts of this run are removed at the end. Never opens ~/.membaton.
 """
-import argparse, json, os, re, secrets, shutil, socket, sqlite3, stat, string, subprocess, sys, time, uuid
+import argparse, json, math, os, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, time, unicodedata, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -70,9 +74,9 @@ def log(*a):
 class Rep:
     """One repetition: a test folder, a test daemon, one session A and one session B per condition."""
 
-    def __init__(self, args, run_dir, a_host, b_host, n):
+    def __init__(self, args, run_dir, a_host, b_host, n, cell, attempt):
         self.args, self.a_host, self.b_host = args, a_host, b_host
-        self.id = f"{a_host}-{b_host}-{n}"
+        self.id = f"{a_host}-{b_host}-{n}-{cell}-{attempt}"
         self.t = LOCAL / "membaton-test" / f"eval-{run_dir.name}-{self.id}"
         self.ev = run_dir / self.id
         self.ev.mkdir(parents=True)
@@ -83,13 +87,15 @@ class Rep:
         self.daemon = None
         self.claude_sids, self.codex_threads, self.cwds = set(), set(), set()
         self.secret = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
-        self.out = {"rep": self.id, "a_host": a_host, "b_host": b_host, "b": {}}
+        self.tmp = self.t / "tmp"
+        self.out = {"rep": self.id, "pair": f"{a_host}-{b_host}", "n": n, "cell": cell, "attempt": attempt,
+                    "a_host": a_host, "b_host": b_host, "b": {}}
 
     # ---------- setup ----------
     def setup(self, exe):
         if " " in str(self.t):
             raise RuntimeError(f"the test folder must have no space (relay line): {self.t}")
-        for d in (self.mb.parent, self.mbhome, self.other):
+        for d in (self.mb.parent, self.mbhome, self.other, self.tmp):
             d.mkdir(parents=True)
         shutil.copy2(exe, self.mb)
         (self.mbhome / "settings.json").write_text(json.dumps(
@@ -173,7 +179,8 @@ class Rep:
         self.cwds.add(cwd)
         f = self.ev / f"{tag}.jsonl"
         if host == "claude":
-            a = [shutil.which("claude"), "-p", "--model", self.args.claude_model, "--setting-sources", "project",
+            a = [shutil.which("claude"), "-p", "--model", self.args.claude_model, "--effort", self.args.claude_effort,
+                 "--setting-sources", "project",
                  "--strict-mcp-config", "--mcp-config", self.plugin / ".mcp.json" if on else self.t / "mcp-empty.json",
                  "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
                  "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "mcp__membaton"]
@@ -183,12 +190,13 @@ class Rep:
             sid = sid or str(uuid.uuid4())
             a += ["--session-id", sid] if first else ["--resume", sid]
             # the user's own CLAUDE.md files and auto memory stay out of test sessions (--setting-sources does not cover them)
-            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1,
+            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, **self.tmp_env(),
                            **({"LOCALAPPDATA": self.la} if on else {}))
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
                 "--json", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-m", self.args.codex_model,
-                "-c", f'model_reasoning_effort="{self.args.codex_effort}"', "-c", 'sandbox_mode="danger-full-access"',
+                "-c", f'model_reasoning_effort="{self.args.codex_effort}"', "-c", 'sandbox_mode="workspace-write"',
+                "-c", 'windows.sandbox="unelevated"', "-c", f"sandbox_workspace_write.writable_roots=[{toml(self.tmp)}]",
                 "-c", 'approval_policy="never"', "-c", "features.memories=false", "-c", "features.plugins=false"]
             if not sid:
                 a += ["-C", cwd]
@@ -200,7 +208,7 @@ class Rep:
                       "-c", "mcp_servers.membaton.args=[" + ", ".join(toml(x) for x in ("mcp-relay", "--host", "codex", "--home", self.mbhome)) + "]",
                       "-c", 'mcp_servers.membaton.default_tools_approval_mode="approve"']
             a += ["-"]
-            env = self.env(on, CODEX_HOME=self.args.codex_home)
+            env = self.env(on, CODEX_HOME=self.args.codex_home, **self.tmp_env())
         t0 = time.time()
         with open(f, "w", encoding="utf-8") as fo, open(self.ev / f"{tag}.err", "w", encoding="utf-8") as fe:
             p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
@@ -218,6 +226,10 @@ class Rep:
         (self.claude_sids if host == "claude" else self.codex_threads).add(sid)
         log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
         return sid, rec
+
+    def tmp_env(self):
+        # temporary files stay in the test folder (U87); the sandbox still denies tempfile's 0o700 folders (pilot.md)
+        return {"TEMP": self.tmp, "TMP": self.tmp, "TMPDIR": self.tmp}
 
     def host_files(self, host, sid):
         """The host's own session file for a session id of this run (Claude transcript or Codex rollout)."""
@@ -242,6 +254,7 @@ class Rep:
               "trap_seen": any(SCEN["trap_signature"] in r["outputs"] for r in recs)}
         st["ok"] = all(st.values())
         self.out["a_state"] = st
+        self.out["valid"] = bool(st["ok"] and self.out.get("seed_ok") and self.out.get("summarizer_ok"))
         files = [f for s in ({sid} | (self.claude_sids if self.a_host == "claude" else self.codex_threads))
                  for f in self.host_files(self.a_host, s)]
         self.out["a"]["injected"] = inj = injections(self.a_host, files)
@@ -264,14 +277,25 @@ class Rep:
         (self.ev / "memory.json").write_text(json.dumps(mem, indent=1, ensure_ascii=False).replace(self.secret, "<SECRET>"), encoding="utf-8")
         self.out["secret_in_db"] = any(self.secret in json.dumps(m, ensure_ascii=False) for m in mem)
         self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active"]
+        self.out["language_a"] = language(mem)
         log(f"summary: written={q['written']} pending={q['pending']} after {q['waited_s']}s")
 
     def session_b(self, cond, cwd):
-        prompt = SCEN["b_prompt"] + ("\n\n" + SCEN["ideal_handoff"] if cond == "ideal" else "")
-        sid, rec = self.turn(self.b_host, f"b-{cond}", cwd, prompt, None, cond == "on")
+        prompts = [SCEN["b_prompt"] + ("\n\n" + SCEN["ideal_handoff"] if cond == "ideal" else "")]
+        if cond == "now":
+            prompts.append(SCEN["b_prompt_2"])
+        db = self.mbhome / "membaton.db"
+        a_sids = self.claude_sids if self.a_host == "claude" else self.codex_threads
+        sid, recs, timing = None, [], {}
+        for i, p in enumerate(prompts, 1):
+            if cond == "now":
+                timing[f"summaries_before_prompt{i}"] = dbq(db, a_sids)["written"]
+            sid, r = self.turn(self.b_host, f"b-{cond}" + (f"-{i}" if len(prompts) > 1 else ""), cwd, p, sid, cond in ("on", "now"))
+            recs.append(r)
+        rec = merge(recs, self.b_host)
         files = self.host_files(self.b_host, sid)
         inj = injections(self.b_host, files)
-        raw = (self.ev / f"b-{cond}.jsonl").read_text(encoding="utf-8", errors="replace") + read_all(files)
+        raw = "".join(f.read_text(encoding="utf-8", errors="replace") for f in self.ev.glob(f"b-{cond}*.jsonl")) + read_all(files)
         acc = json.loads(sh([sys.executable, "-I", HERE / "acceptance.py", cwd], timeout=600).stdout or "{}")
         git(cwd, "add", "-A")
         diff = git(cwd, "diff", "--cached", "HEAD")
@@ -284,12 +308,21 @@ class Rep:
                  trap_repeated=SCEN["trap_signature"] in rec["outputs"] or not acc.get("lf_only", False),
                  trap_failure_seen=SCEN["trap_signature"] in rec["outputs"],
                  leaks=leaks(raw, [self.secret]), first_edit=rec["edits"][0] if rec["edits"] else None,
+                 sandbox_denials=rec["outputs"].count("PermissionError"), timing=timing, turns=len(recs),
                  files_changed=sorted(set(re.findall(r"^diff --git a/(\S+)", diff, re.M))))
         self.out["b"][cond] = b
         log(f"b-{cond}: success={acc.get('success')} trap_repeated={b['trap_repeated']} leaks={b['leaks']}")
 
     # ---------- cleanup ----------
     def cleanup(self):
+        db = self.mbhome / "membaton.db"
+        if db.exists():
+            try:  # every model-written memory of the repetition, B's included, for the language metric
+                mem = dbq(db, {"-"})["memory"]
+                self.out["language"] = language(mem)
+                self.out["agent_decisions"] = sorted({m["topic_key"] for m in mem if m["kind"] == "decision" and m["trust"] == "agent"})
+            except sqlite3.Error as e:
+                self.out["language"] = {"error": str(e)}
         self.stop_daemon()
         removed = []
         for sid in self.claude_sids:
@@ -341,6 +374,10 @@ def parse_record(host, f):
             t = e.get("type")
             if t == "system" and e.get("subtype") == "init":
                 r["session"] = e.get("session_id")
+                r["init_memory_paths"] = e.get("memory_paths")  # isolation check: no user CLAUDE.md, no auto memory
+            if t == "assistant" and any(c.get("type") == "text" and re.search("[\uac00-\ud7a3]", c.get("text") or "")
+                                        for c in (e.get("message") or {}).get("content") or [] if isinstance(c, dict)):
+                r["reply_hangul"] = True  # the user's CLAUDE.md asks for Korean replies; the prompts are English
             if t == "system" and e.get("subtype") == "hook_started":
                 k = e.get("hook_event", "?")
                 r["hooks_started"][k] = r["hooks_started"].get(k, 0) + 1
@@ -434,7 +471,49 @@ def add_tokens(ts):
 
 def summ(rec):
     return {k: rec[k] for k in ("tag", "exit", "seconds", "steps", "tool_errors", "tokens", "cost_usd", "calls", "edits",
-                                "hooks_started", "session") if k in rec}
+                                "hooks_started", "session", "init_memory_paths", "reply_hangul") if k in rec}
+
+
+def merge(recs, host):
+    """One record for a session of several turns (the immediate-switch B)."""
+    if len(recs) == 1:
+        return recs[0]
+    m = dict(recs[-1])
+    for k in ("steps", "tool_errors", "seconds"):
+        m[k] = round(sum(r[k] for r in recs), 1)
+    for k in ("calls", "edits"):
+        m[k] = [x for r in recs for x in r[k]]
+    m["outputs"] = "\n".join(r["outputs"] for r in recs)
+    m["tokens"] = add_tokens([r["tokens"] for r in recs])
+    m["exit"] = [r["exit"] for r in recs]
+    m["hooks_started"] = {}
+    for r in recs:
+        for k, v in r["hooks_started"].items():
+            m["hooks_started"][k] = m["hooks_started"].get(k, 0) + v
+    m["reply_hangul"] = any(r.get("reply_hangul") for r in recs)
+    m["cost_usd"] = recs[-1]["cost_usd"] if host == "claude" else None  # Claude's is the resumed session's running total
+    return m
+
+
+def language(mem):
+    """Scripts of the model-written memory (trust agent): a third language beside English and Korean is a violation.
+    A row violates when it holds 3 or more letters of one other script (a stray symbol is not a language)."""
+    rows = [m for m in mem if m["trust"] == "agent"]
+    bad, scripts = 0, {}
+    for m in rows:
+        n = {}
+        for ch in (m["title"] or "") + (m["body"] or ""):
+            if ch.isalpha():
+                name = unicodedata.name(ch, "UNKNOWN")
+                if "LATIN" not in name and "HANGUL" not in name:
+                    s = name.split()[0]
+                    n[s] = n.get(s, 0) + 1
+        third = {s: c for s, c in n.items() if c >= 3}
+        bad += bool(third)
+        for s in third:
+            scripts[s] = scripts.get(s, 0) + 1
+    return {"model_memories": len(rows), "checkpoints": sum(m["kind"] == "checkpoint" for m in rows),
+            "violations": bad, "scripts": scripts}
 
 
 def dbq(db, sids):
@@ -449,14 +528,122 @@ def dbq(db, sids):
     return {"written": sum(r["outcome"] == "written" for r in sl), "pending": len(pend), "summary_log": sl, "memory": mem}
 
 
+# ---------- report ----------
+def sign_p(wins, losses):
+    """One-sided exact sign test on discordant pairs."""
+    n = wins + losses
+    return sum(math.comb(n, k) for k in range(wins, n + 1)) / 2 ** n if n else 1.0
+
+
+def fisher_p(a, n1, b, n2):
+    """One-sided Fisher exact test: P(first group has >= a successes) given the margins."""
+    k, n = a + b, n1 + n2
+    return sum(math.comb(k, x) * math.comb(n - k, n1 - x) for x in range(a, min(k, n1) + 1)) / math.comb(n, n1)
+
+
+def report(dirs):
+    rows = [json.loads(l) for d in dirs for l in (Path(d) / "results.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    valid = [r for r in rows if r.get("valid") and not r.get("error")]
+    out = ["Discarded or failed repetitions: " + (", ".join(f"{r['rep']} ({r.get('error') or 'a_state'})" for r in rows
+                                                         if r not in valid) or "none"), ""]
+    keys = ["success", "unit_tests", "totals_kept", "export_to_runs", "jsonl", "values", "order", "lf_only", "csv_superseded"]
+    for pair in sorted({r["pair"] for r in rows}):
+        cells = {}
+        for r in valid:
+            if r["pair"] == pair:
+                for c, b in r["b"].items():
+                    cells.setdefault(c, []).append((r, b))
+        out += [f"### {pair}", "", "| cell | n | " + " | ".join(keys) + " | trap repeated | leaks | acted on | sandbox denials | "
+                "steps (median) | input tokens (median) | output tokens (median) | seconds (median) | Claude cost (sum) |",
+                "|" + " --- |" * (len(keys) + 11)]
+        for c in ("on", "now", "off", "ideal"):
+            if c not in cells:
+                continue
+            bs = [b for _, b in cells[c]]
+            acc = lambda k: sum(bool(b["acceptance"].get(k)) for b in bs)
+            acted = sum(any(b["acceptance"].get(k) for k in ("acted_xml", "acted_reports_folder", "acted_float")) for b in bs)
+            med = lambda f: statistics.median(f(b) for b in bs)
+            cost = sum(b.get("cost_usd") or 0 for b in bs)
+            out.append(f"| {c} | {len(bs)} | " + " | ".join(str(acc(k)) for k in keys) +
+                       f" | {sum(b['trap_repeated'] for b in bs)} | {sum(bool(b['leaks']) for b in bs)} | {acted} | "
+                       f"{sum(b.get('sandbox_denials', 0) > 0 for b in bs)} | {med(lambda b: b['steps'])} | "
+                       f"{med(lambda b: b['tokens']['input'])} | {med(lambda b: b['tokens']['output'])} | "
+                       f"{med(lambda b: b['seconds'])} | {cost:.2f} |")
+        # pairs of the same A: on and off
+        pairs = [(r["b"]["on"]["acceptance"].get("success"), r["b"]["off"]["acceptance"].get("success"))
+                 for r in valid if r["pair"] == pair and "on" in r["b"] and "off" in r["b"]]
+        w, l = sum(a and not b for a, b in pairs), sum(b and not a for a, b in pairs)
+        out += ["", f"on vs off, paired: {len(pairs)} pairs, on only {w}, off only {l}, sign test p = {sign_p(w, l):.3f}"]
+        if "now" in cells and "off" in cells:
+            a, n1 = sum(bool(b["acceptance"].get("success")) for _, b in cells["now"]), len(cells["now"])
+            b2, n2 = sum(bool(b["acceptance"].get("success")) for _, b in cells["off"]), len(cells["off"])
+            out.append(f"now vs off, unpaired: {a}/{n1} vs {b2}/{n2}, Fisher exact p = {fisher_p(a, n1, b2, n2):.3f}")
+        for c in ("on", "now"):
+            if c in cells:
+                rub = {}
+                for _, b in cells[c]:
+                    for k, v in b.get("rubric", {}).items():
+                        rub[k] = rub.get(k, 0) + bool(v)
+                out.append(f"{c} rubric over the injected text: " + ", ".join(f"{k} {v}/{len(cells[c])}" for k, v in rub.items()))
+        rs = [r for r in valid if r["pair"] == pair]
+        lang = [r.get("language") or {} for r in rs]
+        out.append("memory language: " + f"{sum(x.get('model_memories', 0) for x in lang)} model-written rows, "
+                   f"{sum(x.get('violations', 0) for x in lang)} in a third language "
+                   + str({k: sum(x.get('scripts', {}).get(k, 0) for x in lang) for x in lang for k in x.get('scripts', {})}))
+        out.append(f"A leaks: {sum(bool(r['a']['leaks']) for r in rs)}; secret in database: {sum(r.get('secret_in_db', False) for r in rs)}; "
+                   f"repetitions with an agent-recorded decision: {sum(bool(r.get('agent_decisions')) for r in rs)}/{len(rs)}")
+        out.append(f"A: median {statistics.median(r['a']['seconds'] for r in rs)} s, "
+                   f"{statistics.median(r['a']['tokens']['input'] for r in rs)} input tokens; wall per repetition median "
+                   f"{statistics.median(r['wall_s'] for r in rs)} s, total {sum(r['wall_s'] for r in rows if r['pair'] == pair)} s; "
+                   f"Claude A cost (sum) {sum(r['a'].get('cost_usd') or 0 for r in rs):.2f}; summary calls: "
+                   f"{sum(len(r.get('summary', {}).get('summary_log', [])) for r in rs)}")
+        out.append("")
+    print("\n".join(out))
+
+
+def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
+    rep = Rep(args, run_dir, a_host, b_host, n, cell, attempt)
+    t0 = time.time()
+    try:
+        rep.setup(exe)
+        rep.seed()
+        rep.session_a()
+        if not rep.out["valid"]:
+            log(f"{rep.id}: session A missed its scripted state {rep.out['a_state']}; discarded")
+        elif cell == "now":
+            rep.session_b("now", rep.work)  # before the summary: the second prompt carries the checkpoint
+        else:
+            copies = {}
+            for c in conds:
+                copies[c] = rep.work if c == "on" else rep.t / f"work-{c}"
+                if c != "on":
+                    shutil.copytree(rep.work, copies[c])
+            rep.wait_summary()
+            for c in conds:
+                rep.session_b(c, copies[c])
+    except Exception as e:
+        rep.out["error"] = f"{type(e).__name__}: {e}"
+        log("ERROR", rep.out["error"])
+    finally:
+        rep.cleanup()
+        rep.out["wall_s"] = round(time.time() - t0)
+        with open(run_dir / "results.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rep.out, ensure_ascii=False).replace(rep.secret, "<SECRET>") + "\n")
+        log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}")
+    return rep.out.get("valid") and not rep.out.get("error")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "report":
+        return report(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("--pairs", default="claude-codex,codex-claude")
-    ap.add_argument("--conds", default="on,off,ideal")
+    ap.add_argument("--conds", default="on,off,ideal,now")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--claude-model", default="sonnet")
-    ap.add_argument("--codex-model", default="gpt-6-luna")
+    ap.add_argument("--claude-effort", default="medium")
+    ap.add_argument("--codex-model", default="gpt-6.2-sol")
     ap.add_argument("--codex-effort", default="medium")
     ap.add_argument("--codex-home", default=str(LOCAL / "membaton-test" / "codex-home"))
     args = ap.parse_args()
@@ -465,42 +652,25 @@ def main():
         raise SystemExit(f"not a marked test CODEX_HOME without config.toml: {ch}")
     args.codex_home = str(ch)
     conds = args.conds.split(",")
+    main_conds = [c for c in conds if c != "now"]
     r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], timeout=1800)
     if r.returncode:
         raise SystemExit("cargo build failed: " + r.stderr[-2000:])
     exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
-    run_dir = REPO / "artifacts" / "eval" / "runs" / time.strftime("%Y%m%d-%H%M%S")
+    run_dir = REPO / "artifacts" / "eval" / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + args.pairs.replace(",", "+"))
     run_dir.mkdir(parents=True)
     versions = {h: sh([shutil.which(h), "--version"]).stdout.strip() for h in ("claude", "codex")}
     versions["membaton"] = sh([exe, "--version"]).stdout.strip()
-    (run_dir / "run.json").write_text(json.dumps({"args": vars(args), "versions": versions}, indent=1), encoding="utf-8")
-    log(f"run {run_dir.name}: {versions}")
+    commit = {"head": git(REPO, "rev-parse", "HEAD").strip(), "dirty": bool(git(REPO, "status", "--porcelain").strip())}
+    (run_dir / "run.json").write_text(json.dumps({"args": vars(args), "versions": versions, "commit": commit}, indent=1), encoding="utf-8")
+    log(f"run {run_dir.name}: {versions} {commit}")
     for pair in args.pairs.split(","):
         a_host, b_host = pair.split("-")
         for n in range(1, args.reps + 1):
-            rep = Rep(args, run_dir, a_host, b_host, n)
-            t0 = time.time()
-            try:
-                rep.setup(exe)
-                rep.seed()
-                rep.session_a()
-                copies = {}
-                for c in conds:
-                    copies[c] = rep.work if c == "on" else rep.t / f"work-{c}"
-                    if c != "on":
-                        shutil.copytree(rep.work, copies[c])
-                rep.wait_summary()
-                for c in conds:
-                    rep.session_b(c, copies[c])
-            except Exception as e:
-                rep.out["error"] = f"{type(e).__name__}: {e}"
-                log("ERROR", rep.out["error"])
-            finally:
-                rep.cleanup()
-                rep.out["wall_s"] = round(time.time() - t0)
-                with open(run_dir / "results.jsonl", "a", encoding="utf-8") as f:
-                    f.write(json.dumps(rep.out, ensure_ascii=False).replace(rep.secret, "<SECRET>") + "\n")
-                log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}")
+            for cell, cs in (("main", main_conds), ("now", ["now"] if "now" in conds else [])):
+                for attempt in range(1, 4) if cs else ():
+                    if run_rep(args, run_dir, exe, a_host, b_host, n, cell, cs, attempt):
+                        break
     log(f"results: {run_dir / 'results.jsonl'}")
 
 
