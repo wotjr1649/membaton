@@ -579,3 +579,20 @@ fn removals_are_not_kept_once_no_lookup_is_in_flight() {
     assert_eq!(sc.cache_len(), 1, "the worktree path's entry stays");
     assert_eq!(sc.identify(&found.worktree_path), Some(found));
 }
+
+#[test]
+fn a_lookup_that_panics_still_ends_its_flight() {
+    let t = TempDir::new("unwind");
+    let mut sc = Scoper::new(Git { path: "git".into(), timeout: Duration::ZERO }, t.path().join("home"));
+    let boom = t.path().join("boom");
+    std::fs::create_dir_all(&boom).unwrap();
+    sc.panic_at = Some(s(&boom));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sc.fresh(&s(&boom))));
+    assert!(r.is_err(), "the injected panic unwinds out of the lookup");
+    for i in 0..20 {
+        let p = t.path().join(format!("f{i}"));
+        std::fs::create_dir_all(&p).unwrap();
+        assert_eq!(sc.fresh(&s(&p)), Err(NoAnswer));
+    }
+    assert_eq!(sc.cache_len(), 0, "sequential failures after the panic leave no entry");
+}

@@ -294,6 +294,9 @@ pub struct Scoper {
     pub git: Git,
     /// The user's home folder (Known Folder in production): no scope is created there.
     pub home: PathBuf,
+    /// Tests only: a lookup of this exact path string panics inside the lookup, as a failed thread spawn would.
+    #[doc(hidden)]
+    pub panic_at: Option<String>,
     cache: Mutex<Cache>,
 }
 
@@ -311,9 +314,22 @@ struct Cache {
     entries: HashMap<String, (u64, Option<Scope>)>,
 }
 
+/// One lookup in flight: dropping it, on return or unwind, ends the lookup and, for the last one, drops the removals.
+struct InFlight<'a>(&'a Mutex<Cache>);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.in_flight -= 1;
+        if c.in_flight == 0 {
+            c.entries.retain(|_, e| e.1.is_some());
+        }
+    }
+}
+
 impl Scoper {
     pub fn new(git: Git, home: impl Into<PathBuf>) -> Scoper {
-        Scoper { git, home: home.into(), cache: Mutex::default() }
+        Scoper { git, home: home.into(), panic_at: None, cache: Mutex::default() }
     }
 
     /// No scope in the home folder or at a drive root.
@@ -338,34 +354,32 @@ impl Scoper {
         if path.is_empty() {
             return Ok(None);
         }
-        let generation = {
+        let (generation, _in_flight) = {
             let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if !fresh && let Some((_, Some(s))) = c.entries.get(path) {
                 return Ok(Some(s.clone()));
             }
             c.generation += 1;
             c.in_flight += 1;
-            c.generation
+            (c.generation, InFlight(&self.cache))
         };
         let found = self.find(path);
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut apply = |key: &str, v: Option<Scope>| {
-            if c.entries.get(key).is_none_or(|e| e.0 < generation) {
-                c.entries.insert(key.to_string(), (generation, v));
+        {
+            let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut apply = |key: &str, v: Option<Scope>| {
+                if c.entries.get(key).is_none_or(|e| e.0 < generation) {
+                    c.entries.insert(key.to_string(), (generation, v));
+                }
+            };
+            match &found {
+                // also under the worktree's display path, which later lookups (`state`, `branch`) use
+                Ok(Some(s)) => {
+                    apply(&s.worktree_path, Some(s.clone()));
+                    apply(path, Some(s.clone()));
+                }
+                _ => apply(path, None),
             }
-        };
-        match &found {
-            // also under the worktree's display path, which later lookups (`state`, `branch`) use
-            Ok(Some(s)) => {
-                apply(&s.worktree_path, Some(s.clone()));
-                apply(path, Some(s.clone()));
-            }
-            _ => apply(path, None),
-        }
-        c.in_flight -= 1;
-        if c.in_flight == 0 {
-            c.entries.retain(|_, e| e.1.is_some());
-        }
+        } // the lock ends here, before `_in_flight` drops and locks again
         found
     }
 
@@ -376,6 +390,9 @@ impl Scoper {
     }
 
     fn find(&self, path: &str) -> Result<Option<Scope>, NoAnswer> {
+        if self.panic_at.as_deref() == Some(path) {
+            panic!("injected lookup panic");
+        }
         let scope = match self.git.locate(Path::new(path)) {
             Located::Repo(top, common) => {
                 let (wt, pr) = (display_path(&top), display_path(&common));
