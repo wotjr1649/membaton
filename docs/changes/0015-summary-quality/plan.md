@@ -1,6 +1,6 @@
 # 0015 Summary quality: Plan
 
-- Status: draft; P0 decided (U92); spec audit 1 (HOLD) folded in, re-audit pending. Built on `main`; local commits only until the user asks for a release.
+- Status: P0 decided (U92); spec audit PASS (audit 3). Built on `main`; local commits only until the user asks for a release.
 - Each step changes the spec first when a contract moves, then the code (a failing test first), then its checks, then a Codex code review of the step's diff until ACCEPT (as in 0014). Private evidence goes to git-ignored `artifacts/0015-summary/` and `artifacts/eval/`; host, tool and crate versions only there. Proven contracts move into [docs/specs/](../../specs/) at P8 as spec section 11 lists.
 - "Full checks": `jobrun --timeout 3600 -- cargo test` and `cargo clippy --all-targets` without warnings. "Load tests": `jobrun --timeout 3600 -- cargo test --test concurrency -- --ignored`.
 - Privacy in tests: synthetic text only; failure messages name the case, never a body. The evaluation's reports print counts and verdicts; its saved records stay private.
