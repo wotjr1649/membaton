@@ -319,7 +319,10 @@ fn git_without_an_answer_gives_no_scope_below_a_marker() {
     let parent = t.path().join("parent");
     std::fs::create_dir_all(&parent).unwrap();
     std::fs::write(parent.join(".membaton"), "").unwrap();
-    let owner = bat(t.path(), "owner.bat", "@set GIT_TEST_ASSUME_DIFFERENT_OWNER=1\n@git %*\n");
+    // the user's and system git config stay out: a global safe.directory=* (as on CI runners) would let git answer
+    let empty = t.path().join("empty.gitconfig");
+    std::fs::write(&empty, "").unwrap();
+    let owner = bat(t.path(), "owner.bat", &format!("@set GIT_CONFIG_NOSYSTEM=1\n@set GIT_CONFIG_GLOBAL={}\n@set GIT_TEST_ASSUME_DIFFERENT_OWNER=1\n@git %*\n", empty.display()));
     let malformed = bat(t.path(), "malformed.bat", "@echo only-one-line\n");
     // another project's two paths, then a third line: not git's two-line answer
     let other = t.path().join("other");
