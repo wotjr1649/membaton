@@ -89,7 +89,7 @@ Backups made before 0014 and host transcripts may still hold such values; [stora
 | No corrective call allowed | The first | The first call's | None |
 | Corrective answer usable, not `skip` | The second | The second call's | The first call: `language` |
 | Corrective answer `skip` or unusable | The first | The first call's | The second call: `language` |
-| Corrective call failed (`failed`, `limited`, a setup error) | The first | The first call's | The second call: its failure outcome, with its backend effects (stop, pause, vendor fallback) only |
+| Corrective call failed (`failed`, `limited`, a setup error) | The first | The first call's | The second call: its failure outcome, with its backend effects (stop, pause) only; no fallback to another backend in this run, and later runs use the normal backend selection |
 
 - The final-outcome row carries the run's real result (`written`, `rejected`, `source_gone`), and the session's offset, pending, `fails` and `retry_ms` follow it as in [summarizer-runs.md](../../specs/summarizer-runs.md) (What a run changes). Every rule that today reads a run's first row reads this row instead: the `recv_rowid` advance, the `source_gone` streak, the vendor episode's end and the evaluation's completion count. No rule keys off `language` rows or the corrective call's failure row, apart from that failure's backend stop or pause.
 - A non-replay write with items left out adds the `metrics` row `fit:language` (items only, while `metrics.enabled`); `hook.log` gets `language: <script>, <n> items left out`. Stored memory is not rewritten.
