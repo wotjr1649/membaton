@@ -34,6 +34,16 @@ fn checkpoint_by(env: &Env, era: Era, header: Option<&str>, session: Option<&str
     writer_of(env, &id)
 }
 
+#[test]
+fn work_checkpoint_accepts_a_400_character_why_and_rejects_401_with_the_cut_count() {
+    let env = Env::start();
+    let (_t, r) = repo("why400");
+    codex(&env, "y", &r);
+    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "g", "why": "w".repeat(400)}), None, Some("y"));
+    let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "g", "why": "w".repeat(401)}), None, Some("y"));
+    assert!(err && text.contains("why: cut 1 characters"), "401 rejected with the cut count");
+}
+
 fn rejected(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
     let (err, text) = env.call(era, "work_checkpoint", json!({"goal": "binding probe"}), header, session);
     assert!(err, "expected an error: {text}");
@@ -418,6 +428,7 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     let recall = tools.iter().find(|t| t["name"] == "memory_recall").unwrap()["description"].as_str().unwrap();
     assert!(recall.contains("put Korean and English keywords in one query; it falls back to OR"), "{recall}");
     let cp = tools.iter().find(|t| t["name"] == "work_checkpoint").unwrap();
+    assert_eq!(cp["inputSchema"]["properties"]["why"]["description"], "At most 400 characters.", "why at 400");
     assert!(cp["description"].as_str().unwrap().contains("Include only what the repository does not hold"), "{cp}");
     let props = &cp["inputSchema"]["properties"];
     for (k, note) in [("changed", "Uncommitted changes"), ("verified", "Failed attempts and why"), ("open", "Running work and open questions")] {

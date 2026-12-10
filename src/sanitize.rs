@@ -70,12 +70,12 @@ pub struct CheckpointFields<'a> {
     pub next: &'a [&'a str],
 }
 
-/// All excesses of a checkpoint. The 1,170-character total is the sum of the field limits,
+/// All excesses of a checkpoint. The 1,370-character total is the sum of the field limits,
 /// so it cannot be exceeded once every field is within its own limit.
 pub fn check_checkpoint(c: &CheckpointFields) -> Vec<Excess> {
     let mut out = Vec::new();
     out.extend(check_len("goal", c.goal, 120).err());
-    out.extend(check_len("why", c.why, 200).err());
+    out.extend(check_len("why", c.why, 400).err());
     check_items("changed", c.changed, 5, 300, &mut out);
     check_items("verified", c.verified, 3, 200, &mut out);
     check_items("open", c.open, 3, 150, &mut out);

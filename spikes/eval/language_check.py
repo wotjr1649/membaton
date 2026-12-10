@@ -32,8 +32,8 @@ def fit_list(v, items, mx):
 
 
 def checkpoint_text(c):
-    """summarizer::fit's limits (goal 120, changed 5x300, why 200, verified 3x200, open 3x150, next 3x200), then goal and body."""
-    body = {"changed": fit_list(c.get("changed", []), 5, 300), "why": fit_text(c.get("why", ""), 200),
+    """summarizer::fit's limits (goal 120, changed 5x300, why 400, verified 3x200, open 3x150, next 3x200), then goal and body."""
+    body = {"changed": fit_list(c.get("changed", []), 5, 300), "why": fit_text(c.get("why", ""), 400),
             "verified": fit_list(c.get("verified", []), 3, 200), "open": fit_list(c.get("open", []), 3, 150),
             "next": fit_list(c.get("next", []), 3, 200)}
     return fit_text(c.get("goal", ""), 120) + "\n" + json.dumps(body, ensure_ascii=False)

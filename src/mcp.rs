@@ -132,7 +132,7 @@ pub struct CheckpointArgs {
     /// Uncommitted changes; up to 5 items, 300 characters in all.
     #[serde(default)]
     pub changed: Vec<String>,
-    /// At most 200 characters.
+    /// At most 400 characters.
     #[serde(default)]
     pub why: String,
     /// Failed attempts and why; up to 3 items, 200 characters in all.
