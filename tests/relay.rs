@@ -212,8 +212,19 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
             reply(&mut w, 202, "application/json", "");
             continue;
         };
+        // as rmcp: an initialize whose header names another version than its body is refused
+        let asked = body["params"]["protocolVersion"].as_str();
+        if body["method"] == "initialize" && header(&req, "mcp-protocol-version").is_some_and(|h| Some(h) != asked) {
+            reply(&mut w, 400, "application/json", &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "header does not match initialize params.protocolVersion"}}).to_string());
+            continue;
+        }
+        // a version this fake does not serve: a JSON-RPC error in a 200
+        if body.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion").and_then(Value::as_str) == Some(UNSERVED) {
+            reply(&mut w, 200, "application/json", &json!({"jsonrpc": "2.0", "id": id, "error": mcp::unsupported_error(UNSERVED)}).to_string());
+            continue;
+        }
         let result = if body["method"] == "initialize" {
-            json!({"protocolVersion": body["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18")})
+            json!({"protocolVersion": asked.unwrap_or("2025-06-18")})
         } else {
             json!({"method": body["method"]})
         };
@@ -237,6 +248,9 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
         }
     }
 }
+
+/// The one `_meta` version the fake answers with a JSON-RPC error.
+const UNSERVED: &str = "2099-01-01";
 
 fn post_body(r: &str) -> Value {
     serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()
@@ -580,6 +594,11 @@ fn the_local_path_refuses_an_unsupported_version_without_sending_it() {
     assert_eq!(t["result"], mcp::tools_list_result(Some(MODERN)), "the earlier supported version stays");
     assert_eq!(fake.requests().iter().filter(|(_, q)| q.starts_with("GET /health")).count(), 1, "the call's connection was proven");
     assert!(fake.posts().is_empty(), "{:?}", fake.posts());
+    // a notification at an unsupported version gets no answer and leaves the version alone
+    r.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1, "_meta": meta("2025-11-25")}}));
+    r.silent(Duration::from_millis(500));
+    let t = r.ask(&req(5, "tools/list", json!({})));
+    assert_eq!(t["result"], mcp::tools_list_result(Some(MODERN)));
     r.close();
 }
 
@@ -615,7 +634,58 @@ fn the_forwarding_path_applies_no_list_of_its_own() {
     assert_eq!(error_code(&e), relay::AFTER_SEND, "{e}");
     let m = e["error"]["message"].as_str().unwrap();
     assert!(m.contains("HTTP 400") && m.contains("-32022"), "{m}");
-    assert_eq!(fake.posts().len(), 2);
+    r.ask(&req(3, "tools/call", json!({"name": "memory_status"})));
+    let posts = fake.posts();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(header(&posts[2].1, "mcp-protocol-version"), None, "the refused discover kept no version");
+    r.close();
+}
+
+/// Review finding 1: a version a discover left behind never goes into a later initialize's header, which rmcp would
+/// refuse as a mismatch with its body; the daemon negotiates from the body, on both paths.
+#[test]
+fn an_initialize_after_a_discover_negotiates_from_its_body() {
+    // the local path, against the real daemon
+    let env = Env::start();
+    let mut r = Relay::start("codex", env.dir.path());
+    r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)})));
+    let i = r.ask(&req(2, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})));
+    assert_eq!(i["result"]["protocolVersion"], "2025-06-18", "{i}");
+    let c = r.ask(&req(3, "tools/call", json!({"name": "memory_get", "arguments": {"id": 1}})));
+    assert!(c.get("result").is_some(), "{c}");
+    r.close();
+    // the forwarding path
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, "0.0.0-other", Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    r.ask(&req(2, "server/discover", json!({"_meta": meta(MODERN)})));
+    let i = r.ask(&req(3, "initialize", json!({"protocolVersion": "2025-06-18"})));
+    assert_eq!(i["result"]["protocolVersion"], "2025-06-18", "{i}");
+    r.ask(&req(4, "tools/call", json!({"name": "memory_status"})));
+    let posts = fake.posts();
+    assert_eq!(header(&posts[2].1, "mcp-protocol-version"), None, "initialize: {}", posts[2].1);
+    assert_eq!(header(&posts[3].1, "mcp-protocol-version"), Some("2025-06-18"));
+    r.close();
+}
+
+/// Review finding 2: on the forwarding path a discover the daemon answers with a result sets the version of later
+/// requests; one it answers with a JSON-RPC error leaves it as it was.
+#[test]
+fn a_forwarded_discover_keeps_its_version_only_with_a_result() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, "0.0.0-other", Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    r.ask(&req(1, "tools/call", json!({"name": "memory_status"})));
+    r.ask(&req(2, "initialize", json!({"protocolVersion": "2025-06-18"})));
+    assert!(r.ask(&req(3, "server/discover", json!({"_meta": meta(MODERN)}))).get("result").is_some());
+    r.ask(&req(4, "tools/call", json!({"name": "memory_status"})));
+    let e = r.ask(&req(5, "server/discover", json!({"_meta": meta(UNSERVED)})));
+    assert_eq!(e, json!({"jsonrpc": "2.0", "id": 5, "error": mcp::unsupported_error(UNSERVED)}), "the daemon's error as it is");
+    r.ask(&req(6, "tools/call", json!({"name": "memory_status"})));
+    let posts = fake.posts();
+    let version = |i: usize| header(&posts[i].1, "mcp-protocol-version");
+    assert_eq!((version(3), version(5)), (Some(MODERN), Some(MODERN)), "after the result, and still after the error");
     r.close();
 }
 

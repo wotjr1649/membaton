@@ -206,11 +206,12 @@ impl Relay {
         }
         let cred = format!("Bearer {}", auth::derive(&conn.token, auth::now_ms() + auth::DERIVED_LIFETIME_MS));
         let mut h: Vec<(&str, &str)> = vec![("Authorization", &cred), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
-        let protocol = msg.pointer(META_VERSION).and_then(Value::as_str).map(String::from).or_else(|| self.protocol()).filter(|p| header_safe(p));
+        let method = msg["method"].as_str().unwrap_or("");
+        // initialize negotiates from its body: a remembered version in the header would contradict it, and rmcp refuses that
+        let protocol = msg.pointer(META_VERSION).and_then(Value::as_str).map(String::from).or_else(|| self.protocol()).filter(|p| header_safe(p) && method != "initialize");
         if let Some(p) = &protocol {
             h.push(("MCP-Protocol-Version", p));
         }
-        let method = msg["method"].as_str().unwrap_or("");
         let key = if method.starts_with("resources/") { "/params/uri" } else { "/params/name" };
         let name = msg.pointer(key).and_then(Value::as_str).filter(|n| header_safe(n));
         if request && protocol.as_deref().is_some_and(|p| p >= MODERN) && header_safe(method) {
