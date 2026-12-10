@@ -210,7 +210,11 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
         }
         let body: Value = serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or(Value::Null);
         let Some(id) = body.get("id") else {
-            reply(&mut w, 202, "application/json", "");
+            // a rejecting daemon refuses a notification too; otherwise 202
+            match post {
+                Post::Reject(b) => reply(&mut w, 400, "application/json", b),
+                _ => reply(&mut w, 202, "application/json", ""),
+            }
             continue;
         };
         // as rmcp: an initialize whose header names another version than its body is refused
@@ -840,12 +844,13 @@ fn a_forwarded_json_rpc_error_passes_through_under_the_hosts_id() {
     let with_id = r#"{"jsonrpc":"2.0","id":99,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"2025-11-25","supported":["2099-01-01"]}}}"#;
     for body in [GUARD_400, with_id] {
         let home = TestHome::new(true);
-        let _fake = Fake::start(home.port, "0.0.0-other", Post::Reject(body));
+        let fake = Fake::start(home.port, "0.0.0-other", Post::Reject(body));
         let mut r = Relay::start("codex", home.path());
         let e = r.ask(&req(7, "tools/call", json!({"name": "memory_status"})));
         assert_eq!(e, json!({"jsonrpc": "2.0", "id": 7, "error": guard_error()}), "{body}");
         r.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}));
         r.silent(Duration::from_millis(500));
+        assert_eq!(fake.posts().len(), 2, "the notification reached the fake and got its 400");
         r.close();
         assert!(!home.log().contains(" mcp-relay "), "not a relay failure: {}", home.log());
     }
