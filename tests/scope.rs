@@ -348,7 +348,7 @@ fn git_without_an_answer_gives_no_scope_below_a_marker() {
         assert_eq!(core.scoper.fresh(&path), Err(NoAnswer), "{case}");
         assert_eq!(core.scoper.identify(&path), None, "{case}: no marker scope");
         let r = core.hook_at(Host::Codex, &codex("session-start", "s1", &path), T0);
-        assert_eq!((r.output.as_str(), r.log.as_deref()), ("", Some("scope unknown: git did not answer")), "{case}: no injection");
+        assert!(r.output.is_empty() && r.log.as_deref() == Some("scope unknown: git did not answer"), "{case}: no injection");
         assert_eq!(project_of(&core, "s1"), None, "{case}: not registered");
         // git answers again: the same Scoper finds the Git scope (nothing was cached) and a new session registers it
         core.scoper.git = Git::new("git");
@@ -550,7 +550,7 @@ fn a_registering_hook_without_git_is_followed_by_a_registering_later_hook() {
     let path = s(&repo);
     let mut core = core_at(&t, "db", Git { path: "git".into(), timeout: Duration::ZERO });
     let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0);
-    assert_eq!((r.output.as_str(), r.log.as_deref()), ("", Some("scope unknown: git did not answer")));
+    assert!(r.output.is_empty() && r.log.as_deref() == Some("scope unknown: git did not answer"), "no injection, the scope log line");
     assert_eq!(project_of(&core, "s"), None);
     core.scoper.git = Git::new("git");
     let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0 + 1000);

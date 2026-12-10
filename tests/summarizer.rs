@@ -2169,7 +2169,7 @@ fn with_metrics_off_no_rule_row_is_written() {
 #[test]
 fn env_parsing_keeps_three_names_and_never_shows_values() {
     let k = backend::parse_env("\u{feff}# comment\n\nANTHROPIC_API_KEY=\"sk-ant-1\"\nOPENAI_API_KEY='sk-2'\n OTHER = v\nCLAUDE_CODE_OAUTH_TOKEN=tok=3\nnot a pair\nOTHER=again\n");
-    assert_eq!((k.get("ANTHROPIC_API_KEY"), k.get("OPENAI_API_KEY"), k.get("CLAUDE_CODE_OAUTH_TOKEN")), (Some("sk-ant-1"), Some("sk-2"), Some("tok=3")));
+    assert!((k.get("ANTHROPIC_API_KEY"), k.get("OPENAI_API_KEY"), k.get("CLAUDE_CODE_OAUTH_TOKEN")) == (Some("sk-ant-1"), Some("sk-2"), Some("tok=3")), "known .env names are parsed");
     assert_eq!(k.ignored, ["OTHER"]);
     let shown = format!("{k:?}");
     assert!(!shown.contains("sk-ant-1") && !shown.contains("sk-2") && !shown.contains("tok=3") && shown.contains("ANTHROPIC_API_KEY"), "Debug shows names, not values");

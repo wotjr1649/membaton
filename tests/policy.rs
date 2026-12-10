@@ -1428,8 +1428,8 @@ fn event_ids_that_redaction_would_change_are_rejected_on_both_paths() {
     let secret = Outcome::Rejected(policy::SECRET_EVENT_ID.into());
     // no prefix is exempt: a sum- id that holds a key is rejected too
     for (case, e) in [("daemon token", DTOKEN), ("synthetic secret", SYNTH), ("sum- with a key", "sum-sk-abcdefghijklmnopqrst0123456789")] {
-        assert_eq!(policy::write_decision(&mut d.conn, &o, &dec_e("t", "x", e), &st(), T0).unwrap(), secret, "{case}");
-        assert_eq!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("x", &[], e), &st(), T0).unwrap(), secret, "{case}");
+        assert!(policy::write_decision(&mut d.conn, &o, &dec_e("t", "x", e), &st(), T0).unwrap() == secret, "{case}: decision rejected");
+        assert!(policy::write_checkpoint(&mut d.conn, &o, &cp_e("x", &[], e), &st(), T0).unwrap() == secret, "{case}: checkpoint rejected");
     }
     assert_eq!(memory_rows(&d.conn), 0, "nothing stored");
     // a plain id and the summarizer's own form pass

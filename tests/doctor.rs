@@ -421,7 +421,7 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     ] {
         assert!(has(&r, item, needle), "{item} {needle}\n{}", r.text());
     }
-    assert!(!r.text().lines().any(|l| l.contains("[warn]") && l.contains("abandoned")), "no warning for abandoned rows\n{}", r.text());
+    assert!(!r.text().lines().any(|l| l.contains("[warn]") && l.contains("abandoned")), "no warning for abandoned rows");
     assert_eq!(r.errors, 0, "{}", r.text());
 }
 
@@ -630,7 +630,7 @@ fn a_scrub_cleanup_left_open_is_a_warning_until_it_completes() {
     assert!(!has(&lab.run(), "[warn] database:", warning));
     conn.execute("INSERT INTO meta(k, v) VALUES ('scrub_cleanup', '1')", []).unwrap();
     let r = lab.run();
-    assert!(has(&r, "[warn] database:", warning), "{}", r.text());
+    assert!(has(&r, "[warn] database:", warning), "the scrub cleanup warning");
     assert!(membaton::policy::finish_delete(&conn).unwrap());
     assert!(!has(&lab.run(), "[warn] database:", warning), "a complete cleanup clears the key");
 }
