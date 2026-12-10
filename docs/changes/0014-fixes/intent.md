@@ -17,8 +17,8 @@
 
 ## Outcome
 
-1. A git that does not answer in time gives no scope for that call and nothing is cached; the marker lookup still serves folders that git reports as no repository. New sessions and memory commands identify their folder afresh.
-2. An `event_id` that redaction would change is rejected; event tombstones keep a digest, never the id; existing data is fixed once.
+1. Only git's explicit "not a git repository" answer (or no git installed) leads to the marker lookup; a timeout or any other git failure gives no scope for that call and nothing is cached. New sessions and memory commands identify their folder afresh.
+2. An `event_id` that redaction would change is rejected; event tombstones keep a digest, never the id; existing data is scrubbed at open, before schema 6's backup (schema 6 adds the new ledger state).
 3. The summarizer compares and stores transcript paths in the ledger's form, so a resume keeps the pending turn.
 4. A run that ends on an unfinished last line keeps the session pending while the transcript is still changing.
 5. Delivery: the older Codex shape counts as hook provenance; a `missed` row of a session silent for 24 hours becomes `abandoned`; a Claude hook carrying `agent_id` (subagent SessionStart, Stop, `StopFailure`) is logged by the hook and never reaches the daemon, so no block is injected or sent again and no main-session Stop handling runs.
