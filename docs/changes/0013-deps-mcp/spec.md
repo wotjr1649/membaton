@@ -96,7 +96,7 @@ From the pre-0014 audit (private `artifacts/0014-pre/`: `audit-codex.md` items 5
 
 ### 10.2 Conformance gate
 
-- Tests iterate over `mcp::supported()`, never a written list, so an rmcp update that adds a version passes them for it before its Dependabot pull request is merged: the relay's local `server/discover` and `tools/list` equal the daemon's at the version; their results carry cache hints exactly when it has no `initialize`; a `tools/call` through the relay to the real daemon is bound, with `MCP-Protocol-Version` the version and `Mcp-Method` exactly from `STANDARD_HEADERS` on; `initialize` with a listed legacy version answers it, with a modern one 2025-06-18; the guard passes it.
+- Tests iterate over `mcp::supported()`, never a written list, so an rmcp update that adds a version passes them for it before its Dependabot pull request is merged: the relay's local `server/discover` and `tools/list` equal the daemon's at the version; `tools/list` results carry cache hints exactly when it has no `initialize`, `server/discover` results always (rmcp sets them as required fields); a `tools/call` through the relay to the real daemon is bound, with `MCP-Protocol-Version` the version and `Mcp-Method` exactly from `STANDARD_HEADERS` on; `initialize` with a listed legacy version answers it, with a modern one 2025-06-18; the guard passes it.
 - Tripwire (unit test): the list holds `ProtocolVersion::LATEST`, every `KNOWN_VERSIONS` member without `initialize`, and exactly one with it, 2025-06-18; every other `KNOWN_VERSIONS` member is refused by the relay's local path and the guard. A failure is answered by reviewing rmcp's notes and the relay and changing this spec first, never by relaxing the test.
 
 ### 10.3 Refused versions in doctor
