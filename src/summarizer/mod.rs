@@ -1409,8 +1409,8 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
     let mut rows = f.rows;
     if let Some((seq_now, path_now, fails)) = cur {
         // each inherited input is read again before the window is consumed (a write, a skip or a rejection): if one is gone
-        // or no longer eligible, nothing is written and the run changes nothing about the session, so the next check runs it
-        // again with its inputs chosen anew
+        // or no longer eligible, nothing is written and the run changes nothing about the session but its retry deadline, so
+        // a later check runs it again with its inputs chosen anew
         let mut gone = false;
         if f.offset.is_some() {
             for id in &f.sources {
@@ -1422,6 +1422,16 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         }
         if gone {
             rows[0].outcome = "source_gone";
+            // 0012 spec 6: the consecutive source_gone runs since the last written, skip, skipped_clean or rejected one,
+            // this one included, read from summary_log so a restart keeps the count
+            let n: i64 = tx.query_row(
+                "SELECT count(*) FROM summary_log WHERE host=?1 AND session_id=?2 AND outcome='source_gone'
+                   AND rowid > coalesce((SELECT max(rowid) FROM summary_log WHERE host=?1 AND session_id=?2
+                     AND outcome IN ('written', 'skip', 'skipped_clean', 'rejected')), 0)",
+                params![h, sid],
+                |r| r.get(0),
+            )?;
+            tx.execute("UPDATE session SET retry_ms=?3 WHERE host=?1 AND session_id=?2", params![h, sid, w + retry_after(n + 1)])?;
         } else if let Some(Write { answer: a, loss, event_id: eid, own, s_seq }) = &f.write {
             let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
             let o = Origin {

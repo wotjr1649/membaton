@@ -3113,7 +3113,7 @@ fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_la
         assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), lab.t + 6 * MIN).unwrap());
         assert_eq!(lab.checkpoints().len(), before, "nothing written");
         assert_eq!([b, c].map(|i| state_of(&lab, i)), ["forgotten", "forgotten"]);
-        assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, None, true), "offset, pending, fails and retry_ms stay");
+        assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, Some(lab.t + 11 * MIN), true), "offset, pending and fails stay; retry in 5 minutes");
         assert_eq!(prev_points(&lab), Vec::<String>::new(), "no offset move, no prev row");
         // the next day's run chooses anew: the text is gone from its input
         lab.check(lab.t + 25 * 60 * MIN);
@@ -3129,10 +3129,12 @@ fn a_purge_during_a_run_gives_source_gone_and_a_received_source_superseded_durin
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let project = project_of(&lab);
     let own = sum_row(&lab, "codex", "A", "OwnText", &[], &[]);
-    in_flight(&lab, move |core| {
+    let ses = in_flight(&lab, move |core| {
         policy::purge(&mut core.conn(), &project, Target::Id(own), &core.settings, policy::wall_ms()).unwrap().unwrap();
     });
-    // the purged previous checkpoint ends the first run; the same pass runs the session again from nothing
+    // the purged previous checkpoint ends the first run; the session waits 5 minutes, then runs again from nothing
+    assert_eq!((lab.outcomes(), ses.retry), (vec!["source_gone".to_string()], Some(lab.t + 11 * MIN)));
+    lab.check(lab.t + 11 * MIN);
     assert_eq!(lab.outcomes(), ["source_gone", "written"]);
     assert!(lab.fake.inputs()[0].contains("OwnText") && lab.fake.inputs()[1].starts_with("Previous checkpoint:\n(none)\n"));
     assert_eq!(prev_points(&lab), ["prev:none"]);
@@ -3200,13 +3202,13 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         let ses = lab.ses(Host::Codex, "A");
         let tag = format!("purge {purge}, {step:?}");
         assert_eq!(lab.outcomes()[0], "source_gone", "{tag}: {:?}", lab.outcomes());
-        assert_eq!((ses.offset, ses.pending, ses.fails, ses.retry, ses.handoff), (before.offset, before.pending, 2, Some(t), 1), "{tag}: the session is unchanged");
+        assert_eq!((ses.offset, ses.pending, ses.fails, ses.retry, ses.handoff), (before.offset, before.pending, 2, Some(t + 11 * MIN), 1), "{tag}: the session is unchanged but its retry deadline");
         assert_eq!(prev_points(&lab), Vec::<String>::new(), "{tag}");
         assert_eq!(lab.checkpoints().len(), usize::from(!purge), "{tag}: nothing written");
         // the next run chooses anew and the window is still there
         lab.set(json!({"backends": ["anthropic"], "daily_calls": 5}));
         lab.fake.push(Step::Skip);
-        lab.check(t + 7 * MIN);
+        lab.check(t + 11 * MIN);
         let input = lab.fake.inputs().pop().unwrap();
         assert!(input.starts_with("Previous checkpoint:\n(none)\n") && input.contains("User: work"), "{tag}: {input}");
         assert_eq!(prev_points(&lab), ["prev:none"], "{tag}");
@@ -3214,6 +3216,57 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
     }
 }
 
+
+/// Session A's run at `w` with a fresh previous checkpoint forgotten during the call: it must end in `source_gone`. The new
+/// retry deadline, relative to `w`.
+fn gone_run(lab: &Lab, k: usize, w: i64) -> i64 {
+    let (project, id) = (project_of(lab), sum_row(lab, "codex", "A", &format!("Own{k}"), &[], &[]));
+    let core = Arc::downgrade(&lab.core);
+    during_the_call(lab, move || forget_in(&core.upgrade().unwrap(), &project, id));
+    lab.check(w);
+    assert_eq!(lab.outcomes().last().map(String::as_str), Some("source_gone"), "run {k}");
+    lab.ses(Host::Codex, "A").retry.unwrap() - w
+}
+
+#[test]
+fn consecutive_source_gone_runs_back_off_5_15_and_60_minutes_and_a_settled_outcome_resets_the_count() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let mut w = lab.t + 6 * MIN;
+    pend(&lab, "A", "work", lab.t);
+    lab.sql("UPDATE session SET fails=2, handoff=1");
+    let keep = |s: Ses| (s.offset, s.pending, s.handoff, s.fails);
+    let before = keep(lab.ses(Host::Codex, "A"));
+    let mut k = 0;
+    let mut next = |lab: &Lab, w: &mut i64| {
+        let n = lab.log().len();
+        lab.check(*w - 1);
+        assert_eq!(lab.log().len(), n, "not due before its deadline");
+        k += 1;
+        let d = gone_run(lab, k, *w);
+        assert_eq!(keep(lab.ses(Host::Codex, "A")), before, "offset, pending, handoff and fails stay");
+        *w += d;
+        d
+    };
+    assert_eq!(gone_run(&lab, 0, w), 5 * MIN);
+    w += 5 * MIN;
+    assert_eq!(next(&lab, &mut w), 15 * MIN);
+    assert_eq!(next(&lab, &mut w), 60 * MIN);
+    // the count is read from summary_log, so a daemon restart keeps it
+    lab.reopen();
+    assert_eq!(next(&lab, &mut w), 60 * MIN, "3rd or later");
+    // a failed row between does not reset the count; each settled outcome does
+    lab.sql("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 'A', 'failed')");
+    assert_eq!(next(&lab, &mut w), 60 * MIN);
+    for o in ["written", "skip", "skipped_clean", "rejected"] {
+        lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 'A', '{o}')"));
+        assert_eq!(next(&lab, &mut w), 5 * MIN, "{o} resets");
+        lab.sql("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 'A', 'failed')");
+        assert_eq!(next(&lab, &mut w), 15 * MIN, "{o}: a failed row does not");
+    }
+    // another session's settled row does not reset A's count
+    lab.sql("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 'B', 'written')");
+    assert_eq!(next(&lab, &mut w), 60 * MIN);
+}
 
 // ---- 0012 spec 2: the inputs a run inherits ----
 
