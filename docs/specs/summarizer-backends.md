@@ -61,7 +61,7 @@ Each call has the time limit `summarizer.timeout_seconds` (default 120); at the 
 
 ## Keys (`~/.membaton/.env`)
 
-- Setup creates `~/.membaton/.env` only when it is absent, with comment lines only ([distribution.md](distribution.md), Home files); MemBaton never writes into an existing `.env` and never writes a value, so the user adds the keys. Lines are `NAME=value`; blank lines and lines starting with `#` are skipped, and one pair of surrounding quotes is removed. Only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are read;
+- Setup creates `~/.membaton/.env` only when it is absent, with comment lines only ([distribution.md](distribution.md), Home files); MemBaton never writes into an existing `.env` and never writes a value, so the user adds the keys. Lines are `NAME=value`; blank lines and lines starting with `#` are skipped, and one pair of surrounding quotes is removed. Only `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are read. A value that is empty after trimming and the removal of the quotes counts as absent: no request or process is started with it, the backend is not ready and its setup error names the missing key.
 - The daemon reads the file at each run, so a change needs no restart. A token from `claude setup-token` lasts one year.
 - Values never appear in logs, `summary_log` or error text.
 

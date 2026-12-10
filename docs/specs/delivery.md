@@ -12,7 +12,7 @@ The contract for knowing that an injection reached its host session, and for wha
 - Each data block the daemon serves gets one row in the `delivery` table ([storage.md](storage.md)); the row holds no memory text: a block sent again is rendered from live memory, so forget and purge ([storage.md](storage.md)) apply to it unchanged. A session-start or prompt answer without a block gets no row, the resume exception included: a session-start whose `source` is `resume` is answered with no block and no row when the newest `start` row of that session is `delivered` for the same transcript ([injection.md](injection.md), A resumed session).
 - `memory_id` (nullable, no foreign key): the id of a checkpoint that the block carried whole, set after the fitting and only when the final text holds every stored field of it uncut. That is block 2 of a session-start injection (a normal start, a late start and a start sent again) when no cap of the reduction's step 4 ([injection.md](injection.md)) shortened `why`, `verified` or `changed` (`goal`, `open` and `next` are never cut); and the newest checkpoint of a delta, which is rendered whole ([injection.md](injection.md), Every prompt), also in a delta sent again. Every other row has NULL: no checkpoint, one-line checkpoints only, a checkpoint past `max_items`, a start that cut a field, a row written before schema 4. So a start that showed part of a handoff never makes it "received" by the summarizer ([summarizer-runs.md](summarizer-runs.md), Previous checkpoint). The column holds an id, never text; a purged checkpoint's id names no row and is skipped.
 - `kind`: `start` (a session-start injection; `source` is the start hook's `source`, NULL when it was served by a prompt hook) or `prompt` (a delta, `from_seq` the cursor when served and `upto_seq` the served seq). `attempt` is 1, or 2 for a block sent again.
-- A row is inserted `pending`, in the transaction that serves the answer, with the serving hook's `transcript_path` (only an absolute path, with a leading `\\?\` removed except in a `\\?\UNC\` path, since Codex names the same rollout `\\?\C:\...` on resume and `C:\...` at startup; else none) and that file's length then (0 when the file is absent), read before the connection is taken.
+- A row is inserted `pending`, in the transaction that serves the answer, with the serving hook's `transcript_path` (only an absolute path, in the path form of [summarizer-runs.md](summarizer-runs.md), Session state; else none) and that file's length then (0 when the file is absent), read before the connection is taken.
 - `due_ms`, the time from which a row may be checked: a row served by a prompt hook (a delta, a block sent again, a late start) is due when served, since the host writes its record at the start of that turn; a row served by a session-start hook is due when the same session's next prompt hook arrives, and stays NULL until then.
 - `start_served` (session row, [storage.md](storage.md)) is 1 once a session-start answer, with or without a block, or a late start has been served, and 0 for a session registered by its prompt hook.
 - `state`:
@@ -21,12 +21,13 @@ The contract for knowing that an injection reached its host session, and for wha
 | --- | --- |
 | `pending` | Served, not yet checked |
 | `delivered` | Found in the host's record |
-| `missed` | Not found at the first attempt: it is sent again at the session's next prompt |
+| `missed` | Not found at the first attempt: it is sent again at the session's next prompt, unless it becomes `abandoned` |
 | `resent` | A `missed` row whose block was sent again (the new row has `attempt` 2) |
 | `lost` | Not found after being sent again |
 | `unverifiable` | Cannot be checked: no path was recorded, or its file is missing or unreadable at the check |
 | `unchecked` | A `start` row never due 24 hours after it was served (the session never had a prompt) |
 | `withdrawn` | A `missed` row with nothing of it still live when sent again (forgotten, purged or expired) |
+| `abandoned` | A `missed` row (start or prompt) whose session has had no hook for 24 hours or has no session row; it is never sent again |
 
 - `shown` is 0 or 1: whether the notice for a `lost` row was written to the user (below).
 - Rows older than 7 days are deleted with the auxiliary rows ([storage.md](storage.md)).
@@ -36,7 +37,7 @@ The contract for knowing that an injection reached its host session, and for wha
 - It runs in the background, never in a hook's path and never holding the database connection while reading a file.
 - When: 2 seconds after each Stop the daemon handles (Stop, Claude's `StopFailure`, Codex's `Interrupt`) and after each stand-in Stop ([summarizer-runs.md](summarizer-runs.md)), on that session's due `pending` rows served before that Stop; and at each 30-second scheduler check, on rows due at least 60 seconds earlier. The 2 seconds are a reading that both hosts have written the turn's input records by then; a late write shows as `missed` and a duplicate, not as a loss.
 - What: it reads the row's file from `from_offset` (from 0 when the file is shorter) to its end, at most 64 MiB, and applies the rule above. Found: `delivered`. No path, or a file that is missing or unreadable: `unverifiable` (doctor counts a missing file apart). Otherwise `missed` for attempt 1 and `lost` for attempt 2.
-- The scheduler also turns a `start` row not due 24 hours after it was served into `unchecked`.
+- The scheduler also turns a `start` row not due 24 hours after it was served into `unchecked`, and, in one statement, a `missed` row of a session whose `last_seen_ms` is at most 24 hours before now, or that has no session row, into `abandoned`, so a hook or a resend in between wins. A later resume of that session gets a block, since its newest `start` row is not `delivered` ([injection.md](injection.md), A resumed session).
 
 ## The prompt answer
 
@@ -57,4 +58,4 @@ All parts go into one answer within the host limit of [injection.md](injection.m
 
 ## Doctor
 
-- For the last 7 days: `delivery: S served, D delivered, R missed, L lost, U unverifiable (M with a missing file), P unchecked`, with a warning line when L > 0 (naming the newest lost row's host and time), when M > 0, when a `missed` row is older than 24 hours, and when rows due over 10 minutes ago are still `pending`; otherwise ok.
+- For the last 7 days: `delivery: S served, D delivered, R missed, L lost, U unverifiable (M with a missing file), P unchecked, A abandoned`, with a warning line when L > 0 (naming the newest lost row's host and time), when M > 0, when a `missed` row is older than 24 hours ("a missed injection of an active session is older than 24 hours: it waits to be sent again"), and when rows due over 10 minutes ago are still `pending`; an `abandoned` row raises none; otherwise ok.
