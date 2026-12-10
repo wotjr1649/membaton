@@ -132,6 +132,14 @@ pub fn run(host: Host, event: &str) {
         Ok(v) => v,
         Err(e) => return log(&format!("standard input is not JSON: {e}")),
     };
+    // a Claude subagent's start (its compaction) or Stop/StopFailure carries the parent's session and main transcript
+    // (0014 spec 6.3): nothing goes to the daemon, so no block is checked against, or sent again into, the main session
+    if host == Host::Claude
+        && matches!(event, "session-start" | "stop")
+        && input["agent_id"].as_str().is_some_and(|a| !a.is_empty())
+    {
+        return log(&format!("subagent {event}: not handled"));
+    }
     let (Some(session_id), Some(cwd)) = (input["session_id"].as_str(), input["cwd"].as_str()) else {
         return log("standard input lacks session_id or cwd");
     };

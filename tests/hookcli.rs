@@ -128,6 +128,43 @@ fn bad_standard_input_exits_zero_with_no_output_and_one_log_line() {
     assert_eq!(h.lock(), LockState::Free, "no daemon was needed");
 }
 
+/// 0014 spec 6.3: a Claude subagent's session-start (any source) and Stop or StopFailure stay in the hook process.
+#[test]
+fn claude_subagent_starts_and_stops_send_nothing_and_log_one_line_without_the_id() {
+    let fake = Listener::start(Mode::WrongProof);
+    let h = TestHome::on_port(fake.port, true);
+    let (_t, r) = repo("hc12");
+    let id = "a1b2c3d4e5f60718";
+    let body = |agent: Value, ev: &str, source: Option<&str>| {
+        json!({"session_id": "s1", "cwd": r.to_string_lossy(), "transcript_path": r.join("main.jsonl").to_string_lossy(), "hook_event_name": ev, "source": source, "agent_id": agent}).to_string().into_bytes()
+    };
+    let go = |host: &str, event: &str, b: &[u8]| {
+        let mut c = hook_cmd(h.path(), host, event);
+        c.env("CLAUDE_PROJECT_DIR", &r);
+        run(c, b, Duration::from_secs(30))
+    };
+    for (event, ev, source) in [("session-start", "SessionStart", Some("compact")), ("session-start", "SessionStart", Some("startup")), ("stop", "Stop", None), ("stop", "StopFailure", None)] {
+        let lines = h.log().lines().count();
+        let o = go("claude", event, &body(json!(id), ev, source));
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (Some(0), "", ""), "{ev} {source:?}");
+        assert_eq!(h.log().lines().count(), lines + 1, "{ev} {source:?}: one line");
+        assert_last_log(&h.log(), "claude", event, &format!("subagent {event}: not handled"));
+    }
+    assert!(!h.log().contains(id), "no agent id in hook.log");
+    assert!(fake.requests().is_empty(), "no request");
+    assert_eq!(h.lock(), LockState::Free, "no daemon was started");
+    // an empty or non-string agent_id, and Codex input with one, reach the daemon as today
+    for (host, agent) in [("claude", json!("")), ("claude", json!(7)), ("claude", Value::Null), ("codex", json!(id))] {
+        for (event, ev) in [("session-start", "SessionStart"), ("stop", "Stop")] {
+            let before = fake.requests().len();
+            go(host, event, &body(agent.clone(), ev, Some("compact")));
+            assert!(fake.requests().len() > before, "{host} {agent} {event}");
+            assert_last_log(&h.log(), host, event, "proof");
+        }
+    }
+    fake.assert_no_token_sent();
+}
+
 #[test]
 fn a_listener_with_a_wrong_or_replayed_proof_gets_no_token_from_any_hook() {
     let real = Env::start();
