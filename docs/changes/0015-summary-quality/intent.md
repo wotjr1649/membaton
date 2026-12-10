@@ -18,7 +18,7 @@ A decision the user states once in conversation and never corrects (the evaluati
 1. Each decision line of the session-start block and of the prompt delta shows the start of the decision's body after its title, within the injection budget; under budget pressure previews go before any decision line does.
 2. The summarizer's instruction gives standing decisions a place in the checkpoint and says a stop order for the current turn is not a lasting preference; `why` gets the room for it.
 3. `decision_upsert`'s parameter documents tell the writing agent what other sessions see and to keep one decision per topic, with the fixed-cost gate unchanged.
-4. The handoff evaluation, with the same settings and pre-declared criteria plus columns that separate the loss points, shows the order reaching B: `on` at least 6 of 8 per direction and significantly better than `off`.
+4. The handoff evaluation, with the same settings and pre-declared criteria plus columns that separate the loss points (each read at a stated point, B's rows apart from A's), shows the order reaching B: `on` at least 6 of 8 per direction and significantly better than `off`, with no leak on any named surface (A's injected output, B's whole records, the stored rows; A's own planted prompt excluded). The release ships only when the criteria pass (U92).
 5. The items 0014 carried (its 7-day ledger count, the stored-form checks and the first scheduled `audit.yml` run) are read and recorded.
 
 ## Not in scope
