@@ -8,7 +8,7 @@ use crate::delivery::{self, Record};
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::daemon::{self, Home};
-use crate::policy::{DecisionInput, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
+use crate::policy::{DecisionInput, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetireOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
 use crate::settings::{self, Loaded, Settings};
 use crate::{db, hooklog, policy, proc, summarizer, upgrade};
@@ -330,7 +330,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" => {}
+            "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         let sc = self.scoper.identify(b["cwd"].as_str().unwrap_or("")).ok_or(NO_PROJECT)?;
@@ -371,8 +371,14 @@ impl Core {
                         v["trust"] = json!(r.trust);
                         v["revision"] = json!(r.revision);
                         v["expires_ms"] = json!(r.expires_ms);
+                        let retired = r.state == "superseded" && r.retired_ms.is_some();
                         if r.state == "forgotten" {
                             v["forget_root_id"] = json!(r.forget_root_id);
+                        }
+                        if retired {
+                            v["retired"] = json!(true);
+                        }
+                        if retired || r.state == "forgotten" {
                             v["restorable_until"] = json!(policy::restorable_until(r, s).filter(|&u| u > now));
                         }
                         v
@@ -396,9 +402,19 @@ impl Core {
                 v["sources_more"] = json!(sources.more);
                 Ok(v)
             }
+            "retire" => {
+                let id = b["id"].as_i64().ok_or("give an id")?;
+                match policy::retire(&mut self.conn(), p, id, Trust::User, s, w).map_err(db)? {
+                    RetireOutcome::Retired { restore_until } => Ok(json!({"retired": id, "restore_until": restore_until})),
+                    RetireOutcome::NotFound => Err(NOT_FOUND_ID.into()),
+                    RetireOutcome::Decision => Err(policy::RETIRE_DECISION.into()),
+                    RetireOutcome::NotActive => Err(format!("{id} is not active")),
+                }
+            }
             "forget" => {
-                let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, s, w).map_err(db)?;
+                let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, b["confirm"].as_str(), s, w).map_err(db)?;
                 match o {
+                    ForgetOutcome::Plan { others, token, changed } => Ok(policy::plan_fields(&others, &token, changed)),
                     ForgetOutcome::Done { root_id, forgotten, cascade, superseded } => {
                         let since: Option<i64> = self
                             .conn()
@@ -416,7 +432,8 @@ impl Core {
                 let o = policy::restore(&mut self.conn(), p, root, s, w).map_err(db)?;
                 match o {
                     RestoreOutcome::Restored(ids) => Ok(json!({"restored": ids})),
-                    RestoreOutcome::NotFound => Err(format!("not found: no forgotten rows with root {root} in this project")),
+                    RestoreOutcome::Unretired(id) => Ok(json!({"unretired": id})),
+                    RestoreOutcome::NotFound => Err(format!("not found: no forgotten rows with root {root} and no retired checkpoint {root} in this project")),
                     RestoreOutcome::GraceOver => Err("the grace period is over; not restored".into()),
                     RestoreOutcome::ActiveExists(m) => Err(m),
                 }

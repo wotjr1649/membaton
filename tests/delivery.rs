@@ -533,7 +533,7 @@ fn a_missed_delta_whose_items_were_forgotten_is_withdrawn() {
     rig.check(h, "S", t + 3000);
     assert_eq!(rig.rows("S"), [led("prompt", "missed", 1, 0)]);
     let project = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap().project_id;
-    policy::forget(&mut rig.core.conn(), &project, Target::Id(id), Trust::User, &Settings::default(), t + 4000).unwrap();
+    forget_confirmed(&mut rig.core.conn(), &project, Target::Id(id), Trust::User, &Settings::default(), t + 4000).unwrap();
     assert_eq!(rig.hook(h, "prompt", "S", t + 5000).output, "", "nothing of it is live");
     assert_eq!(rig.rows("S"), [led("prompt", "withdrawn", 1, 0)]);
 }

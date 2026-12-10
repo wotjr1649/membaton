@@ -77,7 +77,10 @@ fn lifetime_add_forget_cascade_list_restore_and_agent_rejected() {
     session(&env, &p, "s1");
     let d = ok(&env, "decision-add", json!({"cwd": cwd(&p), "topic": "auth", "title": "use tokens", "body": "rule"}))["id"].as_i64().unwrap();
     let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "built on the rule", "source_ids": [d]}), None, Some("s1"))["id"].as_i64().unwrap();
-    let f = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d}));
+    // 0012 spec 5: a plan naming the checkpoint it would also hide, then the forget confirmed with its token
+    let plan = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d}));
+    assert_eq!((plan["would_hide"].clone(), plan["ids"].clone()), (json!(1), json!([c])), "{plan}");
+    let f = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d, "confirm": plan["confirm"]}));
     assert_eq!((f["root_id"].as_i64(), f["forgotten"].clone()), (Some(d), json!([d])));
     assert_eq!(f["cascade"], json!([{"id": c, "title": "built on the rule"}]), "storage.md 5: the cascade");
     let all = ok(&env, "list", json!({"cwd": cwd(&p), "all": true}))["rows"].clone();

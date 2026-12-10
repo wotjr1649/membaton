@@ -637,3 +637,36 @@ fn memory_commands_outputs_and_exit_codes() {
     let (code, _, err) = in_dir(&h, none.path(), &["list"], &[]);
     assert!(code == Some(1) && err.contains(mcore::NO_PROJECT), "{err}");
 }
+
+/// 0012 spec 4 and 5 through the admin routes: retire and its refusals, `list --all`, `restore <id>`, the forget plan.
+#[test]
+fn admin_retire_restore_list_and_forget_plan_routes() {
+    use common::{cp, gs, origin, written};
+    let h = home(false);
+    let core = core_in(&h);
+    let p = project();
+    let cwd = p.path().to_string_lossy().to_string();
+    let sc = core.scoper.identify(&cwd).unwrap();
+    let am = |op: &str, body: Value| core.admin_memory(op, &body, policy::wall_ms());
+    let dec = am("decision-add", json!({"cwd": cwd, "topic": "t", "title": "source decision", "body": "b"})).unwrap()["id"].as_i64().unwrap();
+    let git = gs("main", Some('a'));
+    let mut o = origin(Trust::Agent, "s1", &git);
+    o.project_id = &sc.project_id;
+    o.worktree_id = &sc.worktree_id;
+    let mk = |goal: &str, src: &[i64]| written(policy::write_checkpoint(&mut core.conn(), &o, &cp(goal, src), &Settings::default(), policy::wall_ms()).unwrap()).0;
+    let a = mk("a", &[dec]);
+    let b = mk("b", &[a]);
+    let v = am("retire", json!({"cwd": cwd, "id": a})).unwrap();
+    assert!(v["retired"] == a && v["restore_until"].is_i64(), "{v}");
+    assert_eq!(am("retire", json!({"cwd": cwd, "id": dec})), Err(policy::RETIRE_DECISION.to_string()));
+    assert_eq!(am("retire", json!({"cwd": cwd, "id": a})), Err(format!("{a} is not active")));
+    assert_eq!(am("retire", json!({"cwd": cwd, "id": 999_999})), Err(mcore::NOT_FOUND_ID.to_string()));
+    let all = am("list", json!({"cwd": cwd, "all": true})).unwrap();
+    let ra = all["rows"].as_array().unwrap().iter().find(|r| r["id"] == a).unwrap().clone();
+    assert_eq!((ra["state"].as_str(), ra["retired"].clone(), ra["restorable_until"].clone()), (Some("superseded"), json!(true), v["restore_until"].clone()));
+    assert_eq!(am("restore", json!({"cwd": cwd, "root_id": a})).unwrap(), json!({"unretired": a}));
+    let plan = am("forget", json!({"cwd": cwd, "id": dec})).unwrap();
+    assert_eq!((plan["would_hide"].clone(), plan["ids"].clone(), plan["changed"].clone()), (json!(2), json!([a, b]), json!(false)), "{plan}");
+    let done = am("forget", json!({"cwd": cwd, "id": dec, "confirm": plan["confirm"]})).unwrap();
+    assert!(done["root_id"] == dec && done["cascade"].as_array().unwrap().len() == 2, "{done}");
+}

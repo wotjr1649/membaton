@@ -1017,7 +1017,7 @@ fn every_row_of_the_outcome_table() {
     lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
     lab.check(t + 13 * MIN);
     let c = lab.checkpoints()[0].clone();
-    policy::forget(&mut lab.core.conn(), &c.project_id, Target::Id(c.id), Trust::Agent, &lab.core.settings, t + 14 * MIN).unwrap();
+    forget_confirmed(&mut lab.core.conn(), &c.project_id, Target::Id(c.id), Trust::Agent, &lab.core.settings, t + 14 * MIN).unwrap();
     lab.sql("UPDATE session SET summary_offset=0");
     lab.stop(Host::Codex, "A", &tp, t + 15 * MIN);
     lab.check(t + 21 * MIN);
@@ -2912,7 +2912,7 @@ fn fit_rows(lab: &Lab) -> Vec<(String, i64, i64)> {
 }
 
 fn forget_row(lab: &Lab, id: i64) -> policy::ForgetOutcome {
-    policy::forget(&mut lab.core.conn(), &project_of(lab), Target::Id(id), Trust::User, &lab.core.settings, lab.t).unwrap()
+    forget_confirmed(&mut lab.core.conn(), &project_of(lab), Target::Id(id), Trust::User, &lab.core.settings, lab.t).unwrap()
 }
 
 /// A Codex session with one typed turn, pending at `at`; its transcript.
@@ -3090,7 +3090,7 @@ fn in_flight(lab: &Lab, hook: impl FnOnce(Arc<Core>) + Send + 'static) -> Ses {
 }
 
 fn forget_in(core: &Core, project: &str, id: i64) {
-    policy::forget(&mut core.conn(), project, Target::Id(id), Trust::User, &core.settings, policy::wall_ms()).unwrap();
+    forget_confirmed(&mut core.conn(), project, Target::Id(id), Trust::User, &core.settings, policy::wall_ms()).unwrap();
 }
 
 #[test]

@@ -39,7 +39,7 @@ fn every_write_is_stamped_with_now() {
     let (b, _) = written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &g), &dec("t", "v2"), &Settings::default(), T0 + 4 * H).unwrap());
     assert_eq!(row(&d.conn, a).state_changed_ms, Some(T0 + 5 * H));
     assert_eq!(row(&d.conn, b).verified_ms, T0 + 5 * H);
-    policy::forget(&mut d.conn, "p", Target::Id(b), Trust::User, &Settings::default(), T0 + 4 * H).unwrap();
+    forget_confirmed(&mut d.conn, "p", Target::Id(b), Trust::User, &Settings::default(), T0 + 4 * H).unwrap();
     assert_eq!(row(&d.conn, b).state_changed_ms, Some(T0 + 5 * H));
     let at: i64 = d.conn.query_row("SELECT at_ms FROM tombstone", [], |r| r.get(0)).unwrap();
     assert_eq!(at, T0 + 5 * H);
@@ -217,7 +217,7 @@ fn after_a_real_35_day_gap_rejections_hold_until_membaton_prune() {
     let g = gs("main", None);
     written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &g), &dec("user-topic", "by hand"), &s, T0).unwrap());
     let (f, _) = written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &dec("gone", "x"), &s, T0).unwrap());
-    assert!(matches!(policy::forget(&mut d.conn, "p", Target::Id(f), Trust::Agent, &s, T0).unwrap(), ForgetOutcome::Done { .. }));
+    assert!(matches!(forget_confirmed(&mut d.conn, "p", Target::Id(f), Trust::Agent, &s, T0).unwrap(), ForgetOutcome::Done { .. }));
     let w = T0 + 35 * D;
     let agent = |c: &mut Connection, topic: &str, t: i64| policy::write_decision(c, &origin(Trust::Agent, "s1", &g), &dec(topic, "agent"), &s, t).unwrap();
     for t in [w, w + 30 * M] {

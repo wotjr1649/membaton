@@ -6,7 +6,8 @@ use membaton::mcp;
 const MCP_MAX: usize = 500;
 /// The label sentence and the data block's first line (injection.md's figure).
 const PREFACE_MAX: usize = 60;
-/// The sum: measured 493 in 0009 B3 (mcp 446, preface 47), rounded up to the next 10; 495 in 0011 H7 (mcp 448, preface 47).
+/// The sum: measured 493 in 0009 B3 (mcp 446, preface 47), rounded up to the next 10; 495 in 0011 H7 (mcp 448, preface 47);
+/// 498 in 0012 P4 with the retire description (mcp 451, preface 47).
 const TOTAL_MAX: usize = 500;
 
 #[test]

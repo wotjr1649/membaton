@@ -1,4 +1,4 @@
-//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `forget [--purge]`, `restore`,
+//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `retire`, `forget [--confirm|--purge]`, `restore`,
 //! `prune` and `retention apply`, each a request to the running daemon's `/admin/memory/<op>`.
 
 use crate::setup::{self, Ui};
@@ -68,6 +68,9 @@ pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, S
             line += &r["forget_root_id"].as_i64().map_or(" evicted".into(), |x| format!(" root {x}"));
             line += &r["restorable_until"].as_i64().map_or(" not restorable".into(), |u| format!(" restorable until {} UTC", utc(u)));
         }
+        if r["retired"] == true {
+            line += &r["restorable_until"].as_i64().map_or(" retired, not restorable".into(), |u| format!(" retired, restorable until {} UTC", utc(u)));
+        }
         ui.say(&format!("{line} {}", s(r, "title")));
     }
     Ok(true)
@@ -97,8 +100,32 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
     Ok(true)
 }
 
+/// `membaton retire <id>` (0012 spec 4).
+pub fn retire(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, String> {
+    let v = call("retire", json!({"cwd": cwd, "id": id}))?;
+    let until = utc(v["restore_until"].as_i64().unwrap_or(0));
+    ui.say(&format!("retired {id}; no other checkpoint changed; undo with `membaton restore {id}` until {until} UTC"));
+    Ok(true)
+}
+
+/// `forget`: a forget that marks prints what it hid; a plan (0012 spec 5) prints the others and the token, exit 1.
 pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> {
     let v = call("forget", body)?;
+    if let Some(token) = v["confirm"].as_str() {
+        if v["changed"] == true {
+            ui.say("The checkpoints changed since the plan; nothing was forgotten.");
+        }
+        match v["would_hide"].as_u64().unwrap_or(0) {
+            0 => ui.say("This forget now hides no other checkpoint."),
+            n => {
+                let more = v["more"].as_u64().filter(|&m| m > 0).map_or(String::new(), |m| format!(" +{m} more"));
+                ui.say(&format!("This forget would also hide {n} other checkpoint(s): {}{more}", ids(&v["ids"])));
+            }
+        }
+        ui.say("For an outdated checkpoint use `membaton retire <id>`; it hides nothing else.");
+        ui.say(&format!("To forget, run the same command with --confirm {token}"));
+        return Ok(false);
+    }
     let root = &v["root_id"];
     ui.say(&format!("forgot: {} (root {root})", ids(&v["forgotten"])));
     for c in v["cascade"].as_array().into_iter().flatten() {
@@ -119,7 +146,10 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
 
 pub fn restore(call: Call, ui: &mut dyn Ui, cwd: &str, root: i64) -> Result<bool, String> {
     let v = call("restore", json!({"cwd": cwd, "root_id": root}))?;
-    ui.say(&format!("restored: {}", ids(&v["restored"])));
+    match v["unretired"].as_i64() {
+        Some(id) => ui.say(&format!("restored {id}")),
+        None => ui.say(&format!("restored: {}", ids(&v["restored"]))),
+    }
     Ok(true)
 }
 
@@ -127,6 +157,9 @@ pub fn restore(call: Call, ui: &mut dyn Ui, cwd: &str, root: i64) -> Result<bool
 /// a console nothing is deleted), then the delete bound to the planned ids.
 // reading: a "no" or the end of input deletes nothing and exits 1, as the command's deletion did not happen.
 pub fn purge(call: Call, ui: &mut dyn Ui, body: Value, backups: &[String]) -> Result<bool, String> {
+    if !body["confirm"].is_null() {
+        return Err("--confirm does not apply to --purge".into());
+    }
     let plan = call("purge-plan", body.clone())?;
     let rows = plan["rows"].as_array().cloned().unwrap_or_default();
     let console = ui.console();

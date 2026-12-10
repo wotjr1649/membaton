@@ -155,3 +155,80 @@ fn a_404_names_the_daemon_without_memory_commands() {
     server.join().unwrap();
     assert_eq!(e, "the running daemon 0.2.1 has no memory commands; run `membaton daemon stop`, then try again");
 }
+
+// ---- 0012 P4 and P5: retire, restore <id>, list --all, the two-step forget ----
+
+#[test]
+fn retire_restore_and_list_print_their_lines() {
+    let mut call = |op: &str, body: Value| {
+        Ok(match op {
+            "retire" => {
+                assert_eq!(body["id"], 7);
+                json!({"retired": 7, "restore_until": 1_800_000_000_000i64})
+            }
+            "restore" => json!({"unretired": 7}),
+            "list" => json!({"rows": [
+                {"id": 7, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 0, "title": "old", "retired": true, "restorable_until": 1_800_000_000_000i64},
+                {"id": 6, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 0, "title": "older", "retired": true, "restorable_until": null},
+                {"id": 5, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 0, "title": "replaced"}]}),
+            _ => panic!("{op}"),
+        })
+    };
+    let mut ui = Script::default();
+    assert!(memcli::retire(&mut call, &mut ui, "D:/p", 7).unwrap());
+    assert!(memcli::restore(&mut call, &mut ui, "D:/p", 7).unwrap());
+    assert!(memcli::list(&mut call, &mut ui, "D:/p", true).unwrap());
+    assert_eq!(ui.lines, [
+        "retired 7; no other checkpoint changed; undo with `membaton restore 7` until 2027-01-15 08:00 UTC",
+        "restored 7",
+        "7 checkpoint superseded agent r1 expires 1970-01-01 retired, restorable until 2027-01-15 08:00 UTC old",
+        "6 checkpoint superseded agent r1 expires 1970-01-01 retired, not restorable older",
+        "5 checkpoint superseded agent r1 expires 1970-01-01 replaced",
+    ]);
+}
+
+fn forget_with(answer: Value) -> (bool, Vec<String>, Value) {
+    let mut sent = Value::Null;
+    let mut call = |op: &str, body: Value| {
+        assert_eq!(op, "forget");
+        sent = body;
+        Ok(answer.clone())
+    };
+    let mut ui = Script::default();
+    let ok = memcli::forget(&mut call, &mut ui, json!({"cwd": "D:/p", "id": 5, "confirm": "abc"})).unwrap();
+    (ok, ui.lines, sent)
+}
+
+#[test]
+fn a_forget_plan_prints_the_others_and_the_token_and_exits_1() {
+    let tail = ["For an outdated checkpoint use `membaton retire <id>`; it hides nothing else.", "To forget, run the same command with --confirm 0123456789abcdef"];
+    let ids: Vec<i64> = (10..30).collect();
+    let (ok, lines, sent) = forget_with(json!({"would_hide": 23, "ids": ids, "more": 3, "confirm": "0123456789abcdef", "changed": false}));
+    assert!(!ok, "a plan exits 1");
+    assert_eq!(sent["confirm"], "abc", "the token goes to the daemon");
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    assert_eq!(lines, [format!("This forget would also hide 23 other checkpoint(s): {list} +3 more"), tail[0].into(), tail[1].into()]);
+    // a stale token: the changed line, then the new plan; nothing forgotten
+    let (ok, lines, _) = forget_with(json!({"would_hide": 1, "ids": [8], "more": 0, "confirm": "0123456789abcdef", "changed": true}));
+    assert!(!ok);
+    assert_eq!(lines, ["The checkpoints changed since the plan; nothing was forgotten.", "This forget would also hide 1 other checkpoint(s): 8", tail[0], tail[1]]);
+    // n 0
+    let (ok, lines, _) = forget_with(json!({"would_hide": 0, "ids": [], "more": 0, "confirm": "0123456789abcdef", "changed": true}));
+    assert!(!ok);
+    assert_eq!(lines[1], "This forget now hides no other checkpoint.");
+    // a forget that marks prints today's output, exit 0
+    let (ok, lines, _) = forget_with(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [], "restore_until": null}));
+    assert!(ok);
+    assert_eq!(lines, ["forgot: 5 (root 5)"]);
+}
+
+#[test]
+fn confirm_does_not_apply_to_purge() {
+    let mut called = Vec::new();
+    let mut ui = console(&["y"]);
+    let mut body = memcli::target("D:/p", Some(7), None);
+    body["confirm"] = json!("0123456789abcdef");
+    let e = memcli::purge(&mut daemon(&mut called), &mut ui, body, &[]).unwrap_err();
+    assert_eq!(e, "--confirm does not apply to --purge");
+    assert!(called.is_empty() && ui.asked.is_empty());
+}

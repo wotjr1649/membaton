@@ -111,6 +111,8 @@ enum Cmd {
     },
     /// Show one memory item of this project in full, whatever its state
     Show { id: i64 },
+    /// Retire an outdated checkpoint alone: superseded, nothing else hidden (undo with restore during retention.grace)
+    Retire { id: i64 },
     /// Forget a memory by id or topic (restorable during retention.grace); --purge deletes it for good after its own question
     Forget {
         #[arg(required_unless_present = "topic")]
@@ -118,12 +120,15 @@ enum Cmd {
         /// The decision topic instead of an id (it stays in shell history)
         #[arg(long, conflicts_with = "id")]
         topic: Option<String>,
+        /// The token an earlier forget printed with its plan; the forget runs only while that plan still holds
+        #[arg(long)]
+        confirm: Option<String>,
         /// Delete the rows permanently after a question that --yes and MEMBATON_YES do not answer
         #[arg(long)]
         purge: bool,
     },
-    /// Restore the rows one forget hid, by its root id
-    Restore { root: i64 },
+    /// Restore the rows one forget hid, by its root id, or a retired checkpoint, by its id
+    Restore { id: i64 },
     /// Delete memory past retention.grace now, accept a pending clock jump and finish an incomplete file cleanup
     Prune,
     /// Retention commands
@@ -291,13 +296,17 @@ fn main() -> ExitCode {
         }
         Cmd::List { all } => return memory(|call, ui, cwd, _| memcli::list(call, ui, cwd, all)),
         Cmd::Show { id } => return memory(|call, ui, cwd, _| memcli::show(call, ui, cwd, id)),
-        Cmd::Forget { id, topic, purge } => {
+        Cmd::Retire { id } => return memory(|call, ui, cwd, _| memcli::retire(call, ui, cwd, id)),
+        Cmd::Forget { id, topic, confirm, purge } => {
             return memory(|call, ui, cwd, home| {
-                let body = memcli::target(cwd, id, topic.as_deref());
+                let mut body = memcli::target(cwd, id, topic.as_deref());
+                if let Some(c) = confirm {
+                    body["confirm"] = c.into();
+                }
                 if purge { memcli::purge(call, ui, body, &memcli::backups(&home.dir)) } else { memcli::forget(call, ui, body) }
             });
         }
-        Cmd::Restore { root } => return memory(|call, ui, cwd, _| memcli::restore(call, ui, cwd, root)),
+        Cmd::Restore { id } => return memory(|call, ui, cwd, _| memcli::restore(call, ui, cwd, id)),
         Cmd::Prune => return memory(|call, ui, _, _| memcli::prune(call, ui)),
         Cmd::Retention { action: RetentionCmd::Apply { dry_run } } => return memory(|call, ui, _, _| memcli::retention_apply(call, ui, dry_run)),
     };

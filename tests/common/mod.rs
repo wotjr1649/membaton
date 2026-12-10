@@ -52,8 +52,9 @@ pub mod m2c;
 
 // ---- part 2 helpers ----
 
-use membaton::policy::{self, CheckpointInput, DecisionInput, Origin, Outcome, Row, Trust};
+use membaton::policy::{self, CheckpointInput, DecisionInput, ForgetOutcome, Origin, Outcome, Row, Target, Trust};
 use membaton::scope::GitState;
+use membaton::settings::Settings;
 
 pub const T0: i64 = 1_800_000_000_000;
 pub const H: i64 = policy::HOUR;
@@ -100,6 +101,14 @@ pub fn dec<'a>(topic: &'a str, title: &'a str) -> DecisionInput<'a> {
 
 pub fn cp<'a>(goal: &'a str, sources: &'a [i64]) -> CheckpointInput<'a> {
     CheckpointInput { goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: sources, event_id: None }
+}
+
+/// A one-step forget as before 0012: a plan (0012 spec 5) is confirmed at once with its token.
+pub fn forget_confirmed(conn: &mut Connection, project: &str, t: Target, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+    match policy::forget(conn, project, t, trust, None, s, w)? {
+        ForgetOutcome::Plan { token, .. } => policy::forget(conn, project, t, trust, Some(&token), s, w),
+        o => Ok(o),
+    }
 }
 
 /// (id, revision) of a successful write.

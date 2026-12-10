@@ -181,8 +181,10 @@ fn writes_are_agent_trust_with_branch_and_head_and_the_daemon_token_is_redacted(
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": c2["id"]}), None, Some("w"));
     assert_eq!(g["sources"], json!(["second"]));
     assert_eq!(g["body"]["goal"], "built on it");
-    // forget with the cascade list
-    let f = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow"}), None, Some("w"));
+    // forget: a plan first (0012 spec 5), then the confirmed call with the cascade list
+    let p = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow"}), None, Some("w"));
+    assert_eq!((p["would_hide"].clone(), p["ids"].clone()), (json!(1), json!([c2["id"]])), "{p}");
+    let f = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow", "confirm": p["confirm"]}), None, Some("w"));
     assert_eq!(f["cascade"], json!([{"id": c2["id"], "title": "built on it"}]), "{f}");
     let (err, _) = env.call(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
     assert!(err);
@@ -454,4 +456,40 @@ fn the_decision_upsert_description_names_the_criterion() {
         "{text}"
     );
     assert!(!text.contains("Pass expected_revision"));
+}
+
+/// 0012 spec 4 and 5: the plan result, a stale token, the confirmed call, and retire.
+#[test]
+fn memory_forget_plans_confirms_and_retires() {
+    let env = Env::start();
+    let (_t, r) = repo("m13");
+    codex(&env, "f", &r);
+    let call = |args: Value| env.call(Era::Init, "memory_forget", args, None, Some("f"));
+    let ok = |args: Value| env.call_ok(Era::Init, "memory_forget", args, None, Some("f"));
+    let cp = |args: Value| env.call_ok(Era::Init, "work_checkpoint", args, None, Some("f"))["id"].as_i64().unwrap();
+    let a = cp(json!({"goal": "a"}));
+    let b = cp(json!({"goal": "b", "source_ids": [a]}));
+    let p = ok(json!({"id": a}));
+    let token = p["confirm"].as_str().unwrap().to_string();
+    assert_eq!(token.len(), 16);
+    let next = "Call again with confirm to forget; for an outdated checkpoint use retire: true.";
+    assert_eq!(p, json!({"forgotten": [], "would_hide": 1, "ids": [b], "more": 0, "confirm": token, "changed": false, "next": next}));
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2, "a plan changes nothing");
+    let s = ok(json!({"id": a, "confirm": "0000000000000000"}));
+    assert_eq!((s["changed"].clone(), s["would_hide"].clone(), s["confirm"].clone()), (json!(true), json!(1), json!(token)), "{s}");
+    assert_eq!(ok(json!({"id": a, "confirm": token})), json!({"forgotten": [a], "cascade": [{"id": b, "title": "b"}]}));
+    // retire: an id only; confirm is ignored; a superseded or expired row is not found
+    let c = cp(json!({"goal": "c"}));
+    for args in [json!({"topic_key": "x", "retire": true}), json!({"id": c, "topic_key": "x", "retire": true}), json!({"retire": true})] {
+        let (err, text) = call(args);
+        assert!(err && text == "retire takes a checkpoint id", "{text}");
+    }
+    assert_eq!(ok(json!({"id": c, "retire": true, "confirm": "ignored"})), json!({"retired": c}));
+    assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM memory WHERE id={c} AND state='superseded' AND retired_ms IS NOT NULL")), 1);
+    let e = cp(json!({"goal": "e"}));
+    env.db().execute("UPDATE memory SET expires_ms=1 WHERE id=?1", [e]).unwrap();
+    for id in [c, e] {
+        let (err, text) = call(json!({"id": id, "retire": true}));
+        assert!(err && text == "not found", "{id}: {text}");
+    }
 }

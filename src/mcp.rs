@@ -2,7 +2,7 @@
 //! the scope is the session the call is bound to (section 4). Every write is `trust='agent'`.
 
 use crate::core::Core;
-use crate::policy::{self, CheckpointInput, DecisionInput, ForgetOutcome, Origin, Outcome, Target, Trust};
+use crate::policy::{self, CheckpointInput, DecisionInput, ForgetOutcome, Origin, Outcome, RetireOutcome, Target, Trust};
 use crate::scope::Session;
 use crate::settings;
 use crate::search::{self, Filter, Hit, Params};
@@ -122,6 +122,10 @@ pub struct ForgetArgs {
     /// Exactly one of id or topic_key.
     pub id: Option<i64>,
     pub topic_key: Option<String>,
+    /// true: retire this outdated checkpoint alone (no cascade)
+    pub retire: Option<bool>,
+    /// the token of an earlier plan; the forget runs only while the checkpoints it hides are unchanged
+    pub confirm: Option<String>,
 }
 
 type ToolOut = Result<String, String>;
@@ -342,17 +346,32 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Forget a wrong or stale item: a checkpoint by id, or a decision by id or topic_key (its whole chain). Checkpoints built on it are forgotten too and listed in the result. Decisions entered through the CLI cannot be forgotten here."
+        description = "Forget a wrong or secret item: a checkpoint by id, or a decision by id or topic_key (whole chain); checkpoints built on it are forgotten too. For an outdated checkpoint, retire: true retires only it. CLI decisions cannot be forgotten here."
     )]
     async fn memory_forget(&self, Parameters(a): Parameters<ForgetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_forget", ctx, move |core, ses| {
+            if a.retire == Some(true) {
+                // confirm is ignored with retire (0012 spec 5)
+                let (Some(id), None) = (a.id, a.topic_key.as_deref()) else { return Err("retire takes a checkpoint id".into()) };
+                return match policy::retire(&mut core.conn(), &ses.project_id, id, Trust::Agent, &core.settings, policy::wall_ms()).map_err(db_err)? {
+                    RetireOutcome::Retired { .. } => Ok(json!({"retired": id}).to_string()),
+                    RetireOutcome::Decision => Err(policy::RETIRE_DECISION.into()),
+                    RetireOutcome::NotFound | RetireOutcome::NotActive => Err("not found".into()),
+                };
+            }
             let target = match (a.id, a.topic_key.as_deref()) {
                 (Some(id), None) => Target::Id(id),
                 (None, Some(t)) => Target::Topic(t),
                 _ => return Err("give exactly one of id or topic_key".into()),
             };
             let mut conn = core.conn();
-            match policy::forget(&mut conn, &ses.project_id, target, Trust::Agent, &core.settings, policy::wall_ms()).map_err(db_err)? {
+            match policy::forget(&mut conn, &ses.project_id, target, Trust::Agent, a.confirm.as_deref(), &core.settings, policy::wall_ms()).map_err(db_err)? {
+                ForgetOutcome::Plan { others, token, changed } => {
+                    let mut v = policy::plan_fields(&others, &token, changed);
+                    v["forgotten"] = json!([]);
+                    v["next"] = json!("Call again with confirm to forget; for an outdated checkpoint use retire: true.");
+                    Ok(v.to_string())
+                }
                 ForgetOutcome::Done { forgotten, cascade, .. } => {
                     let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
                     Ok(json!({"forgotten": forgotten, "cascade": cascade}).to_string())

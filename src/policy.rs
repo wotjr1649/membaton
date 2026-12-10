@@ -176,11 +176,13 @@ pub struct Row {
     pub created_ms: i64,
     pub expires_ms: i64,
     pub state_changed_ms: Option<i64>,
+    /// Set by a retire (0012 spec 4): the row is `superseded` without a cascade.
+    pub retired_ms: Option<i64>,
 }
 
 const COLS: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, m.body, m.trust, m.state,
   m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
-  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms";
+  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -210,6 +212,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         created_ms: r.get(23)?,
         expires_ms: r.get(24)?,
         state_changed_ms: r.get(25)?,
+        retired_ms: r.get(26)?,
     })
 }
 
@@ -240,11 +243,12 @@ pub fn list(conn: &Connection, project: &str, all: bool, w: i64) -> rusqlite::Re
     Ok((now, v))
 }
 
-/// When prune may delete a forgotten row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
-/// None for a limit eviction (no root), which is never restored.
+/// When prune may delete a forgotten or retired row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
+/// None for a limit eviction (no root), which is never restored, and for a row neither forgotten by a root nor retired.
 pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
+    let retired = r.state == "superseded" && r.retired_ms.is_some();
     // reading: a row without state_changed_ms counts from created_ms, as prune does
-    r.forget_root_id.map(|_| r.state_changed_ms.unwrap_or(r.created_ms).min(r.expires_ms) + ms(s.retention_grace))
+    (r.forget_root_id.is_some() || retired).then(|| r.state_changed_ms.unwrap_or(r.created_ms).min(r.expires_ms) + ms(s.retention_grace))
 }
 
 /// `memory_get`: a live row of the bound project and its copied source titles.
@@ -803,8 +807,44 @@ fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64) -> rusqlite::Resu
     Ok(())
 }
 
-// ---- forget, restore, purge ----
+// ---- retire, forget, restore, purge ----
 
+pub const RETIRE_DECISION: &str = "retire takes a checkpoint; give a decision a new revision or forget it";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetireOutcome {
+    /// `restore_until`: the end of the grace period in which `restore <id>` undoes it.
+    Retired { restore_until: i64 },
+    NotFound,
+    /// The id names a decision.
+    Decision,
+    /// A checkpoint in another state (CLI only; the agent path sees live rows only, so it gets NotFound).
+    NotActive,
+}
+
+/// Retire (0012 spec 4): one `active` checkpoint of the project becomes `superseded` with `retired_ms`, without a
+/// cascade, tombstone or `memory_source` change. The agent path sees live rows only; the CLI also an expired one.
+pub fn retire(conn: &mut Connection, project: &str, id: i64, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<RetireOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = clock(&tx, w)?.now;
+    let r = match trust {
+        Trust::Agent => live(&tx, project, now, "m.id = ?3", &[&id])?.pop(),
+        Trust::User => row_any(&tx, project, id)?,
+    };
+    let out = match r {
+        None => RetireOutcome::NotFound,
+        Some(r) if r.kind != "checkpoint" => RetireOutcome::Decision,
+        Some(r) if r.state != "active" => RetireOutcome::NotActive,
+        Some(r) => {
+            tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2, retired_ms=?2 WHERE id=?1", params![id, now])?;
+            RetireOutcome::Retired { restore_until: now.min(r.expires_ms) + ms(s.retention_grace) }
+        }
+    };
+    tx.commit()?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum Target<'a> {
     Id(i64),
     Topic(&'a str),
@@ -815,6 +855,9 @@ pub enum ForgetOutcome {
     /// `forgotten`: chain rows changed now; `cascade`: dependent checkpoints forgotten (id, title).
     /// `superseded`: superseded dependents forgotten with them (0011 spec 3); the MCP result lists live rows only.
     Done { root_id: i64, forgotten: Vec<i64>, cascade: Vec<(i64, String)>, superseded: Vec<i64> },
+    /// Two-step forget (0012 spec 5): nothing was marked. `others`: the affected rows outside the chain, ascending;
+    /// `token`: the precondition of the confirming call; `changed`: a given token differed.
+    Plan { others: Vec<i64>, token: String, changed: bool },
     NotFound,
     NotAllowed(String),
 }
@@ -881,8 +924,21 @@ fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64
     Ok(())
 }
 
-/// Section 6 item 5. An agent may forget only a chain whose every row has `trust='agent'`.
-pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+/// The ids a plan lists (0012 spec 5); the rest are counted.
+pub const PLAN_IDS: usize = 20;
+
+/// A forget plan's fields, shared by the CLI route and MCP: n, at most `PLAN_IDS` ids ascending, the rest's count,
+/// the token and `changed`.
+pub fn plan_fields(others: &[i64], token: &str, changed: bool) -> Value {
+    let shown = &others[..others.len().min(PLAN_IDS)];
+    json!({"would_hide": others.len(), "ids": shown, "more": others.len() - shown.len(), "confirm": token, "changed": changed})
+}
+
+/// Section 6 item 5. An agent may forget only a chain whose every row has `trust='agent'`. Two-step (0012 spec 5): in
+/// the one transaction, after the trust checks, the affected set (chain rows not yet forgotten and descendants
+/// `active` or `superseded`) and its token are computed; a given token that differs, or no token while the set holds
+/// rows outside the chain, returns the plan and changes nothing; otherwise the rows are marked as before.
+pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<ForgetOutcome> {
@@ -891,6 +947,21 @@ pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust
             return Ok(ForgetOutcome::NotAllowed(USER_DECISION.into()));
         }
         let deps = dependents(&tx, project, &f)?;
+        let mut affected: Vec<&Row> = f.chain.iter().chain(&deps).filter(|r| r.state != "forgotten").collect();
+        affected.sort_by_key(|r| r.id);
+        let target_text = match target {
+            Target::Id(id) => format!("id:{id}"),
+            Target::Topic(_) => format!("topic:{}", f.topic.as_deref().unwrap_or_default()),
+        };
+        let list: Vec<String> = affected.iter().map(|r| format!("{}:{}", r.id, r.state)).collect();
+        let token = sha256_hex(format!("forget|{project}|{target_text}|{}", list.join(",")).as_bytes())[..16].to_string();
+        let mut others: Vec<i64> = deps.iter().filter(|r| r.state != "forgotten").map(|r| r.id).collect();
+        others.sort_unstable();
+        match confirm {
+            Some(t) if t != token => return Ok(ForgetOutcome::Plan { others, token, changed: true }),
+            None if !others.is_empty() => return Ok(ForgetOutcome::Plan { others, token, changed: false }),
+            _ => {}
+        }
         let mark = |r: &Row| {
             tx.execute(
                 "UPDATE memory SET forgotten_from=state, state='forgotten', forget_root_id=?2, state_changed_ms=?3 WHERE id=?1",
@@ -921,6 +992,8 @@ pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOutcome {
     Restored(Vec<i64>),
+    /// A retired checkpoint (no forget root of that id) returned to `active`.
+    Unretired(i64),
     /// No forgotten rows with this root (a limit eviction has root NULL and is never restored).
     NotFound,
     GraceOver,
@@ -929,14 +1002,23 @@ pub enum RestoreOutcome {
 }
 
 /// `membaton restore <forget_root_id>` (CLI, within the grace period), limited to the project: a root of
-/// another project is not found.
+/// another project is not found. Without forgotten rows of that root, `restore <id>` of a retired checkpoint.
 pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings, w: i64) -> rusqlite::Result<RestoreOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<RestoreOutcome> {
         let rs = rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten' AND m.project_id = ?2", &[&root_id, &project])?;
         if rs.is_empty() {
-            return Ok(RestoreOutcome::NotFound);
+            // no forget root: a retired checkpoint of that id (0012 spec 4) returns to active within its grace period
+            let Some(r) = row_any(&tx, project, root_id)?.filter(|r| r.kind == "checkpoint" && r.state == "superseded" && r.retired_ms.is_some()) else {
+                return Ok(RestoreOutcome::NotFound);
+            };
+            let Some(until) = restorable_until(&r, s) else { return Ok(RestoreOutcome::NotFound) };
+            if until <= now {
+                return Ok(RestoreOutcome::GraceOver);
+            }
+            tx.execute("UPDATE memory SET state='active', retired_ms=NULL, state_changed_ms=?2 WHERE id=?1", params![root_id, now])?;
+            return Ok(RestoreOutcome::Unretired(root_id));
         }
         if rs.iter().any(|r| r.state_changed_ms.unwrap_or(0) + ms(s.retention_grace) <= now) {
             return Ok(RestoreOutcome::GraceOver);

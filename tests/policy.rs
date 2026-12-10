@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Shift, Target, Trust};
+use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetireOutcome, RetentionPlan, Shift, Target, Trust};
 use membaton::scope::GitState;
 use membaton::settings::{Loaded, Settings};
 use rusqlite::Connection;
@@ -22,7 +22,7 @@ fn agent_cp(c: &mut Connection, goal: &str, src: &[i64], s: &Settings, w: i64) -
 }
 
 fn forget(c: &mut Connection, t: Target, trust: Trust, w: i64) -> ForgetOutcome {
-    policy::forget(c, "p", t, trust, &st(), w).unwrap()
+    forget_confirmed(c, "p", t, trust, &st(), w).unwrap()
 }
 
 fn state(c: &Connection, id: i64) -> String {
@@ -473,7 +473,7 @@ fn restore_of_another_projects_root_is_not_found() {
     let g = gs("main", Some('a'));
     let other = policy::Origin { project_id: "q", ..origin(Trust::Agent, "s9", &g) };
     let (q, _) = written(policy::write_decision(&mut d.conn, &other, &dec("auth", "q rule"), &st(), T0).unwrap());
-    assert!(matches!(policy::forget(&mut d.conn, "q", Target::Id(q), Trust::User, &st(), T0).unwrap(), ForgetOutcome::Done { .. }));
+    assert!(matches!(forget_confirmed(&mut d.conn, "q", Target::Id(q), Trust::User, &st(), T0).unwrap(), ForgetOutcome::Done { .. }));
     assert_eq!(policy::restore(&mut d.conn, "p", q, &st(), T0 + H).unwrap(), RestoreOutcome::NotFound);
     assert!(matches!(policy::restore(&mut d.conn, "q", q, &st(), T0 + H).unwrap(), RestoreOutcome::Restored(_)));
 }
@@ -1136,4 +1136,264 @@ fn a_child_relinked_over_pruned_revisions_keeps_one_anchor_and_the_existing_forg
     let p = policy::purge(c, "p", Target::Topic("auth"), &st(), w).unwrap().unwrap();
     assert_eq!(p.deleted, vec![a3, a4, cc]);
     assert_eq!(naming(c, &[a1, a2, a3, a4, b, cc], "auth"), 0, "no row names a deleted row or the topic");
+}
+
+// ---- 0012 P4: retire and restore ----
+
+/// A decision a (topic auth), checkpoint b built on a, checkpoint cc built on b; in a fresh database ids 1, 2 and 3.
+fn lineage(c: &mut Connection) -> (i64, i64, i64) {
+    let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+    let b = agent_cp(c, "b", &[a], &wide(), T0);
+    let cc = agent_cp(c, "cc", &[b], &wide(), T0);
+    (a, b, cc)
+}
+
+fn retire(c: &mut Connection, id: i64, trust: Trust, w: i64) -> RetireOutcome {
+    policy::retire(c, "p", id, trust, &st(), w).unwrap()
+}
+
+type Tomb = (String, String, i64, i64);
+
+fn tombstones(c: &Connection) -> Vec<Tomb> {
+    let mut s = c.prepare("SELECT key_type, key, at_ms, until_ms FROM tombstone ORDER BY key_type, key").unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn all_sources(c: &Connection) -> Vec<(i64, i64, Option<String>, String)> {
+    let mut s = c.prepare("SELECT memory_id, source_id, source_topic, source_title FROM memory_source ORDER BY memory_id, source_id").unwrap();
+    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// Every memory row and tombstone: what a plan must leave unchanged.
+fn snapshot(c: &Connection) -> (Vec<policy::Row>, Vec<Tomb>) {
+    let mut s = c.prepare("SELECT project_id, id FROM memory ORDER BY id").unwrap();
+    let ids: Vec<(String, i64)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    (ids.iter().map(|(p, id)| policy::row_any(c, p, *id).unwrap().unwrap()).collect(), tombstones(c))
+}
+
+#[test]
+fn retire_touches_only_its_row_and_leaves_it_an_eligible_source() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let (a, b, cc) = lineage(c);
+    let gone = written(agent_dec(c, "gone", "x", &gs("main", Some('a')), T0)).0;
+    forget(c, Target::Id(gone), Trust::User, T0);
+    let (rows_before, tombs_before) = snapshot(c);
+    let sources_before = all_sources(c);
+    assert_eq!(retire(c, b, Trust::User, T0 + H), RetireOutcome::Retired { restore_until: T0 + H + 7 * D });
+    let rb = row(c, b);
+    assert_eq!((rb.state.as_str(), rb.state_changed_ms, rb.retired_ms, rb.forget_root_id), ("superseded", Some(T0 + H), Some(T0 + H), None));
+    let (rows_after, tombs_after) = snapshot(c);
+    let others = |v: &[policy::Row]| v.iter().filter(|r| r.id != b).cloned().collect::<Vec<_>>();
+    assert_eq!(others(&rows_after), others(&rows_before), "no other row changed: the descendant cc stays active");
+    assert_eq!((tombs_after, all_sources(c)), (tombs_before, sources_before), "no tombstone and no memory_source change");
+    assert_eq!(state(c, cc), "active");
+    assert!(policy::eligible_source(c, "p", b).unwrap().is_some() && policy::eligible_source(c, "p", cc).unwrap().is_some());
+    assert!(matches!(sum_from(c, "s1", "w", "main", "sum-r", (&[b, cc], &[]), T0 + H), Outcome::Written { .. }), "still a source");
+    assert!(!visible(c, b, T0 + H) && visible(c, a, T0 + H));
+    // the agent path retires a live checkpoint as well
+    let x = agent_cp(c, "x", &[], &wide(), T0);
+    assert!(matches!(retire(c, x, Trust::Agent, T0 + H), RetireOutcome::Retired { .. }));
+}
+
+#[test]
+fn retire_refuses_a_decision_another_state_and_another_projects_row() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let (a, _, _) = lineage(c);
+    let x1 = sum_id(c, "s1", "w", "main", "sum-x1", &[], T0);
+    sum_id(c, "s1", "w", "main", "sum-x2", &[x1], T0);
+    let f = agent_cp(c, "f", &[], &wide(), T0);
+    forget(c, Target::Id(f), Trust::User, T0);
+    let other = policy::Origin { project_id: "q", ..origin(Trust::Agent, "s9", &g) };
+    let q = written(policy::write_checkpoint(c, &other, &cp("q", &[]), &st(), T0).unwrap()).0;
+    let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..wide() };
+    let (e1, e2) = (agent_cp(c, "e1", &[], &short, T0), agent_cp(c, "e2", &[], &short, T0));
+    let before = snapshot(c);
+    for trust in [Trust::User, Trust::Agent] {
+        assert_eq!(retire(c, a, trust, T0 + 2 * H), RetireOutcome::Decision, "{trust:?}");
+        assert_eq!(retire(c, q, trust, T0 + 2 * H), RetireOutcome::NotFound, "{trust:?}: another project's row");
+        assert_eq!(retire(c, 999_999, trust, T0 + 2 * H), RetireOutcome::NotFound);
+    }
+    // the CLI names the state; the agent path sees live rows only
+    for id in [x1, f] {
+        assert_eq!(retire(c, id, Trust::User, T0 + 2 * H), RetireOutcome::NotActive);
+        assert_eq!(retire(c, id, Trust::Agent, T0 + 2 * H), RetireOutcome::NotFound);
+    }
+    assert_eq!(retire(c, e2, Trust::Agent, T0 + 2 * H), RetireOutcome::NotFound, "expired");
+    assert_eq!(snapshot(c).0.iter().map(|r| (r.id, r.state.clone())).collect::<Vec<_>>(), before.0.iter().map(|r| (r.id, r.state.clone())).collect::<Vec<_>>());
+    // the CLI retires an expired active row
+    assert_eq!(retire(c, e1, Trust::User, T0 + 2 * H), RetireOutcome::Retired { restore_until: T0 + H + 7 * D });
+}
+
+#[test]
+fn restore_returns_a_retired_row_within_grace_and_refuses_after() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let x = agent_cp(c, "x", &[], &wide(), T0);
+    let y = agent_cp(c, "y", &[], &wide(), T0);
+    retire(c, x, Trust::User, T0);
+    retire(c, y, Trust::User, T0);
+    assert_eq!(policy::restorable_until(&row(c, x), &st()), Some(T0 + 7 * D));
+    assert_eq!(policy::restore(c, "p", x, &st(), T0 + H).unwrap(), RestoreOutcome::Unretired(x));
+    let rx = row(c, x);
+    assert_eq!((rx.state.as_str(), rx.retired_ms, rx.state_changed_ms), ("active", None, Some(T0 + H)));
+    assert_eq!(policy::restore(c, "p", x, &st(), T0 + H).unwrap(), RestoreOutcome::NotFound, "no longer retired");
+    walk(c, T0 + 7 * D);
+    assert_eq!(policy::restore(c, "p", y, &st(), T0 + 7 * D).unwrap(), RestoreOutcome::GraceOver);
+    assert_eq!((state(c, y), row(c, y).retired_ms), ("superseded".to_string(), Some(T0)));
+    // a superseded row that was not retired is not found
+    let s1 = sum_id(c, "s1", "w", "main", "sum-1", &[], T0 + 7 * D);
+    sum_id(c, "s1", "w", "main", "sum-2", &[s1], T0 + 7 * D);
+    assert_eq!(policy::restore(c, "p", s1, &st(), T0 + 7 * D).unwrap(), RestoreOutcome::NotFound);
+}
+
+#[test]
+fn a_retired_row_forgotten_then_restored_by_root_stays_retired_until_restore_by_id() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let (a, b, cc) = lineage(c);
+    retire(c, b, Trust::User, T0);
+    let out = forget(c, Target::Id(a), Trust::User, T0 + H);
+    assert_eq!(out, ForgetOutcome::Done { root_id: a, forgotten: vec![a], cascade: vec![(cc, "cc".into())], superseded: vec![b] });
+    let rb = row(c, b);
+    assert_eq!((rb.state.as_str(), rb.forgotten_from.as_deref(), rb.retired_ms), ("forgotten", Some("superseded"), Some(T0)));
+    assert_eq!(policy::restore(c, "p", b, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::NotFound, "forgotten under another root: not by its id");
+    assert_eq!(state(c, b), "forgotten");
+    assert_eq!(policy::restore(c, "p", a, &st(), T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![a, b, cc]));
+    let rb = row(c, b);
+    assert_eq!((rb.state.as_str(), rb.retired_ms), ("superseded", Some(T0)));
+    assert_eq!(policy::restore(c, "p", b, &st(), T0 + 3 * H).unwrap(), RestoreOutcome::Unretired(b));
+    assert_eq!(state(c, b), "active");
+}
+
+// ---- 0012 P5: two-step forget ----
+
+fn plan(c: &mut Connection, t: Target, trust: Trust, confirm: Option<&str>, w: i64) -> ForgetOutcome {
+    policy::forget(c, "p", t, trust, confirm, &st(), w).unwrap()
+}
+
+fn token_of(o: &ForgetOutcome) -> String {
+    match o {
+        ForgetOutcome::Plan { token, .. } => token.clone(),
+        other => panic!("expected a plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_forget_token_is_a_sha256_prefix_of_the_affected_set_and_follows_only_that_set() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let (a, b, cc) = lineage(c);
+    assert_eq!([a, b, cc], [1, 2, 3]);
+    // sha256("forget|p|id:1|1:active,2:active,3:active") and sha256("forget|p|topic:auth|1:active,2:active,3:active"), first 16
+    let o = plan(c, Target::Id(a), Trust::User, None, T0);
+    assert_eq!(o, ForgetOutcome::Plan { others: vec![b, cc], token: "328f767dfb7d142e".into(), changed: false });
+    assert_eq!(token_of(&plan(c, Target::Topic("AUTH"), Trust::User, None, T0)), "7a3e6a9dfa6c9384");
+    let t0 = token_of(&o);
+    let tok = |c: &mut Connection| token_of(&plan(c, Target::Id(a), Trust::User, None, T0));
+    // an unrelated row changes nothing
+    let u = agent_cp(c, "unrelated", &[], &wide(), T0);
+    retire(c, u, Trust::User, T0);
+    assert_eq!(tok(c), t0);
+    // a descendant changes state
+    retire(c, cc, Trust::User, T0);
+    let t1 = tok(c);
+    assert_ne!(t1, t0);
+    // a descendant is added, then removed (forgotten under its own root)
+    let dd = agent_cp(c, "dd", &[b], &wide(), T0);
+    let t2 = tok(c);
+    assert_ne!(t2, t1);
+    assert!(matches!(forget(c, Target::Id(dd), Trust::User, T0), ForgetOutcome::Done { .. }));
+    assert_eq!(tok(c), t1, "the same set gives the same token");
+}
+
+#[test]
+fn a_forget_plan_marks_nothing_and_a_matching_token_marks() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let (a, b, cc) = lineage(c);
+    // no token and no others: marks at once
+    let solo = agent_cp(c, "solo", &[], &wide(), T0);
+    assert_eq!(plan(c, Target::Id(solo), Trust::User, None, T0), ForgetOutcome::Done { root_id: solo, forgotten: vec![solo], cascade: vec![], superseded: vec![] });
+    let before = snapshot(c);
+    let token = token_of(&plan(c, Target::Id(a), Trust::User, None, T0 + H));
+    assert_eq!(snapshot(c), before, "a plan changes no memory row and writes no tombstone");
+    // the unchanged-set control: the token marks as today
+    let out = plan(c, Target::Id(a), Trust::User, Some(&token), T0 + H);
+    assert_eq!(out, ForgetOutcome::Done { root_id: a, forgotten: vec![a], cascade: vec![(b, "b".into()), (cc, "cc".into())], superseded: vec![] });
+    assert!(tombstones(c).iter().any(|t| t.0 == "topic" && t.1 == "auth"), "the confirmed forget writes its tombstone");
+}
+
+/// A4: plan forget(A) with descendant B; B then leaves the set (forgotten under its own root, pruned or purged); the old
+/// token gives a changed plan with no others and marks nothing; the new token marks.
+#[test]
+fn an_old_token_after_its_descendant_left_gives_a_changed_plan_with_no_others() {
+    for way in ["forgotten", "pruned", "purged"] {
+        let mut d = db();
+        let c = &mut d.conn;
+        let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+        let b = agent_cp(c, "b", &[a], &wide(), T0);
+        let ForgetOutcome::Plan { others, token, changed: false } = plan(c, Target::Id(a), Trust::User, None, T0) else { panic!("{way}") };
+        assert_eq!(others, [b]);
+        let w = match way {
+            "forgotten" => {
+                assert!(matches!(forget(c, Target::Id(b), Trust::User, T0), ForgetOutcome::Done { root_id, .. } if root_id == b));
+                T0
+            }
+            "pruned" => {
+                prune_at(c, T0 + 38 * D);
+                T0 + 38 * D
+            }
+            _ => {
+                policy::purge(c, "p", Target::Id(b), &st(), T0).unwrap().unwrap();
+                T0
+            }
+        };
+        assert_eq!(exists(c, b), way == "forgotten", "{way}");
+        let before = snapshot(c);
+        let o = plan(c, Target::Id(a), Trust::User, Some(&token), w);
+        assert!(matches!(&o, ForgetOutcome::Plan { others, token: t, changed: true } if others.is_empty() && *t != token), "{way}: {o:?}");
+        assert_eq!(snapshot(c), before, "{way}: nothing marked");
+        assert!(matches!(plan(c, Target::Id(a), Trust::User, Some(&token_of(&o)), w), ForgetOutcome::Done { .. }), "{way}");
+        assert_eq!(state(c, a), "forgotten");
+    }
+}
+
+#[test]
+fn a_descendant_written_between_plan_and_confirm_gives_a_changed_plan() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+    let b = agent_cp(c, "b", &[a], &wide(), T0);
+    let token = token_of(&plan(c, Target::Topic("auth"), Trust::User, None, T0));
+    let late = agent_cp(c, "late", &[b], &wide(), T0);
+    let o = plan(c, Target::Topic("auth"), Trust::User, Some(&token), T0);
+    assert!(matches!(&o, ForgetOutcome::Plan { others, changed: true, .. } if others == &vec![b, late]), "{o:?}");
+    assert_eq!([a, b, late].map(|i| state(c, i)), ["active", "active", "active"]);
+}
+
+#[test]
+fn the_agent_refusals_hold_on_the_plan_and_on_the_confirming_call() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    // a target that is not live: the user gets a plan, the agent not found with or without that token
+    let x1 = sum_id(c, "s1", "w", "main", "sum-x1", &[], T0);
+    let x2 = written(sum_from(c, "s1", "w", "main", "sum-x2", (&[x1], &[x1]), T0)).0;
+    let ForgetOutcome::Plan { others, token, .. } = plan(c, Target::Id(x1), Trust::User, None, T0) else { panic!() };
+    assert_eq!(others, [x2]);
+    for confirm in [None, Some(token.as_str())] {
+        assert_eq!(plan(c, Target::Id(x1), Trust::Agent, confirm, T0), ForgetOutcome::NotFound, "{confirm:?}");
+    }
+    // a user decision with an agent descendant: not allowed on both calls
+    let u = written(policy::write_decision(c, &origin(Trust::User, "cli", &g), &dec("u", "user rule"), &st(), T0).unwrap()).0;
+    agent_cp(c, "on u", &[u], &wide(), T0);
+    let token = token_of(&plan(c, Target::Id(u), Trust::User, None, T0));
+    for confirm in [None, Some(token.as_str())] {
+        assert_eq!(plan(c, Target::Topic("u"), Trust::Agent, confirm, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
+        assert_eq!(plan(c, Target::Id(u), Trust::Agent, confirm, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));
+    }
+    assert_eq!(state(c, u), "active");
 }
