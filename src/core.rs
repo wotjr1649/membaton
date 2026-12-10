@@ -33,6 +33,8 @@ pub struct Core {
     /// Per worktree path; see `git_state`.
     git_states: Mutex<HashMap<String, GitSlot>>,
     pub summarizer: summarizer::State,
+    /// The user's language, read at open (0014 spec 7): agent writes in another one are rejected.
+    pub language: crate::language::Language,
     /// The errors of the daemon's start load of settings.json (`daemon::run` sets them): prune stops while any is there.
     pub start_errors: Vec<String>,
     /// The hold or stop the tick logged last, so each is logged once when it begins and once when it ends.
@@ -49,7 +51,7 @@ impl Core {
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         summarizer::path_forms(&mut conn).map_err(|e| format!("cannot update the stored transcript paths: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default() })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default() })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -371,7 +373,7 @@ impl Core {
             "decision-add" => {
                 // the identified scope's worktree path, read without the connection held
                 let git = self.scoper.state(&sc.worktree_path);
-                let o = Origin { project_id: p, worktree_id: &sc.worktree_id, host: "cli", session_id: None, trust: Trust::User, git: &git, daemon_token: Some(&self.token) };
+                let o = Origin { project_id: p, worktree_id: &sc.worktree_id, host: "cli", session_id: None, trust: Trust::User, git: &git, daemon_token: Some(&self.token), language: None };
                 let str = |k: &str| b[k].as_str().unwrap_or("");
                 let d = DecisionInput { topic_key: str("topic"), title: str("title"), body: str("body"), evidence: None, expected_revision: None, event_id: None };
                 let mut conn = self.conn();

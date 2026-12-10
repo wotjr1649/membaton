@@ -140,7 +140,7 @@ impl Rig {
     fn checkpoint_with(&self, c: &policy::CheckpointInput, w: i64) -> i64 {
         let ses = self.other(w);
         let g = GitState::new("main", None);
-        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None };
+        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
         written(policy::write_checkpoint(&mut self.core.conn(), &o, c, &Settings::default(), w).unwrap()).0
     }
 
@@ -148,7 +148,7 @@ impl Rig {
     fn decide(&self, topic: &str, title: &str, w: i64) -> i64 {
         let ses = self.other(w);
         let g = GitState::new("main", None);
-        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None };
+        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
         written(policy::write_decision(&mut self.core.conn(), &o, &dec(topic, title), &Settings::default(), w).unwrap()).0
     }
 

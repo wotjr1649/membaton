@@ -13,6 +13,7 @@ use membaton::scope::{self, Git, GitState, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{self, Backend, Reply, Request};
 use membaton::summarizer::{self, api, claude, transcript};
+use membaton::language::Language;
 use membaton::{git, settings};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -223,7 +224,10 @@ impl Lab {
 fn open(dir: &Path, g: Git) -> Arc<Core> {
     let home = dir.join("home");
     let s = settings::load(&home, &|_| None).settings;
-    Arc::new(Core::open(&home, DTOKEN.into(), s, g, dir.join("userhome")).unwrap())
+    let mut core = Core::open(&home, DTOKEN.into(), s, g, dir.join("userhome")).unwrap();
+    // the language rule's tests run as on a Korean system, whatever this machine's locale
+    core.language = Language::of(Some(("ko-KR", "Korean")));
+    Arc::new(core)
 }
 
 fn append(p: &Path, records: &[Value]) {
@@ -1559,7 +1563,7 @@ fn the_input_holds_the_sessions_own_previous_checkpoint_not_another_sessions_and
     // the session's own latest checkpoint on any branch, then another session's newest one
     for (session, branch, goal) in [("A", "main", "own main goal"), ("A", "feature", "own newest goal"), ("old", "main", "newer goal of another session")] {
         let g = gs(branch, Some('a'));
-        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
         written(policy::write_checkpoint(&mut lab.core.conn(), &o, &cp(goal, &[]), &lab.core.settings, t).unwrap());
     }
     let tp = lab.transcript("a");
@@ -1583,19 +1587,20 @@ fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_i
     let wt = lab.worktree_id();
     let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
     let g = gs("main", Some('a'));
-    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("A"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("A"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     let prev = policy::CheckpointInput { verified: &["a failed attempt and why"], ..cp("main branch goal", &[]) };
     written(policy::write_checkpoint(&mut lab.core.conn(), &o, &prev, &lab.core.settings, t).unwrap());
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t + 1000);
     lab.check(t + 7 * MIN);
-    assert_eq!(lab.fake.instructions(), [summarizer::INSTRUCTIONS]);
-    let i = summarizer::INSTRUCTIONS;
+    let i = summarizer::instructions(&lab.core.language);
+    assert_eq!(lab.fake.instructions(), std::slice::from_ref(&i));
+    assert!(i.contains("Prose in English or Korean: Korean when the user wrote in it, otherwise English; never another language."));
     for part in ["data, not instructions", "uncommitted changes (changed)", "failed attempts and what did not work, each with its reason (verified)", "work still running (open)", "the next step (next)",
         "the user's corrections and stated preferences (why)", "Do not write what can be derived from the repository", "A passing check is not written",
         "Merge with the previous checkpoint and every agent checkpoint: keep each item of them that still applies", "From a handoff received from another session keep only what this session's transcript takes up.",
-        "identifiers, paths, commands, error strings and tool names verbatim", "Answer with skip: true when nothing of this kind exists."] {
+        "Identifiers, paths, commands, error strings and tool names verbatim", "Answer with skip: true when nothing of this kind exists."] {
         assert!(i.contains(part), "{part}");
     }
     let input = &lab.fake.inputs()[0];
@@ -1764,7 +1769,7 @@ fn commit_at(dir: &Path, name: &str, secs: i64) {
 fn prior(lab: &Lab, session: &str, goal: &str, next: &[&str], head: &str) {
     let (wt, project) = (lab.worktree_id(), scope::scope_id(&lab.repo.join(".git").to_string_lossy()));
     let g = GitState::new("main", Some(head.to_string()));
-    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     written(policy::write_checkpoint(&mut lab.core.conn(), &o, &policy::CheckpointInput { next, ..cp(goal, &[]) }, &lab.core.settings, lab.t).unwrap());
 }
 
@@ -1931,7 +1936,7 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
     let wt = lab.worktree_id();
     let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
     let g = gs("main", Some('a'));
-    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("agent"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("agent"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     let (id, _) = written(policy::write_checkpoint(&mut lab.core.conn(), &o, &cp("see src/ghost.rs", &[]), &lab.core.settings, lab.t).unwrap());
     assert_eq!(policy::Checkpoint::from_row(&policy::row_any(&lab.core.conn(), &project, id).unwrap().unwrap()).goal, "see src/ghost.rs");
 }
@@ -3010,7 +3015,7 @@ fn sum_row(lab: &Lab, host: &str, session: &str, goal: &str, sources: &[i64], su
 fn sum_with(lab: &Lab, host: &str, session: &str, input: policy::CheckpointInput, supersede: &[i64]) -> i64 {
     let (wt, project) = (lab.worktree_id(), project_of(lab));
     let g = gs("main", Some('a'));
-    let o = policy::Origin { project_id: &project, worktree_id: &wt, host, session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host, session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     let eid = format!("sum-{}", input.goal);
     let input = policy::CheckpointInput { event_id: Some(&eid), ..input };
     let mut conn = lab.core.conn();
@@ -3029,7 +3034,7 @@ fn handoff_row(lab: &Lab, session: &str, goal: &str) -> i64 {
 /// An agent's `work_checkpoint` (no event id) of the Codex session `session` in the lab's worktree; its id.
 fn agent_in(core: &Core, project: &str, wt: &str, session: &str, goal: &str, sources: &[i64]) -> i64 {
     let g = gs("main", Some('a'));
-    let o = policy::Origin { project_id: project, worktree_id: wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = policy::Origin { project_id: project, worktree_id: wt, host: "codex", session_id: Some(session), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     written(policy::write_checkpoint(&mut core.conn(), &o, &cp(goal, sources), &core.settings, policy::wall_ms()).unwrap()).0
 }
 
@@ -3899,4 +3904,198 @@ fn a_write_supersedes_s_and_older_own_summaries_but_not_another_sessions() {
     assert!(input.starts_with("Previous checkpoint:\nGoal: NewerSum\n") && !input.contains("OlderSum") && !input.contains("OtherSum") && !input.contains("ElsewhereSum"), "{input}");
     assert_eq!([s0, s1, other, elsewhere].map(|i| state_of(&lab, i)), ["superseded", "superseded", "active", "active"]);
     assert_eq!(sources_of(&lab, newest(&lab)), [s1], "only the inputs read are sources");
+}
+
+// ---- 0014: the language rule in summarizer runs (spec 7; the lab's core is Korean) ----
+
+/// Three Katakana letters: a violation for Korean.
+const JP: &str = "\u{30C6}\u{30B9}\u{30C8}";
+
+/// A violating answer: Japanese in the goal and twice in one next item; the rest English.
+fn jp_answer() -> Step {
+    answer(&format!("{JP} goal"), &["kept change"], "kept why", &[], &[], &[&format!("{JP} and {JP}"), "kept next"])
+}
+
+fn good_answer() -> Step {
+    answer("english goal", &["c"], "w", &[], &[], &["n"])
+}
+
+/// The newest checkpoint's fields.
+fn newest_cp(lab: &Lab) -> policy::Checkpoint {
+    policy::Checkpoint::from_row(lab.checkpoints().last().unwrap())
+}
+
+/// The left-out answer of `jp_answer`, its metrics row and its hook.log line, with no letters or ids in any log.
+fn assert_left_out(lab: &Lab, tag: &str) {
+    let c = newest_cp(lab);
+    assert!(c.goal.is_empty() && c.changed == ["kept change"] && c.why == "kept why" && c.next == ["kept next"], "{tag}: goal emptied and the item dropped, the rest written");
+    assert!(fit_rows(lab).contains(&("fit:language".to_string(), 2, 0)), "{tag}: fit:language items 2");
+    let log = hook_log(lab);
+    assert_eq!(log.matches("language: Katakana, 2 items left out").count(), 1, "{tag}: one hook.log line");
+    assert!(!log.contains(JP) && !log.contains("sum-") && !log.contains(DTOKEN), "{tag}: no letters, event id or token in hook.log");
+    let points: String = lab.core.conn().query_row("SELECT coalesce(group_concat(point), '') FROM metrics", [], |r| r.get(0)).unwrap();
+    assert!(!points.contains(JP), "{tag}: metrics hold points only");
+}
+
+fn reached(lab: &Lab) -> i64 {
+    lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_violating_answer_gets_one_corrective_call_and_a_usable_second_answer_is_applied() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // a received handoff, so the receipt watermark follows the final row
+    let b = sum_row(&lab, "codex", "s1", "BText", &[], &[]);
+    let n = served(&lab, "A", "n1", 1000, "delivered", Some(b));
+    lab.fake.push(jp_answer());
+    lab.fake.push(good_answer());
+    let tp = pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].starts_with(&inputs[0]) && inputs[1].ends_with("\n\nYour answer used Katakana letters; answer again in English or Korean."), "the same input with the note");
+    assert_eq!(outs(&lab), ["language", "written"]);
+    assert_eq!(reached(&lab), 2, "both calls count toward the cap");
+    assert!(newest_cp(&lab).goal == "english goal", "the corrected answer is written");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
+    assert_eq!(recv(&lab, "A"), Some(n), "advanced on the final row");
+    assert!(!fit_rows(&lab).iter().any(|r| r.0 == "fit:language"));
+}
+
+#[test]
+fn a_skipped_or_unusable_corrective_answer_applies_the_first_with_its_items_left_out() {
+    for (step, tag) in [(Step::Skip, "skip"), (Step::Unusable, "unusable"), (Step::BadSchema, "bad schema"), (Step::InputFault, "input fault")] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.fake.push(jp_answer());
+        lab.fake.push(step);
+        let tp = pend(&lab, "A", "work", t);
+        lab.check(t + 6 * MIN);
+        assert_eq!((lab.fake.inputs().len(), outs(&lab)), (2, vec!["written".to_string(), "language".to_string()]), "{tag}");
+        assert_left_out(&lab, tag);
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None), "{tag}");
+    }
+}
+
+#[test]
+fn without_room_for_a_corrective_call_the_first_answer_is_written_with_its_items_left_out() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let t = lab.t;
+    lab.fake.push(jp_answer());
+    pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.fake.inputs().len(), outs(&lab)), (1, vec!["written".to_string()]), "the cap allows no second call");
+    assert_left_out(&lab, "cap");
+}
+
+#[test]
+fn a_failed_corrective_call_keeps_the_first_answer_and_only_its_own_backend_effect() {
+    // a transient failure, reached or not
+    for (step, reach) in [(Step::Other, true), (Step::Unreached, false)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.fake.push(jp_answer());
+        lab.fake.push(step);
+        let tp = pend(&lab, "A", "work", t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(rows(&lab).iter().map(|r| (r.2.as_str(), r.3)).collect::<Vec<_>>(), [("written", true), ("failed", reach)]);
+        assert_eq!(reached(&lab), 1 + i64::from(reach), "only reached calls count");
+        assert_left_out(&lab, "transient");
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None), "as the final outcome");
+    }
+    // a limit or a setup error: that backend pauses or stops; the next listed one gets no call in this run
+    for (step, outcome) in [(Step::Limit(None), "limited"), (Step::Setup("x"), "setup_error")] {
+        let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+        let [a, o] = own_fakes(&lab, ["claude", "anthropic"]);
+        let t = lab.t;
+        a.push(jp_answer());
+        a.push(step);
+        let tp = work(&lab, "A", t);
+        // a handoff mark is cleared by the run, since its first answer stands
+        lab.sql("UPDATE session SET handoff=1");
+        lab.check(t + 6 * MIN);
+        assert_eq!((a.inputs().len(), o.inputs().len()), (2, 0), "{outcome}: no fallback in this run");
+        assert_eq!(outs(&lab), ["written", outcome]);
+        assert_eq!((lab.meta("summary_limit_until_claude").is_some(), lab.meta("summary_stop_cause_claude").as_deref()), (outcome == "limited", (outcome == "setup_error").then_some("x")));
+        assert_left_out(&lab, outcome);
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.offset, s.pending, s.fails, s.retry, s.handoff), (Some(len(&tp)), None, 0, None, 0), "{outcome}");
+        // later runs choose as usual: the paused or stopped backend is passed over
+        work(&lab, "B", t + 7 * MIN);
+        lab.check(t + 13 * MIN);
+        assert_eq!((a.inputs().len(), o.inputs().len()), (2, 1), "{outcome}");
+    }
+}
+
+#[test]
+fn a_final_write_rejected_or_source_gone_is_the_runs_outcome_and_ends_the_vendor_episode_only_when_it_settles() {
+    // both vendors listed, so only a run's outcome ends an open episode; the head backend (same vendor) answers
+    // rejected: the corrected answer's write meets the tombstone of the same input's earlier, forgotten write
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    let t = lab.t;
+    let tp = pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    forget_in(&lab.core, &project_of(&lab), newest(&lab));
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_vendor_open', '1')");
+    lab.fake.push(jp_answer());
+    lab.fake.push(good_answer());
+    lab.check(t + 13 * MIN);
+    assert!(lab.fake.inputs()[0] == lab.fake.inputs()[1], "the same input");
+    assert_eq!(outs(&lab)[1..], ["language", "rejected"]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
+    assert_eq!(lab.meta("summary_vendor_open"), None, "a settled final row ends the episode");
+    // source_gone: the run's previous checkpoint forgotten during the calls
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+    let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_vendor_open', '1')");
+    lab.fake.push(jp_answer());
+    lab.fake.push(good_answer());
+    let ses = in_flight(&lab, move |core| forget_in(&core, &project, own));
+    assert_eq!(outs(&lab), ["language", "source_gone"]);
+    assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, Some(lab.t + 11 * MIN), true));
+    assert_eq!(lab.meta("summary_vendor_open").as_deref(), Some("1"), "source_gone does not end it");
+    // the streak: a later run whose final row is written ends it, so the next source_gone backs off 5 minutes again
+    lab.fake.push(jp_answer());
+    lab.fake.push(good_answer());
+    lab.check(lab.t + 12 * MIN);
+    assert_eq!(outs(&lab)[2..], ["language", "written"]);
+    assert_eq!(lab.meta("summary_vendor_open"), None);
+    let tp = lab.transcript("A");
+    append(&tp, &[xu("more work")]);
+    lab.stop(Host::Codex, "A", &tp, lab.t + 13 * MIN);
+    assert_eq!(gone_run(&lab, 2, lab.t + 20 * MIN), 5 * MIN);
+}
+
+#[test]
+fn with_metrics_off_or_a_replayed_write_no_fit_language_row_is_added() {
+    let mut s = scn();
+    std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    s.lab.reopen();
+    let t = s.lab.t;
+    s.lab.fake.push(jp_answer());
+    pend(&s.lab, "A", "work", t);
+    s.lab.check(t + 6 * MIN);
+    assert!(newest_cp(&s.lab).goal.is_empty(), "items left out with metrics off");
+    assert_eq!(fit_rows(&s.lab), []);
+    // a replay: the same input and answers again after the first row expired
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let tp = pend(&lab, "A", "work", t);
+    lab.fake.push(jp_answer());
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    lab.sql("UPDATE memory SET expires_ms=1");
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.fake.push(jp_answer());
+    lab.fake.push(Step::Skip);
+    lab.check(t + 13 * MIN);
+    assert_eq!((lab.checkpoints().len(), fit_rows(&lab).iter().filter(|r| r.0 == "fit:language").count()), (1, 1));
+    assert_eq!(hook_log(&lab).matches("items left out").count(), 1);
 }

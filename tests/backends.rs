@@ -26,6 +26,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The summarizer instruction with English only.
+fn instr() -> String {
+    summarizer::instructions(&membaton::language::Language::english())
+}
+
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
 const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
@@ -141,7 +146,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
-        let req = Request { instructions: summarizer::INSTRUCTIONS, input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout: Duration::from_secs(30), keys: &keys };
+        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout: Duration::from_secs(30), keys: &keys };
         claude::prepare(&self.core, &s).call(&req)
     }
 
@@ -221,7 +226,7 @@ fn claude_runs_the_section_16_command_line_in_its_own_folder_with_only_the_token
     let schema = summarizer::schema().to_string();
     let want = [
         "-p", "--model", "haiku", "--effort", "low", "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#,
-        "--no-session-persistence", "--output-format", "json", "--json-schema", &schema, "--system-prompt", summarizer::INSTRUCTIONS,
+        "--no-session-persistence", "--output-format", "json", "--json-schema", &schema, "--system-prompt", &instr(),
     ];
     assert_eq!(argv[1..], want);
     assert_eq!(l["config_dir"], json!(claude::claude_home(&rig.home).to_string_lossy()), "always MemBaton's Claude folder");
@@ -520,7 +525,7 @@ fn call_api(api: Api, base: &str, input: &str, effort: &str) -> Reply {
     let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\nOPENAI_API_KEY=sk-oa-k2\n");
     let schema = summarizer::schema();
     let model = if api == Api::Anthropic { "claude-haiku-5-5" } else { "gpt-6-luna" };
-    let req = Request { instructions: summarizer::INSTRUCTIONS, input, schema: &schema, model, effort, timeout: Duration::from_secs(30), keys: &keys };
+    let req = Request { instructions: &instr(), input, schema: &schema, model, effort, timeout: Duration::from_secs(30), keys: &keys };
     api::with_base(api, base).call(&req)
 }
 
@@ -535,7 +540,7 @@ fn api_requests_have_the_s1d_shape_byte_for_byte() {
     let stub = Stub::start();
     let input = "path C:\\dir\\ \"quoted\"\nline two\r\n\t한글 끝";
     let schema = summarizer::schema();
-    let i = summarizer::INSTRUCTIONS;
+    let i = &instr();
     for (api, effort) in [(Api::Anthropic, "low"), (Api::Anthropic, "none"), (Api::OpenAi, "none"), (Api::OpenAi, "low")] {
         let (body, ok) = match api {
             Api::Anthropic => {

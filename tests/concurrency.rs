@@ -546,7 +546,7 @@ impl L7 {
         }
         let now = policy::wall_ms();
         let unknown = GitState::unknown();
-        let o = Origin { project_id: "seed-p", worktree_id: "seed-w", host: "codex", session_id: None, trust: Trust::Agent, git: &unknown, daemon_token: None };
+        let o = Origin { project_id: "seed-p", worktree_id: "seed-w", host: "codex", session_id: None, trust: Trust::Agent, git: &unknown, daemon_token: None, language: None };
         l.seeds = (0..seed)
             .map(|i| {
                 let goal = format!("seed {}", word(i));
@@ -595,7 +595,7 @@ impl L7 {
                 let core = &self.core;
                 let ses = core.bind(None, Some(&sid)).unwrap();
                 let git = core.git_state(&ses).unwrap();
-                let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some(&sid), trust: Trust::Agent, git: &git, daemon_token: Some(&core.token) };
+                let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some(&sid), trust: Trust::Agent, git: &git, daemon_token: Some(&core.token), language: None };
                 let tag = format!("c{c:02} i{i:03} {}", word(c * 1000 + i));
                 let out = if i.is_multiple_of(2) {
                     let d = policy::DecisionInput { topic_key: &format!("l7-{c:02}-{i:03}"), title: &format!("title {tag}"), body: "body", evidence: None, expected_revision: None, event_id: None };
@@ -806,13 +806,13 @@ fn written_lineage(tag: &str) -> Fx {
             Node::Merged(k, src) => ("w2", "merged", k, src),
             Node::Decision(j) => {
                 let (host, sid) = host_of(j);
-                let o = Origin { project_id: "p", worktree_id: "w", host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None };
+                let o = Origin { project_id: "p", worktree_id: "w", host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
                 let d = DecisionInput { topic_key: &topic(j), title: &format!("decision {j}"), body: "body", evidence: None, expected_revision: None, event_id: None };
                 return written(policy::write_decision(&mut c, &o, &d, &s, T0).unwrap()).0;
             }
         };
         let (host, sid) = host_of(k);
-        let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None };
+        let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
         let goal = format!("{name} {k}");
         let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: src, event_id: None };
         written(policy::write_checkpoint(&mut c, &o, &input, &s, T0).unwrap()).0

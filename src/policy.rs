@@ -2,6 +2,7 @@
 //! supersede, `event_id` retransmission, forget and restore, purge, tombstones, prune and eviction.
 //! Every time is integer UTC milliseconds; the caller passes the wall clock `w`, so tests inject it.
 
+use crate::language::Language;
 use crate::redact::{self, Opts};
 use crate::sanitize::{self, CheckpointFields, Excess};
 use crate::scope::{GitState, sha256_hex};
@@ -397,6 +398,25 @@ pub struct Origin<'a> {
     pub git: &'a GitState,
     /// The daemon's own token, so that a stored write never keeps it (section 12); None for the CLI.
     pub daemon_token: Option<&'a str>,
+    /// The user's language: an agent write in another one is rejected (0014 spec 7); None checks nothing (the CLI).
+    pub language: Option<&'a Language>,
+}
+
+/// An agent write whose stored text uses a script outside the allowed ones (0014 spec 7); no text echoed.
+fn language_rejection(o: &Origin, text: &str) -> Option<Outcome> {
+    let l = o.language.filter(|_| o.trust == Trust::Agent)?;
+    l.violating(text).first().map(|s| Outcome::Rejected(l.rejection(s)))
+}
+
+/// A decision's title and body as stored (sanitized, then redacted), as one text: the unit of the language check.
+pub fn decision_stored_text(title: &str, body: &str, token: Option<&str>) -> String {
+    format!("{}
+{}", red(&sanitize::sanitize(title, false), token), red(&sanitize::sanitize(body, true), token))
+}
+
+/// A checkpoint's goal and JSON body as stored, as one text; None when the input would be rejected for another reason.
+pub fn checkpoint_stored_text(c: &CheckpointInput, token: Option<&str>) -> Option<String> {
+    prepare_checkpoint(token, c).ok().map(|p| p.stored_text())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -591,6 +611,9 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
     }
     let tok = o.daemon_token;
     let (title, body) = (red(&title, tok), red(&body, tok));
+    if let Some(r) = language_rejection(o, &format!("{title}\n{body}")) {
+        return Ok(r);
+    }
     let evidence = evidence.map(|v| map_strings(&v, &|x| red(x, tok)).to_string());
     // Reading: payload_sha hashes the stored (sanitized, then redacted) content, so no secret is hashed.
     let payload = sha256_hex(json!(["decision", topic, title, body, evidence]).to_string().as_bytes());
@@ -674,10 +697,13 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
 
 /// Section 6 item 4 and section 7: checkpoint write, with the source closure and the limit eviction.
 pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
-    let p = match prepare_checkpoint(o, c) {
+    let p = match prepare_checkpoint(o.daemon_token, c) {
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
+    if let Some(r) = language_rejection(o, &p.stored_text()) {
+        return Ok(r);
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, false)?;
     if let Outcome::Written { replayed: false, .. } = out {
@@ -693,10 +719,13 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
 /// it, so a superseded row is not evicted and counts no more toward the limit. Empty supersedes nothing (the eviction still
 /// runs); a replay supersedes and evicts nothing.
 pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: &[i64]) -> rusqlite::Result<Outcome> {
-    let p = match prepare_checkpoint(o, c) {
+    let p = match prepare_checkpoint(o.daemon_token, c) {
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
+    if let Some(r) = language_rejection(o, &p.stored_text()) {
+        return Ok(r);
+    }
     let out = store_checkpoint(tx, o, &p, c.event_id, s, w, true)?;
     if !supersede.is_empty()
         && let Outcome::Written { id, replayed: false, .. } = out
@@ -720,8 +749,14 @@ struct PreparedCheckpoint {
     sources: Vec<i64>,
 }
 
-fn prepare_checkpoint(o: &Origin, c: &CheckpointInput) -> Result<PreparedCheckpoint, Outcome> {
-    if let Some(r) = bad_event_id(c.event_id, o.daemon_token) {
+impl PreparedCheckpoint {
+    fn stored_text(&self) -> String {
+        format!("{}\n{}", self.cp.goal, self.body)
+    }
+}
+
+fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput) -> Result<PreparedCheckpoint, Outcome> {
+    if let Some(r) = bad_event_id(c.event_id, tok) {
         return Err(r);
     }
     let multi = |v: &[&str]| -> Vec<String> { v.iter().map(|x| sanitize::sanitize(x, true)).collect() };
@@ -748,7 +783,6 @@ fn prepare_checkpoint(o: &Origin, c: &CheckpointInput) -> Result<PreparedCheckpo
     if !excess.is_empty() {
         return Err(Outcome::TooLong(excess));
     }
-    let tok = o.daemon_token;
     let redl = |v: &mut Vec<String>| v.iter_mut().for_each(|x| *x = red(x, tok));
     cp.goal = red(&cp.goal, tok);
     cp.why = red(&cp.why, tok);

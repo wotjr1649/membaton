@@ -125,7 +125,7 @@ pub fn gs(branch: &str, c: Option<char>) -> GitState {
 
 pub fn origin<'a>(trust: Trust, session: &'a str, git: &'a GitState) -> Origin<'a> {
     let host = if trust == Trust::User { "cli" } else { "codex" };
-    Origin { project_id: "p", worktree_id: "w", host, session_id: Some(session), trust, git, daemon_token: None }
+    Origin { project_id: "p", worktree_id: "w", host, session_id: Some(session), trust, git, daemon_token: None, language: None }
 }
 
 pub fn dec<'a>(topic: &'a str, title: &'a str) -> DecisionInput<'a> {

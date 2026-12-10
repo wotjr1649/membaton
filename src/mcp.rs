@@ -269,6 +269,7 @@ fn origin<'a>(core: &'a Core, ses: &'a Session, git: &'a crate::scope::GitState)
         trust: Trust::Agent,
         git,
         daemon_token: Some(&core.token),
+        language: Some(&core.language),
     }
 }
 

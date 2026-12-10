@@ -4,7 +4,7 @@
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{INSTRUCTIONS, SAMPLE, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
+use super::{SAMPLE, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
@@ -181,8 +181,9 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let Some(bk) = backend_for(core, &s, b) else { return Ok(json!({"ok": false, "error": "no such backend"})) };
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
+    let instructions = instructions(&core.language);
     let req = Request {
-        instructions: INSTRUCTIONS,
+        instructions: &instructions,
         input: SAMPLE,
         schema: &schema,
         model: s.model(b),

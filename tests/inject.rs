@@ -31,7 +31,7 @@ struct Cp<'a> {
 }
 
 fn write_cp(c: &mut Connection, at: &Cp, input: &policy::CheckpointInput, s: &Settings, w: i64) -> i64 {
-    let o = Origin { project_id: "p", worktree_id: at.wt, host: "codex", session_id: Some(at.sid), trust: Trust::Agent, git: &at.git, daemon_token: None };
+    let o = Origin { project_id: "p", worktree_id: at.wt, host: "codex", session_id: Some(at.sid), trust: Trust::Agent, git: &at.git, daemon_token: None, language: None };
     written(policy::write_checkpoint(c, &o, input, s, w).unwrap()).0
 }
 
@@ -341,7 +341,7 @@ fn whole_id_needs_every_cap_absent_or_at_least_its_field() {
 
 fn others_write(c: &mut Connection, n: usize, w: i64) -> Vec<i64> {
     let g = gs("main", Some('a'));
-    let o = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("writer"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let o = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("writer"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     (0..n).map(|i| written(policy::write_decision(c, &o, &dec(&format!("t{i}"), &format!("delta {i}")), &Settings::default(), w).unwrap()).0).collect()
 }
 
@@ -398,7 +398,7 @@ fn only_the_newest_checkpoint_of_all_targets_is_shown_in_full() {
     let s = Settings { prompt_delta_max_items: 3, ..Default::default() };
     start(&mut d.conn, &ses, &gs("main", None), &s, T0);
     let g = gs("main", None);
-    let other = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("o"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let other = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("o"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     // five targets: checkpoints at positions 2 and 5
     written(policy::write_decision(&mut d.conn, &other, &dec("t1", "first decision"), &s, T0).unwrap());
     goal_cp(&mut d.conn, "w", "dev", "older checkpoint", T0);
@@ -440,7 +440,7 @@ fn delta_targets_other_sessions_in_this_project_and_worktree() {
     start(&mut d.conn, &ses, &gs("main", None), &Settings::default(), T0);
     let g = gs("main", None);
     let s = Settings::default();
-    let mine = Origin { project_id: "p", worktree_id: "w", host: "codex", session_id: Some("me"), trust: Trust::Agent, git: &g, daemon_token: None };
+    let mine = Origin { project_id: "p", worktree_id: "w", host: "codex", session_id: Some("me"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     written(policy::write_decision(&mut d.conn, &mine, &dec("own", "my own decision"), &s, T0).unwrap());
     let foreign = Origin { project_id: "q", ..Origin { session_id: Some("x"), ..mine } };
     written(policy::write_decision(&mut d.conn, &foreign, &dec("q", "other project"), &s, T0).unwrap());

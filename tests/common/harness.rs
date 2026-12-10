@@ -200,6 +200,8 @@ fn spawn_daemon(home: &Path, vars: &[(String, std::ffi::OsString)]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_membaton"))
         .args(["daemon", "run"])
         .env(daemon::TEST_HOME_VAR, home)
+        // the language rule as on a Korean system, whatever this machine's locale; a test may set another
+        .env("MEMBATON_TEST_LOCALE", "ko-KR")
         .envs(vars.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

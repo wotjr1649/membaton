@@ -1,0 +1,157 @@
+{
+  "locale": [
+    "ko-KR",
+    "Korean"
+  ],
+  "cases": [
+    {
+      "name": "Korean and English mixed",
+      "decision": [
+        "\uD55C\uAD6D\uC5B4 title",
+        "English body \uBCF8\uBB38"
+      ],
+      "expect": null
+    },
+    {
+      "name": "2 Katakana in one field",
+      "decision": [
+        "\u30C6\u30B9 title",
+        "body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "3 Katakana in one field",
+      "decision": [
+        "\u30C6\u30B9\u30C8 title",
+        "body"
+      ],
+      "expect": "Katakana"
+    },
+    {
+      "name": "3 Hiragana in one field",
+      "checkpoint": {
+        "goal": "g",
+        "why": "\u3072\u3089\u304C"
+      },
+      "expect": "Hiragana"
+    },
+    {
+      "name": "2 Han in one field",
+      "decision": [
+        "title",
+        "\u6F22\u5B57 body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "3 Han in one field",
+      "decision": [
+        "title",
+        "\u6F22\u5B57\u8868 body"
+      ],
+      "expect": "Han"
+    },
+    {
+      "name": "2 Cyrillic in one field",
+      "checkpoint": {
+        "goal": "\u041F\u0440 goal"
+      },
+      "expect": null
+    },
+    {
+      "name": "3 Cyrillic in one field",
+      "checkpoint": {
+        "goal": "\u041F\u0440\u0438 goal"
+      },
+      "expect": "Cyrillic"
+    },
+    {
+      "name": "3 Katakana over title and body",
+      "decision": [
+        "\u30C6 title",
+        "\u30B9\u30C8 body"
+      ],
+      "expect": "Katakana"
+    },
+    {
+      "name": "3 Cyrillic over goal and a next item",
+      "checkpoint": {
+        "goal": "\u041F\u0440",
+        "next": [
+          "\u0438 next"
+        ]
+      },
+      "expect": "Cyrillic"
+    },
+    {
+      "name": "3 Han over two list items",
+      "checkpoint": {
+        "goal": "g",
+        "changed": [
+          "\u6F22",
+          "\u5B57\u8868"
+        ]
+      },
+      "expect": "Han"
+    },
+    {
+      "name": "two other scripts with 2 each",
+      "decision": [
+        "\u30C6\u30B9 title",
+        "\u041F\u0440 body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "U+00B5 is Common, not counted",
+      "decision": [
+        "\u00B5\u00B5\u00B5\u00B5\u00B5",
+        "body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "U+1DF00 is Latin, allowed",
+      "decision": [
+        "\uD837\uDF00\uD837\uDF00\uD837\uDF00",
+        "body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "combining marks are Inherited",
+      "decision": [
+        "e\u0301\u0301\u0301\u0301 title",
+        "body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "fullwidth Latin is Latin",
+      "decision": [
+        "\uFF21\uFF22\uFF23\uFF24 title",
+        "body"
+      ],
+      "expect": null
+    },
+    {
+      "name": "a password value is redacted before the check",
+      "decision": [
+        "title",
+        "password=\u041F\u0430\u0440\u043E\u043B\u044C\u0421\u0435\u043A\u0440\u0435\u0442"
+      ],
+      "expect": null
+    },
+    {
+      "name": "fitting cuts the letters off",
+      "checkpoint": {
+        "goal": "g",
+        "next": [
+          "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \u30C6\u30B9\u30C8"
+        ]
+      },
+      "expect": null
+    }
+  ]
+}

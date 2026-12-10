@@ -24,6 +24,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+/// The summarizer instruction with English only.
+fn instr() -> String {
+    summarizer::instructions(&membaton::language::Language::english())
+}
+
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
 const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
@@ -168,7 +173,7 @@ impl Rig {
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = Keys::default();
-        let req = Request { instructions: summarizer::INSTRUCTIONS, input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), timeout, keys: &keys };
+        let req = Request { instructions: &instr(), input, schema: &schema, model: s.model("codex"), effort: s.effort("codex"), timeout, keys: &keys };
         codex::prepare(&self.core, &s).call(&req)
     }
 
@@ -350,7 +355,7 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
     assert_eq!((&init["clientInfo"]["name"], &init["capabilities"]["experimentalApi"]), (&json!("membaton"), &json!(true)));
     assert_eq!(got[pos("config/read")]["params"]["cwd"], json!(work.to_string_lossy()));
     let th = &rig.sent("thread/start")["params"];
-    for (k, v) in [("ephemeral", json!(true)), ("sandbox", json!("read-only")), ("approvalPolicy", json!("on-request")), ("baseInstructions", json!("")), ("developerInstructions", json!(summarizer::INSTRUCTIONS))] {
+    for (k, v) in [("ephemeral", json!(true)), ("sandbox", json!("read-only")), ("approvalPolicy", json!("on-request")), ("baseInstructions", json!("")), ("developerInstructions", json!(&instr()))] {
         assert_eq!(th[k], v, "{k}");
     }
     let cfg = &th["config"];
