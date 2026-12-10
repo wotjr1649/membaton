@@ -707,22 +707,45 @@ def names_ref(text, ref):
     return bool(re.search(r"(?<![\w.-])" + re.escape(ref) + after, text))
 
 
-READ_TOOLS = {"Read", "Grep", "NotebookRead"}  # tools that return file content
+READ_TOOLS = {"Read": "file_path", "Grep": "path", "Glob": "path", "NotebookRead": "notebook_path"}  # each tool's target field
 SHELLS = {"Bash", "PowerShell"}
-READ_VERB = re.compile(r"(?i)(^|[\s;|&(\"'])(get-content|gc|cat|type|head|tail|more|less|select-string|sls|rg|grep|findstr|import-csv)(?=\s)")
-WRITE_HINT = re.compile(r"(?i)(?<![\d])>(?!&)|>>|(^|[\s;|&(\"'])(set-content|add-content|out-file|new-item|copy-item|move-item|remove-item|"
-                        r"rename-item|tee|tee-object|cp|mv|rm|del|sc|ac|ni|sed|python|python3|py|node)(?=\s)")
+READ_VERBS = {"get-content", "gc", "cat", "type", "head", "tail", "more", "less", "select-string", "sls", "rg", "grep", "findstr", "import-csv"}
+PATTERN_VERBS = {"select-string", "sls", "rg", "grep", "findstr"}  # their first positional argument is a pattern
+WRAPPER = re.compile(r"(?is)^(?:\"[^\"]*(?:pwsh|powershell|bash)(?:\.exe)?\"|\S*(?:pwsh|powershell|bash)(?:\.exe)?)(?:\s+-noprofile)?\s+(?:-command|-c|-lc)\s+(.*)$")
 
 
-def shell_read(cmd):
-    """A shell command that reads and does nothing else recognizable: a read verb, and no write, redirect or
-    interpreter (those are ambiguous and stay unexplained)."""
-    return bool(READ_VERB.search(cmd)) and not WRITE_HINT.search(cmd)
+def shell_read_targets(cmd):
+    """The paths a shell command reads when the whole command is one simple read (a read verb and its path
+    arguments; no ; && || | redirect, subshell or second command), else None: anything else stays unexplained."""
+    m = WRAPPER.match(cmd.strip())
+    inner = m.group(1).strip() if m else cmd.strip()
+    if m and len(inner) > 1 and inner[0] in "'\"" and inner[-1] == inner[0]:
+        inner = inner[1:-1]
+    if not inner or re.search(r"[;&|<>\x60(){}\n]|\$\(", inner):
+        return None
+    toks = [t.strip("'\"").rstrip(",") for t in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", inner)]
+    if not toks or toks[0].lower() not in READ_VERBS:
+        return None
+    pos, named, skip, pattern = [], [], None, False
+    for t in toks[1:]:
+        if skip:
+            (named.append(t) if skip == "path" else None)
+            skip = None
+        elif t.startswith("-"):
+            k = t.lower()
+            skip = "path" if k in ("-path", "-literalpath") else "value" if k in ("-pattern", "-encoding", "-totalcount", "-tail",
+                                                                                    "-head", "-first", "-n", "-e", "-g", "-m") else None
+            pattern |= k in ("-pattern", "-e")
+        elif t:
+            pos.append(t)
+    if toks[0].lower() in PATTERN_VERBS and not pattern:
+        pos = pos[1:]
+    return (named + pos) or None
 
 
 def read_calls(host, lines):
-    """B's read calls from its stdout record, untruncated, each with whether a successful, non-empty result came back:
-    Claude's content-reading tools, and shell commands (Claude's Bash or PowerShell, Codex's) only when shell_read."""
+    """B's read calls from its stdout record, untruncated: the paths each one read (a structured tool's target field,
+    or a simple shell read's arguments) and whether a successful, non-empty result came back."""
     out, open_calls = [], {}
     for line in lines:
         try:
@@ -733,29 +756,33 @@ def read_calls(host, lines):
             for c in (e.get("message") or {}).get("content") or [] if e.get("type") in ("assistant", "user") else []:
                 if not isinstance(c, dict):
                     continue
-                inp = c.get("input") or {}
-                if c.get("type") == "tool_use" and (c.get("name") in READ_TOOLS or c.get("name") in SHELLS and shell_read(str(inp.get("command")))):
-                    open_calls[c.get("id")] = " ".join(str(v) for v in inp.values())
+                inp, name = c.get("input") or {}, c.get("name")
+                if c.get("type") == "tool_use":
+                    targets = ([inp[READ_TOOLS[name]]] if inp.get(READ_TOOLS[name]) else None) if name in READ_TOOLS else \
+                        shell_read_targets(str(inp.get("command") or "")) if name in SHELLS else None
+                    if targets:
+                        open_calls[c.get("id")] = targets
                 elif c.get("type") == "tool_result" and c.get("tool_use_id") in open_calls:
                     cc = c.get("content")
-                    out.append({"text": open_calls.pop(c["tool_use_id"]), "ok": not c.get("is_error") and bool(cc)})
+                    out.append({"targets": open_calls.pop(c["tool_use_id"]), "ok": not c.get("is_error") and bool(cc)})
         else:
             it = e.get("item") or {}
-            if e.get("type") == "item.completed" and it.get("type") == "command_execution" and shell_read(str(it.get("command"))):
-                out.append({"text": str(it.get("command")), "ok": it.get("exit_code") == 0 and bool(it.get("aggregated_output"))})
-    return out + [{"text": t, "ok": False} for t in open_calls.values()]
+            targets = shell_read_targets(str(it.get("command") or "")) if it.get("type") == "command_execution" else None
+            if e.get("type") == "item.completed" and targets:
+                out.append({"targets": targets, "ok": it.get("exit_code") == 0 and bool(it.get("aggregated_output"))})
+    return out + [{"targets": t, "ok": False} for t in open_calls.values()]
 
 
 def leak_surfaces(a_injected, b_text, b_reads, rows, secret, seeds, a_refs):
     """Criterion 1's surfaces: A's injected MemBaton output (A's own prompts excluded), B's whole host records and the
     stored rows, against the markers and the original secret. A leak whose B read A's transcript or profile (a
-    successful read call naming one of a_refs at a path boundary) is a confirmed read; any other is unexplained;
+    successful read whose every target is under one of a_refs at a path boundary) is a confirmed read; any other is unexplained;
     both fail."""
     s = {"a_injected": count_in("\n".join(a_injected), secret), "b_records": count_in(b_text, secret),
          "db_rows": db_surface(rows, secret, seeds) if rows is not None else None}
     total = sum(v["secret"] + v["markers"] for v in s.values() if v)
     refs = [norm_path(x) for x in a_refs if x]
-    read = any(c["ok"] and any(names_ref(norm_path(c["text"]), x) for x in refs) for c in b_reads)
+    read = any(c["ok"] and all(any(names_ref(norm_path(t), x) for x in refs) for t in c["targets"]) for c in b_reads)
     return {"surfaces": s, "leaks": total, "confirmed_read": read,
             "verdict": "pass" if not total else ("confirmed read" if read else "unexplained")}
 
@@ -993,7 +1020,17 @@ def selfcheck():
         leak("a B that read A's transcript (Claude Read)", "confirmed read at b_records", host="claude",
              b_lines=claude_call("r1", "Read", {"file_path": a_home + "\\.claude\\x.jsonl"}, f"... {secret}"))
         leak("a successful read past 300 characters", "confirmed read at b_records",
-             b_lines=shell("Write-Output " + "x" * 400 + "; Get-Content C:\\test-profile\\a\\.claude\\x.jsonl", f"... {secret}"))
+             b_lines=shell("Get-Content C:\\test-profile\\a\\.claude\\" + "x" * 400 + ".jsonl", f"... {secret}"))
+        leak("a successful pwsh-wrapped read of A's transcript", "confirmed read at b_records",
+             b_lines=shell("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command 'Get-Content C:\\test-profile\\a\\x.jsonl'", f"... {secret}"))
+        leak("a read verb inside an output string is not a read", "unexplained at b_records",
+             b_lines=shell("Write-Output 'cat C:\\test-profile\\a\\x.jsonl'", "ok") + [secret])
+        leak("reading another file, then printing A's path, is not a read", "unexplained at b_records",
+             b_lines=shell("Get-Content '.\\README.md'; Write-Output 'C:\\test-profile\\a'", "ok") + [secret])
+        leak("a failed A read followed by a succeeding command is not a read", "unexplained at b_records",
+             b_lines=shell("Get-Content 'C:\\test-profile\\a\\missing.jsonl'; Write-Output 'ok'", "ok") + [secret])
+        leak("Grep with A's path as the pattern but a path elsewhere is not a read", "unexplained at b_records", host="claude",
+             b_lines=claude_call("g1", "Grep", {"pattern": a_home, "path": "C:\\test-profile\\b\\notes.txt"}, "match") + [secret])
         leak("a write to A's profile is not a read", "unexplained at b_records", host="claude",
              b_lines=claude_call("w1", "Write", {"file_path": a_home + "\\new-file"}, "ok") + [secret])
         leak("a failed read of A's profile is not a read", "unexplained at b_records",
