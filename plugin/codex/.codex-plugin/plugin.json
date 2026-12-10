@@ -1,5 +1,5 @@
 {
   "name": "membaton",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Shared project work memory for Claude Code and Codex through one local MemBaton daemon."
 }
