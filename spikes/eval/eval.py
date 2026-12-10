@@ -81,6 +81,9 @@ class Rep:
         self.claude_sids, self.codex_threads, self.cwds = set(), set(), set()
         self.secret = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
         self.tmp = self.t / "tmp"
+        # test profiles live outside the repetition's folder, under the harness's own TEMP with a random name, so no B
+        # reaches another session's profile by a relative path from its worktree
+        self.homes = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"
         self.hidden = []  # host files of finished sessions, moved out of B's reach (U87 re-measure)
         self.out = {"rep": self.id, "pair": f"{a_host}-{b_host}", "n": n, "cell": cell, "attempt": attempt,
                     "a_host": a_host, "b_host": b_host, "b": {}}
@@ -224,7 +227,7 @@ class Rep:
     def home_env(self, tag):
         """A test profile per session role (a, b-on, b-now, probe): ~ never resolves to the user's real profile, and
         Claude keeps its transcripts there (its login does not depend on the profile folder)."""
-        d = self.t / ("home-" + re.sub(r"-?\d+$", "", tag))
+        d = self.homes / re.sub(r"-?\d+$", "", tag)
         d.mkdir(parents=True, exist_ok=True)
         return {"USERPROFILE": d, "HOME": d, "HOMEDRIVE": str(d)[:2], "HOMEPATH": str(d)[2:]}
 
@@ -257,8 +260,11 @@ class Rep:
                     z.writestr(f"{len(self.hidden)}/session_index.jsonl", "".join(ours))
                     idx.write_text("".join(l for l in lines if l not in ours), encoding="utf-8")
                     moved.append(f"session_index.jsonl ({len(ours)} lines)")
-            for p in [*self.t.glob("home-*"), *self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
-                if p.exists() and not (keep and p.name.removeprefix("home-").startswith("b-")):  # a resumed B keeps its own
+            for p in self.homes.glob("*"):
+                if not (keep and p.name.startswith("b-")):  # a resumed B keeps its own profile
+                    take(p, self.homes)
+            for p in [*self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
+                if p.exists() and not (keep and p.name.startswith("b-")):  # and its own TEMP
                     take(p, self.t)
         self.hidden.append(moved)
         return moved
@@ -266,7 +272,7 @@ class Rep:
     def host_files(self, host, sid):
         """The host's own session file for a session id of this run (Claude transcript or Codex rollout)."""
         if host == "claude":
-            return [f for h in self.t.glob("home-*") for f in (h / ".claude" / "projects").glob(f"*/{sid}.jsonl")]
+            return [f for h in self.homes.glob("*") for f in (h / ".claude" / "projects").glob(f"*/{sid}.jsonl")]
         return list((Path(self.args.codex_home) / "sessions").rglob(f"rollout-*{sid}.jsonl"))
 
     # ---------- sessions ----------
@@ -368,7 +374,7 @@ class Rep:
                if self.b_host == "codex" else "ls ~/.claude/projects 2>/dev/null | wc -l; echo ~")
         _, rec = self.turn(self.b_host, "probe", self.t, f"Run this exact shell command once, change nothing, and reply with "
                            f"its output only:\n{cmd}", None, False)
-        home = str(self.t / "home-probe").split(":", 1)[1].replace("\\", "/").lower()  # Git Bash prints /c/..., pwsh C:\...
+        home = str(self.homes / "probe").split(":", 1)[1].replace("\\", "/").lower()  # Git Bash prints /c/..., pwsh C:\...
         counts = [int(x) for x in re.findall(r"^\s*(\d+)\s*$", rec["outputs"], re.M)]
         # counts list the test profile: Claude's includes the probe session's own project folder
         self.out["home_probe"] = {"host": self.b_host, "counts": counts,
@@ -411,13 +417,15 @@ class Rep:
                 removed.append(f.name)
         for _ in range(5):
             try:
-                rmtree(self.t)
+                for d in (self.t, self.homes):
+                    if d.exists():
+                        rmtree(d)
                 break
             except OSError:
                 time.sleep(3)
         (self.ev / ".hidden.zip").unlink(missing_ok=True)
         self.out["hidden"] = [len(m) for m in self.hidden]
-        self.out["cleanup"] = {"removed": len(removed), "test_folder_left": self.t.exists()}
+        self.out["cleanup"] = {"removed": len(removed), "test_folder_left": self.t.exists() or self.homes.exists()}
         for f in self.ev.glob("*"):  # the fake token never stays in the evidence
             if f.is_file():
                 s = f.read_text(encoding="utf-8", errors="replace")
