@@ -633,25 +633,26 @@ fn a_lookup_that_panics_still_ends_its_flight() {
 // ---- git on the runner (0016 spec 3, P0 row 4) ----
 
 /// git's alias (repository-local config in a temporary repository, never the user's) starts a PowerShell grandchild that
-/// writes its pid and sleeps past the limit: the call gives no answer and leaves no survivor.
+/// records its pid and creation time and sleeps past the limit: the call gives no answer and leaves no survivor.
 #[test]
 fn a_git_alias_that_sleeps_past_the_limit_leaves_no_survivor() {
     let t = TempDir::new("alias");
     let repo = t.path().join("r");
     new_repo(&repo);
-    git(&repo, &["config", "alias.sleepy", "!powershell.exe -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath gc.txt -Value $PID; Start-Sleep 60'"]);
+    git(&repo, &["config", "alias.sleepy", "!powershell.exe -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath gc.tmp -Value ([string]$PID + [char]32 + [Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()); Move-Item -LiteralPath gc.tmp -Destination gc.txt; Start-Sleep 60'"]);
     let g = Git { path: "git".into(), timeout: Duration::from_secs(8) };
     let start = Instant::now();
     assert_eq!(g.run(&repo, &["sleepy"]), None);
     assert!(start.elapsed() < Duration::from_secs(12), "{:?}", start.elapsed());
-    let pid: i64 = std::fs::read_to_string(repo.join("gc.txt")).expect("the grandchild started").trim().parse().unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while membaton::proc::creation_time(pid).is_some() {
-        if Instant::now() >= until {
-            membaton::proc::terminate(pid);
-            panic!("the alias's grandchild {pid} survived");
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let id = std::fs::read_to_string(repo.join("gc.txt")).expect("the grandchild started");
+    let mut w = id.split_whitespace().map(|n| n.parse::<i64>().unwrap());
+    let (pid, ctime) = (w.next().unwrap(), w.next().unwrap());
+    // only that identity, held open from the check to its end, so a reused pid is never ended
+    let Some(p) = membaton::proc::Process::open_to_end(pid as u32).filter(|p| p.ctime() == Some(ctime)) else { return };
+    if !p.wait(Duration::from_secs(5)) {
+        p.end();
+        p.wait(Duration::from_secs(10));
+        panic!("the alias's grandchild {pid} survived");
     }
 }
 

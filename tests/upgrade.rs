@@ -52,6 +52,8 @@ impl Lab {
 
     fn with_old(version: &str, old_mode: &str) -> Lab {
         let lab = Lab { h: TestHome::new(true), src: TempDir::new("upgrade-src") };
+        // no test here exercises the 10-s --version limit; a fresh exe's first start on a loaded machine can take longer
+        std::fs::write(lab.h.path().join("test-version-timeout-ms"), "60000").unwrap();
         std::fs::create_dir_all(lab.dir()).unwrap();
         std::fs::write(lab.live(), fake(version, old_mode, 0)).unwrap();
         lab
@@ -143,8 +145,16 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         for line in self.starts() {
-            let pid = line.split(' ').next().unwrap_or("0");
-            let _ = std::process::Command::new("taskkill").args(["/F", "/PID", pid]).output();
+            // `<pid> <version> <mode> <creation time>`: only a process of that identity is ended, through the handle that
+            // checked it, so a reused pid is never hit
+            let mut w = line.split(' ');
+            let (Some(Ok(pid)), Some(Ok(ctime))) = (w.next().map(str::parse::<u32>), w.nth(2).map(str::parse::<i64>)) else { continue };
+            if let Some(p) = proc::Process::open_to_end(pid).filter(|p| p.ctime() == Some(ctime)) {
+                if !p.wait(Duration::ZERO) {
+                    p.end();
+                }
+                p.wait(Duration::from_secs(10));
+            }
         }
         let until = Instant::now() + Duration::from_secs(5);
         while self.h.lock() != LockState::Free && Instant::now() < until {
@@ -211,10 +221,48 @@ fn a_new_daemon_that_never_answers_is_ended_by_its_image_and_rolled_back() {
 fn a_migration_longer_than_the_start_wait_is_waited_for() {
     let lab = Lab::new("ok");
     lab.start_old();
-    let l = Limits { start: Duration::from_millis(500), ..limits() };
-    let r = lab.upgrade_with(&fake("9.2.0", "ok", 1500), &l);
+    // the migration is the test's: the new daemon holds daemon.lock empty until fake-publish, written a full start wait
+    // after the lock was seen empty, so it surely outlasts the start wait; the migration cap is far past it
+    let l = Limits { start: Duration::from_secs(5), migrate: Duration::from_secs(60), ..limits() };
+    let (path, start) = (lab.h.path().to_path_buf(), l.start);
+    let t = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(120);
+        while !std::fs::read_to_string(path.join("fake-starts")).unwrap_or_default().contains(" 9.2.0 ") || daemon::read_lock(&path).ok() != Some(LockState::Starting) {
+            assert!(Instant::now() < until, "the new daemon did not take daemon.lock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(start);
+        std::fs::write(path.join("fake-publish"), "").unwrap();
+    });
+    let r = lab.upgrade_with(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "publish_on_file": true})), &l);
+    assert!(t.join().is_ok(), "{r:?}\n{}", lab.stages());
     assert!(Lab::done("updated")(&r), "{r:?}");
     assert_eq!(lab.answering().as_deref(), Some("9.2.0"));
+}
+
+/// The product's 10-s --version limit (no test-version-timeout-ms): a download that never answers is ended with the
+/// child it started and removed, and the install is kept.
+#[test]
+fn a_download_that_does_not_answer_version_within_10_s_is_ended_and_removed() {
+    let lab = Lab::new("ok");
+    std::fs::remove_file(lab.h.path().join("test-version-timeout-ms")).unwrap();
+    let before = std::fs::read(lab.live()).unwrap();
+    let t0 = Instant::now();
+    let l = Limits { retry: Duration::from_secs(10), ..limits() };
+    let r = lab.upgrade_with(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "version_hang": true})), &l);
+    let took = t0.elapsed();
+    assert!(Lab::done("failed")(&r) && cause(&r).ends_with(".download did not answer --version within 10 s"), "{r:?}");
+    assert!(took >= Duration::from_secs(10), "{took:?}");
+    assert_eq!(std::fs::read(lab.live()).unwrap(), before, "the install is kept");
+    let names: Vec<String> = std::fs::read_dir(lab.dir()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|n| n.ends_with(".download")), "the download is removed: {names:?}");
+    let pids: Vec<(i64, i64)> = std::fs::read_to_string(lab.dir().join("version-pids")).unwrap().lines().map(|l| l.split_once(' ').map(|(p, c)| (p.parse().unwrap(), c.parse().unwrap())).unwrap()).collect();
+    assert_eq!(pids.len(), 2, "the --version run and its child: {pids:?}");
+    let until = Instant::now() + Duration::from_secs(5);
+    while pids.iter().any(|&(p, c)| proc::is_alive(p, c)) {
+        assert!(Instant::now() < until, "the --version run's tree was not ended: {pids:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -285,7 +333,9 @@ fn a_schema_change_before_the_failure_keeps_the_new_exe_and_records_the_backup()
 fn a_port_taken_during_the_handoff_swaps_back_and_starts_nothing() {
     let lab = Lab::new("ok");
     let _taken = membaton::port::bind_exclusive(lab.h.port).unwrap();
-    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
+    // the new daemon holds daemon.lock empty while it retries the bind; no wait cap is what this test is about
+    let l = Limits { migrate: Duration::from_secs(60), start: Duration::from_secs(30), ..limits() };
+    let r = lab.upgrade_with(&fake("9.2.0", "ok", 0), &l);
     assert!(Lab::done("failed")(&r), "{r:?}");
     assert!(cause(&r).starts_with(&format!("port {} is in use (connections still closing, or another program)", lab.h.port)), "{r:?}");
     assert_eq!(lab.live_version(), "membaton 0.1.0");
@@ -888,6 +938,68 @@ fn a_rollback_whose_new_daemon_freed_its_lock_but_still_runs_does_not_undo_the_u
 }
 
 
+// ---- 0016 P8: a free lock never replaces the wait for a process the handoff observed or started ----
+
+/// The running fake daemon of `version` from `fake-starts`, by its recorded identity.
+fn fake_process(lab: &Lab, version: &str) -> proc::Process {
+    let line = lab.starts().into_iter().find(|l| l.contains(&format!(" {version} "))).expect("its start");
+    let w: Vec<&str> = line.split(' ').collect();
+    proc::Process::open(w[0].parse().unwrap()).filter(|p| p.ctime() == w[3].parse().ok()).expect("it still runs")
+}
+
+#[test]
+fn a_silent_old_daemon_that_frees_its_lock_after_the_health_wait_is_waited_for_and_not_replaced() {
+    let lab = Lab::new("ok");
+    std::fs::write(lab.live(), fake_cfg(json!({"version": "0.1.0", "mode": "silent", "free_on_file": true}))).unwrap();
+    lab.start_old();
+    let old = fake_process(&lab, "0.1.0");
+    // identified before the swap; once the health wait has passed without a proof, it frees its lock and keeps running
+    std::fs::write(lab.h.path().join("test-free-after-health"), "").unwrap();
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
+    let stages = lab.stages();
+    assert!(Lab::done("failed")(&r), "{r:?}
+{stages}");
+    assert_eq!(cause(&r), "the running daemon did not stop", "{stages}");
+    assert!(stages.contains("handoff old daemon ended: false"), "its handle was waited for:
+{stages}");
+    assert_eq!(lab.live_version(), "membaton 0.1.0", "swapped back");
+    assert!(!old.wait(Duration::ZERO), "a daemon whose lock is free is not ended");
+    assert!(lab.starts().iter().all(|l| !l.contains(" 9.2.0 ")), "no new daemon was started: {:?}", lab.starts());
+}
+
+#[test]
+fn a_started_daemon_that_frees_its_lock_before_the_rollback_reads_it_is_waited_for_and_the_update_stays() {
+    let lab = Lab::new("ok");
+    // the new daemon answers as another version, so the handoff rolls back; it frees its lock before rollback's first read
+    std::fs::write(lab.h.path().join("test-free-before-rollback"), "").unwrap();
+    let r = lab.upgrade(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "health_version": "9.1.9", "free_on_file": true})));
+    let stages = lab.stages();
+    assert!(Lab::done("failed")(&r), "{r:?}
+{stages}");
+    assert!(cause(&r).contains("the new daemon did not stop, so the update was not undone"), "{r:?}
+{stages}");
+    assert!(stages.contains("rollback handle wait: false"), "{stages}");
+    assert_eq!(lab.live_version(), "membaton 9.2.0");
+    assert!(!fake_process(&lab, "9.2.0").wait(Duration::ZERO), "the started daemon still runs");
+    assert!(lab.starts().iter().all(|l| !l.contains(" 0.1.0 ")), "the old daemon was not started beside it: {:?}", lab.starts());
+}
+
+#[test]
+fn a_started_daemon_not_yet_ended_after_the_kill_request_is_waited_for_and_the_update_stays() {
+    let lab = Lab::new("ok");
+    // the new daemon never takes its lock (no fake-go); the kill is not sent, so its handle is not signalled
+    std::fs::write(lab.h.path().join("test-kill-unsent"), "").unwrap();
+    let r = lab.upgrade(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "lock_on_file": true})));
+    let stages = lab.stages();
+    assert!(Lab::done("failed")(&r), "{r:?}
+{stages}");
+    assert!(cause(&r).contains("the new daemon did not take daemon.lock; the new daemon did not stop, so the update was not undone"), "{r:?}
+{stages}");
+    assert_eq!(lab.live_version(), "membaton 9.2.0");
+    assert!(!fake_process(&lab, "9.2.0").wait(Duration::ZERO), "the started daemon still runs");
+    assert!(lab.starts().iter().all(|l| !l.contains(" 0.1.0 ")), "the old daemon was not started: {:?}", lab.starts());
+}
+
 // ---- 0016 spec 6: the daemon records its own start; row 1's notice ----
 
 #[test]
@@ -990,7 +1102,8 @@ fn a_lock_of_another_pid_is_not_the_new_daemon() {
     std::fs::write(&intruder, fake("0.1.0", "ok", 0)).unwrap();
     let (home, path) = (lab.home(), lab.h.path().to_path_buf());
     let t = std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(20);
+        // past the upgrader's own waits before the start (the download's --version, the old daemon's stop)
+        let until = Instant::now() + Duration::from_secs(120);
         while !std::fs::read_to_string(path.join("fake-starts")).unwrap_or_default().contains(" 9.2.0 ") {
             assert!(Instant::now() < until, "the new daemon was not started");
             std::thread::sleep(Duration::from_millis(20));
@@ -1006,8 +1119,8 @@ fn a_lock_of_another_pid_is_not_the_new_daemon() {
     });
     let l = Limits { stop: Duration::from_secs(8), start: Duration::from_secs(8), health: Duration::from_secs(8), ..limits() };
     let r = lab.upgrade_with(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "lock_on_file": true})), &l);
-    t.join().unwrap();
     let stages = lab.stages();
+    assert!(t.join().is_ok(), "the intruder's thread failed; the upgrade: {r:?}\n{stages}");
     assert!(Lab::done("rolled_back")(&r), "{r:?}\n{stages}");
     assert!(cause(&r).contains("the new daemon ended with exit code 1"), "the intruder's lock was not taken for the new daemon: {r:?}\n{stages}");
     assert_eq!(lab.answering().as_deref(), Some("0.1.0"), "{stages}");
@@ -1039,9 +1152,9 @@ impl Drop for Upgrader {
         }
         for (pid, ctime) in self.helpers() {
             // the open handle keeps the pid from reuse between the identity check and the end
-            let Some(p) = proc::Process::open(pid).filter(|p| p.ctime() == Some(ctime)) else { continue };
+            let Some(p) = proc::Process::open_to_end(pid).filter(|p| p.ctime() == Some(ctime)) else { continue };
             if !p.wait(Duration::ZERO) {
-                proc::terminate(i64::from(pid));
+                p.end();
             }
             if !p.wait(Duration::from_secs(10)) {
                 left.push(format!("the helper {pid}"));
@@ -1134,7 +1247,8 @@ fn a_migration_past_the_pre_swap_limit(mode: &str) {
     std::fs::write(lab.h.path().join("test-hold-handoff"), "").unwrap();
     let (path, old_pid, mode2) = (lab.h.path().to_path_buf(), old.pid(), mode.to_string());
     let t = std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(30);
+        // past the upgrader's own waits before the gate (the download's --version, the pre-swap wait, the swap)
+        let until = Instant::now() + Duration::from_secs(120);
         // the gate is reached only after the swap, so the pre-swap wait (lock still empty) ended at its limit
         while !std::fs::read_to_string(path.join("test-stages")).unwrap_or_default().contains("handoff held") {
             assert!(Instant::now() < until, "the handoff did not reach its gate");
@@ -1154,8 +1268,8 @@ fn a_migration_past_the_pre_swap_limit(mode: &str) {
     });
     let l = Limits { migrate: Duration::from_secs(1), ..limits() };
     let r = lab.upgrade_with(&fake("9.2.0", "ok", 0), &l);
-    t.join().unwrap();
     let stages = lab.stages();
+    assert!(t.join().is_ok(), "the gate thread failed; the upgrade: {r:?}\n{stages}");
     assert!(Lab::done("failed_after_migration")(&r), "{r:?}\n{stages}");
     assert_eq!(cause(&r), "the migration still runs");
     assert_eq!(lab.live_version(), "membaton 9.2.0", "the new exe stays");

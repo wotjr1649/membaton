@@ -186,25 +186,31 @@ impl Drop for Guard {
         while state() == LockState::Starting && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let LockState::Running { pid, .. } = state() else { return };
-        let ctime = proc::creation_time(i64::from(pid));
+        // the lock holder, identified (no newer than the first read, the lock still naming it) and held open to its end, so
+        // the end below cannot hit a reused pid
+        let before = proc::now_ticks();
+        let read = || daemon::read_lock(&self.home);
+        let held = match membaton::upgrade::identify(before, &read, &proc::Process::open_to_end, &proc::Process::ctime) {
+            membaton::upgrade::Daemon::Held(p) => Some(p),
+            _ => None,
+        };
         let stopped = membaton(&self.home).args(["daemon", "stop"]).output().is_ok_and(|o| o.status.success());
-        if !stopped {
-            let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).output();
+        if let Some(p) = held.as_ref().filter(|p| !stopped && !p.wait(Duration::ZERO)) {
+            p.end();
         }
         // the lock is released before the process ends: wait for the process, so its files can be removed
         let until = Instant::now() + Duration::from_secs(5);
-        while (state() != LockState::Free || ctime.is_some_and(|c| proc::is_alive(i64::from(pid), c))) && Instant::now() < until {
+        while (state() != LockState::Free || held.as_ref().is_some_and(|p| !p.wait(Duration::ZERO))) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
-/// The pids of running processes whose parent is one of `parents` and whose image is `image` (one Toolhelp snapshot).
-pub fn children_running(parents: &[u32], image: &Path) -> Vec<u32> {
+/// Every running process as (pid, parent pid), from one Toolhelp snapshot.
+fn snapshot() -> Vec<(u32, u32)> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
-    let mut found = Vec::new();
+    let mut all = Vec::new();
     // SAFETY: the entry is zeroed with its size set; the snapshot handle is closed.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -213,15 +219,63 @@ pub fn children_running(parents: &[u32], image: &Path) -> Vec<u32> {
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut ok = Process32FirstW(snap, &mut e) != 0;
         while ok {
-            if parents.contains(&e.th32ParentProcessID) {
-                found.push(e.th32ProcessID);
-            }
+            all.push((e.th32ProcessID, e.th32ParentProcessID));
             ok = Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
     }
+    all
+}
+
+/// The pids of running processes whose parent is one of `parents` and whose image is `image` (one Toolhelp snapshot).
+pub fn children_running(parents: &[u32], image: &Path) -> Vec<u32> {
+    let mut found: Vec<u32> = snapshot().into_iter().filter(|(_, parent)| parents.contains(parent)).map(|(pid, _)| pid).collect();
     found.retain(|&p| proc::image_path(i64::from(p)).is_some_and(|i| membaton::upgrade::same_file(Path::new(&i), image)));
     found
+}
+
+/// The descendants of `root` (pid and creation time; its handle held by the caller so the pid is not reused), each held
+/// open so it can be ended through that handle, and the pids that could not be confirmed (to report, never to end).
+pub fn descendants(root: u32, root_ctime: i64) -> (Vec<(u32, proc::Process)>, Vec<u32>) {
+    confirmed_descendants(root, root_ctime, snapshot, |pid| {
+        let h = proc::Process::open_to_end(pid)?;
+        let c = h.ctime()?;
+        Some((h, c))
+    })
+}
+
+/// `descendants` over any process listing and opener. Each candidate of a first snapshot is pinned (opened, its creation
+/// time read) before a second snapshot, so that snapshot's entry for a pinned pid is the pinned process's own; a candidate
+/// is confirmed only when that entry names a held parent (the root or a confirmed one, parents first) created no later
+/// than it. A pid reused between the first snapshot and its pin is then caught by its other parent or age.
+pub fn confirmed_descendants<H>(root: u32, root_ctime: i64, snapshot: impl Fn() -> Vec<(u32, u32)>, pin: impl Fn(u32) -> Option<(H, i64)>) -> (Vec<(u32, H)>, Vec<u32>) {
+    let first = snapshot();
+    let (mut pinned, mut unpinned, mut next) = (Vec::new(), Vec::new(), vec![root]);
+    while let Some(parent) = next.pop() {
+        // one parent per pid in a snapshot: each is reached once
+        for &(pid, _) in first.iter().filter(|(pid, p)| *p == parent && *pid != root) {
+            next.push(pid);
+            match pin(pid) {
+                Some((h, c)) => pinned.push((pid, h, c)),
+                None => unpinned.push(pid),
+            }
+        }
+    }
+    let parents: std::collections::HashMap<u32, u32> = snapshot().into_iter().collect();
+    pinned.sort_by_key(|(_, _, c)| *c);
+    // not pinned and still running: whose it is cannot be proven
+    let (mut owned, mut out, mut unconfirmed) = (vec![(root, root_ctime)], Vec::new(), unpinned.into_iter().filter(|p| parents.contains_key(p)).collect::<Vec<_>>());
+    for (pid, h, c) in pinned {
+        // ended since its pin: nothing to end
+        let Some(pp) = parents.get(&pid) else { continue };
+        if owned.iter().any(|&(p, pc)| p == *pp && pc <= c) {
+            owned.push((pid, c));
+            out.push((pid, h));
+        } else {
+            unconfirmed.push(pid);
+        }
+    }
+    (out, unconfirmed)
 }
 
 // ---- the elevated tests (0010 section 10) ----

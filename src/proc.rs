@@ -82,6 +82,18 @@ impl Process {
         creation(&self.0)
     }
 
+    /// `open` with `PROCESS_TERMINATE` too, so `end` can end it through this handle.
+    pub fn open_to_end(pid: u32) -> Option<Process> {
+        use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+        open(i64::from(pid), PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE).map(Process)
+    }
+
+    /// Ends the process through this handle; false when it was opened without `PROCESS_TERMINATE` or the end failed.
+    pub fn end(&self) -> bool {
+        // SAFETY: a valid process handle.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0.0, 1) != 0 }
+    }
+
     /// True once the process has ended, waiting at most `d`.
     pub fn wait(&self, d: std::time::Duration) -> bool {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;

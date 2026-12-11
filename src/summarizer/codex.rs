@@ -405,7 +405,7 @@ impl Session {
         // the daemon's shutdown does not wait for the app-server (0016 spec 4)
         let until = if crate::proc::stopping() { Instant::now() } else { self.until.min(Instant::now() + Duration::from_secs(1)) };
         while Instant::now() < until && self.sp.child.try_wait().ok().flatten().is_none() {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(crate::ensure::pause(Duration::from_millis(20), until));
         }
     }
 

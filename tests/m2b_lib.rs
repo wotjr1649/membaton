@@ -162,47 +162,110 @@ fn the_nonce_comes_from_the_os_generator() {
     assert!(block.starts_with("<membaton-data nonce="));
 }
 
+/// A git stand-in: each call logs its arguments to `git.log`, then waits at a gate until the test has made sure the
+/// database connection is free and opened the gate (`go`). git's own timeout is far past that wait for the connection,
+/// so a connection held over git cannot be freed by git's timeout either.
+struct Gate {
+    log: PathBuf,
+    go: PathBuf,
+}
+
+impl Gate {
+    fn new(dir: &Path) -> (Gate, Git) {
+        let (log, go, path) = (dir.join("git.log"), dir.join("go"), dir.join("gatedgit.cmd"));
+        let script = format!(
+            "@echo %* >> \"{log}\"\r\n:gate\r\n@if exist \"{go}\" goto run\r\n@ping -n 2 127.0.0.1 >nul\r\n@goto gate\r\n:run\r\n@del \"{go}\"\r\n@\"{git}\" %*\r\n",
+            log = log.display(),
+            go = go.display(),
+            git = real_git().display()
+        );
+        std::fs::write(&path, script).unwrap();
+        (Gate { log, go }, Git { path, timeout: std::time::Duration::from_secs(300) })
+    }
+
+    /// The git calls so far, without `-C <path>` and quotes.
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(|l| l.split(" -C ").nth(1).unwrap_or(l).split_once(' ').map_or("", |x| x.1).trim().replace('"', "")).collect()
+    }
+
+    /// Runs `hook` on its own thread. While each git call it makes waits at the gate, the connection must be free;
+    /// then `at_gate` runs with the call and the gate opens.
+    fn run(&self, core: &std::sync::Arc<membaton::core::Core>, r: membaton::hook::HookRequest, mut at_gate: impl FnMut(&str)) -> membaton::hook::HookResponse {
+        use std::time::Duration;
+        let c = core.clone();
+        let t = std::thread::spawn(move || c.hook(membaton::scope::Host::Codex, &r));
+        let mut released = self.calls().len();
+        while !t.is_finished() {
+            if let Some(call) = self.calls().get(released).cloned() {
+                let (c, (tx, rx)) = (core.clone(), std::sync::mpsc::channel());
+                std::thread::spawn(move || {
+                    drop(c.conn());
+                    tx.send(())
+                });
+                assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok(), "the connection is held while git {call} runs");
+                at_gate(&call);
+                released += 1;
+                std::fs::write(&self.go, "").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        t.join().unwrap()
+    }
+}
+
+fn gated_core(dir: &TempDir) -> (Gate, std::sync::Arc<membaton::core::Core>) {
+    let db_dir = dir.path().join("db");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let (gate, git) = Gate::new(dir.path());
+    (gate, std::sync::Arc::new(membaton::core::Core::open(&db_dir, "t".repeat(64), Default::default(), git, dir.path().join("home")).unwrap()))
+}
+
+fn hook_req(event: &str, cwd: &Path) -> membaton::hook::HookRequest {
+    membaton::hook::HookRequest { host: "codex".into(), event: event.into(), session_id: "s1".into(), cwd: cwd.to_string_lossy().into_owned(), ..Default::default() }
+}
+
 #[test]
 fn hooks_run_git_without_the_connection_and_no_more_than_needed() {
     // U25, U28: a new session's session-start runs two git commands (scope and branch), a Stop none, a
     // known session's session-start reads only the branch (and HEAD when detached); none with the connection held
-    use membaton::core::Core;
-    use membaton::hook::HookRequest;
-    use membaton::scope::Host;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
     let dir = TempDir::new("hookgit");
     let repo = dir.path().join("r");
     new_repo(&repo);
-    let (log, slow, db_dir) = (dir.path().join("git.log"), dir.path().join("slowgit.cmd"), dir.path().join("db"));
-    std::fs::create_dir_all(&db_dir).unwrap();
-    // each git call takes about two seconds longer
-    std::fs::write(&slow, format!("@echo %* >> \"{}\"\r\n@ping -n 3 127.0.0.1 >nul\r\n@\"{}\" %*\r\n", log.display(), real_git().display())).unwrap();
-    let git = Git { path: slow, timeout: Duration::from_secs(10) };
-    let core = Arc::new(Core::open(&db_dir, "t".repeat(64), Default::default(), git, dir.path().join("home")).unwrap());
-    let req = |event: &str| HookRequest { host: "codex".into(), event: event.into(), session_id: "s1".into(), cwd: repo.to_string_lossy().into_owned(), ..Default::default() };
-    let calls = || std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| l.split(" -C ").nth(1).unwrap_or(l).split_once(' ').map_or("", |x| x.1).trim().replace('"', "")).collect::<Vec<_>>();
-    let run = |event: &'static str| {
-        let (c, r) = (core.clone(), req(event));
-        let t = std::thread::spawn(move || c.hook(Host::Codex, &r));
-        let mut worst = Duration::ZERO;
-        while !t.is_finished() {
-            let t0 = Instant::now();
-            drop(core.conn());
-            worst = worst.max(t0.elapsed());
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(worst < Duration::from_millis(1000), "{event}: the connection was held {worst:?}");
-        t.join().unwrap()
-    };
-    run("session-start");
-    assert_eq!(calls(), ["rev-parse --path-format=absolute --show-toplevel --git-common-dir", "symbolic-ref --short -q HEAD"]);
+    let (gate, core) = gated_core(&dir);
+    gate.run(&core, hook_req("session-start", &repo), |_| {});
+    assert_eq!(gate.calls(), ["rev-parse --path-format=absolute --show-toplevel --git-common-dir", "symbolic-ref --short -q HEAD"]);
     std::fs::write(repo.join("new.txt"), "work").unwrap();
-    let stop = run("stop");
+    let stop = gate.run(&core, hook_req("stop", &repo), |_| {});
     assert_eq!(stop.output, "", "{stop:?}");
-    assert_eq!(calls().len(), 2, "Stop runs no git");
+    assert_eq!(gate.calls().len(), 2, "Stop runs no git");
     // a known session's session-start (resume, clear, compact) on a detached HEAD
     common::git(&repo, &["checkout", "-q", "--detach"]);
-    run("session-start");
-    assert_eq!(calls()[2..], ["symbolic-ref --short -q HEAD", "rev-parse HEAD"]);
+    gate.run(&core, hook_req("session-start", &repo), |_| {});
+    assert_eq!(gate.calls()[2..], ["symbolic-ref --short -q HEAD", "rev-parse HEAD"]);
+}
+
+#[test]
+fn a_session_gone_after_the_hooks_check_is_looked_up_again_without_the_connection() {
+    // U25: the hook found the session known, so it looked up only its new cwd; the session is deleted (as by prune)
+    // while that git call runs, so registration needs a new session's fresh lookup and branch, also without the connection
+    let dir = TempDir::new("hookgone");
+    let repo = dir.path().join("r");
+    new_repo(&repo);
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let (gate, core) = gated_core(&dir);
+    gate.run(&core, hook_req("session-start", &repo), |_| {});
+    let session = || core.conn().query_row("SELECT count(*) FROM session WHERE session_id='s1'", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(session(), 1);
+    let mut deleted = false;
+    let out = gate.run(&core, hook_req("session-start", &sub), |_| {
+        if !deleted {
+            core.conn().execute("DELETE FROM session WHERE session_id='s1'", []).unwrap();
+            deleted = true;
+        }
+    });
+    assert!(out.log.is_none(), "{out:?}");
+    let scope = "rev-parse --path-format=absolute --show-toplevel --git-common-dir";
+    assert_eq!(gate.calls()[2..], [scope, scope, "symbolic-ref --short -q HEAD"], "the cwd's lookup, then the new session's");
+    assert_eq!(session(), 1, "registered again");
 }

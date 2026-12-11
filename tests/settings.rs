@@ -290,7 +290,11 @@ fn settings_child() {
     }
     let (key, unit) = (std::env::var("SET_KEY").unwrap(), std::env::var("SET_UNIT").unwrap());
     for n in 1..=50 {
-        set(&home, &key, &format!("{n}{unit}")).unwrap();
+        // the other writer may take the lock back before each of this one's 50-ms retries for the whole 5 s
+        // (the busy answer, file unchanged); only that answer is tried again
+        while let Err(e) = set(&home, &key, &format!("{n}{unit}")) {
+            assert_eq!(e, BUSY, "set {key} {n}");
+        }
     }
 }
 
@@ -299,7 +303,7 @@ fn child(home: &Path, vars: &[(&str, &str)]) -> Child {
         .args(["--exact", "settings_child", "--ignored", "--test-threads=1"])
         .env("SET_HOME", home)
         .envs(vars.iter().copied())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap()
@@ -314,8 +318,9 @@ fn two_processes_setting_keys_at_once_keep_every_last_value() {
     let d = TempDir::new("set");
     set(d.path(), "metrics.enabled", "false").unwrap();
     let kids = [child(d.path(), &[("SET_KEY", "retention.checkpoint"), ("SET_UNIT", "h")]), child(d.path(), &[("SET_KEY", "retention.decision"), ("SET_UNIT", "d")])];
-    for mut k in kids {
-        assert!(k.wait().unwrap().success(), "a writer failed");
+    for k in kids {
+        let out = k.wait_with_output().unwrap();
+        assert!(out.status.success(), "a writer failed: {}", String::from_utf8_lossy(&out.stdout));
     }
     assert_eq!(json_of(d.path()), serde_json::json!({"metrics": {"enabled": false}, "retention": {"checkpoint": "50h", "decision": "50d"}}));
     let mut names: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();

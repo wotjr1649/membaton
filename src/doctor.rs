@@ -96,7 +96,7 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
             None => r.warn("exe", format!("{} is not installed; run `membaton setup`", live.display())),
         }
     } else {
-        match upgrade::exe_version(&live) {
+        match upgrade::exe_version(&live, upgrade::version_limit(&c.home)) {
             Ok(v) if v == format!("membaton {}", daemon::VERSION) => r.ok("exe", format!("{v} at {}", live.display())),
             Ok(v) => r.warn("exe", format!("{} reports {v:?}; this command is membaton {}", live.display(), daemon::VERSION)),
             Err(e) => r.error("exe", format!("{} does not run: {e}", live.display())),

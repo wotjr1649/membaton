@@ -502,14 +502,14 @@ fn read_existing(home: &Path, until: Instant) -> Result<Option<String>, String> 
         match auth::read_token(home) {
             Ok(t) => return Ok(Some(t)),
             Err(e) if Instant::now() >= until => return Err(e),
-            Err(_) => std::thread::sleep(retry_pause(until)),
+            Err(_) => std::thread::sleep(pause(Duration::from_millis(20), until)),
         }
     }
 }
 
-/// The pause before reading a token file being written again: 20 ms, never past `until`.
-fn retry_pause(until: Instant) -> Duration {
-    Duration::from_millis(20).min(until.saturating_duration_since(Instant::now()))
+/// A polling pause of `step`, never past `until`: zero once it has passed, so no wait starts past a deadline.
+pub fn pause(step: Duration, until: Instant) -> Duration {
+    step.min(until.saturating_duration_since(Instant::now()))
 }
 
 /// The master token, created when absent and `daemon.lock` is free (spec section 2): the file is made
@@ -605,11 +605,16 @@ pub fn ensure_cli(home: &Home, exe: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The token retry never sleeps past its deadline (0016 spec 6: nothing waits past it).
+    /// A polling pause (the token retry, the handoff's waits, the Codex grace) never sleeps past its deadline, and none
+    /// starts once it has passed (0016 spec 6: nothing waits past it).
     #[test]
-    fn the_token_retry_pause_ends_by_the_deadline() {
-        assert_eq!(retry_pause(Instant::now() + Duration::from_secs(1)), Duration::from_millis(20));
-        assert!(retry_pause(Instant::now() + Duration::from_millis(5)) <= Duration::from_millis(5));
-        assert_eq!(retry_pause(Instant::now()), Duration::ZERO);
+    fn a_polling_pause_ends_by_its_deadline() {
+        for step in [Duration::from_millis(20), Duration::from_millis(50), Duration::from_millis(100)] {
+            assert_eq!(pause(step, Instant::now() + Duration::from_secs(1)), step);
+            assert!(pause(step, Instant::now() + Duration::from_millis(1)) <= Duration::from_millis(1));
+            assert_eq!(pause(step, Instant::now()), Duration::ZERO);
+            let past = Instant::now().checked_sub(Duration::from_millis(10)).unwrap();
+            assert_eq!(pause(step, past), Duration::ZERO);
+        }
     }
 }

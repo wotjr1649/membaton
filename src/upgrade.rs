@@ -68,7 +68,7 @@ pub fn hold_lock(home: &Home, retry: Duration) -> io::Result<Option<File>> {
         if Instant::now() >= until {
             return Ok(None);
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(ensure::pause(POLL, until));
     }
 }
 
@@ -112,7 +112,7 @@ pub fn record_start(home: &Home, now: i64) -> Result<(), String> {
     let _lock = loop {
         match daemon::hold(&state.join("starts.lock")) {
             Ok(Some(f)) => break Some(f),
-            Ok(None) if Instant::now() < until => std::thread::sleep(POLL),
+            Ok(None) if Instant::now() < until => std::thread::sleep(ensure::pause(POLL, until)),
             _ => break None,
         }
     };
@@ -332,8 +332,9 @@ fn upgrade(home: &Home, rel: &Release, ms: i64, source: Option<&Path>, l: &Limit
         return failed(format!("cannot create {}: {e}", dir.display()));
     }
     let dl = dir.join(format!("membaton.{ms}.download"));
-    if let Err(c) = download(rel, &dl, source).and_then(|()| verify(rel, &dl)) {
-        let _ = std::fs::remove_file(&dl);
+    if let Err(c) = download(rel, &dl, source).and_then(|()| verify(rel, &dl, version_limit(home))) {
+        // a --version run ended at its limit may still map the file for a moment: deleting it is refused until then
+        let _ = retry_io(l.retry, || std::fs::remove_file(&dl));
         return failed(c);
     }
     let before = before_swap(home, &dir.join(EXE), l);
@@ -408,26 +409,33 @@ fn download(rel: &Release, dest: &Path, source: Option<&Path>) -> Result<(), Str
 }
 
 /// The SHA-256 of `release.json` and `--version` naming the target.
-pub fn verify(rel: &Release, path: &Path) -> Result<(), String> {
+pub fn verify(rel: &Release, path: &Path, version_limit: Duration) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read the download: {e}"))?;
     let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if hash != rel.sha256 {
         return Err("the download does not match the SHA-256 in release.json".into());
     }
     drop(bytes);
-    let text = exe_version(path)?;
+    let text = exe_version(path, version_limit)?;
     if text != format!("membaton {}", rel.version) {
         return Err(format!("the download reports {text:?}, not membaton {}", rel.version));
     }
     Ok(())
 }
 
-/// The trimmed `--version` output of an executable, within 10 seconds.
-pub fn exe_version(path: &Path) -> Result<String, String> {
-    let o = proc::Opts { stdout: proc::Pipe::Read(4096), ..proc::Opts::new(proc::Kind::Owned, Duration::from_secs(10)) };
+/// `--version`'s limit: 10 s. Debug builds, test home: `test-version-timeout-ms` sets it for tests that do not exercise
+/// it, so a loaded machine does not read as an exe that does not run (tests/upgrade.rs); the product limit stays.
+pub fn version_limit(home: &Home) -> Duration {
+    let ms = cfg!(debug_assertions).then_some(home).filter(|h| h.test).and_then(|h| std::fs::read_to_string(h.dir.join("test-version-timeout-ms")).ok());
+    ms.and_then(|s| s.trim().parse().ok()).map_or(Duration::from_secs(10), Duration::from_millis)
+}
+
+/// The trimmed `--version` output of an executable, within `limit` (`version_limit`).
+pub fn exe_version(path: &Path, limit: Duration) -> Result<String, String> {
+    let o = proc::Opts { stdout: proc::Pipe::Read(4096), ..proc::Opts::new(proc::Kind::Owned, limit) };
     let out = proc::run(Command::new(path).arg("--version"), o).map_err(|e| format!("cannot run {}: {e}", path.display()))?;
     if out.status.is_none() {
-        return Err(format!("{} did not answer --version within 10 s", path.display()));
+        return Err(format!("{} did not answer --version within {} s", path.display(), limit.as_secs()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -439,7 +447,13 @@ fn retry_io<T>(limit: Duration, mut f: impl FnMut() -> io::Result<T>) -> io::Res
     loop {
         match f() {
             // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < until => std::thread::sleep(Duration::from_millis(500)),
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                // no wait past the deadline, and no retry started at or after it: the last error
+                std::thread::sleep(ensure::pause(Duration::from_millis(500), until));
+                if Instant::now() >= until {
+                    return Err(e);
+                }
+            }
             r => return r,
         }
     }
@@ -593,7 +607,7 @@ fn wait_while_starting(home: &Home, until: Instant) -> bool {
         if Instant::now() >= until {
             return false;
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(ensure::pause(POLL, until));
     }
     true
 }
@@ -608,7 +622,7 @@ pub fn wait_free(home: &Home, cap: Duration) -> bool {
         if Instant::now() >= until {
             return false;
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(ensure::pause(POLL, until));
     }
 }
 
@@ -643,16 +657,26 @@ pub fn identify<P>(before: i64, read: &dyn Fn() -> io::Result<LockState>, open: 
 /// still running (0016 plan, Tests).
 pub fn daemon_process(home: &Home) -> Daemon {
     let before = proc::now_ticks();
-    let test = |name: &str| cfg!(debug_assertions) && home.test && home.dir.join(name).exists();
-    if test("test-free-first") {
+    test_free(home, "test-free-first");
+    let refused = test_file(home, "test-refuse-open");
+    identify(before, &|| daemon::read_lock(&home.dir), &|pid| if refused { None } else { proc::Process::open(pid) }, &proc::Process::ctime)
+}
+
+/// Debug builds, test home: the test file `name` exists.
+fn test_file(home: &Home, name: &str) -> bool {
+    cfg!(debug_assertions) && home.test && home.dir.join(name).exists()
+}
+
+/// Debug builds, test home: with the test file `name`, a fake daemon frees `daemon.lock` (`fake-free`), its process still
+/// running, and this waits until the lock is free, at most 5 s (0016 plan, Tests).
+fn test_free(home: &Home, name: &str) {
+    if test_file(home, name) {
         let _ = std::fs::write(home.dir.join("fake-free"), "");
         let until = Instant::now() + Duration::from_secs(5);
         while !matches!(daemon::read_lock(&home.dir), Ok(LockState::Free)) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    let refused = test("test-refuse-open");
-    identify(before, &|| daemon::read_lock(&home.dir), &|pid| if refused { None } else { proc::Process::open(pid) }, &proc::Process::ctime)
 }
 
 /// Within `cap`: the daemon `d` has ended and `daemon.lock` is free. A free lock alone is not a stopped daemon, so an
@@ -739,7 +763,7 @@ fn wait_started(home: &Home, child: &Child, l: &Limits) -> Started {
     let t0 = Instant::now();
     let mut held = false;
     loop {
-        match daemon::read_lock(&home.dir) {
+        let until = match daemon::read_lock(&home.dir) {
             // only the started child's lock is the new daemon (0016 spec 7)
             Ok(LockState::Running { pid, .. }) if pid == child.pid() => return Started::Port,
             Ok(LockState::Starting) => {
@@ -747,6 +771,7 @@ fn wait_started(home: &Home, child: &Child, l: &Limits) -> Started {
                 if t0.elapsed() >= l.migrate {
                     return Started::Migrating;
                 }
+                t0 + l.migrate
             }
             _ => {
                 if let Some(code) = child.wait(Duration::ZERO) {
@@ -759,9 +784,10 @@ fn wait_started(home: &Home, child: &Child, l: &Limits) -> Started {
                 if t0.elapsed() >= l.start {
                     return Started::NoStart;
                 }
+                t0 + l.start
             }
-        }
-        std::thread::sleep(POLL);
+        };
+        std::thread::sleep(ensure::pause(POLL, until));
     }
 }
 
@@ -830,12 +856,15 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits, b
             if Instant::now() >= until || holder().is_none() {
                 break None;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(ensure::pause(Duration::from_millis(100), until));
         }
     } else {
         answers(Instant::now() + Duration::from_secs(1))
     };
     stage(home, t0, if first.is_some() { "handoff health: answered" } else { "handoff health: no answer" });
+    test_free(home, "test-free-after-health");
+    // the daemon seen before the swap is waited for to its end, whatever the lock says since (0016 spec 4)
+    let installed = before.installed;
     if let Some(h) = first {
         if Version::parse(&h.version).is_some_and(|v| v > target) {
             return swapped_back(swap, l, format!("a newer daemon {} runs", h.version));
@@ -848,14 +877,15 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits, b
         stage(home, t0, "handoff shutdown request sent");
         let asked = shutdown(port, token.as_deref().unwrap_or_default());
         stage(home, t0, &format!("handoff shutdown answer: {asked}"));
-        let stopped = wait_stopped(home, &old, l.stop);
+        let until = Instant::now() + l.stop;
+        let stopped = wait_stopped(home, &old, l.stop) && installed.as_ref().is_none_or(|p| p.wait(until.saturating_duration_since(Instant::now())));
         stage(home, t0, &format!("handoff handle wait: {stopped}"));
         if !stopped {
             return swapped_back(swap, l, "the running daemon did not stop".into());
         }
     } else if let Some(pid) = holder() {
         // no proof: only the process that ran the installed exe before the swap is ended
-        let Some(p) = before.installed.filter(|p| p.pid() == pid) else {
+        let Some(p) = installed.filter(|p| p.pid() == pid) else {
             return swapped_back(swap, l, format!("the running daemon (pid {pid}) does not answer; end it with `taskkill /PID {pid}`, then start a new session"));
         };
         proc::terminate(i64::from(pid));
@@ -864,10 +894,17 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits, b
         if !stopped {
             return swapped_back(swap, l, "the running daemon did not stop".into());
         }
+    } else if let Some(p) = installed {
+        // its lock is free but a free lock is not a stopped daemon: never ended, only waited for
+        let stopped = p.wait(l.stop);
+        stage(home, t0, &format!("handoff old daemon ended: {stopped}"));
+        if !stopped {
+            return swapped_back(swap, l, "the running daemon did not stop".into());
+        }
     }
     let child = match start_daemon(home, live, l, Some(l.bind_retry)) {
         Ok(c) => c,
-        Err(e) => return rollback(home, live, swap, &schema, l, e, None),
+        Err(e) => return rollback(home, live, swap, &schema, l, e, None, None),
     };
     stage(home, t0, "handoff new start");
     let started = wait_started(home, &child, l);
@@ -883,27 +920,34 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits, b
                 if Instant::now() >= until {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(ensure::pause(Duration::from_millis(100), until));
             }
             format!("the new daemon did not answer /health as {target} within {} s", l.health.as_secs())
         }
         Started::Migrating => return migrating(),
         Started::Exited(code) if code == daemon::EXIT_BIND_REFUSED as u32 => {
-            return rollback(home, live, swap, &schema, l, String::new(), Some(port));
+            return rollback(home, live, swap, &schema, l, String::new(), Some(port), Some(&child));
         }
         Started::Exited(code) => format!("the new daemon ended with exit code {code}"),
         Started::NoStart => {
-            child.kill();
+            // debug builds, test home: `test-kill-unsent` sends no kill, so rollback finds the child's handle not yet
+            // signalled, as after a kill that has not taken effect (0016 plan, Tests)
+            if !test_file(home, "test-kill-unsent") {
+                child.kill();
+            }
             "the new daemon did not take daemon.lock".into()
         }
     };
-    rollback(home, live, swap, &schema, l, cause, None)
+    rollback(home, live, swap, &schema, l, cause, None, Some(&child))
 }
 
 /// Stops the new daemon, then keeps the new exe when the schema moved on, else swaps back and starts the old
-/// daemon (none after a bind refused as in use, whose port is `refused_port`).
-fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &Limits, cause: String, refused_port: Option<u16>) -> Outcome {
+/// daemon (none after a bind refused as in use, whose port is `refused_port`). `child`: the new daemon the handoff
+/// started, waited for to its end even when its lock is free.
+#[allow(clippy::too_many_arguments)]
+fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &Limits, cause: String, refused_port: Option<u16>, child: Option<&Child>) -> Outcome {
     let t0 = Instant::now();
+    test_free(home, "test-free-before-rollback");
     let mut new = Daemon::Absent;
     if let Ok(LockState::Running { pid, port }) = daemon::read_lock(&home.dir) {
         new = daemon_process(home);
@@ -916,7 +960,8 @@ fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &
             proc::terminate(i64::from(pid));
         }
     }
-    let stopped = wait_stopped(home, &new, l.stop);
+    let until = Instant::now() + l.stop;
+    let stopped = wait_stopped(home, &new, l.stop) && child.is_none_or(|c| c.wait(until.saturating_duration_since(Instant::now())).is_some());
     stage(home, t0, &format!("rollback handle wait: {stopped}"));
     if !stopped {
         // restoring under a daemon that still runs would leave it running from the renamed file
@@ -943,5 +988,34 @@ fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &
     match started {
         Ok(_) => ("rolled_back", Some(cause), None),
         Err(e) => ("rolled_back", Some(format!("{cause}; {e}")), None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sharing() -> io::Result<usize> {
+        Err(io::Error::from_raw_os_error(32))
+    }
+
+    /// A retry budget is a deadline: one already passed, or shorter than a pause, starts no retry and returns the last
+    /// error; a retry within the budget still runs.
+    #[test]
+    fn retry_io_starts_no_retry_past_its_deadline() {
+        for limit in [Duration::ZERO, Duration::from_millis(50)] {
+            let mut calls = 0;
+            let r = retry_io(limit, || {
+                calls += 1;
+                sharing()
+            });
+            assert_eq!((calls, r.map_err(|e| e.raw_os_error())), (1, Err(Some(32))), "{limit:?}");
+        }
+        let mut calls = 0;
+        let r = retry_io(Duration::from_secs(60), || {
+            calls += 1;
+            if calls == 1 { sharing() } else { Ok(calls) }
+        });
+        assert_eq!(r.ok(), Some(2));
     }
 }

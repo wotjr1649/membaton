@@ -1346,19 +1346,29 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        if self.running() {
-            let tk = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\taskkill.exe");
-            match std::process::Command::new(tk).args(["/F", "/T", "/PID", &self.child.id().to_string()]).output() {
-                Ok(o) if o.status.success() => {}
-                r => {
-                    eprintln!("taskkill of the delete helper {} failed: {r:?}", self.child.id());
-                    let _ = self.child.kill();
-                }
-            }
+        // ended through handles, never by pid alone: the helper through its Child, then its tasklist/find/ping children (which
+        // can hold the listing open) through handles opened by identity; the held Child keeps its pid from reuse meanwhile
+        let ctime = membaton::proc::creation_time(i64::from(self.child.id()));
+        if self.running()
+            && let Err(e) = self.child.kill()
+        {
+            eprintln!("ending the delete helper {} failed: {e}", self.child.id());
         }
         let until = Instant::now() + Duration::from_secs(10);
         while self.running() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        let (owned, unconfirmed) = ctime.map(|c| descendants(self.child.id(), c)).unwrap_or_default();
+        if !unconfirmed.is_empty() {
+            eprintln!("left running, not confirmed as the delete helper's: {unconfirmed:?}");
+        }
+        for (pid, p) in owned {
+            if !p.wait(Duration::ZERO) && !p.end() {
+                eprintln!("ending {pid} of the delete helper failed");
+            }
+            if !p.wait(until.saturating_duration_since(Instant::now())) {
+                eprintln!("{pid} of the delete helper did not end");
+            }
         }
         if self.running() {
             eprintln!("the delete helper {} did not end; its listing {} stays", self.child.id(), self.list.display());
@@ -1366,6 +1376,35 @@ impl Drop for Helper {
             let _ = std::fs::remove_file(&self.list);
         }
     }
+}
+
+/// A pid that a first snapshot shows under the root but that another process holds by the time it is pinned (its parent
+/// or its age differ in the second snapshot) is reported, never returned to be ended; real descendants are.
+#[test]
+fn a_descendant_pid_reused_before_its_pin_is_not_ended() {
+    let snaps = std::cell::Cell::new(0);
+    // root 10 (created at 100): child 20 and grandchild 30 are its own; 40 is reused by an older process of the same
+    // parent pid, 50 by a process of another parent; 70 and 80 cannot be pinned, 70 still runs, 80 has ended
+    let snapshot = || {
+        snaps.set(snaps.get() + 1);
+        if snaps.get() == 1 { vec![(20, 10), (30, 20), (40, 10), (50, 10), (60, 99), (70, 10), (80, 10)] } else { vec![(20, 10), (30, 20), (40, 10), (50, 77), (70, 10)] }
+    };
+    let pin = |pid: u32| {
+        assert_eq!(snaps.get(), 1, "pinned before the second snapshot");
+        match pid {
+        20 => Some(("child", 110)),
+        30 => Some(("grandchild", 120)),
+        40 => Some(("older", 90)),
+        50 => Some(("other parent", 130)),
+        _ => None,
+        }
+    };
+    let (owned, unconfirmed) = confirmed_descendants(10, 100, snapshot, pin);
+    assert_eq!(owned, [(20, "child"), (30, "grandchild")]);
+    let mut unconfirmed = unconfirmed;
+    unconfirmed.sort();
+    assert_eq!(unconfirmed, [40, 50, 70], "reported, never ended; 80 is neither");
+    assert_eq!(snaps.get(), 2, "the second snapshot comes after the pins");
 }
 
 fn old_exe(t: &TempDir, name: &str) -> PathBuf {
@@ -1682,13 +1721,16 @@ fn uninstall_does_not_count_a_daemon_it_cannot_open_as_stopped() {
         assert!(Instant::now() < until, "the daemon did not start");
         std::thread::sleep(Duration::from_millis(50));
     };
-    let ctime = membaton::proc::creation_time(i64::from(pid)).unwrap();
+    // held open from here to its end, so the end below cannot hit a reused pid
+    let held = membaton::proc::Process::open_to_end(pid).expect("the daemon's process");
+    assert!(matches!(lab.h.lock(), LockState::Running { pid: q, .. } if q == pid), "the lock still names the opened process");
     // debug builds: its handle cannot be opened
     std::fs::write(lab.h.path().join("test-refuse-open"), "").unwrap();
     let mut ui = Script::default();
     let ok = setup::uninstall(&lab.yes(), &mut ui);
-    let alive = membaton::proc::is_alive(i64::from(pid), ctime);
-    membaton::proc::terminate(i64::from(pid));
+    let alive = !held.wait(Duration::ZERO);
+    held.end();
+    held.wait(Duration::from_secs(10));
     assert!(!ok && ui.has("The daemon did not stop; stop it with"), "{}", ui.text());
     assert!(alive, "not asked to stop");
 }

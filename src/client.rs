@@ -40,21 +40,48 @@ fn left(until: Instant) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "deadline reached"))
 }
 
-/// A stream whose every read gets the time left until one total deadline.
-struct Limited<'a> {
-    s: &'a TcpStream,
-    until: Instant,
+/// A stream with per-call timeouts: a `TcpStream` (tests inject a slow writer).
+#[doc(hidden)]
+pub trait Timeouts {
+    fn read_timeout(&self, d: Duration) -> io::Result<()>;
+    fn write_timeout(&self, d: Duration) -> io::Result<()>;
 }
 
-impl Read for Limited<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.s.set_read_timeout(Some(left(self.until)?))?;
-        let mut s = self.s;
-        s.read(buf)
+impl Timeouts for &TcpStream {
+    fn read_timeout(&self, d: Duration) -> io::Result<()> {
+        self.set_read_timeout(Some(d))
+    }
+    fn write_timeout(&self, d: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(d))
     }
 }
 
-/// `request` with one total deadline: the time left is recomputed before the connect, the write and
+/// A stream whose every read and write gets the time left until one total deadline; none starts past it.
+#[doc(hidden)]
+pub struct Limited<S> {
+    pub s: S,
+    pub until: Instant,
+}
+
+impl<S: Read + Timeouts> Read for Limited<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.s.read_timeout(left(self.until)?)?;
+        self.s.read(buf)
+    }
+}
+
+impl<S: Write + Timeouts> Write for Limited<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.s.write_timeout(left(self.until)?)?;
+        self.s.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.s.flush()
+    }
+}
+
+/// `request` with one total deadline: the time left is recomputed before the connect, every write and
 /// every read.
 pub fn request_until(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], until: Instant) -> io::Result<Response> {
     exchange(&connect(port, until)?, port, method, path, headers, body, until)
@@ -76,8 +103,8 @@ pub fn exchange(s: &TcpStream, port: u16, method: &str, path: &str, headers: &[(
         head += &format!("{n}: {v}\r\n");
     }
     head += &format!("Content-Length: {}\r\n\r\n", body.len());
-    s.set_write_timeout(Some(left(until)?))?;
-    let mut w = s;
+    // the head and the body share the deadline: each write gets the time left, none starts past it
+    let mut w = Limited { s, until };
     w.write_all(head.as_bytes())?;
     w.write_all(body)?;
     read_response(BufReader::new(Limited { s, until }))

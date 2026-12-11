@@ -348,6 +348,7 @@ impl Relay {
 
     /// The local thread's answer to `server/discover`.
     fn discover(&self, id: Value, meta: Option<&str>) -> Value {
+        self.trace(&format!("discover {id}"));
         hold(&self.test, "test-relay-settings-hold");
         json!({"jsonrpc": "2.0", "id": id, "result": mcp::discover_result(meta, self.home.as_ref().ok().map(|h| h.dir.as_path()))})
     }
@@ -452,22 +453,27 @@ impl Relay {
             self.park(conn);
         }
         let text = r.text();
-        match r.status {
-            202 => Ok(Vec::new()),
+        let out = match r.status {
+            202 => Vec::new(),
             200 if r.header("content-type").is_some_and(|c| c.starts_with("text/event-stream")) => {
-                Ok(text.lines().filter_map(|l| l.strip_prefix("data:")).filter_map(|d| serde_json::from_str(d.trim()).ok()).collect())
+                text.lines().filter_map(|l| l.strip_prefix("data:")).filter_map(|d| serde_json::from_str(d.trim()).ok()).collect()
             }
             200 => match serde_json::from_str(&text) {
-                Ok(Value::Array(a)) => Ok(a),
-                Ok(v) => Ok(vec![v]),
-                Err(e) => Err(Fail::AfterSend(format!("the answer is not JSON: {e}"))),
+                Ok(Value::Array(a)) => a,
+                Ok(v) => vec![v],
+                Err(e) => return Err(Fail::AfterSend(format!("the answer is not JSON: {e}"))),
             },
             s if !(200..300).contains(&s) && let Some(error) = rpc_error_body(&text) => {
                 // spec 10.4: the daemon's own JSON-RPC error, under the host's id; a notification gets nothing
-                Ok(if request { vec![json!({"jsonrpc": "2.0", "id": msg["id"], "error": error})] } else { Vec::new() })
+                if request { vec![json!({"jsonrpc": "2.0", "id": msg["id"], "error": error})] } else { Vec::new() }
             }
-            s => Err(Fail::AfterSend(format!("HTTP {s}: {}", text.chars().take(200).collect::<String>()))),
+            s => return Err(Fail::AfterSend(format!("HTTP {s}: {}", text.chars().take(200).collect::<String>()))),
+        };
+        // every request ends: a reply that carried no result or error for its id is a failure after the send
+        if request && !out.iter().any(|o| o.get("id") == msg.get("id") && (o.get("result").is_some() || o.get("error").is_some())) {
+            return Err(Fail::AfterSend(format!("HTTP {}: no answer for this request", r.status)));
         }
+        Ok(out)
     }
 
     /// An idle proven connection, else a new one proven within `wait` (`/health` every 100 ms while nothing answers).
@@ -753,6 +759,9 @@ pub fn run(host: Host, home: Result<Home, String>) {
         let seq = id.as_ref().map(|id| relay.register(id));
         let mut w = Worker { relay: relay.clone(), tx: tx.clone(), seq, id, method: method.to_string(), done: false };
         std::thread::spawn(move || {
+            // debug builds, test home: a slot taken, before the wait for a connection starts
+            w.relay.trace(&format!("slot {method}", method = w.method));
+            hold(&w.relay.test, "test-relay-slot-hold");
             let (out, failure) = w.relay.forwarded(&msg, &line, w.id.clone(), seq);
             if out.is_empty() {
                 if let Some(q) = seq {

@@ -6,8 +6,9 @@
 // before the process ends, its port still bound) "health_version" (the version /health reports instead) and "free_on_file" (frees daemon.lock once <home>/fake-free exists,
 // its process still serving) and "lock_on_file" (waits for <home>/fake-go before it takes daemon.lock) and "publish_on_file" (holds daemon.lock empty until <home>/fake-publish exists). `setup` and `update` append its own file name to setup-runs or
 // update-runs beside it and end with "setup_exit" (default 0). Each start appends
-// "<pid> <version> <mode>" to <home>/fake-starts so the tests can end what is left.
-use membaton::{auth, daemon, hooklog, port, settings};
+// "<pid> <version> <mode> <creation time>" to <home>/fake-starts so the tests can end what is left, by that identity only.
+// "free_on_file" works in mode silent too. "version_hang" (see main) makes --version never answer.
+use membaton::{auth, daemon, hooklog, port, proc, settings};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -25,6 +26,20 @@ fn main() {
     let version = c["version"].as_str().unwrap_or("0.0.0").to_string();
     let mode = c["mode"].as_str().unwrap_or("ok").to_string();
     if args.first().map(String::as_str) == Some("--version") {
+        // "version_hang": this run, and a child it starts, record "<pid> <creation time>" in version-pids beside the exe
+        // and never answer (the upgrader's 10-s --version limit)
+        if c["version_hang"].as_bool() == Some(true) {
+            let exe = std::env::current_exe().unwrap();
+            let child = std::env::var_os("FAKE_VERSION_CHILD").is_none().then(|| std::process::Command::new(&exe).arg("--version").env("FAKE_VERSION_CHILD", "1").spawn().unwrap());
+            let me = std::process::id();
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(exe.with_file_name("version-pids")).unwrap();
+            writeln!(f, "{me} {}", proc::creation_time(i64::from(me)).unwrap_or(0)).unwrap();
+            drop(f);
+            std::thread::sleep(Duration::from_secs(120));
+            if let Some(mut c) = child {
+                let _ = c.wait();
+            }
+        }
         println!("membaton {version}");
         return;
     }
@@ -38,7 +53,8 @@ fn main() {
     let home = PathBuf::from(arg("--home").expect("--home"));
     let retry = Duration::from_millis(arg("--bind-retry-ms").and_then(|v| v.parse().ok()).unwrap_or(1000));
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(home.join("fake-starts")) {
-        let _ = writeln!(f, "{} {version} {mode}", std::process::id());
+        let me = std::process::id();
+        let _ = writeln!(f, "{me} {version} {mode} {}", proc::creation_time(i64::from(me)).unwrap_or(0));
     }
     match mode.as_str() {
         "exit" => std::process::exit(1),
@@ -72,8 +88,13 @@ fn main() {
     let token = auth::read_token(&home).unwrap();
     if mode == "silent" {
         held.publish(std::process::id(), p).unwrap();
+        let (free, flag) = (c["free_on_file"].as_bool() == Some(true), home.join("fake-free"));
+        let mut held = Some(held);
         loop {
-            std::thread::sleep(Duration::from_secs(60));
+            if free && flag.exists() {
+                held.take();
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     let until = Instant::now() + retry;

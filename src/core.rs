@@ -130,12 +130,22 @@ impl Core {
         let parent = r.host_pid.zip(r.host_ctime);
         let call = HookCall { host, session_id: &r.session_id, cwd: &r.cwd, claude_project_dir: r.claude_project_dir.as_deref(), parent, clear_host: r.shared_host };
         // reading (U25): every hook git runs without the connection held, as for MCP writes
-        let pre = scope::prepare(&self.scoper, &call, !known);
-        let reg = scope::register_prepared(&mut self.conn(), &self.scoper, &call, pre, w).map_err(|e| match e {
+        let mut pre = scope::prepare(&self.scoper, &call, !known);
+        let reg = loop {
+            // the guard ends with this statement: a session gone since the check is prepared again without it
+            let r = scope::register_prepared(&mut self.conn(), &call, pre, w);
+            match r {
+                Err(RegisterError::Unprepared) => pre = scope::prepare(&self.scoper, &call, true),
+                r => break r,
+            }
+        };
+        let reg = reg.map_err(|e| match e {
             RegisterError::NoProjectDir => HookFail::Log("CLAUDE_PROJECT_DIR is not set; session not registered".into()),
             RegisterError::NoScope => HookFail::Log("no scope for the project path (no Git repository, no .membaton marker, or the home folder); session not registered".into()),
             RegisterError::NoAnswer => HookFail::Log("scope unknown: git did not answer".into()),
             RegisterError::BadSessionId => HookFail::Log("bad session_id".into()),
+            // a session prepared as new never gives it
+            RegisterError::Unprepared => HookFail::Log("session not registered: it disappeared during registration".into()),
             RegisterError::Db(e) => HookFail::Db(e),
         })?;
         let log = reg.ignored_cwd.as_ref().map(|c| format!("cwd ignored (another project or no scope): {c}"));

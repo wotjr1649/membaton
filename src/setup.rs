@@ -626,7 +626,7 @@ fn exe_state(c: &Ctx) -> ExeState {
         if upgrade::same_file(&c.exe, &live) {
             return ExeState::Runs;
         }
-        let installed = upgrade::exe_version(&live).ok().and_then(|t| t.strip_prefix("membaton ").and_then(Version::parse));
+        let installed = upgrade::exe_version(&live, upgrade::version_limit(&c.home)).ok().and_then(|t| t.strip_prefix("membaton ").and_then(Version::parse));
         if let Some(v) = installed
             && v >= Version::current()
         {
@@ -1097,7 +1097,7 @@ enum ExeSource {
 
 fn installed_version(c: &Ctx) -> Option<Version> {
     let live = live(c);
-    live.is_file().then(|| upgrade::exe_version(&live).ok()).flatten().and_then(|t| t.strip_prefix("membaton ").and_then(Version::parse))
+    live.is_file().then(|| upgrade::exe_version(&live, upgrade::version_limit(&c.home)).ok()).flatten().and_then(|t| t.strip_prefix("membaton ").and_then(Version::parse))
 }
 
 /// The hosts' plugin caches, read as doctor reads them.
@@ -1163,7 +1163,7 @@ fn fetch(c: &Ctx, ui: &mut dyn Ui, rel: &Release) -> Result<PathBuf, String> {
                 Some(_) => {}
             }
         }
-        upgrade::verify(rel, &dl)?;
+        upgrade::verify(rel, &dl, upgrade::version_limit(&c.home))?;
         attest(c, ui, &dl)
     };
     get().map(|()| dl.clone()).inspect_err(|_| {

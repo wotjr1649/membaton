@@ -11,7 +11,6 @@ use membaton::daemon::{self, LockState};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -388,8 +387,9 @@ struct Acked {
 }
 
 fn kill(env: &Env) {
-    let out = Command::new("taskkill").args(["/F", "/PID", &env.pid().to_string()]).output().unwrap();
-    assert!(out.status.success(), "taskkill: {}", String::from_utf8_lossy(&out.stdout));
+    // Env holds the daemon's Child, so its pid is not reused while this handle opens and ends it
+    let p = membaton::proc::Process::open_to_end(env.pid()).expect("the daemon's process");
+    assert!(p.end(), "the daemon's process could not be ended");
 }
 
 fn reap_and_wait_free(env: &mut Env) {

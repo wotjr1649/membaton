@@ -554,6 +554,9 @@ pub enum RegisterError {
     /// git did not answer for the anchor path (spec 2.1): not registered now; a later hook registers the session.
     NoAnswer,
     BadSessionId,
+    /// `register_prepared`: the session disappeared after the caller's check, so it needs a new session's lookups,
+    /// which run without the connection: prepare it as new and call again.
+    Unprepared,
     Db(rusqlite::Error),
 }
 
@@ -635,18 +638,21 @@ pub fn prepare(scoper: &Scoper, call: &HookCall, new: bool) -> Prepared {
 }
 
 pub fn register(conn: &mut Connection, scoper: &Scoper, call: &HookCall, w: i64) -> Result<Registered, RegisterError> {
-    register_prepared(conn, scoper, call, prepare(scoper, call, true), w)
+    register_prepared(conn, call, prepare(scoper, call, true), w)
 }
 
 /// `register` with the scope lookups and start branch from `prepare`, which runs before the
 /// connection is taken. A session that was missing at `prepare` but registered meanwhile is updated;
-/// one that disappeared meanwhile is prepared again here.
-pub fn register_prepared(conn: &mut Connection, scoper: &Scoper, call: &HookCall, pre: Prepared, w: i64) -> Result<Registered, RegisterError> {
+/// one that disappeared meanwhile gives `Unprepared`: the caller releases the connection, prepares it as new and
+/// calls again, so git never runs with the connection held (U25).
+pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, w: i64) -> Result<Registered, RegisterError> {
     if !valid_session_id(call.session_id) {
         return Err(RegisterError::BadSessionId);
     }
     let existing = load_session(conn, call.host, call.session_id)?;
-    let pre = if existing.is_none() && pre.base.is_none() { prepare(scoper, call, true) } else { pre };
+    if existing.is_none() && pre.base.is_none() {
+        return Err(RegisterError::Unprepared);
+    }
     let cwd_scope = pre.cwd_scope;
     match existing {
         Some(s) => {

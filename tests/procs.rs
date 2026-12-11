@@ -76,7 +76,7 @@ fn the_real_walk_starts_at_this_process_parent() {
 
 // ---- the runner (0016 spec 3) ----
 
-use membaton::proc::{Error as RunError, Kind, Opts, Pipe, creation_time, run};
+use membaton::proc::{Error as RunError, Kind, Opts, Pipe, Process, creation_time, run};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -110,31 +110,68 @@ impl Drop for Dir {
     }
 }
 
-/// cmd lines that start a PowerShell grandchild writing its pid to `pid` and sleeping 60 s, sharing the script's
-/// standard handles; `wait` makes the script wait until the pid is written.
+/// cmd lines that start a PowerShell grandchild recording `<pid> <creation time>` in `pid` (written whole, then renamed)
+/// and sleeping 60 s, sharing the script's standard handles; `wait` makes the script wait until the record exists.
 fn grandchild(pid: &Path, wait: bool) -> Vec<String> {
     let p = pid.display();
-    let mut v = vec![format!("start \"\" /b powershell.exe -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '{p}' -Value $PID; Start-Sleep 60\"")];
+    let id = "('{0} {1}' -f $PID, [Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc())";
+    let mut v = vec![format!("start \"\" /b powershell.exe -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '{p}.tmp' -Value {id}; Move-Item -LiteralPath '{p}.tmp' -Destination '{p}'; Start-Sleep 60\"")];
     if wait {
         v.extend([":w".into(), format!("if not exist \"{p}\" (%SystemRoot%\\System32\\PING.EXE -n 2 127.0.0.1 >nul & goto w)")]);
     }
     v
 }
 
-fn read_pid(p: &Path) -> i64 {
-    // the file can exist a moment before PowerShell has written it
+/// The identity a grandchild recorded: its pid and creation time.
+fn read_id(p: &Path) -> (u32, i64) {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(n) = std::fs::read_to_string(p).ok().and_then(|t| t.trim().parse().ok()) {
-            return n;
+        let t = std::fs::read_to_string(p).unwrap_or_default();
+        let mut w = t.split_whitespace();
+        if let (Some(Ok(pid)), Some(Ok(ctime))) = (w.next().map(str::parse), w.next().map(str::parse)) {
+            return (pid, ctime);
         }
-        assert!(Instant::now() < until, "no pid in {}", p.display());
+        assert!(Instant::now() < until, "no identity in {}", p.display());
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Whether the process ends within `wait` (it may take a moment after its job is terminated).
-fn ends_within(pid: i64, wait: Duration) -> bool {
+/// The process of identity `id`, opened so it can be ended through this handle; None when no process has that pid and
+/// creation time (it has ended, or its pid was reused by another process).
+fn same(id: (u32, i64)) -> Option<Process> {
+    Process::open_to_end(id.0).filter(|p| p.ctime() == Some(id.1))
+}
+
+/// A recorded grandchild, held open from the first look to its end so its pid cannot be reused in between. Dropping it
+/// (success, failure or unwind) ends it through this handle when it still runs and checks its end; an identity already
+/// gone is never ended.
+struct Grandchild(Option<Process>);
+
+impl Grandchild {
+    fn new(id: (u32, i64)) -> Grandchild {
+        Grandchild(same(id))
+    }
+
+    /// Whether it ends within `wait` (it may take a moment after its job is terminated).
+    fn ends_within(&self, wait: Duration) -> bool {
+        self.0.as_ref().is_none_or(|p| p.wait(wait))
+    }
+}
+
+impl Drop for Grandchild {
+    fn drop(&mut self) {
+        let Some(p) = &self.0 else { return };
+        if !p.wait(Duration::ZERO) {
+            p.end();
+        }
+        if !p.wait(Duration::from_secs(10)) && !std::thread::panicking() {
+            panic!("the grandchild {} was not ended", p.pid());
+        }
+    }
+}
+
+/// Whether no process has `pid` within `wait`. Only for a child known by its pid alone; it never ends anything.
+fn gone_within(pid: i64, wait: Duration) -> bool {
     let until = Instant::now() + wait;
     while creation_time(pid).is_some() {
         if Instant::now() >= until {
@@ -143,10 +180,6 @@ fn ends_within(pid: i64, wait: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     true
-}
-
-fn kill(pid: i64) {
-    membaton::proc::terminate(pid);
 }
 
 fn lines(v: &[String]) -> Vec<&str> {
@@ -162,10 +195,8 @@ fn a_grandchild_started_at_once_does_not_outlive_a_normal_exit() {
     let o = run(&mut Command::new(&s), Opts { stdout: Pipe::Read(4096), ..Opts::new(Kind::Owned, Duration::from_secs(60)) }).unwrap();
     assert!(o.status.is_some_and(|s| s.success()), "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("done"));
-    let pid = read_pid(&d.pid_file());
-    let ended = ends_within(pid, Duration::from_secs(5));
-    kill(pid);
-    assert!(ended, "the grandchild {pid} survived its parent's normal exit");
+    let id = read_id(&d.pid_file());
+    assert!(Grandchild::new(id).ends_within(Duration::from_secs(5)), "the grandchild {id:?} survived its parent's normal exit");
 }
 
 #[test]
@@ -184,16 +215,21 @@ fn a_grandchild_holding_stdout_returns_within_250_ms_with_complete_false() {
     assert!(took < Duration::from_secs(3), "{took:?}");
 }
 
+/// A host call whose helper survives its normal exit; `check` runs while the helper's guard is held, which ends the
+/// helper when the check returns or unwinds.
+fn host_helper_after_a_normal_exit(d: &Dir, check: impl FnOnce((u32, i64), &Grandchild)) {
+    let s = d.script("launch.cmd", &lines(&grandchild(&d.pid_file(), true)));
+    let o = run(&mut Command::new(&s), Opts { stdout: Pipe::Read(4096), stderr: Pipe::Read(4096), ..Opts::new(Kind::Host, Duration::from_secs(60)) }).unwrap();
+    let id = read_id(&d.pid_file());
+    let helper = Grandchild::new(id);
+    assert!(o.status.is_some_and(|s| s.success()), "{o:?}");
+    check(id, &helper);
+}
+
 #[test]
 fn a_host_helper_survives_a_normal_exit_and_dies_at_the_deadline() {
     let d = Dir::new("runner-host");
-    let s = d.script("launch.cmd", &lines(&grandchild(&d.pid_file(), true)));
-    let o = run(&mut Command::new(&s), Opts { stdout: Pipe::Read(4096), stderr: Pipe::Read(4096), ..Opts::new(Kind::Host, Duration::from_secs(60)) }).unwrap();
-    assert!(o.status.is_some_and(|s| s.success()), "{o:?}");
-    let pid = read_pid(&d.pid_file());
-    let ended = ends_within(pid, Duration::from_secs(1));
-    kill(pid);
-    assert!(!ended, "a host's helper survives a normal exit");
+    host_helper_after_a_normal_exit(&d, |_, h| assert!(!h.ends_within(Duration::from_secs(1)), "a host's helper survives a normal exit"));
     // at the deadline the whole tree goes, the helper included
     std::fs::remove_file(d.pid_file()).unwrap();
     let mut l = grandchild(&d.pid_file(), true);
@@ -203,10 +239,33 @@ fn a_host_helper_survives_a_normal_exit_and_dies_at_the_deadline() {
     let o = run(&mut Command::new(&s), Opts { stdout: Pipe::Read(4096), ..Opts::new(Kind::Host, Duration::from_secs(8)) }).unwrap();
     assert!(o.status.is_none() && !o.complete, "{o:?}");
     assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
-    let pid = read_pid(&d.pid_file());
-    let ended = ends_within(pid, Duration::from_secs(5));
-    kill(pid);
-    assert!(ended, "the helper {pid} survived the deadline");
+    let id = read_id(&d.pid_file());
+    assert!(Grandchild::new(id).ends_within(Duration::from_secs(5)), "the helper {id:?} survived the deadline");
+}
+
+#[test]
+fn an_unwind_in_the_host_check_leaves_no_helper() {
+    let d = Dir::new("runner-host-unwind");
+    let seen = std::cell::Cell::new(None);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host_helper_after_a_normal_exit(&d, |id, _| {
+            seen.set(Some(id));
+            panic!("an intentional failure while the helper runs");
+        })
+    }));
+    assert!(r.is_err());
+    let id = seen.get().expect("the check ran");
+    assert!(same(id).is_none_or(|p| p.wait(Duration::ZERO)), "the helper {id:?} outlived the unwind");
+}
+
+#[test]
+fn an_identity_whose_pid_has_another_creation_time_is_refused() {
+    let me = std::process::id();
+    let ctime = creation_time(i64::from(me)).unwrap();
+    assert!(same((me, ctime)).is_some());
+    assert!(same((me, ctime + 1)).is_none(), "a reused pid names a process of another creation time");
+    // so a guard over it holds nothing and ends nothing
+    assert!(Grandchild::new((me, ctime + 1)).0.is_none());
 }
 
 #[test]
@@ -219,7 +278,7 @@ fn a_failed_job_step_ends_the_suspended_child_before_it_runs() {
         let Err(RunError::Job { step: s2, pid }) = run(&mut Command::new(&s), o) else { panic!("{step}: no job error") };
         assert!(s2.starts_with(step), "{s2}");
         assert_eq!(RunError::Job { step: s2.clone(), pid }.to_string(), format!("job: {s2}"));
-        assert!(ends_within(i64::from(pid), Duration::from_secs(5)), "{step}: the child {pid} was left");
+        assert!(gone_within(i64::from(pid), Duration::from_secs(5)), "{step}: the child {pid} was left");
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(!marker.exists(), "a child ran outside its job");
@@ -254,13 +313,11 @@ fn a_version_stand_in_leaves_no_descendant_after_a_normal_exit() {
     l.push("echo membaton 9.9.9".into());
     let s = d.script("membaton.cmd", &lines(&l));
     let t = Instant::now();
-    assert_eq!(membaton::upgrade::exe_version(&s).unwrap(), "membaton 9.9.9");
+    assert_eq!(membaton::upgrade::exe_version(&s, Duration::from_secs(10)).unwrap(), "membaton 9.9.9");
     // the grandchild sleeps 60 s and holds the pipe: the check does not wait for it
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-    let pid = read_pid(&d.pid_file());
-    let ended = ends_within(pid, Duration::from_secs(5));
-    kill(pid);
-    assert!(ended, "the version check's grandchild {pid} survived");
+    let id = read_id(&d.pid_file());
+    assert!(Grandchild::new(id).ends_within(Duration::from_secs(5)), "the version check's grandchild {id:?} survived");
 }
 
 
