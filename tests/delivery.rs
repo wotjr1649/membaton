@@ -13,7 +13,7 @@ use membaton::delivery::{self, LOST_NOTICE};
 use membaton::hook::{HookRequest, HookResponse};
 use membaton::inject::{self, est_tokens};
 use membaton::policy::{self, Origin, Target, Trust};
-use membaton::scope::{self, Git, GitState, Host};
+use membaton::scope::{self, GitState, Host};
 use membaton::settings::{self, Settings};
 use membaton::{db, git, hookcli, summarizer};
 use rusqlite::{Connection, params};
@@ -63,10 +63,11 @@ fn nonces(text: &str) -> Vec<String> {
 // ---- a core on a real repository with a test clock ----
 
 struct Rig {
-    dir: TempDir,
     core: Arc<Core>,
     repo: PathBuf,
     t: i64,
+    /// Last: the core's database must be closed before the folder is removed.
+    dir: TempDir,
 }
 
 /// (kind, state, attempt, shown) of a session's rows, oldest first.
@@ -83,7 +84,7 @@ impl Rig {
         new_repo(&repo);
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let core = Arc::new(Core::open(&home, "t".repeat(64), s, Git::new(real_git()), dir.path().join("userhome")).unwrap());
+        let core = Arc::new(Core::open(&home, "t".repeat(64), s, common::loaded_git(real_git()), dir.path().join("userhome")).unwrap());
         Rig { dir, core, repo, t: policy::wall_ms() }
     }
 

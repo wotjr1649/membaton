@@ -11,7 +11,7 @@ use membaton::core::Core;
 use membaton::daemon::Home;
 use membaton::hook::HookRequest;
 use membaton::policy;
-use membaton::scope::{Git, Host};
+use membaton::scope::Host;
 use membaton::summarizer::backend::{self, Failure, Keys, Reply, Request};
 use membaton::summarizer::codex::{self, Login};
 use membaton::summarizer::{self, setup};
@@ -98,13 +98,14 @@ fn real_git() -> PathBuf {
 /// An in-process daemon core whose MemBaton home is under a folder with `'`, a space and Hangul, a user Codex
 /// home, and the fake as `summarizer.codex_path`.
 struct Rig {
-    dir: TempDir,
     home: PathBuf,
     user: PathBuf,
     bin: PathBuf,
     repo: PathBuf,
     core: Arc<Core>,
     t: i64,
+    /// Last: the core's database must be closed before the folder is removed.
+    dir: TempDir,
 }
 
 impl Rig {
@@ -123,7 +124,7 @@ impl Rig {
         }
         std::fs::write(home.join("settings.json"), json!({"summarizer": s}).to_string()).unwrap();
         let st = settings::load(&home, &|_| None).settings;
-        let core = Arc::new(Core::open(&home, DTOKEN.into(), st, Git::new(real_git()), dir.path().join("profile")).unwrap());
+        let core = Arc::new(Core::open(&home, DTOKEN.into(), st, common::loaded_git(real_git()), dir.path().join("profile")).unwrap());
         Rig { dir, home, user, bin, repo, core, t: policy::wall_ms() }
     }
 

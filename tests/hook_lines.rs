@@ -14,11 +14,17 @@ use std::time::{Duration, Instant, SystemTime};
 struct Tmp(PathBuf);
 
 impl Tmp {
+    /// A new, empty folder; a name an ended run with the same pid left is skipped, never reused.
     fn new(tag: &str) -> Tmp {
         static N: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!("membaton-d2-{}-{}-{tag}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        std::fs::create_dir_all(&p).unwrap();
-        Tmp(p)
+        loop {
+            let p = std::env::temp_dir().join(format!("membaton-d2-{}-{}-{tag}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return Tmp(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{}: {e}", p.display()),
+            }
+        }
     }
 }
 

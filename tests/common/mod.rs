@@ -7,11 +7,18 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub struct TempDir(PathBuf);
 
 impl TempDir {
+    /// A new, empty folder. A pid is reused once its process ends, so a folder an ended run left with this name is
+    /// skipped, never reused (it would hand a test that run's repository and database).
     pub fn new(tag: &str) -> TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
-        let p = std::env::temp_dir().join(format!("membaton-test-{}-{}-{}", std::process::id(), tag, N.fetch_add(1, Ordering::SeqCst)));
-        std::fs::create_dir_all(&p).unwrap();
-        TempDir(p)
+        loop {
+            let p = std::env::temp_dir().join(format!("membaton-test-{}-{}-{}", std::process::id(), tag, N.fetch_add(1, Ordering::SeqCst)));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return TempDir(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{}: {e}", p.display()),
+            }
+        }
     }
     pub fn path(&self) -> &Path {
         &self.0
@@ -165,6 +172,12 @@ pub fn visible(conn: &Connection, id: i64, w: i64) -> bool {
     policy::get(conn, "p", id, w).unwrap().is_some()
 }
 
+/// git for an in-process core whose test does not exercise git's limit: the product's 2 s is for a hook on a quiet
+/// machine, and a test run beside other builds can take longer, which would read as "git did not answer".
+pub fn loaded_git(path: impl Into<PathBuf>) -> membaton::scope::Git {
+    membaton::scope::Git { path: path.into(), timeout: std::time::Duration::from_secs(20) }
+}
+
 /// git for test fixtures: fixed identity, no hooks, no signing.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
@@ -174,7 +187,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}: {} ({:?})", String::from_utf8_lossy(&out.stderr), out.status);
+    assert!(out.status.success(), "git {args:?} in {}: {:?}, stdout {:?}, stderr {:?}", dir.display(), out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 

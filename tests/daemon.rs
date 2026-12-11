@@ -643,7 +643,7 @@ fn the_era_is_rewritten_after_24_hours_and_after_a_failed_write() {
 }
 
 fn core_in(h: &Home) -> Core {
-    Core::open(h.dir.path(), TOKEN.into(), Settings::default(), membaton::scope::Git::new("git"), h.dir.path().join("user")).unwrap()
+    Core::open(h.dir.path(), TOKEN.into(), Settings::default(), common::loaded_git("git"), h.dir.path().join("user")).unwrap()
 }
 
 fn mhome(h: &Home) -> daemon::Home {

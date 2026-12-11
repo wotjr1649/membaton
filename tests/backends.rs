@@ -12,7 +12,7 @@ use membaton::core::Core;
 use membaton::daemon::Home;
 use membaton::hook::HookRequest;
 use membaton::policy;
-use membaton::scope::{Git, Host};
+use membaton::scope::Host;
 use membaton::summarizer::api::{self, Api};
 use membaton::summarizer::backend::{self, Answer, Failure, Reply, Request};
 use membaton::summarizer::{self, claude, codex, setup};
@@ -90,12 +90,13 @@ fn real_git() -> PathBuf {
 
 /// An in-process daemon core with the fake as `summarizer.claude_path` (or an API backend), a test home and a repository.
 struct Rig {
-    dir: TempDir,
     home: PathBuf,
     bin: PathBuf,
     repo: PathBuf,
     core: Arc<Core>,
     t: i64,
+    /// Last: the core's database must be closed before the folder is removed.
+    dir: TempDir,
 }
 
 impl Rig {
@@ -113,7 +114,7 @@ impl Rig {
         }
         std::fs::write(home.join("settings.json"), json!({"summarizer": s}).to_string()).unwrap();
         let st = settings::load(&home, &|_| None).settings;
-        let core = Arc::new(Core::open(&home, DTOKEN.into(), st, Git::new(real_git()), dir.path().join("profile")).unwrap());
+        let core = Arc::new(Core::open(&home, DTOKEN.into(), st, common::loaded_git(real_git()), dir.path().join("profile")).unwrap());
         Rig { dir, home, bin, repo, core, t: policy::wall_ms() }
     }
 

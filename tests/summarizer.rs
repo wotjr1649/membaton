@@ -55,18 +55,19 @@ struct Ses {
 }
 
 struct Lab {
-    dir: TempDir,
     core: Arc<Core>,
     fake: Arc<Fake>,
     repo: PathBuf,
     /// The test clock's start: the real wall clock when the lab was made, so file times agree with it.
     t: i64,
     bump: Mutex<i64>,
+    /// Last: the core's database must be closed before the folder is removed.
+    dir: TempDir,
 }
 
 impl Lab {
     fn new(sum: Value) -> Lab {
-        Lab::with_git(sum, Git::new(real_git()))
+        Lab::with_git(sum, common::loaded_git(real_git()))
     }
 
     fn with_git(sum: Value, g: Git) -> Lab {
@@ -75,7 +76,7 @@ impl Lab {
 
     /// A folder with a marker file and no git (a marker scope).
     fn marker(sum: Value) -> Lab {
-        Lab::build(sum, Git::new(real_git()), |repo| {
+        Lab::build(sum, common::loaded_git(real_git()), |repo| {
             std::fs::create_dir_all(repo).unwrap();
             std::fs::write(repo.join(scope::MARKER), "").unwrap();
         })

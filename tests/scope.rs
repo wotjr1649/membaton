@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
 fn scoper(home: &Path) -> Scoper {
-    Scoper::new(Git::new("git"), home)
+    Scoper::new(loaded_git("git"), home)
 }
 
 fn s(p: &Path) -> String {
@@ -120,7 +120,7 @@ fn branch_head_detached_and_unknown() {
     let t = TempDir::new("scope");
     let repo = t.path().join("r");
     new_repo(&repo);
-    let g = Git::new("git");
+    let g = loaded_git("git");
     let st = g.state(&repo);
     let head = git(&repo, &["rev-parse", "HEAD"]);
     assert_eq!(st, GitState { branch: "main".into(), head_sha: Some(head.clone()) });
@@ -354,7 +354,7 @@ fn git_without_an_answer_gives_no_scope_below_a_marker() {
         assert!(r.output.is_empty() && r.log.as_deref() == Some("scope unknown: git did not answer"), "{case}: no injection");
         assert_eq!(project_of(&core, "s1"), None, "{case}: not registered");
         // git answers again: the same Scoper finds the Git scope (nothing was cached) and a new session registers it
-        core.scoper.git = Git::new("git");
+        core.scoper.git = loaded_git("git");
         if broken {
             std::fs::remove_file(folder.join(".git")).unwrap();
             new_repo(&folder);
@@ -390,7 +390,7 @@ fn new_sessions_and_memory_commands_see_a_boundary_created_later() {
     let child = parent.join("child");
     std::fs::create_dir_all(&child).unwrap();
     std::fs::write(parent.join(".membaton"), "").unwrap();
-    let core = core_at(&t, "db", Git::new("git"));
+    let core = core_at(&t, "db", loaded_git("git"));
     let path = s(&child);
     core.hook_at(Host::Codex, &codex("session-start", "a", &path), T0);
     let parent_project = project_of(&core, "a").unwrap();
@@ -443,7 +443,7 @@ fn a_removed_marker_gives_the_next_boundary_or_none() {
     std::fs::create_dir_all(&x).unwrap();
     std::fs::write(grand.join(".membaton"), "").unwrap();
     std::fs::write(parent.join(".membaton"), "").unwrap();
-    let core = core_at(&t, "db", Git::new("git"));
+    let core = core_at(&t, "db", loaded_git("git"));
     let path = s(&x);
     core.hook_at(Host::Codex, &codex("session-start", "a", &path), T0);
     let first = core.scoper.identify(&path).unwrap();
@@ -555,7 +555,7 @@ fn a_registering_hook_without_git_is_followed_by_a_registering_later_hook() {
     let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0);
     assert!(r.output.is_empty() && r.log.as_deref() == Some("scope unknown: git did not answer"), "no injection, the scope log line");
     assert_eq!(project_of(&core, "s"), None);
-    core.scoper.git = Git::new("git");
+    core.scoper.git = loaded_git("git");
     let r = core.hook_at(Host::Codex, &codex("prompt", "s", &path), T0 + 1000);
     assert!(r.log.is_none(), "{:?}", r.log);
     assert_eq!(project_of(&core, "s"), Some(core.scoper.identify(&path).unwrap().project_id));
@@ -572,7 +572,7 @@ fn removals_are_not_kept_once_no_lookup_is_in_flight() {
     }
     assert_eq!(sc.cache_len(), 0, "200 sequential failures leave no entry");
     // found scopes stay (under the path string and the worktree path); a later failure removes only its own
-    sc.git = Git::new("git");
+    sc.git = loaded_git("git");
     let repo = t.path().join("r");
     new_repo(&repo);
     let found = sc.fresh(&s(&repo)).unwrap().unwrap();
