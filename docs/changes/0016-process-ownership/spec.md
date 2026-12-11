@@ -1,7 +1,7 @@
 # 0016 Process and resource ownership: Spec
 
-- Status: draft; P0 open (section 12); spec audit pending (U15).
-- Relies on: [daemon.md](../../specs/daemon.md) (lifetime, Ensure, Shutdown, Process environment, Tick), [distribution.md](../../specs/distribution.md) (Update: Swap, Handoff, Rollback, `update`; Doctor), [network-auth.md](../../specs/network-auth.md) (MCP relay), [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [scope-session.md](../../specs/scope-session.md) (git), [hosts.md](../../specs/hosts.md) (start-failure notice), [decisions.md](../../specs/decisions.md) (U15, U24, U62, U85, U93 to U95).
+- Status: draft; P0 decided ([U97](../../specs/decisions.md#u97), section 12: every default holds); spec audit pending ([U15](../../specs/decisions.md#u15)).
+- Relies on: [daemon.md](../../specs/daemon.md) (lifetime, Ensure, Shutdown, Process environment, Tick), [distribution.md](../../specs/distribution.md) (Update: Swap, Handoff, Rollback, `update`; Doctor), [network-auth.md](../../specs/network-auth.md) (MCP relay), [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [scope-session.md](../../specs/scope-session.md) (git), [hosts.md](../../specs/hosts.md) (start-failure notice), [decisions.md](../../specs/decisions.md) (U15, U24, U62, U85, U93 to U97).
 - Evidence is private (`artifacts/0016/`); finding ids (A#, B#, C#, Codex#) refer to the private pre-0014 audits.
 
 ## 1. What 0016 builds
@@ -34,7 +34,7 @@ So a free `daemon.lock` means the process has ended or is in its last instructio
 
 ## 5. Summarizer children: environment and spawn errors (C#2, C#5)
 
-- **Proxy (P0 D3).** Default: `ensure` and the upgrader's daemon start put `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the starting process into the daemon's environment, as the upgrader already gets them (empty values left out); the daemon passes them only to the summarizer children, never to git or other children, and uses no proxy itself (loopback). A changed proxy applies from the next daemon start. Values are never logged or shown; doctor keeps no proxy item ([U56](../../specs/decisions.md)), and the summarizer's last failure stays the signal. The [daemon.md](../../specs/daemon.md) Process environment row and [summarizer-backends.md](../../specs/summarizer-backends.md) say so.
+- **Proxy (P0 D3).** `ensure` and the upgrader's daemon start put `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` from the starting process into the daemon's environment, as the upgrader already gets them (empty values left out); the daemon passes them only to the summarizer children, never to git or other children, and uses no proxy itself (loopback). A changed proxy applies from the next daemon start. Values are never logged or shown; doctor keeps no proxy item ([U56](../../specs/decisions.md#u56)), and the summarizer's last failure stays the signal. The [daemon.md](../../specs/daemon.md) Process environment row and [summarizer-backends.md](../../specs/summarizer-backends.md) say so.
 - **Spawn errors.** At the three spawn sites only `io::ErrorKind::NotFound` is a setup stop ("missing"); every other spawn error is a transient failure, not reached (no cap count), logged with its kind (no path or value). An app-server that exits before answering `initialize` stays a setup stop (refused configuration) as today.
 
 ## 6. Start path (B#1, B#4)
@@ -44,7 +44,7 @@ So a free `daemon.lock` means the process has ended or is in its last instructio
 
 ## 7. Update handoff and the old image (B#3, B#2, B#11, Codex#15)
 
-- **Old daemon without an answer (P0 D2).** Default: when `daemon.lock` shows a pid and port and no correct `/health` proof arrives for 10 s, the upgrader ends that pid if its Win32 image path is the installed `membaton.exe` (checked before the swap, as rollback checks), then waits for the lock to be free and the process to end (10 s); a pid with another image is not ended: swap back, `failed`, "the running daemon (pid <pid>) does not answer; end it with `taskkill /PID <pid>`, then start a new session". `update`'s handoff does the same.
+- **Old daemon without an answer (P0 D2).** when `daemon.lock` shows a pid and port and no correct `/health` proof arrives for 10 s, the upgrader ends that pid if its Win32 image path is the installed `membaton.exe` (checked before the swap, as rollback checks), then waits for the lock to be free and the process to end (10 s); a pid with another image is not ended: swap back, `failed`, "the running daemon (pid <pid>) does not answer; end it with `taskkill /PID <pid>`, then start a new session". `update`'s handoff does the same.
 - **The started daemon.** `wait_started` accepts a running lock only when its pid is the started child's; a lock of another pid is not the new daemon.
 - **Own image.** When the upgrader or `update` renamed the file it runs from, it hands that file to `setup::delete_after_exit` (uninstall's deferred delete) before it exits, so it goes once the process ends; a failure to arrange it is logged and the sweep stays the fallback.
 - **Doctor's leftovers.** Each leftover is classified: an old exe that a running process maps (its image path, through `proc::image_path` over the process list) is `[ok]`, "in use by <n> MemBaton processes (sessions started before the update); removed after they end"; a download under 1 hour old or while `upgrade.lock` is held is `[ok]`, "an update is in progress"; only the rest keeps today's `[warn]`. The sweep is unchanged.
@@ -56,9 +56,9 @@ So a free `daemon.lock` means the process has ended or is in its last instructio
 
 ## 9. P0 list
 
-Recommended to take in (same code paths, small) and left out, each with its reason; the user rules at P0 (D1).
+Taken in (same code paths, small) and left out, each with its reason, as ruled at P0 (D1, U97).
 
-| # | Finding | Recommended | Fix shape |
+| # | Finding | Ruled | Fix shape |
 | --- | --- | --- | --- |
 | 1 | B#5: during an update a session-start shows the generic start-failure notice | in | while `upgrade.lock` is held and the caller waits, keep polling `/health` to its deadline; then the notice names "an update is running" ([hosts.md](../../specs/hosts.md) item 5) |
 | 2 | B#9: a prompt or stop hook stops an older daemon and starts nothing | in | after its own shutdown request, wait at most 1 s for a free lock, then start |
@@ -82,7 +82,7 @@ Recommended to take in (same code paths, small) and left out, each with its reas
 
 ## 10. Carried measurements
 
-Read on the user's PC without asking ([U95](../../specs/decisions.md)): the database opened read-only (SQLite `mode=ro`), output ids, states and counts only, never memory text.
+Read on the user's PC without asking ([U95](../../specs/decisions.md#u95)): the database opened read-only (SQLite `mode=ro`), output ids, states and counts only, never memory text.
 
 1. The first scheduled `audit.yml` run (2026-12-14): a failure in checkout, toolchain or cargo-audit installation, a timeout, or an Audit step that did not complete (advisory database fetch or load, lockfile, network) is a run error, recorded and re-run with `gh workflow run audit.yml` on main; only a completed report listing a vulnerability or an unmaintained, unsound or yanked package is a finding, handled under U84.
 2. 0014 spec 11 item 2, on or after 2026-12-17: Claude `start` rows with `source` `compact` that were `resent`, at most 5% over the 7 days after the 0014 update (before: about a third).
@@ -96,6 +96,8 @@ Read on the user's PC without asking ([U95](../../specs/decisions.md)): the data
 - Handoff evaluation (P0 D4): default none, since 0016 changes no summary or injection content.
 
 ## 12. P0 decisions
+
+Decided as [U97](../../specs/decisions.md#u97): every recommended default below holds.
 
 | | Question | Recommended default |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # 0016 Process and resource ownership: Intent
 
-- Opened as the process and resource change of [U85](../../specs/decisions.md), numbered 0016 by [U93](../../specs/decisions.md), which also set its drafting scope: U85's named items plus the defects on the same code paths, the other process and resource findings listed for P0. The user's P0 ruling sets the final scope.
+- Opened as the process and resource change of [U85](../../specs/decisions.md#u85), numbered 0016 by [U93](../../specs/decisions.md#u93), which also set its drafting scope: U85's named items plus the defects on the same code paths, the other process and resource findings listed for P0. The user's P0 ruling sets the final scope.
 - Private inputs: the pre-0014 audits (`artifacts/0014-pre/`: synthesis, audits A, B, C and Codex, reproductions) and their re-check on HEAD 243a3a1, release 0.9.0 (`artifacts/0016/recheck-*.md`, the disposition of every finding id in `artifacts/0016/dispositions.md`). Public files carry counts and outcomes only.
 
 ## Problem
@@ -30,4 +30,4 @@ MemBaton starts processes it does not own to their end, and lets some resources 
 - Freshness (0017), validation and per-item provenance (0018).
 - Process and resource findings the user leaves out at P0 (spec 9 lists each with its reason); defects that are not process or resource ownership (`artifacts/0016/dispositions.md`).
 - Any schema change, new crate or new setting; hook and relay messages keep their shape, so `api` stays 2.
-- The paused 0012's P10 measurement and close run beside this change ([U94](../../specs/decisions.md)) and do not reopen 0012.
+- The paused 0012's P10 measurement and close run beside this change ([U94](../../specs/decisions.md#u94)) and do not reopen 0012.
