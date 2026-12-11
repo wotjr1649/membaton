@@ -8,7 +8,7 @@ use crate::client::{self, Probe};
 use crate::daemon::{self, Home, LockState};
 use crate::release::{Release, Version};
 use crate::upgrade::{self, Limits};
-use crate::{auth, ensure, homefiles, hooklog, port, settings};
+use crate::{auth, ensure, homefiles, port, proc, settings};
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::process::CommandExt;
@@ -351,82 +351,23 @@ struct Run {
     err: String,
 }
 
-/// A host or `gh` command, stopped after `limit` (spec 5: 5 minutes), which counts as a failure.
-fn run(home: &Path, exe: &Path, args: &[String], limit: Duration) -> Run {
-    use std::io::Read;
-    let spawned = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW).spawn();
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => return Run { ok: false, out: String::new(), err: e.to_string() },
-    };
-    let job = Job::new(&child);
+/// A host or `gh` command, stopped after `limit` (spec 5: 5 minutes) with every process it started, which counts as a
+/// failure. After a normal exit a host's long-lived helper survives (the runner's Host kind, 0016 spec 3).
+fn run(exe: &Path, args: &[String], limit: Duration) -> Run {
+    use crate::proc::{Kind, Opts, Pipe};
     // both pipes read meanwhile: a full pipe would stall the command
-    fn drain(p: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut b);
-            }
-            String::from_utf8_lossy(&b).into_owned()
-        })
-    }
-    let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let until = Instant::now() + limit;
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => return Run { ok: st.success(), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default().trim().to_string() },
-            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                // the whole tree: a host or gh command's own children would otherwise keep running
-                match &job {
-                    Ok(j) => j.terminate(),
-                    Err(e) => hooklog::append(home, "membaton", "host-command", &format!("{}: {e}; only the command itself was stopped at its limit", exe.display())),
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                // not joined: a process the command started may still hold the pipes
-                return Run { ok: false, out: String::new(), err: format!("it did not end within {} s and was stopped", limit.as_secs()) };
-            }
-        }
+    let o = Opts { stdout: Pipe::Read(HOST_OUTPUT_CAP), stderr: Pipe::Read(HOST_OUTPUT_CAP), ..Opts::new(Kind::Host, limit) };
+    match proc::run(Command::new(exe).args(args), o) {
+        Err(e) => Run { ok: false, out: String::new(), err: e.to_string() },
+        Ok(o) => match o.status {
+            Some(st) => Run { ok: st.success(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).trim().to_string() },
+            None => Run { ok: false, out: String::new(), err: format!("it did not end within {} s and was stopped", limit.as_secs()) },
+        },
     }
 }
 
-/// A job holding a started command and every process it starts, so the time limit can stop them all.
-/// shortcut: assigned just after the spawn, so a process the command starts within those microseconds escapes; a
-/// suspended start would close that gap if it ever matters.
-struct Job(windows_sys::Win32::Foundation::HANDLE);
-
-impl Job {
-    fn new(child: &std::process::Child) -> Result<Job, String> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
-        // SAFETY: a new unnamed job and the child's own process handle; the job handle is closed on failure
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(format!("cannot create a job: {}", std::io::Error::last_os_error()));
-            }
-            if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
-                let e = std::io::Error::last_os_error();
-                windows_sys::Win32::Foundation::CloseHandle(job);
-                return Err(format!("cannot place it in a job: {e}"));
-            }
-            Ok(Job(job))
-        }
-    }
-
-    fn terminate(&self) {
-        // SAFETY: the job handle this value owns
-        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        // SAFETY: closed once; without kill-on-close, closing leaves the processes running
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
-    }
-}
+/// The bytes kept of each of a host or `gh` command's outputs.
+const HOST_OUTPUT_CAP: usize = 16 << 20;
 
 /// A host command as the user would type it; Codex's `--json` on `marketplace add` is only for MemBaton's reading.
 fn shown(host: Host, args: &[String]) -> String {
@@ -439,8 +380,6 @@ struct HostCtx<'a> {
     host: Host,
     exe: PathBuf,
     codex_home: &'a Path,
-    /// The MemBaton home, for `hook.log`.
-    home: &'a Path,
     limit: Duration,
 }
 
@@ -448,13 +387,13 @@ impl HostCtx<'_> {
     /// Runs a host command, announced first (spec 5).
     fn run(&self, ui: &mut dyn Ui, args: &[String]) -> Run {
         ui.say(&format!("Running `{}` (this can take a minute)", shown(self.host, args)));
-        run(self.home, &self.exe, args, self.limit)
+        run(&self.exe, args, self.limit)
     }
 
     /// A host command's JSON; `loud` announces it first (the read-only ones are announced together, spec 5).
     fn json(&self, ui: &mut dyn Ui, loud: bool, args: &[&str]) -> Result<Value, String> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        let r = if loud { self.run(ui, &args) } else { run(self.home, &self.exe, &args, self.limit) };
+        let r = if loud { self.run(ui, &args) } else { run(&self.exe, &args, self.limit) };
         if !r.ok {
             return Err(format!("`{}` failed: {}", shown(self.host, &args), r.err));
         }
@@ -729,7 +668,7 @@ enum HostPlan {
 /// A host's plugin state from its read-only commands (`--version`, `plugin list`, `plugin marketplace list`).
 fn read_host<'a>(c: &'a Ctx, ui: &mut dyn Ui, host: Host) -> (Option<HostCtx<'a>>, HostPlan) {
     let Some(exe) = find_host(host, c.path_var.as_deref()) else { return (None, HostPlan::Missing) };
-    let h = HostCtx { host, exe, codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout };
+    let h = HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout };
     let plan = match h.json(ui, false, &["plugin", "list", "--json"]) {
         Err(e) => HostPlan::Unreadable(e),
         Ok(v) if plugin_listed(&v) => HostPlan::Installed,
@@ -1189,12 +1128,12 @@ const REPO: &str = "wotjr1649/membaton";
 /// `gh attestation verify` as the installer runs it, when `gh auth status` succeeds; else said skipped.
 fn attest(c: &Ctx, ui: &mut dyn Ui, file: &Path) -> Result<(), String> {
     let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(&c.home.dir, gh, &s(&["auth", "status"]), c.command_timeout).ok) else {
+    let Some(gh) = find_on_path(c, "gh.exe").filter(|gh| run(gh, &s(&["auth", "status"]), c.command_timeout).ok) else {
         ui.say("The build attestation check was skipped: gh is not installed or not signed in (gh auth status). The SHA-256 matched.");
         return Ok(());
     };
     let workflow = format!("{REPO}/.github/workflows/release.yml");
-    let r = run(&c.home.dir, &gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]), c.command_timeout);
+    let r = run(&gh, &s(&["attestation", "verify", &file.to_string_lossy(), "-R", REPO, "--signer-workflow", &workflow, "--source-ref", "refs/heads/main"]), c.command_timeout);
     if !r.ok {
         return Err(format!("gh attestation verify failed: {}", r.err));
     }
@@ -1213,16 +1152,15 @@ fn fetch(c: &Ctx, ui: &mut dyn Ui, rel: &Release) -> Result<PathBuf, String> {
             std::fs::copy(src, &dl).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
         } else {
             ui.say(&format!("Downloading MemBaton {} ...", rel.version));
-            let curl = ensure::windows_dir()?.join(r"System32\curl.exe");
-            let st = Command::new(curl)
-                .args(["-#", "-fL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "64M", "--max-time", "300", "-o"])
-                .arg(&dl)
-                .arg(&rel.url)
-                .stdin(Stdio::null())
-                .status()
-                .map_err(|e| format!("cannot run curl.exe: {e}"))?;
-            if !st.success() {
-                return Err(format!("the download failed (curl exit code {})", st.code().unwrap_or(-1)));
+            let mut curl = Command::new(ensure::windows_dir()?.join(r"System32\curl.exe"));
+            curl.args(["-#", "-fL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "64M", "--max-time", "300", "-o"]).arg(&dl).arg(&rel.url);
+            // curl's progress bar stays on this console, so its outputs are not read; the deadline is --max-time plus 30 s
+            let o = proc::Opts { stdout: proc::Pipe::Inherit, stderr: proc::Pipe::Inherit, ..proc::Opts::new(proc::Kind::Owned, Duration::from_secs(330)) };
+            let out = proc::run(&mut curl, o).map_err(|e| format!("cannot run curl.exe: {e}"))?;
+            match out.status {
+                None => return Err("the download did not end within 330 s and was stopped".into()),
+                Some(st) if !st.success() => return Err(format!("the download failed (curl exit code {})", st.code().unwrap_or(-1))),
+                Some(_) => {}
             }
         }
         upgrade::verify(rel, &dl)?;
@@ -1291,17 +1229,16 @@ fn newest(c: &Ctx, host: Host) -> Result<Version, String> {
     } else if c.home.test {
         return Err("no catalog in a test home".into());
     } else {
-        let curl = ensure::windows_dir()?.join(r"System32\curl.exe");
-        let out = Command::new(curl)
-            .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "1M", "--max-time", "30"])
-            .arg(format!("https://raw.githubusercontent.com/{MARKETPLACE}/HEAD/{rel}"))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("cannot run curl.exe: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("cannot fetch the catalog {rel} (curl exit code {})", out.status.code().unwrap_or(-1)));
+        let mut curl = Command::new(ensure::windows_dir()?.join(r"System32\curl.exe"));
+        curl.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "1M", "--max-time", "30"])
+            .arg(format!("https://raw.githubusercontent.com/{MARKETPLACE}/HEAD/{rel}"));
+        // the deadline: --max-time plus 30 s; the cap above --max-filesize
+        let o = proc::Opts { stdout: proc::Pipe::Read(2 << 20), ..proc::Opts::new(proc::Kind::Owned, Duration::from_secs(60)) };
+        let out = proc::run(&mut curl, o).map_err(|e| format!("cannot run curl.exe: {e}"))?;
+        match out.status {
+            None => return Err(format!("cannot fetch the catalog {rel} (stopped after 60 s)")),
+            Some(st) if !st.success() => return Err(format!("cannot fetch the catalog {rel} (curl exit code {})", st.code().unwrap_or(-1))),
+            Some(_) => {}
         }
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -1332,14 +1269,14 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let dir = upgrade::install_dir(&c.home).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let entry = if c.home.test { dir.clone() } else { PATH_ENTRY.to_string() };
     let mut o = Out { ui, home: &c.home, on_path: matches!(read_path(c, &dir, &entry), PathPlan::Done), marks: Vec::new() };
-    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout })).collect();
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout })).collect();
     if !found.is_empty() {
         let cmds: Vec<String> = found.iter().flat_map(|h| [format!("`{} plugin list --json`", h.host.cmd()), format!("`{} plugin marketplace list --json`", h.host.cmd())]).collect();
         o.say(&format!("Checking {} (read only: {}); this can take a minute.", found.iter().map(|h| h.host.label()).collect::<Vec<_>>().join(" and "), cmds.join(", ")));
     }
     let mut hosts: Vec<(Host, Option<HostCtx>, UpdatePlan)> = Vec::new();
     for host in [Host::Claude, Host::Codex] {
-        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout });
+        let h = found.iter().find(|h| h.host == host).map(|h| HostCtx { host, exe: h.exe.clone(), codex_home: &c.codex_home, limit: c.command_timeout });
         let plan = match &h {
             None => UpdatePlan::Missing,
             Some(h) => match h.json(&mut o, false, &["plugin", "list", "--json"]) {
@@ -1524,15 +1461,15 @@ pub fn autostart(c: &Ctx, enable: bool) -> Result<String, String> {
 
 /// A detached `cmd.exe` deletes `path` once process `pid` has ended (up to about 10 minutes). A path with `%`, `!`
 /// or `"` is refused, so the caller names it instead.
-/// `with_parent`: also the folder's parent if empty (`%LOCALAPPDATA%\membaton`; never a test home, which is the parent there).
-pub fn delete_after_exit(pid: u32, path: &Path, with_parent: bool) -> Result<(), String> {
+/// The folder's parent goes too if empty (`%LOCALAPPDATA%\membaton`), except with a test home, which is the parent there.
+pub fn delete_after_exit(pid: u32, path: &Path, home: &Home) -> Result<(), String> {
     let p = path.to_string_lossy();
     if p.contains(['%', '!', '"']) {
         return Err(format!("delete {p} yourself once this MemBaton has ended"));
     }
     // the folder goes too when that leaves it empty (rmdir is never recursive without /s)
     let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let parent = path.parent().and_then(Path::parent).filter(|_| with_parent).map(|d| format!(" & rmdir \"{}\" 2>nul", d.display())).unwrap_or_default();
+    let parent = path.parent().and_then(Path::parent).filter(|_| !home.test).map(|d| format!(" & rmdir \"{}\" 2>nul", d.display())).unwrap_or_default();
     let root = ensure::windows_dir()?;
     // System32 paths: a PATH with Git's tools would otherwise find a Unix `find`
     let sys = |exe: &str| format!("\"{}\"", Path::new(&root).join("System32").join(exe).display());
@@ -1550,7 +1487,15 @@ pub fn delete_after_exit(pid: u32, path: &Path, with_parent: bool) -> Result<(),
             .spawn()
     };
     // out of this terminal's job when it allows that (CREATE_BREAKAWAY_FROM_JOB), so closing it does not end cmd.exe
-    start(0x0100_0000).or_else(|_| start(0)).map(drop).map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}"))
+    match start(0x0100_0000) {
+        Ok(c) => {
+            if home.test {
+                proc::record_left_job(c.id());
+            }
+            Ok(())
+        }
+        Err(_) => start(0).map(drop).map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}")),
+    }
 }
 
 /// The install folder's own files: the exe, renamed old exes, downloads, temporary copies and the setup-window markers.
@@ -1636,7 +1581,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     let running_installed = upgrade::same_file(&c.exe, &live);
     let test = if c.home.test { " (test home: printed, not made)" } else { "" };
     // the state, read only
-    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, home: &c.home.dir, limit: c.command_timeout })).collect();
+    let found: Vec<HostCtx> = [Host::Claude, Host::Codex].into_iter().filter_map(|host| find_host(host, c.path_var.as_deref()).map(|exe| HostCtx { host, exe, codex_home: &c.codex_home, limit: c.command_timeout })).collect();
     let mut hosts: Vec<(HostCtx, Option<String>)> = Vec::new();
     for h in found {
         // an unreadable list counts as listed: its uninstall is planned, and a failure is [fail]
@@ -1782,7 +1727,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
                 continue;
             }
             if running_installed && renamed.as_deref() == Some(path.as_path()) {
-                match delete_after_exit(std::process::id(), &path, !c.home.test) {
+                match delete_after_exit(std::process::id(), &path, &c.home) {
                     Ok(()) => ui.say(&format!("{} is deleted once this command ends, then its folder and {} if empty.", path.display(), d.parent().map(|p| p.display().to_string()).unwrap_or_default())),
                     Err(m) => ui.say(&format!("Please {m}.")),
                 }

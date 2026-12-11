@@ -63,37 +63,13 @@ pub fn parse_dynamic(text: &str) -> Option<(u16, u32)> {
 
 /// `netsh` from the Windows folder; its output, or nothing when it cannot run or takes over 3 seconds.
 fn netsh(args: &[&str]) -> String {
-    use std::io::Read;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use crate::proc::{self, Kind, Opts, Pipe};
     let Ok(root) = crate::ensure::windows_dir() else { return String::new() };
-    let Ok(mut child) = Command::new(root.join(r"System32\netsh.exe"))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()
-    else {
-        return String::new();
-    };
-    let mut out = child.stdout.take().expect("piped");
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
-    });
-    let until = Instant::now() + Duration::from_secs(3);
-    while child.try_wait().ok().flatten().is_none() {
-        if Instant::now() >= until {
-            let _ = child.kill();
-            let _ = child.wait();
-            return String::new();
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let o = Opts { stdout: Pipe::Read(1 << 20), ..Opts::new(Kind::Owned, std::time::Duration::from_secs(3)) };
+    match proc::run(std::process::Command::new(root.join(r"System32\netsh.exe")).args(args), o) {
+        Ok(out) if out.status.is_some() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
     }
-    reader.join().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
 /// Windows' excluded TCP port ranges; none when netsh cannot be read.

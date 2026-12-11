@@ -949,12 +949,16 @@ fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Prev> {
 }
 
 
-/// The git facts of a run (0009 spec section 3), cleaned like the rest of the input. A field is None after a failed call.
+/// The git facts of a run (0009 spec section 3), cleaned like the rest of the input; only the paths the input shows are
+/// cleaned. A field is None after a failed call; its flag is false when git's output was not read whole (0016 spec 3),
+/// so it holds more than shown and never reads as "none".
 struct Facts {
-    /// Every path of `git status`; the input shows at most 50.
-    uncommitted: Option<Vec<String>>,
-    /// Subject and paths of the commits of the session window (at most 20 commits).
-    commits: Option<Vec<(String, Vec<String>)>>,
+    /// The first 50 paths of `git status`.
+    uncommitted: Option<(Vec<String>, bool)>,
+    /// Subject and shown paths of the commits of the session window (at most 20 commits and 60 paths).
+    commits: Option<(scope::Commits, bool)>,
+    /// Every path of the commit list as git printed it, for the path check.
+    known: HashSet<String>,
     /// Commits of `stop_head` that no remote holds; None when unknown (a failed call or a NULL `stop_head`).
     unpushed: Option<u64>,
     /// A call ran and failed: the path check is skipped.
@@ -964,43 +968,49 @@ struct Facts {
 /// The facts at run time, run outside the database connection. The commit anchor is the newest own input's (S or A)
 /// `head_sha` when it is an ancestor of HEAD, else the session's start.
 fn git_facts(core: &Core, p: &Pending, wt: Option<&Path>, prev_head: Option<&str>) -> Facts {
-    let Some(wt) = wt else { return Facts { uncommitted: None, commits: None, unpushed: None, failed: true } };
+    let Some(wt) = wt else { return Facts { uncommitted: None, commits: None, known: HashSet::new(), unpushed: None, failed: true } };
     let g = &core.scoper.git;
-    let cleaned = |v: Vec<String>| v.iter().map(|x| clean(core, x)).collect::<Vec<_>>();
-    let uncommitted = g.status_paths(wt).map(cleaned);
+    let uncommitted = g.status_paths(wt).map(|(v, whole)| (v.iter().take(FACT_PATHS).map(|x| clean(core, x)).collect(), whole));
     let range = match prev_head.filter(|h| g.is_ancestor(wt, h)) {
         Some(h) => vec![format!("{h}..HEAD")],
         None => vec![format!("--since=@{}", p.started_ms.div_euclid(1000)), "HEAD".into()],
     };
-    let commits = g.commits(wt, FACT_COMMITS, &range.iter().map(String::as_str).collect::<Vec<_>>()).map(|v| v.into_iter().map(|(s, paths)| (clean(core, &s), cleaned(paths))).collect());
+    let commits = g.commits(wt, FACT_COMMITS, &range.iter().map(String::as_str).collect::<Vec<_>>());
+    let known = commits.iter().flat_map(|(v, _)| v.iter().flat_map(|(_, paths)| paths.iter().cloned())).collect();
+    let mut room = FACT_COMMIT_PATHS;
+    let commits = commits.map(|(v, whole)| {
+        let shown = v.into_iter().map(|(s, paths)| {
+            let n = paths.len().min(room);
+            room -= n;
+            (clean(core, &s), paths[..n].iter().map(|x| clean(core, x)).collect())
+        });
+        (shown.collect(), whole)
+    });
     let unpushed = p.stop_head.as_deref().and_then(|h| g.unpushed(wt, h));
     let failed = uncommitted.is_none() || commits.is_none() || (p.stop_head.is_some() && unpushed.is_none());
-    Facts { uncommitted, commits, unpushed, failed }
+    Facts { uncommitted, commits, known, unpushed, failed }
 }
 
 impl Facts {
     /// The input part: a failed call leaves its line out; the pushed line says "unknown" instead.
     fn render(&self) -> String {
         let mut out = Vec::new();
-        if let Some(u) = &self.uncommitted {
-            if u.is_empty() {
+        if let Some((u, whole)) = &self.uncommitted {
+            if u.is_empty() && *whole {
                 out.push("Uncommitted: none".to_string());
             } else {
                 out.push("Uncommitted:".into());
-                out.extend(u.iter().take(FACT_PATHS).map(|x| format!("- {x}")));
+                out.extend(u.iter().map(|x| format!("- {x}")));
             }
         }
-        if let Some(c) = &self.commits {
-            if c.is_empty() {
+        if let Some((c, whole)) = &self.commits {
+            if c.is_empty() && *whole {
                 out.push("Commits in this window: none".into());
             } else {
                 out.push("Commits in this window:".into());
-                let mut room = FACT_COMMIT_PATHS;
                 for (subject, paths) in c {
                     out.push(format!("- {subject}"));
-                    let shown = paths.len().min(room);
-                    room -= shown;
-                    out.extend(paths[..shown].iter().map(|x| format!("  {x}")));
+                    out.extend(paths.iter().map(|x| format!("  {x}")));
                 }
             }
         }
@@ -1010,6 +1020,11 @@ impl Facts {
             None => "Pushed: unknown".into(),
         });
         out.join("\n")
+    }
+
+    /// Every call answered and was read whole, so a path missing from the facts is evidence.
+    fn whole(&self) -> bool {
+        !self.failed && self.uncommitted.as_ref().is_some_and(|u| u.1) && self.commits.as_ref().is_some_and(|c| c.1)
     }
 }
 
@@ -1036,7 +1051,7 @@ fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &
         2
     } else if !(attached && dir.is_some_and(|d| g.branch(d).branch == p.stop_branch && g.has_upstream(d))) {
         3
-    } else if !(facts.uncommitted.as_ref().is_some_and(Vec::is_empty) && stashed() == Some(false)) {
+    } else if !(facts.uncommitted.as_ref().is_some_and(|(u, whole)| u.is_empty() && *whole) && stashed() == Some(false)) {
         4
     } else if facts.unpushed != Some(0) {
         5
@@ -1044,7 +1059,7 @@ fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &
         6
     } else if own_live()? {
         7
-    } else if !facts.commits.as_ref().is_some_and(|c| !c.is_empty()) {
+    } else if !facts.commits.as_ref().is_some_and(|c| !c.0.is_empty()) {
         8
     } else {
         return Ok(None);
@@ -1337,10 +1352,10 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
         return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..Fin::new(Some(end), Some(keep), Fails::Reset, vec![row]) }, w);
     }
-    // a failed git call skips the path check
-    let paths = wt.as_deref().filter(|_| !facts.failed).map(|wt| PathCheck {
+    // a failed git call, or facts not read whole, skips the path check
+    let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
         root: PathBuf::from(wt),
-        known: facts.commits.iter().flatten().flat_map(|(_, v)| v.iter().cloned()).collect(),
+        known: facts.known.clone(),
         // `\` reads as `/` here too: host tool lines hold absolute backslash paths, the answer a relative form
         seen: format!("{}\n{inherited}\n{facts_text}", transcript::joined(&part)).replace('\\', "/"),
     });

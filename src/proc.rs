@@ -1,11 +1,12 @@
 //! Process creation time and liveness (spec section 4 "Session binding"), for the pid-reuse check,
-//! and the ancestor walk of spec section 3.
+//! the ancestor walk of spec section 3, and the one runner of every child process started with a deadline (0016 spec 3).
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
+use std::time::Duration;
 
 struct Handle(HANDLE);
 
@@ -175,4 +176,280 @@ pub fn ancestors_until(max: usize, stop: &dyn Fn(&Ancestor) -> bool) -> Vec<Ance
 /// The header value `<pid>.<ctime>;…` that `scope::parse_host_process` reads.
 pub fn host_process_header(a: &[Ancestor]) -> String {
     a.iter().map(|x| format!("{}.{}", x.pid, x.ctime)).collect::<Vec<_>>().join(";")
+}
+
+
+/// Debug builds: `<pid> <creation time>` appended to `procs.txt` in the temporary folder, the breakaway script's record of
+/// a process started outside its job (0016 plan, Breakaway script). Callers use it only under a test home.
+pub fn record_left_job(pid: u32) {
+    use std::io::Write;
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(ctime) = creation_time(i64::from(pid)) else { return };
+    let line = format!("{pid} {ctime}\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("procs.txt")) {
+        let _ = f.write_all(line.as_bytes()); // one write, so concurrent appends do not interleave
+    }
+}
+
+// ---- the runner (0016 spec 3): every child process MemBaton starts with a deadline ----
+
+/// What happens to a call's process tree. Both kinds are ended at the deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Kill-on-close; the job is ended once the direct child exits, so no descendant outlives the call.
+    Owned,
+    /// Setup's and `update`'s host and `gh` commands: after a normal exit the job handle is only closed, so a host's
+    /// long-lived helper survives.
+    Host,
+}
+
+/// One standard output stream of the child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pipe {
+    Null,
+    /// This process's own (curl's progress bar on the console).
+    Inherit,
+    /// Read, keeping at most this many bytes; the rest is read and dropped, so the child never blocks on a full pipe.
+    Read(usize),
+}
+
+pub struct Opts {
+    pub kind: Kind,
+    /// The call's one deadline, from the start.
+    pub limit: Duration,
+    /// Fed from its own writer thread; None: stdin is NUL.
+    pub stdin: Option<Vec<u8>>,
+    pub stdout: Pipe,
+    pub stderr: Pipe,
+    /// Tests only: the job step (`create`, `limits`, `assign`, `resume`) that fails.
+    #[doc(hidden)]
+    pub fail_step: Option<&'static str>,
+}
+
+impl Opts {
+    /// No stdin, both outputs dropped.
+    pub fn new(kind: Kind, limit: Duration) -> Opts {
+        Opts { kind, limit, stdin: None, stdout: Pipe::Null, stderr: Pipe::Null, fail_step: None }
+    }
+}
+
+#[derive(Debug)]
+pub struct Output {
+    /// None: the deadline ended the call (its tree was terminated).
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// End-of-file reached on every read pipe, no read error and no cap hit.
+    pub complete: bool,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The process did not start.
+    Spawn(std::io::Error),
+    /// A job step failed; the suspended child `pid` was terminated before it ran.
+    Job { step: String, pid: u32 },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Spawn(e) => write!(f, "{e}"),
+            Error::Job { step, .. } => write!(f, "job: {step}"),
+        }
+    }
+}
+
+/// After the direct child exits, the readers get at most this long to reach end-of-file.
+const EOF_WAIT: Duration = Duration::from_millis(250);
+
+/// A job holding a call's child and every process it starts.
+struct Job(HANDLE);
+
+impl Job {
+    /// A new job holding `child`, created suspended, which is then resumed: no code of the child runs outside the job.
+    fn start(child: &std::process::Child, kind: Kind, fail: Option<&str>) -> Result<Job, String> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::ChildExt;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::ResumeThread;
+        // an injected failure is checked before the call, so the call never runs; the OS error is read right after it
+        let step = |name: &str, call: &dyn Fn() -> bool| {
+            if fail == Some(name) {
+                return Err(format!("{name}: failed (test)"));
+            }
+            if call() { Ok(()) } else { Err(format!("{name}: {}", std::io::Error::last_os_error())) }
+        };
+        step("create", &|| true)?;
+        // SAFETY: a new unnamed job; Job's Drop closes it on every path.
+        let job = Job(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+        if job.0.is_null() {
+            return Err(format!("create: {}", std::io::Error::last_os_error()));
+        }
+        if kind == Kind::Owned {
+            // SAFETY: a zeroed plain-data struct, then the job this value owns and a struct of the size passed.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let size = std::mem::size_of_val(&info) as u32;
+            step("limits", &|| unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) } != 0)?;
+        }
+        // SAFETY: the job this value owns and the child's own process handle.
+        step("assign", &|| unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0)?;
+        // SAFETY: the child's main-thread handle, which the standard library keeps open.
+        step("resume", &|| unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } != u32::MAX)?;
+        Ok(job)
+    }
+
+    fn terminate(&self) {
+        // SAFETY: the job handle this value owns.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: closed once; a kill-on-close job ends what is left in it, a Host job leaves it running.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+enum Msg {
+    Data(usize, Vec<u8>),
+    /// End of one pipe: true when end-of-file came with no read error and no cap hit.
+    End(bool),
+}
+
+/// What the readers sent so far.
+struct Got {
+    out: [Vec<u8>; 2],
+    ended: usize,
+    whole: bool,
+}
+
+impl Got {
+    fn take(&mut self, m: Msg) {
+        match m {
+            Msg::Data(i, b) => self.out[i].extend_from_slice(&b),
+            Msg::End(w) => {
+                self.ended += 1;
+                self.whole &= w;
+            }
+        }
+    }
+}
+
+/// Runs `cmd` under `o` (0016 spec 3): started suspended, placed in a new job, then resumed; one deadline for the
+/// whole call. The caller sets the program, arguments, environment and folder; this sets the standard handles and
+/// the creation flags.
+pub fn run(cmd: &mut std::process::Command, o: Opts) -> Result<Output, Error> {
+    use std::io::{Read, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Instant;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let stdio = |p: Pipe| match p {
+        Pipe::Null => Stdio::null(),
+        Pipe::Inherit => Stdio::inherit(),
+        Pipe::Read(_) => Stdio::piped(),
+    };
+    // a child writing to this console keeps it; any other runs without a window
+    let console = o.stdout == Pipe::Inherit || o.stderr == Pipe::Inherit;
+    cmd.creation_flags(CREATE_SUSPENDED | if console { 0 } else { CREATE_NO_WINDOW })
+        .stdin(if o.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(stdio(o.stdout))
+        .stderr(stdio(o.stderr));
+    let deadline = Instant::now() + o.limit;
+    let mut child = cmd.spawn().map_err(Error::Spawn)?;
+    let job = match Job::start(&child, o.kind, o.fail_step) {
+        Ok(j) => j,
+        Err(step) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Job { step, pid: child.id() });
+        }
+    };
+    if let (Some(input), Some(mut w)) = (o.stdin, child.stdin.take()) {
+        // dropped after the write: end-of-file for the child
+        std::thread::spawn(move || {
+            let _ = w.write_all(&input);
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    let pipes: [(Option<Box<dyn Read + Send>>, Pipe); 2] =
+        [(child.stdout.take().map(|p| Box::new(p) as _), o.stdout), (child.stderr.take().map(|p| Box::new(p) as _), o.stderr)];
+    let mut readers = 0;
+    for (i, (p, how)) in pipes.into_iter().enumerate() {
+        let (Some(mut p), Pipe::Read(cap)) = (p, how) else { continue };
+        readers += 1;
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let (mut buf, mut kept, mut whole) = ([0u8; 8192], 0usize, true);
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let take = n.min(cap - kept);
+                        whole &= take == n;
+                        if take > 0 {
+                            kept += take;
+                            let _ = tx.send(Msg::Data(i, buf[..take].to_vec()));
+                        }
+                    }
+                    Err(_) => {
+                        whole = false;
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(Msg::End(whole));
+        });
+    }
+    let mut got = Got { out: [Vec::new(), Vec::new()], ended: 0, whole: true };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break None;
+        }
+        if let Ok(m) = rx.recv_timeout(left.min(Duration::from_millis(5))) {
+            got.take(m);
+        }
+    };
+    if status.is_some() {
+        // a descendant may hold a pipe: end-of-file gets what is left of the deadline, at most 250 ms
+        let until = deadline.min(Instant::now() + EOF_WAIT);
+        while got.ended < readers {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(m) => got.take(m),
+                Err(_) => break,
+            }
+        }
+    }
+    while let Ok(m) = rx.try_recv() {
+        got.take(m);
+    }
+    if status.is_none() || o.kind == Kind::Owned {
+        job.terminate();
+    }
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drop(job);
+    let complete = status.is_some() && got.ended == readers && got.whole;
+    let [stdout, stderr] = got.out;
+    Ok(Output { status, stdout, stderr, complete })
 }

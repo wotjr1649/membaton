@@ -6,11 +6,10 @@ use crate::{policy, redact, sanitize};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const UNKNOWN_BRANCH: &str = "(unknown)";
@@ -96,6 +95,47 @@ struct Ran {
     code: Option<i32>,
     out: String,
     err: String,
+    /// Read to its end (no cap, no descendant holding the pipe); otherwise `out` is its whole records and git printed more.
+    complete: bool,
+}
+
+/// git's stdout cap (0016 spec 3).
+pub const GIT_OUTPUT_CAP: usize = 256 * 1024;
+
+/// Output cut short ends at its last whole record: the last NUL or newline, neither of which occurs inside a UTF-8 sequence.
+pub fn whole_records(b: &[u8]) -> &[u8] {
+    b.iter().rposition(|&c| c == 0 || c == b'\n').map_or(&[], |i| &b[..=i])
+}
+
+/// The paths of `git status --porcelain=v1 -z`: a rename or copy gives its new path, and only with its old path after it.
+pub fn parse_status(out: &str) -> Vec<String> {
+    let mut entries = out.split('\0').filter(|e| !e.is_empty());
+    let mut paths = Vec::new();
+    while let Some(e) = entries.next() {
+        let renamed = e.as_bytes().iter().take(2).any(|b| matches!(b, b'R' | b'C'));
+        // a pair cut after its new path is not a whole record
+        if renamed && entries.next().is_none() {
+            break;
+        }
+        if let Some(p) = e.get(3..) {
+            paths.push(p.to_string());
+        }
+    }
+    paths
+}
+
+/// Subject and changed paths of each commit.
+pub type Commits = Vec<(String, Vec<String>)>;
+
+/// Subject and paths of each commit of `git log --name-only --format=%x00%s`.
+pub fn parse_log(out: &str) -> Commits {
+    out.split('\0')
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            let mut l = c.lines();
+            (l.next().unwrap_or("").to_string(), l.filter(|p| !p.is_empty()).map(String::from).collect())
+        })
+        .collect()
 }
 
 /// git at a fixed path, every call under a time limit (2 seconds by default).
@@ -115,56 +155,35 @@ impl Git {
         self.exec(dir, args, false).ok().flatten().map(|o| (o.code == Some(0), o.out))
     }
 
-    /// One git call: Err when it did not start, None when it ran past the limit (it is killed). `locate` runs it
-    /// with `LC_ALL=C` and stderr captured (its first 4 KiB); every other call drops stderr.
+    /// One git call: Err when it did not start, None when it ran past the limit (its tree is ended) or its job could not
+    /// be set up. `locate` runs it with `LC_ALL=C` and stderr captured (its first 4 KiB); every other call drops stderr.
+    /// stdout is capped at 256 KiB; output not read to its end keeps only its whole records (0016 spec 3).
     fn exec(&self, dir: &Path, args: &[&str], locate: bool) -> std::io::Result<Option<Ran>> {
+        use crate::proc::{self, Kind, Opts, Pipe};
         let mut cmd = Command::new(&self.path);
-        cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "--no-optional-locks", "-C"])
-            .arg(dir)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(if locate { Stdio::piped() } else { Stdio::null() });
+        cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "--no-optional-locks", "-C"]).arg(dir).args(args);
         if locate {
             cmd.env("LC_ALL", "C");
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let mut child = cmd.spawn()?;
-        let drain = |r: Option<Box<dyn Read + Send>>, max: usize| {
-            std::thread::spawn(move || {
-                let (mut kept, mut buf) = (Vec::new(), [0u8; 8192]);
-                let Some(mut r) = r else { return kept };
-                // reads to the end, so git never blocks on a full pipe, keeping the first `max` bytes
-                while let Ok(n @ 1..) = r.read(&mut buf) {
-                    kept.extend_from_slice(&buf[..n.min(max.saturating_sub(kept.len()))]);
-                }
-                kept
-            })
+        let o = Opts { stdout: Pipe::Read(GIT_OUTPUT_CAP), stderr: if locate { Pipe::Read(4096) } else { Pipe::Null }, ..Opts::new(Kind::Owned, self.timeout) };
+        let out = match proc::run(&mut cmd, o) {
+            Ok(o) => o,
+            Err(proc::Error::Spawn(e)) => return Err(e),
+            Err(proc::Error::Job { .. }) => return Ok(None),
         };
-        let out = drain(child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>), usize::MAX);
-        let err = drain(child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>), 4096);
-        let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if start.elapsed() < self.timeout => std::thread::sleep(Duration::from_millis(5)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(None); // the reader threads end when the pipes close
-                }
-            }
-        };
-        let (Ok(out), Ok(err)) = (out.join(), err.join()) else { return Ok(None) };
-        Ok(Some(Ran { code: status.code(), out: String::from_utf8_lossy(&out).into_owned(), err: String::from_utf8_lossy(&err).into_owned() }))
+        let Some(status) = out.status else { return Ok(None) };
+        let text = if out.complete { &out.stdout[..] } else { whole_records(&out.stdout) };
+        let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        Ok(Some(Ran { code: status.code(), out: lossy(text), err: lossy(&out.stderr), complete: out.complete }))
+    }
+
+    /// A call that exited with 0.
+    fn ok_ran(&self, dir: &Path, args: &[&str]) -> Option<Ran> {
+        self.exec(dir, args, false).ok().flatten().filter(|r| r.code == Some(0))
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> Option<String> {
-        self.run(dir, args).filter(|r| r.0).map(|r| r.1)
+        self.ok_ran(dir, args).map(|r| r.out)
     }
 
     /// Where `path` stands (spec 2.1): only git's own "not a git repository" answer, or no git at all (an empty
@@ -225,38 +244,20 @@ impl Git {
     }
 
     /// The paths of `git status --porcelain=v1 --untracked-files=all` (staged, unstaged, untracked; a rename gives its
-    /// new path), unquoted (`-z`); None on any failure.
-    pub fn status_paths(&self, wt: &Path) -> Option<Vec<String>> {
-        let out = self.ok(wt, &["-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
-        let mut entries = out.split('\0').filter(|e| !e.is_empty());
-        let mut paths = Vec::new();
-        while let Some(e) = entries.next() {
-            let renamed = e.as_bytes().iter().take(2).any(|b| matches!(b, b'R' | b'C'));
-            if let Some(p) = e.get(3..) {
-                paths.push(p.to_string());
-            }
-            if renamed {
-                entries.next(); // the old path
-            }
-        }
-        Some(paths)
+    /// new path), unquoted (`-z`), and whether git's output was read whole (false: it holds more than these); None on any failure.
+    pub fn status_paths(&self, wt: &Path) -> Option<(Vec<String>, bool)> {
+        let r = self.ok_ran(wt, &["-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+        Some((parse_status(&r.out), r.complete))
     }
 
-    /// Subject and changed paths of the commits `git log` prints for `range` (newest first, at most `max`); None on failure.
-    pub fn commits(&self, wt: &Path, max: usize, range: &[&str]) -> Option<Vec<(String, Vec<String>)>> {
+    /// Subject and changed paths of the commits `git log` prints for `range` (newest first, at most `max`), and whether
+    /// git's output was read whole; None on failure.
+    pub fn commits(&self, wt: &Path, max: usize, range: &[&str]) -> Option<(Commits, bool)> {
         let n = max.to_string();
         let mut args = vec!["-c", "core.quotePath=false", "log", "--name-only", "--format=%x00%s", "-n", &n];
         args.extend(range);
-        let out = self.ok(wt, &args)?;
-        Some(
-            out.split('\0')
-                .filter(|c| !c.is_empty())
-                .map(|c| {
-                    let mut l = c.lines();
-                    (l.next().unwrap_or("").to_string(), l.filter(|p| !p.is_empty()).map(String::from).collect())
-                })
-                .collect(),
-        )
+        let r = self.ok_ran(wt, &args)?;
+        Some((parse_log(&r.out), r.complete))
     }
 
     /// Whether `sha` is an ancestor of HEAD.

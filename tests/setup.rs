@@ -1297,7 +1297,7 @@ fn the_running_exe_is_deleted_by_cmd_after_its_process_ends() {
     let f = t.path().join("membaton.old-1.exe");
     std::fs::write(&f, b"x").unwrap();
     let mut child = std::process::Command::new("ping").args(["-n", "3", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-    setup::delete_after_exit(child.id(), &f, false).unwrap();
+    setup::delete_after_exit(child.id(), &f, &membaton::daemon::Home { dir: t.path().to_path_buf(), test: true }).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(f.exists(), "kept while the process runs");
     child.wait().unwrap();
@@ -1307,7 +1307,7 @@ fn the_running_exe_is_deleted_by_cmd_after_its_process_ends() {
         std::thread::sleep(Duration::from_millis(100));
     }
     for odd in ["50%", "a!b"] {
-        let e = setup::delete_after_exit(1, &t.path().join(odd).join("membaton.exe"), true).unwrap_err();
+        let e = setup::delete_after_exit(1, &t.path().join(odd).join("membaton.exe"), &membaton::daemon::Home { dir: t.path().to_path_buf(), test: false }).unwrap_err();
         assert!(e.starts_with("delete ") && e.contains(odd), "{e}");
     }
 }

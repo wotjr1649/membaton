@@ -51,6 +51,7 @@ fn ensure_with_the_real_breakaway_start() {
     let g = Guard::new(h.path());
     g.mark();
     let o = ensure::ensure(&h.home(), exe(), Duration::from_secs(8));
+    record_daemon(&h);
     assert!(matches!(o, Outcome::Ready(_)), "{o:?}");
     assert!(matches!(h.lock(), LockState::Running { .. }));
 }
@@ -67,6 +68,7 @@ fn an_elevated_ensure_starts_an_unelevated_daemon_without_a_window() {
     let g = Guard::new(h.path());
     g.mark();
     let o = ensure::ensure(&h.home(), exe(), Duration::from_secs(8));
+    record_daemon(&h);
     // Ready: its /health proof checked out under the token this process created
     assert!(matches!(o, Outcome::Ready(_)), "{o:?} {}", h.log());
     let LockState::Running { pid, .. } = h.lock() else { panic!("no daemon holds the lock") };
@@ -111,6 +113,7 @@ fn membaton_ensure_exits_zero_when_the_daemon_answers() {
         c.arg("ensure");
         c
     });
+    record_daemon(&h);
     assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{}", o.stderr);
     assert!(matches!(h.lock(), LockState::Running { .. }));
 }

@@ -55,6 +55,14 @@ impl TestHome {
     }
 }
 
+/// The test home's running daemon recorded for the breakaway script (0016 plan, Breakaway script): one the Secondary
+/// Logon service started (an elevated test's unelevated start) is in none of the script's jobs.
+pub fn record_daemon(h: &TestHome) {
+    if let LockState::Running { pid, .. } = h.lock() {
+        proc::record_left_job(pid);
+    }
+}
+
 pub fn read_log(home: &Path) -> String {
     std::fs::read_to_string(home.join("logs").join("hook.log")).unwrap_or_default()
 }

@@ -10,16 +10,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const EXE: &str = "membaton.exe";
 pub const HELPER_PREFIX: &str = "mcp-headers-codex-";
 const HOUR: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_millis(50);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---- where the exe lives ----
 
@@ -387,19 +385,19 @@ fn download(rel: &Release, dest: &Path, source: Option<&Path>) -> Result<(), Str
         return download_copy(s, dest);
     }
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let out = Command::new(Path::new(&root).join(r"System32\curl.exe"))
-        .args(["-s", "-S", "-fL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "64M", "--max-time", "300", "-o"])
-        .arg(dest)
-        .arg(&rel.url)
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    let mut cmd = Command::new(Path::new(&root).join(r"System32\curl.exe"));
+    cmd.args(["-s", "-S", "-fL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "64M", "--max-time", "300", "-o"]).arg(dest).arg(&rel.url);
+    // the deadline: curl's own --max-time plus 30 s (0016 spec 3)
+    let out = proc::run(&mut cmd, proc::Opts { stderr: proc::Pipe::Read(4096), ..proc::Opts::new(proc::Kind::Owned, Duration::from_secs(330)) })
         .map_err(|e| format!("cannot run curl.exe: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("the download failed (curl exit code {}: {})", out.status.code().unwrap_or(-1), err.trim()));
+    match out.status {
+        None => Err("the download did not end within 330 s and was stopped".into()),
+        Some(st) if !st.success() => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(format!("the download failed (curl exit code {}: {})", st.code().unwrap_or(-1), err.trim()))
+        }
+        Some(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// The SHA-256 of `release.json` and `--version` naming the target.
@@ -419,24 +417,11 @@ pub fn verify(rel: &Release, path: &Path) -> Result<(), String> {
 
 /// The trimmed `--version` output of an executable, within 10 seconds.
 pub fn exe_version(path: &Path) -> Result<String, String> {
-    let mut child = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
-    let until = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().ok().flatten().is_none() {
-        if Instant::now() >= until {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{} did not answer --version within 10 s", path.display()));
-        }
-        std::thread::sleep(POLL);
+    let o = proc::Opts { stdout: proc::Pipe::Read(4096), ..proc::Opts::new(proc::Kind::Owned, Duration::from_secs(10)) };
+    let out = proc::run(Command::new(path).arg("--version"), o).map_err(|e| format!("cannot run {}: {e}", path.display()))?;
+    if out.status.is_none() {
+        return Err(format!("{} did not answer --version within 10 s", path.display()));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 

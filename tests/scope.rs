@@ -599,3 +599,69 @@ fn a_lookup_that_panics_still_ends_its_flight() {
     }
     assert_eq!(sc.cache_len(), 0, "sequential failures after the panic leave no entry");
 }
+
+
+// ---- git on the runner (0016 spec 3, P0 row 4) ----
+
+/// git's alias (repository-local config in a temporary repository, never the user's) starts a PowerShell grandchild that
+/// writes its pid and sleeps past the limit: the call gives no answer and leaves no survivor.
+#[test]
+fn a_git_alias_that_sleeps_past_the_limit_leaves_no_survivor() {
+    let t = TempDir::new("alias");
+    let repo = t.path().join("r");
+    new_repo(&repo);
+    git(&repo, &["config", "alias.sleepy", "!powershell.exe -NoProfile -NonInteractive -Command 'Set-Content -LiteralPath gc.txt -Value $PID; Start-Sleep 60'"]);
+    let g = Git { path: "git".into(), timeout: Duration::from_secs(8) };
+    let start = Instant::now();
+    assert_eq!(g.run(&repo, &["sleepy"]), None);
+    assert!(start.elapsed() < Duration::from_secs(12), "{:?}", start.elapsed());
+    let pid: i64 = std::fs::read_to_string(repo.join("gc.txt")).expect("the grandchild started").trim().parse().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while membaton::proc::creation_time(pid).is_some() {
+        if Instant::now() >= until {
+            membaton::proc::terminate(pid);
+            panic!("the alias's grandchild {pid} survived");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn git_output_cut_at_the_cap_keeps_whole_records_only() {
+    use scope::{parse_log, parse_status, whole_records};
+    let text = |b: &[u8]| String::from_utf8_lossy(whole_records(b)).into_owned();
+    // a NUL record cut by the cap goes
+    assert_eq!(parse_status(&text(b"?? a.txt\0 M b.txt\0?? c.t")), ["a.txt", "b.txt"]);
+    // a UTF-8 sequence cut in its middle: no replacement character, the record goes
+    let mut k = "?? 한글.txt\0?? 한".as_bytes().to_vec();
+    k.pop();
+    assert!(!text(&k).contains('\u{FFFD}'));
+    assert_eq!(parse_status(&text(&k)), ["한글.txt"]);
+    // a rename pair cut after its new path goes; a whole pair gives the new path
+    assert_eq!(parse_status(&text(b"?? a\0R  new.txt\0old.t")), ["a"]);
+    assert_eq!(parse_status(&text(b"?? a\0R  new.txt\0old.txt\0")), ["a", "new.txt"]);
+    // a log record cut in a path keeps its whole lines; one cut in its subject goes
+    let own = |v: &[(&str, &[&str])]| v.iter().map(|(s, p)| (s.to_string(), p.iter().map(|x| x.to_string()).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(parse_log(&text(b"\0first\n\na.txt\nb.txt\n\0second\n\nc.txt\nd.t")), own(&[("first", &["a.txt", "b.txt"]), ("second", &["c.txt"])]));
+    assert_eq!(parse_log(&text(b"\0first\n\na.txt\n\0sec")), own(&[("first", &["a.txt"])]));
+    assert!(whole_records(b"no end").is_empty());
+}
+
+#[test]
+fn a_status_over_256_kib_is_incomplete() {
+    let t = TempDir::new("cap");
+    let repo = t.path().join("r");
+    new_repo(&repo);
+    let long = "x".repeat(100);
+    // 3,000 records of 112 bytes: more than 256 KiB
+    for i in 0..3000 {
+        std::fs::write(repo.join(format!("{long}{i:04}.txt")), "").unwrap();
+    }
+    let g = Git { path: "git".into(), timeout: Duration::from_secs(60) };
+    let (paths, complete) = g.status_paths(&repo).unwrap();
+    assert!(!complete);
+    assert_eq!(paths.len(), scope::GIT_OUTPUT_CAP / 112, "only whole records");
+    assert!(paths.iter().all(|p| p.len() == 108 && p.starts_with(&long)), "{:?}", paths.last());
+    std::fs::write(repo.join(".gitignore"), "x*\n").unwrap();
+    assert_eq!(g.status_paths(&repo), Some((vec![".gitignore".to_string()], true)));
+}

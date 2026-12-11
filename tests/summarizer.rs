@@ -4145,3 +4145,22 @@ fn an_item_whose_foreign_letters_sit_only_in_a_redacted_value_is_kept() {
     }
 }
 
+
+
+/// A git whose every call leaves a pipe holder behind: its output is complete but not `complete` (0016 spec 3).
+#[test]
+fn incomplete_git_facts_never_read_as_clean_and_skip_the_path_check() {
+    let w = TempDir::new("gitwrap");
+    let wrapper = w.path().join("git.cmd");
+    let holder = "@start \"\" /b %SystemRoot%\\System32\\cmd.exe /d /c \"%SystemRoot%\\System32\\PING.EXE -n 5 127.0.0.1 >nul\"";
+    std::fs::write(&wrapper, format!("{holder}\r\n@\"{}\" %*\r\n", real_git().display())).unwrap();
+    let lab = Lab::with_git(json!({"backends": ["anthropic"]}), Git::new(&wrapper));
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work"), xa("done")]);
+    lab.fake.push(answer("goal", &["edited src/ghost.rs"], "", &[], &[], &[]));
+    let input = run_a(&lab, &tp);
+    // a clean repository whose status was not read to its end is not "none"
+    assert!(input.contains("\n\nGit facts:\nUncommitted:\nCommits in this window:\n"), "{input}");
+    assert!(!input.contains(": none"), "{input}");
+    assert_eq!(policy::Checkpoint::from_row(&lab.checkpoints()[0]).changed, ["edited src/ghost.rs"], "no path check on incomplete facts");
+}
