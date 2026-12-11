@@ -1459,12 +1459,17 @@ pub fn autostart(c: &Ctx, enable: bool) -> Result<String, String> {
 
 // ---- uninstall ----
 
-/// A detached `cmd.exe` deletes `path` once process `pid` has ended (up to about 10 minutes). A path with `%`, `!`
-/// or `"` is refused, so the caller names it instead.
+/// A detached `cmd.exe` deletes `path` once process `pid` has ended (up to about 10 minutes). Only a process listing that ran
+/// and whose search (find's exit code 1) does not show `pid` counts as ended; a failed listing or search waits for the next
+/// round, and the listing's temp file goes on every exit. A path with `%`, `!` or `"` is refused, so the caller names it
+/// instead. Returns the helper's `Child`.
 /// The folder's parent goes too if empty (`%LOCALAPPDATA%\membaton`), except with a test home, which is the parent there.
-pub fn delete_after_exit(pid: u32, path: &Path, home: &Home) -> Result<(), String> {
+pub fn delete_after_exit(pid: u32, path: &Path, home: &Home) -> Result<std::process::Child, String> {
     let p = path.to_string_lossy();
-    if p.contains(['%', '!', '"']) {
+    // the listing's output file (the exit code of tasklist is lost in a pipe)
+    let list = std::env::temp_dir().join(format!("membaton-del-{pid}.txt"));
+    let list = list.to_string_lossy();
+    if p.contains(['%', '!', '"']) || list.contains(['%', '!', '"']) {
         return Err(format!("delete {p} yourself once this MemBaton has ended"));
     }
     // the folder goes too when that leaves it empty (rmdir is never recursive without /s)
@@ -1473,9 +1478,14 @@ pub fn delete_after_exit(pid: u32, path: &Path, home: &Home) -> Result<(), Strin
     let root = ensure::windows_dir()?;
     // System32 paths: a PATH with Git's tools would otherwise find a Unix `find`
     let sys = |exe: &str| format!("\"{}\"", Path::new(&root).join("System32").join(exe).display());
-    let (tasklist, find, ping) = (sys("tasklist.exe"), sys("find.exe"), sys("PING.EXE"));
+    // test homes only: a file in the home replaces a program (a .bat that logs calls or fails on demand) or the round count
+    let knob = |name: &str| if cfg!(debug_assertions) && home.test { std::fs::read_to_string(home.dir.join(name)).ok().map(|s| s.trim().to_string()) } else { None };
+    let prog = |name: &str, exe: &str| knob(name).map_or_else(|| sys(exe), |s| format!("\"{s}\""));
+    let (tasklist, find, ping) = (prog("tasklist-stand-in", "tasklist.exe"), prog("find-stand-in", "find.exe"), sys("PING.EXE"));
+    let rounds = knob("rounds").and_then(|s| s.parse::<u32>().ok()).unwrap_or(300);
+    // only find's exit code 1 (searched, pid absent) after a tasklist that ran counts as ended; 2 or more (find failed) waits
     let script = format!(
-        "for /l %n in (1,1,300) do @({tasklist} /nh /fi \"PID eq {pid}\" 2>nul | {find} \" {pid} \" >nul && {ping} -n 3 127.0.0.1 >nul || (del /f /q \"{p}\" & rmdir \"{dir}\" 2>nul{parent} & exit))"
+        "for /l %n in (1,1,{rounds}) do @(call {tasklist} /nh /fi \"PID eq {pid}\" >\"{list}\" 2>nul && (call {find} \" {pid} \" \"{list}\" >nul & if errorlevel 1 if not errorlevel 2 (del /f /q \"{p}\" \"{list}\" & rmdir \"{dir}\" 2>nul{parent} & exit)) & {ping} -n 3 127.0.0.1 >nul) & del /f /q \"{list}\" 2>nul"
     );
     let start = |flags: u32| {
         Command::new(root.join(r"System32\cmd.exe"))
@@ -1492,9 +1502,9 @@ pub fn delete_after_exit(pid: u32, path: &Path, home: &Home) -> Result<(), Strin
             if home.test {
                 proc::record_left_job(c.id());
             }
-            Ok(())
+            Ok(c)
         }
-        Err(_) => start(0).map(drop).map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}")),
+        Err(_) => start(0).map_err(|e| format!("cannot start cmd.exe to delete {p}: {e}")),
     }
 }
 
@@ -1735,7 +1745,7 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
             }
             if running_installed && renamed.as_deref() == Some(path.as_path()) {
                 match delete_after_exit(std::process::id(), &path, &c.home) {
-                    Ok(()) => ui.say(&format!("{} is deleted once this command ends, then its folder and {} if empty.", path.display(), d.parent().map(|p| p.display().to_string()).unwrap_or_default())),
+                    Ok(_) => ui.say(&format!("{} is deleted once this command ends, then its folder and {} if empty.", path.display(), d.parent().map(|p| p.display().to_string()).unwrap_or_default())),
                     Err(m) => ui.say(&format!("Please {m}.")),
                 }
             } else if let Err(err) = remove_soon(&path) {

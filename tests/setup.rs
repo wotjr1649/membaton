@@ -1291,25 +1291,172 @@ fn purge_asks_its_own_question_needs_a_stopped_daemon_and_never_follows_a_juncti
     assert!(lab.h.path().join("token").is_file() && ui.has("the daemon did not stop. Stop it with"), "{}", ui.text());
 }
 
+/// Stand-ins (test homes only) for tasklist and find: each logs its calls to `<name>.log`, fails while `<name>-fails` exists in
+/// the home, else runs the real program. Returns the tasklist log.
+fn stand_ins(t: &TempDir) -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap();
+    for (name, exe, code) in [("tasklist", "tasklist.exe", 1), ("find", "find.exe", 2)] {
+        let bat = t.path().join(format!("{name}.bat"));
+        let (log, flag) = (t.path().join(format!("{name}.log")), t.path().join(format!("{name}-fails")));
+        let real = Path::new(&root).join("System32").join(exe);
+        std::fs::write(&bat, format!("@echo x>>\"{}\"\r\n@if exist \"{}\" exit /b {code}\r\n@\"{}\" %*\r\n", log.display(), flag.display(), real.display())).unwrap();
+        std::fs::write(t.path().join(format!("{name}-stand-in")), bat.to_string_lossy().as_bytes()).unwrap();
+    }
+    t.path().join("tasklist.log")
+}
+
+fn calls(log: &Path) -> usize {
+    std::fs::read_to_string(log).map(|s| s.lines().count()).unwrap_or(0)
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !ok() {
+        assert!(Instant::now() < until, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A child that ends only when the test closes its standard input.
+fn held_child() -> std::process::Child {
+    std::process::Command::new("findstr").arg("x").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap()
+}
+
+fn test_home(t: &TempDir) -> membaton::daemon::Home {
+    membaton::daemon::Home { dir: t.path().to_path_buf(), test: true }
+}
+
+/// The cmd.exe helper `delete_after_exit` started. It holds the `Child` (so the pid cannot be reused) and on drop ends that
+/// process tree if still running, waits for its end (10 s) and only then removes its listing file; failures are reported.
+struct Helper {
+    child: std::process::Child,
+    list: PathBuf,
+}
+
+impl Helper {
+    fn start(watched: u32, f: &Path, t: &TempDir) -> Helper {
+        let child = setup::delete_after_exit(watched, f, &test_home(t)).unwrap();
+        Helper { child, list: std::env::temp_dir().join(format!("membaton-del-{watched}.txt")) }
+    }
+
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if self.running() {
+            let tk = Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\taskkill.exe");
+            match std::process::Command::new(tk).args(["/F", "/T", "/PID", &self.child.id().to_string()]).output() {
+                Ok(o) if o.status.success() => {}
+                r => {
+                    eprintln!("taskkill of the delete helper {} failed: {r:?}", self.child.id());
+                    let _ = self.child.kill();
+                }
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if self.running() {
+            eprintln!("the delete helper {} did not end; its listing {} stays", self.child.id(), self.list.display());
+        } else {
+            let _ = std::fs::remove_file(&self.list);
+        }
+    }
+}
+
+fn old_exe(t: &TempDir, name: &str) -> PathBuf {
+    let f = t.path().join(name);
+    std::fs::write(&f, b"x").unwrap();
+    f
+}
+
 #[test]
 fn the_running_exe_is_deleted_by_cmd_after_its_process_ends() {
     let t = TempDir::new("del");
-    let f = t.path().join("membaton.old-1.exe");
-    std::fs::write(&f, b"x").unwrap();
-    let mut child = std::process::Command::new("ping").args(["-n", "3", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-    setup::delete_after_exit(child.id(), &f, &membaton::daemon::Home { dir: t.path().to_path_buf(), test: true }).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let f = old_exe(&t, "membaton.old-1.exe");
+    let log = stand_ins(&t);
+    let mut child = held_child();
+    let mut h = Helper::start(child.id(), &f, &t);
+    // two listings means a whole round (with its wait) went by while the process lived
+    wait_for("two listings", || calls(&log) >= 2);
     assert!(f.exists(), "kept while the process runs");
+    drop(child.stdin.take());
     child.wait().unwrap();
-    let until = Instant::now() + Duration::from_secs(15);
-    while f.exists() {
-        assert!(Instant::now() < until, "not deleted");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for("deleted", || !f.exists());
+    wait_for("the helper ended", || !h.running());
+    assert!(!h.list.exists(), "the listing file is gone");
     for odd in ["50%", "a!b"] {
         let e = setup::delete_after_exit(1, &t.path().join(odd).join("membaton.exe"), &membaton::daemon::Home { dir: t.path().to_path_buf(), test: false }).unwrap_err();
         assert!(e.starts_with("delete ") && e.contains(odd), "{e}");
     }
+}
+
+/// A failing process listing or search is not the process's end: the file stays, also after the process has ended, until
+/// both ran (a search that finds nothing is the end).
+#[test]
+fn a_failing_process_listing_or_search_does_not_delete_the_exe() {
+    for step in ["tasklist", "find"] {
+        let t = TempDir::new(&format!("del-fail-{step}"));
+        let f = old_exe(&t, "membaton.old-2.exe");
+        let flag = t.path().join(format!("{step}-fails"));
+        std::fs::write(&flag, b"").unwrap();
+        let log = stand_ins(&t);
+        let mut child = held_child();
+        let mut h = Helper::start(child.id(), &f, &t);
+        wait_for("two rounds", || calls(&log) >= 2);
+        assert!(f.exists(), "{step}: kept while the process runs");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let n = calls(&log);
+        wait_for("two more rounds after the end", || calls(&log) >= n + 2);
+        assert!(f.exists(), "{step}: a failure is not an end");
+        std::fs::remove_file(&flag).unwrap();
+        wait_for("deleted once both ran", || !f.exists());
+        wait_for("the helper ended", || !h.running());
+        assert!(!h.list.exists(), "{step}: the listing file is gone");
+    }
+}
+
+/// After the last round the helper ends, the exe stays and the listing file is gone.
+#[test]
+fn the_helper_that_runs_out_of_rounds_keeps_the_exe_and_removes_its_listing() {
+    let t = TempDir::new("del-rounds");
+    let f = old_exe(&t, "membaton.old-3.exe");
+    stand_ins(&t);
+    std::fs::write(t.path().join("rounds"), "2").unwrap();
+    let mut child = held_child();
+    let mut h = Helper::start(child.id(), &f, &t);
+    wait_for("the helper ended", || !h.running());
+    assert!(f.exists() && !h.list.exists(), "exe kept, listing removed");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+}
+
+/// A test body that fails while the helper runs: the guard still ends the helper and removes its listing.
+#[test]
+fn a_failing_test_body_leaves_no_helper_and_no_listing() {
+    let t = TempDir::new("del-guard");
+    let f = old_exe(&t, "membaton.old-4.exe");
+    let log = stand_ins(&t);
+    let mut child = held_child();
+    let mut seen = None;
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let h = Helper::start(child.id(), &f, &t);
+        wait_for("a listing", || calls(&log) >= 1);
+        seen = Some((i64::from(h.child.id()), membaton::proc::creation_time(i64::from(h.child.id())).unwrap(), h.list.clone()));
+        assert!(h.list.exists(), "the listing exists while the helper runs");
+        panic!("the test body fails on purpose");
+    }));
+    assert!(r.is_err());
+    let (pid, ctime, list) = seen.unwrap();
+    assert!(!membaton::proc::is_alive(pid, ctime), "the helper is gone");
+    assert!(!list.exists() && f.exists(), "listing removed, exe kept");
+    drop(child.stdin.take());
+    child.wait().unwrap();
 }
 
 // ---- autostart ----

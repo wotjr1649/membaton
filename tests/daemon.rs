@@ -424,6 +424,22 @@ fn count(h: &Home, sql: &str) -> i64 {
     rusqlite::Connection::open(h.dir.path().join("membaton.db")).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+/// Git's no answer is told apart from no project (0016 row 20): a marker folder under a git past its limit, then a
+/// folder with no scope under a git that answers.
+#[test]
+fn a_memory_command_tells_git_not_answering_from_no_project() {
+    let h = home(false);
+    let mut core = core_in(&h);
+    let p = project();
+    let body = json!({"cwd": p.path()});
+    assert_eq!(core.admin_memory("list", &body, policy::wall_ms()).map(drop), Ok(()), "git answers for a marker folder");
+    core.scoper.git = membaton::scope::Git { path: "git".into(), timeout: Duration::ZERO };
+    assert_eq!(core.admin_memory("list", &body, policy::wall_ms()).unwrap_err(), mcore::GIT_NO_ANSWER);
+    core.scoper.git = common::loaded_git("git");
+    let none = TempDir::new("noscope");
+    assert_eq!(core.admin_memory("list", &json!({"cwd": none.path()}), policy::wall_ms()).unwrap_err(), mcore::NO_PROJECT);
+}
+
 #[test]
 fn admin_memory_routes() {
     let h = home(true);

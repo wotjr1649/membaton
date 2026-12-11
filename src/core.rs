@@ -229,6 +229,7 @@ impl Core {
 }
 
 pub const NO_PROJECT: &str = "no MemBaton project here (no Git repository or .membaton marker)";
+pub const GIT_NO_ANSWER: &str = "git did not answer for this folder; try again";
 pub const NOT_FOUND: &str = "not found: no such id or topic in this project";
 pub const NOT_FOUND_ID: &str = "not found: no such id in this project";
 pub const CHANGED: &str = "the rows changed since the plan; run the command again";
@@ -359,8 +360,8 @@ impl Core {
             "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
-        // a fresh lookup (spec 2.2); no answer from git is no project for this call
-        let sc = self.scoper.fresh(b["cwd"].as_str().unwrap_or("")).ok().flatten().ok_or(NO_PROJECT)?;
+        // a fresh lookup (spec 2.2)
+        let sc = self.scoper.fresh(b["cwd"].as_str().unwrap_or("")).map_err(|_| GIT_NO_ANSWER)?.ok_or(NO_PROJECT)?;
         scope::record_scope(&mut self.conn(), &sc, w).map_err(db)?;
         let p = sc.project_id.as_str();
         let target = || match (b["id"].as_i64(), b["topic"].as_str()) {

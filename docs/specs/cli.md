@@ -10,7 +10,7 @@ The contract for the `membaton` commands that are built. Commands not listed her
 ## Memory commands
 
 - They act through the running daemon: the CLI runs `ensure` ([daemon.md](daemon.md)), proves `/health` and sends the master token from the token file ([network-auth.md](network-auth.md)) to the admin memory routes ([daemon.md](daemon.md), Admin memory routes), with its current folder as the project ([scope-session.md](scope-session.md), Work scope item 1). A 404 means the daemon lacks the routes: "the running daemon <version> has no memory commands; run `membaton daemon stop`, then try again" (exit 1).
-- No scope for the folder: "no MemBaton project here (no Git repository or .membaton marker)" (exit 1). `prune` and `retention apply` act on the whole database and need no project.
+- No scope for the folder: "no MemBaton project here (no Git repository or .membaton marker)" (exit 1). Git not answering for it (timeout, safe.directory refusal, malformed output): "git did not answer for this folder; try again" (exit 1). `prune` and `retention apply` act on the whole database and need no project.
 - Exit code 0 on success, 1 on any refusal or failure, with the cause on one line. Decision titles are printed cut as injection cuts them ([injection.md](injection.md)); checkpoint goals are printed whole.
 - Own questions (`forget --purge`, `retention apply`): as uninstall's `--purge` question ([distribution.md](distribution.md), Uninstall): `y` or `yes` proceeds; any other answer, the end of input, or no console changes nothing (exit 1); `--yes` and `MEMBATON_YES=1` do not answer them.
 
