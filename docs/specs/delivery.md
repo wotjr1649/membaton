@@ -1,6 +1,6 @@
 # Delivery
 
-The contract for knowing that an injection reached its host session, and for what MemBaton does when it did not: the ledger of served data blocks, the check against the host's own record, sending again, and the notice ([U48](decisions.md)). What the host writes is in [hosts.md](hosts.md); the injection itself is in [injection.md](injection.md).
+The contract for knowing that an injection reached its host session, and for what MemBaton does when it did not: the ledger of served data blocks, the check against the host's own record, sending again, and the notice ([U48](decisions.md#u48)). What the host writes is in [hosts.md](hosts.md); the injection itself is in [injection.md](injection.md).
 
 ## What counts as delivered
 

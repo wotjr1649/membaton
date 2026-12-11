@@ -46,6 +46,6 @@ The delivery check of [delivery.md](delivery.md) finds an injection in the sessi
 
 ## What must be preserved
 
-- MemBaton never writes Claude Code or Codex configuration files or the claude-mem data; it runs the hosts' official plugin commands (setup, `update`, uninstall) only after the user's consent ([U42](decisions.md)).
+- MemBaton never writes Claude Code or Codex configuration files or the claude-mem data; it runs the hosts' official plugin commands (setup, `update`, uninstall) only after the user's consent ([U42](decisions.md#u42)).
 - Turning off claude-mem in the verification project is done by the user directly with `CLAUDE_MEM_EXCLUDED_PROJECTS`. In Codex tests, `--ignore-user-config` alone did not turn off the claude-mem hooks. Codex test runs that need no hooks use `-c features.hooks=false`; runs that need hooks use a separate test-only `CODEX_HOME`.
 - Summarizer runs leave the user's host data as it was: Codex runs with hooks off and an ephemeral thread (no rollout file), Claude with no setting sources and no session persistence, and neither may make claude-mem record the run (confirmed by real runs of both backends).

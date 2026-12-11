@@ -78,7 +78,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 
 - Label boundaries are inclusive.
 - `[reverify]`: `inject.stale.reverify_after` (default 60 days) has passed since verification.
-- `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The agent is not told to write it again; promotion to instruction files is on hold ([U58](decisions.md)).
+- `[expiring]`: expiry is within `inject.stale.promote_before_expiry` (default 14 days). The agent is not told to write it again; promotion to instruction files is on hold ([U58](decisions.md#u58)).
 - The preface sentence "Labels: [reverify] = check against the current code before relying on it; [expiring] = expires soon." is rendered only when a decision line of the block, after the reduction above, carries one of these labels. A block with no label has no such sentence.
 
 ### Common
