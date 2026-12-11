@@ -1493,3 +1493,55 @@ fn update_skips_an_older_release_and_reports_a_failed_handoff_or_a_hung_gh() {
     assert!(!setup::update(&c, &mut ui), "{}", ui.text());
     assert!(ui.has("gh attestation verify failed: it did not end within 2 s and was stopped") && downloads(&lab).is_empty(), "{}", ui.text());
 }
+
+
+#[test]
+fn uninstall_goes_on_only_after_the_daemon_s_process_ended() {
+    // the installed daemon frees daemon.lock 7 s before its process ends (0016 spec 4): longer than the 5-s retry of a file
+    // deletion, within uninstall's 10 s
+    let lab = Lab::new();
+    let mut b = std::fs::read(example("fake_daemon")).unwrap();
+    b.extend(format!("\n#FAKECFG{}", json!({"version": daemon::VERSION, "mode": "ok", "linger_ms": 7000})).as_bytes());
+    std::fs::write(lab.install().join("membaton.exe"), b).unwrap();
+    membaton::ensure::spawn_child(&lab.install().join("membaton.exe"), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let LockState::Running { pid, .. } = lab.h.lock() {
+            break pid;
+        }
+        assert!(Instant::now() < until, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let ctime = membaton::proc::creation_time(i64::from(pid)).unwrap();
+    let mut ui = Script::default();
+    let ok = setup::uninstall(&lab.yes(), &mut ui);
+    assert!(!membaton::proc::is_alive(i64::from(pid), ctime), "uninstall went on while the daemon process ran: {}", ui.text());
+    assert!(ok && ui.has("Stopped the daemon."), "{}", ui.text());
+}
+
+
+#[test]
+fn uninstall_does_not_count_a_daemon_it_cannot_open_as_stopped() {
+    let lab = Lab::new();
+    let mut b = std::fs::read(example("fake_daemon")).unwrap();
+    b.extend(format!("\n#FAKECFG{}", json!({"version": daemon::VERSION, "mode": "ok", "linger_ms": 2000})).as_bytes());
+    std::fs::write(lab.install().join("membaton.exe"), b).unwrap();
+    membaton::ensure::spawn_child(&lab.install().join("membaton.exe"), &membaton::ensure::daemon_args(&lab.h.home()), &membaton::ensure::daemon_env().unwrap(), false).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let pid = loop {
+        if let LockState::Running { pid, .. } = lab.h.lock() {
+            break pid;
+        }
+        assert!(Instant::now() < until, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let ctime = membaton::proc::creation_time(i64::from(pid)).unwrap();
+    // debug builds: its handle cannot be opened
+    std::fs::write(lab.h.path().join("test-refuse-open"), "").unwrap();
+    let mut ui = Script::default();
+    let ok = setup::uninstall(&lab.yes(), &mut ui);
+    let alive = membaton::proc::is_alive(i64::from(pid), ctime);
+    membaton::proc::terminate(i64::from(pid));
+    assert!(!ok && ui.has("The daemon did not stop; stop it with"), "{}", ui.text());
+    assert!(alive, "not asked to stop");
+}

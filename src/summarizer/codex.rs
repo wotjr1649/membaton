@@ -402,7 +402,8 @@ impl Session {
     /// then ends its job, so nothing it started outlives the call.
     fn end(mut self) {
         drop(self.stdin.take());
-        let until = self.until.min(Instant::now() + Duration::from_secs(1));
+        // the daemon's shutdown does not wait for the app-server (0016 spec 4)
+        let until = if crate::proc::stopping() { Instant::now() } else { self.until.min(Instant::now() + Duration::from_secs(1)) };
         while Instant::now() < until && self.sp.child.try_wait().ok().flatten().is_none() {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -413,7 +414,8 @@ impl Session {
     fn next(&mut self) -> Result<Value, Failure> {
         loop {
             let now = Instant::now();
-            if now >= self.until {
+            // the daemon's shutdown ends the call as its time limit would (0016 spec 4)
+            if now >= self.until || crate::proc::stopping() {
                 return Err(time_limit());
             }
             if self.exited.is_none() && self.sp.child.try_wait().ok().flatten().is_some() {

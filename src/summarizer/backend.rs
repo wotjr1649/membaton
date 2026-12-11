@@ -87,10 +87,10 @@ impl Backend for Unreached {
 const MAX_OUT: usize = 16 * 1024 * 1024;
 
 /// One backend child on the runner (0016 spec 3): `input` on stdin, stdout kept up to `MAX_OUT`, stderr dropped, its
-/// whole tree in a kill-on-close job. Err: it did not start (`not_started`; nothing was reached). Ok(Err): the limit
+/// whole tree in a kill-on-close job, ended also by the daemon's shutdown. Err: it did not start (`not_started`; nothing was reached). Ok(Err): the limit
 /// ended its tree. The output read is used even when a descendant still held the pipe after the child exited.
 pub fn run_child(cmd: &mut Command, input: Vec<u8>, limit: Duration, missing: &'static str) -> Result<Result<Vec<u8>, Failure>, Failure> {
-    let o = proc::Opts { stdin: Some(input), stdout: proc::Pipe::Read(MAX_OUT), ..proc::Opts::new(proc::Kind::Owned, limit) };
+    let o = proc::Opts { stdin: Some(input), stdout: proc::Pipe::Read(MAX_OUT), stoppable: true, ..proc::Opts::new(proc::Kind::Owned, limit) };
     let out = proc::run(cmd, o).map_err(|e| not_started(e, missing))?;
     Ok(if out.status.is_some() { Ok(out.stdout) } else { Err(Failure::Transient("time limit".into())) })
 }

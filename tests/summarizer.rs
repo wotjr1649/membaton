@@ -2367,7 +2367,7 @@ fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
         lab.check(w);
         assert_eq!(until(&lab), Some(w + 60 * MIN), "case {n}");
     }
-    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
     assert_eq!(v["ok"], json!(true), "the test runs during the pause");
     assert_eq!(until(&lab), None, "a successful test lifts the pause");
     // a settings change lifts it too
@@ -2586,7 +2586,7 @@ fn stops_and_pauses_survive_a_restart_and_lift_by_settings_env_or_a_test_of_that
     lab.check(t + 7 * MIN);
     assert_eq!(outs(&lab).len(), 2, "both kept over a restart");
     // a successful test of claude lifts claude's stop only
-    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
     assert_eq!(v["ok"], json!(true), "{v}");
     assert_eq!((lab.meta("summary_stop_cause_claude"), lab.meta("summary_limit_until_anthropic").is_some()), (None, true));
     lab.check(t + 8 * MIN);
@@ -2642,7 +2642,7 @@ fn the_list_error_stops_runs_keeps_stop_setting_pending_and_a_test_leaves_it_in_
     assert_eq!(start(Host::Claude, "c", t + 7 * MIN), Some(text.clone()), "per host");
     assert!(lab.meta("summary_notice_list_codex").is_some());
     // a test runs while the list error holds, and leaves it in place
-    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic"}"#).unwrap();
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
     assert_eq!(v["ok"], json!(true), "{v}");
     assert_eq!(lab.core.summarizer.settings().backends, Err(settings::LIST_TWICE));
     lab.check(t + 8 * MIN);
@@ -2725,7 +2725,7 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
     let open = || lab.meta("summary_vendor_open").is_some();
     // test calls never start an episode
-    assert_eq!(summarizer::setup::admin_test(&lab.core, br#"{"backend": "codex"}"#).unwrap()["ok"], json!(true));
+    assert_eq!(summarizer::setup::admin_test(&lab.core, br#"{"backend": "codex", "wait_ms": 1830000}"#).unwrap()["ok"], json!(true));
     assert_eq!(lab.meta("summary_vendor_since"), None);
     // claude stopped, so codex runs: an episode starts with that call
     c.push(Step::Setup("x"));
@@ -2744,7 +2744,7 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     lab.check(t + 14 * MIN);
     assert_eq!(lab.meta("summary_vendor_since"), Some((t + 6 * MIN).to_string()));
     lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
-    summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
     work(&lab, "C", t + 15 * MIN);
     c.push(Step::Other);
     lab.check(t + 21 * MIN);
@@ -2914,7 +2914,7 @@ fn a_credentials_json_link_directory_link_or_file_is_deleted_at_start_and_before
         assert_eq!((outs(&lab).last().map(String::as_str), lab.meta("summary_stop_cause_claude")), (Some("written"), None), "{kind:?}");
         // before and after a test call; only a regular file is reported
         assert!(spot.make(kind));
-        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
         calls += 1;
         assert_eq!((&v["ok"], &v["login_deleted"]), (&json!(true), &json!(kind == Cred::File)), "{kind:?}");
         assert_eq!(probe.seen().last(), Some(&false), "{kind:?} before the test call");
@@ -2929,7 +2929,7 @@ fn a_credentials_json_link_directory_link_or_file_is_deleted_at_start_and_before
     assert!(hook_log(&lab).contains("deleted a separate Claude login"), "{}", hook_log(&lab));
     // only claude's calls delete it
     assert!(spot.make(Cred::File));
-    assert_eq!(summarizer::setup::admin_test(&lab.core, br#"{"backend": "codex"}"#).unwrap()["login_deleted"], json!(false));
+    assert_eq!(summarizer::setup::admin_test(&lab.core, br#"{"backend": "codex", "wait_ms": 1830000}"#).unwrap()["login_deleted"], json!(false));
     assert!(spot.present());
     std::fs::remove_file(&spot.cred).unwrap();
 }
@@ -2992,7 +2992,7 @@ fn a_credentials_json_that_cannot_be_deleted_stops_claude_before_a_call_after_on
     {
         use std::os::windows::fs::OpenOptionsExt;
         let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&spot.cred).unwrap();
-        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
         assert_eq!((&v["ok"], &v["error"], &v["outcome"]), (&json!(false), &json!(claude::CANNOT_DELETE), &json!("setup_error")));
         assert!(probe.seen().is_empty());
     }
@@ -3009,7 +3009,7 @@ fn a_credentials_json_that_cannot_be_deleted_stops_claude_before_a_call_after_on
     // after a test call: the test succeeds, then claude stops
     std::fs::remove_dir_all(&spot.cred).unwrap();
     unstop();
-    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude"}"#).unwrap();
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
     assert_eq!(v["ok"], json!(true));
     assert_eq!(lab.meta("summary_stop_cause_claude").as_deref(), Some(claude::CANNOT_DELETE));
     // retried: once it can be deleted, start and the next call go on
@@ -4155,7 +4155,7 @@ fn incomplete_git_facts_never_read_as_clean_and_skip_the_path_check() {
     let wrapper = w.path().join("git.cmd");
     let holder = "@start \"\" /b %SystemRoot%\\System32\\cmd.exe /d /c \"%SystemRoot%\\System32\\PING.EXE -n 5 127.0.0.1 >nul\"";
     std::fs::write(&wrapper, format!("{holder}\r\n@\"{}\" %*\r\n", real_git().display())).unwrap();
-    let lab = Lab::with_git(json!({"backends": ["anthropic"]}), Git::new(&wrapper));
+    let lab = Lab::with_git(json!({"backends": ["anthropic"]}), common::loaded_git(&wrapper));
     let tp = lab.transcript("a");
     append(&tp, &[xu("work"), xa("done")]);
     lab.fake.push(answer("goal", &["edited src/ghost.rs"], "", &[], &[], &[]));
@@ -4164,4 +4164,287 @@ fn incomplete_git_facts_never_read_as_clean_and_skip_the_path_check() {
     assert!(input.contains("\n\nGit facts:\nUncommitted:\nCommits in this window:\n"), "{input}");
     assert!(!input.contains(": none"), "{input}");
     assert_eq!(policy::Checkpoint::from_row(&lab.checkpoints()[0]).changed, ["edited src/ghost.rs"], "no path check on incomplete facts");
+}
+
+
+// ---- 0016 P3: shutdown, `summarizer test`'s wait, the delivery check between runs, restart reads ----
+
+/// A backend whose calls each wait for the reply the test sends; it records each call's input and time limit.
+struct Gate {
+    seen: Mutex<Vec<(String, Duration)>>,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    replies: Mutex<std::sync::mpsc::Receiver<Reply>>,
+}
+
+impl Backend for Gate {
+    fn call(&self, req: &Request) -> Reply {
+        self.seen.lock().unwrap().push((req.input.to_string(), req.timeout));
+        let _ = self.entered.lock().unwrap().send(());
+        // a test that ended (its sender dropped) releases every call
+        self.replies.lock().unwrap().recv().unwrap_or_else(|_| killed())
+    }
+}
+
+impl Gate {
+    fn inputs(&self) -> Vec<String> {
+        self.seen.lock().unwrap().iter().map(|s| s.0.clone()).collect()
+    }
+}
+
+/// A `Gate` as backend `b`; the receiver of its call starts and the sender of its replies.
+fn gate(lab: &Lab, b: &str) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<Reply>) {
+    let (entered, rx) = std::sync::mpsc::channel();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let g = Arc::new(Gate { seen: Mutex::default(), entered: Mutex::new(entered), replies: Mutex::new(replies) });
+    lab.core.summarizer.set_test_backend(b, g.clone());
+    (g, rx, tx)
+}
+
+fn answered() -> Reply {
+    let text = json!({"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string();
+    Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
+}
+
+/// A call whose tree the shutdown or the time limit ended.
+fn killed() -> Reply {
+    Reply { result: Err(backend::Failure::Transient("time limit".into())), reached: true }
+}
+
+fn test_body(b: &str, wait_ms: Value) -> Vec<u8> {
+    json!({"backend": b, "wait_ms": wait_ms}).to_string().into_bytes()
+}
+
+/// `admin_test` on its own thread; its answer when it came within 5 s.
+fn admin_soon(lab: &Lab, body: Vec<u8>) -> Option<Result<Value, String>> {
+    let (core, (tx, rx)) = (lab.core.clone(), std::sync::mpsc::channel());
+    std::thread::spawn(move || {
+        let _ = tx.send(summarizer::setup::admin_test(&core, &body));
+    });
+    rx.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+/// A scheduler check on its own thread at wall clock `w`, held in its first call by the gate.
+fn held_check(lab: &Lab, entered: &std::sync::mpsc::Receiver<()>, w: i64) -> std::thread::JoinHandle<()> {
+    let core = lab.core.clone();
+    let run = std::thread::spawn(move || summarizer::check(&core, &move || w));
+    entered.recv_timeout(Duration::from_secs(30)).expect("the run called its backend");
+    run
+}
+
+#[test]
+fn a_run_ended_by_shutdown_writes_no_outcome_and_the_next_daemon_runs_its_window_again() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (g, entered, reply) = gate(&lab, "anthropic");
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work to summarize")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let before = lab.ses(Host::Claude, "A");
+    let w = t + 8 * MIN;
+    let run = held_check(&lab, &entered, w);
+    lab.core.summarizer.stop();
+    reply.send(killed()).unwrap();
+    run.join().unwrap();
+    assert_eq!(lab.log(), [], "no summary_log row");
+    assert_eq!(lab.ses(Host::Claude, "A"), before, "offset, pending and fails unchanged");
+    // no new run or call once stopping
+    lab.check(w);
+    assert_eq!(g.inputs().len(), 1);
+    // the next daemon runs the window again
+    lab.reopen();
+    lab.check(w);
+    assert_eq!(lab.outcomes(), ["written"]);
+}
+
+#[test]
+fn a_summarizer_test_ended_by_shutdown_answers_the_daemon_is_stopping_and_writes_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (g, entered, reply) = gate(&lab, "anthropic");
+    let core = lab.core.clone();
+    let test = std::thread::spawn(move || summarizer::setup::admin_test(&core, &test_body("anthropic", json!(1_830_000))));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    lab.core.summarizer.stop();
+    reply.send(Reply { result: Err(backend::Failure::Limit(None)), reached: true }).unwrap();
+    let v = test.join().unwrap().unwrap();
+    assert_eq!((&v["ok"], &v["error"]), (&json!(false), &json!("the daemon is stopping")), "{v}");
+    assert_eq!(lab.log(), [], "no summary_log row");
+    assert_eq!((lab.meta("summary_limit_until_anthropic"), lab.meta("summary_stop_cause_anthropic")), (None, None), "no pause, no stop");
+    // once stopping, a test makes no call
+    let v = summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(1_830_000))).unwrap();
+    assert_eq!(v["error"], json!("the daemon is stopping"));
+    assert_eq!(g.inputs().len(), 1);
+}
+
+#[test]
+fn an_older_cli_without_wait_ms_and_a_bad_wait_ms_get_400_at_once_and_no_call_even_after_the_lock_frees() {
+    // the older CLI's own limit was 10 s, so it stopped waiting at 60 s; the daemon's limit is 600 s
+    let lab = Lab::new(json!({"backends": ["anthropic"], "timeout_seconds": 600}));
+    let (g, entered, reply) = gate(&lab, "anthropic");
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let run = held_check(&lab, &entered, t + 8 * MIN);
+    let r = admin_soon(&lab, br#"{"backend": "anthropic"}"#.to_vec()).expect("answered at once, not after the lock");
+    assert_eq!(r, Err("run `membaton summarizer test` again with the installed MemBaton".to_string()));
+    for bad in [json!(5000), json!(1_830_001), json!("60000"), json!(-1), json!(60_000.5), json!(null)] {
+        let r = admin_soon(&lab, test_body("anthropic", bad.clone())).expect("answered at once");
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("wait_ms must be")), "{bad}: {r:?}");
+    }
+    reply.send(answered()).unwrap();
+    run.join().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(g.inputs().len(), 1, "only the run's call, none for those requests after the lock freed");
+    assert_eq!(lab.outcomes(), ["written"]);
+}
+
+#[test]
+fn a_summarizer_test_is_busy_at_once_when_the_limit_does_not_fit_and_its_call_gets_only_the_time_left() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "timeout_seconds": 600}));
+    let (g, entered, reply) = gate(&lab, "anthropic");
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let run = held_check(&lab, &entered, t + 8 * MIN);
+    // a CLI whose own limit is 10 s waits 60 s: the daemon's 600 s cannot fit before 55 s
+    let v = admin_soon(&lab, test_body("anthropic", json!(60_000))).expect("busy at once").unwrap();
+    assert_eq!((&v["ok"], &v["error"]), (&json!(false), &json!("busy, try again")), "{v}");
+    reply.send(answered()).unwrap();
+    run.join().unwrap();
+    assert_eq!((g.inputs().len(), lab.outcomes()), (1, vec!["written".to_string()]), "no test call, no test row");
+    // with the lock free the call goes ahead, limited to the 55 s left
+    reply.send(answered()).unwrap();
+    let v = summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(60_000))).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    let limit = g.seen.lock().unwrap()[1].1;
+    assert!(limit <= Duration::from_secs(55) && limit > Duration::from_secs(50), "{limit:?}");
+}
+
+#[test]
+fn a_waiting_summarizer_test_gets_the_pass_lock_between_runs() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "timeout_seconds": 30}));
+    let (g, entered, reply) = gate(&lab, "anthropic");
+    let t = lab.t;
+    for sid in ["A", "B"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[cu(&format!("work of {sid}"))]);
+        lab.pending(Host::Claude, sid, &tp, t);
+    }
+    let run = held_check(&lab, &entered, t + 8 * MIN);
+    let core = lab.core.clone();
+    let test = std::thread::spawn(move || summarizer::setup::admin_test(&core, &test_body("anthropic", json!(1_830_000))));
+    std::thread::sleep(Duration::from_millis(300));
+    reply.send(answered()).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(g.inputs()[1], summarizer::SAMPLE, "the test's call comes before the next run");
+    reply.send(answered()).unwrap();
+    assert_eq!(test.join().unwrap().unwrap()["ok"], json!(true));
+    run.join().unwrap();
+    assert!(lab.ses(Host::Claude, "B").pending.is_some(), "B waits for the next check");
+}
+
+/// Answers each call with a checkpoint and moves the test clock 31 s on.
+struct Slow(Arc<std::sync::atomic::AtomicI64>);
+
+impl Backend for Slow {
+    fn call(&self, _: &Request) -> Reply {
+        self.0.fetch_add(31_000, std::sync::atomic::Ordering::SeqCst);
+        answered()
+    }
+}
+
+#[test]
+fn the_delivery_check_runs_between_runs_once_30_s_have_passed() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let w = t + 8 * MIN;
+    // due 45 s before the check starts: not yet for its first delivery check (60 s), due after the 31-s run
+    lab.sql(&format!("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms) VALUES ('claude', 'X', 'n1', 'start', 1, {}, {})", w - MIN, w - 45_000));
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(w));
+    lab.core.summarizer.set_test_backend("anthropic", Arc::new(Slow(clock.clone())));
+    summarizer::check(&lab.core, &|| clock.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(lab.outcomes(), ["written"]);
+    let state: String = lab.core.conn().query_row("SELECT state FROM delivery WHERE nonce='n1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "unverifiable", "checked after the run");
+}
+
+#[test]
+fn restart_reads_logs_a_database_error_per_session_and_goes_on() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    for sid in ["A", "B"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[cu("work")]);
+        for ev in ["session-start", "prompt", "stop"] {
+            lab.hook(Host::Claude, ev, sid, Some(&tp), t);
+        }
+    }
+    lab.sql("CREATE TRIGGER fail_a BEFORE UPDATE OF stop_worktree ON session WHEN NEW.session_id='A' BEGIN SELECT RAISE(ABORT, 'test failure'); END;");
+    summarizer::restart_reads(&lab.core).unwrap();
+    assert_eq!((lab.ses(Host::Claude, "A").stop_worktree, lab.ses(Host::Claude, "B").stop_worktree), (None, Some(lab.worktree_id())));
+    let log = std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap();
+    assert!(log.contains("claude summarizer branch read at start failed: database error: test failure"), "{log}");
+}
+
+
+/// A preparation hold (`State::set_test_prepare`): the receiver of its starts and the sender that releases it.
+fn hold_prepare(lab: &Lab) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (in_tx, in_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    lab.core.summarizer.set_test_prepare(Arc::new(move || {
+        let _ = in_tx.send(());
+        let _ = go_rx.lock().unwrap().recv();
+    }));
+    (in_rx, go_tx)
+}
+
+#[test]
+fn a_stop_during_the_preparation_of_a_run_or_a_test_makes_no_call_and_writes_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (g, _entered, _reply) = gate(&lab, "anthropic");
+    let (prepared, go) = hold_prepare(&lab);
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let before = lab.ses(Host::Claude, "A");
+    // a run held after its backend's preparation
+    let core = lab.core.clone();
+    let w = t + 8 * MIN;
+    let run = std::thread::spawn(move || summarizer::check(&core, &move || w));
+    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+    // a test held there too would wait for the pass lock; it is sent after the run ends
+    lab.core.summarizer.stop();
+    go.send(()).unwrap();
+    run.join().unwrap();
+    assert_eq!((g.inputs().len(), lab.log()), (0, vec![]), "no call, no row");
+    assert_eq!(lab.ses(Host::Claude, "A"), before);
+    // a test held after its preparation: no call either
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (g, _entered, _reply) = gate(&lab, "anthropic");
+    let (prepared, go) = hold_prepare(&lab);
+    let core = lab.core.clone();
+    let test = std::thread::spawn(move || summarizer::setup::admin_test(&core, &test_body("anthropic", json!(1_830_000))));
+    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+    lab.core.summarizer.stop();
+    go.send(()).unwrap();
+    let v = test.join().unwrap().unwrap();
+    assert_eq!(v["error"], json!("the daemon is stopping"), "{v}");
+    assert_eq!((g.inputs().len(), lab.log()), (0, vec![]), "no call, no row");
+}
+
+#[test]
+fn a_test_whose_time_ran_out_during_its_preparation_makes_no_call() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "timeout_seconds": 10}));
+    let (g, _entered, _reply) = gate(&lab, "anthropic");
+    let (prepared, go) = hold_prepare(&lab);
+    let core = lab.core.clone();
+    // 5,500 ms leaves 500 ms before the daemon's deadline; the preparation takes 1 s
+    let test = std::thread::spawn(move || summarizer::setup::admin_test(&core, &test_body("anthropic", json!(5_500))));
+    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    go.send(()).unwrap();
+    let v = test.join().unwrap().unwrap();
+    assert_eq!((&v["ok"], &v["error"]), (&json!(false), &json!("busy, try again")), "{v}");
+    assert_eq!((g.inputs().len(), lab.log()), (0, vec![]));
 }

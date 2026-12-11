@@ -652,7 +652,7 @@ fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_s
     let sum = json!({"backends": ["codex"], "codex_path": exe.to_string_lossy(), "daily_calls": 1});
     let env = Env::start_env(json!({"summarizer": sum}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let (login, cause) = codex::link_login(env.dir.path(), &user).unwrap();
-    let body = json!({"backend": "codex", "codex_home": login.to_json()}).to_string();
+    let body = json!({"backend": "codex", "codex_home": login.to_json(), "wait_ms": 1_830_000}).to_string();
     // the cap reached and runs stopped (a stop later than any settings change)
     let now = policy::wall_ms();
     let db = env.db();
@@ -758,13 +758,13 @@ fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting
     // `summarizer test` runs during the pause; one that meets the limit prints it and sets the pause
     unpause();
     rig.script(failed_turn(json!("usageLimitExceeded"), &[]));
-    let v = setup::admin_test(&rig.core, br#"{"backend": "codex"}"#).unwrap();
+    let v = setup::admin_test(&rig.core, br#"{"backend": "codex", "wait_ms": 1830000}"#).unwrap();
     assert_eq!((&v["ok"], &v["outcome"]), (&json!(false), &json!("limited")), "{v}");
     assert!(v["error"].as_str().unwrap().starts_with("the codex usage limit was reached; codex is used again after "), "{v}");
     assert!(until().is_some_and(|u| u > policy::wall_ms() + 59 * MIN));
     // a successful test lifts it
     rig.script(json!({}));
-    assert_eq!(setup::admin_test(&rig.core, br#"{"backend": "codex"}"#).unwrap()["ok"], json!(true));
+    assert_eq!(setup::admin_test(&rig.core, br#"{"backend": "codex", "wait_ms": 1830000}"#).unwrap()["ok"], json!(true));
     assert_eq!(until(), None);
 }
 

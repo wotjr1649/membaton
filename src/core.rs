@@ -261,6 +261,8 @@ impl Core {
     /// The tick (0005 spec section 3): prune without accepting a jump, then the sweep under `upgrade.lock`. The
     /// daemon calls it right after it starts serving and then every hour.
     pub fn tick(&self, home: &Home, w: i64) -> Tick {
+        #[cfg(debug_assertions)]
+        daemon::test_tick_hold(home);
         // reading: lines read "<time> daemon tick prune: <what>"; the clock-day skip is a hold, logged once
         let log = |cause: &str| hooklog::append(&home.dir, "daemon", "tick", cause);
         let prune = match self.tick_prune(w) {

@@ -13,7 +13,20 @@ use rusqlite::{TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+/// `summarizer test`'s answers when no call is made or a call is ended (0016 P0 row 6, spec 4).
+pub const STOPPING: &str = "the daemon is stopping";
+pub const BUSY: &str = "busy, try again";
+/// The 400 answer to a request without `wait_ms` (an older CLI).
+pub const OLD_CLI: &str = "run `membaton summarizer test` again with the installed MemBaton";
+/// The CLI's stop before any request when the running daemon is older than it.
+pub const OLDER_DAEMON: &str = "the running daemon is older than this command; run `membaton daemon stop`, then try again";
+/// `wait_ms`, the milliseconds the CLI waits for the answer: 3 times the longest limit plus 30 s at most.
+pub const WAIT_MS: std::ops::RangeInclusive<u64> = 5_001..=1_830_000;
+/// The daemon answers this long before the CLI stops waiting.
+const MARGIN: Duration = Duration::from_secs(5);
 
 /// Whether the process token is elevated, for `summarizer detect`'s symbolic-link line only (0010: no command
 /// refuses elevation). A token that cannot be read counts as not elevated, so detect claims no link ability.
@@ -135,9 +148,14 @@ fn test_one(
         Ok(r) => r,
         Err(e) => return fail(out, e.clone()),
     };
+    // only a daemon of this release or newer knows `wait_ms`; an older one would call with no reader (0016 P0 row 6)
+    if !crate::release::Version::parse(&ready.health.version).is_some_and(|v| v >= crate::release::Version::current()) {
+        return fail(out, OLDER_DAEMON.into());
+    }
     let auth = format!("Bearer {}", ready.token);
     // a run in flight (with its input-fault sample) finishes first, then the test takes up to the time limit
     let wait = Duration::from_secs(3 * u64::from(s.timeout_seconds) + 30);
+    body["wait_ms"] = json!(wait.as_millis() as u64);
     let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
     let r = match client::request(ready.port, "POST", "/admin/summarizer/test", &headers, body.to_string().as_bytes(), wait) {
         Ok(r) => r,
@@ -163,18 +181,60 @@ fn test_one(
 /// list error holds (which it leaves in place). Its `summary_log` row has outcome `test` when the answer fits the
 /// schema, which lifts that backend's stop and pause; a setup error stops it and a usage limit pauses it as a run's
 /// would. For claude, a `.credentials.json` in MemBaton's Claude folder is deleted before and after the call as in a
-/// run; `login_deleted` says a regular one was. Err: a malformed request.
+/// run; `login_deleted` says a regular one was. Err: a malformed request, or one without `wait_ms` (an older CLI).
+///
+/// `wait_ms` (0016 P0 row 6) sets one deadline 5 s before the CLI stops waiting: the test waits for the pass lock only
+/// while the backend's limit still fits before it (else "busy, try again", no call), and its call gets the time left.
+/// The daemon's shutdown ends a waiting test, or its call, with "the daemon is stopping" and no row, stop or pause.
 pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
+    let t0 = Instant::now();
     let v: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(body).map_err(|e| e.to_string())? };
     let b = v["backend"].as_str().filter(|b| settings::BACKENDS.contains(b)).ok_or("backend must be codex, claude, anthropic or openai")?;
     let login = match v.get("codex_home") {
         None => None,
         Some(h) => Some(Login::from_json(h).ok_or(r#"codex_home must be {"link": <absolute path>} or {"fallback": <absolute path>}"#)?),
     };
+    let wait = match v.get("wait_ms") {
+        None => return Err(OLD_CLI.into()),
+        Some(w) => w.as_u64().filter(|w| WAIT_MS.contains(w)).ok_or("wait_ms must be a whole number from 5001 to 1830000")?,
+    };
+    let deadline = t0 + Duration::from_millis(wait) - MARGIN;
+    let no_call = |error: &str| -> Result<Value, String> { Ok(json!({"ok": false, "backend": b, "error": error})) };
     let db = |e: rusqlite::Error| format!("database error: {e}");
-    let _one = core.summarizer.pass.lock().unwrap_or_else(|e| e.into_inner());
+    // counted from here, so the pass returns between runs; the next check is woken once the test is done
+    struct Waiting<'a>(&'a Core);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.summarizer.tests.fetch_sub(1, Ordering::SeqCst);
+            self.0.summarizer.wake();
+        }
+    }
+    core.summarizer.tests.fetch_add(1, Ordering::SeqCst);
+    let _waiting = Waiting(core);
+    let _one = {
+        core.summarizer.reload();
+        let limit = Duration::from_secs(u64::from(core.summarizer.settings().timeout_seconds));
+        loop {
+            if core.summarizer.stopping() {
+                return no_call(STOPPING);
+            }
+            match core.summarizer.pass.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() + limit > deadline {
+                return no_call(BUSY);
+            }
+            core.summarizer.sleep(Duration::from_millis(50));
+        }
+    };
     core.summarizer.reload();
     let s = core.summarizer.settings();
+    // checked after the lock and before the call
+    if core.summarizer.stopping() {
+        return no_call(STOPPING);
+    }
     if let Some(l) = &login {
         meta_put(&core.conn(), "summary_codex_home", &l.meta()).map_err(db)?;
     }
@@ -182,18 +242,26 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let keys = backend::read_env(&core.summarizer.home);
     let schema = schema();
     let instructions = instructions(&core.language);
+    // claude: no `.credentials.json` in MemBaton's Claude folder before and after the call (U38)
+    let clear = || if b == "claude" { clear_claude(core, "-") } else { Ok(false) };
+    let before = clear();
+    // the preparation above takes time: the stop flag and the time left are read again right before the call
+    if core.summarizer.stopping() {
+        return no_call(STOPPING);
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if before.is_ok() && left.is_zero() {
+        return no_call(BUSY);
+    }
     let req = Request {
         instructions: &instructions,
         input: SAMPLE,
         schema: &schema,
         model: s.model(b),
         effort: s.effort(b),
-        timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
+        timeout: Duration::from_secs(u64::from(s.timeout_seconds)).min(left),
         keys: &keys,
     };
-    // claude: no `.credentials.json` in MemBaton's Claude folder before and after the call (U38)
-    let clear = || if b == "claude" { clear_claude(core, "-") } else { Ok(false) };
-    let before = clear();
     let t = Instant::now();
     let r = match before {
         Err(c) => backend::Reply { result: Err(Failure::Setup(c)), reached: false },
@@ -202,6 +270,10 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     let latency = r.reached.then(|| t.elapsed().as_millis() as i64);
     let after = if before.is_ok() { clear() } else { Ok(false) };
     let login_deleted = before == Ok(true) || after == Ok(true);
+    // a call the daemon's shutdown ended: no row, stop or pause
+    if core.summarizer.stopping() {
+        return no_call(STOPPING);
+    }
     let a = r.result.as_ref().ok();
     let judged = judge(&r);
     // spec: the fixed sample with an input fault or an unusable answer is a setup error for a run's sample; the test
@@ -240,9 +312,6 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         )
         .map_err(db)?;
         tx.commit().map_err(db)?;
-    }
-    if outcome == "test" {
-        core.summarizer.wake();
     }
     Ok(json!({
         "ok": outcome == "test", "backend": b, "outcome": outcome, "error": stop.map(String::from).or(error),

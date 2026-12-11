@@ -739,7 +739,7 @@ fn through_the_daemon_the_test_url_is_used_and_the_key_reaches_no_log_or_summary
     let key = "sk-ant-api03-SECRETKEYVALUE0123456789abcdef";
     std::fs::write(env.dir.path().join(".env"), format!("ANTHROPIC_API_KEY={key}\n")).unwrap();
     let auth = format!("Bearer {}", common::harness::TOKEN);
-    let post = || env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], br#"{"backend": "anthropic"}"#).json();
+    let post = || env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], br#"{"backend": "anthropic", "wait_ms": 1830000}"#).json();
     let v = post();
     assert_eq!((&v["ok"], &v["in_tokens"], &v["out_tokens"]), (&json!(true), &json!(896), &json!(319)), "{v}");
     assert!(stub.got()[0].head.contains(&format!("x-api-key: {key}")), "the request carried the key");
@@ -871,7 +871,8 @@ fn curl_call(curl: &Path, timeout: Duration) -> Reply {
 }
 
 fn fake_launches(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(dir.join("fake_claude.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    // a line still being written (the reader polls beside the writer) is left for the next read
+    std::fs::read_to_string(dir.join("fake_claude.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
 #[test]
@@ -929,7 +930,7 @@ fn proxy_vars() -> Vec<(&'static str, &'static str)> {
 fn admin_claude_test(port: u16, wait: Duration) -> std::io::Result<Value> {
     let auth = format!("Bearer {}", common::harness::TOKEN);
     let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
-    membaton::client::request(port, "POST", "/admin/summarizer/test", &headers, br#"{"backend":"claude"}"#, wait).map(|r| r.json())
+    membaton::client::request(port, "POST", "/admin/summarizer/test", &headers, br#"{"backend":"claude","wait_ms":1830000}"#, wait).map(|r| r.json())
 }
 
 #[test]
@@ -1001,4 +1002,208 @@ fn a_killed_daemon_takes_its_summarizer_children_with_it() {
     assert!(call.join().unwrap().is_err(), "the call ended with the daemon");
     let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
     assert!(!log.contains("daemon start job:"), "the daemon joined its job: {log}");
+}
+
+
+// ---- 0016 P3: the daemon's shutdown order and deadline ----
+
+/// Size and modification time of the database and its WAL.
+fn db_files(home: &Path) -> Vec<(u64, Option<std::time::SystemTime>)> {
+    ["membaton.db", "membaton.db-wal"].iter().map(|n| std::fs::metadata(home.join(n)).map_or((0, None), |m| (m.len(), m.modified().ok()))).collect()
+}
+
+fn post_shutdown(port: u16) -> u16 {
+    let auth = format!("Bearer {}", common::harness::TOKEN);
+    membaton::client::request(port, "POST", "/admin/shutdown", &[("Authorization", &auth)], b"", Duration::from_secs(5)).unwrap().status
+}
+
+#[test]
+fn shutdown_ends_a_test_call_and_a_hook_s_wait_and_frees_the_lock_after_the_last_write_within_5_s() {
+    use std::time::Instant;
+    let t = TempDir::new("shut");
+    let bin = t.path().join("bin");
+    let exe = install_fake(&bin);
+    // the backend answers, then hangs with a grandchild holding its output: the call stays in flight
+    std::fs::write(bin.join("fake_claude.json"), json!({"grandchild": true, "hang": true}).to_string()).unwrap();
+    let repo = t.path().join("repo");
+    new_repo(&repo);
+    let mut env = Env::start_with(json!({"summarizer": {"backends": ["claude"], "claude_path": exe.to_string_lossy(), "timeout_seconds": 120}}));
+    std::fs::write(env.dir.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\n").unwrap();
+    let port = env.port;
+    let call = std::thread::spawn(move || admin_claude_test(port, Duration::from_secs(60)));
+    let until = Instant::now() + Duration::from_secs(20);
+    let launch = loop {
+        if let Some(l) = fake_launches(&bin).pop() {
+            break l;
+        }
+        assert!(Instant::now() < until, "the daemon started no backend");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (pid, gc) = pids(&launch);
+    // a Stop hook: its delivery check waits 2 s after it
+    env.hook_ok("session-start", &common::harness::hreq("claude", "session-start", "sd1", &repo));
+    env.hook_ok("stop", &common::harness::hreq("claude", "stop", "sd1", &repo));
+    let rows = common::harness::count(&env.db(), "SELECT count(*) FROM summary_log");
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(port), 200);
+    let v = call.join().unwrap().expect("the test call answered");
+    assert_eq!((&v["ok"], &v["error"]), (&json!(false), &json!("the daemon is stopping")), "{v}");
+    while membaton::daemon::read_lock(env.dir.path()).unwrap() != membaton::daemon::LockState::Free {
+        assert!(t0.elapsed() < Duration::from_secs(6), "daemon.lock still held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let at_release = db_files(env.dir.path());
+    assert!(daemon.wait(Duration::from_secs(5).saturating_sub(t0.elapsed())), "the process did not end within 5 s of the shutdown");
+    env.wait_exit();
+    assert!(ends(pid) && ends(gc), "the backend's tree ({pid}, {gc}) outlived the daemon");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(db_files(env.dir.path()), at_release, "a database write followed the lock's release");
+    assert_eq!(common::harness::count(&env.db(), "SELECT count(*) FROM summary_log"), rows, "the ended test wrote no row");
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("did not end within"), "{log}");
+}
+
+#[test]
+fn a_shutdown_step_past_the_deadline_ends_the_process_at_the_deadline() {
+    let _timed = timed();
+    use std::time::Instant;
+    let mut env = Env::start();
+    // debug builds: a blocking task that ignores the stop flag holds the runtime's shutdown
+    std::fs::write(env.dir.path().join("test-shutdown-stall"), "").unwrap();
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(env.port), 200);
+    assert!(daemon.wait(Duration::from_secs(10)), "the process did not end");
+    let took = t0.elapsed();
+    assert_eq!(env.wait_exit(), Some(1), "ended by the deadline thread");
+    assert!(took >= Duration::from_millis(4950) && took < Duration::from_millis(5500), "{took:?}");
+    // the line is best effort (0016 spec 4); its wording and write are tested in daemon.rs with controlled steps
+    assert_eq!(membaton::daemon::read_lock(env.dir.path()).unwrap(), membaton::daemon::LockState::Free, "Windows released the lock with the process");
+}
+
+
+#[test]
+fn a_stalled_log_open_does_not_hold_the_process_past_the_deadline() {
+    let _timed = timed();
+    use std::time::Instant;
+    let mut env = Env::start();
+    // a stalled step, and the log thread stalled before it opens the log file (debug builds, test home)
+    std::fs::write(env.dir.path().join("test-shutdown-stall"), "").unwrap();
+    std::fs::write(env.dir.path().join("test-log-stall"), "").unwrap();
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(env.port), 200);
+    assert!(daemon.wait(Duration::from_secs(10)), "the process did not end");
+    let took = t0.elapsed();
+    assert_eq!(env.wait_exit(), Some(1), "ended by the deadline thread");
+    assert!(took >= Duration::from_millis(4950) && took < Duration::from_millis(5500), "ended at the one deadline: {took:?}");
+    assert_eq!(membaton::daemon::read_lock(env.dir.path()).unwrap(), membaton::daemon::LockState::Free);
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("did not end within"), "the stalled log thread wrote no line: {log}");
+}
+
+#[test]
+fn a_stalled_log_write_does_not_hold_the_process_past_the_deadline() {
+    let _timed = timed();
+    use std::time::Instant;
+    let mut env = Env::start();
+    // a stalled step, and the log thread stalled with the log file open, in place of its write (debug builds, test home)
+    std::fs::write(env.dir.path().join("test-shutdown-stall"), "").unwrap();
+    std::fs::write(env.dir.path().join("test-log-write-stall"), "").unwrap();
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(env.port), 200);
+    assert!(daemon.wait(Duration::from_secs(10)), "the process did not end");
+    let took = t0.elapsed();
+    assert_eq!(env.wait_exit(), Some(1), "ended by the deadline thread");
+    assert!(took >= Duration::from_millis(4950) && took < Duration::from_millis(5500), "ended at the one deadline: {took:?}");
+    assert_eq!(membaton::daemon::read_lock(env.dir.path()).unwrap(), membaton::daemon::LockState::Free);
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("did not end within"), "the stalled log thread wrote no line: {log}");
+}
+
+/// A daemon whose first tick is held in progress (debug builds: `MEMBATON_TEST_TICK_HOLD`) until `hold` is removed.
+fn held_tick(hold: &Path) -> Env {
+    std::fs::write(hold, "").unwrap();
+    let env = Env::start_env(json!({}), &[("MEMBATON_TEST_TICK_HOLD", hold.as_os_str())]);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !hold.with_extension("entered").exists() {
+        assert!(std::time::Instant::now() < until, "the tick did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    env
+}
+
+#[test]
+fn shutdown_keeps_the_lock_until_a_tick_in_progress_ends_and_writes_nothing_after_it() {
+    let _timed = timed();
+    use std::time::Instant;
+    let t = TempDir::new("tickhold");
+    let hold = t.path().join("tick.hold");
+    let mut env = held_tick(&hold);
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(env.port), 200);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_ne!(membaton::daemon::read_lock(env.dir.path()).unwrap(), membaton::daemon::LockState::Free, "the lock is kept while the tick runs");
+    assert!(!daemon.wait(Duration::ZERO));
+    std::fs::remove_file(&hold).unwrap();
+    while membaton::daemon::read_lock(env.dir.path()).unwrap() != membaton::daemon::LockState::Free {
+        assert!(t0.elapsed() < Duration::from_secs(6), "daemon.lock still held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let at_release = db_files(env.dir.path());
+    assert!(daemon.wait(Duration::from_secs(5).saturating_sub(t0.elapsed())), "the process did not end within 5 s of the shutdown");
+    env.wait_exit();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(db_files(env.dir.path()), at_release, "a database write followed the lock's release");
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("did not end within"), "a normal end, not the watchdog's: {log}");
+}
+
+#[test]
+fn a_tick_still_running_at_the_deadline_is_ended_by_the_watchdog() {
+    let _timed = timed();
+    use std::time::Instant;
+    let t = TempDir::new("tickhold");
+    let hold = t.path().join("tick.hold");
+    let mut env = held_tick(&hold);
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(env.port), 200);
+    assert!(daemon.wait(Duration::from_secs(10)), "the process did not end");
+    let took = t0.elapsed();
+    assert_eq!(env.wait_exit(), Some(1), "ended by the deadline thread");
+    let _ = std::fs::remove_file(&hold);
+    assert!(took >= Duration::from_millis(4950) && took < Duration::from_millis(5500), "{took:?}");
+    // the line is best effort (0016 spec 4); its wording and write are tested in daemon.rs with controlled steps
+    assert_eq!(membaton::daemon::read_lock(env.dir.path()).unwrap(), membaton::daemon::LockState::Free);
+}
+
+
+#[test]
+fn a_shutdown_ending_after_4_75_s_but_before_5_s_ends_normally() {
+    let _timed = timed();
+    use std::time::Instant;
+    let mut env = Env::start();
+    // the last step ends 150 ms before the deadline, past 4.75 s (debug builds, test home)
+    std::fs::write(env.dir.path().join("test-finish-late"), "").unwrap();
+    let daemon = membaton::proc::Process::open(env.pid()).expect("the daemon process");
+    let t0 = Instant::now();
+    assert_eq!(post_shutdown(env.port), 200);
+    assert!(daemon.wait(Duration::from_secs(10)), "the process did not end");
+    let took = t0.elapsed();
+    let code = env.wait_exit();
+    assert!(took >= Duration::from_millis(4850), "{took:?}");
+    assert_eq!(code, Some(0), "a normal exit, not the watchdog's ({took:?})");
+    assert_eq!(membaton::daemon::read_lock(env.dir.path()).unwrap(), membaton::daemon::LockState::Free);
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("did not end within"), "{log}");
+}
+
+/// The shutdown-timing tests run one at a time: five daemons stopping at once in a debug build skew a 5-s deadline.
+fn timed() -> std::sync::MutexGuard<'static, ()> {
+    static TIMED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TIMED.lock().unwrap_or_else(|e| e.into_inner())
 }

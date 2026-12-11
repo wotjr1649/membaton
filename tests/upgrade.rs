@@ -19,9 +19,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 fn fake(version: &str, mode: &str, migrate_ms: u64) -> Vec<u8> {
+    fake_cfg(json!({"version": version, "mode": mode, "migrate_ms": migrate_ms}))
+}
+
+/// The fake daemon with this `#FAKECFG` object.
+fn fake_cfg(cfg: serde_json::Value) -> Vec<u8> {
     let exe = Path::new(EXE).with_file_name("examples").join("fake_daemon.exe");
     let mut b = std::fs::read(&exe).expect("examples/fake_daemon.exe: cargo test builds the examples");
-    b.extend(format!("\n#FAKECFG{}", json!({"version": version, "mode": mode, "migrate_ms": migrate_ms})).as_bytes());
+    b.extend(format!("\n#FAKECFG{cfg}").as_bytes());
     b
 }
 
@@ -91,6 +96,16 @@ impl Lab {
     fn upgrade_with(&self, new: &[u8], l: &Limits) -> Run {
         let (rel, exe) = self.release("9.2.0", new, new);
         upgrade::run(&self.home(), &rel, Some(&exe), l)
+    }
+
+    /// The handoff's and rollback's stages with their elapsed ms (debug builds, test home), for failure messages.
+    fn stages(&self) -> String {
+        std::fs::read_to_string(self.h.path().join("test-stages")).unwrap_or_default()
+    }
+
+    /// The elapsed ms of the first stage that starts with `name`.
+    fn stage_ms(&self, name: &str) -> Option<u64> {
+        self.stages().lines().find(|l| l.starts_with(name)).and_then(|l| l.rsplit(' ').nth(1)?.parse().ok())
     }
 
     fn live_version(&self) -> String {
@@ -247,7 +262,7 @@ fn a_daemon_lock_held_empty_before_the_handoff_is_waited_for() {
     });
     let r = lab.upgrade(&fake("9.2.0", "ok", 0));
     t.join().unwrap();
-    assert!(Lab::done("updated")(&r), "{r:?}");
+    assert!(Lab::done("updated")(&r), "{r:?}\n{}", lab.stages());
 }
 
 #[test]
@@ -735,4 +750,124 @@ fn session_start_shows_the_start_storm_notice_once() {
     let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
     assert_eq!(v["systemMessage"], start_failure_notice(Some(&StartCause::Storm)));
     assert_eq!(hook().stdout, "", "once per session");
+}
+
+
+// ---- 0016 P3: the handoff and the rollback wait for the daemon's process, not only its lock ----
+
+#[test]
+fn the_handoff_waits_for_the_old_daemon_s_process_and_not_only_its_lock() {
+    // the old daemon frees daemon.lock 2 s before it ends, its port still bound; the new one retries its bind for 1 s
+    let lab = Lab::new("ok");
+    std::fs::write(lab.live(), fake_cfg(json!({"version": "0.1.0", "mode": "ok", "linger_ms": 2000}))).unwrap();
+    lab.start_old();
+    // room over the 2-s linger for the stop and the new start (test limits; the product's stay)
+    let l = Limits { stop: Duration::from_secs(8), start: Duration::from_secs(8), health: Duration::from_secs(8), ..limits() };
+    let r = lab.upgrade_with(&fake("9.2.0", "ok", 0), &l);
+    let stages = lab.stages();
+    assert!(Lab::done("updated")(&r), "{r:?}\n{stages}");
+    let (asked, waited, started) = (lab.stage_ms("handoff shutdown request sent"), lab.stage_ms("handoff handle wait: true"), lab.stage_ms("handoff new start"));
+    assert!(matches!((asked, waited, started), (Some(a), Some(w), Some(s)) if w >= a + 1900 && s >= w), "the new start follows the old process's end, after its linger:\n{stages}");
+    assert_eq!(lab.answering().as_deref(), Some("9.2.0"), "{stages}");
+}
+
+#[test]
+fn the_rollback_waits_for_the_new_daemon_s_process_before_it_starts_the_old_one() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    // the new daemon answers as another version, so the handoff rolls back; it frees its lock 2 s before it ends
+    let l = Limits { stop: Duration::from_secs(8), start: Duration::from_secs(8), health: Duration::from_secs(8), ..limits() };
+    let r = lab.upgrade_with(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "health_version": "9.1.9", "linger_ms": 2000})), &l);
+    let stages = lab.stages();
+    assert!(Lab::done("rolled_back")(&r), "{r:?}\n{stages}");
+    let (asked, waited, started) = (lab.stage_ms("rollback shutdown request sent"), lab.stage_ms("rollback handle wait: true"), lab.stage_ms("rollback old start"));
+    assert!(matches!((asked, waited, started), (Some(a), Some(w), Some(s)) if w >= a + 1900 && s >= w), "the old start follows the new process's end, after its linger:\n{stages}");
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"), "the old daemon could bind once the new one had ended:\n{stages}");
+}
+
+#[test]
+fn summarizer_test_stops_before_any_request_when_the_daemon_is_older() {
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let out = membaton::summarizer::setup::cli_test(&lab.home(), &lab.live(), Some("anthropic"), lab.h.path(), None).unwrap_err();
+    assert!(out.contains("the running daemon is older than this command; run `membaton daemon stop`, then try again"), "{out}");
+    assert!(!out.contains("summarizer test failed"), "{out}");
+}
+
+
+// ---- 0016 P3: a daemon whose end cannot be confirmed ----
+
+#[test]
+fn the_lock_holder_is_identified_only_by_a_handle_no_newer_than_the_first_read_and_the_same_running_pid() {
+    use membaton::upgrade::{Daemon, identify};
+    use std::cell::Cell;
+    let running = |pid| Ok(LockState::Running { pid, port: 1 });
+    // reads in order, each process a (pid, creation time)
+    let run = |reads: Vec<std::io::Result<LockState>>, open: Option<(u32, i64)>| {
+        let (reads, at) = (std::cell::RefCell::new(reads.into_iter()), Cell::new(0));
+        let read = || {
+            at.set(at.get() + 1);
+            reads.borrow_mut().next().unwrap_or(Ok(LockState::Free))
+        };
+        identify(100, &read, &|_| open, &|p: &(u32, i64)| Some(p.1))
+    };
+    assert!(matches!(run(vec![running(7), running(7)], Some((7, 100))), Daemon::Held((7, 100))));
+    assert!(matches!(run(vec![Ok(LockState::Free)], Some((7, 1))), Daemon::Unconfirmed), "a lock freed since the caller saw the daemon");
+    assert!(matches!(run(vec![Ok(LockState::Starting)], Some((7, 1))), Daemon::Unconfirmed));
+    assert!(matches!(run(vec![running(7), running(7)], None), Daemon::Unconfirmed), "a handle that cannot be opened");
+    assert!(matches!(run(vec![running(7), running(7)], Some((7, 101))), Daemon::Unconfirmed), "a newer process holds a reused pid");
+    assert!(matches!(run(vec![running(7), running(8)], Some((7, 1))), Daemon::Unconfirmed), "another daemon took the lock");
+    assert!(matches!(run(vec![running(7), Ok(LockState::Free)], Some((7, 1))), Daemon::Unconfirmed), "the daemon ended between the reads");
+}
+
+#[test]
+fn a_handoff_whose_old_daemon_cannot_be_opened_stops_and_leaves_it_running() {
+    // the old daemon would free its lock 2 s before it ends; its handle cannot be opened (debug builds: test-refuse-open)
+    let lab = Lab::new("ok");
+    std::fs::write(lab.live(), fake_cfg(json!({"version": "0.1.0", "mode": "ok", "linger_ms": 2000}))).unwrap();
+    lab.start_old();
+    std::fs::write(lab.h.path().join("test-refuse-open"), "").unwrap();
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
+    assert!(Lab::done("failed")(&r), "{r:?}");
+    assert_eq!(cause(&r), upgrade::UNCONFIRMED);
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"), "not asked to stop");
+}
+
+#[test]
+fn a_rollback_whose_new_daemon_cannot_be_opened_does_not_undo_the_update() {
+    let lab = Lab::new("ok");
+    std::fs::write(lab.h.path().join("test-refuse-open"), "").unwrap();
+    // the new daemon answers as another version and frees its lock 2 s before it ends
+    let r = lab.upgrade(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "health_version": "9.1.9", "linger_ms": 2000})));
+    assert!(Lab::done("failed")(&r), "{r:?}");
+    assert!(cause(&r).contains("the new daemon did not stop, so the update was not undone"), "{r:?}");
+    assert_eq!(lab.live_version(), "membaton 9.2.0");
+}
+
+
+#[test]
+fn a_handoff_whose_old_daemon_freed_its_lock_after_answering_but_still_runs_stops() {
+    let lab = Lab::new("ok");
+    std::fs::write(lab.live(), fake_cfg(json!({"version": "0.1.0", "mode": "ok", "free_on_file": true}))).unwrap();
+    lab.start_old();
+    // between the /health answer and the identification, the old daemon frees its lock and keeps running
+    std::fs::write(lab.h.path().join("test-free-first"), "").unwrap();
+    let r = lab.upgrade(&fake("9.2.0", "ok", 0));
+    assert!(Lab::done("failed")(&r), "{r:?}\n{}", lab.stages());
+    assert_eq!(cause(&r), upgrade::UNCONFIRMED);
+    assert_eq!(lab.live_version(), "membaton 0.1.0");
+    assert_eq!(lab.answering().as_deref(), Some("0.1.0"), "no new daemon started beside it");
+}
+
+#[test]
+fn a_rollback_whose_new_daemon_freed_its_lock_but_still_runs_does_not_undo_the_update() {
+    let lab = Lab::new("ok");
+    std::fs::write(lab.h.path().join("test-free-first"), "").unwrap();
+    // the new daemon answers as another version; after rollback reads it Running, it frees its lock and keeps running
+    let r = lab.upgrade(&fake_cfg(json!({"version": "9.2.0", "mode": "ok", "health_version": "9.1.9", "free_on_file": true})));
+    assert!(Lab::done("failed")(&r), "{r:?}\n{}", lab.stages());
+    assert!(cause(&r).contains("the new daemon did not stop, so the update was not undone"), "{r:?}");
+    assert_eq!(lab.live_version(), "membaton 9.2.0");
+    assert_ne!(lab.answering().as_deref(), Some("0.1.0"), "the old daemon was not started beside it");
 }

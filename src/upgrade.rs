@@ -606,6 +606,60 @@ pub fn wait_free(home: &Home, cap: Duration) -> bool {
     }
 }
 
+/// The daemon a stop waits for (0016 spec 4).
+pub enum Daemon<P = proc::Process> {
+    /// No daemon was observed.
+    Absent,
+    /// The lock holder's process, opened for `SYNCHRONIZE` and identified.
+    Held(P),
+    /// A daemon was observed, but its process could not be opened or identified: its end cannot be confirmed.
+    Unconfirmed,
+}
+
+/// The cause when the daemon's end cannot be confirmed.
+pub const UNCONFIRMED: &str = "the running daemon's process cannot be opened, so its end cannot be confirmed";
+
+/// Identifies the lock holder of a daemon the caller already observed (its `/health` answered or its lock read
+/// Running), so a lock found free since then is not "no daemon": its process may still run. `before` is taken before
+/// the first read: the process opened under the pid read must not be newer (a newer one holds a reused pid), and once
+/// its handle is held the lock must still name that running pid.
+pub fn identify<P>(before: i64, read: &dyn Fn() -> io::Result<LockState>, open: &dyn Fn(u32) -> Option<P>, ctime: &dyn Fn(&P) -> Option<i64>) -> Daemon<P> {
+    let Ok(LockState::Running { pid, .. }) = read() else { return Daemon::Unconfirmed };
+    let Some(p) = open(pid).filter(|p| ctime(p).is_some_and(|c| c <= before)) else { return Daemon::Unconfirmed };
+    match read() {
+        Ok(LockState::Running { pid: q, .. }) if q == pid => Daemon::Held(p),
+        _ => Daemon::Unconfirmed,
+    }
+}
+
+/// The daemon the caller observed, identified by `daemon.lock` before it is asked to stop. Debug builds, test home:
+/// `test-refuse-open` makes the open fail, and `test-free-first` has a fake daemon free its lock first, its process
+/// still running (0016 plan, Tests).
+pub fn daemon_process(home: &Home) -> Daemon {
+    let before = proc::now_ticks();
+    let test = |name: &str| cfg!(debug_assertions) && home.test && home.dir.join(name).exists();
+    if test("test-free-first") {
+        let _ = std::fs::write(home.dir.join("fake-free"), "");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !matches!(daemon::read_lock(&home.dir), Ok(LockState::Free)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let refused = test("test-refuse-open");
+    identify(before, &|| daemon::read_lock(&home.dir), &|pid| if refused { None } else { proc::Process::open(pid) }, &proc::Process::ctime)
+}
+
+/// Within `cap`: the daemon `d` has ended and `daemon.lock` is free. A free lock alone is not a stopped daemon, so an
+/// unconfirmed one never counts as stopped.
+pub fn wait_stopped(home: &Home, d: &Daemon, cap: Duration) -> bool {
+    let until = Instant::now() + cap;
+    match d {
+        Daemon::Absent => wait_free(home, cap),
+        Daemon::Held(p) => p.wait(cap) && wait_free(home, until.saturating_duration_since(Instant::now())),
+        Daemon::Unconfirmed => false,
+    }
+}
+
 /// An authenticated `/admin/shutdown` answered 200.
 pub fn shutdown(port: u16, token: &str) -> bool {
     let auth = format!("Bearer {token}");
@@ -669,7 +723,18 @@ fn swapped_back(swap: &Swap, l: &Limits, cause: String) -> Outcome {
     }
 }
 
+/// Debug builds, test home: a handoff or rollback stage and the ms since `t0`, appended to `test-stages`, so a failed
+/// test names where its time went (0016 plan, Tests).
+fn stage(home: &Home, t0: Instant, name: &str) {
+    if cfg!(debug_assertions) && home.test {
+        use std::io::Write;
+        let line = format!("{name} {} ms\n", t0.elapsed().as_millis());
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(home.dir.join("test-stages")).and_then(|mut f| f.write_all(line.as_bytes()));
+    }
+}
+
 fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -> Outcome {
+    let t0 = Instant::now();
     let db = home.dir.join("membaton.db");
     if !wait_while_starting(home, l.migrate) {
         return migrating();
@@ -687,12 +752,24 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -
         },
         None => None,
     };
-    if let Some(h) = answers(Instant::now() + Duration::from_secs(1)) {
+    stage(home, t0, "handoff waited for a starting daemon");
+    let first = answers(Instant::now() + Duration::from_secs(1));
+    stage(home, t0, if first.is_some() { "handoff health: answered" } else { "handoff health: no answer" });
+    if let Some(h) = first {
         if Version::parse(&h.version).is_some_and(|v| v > target) {
             return swapped_back(swap, l, format!("a newer daemon {} runs", h.version));
         }
-        shutdown(port, token.as_deref().unwrap_or_default());
-        if !wait_free(home, l.stop) {
+        let old = daemon_process(home);
+        stage(home, t0, if matches!(old, Daemon::Unconfirmed) { "handoff identify: unconfirmed" } else { "handoff identify: held" });
+        if matches!(old, Daemon::Unconfirmed) {
+            return swapped_back(swap, l, UNCONFIRMED.into());
+        }
+        stage(home, t0, "handoff shutdown request sent");
+        let asked = shutdown(port, token.as_deref().unwrap_or_default());
+        stage(home, t0, &format!("handoff shutdown answer: {asked}"));
+        let stopped = wait_stopped(home, &old, l.stop);
+        stage(home, t0, &format!("handoff handle wait: {stopped}"));
+        if !stopped {
             return swapped_back(swap, l, "the running daemon did not stop".into());
         }
     }
@@ -700,11 +777,15 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -
         Ok(c) => c,
         Err(e) => return rollback(home, live, swap, &schema, l, e, None),
     };
-    let cause = match wait_started(home, &child, l) {
+    stage(home, t0, "handoff new start");
+    let started = wait_started(home, &child, l);
+    stage(home, t0, "handoff new daemon took its lock or ended");
+    let cause = match started {
         Started::Port => {
             let until = Instant::now() + l.health;
             loop {
                 if answers((Instant::now() + Duration::from_secs(1)).min(until)).is_some_and(|h| h.version == target.to_string()) {
+                    stage(home, t0, "handoff new daemon answered");
                     return ("updated", None, None);
                 }
                 if Instant::now() >= until {
@@ -730,14 +811,22 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -
 /// Stops the new daemon, then keeps the new exe when the schema moved on, else swaps back and starts the old
 /// daemon (none after a bind refused as in use, whose port is `refused_port`).
 fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &Limits, cause: String, refused_port: Option<u16>) -> Outcome {
+    let t0 = Instant::now();
+    let mut new = Daemon::Absent;
     if let Ok(LockState::Running { pid, port }) = daemon::read_lock(&home.dir) {
+        new = daemon_process(home);
+        stage(home, t0, if matches!(new, Daemon::Unconfirmed) { "rollback identify: unconfirmed" } else { "rollback identify: held" });
+        stage(home, t0, "rollback shutdown request sent");
         let asked = auth::read_token(&home.dir).ok().is_some_and(|t| shutdown(port, &t));
+        stage(home, t0, &format!("rollback shutdown answer: {asked}"));
         // only a process running the current membaton.exe is ended; a renamed old exe never matches
         if !asked && proc::image_path(i64::from(pid)).is_some_and(|i| same_file(Path::new(&i), live)) {
             proc::terminate(i64::from(pid));
         }
     }
-    if !wait_free(home, l.stop) {
+    let stopped = wait_stopped(home, &new, l.stop);
+    stage(home, t0, &format!("rollback handle wait: {stopped}"));
+    if !stopped {
         // restoring under a daemon that still runs would leave it running from the renamed file
         return ("failed", Some(format!("{cause}; the new daemon did not stop, so the update was not undone; run `membaton daemon stop`, then `membaton setup`")), None);
     }
@@ -757,7 +846,9 @@ fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &
     if refused_port.is_some() {
         return ("failed", Some(cause), None);
     }
-    match start_daemon(home, live, l, None) {
+    let started = start_daemon(home, live, l, None);
+    stage(home, t0, "rollback old start");
+    match started {
         Ok(_) => ("rolled_back", Some(cause), None),
         Err(e) => ("rolled_back", Some(format!("{cause}; {e}")), None),
     }

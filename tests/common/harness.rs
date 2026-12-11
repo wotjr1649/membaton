@@ -10,12 +10,18 @@ use std::time::{Duration, Instant};
 
 pub const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// A free port that is not the default port.
+/// A port the product's exclusive bind takes now, not the default port, below Windows' dynamic range (49152 up, where
+/// outgoing connections get theirs) and never handed out twice in this process. Starts at a per-process offset, so test
+/// binaries run one after another rarely meet a port a former one's daemon still holds.
 pub fn free_port() -> u16 {
-    let avoid = port::DEFAULT;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const LOW: u32 = 20_000;
+    const SPAN: u32 = 49_152 - LOW;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let base = std::process::id().wrapping_mul(7919) % SPAN;
     loop {
-        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        if p != avoid {
+        let p = (LOW + (base + NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN) as u16;
+        if p != port::DEFAULT && port::bind_exclusive(p).is_ok() {
             return p;
         }
     }
@@ -73,9 +79,9 @@ impl Env {
         self.child.id()
     }
 
-    /// Reaps the daemon child after it was killed from outside.
-    pub fn wait_exit(&mut self) {
-        let _ = self.child.wait();
+    /// Reaps the daemon child after it was killed from outside; its exit code.
+    pub fn wait_exit(&mut self) -> Option<i32> {
+        self.child.wait().ok().and_then(|s| s.code())
     }
 
     /// Starts a new daemon on the same home and port in place of the (ended) child; the start time,

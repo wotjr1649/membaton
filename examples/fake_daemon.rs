@@ -2,7 +2,9 @@
 // after the marker #FAKECFG: {"version": "0.2.0", "mode": "ok", "migrate_ms": 0}. Modes: ok (answers /health
 // and stops on /admin/shutdown), stubborn (answers but never stops), silent (publishes the lock, never
 // answers), exit (ends at once with 1), schema (sets schema_version to 99, ends with 1), freed (takes the lock,
-// frees it without a port and ends with 4). `setup` and `update` append its own file name to setup-runs or
+// frees it without a port and ends with 4). Optional keys: "linger_ms" (after a shutdown, daemon.lock is freed that long
+// before the process ends, its port still bound) "health_version" (the version /health reports instead) and "free_on_file" (frees daemon.lock once <home>/fake-free exists,
+// its process still serving). `setup` and `update` append its own file name to setup-runs or
 // update-runs beside it and end with "setup_exit" (default 0). Each start appends
 // "<pid> <version> <mode>" to <home>/fake-starts so the tests can end what is left.
 use membaton::{auth, daemon, hooklog, port, settings};
@@ -47,10 +49,10 @@ fn main() {
         }
         _ => {}
     }
-    let Some(lock) = daemon::acquire(&home).unwrap() else { std::process::exit(1) };
+    let Some(held) = daemon::acquire(&home).unwrap() else { std::process::exit(1) };
     if mode == "freed" {
         std::thread::sleep(Duration::from_millis(300));
-        drop(lock);
+        drop(held);
         std::thread::sleep(Duration::from_millis(300));
         std::process::exit(4);
     }
@@ -59,7 +61,7 @@ fn main() {
     let p = daemon::effective_port(&h, &settings::load_from_env(&home).settings).unwrap();
     let token = auth::read_token(&home).unwrap();
     if mode == "silent" {
-        lock.publish(std::process::id(), p).unwrap();
+        held.publish(std::process::id(), p).unwrap();
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }
@@ -79,7 +81,17 @@ fn main() {
             }
         }
     };
-    lock.publish(std::process::id(), p).unwrap();
+    held.publish(std::process::id(), p).unwrap();
+    let lock = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
+    if c["free_on_file"].as_bool() == Some(true) {
+        let (lock, flag) = (lock.clone(), home.join("fake-free"));
+        std::thread::spawn(move || {
+            while !flag.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            lock.lock().unwrap().take();
+        });
+    }
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
         let mut buf = Vec::new();
@@ -95,7 +107,7 @@ fn main() {
         let first = head.lines().next().unwrap_or("").to_string();
         let (status, body, stop) = if let Some(rest) = first.strip_prefix("GET /health?c=") {
             let ch = rest.split(' ').next().unwrap_or("");
-            (200, serde_json::json!({"ok": true, "version": version, "api": daemon::API, "proof": auth::health_proof(&token, ch)}).to_string(), false)
+            (200, serde_json::json!({"ok": true, "version": c["health_version"].as_str().unwrap_or(&version), "api": daemon::API, "proof": auth::health_proof(&token, ch)}).to_string(), false)
         } else if first.starts_with("POST /admin/shutdown") && head.contains(&format!("Bearer {token}")) {
             (200, r#"{"ok":true}"#.to_string(), mode != "stubborn")
         } else {
@@ -105,7 +117,8 @@ fn main() {
         let _ = s.flush();
         drop(s);
         if stop {
-            drop(lock);
+            lock.lock().unwrap().take();
+            std::thread::sleep(Duration::from_millis(c["linger_ms"].as_u64().unwrap_or(0)));
             std::process::exit(0);
         }
     }

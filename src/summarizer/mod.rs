@@ -251,12 +251,18 @@ pub struct State {
     /// `settings.json`'s modification time when last read, and its summarizer keys.
     cfg: Mutex<(Option<i64>, SummarizerSettings)>,
     wake: (Mutex<bool>, Condvar),
+    /// The daemon's shutdown (0016 spec 4): no new run, call or test; waits return.
+    stop: (Mutex<bool>, Condvar),
+    /// `summarizer test` requests waiting for the pass lock: the pass returns between runs while one waits.
+    tests: std::sync::atomic::AtomicUsize,
     /// One check, and so one run, at a time.
     pass: Mutex<()>,
     /// Size trigger: the transcript length at the last measurement, per session.
     measured: Mutex<HashMap<(&'static str, String), u64>>,
     #[cfg(debug_assertions)]
     test_backends: Mutex<HashMap<String, Arc<dyn Backend>>>,
+    #[cfg(debug_assertions)]
+    test_prepare: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(debug_assertions)]
     rule_on: std::sync::atomic::AtomicBool,
 }
@@ -267,10 +273,14 @@ impl State {
             home: home.to_path_buf(),
             cfg: Mutex::new((mtime_ms(&settings::settings_path(home)), s.clone())),
             wake: (Mutex::new(false), Condvar::new()),
+            stop: (Mutex::new(false), Condvar::new()),
+            tests: std::sync::atomic::AtomicUsize::new(0),
             pass: Mutex::new(()),
             measured: Mutex::default(),
             #[cfg(debug_assertions)]
             test_backends: Mutex::default(),
+            #[cfg(debug_assertions)]
+            test_prepare: Mutex::default(),
             #[cfg(debug_assertions)]
             rule_on: std::sync::atomic::AtomicBool::new(SKIP_RULE_ON),
         }
@@ -317,6 +327,30 @@ impl State {
         *g = false;
     }
 
+    /// The daemon's shutdown: the summarizer starts no new run, call or test, and every `sleep` returns.
+    pub fn stop(&self) {
+        *self.stop.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.stop.1.notify_all();
+        self.wake();
+    }
+
+    pub fn stopping(&self) -> bool {
+        *self.stop.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits `d` unless the daemon stops first; false when it stops.
+    pub fn sleep(&self, d: Duration) -> bool {
+        let g = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, _) = self.stop.1.wait_timeout_while(g, d, |stopped| !*stopped).unwrap_or_else(|e| e.into_inner());
+        !*g
+    }
+
+    /// Debug builds only: `f` runs after each backend's preparation, before its call (runs and tests alike).
+    #[cfg(debug_assertions)]
+    pub fn set_test_prepare(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.test_prepare.lock().unwrap() = Some(f);
+    }
+
     /// Debug builds only: runs and tests of backend `name` use `b` instead.
     #[cfg(debug_assertions)]
     pub fn set_test_backend(&self, name: &str, b: Arc<dyn Backend>) {
@@ -327,6 +361,16 @@ impl State {
 /// Backend `name` for one call and its sample; None for an unknown name. `codex` and `claude` are prepared here,
 /// before each call.
 fn backend_for(core: &Core, s: &SummarizerSettings, name: &str) -> Option<Arc<dyn Backend>> {
+    let b = prepare(core, s, name);
+    // debug builds: a test can hold the call here, after its preparation (0016 plan, Tests)
+    #[cfg(debug_assertions)]
+    if let Some(hold) = core.summarizer.test_prepare.lock().unwrap().clone() {
+        hold();
+    }
+    b
+}
+
+fn prepare(core: &Core, s: &SummarizerSettings, name: &str) -> Option<Arc<dyn Backend>> {
     #[cfg(debug_assertions)]
     if let Some(b) = core.summarizer.test_backends.lock().unwrap().get(name).cloned() {
         return Some(b);
@@ -483,7 +527,8 @@ pub fn stop_read(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<
     Ok(())
 }
 
-/// At daemon start: the branch read again for pending sessions that have none stored.
+/// At daemon start: the branch read again for pending sessions that have none stored; a database error is logged per
+/// session and the others go on.
 pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
     let rows: Vec<(String, String)> = {
         let conn = core.conn();
@@ -491,7 +536,10 @@ pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
     for (h, s) in rows {
-        stop_read(core, Host::parse(&h).unwrap_or(Host::Claude), &s)?;
+        let host = Host::parse(&h).unwrap_or(Host::Claude);
+        if let Err(e) = stop_read(core, host, &s) {
+            log(core, host.as_str(), &format!("branch read at start failed: database error: {e}"));
+        }
     }
     Ok(())
 }
@@ -594,7 +642,8 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
 
 /// The daemon's scheduler thread: the branch reads left from before a restart, then a check every
 /// 30 seconds and whenever woken (after every hook and every stored branch read).
-pub fn spawn(core: Arc<Core>) {
+/// It ends once the daemon stops (`State::stop`); the daemon joins it before it releases its lock.
+pub fn spawn(core: Arc<Core>) -> std::thread::JoinHandle<()> {
     if let Err(e) = at_start(&core) {
         log(&core, "-", &format!("deleting the 0001 summarizer keys failed: database error: {e}"));
     }
@@ -602,11 +651,11 @@ pub fn spawn(core: Arc<Core>) {
         if let Err(e) = restart_reads(&core) {
             log(&core, "-", &format!("branch reads at start failed: database error: {e}"));
         }
-        loop {
+        while !core.summarizer.stopping() {
             check(&core, &policy::wall_ms);
             core.summarizer.wait(CHECK_EVERY);
         }
-    });
+    })
 }
 
 /// At daemon start, before any hook is served: a `.credentials.json` in MemBaton's Claude folder is deleted (a failure
@@ -628,6 +677,9 @@ pub fn at_start(core: &Core) -> rusqlite::Result<()> {
 
 /// One scheduler check. `now` is the daemon's wall clock (a test clock in tests).
 pub fn check(core: &Core, now: &dyn Fn() -> i64) {
+    if core.summarizer.stopping() {
+        return;
+    }
     let Ok(_pass) = core.summarizer.pass.try_lock() else { return };
     core.summarizer.reload();
     if let Err(e) = pass(core, now) {
@@ -652,14 +704,24 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
         // the list error stops all runs; Stop still sets pending
         Err(_) => return Ok(()),
     };
+    // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
+    let mut delivered = now();
     for _ in 0..RUNS_PER_CHECK {
-        // before each run: a settings change ends this check, and the next one uses the new settings
+        // before each run: the daemon's shutdown or a waiting `summarizer test` ends this check (the test wakes the next one)
+        if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        // a settings change ends this check, and the next one uses the new settings
         core.summarizer.reload();
         if core.summarizer.settings() != s {
             core.summarizer.wake();
             return Ok(());
         }
         let w = now();
+        if w - delivered >= CHECK_EVERY.as_millis() as i64 {
+            crate::delivery::scheduler(core, w)?;
+            delivered = w;
+        }
         {
             let conn = core.conn();
             if first_available(&conn, list, w)?.is_none() || cap_reached(&conn, &s, w)? {
@@ -738,8 +800,9 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
         stop_read(core, host, &sid)?;
         stood.push((host, sid));
     }
-    if !stood.is_empty() {
-        std::thread::sleep(crate::delivery::AFTER_STOP);
+    // the daemon's shutdown ends the wait; the rows stay pending for the next daemon
+    if !stood.is_empty() && !core.summarizer.sleep(crate::delivery::AFTER_STOP) {
+        return Ok(());
     }
     for (host, sid) in stood {
         crate::delivery::check_session(core, host, &sid, w)?;
@@ -1383,16 +1446,27 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 return Ok(());
             }
         }
+        // the daemon's shutdown: no new call, and the run writes nothing
+        if core.summarizer.stopping() {
+            return Ok(());
+        }
         called = true;
         let Some(backend) = backend_for(core, s, b) else { continue };
         // claude: a `.credentials.json` that cannot be deleted after a call stops it once that call's outcome is applied
         let after = std::cell::Cell::new(None);
         let call = |input: &str| {
+            if core.summarizer.stopping() {
+                return (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None);
+            }
             // claude: no `.credentials.json` in MemBaton's Claude folder before and after each call (U38)
             if b == "claude"
                 && let Err(c) = clear_claude(core, p.host.as_str())
             {
                 return (Reply { result: Err(Failure::Setup(c)), reached: false }, None);
+            }
+            // read again right before the call: the preparation above takes time
+            if core.summarizer.stopping() {
+                return (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None);
             }
             let req = Request {
                 instructions: &instructions,
@@ -1414,6 +1488,9 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             (r, latency)
         };
         let (reply, latency) = call(&input);
+        if core.summarizer.stopping() {
+            return Ok(());
+        }
         let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency);
         let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
         let mut fin = match judge(&reply) {
@@ -1490,6 +1567,10 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
         // the run's outcome stands, then that backend stops (unless the outcome already stopped it)
         let after = after.get().filter(|_| fin.stop.is_none());
+        // a run the daemon's shutdown ended writes no outcome and counts no failure; the next daemon runs its window again
+        if core.summarizer.stopping() {
+            return Ok(());
+        }
         let rows = fin.rows.clone();
         let r = match finish(core, s, b, p, fin, now()) {
             // a call that reached the backend still counts toward the cap and backs off, so a repeating

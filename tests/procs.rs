@@ -262,3 +262,18 @@ fn a_version_stand_in_leaves_no_descendant_after_a_normal_exit() {
     kill(pid);
     assert!(ended, "the version check's grandchild {pid} survived");
 }
+
+
+#[test]
+fn no_summarizer_child_starts_once_the_daemon_stops() {
+    // only the daemon sets this; no other test of this binary runs a stoppable child
+    let t = Dir::new("stopped");
+    let mark = t.0.join("ran.txt");
+    let mut cmd = Command::new("cmd.exe");
+    cmd.arg("/c").arg(format!("echo x> \"{}\"", mark.display()));
+    membaton::proc::stop_children();
+    let r = run(&mut cmd, Opts { stoppable: true, ..Opts::new(Kind::Owned, Duration::from_secs(10)) });
+    assert!(matches!(r, Err(membaton::proc::Error::Spawn(_))), "{r:?}");
+    assert!(!mark.exists(), "the child ran");
+    assert!(run(Command::new("cmd.exe").args(["/c", "exit 0"]), Opts::new(Kind::Owned, Duration::from_secs(10))).is_ok(), "other children still run");
+}

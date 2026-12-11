@@ -1669,7 +1669,14 @@ pub fn uninstall(c: &Ctx, ui: &mut dyn Ui) -> bool {
     }
     let stopped = match daemon::read_lock(&c.home.dir) {
         Ok(LockState::Free) => true,
-        Ok(LockState::Running { port, .. }) => auth::read_token(&c.home.dir).ok().is_some_and(|t| upgrade::shutdown(port, &t)) && upgrade::wait_free(&c.home, Duration::from_secs(10)),
+        Ok(LockState::Running { port, .. }) => {
+            // its process is opened first: a free lock alone is not a stopped daemon (0016 spec 4)
+            // and one whose end cannot be confirmed is not asked to stop
+            let p = upgrade::daemon_process(&c.home);
+            !matches!(p, upgrade::Daemon::Unconfirmed)
+                && auth::read_token(&c.home.dir).ok().is_some_and(|t| upgrade::shutdown(port, &t))
+                && upgrade::wait_stopped(&c.home, &p, Duration::from_secs(10))
+        }
         // still starting, or unreadable: not stopped
         _ => false,
     };

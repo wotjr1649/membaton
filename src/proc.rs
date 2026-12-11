@@ -63,6 +63,33 @@ pub fn has_ended(pid: i64, ctime: i64) -> bool {
     exited || creation(&h).is_some_and(|c| c != ctime)
 }
 
+/// A process opened for `SYNCHRONIZE`, so its end can be waited for (0016 spec 4). While it is open its pid is not reused.
+pub struct Process(Handle);
+
+impl Process {
+    pub fn open(pid: u32) -> Option<Process> {
+        open(i64::from(pid), PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).map(Process)
+    }
+
+    /// The creation time (FILETIME ticks, as `creation_time`).
+    pub fn ctime(&self) -> Option<i64> {
+        creation(&self.0)
+    }
+
+    /// True once the process has ended, waiting at most `d`.
+    pub fn wait(&self, d: std::time::Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        // SAFETY: a valid handle with SYNCHRONIZE access.
+        unsafe { WaitForSingleObject(self.0.0, u32::try_from(d.as_millis()).unwrap_or(u32::MAX - 1)) == WAIT_OBJECT_0 }
+    }
+}
+
+/// The current time in FILETIME ticks (100 ns since 1601), the unit of creation times.
+pub fn now_ticks() -> i64 {
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (unix.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+}
+
 /// What the walk needs to know about one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
@@ -226,12 +253,14 @@ pub struct Opts {
     /// Tests only: the job step (`create`, `limits`, `assign`, `resume`) that fails.
     #[doc(hidden)]
     pub fail_step: Option<&'static str>,
+    /// A summarizer child: the daemon's shutdown (`stop_children`) ends its tree as the deadline would.
+    pub stoppable: bool,
 }
 
 impl Opts {
     /// No stdin, both outputs dropped.
     pub fn new(kind: Kind, limit: Duration) -> Opts {
-        Opts { kind, limit, stdin: None, stdout: Pipe::Null, stderr: Pipe::Null, fail_step: None }
+        Opts { kind, limit, stdin: None, stdout: Pipe::Null, stderr: Pipe::Null, fail_step: None, stoppable: false }
     }
 }
 
@@ -346,6 +375,19 @@ pub fn join_own_job() -> Result<(), String> {
     Ok(())
 }
 
+/// Set once by the daemon's shutdown (0016 spec 4); only the daemon sets it.
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The daemon's shutdown: every summarizer child in flight (`Opts::stoppable`, the app-server) is ended through its job.
+pub fn stop_children() {
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `stop_children` was called in this process.
+pub fn stopping() -> bool {
+    STOPPING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Spawns `cmd` suspended with these creation flags and places it in a new job before it runs (0016 spec 3); a failed job
 /// step terminates the suspended child.
 fn start(cmd: &mut std::process::Command, flags: u32, kind: Kind, fail: Option<&str>) -> Result<(std::process::Child, Job), Error> {
@@ -378,6 +420,10 @@ impl Drop for Spawned {
 
 /// Starts `cmd` (standard handles set by the caller) without a window, as a `Kind::Owned` child.
 pub fn spawn(cmd: &mut std::process::Command) -> Result<Spawned, Error> {
+    // a summarizer child: none starts once the daemon stops (0016 spec 4)
+    if stopping() {
+        return Err(Error::Spawn(std::io::Error::other("the daemon is stopping")));
+    }
     let (child, job) = start(cmd, CREATE_NO_WINDOW, Kind::Owned, None)?;
     Ok(Spawned { child, job })
 }
@@ -423,6 +469,9 @@ pub fn run(cmd: &mut std::process::Command, o: Opts) -> Result<Output, Error> {
     // a child writing to this console keeps it; any other runs without a window
     let console = o.stdout == Pipe::Inherit || o.stderr == Pipe::Inherit;
     cmd.stdin(if o.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(stdio(o.stdout)).stderr(stdio(o.stderr));
+    if o.stoppable && stopping() {
+        return Err(Error::Spawn(std::io::Error::other("the daemon is stopping")));
+    }
     let deadline = Instant::now() + o.limit;
     let (mut child, job) = start(cmd, if console { 0 } else { CREATE_NO_WINDOW }, o.kind, o.fail_step)?;
     if let (Some(input), Some(mut w)) = (o.stdin, child.stdin.take()) {
@@ -469,7 +518,7 @@ pub fn run(cmd: &mut std::process::Command, o: Opts) -> Result<Output, Error> {
             Err(_) => break None,
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if left.is_zero() || (o.stoppable && stopping()) {
             break None;
         }
         if let Ok(m) = rx.recv_timeout(left.min(Duration::from_millis(5))) {

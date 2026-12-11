@@ -9,7 +9,7 @@ use membaton::daemon::{self, LockState};
 use membaton::core::{self as mcore, Core};
 use membaton::policy::{self, PruneOutcome, Trust};
 use membaton::settings::Settings;
-use membaton::{auth, client, port, upgrade};
+use membaton::{auth, client, upgrade};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
@@ -18,16 +18,7 @@ use std::time::{Duration, Instant};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// A free port that is not the default port.
-fn free_port() -> u16 {
-    let avoid = port::DEFAULT;
-    loop {
-        let p = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        if p != avoid {
-            return p;
-        }
-    }
-}
+use common::harness::free_port;
 
 struct Home {
     dir: TempDir,
