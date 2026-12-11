@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -22,21 +22,118 @@ struct Relay {
     stdin: Option<ChildStdin>,
     out: mpsc::Receiver<String>,
     t0: Instant,
+    /// What the host reads of standard output next; `Reading::All` from the start unless held.
+    reads: mpsc::Sender<Reading>,
+    bytes_read: mpsc::Receiver<u8>,
+    /// Standard error kept open and never read, when asked.
+    _stderr: Option<ChildStderr>,
+}
+
+/// How a held relay's host reads its standard output.
+enum Reading {
+    /// One byte, reported on `bytes_read`.
+    Byte,
+    /// The rest of one line, delivered as a line.
+    Line,
+    /// Every line from now on.
+    All,
 }
 
 impl Relay {
     fn start(host: &str, home: &Path) -> Relay {
+        let r = Relay::spawn(host, home, false);
+        r.reads.send(Reading::All).unwrap();
+        r
+    }
+
+    /// A relay whose host never reads its standard error.
+    fn start_stderr_unread(host: &str, home: &Path) -> Relay {
+        let r = Relay::spawn(host, home, true);
+        r.reads.send(Reading::All).unwrap();
+        r
+    }
+
+    /// A relay whose host reads its standard output only when told (`writing`, `line_held`, `resume`), so its writer
+    /// blocks in an answer larger than the pipe.
+    fn start_held(host: &str, home: &Path) -> Relay {
+        Relay::spawn(host, home, false)
+    }
+
+    fn spawn(host: &str, home: &Path, stderr_unread: bool) -> Relay {
         let mut c = m2c::membaton(home);
         c.env_remove(daemon::TEST_HOME_VAR).args(["mcp-relay", "--host", host, "--home"]).arg(home);
-        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if stderr_unread { Stdio::piped() } else { Stdio::null() }).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
+        let _stderr = child.stderr.take();
         let (tx, out) = mpsc::channel();
+        let (byte_tx, bytes_read) = mpsc::channel();
+        let (reads, orders) = mpsc::channel::<Reading>();
         std::thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = tx.send(l);
+            let mut r = BufReader::new(stdout);
+            let mut line = Vec::new();
+            let one = |r: &mut BufReader<_>, line: &mut Vec<u8>| -> bool {
+                match r.read_until(b'\n', line) {
+                    Ok(0) if line.is_empty() => return false,
+                    Err(_) => return false,
+                    _ => {}
+                }
+                let ok = tx.send(String::from_utf8_lossy(line.trim_ascii_end()).into_owned()).is_ok();
+                line.clear();
+                ok
+            };
+            for order in orders {
+                match order {
+                    Reading::Byte => {
+                        let mut b = [0u8];
+                        if r.read_exact(&mut b).is_err() || byte_tx.send(b[0]).is_err() {
+                            return;
+                        }
+                        line.push(b[0]);
+                    }
+                    Reading::Line => {
+                        if !one(&mut r, &mut line) {
+                            return;
+                        }
+                    }
+                    Reading::All => while one(&mut r, &mut line) {},
+                }
             }
         });
-        Relay { stdin: child.stdin.take(), child, out, t0: Instant::now() }
+        Relay { stdin: child.stdin.take(), child, out, t0: Instant::now(), reads, bytes_read, _stderr }
+    }
+
+    /// A held relay has begun writing an answer: the host read its first byte, and its writer stays blocked.
+    fn writing(&self) {
+        self.reads.send(Reading::Byte).unwrap();
+        let b = self.bytes_read.recv_timeout(Duration::from_secs(20)).expect("the relay wrote nothing");
+        assert_eq!(b, b'{');
+    }
+
+    /// The host of a held relay reads the rest of one answer, so that write ends.
+    fn line_held(&self) -> Value {
+        self.reads.send(Reading::Line).unwrap();
+        self.next(Duration::from_secs(20))
+    }
+
+    /// The host reads the held relay's output again.
+    fn resume(&mut self) {
+        self.reads.send(Reading::All).unwrap();
+    }
+
+    fn alive(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// The relay must end on its own within 20 s.
+    fn ended(&mut self) -> ExitStatus {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            assert!(Instant::now() < until, "the relay did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn send(&mut self, v: &Value) {
@@ -125,32 +222,80 @@ enum Post {
     Reject(&'static str),
     /// Waits a second, then answers.
     Slow,
+    /// Holds every POST (notifications too) until `release`; a connection the relay closes meanwhile is recorded as
+    /// "EOF" and gets nothing.
+    Hold,
 }
 
 struct Fake {
     seen: Arc<Mutex<Vec<(usize, String)>>>,
     stop: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
 }
 
 impl Fake {
     fn start(port: u16, version: &'static str, post: Post) -> Fake {
+        Fake::start_with(port, version, post, false)
+    }
+
+    /// `one`: only the first connection is ever accepted; later ones wait unanswered in the backlog.
+    fn start_with(port: u16, version: &'static str, post: Post, one: bool) -> Fake {
         let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
         l.set_nonblocking(true).unwrap();
-        let (seen, stop) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
-        let (s2, st2) = (seen.clone(), stop.clone());
+        let (seen, stop, release) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (s2, st2, r2) = (seen.clone(), stop.clone(), release.clone());
         std::thread::spawn(move || {
             let mut n = 0;
             while !st2.load(Ordering::SeqCst) {
-                let Ok((s, _)) = l.accept() else {
+                let accepted = if one && n == 1 { None } else { l.accept().ok() };
+                let Some((s, _)) = accepted else {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
                 n += 1;
-                let s2 = s2.clone();
-                std::thread::spawn(move || serve(s, n, version, post, &s2));
+                let (s2, r2) = (s2.clone(), r2.clone());
+                std::thread::spawn(move || serve(s, n, version, post, &s2, &r2));
             }
         });
-        Fake { seen, stop }
+        Fake { seen, stop, release }
+    }
+
+    /// Held POSTs are answered.
+    fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+
+    /// Later POSTs are held again.
+    fn hold(&self) {
+        self.release.store(false, Ordering::SeqCst);
+    }
+
+    /// The requests once `done` holds for them, within 20 s.
+    fn wait(&self, what: &str, done: impl Fn(&[(usize, String)]) -> bool) -> Vec<(usize, String)> {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let q = self.requests();
+            if done(&q) {
+                return q;
+            }
+            assert!(Instant::now() < until, "{what}: {q:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_posts(&self, n: usize) {
+        self.wait(&format!("{n} POSTs"), |q| q.iter().filter(|(_, r)| r.starts_with("POST /mcp ")).count() >= n);
+    }
+
+    /// The connection that carried the POST of request `id`, once it arrived.
+    fn conn_of(&self, id: i64) -> usize {
+        let q = self.wait(&format!("the POST of {id}"), |q| q.iter().any(|(_, r)| r.starts_with("POST /mcp ") && post_body(r)["id"] == id));
+        q.iter().find(|(_, r)| r.starts_with("POST /mcp ") && post_body(r)["id"] == id).unwrap().0
+    }
+
+    /// The connections the relay closed (or left), in order.
+    fn closed(&self) -> Vec<usize> {
+        self.requests().into_iter().filter(|(_, r)| r == "EOF").map(|(c, _)| c).collect()
     }
 
     fn requests(&self) -> Vec<(usize, String)> {
@@ -166,7 +311,22 @@ impl Fake {
 impl Drop for Fake {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.release.store(true, Ordering::SeqCst);
     }
+}
+
+/// Holds a POST until `release`; false when the relay closed the connection meanwhile.
+fn held(s: &TcpStream, release: &AtomicBool) -> bool {
+    while !release.load(Ordering::SeqCst) {
+        s.set_nonblocking(true).unwrap();
+        let r = s.peek(&mut [0u8; 1]);
+        s.set_nonblocking(false).unwrap();
+        match r {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn header<'a>(req: &'a str, name: &str) -> Option<&'a str> {
@@ -194,12 +354,15 @@ fn read_one(r: &mut BufReader<TcpStream>) -> Option<String> {
     Some(head + &String::from_utf8_lossy(&body))
 }
 
-fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(usize, String)>>) {
+fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(usize, String)>>, release: &AtomicBool) {
     s.set_nonblocking(false).unwrap();
     let mut w = s.try_clone().unwrap();
     let mut r = BufReader::new(s);
     while let Some(req) = read_one(&mut r) {
         seen.lock().unwrap().push((n, req.clone()));
+        if post == Post::Hold && req.starts_with("POST ") && !held(r.get_ref(), release) {
+            break;
+        }
         let reply = |w: &mut TcpStream, status: u16, ctype: &str, body: &str| {
             let _ = write!(w, "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         };
@@ -230,12 +393,19 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
         }
         let result = if body["method"] == "initialize" {
             json!({"protocolVersion": asked.unwrap_or("2025-06-18")})
+        } else if body["params"]["name"] == "big" {
+            // larger than any pipe buffer: the relay's write of it blocks until its host reads
+            json!({"method": body["method"], "pad": "x".repeat(BIG)})
         } else {
             json!({"method": body["method"]})
         };
+        if body["params"]["name"] == "fail" {
+            reply(&mut w, 500, "text/plain", "fail");
+            continue;
+        }
         let answer = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
         match post {
-            Post::Json => reply(&mut w, 200, "application/json", &answer),
+            Post::Json | Post::Hold => reply(&mut w, 200, "application/json", &answer),
             Post::Sse => reply(&mut w, 200, "text/event-stream", &format!("event: message\ndata: {answer}\n\n")),
             Post::CloseAfter => {
                 reply(&mut w, 200, "application/json", &answer);
@@ -252,10 +422,14 @@ fn serve(s: TcpStream, n: usize, version: &str, post: Post, seen: &Mutex<Vec<(us
             }
         }
     }
+    seen.lock().unwrap().push((n, "EOF".into()));
 }
 
 /// The one `_meta` version the fake answers with a JSON-RPC error.
 const UNSERVED: &str = "2099-01-01";
+
+/// The padding of a `big` answer.
+const BIG: usize = 1 << 20;
 
 fn post_body(r: &str) -> Value {
     serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()
@@ -482,9 +656,10 @@ fn no_daemon_is_minus_32001_after_8_seconds_and_a_notification_is_dropped() {
     let took = t0.elapsed();
     assert!(took >= Duration::from_secs(8) && took < Duration::from_secs(11), "{took:?}");
     r.silent(Duration::from_millis(300));
+    // closing hands the logger's lines over first
+    r.close();
     let log = home.log();
     assert!(log.lines().any(|l| l.contains(" codex mcp-relay notification dropped: notifications/initialized")), "{log}");
-    r.close();
 }
 
 #[test]
@@ -563,8 +738,8 @@ fn a_failure_after_sending_is_minus_32005_and_never_resent() {
         }
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(fake.posts().len(), 1, "not resent");
-        m2c::assert_last_log(&home.log(), "codex", "mcp-relay", "tools/call");
         r.close();
+        m2c::assert_last_log(&home.log(), "codex", "mcp-relay", "tools/call");
     }
 }
 
@@ -869,4 +1044,573 @@ fn a_forwarded_json_rpc_error_passes_through_under_the_hosts_id() {
         assert!(e["error"]["message"].as_str().unwrap().contains("HTTP 400"), "{e}");
         r.close();
     }
+}
+
+// ---- 0016 spec section 8: bounds, output and cancellation ----
+
+const BUSY_MESSAGE: &str = "MemBaton's relay is busy (16 requests in flight); try again.";
+const PANICKED_MESSAGE: &str = "MemBaton's relay failed on this request; try again.";
+
+fn call(id: i64, name: &str) -> Value {
+    req(id, "tools/call", json!({"name": name}))
+}
+
+fn cancel(id: i64) -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id, "reason": "t"}})
+}
+
+/// Waits (20 s) until hook.log holds `n` lines containing `needle`.
+fn wait_log(home: &TestHome, needle: &str, n: usize) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while home.log().lines().filter(|l| l.contains(needle)).count() < n {
+        assert!(Instant::now() < until, "{n} lines with {needle}: {}", home.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A held relay whose writer is blocked in a big answer (id 1) and whose output queue is full: 64 local answers.
+fn blocked_with_full_queue(home: &TestHome) -> Relay {
+    let mut r = Relay::start_held("codex", home.path());
+    r.send(&call(1, "big"));
+    r.writing();
+    for id in 101..=164 {
+        r.send(&req(id, "tools/list", json!({})));
+    }
+    r
+}
+
+#[test]
+fn sixteen_slow_requests_then_a_seventeenth_gets_minus_32006() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start("codex", home.path());
+    for id in 1..=16 {
+        r.send(&call(id, "memory_status"));
+    }
+    fake.wait_posts(16);
+    let busy = r.ask(&call(17, "memory_status"));
+    assert_eq!(busy, json!({"jsonrpc": "2.0", "id": 17, "error": {"code": -32006, "message": BUSY_MESSAGE}}));
+    let local = r.ask(&req(18, "tools/list", json!({})));
+    assert!(local["result"]["tools"].is_array(), "a local answer takes no slot: {local}");
+    fake.release();
+    let mut ids: Vec<i64> = (0..16).map(|_| r.next(Duration::from_secs(20))).inspect(|a| assert!(a.get("result").is_some(), "{a}")).map(|a| a["id"].as_i64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, (1..=16).collect::<Vec<_>>());
+    assert_eq!(fake.posts().len(), 16, "the 17th was not forwarded");
+    r.close();
+}
+
+#[test]
+fn notifications_alone_stay_within_16_slots() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start("codex", home.path());
+    for _ in 0..40 {
+        r.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+    wait_log(&home, &format!(" codex mcp-relay notification dropped: notifications/initialized: {BUSY_MESSAGE}"), 24);
+    fake.wait_posts(16);
+    assert_eq!(fake.posts().len(), 16);
+    fake.release();
+    let t = r.ask(&req(1, "tools/list", json!({})));
+    assert!(t["result"]["tools"].is_array(), "{t}");
+    r.close();
+}
+
+#[test]
+fn at_most_4_idle_connections_stay_open() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start("codex", home.path());
+    // six requests at once, six connections; held until all six are posted
+    let round = |r: &mut Relay, ids: std::ops::RangeInclusive<i64>| {
+        for id in ids.clone() {
+            r.send(&call(id, "memory_status"));
+        }
+        fake.wait_posts(*ids.end() as usize);
+    };
+    let answers = |r: &mut Relay| {
+        fake.release();
+        for _ in 0..6 {
+            assert!(r.next(Duration::from_secs(20)).get("result").is_some());
+        }
+    };
+    round(&mut r, 1..=6);
+    answers(&mut r);
+    // six connections went back: four stay idle, the two pushed last are closed
+    fake.wait("two closed", |q| q.iter().filter(|(_, x)| x == "EOF").count() >= 2);
+    fake.hold();
+    round(&mut r, 7..=12);
+    let q = fake.requests();
+    assert_eq!(q.iter().filter(|(_, x)| x.starts_with("GET /health")).count(), 8, "four reused, two new: {q:?}");
+    assert_eq!(fake.closed().len(), 2, "{q:?}");
+    answers(&mut r);
+    r.close();
+}
+
+#[test]
+fn a_cancelled_request_writes_no_answer_and_its_socket_closes_while_the_others_stay() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start("codex", home.path());
+    for id in 1..=3 {
+        r.send(&call(id, "memory_status"));
+    }
+    fake.wait_posts(3);
+    let (c1, c2, c3) = (fake.conn_of(1), fake.conn_of(2), fake.conn_of(3));
+    r.send(&cancel(2));
+    fake.wait("the cancelled request's connection closed", |q| q.iter().any(|(c, x)| *c == c2 && x == "EOF"));
+    assert!(!fake.closed().iter().any(|c| *c == c1 || *c == c3), "the others stay open");
+    fake.release();
+    let mut ids: Vec<i64> = (0..2).map(|_| r.next(Duration::from_secs(20))["id"].as_i64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, [1, 3]);
+    r.silent(Duration::from_millis(500));
+    assert_eq!(fake.posts().len(), 3, "the cancellation was not forwarded");
+    r.close();
+}
+
+#[test]
+fn a_cancellation_before_the_connection_sends_nothing() {
+    let home = TestHome::new(true);
+    let mut r = Relay::start("codex", home.path());
+    // no daemon yet: the request waits for a connection
+    r.send(&call(1, "memory_status"));
+    r.send(&cancel(1));
+    // read in order: once this answer comes, the cancellation was read
+    assert!(r.ask(&req(2, "tools/list", json!({})))["result"]["tools"].is_array());
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    // the worker proves a connection and drops it unused
+    let q = fake.wait("a proven connection dropped", |q| q.iter().any(|(_, x)| x == "EOF"));
+    assert!(q.iter().any(|(_, x)| x.starts_with("GET /health")), "{q:?}");
+    assert!(fake.posts().is_empty(), "nothing sent: {:?}", fake.posts());
+    r.silent(Duration::from_millis(500));
+    r.close();
+}
+
+/// A cancelled answer that was read and queued is not written, and its socket, back in the idle list, keeps serving:
+/// the fake takes one connection only, so every later request needs it. An answer whose write began before its
+/// cancellation was read is written in full.
+#[test]
+fn a_cancelled_answer_already_queued_is_not_written_and_its_socket_stays_in_use() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
+    let fake = Fake::start_with(home.port, daemon::VERSION, Post::Json, true);
+    let mut r = Relay::start_held("codex", home.path());
+    r.send(&call(1, "big"));
+    r.writing();
+    let c = fake.conn_of(1);
+    r.send(&call(2, "memory_status"));
+    assert_eq!(fake.conn_of(2), c);
+    // answer 2 read, its socket back in the idle list, the answer queued
+    wait_log(&home, " codex mcp-relay-test queued 2", 1);
+    r.send(&call(3, "memory_status"));
+    assert_eq!(fake.conn_of(3), c);
+    wait_log(&home, " codex mcp-relay-test queued 3", 1);
+    r.send(&cancel(2));
+    r.send(&cancel(1));
+    r.send(&call(4, "memory_status"));
+    assert_eq!(fake.conn_of(4), c, "the cancellation did not close the idle socket");
+    r.resume();
+    let a = r.next(Duration::from_secs(20));
+    assert_eq!((&a["id"], a["result"]["pad"].as_str().map(str::len)), (&json!(1), Some(BIG)), "written in full");
+    let rest: Vec<Value> = (0..2).map(|_| r.next(Duration::from_secs(20))).collect();
+    let mut ids: Vec<i64> = rest.iter().inspect(|a| assert!(a.get("result").is_some(), "{a}")).map(|a| a["id"].as_i64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, [3, 4], "no answer for 2");
+    r.silent(Duration::from_millis(500));
+    assert_eq!(fake.posts().len(), 4, "no cancellation forwarded");
+    assert!(fake.closed().is_empty());
+    r.close();
+}
+
+#[test]
+fn a_writer_blocked_past_its_limit_ends_the_relay_through_the_watchdog() {
+    let home = TestHome::new(true);
+    // debug builds, test home: the watchdog's 60-s limit made 1 s
+    std::fs::write(home.path().join("test-relay-write-limit-ms"), "1000").unwrap();
+    // the watchdog says when it saw a write past its limit and waits for the test before it decides
+    std::fs::write(home.path().join("test-relay-watchdog-hold"), "").unwrap();
+    let _fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start_held("codex", home.path());
+    r.send(&call(1, "big"));
+    r.writing();
+    wait_file(&home, "test-relay-watchdog-saw-1");
+    assert!(r.alive(), "nothing ends the relay before the watchdog decides");
+    std::fs::write(home.path().join("test-relay-watchdog-go-1"), "").unwrap();
+    let s = r.ended();
+    assert!(!s.success(), "{s}");
+    m2c::assert_last_log(&home.log(), "codex", "mcp-relay", "output blocked for 60 s; ending relay");
+}
+
+/// The watchdog sees write 1 past its limit; before it decides, write 1 ends and write 2 begins: it ends nothing, and
+/// ends the relay only once write 2 itself is past the limit.
+#[test]
+fn the_watchdog_ends_only_the_write_it_saw_begin_still_running() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-write-limit-ms"), "1000").unwrap();
+    std::fs::write(home.path().join("test-relay-watchdog-hold"), "").unwrap();
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
+    let _fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start_held("codex", home.path());
+    r.send(&call(1, "big"));
+    r.writing();
+    wait_file(&home, "test-relay-watchdog-saw-1");
+    r.send(&call(2, "big"));
+    wait_log(&home, " codex mcp-relay-test queued 2", 1);
+    assert_eq!(r.line_held()["id"], 1, "write 1 ended");
+    r.writing();
+    std::fs::write(home.path().join("test-relay-watchdog-go-1"), "").unwrap();
+    wait_file(&home, "test-relay-watchdog-saw-2");
+    assert!(r.alive(), "write 1's decision ended nothing");
+    assert!(!home.log().contains("ending relay"), "{}", home.log());
+    std::fs::write(home.path().join("test-relay-watchdog-go-2"), "").unwrap();
+    assert!(!r.ended().success());
+    m2c::assert_last_log(&home.log(), "codex", "mcp-relay", "output blocked for 60 s; ending relay");
+}
+
+/// The reader writes no standard error itself: a host that never reads it does not stop input. 3,000 dropped
+/// notifications log far more than any pipe holds; input goes on and EOF still ends the relay.
+#[test]
+fn a_host_that_never_reads_stderr_does_not_stop_the_reader() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start_stderr_unread("codex", home.path());
+    let n = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string() + "\n";
+    r.bytes(n.repeat(16).as_bytes());
+    fake.wait_posts(16);
+    // written from another thread: a blocked reader must fail this test, not hang it
+    let mut stdin = r.stdin.take().unwrap();
+    let buf = n.repeat(3000);
+    let (back, written) = mpsc::channel();
+    std::thread::spawn(move || {
+        stdin.write_all(buf.as_bytes()).unwrap();
+        let _ = back.send(stdin);
+    });
+    r.stdin = Some(written.recv_timeout(Duration::from_secs(20)).expect("the reader stopped reading"));
+    let t = r.ask(&req(1, "tools/list", json!({})));
+    assert!(t["result"]["tools"].is_array(), "{t}");
+    let took = r.close();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(home.log().contains(&format!(" codex mcp-relay notification dropped: notifications/initialized: {BUSY_MESSAGE}")));
+    fake.release();
+}
+
+#[test]
+fn more_than_64_queued_answers_then_a_cancellation_and_eof_are_read() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = blocked_with_full_queue(&home);
+    // sixteen forwarded answers wait for room, keeping all slots
+    for id in 2..=17 {
+        r.send(&call(id, "memory_status"));
+    }
+    fake.wait_posts(17);
+    r.send(&cancel(5));
+    let took = r.close();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(fake.posts().len(), 17, "the cancellation took no slot and was not forwarded");
+    let log = home.log();
+    assert!(!log.contains("notification dropped") && !log.contains("output queue is full"), "{log}");
+}
+
+#[test]
+fn a_reader_answer_meeting_a_full_queue_ends_the_relay() {
+    let home = TestHome::new(true);
+    let _fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = blocked_with_full_queue(&home);
+    r.line("not json");
+    let s = r.ended();
+    assert!(!s.success(), "{s}");
+    m2c::assert_last_log(&home.log(), "codex", "mcp-relay", "output queue is full; ending relay");
+}
+
+#[test]
+fn a_host_that_resumes_reading_within_60_s_gets_every_answer() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = blocked_with_full_queue(&home);
+    for id in 2..=17 {
+        r.send(&call(id, "memory_status"));
+    }
+    fake.wait_posts(17);
+    r.resume();
+    let mut ids: Vec<i64> = (0..81).map(|_| r.next(Duration::from_secs(20))).inspect(|a| assert!(a.get("result").is_some(), "{a}")).map(|a| a["id"].as_i64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, (1..=17).chain(101..=164).collect::<Vec<_>>());
+    r.close();
+}
+
+/// Waits (20 s) until the test home holds the file `name`.
+fn wait_file(home: &TestHome, name: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !home.path().join(name).exists() {
+        assert!(Instant::now() < until, "no {name}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Ending the relay never waits for its log line: with the logger held, a full queue and the watchdog still end it.
+#[test]
+fn ending_the_relay_never_waits_for_a_held_log() {
+    for watchdog in [false, true] {
+        let home = TestHome::new(true);
+        std::fs::write(home.path().join("test-relay-log-hold"), "").unwrap();
+        if watchdog {
+            std::fs::write(home.path().join("test-relay-write-limit-ms"), "1000").unwrap();
+        }
+        let _fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+        let mut r = blocked_with_full_queue(&home);
+        if !watchdog {
+            r.line("not json");
+        }
+        assert!(!r.ended().success(), "watchdog {watchdog}");
+        assert!(!home.log().contains("ending relay"), "the held line was best effort: {}", home.log());
+    }
+}
+
+/// With the logger held, the reader still reads: dropped notifications, a cancellation (its socket closes), a local
+/// request and EOF.
+#[test]
+fn the_reader_keeps_reading_while_the_log_is_held() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-log-hold"), "").unwrap();
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start("codex", home.path());
+    let n = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string() + "\n";
+    r.bytes(n.repeat(15).as_bytes());
+    r.send(&call(1, "memory_status"));
+    fake.wait_posts(16);
+    let c1 = fake.conn_of(1);
+    r.bytes(n.repeat(300).as_bytes());
+    r.send(&cancel(1));
+    fake.wait("the cancelled request's connection closed", |q| q.iter().any(|(c, x)| *c == c1 && x == "EOF"));
+    assert!(r.ask(&req(2, "tools/list", json!({})))["result"]["tools"].is_array());
+    let took = r.close();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    fake.release();
+}
+
+/// Lines the logger's queue had no room for are counted on the next line it writes.
+#[test]
+fn dropped_log_lines_are_counted_on_the_next_line() {
+    let home = TestHome::new(true);
+    let hold = home.path().join("test-relay-log-hold");
+    std::fs::write(&hold, "").unwrap();
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start("codex", home.path());
+    let n = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string() + "\n";
+    r.bytes(n.repeat(16).as_bytes());
+    fake.wait_posts(16);
+    r.bytes(n.repeat(300).as_bytes());
+    // read in order: all 300 were handled
+    assert!(r.ask(&req(1, "tools/list", json!({})))["result"]["tools"].is_array());
+    std::fs::remove_file(&hold).unwrap();
+    let count = |log: &str| -> Option<(usize, usize)> {
+        let dropped = log.lines().find_map(|l| l.strip_suffix(" log lines dropped")?.rsplit(' ').next()?.parse().ok())?;
+        Some((dropped, log.lines().filter(|l| l.contains(" notification dropped: notifications/initialized")).count()))
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some((dropped, written)) = count(&home.log())
+            && dropped + written == 300
+        {
+            assert!(dropped >= 300 - 257, "{dropped}");
+            break;
+        }
+        assert!(Instant::now() < until, "{}", home.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fake.release();
+    r.close();
+}
+
+/// `server/discover` reads the settings on one local thread with a queue of 16: past that, the busy answer; the
+/// reader keeps reading while the read is held, EOF included.
+#[test]
+fn discovers_wait_on_one_local_thread_with_a_queue_of_16() {
+    let home = TestHome::new(true);
+    let hold = home.path().join("test-relay-settings-hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut r = Relay::start("codex", home.path());
+    for id in 1..=20 {
+        r.send(&req(id, "server/discover", json!({"_meta": meta(MODERN)})));
+    }
+    r.send(&req(99, "tools/list", json!({})));
+    let mut busy = Vec::new();
+    loop {
+        let a = r.next(Duration::from_secs(20));
+        if a["id"] == 99 {
+            break;
+        }
+        assert_eq!(a["error"], json!({"code": -32006, "message": BUSY_MESSAGE}), "{a}");
+        busy.push(a["id"].as_i64().unwrap());
+    }
+    // sixteen queued, and the one the local thread holds if it took it before the queue filled
+    assert!(busy == (17..=20).collect::<Vec<_>>() || busy == (18..=20).collect::<Vec<_>>(), "{busy:?}");
+    std::fs::remove_file(&hold).unwrap();
+    let mut ids: Vec<i64> = (0..20 - busy.len()).map(|_| r.next(Duration::from_secs(20))).inspect(|a| assert!(a["result"]["instructions"].is_string(), "{a}")).map(|a| a["id"].as_i64().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, (1..=20 - busy.len() as i64).collect::<Vec<_>>());
+    std::fs::write(&hold, "").unwrap();
+    r.send(&req(50, "server/discover", json!({"_meta": meta(MODERN)})));
+    let took = r.close();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+/// A worker that panics answers its request with -32007 and returns its slot: twenty in a row never get busy, and a
+/// later cancellation finds no entry in flight, so it is forwarded (its worker's panic logged); the panic reports go
+/// to hook.log through the logger.
+#[test]
+fn a_worker_panic_answers_its_request_and_frees_its_slot() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
+    let panic = home.path().join("test-relay-panic");
+    std::fs::write(&panic, "").unwrap();
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    for id in 1..=20 {
+        let e = r.ask(&call(id, "memory_status"));
+        assert_eq!(e, json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32007, "message": PANICKED_MESSAGE}}));
+    }
+    r.send(&cancel(1));
+    // that notification's worker ended (it panicked too) before the switch goes
+    wait_log(&home, " codex mcp-relay-test done notifications/cancelled", 1);
+    std::fs::remove_file(&panic).unwrap();
+    assert!(r.ask(&call(22, "memory_status")).get("result").is_some());
+    r.close();
+    let log = home.log();
+    assert!(log.contains(&format!(" codex mcp-relay notification dropped: notifications/cancelled: {PANICKED_MESSAGE}")), "{log}");
+    assert!(log.lines().filter(|l| l.contains(" codex mcp-relay panic: ") && l.contains("test-relay-panic")).count() >= 21, "{log}");
+    assert_eq!(fake.posts().len(), 1);
+}
+
+/// With standard error unread and full (its logger stuck), a panicking worker still answers -32007 and returns its
+/// slot: the panic hook writes nothing itself.
+#[test]
+fn a_worker_panic_with_stderr_full_still_answers_and_frees_its_slot() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Hold);
+    let mut r = Relay::start_stderr_unread("codex", home.path());
+    let n = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string() + "\n";
+    r.bytes(n.repeat(16).as_bytes());
+    fake.wait_posts(16);
+    // far more than any pipe holds: the logger blocks on standard error, its queue fills
+    let mut stdin = r.stdin.take().unwrap();
+    let buf = n.repeat(3000);
+    let (back, written) = mpsc::channel();
+    std::thread::spawn(move || {
+        stdin.write_all(buf.as_bytes()).unwrap();
+        let _ = back.send(stdin);
+    });
+    r.stdin = Some(written.recv_timeout(Duration::from_secs(20)).expect("the reader stopped reading"));
+    assert!(r.ask(&req(1, "tools/list", json!({})))["result"]["tools"].is_array());
+    fake.release();
+    std::fs::write(home.path().join("test-relay-panic"), "").unwrap();
+    // the released notifications return their slots on their own time: a busy answer is asked again, and twenty
+    // panics in a row must each get -32007 (a slot they kept would leave every later request busy)
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut id = 2;
+    let mut panicked = 0;
+    while panicked < 20 {
+        let e = r.ask(&call(id, "memory_status"));
+        id += 1;
+        if error_code(&e) == -32006 {
+            assert!(Instant::now() < until, "slots never came back");
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        assert_eq!((error_code(&e), e["error"]["message"].as_str()), (-32007, Some(PANICKED_MESSAGE)), "{e}");
+        panicked += 1;
+    }
+    let took = r.close();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+}
+
+/// A local discover refused as busy keeps no version: `tools/list` and forwarded headers stay on the version of the
+/// discover the relay answered.
+#[test]
+fn a_busy_discover_keeps_no_version() {
+    let home = TestHome::new(true);
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start("codex", home.path());
+    let other = mcp::supported().iter().map(|v| v.as_str()).find(|v| *v != MODERN).unwrap();
+    assert!(r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)})))["result"].is_object());
+    let hold = home.path().join("test-relay-settings-hold");
+    std::fs::write(&hold, "").unwrap();
+    // sixteen queued and perhaps one held: the queue is full after seventeen
+    for id in 10..=26 {
+        r.send(&req(id, "server/discover", json!({"_meta": meta(MODERN)})));
+    }
+    let busy = r.ask(&req(30, "server/discover", json!({"_meta": meta(other)})));
+    let busy = if busy["id"] == 30 { busy } else { r.next(Duration::from_secs(20)) };
+    assert_eq!(busy, json!({"jsonrpc": "2.0", "id": 30, "error": {"code": -32006, "message": BUSY_MESSAGE}}));
+    let t = r.ask(&req(31, "tools/list", json!({})));
+    assert_eq!(t["result"], mcp::tools_list_result(Some(MODERN)), "the kept version's shape");
+    assert!(r.ask(&call(32, "memory_status")).get("result").is_some());
+    assert_eq!(header(&fake.posts()[0].1, "mcp-protocol-version"), Some(MODERN));
+    std::fs::remove_file(&hold).unwrap();
+    r.close();
+}
+
+/// A request's failure line is held with its answer: the answer queued behind a blocked write, then cancelled, is
+/// neither written nor logged.
+#[test]
+fn a_failure_cancelled_before_its_answer_is_written_is_not_logged() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    let mut r = Relay::start_held("codex", home.path());
+    r.send(&call(1, "big"));
+    r.writing();
+    r.send(&call(2, "fail"));
+    wait_log(&home, " codex mcp-relay-test queued 2", 1);
+    r.send(&cancel(2));
+    // the reader handles input in order: once request 3's POST arrives, the cancellation was read
+    r.send(&call(3, "memory_status"));
+    fake.conn_of(3);
+    r.resume();
+    assert_eq!(r.next(Duration::from_secs(20))["id"], 1);
+    let a = r.next(Duration::from_secs(20));
+    assert_eq!((&a["id"], a.get("result").is_some()), (&json!(3), true), "no answer for 2: {a}");
+    let t = r.ask(&req(4, "tools/list", json!({})));
+    assert_eq!(t["id"], 4, "no answer for 2: {t}");
+    r.close();
+    assert_eq!(fake.posts().len(), 3);
+    assert!(!home.log().contains(" codex mcp-relay tools/call"), "{}", home.log());
+}
+
+/// A request cancelled while no daemon answers gets no answer and logs no relay failure when its wait ends.
+#[test]
+fn a_request_cancelled_while_no_daemon_answers_logs_no_failure() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
+    let mut r = Relay::start("codex", home.path());
+    r.send(&call(1, "memory_status"));
+    r.send(&cancel(1));
+    assert!(r.ask(&req(2, "tools/list", json!({})))["result"]["tools"].is_array());
+    // the worker gives up after its 8-s wait
+    wait_log(&home, " codex mcp-relay-test done 1", 1);
+    r.silent(Duration::from_millis(300));
+    r.close();
+    assert!(!home.log().contains(" codex mcp-relay tools/call"), "{}", home.log());
+}
+
+/// A connection got after the cancellation is dropped unused, also for a request the local path would refuse for its
+/// version: no POST, no answer, no `mcp-refused` line.
+#[test]
+fn a_connection_got_after_a_cancellation_is_dropped_unused_even_for_an_unsupported_version() {
+    let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
+    let mut r = Relay::start("codex", home.path());
+    r.send(&req(1, "tools/call", json!({"name": "memory_status", "_meta": meta("2025-11-25")})));
+    r.send(&cancel(1));
+    assert!(r.ask(&req(2, "tools/list", json!({})))["result"]["tools"].is_array());
+    let fake = Fake::start(home.port, daemon::VERSION, Post::Json);
+    wait_log(&home, " codex mcp-relay-test done 1", 1);
+    fake.wait("the proven connection dropped", |q| q.iter().any(|(_, x)| x == "EOF"));
+    assert!(fake.posts().is_empty(), "{:?}", fake.posts());
+    r.silent(Duration::from_millis(300));
+    r.close();
+    assert!(!home.log().contains("mcp-refused"), "{}", home.log());
 }
