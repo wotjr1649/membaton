@@ -30,6 +30,7 @@ The number of stored memories is not a success criterion.
 
 - Do not use ChromaDB.
 - Do not use OpenRouter (user-specified).
+- LLM calls go only through the [summarizer backends](summarizer-backends.md).
 - Checkpoints are written by a separate summarizer model from the session transcript, not by the working model ([U27](decisions.md#u27)). Without a configured backend MemBaton writes none by itself.
 - Do not keep full conversations permanently.
 - MemBaton never writes the configuration files of Claude Code or Codex; it may run their official commands after the user's consent ([U42](decisions.md#u42)).
