@@ -8,7 +8,7 @@ use super::backend::{self, Answer, Backend, Failure, Reply, Request};
 use super::codex::toml_basic as quote;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,13 +79,19 @@ pub fn backend(api: Api) -> Arc<dyn Backend> {
         Api::Anthropic => "https://api.anthropic.com",
         Api::OpenAi => "https://api.openai.com",
     };
-    Arc::new(Http { api, base: base.into() })
+    Arc::new(Http { api, base: base.into(), curl: None })
 }
 
 /// Debug builds only: the backend against another base URL (tests against a local server).
 #[cfg(debug_assertions)]
 pub fn with_base(api: Api, base: &str) -> Arc<dyn Backend> {
-    Arc::new(Http { api, base: base.into() })
+    Arc::new(Http { api, base: base.into(), curl: None })
+}
+
+/// Debug builds only: `with_base` with a stand-in for `curl.exe` (tests of the child process).
+#[cfg(debug_assertions)]
+pub fn with_curl(api: Api, base: &str, curl: &std::path::Path) -> Arc<dyn Backend> {
+    Arc::new(Http { api, base: base.into(), curl: Some(curl.into()) })
 }
 
 /// curl's arguments: `-q` first, so no user curl config file is read; the request comes on stdin.
@@ -131,31 +137,27 @@ pub fn config(api: Api, url: &str, key: &str, body: &str) -> String {
 struct Http {
     api: Api,
     base: String,
+    /// Tests only: in place of System32's `curl.exe`.
+    curl: Option<PathBuf>,
 }
 
 impl Backend for Http {
     fn call(&self, req: &Request) -> Reply {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let unreached = |f| Reply { result: Err(f), reached: false };
         let Some(key) = req.keys.get(self.api.key_name()) else { return unreached(Failure::Setup(self.api.no_key())) };
-        let Ok(env) = crate::ensure::daemon_env() else {
+        let Ok(env) = backend::child_env() else {
             return unreached(Failure::Transient("cannot build the minimal environment".into()));
         };
-        let curl = env.iter().find(|(k, _)| k == "SystemRoot").map(|(_, r)| PathBuf::from(r).join("System32").join("curl.exe"));
+        let curl = self.curl.clone().or_else(|| env.iter().find(|(k, _)| k == "SystemRoot").map(|(_, r)| PathBuf::from(r).join("System32").join("curl.exe")));
         let Some(curl) = curl.filter(|p| p.is_file()) else { return unreached(Failure::Setup(NO_CURL)) };
         let cfg = config(self.api, &self.api.url(&self.base), key, &body(self.api, req).to_string());
-        let spawned = Command::new(curl)
-            .args(curl_args(req.timeout))
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        let Ok(mut child) = spawned else { return unreached(Failure::Setup(NO_CURL)) };
-        let result = backend::run_child(&mut child, cfg.into_bytes(), req.timeout).and_then(|(out, _)| {
+        let mut cmd = Command::new(curl);
+        cmd.args(curl_args(req.timeout)).env_clear().envs(env);
+        let out = match backend::run_child(&mut cmd, cfg.into_bytes(), req.timeout, NO_CURL) {
+            Ok(o) => o,
+            Err(f) => return unreached(f),
+        };
+        let result = out.and_then(|out| {
             // the last line is the status from `write-out`; curl writes "000" when no response came
             let out = String::from_utf8_lossy(&out);
             let (body, status) = out.rsplit_once('\n').unwrap_or(("", &out));

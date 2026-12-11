@@ -240,6 +240,7 @@ fn bind_with_retry(port: u16, retry: Duration) -> io::Result<std::net::TcpListen
 /// `membaton daemon run`: blocks until `/admin/shutdown`. A bind refused as in use after `bind_retry` is
 /// logged to `hook.log` and ends the process with `EXIT_BIND_REFUSED`.
 pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
+    summarizer::backend::keep_proxy();
     let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
     let loaded = settings::load_from_env(&home.dir);
     let settings = loaded.settings.clone();
@@ -253,6 +254,10 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
             None => return Err(format!("another MemBaton daemon is running for {}", home.dir.display())),
         }
     };
+    // what the daemon starts ends with it (0016 spec 3); per-call jobs still own each call when this fails
+    if let Err(e) = crate::proc::join_own_job() {
+        crate::hooklog::append(&home.dir, "daemon", "start", &format!("job: {e}"));
+    }
     // swept only while holding upgrade.lock, so an update cannot start in between
     if let Ok(Some(_held)) = hold(&crate::upgrade::lock_path(home)) {
         crate::upgrade::sweep(home);

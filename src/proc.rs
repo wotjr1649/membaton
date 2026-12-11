@@ -264,28 +264,28 @@ impl std::fmt::Display for Error {
 
 /// After the direct child exits, the readers get at most this long to reach end-of-file.
 const EOF_WAIT: Duration = Duration::from_millis(250);
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// One job step; an injected failure is checked before the call, so the call never runs; the OS error is read right
+/// after it.
+fn step(fail: Option<&str>, name: &str, call: &dyn Fn() -> bool) -> Result<(), String> {
+    if fail == Some(name) {
+        return Err(format!("{name}: failed (test)"));
+    }
+    if call() { Ok(()) } else { Err(format!("{name}: {}", std::io::Error::last_os_error())) }
+}
 
 /// A job holding a call's child and every process it starts.
 struct Job(HANDLE);
 
 impl Job {
-    /// A new job holding `child`, created suspended, which is then resumed: no code of the child runs outside the job.
-    fn start(child: &std::process::Child, kind: Kind, fail: Option<&str>) -> Result<Job, String> {
-        use std::os::windows::io::AsRawHandle;
-        use std::os::windows::process::ChildExt;
+    /// A new job, kill-on-close for `Kind::Owned`.
+    fn new(kind: Kind, fail: Option<&str>) -> Result<Job, String> {
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
-        use windows_sys::Win32::System::Threading::ResumeThread;
-        // an injected failure is checked before the call, so the call never runs; the OS error is read right after it
-        let step = |name: &str, call: &dyn Fn() -> bool| {
-            if fail == Some(name) {
-                return Err(format!("{name}: failed (test)"));
-            }
-            if call() { Ok(()) } else { Err(format!("{name}: {}", std::io::Error::last_os_error())) }
-        };
-        step("create", &|| true)?;
+        step(fail, "create", &|| true)?;
         // SAFETY: a new unnamed job; Job's Drop closes it on every path.
         let job = Job(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
         if job.0.is_null() {
@@ -296,12 +296,22 @@ impl Job {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let size = std::mem::size_of_val(&info) as u32;
-            step("limits", &|| unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) } != 0)?;
+            step(fail, "limits", &|| unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) } != 0)?;
         }
+        Ok(job)
+    }
+
+    /// A new job holding `child`, created suspended, which is then resumed: no code of the child runs outside the job.
+    fn start(child: &std::process::Child, kind: Kind, fail: Option<&str>) -> Result<Job, String> {
+        use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::ChildExt;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::ResumeThread;
+        let job = Job::new(kind, fail)?;
         // SAFETY: the job this value owns and the child's own process handle.
-        step("assign", &|| unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0)?;
+        step(fail, "assign", &|| unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0)?;
         // SAFETY: the child's main-thread handle, which the standard library keeps open.
-        step("resume", &|| unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } != u32::MAX)?;
+        step(fail, "resume", &|| unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } != u32::MAX)?;
         Ok(job)
     }
 
@@ -318,6 +328,58 @@ impl Drop for Job {
             unsafe { CloseHandle(self.0) };
         }
     }
+}
+
+/// The daemon's own job (0016 spec 3), kept for the process's life and never closed by code: only the process's end closes
+/// it, which ends every process still in it.
+static OWN_JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Places this process in a new kill-on-close job; Err names the failed step.
+pub fn join_own_job() -> Result<(), String> {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let job = Job::new(Kind::Owned, None)?;
+    // SAFETY: the job this value owns and this process's pseudo handle.
+    step(None, "assign", &|| unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) } != 0)?;
+    let _ = OWN_JOB.set(job.0 as usize);
+    std::mem::forget(job); // never closed: Job's Drop would end this process
+    Ok(())
+}
+
+/// Spawns `cmd` suspended with these creation flags and places it in a new job before it runs (0016 spec 3); a failed job
+/// step terminates the suspended child.
+fn start(cmd: &mut std::process::Command, flags: u32, kind: Kind, fail: Option<&str>) -> Result<(std::process::Child, Job), Error> {
+    use std::os::windows::process::CommandExt;
+    let mut child = cmd.creation_flags(CREATE_SUSPENDED | flags).spawn().map_err(Error::Spawn)?;
+    match Job::start(&child, kind, fail) {
+        Ok(job) => Ok((child, job)),
+        Err(step) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(Error::Job { step, pid: child.id() })
+        }
+    }
+}
+
+/// A long-lived child the caller speaks to over its own pipes (the codex app-server), in its own kill-on-close job like
+/// `run`'s children. The caller keeps the deadline; dropping this ends the whole tree.
+pub struct Spawned {
+    pub child: std::process::Child,
+    job: Job,
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.job.terminate();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts `cmd` (standard handles set by the caller) without a window, as a `Kind::Owned` child.
+pub fn spawn(cmd: &mut std::process::Command) -> Result<Spawned, Error> {
+    let (child, job) = start(cmd, CREATE_NO_WINDOW, Kind::Owned, None)?;
+    Ok(Spawned { child, job })
 }
 
 enum Msg {
@@ -350,12 +412,9 @@ impl Got {
 /// the creation flags.
 pub fn run(cmd: &mut std::process::Command, o: Opts) -> Result<Output, Error> {
     use std::io::{Read, Write};
-    use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Instant;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let stdio = |p: Pipe| match p {
         Pipe::Null => Stdio::null(),
         Pipe::Inherit => Stdio::inherit(),
@@ -363,20 +422,9 @@ pub fn run(cmd: &mut std::process::Command, o: Opts) -> Result<Output, Error> {
     };
     // a child writing to this console keeps it; any other runs without a window
     let console = o.stdout == Pipe::Inherit || o.stderr == Pipe::Inherit;
-    cmd.creation_flags(CREATE_SUSPENDED | if console { 0 } else { CREATE_NO_WINDOW })
-        .stdin(if o.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(stdio(o.stdout))
-        .stderr(stdio(o.stderr));
+    cmd.stdin(if o.stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(stdio(o.stdout)).stderr(stdio(o.stderr));
     let deadline = Instant::now() + o.limit;
-    let mut child = cmd.spawn().map_err(Error::Spawn)?;
-    let job = match Job::start(&child, o.kind, o.fail_step) {
-        Ok(j) => j,
-        Err(step) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Job { step, pid: child.id() });
-        }
-    };
+    let (mut child, job) = start(cmd, if console { 0 } else { CREATE_NO_WINDOW }, o.kind, o.fail_step)?;
     if let (Some(input), Some(mut w)) = (o.stdin, child.stdin.take()) {
         // dropped after the write: end-of-file for the child
         std::thread::spawn(move || {

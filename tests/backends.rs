@@ -142,11 +142,16 @@ impl Rig {
 
     /// One call of the backend itself, with the keys of `.env` (the scheduler's deletions around it are not made).
     fn call(&self) -> Reply {
+        self.call_for(Duration::from_secs(30))
+    }
+
+    /// `call` with this time limit.
+    fn call_for(&self, timeout: Duration) -> Reply {
         self.core.summarizer.reload();
         let s = self.core.summarizer.settings();
         let schema = summarizer::schema();
         let keys = backend::read_env(&self.home);
-        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout: Duration::from_secs(30), keys: &keys };
+        let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: s.model("claude"), effort: s.effort("claude"), timeout, keys: &keys };
         claude::prepare(&self.core, &s).call(&req)
     }
 
@@ -799,4 +804,200 @@ fn summarizer_test_runs_each_listed_backend_in_order_or_only_the_named_one_and_f
     assert!(test(Some("anthropic")).is_ok());
     assert_eq!(settings::load(&home.dir, &|_| None).settings.summarizer.backends, Err(settings::LIST_TWICE));
     assert_eq!(tested(&env.db()).last(), Some(&pair("anthropic", "test")));
+}
+
+// ---- 0016: backends on the runner, spawn errors, proxy variables, the daemon's job ----
+
+/// The process has ended (exited, or its pid no longer opens) within 5 seconds.
+fn ends(pid: i64) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        match membaton::proc::creation_time(pid) {
+            None => return true,
+            Some(c) if membaton::proc::has_ended(pid, c) => return true,
+            Some(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// The pids of the fake's last launch: (itself, its grandchild).
+fn pids(launch: &Value) -> (i64, i64) {
+    (launch["pid"].as_i64().unwrap(), launch["grandchild"].as_i64().expect("a grandchild was started"))
+}
+
+#[test]
+fn claude_answers_although_a_grandchild_holds_stdout_and_its_tree_ends_after_the_call_and_at_the_limit() {
+    let rig = Rig::new(json!({}));
+    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+    rig.script(json!({"grandchild": true}));
+    let t0 = std::time::Instant::now();
+    let r = rig.call_for(Duration::from_secs(30));
+    assert!(r.reached && r.result.as_ref().is_ok_and(|a| a.text.contains("fake goal")), "a schema-valid answer counts: {r:?}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "not held by the grandchild: {:?}", t0.elapsed());
+    let l = rig.launches().pop().unwrap();
+    assert_eq!(l["proxy"], json!([null, null, null, null]), "a call outside the daemon passes no proxy variable");
+    let (_, gc) = pids(&l);
+    assert!(ends(gc), "the grandchild {gc} outlived the call");
+    rig.script(json!({"grandchild": true, "hang": true}));
+    let t0 = std::time::Instant::now();
+    let r = rig.call_for(Duration::from_secs(3));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    let (pid, gc) = pids(rig.launches().last().unwrap());
+    assert!(ends(pid) && ends(gc), "the tree ({pid}, {gc}) outlived the limit");
+}
+
+/// The fake as `<dir>\curl.exe`, answering an Anthropic 200 as curl's write-out does, with `more` script keys.
+fn fake_curl(dir: &Path, more: Value) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let curl = dir.join("curl.exe");
+    std::fs::copy(fake_exe(), &curl).unwrap();
+    let mut s = json!({"print": format!("{}\n200", anthropic_ok(ANSWER))});
+    for (k, v) in more.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    std::fs::write(dir.join("fake_claude.json"), s.to_string()).unwrap();
+    curl
+}
+
+fn curl_call(curl: &Path, timeout: Duration) -> Reply {
+    let keys = backend::parse_env("ANTHROPIC_API_KEY=sk-ant-k1\n");
+    let schema = summarizer::schema();
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "claude-haiku-5-5", effort: "low", timeout, keys: &keys };
+    api::with_curl(Api::Anthropic, "http://127.0.0.1:9", curl).call(&req)
+}
+
+fn fake_launches(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("fake_claude.log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+#[test]
+fn curl_answers_although_a_grandchild_holds_stdout_and_its_tree_ends_after_the_call_and_at_the_limit() {
+    let t = TempDir::new("curlrun");
+    let bin = t.path().join("bin");
+    let curl = fake_curl(&bin, json!({"grandchild": true}));
+    let t0 = std::time::Instant::now();
+    let r = curl_call(&curl, Duration::from_secs(30));
+    assert_eq!((r.result.map(|a| a.text), r.reached), (Ok(ANSWER.to_string()), true));
+    assert!(t0.elapsed() < Duration::from_secs(10), "not held by the grandchild: {:?}", t0.elapsed());
+    let (_, gc) = pids(fake_launches(&bin).last().unwrap());
+    assert!(ends(gc), "the grandchild {gc} outlived the call");
+    fake_curl(&bin, json!({"grandchild": true, "hang": true}));
+    let r = curl_call(&curl, Duration::from_secs(3));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    let (pid, gc) = pids(fake_launches(&bin).last().unwrap());
+    assert!(ends(pid) && ends(gc), "the tree ({pid}, {gc}) outlived the limit");
+}
+
+#[test]
+fn a_backend_program_that_exists_but_cannot_run_is_transient_and_reaches_nothing() {
+    let cannot_start = |r: &Reply| !r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m.starts_with("cannot start the backend ("));
+    let rig = Rig::new(json!({}));
+    rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
+    std::fs::write(rig.bin.join("claude.exe"), "not a program").unwrap();
+    let r = rig.call();
+    assert!(cannot_start(&r), "{r:?}");
+    let t = TempDir::new("curlbad");
+    let bad = t.path().join("curl.exe");
+    std::fs::write(&bad, "not a program").unwrap();
+    let r = curl_call(&bad, Duration::from_secs(30));
+    assert!(cannot_start(&r), "{r:?}");
+}
+
+#[test]
+fn only_a_missing_program_is_a_setup_stop_and_a_failed_job_step_is_transient() {
+    use membaton::proc::Error;
+    use std::io::{Error as IoError, ErrorKind};
+    let f = |e| backend::not_started(e, claude::NO_EXE);
+    assert_eq!(f(Error::Spawn(IoError::from(ErrorKind::NotFound))), Failure::Setup(claude::NO_EXE));
+    assert_eq!(f(Error::Spawn(IoError::from(ErrorKind::PermissionDenied))), Failure::Transient("cannot start the backend (permission denied)".into()));
+    assert_eq!(f(Error::Job { step: "assign: Access is denied. (os error 5)".into(), pid: 1 }), Failure::Transient("job: assign".into()));
+}
+
+const PROXY_MARK: &str = "http://proxy-marker.invalid:9";
+const PROXY_NAMES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
+/// The four proxy variables set to markers.
+fn proxy_vars() -> Vec<(&'static str, &'static str)> {
+    PROXY_NAMES.iter().map(|k| (*k, if *k == "NO_PROXY" { "marker.invalid" } else { PROXY_MARK })).collect()
+}
+
+/// `/admin/summarizer/test` for claude on the daemon at `port`; its JSON answer.
+fn admin_claude_test(port: u16, wait: Duration) -> std::io::Result<Value> {
+    let auth = format!("Bearer {}", common::harness::TOKEN);
+    let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+    membaton::client::request(port, "POST", "/admin/summarizer/test", &headers, br#"{"backend":"claude"}"#, wait).map(|r| r.json())
+}
+
+#[test]
+fn proxy_variables_reach_the_summarizer_children_and_not_git() {
+    let t = TempDir::new("proxy");
+    let bin = t.path().join("bin");
+    let exe = install_fake(&bin);
+    let repo = t.path().join("repo");
+    new_repo(&repo);
+    let trace = t.path().join("trace2.json");
+    let mut vars: Vec<(&str, &std::ffi::OsStr)> = proxy_vars().into_iter().map(|(k, v)| (k, std::ffi::OsStr::new(v))).collect();
+    // git reports the variables it sees among these (a real git; LC_ALL=C of its lookup is the control)
+    vars.push(("GIT_TRACE2_ENV_VARS", std::ffi::OsStr::new("LC_ALL,HTTP_PROXY,HTTPS_PROXY,ALL_PROXY,NO_PROXY")));
+    vars.push(("GIT_TRACE2_EVENT", trace.as_os_str()));
+    let env = Env::start_env(json!({"summarizer": {"backends": ["claude"], "claude_path": exe.to_string_lossy()}}), &vars);
+    std::fs::write(env.dir.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\n").unwrap();
+    env.hook_ok("session-start", &common::harness::hreq("claude", "session-start", "px1", &repo));
+    let tr = std::fs::read_to_string(&trace).unwrap_or_default();
+    assert!(tr.contains(r#""param":"LC_ALL""#), "git ran under the daemon with trace2 on");
+    assert!(PROXY_NAMES.iter().all(|k| !tr.contains(&format!(r#""param":"{k}""#))) && !tr.contains("proxy-marker"), "git saw a proxy variable");
+    let v = admin_claude_test(env.port, Duration::from_secs(60)).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let l = fake_launches(&bin).pop().unwrap();
+    assert_eq!(l["proxy"], json!([true, true, true, true]), "each proxy variable reached the backend as the marker");
+}
+
+#[test]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+fn ensure_starts_the_daemon_with_the_proxy_variables_of_its_caller() {
+    use common::m2c::{Guard, TestHome, membaton, record_daemon};
+    let t = TempDir::new("proxyens");
+    let exe = install_fake(&t.path().join("bin"));
+    let h = TestHome::new(true);
+    let s = json!({"daemon": {"port": h.port}, "summarizer": {"backends": ["claude"], "claude_path": exe.to_string_lossy()}});
+    std::fs::write(h.path().join("settings.json"), s.to_string()).unwrap();
+    std::fs::write(h.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\n").unwrap();
+    let g = Guard::new(h.path());
+    g.mark();
+    let out = membaton(h.path()).arg("ensure").envs(proxy_vars()).output().unwrap();
+    record_daemon(&h);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = admin_claude_test(h.port, Duration::from_secs(60)).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let l = fake_launches(&t.path().join("bin")).pop().unwrap();
+    assert_eq!(l["proxy"], json!([true, true, true, true]), "each proxy variable reached the backend as the marker");
+}
+
+#[test]
+fn a_killed_daemon_takes_its_summarizer_children_with_it() {
+    let t = TempDir::new("djob");
+    let bin = t.path().join("bin");
+    let exe = install_fake(&bin);
+    std::fs::write(bin.join("fake_claude.json"), json!({"grandchild": true, "hang": true}).to_string()).unwrap();
+    let mut env = Env::start_with(json!({"summarizer": {"backends": ["claude"], "claude_path": exe.to_string_lossy()}}));
+    std::fs::write(env.dir.path().join(".env"), "CLAUDE_CODE_OAUTH_TOKEN=tok\n").unwrap();
+    let port = env.port;
+    let call = std::thread::spawn(move || admin_claude_test(port, Duration::from_secs(60)));
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let launch = loop {
+        if let Some(l) = fake_launches(&bin).pop() {
+            break l;
+        }
+        assert!(std::time::Instant::now() < until, "the daemon started no backend");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (pid, gc) = pids(&launch);
+    env.stop();
+    assert!(ends(pid) && ends(gc), "the tree ({pid}, {gc}) outlived the killed daemon");
+    assert!(call.join().unwrap().is_err(), "the call ended with the daemon");
+    let log = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("daemon start job:"), "the daemon joined its job: {log}");
 }

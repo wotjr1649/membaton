@@ -245,7 +245,7 @@ pub fn upgrader_args(home: &Home, release_path: &Path) -> Vec<String> {
 /// Starts `<exe> upgrade <release.json>` detached like the daemon.
 pub fn start_upgrader(home: &Home, release_path: &Path) -> Result<(), String> {
     let exe = start_exe(home)?;
-    let env = upgrader_env(ensure::daemon_env()?, &|k| std::env::var(k).ok());
+    let env = ensure::daemon_start_env()?;
     ensure::spawn_detached(&exe, &upgrader_args(home, release_path), &env).map_err(|e| {
         let what = if e.raw_os_error() == Some(5) { "breakaway refused: " } else { "" };
         format!("{what}cannot start the upgrader {}: {e}", exe.display())
@@ -619,7 +619,7 @@ fn start_daemon(home: &Home, exe: &Path, l: &Limits, bind_retry: Option<Duration
         args.push("--bind-retry-ms".into());
         args.push(r.as_millis().to_string());
     }
-    ensure::spawn_child(exe, &args, &ensure::daemon_env()?, l.breakaway).map_err(|e| format!("cannot start {}: {e}", exe.display()))
+    ensure::spawn_child(exe, &args, &ensure::daemon_start_env()?, l.breakaway).map_err(|e| format!("cannot start {}: {e}", exe.display()))
 }
 
 enum Started {

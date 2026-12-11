@@ -3,13 +3,12 @@
 //! `claude` are prepared from the daemon's state before each run (`codex::prepare`, `claude::prepare`); the API
 //! backends are `api::backend`.
 
+use crate::proc;
 use serde_json::Value;
-use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, ExitStatus};
-use std::sync::Arc;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// The setup-error causes of the fixed sample (section 16: a fixed set of texts, never a value from `.env`).
 pub const SAMPLE_INPUT_FAULT: &str = "the backend refused the fixed sample";
@@ -85,38 +84,46 @@ impl Backend for Unreached {
 }
 
 /// The most a backend child may write to stdout.
-const MAX_OUT: u64 = 16 * 1024 * 1024;
+const MAX_OUT: usize = 16 * 1024 * 1024;
 
-/// Writes `input` to a spawned child's stdin from its own thread (so a child that stops reading cannot hold the
-/// call) and reads its stdout, at most `MAX_OUT` bytes. At `limit` the child is killed and the call fails.
-pub fn run_child(child: &mut Child, input: Vec<u8>, limit: Duration) -> Result<(Vec<u8>, ExitStatus), Failure> {
-    let time_limit = || Failure::Transient("time limit".into());
-    if let Some(mut stdin) = child.stdin.take() {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
+/// One backend child on the runner (0016 spec 3): `input` on stdin, stdout kept up to `MAX_OUT`, stderr dropped, its
+/// whole tree in a kill-on-close job. Err: it did not start (`not_started`; nothing was reached). Ok(Err): the limit
+/// ended its tree. The output read is used even when a descendant still held the pipe after the child exited.
+pub fn run_child(cmd: &mut Command, input: Vec<u8>, limit: Duration, missing: &'static str) -> Result<Result<Vec<u8>, Failure>, Failure> {
+    let o = proc::Opts { stdin: Some(input), stdout: proc::Pipe::Read(MAX_OUT), ..proc::Opts::new(proc::Kind::Owned, limit) };
+    let out = proc::run(cmd, o).map_err(|e| not_started(e, missing))?;
+    Ok(if out.status.is_some() { Ok(out.stdout) } else { Err(Failure::Transient("time limit".into())) })
+}
+
+/// A backend child that did not start (0016 spec 5): only a missing program is the setup error `missing`; any other
+/// spawn error and a failed job step are transient. The text names only the error kind or the job step.
+pub fn not_started(e: proc::Error, missing: &'static str) -> Failure {
+    match e {
+        proc::Error::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound => Failure::Setup(missing),
+        proc::Error::Spawn(e) => Failure::Transient(format!("cannot start the backend ({})", e.kind())),
+        proc::Error::Job { step, .. } => Failure::Transient(format!("job: {}", step.split(':').next().unwrap_or_default())),
     }
-    let (tx, rx) = mpsc::channel();
-    if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.take(MAX_OUT).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
+}
+
+/// The proxy variables the daemon started with (`upgrade::PROXY_VARS`, empty values left out), kept by `keep_proxy` on
+/// the daemon's start path only; any other process (the CLI, tests) passes none.
+static PROXY: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+/// The daemon at start, before it starts any thread (0016 spec 5): keeps its proxy variables for the summarizer children
+/// and removes them from its own environment, so git and every other child runs without them.
+pub fn keep_proxy() {
+    let _ = PROXY.set(crate::upgrade::upgrader_env(Vec::new(), &|k| std::env::var(k).ok()));
+    for k in crate::upgrade::PROXY_VARS {
+        // SAFETY: called once at daemon start, while no other thread of this process exists to read the environment.
+        unsafe { std::env::remove_var(k) };
     }
-    let until = Instant::now() + limit;
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            let left = until.saturating_duration_since(Instant::now());
-            return rx.recv_timeout(left).map(|out| (out, status)).map_err(|_| time_limit());
-        }
-        if Instant::now() >= until {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(time_limit());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+}
+
+/// A summarizer child's whole environment: the daemon's minimal one plus the proxy variables `keep_proxy` kept.
+pub fn child_env() -> Result<Vec<(String, String)>, String> {
+    let mut env = crate::ensure::daemon_env()?;
+    env.extend_from_slice(PROXY.get().map_or(&[], Vec::as_slice));
+    Ok(env)
 }
 
 // ---- keys ----

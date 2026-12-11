@@ -794,3 +794,59 @@ fn both_fallback_messages_name_the_home_instructions_and_the_link_message_does_n
     }
     assert!(!setup::describe(&Login::Link(home), None).contains("AGENTS.md"));
 }
+
+// ---- 0016: the app-server on the runner's job ----
+
+#[test]
+fn the_app_server_tree_ends_after_the_call_and_at_the_time_limit() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"grandchild": true}));
+    let r = rig.call(Duration::from_secs(30));
+    assert!(r.reached && r.result.is_ok(), "{r:?}");
+    let gc = rig.starts()[0]["grandchild"].as_i64().unwrap();
+    assert!(gone(gc), "the app-server's grandchild {gc} outlived the call");
+    rig.script(json!({"grandchild": true, "before": [{"hang": true}]}));
+    let r = rig.call(Duration::from_secs(2));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    let s = &rig.starts()[1];
+    let (pid, gc) = (s["pid"].as_i64().unwrap(), s["grandchild"].as_i64().unwrap());
+    assert!(gone(pid) && gone(gc), "the tree ({pid}, {gc}) outlived the limit");
+}
+
+#[test]
+fn an_app_server_that_cannot_run_is_transient_and_reaches_nothing() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    std::fs::write(rig.bin.join("codex.exe"), "not a program").unwrap();
+    let r = rig.call(Duration::from_secs(30));
+    assert!(!r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m.starts_with("cannot start the backend (")), "{r:?}");
+}
+
+#[test]
+fn an_app_server_exiting_before_initialize_while_a_descendant_holds_its_pipe_is_a_setup_error_at_once() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"grandchild": true, "exit_at_start": 3}));
+    let t0 = Instant::now();
+    let r = rig.call(Duration::from_secs(30));
+    assert_eq!(r, Reply { result: Err(Failure::Setup(codex::REFUSED)), reached: true });
+    assert!(t0.elapsed() < Duration::from_secs(10), "not the whole limit: {:?}", t0.elapsed());
+    let gc = rig.starts()[0]["grandchild"].as_i64().unwrap();
+    assert!(gone(gc), "the grandchild {gc} outlived the call");
+}
+
+#[test]
+fn a_hanging_app_server_ends_at_the_limit_without_a_further_grace() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"hang_after": "initialize"}));
+    let t0 = Instant::now();
+    let r = rig.call(Duration::from_secs(3));
+    let took = t0.elapsed();
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    // the deadline covers the start and the end: no 1 s grace after the limit
+    assert!(took < Duration::from_millis(3800), "{took:?}");
+    let pid = rig.starts()[0]["pid"].as_i64().unwrap();
+    assert!(membaton::proc::creation_time(pid).is_none_or(|c| membaton::proc::has_ended(pid, c)), "the app-server {pid} still ran when the call returned");
+}

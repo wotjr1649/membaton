@@ -4,16 +4,22 @@
 //! - `result`: the object written to stdout (default: a success whose `structured_output` is a checkpoint);
 //!   `print`: a text written instead;
 //! - `write_cred`: before answering, write a regular `.credentials.json` in `CLAUDE_CONFIG_DIR`, as Claude saving a
-//!   login there would.
+//!   login there would;
+//! - `grandchild`: before answering, start a copy of itself that inherits stdout and sleeps 120 s (its pid recorded);
+//!   `hang`: after answering, stay alive until killed.
 //!
 //! It records its command line, folder, environment variable names, the values of `CLAUDE_CONFIG_DIR`, `PATH` and the
-//! test's `CLAUDE_CODE_OAUTH_TOKEN`, whether `.credentials.json` was in `CLAUDE_CONFIG_DIR` at launch (by
+//! test's `CLAUDE_CODE_OAUTH_TOKEN`, for each proxy variable whether it is the tests' marker (never its value), whether `.credentials.json` was in `CLAUDE_CONFIG_DIR` at launch (by
 //! `symlink_metadata`, never opened), and its stdin in `fake_claude.log` there. It reads no other file.
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 
 fn main() {
+    if std::env::var_os("FAKE_SLEEPER").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap().to_path_buf();
     let counter = dir.join("fake_claude.n");
@@ -26,11 +32,13 @@ fn main() {
     };
     let mut stdin = String::new();
     std::io::stdin().read_to_string(&mut stdin).unwrap();
+    let grandchild = (script["grandchild"] == true).then(|| std::process::Command::new(&exe).env("FAKE_SLEEPER", "1").spawn().unwrap().id());
     let cred = std::path::Path::new(&std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default()).join(".credentials.json");
     let mut names: Vec<String> = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
     names.sort();
     let rec = json!({
-        "launch": launch, "pid": std::process::id(),
+        "launch": launch, "pid": std::process::id(), "grandchild": grandchild,
+        "proxy": (["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].map(|k| std::env::var(k).ok().map(|v| v == "http://proxy-marker.invalid:9" || v == "marker.invalid"))),
         "argv": std::env::args().collect::<Vec<_>>(),
         "cwd": std::env::current_dir().unwrap().to_string_lossy(),
         "env_names": names,
@@ -54,4 +62,10 @@ fn main() {
         (None, None) => ok.to_string(),
     };
     print!("{out}");
+    if script["hang"] == true {
+        std::io::stdout().flush().unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
 }

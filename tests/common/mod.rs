@@ -174,7 +174,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "git {args:?}: {} ({:?})", String::from_utf8_lossy(&out.stderr), out.status);
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 

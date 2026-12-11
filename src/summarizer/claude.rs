@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 
 // The setup-error causes of this backend (a fixed set of texts).
@@ -92,12 +92,10 @@ pub struct Claude {
 
 impl Backend for Claude {
     fn call(&self, req: &Request) -> Reply {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let unreached = |f| Reply { result: Err(f), reached: false };
         // the token is the only login; the user's own Claude folder is never used
         let Some(token) = req.keys.get(TOKEN) else { return unreached(Failure::Setup(NO_TOKEN)) };
-        let Ok(env) = crate::ensure::daemon_env() else {
+        let Ok(env) = backend::child_env() else {
             return unreached(Failure::Transient("cannot build the minimal environment".into()));
         };
         if let Err(e) = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::create_dir_all(&self.work)) {
@@ -109,13 +107,12 @@ impl Backend for Claude {
             .envs(env)
             .env("CLAUDE_CONFIG_DIR", &self.dir)
             .current_dir(&self.work)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env(TOKEN, token)
-            .creation_flags(CREATE_NO_WINDOW);
-        let Ok(mut child) = cmd.spawn() else { return unreached(Failure::Setup(NO_EXE)) };
-        let result = backend::run_child(&mut child, req.input.as_bytes().to_vec(), req.timeout).and_then(|(out, _)| {
+            .env(TOKEN, token);
+        let out = match backend::run_child(&mut cmd, req.input.as_bytes().to_vec(), req.timeout, NO_EXE) {
+            Ok(o) => o,
+            Err(f) => return unreached(f),
+        };
+        let result = out.and_then(|out| {
             let (r, note) = classify(&out);
             if let Some(n) = note {
                 crate::hooklog::append(&self.home, "-", "summarizer", &n);

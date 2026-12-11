@@ -202,6 +202,11 @@ fn spawn_daemon(home: &Path, vars: &[(String, std::ffi::OsString)]) -> Child {
         .env(daemon::TEST_HOME_VAR, home)
         // the language rule as on a Korean system, whatever this machine's locale; a test may set another
         .env("MEMBATON_TEST_LOCALE", "ko-KR")
+        // no proxy of the machine running the tests; a proxy test sets its markers in `vars`
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("NO_PROXY")
         .envs(vars.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -119,7 +119,7 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
             if let Err(c) = crate::upgrade::record_start(home, auth::now_ms()) {
                 return Outcome::StartStorm(c);
             }
-            let env = match daemon_env() {
+            let env = match daemon_start_env() {
                 Ok(e) => e,
                 Err(e) => return Outcome::Error(e),
             };
@@ -188,6 +188,12 @@ pub fn daemon_env() -> Result<Vec<(String, String)>, String> {
         ("windir".into(), root.clone()),
         ("PATH".into(), format!("{root}\\System32")),
     ])
+}
+
+/// The environment a daemon is started with: `daemon_env` plus this process's proxy variables, which the daemon passes
+/// only to its summarizer children (0016 spec 5).
+pub fn daemon_start_env() -> Result<Vec<(String, String)>, String> {
+    Ok(crate::upgrade::upgrader_env(daemon_env()?, &|k| std::env::var(k).ok()))
 }
 
 /// A `CREATE_UNICODE_ENVIRONMENT` block: `NAME=value\0` sorted by name, then an extra `\0`.

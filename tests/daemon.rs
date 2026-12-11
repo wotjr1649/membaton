@@ -48,6 +48,9 @@ fn home(with_port: bool) -> Home {
 fn membaton(home: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_membaton"));
     c.args(args).env(daemon::TEST_HOME_VAR, home).stdin(Stdio::null());
+    for k in membaton::upgrade::PROXY_VARS {
+        c.env_remove(k); // no proxy of the machine running the tests
+    }
     c
 }
 

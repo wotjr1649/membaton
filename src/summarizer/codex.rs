@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -286,31 +286,32 @@ pub struct Codex {
 
 impl Backend for Codex {
     fn call(&self, req: &Request) -> Reply {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        let Ok(env) = crate::ensure::daemon_env() else {
+        // one deadline for the whole call, its end included (0016 spec 3)
+        let until = Instant::now() + req.timeout;
+        let Ok(env) = backend::child_env() else {
             return Reply { result: Err(Failure::Transient("cannot build the minimal environment".into())), reached: false };
         };
-        let spawned = Command::new(&self.exe)
-            .args(args(&self.catalog))
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(args(&self.catalog))
             .env_clear()
             .envs(env)
             .env("CODEX_HOME", &self.env_home)
             .current_dir(&self.work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-        let Ok(mut child) = spawned else { return Reply { result: Err(Failure::Setup(NO_EXE)), reached: false } };
+            .stderr(Stdio::null());
+        let mut sp = match crate::proc::spawn(&mut cmd) {
+            Ok(sp) => sp,
+            Err(e) => return Reply { result: Err(backend::not_started(e, NO_EXE)), reached: false },
+        };
         let (tx, rx) = mpsc::channel();
-        if let Some(out) = child.stdout.take() {
+        if let Some(out) = sp.child.stdout.take() {
             std::thread::spawn(move || read_lines(out, &tx));
         }
         // stdin is written from its own thread, so a child that stops reading cannot hold the call past its
-        // time limit: the kill in `end` breaks the pipe and ends that thread
+        // time limit: ending the tree in `Session::end` breaks the pipe and ends that thread
         let (to_child, lines) = mpsc::channel::<String>();
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = sp.child.stdin.take() {
             std::thread::spawn(move || {
                 for l in lines {
                     if writeln!(stdin, "{l}").and_then(|()| stdin.flush()).is_err() {
@@ -319,9 +320,9 @@ impl Backend for Codex {
                 }
             });
         }
-        let mut s = Session { stdin: Some(to_child), rx, until: Instant::now() + req.timeout, id: 0, answer: None, usage: None, turn: None, windows: [None, None] };
+        let mut s = Session { sp, exited: None, stdin: Some(to_child), rx, until, id: 0, answer: None, usage: None, turn: None, windows: [None, None] };
         let result = s.run(req, self);
-        end(&mut child, s.stdin.take());
+        s.end();
         Reply { result, reached: true }
     }
 }
@@ -350,20 +351,10 @@ fn read_lines(out: ChildStdout, tx: &Sender<Result<String, &'static str>>) {
     }
 }
 
-/// Ends the app-server: stdin closed, a short wait, then killed.
-// shortcut: kills only the app-server process, not any child it starts; use a job object if Codex ever runs helpers here.
-fn end(child: &mut Child, stdin: Option<Sender<String>>) {
-    drop(stdin);
-    let until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < until {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
+/// How often a wait for the app-server's output also checks whether it exited.
+const EXIT_POLL: Duration = Duration::from_millis(50);
+/// After the app-server exits, output still in the pipe gets at most this long (a descendant may hold the pipe).
+const EOF_WAIT: Duration = Duration::from_millis(250);
 
 fn gone() -> Failure {
     Failure::Transient("Codex exited before answering".into())
@@ -384,10 +375,14 @@ fn decline(method: &str, id: &Value) -> Value {
 }
 
 struct Session {
+    /// The app-server in its job; dropping it ends the tree.
+    sp: crate::proc::Spawned,
+    /// When the app-server was seen to have exited.
+    exited: Option<Instant>,
     /// Lines for the stdin writer thread.
     stdin: Option<Sender<String>>,
     rx: Receiver<Result<String, &'static str>>,
-    /// The time limit of the whole call.
+    /// The time limit of the whole call, its end included.
     until: Instant,
     id: u64,
     /// The latest agent message, and whether it was the final answer.
@@ -403,18 +398,40 @@ impl Session {
         self.stdin.as_ref().ok_or_else(gone)?.send(v.to_string()).map_err(|_| gone())
     }
 
-    /// The next JSON object from the app-server; other lines are skipped.
+    /// Ends the call: stdin closed and a wait for the app-server to exit, within 1 s and the call's deadline; the drop
+    /// then ends its job, so nothing it started outlives the call.
+    fn end(mut self) {
+        drop(self.stdin.take());
+        let until = self.until.min(Instant::now() + Duration::from_secs(1));
+        while Instant::now() < until && self.sp.child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The next JSON object from the app-server; other lines are skipped. Once the app-server has exited, what is left in
+    /// the pipe gets at most `EOF_WAIT`, so a descendant holding the pipe does not turn its exit into a time limit.
     fn next(&mut self) -> Result<Value, Failure> {
         loop {
-            let left = self.until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(time_limit)?;
-            match self.rx.recv_timeout(left) {
+            let now = Instant::now();
+            if now >= self.until {
+                return Err(time_limit());
+            }
+            if self.exited.is_none() && self.sp.child.try_wait().ok().flatten().is_some() {
+                self.exited = Some(now);
+            }
+            let wait_until = match self.exited {
+                Some(t) if now >= t + EOF_WAIT => return Err(gone()),
+                Some(t) => t + EOF_WAIT,
+                None => now + EXIT_POLL,
+            };
+            match self.rx.recv_timeout(wait_until.min(self.until) - now) {
                 Ok(Ok(line)) => match serde_json::from_str::<Value>(&line) {
                     Ok(v) if v.is_object() => return Ok(v),
                     _ => {}
                 },
                 Ok(Err(e)) => return Err(Failure::Transient(e.into())),
                 Err(RecvTimeoutError::Disconnected) => return Err(gone()),
-                Err(RecvTimeoutError::Timeout) => return Err(time_limit()),
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }

@@ -8,7 +8,8 @@
 //!   configured server, with no tools and no server info);
 //! - `error`: a method answered with a JSON-RPC error; `exit_at_start`: exit with this code before reading anything;
 //!   `hang_after`: stop reading stdin (while alive) after answering this method; `long_line`: write a line of this many
-//!   bytes before answering `initialize`;
+//!   bytes before answering `initialize`; `grandchild`: at start, start a copy of itself that inherits stdout and
+//!   sleeps 120 s (its pid recorded);
 //! - `before`: messages sent after the `turn/start` answer and before the default turn; `turn`: messages that
 //!   replace the default turn (an agent message with `answer`, token usage, `turn/completed`). A message with `id`
 //!   and `method` is a server request whose answer is read before going on; `{"hang": true}` waits until killed.
@@ -22,6 +23,10 @@ use std::io::{BufRead, Write};
 const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
 
 fn main() {
+    if std::env::var_os("FAKE_SLEEPER").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap().to_path_buf();
     let counter = dir.join("fake_codex.n");
@@ -35,8 +40,9 @@ fn main() {
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("fake_codex.log")).unwrap();
     let mut names: Vec<String> = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
     names.sort();
+    let grandchild = (script["grandchild"] == true).then(|| std::process::Command::new(&exe).env("FAKE_SLEEPER", "1").spawn().unwrap().id());
     let start = json!({
-        "launch": launch, "pid": std::process::id(),
+        "launch": launch, "pid": std::process::id(), "grandchild": grandchild,
         "argv": std::env::args().collect::<Vec<_>>(),
         "cwd": std::env::current_dir().unwrap().to_string_lossy(),
         "env_names": names,
