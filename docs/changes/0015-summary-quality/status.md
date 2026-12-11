@@ -1,6 +1,6 @@
 # 0015 Summary quality: Status
 
-- State: released as 0.9.0 (P7); measurement and close (P8) pending.
+- State: closed on 2026-12-11 (U93), after the release and doctor read, without the 7-day measurement.
 - Scope: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md); opened by U91 as the summary-quality change of U89.
 - Inputs: the root-cause report of the 0014 evaluation rerun (private, `artifacts/0015-summary/rootcause.md`) and the evaluation design and results (private, `artifacts/eval/`).
 - Finding: 0 of 32 checkpoints carried the order decision; injection shows decision titles cut to 40 characters and never a body; Codex A stored the order in 16 of 16 bodies, Claude A in 11 of 16; B failed wherever the order was neither shown nor recalled.
@@ -12,4 +12,5 @@
 - Built: P1 harness (observations, leak surfaces with the seed rule, diagnostic columns; self-check 73 of 73; before-values reproduce spec 2); P2 decision previews; P3 standing decisions in `why` at 400; P4 `decision_upsert` parameter documents (fixed cost 498 of 500 unchanged); P5 a missed delta resent without previews when they do not fit. Every step Codex-reviewed to ACCEPT, the whole change too after its one finding. Full tests (687), clippy, load tests pass; two one-off failures under concurrent test runs did not recur. Evidence private (`artifacts/0015-summary/`).
 - P6 (candidate build, both directions, all cells, 8 each, no repetition discarded): criteria 1 to 5 and 7 pass both ways, Claude to Codex then Codex to Claude: leaks 0 on every surface; `on` 8/8 and 7/8 against `off` 0/8; `now` 7/8 and 8/8; ideal minus `on` 0 and 1; trap repeated on 0 and 1 (off 8); superseded CSV 0, order kept 8/8 and 7/8 in `on`; third-language rows 0. The order reached what B was given in `on` 8/8 both ways (0.8.0: 1/8, 0/8). Median injected text about 1,400 to 1,500 characters (0.8.0 about 950). One harness fix (home probe matching). Evidence private (`artifacts/eval/`).
 - Released 0.9.0 on the user's word (release build and tests on CI, release.py checks, both catalogs moved); the user's `membaton update` moved both plugins and the exe, doctor shows exe, daemon and both plugins at 0.9.0, schema 6, 0 missed and 0 lost (spec 9 item 1).
-- Next action: P8 (0014 spec 11 items 2 and 3 after 2026-12-17, the first `audit.yml` run, contracts per spec 11, close).
+- Contracts moved (spec 11) to injection.md, summarizer-runs.md, mcp-tools.md and delivery.md (the reduction step it names); decisions U92 and U93.
+- Next action: open 0016, process and resource ownership (U85, U93), in its own session; it carries spec 9 items 2 and 3 (2026-12-17 or later) and item 4 (the first scheduled `audit.yml` run, 2026-12-14).
