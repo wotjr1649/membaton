@@ -286,6 +286,19 @@ impl State {
         }
     }
 
+    /// Keeps the size trigger's measurements of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
+    pub(crate) fn keep_measured(&self, keep: impl Fn(&str, &str) -> bool) {
+        self.measured.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
+    }
+
+    /// The sessions the size trigger has measured (tests: the tick keeps live sessions' entries only).
+    #[doc(hidden)]
+    pub fn measured_sessions(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.measured.lock().unwrap_or_else(|e| e.into_inner()).keys().map(|k| k.1.clone()).collect();
+        v.sort();
+        v
+    }
+
     /// The rule skip's switch: `SKIP_RULE_ON` (debug builds: unless a test set it).
     fn rule_on(&self) -> bool {
         #[cfg(debug_assertions)]
@@ -753,6 +766,24 @@ fn lift_stops(core: &Core) -> rusqlite::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The live sessions' (host, session id, worktree id) (0016 P0 row 7), read as the stand-in Stop below reads a host
+/// process: a recorded one that has not ended (one that cannot be opened counts as live); without one, a hook or
+/// transcript growth within 12 times the idle time.
+pub(crate) fn live_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<(String, String, String)>> {
+    type Row = (String, String, String, i64, Option<String>, Option<i64>, Option<i64>);
+    let rows: Vec<Row> = {
+        let conn = core.conn();
+        let mut st = conn.prepare("SELECT host, session_id, worktree_id, last_seen_ms, transcript_path, host_pid, host_ctime FROM session")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
+    };
+    let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
+    let live = |(last_seen, path, pid, ctime): (i64, Option<String>, Option<i64>, Option<i64>)| match pid.zip(ctime) {
+        Some((pid, ct)) => !proc::has_ended(pid, ct),
+        None => w - last_seen.max(path.and_then(|p| mtime_ms(Path::new(&p))).unwrap_or(0)) < quiet,
+    };
+    Ok(rows.into_iter().filter_map(|(h, s, wt, seen, path, pid, ct)| live((seen, path, pid, ct)).then_some((h, s, wt))).collect())
 }
 
 /// An open turn with content past the offset, no hook and no transcript growth for the idle time, whose

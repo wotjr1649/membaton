@@ -752,6 +752,57 @@ fn tick_sweeps_only_while_upgrade_lock_is_free() {
     assert!(core.tick(&mh, common::T0).swept && !old.exists(), "free: swept");
 }
 
+/// 0016 P0 row 10: the daemon's start sweep deletes the temporary copies of the token and `.env` a writer that died
+/// mid-write left in the home, once over 1 minute old; a younger copy (a write in progress) and other files stay.
+#[test]
+fn the_start_sweep_deletes_old_temporary_copies_of_the_token_and_env_only() {
+    let h = home(true);
+    let file = |name: &str, old: bool| {
+        let p = h.dir.path().join(name);
+        std::fs::write(&p, "x").unwrap();
+        if old {
+            let t = std::time::SystemTime::now() - Duration::from_secs(120);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        }
+        p
+    };
+    let gone = [file("token.4242.0a1b2c3d.tmp", true), file(".env.4242.0a1b2c3d.tmp", true)];
+    // the names create_private makes are the ones the sweep selects
+    for name in ["token", ".env"] {
+        let made = membaton::ensure::copy_path(&h.dir.path().join(name));
+        assert!(membaton::ensure::is_private_copy(&made.file_name().unwrap().to_string_lossy()), "{}", made.display());
+    }
+    // same prefix, another form: not a copy MemBaton made
+    let mismatches = [
+        "token.backup.tmp",
+        ".env.backup.tmp",
+        "token.notes.2026.tmp",
+        "token.4242.0a1b2c3.tmp",
+        "token.4242.0a1b2c3d4.tmp",
+        "token.4244.0A1B2C3D.tmp", // not 4242: Windows names ignore case
+        "token.+4242.0a1b2c3d.tmp",
+        "token.99999999999.0a1b2c3d.tmp",
+        ".env.4242.0a1b2c3d.tmp.tmp",
+        "token..0a1b2c3d.tmp",
+    ]
+    .map(|n| file(n, true));
+    // young: the daemon answers within Daemon::start's 15 s, so they are under a minute old when it sweeps
+    let kept = [
+        file("token.4243.0a1b2c3e.tmp", false),
+        file(".env.4243.0a1b2c3e.tmp", false),
+        file("settings.json.4242.tmp", true),
+        file("other.tmp", true),
+    ];
+    let _d = Daemon::start(&h);
+    for p in &gone {
+        assert!(!p.exists(), "{} was left", p.display());
+    }
+    for p in kept.iter().chain(&mismatches) {
+        assert!(p.exists(), "{} was deleted", p.display());
+    }
+    assert_eq!(std::fs::read_to_string(h.dir.path().join("token")).unwrap(), format!("{TOKEN}\r\n"), "the token itself stays");
+}
+
 // ---- 0005 L3: the memory commands through the debug exe ----
 
 fn in_dir(h: &Home, dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> (Option<i32>, String, String) {

@@ -386,6 +386,125 @@ fn the_hook_log_is_bounded_and_doctor_reads_its_end() {
     assert!(has(&r, "[warn] MCP relay:", "the last relay failure: tools/call: the token file is missing"), "{}", r.text());
 }
 
+// ---- hook.log rotation between processes (0016 P0 row 9) ----
+
+/// A child process of the rotation tests: appends one line `writer <HOOKLOG_TAG>` to its test home's hook.log.
+#[test]
+#[ignore = "a child process of the hook.log rotation tests"]
+fn hooklog_writer_child() {
+    let Ok(tag) = std::env::var("HOOKLOG_TAG") else { return };
+    let home = std::env::var_os(daemon::TEST_HOME_VAR).unwrap();
+    membaton::hooklog::append(Path::new(&home), "test", "writer", &tag);
+}
+
+/// A writer process; killed and reaped on drop, so a failed test leaves none.
+struct Writer(std::process::Child, PathBuf);
+
+impl Writer {
+    fn start(home: &Path, tag: &str) -> Writer {
+        let c = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hooklog_writer_child", "--ignored", "--test-threads=1"])
+            .env(daemon::TEST_HOME_VAR, home)
+            .env("HOOKLOG_TAG", tag)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Writer(c, home.to_path_buf())
+    }
+    /// Waits until the writer holds at `stage` (`hooklog::test_hold`).
+    fn at(&self, stage: &str) {
+        let p = self.1.join(format!("test-hooklog-at-{stage}-{}", self.0.id()));
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !p.exists() {
+            assert!(std::time::Instant::now() < until, "the writer never reached {stage}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn go(&self, stage: &str) {
+        std::fs::write(self.1.join(format!("test-hooklog-go-{stage}-{}", self.0.id())), "").unwrap();
+    }
+    /// The writer ended with success within 30 s.
+    fn done(&mut self) {
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(s) = self.0.try_wait().unwrap() {
+                assert!(s.success(), "the writer failed: {s}");
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "the writer did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A test home whose hook.log is past the limit; (home, the full log's bytes).
+fn full_log() -> (TempDir, Vec<u8>) {
+    let d = TempDir::new("rotate");
+    std::fs::create_dir_all(d.path().join("logs")).unwrap();
+    let full = vec![b'x'; membaton::hooklog::MAX_BYTES as usize + 10];
+    std::fs::write(d.path().join("logs").join("hook.log"), &full).unwrap();
+    (d, full)
+}
+
+fn log_names(home: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(home.join("logs")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+/// The writer tags of a log's lines, in order.
+fn writers(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes).lines().filter_map(|l| l.split_once(" test writer ").map(|(_, t)| t.to_string())).collect()
+}
+
+/// Two writers that both read the size past the limit (a barrier) rotate it once: the second, released after the first
+/// rotated and wrote, reads the size again under the lock and appends to the new log instead of renaming it over the full one.
+#[test]
+fn two_writers_that_both_saw_a_full_log_rotate_it_once() {
+    let (d, full) = full_log();
+    std::fs::write(d.path().join("test-hooklog-hold-full"), "").unwrap();
+    let (mut a, mut b) = (Writer::start(d.path(), "A"), Writer::start(d.path(), "B"));
+    a.at("full");
+    b.at("full");
+    a.go("full");
+    a.done();
+    b.go("full");
+    b.done();
+    let logs = d.path().join("logs");
+    assert!(std::fs::read(logs.join("hook.log.1")).unwrap() == full, "hook.log.1 is the full log, not the new one renamed over it");
+    assert_eq!(writers(&std::fs::read(logs.join("hook.log")).unwrap()), ["A", "B"]);
+    assert_eq!(log_names(d.path()), ["hook.log", "hook.log.1", "hook.log.lock"], "no other file");
+}
+
+/// A writer that finds the rotation lock held does not wait: it appends to the full log and ends while the holder still
+/// holds; the holder then reads the size again (still full) and rotates once.
+#[test]
+fn a_writer_that_finds_the_rotation_lock_busy_appends_without_waiting() {
+    let (d, full) = full_log();
+    std::fs::write(d.path().join("test-hooklog-hold-locked"), "").unwrap();
+    let mut a = Writer::start(d.path(), "A");
+    a.at("locked");
+    let mut b = Writer::start(d.path(), "B");
+    b.done();
+    let logs = d.path().join("logs");
+    let after_b = std::fs::read(logs.join("hook.log")).unwrap();
+    assert!(after_b.starts_with(&full) && writers(&after_b) == ["B"], "B appended to the full log, no rotation");
+    a.go("locked");
+    a.done();
+    assert!(std::fs::read(logs.join("hook.log.1")).unwrap() == after_b, "the full log with B's line rotated once");
+    assert_eq!(writers(&std::fs::read(logs.join("hook.log")).unwrap()), ["A"]);
+    assert_eq!(log_names(d.path()), ["hook.log", "hook.log.1", "hook.log.lock"], "no other file");
+}
+
 #[test]
 fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misses_and_stale_rows() {
     let lab = Lab::good();

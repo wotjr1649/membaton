@@ -237,6 +237,20 @@ fn bind_with_retry(port: u16, retry: Duration) -> io::Result<std::net::TcpListen
     }
 }
 
+/// The temporary copies of the token and `.env` (exactly `ensure::create_private`'s names) a writer that died mid-write left
+/// in the home (0016 P0 row 10), once over 1 minute old, so a write in progress keeps its own.
+fn sweep_private_copies(home: &Path) {
+    let Ok(rd) = std::fs::read_dir(home) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let copy = crate::ensure::is_private_copy(&name);
+        let old = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(60)));
+        if copy && old() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// `membaton daemon run`: blocks until `/admin/shutdown`. A bind refused as in use after `bind_retry` is
 /// logged to `hook.log` and ends the process with `EXIT_BIND_REFUSED`.
 pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
@@ -266,6 +280,7 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     // swept only while holding upgrade.lock, so an update cannot start in between
     if let Ok(Some(_held)) = hold(&crate::upgrade::lock_path(home)) {
         crate::upgrade::sweep(home);
+        sweep_private_copies(&home.dir);
     }
     // reading: with neither the registry nor git.path, the daemon still starts and Git scopes are unavailable.
     let mut git = git::daemon_git(settings.git_path.as_deref());

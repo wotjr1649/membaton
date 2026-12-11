@@ -855,6 +855,62 @@ fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
     assert!(inputs[0].contains("characters left out …]"), "the session part is cut to 24,000");
 }
 
+/// 0016 P0 row 7: the hourly tick keeps `measured` and `git_states` entries of live sessions only (a recorded host process
+/// that has not ended; without one, a hook or transcript growth within 12 times the idle time, as summarizer-runs.md reads
+/// a host process) and clears the scope cache.
+#[test]
+fn the_tick_keeps_only_live_sessions_measurements_and_worktree_reads() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let other = lab.dir.path().join("other");
+    new_repo(&other);
+    let live = Proc::start();
+    let ended = {
+        let p = Proc::start();
+        (p.pid(), p.ctime())
+    }; // killed and reaped here
+    let sessions = [("L", &lab.repo, Some((live.pid(), live.ctime()))), ("E", &other, Some(ended)), ("N", &lab.repo, None)];
+    let hook = |sid: &str, cwd: &Path, host_proc: Option<(i64, i64)>, ev: &str| {
+        let tp = lab.transcript(sid);
+        let mut r = lab.req(Host::Codex, ev, sid, Some(&tp));
+        r.cwd = cwd.to_string_lossy().into_owned();
+        (r.host_pid, r.host_ctime) = host_proc.unzip();
+        let a = lab.core.hook_at(Host::Codex, &r, t);
+        assert!(a.log.is_none(), "{a:?}");
+    };
+    // every turn opens before any closes, so no handoff makes a session due
+    for (sid, cwd, p) in sessions {
+        append(&lab.transcript(sid), &[xu("start")]);
+        hook(sid, cwd, p, "session-start");
+        hook(sid, cwd, p, "prompt");
+    }
+    for (sid, cwd, p) in sessions {
+        hook(sid, cwd, p, "stop");
+        summarizer::stop_read(&lab.core, Host::Codex, sid).unwrap();
+        append(&lab.transcript(sid), &[xu("more")]);
+    }
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "nothing due");
+    assert_eq!(lab.core.summarizer.measured_sessions(), ["E", "L", "N"], "each grown transcript measured");
+    let wt = |p: &Path| scope::worktree_path(&lab.core.conn(), &scope::scope_id(&p.to_string_lossy())).unwrap().unwrap();
+    let (mine, others) = (wt(&lab.repo), wt(&other));
+    let mut both = vec![mine.clone(), others];
+    both.sort();
+    assert_eq!(lab.core.git_state_paths(), both);
+    assert!(lab.core.scoper.cache_len() > 0);
+    let home = membaton::daemon::Home { dir: lab.home(), test: true };
+    lab.core.tick(&home, t + MIN);
+    assert_eq!(lab.core.summarizer.measured_sessions(), ["L", "N"], "the ended host process's session went");
+    assert_eq!(lab.core.git_state_paths(), std::slice::from_ref(&mine), "the worktree only the ended session used went");
+    assert_eq!(lab.core.scoper.cache_len(), 0, "found scopes cleared");
+    lab.core.tick(&home, t + 61 * MIN);
+    assert_eq!(lab.core.summarizer.measured_sessions(), ["L"], "no recorded process: ended after 12 times the idle time");
+    assert_eq!(lab.core.git_state_paths(), [mine]);
+    drop(live);
+    lab.core.tick(&home, t + 61 * MIN);
+    assert!(lab.core.summarizer.measured_sessions().is_empty() && lab.core.git_state_paths().is_empty(), "no live session left");
+}
+
 fn turn_end_cases() -> Vec<(Host, &'static str, Vec<Value>)> {
     vec![
         (Host::Claude, "turn_duration", vec![cu("q"), ca("a"), cend()]),

@@ -522,6 +522,35 @@ fn an_older_lookup_never_overrides_a_newer_one() {
     assert_eq!(sc.identify(&path), Some(newer), "the newer positive stays cached");
 }
 
+/// 0016 P0 row 7: the tick clears the found entries at once when no lookup is in flight; with one in flight, when the last
+/// one ends, so a lookup in flight keeps its generation rule.
+#[test]
+fn found_entries_are_cleared_once_no_lookup_is_in_flight() {
+    let t = TempDir::new("clear");
+    let stub = t.path().join("stub");
+    std::fs::create_dir_all(&stub).unwrap();
+    let sc = Scoper::new(holding_git(&stub), t.path().join("home"));
+    let (r1, r2) = (t.path().join("r1"), t.path().join("r2"));
+    new_repo(&r1);
+    new_repo(&r2);
+    let found = sc.fresh(&s(&r1)).unwrap().unwrap();
+    assert_eq!(sc.cache_len(), 2);
+    sc.clear_found();
+    assert_eq!(sc.cache_len(), 0, "nothing in flight: cleared at once");
+    assert_eq!(sc.identify(&s(&r1)), Some(found), "looked up again");
+    assert_eq!(sc.cache_len(), 2);
+    std::fs::write(stub.join("hold"), "").unwrap();
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| sc.fresh(&s(&r2)));
+        await_file(&stub.join("held"));
+        sc.clear_found();
+        assert_eq!(sc.cache_len(), 2, "kept while a lookup is in flight");
+        std::fs::write(stub.join("go"), "").unwrap();
+        assert!(held.join().unwrap().unwrap().is_some(), "the lookup in flight found its repository");
+    });
+    assert_eq!(sc.cache_len(), 0, "cleared when the last lookup ended");
+}
+
 #[test]
 fn a_new_session_looks_up_one_path_string_once() {
     let t = TempDir::new("once");

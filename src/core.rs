@@ -14,7 +14,7 @@ use crate::settings::{self, Loaded, Settings};
 use crate::{db, hooklog, policy, proc, summarizer, upgrade};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -80,6 +80,14 @@ impl Core {
         // a failed read is shared only with callers already waiting; later callers read again
         *last = Some((t, s.clone()));
         Ok(s)
+    }
+
+    /// The worktree paths with a git read slot (tests: the tick keeps live sessions' worktrees only).
+    #[doc(hidden)]
+    pub fn git_state_paths(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.git_states.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        v.sort();
+        v
     }
 
     // ---- hooks ----
@@ -299,7 +307,26 @@ impl Core {
             }
             _ => false,
         };
+        self.keep_live(w);
+        self.scoper.clear_found();
         Tick { prune, swept }
+    }
+
+    /// 0016 P0 row 7: the size trigger's measurements and the git read slots keep live sessions' entries only (their
+    /// worktrees' for the slots); a database error leaves both as they are, for the next tick.
+    fn keep_live(&self, w: i64) {
+        let Ok(live) = summarizer::live_sessions(self, w) else { return };
+        let sessions: HashSet<(&str, &str)> = live.iter().map(|(h, s, _)| (h.as_str(), s.as_str())).collect();
+        self.summarizer.keep_measured(|h, s| sessions.contains(&(h, s)));
+        let mut paths = HashSet::new();
+        for wt in live.iter().map(|l| l.2.as_str()).collect::<HashSet<_>>() {
+            match scope::worktree_path(&self.conn(), wt) {
+                Ok(p) => paths.extend(p),
+                Err(_) => return,
+            }
+        }
+        // a read in flight keeps its own slot; a later caller of a dropped worktree makes a new one
+        self.git_states.lock().unwrap_or_else(|e| e.into_inner()).retain(|p, _| paths.contains(p));
     }
 
     /// The tick's prune and the hold or stop it is in, if any.

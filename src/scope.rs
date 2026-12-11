@@ -312,6 +312,8 @@ pub struct NoAnswer;
 struct Cache {
     generation: u64,
     in_flight: usize,
+    /// The tick asked to clear the found entries while a lookup was in flight: the last one to end clears them.
+    clear: bool,
     entries: HashMap<String, (u64, Option<Scope>)>,
 }
 
@@ -323,7 +325,11 @@ impl Drop for InFlight<'_> {
         let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
         c.in_flight -= 1;
         if c.in_flight == 0 {
-            c.entries.retain(|_, e| e.1.is_some());
+            if std::mem::take(&mut c.clear) {
+                c.entries.clear();
+            } else {
+                c.entries.retain(|_, e| e.1.is_some());
+            }
         }
     }
 }
@@ -382,6 +388,17 @@ impl Scoper {
             }
         } // the lock ends here, before `_in_flight` drops and locks again
         found
+    }
+
+    /// Clears the found entries (0016 P0 row 7, the hourly tick): at once when no lookup is in flight, else when the last
+    /// one ends, so in-flight lookups keep their generation rule.
+    pub fn clear_found(&self) {
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if c.in_flight == 0 {
+            c.entries.clear();
+        } else {
+            c.clear = true;
+        }
     }
 
     /// The number of cache entries (tests: removals are not kept once no lookup is in flight).

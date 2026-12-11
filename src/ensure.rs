@@ -541,11 +541,26 @@ fn create_token(path: &Path) -> io::Result<String> {
     create_private(path, token.as_bytes()).map(|()| token)
 }
 
+/// `create_private`'s temporary copy of `path`: `<name>.<decimal pid>.<8 hex digits>.tmp` (`token` and `.env` keep their
+/// whole name, having no extension).
+#[doc(hidden)]
+pub fn copy_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("{}.{}.tmp", std::process::id(), auth::hex(&auth::random_bytes(4))))
+}
+
+/// Whether `name` is exactly a `copy_path` name of the token or `.env` (the daemon's start sweep, 0016 P0 row 10).
+pub fn is_private_copy(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("token.").or_else(|| name.strip_prefix(".env.")) else { return false };
+    let Some((pid, hex)) = rest.strip_suffix(".tmp").and_then(|r| r.split_once('.')) else { return false };
+    let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    pid.bytes().all(|b| b.is_ascii_digit()) && pid.parse::<u32>().is_ok() && hex.len() == 8 && hex.bytes().all(lower_hex)
+}
+
 /// A new file readable and writable by the current user only: a protected DACL with one entry, set at creation.
 /// It is written whole under a temporary name and then hard-linked into place, which fails (`AlreadyExists`) if
 /// the file exists, so no process ever sees an empty or partial file and an existing one is never touched.
 pub fn create_private(path: &Path, content: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), auth::hex(&auth::random_bytes(4))));
+    let tmp = copy_path(path);
     use std::io::Write;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};

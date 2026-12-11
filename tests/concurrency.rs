@@ -515,7 +515,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
 use membaton::core::Core;
 use membaton::hook::HookRequest;
 use membaton::policy::{self, CheckpointInput, Origin, Outcome, PruneOutcome, Trust};
-use membaton::scope::{Git, GitState, Host};
+use membaton::scope::{GitState, Host};
 use membaton::search::{self as msearch, Params};
 use membaton::settings::Settings;
 use std::sync::Arc;
@@ -538,11 +538,13 @@ impl L7 {
         let home = TempDir::new(tag);
         let (t, r) = repo(tag);
         let s = Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() };
-        let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), Git::new("git"), home.path().join("user")).unwrap());
+        // git's 20-s test limit: these runs do not exercise it, and each tick clears the scope cache (0016 P0 row 7), so the
+        // next hooks of all 20 clients look their folder up again at once
+        let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), common::loaded_git("git"), home.path().join("user")).unwrap());
         let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
         let mut l = L7 { core, mh, s, r, seeds: Vec::new(), progress: AtomicUsize::new(0), _dirs: (home, t) };
         for c in 0..CLIENTS {
-            l.hook(&format!("t{c:02}"), "session-start");
+            l.hook(&format!("t{c:02}"), "session-start", &|| {});
         }
         let now = policy::wall_ms();
         let unknown = GitState::unknown();
@@ -560,13 +562,16 @@ impl L7 {
         l
     }
 
-    /// One hook call that must answer without a log line; its start and end.
-    fn hook(&self, sid: &str, event: &str) -> (Instant, Instant) {
+    /// One hook call that must answer without a log line: its start, the call's start and its end. `started` runs right
+    /// after the start is taken (a test's sync wait there is not the hook's latency, which runs from the call's start).
+    fn hook(&self, sid: &str, event: &str, started: &(dyn Fn() + Sync)) -> (Instant, Instant, Instant) {
         let req = HookRequest { host: "codex".into(), event: event.into(), session_id: sid.into(), cwd: self.r.to_string_lossy().into(), ..HookRequest::default() };
         let t = Instant::now();
+        started();
+        let call = Instant::now();
         let resp = self.core.hook(Host::Codex, &req);
         assert!(resp.log.is_none(), "{event} by {sid}: {:?}", resp.log);
-        (t, Instant::now())
+        (t, call, Instant::now())
     }
 
     /// Makes these seed rows due: expired past the grace period.
@@ -584,13 +589,15 @@ impl L7 {
     }
 
     /// 20 clients, 100 iterations each: a prompt hook, then what the MCP tools do (bind, git without the connection,
-    /// a decision or checkpoint write, a recall that finds it). Every prompt hook's start and end.
-    fn clients(&self) -> Vec<(Instant, Instant)> {
+    /// a decision or checkpoint write, a recall that finds it). Every prompt hook's start and end. `gate` runs before each
+    /// prompt hook, `started` right after its start is taken.
+    fn clients(&self, gate: &(dyn Fn() + Sync), started: &(dyn Fn() + Sync)) -> Vec<(Instant, Instant, Instant)> {
         clients(CLIENTS, |c| {
             let sid = format!("t{c:02}");
             let mut hooks = Vec::new();
             for i in 0..100usize {
-                hooks.push(self.hook(&sid, "prompt"));
+                gate();
+                hooks.push(self.hook(&sid, "prompt", started));
                 let t = Instant::now();
                 let core = &self.core;
                 let ses = core.bind(None, Some(&sid)).unwrap();
@@ -636,8 +643,18 @@ impl L7 {
     }
 }
 
-fn slowest(hooks: &[(Instant, Instant)]) -> Duration {
-    hooks.iter().map(|(a, b)| *b - *a).max().unwrap_or_default()
+/// Sets its flag when dropped, so a ticker ends also when the clients panic (else the scope waits for it forever).
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The longest hook call (from the call's start, so no test sync wait counts).
+fn slowest(hooks: &[(Instant, Instant, Instant)]) -> Duration {
+    hooks.iter().map(|(_, call, end)| *end - *call).max().unwrap_or_default()
 }
 
 /// 0005 plan L7: the tick in a loop (every 20 ms) beside the clients; due rows are added between ticks, so prune
@@ -671,8 +688,10 @@ fn tick_in_a_loop_beside_hook_and_mcp_clients() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let hooks = l.clients();
-        stop.store(true, Ordering::SeqCst);
+        let hooks = {
+            let _stop = SetOnDrop(&stop);
+            l.clients(&|| {}, &|| {})
+        };
         (hooks, ticker.join().unwrap())
     });
     l.check(due, deleted);
@@ -690,22 +709,64 @@ fn one_tick_with_500_due_rows_beside_hook_and_mcp_clients() {
     let t0 = Instant::now();
     const DUE: usize = 500;
     let l = L7::new("l7b", 2 * DUE);
-    let (hooks, (from, to, deleted)) = std::thread::scope(|sc| {
+    // reading: "partway" is once the clients have finished half their iterations
+    const HALF: usize = CLIENTS * 50;
+    // stop: the clients ended (set on any end); open: clients may pass the mark; ticking: the tick begins (open and
+    // ticking are also set on the ticker's end, so no client waits for a dead ticker); entered: hooks started once open
+    let (stop, open, ticking) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+    let entered = AtomicUsize::new(0);
+    let (hooks, ticked) = std::thread::scope(|sc| {
         let ticker = sc.spawn(|| {
-            // reading: "partway" is once the clients have finished half their iterations
-            while l.progress.load(Ordering::SeqCst) < CLIENTS * 50 {
+            let (_open, _ticking) = (SetOnDrop(&open), SetOnDrop(&ticking));
+            while l.progress.load(Ordering::SeqCst) < HALF {
+                // the clients ended: a panic, unless they reached the mark after the check above
+                if stop.load(Ordering::SeqCst) && l.progress.load(Ordering::SeqCst) < HALF {
+                    return None;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             l.expire(&l.seeds[..DUE]);
+            open.store(true, Ordering::SeqCst);
+            // the tick begins only once a hook has started; that hook waits for the tick, so it spans the tick's start
+            while entered.load(Ordering::SeqCst) == 0 {
+                // the clients ended: a panic, unless a hook entered after the check above
+                if stop.load(Ordering::SeqCst) && entered.load(Ordering::SeqCst) == 0 {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let from = Instant::now();
+            ticking.store(true, Ordering::SeqCst);
             let deleted = l.tick();
-            (from, Instant::now(), deleted)
+            Some((from, Instant::now(), deleted))
         });
-        let hooks = l.clients();
+        // past the mark, clients wait at the gate until the window opens (or the ticker ended)
+        let gate = || {
+            if l.progress.load(Ordering::SeqCst) >= HALF {
+                while !open.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        // the first hook started once open stays running (its start taken) until the tick begins, within 60 s
+        let started = || {
+            if open.load(Ordering::SeqCst) && entered.fetch_add(1, Ordering::SeqCst) == 0 {
+                let until = Instant::now() + Duration::from_secs(60);
+                while !ticking.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < until, "the tick did not begin within 60 s");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let hooks = {
+            let _stop = SetOnDrop(&stop);
+            l.clients(&gate, &started)
+        };
         (hooks, ticker.join().unwrap())
     });
+    let (from, to, deleted) = ticked.expect("the tick ran");
     l.check(DUE, deleted);
-    let overlap: Vec<_> = hooks.iter().copied().filter(|(a, b)| *a < to && *b > from).collect();
+    let overlap: Vec<_> = hooks.iter().copied().filter(|(a, _, b)| *a < to && *b > from).collect();
     let hs = slowest(&hooks);
     eprintln!(
         "M3 L7b: slowest prompt hook {hs:?}; slowest overlapping the tick {:?} ({} overlapped); tick {:?}, {deleted} rows deleted; {} prompt hooks",
@@ -714,6 +775,7 @@ fn one_tick_with_500_due_rows_beside_hook_and_mcp_clients() {
         to - from,
         hooks.len()
     );
+    assert!(!overlap.is_empty(), "a prompt hook ran inside the tick window");
     assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
     done("L7b tick", t0);
 }
