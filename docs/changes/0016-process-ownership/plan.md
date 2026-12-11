@@ -8,12 +8,12 @@
 | Step | Work | Check |
 | --- | --- | --- |
 | P0 | Rulings recorded as U97 (spec 12); Codex audit of [spec.md](spec.md) and this plan to PASS | `status.md` records PASS |
-| P1 | The runner (spec 3) in `src/proc.rs`; git, `netsh` and the exe version check moved onto it; git's output cap (row 4 if taken) | Tree-kill, grandchild-holds-pipe and launcher tests; full checks |
-| P2 | Backends on the runner; the daemon-wide job; spawn errors and proxy variables (spec 5); setup's and `update`'s host commands on the runner | Backend kill tests for `claude`, `curl` and the app-server with synthetic executables; job ends a child when the daemon is killed; proxy reaches backends only; full checks, start checks |
-| P3 | Shutdown order (spec 4), with the summarizer stop flag; rows 5, 6, 8 if taken (same loop) | Lock free only after the process ended; a run ended by shutdown writes no outcome; full checks, load tests, start checks |
-| P4 | Start path (spec 6); rows 1 and 2 if taken | Concurrent `ensure`, one start; probe timing; update-in-progress notice; full checks, start checks |
-| P5 | Handoff and the old image (spec 7); row 3 if taken | Silent old daemon (both image cases), `wait_started` pid, own image gone after exit, doctor's classes; full checks, start checks |
-| P6 | Relay (spec 8) | Slots, idle cap, cancellation tests; full checks, start checks |
-| P7 | P0 rows taken in that no step above holds (7, 9, 10, 11) | Their tests; full checks, load tests |
+| P1 | The breakaway script (row 11) first, since every later start check relies on it; then the runner (spec 3) in `src/proc.rs` with both job kinds; git, `netsh`, the exe version check and the three update-path curl calls moved onto it; git's output cap and whole-record parsing (row 4) | Script timeout test with a synthetic hanging binary; runner tests of spec 11; full checks, start checks (`upgrade.rs`, `setup.rs`) |
+| P2 | Backends on the runner; the daemon-wide job; spawn errors and proxy variables (spec 5); setup's and `update`'s host and `gh` commands on the runner | Backend kill tests for `claude`, `curl` and the app-server with synthetic executables; job ends a child when the daemon is killed; proxy reaches backends only; full checks, start checks |
+| P3 | Shutdown order and deadline (spec 4), the summarizer stop flag, handoff, rollback and uninstall waiting on the process handle; rows 5, 6, 8 (same loop) | Shutdown tests of spec 11; full checks, load tests, start checks |
+| P4 | Start path (spec 6): one budget, probe windows, the start reservation; rows 1 and 2 | The `#[ignore]`d start tests of spec 11; full checks, start checks |
+| P5 | Handoff and the old image (spec 7); row 3 | Silent old daemon (both image cases), `wait_started` pid, own image gone after exit, doctor's classes; full checks, start checks |
+| P6 | Relay (spec 8) | Busy answer, idle cap, cancellation and EOF tests; full checks, start checks |
+| P7 | P0 rows no step above holds (7, 9, 10) | Their tests; full checks, load tests |
 | P8 | Whole-change Codex review to ACCEPT; then the release when the user says so ([distribution.md](../../specs/distribution.md), Release); the user's `membaton update` and doctor read (leftovers line after the update) | Review report; CI release build; doctor |
 | P9 | Carried measurements (spec 10) when due; contracts moved (spec 13), rulings in `decisions.md`, State closed with the next action (freshness, 0017; ask before starting it) | `status.md` |
