@@ -1,6 +1,6 @@
 # 0016 Process and resource ownership: Spec
 
-- Status: draft; P0 decided ([U97](../../specs/decisions.md#u97), section 12: every default holds); spec audit pending ([U15](../../specs/decisions.md#u15)).
+- Status: P0 decided ([U97](../../specs/decisions.md#u97), section 12: every default holds); spec audit PASS (audit 6, [U15](../../specs/decisions.md#u15)).
 - Relies on: [daemon.md](../../specs/daemon.md) (lifetime, Ensure, Shutdown, Process environment, Tick), [distribution.md](../../specs/distribution.md) (Update: Swap, Handoff, Rollback, `update`; Doctor), [network-auth.md](../../specs/network-auth.md) (MCP relay), [summarizer-backends.md](../../specs/summarizer-backends.md), [summarizer-runs.md](../../specs/summarizer-runs.md), [scope-session.md](../../specs/scope-session.md) (git), [hosts.md](../../specs/hosts.md) (start-failure notice), [decisions.md](../../specs/decisions.md) (U15, U24, U62, U85, U93 to U97).
 - Evidence is private (`artifacts/0016/`); finding ids (A#, B#, C#, Codex#) refer to the private pre-0014 audits.
 

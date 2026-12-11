@@ -1,6 +1,6 @@
 # 0016 Process and resource ownership: Plan
 
-- Status: drafting; P0 decided (U97); no product code before the spec audit PASS is recorded in [status.md](status.md) (U15).
+- Status: P0 decided (U97); spec audit PASS (audit 6). Built on `main`; checked and reviewed commits are pushed ([U94](../../specs/decisions.md#u94)); a release only on the user's word.
 - Each step changes the spec first when a contract moves, then the code (a failing test first), then its checks, then a Codex review of the step's diff until ACCEPT; pushed to main when checks and review pass ([U94](../../specs/decisions.md#u94)). Private evidence goes to git-ignored `artifacts/0016/`; host, tool and crate versions only there. Proven contracts move into [docs/specs/](../../specs/) at P9 as spec section 13 lists.
 - "Full checks": `jobrun --timeout 3600 -- cargo test` and `cargo clippy --all-targets` without warnings; never two `cargo test` at once. "Start checks": `python -I scripts/run_breakaway_tests.py` and host-check set c8 for both hosts, from a plain terminal that allows breakaway, not under `jobrun` (U24); Claude's c8 runs `spikes/host-check/claude-check.ps1` where Claude Code is logged in. "Load tests": `jobrun --timeout 3600 -- cargo test --test concurrency -- --ignored`.
 - Tests use `MEMBATON_TEST_HOME` and a free `daemon.port`; child-process tests use synthetic commands (a `cmd.exe` or PowerShell script that starts a sleeping grandchild) and a test-only git alias in a temporary repository and global config; no host or paid call.
