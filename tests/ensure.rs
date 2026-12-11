@@ -7,8 +7,11 @@ mod common;
 use common::m2c::*;
 use membaton::daemon::{self, Home, LockState};
 use membaton::ensure::{self, Outcome};
-use membaton::{auth, client};
+use membaton::{auth, client, upgrade};
+use std::cell::Cell;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 fn exe() -> &'static Path {
@@ -297,4 +300,283 @@ fn health_probe_outcomes_and_one_total_deadline() {
     assert_eq!(client::probe(knows.port, Some(TOKEN), Instant::now() + Duration::from_secs(1)), client::Probe::Ok(client::Health { version: "0.0.1".into(), api: 7, elevated: false }));
     assert!(matches!(client::probe(knows.port, None, Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)), "no token, no proof");
     assert!(matches!(client::probe(knows.port, Some(&TOKEN.replace('a', "b")), Instant::now() + Duration::from_secs(1)), client::Probe::WrongProof(_)));
+}
+
+// ---- 0016 spec 6: one budget, the probe windows, the lock first and the daemon's own start record; rows 1 and 2 ----
+
+/// `state/starts` of the test home.
+fn starts(h: &TestHome) -> Vec<i64> {
+    upgrade::read_starts(&h.path().join("state").join("starts"))
+}
+
+/// Five starts within the last minute: the guard is full.
+fn fill_guard(h: &TestHome) {
+    let now = auth::now_ms();
+    std::fs::create_dir_all(h.path().join("state")).unwrap();
+    std::fs::write(h.path().join("state").join("starts"), (0..5).rev().map(|i| format!("{}\n", now - 1000 - i)).collect::<String>()).unwrap();
+}
+
+/// `membaton daemon run` on the test home, started by hand (no breakaway).
+fn daemon_run(h: &TestHome) -> std::process::Child {
+    let mut c = membaton(h.path());
+    c.args(["daemon", "run"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.spawn().unwrap()
+}
+
+fn wait_running(h: &TestHome) {
+    let until = Instant::now() + Duration::from_secs(15);
+    while !matches!(h.lock(), LockState::Running { .. }) {
+        assert!(Instant::now() < until, "no daemon published its port; hook.log: {}", h.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A start that only counts its calls.
+fn counter(n: &Cell<u32>) -> impl Fn(&Path, &[String], &[(String, String)]) -> std::io::Result<()> + '_ {
+    move |_: &Path, _: &[String], _: &[(String, String)]| {
+        n.set(n.get() + 1);
+        Ok(())
+    }
+}
+
+/// A refused port costs one 100-ms connect window, not the budget: a prompt's ensure on a cold home starts at once.
+#[test]
+fn a_refused_port_costs_one_connect_window() {
+    let h = TestHome::new(true);
+    let n = Cell::new(0);
+    let t = Instant::now();
+    let o = ensure::ensure_with(&h.home(), exe(), Duration::ZERO, &counter(&n));
+    let took = t.elapsed();
+    assert!(matches!(o, Outcome::NoAnswer(_)), "{o:?}");
+    assert_eq!(n.get(), 1);
+    assert!(took < Duration::from_millis(600), "{took:?}");
+}
+
+/// The probe windows: a refused port ends within the 100-ms connect window, a listener that never answers after the 1-s
+/// answer window, each within a later deadline, and a nearer deadline ends either first.
+#[test]
+fn the_probe_connects_within_100_ms_and_waits_1_s_for_the_answer() {
+    let far = || Instant::now() + Duration::from_secs(5);
+    let t = Instant::now();
+    assert!(matches!(ensure::probe(free_port(), Some(TOKEN), far()), client::Probe::NoAnswer(_)));
+    assert!(t.elapsed() < Duration::from_millis(500), "refused: {:?}", t.elapsed());
+    let stall = Listener::start(Mode::Stall);
+    let t = Instant::now();
+    assert!(matches!(ensure::probe(stall.port, Some(TOKEN), far()), client::Probe::NoAnswer(_)));
+    assert!(t.elapsed() >= Duration::from_millis(950) && t.elapsed() < Duration::from_millis(1600), "never answers: {:?}", t.elapsed());
+    let t = Instant::now();
+    assert!(matches!(ensure::probe(stall.port, Some(TOKEN), Instant::now() + Duration::from_millis(300)), client::Probe::NoAnswer(_)));
+    assert!(t.elapsed() < Duration::from_millis(800), "the deadline first: {:?}", t.elapsed());
+    let knows = Listener::start(Mode::Knows { api: daemon::API });
+    assert!(matches!(ensure::probe(knows.port, Some(TOKEN), far()), client::Probe::Ok(_)));
+}
+
+/// A listener that accepts and never answers: each probe costs at most its 1-s answer window, and ensure ends at its
+/// budget, 1 s without a wait (prompt, stop) and 3 s with one (session-start).
+#[test]
+fn a_listener_that_never_answers_holds_ensure_to_its_budget() {
+    let stall = Listener::start(Mode::Stall);
+    for (wait, budget) in [(Duration::ZERO, Duration::from_secs(1)), (Duration::from_secs(3), Duration::from_secs(3))] {
+        let h = TestHome::on_port(stall.port, true);
+        let n = Cell::new(0);
+        let t = Instant::now();
+        let o = ensure::ensure_with(&h.home(), exe(), wait, &counter(&n));
+        let took = t.elapsed();
+        assert!(matches!(o, Outcome::NoAnswer(_)), "{o:?}");
+        assert_eq!(n.get(), 1, "nothing answered and daemon.lock is free: one start");
+        assert!(took >= budget - Duration::from_millis(100) && took < budget + Duration::from_millis(500), "{wait:?}: {took:?}");
+    }
+}
+
+/// Row 2: after its shutdown request to a daemon of another api, ensure waits at most 1 s for daemon.lock to be free,
+/// then starts, also without a wait (a prompt or stop hook).
+#[test]
+fn after_its_shutdown_request_ensure_waits_up_to_1_s_for_a_free_lock_then_starts() {
+    // only the exe itself replaces an older daemon: `exe` is this test binary
+    let me = std::env::current_exe().unwrap();
+    for (wait, free_after) in [(Duration::ZERO, Some(300)), (Duration::ZERO, None), (Duration::from_secs(3), None)] {
+        let port = free_port();
+        let h = TestHome::on_port(port, true);
+        let fake = Listener::start_on(port, Mode::Knows { api: daemon::API + 1 });
+        // the old daemon's lock, held by this test: freed 300 ms in, or kept
+        let lock = daemon::acquire(h.path()).unwrap().unwrap();
+        let held = match free_after {
+            Some(ms) => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    drop(lock);
+                });
+                None
+            }
+            None => Some(lock),
+        };
+        let n = Cell::new(0);
+        let t = Instant::now();
+        let o = ensure::ensure_with(&h.home(), &me, wait, &counter(&n));
+        let took = t.elapsed();
+        assert!(fake.requests().iter().any(|r| r.starts_with("POST /admin/shutdown")), "{wait:?} {free_after:?}: {o:?}");
+        if free_after.is_some() {
+            assert_eq!(n.get(), 1, "the lock was freed within 1 s: started; {o:?}");
+        } else {
+            assert_eq!(n.get(), 0, "{o:?}");
+            assert!(matches!(&o, Outcome::NoAnswer(c) if c.contains("still holds daemon.lock")), "{o:?}");
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(1800), "at most 1 s for the lock, also with a wait: {took:?}");
+        }
+        drop(held);
+    }
+}
+
+/// Row 1: while upgrade.lock is held, a caller that waits keeps polling `/health` to its deadline (the update's daemon may
+/// answer), and one that does not wait (a prompt) gets the cause at once; nothing is started.
+#[test]
+fn during_an_update_a_waiting_ensure_polls_health_to_its_deadline() {
+    let h = TestHome::new(true);
+    let held = upgrade::hold_lock(&h.home(), Duration::ZERO).unwrap().unwrap();
+    let n = Cell::new(0);
+    let updating = Outcome::Updating("an update is running".into());
+    let t = Instant::now();
+    assert_eq!(ensure::ensure_with(&h.home(), exe(), Duration::ZERO, &counter(&n)), updating);
+    assert!(t.elapsed() < Duration::from_millis(800), "{:?}", t.elapsed());
+    let t = Instant::now();
+    assert_eq!(ensure::ensure_with(&h.home(), exe(), Duration::from_secs(3), &counter(&n)), updating);
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(2900) && took < Duration::from_millis(3600), "{took:?}");
+    // the update's daemon answers 500 ms into the wait
+    let port = h.port;
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        Listener::start_on(port, Mode::Knows { api: daemon::API })
+    });
+    let o = ensure::ensure_with(&h.home(), exe(), Duration::from_secs(3), &counter(&n));
+    assert!(matches!(o, Outcome::Ready(_)), "{o:?}");
+    assert_eq!(n.get(), 0, "nothing is started during an update");
+    drop(late.join().unwrap());
+    // the same while daemon.lock is held and empty (the update's daemon starting) or published by a daemon that does not
+    // answer: the whole wait, then the update's cause
+    let lock = daemon::acquire(h.path()).unwrap().unwrap();
+    for published in [false, true] {
+        if published {
+            lock.publish(4242, h.port).unwrap();
+        }
+        let t = Instant::now();
+        assert_eq!(ensure::ensure_with(&h.home(), exe(), Duration::from_secs(3), &counter(&n)), updating, "published {published}");
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(2900) && took < Duration::from_millis(3600), "published {published}: {took:?}");
+        assert_eq!(ensure::ensure_with(&h.home(), exe(), Duration::ZERO, &counter(&n)), updating, "a prompt, published {published}");
+    }
+    assert_eq!(n.get(), 0);
+    drop(lock);
+    drop(held);
+}
+
+/// A token file still being written (incomplete) is retried only to the caller's deadline: a prompt's ensure ends by its 1 s.
+#[test]
+fn an_incomplete_token_is_retried_only_to_the_deadline() {
+    let h = TestHome::new(false);
+    std::fs::write(h.path().join("token"), "0123").unwrap();
+    let t = Instant::now();
+    let o = ensure::ensure_with(&h.home(), exe(), Duration::ZERO, &counter(&Cell::new(0)));
+    let took = t.elapsed();
+    assert!(matches!(o, Outcome::Error(_)), "{o:?}");
+    assert!(took >= Duration::from_millis(950) && took < Duration::from_millis(1300), "{took:?}");
+}
+
+/// Concurrent cold starts may each spawn, but only the daemon that takes the lock records a start; the others exit at
+/// the lock.
+#[test]
+fn concurrent_ensures_record_one_start_and_leave_one_daemon() {
+    let h = TestHome::new(false);
+    let g = Guard::new(h.path());
+    g.mark();
+    let children = Mutex::new(Vec::new());
+    let spawn = |e: &Path, a: &[String], env: &[(String, String)]| {
+        children.lock().unwrap().push(ensure::spawn_child(e, a, env, false)?);
+        Ok(())
+    };
+    let outcomes: Vec<Outcome> = std::thread::scope(|s| {
+        let ts: Vec<_> = (0..6).map(|_| s.spawn(|| ensure::ensure_with(&h.home(), exe(), Duration::from_secs(8), &spawn))).collect();
+        ts.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(outcomes.iter().all(|o| matches!(o, Outcome::Ready(_))), "{outcomes:?}");
+    assert_eq!(starts(&h).len(), 1, "only the daemon that took the lock recorded a start");
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let running = children.lock().unwrap().iter().filter(|c| c.wait(Duration::ZERO).is_none()).count();
+        if running == 1 {
+            break;
+        }
+        assert!(Instant::now() < until, "{running} of the started daemons still run");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(h.lock(), LockState::Running { .. }));
+}
+
+/// `daemon run` by hand with a full guard: the sixth start runs and is recorded (only ensure refuses); a second daemon
+/// exits at the lock and records nothing.
+#[test]
+fn a_daemon_run_by_hand_takes_its_lock_and_records_its_start_past_a_full_guard() {
+    let h = TestHome::new(true);
+    let g = Guard::new(h.path());
+    g.mark();
+    fill_guard(&h);
+    let before = auth::now_ms();
+    let mut d = daemon_run(&h);
+    wait_running(&h);
+    let s = starts(&h);
+    assert_eq!(s.len(), 6, "the sixth start is recorded and not refused");
+    assert!(s[5] >= before, "{s:?}");
+    let mut c = membaton(h.path());
+    c.args(["daemon", "run"]);
+    let o = run_short(c);
+    assert_eq!(o.code, Some(1), "{}", o.stderr);
+    assert!(o.stderr.contains("another MemBaton daemon is running"), "{}", o.stderr);
+    assert_eq!(starts(&h).len(), 6, "a daemon that did not take the lock records nothing");
+    assert!(matches!(ensure::ensure(&h.home(), exe(), Duration::ZERO), Outcome::Ready(_)), "a daemon answers: no start, no refusal");
+    drop(g);
+    let _ = d.kill();
+    let _ = d.wait();
+}
+
+/// A daemon that fails after its lock (no token, an invalid one, a failed database open, a port in use) has taken the lock
+/// first, so it recorded its start; it frees the lock and exits.
+#[test]
+fn a_daemon_that_fails_after_its_lock_records_its_start_frees_the_lock_and_exits() {
+    let fail = |h: &TestHome, what: &str| {
+        let mut c = membaton(h.path());
+        c.args(["daemon", "run"]);
+        let o = run_short(c);
+        assert_ne!(o.code, Some(0), "{what}");
+        assert_eq!(h.lock(), LockState::Free, "{what}");
+        assert_eq!(starts(h).len(), 1, "{what}: it took the lock first, so it recorded its start");
+        o
+    };
+    fail(&TestHome::new(false), "no token");
+    let h = TestHome::new(true);
+    std::fs::write(h.path().join("token"), "not a token").unwrap();
+    fail(&h, "an invalid token");
+    let h = TestHome::new(true);
+    std::fs::create_dir(h.path().join("membaton.db")).unwrap();
+    fail(&h, "a failed database open");
+    let h = TestHome::new(true);
+    let _taken = membaton::port::bind_exclusive(h.port).unwrap();
+    assert_eq!(fail(&h, "a port in use").code, Some(daemon::EXIT_BIND_REFUSED));
+}
+
+/// A settings error still serves (prune stopped), and a start record that cannot be written is logged while the daemon
+/// goes on.
+#[test]
+fn a_settings_error_still_serves_and_a_failed_start_record_is_logged() {
+    let h = TestHome::new(true);
+    let g = Guard::new(h.path());
+    g.mark();
+    std::fs::write(h.path().join("settings.json"), serde_json::json!({"daemon": {"port": h.port}, "summarizer": {"daily_calls": -1}}).to_string()).unwrap();
+    // a folder where the record's file goes: the record cannot be written
+    std::fs::create_dir_all(h.path().join("state").join("starts")).unwrap();
+    let mut d = daemon_run(&h);
+    wait_running(&h);
+    assert!(client::health(h.port, TOKEN).is_ok(), "the daemon serves");
+    assert!(h.log().lines().any(|l| l.contains(" daemon start cannot record the start in state/starts: ")), "{}", h.log());
+    drop(g);
+    let _ = d.kill();
+    let _ = d.wait();
 }

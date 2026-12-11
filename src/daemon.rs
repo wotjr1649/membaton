@@ -241,11 +241,8 @@ fn bind_with_retry(port: u16, retry: Duration) -> io::Result<std::net::TcpListen
 /// logged to `hook.log` and ends the process with `EXIT_BIND_REFUSED`.
 pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
     summarizer::backend::keep_proxy();
-    let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
-    let loaded = settings::load_from_env(&home.dir);
-    let settings = loaded.settings.clone();
-    let port = effective_port(home, &settings)?;
-    // a reader (read_lock, is_held) holds the lock byte for a moment: retry for 200 ms before giving up
+    // the lock first (0016 spec 6): empty, read as starting, until the port is published; a failure below ends the process,
+    // which frees it. A reader (read_lock, is_held) holds the lock byte for a moment: retry for 200 ms before giving up
     let until = std::time::Instant::now() + Duration::from_millis(200);
     let lock = loop {
         match acquire(&home.dir).map_err(|e| format!("cannot open {}: {e}", lock_path(&home.dir).display()))? {
@@ -254,16 +251,32 @@ pub fn run(home: &Home, bind_retry: Duration) -> Result<(), String> {
             None => return Err(format!("another MemBaton daemon is running for {}", home.dir.display())),
         }
     };
+    // a pure record by the daemon that holds the lock; it never stops a start (a handoff's or a rollback's)
+    if let Err(e) = crate::upgrade::record_start(home, auth::now_ms()) {
+        crate::hooklog::append(&home.dir, "daemon", "start", &format!("cannot record the start in state/starts: {e}"));
+    }
     // what the daemon starts ends with it (0016 spec 3); per-call jobs still own each call when this fails
     if let Err(e) = crate::proc::join_own_job() {
         crate::hooklog::append(&home.dir, "daemon", "start", &format!("job: {e}"));
     }
+    let token = auth::read_token(&home.dir).map_err(|e| format!("{e}; the daemon needs a valid token file"))?;
+    let loaded = settings::load_from_env(&home.dir);
+    let settings = loaded.settings.clone();
+    let port = effective_port(home, &settings)?;
     // swept only while holding upgrade.lock, so an update cannot start in between
     if let Ok(Some(_held)) = hold(&crate::upgrade::lock_path(home)) {
         crate::upgrade::sweep(home);
     }
     // reading: with neither the registry nor git.path, the daemon still starts and Git scopes are unavailable.
-    let git = git::daemon_git(settings.git_path.as_deref());
+    let mut git = git::daemon_git(settings.git_path.as_deref());
+    // debug builds, test home: `test-git-timeout-ms` sets git's limit for tests that do not exercise it, so a loaded machine
+    // does not read as "git did not answer" (tests/common/harness.rs); the product limit stays
+    if cfg!(debug_assertions)
+        && home.test
+        && let Some(ms) = std::fs::read_to_string(home.dir.join("test-git-timeout-ms")).ok().and_then(|s| s.trim().parse().ok())
+    {
+        git.timeout = Duration::from_millis(ms);
+    }
     let mut core = Core::open(&home.dir, token.clone(), settings, git, profile_dir()?)?;
     core.start_errors = loaded.errors;
     let listener = match bind_with_retry(port, bind_retry) {

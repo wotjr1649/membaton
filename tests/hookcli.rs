@@ -340,3 +340,41 @@ fn hook_latency_of_codex_prompt() {
     // nearest-rank percentiles over 30 runs
     println!("hook codex prompt, 30 runs, debug build: p50 = {:.0} ms, p95 = {:.0} ms (min {:.0}, max {:.0})", ms[14], ms[28], ms[0], ms[29]);
 }
+
+
+/// 0016 spec 6: several prompt hooks on a cold home may each start a daemon, but only the one that takes the lock records
+/// a start; the others exit at the lock. (A daemon the unelevated start created has another parent and is not counted.)
+#[test]
+#[ignore = "the real start uses CREATE_BREAKAWAY_FROM_JOB, which cargo test's job refuses; run the test executable with --ignored"]
+fn concurrent_prompt_hooks_on_a_cold_home_record_one_start_and_leave_one_daemon() {
+    let h = TestHome::new(false);
+    let g = Guard::new(h.path());
+    g.mark();
+    let (_t, r) = repo("hc11");
+    let outs: Vec<Out> = std::thread::scope(|s| {
+        let ts: Vec<_> = (0..6).map(|i| s.spawn({
+            let (home, r) = (h.path(), &r);
+            move || hook(home, "codex", "prompt", &input(&format!("p{i}"), r))
+        })).collect();
+        ts.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(outs.iter().all(|o| o.code == Some(0)), "every hook exits 0");
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while !matches!(h.lock(), LockState::Running { .. }) {
+        assert!(std::time::Instant::now() < until, "no daemon published its port; {}", h.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    record_daemon(&h);
+    let LockState::Running { pid, .. } = h.lock() else { unreachable!() };
+    assert_eq!(membaton::upgrade::read_starts(&h.path().join("state").join("starts")).len(), 1, "one start recorded");
+    let hooks: Vec<u32> = outs.iter().map(|o| o.pid).collect();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let others: Vec<u32> = children_running(&hooks, Path::new(EXE)).into_iter().filter(|&p| p != pid).collect();
+        if others.is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "daemons {others:?} still run beside the lock holder {pid}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

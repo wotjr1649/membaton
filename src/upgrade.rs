@@ -97,8 +97,13 @@ pub fn read_starts(path: &Path) -> Vec<i64> {
     std::fs::read_to_string(path).ok().and_then(|t| t.lines().map(|l| l.parse::<i64>().ok()).collect()).unwrap_or_default()
 }
 
-/// Records a daemon start, unless 5 starts fall within the last 10 minutes (`Err` with the cause). The file
-/// keeps the last 10 times and is replaced atomically under `state/starts.lock`.
+/// Whether 5 recorded starts fall within the 10 minutes before `now`: `ensure` then starts nothing (0016 spec 6).
+pub fn start_storm(home: &Home, now: i64) -> bool {
+    read_starts(&home.dir.join("state").join("starts")).iter().filter(|&&t| t <= now && now - t < STORM_WINDOW_MS).count() >= STORM_MAX
+}
+
+/// Records a daemon start; the daemon that took `daemon.lock` calls it, whatever the guard holds (0016 spec 6). The file
+/// keeps the last 10 times and is replaced atomically under `state/starts.lock`; `Err` when it cannot be written.
 pub fn record_start(home: &Home, now: i64) -> Result<(), String> {
     let state = home.dir.join("state");
     let _ = std::fs::create_dir_all(&state);
@@ -113,14 +118,10 @@ pub fn record_start(home: &Home, now: i64) -> Result<(), String> {
     };
     let path = state.join("starts");
     let mut times = read_starts(&path);
-    if times.iter().filter(|&&t| t <= now && now - t < STORM_WINDOW_MS).count() >= STORM_MAX {
-        return Err(STORM_CAUSE.into());
-    }
     times.push(now);
     let keep = times.len().saturating_sub(STARTS_KEPT);
     let text: String = times[keep..].iter().map(|t| format!("{t}\n")).collect();
-    let _ = write_atomic(&path, text.as_bytes());
-    Ok(())
+    write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 // ---- the guard ----

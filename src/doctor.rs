@@ -178,7 +178,8 @@ fn update_state(c: &Ctx, r: &mut Report) {
     let now = auth::now_ms();
     let recent = upgrade::read_starts(&c.home.dir.join("state").join("starts")).into_iter().filter(|&t| t <= now && now - t < 600_000).count();
     if recent >= 5 {
-        r.error("daemon starts", format!("{}; no start until the oldest is 10 minutes old. Check hook.log for why the daemon ends", upgrade::STORM_CAUSE));
+        // every daemon start counts, updates included (0016 spec 6), so a full guard is not read as crashes
+        r.error("daemon starts", format!("{}, updates included; no automatic start until the oldest is 10 minutes old", upgrade::STORM_CAUSE));
     } else {
         r.ok("daemon starts", format!("{recent} in the last 10 minutes"));
     }

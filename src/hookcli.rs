@@ -265,6 +265,8 @@ pub const ELEVATED_NOTICE: &str = "The MemBaton daemon runs as administrator. Ru
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartCause {
     Storm,
+    /// `upgrade.lock` stayed held to the deadline (0016 spec 9 row 1).
+    Updating,
     Reserved(u16),
     InUse(u16),
     Denied(u16),
@@ -278,6 +280,7 @@ pub fn start_failure_notice(cause: Option<&StartCause>) -> String {
     match cause {
         None => format!("{base}. Run `membaton doctor`."),
         Some(StartCause::Storm) => format!("{base}: {}. Run `membaton doctor`.", upgrade::STORM_CAUSE),
+        Some(StartCause::Updating) => format!("{base}: {}. Run `membaton doctor`.", ensure::UPDATING),
         Some(StartCause::Reserved(p)) => format!("{base}: port {p} is reserved by Windows. {setup}"),
         Some(StartCause::InUse(p)) => format!("{base}: port {p} is in use by another program. {setup}"),
         Some(StartCause::Denied(p)) => format!("{base}: port {p} is held or denied by another program (error 10013). {setup}"),
@@ -309,6 +312,7 @@ pub fn port_cause(port: u16, lock_free: bool, answered: bool, excluded: &[(u16, 
 fn start_cause(home: &Home, o: &Outcome) -> Option<StartCause> {
     match o {
         Outcome::StartStorm(_) => Some(StartCause::Storm),
+        Outcome::Updating(_) => Some(StartCause::Updating),
         Outcome::NoAnswer(_) => {
             let port = daemon::effective_port(home, &crate::settings::load_from_env(&home.dir).settings).ok()?;
             let free = matches!(daemon::read_lock(&home.dir), Ok(daemon::LockState::Free));

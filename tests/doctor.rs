@@ -190,7 +190,7 @@ fn each_item_reports_its_error() {
         ("[ok] last prune:", &format!("{} UTC", membaton::summarizer::utc(1_800_000_000_000))),
         ("[error] LOCALAPPDATA:", "differs from the Known Folder"),
         ("[warn] update:", "9.0.0 failed: the download failed"),
-        ("[error] daemon starts:", "it was started 5 times in 10 minutes"),
+        ("[error] daemon starts:", "it was started 5 times in 10 minutes, updates included; no automatic start until the oldest is 10 minutes old"),
         ("[error] port:", "is in use by another program; run `& \""),
         ("[warn] MEMBATON_PORT (this terminal):", "MemBaton no longer reads it"),
         ("[warn] leftovers:", "mcp-headers-codex-43851.exe"),
@@ -508,6 +508,22 @@ fn the_refused_version_lines_follow_each_host_s_era_line() {
         ]
     );
     assert!(!r.text().contains("<script>"), "{}", r.text());
+}
+
+/// 0016 spec 6: a daemon takes daemon.lock before anything else, so the lock is held and empty while it starts; doctor and
+/// `daemon status` then name no pid or port.
+#[test]
+fn doctor_and_daemon_status_trust_no_pid_or_port_while_daemon_lock_is_empty() {
+    let lab = Lab::good();
+    let _starting = daemon::acquire(lab.h.path()).unwrap().unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] daemon:", "starting"), "{}", r.text());
+    assert!(!r.lines.iter().any(|l| l.contains(" daemon:") && (l.contains("pid ") || l.contains("port "))), "{}", r.text());
+    let mut c = membaton(lab.h.path());
+    c.args(["daemon", "status"]);
+    let o = run_short(c);
+    assert_ne!(o.code, Some(0));
+    assert!(o.stderr.contains("still starting") && !o.stdout.contains("pid") && !o.stderr.contains("pid"), "{}{}", o.stdout, o.stderr);
 }
 
 /// 0011 spec section 8: the decisions line, through the function with a given `now` and settings.

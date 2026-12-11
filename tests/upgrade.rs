@@ -597,23 +597,32 @@ fn the_guard_limits_a_target_and_starts_over_for_a_newer_one() {
 }
 
 #[test]
-fn the_start_storm_guard_allows_five_starts_in_ten_minutes() {
+fn the_start_storm_guard_reads_five_starts_in_ten_minutes_and_the_record_is_pure() {
     let h = TestHome::new(true);
     let home = h.home();
     let min = 60_000;
     let now = 100 * min;
-    for i in 0..5 {
+    for i in 0..4 {
         upgrade::record_start(&home, now + i).unwrap();
     }
-    assert_eq!(upgrade::record_start(&home, now + 9 * min).unwrap_err(), upgrade::STORM_CAUSE);
-    upgrade::record_start(&home, now + 10 * min).unwrap(); // the oldest is 10 minutes old
+    assert!(!upgrade::start_storm(&home, now + 9 * min), "4 starts");
+    upgrade::record_start(&home, now + 4).unwrap();
+    assert!(upgrade::start_storm(&home, now + 9 * min), "5 starts within 10 minutes");
+    assert!(!upgrade::start_storm(&home, now + 10 * min), "the oldest is 10 minutes old");
+    // the record never refuses: a sixth start within the window is kept (0016 spec 6)
+    upgrade::record_start(&home, now + 9 * min).unwrap();
     let starts = h.path().join("state").join("starts");
+    assert_eq!(upgrade::read_starts(&starts).len(), 6);
     std::fs::write(&starts, "1\n2\nnot a time\n").unwrap();
     assert!(upgrade::read_starts(&starts).is_empty(), "an unreadable file reads as empty");
     for i in 0..12 {
         upgrade::record_start(&home, now + i * 3 * min).unwrap();
     }
     assert_eq!(upgrade::read_starts(&starts).len(), 10, "the last 10 kept");
+    // a record that cannot be written is an error for the daemon to log
+    std::fs::remove_file(&starts).unwrap();
+    std::fs::create_dir(&starts).unwrap();
+    assert!(upgrade::record_start(&home, now).is_err());
 }
 
 #[test]
@@ -628,13 +637,18 @@ fn ensure_starts_nothing_while_an_update_runs_or_after_a_start_storm() {
     let o = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
     assert_eq!(o, Outcome::Updating("an update is running".into()));
     drop(held);
-    for _ in 0..5 {
-        let _ = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
+    // ensure only reads the guard: the daemon that takes the lock records its start (0016 spec 6)
+    let starts = h.path().join("state").join("starts");
+    let now = membaton::auth::now_ms();
+    for i in 0..4 {
+        upgrade::record_start(&h.home(), now - 1000 - i).unwrap();
     }
-    assert_eq!(spawned.get(), 5);
+    let _ = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
+    assert_eq!((spawned.get(), upgrade::read_starts(&starts).len()), (1, 4), "started, nothing recorded by ensure");
+    upgrade::record_start(&h.home(), now - 1000).unwrap();
     let o = ensure::ensure_with(&h.home(), Path::new(EXE), Duration::ZERO, &spawn);
     assert_eq!(o, Outcome::StartStorm(upgrade::STORM_CAUSE.into()));
-    assert_eq!(spawned.get(), 5);
+    assert_eq!((spawned.get(), upgrade::read_starts(&starts).len()), (1, 5));
 }
 
 #[test]
@@ -712,6 +726,7 @@ fn the_start_failure_notice_names_its_cause() {
     let setup = "Run `membaton setup` to choose another port.";
     assert_eq!(start_failure_notice(None), "MemBaton could not start its daemon. Run `membaton doctor`.");
     assert_eq!(start_failure_notice(Some(&StartCause::Storm)), "MemBaton could not start its daemon: it was started 5 times in 10 minutes. Run `membaton doctor`.");
+    assert_eq!(start_failure_notice(Some(&StartCause::Updating)), "MemBaton could not start its daemon: an update is running. Run `membaton doctor`.");
     assert_eq!(start_failure_notice(Some(&StartCause::Reserved(5))), format!("MemBaton could not start its daemon: port 5 is reserved by Windows. {setup}"));
     assert_eq!(start_failure_notice(Some(&StartCause::InUse(5))), format!("MemBaton could not start its daemon: port 5 is in use by another program. {setup}"));
     assert_eq!(start_failure_notice(Some(&StartCause::Denied(5))), format!("MemBaton could not start its daemon: port 5 is held or denied by another program (error 10013). {setup}"));
@@ -870,4 +885,60 @@ fn a_rollback_whose_new_daemon_freed_its_lock_but_still_runs_does_not_undo_the_u
     assert!(cause(&r).contains("the new daemon did not stop, so the update was not undone"), "{r:?}");
     assert_eq!(lab.live_version(), "membaton 9.2.0");
     assert_ne!(lab.answering().as_deref(), Some("0.1.0"), "the old daemon was not started beside it");
+}
+
+
+// ---- 0016 spec 6: the daemon records its own start; row 1's notice ----
+
+#[test]
+fn session_start_during_an_update_polls_to_its_deadline_then_names_the_update() {
+    let h = TestHome::new(true);
+    let _held = upgrade::hold_lock(&h.home(), Duration::ZERO).unwrap().unwrap();
+    let input = json!({"session_id": "upd", "cwd": h.path()}).to_string();
+    let hook = || {
+        let mut c = membaton(h.path());
+        c.args(["hook", "codex", "session-start"]);
+        run(c, input.as_bytes(), Duration::from_secs(30))
+    };
+    let o = hook();
+    assert_eq!(o.code, Some(0));
+    assert!(o.elapsed >= Duration::from_millis(2900), "it polled /health to its 3-s deadline: {:?}", o.elapsed);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
+    assert_eq!(v["systemMessage"], start_failure_notice(Some(&StartCause::Updating)));
+    assert_eq!(hook().stdout, "", "once per session");
+    // the same while daemon.lock is held and empty, or published by a daemon that does not answer
+    let lock = daemon::acquire(h.path()).unwrap().unwrap();
+    for (sid, published) in [("upd-starting", false), ("upd-silent", true)] {
+        if published {
+            lock.publish(4242, h.port).unwrap();
+        }
+        let mut c = membaton(h.path());
+        c.args(["hook", "codex", "session-start"]);
+        let o = run(c, json!({"session_id": sid, "cwd": h.path()}).to_string().as_bytes(), Duration::from_secs(30));
+        assert!(o.elapsed >= Duration::from_millis(2900), "{sid}: {:?}", o.elapsed);
+        let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap_or_else(|e| panic!("{sid}: {e}: {}", o.stdout));
+        assert_eq!(v["systemMessage"], start_failure_notice(Some(&StartCause::Updating)), "{sid}");
+    }
+    drop(lock);
+    assert!(upgrade::read_starts(&h.path().join("state").join("starts")).is_empty(), "nothing was started");
+}
+
+/// The upgrader never reads the guard: a rollback past a full guard starts the old daemon, which records its own start.
+#[test]
+fn a_rollback_past_a_full_start_guard_starts_the_old_daemon_and_it_records_its_start() {
+    let lab = Lab::new("ok");
+    // the old exe is the real one, so its daemon records its own start
+    std::fs::write(lab.live(), std::fs::read(EXE).unwrap()).unwrap();
+    let g = common::m2c::Guard::new(lab.h.path());
+    g.mark();
+    lab.start_old();
+    let starts = lab.h.path().join("state").join("starts");
+    assert_eq!(upgrade::read_starts(&starts).len(), 1, "the started daemon recorded its own start");
+    let now = membaton::auth::now_ms();
+    std::fs::write(&starts, (0..5).rev().map(|i| format!("{}\n", now - 1000 - i)).collect::<String>()).unwrap();
+    let l = Limits { stop: Duration::from_secs(8), start: Duration::from_secs(8), health: Duration::from_secs(8), ..limits() };
+    let r = lab.upgrade_with(&fake("9.2.0", "exit", 0), &l);
+    assert!(Lab::done("rolled_back")(&r), "{r:?}\n{}", lab.stages());
+    assert_eq!(lab.answering().as_deref(), Some(daemon::VERSION), "the old daemon started past the full guard");
+    assert_eq!(upgrade::read_starts(&starts).len(), 6, "and recorded its start");
 }

@@ -178,7 +178,7 @@ impl Drop for Guard {
             return;
         }
         let state = || daemon::read_lock(&self.home).unwrap_or(LockState::Free);
-        // a daemon reads its token, settings and port before it takes the lock
+        // a started daemon takes the lock first, once its process runs
         let until = Instant::now() + Duration::from_secs(10);
         while state() == LockState::Free && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
@@ -198,6 +198,30 @@ impl Drop for Guard {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The pids of running processes whose parent is one of `parents` and whose image is `image` (one Toolhelp snapshot).
+pub fn children_running(parents: &[u32], image: &Path) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    let mut found = Vec::new();
+    // SAFETY: the entry is zeroed with its size set; the snapshot handle is closed.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert!(!snap.is_null() && snap as isize != -1, "CreateToolhelp32Snapshot");
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            if parents.contains(&e.th32ParentProcessID) {
+                found.push(e.th32ProcessID);
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    found.retain(|&p| proc::image_path(i64::from(p)).is_some_and(|i| membaton::upgrade::same_file(Path::new(&i), image)));
+    found
 }
 
 // ---- the elevated tests (0010 section 10) ----

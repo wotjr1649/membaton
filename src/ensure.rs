@@ -8,9 +8,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// One `/health` request gets at most this long, so a listener that never answers costs little.
-const PROBE: Duration = Duration::from_secs(1);
+/// A `/health` probe connects within 100 ms, then allows 1 s for the answer, both within the caller's deadline, as the relay
+/// does (0016 spec 6): a refused port costs one connect window, a listener that never answers one second.
+const CONNECT: Duration = Duration::from_millis(100);
+const ANSWER: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(100);
+/// The budget of a caller that does not wait for a started daemon (prompt and stop, under their 1.5-s watchdog).
+const NO_WAIT_BUDGET: Duration = Duration::from_secs(1);
+/// Row 2: after its own shutdown request, the longest wait for the old daemon's `daemon.lock` to be free.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+/// The cause while `upgrade.lock` is held.
+pub const UPDATING: &str = "an update is running";
 const ERROR_ACCESS_DENIED: i32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,23 +62,30 @@ pub fn ensure(home: &Home, exe: &Path, wait: Duration) -> Outcome {
 
 pub type Spawn<'a> = &'a dyn Fn(&Path, &[String], &[(String, String)]) -> io::Result<()>;
 
-/// `wait` is how long to poll for a daemon that is being started; 0 polls nothing. Every request also
-/// ends by `max(wait, PROBE)` after the call began.
+/// `/health` within the probe windows and the deadline `end`.
+pub fn probe(port: u16, token: Option<&str>, end: Instant) -> Probe {
+    match client::connect(port, (Instant::now() + CONNECT).min(end)) {
+        Ok(s) => client::prove(&s, port, token, (Instant::now() + ANSWER).min(end)),
+        Err(e) => Probe::NoAnswer(format!("no answer on port {port}: {e}")),
+    }
+}
+
+/// `wait` is how long to poll for a daemon that is being started (0: none, as prompt and stop). Every wait inside one
+/// call shares one deadline, `max(wait, 1 s)` after it began (0016 spec 6): nothing waits past it.
 pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Outcome {
     let t0 = Instant::now();
     let poll_until = t0 + wait;
-    let end = t0 + wait.max(PROBE);
+    let end = t0 + wait.max(NO_WAIT_BUDGET);
     let settings = settings::load_from_env(&home.dir).settings;
     let port = match daemon::effective_port(home, &settings) {
         Ok(p) => p,
         Err(e) => return Outcome::Error(e),
     };
-    let token = match read_existing(&home.dir, Duration::from_secs(1)) {
+    let token = match read_existing(&home.dir, (Instant::now() + Duration::from_secs(1)).min(end)) {
         Ok(t) => t,
         Err(e) => return Outcome::Error(e),
     };
-    let probe = |token: Option<&str>| client::probe(port, token, (Instant::now() + PROBE).min(end));
-    match probe(token.as_deref()) {
+    match probe(port, token.as_deref(), end) {
         Probe::Ok(health) if health.api == daemon::API => return Outcome::Ready(Ready { port, token: token.unwrap_or_default(), health }),
         Probe::Ok(health) => {
             // The proof was correct, so the token is known; the daemon of another api is replaced only by the
@@ -93,10 +108,12 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
                 Ok(r) => return Outcome::Error(format!("shutdown of the daemon with api {} refused (HTTP {})", health.api, r.status)),
                 Err(e) => return Outcome::Error(format!("shutdown request failed: {e}")),
             }
+            // row 2: at most 1 s for the old daemon's lock, then the start below, also for a caller that does not wait
+            let until = (Instant::now() + STOP_WAIT).min(end);
             loop {
                 match daemon::read_lock(&home.dir) {
                     Ok(LockState::Free) => break,
-                    Ok(_) if Instant::now() < poll_until => std::thread::sleep(POLL),
+                    Ok(_) if Instant::now() < until => std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now()))),
                     Ok(_) => return Outcome::NoAnswer(format!("the daemon with api {} was told to stop but still holds daemon.lock", health.api)),
                     Err(e) => return Outcome::Error(format!("cannot read daemon.lock: {e}")),
                 }
@@ -106,18 +123,24 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
         Probe::NoAnswer(_) => {}
     }
     // No daemon: token, then start.
-    let token = match ensure_token(&home.dir) {
+    let token = match ensure_token_until(&home.dir, end) {
         Ok(t) => t,
         Err(e) => return Outcome::Error(e),
     };
+    // row 1: during an update, whatever daemon.lock says (free, an update's daemon starting, an old one not answering), a
+    // caller that waits keeps polling, as the update's new daemon may answer before the deadline; nothing is started
+    if crate::upgrade::lock_held(home) {
+        return match poll(port, token, poll_until, end, String::new()) {
+            Outcome::NoAnswer(_) => Outcome::Updating(UPDATING.into()),
+            o => o,
+        };
+    }
     // reading: a held daemon.lock means a daemon is starting or does not answer yet, so none is started on top of it.
     match daemon::read_lock(&home.dir) {
         Ok(LockState::Free) => {
-            if crate::upgrade::lock_held(home) {
-                return Outcome::Updating("an update is running".into());
-            }
-            if let Err(c) = crate::upgrade::record_start(home, auth::now_ms()) {
-                return Outcome::StartStorm(c);
+            // only ensure refuses past the guard; the daemon that takes the lock records its own start (0016 spec 6)
+            if crate::upgrade::start_storm(home, auth::now_ms()) {
+                return Outcome::StartStorm(crate::upgrade::STORM_CAUSE.into());
             }
             let env = match daemon_start_env() {
                 Ok(e) => e,
@@ -131,17 +154,25 @@ pub fn ensure_with(home: &Home, exe: &Path, wait: Duration, spawn: Spawn) -> Out
         Ok(_) => {}
         Err(e) => return Outcome::Error(format!("cannot read daemon.lock: {e}")),
     }
-    let mut last = String::from("the daemon was started; not waiting for it");
-    while Instant::now() < poll_until {
-        match probe(Some(&token)) {
+    poll(port, token, poll_until, end, "the daemon was started; not waiting for it".into())
+}
+
+/// Polls `/health` every 100 ms until `until`, each probe within `end`; `NoAnswer(last)` when nothing proved itself.
+fn poll(port: u16, token: String, until: Instant, end: Instant, mut last: String) -> Outcome {
+    loop {
+        let start = Instant::now();
+        if start >= until {
+            return Outcome::NoAnswer(last);
+        }
+        match probe(port, Some(&token), end) {
             Probe::Ok(health) if health.api == daemon::API => return Outcome::Ready(Ready { port, token, health }),
             Probe::Ok(health) => return Outcome::Error(format!("the started daemon reports api {}, expected {}", health.api, daemon::API)),
             Probe::WrongProof(c) => return Outcome::WrongProof(c),
             Probe::NoAnswer(c) => last = c,
         }
-        std::thread::sleep(POLL);
+        let now = Instant::now();
+        std::thread::sleep((start + POLL).min(until).saturating_duration_since(now));
     }
-    Outcome::NoAnswer(last)
 }
 
 /// Whether a daemon of another `api` reporting `daemon_version` is replaced: only by the exe itself and only
@@ -456,9 +487,8 @@ pub fn spawn_child(exe: &Path, args: &[String], env: &[(String, String)], breaka
 // ---- the token file ----
 
 /// The token when the file exists and holds 64 hex characters, `None` when it does not exist. A file
-/// that exists but is not complete yet (its creator is still writing) is retried for up to `retry`.
-fn read_existing(home: &Path, retry: Duration) -> Result<Option<String>, String> {
-    let until = Instant::now() + retry;
+/// that exists but is not complete yet (its creator is still writing) is retried until `until`.
+fn read_existing(home: &Path, until: Instant) -> Result<Option<String>, String> {
     loop {
         if !auth::token_path(home).exists() {
             return Ok(None);
@@ -466,16 +496,26 @@ fn read_existing(home: &Path, retry: Duration) -> Result<Option<String>, String>
         match auth::read_token(home) {
             Ok(t) => return Ok(Some(t)),
             Err(e) if Instant::now() >= until => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => std::thread::sleep(retry_pause(until)),
         }
     }
+}
+
+/// The pause before reading a token file being written again: 20 ms, never past `until`.
+fn retry_pause(until: Instant) -> Duration {
+    Duration::from_millis(20).min(until.saturating_duration_since(Instant::now()))
 }
 
 /// The master token, created when absent and `daemon.lock` is free (spec section 2): the file is made
 /// with `CREATE_NEW` and a user-only ACL before any content is written; a process that loses the race
 /// reads the winner's file.
 pub fn ensure_token(home: &Path) -> Result<String, String> {
-    if let Some(t) = read_existing(home, Duration::from_secs(2))? {
+    ensure_token_until(home, Instant::now() + Duration::from_secs(2))
+}
+
+/// `ensure_token`, its waits for a file being written ending at `until`.
+fn ensure_token_until(home: &Path, until: Instant) -> Result<String, String> {
+    if let Some(t) = read_existing(home, until)? {
         return Ok(t);
     }
     if daemon::read_lock(home).map_err(|e| e.to_string())? != LockState::Free {
@@ -484,7 +524,7 @@ pub fn ensure_token(home: &Path) -> Result<String, String> {
     std::fs::create_dir_all(home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     match create_token(&auth::token_path(home)) {
         Ok(t) => Ok(t),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_existing(home, Duration::from_secs(2))?.ok_or_else(|| "the token file vanished".into()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_existing(home, until)?.ok_or_else(|| "the token file vanished".into()),
         Err(e) => Err(format!("cannot create the token file: {e}")),
     }
 }
@@ -537,5 +577,18 @@ pub fn ensure_cli(home: &Home, exe: &Path) -> Result<(), String> {
     match ensure(home, exe, Duration::from_secs(3)) {
         Outcome::Ready(_) => Ok(()),
         o => Err(o.cause().unwrap_or("not ready").to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The token retry never sleeps past its deadline (0016 spec 6: nothing waits past it).
+    #[test]
+    fn the_token_retry_pause_ends_by_the_deadline() {
+        assert_eq!(retry_pause(Instant::now() + Duration::from_secs(1)), Duration::from_millis(20));
+        assert!(retry_pause(Instant::now() + Duration::from_millis(5)) <= Duration::from_millis(5));
+        assert_eq!(retry_pause(Instant::now()), Duration::ZERO);
     }
 }

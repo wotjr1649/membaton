@@ -53,6 +53,8 @@ impl Env {
         let mut s = settings;
         s["daemon"] = json!({"port": port});
         std::fs::write(dir.path().join("settings.json"), s.to_string()).unwrap();
+        // no harness test exercises git's limit: give its git 20 s, as `loaded_git` does in process
+        std::fs::write(dir.path().join("test-git-timeout-ms"), "20000").unwrap();
         let vars: Vec<_> = vars.iter().map(|(k, v)| (k.to_string(), v.to_os_string())).collect();
         let child = spawn_daemon(dir.path(), &vars);
         let mut env = Env { dir, port, child, vars };
