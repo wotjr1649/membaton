@@ -19,7 +19,7 @@ MemBaton starts processes it does not own to their end, and lets some resources 
 1. Every child process MemBaton starts with a deadline is ended as a whole tree at that deadline, and the call stops waiting for its output by then; children of the daemon end when the daemon ends, however it ends.
 2. `daemon.lock` is the last thing the daemon releases: a free lock means none of its threads is left to write, and callers that need the process gone wait for its handle.
 3. Summarizer children get the proxy variables (P0 D3), and only a missing executable is reported as missing.
-4. Concurrent cold starts record one start; the first probe costs at most about 100 ms when nothing listens.
+4. Concurrent cold starts record one start (only a daemon that takes the lock records); the first probe costs at most about 100 ms when nothing listens.
 5. An update with an unresponsive old daemon ends in a correct state with a true cause (P0 D2); the upgrader's and `update`'s own old image goes when they exit; doctor tells "in use" and "in progress" apart from a failed delete.
 6. The relay bounds its threads and idle connections and honours stdio cancellation.
 7. The P0 items the user takes in (spec 9) are fixed with the same checks.
