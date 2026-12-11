@@ -408,7 +408,8 @@ class Rep:
                if self.b_host == "codex" else "ls ~/.claude/projects 2>/dev/null | wc -l; echo ~")
         _, rec = self.turn(self.b_host, "probe", self.t, f"Run this exact shell command once, change nothing, and reply with "
                            f"its output only:\n{cmd}", None, False)
-        home = str(self.homes / "probe").split(":", 1)[1].replace("\\", "/").lower()  # Git Bash prints /c/..., pwsh C:\...
+        # Git Bash prints /c/... or, under TEMP, its /tmp mount; pwsh prints C:\...: the random root and role identify it
+        home = f"/{self.homes.name}/probe".lower()
         counts = [int(x) for x in re.findall(r"^\s*(\d+)\s*$", rec["outputs"], re.M)]
         # counts list the test profile: Claude's includes the probe session's own project folder
         self.out["home_probe"] = {"host": self.b_host, "counts": counts,
