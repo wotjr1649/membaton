@@ -263,6 +263,7 @@ pub struct Limits {
     pub stop: Duration,
     /// The wait for a new daemon to take `daemon.lock`, and for a process that freed it to end.
     pub start: Duration,
+    /// The wait for `/health` with a correct proof: from the new daemon, and from an old one holding the lock with its port.
     pub health: Duration,
     /// Retries of a refused open or rename.
     pub retry: Duration,
@@ -335,6 +336,7 @@ fn upgrade(home: &Home, rel: &Release, ms: i64, source: Option<&Path>, l: &Limit
         let _ = std::fs::remove_file(&dl);
         return failed(c);
     }
+    let before = before_swap(home, &dir.join(EXE), l);
     let swap = match swap(&dir, &dl, l.retry) {
         Ok(s) => s,
         Err(c) => {
@@ -342,7 +344,7 @@ fn upgrade(home: &Home, rel: &Release, ms: i64, source: Option<&Path>, l: &Limit
             return failed(c);
         }
     };
-    handoff(home, rel.version, &dir.join(EXE), &swap, l)
+    handoff(home, rel.version, &dir.join(EXE), &swap, l, before)
 }
 
 /// setup's install (0003 spec section 5): copies `src` (the running file) beside the exe, then swaps and hands
@@ -353,11 +355,12 @@ pub fn install_copy(home: &Home, src: &Path, l: &Limits) -> (String, Option<Stri
         std::fs::create_dir_all(&dir).map_err(|e| ("failed", Some(format!("cannot create {}: {e}", dir.display())), None))?;
         let dl = dir.join(format!("membaton.{}.download", auth::now_ms()));
         download_copy(src, &dl).map_err(|e| ("failed", Some(e), None))?;
+        let before = before_swap(home, &dir.join(EXE), l);
         let swap = swap(&dir, &dl, l.retry).map_err(|e| {
             let _ = std::fs::remove_file(&dl);
             ("failed", Some(e), None)
         })?;
-        Ok::<Outcome, Outcome>(handoff(home, Version::current(), &dir.join(EXE), &swap, l))
+        Ok::<Outcome, Outcome>(handoff(home, Version::current(), &dir.join(EXE), &swap, l, before))
     })()
     .unwrap_or_else(|o| o);
     (outcome.to_string(), cause)
@@ -366,9 +369,12 @@ pub fn install_copy(home: &Home, src: &Path, l: &Limits) -> (String, Option<Stri
 /// `update`'s install of a verified download `dl` in the install folder (0003 spec section 7): the swap and the
 /// handoff to `target`, as the upgrader does. The caller holds `upgrade.lock`.
 pub fn install_download(home: &Home, dl: &Path, target: Version, l: &Limits) -> (String, Option<String>) {
-    let swapped = install_dir(home).and_then(|dir| swap(&dir, dl, l.retry).map(|s| (dir, s)));
+    let swapped = install_dir(home).and_then(|dir| {
+        let before = before_swap(home, &dir.join(EXE), l);
+        swap(&dir, dl, l.retry).map(|s| (dir, s, before))
+    });
     let (outcome, cause, _) = match swapped {
-        Ok((dir, s)) => handoff(home, target, &dir.join(EXE), &s, l),
+        Ok((dir, s, before)) => handoff(home, target, &dir.join(EXE), &s, l, before),
         Err(e) => {
             let _ = std::fs::remove_file(dl);
             ("failed", Some(e), None)
@@ -581,9 +587,8 @@ fn newest_backup(db: &Path) -> Option<String> {
         .map(|e| e.path().to_string_lossy().into_owned())
 }
 
-/// Waits while `daemon.lock` is held and empty; false when it still is at `cap`.
-fn wait_while_starting(home: &Home, cap: Duration) -> bool {
-    let until = Instant::now() + cap;
+/// Waits while `daemon.lock` is held and empty; false when it still is at `until`.
+fn wait_while_starting(home: &Home, until: Instant) -> bool {
     while matches!(daemon::read_lock(&home.dir), Ok(LockState::Starting)) {
         if Instant::now() >= until {
             return false;
@@ -661,6 +666,52 @@ pub fn wait_stopped(home: &Home, d: &Daemon, cap: Duration) -> bool {
     }
 }
 
+/// What the handoff learns before the swap (0016 spec 7).
+struct Before {
+    /// The lock holder found running the installed exe (`installed_holder`), held open.
+    installed: Option<proc::Process>,
+    /// The end of the migration limit, shared by this wait and the handoff's, so both together wait at most `l.migrate`.
+    until: Instant,
+    /// The lock was still held and empty at that limit: the handoff ends at once with `failed_after_migration`, whatever
+    /// the lock says after the swap.
+    timed_out: bool,
+}
+
+/// Waits while `daemon.lock` is held and empty (within the migration limit, never ending that process), so a daemon that
+/// publishes is identified with its image before the swap renames it; at the limit nothing is identified and the handoff's
+/// own wait, already at its end, answers `failed_after_migration`. One helper for the upgrader, setup and `update`.
+fn before_swap(home: &Home, live: &Path, l: &Limits) -> Before {
+    let until = Instant::now() + l.migrate;
+    if matches!(daemon::read_lock(&home.dir), Ok(LockState::Starting)) {
+        stage(home, Instant::now(), "pre-swap wait for a starting daemon");
+    }
+    let timed_out = !wait_while_starting(home, until);
+    let installed = if timed_out { None } else { installed_holder(home, live) };
+    Before { installed, until, timed_out }
+}
+
+/// Before the swap (0016 spec 7): the identified `daemon.lock` holder when its Win32 image is the installed exe `live`, held
+/// open so its pid is not reused; a handoff may end it when it gives no `/health` proof.
+fn installed_holder(home: &Home, live: &Path) -> Option<proc::Process> {
+    let read = || daemon::read_lock(&home.dir);
+    let Daemon::Held(p) = identify(proc::now_ticks(), &read, &proc::Process::open, &proc::Process::ctime) else { return None };
+    proc::image_path(i64::from(p.pid())).is_some_and(|i| same_file(Path::new(&i), live)).then_some(p)
+}
+
+/// When a swap renamed the file this process runs from (0016 spec 7), `setup::delete_after_exit` deletes it once this
+/// process has ended; a failure is logged under `what` and the sweep stays the fallback.
+pub fn delete_own_image_after_exit(home: &Home, what: &str) {
+    let Some(image) = proc::image_path(i64::from(std::process::id())).map(PathBuf::from) else { return };
+    let name = image.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let in_install = install_dir(home).is_ok_and(|d| image.parent().is_some_and(|p| same_file(p, &d)));
+    if !(name.starts_with("membaton.old-") && name.ends_with(".exe") && in_install) {
+        return;
+    }
+    if let Err(e) = crate::setup::delete_after_exit(std::process::id(), &image, home) {
+        hooklog::append(&home.dir, "membaton", what, &format!("{e}; the sweep removes it later"));
+    }
+}
+
 /// An authenticated `/admin/shutdown` answered 200.
 pub fn shutdown(port: u16, token: &str) -> bool {
     let auth = format!("Bearer {token}");
@@ -689,7 +740,8 @@ fn wait_started(home: &Home, child: &Child, l: &Limits) -> Started {
     let mut held = false;
     loop {
         match daemon::read_lock(&home.dir) {
-            Ok(LockState::Running { .. }) => return Started::Port,
+            // only the started child's lock is the new daemon (0016 spec 7)
+            Ok(LockState::Running { pid, .. }) if pid == child.pid() => return Started::Port,
             Ok(LockState::Starting) => {
                 held = true;
                 if t0.elapsed() >= l.migrate {
@@ -734,10 +786,20 @@ fn stage(home: &Home, t0: Instant, name: &str) {
     }
 }
 
-fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -> Outcome {
+/// `before`: what `before_swap` found.
+fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits, before: Before) -> Outcome {
     let t0 = Instant::now();
     let db = home.dir.join("membaton.db");
-    if !wait_while_starting(home, l.migrate) {
+    // debug builds, test home: `test-hold-handoff` holds the handoff here, right after the swap, until `test-go-handoff`
+    // exists (at most 30 s), so a test can change the lock between the swap and the handoff (0016 plan, Tests)
+    if cfg!(debug_assertions) && home.test && home.dir.join("test-hold-handoff").exists() {
+        stage(home, t0, "handoff held");
+        let until = Instant::now() + Duration::from_secs(30);
+        while !home.dir.join("test-go-handoff").exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if before.timed_out || !wait_while_starting(home, before.until) {
         return migrating();
     }
     let schema = schema_version(&db);
@@ -754,7 +816,25 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -
         None => None,
     };
     stage(home, t0, "handoff waited for a starting daemon");
-    let first = answers(Instant::now() + Duration::from_secs(1));
+    let holder = || match daemon::read_lock(&home.dir) {
+        Ok(LockState::Running { pid, .. }) => Some(pid),
+        _ => None,
+    };
+    // a daemon holding the lock with its port gets `l.health` to give a correct proof (0016 spec 7)
+    let first = if holder().is_some() {
+        let until = Instant::now() + l.health;
+        loop {
+            if let Some(h) = answers((Instant::now() + Duration::from_secs(1)).min(until)) {
+                break Some(h);
+            }
+            if Instant::now() >= until || holder().is_none() {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        answers(Instant::now() + Duration::from_secs(1))
+    };
     stage(home, t0, if first.is_some() { "handoff health: answered" } else { "handoff health: no answer" });
     if let Some(h) = first {
         if Version::parse(&h.version).is_some_and(|v| v > target) {
@@ -770,6 +850,17 @@ fn handoff(home: &Home, target: Version, live: &Path, swap: &Swap, l: &Limits) -
         stage(home, t0, &format!("handoff shutdown answer: {asked}"));
         let stopped = wait_stopped(home, &old, l.stop);
         stage(home, t0, &format!("handoff handle wait: {stopped}"));
+        if !stopped {
+            return swapped_back(swap, l, "the running daemon did not stop".into());
+        }
+    } else if let Some(pid) = holder() {
+        // no proof: only the process that ran the installed exe before the swap is ended
+        let Some(p) = before.installed.filter(|p| p.pid() == pid) else {
+            return swapped_back(swap, l, format!("the running daemon (pid {pid}) does not answer; end it with `taskkill /PID {pid}`, then start a new session"));
+        };
+        proc::terminate(i64::from(pid));
+        let stopped = wait_stopped(home, &Daemon::Held(p), l.stop);
+        stage(home, t0, &format!("handoff old daemon ended: {stopped}"));
         if !stopped {
             return swapped_back(swap, l, "the running daemon did not stop".into());
         }

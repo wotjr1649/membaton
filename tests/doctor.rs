@@ -650,3 +650,87 @@ fn a_scrub_cleanup_left_open_is_a_warning_until_it_completes() {
     assert!(membaton::policy::finish_delete(&conn).unwrap());
     assert!(!has(&lab.run(), "[warn] database:", warning), "a complete cleanup clears the key");
 }
+
+
+// ---- 0016 spec 7 and row 3: the leftovers' classes, the host-process line's 7 days ----
+
+/// A process the test owns, ended on success and failure.
+struct Held(std::process::Child);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn leftovers_are_classified() {
+    use std::process::{Command, Stdio};
+    let lab = Lab::good();
+    let inst = lab.install();
+    // an old exe a running process uses as its image: fake_membaton copies stdin until the test closes it
+    let used = inst.join("membaton.old-1.exe");
+    std::fs::copy(example("fake_membaton"), &used).unwrap();
+    let mut held = Held(Command::new(&used).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    std::fs::write(inst.join("membaton.2.download"), b"x").unwrap();
+    let aged = inst.join("membaton.3.download");
+    std::fs::write(&aged, b"x").unwrap();
+    std::fs::File::options().write(true).open(&aged).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[ok] leftovers:", "membaton.old-1.exe: in use by 1 MemBaton processes; removed after they end"), "{}", r.text());
+    assert!(has(&r, "[ok] leftovers:", "membaton.2.download: removed once it is an hour old"), "{}", r.text());
+    assert!(has(&r, "[warn] leftovers:", "membaton.3.download (the daemon's hourly sweep removes"), "{}", r.text());
+    assert!(!r.lines.iter().any(|l| l.starts_with("[warn] leftovers:") && (l.contains("old-1") || l.contains(".2.download"))), "{}", r.text());
+    // while upgrade.lock is held, every download belongs to an update in progress
+    let lock = upgrade::hold_lock(&lab.h.home(), Duration::ZERO).unwrap().unwrap();
+    let r = lab.run();
+    for name in ["membaton.2.download", "membaton.3.download"] {
+        assert!(has(&r, "[ok] leftovers:", &format!("{name}: an update is in progress")), "{}", r.text());
+    }
+    drop(lock);
+    // once its process has ended, the old exe is no longer in use
+    drop(held.0.stdin.take());
+    assert!(held.0.wait().unwrap().success());
+    let r = lab.run();
+    assert!(!r.text().contains("in use by"), "{}", r.text());
+    assert!(has(&r, "[warn] leftovers:", "membaton.old-1.exe"), "{}", r.text());
+}
+
+#[test]
+fn a_leftover_s_class_follows_its_users_the_update_lock_and_its_age() {
+    use doctor::leftover;
+    let ok = |t: &str| Some((true, t.to_string()));
+    assert_eq!(leftover("membaton.old-1.exe", 2, 5, false, false), ok("in use by 2 MemBaton processes; removed after they end"));
+    assert_eq!(leftover("membaton.old-1.exe", 0, 3, false, false), Some((false, "may be in use (3 processes could not be checked)".to_string())));
+    assert_eq!(leftover("membaton.old-1.exe", 0, 0, true, true), None, "no user and every image read: today's warning");
+    assert_eq!(leftover("membaton.7.download", 0, 3, true, false), ok("an update is in progress"));
+    assert_eq!(leftover("membaton.7.download", 0, 3, false, true), ok("removed once it is an hour old"));
+    assert_eq!(leftover("membaton.7.download", 0, 3, false, false), None);
+    assert_eq!(leftover("mcp-headers-codex-1.exe", 0, 3, true, true), None, "0.1.x's helper copies keep today's warning");
+}
+
+#[test]
+fn the_host_process_line_counts_only_the_last_7_days() {
+    let lab = Lab::good();
+    let now = membaton::auth::now_ms();
+    let line = |at: i64| membaton::hooklog::line(at, "claude", "session-start", "no Claude host process within the ancestor walk");
+    let logs = lab.h.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("hook.log"), [line(now - 9 * 86_400_000), line(now - 8 * 86_400_000), line(now - 3_600_000)].concat()).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] sessions:", "1 Claude hook(s) in the recent log found no host process"), "{}", r.text());
+    std::fs::write(logs.join("hook.log"), [line(now - 9 * 86_400_000), line(now - 8 * 86_400_000)].concat()).unwrap();
+    let r = lab.run();
+    assert!(!r.lines.iter().any(|l| l.contains("] sessions:")), "{}", r.text());
+}
+
+
+#[test]
+fn only_the_current_user_s_unreadable_images_count_as_not_checked() {
+    let (paths, n) = membaton::proc::readable([(true, Some("a.exe".to_string())), (false, None), (false, None), (true, None), (false, Some("b.exe".to_string()))]);
+    assert_eq!((paths, n), (vec!["a.exe".to_string(), "b.exe".to_string()], 1), "another account's unreadable images are not counted");
+    let (_, n) = membaton::proc::readable([(false, None), (false, None)]);
+    assert_eq!(n, 0);
+    assert_eq!(doctor::leftover("membaton.old-1.exe", 0, n, false, false), None, "only other accounts unread: today's warning");
+}

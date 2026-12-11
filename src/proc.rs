@@ -71,6 +71,12 @@ impl Process {
         open(i64::from(pid), PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE).map(Process)
     }
 
+    /// The process id.
+    pub fn pid(&self) -> u32 {
+        // SAFETY: a valid process handle.
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.0) }
+    }
+
     /// The creation time (FILETIME ticks, as `creation_time`).
     pub fn ctime(&self) -> Option<i64> {
         creation(&self.0)
@@ -150,6 +156,56 @@ pub fn image_path(pid: i64) -> Option<String> {
     // SAFETY: a valid handle and a buffer of `len` UTF-16 units; `len` receives the length written.
     let ok = unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut len) } != 0;
     ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// The Win32 image path of every process, and how many images of this user's processes could not be read (0016 spec 7).
+pub fn images() -> (Vec<String>, usize) {
+    readable(user_processes().into_iter().map(|(pid, mine)| (mine, image_path(pid))))
+}
+
+/// The images read, and the count of this user's processes (`true`) whose image is `None`; another account's is not counted.
+pub fn readable(list: impl IntoIterator<Item = (bool, Option<String>)>) -> (Vec<String>, usize) {
+    let (mut paths, mut unread) = (Vec::new(), 0);
+    for (mine, image) in list {
+        match image {
+            Some(p) => paths.push(p),
+            None if mine => unread += 1,
+            None => {}
+        }
+    }
+    (paths, unread)
+}
+
+/// Every process (pid 0 left out) and whether it runs as this process's user, read from `WTSEnumerateProcessesW` without
+/// opening it. When that list or this user's SID cannot be read, every process of a snapshot counts as this user's.
+fn user_processes() -> Vec<(i64, bool)> {
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory};
+    let all = || parents().into_keys().filter(|&p| p != 0).map(|p| (p, true)).collect();
+    let Ok(me) = crate::port::user_sid() else { return all() };
+    let (mut info, mut count): (*mut WTS_PROCESS_INFOW, u32) = (std::ptr::null_mut(), 0);
+    // SAFETY: the list is freed once; each entry and its SID are read within `count`; each SID string is freed.
+    unsafe {
+        if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info, &mut count) == 0 {
+            return all();
+        }
+        let out = std::slice::from_raw_parts(info, count as usize)
+            .iter()
+            .filter(|p| p.ProcessId != 0)
+            .map(|p| {
+                let mut s = std::ptr::null_mut();
+                let mine = !p.pUserSid.is_null() && ConvertSidToStringSidW(p.pUserSid, &mut s) != 0 && {
+                    let n = (0..).take_while(|&k| *s.add(k) != 0).count();
+                    let same = String::from_utf16_lossy(std::slice::from_raw_parts(s, n)) == me;
+                    windows_sys::Win32::Foundation::LocalFree(s.cast());
+                    same
+                };
+                (i64::from(p.ProcessId), mine)
+            })
+            .collect();
+        WTSFreeMemory(info.cast());
+        out
+    }
 }
 
 /// Ends the process; false when it cannot be opened or ended.

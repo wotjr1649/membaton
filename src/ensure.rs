@@ -301,6 +301,12 @@ impl Child {
         }
     }
 
+    /// The process id.
+    pub fn pid(&self) -> u32 {
+        // SAFETY: a valid process handle.
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0) }
+    }
+
     pub fn kill(&self) {
         // SAFETY: a valid process handle.
         unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0, 1) };

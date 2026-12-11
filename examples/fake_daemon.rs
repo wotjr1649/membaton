@@ -4,7 +4,7 @@
 // answers), exit (ends at once with 1), schema (sets schema_version to 99, ends with 1), freed (takes the lock,
 // frees it without a port and ends with 4). Optional keys: "linger_ms" (after a shutdown, daemon.lock is freed that long
 // before the process ends, its port still bound) "health_version" (the version /health reports instead) and "free_on_file" (frees daemon.lock once <home>/fake-free exists,
-// its process still serving). `setup` and `update` append its own file name to setup-runs or
+// its process still serving) and "lock_on_file" (waits for <home>/fake-go before it takes daemon.lock) and "publish_on_file" (holds daemon.lock empty until <home>/fake-publish exists). `setup` and `update` append its own file name to setup-runs or
 // update-runs beside it and end with "setup_exit" (default 0). Each start appends
 // "<pid> <version> <mode>" to <home>/fake-starts so the tests can end what is left.
 use membaton::{auth, daemon, hooklog, port, settings};
@@ -49,7 +49,17 @@ fn main() {
         }
         _ => {}
     }
+    if c["lock_on_file"].as_bool() == Some(true) {
+        while !home.join("fake-go").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let Some(held) = daemon::acquire(&home).unwrap() else { std::process::exit(1) };
+    if c["publish_on_file"].as_bool() == Some(true) {
+        while !home.join("fake-publish").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     if mode == "freed" {
         std::thread::sleep(Duration::from_millis(300));
         drop(held);

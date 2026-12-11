@@ -261,6 +261,7 @@ fn main() -> ExitCode {
             // the outcome goes to state/upgrade.json and hook.log; nothing is printed
             if let Ok(home) = daemon::resolve_home(home) {
                 upgrade::run(&home, &release, source.as_deref(), &upgrade::Limits::default());
+                upgrade::delete_own_image_after_exit(&home, "upgrade");
             }
             return ExitCode::SUCCESS;
         }

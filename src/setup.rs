@@ -1414,6 +1414,7 @@ pub fn update(c: &Ctx, ui: &mut dyn Ui) -> bool {
         ok &= port_var_step(c, &mut o, true);
     }
     upgrade::sweep(&c.home);
+    upgrade::delete_own_image_after_exit(&c.home, "update");
     ok &= home_files_step(c, &mut o, false);
     let marks = std::mem::take(&mut o.marks);
     o.say("Summary:");

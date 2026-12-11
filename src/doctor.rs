@@ -107,21 +107,38 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
             r.warn("setup", "the exe is installed but setup is not finished; run `membaton setup`");
         }
     }
-    let leftovers: Vec<String> = [Some(dir.clone()), Some(upgrade::helper_dir(&c.home))]
+    let leftovers: Vec<(String, PathBuf)> = [Some(dir.clone()), Some(upgrade::helper_dir(&c.home))]
         .into_iter()
         .flatten()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| (n.contains(".old-") && n.ends_with(".exe")) || n.ends_with(".download") || n.starts_with(upgrade::HELPER_PREFIX))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(n, _)| (n.contains(".old-") && n.ends_with(".exe")) || n.ends_with(".download") || n.starts_with(upgrade::HELPER_PREFIX))
         .collect();
+    // the process list only when an old exe is there to match
+    let (images, unchecked) = if leftovers.iter().any(|(n, _)| old_exe(n)) { crate::proc::images() } else { (Vec::new(), 0) };
+    let updating = upgrade::lock_held(&c.home);
+    let mut rest = Vec::new();
+    for (name, path) in &leftovers {
+        let users = if old_exe(name) {
+            images.iter().map(Path::new).filter(|i| i.file_name().is_some_and(|f| f.eq_ignore_ascii_case(name)) && upgrade::same_file(i, path)).count()
+        } else {
+            0
+        };
+        let aged = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(3600)));
+        match leftover(name, users, unchecked, updating, !aged) {
+            Some((true, t)) => r.ok("leftovers", format!("{name}: {t}")),
+            Some((false, t)) => r.warn("leftovers", format!("{name}: {t}")),
+            None => rest.push(name.as_str()),
+        }
+    }
     if leftovers.is_empty() {
         r.ok("leftovers", "none");
-    } else {
+    } else if !rest.is_empty() {
         r.warn(
             "leftovers",
             format!(
                 "{} (the daemon's hourly sweep removes an old exe once no session uses it, 0.1.x helper copies, and a download once it is an hour old; `membaton update` and setup also sweep)",
-                leftovers.join(", ")
+                rest.join(", ")
             ),
         );
     }
@@ -139,6 +156,29 @@ fn install(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
     let read = |k: &str, n: &str| setup::reg_read(k, n).ok().flatten().map(|(v, _)| v);
     path_item(read("Environment", "Path").as_deref(), &dir, r);
     autostart_item(read(setup::RUN_KEY, setup::RUN_VALUE).as_deref(), &live, r);
+}
+
+/// A swap's renamed exe (not a 0.1.x helper copy).
+fn old_exe(name: &str) -> bool {
+    name.starts_with("membaton.") && name.contains(".old-") && name.ends_with(".exe")
+}
+
+/// One leftover's class (0016 spec 7): `Some((true, text))` an `[ok]`, `Some((false, text))` a `[warn]` of its own, `None` today's
+/// warning. `users`: processes running an old exe as their image; `unchecked`: processes whose image could not be read;
+/// `updating`: `upgrade.lock` is held; `young`: modified under an hour ago.
+pub fn leftover(name: &str, users: usize, unchecked: usize, updating: bool, young: bool) -> Option<(bool, String)> {
+    if old_exe(name) {
+        return match (users, unchecked) {
+            (0, 0) => None,
+            (0, n) => Some((false, format!("may be in use ({n} processes could not be checked)"))),
+            (n, _) => Some((true, format!("in use by {n} MemBaton processes; removed after they end"))),
+        };
+    }
+    match name.ends_with(".download") {
+        true if updating => Some((true, "an update is in progress".into())),
+        true if young => Some((true, "removed once it is an hour old".into())),
+        _ => None,
+    }
 }
 
 /// The user `Path` value (as read, entries expanded here) against the install folder.
@@ -612,7 +652,7 @@ fn log_items(c: &Ctx, r: &mut Report) {
         let cause = l.splitn(4, ' ').nth(3).unwrap_or("");
         r.warn("MCP relay", format!("the last relay failure: {cause}"));
     }
-    let unbound = lines.iter().filter(|l| l.contains("no Claude host process")).count();
+    let unbound = lines.iter().filter(|l| l.contains("no Claude host process") && **l >= week_ago.as_str()).count();
     if unbound > 0 {
         r.warn("sessions", format!("{unbound} Claude hook(s) in the recent log found no host process, so their sessions are not bound"));
     }
