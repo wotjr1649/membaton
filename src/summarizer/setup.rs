@@ -295,6 +295,8 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
             (None, Ok(_)) => {
                 lift_stop(&tx, b).map_err(db)?;
                 end_pause(&tx, b).map_err(db)?;
+                // a successful explicit test of the affected backend releases an input hold (0018 spec 3, U106)
+                tx.execute(&format!("UPDATE session SET {} , fault_backend=NULL WHERE hold_reason='input' AND fault_backend=?1", super::RESET_HOLD), [b]).map_err(db)?;
             }
             (None, Err(Failure::Limit(reset))) => {
                 let until = set_pause(core, &tx, "-", b, *reset, w).map_err(db)?;

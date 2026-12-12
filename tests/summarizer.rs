@@ -195,6 +195,14 @@ impl Lab {
         self.core.conn().execute_batch(q).unwrap();
     }
 
+    /// One column of a session row as text (NULL: None), for the 0018 position, fault and hold columns.
+    fn col(&self, host: Host, sid: &str, col: &str) -> Option<String> {
+        self.core
+            .conn()
+            .query_row(&format!("SELECT CAST({col} AS TEXT) FROM session WHERE host=?1 AND session_id=?2"), [host.as_str(), sid], |r| r.get(0))
+            .unwrap()
+    }
+
     /// (session, outcome, latency) of every summary_log row, oldest first.
     fn log(&self) -> Vec<(String, String, Option<i64>)> {
         let c = self.core.conn();
@@ -521,7 +529,10 @@ fn a_transcript_path_changed_during_a_run_keeps_the_hooks_offset() {
     lab.check(t + 6 * MIN);
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.path, s.offset), (Some(tp2.to_string_lossy().into_owned()), Some(len(&tp2))));
-    assert_eq!(lab.checkpoints().len(), 1);
+    assert_eq!(lab.checkpoints().len(), 0, "a result for the old position writes nothing");
+    // the call is in the ledger, as a result that was not applied (no row claims a write)
+    let rows = lab.log();
+    assert_eq!(rows.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("stale", true)]);
 }
 
 #[test]
@@ -627,11 +638,13 @@ fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
     lab.fake.push(Step::InputFault);
     lab.fake.push(fake::checkpoint("sample ok"));
     lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["rejected", "sample"]);
+    assert_eq!(lab.outcomes(), ["input_fault", "sample"]);
     assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    // U106: the position stays; the smallest piece (one item) failed, so just this session is held
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&ta)), None, 0));
-    assert!(lab.checkpoints().is_empty(), "the sample's answer is not stored");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"));
+    assert!(ta.exists() && lab.checkpoints().is_empty(), "the sample's answer is not stored");
     // the sample fails another way: handled as that failure
     mk("B", t + 7 * MIN);
     lab.fake.push(Step::InputFault);
@@ -641,27 +654,638 @@ fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
     let s = lab.ses(Host::Codex, "B");
     assert_eq!((s.offset, s.fails, s.retry, s.pending.is_some()), (Some(0), 1, Some(t + 18 * MIN), true));
     // the sample has an input fault too: a setup error
-    lab.fake.push(Step::InputFault);
+    // the owed sample goes first and has an input fault too: a setup error, and no real input is sent
     lab.fake.push(Step::InputFault);
     lab.check(t + 18 * MIN);
-    assert_eq!(lab.outcomes()[4..], ["setup_error", "sample"]);
+    assert_eq!(lab.outcomes()[4..], ["setup_error"]);
+    assert_eq!(lab.fake.inputs().last().unwrap(), summarizer::SAMPLE);
     assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
     assert_eq!(lab.ses(Host::Codex, "B").fails, 1, "a setup error leaves fails as they were");
 }
 
 #[test]
-fn the_sample_counts_toward_the_cap_and_is_sent_past_it() {
+fn a_sample_respects_the_cap_and_a_deferred_one_runs_first_after_midnight() {
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
     lab.fake.push(Step::InputFault);
-    lab.fake.push(fake::checkpoint("ok"));
     lab.check(t + 6 * MIN);
-    let log = lab.log();
-    assert_eq!(log.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("rejected", true), ("sample", true)]);
+    let rows = |lab: &Lab| lab.log().iter().map(|r| (r.1.clone(), r.2.is_some())).collect::<Vec<_>>();
+    // the cap of one is used by the real call: the sample is deferred with the range, not sent and not forgotten
+    assert_eq!(rows(&lab), [("input_fault".to_string(), true)]);
     assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), t + 6 * MIN).unwrap());
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(0));
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "no call while the cap holds");
+    // a restart and the next UTC day: the sample goes before the real input, and the cap of one is used by it
+    let mut lab = lab;
+    lab.reopen();
+    lab.check(t + 6 * MIN + policy::DAY);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    assert_eq!(rows(&lab)[1], ("sample".to_string(), true));
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase"), None);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"), "the smallest piece failed: held after its sample");
+}
+
+/// A session whose only input was written, then forgotten and offered again: a durable policy hold before any call.
+fn policy_held(lab: &Lab) -> (PathBuf, i64) {
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let cp = newest(lab);
+    forget_in(&lab.core, &project_of(lab), cp);
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!(lab.fake.inputs().len(), 1, "the forgotten input is not sent again");
+    (tp, cp)
+}
+
+#[test]
+fn a_policy_hold_is_not_released_by_a_lost_or_returning_record_a_partial_one_an_append_or_a_restart() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (tp, _) = policy_held(&lab);
+    let original = std::fs::read(&tp).unwrap();
+    let calls = |lab: &Lab| lab.fake.inputs().len();
+    // the record is lost for a while: nothing is proven, the hold stays
+    let moved = tp.with_extension("away");
+    std::fs::rename(&tp, &moved).unwrap();
+    lab.check(t + 20 * MIN);
+    lab.check(t + 40 * MIN);
+    assert_eq!((calls(&lab), lab.col(Host::Codex, "A", "hold_reason").as_deref().map(str::to_owned)), (1, Some("policy".to_string())));
+    // it returns unchanged: still held, though the file was missing in between
+    std::fs::rename(&moved, &tp).unwrap();
+    lab.check(t + 60 * MIN);
+    assert_eq!((calls(&lab), lab.col(Host::Codex, "A", "hold_reason").as_deref().map(str::to_owned)), (1, Some("policy".to_string())));
+    // a record cut short (no LF) cannot be read whole: it proves nothing either
+    std::fs::write(&tp, &original[..original.len() / 2]).unwrap();
+    lab.check(t + 80 * MIN);
+    assert_eq!(calls(&lab), 1);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    std::fs::write(&tp, &original).unwrap();
+    // a later append alone, a new Stop and a restart do not replay it
+    append(&tp, &[xu("later")]);
+    lab.stop(Host::Codex, "A", &tp, t + 100 * MIN);
+    lab.reopen();
+    lab.check(t + 120 * MIN);
+    lab.check(t + policy::DAY * 40);
+    assert_eq!(calls(&lab), 1, "not by time, tombstone expiry, append or restart");
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
+}
+
+#[test]
+fn a_policy_hold_is_released_by_a_restoration_or_by_a_changed_complete_record() {
+    // restoration of the refused event
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (_, cp) = policy_held(&lab);
+    policy::restore(&mut lab.core.conn(), &project_of(&lab), cp, &lab.core.settings, t + 14 * MIN).unwrap();
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "restored: the input goes again");
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
+    // the source record itself replaced by a different complete one
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (tp, _) = policy_held(&lab);
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("a different record")]);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert!(lab.fake.inputs()[1].contains("a different record"));
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
+}
+
+#[test]
+fn an_input_hold_is_released_by_a_changed_record_or_model_and_not_by_a_missing_one_or_an_append() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("blocked work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"));
+    let calls = lab.fake.inputs().len();
+    let original = std::fs::read(&tp).unwrap();
+    // missing, back again, appended, restarted: held
+    let moved = tp.with_extension("away");
+    std::fs::rename(&tp, &moved).unwrap();
+    lab.check(t + 30 * MIN);
+    std::fs::rename(&moved, &tp).unwrap();
+    append(&tp, &[xu("more")]);
+    lab.stop(Host::Codex, "A", &tp, t + 40 * MIN);
+    lab.check(t + 50 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.col(Host::Codex, "A", "hold_reason").as_deref().map(str::to_owned)), (calls, Some("input".to_string())));
+    // another session is not held by it
+    let tb = lab.transcript("b");
+    append(&tb, &[xu("B work")]);
+    lab.pending(Host::Codex, "B", &tb, t + 55 * MIN);
+    lab.check(t + 61 * MIN);
+    assert!(lab.fake.inputs().last().unwrap().contains("B work"));
+    // a changed model of the affected backend releases it
+    lab.set(json!({"backends": ["anthropic"], "anthropic": {"model": "another-model"}}));
+    lab.core.summarizer.reload();
+    lab.check(t + 70 * MIN);
+    assert!(lab.fake.inputs().last().unwrap().contains("blocked work"), "the input is tried again from its start");
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
+    drop(original);
+}
+
+#[test]
+fn an_owed_sample_stays_owed_while_its_backend_is_paused_and_never_sends_the_real_input_elsewhere() {
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 1}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"), "{:?} {:?}", lab.outcomes(), lab.fake.inputs().len());
+    let owner = lab.col(Host::Codex, "A", "fault_backend").unwrap();
+    // the cap is lifted but the owner is paused: the other backend must not replay the real input
+    lab.set(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 9}));
+    lab.core.summarizer.reload();
+    lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_limit_until_{owner}', '{}')", t + 20 * policy::HOUR));
+    lab.check(t + 30 * MIN);
+    lab.check(t + 90 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "no call at all while the owner is paused");
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
+    assert_eq!(lab.col(Host::Codex, "A", "fault_backend").as_deref(), Some(owner.as_str()));
+    // the pause ends: the sample goes first, then the session is held at its smallest piece
+    lab.sql(&format!("DELETE FROM meta WHERE k='summary_limit_until_{owner}'"));
+    lab.check(t + 100 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase"), None);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"));
+}
+
+#[test]
+fn an_owed_sample_is_dropped_only_when_its_source_record_or_backend_is_gone() {
+    // the failed record replaced while the sample was owed: nothing to prove any more, the input starts afresh
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("old work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("new work")]);
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 9}));
+    lab.core.summarizer.reload();
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert!(lab.fake.inputs()[1].contains("new work"), "the new record, not a sample for the old one: {}", lab.fake.inputs()[1]);
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase"), None);
+    // the owner is no longer listed: the range is dropped and the input is judged afresh by the listed backends
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 1}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    let owner = lab.col(Host::Codex, "A", "fault_backend").unwrap();
+    let other = if owner == "anthropic" { "openai" } else { "anthropic" };
+    lab.set(json!({"backends": [other], "daily_calls": 9}));
+    lab.core.summarizer.reload();
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert!(lab.fake.inputs()[1].contains("work"));
+}
+
+fn many_items(sid: &str, n: usize) -> Value {
+    let blocks: Vec<Value> = (0..n).map(|i| json!({"type": "text", "text": format!("item{i}x")})).collect();
+    let _ = sid;
+    json!({"type": "assistant", "message": {"role": "assistant", "content": blocks}})
+}
+
+#[test]
+fn an_input_fault_retries_smaller_prefixes_of_one_record_and_holds_at_the_smallest_item() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[many_items("a", 5)]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let col = |c: &str| lab.col(Host::Claude, "A", c);
+    // 5 items fail: the first half (rounded down), 2, is the next try; the position has not moved
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!((col("summary_offset").as_deref(), col("summary_item").as_deref(), col("fault_prefix").as_deref()), (Some("0"), Some("0"), Some("2")));
+    // 2 items fail: 1 item is next; the failed range end stays
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 7 * MIN);
+    assert_eq!(col("fault_prefix").as_deref(), Some("1"));
+    let ins = lab.fake.inputs();
+    let sent: Vec<&String> = ins.iter().filter(|i| *i != summarizer::SAMPLE).collect();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].contains("item4x") && !sent[1].contains("item2x") && sent[1].contains("item1x"), "{sent:?}");
+    // the smallest piece (1 item) fails: this session alone is held, nothing consumed
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 8 * MIN);
+    assert_eq!((col("hold_reason").as_deref(), col("summary_offset").as_deref(), col("summary_item").as_deref()), (Some("input"), Some("0"), Some("0")));
+    let calls = lab.fake.inputs().len();
+    lab.check(t + 9 * MIN);
+    lab.stop(Host::Claude, "A", &tp, t + 10 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls, "later appends or Stops alone never replay it");
+}
+
+#[test]
+fn a_successful_prefix_moves_only_its_own_position_and_the_rest_follows_without_a_new_stop() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[many_items("a", 5)]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let col = |c: &str| lab.col(Host::Claude, "A", c);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(col("fault_prefix").as_deref(), Some("2"));
+    // the 2-item prefix is written: the position moves into the record, the offset stays, the rest is still due
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"));
+    assert_eq!((col("summary_offset").as_deref(), col("summary_item").as_deref()), (Some("0"), Some("2")));
+    assert!(col("summary_record_sha").is_some(), "mid-record: the digest of the whole record is kept");
+    // the remainder goes on with no new Stop, and ends at the file end with the digest cleared
+    lab.check(t + 8 * MIN);
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
+    assert_eq!((col("summary_item").as_deref(), col("summary_record_sha"), col("fault_end_offset")), (Some("0"), None, None));
+    let ins = lab.fake.inputs();
+    let real: Vec<&String> = ins.iter().filter(|i| *i != summarizer::SAMPLE).collect();
+    assert_eq!(real.len(), 3);
+    for (n, i) in (0..5).map(|n| (n, format!("item{n}x"))) {
+        assert_eq!(real.iter().skip(1).filter(|r| r.contains(&i)).count(), 1, "item {n} exactly once");
+    }
+}
+
+#[test]
+fn unknown_content_stops_before_its_record_keeps_the_prefix_and_does_not_leak_later_items() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    let first = xu("고유 good 한글");
+    append(&tp, &[first.clone(), json!({"type": "event_msg", "payload": {"type": "brand_new_kind"}}), xu("later secret item")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    // the valid prefix is processed, in bytes on disk (multi-byte text), and nothing after the unknown record is sent
+    let first_len = (first.to_string().len() + 1) as i64;
+    assert!(lab.fake.inputs()[0].contains("고유 good 한글") && !lab.fake.inputs()[0].contains("later secret"));
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(first_len), true));
+    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"));
+    // no retry storm, and an append alone does not move past it
+    let calls = lab.fake.inputs().len();
+    lab.check(t + 20 * MIN);
+    append(&tp, &[xu("even later")]);
+    lab.check(t + 30 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls);
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(first_len));
+    assert_eq!(lab.checkpoints().len(), 1, "one checkpoint for the valid prefix only");
+}
+
+#[test]
+fn a_record_changed_between_its_pieces_restarts_that_record() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[many_items("a", 5)]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.col(Host::Claude, "A", "summary_item").as_deref(), Some("2"));
+    // the record is rewritten in place with other content: its digest no longer matches, so it starts over
+    let changed: Vec<Value> = vec![json!({"type": "assistant", "message": {"role": "assistant", "content": (0..5).map(|i| json!({"type": "text", "text": format!("fresh{i}y")})).collect::<Vec<_>>()}})];
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &changed);
+    lab.check(t + 8 * MIN);
+    let last = lab.fake.inputs().pop().unwrap();
+    assert!(last.contains("fresh0y") && !last.contains("item"), "{last}");
+    assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("changed"));
+}
+
+#[test]
+fn an_active_event_conflict_is_a_policy_hold_that_no_restoration_append_restart_or_time_releases() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 20}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    // a first run that writes nothing: only its input is learned, whose event id another, active row then takes with other content
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    let eid = summarizer::event_id(Host::Codex, "A", &lab.fake.inputs()[0]);
+    let taken = {
+        let (wt, project) = (lab.worktree_id(), project_of(&lab));
+        let g = gs("main", Some('a'));
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+        let input = policy::CheckpointInput { event_id: Some(&eid), ..cp("TakenGoal", &[]) };
+        let mut conn = lab.core.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+        tx.commit().unwrap();
+        written(out).0
+    };
+    // the same input again: the event id is taken by an active row with other content
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes(), ["skip", "rejected"]);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!(lab.col(Host::Codex, "A", "hold_settings_sha"), None, "a conflict has no restoration to wait for");
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
+    let calls = lab.fake.inputs().len();
+    // the active row is not an explicit restoration: nothing replays it
+    lab.stop(Host::Codex, "A", &tp, t + 20 * MIN);
+    lab.check(t + 30 * MIN);
+    lab.reopen();
+    lab.check(t + 60 * MIN);
+    lab.check(t + policy::DAY * 40);
+    assert_eq!(lab.fake.inputs().len(), calls, "no replay by Stop, restart or time");
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    // restoring the active row (a no-op for it) does not release it either
+    let _ = policy::restore(&mut lab.core.conn(), &project_of(&lab), taken, &lab.core.settings, t + 61 * MIN);
+    lab.check(t + 90 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls);
+    // only a replaced source record does; a later append alone did not
+    append(&tp, &[xu("later")]);
+    lab.check(t + 95 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls, "an append alone never replays it");
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("a different record")]);
+    lab.check(t + 100 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls + 1);
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
+}
+
+#[test]
+fn nested_tool_result_blocks_are_audited_and_an_unknown_one_stops_before_its_record() {
+    let kind = |h: Host, v: &Value| transcript::classify(h, v.to_string().as_bytes(), &ident);
+    let unknown = |h: Host, v: Value| assert!(matches!(kind(h, &v), transcript::Class::Unknown(_)), "{v}");
+    let result = |is_error: bool, content: Value| json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": is_error, "content": content}]}});
+    let mcp = |is_error: bool, content: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "McpToolCall", "server": "s", "tool": "t", "result": {"isError": is_error, "content": content}}}});
+    for h in [Host::Claude, Host::Codex] {
+        let make = |is_error: bool, content: Value| if h == Host::Claude { result(is_error, content) } else { mcp(is_error, content) };
+        // an unknown block, a text block without text, an unknown type that carries text: none is a confirmed exclusion
+        unknown(h, make(true, json!([{"type": "new_block", "data": "unread"}])));
+        unknown(h, make(true, json!([{"type": "text"}])));
+        unknown(h, make(true, json!([{"type": "new_block", "text": "looks like text"}])));
+        unknown(h, make(false, json!([{"type": "new_block", "data": "unread"}])));
+        unknown(h, make(true, json!([{"text": "no type"}])));
+        unknown(h, make(true, json!(["bare"])));
+        // supported: text blocks read, confirmed non-text blocks excluded
+        match kind(h, &make(true, json!([{"type": "text", "text": "boom"}, {"type": "image", "source": {}}]))) {
+            transcript::Class::Items(i) => assert!(i.iter().any(|x| x.text == "Tool failed: boom"), "{i:?}"),
+            c => panic!("{c:?}"),
+        }
+        assert!(matches!(kind(h, &make(false, json!("plain string"))), transcript::Class::Items(_) | transcript::Class::Left));
+    }
+}
+
+#[test]
+fn an_unknown_nested_block_keeps_the_cursor_and_pending_and_sends_nothing_after_it() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    let before = cu("before");
+    let bad = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": [{"type": "new_block", "data": "unread"}]}]}});
+    append(&tp, &[before.clone(), bad, cu("after secret")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let first_len = (before.to_string().len() + 1) as i64;
+    assert!(lab.fake.inputs()[0].contains("before") && !lab.fake.inputs()[0].contains("after secret"));
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(first_len), true));
+    lab.check(t + 30 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "nothing is consumed past the unknown record");
+}
+
+#[test]
+fn a_sample_that_meets_a_usage_limit_ends_the_run_and_stays_owed_for_the_other_backend_too() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 9}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(Step::Limit(None));
+    lab.check(t + 6 * MIN);
+    // the real input and the sample were the only calls: the other backend does not replay the input in this run
+    assert_eq!(lab.fake.inputs().len(), 2, "{:?}", lab.outcomes());
+    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    assert_eq!(lab.outcomes(), ["limited", "sample"], "the usage limit the sample met is the run's outcome");
+    assert_eq!((lab.col(Host::Codex, "A", "fault_phase").as_deref(), lab.col(Host::Codex, "A", "summary_offset").as_deref()), (Some("sample"), Some("0")));
+    let owner = lab.col(Host::Codex, "A", "fault_backend").unwrap();
+    // a restart keeps it owed; after the pause the sample goes first, on its owner
+    lab.reopen();
+    lab.check(t + 10 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "the owner is paused");
+    lab.sql(&format!("DELETE FROM meta WHERE k='summary_limit_until_{owner}'"));
+    lab.check(t + 11 * MIN);
+    assert_eq!(lab.fake.inputs()[2], summarizer::SAMPLE);
+}
+
+#[test]
+fn a_stale_result_changes_nothing_of_the_session_that_moved_on() {
+    // the call is in flight when a hook points the session at another transcript; the old result must not touch the new
+    // generation's retry, fails, handoff or receipt
+    for step in [Step::Other, fake::checkpoint("W"), Step::Skip] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let tp = pend(&lab, "A", "old work", t);
+        let tp2 = lab.transcript("new");
+        append(&tp2, &[xu("new work")]);
+        lab.fake.push(step.clone());
+        let (core, p2) = (Arc::downgrade(&lab.core), tp2.clone());
+        during_the_call(&lab, move || {
+            let core = core.upgrade().unwrap();
+            // the host moves the session to a new transcript with new pending work and a handoff mark of its own
+            core.conn().execute("UPDATE session SET transcript_path=?1, summary_offset=0, summary_item=0, retry_ms=NULL, fails=0, handoff=1, recv_rowid=NULL WHERE session_id='A'", [p2.to_string_lossy().to_string()]).unwrap();
+        });
+        lab.check(t + 6 * MIN);
+        let tag = format!("{step:?}");
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.path.as_deref(), s.offset, s.fails, s.retry, s.handoff), (Some(&*tp2.to_string_lossy()), Some(0), 0, None, 1), "{tag}");
+        assert_eq!(lab.col(Host::Codex, "A", "recv_rowid"), None, "{tag}");
+        assert!(s.pending.is_some(), "{tag}: the new work is still due");
+        assert!(tp.exists());
+        assert_eq!(lab.checkpoints().len(), 0, "{tag}: a stale answer writes nothing");
+        let rows = lab.log();
+        assert_eq!(rows.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [(if matches!(step, Step::Other) { "failed" } else { "stale" }, true)], "{tag}: the reached call is counted, not claimed as an effect");
+    }
+}
+
+#[test]
+fn a_format_block_is_read_again_when_the_blocking_record_is_fixed_to_the_same_length() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    let bad = json!({"type": "event_msg", "payload": {"type": format!("brand_new_{}", "k".repeat(100))}});
+    append(&tp, std::slice::from_ref(&bad));
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty());
+    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"));
+    // the same length, a supported record: no wait for the long delay
+    let fixed = xu(&"z".repeat(bad.to_string().len() - xu("").to_string().len()));
+    assert_eq!(fixed.to_string().len(), bad.to_string().len());
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[fixed]);
+    lab.check(t + 8 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+}
+
+/// Runs one pass held after the backend's preparation; `act` runs there (the source is forgotten, purged or its event
+/// forgotten), then the call is released. Returns once the pass ended.
+fn pass_with_prepare_hold(lab: &Lab, w: i64, holds: usize, mut act: impl FnMut(usize)) {
+    let (prepared, go) = hold_prepare(lab);
+    let core = lab.core.clone();
+    let run = std::thread::spawn(move || summarizer::check(&core, &move || w));
+    for n in 0..holds {
+        prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+        act(n);
+        go.send(()).unwrap();
+    }
+    run.join().unwrap();
+    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
+}
+
+#[test]
+fn a_source_forgotten_or_purged_during_the_preparation_is_not_sent_to_any_backend() {
+    for purge in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
+        let t = lab.t;
+        let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
+        pend(&lab, "A", "work", t);
+        let before = lab.ses(Host::Codex, "A");
+        let core = lab.core.clone();
+        pass_with_prepare_hold(&lab, t + 6 * MIN, 1, |_| {
+            if purge {
+                policy::purge(&mut core.conn(), &project, Target::Id(own), &core.settings, policy::wall_ms()).unwrap().unwrap();
+            } else {
+                forget_in(&core, &project, own);
+            }
+        });
+        assert!(lab.fake.inputs().is_empty(), "purge {purge}: the forgotten text was not sent");
+        assert_eq!(lab.log().iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("source_gone", false)], "purge {purge}: a row without a call");
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.offset, s.pending.is_some(), s.fails), (before.offset, true, 0), "purge {purge}");
+        assert_eq!(s.retry, Some(t + 11 * MIN), "purge {purge}");
+    }
+}
+
+#[test]
+fn an_event_forgotten_during_the_preparation_holds_the_input_without_a_call() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    let eid = summarizer::event_id(Host::Codex, "A", &lab.fake.inputs()[0]);
+    let taken = {
+        let (wt, project) = (lab.worktree_id(), project_of(&lab));
+        let g = gs("main", Some('a'));
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+        let input = policy::CheckpointInput { event_id: Some(&eid), ..cp("TakenGoal", &[]) };
+        let mut conn = lab.core.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+        tx.commit().unwrap();
+        written(out).0
+    };
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    let (core, project) = (lab.core.clone(), project_of(&lab));
+    pass_with_prepare_hold(&lab, t + 13 * MIN, 1, |_| forget_in(&core, &project, taken));
+    assert_eq!(lab.fake.inputs().len(), 1, "only the first run's call");
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
+}
+
+#[test]
+fn a_source_forgotten_before_a_fallback_or_a_language_correction_stops_that_call() {
+    // fallback: the first backend has a setup error; its successor's preparation is where the source is forgotten
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 5}));
+    let t = lab.t;
+    let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
+    pend(&lab, "A", "work", t);
+    lab.fake.push(Step::Setup("the login was rejected"));
+    let core = lab.core.clone();
+    pass_with_prepare_hold(&lab, t + 6 * MIN, 2, |n| {
+        if n == 1 {
+            forget_in(&core, &project, own);
+        }
+    });
+    assert_eq!(lab.fake.inputs().len(), 1, "the fallback backend got nothing");
+    assert_eq!(lab.outcomes().last().map(String::as_str), Some("source_gone"));
+    // language correction: forgotten while the first call is out; the corrective call is not made
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 5}));
+    let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
+    lab.fake.push(jp_answer());
+    lab.fake.push(good_answer());
+    let ses = in_flight(&lab, move |core| forget_in(&core, &project, own));
+    assert_eq!(lab.fake.inputs().len(), 1, "no corrective call for a forgotten source");
+    assert_eq!(outs(&lab), ["source_gone"]);
+    assert_eq!((ses.offset, ses.pending.is_some()), (Some(0), true));
+}
+
+#[test]
+fn the_unsplit_event_id_forgotten_during_the_first_call_refuses_a_split_pieces_write_with_or_without_a_correction() {
+    for correction in [true, false] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 9}));
+        let t = lab.t;
+        let tp = lab.transcript("a");
+        let recs: Vec<Value> = (0..16).map(|n| xu(&format!("mark{n:02}z {}", "q".repeat(1900)))).collect();
+        append(&tp, &recs);
+        lab.pending(Host::Codex, "A", &tp, t);
+        // a first run that writes nothing teaches the piece's input; its unsplit event id is then taken by another session's row
+        lab.fake.push(Step::Skip);
+        lab.check(t + 6 * MIN);
+        let old_id = summarizer::event_id(Host::Codex, "A", &lab.fake.inputs()[0]);
+        let taken = {
+            let (wt, project) = (lab.worktree_id(), project_of(&lab));
+            let g = gs("main", Some('a'));
+            let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+            let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
+            let mut conn = lab.core.conn();
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+            let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+            tx.commit().unwrap();
+            written(out).0
+        };
+        lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
+        lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+        let calls = lab.fake.inputs().len();
+        lab.fake.push(if correction { jp_answer() } else { good_answer() });
+        lab.fake.push(good_answer());
+        let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
+        during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
+        lab.check(t + 13 * MIN);
+        let tag = format!("correction {correction}");
+        assert_eq!(lab.fake.inputs().len(), calls + 1, "{tag}: the one call only, no correction after it");
+        assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")], "{tag}: nothing written but the other session's forgotten row");
+        let rows = lab.log();
+        assert_eq!(rows.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("skip", true), ("rejected", true)], "{tag}: the reached call stays in the ledger");
+        assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"), "{tag}");
+        assert_eq!(lab.col(Host::Codex, "A", "hold_settings_sha").as_deref(), Some(old_id.as_str()), "{tag}");
+        assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"), "{tag}");
+        assert_eq!(lab.col(Host::Codex, "A", "recv_rowid"), None, "{tag}");
+    }
 }
 
 #[test]
@@ -679,18 +1303,18 @@ fn a_sample_with_a_setup_error_stops_runs() {
 }
 
 #[test]
-fn retries_after_5_15_and_60_minutes_then_hourly_and_pending_cleared_after_the_eighth_failure() {
+fn retries_after_5_15_and_60_minutes_then_the_stuck_delay_and_pending_is_never_cleared_by_a_count() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    for _ in 0..8 {
+    for _ in 0..9 {
         lab.fake.push(Step::Other);
     }
     let mut w = t + 6 * MIN;
     let mut gaps = Vec::new();
-    for n in 1..=8 {
+    for n in 1..=9 {
         if n > 1 {
             lab.check(w - 1000);
             assert_eq!(lab.fake.inputs().len(), n - 1, "not before retry_ms (failure {n})");
@@ -698,18 +1322,14 @@ fn retries_after_5_15_and_60_minutes_then_hourly_and_pending_cleared_after_the_e
         lab.check(w);
         assert_eq!(lab.fake.inputs().len(), n);
         let s = lab.ses(Host::Codex, "A");
-        if n < 8 {
-            assert_eq!((s.fails, s.pending.is_some(), s.offset), (n as i64, true, Some(0)));
-            gaps.push((s.retry.unwrap() - w) / MIN);
-            w = s.retry.unwrap();
-        } else {
-            assert_eq!((s.fails, s.retry, s.pending, s.offset), (0, None, None, Some(0)), "cleared, offset kept");
-        }
+        assert_eq!((s.fails, s.pending.is_some(), s.offset), (n as i64, true, Some(0)), "pending stays after failure {n}");
+        gaps.push((s.retry.unwrap() - w) / MIN);
+        w = s.retry.unwrap();
     }
-    assert_eq!(gaps, [5, 15, 60, 60, 60, 60, 60]);
-    assert_eq!(lab.outcomes(), ["failed"; 8]);
-    // a retry_ms far ahead (a clock that jumped) counts as due
-    lab.stop(Host::Codex, "A", &tp, w);
+    assert_eq!(gaps, [5, 15, 60, 60, 60, 60, 60, 360, 360], "the stuck delay from the eighth failure");
+    assert_eq!(lab.outcomes(), ["failed"; 9]);
+    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("transient"));
+    // the stored time is the actual one: a retry_ms far ahead (a clock that moved back) waits, no retry storm
     lab.sql(&format!("UPDATE session SET retry_ms={}", w + 6 * MIN + 3 * 60 * MIN));
     lab.check(w + 6 * MIN);
     assert_eq!(lab.fake.inputs().len(), 9);
@@ -743,9 +1363,13 @@ fn the_8_mb_window_an_over_long_line_and_left_out_content_still_move_the_offset(
     std::fs::write(&tp, &long).unwrap();
     append(&tp, &[xu("after the long line")]);
     lab.pending(Host::Codex, "A", &tp, t);
+    // one piece per session per pass: the long line is left out without a call (and said so), the next pass sends the rest
     lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty());
+    assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("a line over 8 MiB"));
+    lab.check(t + 7 * MIN);
     let inputs = lab.fake.inputs();
-    assert_eq!(inputs.len(), 1, "the long line is left out without a call, the rest is sent");
+    assert_eq!(inputs.len(), 1, "the rest is sent");
     assert!(inputs[0].contains("after the long line") && !inputs[0].contains("xxxx"));
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
@@ -770,10 +1394,17 @@ fn content_over_8_mb_is_sent_in_windows_and_stays_pending_between_them() {
     std::fs::write(&tp, rec.repeat(n)).unwrap();
     append(&tp, &[xu("the last words")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
+    // pieces of 24,000 characters, one per pass, in source order, until the last words
+    for n in 1..=1000 {
+        lab.check(t + (5 + n) * MIN);
+        if lab.ses(Host::Codex, "A").pending.is_none() {
+            break;
+        }
+    }
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!(lab.fake.inputs().len(), 2, "both windows ran in one check");
-    assert!(lab.fake.inputs()[1].contains("the last words"));
+    assert!(lab.fake.inputs().len() > 2, "many pieces");
+    assert!(lab.fake.inputs().last().unwrap().contains("the last words"));
+    assert_eq!(lab.fake.inputs().iter().filter(|i| i.contains("the last words")).count(), 1);
     assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
 }
 
@@ -836,6 +1467,95 @@ fn a_handoff_held_back_by_the_branch_read_runs_once_the_read_is_stored() {
     assert_eq!(lab.fake.inputs().len(), 1);
 }
 
+/// 0018 P2 red: a backlog over 24,000 characters is sent in order, in pieces, each eligible marker exactly once, and the
+/// offset moves only past what was sent (no middle cut).
+#[test]
+fn a_long_backlog_is_sent_in_ordered_pieces_with_every_marker_exactly_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    let marks: Vec<String> = (0..16).map(|i| format!("mark{i:02}z")).collect();
+    append(&tp, &marks.iter().map(|m| xu(&format!("{m} {}", "q".repeat(1900)))).collect::<Vec<_>>());
+    lab.pending(Host::Codex, "A", &tp, t);
+    for n in 1..=6 {
+        lab.check(t + (5 + 6 * n) * MIN);
+        if lab.ses(Host::Codex, "A").pending.is_none() {
+            break;
+        }
+    }
+    let inputs = lab.fake.inputs();
+    assert!(inputs.len() >= 2, "more than one piece: {}", inputs.len());
+    let all = inputs.join("\n");
+    for m in &marks {
+        assert_eq!(all.matches(m.as_str()).count(), 1, "{m} is sent exactly once");
+    }
+    let at: Vec<usize> = marks.iter().map(|m| all.find(m.as_str()).unwrap()).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "in source order");
+    assert!(inputs.iter().all(|i| !i.contains("characters left out")), "no cut in the middle");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
+}
+
+/// 0018 P2: a changed nested shape is unknown, whatever its wrapper says; supported shapes stay eligible.
+#[test]
+fn changed_nested_shapes_are_unknown_and_supported_ones_stay_eligible() {
+    let kind = |h: Host, v: &Value| transcript::classify(h, v.to_string().as_bytes(), &ident);
+    let unknown = |h: Host, v: Value| assert!(matches!(kind(h, &v), transcript::Class::Unknown(_)), "{v}");
+    let items = |h: Host, v: Value| match kind(h, &v) {
+        transcript::Class::Items(i) => i,
+        c => panic!("{v}: {c:?}"),
+    };
+    let item = |it: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": it}});
+    // supported fixtures
+    assert_eq!(items(Host::Codex, xu("hi"))[0].text, "User: hi");
+    assert_eq!(items(Host::Codex, xa("yo"))[0].text, "Assistant: yo");
+    assert_eq!(items(Host::Codex, item(json!({"type": "UserMessage", "content": [{"type": "text", "text": "a"}, {"type": "image", "url": "u"}]}))).len(), 1);
+    assert_eq!(items(Host::Codex, xcmd("ls", 0, "")).len(), 1);
+    assert_eq!(items(Host::Claude, ctool("Bash", json!({"command": "ls"}))).len(), 1);
+    assert!(matches!(kind(Host::Codex, &xev("token_count")), transcript::Class::Left));
+    assert!(matches!(kind(Host::Codex, &item(json!({"type": "Reasoning", "text": "x"}))), transcript::Class::Left));
+    assert!(matches!(kind(Host::Claude, &json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "h"}]}})), transcript::Class::Items(_)));
+    // Codex content, command and MCP shapes
+    unknown(Host::Codex, item(json!({"type": "UserMessage", "content": [{"type": "weird_text", "text": "x"}]})));
+    unknown(Host::Codex, item(json!({"type": "AgentMessage", "content": [{"text": "no type"}]})));
+    unknown(Host::Codex, item(json!({"type": "AgentMessage", "content": [{"type": "text", "text": 5}]})));
+    unknown(Host::Codex, item(json!({"type": "AgentMessage", "content": [{"type": "newblock"}]})));
+    unknown(Host::Codex, item(json!({"type": "AgentMessage", "content": 7})));
+    unknown(Host::Codex, item(json!({"type": "AgentMessage", "content": ["bare string"]})));
+    unknown(Host::Codex, item(json!({"type": "CommandExecution", "exit_code": 0})));
+    unknown(Host::Codex, item(json!({"type": "CommandExecution", "command": 5, "exit_code": 0})));
+    unknown(Host::Codex, item(json!({"type": "CommandExecution", "command": ["ls", 1]})));
+    unknown(Host::Codex, item(json!({"type": "CommandExecution", "command": "ls", "exit_code": "0"})));
+    unknown(Host::Codex, item(json!({"type": "CommandExecution", "command": "ls", "aggregated_output": {"a": 1}})));
+    unknown(Host::Codex, item(json!({"type": "McpToolCall", "server": "s", "tool": 3})));
+    unknown(Host::Codex, item(json!({"type": "McpToolCall", "server": "s", "tool": "t", "arguments": "x"})));
+    unknown(Host::Codex, item(json!({"type": "McpToolCall", "server": "s", "tool": "t", "result": {"isError": "yes"}})));
+    unknown(Host::Codex, item(json!({"type": "McpToolCall", "server": "s", "tool": "t", "result": {"isError": true, "content": 4}})));
+    unknown(Host::Codex, item(json!({"type": "FileChange", "changes": [{"path": 3}]})));
+    unknown(Host::Codex, item(json!({"type": "NewItemKind", "text": "x"})));
+    unknown(Host::Codex, json!({"type": "event_msg", "payload": {"type": "brand_new_event"}}));
+    // Claude content shapes
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": [{"type": "text", "text": 5}]}}));
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": [{"type": "newblock", "text": "x"}]}}));
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": "no", "content": "x"}]}}));
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": 5}]}}));
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": ["bare"]}]}}));
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": [{"type": "tool_use", "name": "x"}]}}));
+    unknown(Host::Claude, json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": 4, "input": {}}]}}));
+    unknown(Host::Claude, json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": "ls"}]}}));
+    unknown(Host::Claude, json!({"type": "assistant", "message": {"content": 5}}));
+    unknown(Host::Claude, json!({"type": "assistant", "message": "text"}));
+    unknown(Host::Claude, json!({"type": "assistant", "isSidechain": "true", "message": {"content": []}}));
+    unknown(Host::Claude, json!({"type": "user", "message": {"content": []}, "toolUseResult": {"structuredPatch": [], "filePath": 5}}));
+    unknown(Host::Claude, json!({"type": "brand-new-type"}));
+    // malformed text
+    assert!(matches!(transcript::classify(Host::Claude, b"{\"type\":\"user\"", &ident), transcript::Class::Unknown(_)));
+    assert!(matches!(transcript::classify(Host::Codex, &[b'{', 0xff, b'}'], &ident), transcript::Class::Unknown(_)));
+    assert!(matches!(transcript::classify(Host::Codex, b"[1]", &ident), transcript::Class::Unknown(_)));
+    // a string toolUseResult (an error text) is not a file change
+    assert!(matches!(kind(Host::Claude, &json!({"type": "user", "message": {"content": []}, "toolUseResult": "Error: x"})), transcript::Class::Items(_)));
+}
+
 #[test]
 fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
@@ -852,7 +1572,8 @@ fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
     lab.check(t + 2 * MIN);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 1, "over 24,000 characters while the turn is open");
-    assert!(inputs[0].contains("characters left out …]"), "the session part is cut to 24,000");
+    assert!(!inputs[0].contains("characters left out …]"), "the part is packed in pieces, not cut");
+    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("1"), "the rest of the backlog is still due");
 }
 
 /// 0017 D2: a changed transcript path drops the measured length, so a new file shorter than the old one is read.
@@ -1284,29 +2005,41 @@ fn every_row_of_the_outcome_table() {
     lab.sql("UPDATE session SET summary_offset=0");
     lab.stop(Host::Codex, "A", &tp, t + 15 * MIN);
     lab.check(t + 21 * MIN);
-    assert_eq!(lab.outcomes(), ["skip", "written", "rejected"]);
+    // the forgotten input is not sent again: no call, no row, a durable policy hold, nothing consumed
+    assert_eq!(lab.outcomes(), ["skip", "written"]);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
-    // an answer that does not fit the schema is unusable, handled as an input fault: the sample succeeds, so this
-    // input is rejected and its content passed over; so is an extra field
-    append(&tp, &[xu("more")]);
-    lab.stop(Host::Codex, "A", &tp, t + 22 * MIN);
-    lab.fake.push(Step::BadSchema);
-    lab.check(t + 28 * MIN);
-    append(&tp, &[xu("again")]);
-    lab.stop(Host::Codex, "A", &tp, t + 29 * MIN);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string()));
-    lab.check(t + 35 * MIN);
-    assert_eq!(lab.outcomes()[3..], ["rejected", "sample", "rejected", "sample"]);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
-    // a missing transcript: pending cleared, no row
-    append(&tp, &[xu("last")]);
-    lab.stop(Host::Codex, "A", &tp, t + 36 * MIN);
-    std::fs::remove_file(&tp).unwrap();
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    // an answer that does not fit the schema is unusable, handled as an input fault: the sample succeeds, so the failed
+    // piece stays where it is (the smallest one: this session is held); so is an extra field
+    for (n, (sid, step)) in [
+        ("B", Step::BadSchema),
+        ("C", Step::Answer(json!({"skip": false, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = t + (22 + 10 * n as i64) * MIN;
+        let tb = lab.transcript(sid);
+        append(&tb, &[xu(&format!("{sid} more"))]);
+        lab.pending(Host::Codex, sid, &tb, at);
+        lab.fake.push(step);
+        lab.check(at + 6 * MIN);
+        let s = lab.ses(Host::Codex, sid);
+        assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0), "{sid}");
+        assert_eq!(lab.col(Host::Codex, sid, "hold_reason").as_deref(), Some("input"), "{sid}: {:?}", lab.outcomes());
+    }
+    assert_eq!(lab.outcomes()[2..], ["input_fault", "sample", "input_fault", "sample"]);
+    // a missing transcript: pending and position kept, no row, its own diagnostic and a long retry
+    let td = lab.transcript("D");
+    append(&td, &[xu("last")]);
+    lab.pending(Host::Codex, "D", &td, t + 36 * MIN);
+    std::fs::remove_file(&td).unwrap();
     lab.check(t + 60 * MIN);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.pending, s.fails, lab.outcomes().len()), (None, 0, 7));
+    let s = lab.ses(Host::Codex, "D");
+    assert_eq!((s.pending.is_some(), s.fails, lab.outcomes().len()), (true, 0, 6));
+    assert_eq!(lab.col(Host::Codex, "D", "retry_reason").as_deref(), Some("source_missing"));
+    assert_eq!(s.retry, Some(t + 60 * MIN + 360 * MIN));
     assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("transcript is missing"));
 }
 
@@ -1800,14 +2533,13 @@ fn item_and_total_limits_with_their_markers() {
     let tool = &p.items[1];
     assert!(tool.starts_with(&format!("Tool: Bash: {}[… ", "c".repeat(114))), "{tool}");
     assert_eq!(p.items[2], format!("Tool failed: {}[… 100 characters left out …]", "e".repeat(300)), "the first 300 characters");
-    // the session part keeps its first 30% and last 60%
+    // a session part is packed into pieces of at most 24,000 characters, never cut in the middle
     let many: Vec<Value> = (0..20).map(|i| cu(&format!("{i:02}{}", "q".repeat(1990)))).collect();
-    let part = transcript::render(&parse(Host::Claude, &many));
-    let n = transcript::joined(&parse(Host::Claude, &many)).chars().count();
-    let marker = format!("[… {} characters left out …]", n - 7200 - 14400);
-    assert!(part.starts_with("User: 00") && part.ends_with(&"q".repeat(100)));
-    assert!(part.contains(&marker));
-    assert_eq!(part.chars().count(), 7200 + 14400 + marker.chars().count());
+    let items: Vec<transcript::Item> = many.iter().filter_map(|r| match transcript::classify(Host::Claude, r.to_string().as_bytes(), &ident) { transcript::Class::Items(v) => v.into_iter().next(), _ => None }).collect();
+    let mut pk = transcript::Packer::default();
+    let fitted = items.iter().take_while(|i| pk.add(i)).count();
+    assert_eq!((fitted, pk.n), (12, 12), "12 items of about 2,000 characters fit 24,000");
+    assert!(transcript::joined(&pk.part).chars().count() <= transcript::SESSION_PART_MAX);
     // 50 modified files at most
     let files: Vec<Value> = (0..60).map(|i| json!({"type": "user", "message": {"content": []}, "toolUseResult": {"filePath": format!("f{i}"), "structuredPatch": []}})).collect();
     assert_eq!(parse(Host::Claude, &files).files.len(), 50);
@@ -2554,10 +3286,11 @@ fn unusable_answers_take_the_input_fault_path_and_an_unusable_sample_stops_runs(
     let ta = mk("A", t);
     lab.fake.push(Step::Unusable);
     lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["rejected", "sample"]);
+    assert_eq!(lab.outcomes(), ["input_fault", "sample"]);
     assert_eq!(lab.fake.inputs().len(), 2);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&ta)), None, 0));
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert!(ta.exists());
     // the sample's answer is unusable too: a setup error with its own cause, offset and fails unchanged
     mk("B", t + 7 * MIN);
     lab.fake.push(Step::InputFault);
@@ -3664,8 +4397,8 @@ fn a_replay_writes_no_checkpoint_while_the_offset_and_the_prev_row_still_move() 
 
 #[test]
 fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
-    // a forget or a purge during the call, then a valid skip answer or an input fault that the fixed sample clears
-    for (purge, step) in [(false, Step::Skip), (true, Step::Skip), (false, Step::InputFault), (true, Step::InputFault)] {
+    // a forget or a purge during the call, then a valid skip answer (an input fault moves nothing, so it has no source check)
+    for (purge, step) in [(false, Step::Skip), (true, Step::Skip)] {
         let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 3}));
         let t = lab.t;
         let project = project_of(&lab);
@@ -3864,7 +4597,7 @@ fn a3_r_a_handoff_an_agent_row_cited_before_it_was_served_is_read_once_served_al
 
 #[test]
 fn the_receipt_watermark_moves_on_written_and_skip_only() {
-    for case in ["written", "skip", "rejected", "source_gone"] {
+    for case in ["written", "skip", "input_fault", "source_gone"] {
         // one call a day: a source_gone run is not run again in the same pass
         let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
         let project = project_of(&lab);
@@ -3874,7 +4607,7 @@ fn the_receipt_watermark_moves_on_written_and_skip_only() {
         match case {
             "written" => lab.fake.push(fake::checkpoint("W")),
             "skip" => lab.fake.push(Step::Skip),
-            "rejected" => lab.fake.push(Step::InputFault),
+            "input_fault" => lab.fake.push(Step::InputFault),
             _ => {
                 let core = Arc::downgrade(&lab.core);
                 during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, own));
@@ -4003,7 +4736,7 @@ fn three_inputs() -> (Lab, [i64; 3]) {
 #[test]
 fn forgetting_any_one_input_during_a_run_gives_source_gone_and_retiring_one_does_not() {
     for target in 0..3 {
-        for step in [fake::checkpoint("W"), Step::Skip, Step::InputFault] {
+        for step in [fake::checkpoint("W"), Step::Skip] {
             let (lab, ids) = three_inputs();
             let (project, id) = (project_of(&lab), ids[target]);
             lab.fake.push(step.clone());
@@ -4075,11 +4808,11 @@ fn after_ledger_prunes_and_a_restart_a_new_handoff_gets_a_greater_number_and_is_
     let b2 = handoff_row(&lab, "Y2", "BTwo");
     let n2 = served_by_delta(&lab, &tp, b2, "BTwo", t + 9 * MIN);
     assert!(n2 > n1 && n2 >= next.unwrap().parse::<i64>().unwrap(), "{n2} {n1}");
-    // a rejected run reads it and keeps nothing: read again until a written run acknowledges it
-    lab.fake.push(Step::InputFault);
+    // a failed run reads it and keeps nothing: read again until a written run acknowledges it
+    lab.fake.push(Step::Other);
     let input = next_turn(&lab, "X", &tp, "two", t + 10 * MIN);
     assert!(input.contains(&format!("{HANDOFF}Goal: BTwo\nTried:\n- BTwo fix failed: the lock was held\n")), "{input}");
-    assert_eq!((lab.outcomes().last().unwrap().as_str(), recv(&lab, "X")), ("sample", Some(n1)));
+    assert_eq!((lab.outcomes().last().unwrap().as_str(), recv(&lab, "X")), ("failed", Some(n1)));
     let input = next_turn(&lab, "X", &tp, "three", t + 17 * MIN);
     assert!(input.contains(&format!("{HANDOFF}Goal: BTwo\n")), "{input}");
     assert_eq!(sources_of(&lab, newest(&lab)), [s1, b2]);
@@ -4319,8 +5052,8 @@ fn a_failed_corrective_call_keeps_the_first_answer_and_only_its_own_backend_effe
 
 #[test]
 fn a_final_write_rejected_or_source_gone_is_the_runs_outcome_and_ends_the_vendor_episode_only_when_it_settles() {
-    // both vendors listed, so only a run's outcome ends an open episode; the head backend (same vendor) answers
-    // rejected: the corrected answer's write meets the tombstone of the same input's earlier, forgotten write
+    // both vendors listed, so only a run's outcome ends an open episode. An input whose earlier write was forgotten is a
+    // durable policy hold before any call: no call, no row, so the open episode stays as it was
     let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
     let t = lab.t;
     let tp = pend(&lab, "A", "work", t);
@@ -4332,26 +5065,27 @@ fn a_final_write_rejected_or_source_gone_is_the_runs_outcome_and_ends_the_vendor
     lab.fake.push(jp_answer());
     lab.fake.push(good_answer());
     lab.check(t + 13 * MIN);
-    assert!(lab.fake.inputs()[0] == lab.fake.inputs()[1], "the same input");
-    assert_eq!(outs(&lab)[1..], ["language", "rejected"]);
+    assert_eq!((lab.fake.inputs().len(), outs(&lab)), (1, vec!["written".to_string()]), "only the first run's call and row");
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
-    assert_eq!(lab.meta("summary_vendor_open"), None, "a settled final row ends the episode");
+    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!(lab.meta("summary_vendor_open").as_deref(), Some("1"), "no run, no outcome: the episode is untouched");
     // source_gone: the run's previous checkpoint forgotten during the calls
     let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
     let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
     lab.sql("INSERT INTO meta(k, v) VALUES ('summary_vendor_open', '1')");
     lab.fake.push(jp_answer());
-    lab.fake.push(good_answer());
     let ses = in_flight(&lab, move |core| forget_in(&core, &project, own));
-    assert_eq!(outs(&lab), ["language", "source_gone"]);
+    // the source was forgotten while the first call was out: the corrective call is revalidated before it is made and is not
+    assert_eq!(outs(&lab), ["source_gone"]);
+    assert_eq!(lab.fake.inputs().len(), 1);
     assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, Some(lab.t + 11 * MIN), true));
     assert_eq!(lab.meta("summary_vendor_open").as_deref(), Some("1"), "source_gone does not end it");
     // the streak: a later run whose final row is written ends it, so the next source_gone backs off 5 minutes again
     lab.fake.push(jp_answer());
     lab.fake.push(good_answer());
     lab.check(lab.t + 12 * MIN);
-    assert_eq!(outs(&lab)[2..], ["language", "written"]);
+    assert_eq!(outs(&lab)[1..], ["language", "written"]);
     assert_eq!(lab.meta("summary_vendor_open"), None);
     let tp = lab.transcript("A");
     append(&tp, &[xu("more work")]);

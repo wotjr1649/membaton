@@ -11,8 +11,12 @@ use std::path::Path;
 pub const WINDOW: u64 = 8 * 1024 * 1024;
 /// The session part's limit, and the size trigger.
 pub const SESSION_PART_MAX: usize = 24_000;
-/// No known record in more new content than this logs `format_unknown`.
+/// A run of unknown records longer than this many bytes also logs `format_unknown`.
 pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
+/// The parser's version: a blocked unknown format or missing source is read again after it changes (0018 spec 3).
+pub const PARSER: i64 = 1;
+/// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
+const PATH_MAX: usize = 200;
 const TEXT_MAX: usize = 2000;
 const TOOL_MAX: usize = 200;
 const FAILED_MAX: usize = 300;
@@ -96,25 +100,39 @@ pub fn read_window(path: &Path, offset: u64) -> io::Result<Window> {
     }
 }
 
-/// The session part found in some transcript lines, each string already cleaned (sanitized, redacted).
+/// The session part of one piece, each string already cleaned (sanitized, redacted).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Part {
     /// `User: …`, `Assistant: …`, `Tool: …` and `Tool failed: …` lines in transcript order, each within its limit.
     pub items: Vec<String>,
     /// Modified files, without duplicates, at most 50.
     pub files: Vec<String>,
-    /// At least one record of a type this host is known to write.
+    /// At least one record the parser classified (eligible or confirmed left out).
     pub known: bool,
+}
+
+/// One eligible item of a record: its rendered line (empty when the record contributes only files) and the modified
+/// files of its record. It is the smallest unit a piece can hold (0018 spec 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub text: String,
+    pub files: Vec<String>,
+}
+
+/// What one complete transcript line is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Class {
+    /// Eligible content, in order (possibly none: the record is valid but holds nothing to send).
+    Items(Vec<Item>),
+    /// A confirmed exclusion: bookkeeping, hook payloads, attachments, reasoning, side chains, duplicate representations.
+    Left,
+    /// Malformed JSON or UTF-8, an unknown record or content variant, or a missing or changed required field.
+    Unknown(&'static str),
 }
 
 /// An item over its limit keeps its first 60% and last 30% around the marker.
 pub fn limit_item(s: &str, max: usize) -> String {
     keep(s, max, max * 6 / 10, max * 3 / 10)
-}
-
-/// A session part over 24,000 characters keeps its first 30% and last 60%.
-pub fn limit_total(s: &str) -> String {
-    keep(s, SESSION_PART_MAX, SESSION_PART_MAX * 3 / 10, SESSION_PART_MAX * 6 / 10)
 }
 
 fn keep(s: &str, max: usize, head: usize, tail: usize) -> String {
@@ -137,16 +155,25 @@ pub fn joined(p: &Part) -> String {
     lines.join("\n")
 }
 
-/// The session part as sent: over 24,000 characters it keeps its first 30% and last 60%.
-pub fn render(p: &Part) -> String {
-    limit_total(&joined(p))
-}
-
+/// The text of audited content (see `element_ok`): only elements of a known text type are read.
 fn text_of(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+        Value::Array(a) => a.iter().filter(|b| b["type"].as_str().is_some_and(|t| TEXT_TYPES.contains(&t))).filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
+    }
+}
+
+/// Content element types that carry text, and those that are confirmed exclusions (images, skills, mentions, documents,
+/// reasoning). Any other type, a text type without a string `text` and a non-text type with one are changed shapes.
+const TEXT_TYPES: &[&str] = &["text", "Text", "input_text", "output_text"];
+const NON_TEXT_TYPES: &[&str] = &["image", "localImage", "input_image", "output_image", "skill", "mention", "document", "thinking", "redacted_thinking"];
+
+fn element_ok(e: &Value) -> bool {
+    match (e.as_object().map(|o| o.get("text")), e["type"].as_str()) {
+        (Some(Some(Value::String(_))), Some(t)) => TEXT_TYPES.contains(&t),
+        (Some(None), Some(t)) => NON_TEXT_TYPES.contains(&t),
+        _ => false,
     }
 }
 
@@ -164,7 +191,8 @@ fn tool_line(name: &str, input: &Value) -> String {
 }
 
 struct Builder<'a> {
-    part: Part,
+    items: Vec<Item>,
+    files: Vec<String>,
     clean: &'a dyn Fn(&str) -> String,
 }
 
@@ -176,7 +204,7 @@ impl Builder<'_> {
     fn item(&mut self, label: &str, s: &str, max: usize) {
         let c = (self.clean)(s);
         if !c.trim().is_empty() {
-            self.part.items.push(format!("{label}: {}", limit_item(c.trim(), max)));
+            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![] });
         }
     }
     /// Failed results keep their first 300 characters.
@@ -185,13 +213,23 @@ impl Builder<'_> {
         let n = c.chars().count();
         let first: String = c.chars().take(FAILED_MAX).collect();
         let tail = if n > FAILED_MAX { format!("[… {} characters left out …]", n - FAILED_MAX) } else { String::new() };
-        self.part.items.push(format!("Tool failed: {}{tail}", first.trim_end()));
+        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![] });
     }
     fn file(&mut self, p: &str) {
-        let c = (self.clean)(p);
-        if !c.is_empty() && self.part.files.len() < FILES_MAX && !self.part.files.contains(&c) {
-            self.part.files.push(c);
+        let c = limit_item(&(self.clean)(p), PATH_MAX);
+        if !c.is_empty() && self.files.len() < FILES_MAX && !self.files.contains(&c) {
+            self.files.push(c);
         }
+    }
+    /// The record's items; its modified files belong to its last item, or stand alone when it has no text.
+    fn done(mut self) -> Vec<Item> {
+        if !self.files.is_empty() {
+            match self.items.last_mut() {
+                Some(i) => i.files = self.files,
+                None => self.items.push(Item { text: String::new(), files: self.files }),
+            }
+        }
+        self.items
     }
 }
 
@@ -309,69 +347,149 @@ fn without_blocks(s: &str) -> String {
     out
 }
 
-fn claude_record(b: &mut Builder, r: &Value) {
-    let t = r["type"].as_str().unwrap_or("");
-    if matches!(t, "user" | "assistant" | "system" | "attachment") {
-        b.part.known = true;
-    }
-    if flag(r, "isSidechain") {
-        return;
-    }
-    let content = &r["message"]["content"];
-    match t {
-        "user" if !flag(r, "isMeta") && !flag(r, "isCompactSummary") => {
-            let user = |b: &mut Builder, s: &str| match host_record(s) {
-                Rec::Typed => b.text("User", s),
-                Rec::Left => {}
-                Rec::Tool(l) => b.item("Tool", &without_blocks(&l), TOOL_MAX),
-            };
-            if let Some(s) = content.as_str() {
-                user(b, s);
-            }
-            for blk in content.as_array().into_iter().flatten() {
-                match blk["type"].as_str() {
-                    Some("text") => user(b, blk["text"].as_str().unwrap_or("")),
-                    Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"])),
-                    _ => {}
-                }
-            }
-            let tur = &r["toolUseResult"];
-            if tur.get("structuredPatch").is_some()
-                && let Some(p) = tur["filePath"].as_str()
-            {
-                b.file(p);
-            }
-        }
-        "assistant" if !flag(r, "isApiErrorMessage") => {
-            if let Some(s) = content.as_str() {
-                b.text("Assistant", s);
-            }
-            for blk in content.as_array().into_iter().flatten() {
-                match blk["type"].as_str() {
-                    Some("text") => b.text("Assistant", blk["text"].as_str().unwrap_or("")),
-                    Some("tool_use") => b.item("Tool", &tool_line(blk["name"].as_str().unwrap_or("?"), &blk["input"]), TOOL_MAX),
-                    _ => {} // thinking, images
-                }
-            }
-        }
-        _ => {} // system, attachments (hook output, MemBaton's injection), bookkeeping
+/// `v` is an object member that is a string, or absent.
+fn str_or_absent(v: &Value) -> bool {
+    v.is_null() || v.is_string()
+}
+
+/// Claude record types that carry no eligible content: the host's own bookkeeping.
+const CLAUDE_LEFT: &[&str] = &[
+    "system", "attachment", "progress", "summary", "file-history-snapshot", "queue-operation", "ai-title", "custom-title", "last-prompt", "permission-mode",
+    "pr-link", "agent-name", "tag", "mode",
+];
+/// Content blocks that are confirmed exclusions (reasoning, images, documents).
+const CLAUDE_BLOCK_LEFT: &[&str] = &["thinking", "redacted_thinking", "image", "document"];
+
+/// A host flag that is absent or a boolean; anything else is a changed shape.
+fn flag_ok(r: &Value, k: &str) -> Result<bool, &'static str> {
+    match r.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err("flag"),
     }
 }
 
-fn codex_record(b: &mut Builder, r: &Value) {
-    let t = r["type"].as_str().unwrap_or("");
-    if matches!(t, "event_msg" | "response_item" | "session_meta" | "turn_context" | "compacted") {
-        b.part.known = true;
+/// Content that `text_of` reads: a string, or an array of objects; absent or null is empty.
+fn text_content(c: &Value) -> bool {
+    match c {
+        Value::Null | Value::String(_) => true,
+        Value::Array(a) => a.iter().all(element_ok),
+        _ => false,
     }
-    // response_item records (the environment and AGENTS.md preambles among them) are left out
-    if t != "event_msg" || r["payload"]["type"] != "item_completed" {
-        return;
+}
+
+fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
+    let t = r["type"].as_str().ok_or("type")?;
+    if !matches!(t, "user" | "assistant") {
+        return CLAUDE_LEFT.contains(&t).then_some(false).ok_or("type");
+    }
+    let (side, meta, compact, api_err) = (flag_ok(r, "isSidechain")?, flag_ok(r, "isMeta")?, flag_ok(r, "isCompactSummary")?, flag_ok(r, "isApiErrorMessage")?);
+    if side || (t == "user" && (meta || compact)) || (t == "assistant" && api_err) {
+        return Ok(false);
+    }
+    if !r["message"].is_object() {
+        return Err("message");
+    }
+    let content = &r["message"]["content"];
+    if !(content.is_string() || content.is_array()) {
+        return Err("content");
+    }
+    let user = t == "user";
+    let text = |b: &mut Builder, s: &str| {
+        if !user {
+            return b.text("Assistant", s);
+        }
+        match host_record(s) {
+            Rec::Typed => b.text("User", s),
+            Rec::Left => {}
+            Rec::Tool(l) => b.item("Tool", &without_blocks(&l), TOOL_MAX),
+        }
+    };
+    if let Some(s) = content.as_str() {
+        text(b, s);
+    }
+    for blk in content.as_array().into_iter().flatten() {
+        match (blk["type"].as_str().ok_or("block")?, user) {
+            ("text", _) => text(b, blk["text"].as_str().ok_or("text")?),
+            ("tool_result", true) => {
+                if !(blk.get("is_error").is_none_or(|e| e.is_null() || e.is_boolean()) && blk.get("content").is_none_or(text_content)) {
+                    return Err("tool_result");
+                }
+                if flag(blk, "is_error") {
+                    b.failed(&text_of(&blk["content"]));
+                }
+            }
+            ("tool_use", false) => {
+                if !blk.get("input").is_none_or(|i| i.is_null() || i.is_object()) {
+                    return Err("tool_use");
+                }
+                b.item("Tool", &tool_line(blk["name"].as_str().ok_or("tool_use")?, &blk["input"]), TOOL_MAX)
+            }
+            (k, _) if CLAUDE_BLOCK_LEFT.contains(&k) => {}
+            _ => return Err("block"),
+        }
+    }
+    let tur = &r["toolUseResult"];
+    if user && tur.is_object() && tur.get("structuredPatch").is_some() {
+        b.file(tur["filePath"].as_str().ok_or("toolUseResult")?);
+    }
+    Ok(true)
+}
+
+/// Codex `event_msg` payload types that carry no eligible content (`item_completed` is the one that does).
+const CODEX_EVENTS: &[&str] = &[
+    "error", "warning", "task_started", "task_complete", "token_count", "agent_message", "user_message", "agent_message_delta", "agent_reasoning",
+    "agent_reasoning_delta", "agent_reasoning_raw_content", "agent_reasoning_raw_content_delta", "agent_reasoning_section_break", "session_configured",
+    "thread_name_updated", "mcp_startup_update", "mcp_startup_complete", "mcp_tool_call_begin", "mcp_tool_call_end", "web_search_begin", "web_search_end",
+    "exec_command_begin", "exec_command_output_delta", "exec_command_end", "view_image_tool_call", "exec_approval_request", "apply_patch_approval_request",
+    "deprecation_notice", "background_event", "undo_started", "undo_completed", "stream_error", "patch_apply_begin", "patch_apply_end", "turn_diff",
+    "get_history_entry_response", "mcp_list_tools_response", "list_custom_prompts_response", "plan_update", "turn_aborted", "shutdown_complete",
+    "entered_review_mode", "exited_review_mode", "raw_response_item", "item_started", "agent_message_content_delta", "context_compacted", "thread_rolled_back",
+    "plan_delta", "reasoning_content_delta", "reasoning_raw_content_delta",
+];
+/// Completed item types that carry no eligible content.
+const CODEX_ITEMS_LEFT: &[&str] = &[
+    "Reasoning", "HookPrompt", "SubAgentActivity", "ImageView", "ImageGeneration", "WebSearch", "DynamicToolCall", "CollabAgentToolCall", "ContextCompaction",
+    "Plan", "EnteredReviewMode", "ExitedReviewMode",
+];
+
+/// Message `content`: a string, or elements that are objects of a known type: a text type with a string `text`, or a
+/// non-text type (images, skills, mentions). A text under an unknown type is a changed shape.
+fn codex_message(c: &Value) -> Result<(), &'static str> {
+    match c {
+        Value::String(_) => Ok(()),
+        Value::Array(a) => a.iter().all(element_ok).then_some(()).ok_or("content"),
+        _ => Err("content"),
+    }
+}
+
+fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
+    let t = r["type"].as_str().ok_or("type")?;
+    if matches!(t, "event_msg" | "response_item" | "session_meta" | "turn_context" | "compacted") && !r["payload"].is_object() {
+        return Err("payload");
+    }
+    if t != "event_msg" {
+        return ["response_item", "session_meta", "turn_context", "compacted"].contains(&t).then_some(false).ok_or("type");
+    }
+    let pt = r["payload"]["type"].as_str().ok_or("payload")?;
+    if pt != "item_completed" {
+        return CODEX_EVENTS.contains(&pt).then_some(false).ok_or("event");
     }
     let it = &r["payload"]["item"];
-    match it["type"].as_str().unwrap_or("") {
-        "UserMessage" => b.text("User", &text_of(&it["content"])),
-        "AgentMessage" => b.text("Assistant", &text_of(&it["content"])),
+    match it["type"].as_str().ok_or("item")? {
+        "UserMessage" | "AgentMessage" => {
+            codex_message(&it["content"])?;
+            b.text(if it["type"] == "UserMessage" { "User" } else { "Assistant" }, &text_of(&it["content"]));
+        }
         "CommandExecution" => {
+            let has = |k: &str| it[k].is_string() || it[k].as_array().is_some_and(|a| a.iter().all(Value::is_string));
+            let ok = (has("command") || has("cmd"))
+                && it.get("exit_code").is_none_or(|c| c.is_null() || c.is_i64())
+                && it.get("status").is_none_or(str_or_absent)
+                && it.get("aggregated_output").is_none_or(str_or_absent);
+            if !ok {
+                return Err("command");
+            }
             b.item("Tool", &tool_line("shell", it), TOOL_MAX);
             let code = it["exit_code"].as_i64();
             if code.is_some_and(|c| c != 0) || (code.is_none() && it["status"] == "failed") {
@@ -381,34 +499,135 @@ fn codex_record(b: &mut Builder, r: &Value) {
         "FileChange" => {
             let paths: Vec<String> = match &it["changes"] {
                 Value::Object(m) => m.keys().cloned().collect(),
-                Value::Array(a) => a.iter().filter_map(|c| c["path"].as_str().map(String::from)).collect(),
-                _ => vec![],
+                Value::Array(a) => a.iter().map(|c| c["path"].as_str().map(String::from)).collect::<Option<Vec<String>>>().ok_or("changes")?,
+                _ => return Err("changes"),
             };
             b.item("Tool", &format!("patch: {}", paths.join(", ")), TOOL_MAX);
             paths.iter().for_each(|p| b.file(p));
         }
         "McpToolCall" => {
-            let name = format!("{}.{}", it["server"].as_str().unwrap_or("?"), it["tool"].as_str().unwrap_or("?"));
+            let (res, err) = (&it["result"], &it["result"]["isError"]);
+            if !(it.get("arguments").is_none_or(|a| a.is_null() || a.is_object()) && (res.is_null() || res.is_object()) && (err.is_null() || err.is_boolean()) && text_content(&res["content"])) {
+                return Err("mcp");
+            }
+            let name = format!("{}.{}", it["server"].as_str().ok_or("mcp")?, it["tool"].as_str().ok_or("mcp")?);
             b.item("Tool", &tool_line(&name, &it["arguments"]), TOOL_MAX);
             if it["result"]["isError"].as_bool() == Some(true) {
                 b.failed(&text_of(&it["result"]["content"]));
             }
         }
-        _ => {} // Reasoning, HookPrompt, SubAgentActivity, ImageView and the rest
+        k if CODEX_ITEMS_LEFT.contains(&k) => return Ok(false),
+        _ => return Err("item"),
+    }
+    Ok(true)
+}
+
+/// Classifies one complete transcript line (without its LF). Eligible content comes out in order; a confirmed
+/// exclusion advances without a call; anything not understood, whatever its wrapper says, is `Unknown`.
+pub fn classify(host: Host, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
+    let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };
+    let Ok(r) = serde_json::from_str::<Value>(text) else { return Class::Unknown("json") };
+    if !r.is_object() {
+        return Class::Unknown("record");
+    }
+    let mut b = Builder { items: vec![], files: vec![], clean };
+    let eligible = match host {
+        Host::Claude => claude_class(&mut b, &r),
+        Host::Codex => codex_class(&mut b, &r),
+    };
+    match eligible {
+        Err(why) => Class::Unknown(why),
+        Ok(false) => Class::Left,
+        Ok(true) => Class::Items(b.done()),
     }
 }
 
-/// The session part of complete transcript lines; unknown records and unparsable lines are skipped.
+/// The session part of complete transcript lines in one piece; unknown records are skipped (`known` tells whether
+/// any record was understood). Tests and measurements; a run packs with `Packer` and stops at an unknown record.
 pub fn parse(host: Host, text: &str, clean: &dyn Fn(&str) -> String) -> Part {
-    let mut b = Builder { part: Part::default(), clean };
+    let mut p = Packer::default();
     for line in text.lines() {
-        let Ok(r) = serde_json::from_str::<Value>(line) else { continue };
-        match host {
-            Host::Claude => claude_record(&mut b, &r),
-            Host::Codex => codex_record(&mut b, &r),
+        match classify(host, line.as_bytes(), clean) {
+            Class::Items(v) => {
+                p.part.known = true;
+                for i in &v {
+                    p.force(i);
+                }
+            }
+            Class::Left => p.part.known = true,
+            Class::Unknown(_) => {}
         }
     }
-    b.part
+    p.part
+}
+
+/// Packs eligible items, in order, into a piece within `SESSION_PART_MAX` characters of the joined session part (items,
+/// then the modified-file lines, with their separators).
+#[derive(Default)]
+pub struct Packer {
+    pub part: Part,
+    /// Eligible items in the piece (a file-only item counts).
+    pub n: usize,
+    text_chars: usize,
+    /// Lines of text (not of files), and the characters of the file lines: `- ` and the path.
+    lines: usize,
+    file_chars: usize,
+}
+
+impl Packer {
+    /// The joined length after adding `it`'s lines and the files it brings.
+    fn len_with(&self, it: &Item) -> usize {
+        let (text, lines) = (self.text_chars + it.text.chars().count(), self.lines + usize::from(!it.text.is_empty()));
+        let new: Vec<&String> = it.files.iter().filter(|f| !self.part.files.contains(f)).take(FILES_MAX - self.part.files.len()).collect();
+        let files = self.file_chars + new.iter().map(|f| 2 + f.chars().count()).sum::<usize>();
+        let nfiles = self.part.files.len() + new.len();
+        let (header, flines) = if nfiles > 0 { (files + "Modified files:".len(), 1 + nfiles) } else { (0, 0) };
+        text + header + (lines + flines).saturating_sub(1)
+    }
+
+    fn force(&mut self, it: &Item) {
+        self.text_chars += it.text.chars().count();
+        self.lines += usize::from(!it.text.is_empty());
+        if !it.text.is_empty() {
+            self.part.items.push(it.text.clone());
+        }
+        for f in &it.files {
+            if self.part.files.len() < FILES_MAX && !self.part.files.contains(f) {
+                self.file_chars += 2 + f.chars().count();
+                self.part.files.push(f.clone());
+            }
+        }
+        self.n += 1;
+    }
+
+    /// Adds `it` unless the piece would pass the budget; the first item always goes in (an item and its files are bounded
+    /// well below it).
+    pub fn add(&mut self, it: &Item) -> bool {
+        if self.n > 0 && self.len_with(it) > SESSION_PART_MAX {
+            return false;
+        }
+        self.force(it);
+        true
+    }
+}
+
+/// The record (complete line, without its LF) starting at `offset`, at most `WINDOW` bytes; None when it is not there yet.
+pub fn record_at(path: &Path, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 * 1024]);
+    while (out.len() as u64) < WINDOW {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
+            out.extend_from_slice(&buf[..i]);
+            return Ok(Some(out));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(None)
 }
 
 /// Whether a record is a turn record (section 16), and if so whether it marks a turn end.

@@ -208,6 +208,11 @@ impl Rig {
         tp
     }
 
+    /// The kind of hold a session waits in (0018 U106), if any.
+    fn hold(&self, sid: &str) -> Option<String> {
+        self.core.conn().query_row("SELECT hold_reason FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
+    }
+
     fn outcomes(&self) -> Vec<String> {
         let c = self.core.conn();
         let mut st = c.prepare("SELECT outcome FROM summary_log ORDER BY rowid").unwrap();
@@ -694,14 +699,15 @@ fn a_file_change_item_is_an_input_fault_settled_by_the_sample() {
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
     let change = json!({"before": [{"method": "item/started", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "fileChange", "id": "f1", "changes": []}}}]});
-    // this input only: the sample succeeds, so the run is rejected and its content passed over
+    // this input only: the sample succeeds, so the failed piece (the smallest) holds just this session, unconsumed
     rig.script(json!([change, {}]));
     let tp = rig.pending("A", rig.t);
     summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["rejected", "sample"]);
+    assert_eq!(rig.outcomes(), ["input_fault", "sample"]);
     let (offset, pending): (i64, Option<i64>) =
         rig.core.conn().query_row("SELECT summary_offset, pending_ms FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!((offset, pending), (std::fs::metadata(&tp).unwrap().len() as i64, None));
+    assert_eq!((offset, pending.is_some(), rig.hold("A").as_deref()), (0, true, Some("input")));
+    assert!(tp.exists());
     assert_eq!(rig.meta("summary_stop_cause_codex"), None);
     // the sample gets the same item: a setup error that stops runs
     rig.script(change);
@@ -935,11 +941,12 @@ fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting
 fn a_codex_answer_that_does_not_fit_the_schema_takes_the_input_fault_path() {
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
-    // the input's answer does not fit; the sample's does: only this input is rejected
+    // the input's answer does not fit; the sample's does: only this input is held, unconsumed
     rig.script(json!([{"answer": "{\"skip\": false}"}, {}]));
     rig.pending("A", rig.t);
     summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["rejected", "sample"]);
+    assert_eq!(rig.outcomes(), ["input_fault", "sample"]);
+    assert_eq!(rig.hold("A").as_deref(), Some("input"));
     // the sample's does not fit either: a setup error with its own cause
     rig.script(json!({"answer": "not json"}));
     rig.pending("B", rig.t + 7 * MIN);

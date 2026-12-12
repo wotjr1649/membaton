@@ -195,6 +195,11 @@ impl Rig {
         membaton::db::meta_get(&self.core.conn(), k).unwrap()
     }
 
+    /// The kind of hold a session waits in (0018 U106), if any.
+    fn hold(&self, sid: &str) -> Option<String> {
+        self.core.conn().query_row("SELECT hold_reason FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
+    }
+
     /// (summary_offset, pending, fails) of a session.
     fn ses(&self, sid: &str) -> (i64, bool, i64) {
         self.core
@@ -206,10 +211,6 @@ impl Rig {
     fn hook_log(&self) -> String {
         std::fs::read_to_string(self.home.join("logs").join("hook.log")).unwrap_or_default()
     }
-}
-
-fn len(p: &Path) -> i64 {
-    std::fs::metadata(p).unwrap().len() as i64
 }
 
 // ---- claude ----
@@ -349,7 +350,10 @@ fn claude_failures_through_the_scheduler() {
     unpause();
     rig.script(json!({}));
     rig.check(t + 92 * MIN);
-    assert_eq!(rig.ses("A"), (len(&ta), false, 0), "A runs once the pause is over");
+    // the owed sample goes first and succeeds: the smallest piece is held, nothing is consumed (0018 U106)
+    assert_eq!(rig.outcomes()[3..], ["sample"]);
+    assert_eq!((rig.ses("A"), rig.hold("A").as_deref()), ((0, true, 0), Some("input")), "A's owed sample ran once the pause was over");
+    assert!(ta.exists());
     // the input-fault path, the sample succeeding: 400, the retries subtype, a missing and a schema-invalid structured_output
     let bad_schema = json!({"type": "result", "is_error": false, "structured_output": {"skip": false}});
     let missing = json!({"type": "result", "is_error": false});
@@ -361,8 +365,9 @@ fn claude_failures_through_the_scheduler() {
         let w = t + (100 + 10 * n as i64) * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!(rig.outcomes()[rig.outcomes().len() - 2..], ["rejected", "sample"], "case {n}");
-        assert_eq!(rig.ses(&sid), (len(&tp), false, 0), "case {n}");
+        assert_eq!(rig.outcomes()[rig.outcomes().len() - 2..], ["input_fault", "sample"], "case {n}");
+        assert_eq!((rig.ses(&sid), rig.hold(&sid).as_deref()), ((0, true, 0), Some("input")), "case {n}");
+        assert!(tp.exists());
     }
     // another status, and output that is not one JSON object, are transient
     for (n, script) in [json!({"result": claude_err(json!(529), "x", "success")}), json!({"print": "Error: something"})].into_iter().enumerate() {
@@ -667,13 +672,15 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     let rig = Rig::api(Api::Anthropic, &stub);
     let t = rig.t;
     let n = || stub.got().len();
-    // a 400 for one session's input fails only that session: the sample succeeds and its offset passes the content
+    // a 400 for one session's input fails only that session: the sample succeeds, so the failed piece (the smallest) holds just
+    // this session and its position does not move (0018 U106)
     stub.reply(400, json!({"type": "error", "error": {"type": "invalid_request_error"}}));
     stub.reply(200, anthropic_ok(ANSWER));
     let ta = rig.pending("A", t);
     rig.check(t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["rejected", "sample"]);
-    assert_eq!(rig.ses("A"), (len(&ta), false, 0));
+    assert_eq!(rig.outcomes(), ["input_fault", "sample"]);
+    assert_eq!((rig.ses("A"), rig.hold("A").as_deref()), ((0, true, 0), Some("input")));
+    assert!(ta.exists());
     assert!(String::from_utf8_lossy(&stub.got()[1].body).contains("Add a unit test for the date parser"), "the second request is the fixed sample");
     assert_eq!(rig.meta("summary_stop_cause_anthropic"), None);
     // unusable answers: the input once and the sample at most once
@@ -690,7 +697,8 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
         let w = t + (10 + 10 * k as i64) * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!((n() - before, rig.ses(&sid)), (2, (len(&tp), false, 0)), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause_anthropic"));
+        assert_eq!((n() - before, rig.ses(&sid), rig.hold(&sid).as_deref()), (2, (0, true, 0), Some("input")), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause_anthropic"));
+        assert!(tp.exists());
     }
     // other 429s and 500 are retried
     for (k, (status, body)) in [(429, json!({"error": {"type": "rate_limit_error"}})), (500, json!({}))].into_iter().enumerate() {
@@ -721,9 +729,10 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
         let w = t + 10 * k as i64 * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!(rig.ses(&sid), (len(&tp), false, 0), "case {k}");
+        assert_eq!((rig.ses(&sid), rig.hold(&sid).as_deref()), ((0, true, 0), Some("input")), "case {k}");
+        assert!(tp.exists());
     }
-    assert_eq!(rig.outcomes(), ["rejected", "sample", "rejected", "sample"]);
+    assert_eq!(rig.outcomes(), ["input_fault", "sample", "input_fault", "sample"]);
     stub.reply(400, json!({}));
     stub.reply(400, json!({}));
     rig.pending("S", t + 30 * MIN);

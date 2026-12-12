@@ -590,6 +590,23 @@ fn replay(tx: &Transaction, project: &str, event_id: Option<&str>, payload: &str
     }))
 }
 
+/// Whether the write path refuses `event_id` as forgotten: a live event tombstone or a forgotten row (0018 spec 3: checked
+/// before any call, so forgotten input is never sent again).
+pub fn event_forgotten(conn: &Connection, project: &str, event_id: &str, w: i64) -> rusqlite::Result<bool> {
+    if tombstone_live(conn, project, "event", &event_key(event_id), clock(conn, w)?.hw)? {
+        return Ok(true);
+    }
+    let state: Option<String> = conn.query_row("SELECT state FROM memory WHERE project_id=?1 AND event_id=?2", params![project, event_id], |r| r.get(0)).optional()?;
+    Ok(state.as_deref() == Some("forgotten"))
+}
+
+/// An explicit restoration resolved the refusal: the event's row exists, is not forgotten and no tombstone is live. An
+/// expired tombstone or a purged row is not a restoration.
+pub fn event_restored(conn: &Connection, project: &str, event_id: &str, w: i64) -> rusqlite::Result<bool> {
+    let state: Option<String> = conn.query_row("SELECT state FROM memory WHERE project_id=?1 AND event_id=?2", params![project, event_id], |r| r.get(0)).optional()?;
+    Ok(state.is_some_and(|s| s != "forgotten") && !event_forgotten(conn, project, event_id, w)?)
+}
+
 fn bad_event_id(e: Option<&str>, token: Option<&str>) -> Option<Outcome> {
     e.and_then(|e| event_id_problem(e, token)).map(|m| Outcome::Rejected(m.into()))
 }

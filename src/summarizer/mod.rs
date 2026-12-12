@@ -13,7 +13,7 @@ pub mod transcript;
 
 use crate::core::Core;
 use crate::hook::HookRequest;
-use crate::policy::{self, CheckpointInput, Origin, Outcome, Trust, DAY, HOUR};
+use crate::policy::{self, CheckpointInput, Origin, Outcome, Trust, DAY};
 use crate::redact::{self, Opts};
 use crate::scope::{self, GitState, Host, NO_GIT_BRANCH, Session, UNKNOWN_BRANCH};
 use crate::settings::{self, BACKENDS, Cap, SummarizerSettings, vendor};
@@ -27,12 +27,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use transcript::{Part, Window};
+use transcript::{Class, Packer, Part, Window};
 
 /// The scheduler checks this often, and after every hook.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
-/// After the eighth failure in a row, pending is cleared.
-pub const MAX_FAILS: i64 = 8;
 const MINUTE: i64 = 60_000;
 /// Runs per check at most; the next check continues.
 // shortcut: a bound against a run that never clears its session; raise if a backlog ever needs more.
@@ -47,6 +45,14 @@ const FACT_COMMITS: usize = 20;
 const FACT_COMMIT_PATHS: usize = 60;
 
 pub const NO_BACKEND: &str = "MemBaton writes no checkpoints by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
+
+/// The fault, hold, block and position companions of the saved offset: gone at a rebase, a shrink below the offset and the
+/// opt-out (0018 spec 3). `fails` stays; a retry that belongs to them goes.
+const RESET: &str = "summary_item=0, summary_record_sha=NULL, summary_more=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL,
+    fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
+    hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
+const RESET_FAULT: &str = "fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL";
+const RESET_HOLD: &str = "hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
 
 /// The summarizer instruction (section 16 "Input"); item 5 names the user's language (0014 spec 7).
 pub fn instructions(l: &Language) -> String {
@@ -437,8 +443,11 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     // used only in its stored form, absolute, and naming a regular file
     let given = r.transcript_path.as_deref().and_then(transcript::path_form).filter(|p| Path::new(p).is_file());
     let key = (ses.host.as_str(), ses.session_id.as_str());
-    let (stored, offset): (Option<String>, Option<i64>) =
-        core.conn().query_row("SELECT transcript_path, summary_offset FROM session WHERE host=?1 AND session_id=?2", key, |x| Ok((x.get(0)?, x.get(1)?)))?;
+    let (stored, offset, unsent): (Option<String>, Option<i64>, bool) = core.conn().query_row(
+        "SELECT transcript_path, summary_offset, pending_ms IS NOT NULL OR summary_more=1 FROM session WHERE host=?1 AND session_id=?2",
+        key,
+        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+    )?;
     // a new conversation starts at 0; a row first seen on any other hook or source starts after its
     // history (NULL until the first path is stored), and so does a changed path outside a new conversation
     let fresh = r.event == "session-start" && matches!(r.source.as_deref(), Some("startup" | "clear"));
@@ -456,6 +465,13 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if new && !fresh {
         tx.execute("UPDATE session SET summary_offset=NULL WHERE host=?1 AND session_id=?2", key)?;
+    }
+    // a rebase: the position inside the old file and every retry, fault and hold of it go; unsent input is lost, said so
+    if changed {
+        tx.execute(&format!("UPDATE session SET {RESET} WHERE host=?1 AND session_id=?2"), key)?;
+        if unsent {
+            log(core, ses.host.as_str(), "possible source loss: the transcript path changed while input was waiting");
+        }
     }
     if let Some(p) = given {
         tx.execute(
@@ -489,7 +505,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
                 params![key.0, key.1, ses.hook_seq],
             )?;
             if none {
-                tx.execute("UPDATE session SET summary_offset=coalesce(?3, summary_offset) WHERE host=?1 AND session_id=?2", params![key.0, key.1, end])?;
+                tx.execute(&format!("UPDATE session SET summary_offset=coalesce(?3, summary_offset), {RESET} WHERE host=?1 AND session_id=?2"), params![key.0, key.1, end])?;
             } else {
                 // a session without a transcript (Codex --ephemeral) is never pending
                 tx.execute(
@@ -726,6 +742,8 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     };
     // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
     let mut delivered = now();
+    // at most one piece per session per pass (0018 spec 4: the rest of the scheduler's fairness is P4)
+    let mut done: Vec<(&'static str, String)> = Vec::new();
     for _ in 0..RUNS_PER_CHECK {
         // before each run: the daemon's shutdown or a waiting `summarizer test` ends this check (the test wakes the next one)
         if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
@@ -748,7 +766,8 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
                 return Ok(());
             }
         }
-        let Some(p) = next_due(core, &s, w)? else { return Ok(()) };
+        let Some(p) = next_due(core, &s, w, &done)? else { return Ok(()) };
+        done.push((p.host.as_str(), p.session_id.clone()));
         run(core, &s, list, &p, now)?;
     }
     Ok(())
@@ -858,11 +877,47 @@ fn clear_for_none(core: &Core) -> rusqlite::Result<()> {
     for (h, sid, path) in rows {
         let end = path.and_then(|p| transcript::last_lf_end(Path::new(&p)).ok()).map(|e| e as i64);
         core.conn().execute(
-            "UPDATE session SET pending_ms=NULL, handoff=0, summary_offset=coalesce(?3, summary_offset) WHERE host=?1 AND session_id=?2",
+            &format!("UPDATE session SET pending_ms=NULL, handoff=0, summary_offset=coalesce(?3, summary_offset), {RESET} WHERE host=?1 AND session_id=?2"),
             params![h, sid, end],
         )?;
     }
     Ok(())
+}
+
+/// A transcript position: the byte offset of a record, the next item of it and, mid-record, that record's digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pos {
+    offset: u64,
+    item: i64,
+    sha: Option<String>,
+}
+
+impl Pos {
+    fn at(offset: u64) -> Pos {
+        Pos { offset, item: 0, sha: None }
+    }
+}
+
+/// The durable input fault of a session (0018 spec 3, U106): the failed range's end, the next prefix, the failing backend
+/// and whether its fixed sample is still owed.
+#[derive(Debug, Clone, Default)]
+struct Fault {
+    end: Option<(i64, i64)>,
+    prefix: Option<i64>,
+    backend: Option<String>,
+    sample: bool,
+    /// The digest of the failed piece's first record (kept in `hold_record_sha` while no hold exists): an owed sample
+    /// resumes only while that record is unchanged.
+    record_sha: Option<String>,
+}
+
+/// A hold: no call replays the blocked input until its release condition (0018 spec 3).
+#[derive(Debug, Clone)]
+struct Hold {
+    reason: String,
+    record_sha: Option<String>,
+    /// `input`: the digest of the backend's model settings. `policy`: the forgotten event id (none for a conflict with an active event).
+    settings_sha: Option<String>,
 }
 
 /// A pending session, as a run remembers it when it starts.
@@ -873,6 +928,14 @@ struct Pending {
     project_id: String,
     path: String,
     offset: u64,
+    item: i64,
+    sha: Option<String>,
+    more: bool,
+    retry: Option<i64>,
+    /// The file length and parser version of a blocked unknown format or missing source.
+    block: Option<(i64, i64)>,
+    fault: Fault,
+    hold: Option<Hold>,
     stop_seq: i64,
     stop_worktree: String,
     stop_branch: String,
@@ -883,19 +946,24 @@ struct Pending {
     started_ms: i64,
 }
 
-/// The first due session: handoff first, then by `stop_seq`. Not due: no branch read stored yet, or a
-/// `retry_ms` in the future (unless more than an hour ahead: a clock that jumped).
-fn next_due(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<Option<Pending>> {
+type Done = [(&'static str, String)];
+
+/// The first due session: a deferred fixed sample first, then handoff, then by `stop_seq`; none that already ran in this
+/// pass. Not due: no branch read stored yet, a hold, or a `retry_ms` in the future.
+fn next_due(core: &Core, s: &SummarizerSettings, w: i64, done: &Done) -> rusqlite::Result<Option<Pending>> {
     let rows: Vec<Pending> = {
         let conn = core.conn();
         let mut st = conn.prepare(
             "SELECT host, session_id, project_id, transcript_path, summary_offset, stop_seq, stop_worktree, stop_branch,
-               stop_head, handoff, turn_open, last_seen_ms, started_ms FROM session
+               stop_head, handoff, turn_open, last_seen_ms, started_ms, summary_item, summary_record_sha, summary_more, retry_ms,
+               block_len, block_parser, fault_end_offset, fault_end_item, fault_prefix, fault_backend, fault_phase,
+               hold_reason, hold_record_sha, hold_settings_sha FROM session
              WHERE pending_ms IS NOT NULL AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL
-               AND stop_worktree IS NOT NULL AND (retry_ms IS NULL OR retry_ms <= ?1 OR retry_ms > ?1 + ?2)
-             ORDER BY handoff DESC, stop_seq",
+               AND stop_worktree IS NOT NULL
+             ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, stop_seq",
         )?;
-        st.query_map(params![w, HOUR], |r| {
+        st.query_map([], |r| {
+            let fault_end: Option<i64> = r.get(19)?;
             Ok(Pending {
                 host: Host::parse(&r.get::<_, String>(0)?).unwrap_or(Host::Claude),
                 session_id: r.get(1)?,
@@ -910,15 +978,55 @@ fn next_due(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<Opt
                 turn_open: r.get::<_, i64>(10)? != 0,
                 last_seen_ms: r.get(11)?,
                 started_ms: r.get(12)?,
+                item: r.get(13)?,
+                sha: r.get(14)?,
+                more: r.get::<_, i64>(15)? != 0,
+                retry: r.get(16)?,
+                block: r.get::<_, Option<i64>>(17)?.zip(r.get::<_, Option<i64>>(18)?),
+                fault: Fault { end: fault_end.zip(r.get::<_, Option<i64>>(20)?), prefix: r.get(21)?, backend: r.get(22)?, sample: r.get::<_, Option<String>>(23)?.is_some(), record_sha: r.get(25)? },
+                hold: r.get::<_, Option<String>>(24)?.map(|reason| Hold { reason, record_sha: r.get(25).unwrap_or(None), settings_sha: r.get(26).unwrap_or(None) }),
             })
         })?
         .collect::<Result<_, _>>()?
     };
-    Ok(rows.into_iter().find(|p| due(core, s, p, w)))
+    Ok(rows.into_iter().find(|p| !done.contains(&(p.host.as_str(), p.session_id.clone())) && ready(core, s, p, w) && due(core, s, p, w)))
+}
+
+/// A hold has been released, or the retry time has come. A blocked unknown format or missing source is read again on a
+/// source change or a parser upgrade too. The retry time is the stored actual one: a clock that moved back only waits.
+fn ready(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
+    if let Some(h) = &p.hold {
+        return hold_released(core, s, p, h, w);
+    }
+    if p.retry.is_none_or(|r| r <= w) {
+        return true;
+    }
+    p.block.is_some_and(|(len, parser)| {
+        parser != transcript::PARSER
+            || std::fs::metadata(&p.path).is_ok_and(|m| m.len() as i64 != len)
+            // the same length, another record at the blocked position
+            || p.fault.record_sha.as_deref().is_some_and(|sha| transcript::record_at(Path::new(&p.path), p.offset).ok().flatten().is_some_and(|l| scope::sha256_hex(&l) != sha))
+    })
+}
+
+/// What changes a hold's input: the blocked record, and for `policy` an explicit restoration of the refused event, for
+/// `input` the affected backend's model settings or its place in the list. Time, appends and a restart change nothing.
+fn hold_released(core: &Core, s: &SummarizerSettings, p: &Pending, h: &Hold, w: i64) -> bool {
+    let explicit = if h.reason == "policy" {
+        h.settings_sha.as_deref().is_some_and(|e| policy::event_restored(&core.conn(), &p.project_id, e, w).unwrap_or(false))
+    } else {
+        p.fault.backend.as_deref().is_none_or(|b| !s.list().iter().any(|x| x == b) || h.settings_sha.as_deref() != Some(settings_digest(s, b).as_str()))
+    };
+    // a record that cannot be read whole (missing, locked, truncated) proves nothing: only a complete record that differs does
+    explicit || transcript::record_at(Path::new(&p.path), p.offset).ok().flatten().is_some_and(|l| h.record_sha.as_deref() != Some(scope::sha256_hex(&l).as_str()))
+}
+
+fn settings_digest(s: &SummarizerSettings, b: &str) -> String {
+    scope::sha256_hex(format!("{b}|{}|{}", s.model(b), s.effort(b)).as_bytes())
 }
 
 fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
-    if p.handoff {
+    if p.handoff || p.more || p.fault.sample {
         return true;
     }
     let path = Path::new(&p.path);
@@ -936,9 +1044,108 @@ fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
         }
         m.insert(key, len);
     }
-    let Ok(Window::Lines { text, .. }) = transcript::read_window(path, p.offset) else { return false };
-    let part = transcript::parse(p.host, &String::from_utf8_lossy(&text), &|x: &str| clean(core, x));
-    transcript::joined(&part).chars().count() >= transcript::SESSION_PART_MAX
+    matches!(assemble(core, p, false), Read::Piece(a) if a.full || transcript::joined(&a.part).chars().count() >= transcript::SESSION_PART_MAX)
+}
+
+/// One piece of a session's pending input, in source order (0018 spec 3).
+struct Assembly {
+    part: Part,
+    /// Eligible items in the piece.
+    n: usize,
+    /// Where the next piece starts.
+    end: Pos,
+    /// Work remains after the piece: items past its budget or the failed range's prefix, or the 8 MB window was cut.
+    more: bool,
+    /// The piece stopped at its character budget.
+    full: bool,
+    cut: bool,
+    tail: bool,
+    /// The bytes of the unknown run the piece stops before (saturating above the log threshold) and its reason.
+    unknown: Option<(usize, &'static str)>,
+    /// The digest of the first unknown record: a record fixed to the same length is a source change too.
+    unknown_sha: Option<String>,
+    len: i64,
+    /// The file is shorter than the saved offset: the position restarted at 0.
+    rebased: bool,
+    /// The position of the piece's first item and the digest of its record.
+    first: Option<(Pos, String)>,
+}
+
+enum Read {
+    Missing,
+    Unreadable(std::io::ErrorKind),
+    Nothing { tail: bool },
+    Skip { end: u64, cut: bool },
+    Piece(Box<Assembly>),
+}
+
+/// Packs the longest prefix of the eligible items from the session's position that fits the 24,000-character budget
+/// (and, `bounded`, the failed range's prefix and end), stopping before the first unknown record. A complete record
+/// whose items do not all fit is split at an item boundary and its digest saved.
+fn assemble(core: &Core, p: &Pending, bounded: bool) -> Read {
+    let path = Path::new(&p.path);
+    let (start, text, cut, tail) = match transcript::read_window(path, p.offset) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+        Err(e) => return Read::Unreadable(e.kind()),
+        Ok(Window::Nothing { tail }) => return Read::Nothing { tail },
+        Ok(Window::Skip { end, cut }) => return Read::Skip { end, cut },
+        Ok(Window::Lines { start, text, cut, tail, .. }) => (start, text, cut, tail),
+    };
+    let len = std::fs::metadata(path).map_or(0, |m| m.len() as i64);
+    let rebased = start != p.offset;
+    // a failed range bounds the piece only while its fixed sample is not owed
+    let (bound, limit) = match (bounded && !p.fault.sample, p.fault.end) {
+        (true, Some(e)) => (Some(e), p.fault.prefix.map(|x| x.max(1) as usize)),
+        _ => (None, None),
+    };
+    let mut pk = Packer::default();
+    let (mut pos, mut end, mut first, mut stopped, mut full) = (start, Pos::at(start), None, false, false);
+    let mut unknown: Option<(usize, &'static str)> = None;
+    let mut unknown_sha = None;
+    let clean = |x: &str| clean(core, x);
+    'lines: for (i, raw) in text.split_inclusive(|&b| b == b'\n').enumerate() {
+        let (rs, re) = (pos, pos + raw.len() as u64);
+        pos = re;
+        let line = &raw[..raw.len() - 1];
+        if let Some((run, _)) = &mut unknown {
+            // the unknown run goes on while records stay unknown; counted from the same position every time
+            if *run > transcript::UNKNOWN_FORMAT_BYTES || !matches!(transcript::classify(p.host, line, &clean), Class::Unknown(_)) {
+                break;
+            }
+            *run += raw.len();
+            continue;
+        }
+        if bound.is_some_and(|(bo, bi)| (rs as i64, 0) >= (bo, bi)) {
+            (stopped, end) = (true, Pos::at(rs));
+            break;
+        }
+        let sha = scope::sha256_hex(line);
+        let mut from = if i == 0 && !rebased { p.item.max(0) as usize } else { 0 };
+        if from > 0 && p.sha.as_deref() != Some(sha.as_str()) {
+            log(core, p.host.as_str(), "the record at the saved position changed; it restarts from its first item");
+            from = 0;
+        }
+        match transcript::classify(p.host, line, &clean) {
+            Class::Unknown(why) => {
+                (end, unknown, unknown_sha) = (Pos::at(rs), Some((raw.len(), why)), Some(sha));
+            }
+            Class::Left => end = Pos::at(re),
+            Class::Items(v) => {
+                for (idx, it) in v.iter().enumerate().skip(from) {
+                    let at_bound = bound.is_some_and(|b| (rs as i64, idx as i64) >= b);
+                    let at_limit = limit.is_some_and(|l| pk.n >= l);
+                    if at_bound || at_limit || !pk.add(it) {
+                        full = !at_bound && !at_limit;
+                        (stopped, end) = (true, Pos { offset: rs, item: idx as i64, sha: (idx > 0).then_some(sha) });
+                        break 'lines;
+                    }
+                    first.get_or_insert_with(|| (Pos { offset: rs, item: idx as i64, sha: (idx > 0).then(|| sha.clone()) }, sha.clone()));
+                }
+                end = Pos::at(re);
+            }
+        }
+    }
+    Read::Piece(Box::new(Assembly { n: pk.n, part: pk.part, end, more: stopped || cut, full, cut, tail, unknown, unknown_sha, len, rebased, first }))
 }
 
 /// Sanitization (section 8) and redaction with the daemon token (section 12), for every input string.
@@ -1284,18 +1491,35 @@ impl LogRow {
 
 enum Fails {
     Reset,
-    /// `fails` + 1 and `retry_ms`; after the eighth, pending cleared and both reset.
+    /// `fails` + 1 and `retry_ms` (5, 15, 60 minutes, from the eighth failure `summarizer.stuck_retry_minutes`). Pending is
+    /// never cleared for a count.
     Bump,
     Keep,
 }
 
+/// A change of the session's retry, fault or hold state that goes with the outcome (0018 spec 3).
+enum Mark {
+    None,
+    /// An unknown format or a missing source: the position stays, read again at the long delay or on a source or parser change.
+    Block { reason: &'static str, len: i64, sha: Option<String> },
+    /// A confirmed input fault: the failed range's end, the next prefix (0: the smallest piece failed, so a hold follows
+    /// the sample) and whether the fixed sample is still owed.
+    Fault { end: (i64, i64), prefix: i64, backend: String, sample: bool, record_sha: Option<String> },
+    /// The owed sample succeeded.
+    Sampled,
+    /// Hold just this session at its position.
+    Hold { reason: &'static str, record_sha: Option<String>, settings_sha: String, backend: Option<String> },
+}
+
 /// What a run changes, applied in one transaction.
 struct Fin {
-    /// The new `summary_offset` (kept when the hook changed `transcript_path` during the run).
-    offset: Option<u64>,
-    /// Clear pending; `Some(true)` keeps it set: the 8 MB limit cut the content, or an unfinished last line was written
-    /// within `idle_minutes` (0014 spec 5), so the idle rule makes the session due again.
+    /// The new position (kept when the hook changed `transcript_path`, or another run moved it, during the run).
+    pos: Option<Pos>,
+    /// Clear pending; `Some(true)` keeps it set: work remains, the 8 MB limit cut the content, an unknown record waits or an
+    /// unfinished last line was written within `idle_minutes` (0014 spec 5).
     clear: Option<bool>,
+    /// The remaining-work flag to store.
+    more: Option<bool>,
     fails: Fails,
     rows: Vec<LogRow>,
     /// The inherited inputs (the direct sources of a write): each read again in `finish` before the window is consumed,
@@ -1305,7 +1529,7 @@ struct Fin {
     recv: Option<i64>,
     /// A checkpoint to write; the first row becomes `written`, `rejected` or, when a source is gone, `source_gone`.
     write: Option<Write>,
-    /// The run's `metrics` rows (the shadow rule's and the inherited inputs'), written when `offset` moves.
+    /// The run's `metrics` rows (the shadow rule's and the inherited inputs'), written when the position moves.
     metrics: Vec<MetricRow>,
     /// A setup error: the backend stops with this cause.
     stop: Option<&'static str>,
@@ -1313,6 +1537,11 @@ struct Fin {
     limit: Option<Option<i64>>,
     /// The index in `rows` of the final-outcome row (0014 spec 7): every rule that reads the run's outcome reads it.
     fin_row: usize,
+    mark: Mark,
+    /// The position and record digest of the piece's first item: a refused write holds there.
+    first: Option<(Pos, String)>,
+    /// The position restarted at 0 because the file shrank: partial state goes.
+    rebased: bool,
 }
 
 /// A checkpoint to write, its event id and what it supersedes: S and each A, and older own summaries up to S's `seq`.
@@ -1320,6 +1549,8 @@ struct Write {
     answer: Answer,
     loss: Loss,
     event_id: String,
+    /// The event id of the unsplit form of the same input: its tombstone refuses a split piece's write too.
+    old_id: String,
     own: Vec<i64>,
     s_seq: Option<i64>,
     /// Items left out for the language rule: the script named and how many (0014 spec 7).
@@ -1327,16 +1558,35 @@ struct Write {
 }
 
 impl Fin {
-    fn new(offset: Option<u64>, clear: Option<bool>, fails: Fails, rows: Vec<LogRow>) -> Fin {
-        Fin { offset, clear, fails, rows, sources: vec![], recv: None, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0 }
+    fn new(pos: Option<Pos>, clear: Option<bool>, fails: Fails, rows: Vec<LogRow>) -> Fin {
+        Fin {
+            pos,
+            clear,
+            more: None,
+            fails,
+            rows,
+            sources: vec![],
+            recv: None,
+            write: None,
+            metrics: vec![],
+            stop: None,
+            limit: None,
+            fin_row: 0,
+            mark: Mark::None,
+            first: None,
+            rebased: false,
+        }
     }
-    /// Offset, pending and `fails` unchanged; the backend stops.
+    /// Position, pending and `fails` unchanged; the backend stops.
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
         Fin { stop: Some(cause), ..Fin::new(None, None, Fails::Keep, rows) }
     }
-    /// Offset, pending and `fails` unchanged; the backend pauses.
+    /// Position, pending and `fails` unchanged; the backend pauses.
     fn limited(reset: Option<i64>, rows: Vec<LogRow>) -> Fin {
         Fin { limit: Some(reset), ..Fin::new(None, None, Fails::Keep, rows) }
+    }
+    fn marked(self, mark: Mark) -> Fin {
+        Fin { mark, ..self }
     }
 }
 
@@ -1380,45 +1630,189 @@ fn corrective_allowed(core: &Core, s: &SummarizerSettings, b: &str, first_reache
     Ok(available(&conn, b, w)? && s.daily_calls.allows(calls_today(&conn, w)? + i64::from(first_reached)))
 }
 
-/// Minutes until the retry after the `n`th failure: 5, 15, then 60.
-fn retry_after(n: i64) -> i64 {
+/// Delay after the `n`th failure in a row: 5, 15 and 60 minutes, from the eighth `summarizer.stuck_retry_minutes`.
+fn retry_after(n: i64, s: &SummarizerSettings) -> i64 {
     match n {
         1 => 5 * MINUTE,
         2 => 15 * MINUTE,
-        _ => 60 * MINUTE,
+        3..=7 => 60 * MINUTE,
+        _ => i64::from(s.stuck_retry_minutes) * MINUTE,
     }
+}
+
+/// The event id of a piece of split input: the starting byte and item are in the preimage, so identical consecutive pieces
+/// differ. Unsplit input keeps `event_id`.
+pub fn event_id_at(host: Host, session_id: &str, offset: u64, item: i64, input: &str) -> String {
+    format!("sum-{}", &crate::scope::sha256_hex(format!("{}|{session_id}|{offset}:{item}|{input}", host.as_str()).as_bytes())[..24])
+}
+
+/// One call to backend `b` with the daemon's checks around it: the shutdown, and claude's login file before and after.
+/// The last value is the setup cause when a `.credentials.json` could not be deleted after the call.
+fn attempt(core: &Core, s: &SummarizerSettings, b: &str, backend: &dyn Backend, host: &str, input: &str, keys: &backend::Keys) -> (Reply, Option<i64>, Option<&'static str>) {
+    let stopping = || (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None, None);
+    if core.summarizer.stopping() {
+        return stopping();
+    }
+    // claude: no `.credentials.json` in MemBaton's Claude folder before and after each call (U38)
+    if b == "claude"
+        && let Err(c) = clear_claude(core, host)
+    {
+        return (Reply { result: Err(Failure::Setup(c)), reached: false }, None, None);
+    }
+    // read again right before the call: the preparation takes time
+    if core.summarizer.stopping() {
+        return stopping();
+    }
+    let (instructions, schema) = (instructions(&core.language), schema());
+    let req = Request {
+        instructions: &instructions,
+        input,
+        schema: &schema,
+        model: s.model(b),
+        effort: s.effort(b),
+        timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
+        keys,
+    };
+    let t = Instant::now();
+    let r = backend.call(&req);
+    let latency = r.reached.then(|| t.elapsed().as_millis() as i64);
+    let after = if b == "claude" { clear_claude(core, host).err() } else { None };
+    (r, latency, after)
+}
+
+/// A deferred fixed sample (0018 spec 3), sent before the failed input is sent again, also after a restart. True: this run
+/// is over. False: the failing backend is gone, the range was dropped and the run goes on as a fresh one.
+fn sample_phase(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, a: &Assembly, now: &dyn Fn() -> i64) -> rusqlite::Result<bool> {
+    let b = p.fault.backend.clone().unwrap_or_default();
+    let w = now();
+    // a reset only while the session still stands where this run saw it: a hook, a rebase or another run may have moved it
+    let drop_range = || {
+        core.conn().execute(
+            &format!("UPDATE session SET {RESET_FAULT}, hold_record_sha=NULL WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset=?4 AND summary_item=?5 AND fault_phase IS NOT NULL"),
+            params![p.host.as_str(), p.session_id, p.path, p.offset as i64, p.item],
+        )
+    };
+    // consent: a backend that is no longer listed ends the range, judged afresh by the listed ones
+    if !list.contains(&b) {
+        drop_range()?;
+        return Ok(false);
+    }
+    // position and content: the failed piece's first record must still be there, unchanged (a replaced or rewritten source
+    // starts over); a record that cannot be read at all never reaches here, the run ended on the missing or unreadable source
+    if a.n == 0 || a.rebased || a.first.as_ref().map(|f| f.1.as_str()) != p.fault.record_sha.as_deref() {
+        drop_range()?;
+        return Ok(false);
+    }
+    // a backend that is only paused or stopped for now keeps the sample owed: the failed input goes to no other backend
+    if !available(&core.conn(), &b, w)? {
+        return Ok(true);
+    }
+    // the cap, the settings and the shutdown, as before any attempt: a deferred sample stays owed
+    if core.summarizer.stopping() || !corrective_allowed(core, s, &b, false, w)? {
+        return Ok(true);
+    }
+    let Some(backend) = backend_for(core, s, &b) else {
+        drop_range()?;
+        return Ok(false);
+    };
+    let keys = backend::read_env(&core.summarizer.home);
+    let (r, latency, after) = attempt(core, s, &b, &*backend, p.host.as_str(), SAMPLE, &keys);
+    if core.summarizer.stopping() {
+        return Ok(true);
+    }
+    let row = |outcome| vec![LogRow::of(outcome, Some(SAMPLE), &r, latency)];
+    let fin = match judge(&r) {
+        // the smallest piece failed before the sample was deferred: hold it now
+        Ok(_) if p.fault.prefix == Some(0) => Fin { pos: held_pos(a), ..Fin::new(None, Some(true), Fails::Reset, row("sample")) }.marked(held(s, &b, a)),
+        Ok(_) => Fin::new(None, Some(true), Fails::Reset, row("sample")).marked(Mark::Sampled),
+        Err(Failure::InputFault) => Fin::stopped(backend::sample_refused(&b), row("setup_error")),
+        Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, row("setup_error")),
+        Err(Failure::Setup(c)) => Fin::stopped(c, row("setup_error")),
+        Err(Failure::Limit(x)) => Fin::limited(x, row("limited")),
+        Err(Failure::Transient(m)) => {
+            log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
+            Fin::new(None, None, Fails::Bump, row("failed"))
+        }
+    };
+    finish(core, s, &b, p, fin, now())?;
+    if let Some(c) = after {
+        set_stop(core, &core.conn(), p.host.as_str(), &b, c, now())?;
+    }
+    Ok(true)
+}
+
+/// Where a hold of the piece's first item keeps the session: that item's position (records left out before it are passed).
+fn held_pos(a: &Assembly) -> Option<Pos> {
+    a.first.as_ref().map(|f| f.0.clone())
+}
+
+fn held(s: &SummarizerSettings, b: &str, a: &Assembly) -> Mark {
+    Mark::Hold { reason: "input", record_sha: a.first.as_ref().map(|f| f.1.clone()), settings_sha: settings_digest(s, b), backend: Some(b.to_string()) }
 }
 
 fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let w = now();
+    let host = p.host.as_str();
     // the rows of a run that ends before any call name the backend it would call first
     let first = first_available(&core.conn(), list, w)?.unwrap_or(&list[0]).to_string();
-    let path = Path::new(&p.path);
-    let window = transcript::read_window(path, p.offset);
+    // a released hold: the blocked input is considered again from its start, once its source has been read whole
+    let released = p.hold.is_some();
+    let p = &if released { Pending { hold: None, fault: Fault::default(), ..p.clone() } } else { p.clone() };
+    let read = assemble(core, p, true);
     // read after the window: a line written since reads as fresh, never as old; an unreadable time counts as old
-    let fresh = mtime_ms(path).is_some_and(|m| w - m < i64::from(s.idle_minutes) * MINUTE);
-    let (end, text, keep) = match window {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            log(core, p.host.as_str(), "the transcript is missing; pending cleared");
-            return finish(core, s, &first, p, Fin::new(None, Some(false), Fails::Reset, vec![]), w);
+    let fresh = mtime_ms(Path::new(&p.path)).is_some_and(|m| w - m < i64::from(s.idle_minutes) * MINUTE);
+    let a = match read {
+        Read::Missing => {
+            log(core, host, "the transcript is missing; its position and pending input are kept");
+            return finish(core, s, &first, p, Fin::new(None, None, Fails::Keep, vec![]).marked(Mark::Block { reason: "source_missing", len: -1, sha: None }), w);
         }
-        Err(e) => {
-            log(core, p.host.as_str(), &format!("cannot read the transcript ({}); retried later", e.kind()));
+        Read::Unreadable(k) => {
+            log(core, host, &format!("cannot read the transcript ({k}); retried later"));
             let row = LogRow { outcome: "failed", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
             return finish(core, s, &first, p, Fin::new(None, None, Fails::Bump, vec![row]), w);
         }
-        Ok(Window::Nothing { tail }) => return finish(core, s, &first, p, Fin::new(None, Some(tail && fresh), Fails::Reset, vec![]), w),
-        Ok(Window::Skip { end, cut }) => return finish(core, s, &first, p, Fin::new(Some(end), Some(cut), Fails::Reset, vec![]), w),
-        Ok(Window::Lines { end, text, cut, tail, .. }) => (end, String::from_utf8_lossy(&text).into_owned(), cut || (tail && fresh)),
+        Read::Nothing { tail } => return finish(core, s, &first, p, Fin { more: Some(false), ..Fin::new(None, Some(tail && fresh), Fails::Reset, vec![]) }, w),
+        Read::Skip { end, cut } => {
+            log(core, host, "a line over 8 MiB without an end was left out");
+            return finish(core, s, &first, p, Fin { more: Some(cut), ..Fin::new(Some(Pos::at(end)), Some(cut), Fails::Reset, vec![]) }, w);
+        }
+        Read::Piece(a) => *a,
     };
-    let part = transcript::parse(p.host, &text, &|x: &str| clean(core, x));
-    if !part.known && text.len() > transcript::UNKNOWN_FORMAT_BYTES {
-        log(core, p.host.as_str(), "format_unknown: no known record in the new transcript content");
+    if released
+        && core
+            .conn()
+            .execute(
+                &format!("UPDATE session SET {RESET_HOLD}, {RESET_FAULT} WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset=?4 AND summary_item=?5 AND hold_reason IS NOT NULL"),
+                params![host, p.session_id, p.path, p.offset as i64, p.item],
+            )?
+            == 0
+    {
+        return Ok(());
     }
-    let session = transcript::render(&part);
-    if session.is_empty() {
-        return finish(core, s, &first, p, Fin::new(Some(end), Some(keep), Fails::Reset, vec![]), w);
+    if let Some((run, why)) = a.unknown {
+        log(core, host, &format!("unknown transcript record ({why}); stopped before it, the earlier input is processed"));
+        if run > transcript::UNKNOWN_FORMAT_BYTES {
+            log(core, host, "format_unknown: more than 64 KiB of unknown records wait");
+        }
     }
+    if a.rebased {
+        log(core, host, "possible source loss: the transcript is shorter than the saved offset; restarted at 0");
+    }
+    if p.fault.sample && sample_phase(core, s, list, p, &a, now)? {
+        return Ok(());
+    }
+    // a dropped range: the run goes on, with the whole piece (assembled without the bound while the sample was owed)
+    let p = &Pending { fault: if p.fault.sample { Fault::default() } else { p.fault.clone() }, ..p.clone() };
+    let keep = a.more || a.cut || a.unknown.is_some() || (a.tail && fresh);
+    // the outcome that consumes the piece: its position, the work that remains and an unknown record that waits behind it
+    let consumed = |rows: Vec<LogRow>| {
+        let f = Fin { more: Some(a.more || a.cut), rebased: a.rebased, first: a.first.clone(), ..Fin::new(Some(a.end.clone()), Some(keep), Fails::Reset, rows) };
+        if a.unknown.is_some() { f.marked(Mark::Block { reason: "format_unknown", len: a.len, sha: a.unknown_sha.clone() }) } else { f }
+    };
+    if a.n == 0 {
+        return finish(core, s, &first, p, consumed(vec![]), w);
+    }
+    let session = transcript::joined(&a.part);
     let prev = previous(core, p, w)?;
     let t0 = Instant::now();
     let wt = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
@@ -1426,15 +1820,26 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     let facts_text = facts.render();
     // the inherited parts (0012 spec 2): S, R or "(none)", then each A oldest first, then R when added to an own part
     let mut inherited = format!("Previous checkpoint:\n{}", prev.text);
-    for a in &prev.agents {
-        inherited.push_str(&format!("\n\nAgent checkpoint (this session, not yet merged):\n{a}"));
+    for x in &prev.agents {
+        inherited.push_str(&format!("\n\nAgent checkpoint (this session, not yet merged):\n{x}"));
     }
     if let Some(r) = &prev.received {
         inherited.push_str(&format!("\n\nHandoff received from another session:\n{r}"));
     }
     let input = format!("{inherited}\n\nSession transcript since then:\n{session}\n\nGit facts:\n{facts_text}");
+    // split input carries its start in the event id; unsplit input keeps the old form. Both are checked against the forgotten
+    // events before any call, so forgotten input is never sent again (0018 spec 3)
+    let split = p.more || p.item > 0 || a.more;
+    let old_id = event_id(p.host, &p.session_id, &input);
+    let eid = if split { event_id_at(p.host, &p.session_id, p.offset, p.item, &input) } else { old_id.clone() };
+    for e in [&eid, &old_id] {
+        if policy::event_forgotten(&core.conn(), &p.project_id, e, w)? {
+            let mark = Mark::Hold { reason: "policy", record_sha: a.first.as_ref().map(|f| f.1.clone()), settings_sha: e.clone(), backend: None };
+            return finish(core, s, &first, p, Fin { pos: held_pos(&a), ..Fin::new(None, Some(true), Fails::Keep, vec![]) }.marked(mark), w);
+        }
+    }
     // the rule skip's verdict, once per run, before the first call (0009 spec section 4)
-    let failed = rule_failed(core, p, wt.as_deref(), &part, &facts, w)?;
+    let failed = rule_failed(core, p, wt.as_deref(), &a.part, &facts, w)?;
     let metrics: Vec<MetricRow> = if core.settings.metrics_enabled {
         let rule = rule_row(failed, now(), t0);
         let mut v = vec![(prev.point.to_string(), rule.1, rule.2, 0)];
@@ -1451,18 +1856,48 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     };
     if rule_skip(core.summarizer.rule_on(), failed) {
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
-        return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..Fin::new(Some(end), Some(keep), Fails::Reset, vec![row]) }, w);
+        return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..consumed(vec![row]) }, w);
     }
     // a failed git call, or facts not read whole, skips the path check
     let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
         root: PathBuf::from(wt),
         known: facts.known.clone(),
         // `\` reads as `/` here too: host tool lines hold absolute backslash paths, the answer a relative form
-        seen: format!("{}\n{inherited}\n{facts_text}", transcript::joined(&part)).replace('\\', "/"),
+        seen: format!("{}\n{inherited}\n{facts_text}", transcript::joined(&a.part)).replace('\\', "/"),
     });
     let keys = backend::read_env(&core.summarizer.home);
-    let schema = schema();
-    let instructions = instructions(&core.language);
+    // right before every attempt at the input (after its backend's preparation, before a fallback and a correction): the
+    // inherited sources are still eligible and neither event id is forgotten (0018 spec 3). The connection is released here,
+    // never held while a provider is called.
+    let revalidate = || -> rusqlite::Result<Option<Result<(), String>>> {
+        let conn = core.conn();
+        let w = now();
+        for id in &prev.sources {
+            if policy::eligible_source(&conn, &p.project_id, *id)?.is_none() {
+                return Ok(Some(Ok(())));
+            }
+        }
+        for e in [&eid, &old_id] {
+            if policy::event_forgotten(&conn, &p.project_id, e, w)? {
+                return Ok(Some(Err(e.clone())));
+            }
+        }
+        Ok(None)
+    };
+    // the run ends before the call: a gone source is a `source_gone` row without a call (the next run chooses anew), a
+    // forgotten event a policy hold; position and pending stay
+    let halt = |why: Result<(), String>, b: &str| -> rusqlite::Result<()> {
+        match why {
+            Ok(()) => {
+                let row = LogRow { outcome: "source_gone", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
+                finish(core, s, b, p, Fin { sources: prev.sources.clone(), ..consumed(vec![row]) }, now())
+            }
+            Err(e) => {
+                let mark = Mark::Hold { reason: "policy", record_sha: a.first.as_ref().map(|f| f.1.clone()), settings_sha: e, backend: None };
+                finish(core, s, b, p, Fin { pos: held_pos(&a), ..Fin::new(None, Some(true), Fails::Keep, vec![]) }.marked(mark), now())
+            }
+        }
+    };
     let mut called = false;
     // the list in order: a backend this run stopped or paused is no longer available
     for b in list {
@@ -1479,7 +1914,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         if called {
             core.summarizer.reload();
             if core.summarizer.settings() != *s {
-                log(core, p.host.as_str(), "the settings changed during the run; it ends before its next call");
+                log(core, host, "the settings changed during the run; it ends before its next call");
                 core.summarizer.wake();
                 return Ok(());
             }
@@ -1490,38 +1925,15 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         }
         called = true;
         let Some(backend) = backend_for(core, s, b) else { continue };
+        if let Some(why) = revalidate()? {
+            return halt(why, b);
+        }
         // claude: a `.credentials.json` that cannot be deleted after a call stops it once that call's outcome is applied
         let after = std::cell::Cell::new(None);
         let call = |input: &str| {
-            if core.summarizer.stopping() {
-                return (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None);
-            }
-            // claude: no `.credentials.json` in MemBaton's Claude folder before and after each call (U38)
-            if b == "claude"
-                && let Err(c) = clear_claude(core, p.host.as_str())
-            {
-                return (Reply { result: Err(Failure::Setup(c)), reached: false }, None);
-            }
-            // read again right before the call: the preparation above takes time
-            if core.summarizer.stopping() {
-                return (Reply { result: Err(Failure::Transient("the daemon is stopping".into())), reached: false }, None);
-            }
-            let req = Request {
-                instructions: &instructions,
-                input,
-                schema: &schema,
-                model: s.model(b),
-                effort: s.effort(b),
-                timeout: Duration::from_secs(u64::from(s.timeout_seconds)),
-                keys: &keys,
-            };
-            let t = Instant::now();
-            let r = backend.call(&req);
-            let latency = r.reached.then(|| t.elapsed().as_millis() as i64);
-            if b == "claude"
-                && let Err(c) = clear_claude(core, p.host.as_str())
-            {
-                after.set(Some(c));
+            let (r, latency, a) = attempt(core, s, b, &*backend, host, input, &keys);
+            if a.is_some() {
+                after.set(a);
             }
             (r, latency)
         };
@@ -1530,16 +1942,17 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             return Ok(());
         }
         let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency);
-        let failed = |m: &str| log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
+        let failed = |m: &str| log(core, host, &format!("call to {b} failed ({m}); retried later"));
         let mut fin = match judge(&reply) {
-            Ok(a) if a.skip => Fin::new(Some(end), Some(keep), Fails::Reset, vec![row("skip")]),
-            Ok(a) => {
-                let checked = |a: Answer| paths.as_ref().map_or(a.clone(), |c| c.check(a));
+            Ok(x) if x.skip => consumed(vec![row("skip")]),
+            Ok(x) => {
+                let checked = |x: Answer| paths.as_ref().map_or(x.clone(), |c| c.check(x));
                 // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it
                 let (mut rows, mut fin_row, mut stop, mut limit) = (vec![row("written")], 0, None, None);
-                let mut applied = a;
+                let mut applied = x;
                 if let Some(&script) = violating(core, &fit(&checked(applied.clone())).0).first()
                     && corrective_allowed(core, s, b, latency.is_some(), now())?
+                    && revalidate()?.is_none()
                 {
                     let again = format!("{input}\n\n{}", core.language.note(script));
                     let (r2, l2) = call(&again);
@@ -1566,26 +1979,37 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
-                let write = Write { answer, loss, event_id: event_id(p.host, &p.session_id, &input), own: prev.own.clone(), s_seq: prev.s_seq, left_out };
-                Fin { write: Some(write), fin_row, stop, limit, ..Fin::new(Some(end), Some(keep), Fails::Reset, rows) }
+                let write = Write { answer, loss, event_id: eid.clone(), old_id: old_id.clone(), own: prev.own.clone(), s_seq: prev.s_seq, left_out };
+                Fin { write: Some(write), fin_row, stop, limit, ..consumed(rows) }
             }
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
                 if f == Failure::Unusable {
-                    log(core, p.host.as_str(), "the answer cannot be used; the fixed sample decides");
+                    log(core, host, "the answer cannot be used; the fixed sample decides");
                 }
-                // the fixed sample, once, to the same backend, even past the cap: it tells this input's fault from a setup error
-                let (sr, sl) = call(SAMPLE);
-                let rows = |outcome| vec![row(outcome), LogRow::of("sample", Some(SAMPLE), &sr, sl)];
-                match judge(&sr) {
-                    Ok(_) => Fin::new(Some(end), Some(keep), Fails::Reset, rows("rejected")),
-                    Err(Failure::InputFault) => Fin::stopped(backend::sample_refused(b), rows("setup_error")),
-                    Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, rows("setup_error")),
-                    Err(Failure::Setup(c)) => Fin::stopped(c, rows("setup_error")),
-                    Err(Failure::Limit(r)) => Fin::limited(r, rows("limited")),
-                    Err(Failure::Transient(m)) => {
-                        failed(&m);
-                        Fin::new(None, None, Fails::Bump, rows("failed"))
+                // U106: the position stays. The fixed sample, once, to the same backend, tells this input's fault from a setup
+                // error; it respects the cap and the settings like any attempt, and a deferred one stays owed with the range
+                let n = a.n as i64;
+                let end = p.fault.end.unwrap_or((a.end.offset as i64, a.end.item));
+                let fault = |sample: bool| Mark::Fault { end, prefix: n / 2, backend: b.to_string(), sample, record_sha: a.first.as_ref().map(|f| f.1.clone()) };
+                let keepfin = |rows| Fin::new(None, Some(true), Fails::Reset, rows);
+                if !corrective_allowed(core, s, b, latency.is_some(), now())? {
+                    keepfin(vec![row("input_fault")]).marked(fault(true))
+                } else {
+                    let (sr, sl) = call(SAMPLE);
+                    let rows = |outcome| vec![row(outcome), LogRow::of("sample", Some(SAMPLE), &sr, sl)];
+                    match judge(&sr) {
+                        // the smallest piece failed: hold just this session at it
+                        Ok(_) if n <= 1 => Fin { pos: held_pos(&a), ..keepfin(rows("input_fault")) }.marked(held(s, b, &a)),
+                        Ok(_) => keepfin(rows("input_fault")).marked(fault(false)),
+                        Err(Failure::InputFault) => Fin::stopped(backend::sample_refused(b), rows("setup_error")),
+                        Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, rows("setup_error")),
+                        Err(Failure::Setup(c)) => Fin::stopped(c, rows("setup_error")),
+                        Err(Failure::Limit(r)) => Fin::limited(r, rows("limited")).marked(fault(true)),
+                        Err(Failure::Transient(m)) => {
+                            failed(&m);
+                            Fin::new(None, None, Fails::Bump, rows("failed")).marked(fault(true))
+                        }
                     }
                 }
             }
@@ -1602,7 +2026,8 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         fin.recv = prev.recv;
         // a setup error or a usage limit of this backend: the same run calls the next available one, unless an answer
         // stands (a failed corrective call: no fallback in this run)
-        let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none();
+        // (a fixed sample left owed by a limit ends the run: no other backend gets the real input before it is answered)
+        let mut next = (fin.stop.is_some() || fin.limit.is_some()) && fin.write.is_none() && !matches!(fin.mark, Mark::Fault { sample: true, .. });
         // the run's outcome stands, then that backend stops (unless the outcome already stopped it)
         let after = after.get().filter(|_| fin.stop.is_none());
         // a run the daemon's shutdown ended writes no outcome and counts no failure; the next daemon runs its window again
@@ -1614,7 +2039,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             // a call that reached the backend still counts toward the cap and backs off, so a repeating
             // database error cannot resend paid calls
             Err(e) if rows.iter().any(|r| r.latency_ms.is_some()) => {
-                log(core, p.host.as_str(), &format!("cannot store the run's result (database error: {e}); retried later"));
+                log(core, host, &format!("cannot store the run's result (database error: {e}); retried later"));
                 next = false;
                 let rows = rows.into_iter().map(|r| LogRow { outcome: if r.outcome == "sample" { "sample" } else { "failed" }, ..r }).collect();
                 finish(core, s, b, p, Fin::new(None, None, Fails::Bump, rows), now())
@@ -1622,14 +2047,14 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             r => r,
         };
         if let Some(c) = after {
-            set_stop(core, &core.conn(), p.host.as_str(), b, c, now())?;
+            set_stop(core, &core.conn(), host, b, c, now())?;
         }
         if !next {
             return r;
         }
         r?;
     }
-    // no listed backend left available: offset, pending and `fails` unchanged, as after a setup error
+    // no listed backend left available: position, pending and `fails` unchanged, as after a setup error
     Ok(())
 }
 
@@ -1639,20 +2064,32 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let cur: Option<(i64, Option<String>, i64)> = tx
-        .query_row("SELECT stop_seq, transcript_path, fails FROM session WHERE host=?1 AND session_id=?2", params![h, sid], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    type Cur = (i64, Option<String>, i64, Option<i64>, i64);
+    let cur: Option<Cur> = tx
+        .query_row("SELECT stop_seq, transcript_path, fails, summary_offset, summary_item FROM session WHERE host=?1 AND session_id=?2", params![h, sid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
     let mut rows = f.rows;
-    if let Some((seq_now, path_now, fails)) = cur {
+    // guarded by session, normalized path and starting position: a stale result writes nothing and changes nothing of the
+    // session's retry, failures, position, hold, handoff, receipt or pending work; only the call ledger and the backend's own
+    // state (stop, pause) are recorded
+    let cur = cur.filter(|(_, path_now, _, off_now, item_now)| path_now.as_deref() == Some(p.path.as_str()) && *off_now == Some(p.offset as i64) && *item_now == p.item);
+    if cur.is_none() {
+        // not applied: the call still counts (its latency and tokens stay), but no row claims an effect it did not have
+        for r in rows.iter_mut().filter(|r| matches!(r.outcome, "written" | "skip" | "skipped_clean" | "rejected" | "input_fault" | "source_gone" | "cap_invalid")) {
+            r.outcome = "stale";
+        }
+    }
+    if let Some((seq_now, _, fails, _, _)) = cur {
         // each inherited input is read again before the window is consumed (a write, a skip or a rejection): if one is gone
         // or no longer eligible, nothing is written and the run changes nothing about the session but its retry deadline, so
         // a later check runs it again with its inputs chosen anew
         let mut gone = false;
         // an invalid storage limit refused the write (0018 spec 2): like a gone source, nothing moves and the window waits
         let mut held = false;
-        if f.offset.is_some() {
+        let mut refused = false;
+        if f.pos.is_some() {
             for id in &f.sources {
                 if policy::eligible_source(&tx, &p.project_id, *id)?.is_none() {
                     gone = true;
@@ -1671,8 +2108,11 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 params![h, sid],
                 |r| r.get(0),
             )?;
-            tx.execute("UPDATE session SET retry_ms=?3 WHERE host=?1 AND session_id=?2", params![h, sid, w + retry_after(n + 1)])?;
-        } else if let Some(Write { answer: a, loss, event_id: eid, own, s_seq, left_out }) = &f.write {
+            tx.execute(
+                "UPDATE session SET retry_ms=?3, retry_reason='source_gone' WHERE host=?1 AND session_id=?2",
+                params![h, sid, w + retry_after(n + 1, s).min(60 * MINUTE)],
+            )?;
+        } else if let Some(Write { answer: a, loss, event_id: eid, old_id, own, s_seq, left_out }) = &f.write {
             let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
             let o = Origin {
                 project_id: &p.project_id,
@@ -1698,7 +2138,16 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 )?;
                 supersede.extend(st.query_map(params![p.project_id, p.stop_worktree, h, sid, sq], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?);
             }
-            match policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, &supersede)? {
+            // either id forgotten (a live tombstone, a forgotten row) refuses the write, whatever happened since the call began
+            let mut forgotten_id = None;
+            for e in [eid, old_id] {
+                if policy::event_forgotten(&tx, &p.project_id, e, w)? {
+                    forgotten_id = Some(e);
+                    break;
+                }
+            }
+            let outcome = if forgotten_id.is_some() { Outcome::Forgotten } else { policy::write_checkpoint_in(&tx, &o, &c, &core.settings, w, &supersede)? };
+            match outcome {
                 Outcome::Written { replayed, .. } => {
                     if let Some((script, n)) = left_out
                         && !replayed
@@ -1720,33 +2169,61 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 Outcome::LimitInvalid(_) => {
                     held = true;
                     rows[f.fin_row].outcome = "cap_invalid";
-                    tx.execute("UPDATE session SET retry_ms=?3 WHERE host=?1 AND session_id=?2", params![h, sid, w + retry_after(3)])?;
+                    tx.execute("UPDATE session SET retry_ms=?3, retry_reason='cap_invalid' WHERE host=?1 AND session_id=?2", params![h, sid, w + 60 * MINUTE])?;
                 }
-                _ => rows[f.fin_row].outcome = "rejected",
+                // the write path refused it (forgotten, a conflicting event, a rejected input): a durable hold, never consumed
+                // and never sent again until an explicit restoration or a replaced source record (0018 spec 3)
+                _ => {
+                    refused = true;
+                    rows[f.fin_row].outcome = "rejected";
+                    if let Some((at, sha)) = &f.first {
+                        // held at the blocked item: the records left out before it are passed
+                        tx.execute(
+                            "UPDATE session SET summary_offset=?3, summary_item=?4, summary_record_sha=?5, hold_reason='policy', hold_record_sha=?6, hold_settings_sha=?7
+                             WHERE host=?1 AND session_id=?2",
+                            // only a forgotten event has a restoration to wait for; a conflict with an active event (or any other
+                            // refusal) keeps no event id, so only a replaced source record releases it
+                            params![h, sid, at.offset as i64, at.item, at.sha, sha, forgotten_id],
+                        )?;
+                        log(core, h, "hold: the write path refused this input; it is not sent again until the refusal is restored or its source record is replaced");
+                    }
+                }
             }
         }
-        let gone = gone || held;
-        let (mut clear, fails_mode, offset, metrics) = if gone { (None, Fails::Keep, None, vec![]) } else { (f.clear, f.fails, f.offset, f.metrics) };
+        let gone = gone || held || refused;
+        let (clear, fails_mode, pos, metrics) = if gone { (if refused { Some(true) } else { None }, Fails::Keep, None, vec![]) } else { (f.clear, f.fails, f.pos.clone(), f.metrics) };
         match fails_mode {
             Fails::Reset => {
-                tx.execute("UPDATE session SET fails=0, retry_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
-            }
-            Fails::Bump if fails + 1 >= MAX_FAILS => {
-                clear = Some(false);
-                tx.execute("UPDATE session SET fails=0, retry_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
+                tx.execute(
+                    "UPDATE session SET fails=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL WHERE host=?1 AND session_id=?2",
+                    params![h, sid],
+                )?;
             }
             Fails::Bump => {
+                // pending stays however many times it fails; from the eighth failure the delay is `stuck_retry_minutes`
                 tx.execute(
-                    "UPDATE session SET fails=fails+1, retry_ms=?3 WHERE host=?1 AND session_id=?2",
-                    params![h, sid, w + retry_after(fails + 1)],
+                    "UPDATE session SET fails=fails+1, retry_ms=?3, retry_reason='transient' WHERE host=?1 AND session_id=?2",
+                    params![h, sid, w + retry_after(fails + 1, s)],
                 )?;
             }
             Fails::Keep => {}
         }
-        if let Some(o) = offset
-            && path_now.as_deref() == Some(p.path.as_str())
-        {
-            tx.execute("UPDATE session SET summary_offset=?3 WHERE host=?1 AND session_id=?2", params![h, sid, o as i64])?;
+        if let Some(o) = &pos {
+            tx.execute(
+                "UPDATE session SET summary_offset=?3, summary_item=?4, summary_record_sha=?5 WHERE host=?1 AND session_id=?2",
+                params![h, sid, o.offset as i64, o.item, o.sha],
+            )?;
+            if f.rebased {
+                tx.execute(&format!("UPDATE session SET {RESET_FAULT}, {RESET_HOLD} WHERE host=?1 AND session_id=?2"), params![h, sid])?;
+            }
+            // a failed range is consumed when the position reaches its end; short of it the rest is tried whole, never past it
+            if let Some((fo, fi)) = p.fault.end {
+                if (o.offset as i64, o.item) >= (fo, fi) {
+                    tx.execute(&format!("UPDATE session SET {RESET_FAULT}, hold_record_sha=NULL WHERE host=?1 AND session_id=?2"), params![h, sid])?;
+                } else {
+                    tx.execute("UPDATE session SET fault_prefix=NULL, fault_phase=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
+                }
+            }
             for (point, at, latency, items) in &metrics {
                 tx.execute(
                     "INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
@@ -1754,12 +2231,45 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 )?;
             }
         }
-        // pending stays when a Stop arrived during the run, the 8 MB limit cut the content or a fresh line is unfinished
+        if let Some(more) = f.more
+            && !gone
+        {
+            tx.execute("UPDATE session SET summary_more=?3 WHERE host=?1 AND session_id=?2", params![h, sid, more])?;
+        }
+        if !gone {
+            match &f.mark {
+                Mark::None => {}
+                Mark::Block { reason, len, sha } => {
+                    tx.execute(
+                        "UPDATE session SET retry_ms=?3, retry_reason=?4, block_len=?5, block_parser=?6, hold_record_sha=?7 WHERE host=?1 AND session_id=?2",
+                        params![h, sid, w + i64::from(s.stuck_retry_minutes) * MINUTE, reason, len, transcript::PARSER, sha],
+                    )?;
+                }
+                Mark::Fault { end, prefix, backend, sample, record_sha } => {
+                    tx.execute(
+                        "UPDATE session SET fault_end_offset=?3, fault_end_item=?4, fault_prefix=?5, fault_backend=?6, fault_phase=?7, hold_record_sha=?8
+                         WHERE host=?1 AND session_id=?2",
+                        params![h, sid, end.0, end.1, prefix, backend, sample.then_some("sample"), record_sha],
+                    )?;
+                }
+                Mark::Sampled => {
+                    tx.execute("UPDATE session SET fault_phase=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
+                }
+                Mark::Hold { reason, record_sha, settings_sha, backend } => {
+                    tx.execute(
+                        &format!("UPDATE session SET {RESET_FAULT}, hold_reason=?3, hold_record_sha=?4, hold_settings_sha=?5, fault_backend=?6 WHERE host=?1 AND session_id=?2"),
+                        params![h, sid, reason, record_sha, settings_sha, backend],
+                    )?;
+                    log(core, h, &format!("hold ({reason}): this session waits at its blocked input; other sessions go on"));
+                }
+            }
+        }
+        // pending stays when a Stop arrived during the run, work remains, the 8 MB limit cut the content or a fresh line is unfinished
         if clear == Some(false) && seq_now == p.stop_seq {
             tx.execute("UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
         }
         // a run whose answer stands clears it, even when a failed corrective call stops the backend
-        if (f.stop.is_none() || f.offset.is_some()) && !gone {
+        if (f.stop.is_none() || f.pos.is_some()) && !gone {
             tx.execute("UPDATE session SET handoff=0 WHERE host=?1 AND session_id=?2", params![h, sid])?;
         }
         // the receipt watermark (0012 spec 2): only a `written` or `skip` outcome acknowledges R
