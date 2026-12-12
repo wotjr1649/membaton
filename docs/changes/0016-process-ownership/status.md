@@ -12,4 +12,5 @@
 - Claude c8 (herdr pane, 2026-12-12): write, read and proxy runs exit 0; read and proxy quote the codeword; no extra hooks started.
 - Released as 0.10.0 (2026-12-12): built from 4f47f93 after a test-only fix for wall-clock UTC day boundaries (the first build failed at 23:59 UTC); tag v0.10.0 on 307a1c1; both catalogs at v0.10.0.
 - Update and doctor read at 0.10.0 (2026-12-12): every row ok; the old exe is listed as in use by the running sessions' relays, removed after they end.
-- Next action: P9.
+- P9: contracts moved into docs/specs (spec 13), Codex review ACCEPT after one round. Carried measurement 3 read on 2026-12-12: pass.
+- Next action: carried measurements 1 (audit.yml, 2026-12-14), 2 (on or after 2026-12-17) and 4 (0012 P10, 20 summarizer checkpoints or 2026-12-24); then State closed with U93 updated and the next action.
