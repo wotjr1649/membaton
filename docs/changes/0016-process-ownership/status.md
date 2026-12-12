@@ -10,4 +10,5 @@
 - Built P7 (rows 7, 9, 10): to ACCEPT after CHANGES; tests 790, clippy, load tests, breakaway 39 of 39 and Codex c8 pass. L7b now proves a hook overlaps the tick by a barrier.
 - P8 whole-change review: CHANGES, then three re-reviews to ACCEPT. Fixed: handles kept to the end check in handoff and rollback; every test cleanup ends only a pinned pid and creation time; sleeps and retries capped by their deadlines; a failed download is removed; no git while the database connection is held; relay D1 (a request answered with nothing for its id gets -32005) and D2 (HTTP writes share the exchange deadline); load-sensitive tests ordered by barriers (Codex root-cause analyses in private artifacts). Tests 801 pass, clippy clean, load tests 10, breakaway 39 of 39, Codex c8 pass.
 - Claude c8 (herdr pane, 2026-12-12): write, read and proxy runs exit 0; read and proxy quote the codeword; no extra hooks started.
-- Next action: the release only on the user's word; then the user's `membaton update` and doctor read, then P9.
+- Released as 0.10.0 (2026-12-12): built from 4f47f93 after a test-only fix for wall-clock UTC day boundaries (the first build failed at 23:59 UTC); tag v0.10.0 on 307a1c1; both catalogs at v0.10.0.
+- Next action: the user's `membaton update` and doctor read, then P9.
