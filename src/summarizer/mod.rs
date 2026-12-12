@@ -23,7 +23,7 @@ use backend::{Backend, Failure, Reply, Request};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -32,9 +32,24 @@ use transcript::{Class, Packer, Part, Window};
 /// The scheduler checks this often, and after every hook.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
 const MINUTE: i64 = 60_000;
-/// Runs per check at most; the next check continues.
+/// Runs per check at most; the next check continues the round (0018 spec 4).
 // shortcut: a bound against a run that never clears its session; raise if a backlog ever needs more.
 const RUNS_PER_CHECK: usize = 100;
+
+/// A session as the scheduler names it: host and session id.
+type Key = (&'static str, String);
+
+/// The test hook called at named points of a check (debug builds only).
+#[cfg(debug_assertions)]
+type Probe = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What a size measurement was taken of: the transcript path, the position it started at, its length and the threshold it was
+/// judged against. A change of any of them measures again.
+type Measured = (String, u64, i64, u64, usize);
+
+/// Candidates of a round looked at per check at most; the rest of the round continues at the next check.
+// shortcut: a count, not a time; each look can read up to 8 MiB, so lower it if a check ever runs long.
+const EXAMINE_PER_CHECK: usize = 300;
 
 /// The rule skip's switch (0009 spec section 4): off in the first release, so the rule only measures. The functions that
 /// read it take it as a parameter; debug builds can change it per daemon (`State::set_rule_on`).
@@ -266,7 +281,18 @@ pub struct State {
     /// One check, and so one run, at a time.
     pass: Mutex<()>,
     /// Size trigger: the transcript length at the last measurement, per session.
-    measured: Mutex<HashMap<(&'static str, String), u64>>,
+    measured: Mutex<HashMap<(&'static str, String), Measured>>,
+    /// The round in progress (0018 spec 4): the sessions that have not had their turn, in order. A round ends the check that
+    /// empties it; later arrivals wait for the next one, and a round the run bound cut off continues at the next check.
+    round: Mutex<VecDeque<Key>>,
+    /// Sessions with a run in progress: no prune takes their rows.
+    running: Mutex<Vec<Key>>,
+    #[cfg(debug_assertions)]
+    pass_limit: std::sync::atomic::AtomicUsize,
+    #[cfg(debug_assertions)]
+    examine_limit: std::sync::atomic::AtomicUsize,
+    #[cfg(debug_assertions)]
+    test_probe: Mutex<Option<Probe>>,
     #[cfg(debug_assertions)]
     test_backends: Mutex<HashMap<String, Arc<dyn Backend>>>,
     #[cfg(debug_assertions)]
@@ -285,6 +311,14 @@ impl State {
             tests: std::sync::atomic::AtomicUsize::new(0),
             pass: Mutex::new(()),
             measured: Mutex::default(),
+            round: Mutex::default(),
+            running: Mutex::default(),
+            #[cfg(debug_assertions)]
+            pass_limit: std::sync::atomic::AtomicUsize::new(RUNS_PER_CHECK),
+            #[cfg(debug_assertions)]
+            examine_limit: std::sync::atomic::AtomicUsize::new(EXAMINE_PER_CHECK),
+            #[cfg(debug_assertions)]
+            test_probe: Mutex::default(),
             #[cfg(debug_assertions)]
             test_backends: Mutex::default(),
             #[cfg(debug_assertions)]
@@ -305,6 +339,48 @@ impl State {
         let mut v: Vec<String> = self.measured.lock().unwrap_or_else(|e| e.into_inner()).keys().map(|k| k.1.clone()).collect();
         v.sort();
         v
+    }
+
+    /// Runs per check: `RUNS_PER_CHECK` (debug builds: unless a test lowered it).
+    fn pass_limit(&self) -> usize {
+        #[cfg(debug_assertions)]
+        return self.pass_limit.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        RUNS_PER_CHECK
+    }
+
+    /// Debug builds only: runs per check for this daemon.
+    #[cfg(debug_assertions)]
+    pub fn set_pass_limit(&self, n: usize) {
+        self.pass_limit.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Candidates looked at per check: `EXAMINE_PER_CHECK` (debug builds: unless a test lowered it).
+    fn examine_limit(&self) -> usize {
+        #[cfg(debug_assertions)]
+        return self.examine_limit.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        EXAMINE_PER_CHECK
+    }
+
+    /// Debug builds only: candidates looked at per check for this daemon.
+    #[cfg(debug_assertions)]
+    pub fn set_examine_limit(&self, n: usize) {
+        self.examine_limit.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Debug builds only: `f(what)` runs at `"examine"` (before each candidate of a round is judged) and `"bind"` (between the
+    /// Git read and the generation check of an open turn).
+    #[cfg(debug_assertions)]
+    pub fn set_test_probe(&self, f: Probe) {
+        *self.test_probe.lock().unwrap() = Some(f);
+    }
+
+    fn probe(&self, _what: &str) {
+        #[cfg(debug_assertions)]
+        if let Some(f) = self.test_probe.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            f(_what);
+        }
     }
 
     /// The rule skip's switch: `SKIP_RULE_ON` (debug builds: unless a test set it).
@@ -471,6 +547,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     // a rebase: the position inside the old file and every retry, fault and hold of it go; unsent input is lost, said so
     if changed {
         tx.execute(&format!("UPDATE session SET {RESET} WHERE host=?1 AND session_id=?2"), key)?;
+        tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
         if unsent {
             log(core, ses.host.as_str(), "possible source loss: the transcript path changed while input was waiting");
         }
@@ -508,6 +585,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
             )?;
             if none {
                 tx.execute(&format!("UPDATE session SET summary_offset=coalesce(?3, summary_offset), {RESET} WHERE host=?1 AND session_id=?2"), params![key.0, key.1, end])?;
+                tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
             } else {
                 // a session without a transcript (Codex --ephemeral) is never pending
                 tx.execute(
@@ -551,10 +629,18 @@ pub fn stop_read(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<
         )
         .optional()?;
     let Some((seq, worktree)) = row else { return Ok(()) };
-    let g = core.worktree_git(&worktree)?;
+    // an open input that began under a worktree and is not consumed stays with it, whatever worktree the Stop came from
+    let kept = open_attribution(core, host.as_str(), session_id)?;
+    let (worktree, branch, head) = match kept {
+        Some([w, b, h]) => (w, b, Some(h).filter(|h| !h.is_empty())),
+        None => {
+            let g = core.worktree_git(&worktree)?;
+            (worktree, g.branch, g.head_sha)
+        }
+    };
     let n = core.conn().execute(
         "UPDATE session SET stop_worktree=?3, stop_branch=?4, stop_head=?5 WHERE host=?1 AND session_id=?2 AND stop_seq=?6",
-        params![host.as_str(), session_id, worktree, g.branch, g.head_sha, seq],
+        params![host.as_str(), session_id, worktree, branch, head, seq],
     )?;
     if n > 0 {
         core.summarizer.wake();
@@ -742,18 +828,30 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
         // the list error stops all runs; Stop still sets pending
         Err(_) => return Ok(()),
     };
+    // a round ends the check that empties it; a round the run bound cut off continues at the next check (0018 spec 4)
+    let mut round = std::mem::take(&mut *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()));
+    let r = serve(core, &s, list, now, &mut round);
+    *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
+    r
+}
+
+/// The runs of one check, one piece per session: handoffs first, then by `stop_seq`, then the open turns without a Stop. A new
+/// round takes its sessions when none is left over, so later arrivals never preempt the rest of a round.
+fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() -> i64, round: &mut VecDeque<Key>) -> rusqlite::Result<()> {
     // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
     let mut delivered = now();
-    // at most one piece per session per pass (0018 spec 4: the rest of the scheduler's fairness is P4)
-    let mut done: Vec<(&'static str, String)> = Vec::new();
-    for _ in 0..RUNS_PER_CHECK {
+    if round.is_empty() {
+        *round = snapshot(core)?;
+    }
+    let mut looks = core.summarizer.examine_limit();
+    for _ in 0..core.summarizer.pass_limit() {
         // before each run: the daemon's shutdown or a waiting `summarizer test` ends this check (the test wakes the next one)
         if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return Ok(());
         }
         // a settings change ends this check, and the next one uses the new settings
         core.summarizer.reload();
-        if core.summarizer.settings() != s {
+        if core.summarizer.settings() != *s {
             core.summarizer.wake();
             return Ok(());
         }
@@ -764,13 +862,16 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
         }
         {
             let conn = core.conn();
-            if first_available(&conn, list, w)?.is_none() || cap_reached(&conn, &s, w)? {
+            if first_available(&conn, list, w)?.is_none() || cap_reached(&conn, s, w)? {
                 return Ok(());
             }
         }
-        let Some(p) = next_due(core, &s, w, &done)? else { return Ok(()) };
-        done.push((p.host.as_str(), p.session_id.clone()));
-        run(core, &s, list, &p, now)?;
+        let Some(p) = next_due(core, s, w, round, &mut looks)? else { return Ok(()) };
+        let key: Key = (p.host.as_str(), p.session_id.clone());
+        core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).push(key.clone());
+        let r = run(core, s, list, &p, now);
+        core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != key);
+        r?;
     }
     Ok(())
 }
@@ -800,11 +901,57 @@ pub(crate) fn live_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<(String
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
     };
     let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
-    let live = |(last_seen, path, pid, ctime): (i64, Option<String>, Option<i64>, Option<i64>)| match pid.zip(ctime) {
+    Ok(rows.into_iter().filter_map(|(h, s, wt, seen, path, pid, ct)| is_live(quiet, w, seen, path, pid, ct).then_some((h, s, wt))).collect())
+}
+
+/// A recorded host process that has not ended (one that cannot be opened counts as live); without one, a hook or transcript growth
+/// within `quiet`.
+fn is_live(quiet: i64, w: i64, last_seen: i64, path: Option<String>, pid: Option<i64>, ctime: Option<i64>) -> bool {
+    match pid.zip(ctime) {
         Some((pid, ct)) => !proc::has_ended(pid, ct),
         None => w - last_seen.max(path.and_then(|p| mtime_ms(Path::new(&p))).unwrap_or(0)) < quiet,
-    };
-    Ok(rows.into_iter().filter_map(|(h, s, wt, seen, path, pid, ct)| live((seen, path, pid, ct)).then_some((h, s, wt))).collect())
+    }
+}
+
+/// last_seen_ms, transcript path, host pid, host creation time and whether a turn is open.
+type IdleRow = (i64, Option<String>, Option<i64>, Option<i64>, bool);
+
+/// The session rows a prune at `w` may delete (0018 spec 4): old, nothing unsent or retrying, no input left past the position, no
+/// run in progress and not live; an open turn only when its host process is known to have ended. Anything the file system or the host process cannot answer clearly keeps the row. Process and file
+/// state are read here, without the write lock; the prune rechecks each row's identity, hook generation and position.
+pub fn idle_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<policy::Idle>> {
+    let stale = policy::stale_sessions(&core.conn(), w)?;
+    let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
+    let mut out = Vec::new();
+    for (h, s, seq, offset) in stale {
+        let row: Option<IdleRow> = core
+            .conn()
+            .query_row("SELECT last_seen_ms, transcript_path, host_pid, host_ctime, turn_open FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?3", params![h, s, seq], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let running = core.summarizer.running.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| k.0 == h && k.1 == s);
+        let Some((seen, path, pid, ct, open)) = row else { continue };
+        // an open turn can take input at any moment without a hook, and no read of the file can fence that; only a host process
+        // known to have ended proves nothing more will come
+        if open && pid.zip(ct).is_none() {
+            continue;
+        }
+        // bytes past the position are input no summary has taken yet (a first Stop may not have come); a file that cannot be
+        // measured, other than one that is gone, is uncertain
+        let waiting = match (&path, offset) {
+            (Some(p), Some(o)) => match std::fs::metadata(p) {
+                // a file whose time or content cannot be read (a share or access error) is uncertain too
+                Ok(m) => m.len() as i64 > o || m.modified().is_err() || std::fs::File::open(p).is_err(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            },
+            _ => false,
+        };
+        if !running && !waiting && !is_live(quiet, w, seen, path, pid, ct) {
+            out.push((h, s, seq, offset));
+        }
+    }
+    Ok(out)
 }
 
 /// An open turn with content past the offset, no hook and no transcript growth for the idle time, whose
@@ -866,7 +1013,11 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
 fn clear_for_none(core: &Core) -> rusqlite::Result<()> {
     let rows: Vec<(String, String, Option<String>)> = {
         let conn = core.conn();
-        let mut st = conn.prepare("SELECT host, session_id, transcript_path FROM session WHERE pending_ms IS NOT NULL")?;
+        // every session with summary state of the opt-out's kind, pending or not: partial, retry, fault, hold and block
+        let mut st = conn.prepare(
+            "SELECT host, session_id, transcript_path FROM session WHERE pending_ms IS NOT NULL OR summary_more=1 OR retry_ms IS NOT NULL
+               OR fault_end_offset IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL",
+        )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
     };
     for (h, sid, path) in rows {
@@ -876,6 +1027,8 @@ fn clear_for_none(core: &Core) -> rusqlite::Result<()> {
             params![h, sid, end],
         )?;
     }
+    // no backend, no open input: the attribution records go with the rest
+    core.conn().execute("DELETE FROM meta WHERE k LIKE 'summary_open_%'", [])?;
     Ok(())
 }
 
@@ -939,52 +1092,191 @@ struct Pending {
     turn_open: bool,
     last_seen_ms: i64,
     started_ms: i64,
+    /// The worktree the session is bound to now.
+    worktree: String,
+    /// No Stop set pending: an open turn the size trigger runs (0018 spec 4). Its worktree, branch and HEAD are read when it is chosen.
+    speculative: bool,
+    /// The run is an open-turn call: it respects the interval and the share of the daily cap, and its time is kept.
+    open: bool,
+    open_call_ms: Option<i64>,
+    /// The session's hook generation when it was read.
+    hook_seq: i64,
 }
 
-type Done = [(&'static str, String)];
+const PENDING_COLUMNS: &str = "host, session_id, project_id, transcript_path, summary_offset, stop_seq, stop_worktree, stop_branch,
+    stop_head, handoff, turn_open, last_seen_ms, started_ms, summary_item, summary_record_sha, summary_more, retry_ms,
+    block_len, block_parser, fault_end_offset, fault_end_item, fault_prefix, fault_backend, fault_phase,
+    hold_reason, hold_record_sha, hold_settings_sha, worktree_id, pending_ms IS NULL, open_call_ms, hook_seq";
 
-/// The first due session: a deferred fixed sample first, then handoff, then by `stop_seq`; none that already ran in this
-/// pass. Not due: no branch read stored yet, a hold, or a `retry_ms` in the future.
-fn next_due(core: &Core, s: &SummarizerSettings, w: i64, done: &Done) -> rusqlite::Result<Option<Pending>> {
-    let rows: Vec<Pending> = {
-        let conn = core.conn();
-        let mut st = conn.prepare(
-            "SELECT host, session_id, project_id, transcript_path, summary_offset, stop_seq, stop_worktree, stop_branch,
-               stop_head, handoff, turn_open, last_seen_ms, started_ms, summary_item, summary_record_sha, summary_more, retry_ms,
-               block_len, block_parser, fault_end_offset, fault_end_item, fault_prefix, fault_backend, fault_phase,
-               hold_reason, hold_record_sha, hold_settings_sha FROM session
-             WHERE pending_ms IS NOT NULL AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL
-               AND stop_worktree IS NOT NULL
-             ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, stop_seq",
-        )?;
-        st.query_map([], |r| {
-            let fault_end: Option<i64> = r.get(19)?;
-            Ok(Pending {
-                host: Host::parse(&r.get::<_, String>(0)?).unwrap_or(Host::Claude),
-                session_id: r.get(1)?,
-                project_id: r.get(2)?,
-                path: r.get(3)?,
-                offset: r.get::<_, i64>(4)?.max(0) as u64,
-                stop_seq: r.get(5)?,
-                stop_worktree: r.get(6)?,
-                stop_branch: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()),
-                stop_head: r.get(8)?,
-                handoff: r.get::<_, i64>(9)? != 0,
-                turn_open: r.get::<_, i64>(10)? != 0,
-                last_seen_ms: r.get(11)?,
-                started_ms: r.get(12)?,
-                item: r.get(13)?,
-                sha: r.get(14)?,
-                more: r.get::<_, i64>(15)? != 0,
-                retry: r.get(16)?,
-                block: r.get::<_, Option<i64>>(17)?.zip(r.get::<_, Option<i64>>(18)?),
-                fault: Fault { end: fault_end.zip(r.get::<_, Option<i64>>(20)?), prefix: r.get(21)?, backend: r.get(22)?, sample: r.get::<_, Option<String>>(23)?.is_some(), record_sha: r.get(25)? },
-                hold: r.get::<_, Option<String>>(24)?.map(|reason| Hold { reason, record_sha: r.get(25).unwrap_or(None), settings_sha: r.get(26).unwrap_or(None) }),
-            })
-        })?
-        .collect::<Result<_, _>>()?
+fn pending_of(r: &rusqlite::Row) -> rusqlite::Result<Pending> {
+    let fault_end: Option<i64> = r.get(19)?;
+    Ok(Pending {
+        host: Host::parse(&r.get::<_, String>(0)?).unwrap_or(Host::Claude),
+        session_id: r.get(1)?,
+        project_id: r.get(2)?,
+        path: r.get(3)?,
+        offset: r.get::<_, i64>(4)?.max(0) as u64,
+        stop_seq: r.get(5)?,
+        stop_worktree: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+        stop_branch: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()),
+        stop_head: r.get(8)?,
+        handoff: r.get::<_, i64>(9)? != 0,
+        turn_open: r.get::<_, i64>(10)? != 0,
+        last_seen_ms: r.get(11)?,
+        started_ms: r.get(12)?,
+        item: r.get(13)?,
+        sha: r.get(14)?,
+        more: r.get::<_, i64>(15)? != 0,
+        retry: r.get(16)?,
+        block: r.get::<_, Option<i64>>(17)?.zip(r.get::<_, Option<i64>>(18)?),
+        fault: Fault { end: fault_end.zip(r.get::<_, Option<i64>>(20)?), prefix: r.get(21)?, backend: r.get(22)?, sample: r.get::<_, Option<String>>(23)?.is_some(), record_sha: r.get(25)? },
+        hold: r.get::<_, Option<String>>(24)?.map(|reason| Hold { reason, record_sha: r.get(25).unwrap_or(None), settings_sha: r.get(26).unwrap_or(None) }),
+        worktree: r.get(27)?,
+        speculative: r.get::<_, i64>(28)? != 0,
+        open: false,
+        open_call_ms: r.get(29)?,
+        hook_seq: r.get(30)?,
+    })
+}
+
+/// The sessions of a new round, in order: a deferred fixed sample first, then handoffs, then by `stop_seq`; then the open turns
+/// no Stop has reached, the one that called longest ago first. Only the names are taken; each is judged at its turn.
+fn snapshot(core: &Core) -> rusqlite::Result<VecDeque<Key>> {
+    let conn = core.conn();
+    let mut out = VecDeque::new();
+    for q in [
+        "SELECT host, session_id FROM session
+         WHERE pending_ms IS NOT NULL AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL AND stop_worktree IS NOT NULL
+         ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, stop_seq",
+        "SELECT host, session_id FROM session
+         WHERE pending_ms IS NULL AND turn_open=1 AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL
+         ORDER BY fault_phase IS NOT NULL DESC, coalesce(open_call_ms, 0), hook_seq",
+    ] {
+        let mut st = conn.prepare(q)?;
+        for k in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (h, sid) = k?;
+            out.push_back((Host::parse(&h).unwrap_or(Host::Claude).as_str(), sid));
+        }
+    }
+    Ok(out)
+}
+
+/// The next session of the round that is due, with its turn taken: each one looked at leaves the round, due or not. The check
+/// looks at `looks` candidates in all; it ends, the rest of the round kept, when they are used up, when the daemon stops or when a
+/// `summarizer test` waits, which is read between candidates.
+fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut VecDeque<Key>, looks: &mut usize) -> rusqlite::Result<Option<Pending>> {
+    while *looks > 0 && !round.is_empty() {
+        if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        let Some((host, sid)) = round.pop_front() else { break };
+        *looks -= 1;
+        core.summarizer.probe("examine");
+        let row = core
+            .conn()
+            .query_row(&format!("SELECT {PENDING_COLUMNS} FROM session WHERE host=?1 AND session_id=?2 AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL"), params![host, sid], pending_of)
+            .optional()?;
+        let Some(mut p) = row else { continue };
+        if p.speculative && !p.turn_open || !p.speculative && p.stop_worktree.is_empty() || !ready(core, s, &p, w) {
+            continue;
+        }
+        match due(core, s, &p, w) {
+            Due::No => continue,
+            Due::Yes => {}
+            // the input waiting under a Stop of another worktree stays with that Stop; the open turn is not attributed to it
+            Due::Open if !p.speculative && p.stop_worktree != p.worktree => continue,
+            Due::Open => p.open = true,
+        }
+        if p.speculative && !bind(core, &mut p)? {
+            continue;
+        }
+        return Ok(Some(p));
+    }
+    Ok(None)
+}
+
+/// The meta key holding what an open input that no Stop has reached was first read under.
+fn open_key(host: &str, sid: &str) -> String {
+    format!("summary_open_{host}_{sid}")
+}
+
+fn open_fields(v: &Value) -> Option<[String; 3]> {
+    Some([v["worktree"].as_str()?.to_string(), v["branch"].as_str()?.to_string(), v["head"].as_str().unwrap_or("").to_string()])
+}
+
+/// The worktree, branch and HEAD (empty: none) an open input began under, while input of it is unconsumed: its position has not
+/// moved since (a first run may still be waiting for its answer), or work remains, a retry waits, a failed range is open or a hold
+/// stands. A record of an input that is consumed, or of another transcript, is dropped. SQL only: no file or Git read under the lock.
+fn open_attribution(core: &Core, host: &str, sid: &str) -> rusqlite::Result<Option<[String; 3]>> {
+    let conn = core.conn();
+    let key = open_key(host, sid);
+    let Some(text) = db::meta_get(&conn, &key)? else { return Ok(None) };
+    let row: Option<(Option<String>, Option<i64>, i64, bool)> = conn
+        .query_row(
+            "SELECT transcript_path, summary_offset, summary_item,
+                    summary_more=1 OR retry_ms IS NOT NULL OR fault_end_offset IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL
+             FROM session WHERE host=?1 AND session_id=?2",
+            params![host, sid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let v: Option<Value> = serde_json::from_str(&text).ok();
+    let found = match (row, v) {
+        (Some((Some(path), offset, item, partial)), Some(v)) if v["path"] == path.as_str() && (partial || (v["offset"].as_i64(), v["item"].as_i64()) == (offset, Some(item))) => open_fields(&v),
+        _ => None,
     };
-    Ok(rows.into_iter().find(|p| !done.contains(&(p.host.as_str(), p.session_id.clone())) && ready(core, s, p, w) && due(core, s, p, w)))
+    if found.is_none() {
+        conn.execute("DELETE FROM meta WHERE k=?1", [key])?;
+    }
+    Ok(found)
+}
+
+/// The worktree, branch and HEAD an open turn without a Stop is summarized under. The first piece takes the session's current ones
+/// (Git read without the connection) and keeps them in `meta` until the input is consumed or a Stop takes over, so a split, a
+/// retry or a restart stays with the worktree the input began in, whatever the session does meanwhile. False when the session
+/// moved on while Git was read (any hook, a Stop, another path or position): the next check decides.
+fn bind(core: &Core, p: &mut Pending) -> rusqlite::Result<bool> {
+    let key = open_key(p.host.as_str(), &p.session_id);
+    let kept = open_attribution(core, p.host.as_str(), &p.session_id)?;
+    let fresh = match kept {
+        Some(_) => None,
+        None => Some(core.worktree_git(&p.worktree)?),
+    };
+    core.summarizer.probe("bind");
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let same: bool = tx
+        .query_row(
+            "SELECT worktree_id=?3 AND stop_seq=?4 AND turn_open=1 AND pending_ms IS NULL AND transcript_path=?5 AND summary_offset=?6 AND summary_item=?7 AND hook_seq=?8
+             FROM session WHERE host=?1 AND session_id=?2",
+            params![p.host.as_str(), p.session_id, p.worktree, p.stop_seq, p.path, p.offset as i64, p.item, p.hook_seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !same {
+        return Ok(false);
+    }
+    let [wt, branch, head] = match (kept, fresh) {
+        (Some(k), _) => k,
+        (None, Some(g)) => {
+            let v = json!({"path": p.path, "offset": p.offset, "item": p.item, "worktree": p.worktree, "branch": g.branch, "head": g.head_sha.clone().unwrap_or_default()});
+            meta_put(&tx, &key, &v.to_string())?;
+            [p.worktree.clone(), g.branch, g.head_sha.unwrap_or_default()]
+        }
+        (None, None) => return Ok(false),
+    };
+    tx.commit()?;
+    (p.stop_worktree, p.stop_branch, p.stop_head) = (wt, branch, Some(head).filter(|h| !h.is_empty()));
+    Ok(true)
+}
+
+/// Why a session is due: `Open` when its open turn's size trigger fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    No,
+    Yes,
+    Open,
 }
 
 /// A hold has been released, or the retry time has come. A blocked unknown format or missing source is read again on a
@@ -1020,26 +1312,67 @@ fn settings_digest(s: &SummarizerSettings, b: &str) -> String {
     scope::sha256_hex(format!("{b}|{}|{}", s.model(b), s.effort(b)).as_bytes())
 }
 
-fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
-    if p.handoff || p.more || p.fault.sample {
-        return true;
+/// Whether usage reached `percent` of a finite positive daily cap: open turns make no speculative call then. An invalid or
+/// zero cap (the pause) counts as reached, an absent one never does. Exact, no rounding: `used / cap >= percent / 100`.
+fn share_reached(cap: Cap, used: i64, percent: u32) -> bool {
+    match cap {
+        Cap::Off => false,
+        Cap::Limit(n) if n > 0 => used.saturating_mul(100) >= i64::from(n) * i64::from(percent),
+        Cap::Limit(_) | Cap::Invalid => true,
     }
-    let path = Path::new(&p.path);
-    let idle_since = p.last_seen_ms.max(mtime_ms(path).unwrap_or(0));
-    if !p.turn_open && w - idle_since >= i64::from(s.idle_minutes) * MINUTE {
-        return true;
+}
+
+fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> Due {
+    if p.fault.sample {
+        return if p.speculative { Due::Open } else { Due::Yes };
     }
-    // size: measured only when the length changed since the last measurement (a shrink too, 0017 D2)
-    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return false };
-    let key = (p.host.as_str(), p.session_id.clone());
-    {
-        let mut m = core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner());
-        if m.get(&key) == Some(&len) {
-            return false;
+    if !p.speculative {
+        if p.handoff || p.more {
+            return Due::Yes;
         }
-        m.insert(key, len);
+        if !p.turn_open && w - p.last_seen_ms.max(mtime_ms(Path::new(&p.path)).unwrap_or(0)) >= i64::from(s.idle_minutes) * MINUTE {
+            return Due::Yes;
+        }
     }
-    matches!(assemble(core, p, false), Read::Piece(a) if a.full || transcript::joined(&a.part).chars().count() >= transcript::SESSION_PART_MAX)
+    // the size trigger: an open turn at `open_turn_chars` (its interval and share of the cap first, which cost nothing), any
+    // other pending session at the piece budget
+    let open = p.turn_open;
+    // work an earlier open-turn piece left, and a failed range being resumed, go on at the interval whatever their size
+    let resume = p.speculative && (p.more || p.fault.end.is_some());
+    if open {
+        let gap = i64::from(s.open_turn_interval_minutes) * MINUTE;
+        // a call time beyond the gap ahead of the clock is a clock set back: it does not hold the trigger
+        if p.open_call_ms.is_some_and(|c| c <= w + gap && w - c < gap) {
+            return Due::No;
+        }
+        let used = calls_today(&core.conn(), w).unwrap_or(i64::MAX);
+        if share_reached(s.daily_calls, used, s.open_turn_cap_percent) {
+            return Due::No;
+        }
+        if resume {
+            return Due::Open;
+        }
+    }
+    // measured only when the length changed since the last measurement (a shrink too, 0017 D2); a session found due is not
+    // remembered, so it is read again until its piece is consumed
+    let path = Path::new(&p.path);
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return Due::No };
+    let key = (p.host.as_str(), p.session_id.clone());
+    let least = if open { s.open_turn_chars as usize } else { transcript::SESSION_PART_MAX };
+    let taken: Measured = (p.path.clone(), p.offset, p.item, len, least);
+    if core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&taken) {
+        return Due::No;
+    }
+    // a piece that stopped at its budget is full even when its last item left it just under the limit
+    let fired = matches!(assemble(core, p, false), Read::Piece(a) if a.n > 0 && (a.full || transcript::joined(&a.part).chars().count() >= least));
+    if !fired {
+        core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).insert(key, taken);
+    }
+    match (fired, open) {
+        (false, _) => Due::No,
+        (true, true) => Due::Open,
+        (true, false) => Due::Yes,
+    }
 }
 
 /// One piece of a session's pending input, in source order (0018 spec 3).
@@ -1660,11 +1993,16 @@ enum Gate {
 /// The guards before one automatic attempt at backend `b`: the day's reached calls (UTC, by their own times), the session's
 /// reached calls in the trailing hour and the backend's circuit. `unwritten` are the attempt times of this run's reached calls
 /// whose rows are not written yet, so each counts exactly once, on the day and in the hour it was made.
-fn gate(conn: &Connection, s: &SummarizerSettings, b: &str, host: &str, sid: &str, unwritten: &[i64], w: i64) -> rusqlite::Result<Gate> {
+fn gate(conn: &Connection, s: &SummarizerSettings, b: &str, p: &Pending, unwritten: &[i64], w: i64) -> rusqlite::Result<Gate> {
+    let (host, sid) = (p.host.as_str(), p.session_id.as_str());
     let day = w.div_euclid(DAY) * DAY;
     let today = calls_between(conn, day, day + DAY)? + unwritten.iter().filter(|&&t| (day..day + DAY).contains(&t)).count() as i64;
     if !s.daily_calls.allows(today) {
         return Ok(Gate::Daily);
+    }
+    // an open-turn call is speculative: the share of the daily cap it may use ends at the configured percentage
+    if p.open && share_reached(s.daily_calls, today, s.open_turn_cap_percent) {
+        return Ok(Gate::No);
     }
     let mut st = conn.prepare("SELECT at_ms FROM summary_log WHERE host=?1 AND session_id=?2 AND latency_ms IS NOT NULL AND at_ms > ?3")?;
     let mut hour = st.query_map(params![host, sid, w - HOUR], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
@@ -1738,7 +2076,7 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, unwritten:
     if !available(&conn, b, w)? {
         return Ok(Gate::No);
     }
-    gate(&conn, s, b, p.host.as_str(), &p.session_id, unwritten, w)
+    gate(&conn, s, b, p, unwritten, w)
 }
 
 /// Records when a guard lets this session's input go out again (never earlier than a retry already stored). A result for a
@@ -1833,6 +2171,13 @@ fn sample_phase(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pendin
         drop_range()?;
         return Ok(false);
     };
+    // a malformed checkpoint limit: with no live own checkpoint to supersede, the answer to the input could not be stored, so the sample
+    // that precedes it is not sent either; the owed phase, position and fails stay, and it waits an hour (0018 spec 2)
+    if core.settings.checkpoints_per_worktree == Cap::Invalid && previous(core, p, w)?.own.is_empty() {
+        let row = LogRow { outcome: "cap_invalid", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };
+        finish(core, s, &b, p, Fin { defer: Some((now() + 60 * MINUTE, "cap_invalid")), ..Fin::new(None, None, Fails::Keep, vec![row]) }, now())?;
+        return Ok(true);
+    }
     // the cap, the hour, the circuit, the settings and the shutdown, immediately before the attempt (after the preparation): a
     // deferred sample stays owed
     match recheck(core, s, &b, p, &[], now())? {
@@ -1988,6 +2333,12 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     if rule_skip(core.summarizer.rule_on(), failed) {
         let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };
         return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..consumed(vec![row]) }, w);
+    }
+    // a malformed checkpoint limit refuses a write that raises the worktree's count (0018 spec 2): with no live own checkpoint of
+    // this session to supersede, the answer could not be stored, so no call is made. Nothing is consumed or evicted; it waits an hour.
+    if core.settings.checkpoints_per_worktree == Cap::Invalid && prev.own.is_empty() {
+        let row = LogRow { outcome: "cap_invalid", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };
+        return finish(core, s, &first, p, Fin { defer: Some((now() + 60 * MINUTE, "cap_invalid")), ..Fin::new(None, None, Fails::Keep, vec![row]) }, now());
     }
     // a failed git call, or facts not read whole, skips the path check
     let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
@@ -2379,6 +2730,10 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             && !gone
         {
             tx.execute("UPDATE session SET summary_more=?3 WHERE host=?1 AND session_id=?2", params![h, sid, more])?;
+            // an open input that no Stop reached is consumed: the next one is attributed anew
+            if !more && matches!(f.mark, Mark::None | Mark::Block { .. }) {
+                tx.execute("DELETE FROM meta WHERE k=?1", [open_key(h, sid)])?;
+            }
         }
         if !gone {
             match &f.mark {
@@ -2431,6 +2786,10 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             && matches!(rows[f.fin_row].outcome, "written" | "skip")
         {
             tx.execute("UPDATE session SET recv_rowid=?3 WHERE host=?1 AND session_id=?2", params![h, sid, n])?;
+        }
+        // the open-turn interval counts from the last call that reached a backend
+        if p.open && rows.iter().any(|r| r.latency_ms.is_some()) {
+            tx.execute("UPDATE session SET open_call_ms=?3 WHERE host=?1 AND session_id=?2", params![h, sid, w])?;
         }
     }
     if let Some(cause) = f.stop {

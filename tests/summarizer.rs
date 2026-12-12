@@ -691,6 +691,36 @@ fn a_sample_respects_the_cap_and_a_deferred_one_runs_first_after_midnight() {
     assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"), "the smallest piece failed: held after its sample");
 }
 
+/// R5 (recheck): a deferred sample is an automatic call too: with a malformed checkpoint limit and nothing of the session to supersede it
+/// is not sent, and the owed phase, the position and the fails stay until the limit is valid again.
+#[test]
+fn a_malformed_checkpoint_limit_keeps_a_deferred_sample_owed_without_a_call() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
+    let owed = (lab.ses(Host::Codex, "A").offset, lab.ses(Host::Codex, "A").fails);
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1}, "limits": {"checkpoints_per_worktree": "soon"}}).to_string()).unwrap();
+    lab.reopen();
+    let day = t + 6 * MIN + policy::DAY;
+    lab.check(day);
+    lab.check(day + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "no call for the sample, and none for the input");
+    assert!(lab.log().iter().any(|r| r.1 == "cap_invalid"), "{:?}", lab.log().iter().map(|r| r.1.clone()).collect::<Vec<_>>());
+    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"), "the sample stays owed");
+    assert_eq!((lab.ses(Host::Codex, "A").offset, lab.ses(Host::Codex, "A").fails), owed, "position and fails stay");
+    // the limit valid again: the sample goes first
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1}}).to_string()).unwrap();
+    lab.reopen();
+    lab.check(day + 80 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+}
+
 /// A session whose only input was written, then forgotten and offered again: a durable policy hold before any call.
 fn policy_held(lab: &Lab) -> (PathBuf, i64) {
     let t = lab.t;
@@ -1621,9 +1651,10 @@ fn the_size_trigger_measures_a_shrunk_transcript_again() {
     assert_eq!(lab.fake.inputs().len(), 1, "over 24,000 characters after the shrink");
 }
 
-/// 0017 D2: an unchanged length is not read again, even when a read would now fire.
+/// 0017 D2 and 0018 spec 4: the measurement is of a path, a starting position and a length; the same ones are not read again, and
+/// a changed position is measured again even at the same length.
 #[test]
-fn the_size_trigger_does_not_read_an_unchanged_length() {
+fn the_size_trigger_measures_again_when_the_starting_position_changed_at_the_same_length() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tp = lab.transcript("a");
@@ -1633,13 +1664,16 @@ fn the_size_trigger_does_not_read_an_unchanged_length() {
     lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
     append(&tp, &[xu("small")]);
     lab.check(t + MIN);
-    // from offset 0 the window now holds the 40,000-character history
-    lab.sql("UPDATE session SET summary_offset=0");
+    // the same path, position and length: nothing new to measure
     lab.check(t + 2 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "the same length is not read");
-    append(&tp, &[xu("more")]);
+    assert!(lab.fake.inputs().is_empty(), "the same measurement");
+    // from offset 0 the window now holds the 40,000-character history: another measurement of the same length
+    lab.sql("UPDATE session SET summary_offset=0");
     lab.check(t + 3 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "a changed length is read");
+    assert_eq!(lab.fake.inputs().len(), 1, "a changed position is read");
+    append(&tp, &[xu("more")]);
+    lab.check(t + 4 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "the rest of the history is still due, and a changed length is read too");
 }
 
 /// 0016 P0 row 7: the hourly tick keeps `measured` and `git_states` entries of live sessions only (a recorded host process
@@ -5793,4 +5827,944 @@ fn a_store_failure_after_a_transient_language_correction_keeps_the_streak_and_th
     lab.check(t + 60 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2);
     assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 186 * MIN);
+}
+
+// ---- 0018 P4: open turns, fair scheduling, retained sessions and the daily default ----
+
+/// session-start and prompt: an open turn, no Stop.
+fn open_turn(lab: &Lab, host: Host, sid: &str, tp: &Path, w: i64) {
+    // a hook stores a transcript path only when the file exists
+    std::fs::OpenOptions::new().create(true).append(true).open(tp).unwrap();
+    lab.hook(host, "session-start", sid, Some(tp), w);
+    lab.hook(host, "prompt", sid, Some(tp), w);
+}
+
+#[test]
+fn a_long_open_turn_is_summarized_at_the_open_turn_size_before_any_stop() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("start")]);
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    let before = lab.ses(Host::Codex, "A");
+    append(&tp, &vec![xu(&"q".repeat(1900)); 5]);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "about 9,500 characters are below open_turn_chars");
+    append(&tp, &[xu(&"r".repeat(1900))]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "10,000 eligible characters of a turn that has not stopped");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.turn_open, s.pending, s.stop_seq), (1, None, before.stop_seq), "the turn stays open, no Stop is simulated");
+    assert!(s.offset > before.offset, "the piece is consumed");
+}
+
+#[test]
+fn a_missing_daily_cap_is_unlimited_and_never_stops_calls() {
+    let d = TempDir::new("cap");
+    assert_eq!(settings::load(d.path(), &|_| None).settings.summarizer.daily_calls, settings::Cap::Off);
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    // 300 reached calls of other sessions today
+    lab.sql(&format!("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 299)
+        INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) SELECT {}, 'codex', 'other', 'anthropic', 'm', 'written', 5 FROM n", t));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "no cap is set");
+}
+
+#[test]
+fn explicit_prune_and_the_tick_keep_unsent_and_retrying_sessions_and_delete_idle_ones() {
+    for tick in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, w) = (lab.t, lab.t + 6 * MIN);
+        for (sid, work) in [("P", true), ("I", false)] {
+            let tp = lab.transcript(sid);
+            append(&tp, &[xu("work")]);
+            if work {
+                lab.pending(Host::Codex, sid, &tp, t);
+            } else {
+                lab.hook(Host::Codex, "session-start", sid, Some(&tp), t);
+            }
+        }
+        // a retry waiting on its own, without pending
+        let tr = lab.transcript("R");
+        append(&tr, &[xu("work")]);
+        lab.hook(Host::Codex, "session-start", "R", Some(&tr), t);
+        lab.sql(&format!("UPDATE session SET retry_ms={} WHERE session_id='R'", w + 60 * MIN));
+        lab.sql(&format!("UPDATE session SET last_seen_ms={}", t - 40 * 86_400_000));
+        lab.sql(&format!("UPDATE session SET summary_offset={} WHERE session_id='I'", len(&lab.transcript("I"))));
+        // a transcript that grew lately is a live session; these have been still for 40 days
+        for sid in ["P", "I", "R"] {
+            set_mtime(&lab.transcript(sid), t - 40 * 86_400_000);
+        }
+        if tick {
+            lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, w);
+        } else {
+            lab.core.admin_memory("prune", &json!({}), w).unwrap();
+        }
+        let left: Vec<String> = {
+            let c = lab.core.conn();
+            let mut st = c.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(left, ["P", "R"], "tick={tick}: the idle session is pruned, the pending and the retrying one stay");
+    }
+}
+
+#[test]
+fn a_backlog_beyond_the_pass_bound_rotates_so_every_session_gets_its_piece() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let t = lab.t;
+    for i in 0..101 {
+        let (sid, tp) = (format!("S{i:03}"), lab.transcript(&format!("s{i}")));
+        append(&tp, &vec![xu(&"q".repeat(1900)); 14]);
+        lab.pending(Host::Codex, &sid, &tp, t + i);
+    }
+    lab.check(t + 10 * MIN);
+    lab.check(t + 20 * MIN);
+    let called: std::collections::HashSet<String> = lab.log().into_iter().map(|r| r.0).collect();
+    assert!(called.contains("S100"), "the 101st session waited behind the first 100 twice");
+}
+
+#[test]
+fn a_malformed_checkpoint_cap_sends_no_call_for_a_session_that_supersedes_nothing() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, a) = (lab.t, lab.transcript("a"));
+    append(&a, &[xu("a one")]);
+    lab.pending(Host::Codex, "A", &a, t);
+    lab.check(t + 6 * MIN);
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"checkpoints_per_worktree": "soon"}}).to_string()).unwrap();
+    lab.reopen();
+    let b = lab.transcript("b");
+    append(&b, &[xu("b one")]);
+    lab.pending(Host::Codex, "B", &b, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "B's write would be refused: it is not sent");
+    assert_eq!(lab.outcomes()[1..], ["cap_invalid"]);
+    let s = lab.ses(Host::Codex, "B");
+    assert_eq!((s.offset, s.fails, s.pending.is_some(), s.retry), (Some(0), 0, true, Some(t + 13 * MIN + 60 * MIN)));
+}
+
+fn calls_of(lab: &Lab) -> Vec<String> {
+    lab.log().into_iter().filter(|r| r.2.is_some()).map(|r| r.0).collect()
+}
+
+#[test]
+fn the_open_turn_threshold_counts_eligible_characters_and_a_full_piece_just_under_the_budget_fires() {
+    // a configured size
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    // bookkeeping and hook payloads count nothing
+    append(&tp, &vec![xev("task_started"); 400]);
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &[xu(&"q".repeat(1900))]);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "about 1,900 eligible characters");
+    append(&tp, &[xu(&"r".repeat(1900))]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "3,800 eligible characters");
+    // a size above the piece budget: the piece that stopped at its budget fires, though it holds just under 24,000
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 100000}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    open_turn(&lab, Host::Codex, "B", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 12]);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "12 items, about 22,900 characters, all consumed by one piece: not full");
+    append(&tp, &[xu(&"r".repeat(1900))]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the 13th does not fit: the piece is full though under 24,000");
+    assert!(lab.fake.inputs()[0].chars().count() < 24_000 + 2000 && !lab.fake.inputs()[0].contains("rrrr"));
+    assert_eq!(lab.col(Host::Codex, "B", "summary_more").as_deref(), Some("1"));
+}
+
+#[test]
+fn open_turn_calls_keep_the_interval_and_stop_at_the_share_of_a_finite_daily_cap() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 10, "open_turn_cap_percent": 50, "open_turn_interval_minutes": 10}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    let grow = |c: char| append(&tp, &vec![xu(&c.to_string().repeat(1900)); 6]);
+    grow('q');
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.col(Host::Codex, "A", "open_call_ms").as_deref(), Some((t + 2 * MIN).to_string().as_str()));
+    grow('r');
+    lab.check(t + 11 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "9 minutes after the last open-turn call: not yet");
+    lab.check(t + 12 * MIN - 1);
+    assert_eq!(lab.fake.inputs().len(), 1, "one millisecond short");
+    lab.check(t + 12 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "the interval has passed");
+    // the share: 5 of 10 calls today are 50%
+    lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'x', 'anthropic', 'm', 'written', 5)", t));
+    lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'x', 'anthropic', 'm', 'written', 5)", t));
+    assert_eq!(calls_of(&lab).len(), 4);
+    grow('s');
+    lab.check(t + 30 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3, "4 of 10 is below 50%");
+    grow('u');
+    lab.check(t + 60 * MIN);
+    assert_eq!(calls_of(&lab).len(), 5);
+    assert_eq!(lab.fake.inputs().len(), 3, "5 of 10 reached 50%: no speculative call");
+    // the Stop of the turn is not speculative: it is sent under the cap itself
+    lab.stop(Host::Codex, "A", &tp, t + 61 * MIN);
+    lab.check(t + 70 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 4);
+}
+
+#[test]
+fn the_share_of_the_cap_is_exact_and_a_missing_cap_never_reaches_it() {
+    // cap 1 at 80%: the first call is allowed (0 of 1), the next is not
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    // a missing cap: any number of calls today
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_cap_percent": 1}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    open_turn(&lab, Host::Codex, "B", &tp, t);
+    lab.sql(&format!("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
+        INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) SELECT {t}, 'codex', 'o', 'anthropic', 'm', 'written', 5 FROM n"));
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    // zero pauses everything, the open turn too
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 0}));
+    let (t, tp) = (lab.t, lab.transcript("c"));
+    open_turn(&lab, Host::Codex, "C", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    let before = lab.ses(Host::Codex, "C");
+    lab.check(t + 2 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.ses(Host::Codex, "C")), (0, before));
+}
+
+#[test]
+fn a_stop_during_an_open_turn_run_keeps_its_pending_and_is_not_overwritten() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    let (prepared, go) = hold_prepare(&lab);
+    let core = lab.core.clone();
+    let run = std::thread::spawn(move || summarizer::check(&core, &|| t + 2 * MIN));
+    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+    // the real Stop arrives while the open-turn call is being prepared
+    lab.stop(Host::Codex, "A", &tp, t + 2 * MIN + 1000);
+    let at_stop = lab.ses(Host::Codex, "A");
+    go.send(()).unwrap();
+    run.join().unwrap();
+    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.turn_open, s.stop_seq, s.pending), (0, at_stop.stop_seq, at_stop.pending), "the Stop's state stands");
+    assert!(at_stop.pending.is_some() && s.stop_worktree.is_some(), "{s:?}");
+    // the result, if it was applied, moved only the position; the rest is read by the Stop's own run
+    lab.check(t + 20 * MIN);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
+    let inputs = lab.fake.inputs();
+    assert_eq!(inputs.iter().filter(|i| i.contains(&"q".repeat(1900))).count(), 1, "the content is sent once");
+}
+
+#[test]
+fn an_open_turn_follows_the_sessions_current_worktree_and_leaves_another_stops_pending_input_alone() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let linked = lab.dir.path().join("linked");
+    git(&lab.repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
+    append(&tp, &[xu("start")]);
+    let hook_in = |ev: &str, cwd: &Path, w: i64| {
+        let mut r = lab.req(Host::Codex, ev, "A", Some(&tp));
+        r.cwd = cwd.to_string_lossy().into_owned();
+        lab.core.hook_at(Host::Codex, &r, w);
+    };
+    // no Stop yet: the turn runs in the linked worktree, so it is summarized under that one
+    hook_in("session-start", &linked, t);
+    hook_in("prompt", &linked, t + 1000);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let (wt, cp) = (scope::scope_id(&linked.to_string_lossy()), lab.checkpoints());
+    assert_eq!(cp.len(), 1);
+    assert_eq!(cp[0].worktree_id.as_deref(), Some(wt.as_str()));
+    assert_eq!(cp[0].branch.as_deref(), Some("wt2"));
+    // a Stop in the linked worktree leaves input pending there; the session then works in the main one with a new turn
+    append(&tp, &[xu("before the stop")]);
+    hook_in("stop", &linked, t + 3 * MIN);
+    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    hook_in("prompt", &lab.repo, t + 4 * MIN);
+    append(&tp, &vec![xu(&"r".repeat(1900)); 6]);
+    lab.check(t + 20 * MIN);
+    // the pending input belongs to the linked worktree's Stop: the size trigger does not attribute the open turn to it
+    assert_eq!(lab.fake.inputs().len(), 1, "no open-turn call under another worktree's Stop");
+    assert!(lab.ses(Host::Codex, "A").pending.is_some());
+}
+
+#[test]
+fn open_turn_candidates_without_a_usable_transcript_or_backend_cost_nothing_and_change_nothing() {
+    // missing transcript
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("x")]);
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    let before = lab.ses(Host::Codex, "A");
+    std::fs::remove_file(&tp).unwrap();
+    lab.check(t + 2 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.log().len(), lab.ses(Host::Codex, "A")), (0, 0, before));
+    // no backend listed (the opt-out) and an unreadable settings list: no call, no row, no position change
+    for sum in [json!({"backends": []}), json!({"backends": "anthropic"})] {
+        let lab = Lab::new(sum.clone());
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        open_turn(&lab, Host::Codex, "A", &tp, t);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+        let before = lab.ses(Host::Codex, "A");
+        lab.check(t + 2 * MIN);
+        assert_eq!((lab.fake.inputs().len(), lab.log().len(), lab.ses(Host::Codex, "A")), (0, 0, before), "{sum}");
+    }
+}
+
+#[test]
+fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_waits_for_the_next_round() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    lab.core.summarizer.set_pass_limit(2);
+    let t = lab.t;
+    let add = |sid: &str, at: i64| {
+        let tp = lab.transcript(sid);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 14]);
+        lab.pending(Host::Codex, sid, &tp, at);
+    };
+    for i in 0..6 {
+        add(&format!("S{i}"), t + i);
+    }
+    lab.check(t + 10 * MIN);
+    // a handoff that arrives while the round is under way
+    add("N", t + 11 * MIN);
+    // the others' handoff marks (set by N's own hooks) are cleared: only N has one
+    lab.sql("UPDATE session SET handoff=0");
+    lab.sql("UPDATE session SET handoff=1 WHERE session_id='N'");
+    lab.check(t + 20 * MIN);
+    lab.check(t + 30 * MIN);
+    assert_eq!(calls_of(&lab), ["S0", "S1", "S2", "S3", "S4", "S5"], "one piece each, in order, the late handoff not ahead of them");
+    // the next round starts with the handoff, then the stop order again
+    lab.check(t + 40 * MIN);
+    lab.check(t + 50 * MIN);
+    assert_eq!(calls_of(&lab)[6..10], ["N", "S0", "S1", "S2"], "{:?}", calls_of(&lab));
+}
+
+#[test]
+fn a_short_final_piece_of_an_open_turn_backlog_is_sent_after_the_stop_without_a_new_record() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 14]);
+    append(&tp, &[xu("the last words")]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("1"));
+    lab.stop(Host::Codex, "A", &tp, t + 3 * MIN);
+    // the file does not change again: the remainder is still due
+    lab.check(t + 4 * MIN);
+    lab.check(t + 5 * MIN);
+    let inputs = lab.fake.inputs();
+    assert!(inputs.last().unwrap().contains("the last words") && inputs.iter().filter(|i| i.contains("the last words")).count() == 1, "{}", inputs.len());
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
+}
+
+#[test]
+fn prune_keeps_every_session_with_summary_work_or_a_live_host_and_takes_idle_ones_at_each_entry_point() {
+    let states: [(&str, &str); 7] = [
+        ("pending", "pending_ms=1"),
+        ("more", "summary_more=1"),
+        ("retry", "retry_ms=1"),
+        ("hold", "hold_reason='input'"),
+        ("fault", "fault_end_offset=1, fault_end_item=0, fault_phase='sample'"),
+        ("blocked", "block_len=1, block_parser=1"),
+        ("idle", "fails=0"),
+    ];
+    for mode in ["explicit", "tick", "library"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, old) = (lab.t, 40 * 86_400_000);
+        for (name, set) in states {
+            let tp = lab.transcript(name);
+            append(&tp, &[xu("x")]);
+            lab.hook(Host::Codex, "session-start", name, Some(&tp), t);
+            lab.sql(&format!("UPDATE session SET {set}, summary_offset={}, last_seen_ms={} WHERE session_id='{name}'", len(&tp), t - old));
+            set_mtime(&tp, t - old);
+        }
+        // a live host process keeps its row; an ended one does not; none recorded and a transcript written lately is live too
+        let live = Proc::start();
+        let ended = {
+            let p = Proc::start();
+            (p.pid(), p.ctime())
+        };
+        for (name, host_proc) in [("live", Some((live.pid(), live.ctime()))), ("ended", Some(ended)), ("recent", None)] {
+            let tp = lab.transcript(name);
+            append(&tp, &[xu("x")]);
+            let mut r = lab.req(Host::Codex, "session-start", name, Some(&tp));
+            (r.host_pid, r.host_ctime) = host_proc.unzip();
+            lab.core.hook_at(Host::Codex, &r, t);
+            lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={} WHERE session_id='{name}'", len(&tp), t - old));
+            if name != "recent" {
+                set_mtime(&tp, t - old);
+            }
+        }
+        let w = t + MIN;
+        match mode {
+            "explicit" => drop(lab.core.admin_memory("prune", &json!({}), w).unwrap()),
+            "tick" => drop(lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, w)),
+            _ => {
+                let idle = summarizer::idle_sessions(&lab.core, w).unwrap();
+                policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
+            }
+        }
+        let left: Vec<String> = {
+            let c = lab.core.conn();
+            let mut st = c.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(left, ["blocked", "fault", "hold", "live", "more", "pending", "recent", "retry"], "{mode}");
+    }
+}
+
+#[test]
+fn prune_rechecks_a_session_that_a_hook_touched_after_its_state_was_read_and_spares_a_running_one() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, old) = (lab.t, 40 * 86_400_000);
+    for sid in ["H", "R"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu("x")]);
+        lab.hook(Host::Codex, "session-start", sid, Some(&tp), t);
+        lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={} WHERE session_id='{sid}'", len(&tp), t - old));
+        set_mtime(&tp, t - old);
+    }
+    let w = t + MIN;
+    let idle = summarizer::idle_sessions(&lab.core, w).unwrap();
+    assert_eq!(idle.len(), 2);
+    // a hook of H lands between the read and the prune (the hook generation moves)
+    lab.sql("UPDATE session SET hook_seq=hook_seq+1 WHERE session_id='H'");
+    policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
+    let left: Vec<String> = {
+        let c = lab.core.conn();
+        let mut st = c.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, ["H"], "H changed since it was read; R was idle");
+}
+
+/// R1: the short last piece of an open input that no Stop has reached is still due: no new record, the same file, also after a restart.
+#[test]
+fn the_short_last_piece_before_the_first_stop_is_sent_without_new_input_and_across_a_restart() {
+    for restart in [false, true] {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        open_turn(&lab, Host::Codex, "A", &tp, t);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 14]);
+        append(&tp, &[xu("the last words")]);
+        lab.check(t + 2 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "restart={restart}");
+        assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("1"));
+        if restart {
+            lab.reopen();
+        }
+        lab.check(t + 3 * MIN + 1);
+        let inputs = lab.fake.inputs();
+        assert_eq!(inputs.len(), 2, "restart={restart}: the remainder is below open_turn_chars but still due");
+        assert!(inputs[1].contains("the last words") && !inputs[0].contains("the last words"));
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.turn_open, s.pending, s.offset), (1, None, Some(len(&tp))));
+        assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("0"));
+        lab.check(t + 10 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 2, "nothing is sent twice");
+    }
+}
+
+fn linked_worktree(lab: &Lab) -> PathBuf {
+    let linked = lab.dir.path().join("linked");
+    git(&lab.repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
+    linked
+}
+
+/// The worktree id the daemon gave the linked folder.
+fn linked_id(lab: &Lab, _linked: &Path) -> String {
+    lab.core.conn().query_row("SELECT id FROM scope WHERE kind='worktree' AND display_path LIKE '%linked'", [], |r| r.get(0)).unwrap()
+}
+
+fn hook_in(lab: &Lab, ev: &str, sid: &str, tp: &Path, cwd: &Path, w: i64) {
+    std::fs::OpenOptions::new().create(true).append(true).open(tp).unwrap();
+    let mut r = lab.req(Host::Codex, ev, sid, Some(tp));
+    r.cwd = cwd.to_string_lossy().into_owned();
+    lab.core.hook_at(Host::Codex, &r, w);
+}
+
+/// R2: the worktree an open input started under stays with it while it is split, retried or the session moves.
+#[test]
+fn an_open_input_keeps_the_worktree_it_started_under_across_a_split_a_failure_a_move_and_a_restart() {
+    for failure in [false, true] {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let linked = linked_worktree(&lab);
+        hook_in(&lab, "session-start", "A", &tp, &linked, t);
+        hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+        if failure {
+            lab.fake.push(Step::Other);
+        }
+        lab.check(t + 2 * MIN);
+        // the session goes on in the main worktree
+        hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 3 * MIN);
+        lab.reopen();
+        // within the hour a quiet session without a host process needs to count as ended: no stand-in Stop takes over
+        for at in [8, 20, 32, 44] {
+            lab.check(t + at * MIN);
+        }
+        let rows = lab.checkpoints();
+        assert!(!rows.is_empty(), "failure={failure}");
+        let wt = linked_id(&lab, &linked);
+        assert!(rows.iter().all(|r| r.worktree_id.as_deref() == Some(wt.as_str())), "failure={failure}: {:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
+        assert!(lab.fake.inputs().len() >= 2, "failure={failure}: the input went on after the move");
+    }
+}
+
+/// R2: a hook of the session while its Git state is read makes the candidate wait for the next check.
+#[test]
+fn a_hook_during_the_git_read_of_an_open_turn_defers_it_to_the_next_check() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    let core = lab.core.clone();
+    let (req, once) = (lab.req(Host::Codex, "prompt", "A", Some(&tp)), std::sync::atomic::AtomicBool::new(true));
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "bind" && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            core.hook_at(Host::Codex, &req, t + 2 * MIN);
+        }
+    }));
+    lab.check(t + 2 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "the generation moved while Git was read");
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+}
+
+/// R2: a move during the backend's answer does not change where the answer is stored.
+#[test]
+fn a_move_during_an_open_turn_call_stores_the_answer_under_the_worktree_it_started_in() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let linked = linked_worktree(&lab);
+    hook_in(&lab, "session-start", "A", &tp, &linked, t);
+    hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    let (prepared, go) = hold_prepare(&lab);
+    let core = lab.core.clone();
+    let run = std::thread::spawn(move || summarizer::check(&core, &|| t + 2 * MIN));
+    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 2 * MIN + 1000);
+    go.send(()).unwrap();
+    run.join().unwrap();
+    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
+    let wt = linked_id(&lab, &linked);
+    let rows = lab.checkpoints();
+    assert_eq!((rows.len(), rows[0].worktree_id.as_deref()), (1, Some(wt.as_str())));
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
+}
+
+/// R3: a session whose transcript holds input beyond its position, or whose state cannot be read, is kept by every prune.
+#[test]
+fn prune_keeps_a_session_with_unconsumed_input_before_its_first_stop_and_one_it_cannot_read() {
+    for mode in ["explicit", "tick"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, old) = (lab.t, 40 * 86_400_000);
+        for sid in ["input", "done", "unreadable"] {
+            let tp = lab.transcript(sid);
+            append(&tp, &[xu("x")]);
+            lab.hook(Host::Codex, "session-start", sid, Some(&tp), t);
+            if sid == "done" {
+                lab.sql(&format!("UPDATE session SET summary_offset={} WHERE session_id='done'", len(&tp)));
+            }
+            lab.sql(&format!("UPDATE session SET last_seen_ms={} WHERE session_id='{sid}'", t - old));
+            set_mtime(&tp, t - old);
+        }
+        // a path the file system refuses to read is not a missing file
+        lab.core.conn().execute("UPDATE session SET transcript_path=?1 WHERE session_id='unreadable'", [format!("{}\u{0}x.jsonl", lab.dir.path().display())]).unwrap();
+        let w = t + MIN;
+        match mode {
+            "explicit" => drop(lab.core.admin_memory("prune", &json!({}), w).unwrap()),
+            _ => drop(lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, w)),
+        }
+        let left: Vec<String> = {
+            let c = lab.core.conn();
+            let mut st = c.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(left, ["input", "unreadable"], "{mode}: the finished session goes, the others stay");
+    }
+}
+
+/// R3: the prune transaction rechecks the position the daemon read.
+#[test]
+fn prune_does_not_take_a_session_whose_position_moved_after_it_was_read() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, old) = (lab.t, 40 * 86_400_000);
+    let tp = lab.transcript("P");
+    append(&tp, &[xu("x")]);
+    lab.hook(Host::Codex, "session-start", "P", Some(&tp), t);
+    lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={}", len(&tp), t - old));
+    set_mtime(&tp, t - old);
+    let w = t + MIN;
+    let idle = summarizer::idle_sessions(&lab.core, w).unwrap();
+    assert_eq!(idle.len(), 1);
+    // a run consumed more input without a hook (the position moves, the hook generation does not)
+    lab.sql("UPDATE session SET summary_offset=summary_offset+1");
+    policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
+    let n: i64 = lab.core.conn().query_row("SELECT count(*) FROM session", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+}
+
+/// R4: a round is examined in slices; the rest waits for the next check and the last due session is reached.
+#[test]
+fn a_large_dormant_population_is_examined_in_bounded_slices_and_the_last_due_session_is_reached() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    lab.core.summarizer.set_examine_limit(3);
+    let t = lab.t;
+    for i in 0..7 {
+        let tp = lab.transcript(&format!("d{i}"));
+        append(&tp, &[xu("small")]);
+        open_turn(&lab, Host::Codex, &format!("D{i}"), &tp, t + i);
+    }
+    let tp = lab.transcript("z");
+    open_turn(&lab, Host::Codex, "Z", &tp, t + 10);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s2 = seen.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "examine" {
+            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let mut per_check = Vec::new();
+    for n in 1..=3 {
+        seen.store(0, std::sync::atomic::Ordering::SeqCst);
+        lab.check(t + (n + 1) * MIN);
+        per_check.push((seen.load(std::sync::atomic::Ordering::SeqCst), lab.fake.inputs().len()));
+    }
+    assert_eq!(per_check, [(3, 0), (3, 0), (2, 1)], "three candidates a check; the eighth, due one is reached in the third");
+}
+
+/// R4: shutdown and an explicit test between candidates end the examination of a round.
+#[test]
+fn the_examination_of_a_round_stops_between_candidates_for_shutdown_and_an_explicit_test() {
+    for stop in [true, false] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "timeout_seconds": 10}));
+        let t = lab.t;
+        for i in 0..8 {
+            let tp = lab.transcript(&format!("d{i}"));
+            append(&tp, &[xu("small")]);
+            open_turn(&lab, Host::Codex, &format!("D{i}"), &tp, t + i);
+        }
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (s2, core) = (seen.clone(), lab.core.clone());
+        let waiter: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+        let w2 = waiter.clone();
+        lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+            if what == "examine" && s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                if stop {
+                    core.summarizer.stop();
+                } else {
+                    let c = core.clone();
+                    *w2.lock().unwrap() = Some(std::thread::spawn(move || {
+                        let _ = summarizer::setup::admin_test(&c, br#"{"backend": "anthropic", "wait_ms": 30000}"#);
+                    }));
+                    // the test counts itself as waiting before it asks for the pass lock
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }));
+        lab.check(t + 2 * MIN);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2, "stop={stop}: no candidate after the second");
+        if let Some(h) = waiter.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+    }
+}
+
+/// Minor: the negative size measurement is keyed by position, length and threshold, not by the session's length alone.
+#[test]
+fn a_same_length_measurement_is_not_reused_after_the_threshold_or_the_position_changed() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 100000}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + 2 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "below the configured size");
+    // the threshold is lowered by a hot reload; the file has not changed
+    lab.set(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "measured again under the new threshold");
+}
+
+#[test]
+fn the_attribution_of_an_open_input_is_kept_until_it_is_consumed_a_stop_takes_over_or_its_session_is_gone() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let key = "summary_open_codex_A";
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+    lab.check(t + 2 * MIN);
+    assert!(lab.meta(key).is_some(), "kept while pieces remain");
+    lab.stop(Host::Codex, "A", &tp, t + 3 * MIN);
+    assert!(lab.meta(key).is_some(), "the Stop does not take an unconsumed input over");
+    for at in [8, 9, 10, 11, 12, 13] {
+        lab.check(t + at * MIN);
+    }
+    assert!(lab.meta(key).is_none(), "consumed by the Stop's own runs");
+    // consumed by the open turn itself
+    let (tb, b) = (lab.transcript("b"), "summary_open_codex_B");
+    open_turn(&lab, Host::Codex, "B", &tb, t + 4 * MIN);
+    append(&tb, &vec![xu(&"r".repeat(1900)); 6]);
+    lab.check(t + 10 * MIN);
+    assert!(lab.meta(b).is_none(), "the whole input went in one piece");
+    // the row of a session that is gone leaves no key behind
+    lab.core.conn().execute("INSERT INTO meta(k, v) VALUES ('summary_open_codex_gone', '{}')", []).unwrap();
+    lab.core.admin_memory("prune", &json!({}), t + 11 * MIN).unwrap();
+    assert!(lab.meta("summary_open_codex_gone").is_none() && lab.meta(b).is_none());
+}
+
+/// R2 (recheck): an input that began under a worktree and is unconsumed stays with it when a real Stop, or the daemon's stand-in
+/// for one, comes from another worktree; nothing of the Stop's sequence, pending state or delivery check changes.
+#[test]
+fn a_stop_from_another_worktree_does_not_take_over_an_unconsumed_open_input() {
+    for (how, failure) in [("stop", false), ("stop", true), ("stand-in", false), ("stand-in", true)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let linked = linked_worktree(&lab);
+        hook_in(&lab, "session-start", "A", &tp, &linked, t);
+        hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+        if failure {
+            lab.fake.push(Step::Other);
+        }
+        lab.check(t + 2 * MIN);
+        let more = lab.col(Host::Codex, "A", "summary_more");
+        assert!(more.as_deref() == Some("1") || failure, "{how} {failure}: the first piece left input: {more:?}");
+        assert!(lab.meta("summary_open_codex_A").is_some(), "{how} {failure}: attribution kept");
+        // the session goes on in the main worktree
+        hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 3 * MIN);
+        if how == "stop" {
+            hook_in(&lab, "stop", "A", &tp, &lab.repo, t + 4 * MIN);
+            summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+            assert_eq!(lab.col(Host::Codex, "A", "stop_worktree").as_deref(), Some(linked_id(&lab, &linked).as_str()), "{how} {failure}: the Stop reads the kept worktree");
+        }
+        for at in [80, 82, 84, 100, 120, 140, 160] {
+            lab.check(t + at * MIN);
+        }
+        let (wt, rows) = (linked_id(&lab, &linked), lab.checkpoints());
+        assert!(!rows.is_empty(), "{how} {failure}");
+        assert!(rows.iter().all(|r| r.worktree_id.as_deref() == Some(wt.as_str())), "{how} {failure}: {:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
+        assert!(lab.fake.inputs().len() >= 2, "{how} {failure}: the input went on after the move");
+        assert!(lab.meta("summary_open_codex_A").is_none(), "{how} {failure}: consumed");
+    }
+}
+
+/// R3 (recheck): a run that starts after the daemon listed the session as idle, whether or not it has finished, keeps the row: the
+/// write that starts it is serialized with the prune's delete.
+#[test]
+fn a_prune_with_a_stale_idle_list_does_not_take_a_session_whose_open_run_started_after_the_list() {
+    for mode in ["explicit", "tick", "list"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, old) = (lab.t, 40 * 86_400_000);
+        let tp = lab.transcript("a");
+        open_turn(&lab, Host::Codex, "A", &tp, t);
+        // an open turn is listed only with a host process known to have ended (it may still be stood in for once input arrives)
+        lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={}, host_pid=4000000000, host_ctime=1", len(&tp), t - old));
+        set_mtime(&tp, t - old);
+        let w = t + MIN;
+        let idle = summarizer::idle_sessions(&lab.core, w).unwrap();
+        assert_eq!(idle.len(), 1, "{mode}: idle when listed");
+        // input arrives with no hook, and the run starts
+        append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+        let (prepared, go) = hold_prepare(&lab);
+        let core = lab.core.clone();
+        let run = std::thread::spawn(move || summarizer::check(&core, &|| w));
+        prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+        let count = |lab: &Lab| -> i64 { lab.core.conn().query_row("SELECT count(*) FROM session", [], |r| r.get(0)).unwrap() };
+        match mode {
+            "explicit" => {
+                lab.core.admin_memory("prune", &json!({}), w).unwrap();
+            }
+            "tick" => drop(lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, w)),
+            _ => {
+                policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
+            }
+        }
+        assert_eq!(count(&lab), 1, "{mode}: the run in flight keeps its row");
+        go.send(()).unwrap();
+        run.join().unwrap();
+        lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
+        assert_eq!(lab.fake.inputs().len(), 1, "{mode}");
+        // a list read before the run, applied after it finished with input still left, takes nothing either
+        policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
+        assert_eq!(count(&lab), 1, "{mode}: after the run");
+    }
+}
+
+/// R3 (recheck): a transcript that exists and has a length but cannot be opened (a sharing violation) is uncertain, so it is kept.
+#[cfg(windows)]
+#[test]
+fn a_transcript_that_exists_but_cannot_be_opened_keeps_its_session_in_the_idle_list() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, old) = (lab.t, 40 * 86_400_000);
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("x")]);
+    lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
+    lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={}", len(&tp), t - old));
+    set_mtime(&tp, t - old);
+    assert_eq!(summarizer::idle_sessions(&lab.core, t + MIN).unwrap().len(), 1, "readable and consumed: idle");
+    let _held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&tp).unwrap();
+    assert!(summarizer::idle_sessions(&lab.core, t + MIN).unwrap().is_empty(), "unreadable: kept");
+}
+
+/// R2 (recheck): the first run of an open input is still waiting for its answer, so nothing marks the input as partial yet; a
+/// session that moves and sends a real Stop meanwhile keeps the worktree the input began under.
+#[test]
+fn a_move_and_a_stop_while_the_first_open_run_waits_keep_the_input_with_its_worktree() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let linked = linked_worktree(&lab);
+    hook_in(&lab, "session-start", "A", &tp, &linked, t);
+    hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+    let (prepared, go) = hold_prepare(&lab);
+    let core = lab.core.clone();
+    let run = std::thread::spawn(move || summarizer::check(&core, &|| t + 2 * MIN));
+    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("0"), "nothing marks the input yet");
+    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 2 * MIN + 1000);
+    hook_in(&lab, "stop", "A", &tp, &lab.repo, t + 2 * MIN + 2000);
+    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    let wt = linked_id(&lab, &linked);
+    assert_eq!(lab.col(Host::Codex, "A", "stop_worktree").as_deref(), Some(wt.as_str()), "the Stop reads the worktree the input began under");
+    go.send(()).unwrap();
+    run.join().unwrap();
+    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
+    for at in [5, 6, 7, 8, 9, 10, 11, 12] {
+        lab.check(t + at * MIN);
+    }
+    let rows = lab.checkpoints();
+    assert!(!rows.is_empty() && lab.fake.inputs().len() >= 2);
+    assert!(rows.iter().all(|r| r.worktree_id.as_deref() == Some(wt.as_str())), "{:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
+}
+
+/// R2 (recheck): turning the summarizer off ends the open input: a Stop while off, a move and a later turn on are attributed anew.
+#[test]
+fn a_stop_while_the_summarizer_is_off_ends_the_attribution_of_an_open_input() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let linked = linked_worktree(&lab);
+    hook_in(&lab, "session-start", "A", &tp, &linked, t);
+    hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+    lab.check(t + 2 * MIN);
+    assert!(lab.meta("summary_open_codex_A").is_some());
+    let first = lab.checkpoints().len();
+    lab.set(json!({"backends": []}));
+    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 3 * MIN);
+    hook_in(&lab, "stop", "A", &tp, &lab.repo, t + 4 * MIN);
+    assert!(lab.meta("summary_open_codex_A").is_none(), "off: the Stop consumes the input and its record");
+    lab.set(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+    let before = lab.fake.inputs().len();
+    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 5 * MIN);
+    append(&tp, &vec![xu(&"n".repeat(1900)); 6]);
+    for at in [8, 9, 10, 11] {
+        lab.check(t + at * MIN);
+    }
+    assert!(lab.fake.inputs().len() > before, "the new input is summarized");
+    let main = lab.core.conn().query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get::<_, String>(0)).unwrap();
+    let rows = lab.checkpoints();
+    let (wt, in_main) = (linked_id(&lab, &linked), rows.iter().filter(|r| r.worktree_id.as_deref() == Some(main.as_str())).count());
+    assert!(in_main >= 1 && rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count() == first, "the new input belongs to the worktree it was written in: {:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
+}
+
+/// R3 (recheck): an open turn takes input without a hook, and no read of its file can fence an append between the read and the
+/// delete: it is prunable only when its host process is known to have ended, and the delete itself says so.
+#[test]
+fn an_open_turn_is_pruned_only_when_its_host_process_is_known_to_have_ended() {
+    for mode in ["explicit", "tick", "forged-list"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, old) = (lab.t, 40 * 86_400_000);
+        for sid in ["noproc", "ended", "closed"] {
+            let tp = lab.transcript(sid);
+            append(&tp, &[xu("x")]);
+            lab.hook(Host::Codex, "session-start", sid, Some(&tp), t);
+            if sid != "closed" {
+                lab.hook(Host::Codex, "prompt", sid, Some(&tp), t);
+            }
+            lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={} WHERE session_id='{sid}'", len(&tp), t - old));
+            set_mtime(&tp, t - old);
+        }
+        // a process id that no process has, with a creation time to match it against
+        lab.sql("UPDATE session SET host_pid=4000000000, host_ctime=1 WHERE session_id='ended'");
+        let w = t + MIN;
+        let ids = |lab: &Lab| -> Vec<String> {
+            let c = lab.core.conn();
+            let mut st = c.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        match mode {
+            "explicit" => drop(lab.core.admin_memory("prune", &json!({}), w).unwrap()),
+            "tick" => drop(lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, w)),
+            _ => {
+                // a list that names every row, as a stale or forged one would: the delete refuses the open turn with no process
+                let list: Vec<policy::Idle> = ["noproc", "ended", "closed"]
+                    .iter()
+                    .map(|s| lab.core.conn().query_row("SELECT host, session_id, hook_seq, summary_offset FROM session WHERE session_id=?1", [s], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap())
+                    .collect();
+                policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&list)).unwrap();
+            }
+        }
+        assert_eq!(ids(&lab), ["noproc"], "{mode}: only the open turn without a known host process stays");
+    }
+}
+
+/// R2 (recheck): the opt-out clears the partial, retry, fault and hold of an open input and its attribution without a Stop, whether
+/// or not the session is pending.
+#[test]
+fn turning_the_summarizer_off_clears_the_summary_state_of_a_session_that_is_not_pending() {
+    for failure in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let linked = linked_worktree(&lab);
+        hook_in(&lab, "session-start", "A", &tp, &linked, t);
+        hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+        if failure {
+            lab.fake.push(Step::Other);
+        }
+        lab.check(t + 2 * MIN);
+        assert!(lab.meta("summary_open_codex_A").is_some(), "failure={failure}");
+        assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None, "failure={failure}: not pending");
+        lab.sql("UPDATE session SET retry_ms=1, retry_reason='x', hold_reason='policy', hold_record_sha='h', hold_settings_sha='s'");
+        lab.set(json!({"backends": []}));
+        lab.check(t + 3 * MIN);
+        for col in ["summary_more", "retry_ms", "retry_reason", "hold_reason", "hold_record_sha", "fault_end_offset", "fault_phase", "fault_prefix", "block_len"] {
+            let v = lab.col(Host::Codex, "A", col);
+            assert!(matches!(v.as_deref(), None | Some("0")), "failure={failure}: {col} = {v:?}");
+        }
+        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)), "failure={failure}: position past the last line");
+        assert!(lab.meta("summary_open_codex_A").is_none(), "failure={failure}");
+        // on again after a move: the next input starts anew in the main worktree
+        let first = lab.checkpoints().len();
+        lab.set(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+        hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 5 * MIN);
+        append(&tp, &vec![xu(&"n".repeat(1900)); 6]);
+        for at in [8, 9, 10, 11] {
+            lab.check(t + at * MIN);
+        }
+        let main = lab.core.conn().query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get::<_, String>(0)).unwrap();
+        let wt = linked_id(&lab, &linked);
+        let rows = lab.checkpoints();
+        assert!(rows.len() > first && rows.iter().filter(|r| r.worktree_id.as_deref() == Some(main.as_str())).count() >= 1, "failure={failure}");
+        assert_eq!(rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count(), first, "failure={failure}");
+    }
 }

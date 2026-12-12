@@ -344,14 +344,15 @@ impl Core {
         if let Some(stop) = self.settings_stop() {
             return Ok((Some(PruneOutcome::Stopped { complete: true }), Some(format!("stopped: {stop}"))));
         }
-        let mut conn = self.conn();
-        let hw = db::meta_get(&conn, "high_water_ms")?.and_then(|v| v.parse::<i64>().ok());
+        let hw = db::meta_get(&self.conn(), "high_water_ms")?.and_then(|v| v.parse::<i64>().ok());
         if hw.is_some_and(|h| (w - h).abs() > policy::DAY) {
             // the clock rule is not called, so no jump is recorded and acceptance still needs an hour of use
             return Ok((None, Some("skipped: the clock is more than a day from the high-water mark".into())));
         }
         let loaded = Loaded { settings: self.settings.clone(), errors: vec![], warnings: vec![] };
-        let o = policy::prune(&mut conn, &loaded, w, false)?;
+        // the sessions no summary work needs, read without the write lock (0018 spec 4)
+        let idle = summarizer::idle_sessions(self, w)?;
+        let o = policy::prune_sessions(&mut self.conn(), &loaded, w, false, Some(&idle))?;
         let cond = match &o {
             PruneOutcome::Held { until: Some(u), .. } => Some(format!("held until {} UTC after a clock jump", summarizer::utc(*u))),
             PruneOutcome::Held { .. } => Some("held: a clock jump is pending".into()),
@@ -369,7 +370,8 @@ impl Core {
             "prune" => {
                 let stop = self.settings_stop();
                 let loaded = Loaded { settings: s.clone(), errors: stop.iter().cloned().collect(), warnings: vec![] };
-                let o = policy::prune(&mut self.conn(), &loaded, w, true).map_err(db)?;
+                let idle = summarizer::idle_sessions(self, w).map_err(db)?;
+                let o = policy::prune_sessions(&mut self.conn(), &loaded, w, true, Some(&idle)).map_err(db)?;
                 return Ok(match o {
                     PruneOutcome::Stopped { complete } => json!({"stopped": stop, "complete": complete}),
                     PruneOutcome::Held { until, accepted, complete, .. } => json!({"held_until": until, "accepted_ms": accepted, "complete": complete}),

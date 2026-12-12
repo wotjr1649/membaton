@@ -1292,6 +1292,32 @@ pub enum PruneOutcome {
 /// Section 6 item 7. `accept` is `membaton prune` from the CLI: a pending jump is accepted first, and the file
 /// cleanup runs on every path, so it finishes what an earlier incomplete purge left (0005 spec section 4).
 pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> rusqlite::Result<PruneOutcome> {
+    prune_sessions(conn, loaded, w, accept, None)
+}
+
+/// A session row the summarizer's state keeps (0018 spec 4): input or a retry waits, a hold or fault is recorded, or the unknown
+/// format of its transcript is waiting, or an open turn's first piece was read under a worktree (`summary_open_*`, written in the
+/// transaction that starts the run, so a prune cannot take a row between the daemon's read and that start). No prune takes it,
+/// however long ago its last hook was.
+const UNSENT: &str = "pending_ms IS NULL AND summary_more = 0 AND retry_ms IS NULL AND hold_reason IS NULL AND fault_end_offset IS NULL
+    AND fault_phase IS NULL AND block_len IS NULL
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE meta.k = 'summary_open_' || session.host || '_' || session.session_id)";
+
+/// A session a prune may take: its host, session id, `hook_seq` and `summary_offset` when the daemon read its process and file state
+/// (outside the write lock).
+pub type Idle = (String, String, i64, Option<i64>);
+
+/// The sessions the 30-day prune could take, as far as the database tells: old enough and holding no unsent state. The daemon
+/// reads process and file state of these outside the write lock and hands back the ones that are neither live nor running.
+pub fn stale_sessions(conn: &Connection, w: i64) -> rusqlite::Result<Vec<Idle>> {
+    let mut st = conn.prepare(&format!("SELECT host, session_id, hook_seq, summary_offset FROM session WHERE last_seen_ms < ?1 AND {UNSENT}"))?;
+    st.query_map([w - AUX_RETENTION], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+}
+
+/// `prune` with the sessions the daemon found idle: `Some` names the only session rows the prune may delete, each still the
+/// same session (its `hook_seq` unchanged), old and without unsent state inside the write lock; `None` (no daemon, tests) any session old
+/// and without unsent state.
+pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool, idle: Option<&[Idle]>) -> rusqlite::Result<PruneOutcome> {
     let cleanup = |conn: &Connection, ran: bool| if accept || ran { finish_delete(conn) } else { Ok(true) };
     // reading: a settings stop comes before the clock rule, so it accepts no jump
     if !loaded.prune_allowed() {
@@ -1315,7 +1341,22 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     db::trim_missing_sources(&tx, Some(&children))?;
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
-    tx.execute("DELETE FROM session WHERE last_seen_ms < ?1", [n.now - AUX_RETENTION])?;
+    let old = n.now - AUX_RETENTION;
+    match idle {
+        None => tx.execute(&format!("DELETE FROM session WHERE last_seen_ms < ?1 AND {UNSENT}"), [old])?,
+        Some(list) => {
+            let mut gone = 0;
+            for (h, s, seq, offset) in list {
+                gone += tx.execute(
+                    &format!("DELETE FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?3 AND summary_offset IS ?4 AND last_seen_ms < ?5 AND (turn_open=0 OR host_pid IS NOT NULL) AND {UNSENT}"),
+                    params![h, s, seq, offset, old],
+                )?;
+            }
+            gone
+        }
+    };
+    // what the summarizer kept for a session that is gone
+    tx.execute("DELETE FROM meta WHERE k LIKE 'summary_open_%' AND NOT EXISTS (SELECT 1 FROM session s WHERE 'summary_open_' || s.host || '_' || s.session_id = meta.k)", [])?;
     tx.execute("DELETE FROM delivery WHERE served_ms < ?1", [n.now - crate::delivery::KEEP])?;
     // reading: `deleted` counts memory rows; deleted tombstones (purged topic keys, event ids) also start the cleanup
     let tombs = tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;

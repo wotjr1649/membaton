@@ -60,7 +60,7 @@ pub fn example() -> serde_json::Value {
             "anthropic": {"model": "claude-haiku-5-5", "effort": "low"},
             "openai": {"model": "gpt-6-luna", "effort": "low"},
             "idle_minutes": 5,
-            "daily_calls": 200,
+            "daily_calls": null,
             "timeout_seconds": 120,
             "session_calls_per_hour": 20,
             "breaker_failures": 3,

@@ -1284,3 +1284,102 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     assert_eq!(count(&bak, "SELECT count(*) FROM memory_source"), generated);
     eprintln!("0012 P7 (d): backup {} MB", std::fs::metadata(&baks[0]).unwrap().len() / 1_000_000);
 }
+
+// ---- 0018 P4: the scheduler's rounds and the session prune beside hook clients ----
+
+/// 300 pending, 100 open-turn and 150 long-idle sessions, 6 hook clients and a pruner at once: every pending session gets its
+/// piece within a few checks (the round carries past the 100-run bound), the open turns below the size are left alone, the
+/// idle sessions go and nothing with summary work does, and no hook waits unreasonably.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "0018 P4 load run, a few minutes in a debug build: cargo test --test concurrency scheduler_ -- --ignored"]
+fn scheduler_rounds_and_session_prune_beside_hook_clients() {
+    use membaton::summarizer::{self, backend::fake::Fake};
+    let _g = serial();
+    let t0 = Instant::now();
+    let home = TempDir::new("p4l");
+    let (_repo_dir, r) = repo("p4l");
+    let mut s = Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() };
+    s.summarizer.backends = Ok(vec!["anthropic".into()]);
+    let core = Arc::new(Core::open(home.path(), "t".repeat(64), s, common::loaded_git("git"), home.path().join("user")).unwrap());
+    let fake = Fake::new([]);
+    core.summarizer.set_test_backend("anthropic", fake.clone());
+    let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
+    let rec = |text: &str| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}});
+    let req = |ev: &str, sid: &str, tp: Option<&Path>| HookRequest {
+        host: "codex".into(),
+        event: ev.into(),
+        session_id: sid.into(),
+        cwd: r.to_string_lossy().into(),
+        transcript_path: tp.map(|p| p.to_string_lossy().into_owned()),
+        source: (ev == "session-start").then(|| "startup".into()),
+        ..HookRequest::default()
+    };
+    let file = |name: &str| {
+        let p = home.path().join(format!("{name}.jsonl"));
+        std::fs::write(&p, format!("{}\n", rec(&format!("work of {name}")))).unwrap();
+        p
+    };
+    let w = policy::wall_ms();
+    let old = 40 * policy::DAY;
+    const PENDING: usize = 300;
+    for n in 0..PENDING {
+        let (sid, tp) = (format!("P{n:03}"), file(&format!("P{n:03}")));
+        for ev in ["session-start", "prompt", "stop"] {
+            core.hook_at(Host::Codex, &req(ev, &sid, Some(&tp)), w);
+        }
+        summarizer::stop_read(&core, Host::Codex, &sid).unwrap();
+    }
+    for n in 0..100 {
+        let (sid, tp) = (format!("O{n:03}"), file(&format!("O{n:03}")));
+        for ev in ["session-start", "prompt"] {
+            core.hook_at(Host::Codex, &req(ev, &sid, Some(&tp)), w);
+        }
+    }
+    for n in 0..150 {
+        let (sid, tp) = (format!("I{n:03}"), file(&format!("I{n:03}")));
+        core.hook_at(Host::Codex, &req("session-start", &sid, Some(&tp)), w);
+        core.conn().execute("UPDATE session SET last_seen_ms=?2, summary_offset=?3 WHERE session_id=?1", rusqlite::params![sid, w - old, std::fs::metadata(&tp).unwrap().len() as i64]).unwrap();
+        std::fs::File::options().write(true).open(&tp).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(40 * 86_400)).unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    let slowest_hook = AtomicU64::new(0);
+    std::thread::scope(|sc| {
+        for c in 0..6 {
+            let (core, req, stop, slowest_hook) = (&core, &req, &stop, &slowest_hook);
+            sc.spawn(move || {
+                let mut i = 0;
+                while !stop.load(Ordering::SeqCst) && i < 400 {
+                    let t = Instant::now();
+                    core.hook_at(Host::Codex, &req("prompt", &format!("c{c}"), None), policy::wall_ms());
+                    slowest_hook.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    i += 1;
+                }
+            });
+        }
+        let pruner = sc.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                core.tick(&mh, policy::wall_ms());
+                core.admin_memory("prune", &json!({}), policy::wall_ms()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        for _ in 0..8 {
+            summarizer::check(&core, &policy::wall_ms);
+        }
+        stop.store(true, Ordering::SeqCst);
+        pruner.join().unwrap();
+    });
+    let n = |sql: &str| -> i64 { core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'I%'"), 0, "the long-idle sessions are pruned");
+    assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'P%'"), PENDING as i64, "no pending session is pruned");
+    assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'O%'"), 100);
+    assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'P%' AND pending_ms IS NOT NULL"), 0, "every pending session had its turn");
+    assert_eq!(fake.inputs().len(), PENDING, "one call each");
+    let ic: String = core.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ic, "ok");
+    let hs = Duration::from_millis(slowest_hook.load(Ordering::SeqCst));
+    eprintln!("P4 scheduler load: slowest hook {hs:?}");
+    assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
+    done("P4 scheduler", t0);
+}

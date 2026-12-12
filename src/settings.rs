@@ -55,10 +55,10 @@ impl Cap {
     }
 }
 
-// The staged defaults of the three caps (0018 plan P1): today's finite values stay until the guards that make "off"
-// safe land (P4 for daily calls, P5 for the storage limits), where each becomes `Cap::Off`. An explicit "off" in the file
-// already means unlimited.
-pub const DEFAULT_DAILY_CALLS: Cap = Cap::Limit(200);
+// The staged defaults of the three caps (0018 plan P1): the daily calls are unlimited since P4 (its guards: the hourly and
+// circuit gates, the open-turn share); the storage limits keep today's finite values until P5, where each becomes `Cap::Off`.
+// An explicit "off" in the file already means unlimited.
+pub const DEFAULT_DAILY_CALLS: Cap = Cap::Off;
 pub const DEFAULT_DECISIONS_PER_PROJECT: Cap = Cap::Limit(200);
 pub const DEFAULT_CHECKPOINTS_PER_WORKTREE: Cap = Cap::Limit(300);
 
