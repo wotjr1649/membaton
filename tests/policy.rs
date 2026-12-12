@@ -146,6 +146,22 @@ fn restore_after_the_grace_period_is_refused() {
     assert_eq!(policy::restore(&mut d.conn, "p", dec_id, &st(), T0 + 8 * D).unwrap(), RestoreOutcome::GraceOver);
 }
 
+/// 0017 F5: a forget-root restore judges each row by the helper `list` and prune use: a row that expired before its forget is
+/// past its grace at its expiry plus the grace, not at its state change plus the grace.
+#[test]
+fn restore_judges_an_expired_forgotten_row_by_min_of_state_change_and_expiry() {
+    let mut d = db();
+    let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..st() };
+    let e = agent_cp(&mut d.conn, "expired, then forgotten", &[], &short, T0);
+    forget(&mut d.conn, Target::Id(e), Trust::User, T0 + 2 * H);
+    let (_, all) = policy::list(&d.conn, "p", true, T0 + 2 * H).unwrap();
+    let until = policy::restorable_until(all.iter().find(|r| r.id == e).unwrap(), &st()).unwrap();
+    assert_eq!(until, T0 + H + 7 * D);
+    walk(&d.conn, until + 60_000);
+    assert_eq!(policy::restore(&mut d.conn, "p", e, &st(), until + 60_000).unwrap(), RestoreOutcome::GraceOver, "past min(state change, expiry) + grace");
+    assert_eq!(state(&d.conn, e), "forgotten");
+}
+
 #[test]
 fn supersede_does_not_cascade() {
     let mut d = db();

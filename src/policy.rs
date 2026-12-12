@@ -1075,7 +1075,8 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
             tx.execute("UPDATE memory SET state='active', retired_ms=NULL, state_changed_ms=?2 WHERE id=?1", params![root_id, now])?;
             return Ok(RestoreOutcome::Unretired(root_id));
         }
-        if rs.iter().any(|r| r.state_changed_ms.unwrap_or(0) + ms(s.retention_grace) <= now) {
+        // 0017 F5: each row by the helper `list` and prune use
+        if rs.iter().any(|r| restorable_until(r, s).is_none_or(|u| u <= now)) {
             return Ok(RestoreOutcome::GraceOver);
         }
         for r in rs.iter().filter(|r| r.kind == "decision" && r.forgotten_from.as_deref() == Some("active")) {

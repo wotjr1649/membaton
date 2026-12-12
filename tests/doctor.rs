@@ -756,6 +756,81 @@ mod decisions_line {
     }
 }
 
+/// 0017 D3: the clock line tells a pending forward jump from a backward one; an accepted jump shows the prune hold, which
+/// ends after 24 hours.
+#[test]
+fn the_clock_line_tells_forward_from_backward_and_the_hold_follows_acceptance() {
+    use membaton::policy;
+    const H: i64 = 3_600_000;
+    const D: i64 = 24 * H;
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let forward = "the clock jumped forward at ";
+    let forward_rest = "UTC; recall uses the wall clock; nothing is deleted until the jump is accepted (an hour of use or `";
+    let back = "the clock went back at ";
+    let held = "held until ";
+    let reset = |c: &rusqlite::Connection| c.execute("DELETE FROM meta WHERE k IN ('high_water_ms','jump_since_ms','jump_last_w_ms','prune_hold_until_ms')", []).unwrap();
+    // pending forward: the high-water mark three days behind the wall clock
+    policy::clock(&conn, now - 3 * D).unwrap();
+    assert!(policy::clock(&conn, now).unwrap().jump);
+    let r = lab.run();
+    assert!(has(&r, "[warn] clock:", forward) && has(&r, "[warn] clock:", forward_rest) && has(&r, "[warn] clock:", "prune`) and for 24 hours after"), "{}", r.text());
+    assert!(!r.text().contains(back) && !has(&r, "[warn] prune:", held), "{}", r.text());
+    // pending backward
+    reset(&conn);
+    policy::clock(&conn, now + 3 * D).unwrap();
+    assert!(policy::clock(&conn, now).unwrap().jump);
+    let r = lab.run();
+    assert!(has(&r, "[warn] clock:", back) && !r.text().contains(forward), "{}", r.text());
+    // accepted automatically after an hour of use: no clock line, the hold line
+    reset(&conn);
+    policy::clock(&conn, now - 3 * D).unwrap();
+    policy::clock(&conn, now - 2 * H).unwrap();
+    assert!(!policy::clock(&conn, now).unwrap().jump);
+    let r = lab.run();
+    assert!(!r.text().contains("[warn] clock:") && has(&r, "[warn] prune:", held), "{}", r.text());
+    // accepted by `membaton prune`
+    reset(&conn);
+    policy::clock(&conn, now - 3 * D).unwrap();
+    assert!(!policy::accept_jump(&conn, now).unwrap().jump);
+    let r = lab.run();
+    assert!(!r.text().contains("[warn] clock:") && has(&r, "[warn] prune:", held), "{}", r.text());
+    // the hold's end: neither line
+    reset(&conn);
+    policy::clock(&conn, now - 5 * D).unwrap();
+    policy::accept_jump(&conn, now - D - 60_000).unwrap();
+    let r = lab.run();
+    assert!(!r.text().contains("[warn] clock:") && !has(&r, "[warn] prune:", held), "{}", r.text());
+}
+
+/// 0017 spec 8: the summarizer calls line counts the UTC days of the last 7 on which the calls reached the cap.
+#[test]
+fn the_calls_line_counts_the_days_the_cap_was_reached() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 2}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let day = |n: i64| now - now.rem_euclid(86_400_000) - n * 86_400_000 + 1000;
+    let call = |at: i64, latency: Option<i64>| {
+        conn.execute("INSERT INTO summary_log(at_ms, backend, outcome, latency_ms) VALUES (?1, 'codex', 'written', ?2)", rusqlite::params![at, latency]).unwrap();
+    };
+    let r = lab.run();
+    assert!(has(&r, "[ok] summarizer calls:", "0 today of 2 (UTC day); cap reached on 0 of the last 7 UTC days"), "{}", r.text());
+    // today, 6 days ago and 7 days ago at the cap; 2 days ago one call and one that reached no backend
+    for n in [0, 6, 7] {
+        call(day(n), Some(5));
+        call(day(n) + 1, Some(5));
+    }
+    call(day(2), Some(5));
+    call(day(2) + 1, None);
+    // tomorrow at the cap (a clock that was set back): not today, not one of the last 7 days
+    call(day(-1), Some(5));
+    call(day(-1) + 1, Some(5));
+    let r = lab.run();
+    assert!(has(&r, "[ok] summarizer calls:", "2 today of 2 (UTC day); cap reached on 2 of the last 7 UTC days"), "{}", r.text());
+}
+
 #[test]
 fn a_scrub_cleanup_left_open_is_a_warning_until_it_completes() {
     let lab = Lab::good();

@@ -33,6 +33,8 @@ fn home(with_port: bool) -> Home {
     if with_port {
         std::fs::write(dir.path().join("settings.json"), json!({"daemon": {"port": port}}).to_string()).unwrap();
     }
+    // the daemon's git gets 20 s, as `loaded_git` gives it in process; no test here exercises the product's 2 s over HTTP
+    std::fs::write(dir.path().join("test-git-timeout-ms"), "20000").unwrap();
     Home { dir, port }
 }
 
@@ -45,10 +47,24 @@ fn membaton(home: &Path, args: &[&str]) -> Command {
     c
 }
 
-/// Runs a command that must end on its own within 20 seconds.
-fn finish(mut c: Command) -> Output {
+/// Runs a daemon-only command (`daemon run|status|stop`) that must end on its own within 20 seconds.
+fn finish(c: Command) -> Output {
+    finish_within(c, Duration::from_secs(20), None)
+}
+
+/// A memory command's outer limit: its 60 s exchange with the daemon (src/memcli.rs) plus 15 s for the process's start and end.
+const MEMORY_CLI_LIMIT: Duration = Duration::from_secs(75);
+
+/// Runs a command that must end on its own within `limit`, with `stdin` written to it when given.
+fn finish_within(mut c: Command, limit: Duration, stdin: Option<&[u8]>) -> Output {
+    if stdin.is_some() {
+        c.stdin(Stdio::piped());
+    }
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(20);
+    if let Some(input) = stdin {
+        child.stdin.take().unwrap().write_all(input).unwrap();
+    }
+    let until = Instant::now() + limit;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > until {
             let _ = child.kill();
@@ -410,7 +426,9 @@ fn project() -> TempDir {
 
 fn admin(h: &Home, op: &str, auth: &str, body: &Value) -> (u16, Value) {
     let a = bearer(auth);
-    let r = req(h.port, "POST", &format!("/admin/memory/{op}"), &[("Authorization", &a), ("Content-Type", "application/json")], &body.to_string());
+    // the 60 s exchange budget of `membaton`'s memory commands (src/memcli.rs), not `req`'s 10 s: the daemon's git has 20 s here
+    let headers = [("Authorization", a.as_str()), ("Content-Type", "application/json")];
+    let r = client::request(h.port, "POST", &format!("/admin/memory/{op}"), &headers, body.to_string().as_bytes(), Duration::from_secs(60)).unwrap();
     (r.status, r.json())
 }
 
@@ -506,6 +524,14 @@ fn admin_show_route() {
     assert_eq!((s, v["error"].as_str()), (400, Some("give an id")));
 }
 
+/// 0017 P1: a daemon test home gives the daemon's git the 20 s that `loaded_git` gives it in process (`test-git-timeout-ms`,
+/// settings.md; the product's 2 s stays), so a run beside other builds does not read as "git did not answer" (the limit
+/// itself is covered by `a_memory_command_tells_git_not_answering_from_no_project`).
+#[test]
+fn a_daemon_test_home_gives_git_the_loaded_machine_limit() {
+    assert_eq!(std::fs::read_to_string(home(true).dir.path().join("test-git-timeout-ms")).unwrap(), "20000");
+}
+
 #[test]
 fn show_prints_a_checkpoint_whole_with_evidence_and_sources() {
     use common::{gs, origin, written};
@@ -556,11 +582,14 @@ fn admin_decision_add_redacts_and_rejects() {
 fn retention_apply_is_refused_when_the_files_retention_differs() {
     let h = home(true);
     let _d = Daemon::start(&h);
-    std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {"decision": "30d"}}).to_string()).unwrap();
     let want = "settings.json changed since the daemon started; run `membaton daemon stop`, then try again";
-    for (op, body) in [("retention-plan", json!({})), ("retention-apply", json!({"plan": policy::RetentionPlan::default()}))] {
-        let (s, v) = admin(&h, op, TOKEN, &body);
-        assert_eq!((s, v["error"].as_str()), (400, Some(want)), "{op}");
+    // 0017 spec 2: the new retention keys count as retention too
+    for key in ["decision", "standing_grace", "backup", "codex_logs"] {
+        std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {key: "5d"}}).to_string()).unwrap();
+        for (op, body) in [("retention-plan", json!({})), ("retention-apply", json!({"plan": policy::RetentionPlan::default()}))] {
+            let (s, v) = admin(&h, op, TOKEN, &body);
+            assert_eq!((s, v["error"].as_str()), (400, Some(want)), "{key} {op}");
+        }
     }
 }
 
@@ -808,7 +837,7 @@ fn the_start_sweep_deletes_old_temporary_copies_of_the_token_and_env_only() {
 fn in_dir(h: &Home, dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let mut c = membaton(h.dir.path(), args);
     c.current_dir(dir).envs(vars.iter().copied());
-    let o = finish(c);
+    let o = finish_within(c, MEMORY_CLI_LIMIT, None);
     (o.status.code(), String::from_utf8_lossy(&o.stdout).trim().to_string(), String::from_utf8_lossy(&o.stderr).trim().to_string())
 }
 
@@ -823,10 +852,8 @@ fn memory_commands_outputs_and_exit_codes() {
     let id: i64 = out.split_whitespace().nth(1).unwrap().parse().unwrap();
     // the body from standard input
     let mut c = membaton(h.dir.path(), &["decision", "add", "db", "from stdin", "-"]);
-    c.current_dir(p.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(b"read from stdin\n").unwrap();
-    let o = child.wait_with_output().unwrap();
+    c.current_dir(p.path());
+    let o = finish_within(c, MEMORY_CLI_LIMIT, Some(b"read from stdin\n"));
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(count(&h, "SELECT count(*) FROM memory WHERE body='read from stdin'"), 1);
     let (code, out, _) = run(&["list"]);

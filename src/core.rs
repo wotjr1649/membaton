@@ -273,7 +273,7 @@ impl Core {
         if !file.errors.is_empty() {
             return Some("settings error".into());
         }
-        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace);
+        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace, s.retention_standing_grace, s.retention_backup, s.retention_codex_logs);
         (r(&file.settings) != r(&self.settings)).then(|| "settings.json changed since the daemon started; run `membaton daemon stop`".into())
     }
 

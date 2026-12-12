@@ -9,7 +9,8 @@
 //! - `error`: a method answered with a JSON-RPC error; `exit_at_start`: exit with this code before reading anything;
 //!   `hang_after`: stop reading stdin (while alive) after answering this method; `long_line`: write a line of this many
 //!   bytes before answering `initialize`; `grandchild`: at start, start a copy of itself that inherits stdout and
-//!   sleeps 120 s (its pid recorded);
+//!   sleeps 120 s (its pid recorded); `flood`: after the `turn/start` answer, write notification lines of this many bytes
+//!   until stdout breaks;
 //! - `before`: messages sent after the `turn/start` answer and before the default turn; `turn`: messages that
 //!   replace the default turn (an agent message with `answer`, token usage, `turn/completed`). A message with `id`
 //!   and `method` is a server request whose answer is read before going on; `{"hang": true}` waits until killed.
@@ -94,6 +95,13 @@ fn main() {
         }
         if method != "turn/start" {
             continue;
+        }
+        if let Some(n) = script["flood"].as_u64() {
+            let head = r#"{"method":"item/agentMessage/delta","params":{"delta":""#;
+            let line = format!("{head}{}\"}}}}", "x".repeat(n as usize - head.len() - 4));
+            let mut o = std::io::stdout();
+            while writeln!(o, "{line}").is_ok() {}
+            return;
         }
         let answer = script["answer"].as_str().unwrap_or(ANSWER);
         let params = |item: Value| json!({"threadId": "thread-1", "turnId": "turn-1", "item": item});

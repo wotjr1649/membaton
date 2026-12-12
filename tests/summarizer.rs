@@ -855,6 +855,72 @@ fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
     assert!(inputs[0].contains("characters left out …]"), "the session part is cut to 24,000");
 }
 
+/// 0017 D2: a changed transcript path drops the measured length, so a new file shorter than the old one is read.
+#[test]
+fn the_size_trigger_reads_a_changed_path_to_a_smaller_file() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (old, new) = (lab.transcript("old"), lab.transcript("new"));
+    // about 40,000 characters of history before the session's offset (set past it below)
+    append(&old, &vec![xu(&"h".repeat(1900)); 20]);
+    lab.pending(Host::Codex, "A", &old, t);
+    lab.sql(&format!("UPDATE session SET summary_offset={}", len(&old)));
+    lab.hook(Host::Codex, "prompt", "A", Some(&old), t + 1000);
+    append(&old, &[xu("small")]);
+    lab.check(t + MIN);
+    assert!(lab.fake.inputs().is_empty(), "a small part");
+    append(&new, &[xu("start")]);
+    lab.hook(Host::Codex, "prompt", "A", Some(&new), t + MIN + 1000);
+    append(&new, &vec![xu(&"r".repeat(1900)); 13]);
+    assert!(len(&new) < len(&old));
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "over 24,000 new characters in the shorter new file");
+}
+
+/// 0017 D2: a transcript that shrank on the same path is measured again, and growth after it fires.
+#[test]
+fn the_size_trigger_measures_a_shrunk_transcript_again() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &vec![xu(&"h".repeat(1900)); 20]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.sql(&format!("UPDATE session SET summary_offset={}", len(&tp)));
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    append(&tp, &[xu("small")]);
+    lab.check(t + MIN);
+    let before = len(&tp);
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("rewritten")]);
+    lab.check(t + 2 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "a short file");
+    append(&tp, &vec![xu(&"r".repeat(1900)); 13]);
+    assert!(len(&tp) < before);
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "over 24,000 characters after the shrink");
+}
+
+/// 0017 D2: an unchanged length is not read again, even when a read would now fire.
+#[test]
+fn the_size_trigger_does_not_read_an_unchanged_length() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &vec![xu(&"h".repeat(1900)); 20]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.sql(&format!("UPDATE session SET summary_offset={}", len(&tp)));
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    append(&tp, &[xu("small")]);
+    lab.check(t + MIN);
+    // from offset 0 the window now holds the 40,000-character history
+    lab.sql("UPDATE session SET summary_offset=0");
+    lab.check(t + 2 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "the same length is not read");
+    append(&tp, &[xu("more")]);
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "a changed length is read");
+}
+
 /// 0016 P0 row 7: the hourly tick keeps `measured` and `git_states` entries of live sessions only (a recorded host process
 /// that has not ended; without one, a hook or transcript growth within 12 times the idle time, as summarizer-runs.md reads
 /// a host process) and clears the scope cache.

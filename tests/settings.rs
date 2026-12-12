@@ -225,6 +225,46 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     assert_eq!(l.warnings, ["unknown key summarizer.codex.effort"]);
 }
 
+/// 0017 spec 2 (U102): every new policy number is a file-only setting with a default and validation.
+#[test]
+fn the_0017_keys_have_defaults_validation_and_are_file_only() {
+    let d = TempDir::new("set");
+    let s = load(d.path(), &no_env).settings;
+    assert_eq!((s.standing_per_project, s.standing_per_session), (30, 3));
+    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.stale_handoff_before_expiry), (days(90), days(180), days(7)));
+    assert_eq!((s.retention_backup, s.retention_codex_logs), (days(30), days(14)));
+    put(&d, br#"{"limits": {"standing_per_project": 2, "standing_per_session": 1}, "retention": {"standing_grace": "10d", "backup": "48h", "codex_logs": "1d"},
+        "inject": {"stale": {"standing_review_after": "200d", "handoff_before_expiry": "3d"}}}"#);
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?} {:?}", l.errors, l.warnings);
+    let s = &l.settings;
+    assert_eq!((s.standing_per_project, s.standing_per_session), (2, 1));
+    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.stale_handoff_before_expiry), (days(10), days(200), days(3)));
+    assert_eq!((s.retention_backup, s.retention_codex_logs), (days(2), days(1)));
+    // a wrong value: an error that stops prune, and the key behaves as its default
+    for (key, bad) in [
+        ("limits.standing_per_project", "0"),
+        ("limits.standing_per_session", "\"3\""),
+        ("retention.standing_grace", "\"off\""),
+        ("retention.backup", "\"0d\""),
+        ("retention.codex_logs", "14"),
+        ("inject.stale.standing_review_after", "\"366d\""),
+        ("inject.stale.handoff_before_expiry", "\"7w\""),
+    ] {
+        put(&d, format!("{{\"{key}\": {bad}}}").as_bytes());
+        let l = load(d.path(), &no_env);
+        assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with(key), "{key}: {:?}", l.errors);
+        assert_eq!(l.settings, Settings::default(), "{key}");
+    }
+    // file only: their environment variables change nothing
+    std::fs::remove_file(settings_path(d.path())).unwrap();
+    let new = ["limits.standing_per_project", "limits.standing_per_session", "retention.standing_grace", "retention.backup", "retention.codex_logs", "inject.stale.standing_review_after", "inject.stale.handoff_before_expiry"];
+    let env = |n: &str| new.iter().any(|k| env_name(k) == n).then(|| if n.contains("LIMITS") { "9" } else { "2d" }.to_string());
+    let l = load(d.path(), &env);
+    assert!(l.errors.is_empty());
+    assert_eq!(l.settings, Settings::default());
+}
+
 #[test]
 fn the_removed_summarizer_keys_only_warn() {
     let d = TempDir::new("set");

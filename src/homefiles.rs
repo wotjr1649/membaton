@@ -41,13 +41,13 @@ the logs.
 /// Every key of settings.md's table at its default, nested; `null` where there is none.
 pub fn example() -> serde_json::Value {
     json!({
-        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d"},
+        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d", "standing_grace": "90d", "backup": "30d", "codex_logs": "14d"},
         "inject": {
             "session_start": {"max_tokens": 1200, "decisions": 15, "other_worktrees": 3},
             "prompt_delta": {"max_items": 3},
-            "stale": {"reverify_after": "60d", "promote_before_expiry": "14d"}
+            "stale": {"reverify_after": "60d", "promote_before_expiry": "14d", "standing_review_after": "180d", "handoff_before_expiry": "7d"}
         },
-        "limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300},
+        "limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300, "standing_per_project": 30, "standing_per_session": 3},
         "daemon": {"port": null},
         "git": {"path": null},
         "metrics": {"enabled": true},

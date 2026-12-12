@@ -449,6 +449,169 @@ fn an_over_long_line_from_codex_is_transient() {
     assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::Transient("a line from Codex is too long".into())));
 }
 
+// ---- 0017 R4: the stdout queue ----
+
+/// A synthetic app-server stdout: `small` notification lines, then `big` lines of 16 MiB less one byte (the longest line
+/// allowed is 16 MiB). `done` is set when it is spent and `dropped` when the reader thread lets it go.
+struct Flood {
+    lines: Vec<(Vec<u8>, usize)>,
+    pos: usize,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Flood {
+    fn new(small_bytes: usize, big: usize) -> Flood {
+        let small = br#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-1","turnId":"turn-1","tokenUsage":{}}}"#.to_vec();
+        let small = [small, b"\n".to_vec()].concat();
+        let head = br#"{"method":"item/agentMessage/delta","params":{"delta":""#;
+        let mut line = head.to_vec();
+        line.resize(16 * 1024 * 1024 - 4, b'x');
+        line.extend_from_slice(b"\"}}\n");
+        let n = small_bytes / small.len();
+        Flood { lines: vec![(small, n), (line, big)], pos: 0, done: Arc::default(), dropped: Arc::default() }
+    }
+
+    /// (lines, bytes) it holds.
+    fn total(&self) -> (usize, usize) {
+        self.lines.iter().fold((0, 0), |(n, b), (l, k)| (n + k, b + l.len() * k))
+    }
+}
+
+impl std::io::Read for Flood {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let Some((line, left)) = self.lines.iter_mut().find(|(_, k)| *k > 0) else {
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(0);
+        };
+        let n = (line.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&line[self.pos..self.pos + n]);
+        self.pos += n;
+        if self.pos == line.len() {
+            self.pos = 0;
+            *left -= 1;
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for Flood {
+    fn drop(&mut self) {
+        self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The slowed reader: takes nothing until the source is spent or the queue stopped growing for half a second (the reader
+/// thread waits for room); then every line. Returns (lines, bytes) received.
+fn slow_drain(q: &codex::Lines, done: &std::sync::atomic::AtomicBool) -> (usize, usize) {
+    let mut last = (q.queued(), Instant::now());
+    while !done.load(std::sync::atomic::Ordering::SeqCst) && last.1.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(50));
+        if q.queued() != last.0 {
+            last = (q.queued(), Instant::now());
+        }
+    }
+    let (mut n, mut b) = (0, 0);
+    loop {
+        match q.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(l)) => (n, b) = (n + 1, b + l.len()),
+            Ok(Err(e)) => panic!("{e}"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return (n, b),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+/// 0017 R4 (spec 9): 64 MiB of small notifications, then 16 MiB lines, against a slowed reader. Without a bound the queue
+/// peaks above the allowed 64 MiB, so it is bounded by bytes; bounded, it never passes 64 MiB and loses no line.
+#[test]
+fn the_stdout_queue_is_bounded_by_bytes_and_loses_no_line() {
+    let mib = 1024 * 1024;
+    let f = Flood::new(64 * mib, 4);
+    let (want, done) = (f.total(), f.done.clone());
+    let q = codex::Lines::start(f, usize::MAX);
+    assert_eq!(slow_drain(&q, &done), want);
+    let unbounded = q.peak();
+    let f = Flood::new(64 * mib, 4);
+    let done = f.done.clone();
+    let q = codex::Lines::start(f, codex::QUEUE_BYTES);
+    assert_eq!(slow_drain(&q, &done), want, "every line, in full");
+    let bounded = q.peak();
+    eprintln!("R4 peak queued bytes: unbounded {unbounded}, bounded {bounded}, allowed {}", codex::QUEUE_BYTES);
+    assert!(unbounded > codex::QUEUE_BYTES, "the measurement that bounds the queue: {unbounded}");
+    assert!(bounded <= codex::QUEUE_BYTES, "{bounded}");
+}
+
+/// 0017 R4: a reader thread waiting on a full queue ends when the receiver drops (the call's end, its time limit or the
+/// daemon's stop all drop it).
+#[test]
+fn a_reader_waiting_on_a_full_queue_ends_when_the_receiver_drops() {
+    let f = Flood::new(64 * 1024 * 1024, 4);
+    let (done, dropped) = (f.done.clone(), f.dropped.clone());
+    let q = codex::Lines::start(f, codex::QUEUE_BYTES);
+    let mut last = (0, Instant::now());
+    while last.1.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(50));
+        if q.queued() != last.0 {
+            last = (q.queued(), Instant::now());
+        }
+    }
+    assert!(!done.load(std::sync::atomic::Ordering::SeqCst) && q.queued() <= codex::QUEUE_BYTES, "the queue is full and the reader waits");
+    drop(q);
+    let t0 = Instant::now();
+    while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(t0.elapsed() < Duration::from_secs(5), "the reader thread still runs");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 0017 R4: an app-server that floods stdout with 16 MiB lines still ends at the call's time limit, its tree ended.
+#[test]
+fn a_flooding_app_server_ends_at_the_time_limit() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"flood": 16 * 1024 * 1024 - 1}));
+    let t0 = Instant::now();
+    let r = rig.call(Duration::from_secs(3));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the flooding app-server was killed");
+}
+
+/// A child process of the test below (this test executable run again): the daemon's stop, which only the daemon sets and
+/// which stays set, during a flooding call.
+#[test]
+#[ignore = "a child process of a_flooding_app_server_ends_at_the_daemon_stop"]
+fn flood_stop_child() {
+    if std::env::var_os("FLOOD_STOP_CHILD").is_none() {
+        return;
+    }
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    rig.script(json!({"flood": 16 * 1024 * 1024 - 1}));
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        membaton::proc::stop_children();
+    });
+    let t0 = Instant::now();
+    let r = rig.call(Duration::from_secs(60));
+    assert_eq!(r, Reply { result: Err(Failure::Transient("time limit".into())), reached: true });
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(gone(rig.starts()[0]["pid"].as_i64().unwrap()), "the flooding app-server was killed");
+}
+
+/// 0017 R4: the daemon's stop ends a call whose app-server floods stdout.
+#[test]
+fn a_flooding_app_server_ends_at_the_daemon_stop() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "flood_stop_child", "--ignored", "--test-threads=1", "--nocapture"])
+        .env("FLOOD_STOP_CHILD", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn the_link_is_checked_before_each_run_and_no_record_is_a_setup_error() {
     let rig = Rig::new(json!({}));
@@ -817,11 +980,16 @@ fn the_app_server_tree_ends_after_the_call_and_at_the_time_limit() {
 
 #[test]
 fn an_app_server_that_cannot_run_is_transient_and_reaches_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
-    std::fs::write(rig.bin.join("codex.exe"), "not a program").unwrap();
+    // Deny the loader access to a real PE; a text .exe opens Windows' 16-bit application dialog.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(rig.bin.join("codex.exe")).unwrap();
     let r = rig.call(Duration::from_secs(30));
     assert!(!r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m.starts_with("cannot start the backend (")), "{r:?}");
+    assert!(rig.starts().is_empty());
+    drop(held);
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok(), "the executable runs after its handle closes");
 }
 
 #[test]

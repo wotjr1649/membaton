@@ -446,8 +446,14 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     mcp_eras(c, Some(&conn), r);
     let now = auth::now_ms();
     let num = |k: &str| meta(&conn, k).and_then(|v| v.parse::<i64>().ok());
+    // 0017 D3: a pending jump is forward while the wall clock it saw last is ahead of the high-water mark
     if let Some(since) = num("jump_since_ms") {
-        r.warn("clock", format!("the clock went back at {} UTC; times use the high-water mark until it catches up", crate::summarizer::utc(since)));
+        let at = crate::summarizer::utc(since);
+        if num("jump_last_w_ms").zip(num("high_water_ms")).is_some_and(|(w, hw)| w > hw) {
+            r.warn("clock", format!("the clock jumped forward at {at} UTC; recall uses the wall clock; nothing is deleted until the jump is accepted (an hour of use or `membaton prune`) and for 24 hours after"));
+        } else {
+            r.warn("clock", format!("the clock went back at {at} UTC; times use the high-water mark until it catches up"));
+        }
     }
     r.ok("last prune", num("last_prune_ms").map_or_else(|| "not yet".into(), |t| format!("{} UTC", crate::summarizer::utc(t))));
     if let Some(until) = num("prune_hold_until_ms").filter(|&u| u > now) {
@@ -466,8 +472,20 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         }
     }
     let day = now - now.rem_euclid(86_400_000);
-    let calls: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1", [day], |row| row.get(0)).unwrap_or(0);
-    r.ok("summarizer calls", format!("{calls} today of {} (UTC day)", s.summarizer.daily_calls));
+    // [day, next UTC midnight), as `calls_today` counts: a call dated after it (a clock that was set back) is neither today's nor one of the 7 days
+    let next = day + 86_400_000;
+    let calls: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [day, next], |row| row.get(0)).unwrap_or(0);
+    // 0017 spec 8: the UTC days of the last 7, today included, whose calls reached the cap
+    let cap = i64::from(s.summarizer.daily_calls);
+    let reached: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM (SELECT at_ms / 86400000 FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?3 GROUP BY 1 HAVING count(*) >= ?2)",
+            [day - 6 * 86_400_000, cap, next],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let days = if cap > 0 { format!("; cap reached on {reached} of the last 7 UTC days") } else { String::new() };
+    r.ok("summarizer calls", format!("{calls} today of {} (UTC day){days}", s.summarizer.daily_calls));
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
         .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))

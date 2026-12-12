@@ -444,6 +444,10 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     let fresh = r.event == "session-start" && matches!(r.source.as_deref(), Some("startup" | "clear"));
     let offset = if new && !fresh { None } else { offset };
     let changed = given.is_some_and(|g| stored.as_deref().is_some_and(|s| s != g));
+    if changed {
+        // 0017 D2: the size trigger measures the new file afresh
+        core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ses.host.as_str(), ses.session_id.clone()));
+    }
     // the end of the last complete line: for a NULL offset, a changed path, and for Stop under `none`
     let need = (given.is_some() && (offset.is_none() || (changed && !fresh))) || (stop && none);
     let path = given.map(String::from).or(stored);
@@ -919,12 +923,12 @@ fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
     if !p.turn_open && w - idle_since >= i64::from(s.idle_minutes) * MINUTE {
         return true;
     }
-    // size: measured only when the file grew since the last measurement
+    // size: measured only when the length changed since the last measurement (a shrink too, 0017 D2)
     let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return false };
     let key = (p.host.as_str(), p.session_id.clone());
     {
         let mut m = core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner());
-        if m.get(&key).is_some_and(|&l| l >= len) {
+        if m.get(&key) == Some(&len) {
             return false;
         }
         m.insert(key, len);

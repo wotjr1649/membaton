@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -304,10 +304,10 @@ impl Backend for Codex {
             Ok(sp) => sp,
             Err(e) => return Reply { result: Err(backend::not_started(e, NO_EXE)), reached: false },
         };
-        let (tx, rx) = mpsc::channel();
-        if let Some(out) = sp.child.stdout.take() {
-            std::thread::spawn(move || read_lines(out, &tx));
-        }
+        let rx = match sp.child.stdout.take() {
+            Some(out) => Lines::start(out, QUEUE_BYTES),
+            None => Lines::start(io::empty(), QUEUE_BYTES),
+        };
         // stdin is written from its own thread, so a child that stops reading cannot hold the call past its
         // time limit: ending the tree in `Session::end` breaks the pipe and ends that thread
         let (to_child, lines) = mpsc::channel::<String>();
@@ -331,22 +331,88 @@ impl Backend for Codex {
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const TOO_LONG: &str = "a line from Codex is too long";
 
-/// Sends each stdout line to `tx` until the output ends, a read fails or a line passes `MAX_LINE`.
-fn read_lines(out: ChildStdout, tx: &Sender<Result<String, &'static str>>) {
+/// The stdout bytes queued between the reader thread and the call (0017 R4: an unbounded queue passed this under a slowed
+/// reader); the reader waits while one more line would pass it, so the app-server's writes wait in turn.
+pub const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The app-server's stdout lines, read by their own thread and bounded by bytes, not lines.
+#[doc(hidden)]
+pub struct Lines {
+    rx: Receiver<Result<String, &'static str>>,
+    room: Arc<Room>,
+}
+
+/// Queued bytes, their peak and whether the receiving side is gone, shared with the reader thread.
+#[derive(Default)]
+struct Room {
+    q: Mutex<(usize, usize, bool)>,
+    cv: Condvar,
+}
+
+impl Lines {
+    /// Starts the reader thread over `out`, queueing at most `cap` bytes (one line may pass it in an empty queue).
+    pub fn start(out: impl Read + Send + 'static, cap: usize) -> Lines {
+        let (tx, rx) = mpsc::channel();
+        let room = Arc::new(Room::default());
+        let r = room.clone();
+        std::thread::spawn(move || read_lines(out, &tx, &r, cap));
+        Lines { rx, room }
+    }
+
+    pub fn recv_timeout(&self, d: Duration) -> Result<Result<String, &'static str>, RecvTimeoutError> {
+        let m = self.rx.recv_timeout(d)?;
+        if let Ok(l) = &m {
+            self.room.q.lock().unwrap_or_else(|e| e.into_inner()).0 -= l.len();
+            self.room.cv.notify_all();
+        }
+        Ok(m)
+    }
+
+    /// The bytes queued now.
+    pub fn queued(&self) -> usize {
+        self.room.q.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// The most bytes queued at once.
+    pub fn peak(&self) -> usize {
+        self.room.q.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+}
+
+impl Drop for Lines {
+    /// A reader waiting for room ends.
+    fn drop(&mut self) {
+        self.room.q.lock().unwrap_or_else(|e| e.into_inner()).2 = true;
+        self.room.cv.notify_all();
+    }
+}
+
+/// Sends each stdout line to `tx`, waiting while the queue has no room, until the output ends, a read fails, a line passes
+/// `MAX_LINE` or the receiver is gone.
+fn read_lines(out: impl Read, tx: &Sender<Result<String, &'static str>>, room: &Room, cap: usize) {
     let mut r = BufReader::new(out);
     loop {
         let mut buf = Vec::new();
-        match (&mut r).take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
+        let line = match (&mut r).take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => return,
             Ok(_) if buf.len() as u64 > MAX_LINE => {
                 let _ = tx.send(Err(TOO_LONG));
                 return;
             }
-            Ok(_) => {
-                if tx.send(Ok(String::from_utf8_lossy(&buf).into_owned())).is_err() {
-                    return;
-                }
-            }
+            Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
+        };
+        let mut q = room.q.lock().unwrap_or_else(|e| e.into_inner());
+        while !q.2 && q.0 > 0 && q.0 + line.len() > cap {
+            q = room.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        if q.2 {
+            return;
+        }
+        q.0 += line.len();
+        q.1 = q.1.max(q.0);
+        drop(q);
+        if tx.send(Ok(line)).is_err() {
+            return;
         }
     }
 }
@@ -381,7 +447,7 @@ struct Session {
     exited: Option<Instant>,
     /// Lines for the stdin writer thread.
     stdin: Option<Sender<String>>,
-    rx: Receiver<Result<String, &'static str>>,
+    rx: Lines,
     /// The time limit of the whole call, its end included.
     until: Instant,
     id: u64,

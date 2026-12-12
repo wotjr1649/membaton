@@ -895,17 +895,25 @@ fn curl_answers_although_a_grandchild_holds_stdout_and_its_tree_ends_after_the_c
 
 #[test]
 fn a_backend_program_that_exists_but_cannot_run_is_transient_and_reaches_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
     let cannot_start = |r: &Reply| !r.reached && matches!(&r.result, Err(Failure::Transient(m)) if m.starts_with("cannot start the backend ("));
     let rig = Rig::new(json!({}));
     rig.env_file("CLAUDE_CODE_OAUTH_TOKEN=tok\n");
-    std::fs::write(rig.bin.join("claude.exe"), "not a program").unwrap();
+    // Deny the loader access to a real PE; a text .exe opens Windows' 16-bit application dialog.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(rig.bin.join("claude.exe")).unwrap();
     let r = rig.call();
     assert!(cannot_start(&r), "{r:?}");
+    assert!(rig.launches().is_empty());
+    drop(held);
+    assert!(rig.call().result.is_ok(), "the executable runs after its handle closes");
     let t = TempDir::new("curlbad");
-    let bad = t.path().join("curl.exe");
-    std::fs::write(&bad, "not a program").unwrap();
+    let bad = fake_curl(t.path(), json!({}));
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&bad).unwrap();
     let r = curl_call(&bad, Duration::from_secs(30));
     assert!(cannot_start(&r), "{r:?}");
+    assert!(fake_launches(t.path()).is_empty());
+    drop(held);
+    assert!(curl_call(&bad, Duration::from_secs(30)).result.is_ok(), "the executable runs after its handle closes");
 }
 
 #[test]
