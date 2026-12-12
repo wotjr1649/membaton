@@ -116,7 +116,9 @@ impl Core {
             if r.seq.is_none() && r.shown.is_empty() {
                 return Err(HookFail::Log("ack without seq".into()));
             }
-            delivery::mark_shown(&self.conn(), host, &r.session_id, &r.shown)?;
+            // the wait receipts (spec 7) are split out first; the ledger sees only its own nonces
+            let shown = summarizer::wait::acknowledge(&self.conn(), host, &r.session_id, &r.shown)?;
+            delivery::mark_shown(&self.conn(), host, &r.session_id, &shown)?;
             return match r.seq.map(|a| inject::ack(&self.conn(), host, &r.session_id, a)).transpose()? {
                 Some(None) => Err(HookFail::Log("ack for an unknown session".into())),
                 _ => Ok(HookResponse::default()),
@@ -168,16 +170,29 @@ impl Core {
             "session-start" => {
                 let git = branch()?;
                 let cx = StartCtx { session: ses, git: &git, settings: &self.settings };
-                let lost = delivery::lost_unshown(&self.conn(), ses)?;
+                let mut lost = delivery::lost_unshown(&self.conn(), ses)?;
                 let lost_notice = (!lost.is_empty()).then(|| delivery::LOST_NOTICE.to_string());
-                notice = [summarizer::notices(self, host, w)?, lost_notice].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+                // the wait notice is reserved before the data block is fitted: the output counts it. A session whose own notice
+                // covers a machine-wide wait leaves the host's global notice of it out, so the start shows it once.
+                let join = |parts: &[Option<&str>]| parts.iter().flatten().copied().collect::<Vec<_>>().join(" ");
+                let covers = summarizer::wait::covers(self, ses, w)?;
+                let global = summarizer::notices(self, host, w, covers)?;
+                let wait = summarizer::wait::issue(self, ses, w, &|t| {
+                    inject::host_fits(host, &crate::hookcli::session_start_output(Some(&join(&[global.as_deref(), lost_notice.as_deref(), Some(t)])), ""))
+                })?;
+                let text = join(&[global.as_deref(), lost_notice.as_deref(), wait.as_ref().map(|x| x.text.as_str())]);
+                notice = (!text.is_empty()).then_some(text);
+                lost.extend(wait.map(|x| x.token));
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, lost)
             }
             "prompt" => {
                 // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
                 let git = delivery::needs_start(&self.conn(), ses)?.then(|| reg.start_git.clone().unwrap_or_else(GitState::unknown));
                 let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: rec };
-                let a = inject::prompt_answer(&mut self.conn(), &cx, w)?;
+                // room for the lost-row notice too, which the answer may carry besides
+                let wait = summarizer::wait::issue(self, ses, w, &|t| inject::host_fits(host, &inject::prompt_output(Some(&format!("{} {t}", delivery::LOST_NOTICE)), "")))?;
+                let mut a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()))?;
+                a.lost.extend(wait.map(|x| x.token));
                 (a.output, a.seq, a.lost)
             }
             // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards

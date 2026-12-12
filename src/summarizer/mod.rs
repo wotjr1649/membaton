@@ -10,6 +10,7 @@ pub mod codex;
 pub mod detect;
 pub mod setup;
 pub mod transcript;
+pub mod wait;
 
 use crate::core::Core;
 use crate::hook::HookRequest;
@@ -681,8 +682,10 @@ pub fn cap_reached(conn: &Connection, s: &SummarizerSettings, w: i64) -> rusqlit
     Ok(!s.daily_calls.allows(calls_today(conn, w)?))
 }
 
-/// The session-start notices of section 16 (0002 section 4), each kind on its own schedule, joined with a space.
-pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<String>> {
+/// The session-start notices of section 16 (0002 section 4), each kind on its own schedule, joined with a space. `covered`: the
+/// session's own wait notice (spec 7) already says (`covers`: the list error, the daily limit, or the stops and usage limits of the
+/// backends) are left out, and only their marks stay for a session that has no notice of its own.
+pub fn notices(core: &Core, host: Host, w: i64, covers: wait::Covers) -> rusqlite::Result<Option<String>> {
     let s = core.summarizer.settings();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -696,14 +699,14 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
             meta_put(&tx, &key("none"), &format!("0002 {w}"))?;
         }
         // once for each modification time of settings.json
-        Err(reason) => {
+        Err(reason) if !covers.list => {
             let m = mtime_ms(&settings::settings_path(&core.summarizer.home)).unwrap_or(0).to_string();
             if db::meta_get(&tx, &key("list"))?.as_deref() != Some(m.as_str()) {
                 out.push(format!("MemBaton's summarizer is stopped: {reason}."));
                 meta_put(&tx, &key("list"), &m)?;
             }
         }
-        Ok(_) => {}
+        _ => {}
     }
     let list = s.list();
     let rest = match first_available(&tx, list, w)? {
@@ -716,13 +719,14 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
             // "<stop ms> <shown ms>": once for each stop, then at most once per UTC day
             let k = key(&format!("stop_{b}"));
             let last = db::meta_get(&tx, &k)?.and_then(|v| v.split_once(' ').and_then(|(a, b)| Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))));
-            if last.is_none_or(|(st, at)| st != stop || at.div_euclid(DAY) != day) {
+            if !covers.backends && last.is_none_or(|(st, at)| st != stop || at.div_euclid(DAY) != day) {
                 out.push(format!("MemBaton's summarizer backend {b} is stopped: {cause}. Run `membaton summarizer test --backend {b}`. {rest}"));
                 meta_put(&tx, &k, &format!("{stop} {w}"))?;
             }
         }
     }
     if let Cap::Limit(daily) = s.daily_calls
+        && !covers.daily
         && daily > 0
         && cap_reached(&tx, &s, w)?
         && meta_i64(&tx, &key("cap"))?.is_none_or(|at| at.div_euclid(DAY) != day)
@@ -736,6 +740,7 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
     for b in list {
         let k = key(&format!("limit_{b}"));
         if let Some(until) = meta_i64(&tx, &format!("summary_limit_until_{b}"))?
+            && !covers.backends
             && until > w
             && db::meta_get(&tx, &k)?.is_none()
         {
@@ -814,6 +819,8 @@ pub fn check(core: &Core, now: &dyn Fn() -> i64) {
 fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
     lift_stops(core)?;
+    // a wait that ended since the last hook ends its episode, so a later one is told anew
+    wait::sweep(core, now())?;
     stand_ins(core, &s, now())?;
     crate::delivery::scheduler(core, now())?;
     // a list that no longer names both vendors ends an open episode; one not yet shown is still shown
@@ -2737,6 +2744,8 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             if f.rebased {
                 tx.execute(&format!("UPDATE session SET {RESET_FAULT}, {RESET_HOLD} WHERE host=?1 AND session_id=?2"), params![h, sid])?;
             }
+            // progress is a recovery: a later wait is a new episode
+            tx.execute(&format!("UPDATE session SET {} WHERE host=?1 AND session_id=?2", wait::END), params![h, sid])?;
             // a failed range is consumed when the position reaches its end; short of it the rest is tried whole, never past it
             if let Some((fo, fi)) = p.fault.end {
                 if (o.offset as i64, o.item) >= (fo, fi) {

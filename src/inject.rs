@@ -616,13 +616,20 @@ pub struct PromptCtx<'a> {
 /// of unshown `lost` rows, (1) a late start injection when `start_served = 0`, (2) each `missed` row rendered
 /// again from live memory under a new nonce, (3) the delta, only if it fits. A part that does not fit waits.
 pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite::Result<Answer> {
+    prompt_answer_with(conn, cx, w, None)
+}
+
+/// `prompt_answer` with the wait notice (0018 spec 7) the daemon issued for this session: it shares the user-only
+/// `systemMessage` with the lost-row notice, and the host limit counts both before any part is fitted.
+pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: Option<&str>) -> rusqlite::Result<Answer> {
     let t0 = Instant::now();
     let (ses, s) = (cx.session, cx.settings);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = policy::clock(&tx, w)?.now;
     delivery::prompt_arrived(&tx, ses, w)?;
     let lost = delivery::lost_unshown(&tx, ses)?;
-    let notice = (!lost.is_empty()).then_some(delivery::LOST_NOTICE);
+    let joined = [(!lost.is_empty()).then_some(delivery::LOST_NOTICE), wait].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notice = (!joined.is_empty()).then_some(joined.as_str());
     let mut parts: Vec<String> = Vec::new();
     let fits = |parts: &[String], t: &str| {
         let all: Vec<&str> = parts.iter().map(String::as_str).chain([t]).collect();

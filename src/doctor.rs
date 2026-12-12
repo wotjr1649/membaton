@@ -493,6 +493,8 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         settings::Cap::Invalid => format!("{calls} today; `summarizer.daily_calls` is invalid, so automatic calls are stopped (UTC day)"),
     };
     r.ok("summarizer calls", line);
+    usage(&conn, day, next, r);
+    waits(&conn, s, now, r);
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
         .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -510,6 +512,160 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     }
     delivery(&conn, now, r);
     decisions(&conn, now, s, r);
+    counts(&conn, now, s, r);
+    size(&db, s.warn_database_bytes(), s.warn_database_mib, r);
+}
+
+/// Reached calls and the known tokens by backend, today and over the last 7 UTC days (`[day - 6 days, next)`, as the cap
+/// history counts them); a call whose input or output tokens are not known is counted apart, never as zero.
+fn usage(conn: &rusqlite::Connection, day: i64, next: i64, r: &mut Report) {
+    let by_backend = |from: i64| -> String {
+        let rows: rusqlite::Result<Vec<String>> = conn
+            .prepare(
+                "SELECT coalesce(backend, '?'), count(*), coalesce(sum(in_tokens), 0), coalesce(sum(out_tokens), 0),
+                        coalesce(sum(in_tokens IS NULL OR out_tokens IS NULL), 0)
+                 FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2 GROUP BY 1 ORDER BY 1",
+            )
+            .and_then(|mut st| {
+                st.query_map([from, next], |row| {
+                    let (b, n, i, o, u): (String, i64, i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+                    Ok(format!("{b} {n} calls, {i} input and {o} output tokens known, {u} with unknown tokens"))
+                })?
+                .collect()
+            });
+        match rows {
+            Ok(v) if v.is_empty() => "no calls".into(),
+            Ok(v) => v.join("; "),
+            Err(_) => "unknown".into(),
+        }
+    };
+    r.ok("summarizer usage", format!("today: {}. Last 7 UTC days: {}", by_backend(day), by_backend(day - 6 * 86_400_000)));
+}
+
+/// Pending and delayed work, the oldest wait, the next eligible time, held input, missing sources, open circuits and usage
+/// pauses (0018 spec 7): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
+/// times only, no transcript text, provider output or credential.
+fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, r: &mut Report) {
+    type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64, i64);
+    let counts: rusqlite::Result<Counts> = conn.query_row(
+        "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
+                coalesce(sum(hold_reason = 'policy'), 0), coalesce(sum(hold_reason IS NOT NULL AND hold_reason <> 'policy'), 0),
+                coalesce(sum(retry_reason IN ('source_gone', 'source_missing')), 0)
+         FROM session WHERE pending_ms IS NOT NULL OR retry_ms IS NOT NULL OR hold_reason IS NOT NULL",
+        [now],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+    );
+    let mut keys: Vec<(String, i64)> = Vec::new();
+    let found: rusqlite::Result<()> = conn
+        .prepare("SELECT k, v FROM meta WHERE k LIKE 'summary\\_breaker\\_%' ESCAPE '\\' OR k LIKE 'summary\\_limit\\_until\\_%' ESCAPE '\\'")
+        .and_then(|mut st| {
+            for row in st.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
+                let (k, v) = row?;
+                let until = match k.strip_prefix("summary_breaker_") {
+                    Some(_) => serde_json::from_str::<serde_json::Value>(&v).ok().and_then(|j| j["until"].as_i64()),
+                    None => v.parse().ok(),
+                };
+                if let Some(u) = until.filter(|&u| u > now) {
+                    keys.push((k, u));
+                }
+            }
+            Ok(())
+        });
+    // a read that failed is unknown: never zero pending, never "none"
+    let (Ok((pending, oldest, delayed, next, policy, input, gone)), Ok(())) = (counts, found) else {
+        return r.warn("summarizer waits", "unknown: the sessions or the backend state cannot be read");
+    };
+    keys.sort();
+    let list = |prefix: &str| {
+        let v: Vec<String> = keys.iter().filter_map(|(k, u)| Some(format!("{} until {} UTC", k.strip_prefix(prefix)?, crate::summarizer::utc(*u)))).collect();
+        if v.is_empty() { "none".to_string() } else { v.join(", ") }
+    };
+    let wait = oldest.map_or_else(|| "none".to_string(), |t| format!("oldest {} min", (now - t).max(0) / 60_000));
+    let daily = match s.summarizer.daily_calls {
+        settings::Cap::Off => "no daily limit".to_string(),
+        settings::Cap::Limit(0) => "0 (automatic calls paused)".to_string(),
+        settings::Cap::Limit(n) => n.to_string(),
+        settings::Cap::Invalid => "invalid (automatic calls stopped)".to_string(),
+    };
+    let text = format!(
+        "{pending} pending ({wait}), {delayed} delayed (next retry {}); held input: {policy} by a refused write, {input} refused by the backend; {gone} with a missing source; open circuits: {}; usage pauses: {}; daily setting: {daily}",
+        next.map_or_else(|| "none".to_string(), |t| format!("{} UTC", crate::summarizer::utc(t))),
+        list("summary_breaker_"),
+        list("summary_limit_until_"),
+    );
+    if policy + input + gone > 0 || keys.iter().any(|(k, _)| k.starts_with("summary_breaker_")) {
+        r.warn("summarizer waits", text);
+    } else {
+        r.ok("summarizer waits", text);
+    }
+}
+
+/// Live checkpoints per worktree and live agent decisions per project at or above `limits.warn_*`: one grouped read each, at
+/// most 5 named and the rest counted. A warning writes and deletes nothing.
+fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    const SHOWN: usize = 5;
+    let run = |sql: &str, limit: u32| -> rusqlite::Result<Vec<(i64, String)>> {
+        conn.prepare(sql).and_then(|mut st| st.query_map(rusqlite::params![now, limit, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+    };
+    for (item, limit, key, what, rows) in [
+        (
+            "checkpoint count",
+            s.warn_checkpoints_per_worktree,
+            "limits.warn_checkpoints_per_worktree",
+            "live checkpoints in",
+            run(
+                "SELECT c.n, coalesce(sc.display_path, c.w) FROM
+                   (SELECT worktree_id w, count(*) n FROM memory WHERE kind = 'checkpoint' AND state = 'active' AND expires_ms > ?1
+                    GROUP BY project_id, worktree_id HAVING count(*) >= ?2 ORDER BY n DESC, w LIMIT ?3) c
+                 LEFT JOIN scope sc ON sc.id = c.w ORDER BY c.n DESC, c.w",
+                s.warn_checkpoints_per_worktree,
+            ),
+        ),
+        (
+            "decision count",
+            s.warn_decisions_per_project,
+            "limits.warn_decisions_per_project",
+            "live agent decisions in",
+            run(
+                "SELECT c.n, coalesce(sc.display_path, c.p) FROM
+                   (SELECT project_id p, count(*) n FROM memory WHERE kind = 'decision' AND trust = 'agent' AND state = 'active' AND expires_ms > ?1
+                    GROUP BY project_id HAVING count(*) >= ?2 ORDER BY n DESC, p LIMIT ?3) c
+                 LEFT JOIN scope sc ON sc.id = c.p AND sc.kind = 'project' ORDER BY c.n DESC, c.p",
+                s.warn_decisions_per_project,
+            ),
+        ),
+    ] {
+        let Ok(rows) = rows else {
+            r.warn(item, format!("unknown: the live count cannot be read (warning at {limit}, `{key}`)"));
+            continue;
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} {what} {name}")).collect();
+        let more = if rows.len() > SHOWN { "; and more" } else { "" };
+        r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
+    }
+}
+
+/// The logical sizes of the database file and its WAL together against `limits.warn_database_mib` (inclusive). A missing WAL is
+/// zero; a file that cannot be measured makes the size unknown, which is reported, never guessed.
+fn size(db: &Path, limit: u64, mib: u32, r: &mut Report) {
+    let len = |p: &Path, absent_is_zero: bool| match std::fs::metadata(p) {
+        Ok(m) if m.is_file() => Some(m.len()),
+        Err(e) if absent_is_zero && e.kind() == std::io::ErrorKind::NotFound => Some(0),
+        _ => None,
+    };
+    let wal = db.with_file_name("membaton.db-wal");
+    let (Some(main), Some(log)) = (len(db, false), len(&wal, true)) else {
+        return r.warn("database size", "unknown: the database file or its WAL cannot be measured");
+    };
+    let text = format!("{} bytes (database {main}, WAL {log}), warning from {mib} MiB (`limits.warn_database_mib`)", main + log);
+    if main + log >= limit {
+        r.warn("database size", format!("{text}; nothing is deleted or stopped at this size"));
+    } else {
+        r.ok("database size", text);
+    }
 }
 
 /// Active decisions that expire within `inject.stale.promote_before_expiry` or were verified `reverify_after` ago, both

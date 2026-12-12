@@ -6812,3 +6812,491 @@ fn more_blocked_received_rows_than_a_page_do_not_hide_the_eligible_one_before_th
     assert!(input.starts_with("Previous checkpoint:\nGoal: XGoal"), "{input}");
     assert_eq!(sources_of(&lab, newest(&lab)), [x]);
 }
+
+
+// ---- 0018 P6: wait notices (spec 7) ----
+
+/// The wait receipt a hook answer carries in `lost` (the `wait1:<id>:<UTC day>` namespace).
+fn wait_token(r: &HookResponse) -> Option<String> {
+    r.lost.iter().find(|t| t.starts_with("wait1:")).cloned()
+}
+
+/// The user-only `systemMessage` of a hook answer, if its output is the JSON form.
+fn system_message(r: &HookResponse) -> Option<String> {
+    serde_json::from_str::<Value>(&r.output).ok().and_then(|v| v["systemMessage"].as_str().map(String::from))
+}
+
+/// The hook's ack after it wrote its output: the shown receipts.
+fn ack_shown(lab: &Lab, host: Host, sid: &str, shown: &[String], w: i64) {
+    let mut req = lab.req(host, "ack", sid, None);
+    req.shown = shown.to_vec();
+    let r = lab.core.hook_at(host, &req, w);
+    assert!(r.log.is_none(), "{r:?}");
+}
+
+#[test]
+fn a_paused_session_is_told_once_per_episode_until_acknowledged_and_again_each_utc_day() {
+    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("secret work text")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let day = t.div_euclid(policy::DAY);
+    // the next prompt of the running session carries the notice, user-only and with no transcript text
+    let r1 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    let msg = system_message(&r1).expect("a systemMessage: automatic calls are paused and this session has pending work");
+    assert!(msg.contains("summarizer.daily_calls") && !msg.contains("secret work text"), "{msg}");
+    let token = wait_token(&r1).expect("a wait receipt");
+    assert!(token.ends_with(&format!(":{day}")), "{token}");
+    // not acknowledged (the hook's output was lost): the same episode is sent again at the next hook
+    let r2 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2000);
+    assert_eq!(wait_token(&r2).as_deref(), Some(token.as_str()), "stable identity within the episode");
+    // a malformed, a stale and a foreign receipt change nothing and never reach the ledger
+    ack_shown(&lab, Host::Codex, "A", &["wait1:x:1".into(), format!("wait1:999999:{day}"), format!("wait1:{}:{}", &token[6..token.rfind(':').unwrap()], day - 1)], t + 2500);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2600)).is_some(), "still unacknowledged");
+    // the matching receipt ends it, a duplicate of it too
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3000);
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3100);
+    let r3 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4000);
+    assert!(system_message(&r3).is_none() && wait_token(&r3).is_none(), "{r3:?}");
+    // a persistent daily deferral reminds once on each UTC day
+    let tomorrow = (day + 1) * policy::DAY + 1000;
+    let r4 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow);
+    let again = wait_token(&r4).expect("the reminder of the next UTC day");
+    assert_eq!(again, format!("{}:{}", &token[..token.rfind(':').unwrap()], day + 1));
+    // recovery invalidates the episode: a later pause is a new one with its own id
+    lab.set(json!({"backends": ["openai"]}));
+    lab.core.summarizer.reload();
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 1000)).is_none(), "no wait, no notice");
+    lab.set(json!({"backends": ["openai"], "daily_calls": 0}));
+    lab.core.summarizer.reload();
+    let r5 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 2000);
+    assert_ne!(wait_token(&r5).expect("a new episode"), again);
+}
+
+#[test]
+fn the_wait_notice_rides_a_resume_skip_alone_survives_a_restart_and_takes_acks_in_any_order() {
+    let mut lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    // the start of this transcript was delivered before: a resume answers with nothing, and the notice goes alone
+    std::fs::write(lab.home().join("test-resume-skip"), "on").unwrap();
+    lab.sql(&format!(
+        "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state, transcript_path) VALUES ('codex', 'A', 'n1', 'start', 1, {t}, 'delivered', '{}')",
+        tp.to_string_lossy().replace('\'', "''")
+    ));
+    let resume = |lab: &Lab, w: i64| {
+        let mut q = lab.req(Host::Codex, "session-start", "A", Some(&tp));
+        q.source = Some("resume".into());
+        lab.core.hook_at(Host::Codex, &q, w)
+    };
+    let r = resume(&lab, t + 1000);
+    assert_eq!(r.output, "", "the resume skip answers with nothing");
+    let n = r.notice.clone().expect("the notice alone");
+    assert!(n.contains("summarizer.daily_calls"), "{n}");
+    assert_eq!(membaton::hookcli::session_start_output(r.notice.as_deref(), &r.output), json!({"systemMessage": n}).to_string());
+    let token = wait_token(&r).expect("a receipt");
+    // the host stopped before it wrote, and the daemon restarted: the same notice is sent again
+    lab.reopen();
+    let r2 = resume(&lab, t + 2000);
+    assert_eq!(wait_token(&r2).as_deref(), Some(token.as_str()));
+    // two starts of one session whose acks arrive in the reverse order: the first one applies, the other is a duplicate
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3000);
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3100);
+    let r3 = resume(&lab, t + 4000);
+    assert!(r3.notice.is_none() && wait_token(&r3).is_none(), "{r3:?}");
+    // after a restart the acknowledgement is still there
+    lab.reopen();
+    assert!(wait_token(&resume(&lab, t + 5000)).is_none());
+}
+
+#[test]
+fn a_notice_that_does_not_fit_is_not_issued_and_a_start_shows_a_covered_global_wait_once() {
+    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 1}));
+    let (t, tp, tq) = (lab.t, lab.transcript("a"), lab.transcript("b"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.hook(Host::Codex, "session-start", "B", Some(&tq), t);
+    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({t}, 'written', 5)"));
+    let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
+    // no room: nothing is issued, so nothing can be acknowledged or count as delivered
+    assert!(summarizer::wait::issue(&lab.core, &ses, t + 1000, &|_| false).unwrap().is_none());
+    assert_eq!(lab.col(Host::Codex, "A", "wait_issued_day"), None);
+    let id = lab.col(Host::Codex, "A", "wait_id").expect("the episode is kept");
+    let day = t.div_euclid(policy::DAY);
+    // a start carries the session's own notice, and the host's global notice of the same wait stays out: once, not twice
+    let start = lab.hook(Host::Codex, "session-start", "A", Some(&tp), t + 2000);
+    let n = start.notice.clone().expect("a notice");
+    assert_eq!(n.matches("daily limit").count(), 1, "{n}");
+    assert_eq!(wait_token(&start).unwrap(), format!("wait1:{id}:{day}"));
+    // another session without work still gets the host's notice: its mark was not spent
+    let other = lab.hook(Host::Codex, "session-start", "C", Some(&lab.transcript("c")), t + 2500);
+    assert!(other.notice.as_deref().is_some_and(|n| n.contains("daily limit of 1 calls")) && wait_token(&other).is_none(), "{other:?}");
+    // no ack: the next prompt sends it again; the ack ends it
+    let p = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 3000);
+    assert!(system_message(&p).is_some_and(|m| m.contains("wait until 00:00 UTC")), "{p:?}");
+    ack_shown(&lab, Host::Codex, "A", &[wait_token(&p).unwrap()], t + 3500);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4000)).is_none());
+    // a clock set back never moves a receipt to an earlier day
+    let tomorrow = (day + 1) * policy::DAY + 1000;
+    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({tomorrow}, 'written', 5)"));
+    let next = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 1000);
+    assert_eq!(wait_token(&next).unwrap(), format!("wait1:{id}:{}", day + 1), "the reminder of the new day");
+    let back = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow - policy::DAY / 2);
+    assert!(back.lost.iter().all(|t| !t.starts_with("wait1:") || t.ends_with(&format!(":{}", day + 1))), "{back:?}");
+}
+
+#[test]
+fn open_turn_work_a_session_end_and_a_wait_that_comes_back_without_a_hook_in_between() {
+    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    // an open turn before any Stop: no pending mark, but remaining work and a retry are work too
+    lab.hook(Host::Codex, "session-start", "A", Some(&tp), t);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 100);
+    assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 200)).is_none(), "nothing is waiting yet");
+    lab.sql("UPDATE session SET summary_more=1 WHERE session_id='A'");
+    let first = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 300)).expect("remaining work of an open turn");
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&first), t + 400);
+    // the wait ends and returns before any hook: the scheduler's sweep ends the episode in between
+    lab.sql("UPDATE session SET summary_more=0 WHERE session_id='A'");
+    lab.check(t + 500);
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
+    lab.sql("UPDATE session SET summary_more=1 WHERE session_id='A'");
+    let again = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 600)).expect("a new episode is told anew");
+    assert_ne!(again, first);
+    // a retry of an open turn is told with its time (the pause is lifted for it)
+    lab.set(json!({"backends": ["openai"]}));
+    lab.core.summarizer.reload();
+    lab.sql(&format!("UPDATE session SET summary_more=0, retry_ms={}, retry_reason='transient' WHERE session_id='A'", t + 3_600_000));
+    let m = system_message(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 700)).expect("the retry is a wait");
+    assert!(m.contains(&summarizer::utc(t + 3_600_000)), "{m}");
+    // every backend unavailable: the real cause and the reset time, not a pointer to a command
+    lab.sql("UPDATE session SET retry_ms=NULL, retry_reason=NULL WHERE session_id='A'");
+    lab.sql(&format!("UPDATE session SET pending_ms={t} WHERE session_id='A'"));
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_openai', '{}')", t + 2 * 3_600_000));
+    let m = system_message(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 800)).expect("a backend wait");
+    assert!(m.contains("openai reached its usage limit") && m.contains(&summarizer::utc(t + 2 * 3_600_000)) && !m.contains("membaton doctor"), "{m}");
+}
+
+#[test]
+fn each_wait_reason_has_its_own_episode_and_a_session_never_borrows_another_sessions_receipt() {
+    let lab = Lab::new(json!({"backends": ["openai"]}));
+    let (t, a, b, c) = (lab.t, lab.transcript("a"), lab.transcript("b"), lab.transcript("c"));
+    append(&a, &[xu("a work")]);
+    append(&b, &[xu("b work")]);
+    append(&c, &[cu("c work")]);
+    lab.pending(Host::Codex, "A", &a, t);
+    lab.pending(Host::Codex, "B", &b, t);
+    lab.pending(Host::Claude, "A", &c, t);
+    let prompt = |host: Host, sid: &str, tp: &Path, w: i64| lab.hook(host, "prompt", sid, Some(tp), w);
+    // pending and nothing wrong: no notice
+    assert!(prompt(Host::Codex, "A", &a, t + 1000).lost.is_empty());
+    // held input, both reasons: two episodes, each told once
+    lab.sql("UPDATE session SET hold_reason='input' WHERE host='codex' AND session_id='A'");
+    let h1 = prompt(Host::Codex, "A", &a, t + 2000);
+    assert!(system_message(&h1).is_some_and(|m| m.contains("refused it as input") && !m.contains("work")), "{h1:?}");
+    let t1 = wait_token(&h1).unwrap();
+    lab.sql("UPDATE session SET hold_reason='policy' WHERE host='codex' AND session_id='A'");
+    let h2 = prompt(Host::Codex, "A", &a, t + 3000);
+    assert!(system_message(&h2).is_some_and(|m| m.contains("was refused (a forgotten item or a conflicting event)")), "{h2:?}");
+    assert_ne!(wait_token(&h2).unwrap(), t1, "a new reason is a new episode");
+    // B is untouched by A's hold, and the same receipt on another session or host acknowledges nothing
+    lab.sql("UPDATE session SET hold_reason='policy' WHERE host='codex' AND session_id='B'");
+    let b1 = prompt(Host::Codex, "B", &b, t + 4000);
+    let (tb, ta) = (wait_token(&b1).unwrap(), wait_token(&h2).unwrap());
+    assert_ne!(tb, ta, "one episode per session");
+    ack_shown(&lab, Host::Codex, "B", std::slice::from_ref(&ta), t + 5000);
+    ack_shown(&lab, Host::Claude, "A", &[ta.clone(), tb.clone()], t + 5000);
+    assert!(wait_token(&prompt(Host::Codex, "B", &b, t + 6000)).is_some(), "B was not acknowledged by A's receipt");
+    ack_shown(&lab, Host::Codex, "B", std::slice::from_ref(&tb), t + 7000);
+    assert!(wait_token(&prompt(Host::Codex, "B", &b, t + 8000)).is_none());
+    assert!(wait_token(&prompt(Host::Codex, "A", &a, t + 8000)).is_some(), "A is still owed");
+    // a delay: the retry time of the stored reason, in UTC; once it has passed there is no wait
+    lab.sql(&format!("UPDATE session SET hold_reason=NULL, retry_ms={}, retry_reason='hourly' WHERE host='codex' AND session_id='A'", t + 2 * 3_600_000));
+    let d = prompt(Host::Codex, "A", &a, t + 9000);
+    let m = system_message(&d).expect("a delay notice");
+    assert!(m.contains("summarizer.session_calls_per_hour") && m.contains(&summarizer::utc(t + 2 * 3_600_000)), "{m}");
+    lab.sql("UPDATE session SET retry_reason='transient' WHERE host='codex' AND session_id='A'");
+    assert!(system_message(&prompt(Host::Codex, "A", &a, t + 10_000)).is_some_and(|m| m.contains("temporary backend failure")));
+    assert!(prompt(Host::Codex, "A", &a, t + 3 * 3_600_000).lost.is_empty(), "the retry time passed: nothing waits");
+    // every listed backend stopped: a wait of its own, told on a prompt, and nothing when the work is gone
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_openai', 'x'), ('summary_stop_ms_openai', '1')");
+    let s = prompt(Host::Codex, "A", &a, t + 3 * 3_600_000 + 1000);
+    assert!(system_message(&s).is_some_and(|m| m.contains("openai is stopped: x")), "{s:?}");
+    lab.sql("UPDATE session SET pending_ms=NULL, retry_ms=NULL, retry_reason=NULL WHERE host='codex' AND session_id='A'");
+    assert!(prompt(Host::Codex, "A", &a, t + 3 * 3_600_000 + 2000).lost.is_empty(), "no pending work, no notice");
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None, "recovery invalidates the episode");
+}
+
+#[test]
+fn a_start_notice_is_reserved_before_the_data_block_is_fitted() {
+    let mut lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["openai"], "daily_calls": 0}, "inject": {"session_start": {"max_tokens": 3000, "decisions": 150}}}).to_string()).unwrap();
+    lab.reopen();
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    // enough user decisions to fill the host's 9,000 characters of a start
+    let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+    for i in 0..150 {
+        lab.sql(&format!(
+            "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, occurred_ms, verified_ms, created_ms, expires_ms)
+             VALUES ({}, '{project}', 'decision', 'topic{i}', 'decision number {i} {}', 'body {}', '', '', 'user', 1, 0, 'claude', {t}, {t}, {t}, {})",
+            1_000_000 + i,
+            "x".repeat(120),
+            "y".repeat(200),
+            t + 30 * policy::DAY
+        ));
+    }
+    let r = lab.hook(Host::Claude, "session-start", "A", Some(&tp), t + 1000);
+    assert!(r.notice.as_deref().is_some_and(|n| n.contains("summarizer.daily_calls")) && wait_token(&r).is_some(), "{:?}", r.notice);
+    assert!(r.output.chars().count() > 6000, "the data block still fills most of the host's room: {} characters, {} decisions, settings {:?}", r.output.chars().count(), r.output.matches("decision number").count(), lab.core.settings.session_start_decisions);
+    let printed = membaton::hookcli::session_start_output(r.notice.as_deref(), &r.output);
+    assert!(printed.chars().count() <= membaton::inject::CLAUDE_MAX_CHARS, "the whole printed output with the notice: {} characters", printed.chars().count());
+}
+
+#[test]
+fn broken_settings_stop_automatic_work_and_a_running_session_is_told_each_time_without_the_parser_text() {
+    let lab = Lab::new(json!({"backends": ["openai"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000)).is_none(), "valid settings, nothing waits");
+    let break_it = |n: i64| {
+        let p = lab.home().join("settings.json");
+        std::fs::write(&p, "{ secret-marker not json").unwrap();
+        set_mtime(&p, policy::wall_ms() + n * 10_000);
+        lab.core.summarizer.reload();
+    };
+    break_it(1);
+    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2000);
+    let m = system_message(&r).expect("a running session is told that the summarizer is stopped by its settings");
+    assert!(m.contains("~/.membaton/settings.json") && !m.contains("secret-marker"), "{m}");
+    let first = wait_token(&r).unwrap();
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&first), t + 2500);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 3000)).is_none(), "acknowledged");
+    // fixed, then broken again: a new episode
+    lab.set(json!({"backends": ["openai"]}));
+    lab.core.summarizer.reload();
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4000)).is_none());
+    break_it(3);
+    assert_ne!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 5000)).expect("told again"), first);
+    // an explicit empty list is the opt-out, not an error: nothing waits
+    lab.set(json!({"backends": []}));
+    lab.core.summarizer.reload();
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 6000)).is_none());
+}
+
+#[test]
+fn a_large_open_turn_that_fails_before_any_stop_is_told_to_the_running_session_on_both_hosts() {
+    for (host, rec) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        open_turn(&lab, host, "A", &tp, t);
+        append(&tp, &vec![rec(&"q".repeat(1900)); 6]);
+        // the real scheduler path: an open-turn piece is sent and fails with a transient error
+        lab.fake.push(Step::Other);
+        lab.check(t + 2 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}");
+        let s = lab.ses(host, "A");
+        assert!(s.pending.is_none() && s.retry.is_some(), "no Stop, a stored retry: {s:?}");
+        let r = lab.hook(host, "prompt", "A", Some(&tp), t + 3 * MIN);
+        let m = system_message(&r).unwrap_or_else(|| panic!("{host:?}: {r:?}"));
+        assert!(m.contains("temporary backend failure") && m.contains(&summarizer::utc(s.retry.unwrap())), "{host:?}: {m}");
+        ack_shown(&lab, host, "A", &[wait_token(&r).unwrap()], t + 3 * MIN + 100);
+        assert!(wait_token(&lab.hook(host, "prompt", "A", Some(&tp), t + 4 * MIN)).is_none(), "{host:?}: told once");
+        // the retry succeeds without any hook in between, and a later failure is a new wait
+        lab.fake.push(Step::Skip);
+        lab.check(s.retry.unwrap() + MIN);
+        assert_eq!(lab.col(host, "A", "wait_id"), None, "{host:?}: recovery ended the episode");
+    }
+}
+
+#[test]
+fn receipts_cross_utc_midnight_in_order_and_out_of_order() {
+    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let day = t.div_euclid(policy::DAY);
+    let last = (day + 1) * policy::DAY - 1;
+    // issued in the last millisecond of a UTC day: the receipt carries that day
+    let r0 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), last);
+    let tok0 = wait_token(&r0).unwrap();
+    assert!(tok0.ends_with(&format!(":{day}")), "{tok0}");
+    // its ack arrives after midnight, with no newer issue: it applies
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&tok0), last + 1);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last + 2)).is_some(), "the first millisecond of the next day: the daily reminder is due again");
+    let tok1 = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last + 3)).unwrap();
+    assert!(tok1.ends_with(&format!(":{}", day + 1)), "{tok1}");
+    // acks in the reverse order of their issue: the newer applies, the older day's is stale and ignored, neither goes backwards
+    ack_shown(&lab, Host::Codex, "A", &[tok1.clone(), tok0.clone()], last + 4);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last + 5)).is_none());
+    assert_eq!(lab.col(Host::Codex, "A", "wait_ack_day"), Some((day + 1).to_string()));
+    // a clock set back to the old day: no notice, and no receipt for an earlier day
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last - policy::DAY / 2)).is_none());
+    assert_eq!(lab.col(Host::Codex, "A", "wait_ack_day"), Some((day + 1).to_string()));
+}
+
+#[test]
+fn the_lost_row_notice_the_wait_notice_a_late_start_and_a_resend_fit_together_on_both_hosts() {
+    for host in [Host::Claude, Host::Codex] {
+        let mut lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+        std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["openai"], "daily_calls": 0}, "inject": {"session_start": {"max_tokens": 3000, "decisions": 150}}}).to_string()).unwrap();
+        lab.reopen();
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &[if host == Host::Codex { xu("work") } else { cu("work") }]);
+        lab.pending(host, "A", &tp, t);
+        let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+        for i in 0..150 {
+            lab.sql(&format!(
+                "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, occurred_ms, verified_ms, created_ms, expires_ms)
+                 VALUES ({}, '{project}', 'decision', 'topic{i}', 'decision number {i} {}', 'body {}', '', '', 'user', 1, 0, 'claude', {t}, {t}, {t}, {})",
+                2_000_000 + i, "x".repeat(120), "y".repeat(200), t + 30 * policy::DAY
+            ));
+        }
+        // a late start (never served), a lost row whose notice is unshown, and a missed start to send again
+        lab.sql("UPDATE session SET start_served=0 WHERE session_id='A'");
+        lab.sql(&format!(
+            "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('{h}', 'A', 'lostnonce', 'prompt', 2, {t}, 'lost'), ('{h}', 'A', 'missednonce', 'start', 1, {t}, 'missed')",
+            h = host.as_str()
+        ));
+        let r = lab.hook(host, "prompt", "A", Some(&tp), t + 5000);
+        let v: Value = serde_json::from_str(&r.output).unwrap_or_else(|_| panic!("{host:?}: {}", r.output));
+        let m = v["systemMessage"].as_str().unwrap();
+        assert!(m.contains("did not reach this session") && m.contains("summarizer.daily_calls"), "{host:?}: {m}");
+        assert!(wait_token(&r).is_some() && r.lost.iter().any(|l| l == "lostnonce"), "{host:?}: {:?}", r.lost);
+        assert!(v["hookSpecificOutput"]["additionalContext"].as_str().is_some_and(|c| c.contains("decision number")), "{host:?}: data still present");
+        assert!(membaton::inject::host_fits(host, &r.output), "{host:?}: the whole printed output fits: {} characters", r.output.chars().count());
+    }
+}
+
+#[test]
+fn malformed_settings_at_a_session_start_are_told_once_not_twice() {
+    let lab = Lab::new(json!({"backends": ["openai"]}));
+    let (t, tp, tq) = (lab.t, lab.transcript("a"), lab.transcript("b"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let p = lab.home().join("settings.json");
+    std::fs::write(&p, "{ not json").unwrap();
+    set_mtime(&p, policy::wall_ms() + 10_000);
+    lab.core.summarizer.reload();
+    // the session with pending work has its own notice and receipt; the host's list-error notice is left out of its start
+    let r = lab.hook(Host::Codex, "session-start", "A", Some(&tp), t + 1000);
+    let n = r.notice.clone().expect("a notice");
+    assert_eq!(n.matches("stopped").count(), 1, "{n}");
+    assert!(wait_token(&r).is_some(), "{r:?}");
+    // a session with nothing pending still gets the host's notice, once for this modification time
+    let other = lab.hook(Host::Codex, "session-start", "B", Some(&tq), t + 2000);
+    assert!(other.notice.as_deref().is_some_and(|n| n.matches("stopped").count() == 1) && wait_token(&other).is_none(), "{other:?}");
+    assert!(lab.hook(Host::Codex, "session-start", "C", Some(&lab.transcript("c")), t + 3000).notice.is_none(), "once per modification time");
+}
+
+#[test]
+fn a_changed_reason_ends_the_episode_between_hooks_and_the_sweep_ends_every_finished_wait_at_once() {
+    let lab = Lab::new(json!({"backends": ["openai"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.sql("UPDATE session SET hold_reason='input' WHERE session_id='A'");
+    let first = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000)).unwrap();
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&first), t + 1100);
+    // hold input -> hold policy -> hold input, no hook in between: each change is an episode, so the last one is told anew
+    lab.sql("UPDATE session SET hold_reason='policy' WHERE session_id='A'");
+    lab.check(t + 2000);
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None, "the reason changed: the episode ended");
+    lab.sql("UPDATE session SET hold_reason='input' WHERE session_id='A'");
+    assert_ne!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 3000)).unwrap(), first);
+    // a wait that is still the same keeps its episode through any number of passes
+    let kept = lab.col(Host::Codex, "A", "wait_id");
+    for i in 0..3 {
+        lab.check(t + 4000 + i);
+    }
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), kept);
+    // many finished episodes end in the one pass, and the session that still waits keeps its own
+    for i in 0..300 {
+        lab.sql(&format!(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, wait_id, wait_reason, wait_day)
+             VALUES ('codex', 's{i}', 'w', 'p', 'c', {t}, {t}, 0, 0, {}, 'pause', 1)",
+            i + 1
+        ));
+    }
+    lab.check(t + 5000);
+    let left: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE wait_id IS NOT NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 1, "only the session whose wait goes on");
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), kept);
+}
+
+#[test]
+fn a_start_suppresses_only_the_global_notice_its_own_notice_covers_and_the_whole_output_fits() {
+    for host in [Host::Claude, Host::Codex] {
+        let mut lab = Lab::new(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
+        std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["claude", "anthropic"], "daily_calls": 1}, "inject": {"session_start": {"max_tokens": 3000, "decisions": 150}}}).to_string()).unwrap();
+        lab.reopen();
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &[if host == Host::Codex { xu("work") } else { cu("work") }]);
+        lab.pending(host, "A", &tp, t);
+        let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+        for i in 0..150 {
+            lab.sql(&format!(
+                "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, occurred_ms, verified_ms, created_ms, expires_ms)
+                 VALUES ({}, '{project}', 'decision', 'topic{i}', 'decision number {i} {}', 'body {}', '', '', 'user', 1, 0, 'claude', {t}, {t}, {t}, {})",
+                3_000_000 + i, "x".repeat(120), "y".repeat(200), t + 30 * policy::DAY
+            ));
+        }
+        // the daily limit is reached, anthropic is stopped, openai is at its usage limit; the session also has an unshown lost row
+        lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({t}, 'written', 5)"));
+        lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_claude', 'backend not built'), ('summary_stop_ms_claude', '{t}'), ('summary_limit_until_anthropic', '{}')", t + 3_600_000));
+        lab.sql(&format!("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('{}', 'A', 'lostnonce', 'prompt', 2, {t}, 'lost')", host.as_str()));
+        let mut q = lab.req(host, "session-start", "A", Some(&tp));
+        q.source = Some("startup".into());
+        let r = lab.core.hook_at(host, &q, t + 1000);
+        let n = r.notice.clone().expect("notices");
+        // its own notice names the daily limit; the stop and the usage limit are other causes and keep their own notices
+        assert_eq!(n.matches("daily limit").count(), 1, "{host:?}: {n}");
+        assert!(n.contains("backend claude is stopped: backend not built"), "{host:?}: {n}");
+        assert!(n.contains("anthropic usage limit"), "{host:?}: {n}");
+        assert!(n.contains("did not reach this session") && wait_token(&r).is_some(), "{host:?}: {n}");
+        let printed = membaton::hookcli::session_start_output(r.notice.as_deref(), &r.output);
+        assert!(membaton::inject::host_fits(host, &printed), "{host:?}: the whole printed output fits");
+        assert!(r.output.contains("decision number"), "{host:?}: the data block still has room");
+        // another session with nothing pending: the host's notices, already shown by this start, are not shown again
+        let again = lab.hook(host, "session-start", "B", Some(&lab.transcript("b")), t + 2000);
+        assert!(again.notice.as_deref().is_none_or(|n| !n.contains("is stopped") && !n.contains("usage limit")), "{host:?}: {again:?}");
+    }
+}
+
+#[test]
+fn a_backend_both_stopped_and_at_its_usage_limit_names_both_and_a_new_cause_after_the_ack_is_told() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("work")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let reset = t + 3_600_000;
+    // the same backend: a usage pause, then an explicit test that failed on setup stored a stop without lifting the pause
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_claude', 'backend not built'), ('summary_stop_ms_claude', '{t}'), ('summary_limit_until_claude', '{reset}'), ('summary_stop_cause_anthropic', 'no key'), ('summary_stop_ms_anthropic', '{t}')"));
+    let start = lab.hook(Host::Claude, "session-start", "A", Some(&tp), t + 1000);
+    let n = start.notice.clone().expect("notices");
+    assert!(n.contains("claude is stopped: backend not built") && n.contains(&format!("claude reached its usage limit and is used again after {} UTC", summarizer::utc(reset))), "{n}");
+    // the host's own stop notice of the covered backends stays out of this start, and is not lost for others
+    assert_eq!(n.matches("backend claude is stopped").count(), 0, "{n}");
+    let first = wait_token(&start).expect("a receipt");
+    ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&first), t + 1500);
+    assert!(wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 2000)).is_none(), "acknowledged");
+    // another cause appears later (the other backend is at its limit as well, its stop lifted): not hidden behind the earlier ack
+    lab.sql(&format!("DELETE FROM meta WHERE k IN ('summary_stop_cause_anthropic', 'summary_stop_ms_anthropic'); INSERT INTO meta(k, v) VALUES ('summary_limit_until_anthropic', '{}')", reset + 60_000));
+    let p = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 3000);
+    let m = system_message(&p).expect("a new cause is a new notice");
+    assert!(m.contains("anthropic reached its usage limit") && wait_token(&p).is_some_and(|x| x != first), "{m}");
+    // a later start of the acknowledged session stays silent: its notice said both causes and was acknowledged, and the host's own
+    // notices of them are not shown to it again
+    ack_shown(&lab, Host::Claude, "A", &[wait_token(&p).unwrap()], t + 3500);
+    let again = lab.hook(Host::Claude, "session-start", "A", Some(&tp), t + 4000);
+    assert!(again.notice.is_none() && wait_token(&again).is_none(), "{again:?}");
+    // a session with nothing pending still gets the host's notices, which were never spent
+    let other = lab.hook(Host::Claude, "session-start", "B", Some(&lab.transcript("b")), t + 5000);
+    let n3 = other.notice.clone().unwrap_or_default();
+    assert!(n3.contains("backend claude is stopped") && n3.contains("usage limit") && wait_token(&other).is_none(), "{n3}");
+}

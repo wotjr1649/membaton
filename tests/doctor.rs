@@ -945,3 +945,215 @@ fn only_the_current_user_s_unreadable_images_count_as_not_checked() {
     assert_eq!(n, 0);
     assert_eq!(doctor::leftover("membaton.old-1.exe", 0, n, false, false), None, "only other accounts unread: today's warning");
 }
+
+
+/// A live memory row for the warning counts.
+fn memory_row(c: &rusqlite::Connection, seq: i64, kind: &str, (project, worktree): (&str, Option<&str>), (trust, state): (&str, &str), expires: i64) {
+    c.execute(
+        "INSERT INTO memory(seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms,
+           host, occurred_ms, verified_ms, created_ms, expires_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 't', '{}', '', '', ?6, ?7, 1, 0, 'codex', 0, 0, 0, ?8)",
+        rusqlite::params![seq, project, worktree, kind, (kind == "decision").then(|| format!("topic{seq}")), trust, state, expires],
+    )
+    .unwrap();
+}
+
+/// 0018 spec 7: at or above the configured live counts doctor warns, below it does not; the warning writes and deletes nothing.
+#[test]
+fn the_live_checkpoint_and_decision_counts_warn_at_their_thresholds_and_change_nothing() {
+    let lab = Lab::good();
+    std::fs::write(
+        lab.h.path().join("settings.json"),
+        json!({"daemon": {"port": lab.h.port}, "limits": {"warn_checkpoints_per_worktree": 3, "warn_decisions_per_project": 2}}).to_string(),
+    )
+    .unwrap();
+    let db_path = lab.h.path().join("membaton.db");
+    let conn = membaton::db::open(&db_path).unwrap();
+    let now = membaton::auth::now_ms();
+    let (live, dead) = (now + 86_400_000, now - 1000);
+    // two live checkpoints in each of two worktrees, one expired and one superseded in the first: all below 3
+    for (i, wt) in ["w1", "w1", "w2", "w2"].into_iter().enumerate() {
+        memory_row(&conn, i as i64 + 1, "checkpoint", ("p", Some(wt)), ("agent", "active"), live);
+    }
+    memory_row(&conn, 5, "checkpoint", ("p", Some("w1")), ("agent", "active"), dead);
+    memory_row(&conn, 6, "checkpoint", ("p", Some("w1")), ("agent", "superseded"), live);
+    // one agent decision and any number of user decisions: below 2
+    memory_row(&conn, 7, "decision", ("p", None), ("agent", "active"), live);
+    for seq in 8..12 {
+        memory_row(&conn, seq, "decision", ("p", None), ("user", "active"), live);
+    }
+    let r = lab.run();
+    assert!(!r.text().contains("[warn] checkpoint count:") && !r.text().contains("[warn] decision count:"), "{}", r.text());
+    // the third live checkpoint of w1 and the second live agent decision of p reach the thresholds
+    memory_row(&conn, 12, "checkpoint", ("p", Some("w1")), ("agent", "active"), live);
+    memory_row(&conn, 13, "decision", ("p", None), ("agent", "active"), live);
+    drop(conn);
+    // SQLite's own -wal and -shm of the read-only open (doctor's integrity check) are not the warning's doing
+    let names = |p: &Path| std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name()).filter(|n| !n.to_string_lossy().starts_with("membaton.db-")).collect::<std::collections::BTreeSet<_>>();
+    let before = (names(lab.h.path()), std::fs::metadata(&db_path).unwrap().modified().unwrap(), std::fs::metadata(&db_path).unwrap().len());
+    let r = lab.run();
+    assert!(has(&r, "[warn] checkpoint count:", "3") && has(&r, "[warn] checkpoint count:", "limits.warn_checkpoints_per_worktree"), "{}", r.text());
+    assert!(has(&r, "[warn] decision count:", "2") && has(&r, "[warn] decision count:", "limits.warn_decisions_per_project"), "{}", r.text());
+    assert_eq!(r.errors, 0, "{}", r.text());
+    let after = (names(lab.h.path()), std::fs::metadata(&db_path).unwrap().modified().unwrap(), std::fs::metadata(&db_path).unwrap().len());
+    assert_eq!(before, after, "a warning writes and deletes nothing");
+}
+
+/// 0018 spec 7: the database and its WAL, logical sizes together, warn at or above `limits.warn_database_mib`; a missing WAL is zero.
+#[test]
+fn the_database_size_warns_at_and_above_the_configured_boundary() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"warn_database_mib": 1}}).to_string()).unwrap();
+    let db_path = lab.h.path().join("membaton.db");
+    drop(membaton::db::open(&db_path).unwrap());
+    assert!(!lab.h.path().join("membaton.db-wal").exists(), "a closed database leaves no WAL: the missing WAL counts zero");
+    let size = |n: u64| std::fs::OpenOptions::new().write(true).open(&db_path).unwrap().set_len(n).unwrap();
+    const MIB: u64 = 1024 * 1024;
+    size(MIB - 1);
+    let r = lab.run();
+    assert!(has(&r, "[ok] database size:", "1 MiB") && !r.text().contains("[warn] database size:"), "just below: {}", r.text());
+    for n in [MIB, MIB + 1] {
+        size(n);
+        let r = lab.run();
+        assert!(has(&r, "[warn] database size:", "limits.warn_database_mib"), "{n}: {}", r.text());
+    }
+}
+
+/// 0018 spec 7: the database and the WAL count together, a missing WAL as zero, and a file that cannot be measured is reported unknown.
+#[test]
+fn the_wal_counts_with_the_database_and_an_unmeasurable_file_is_unknown() {
+    let lab = Lab::good();
+    let settings = lab.h.path().join("settings.json");
+    std::fs::write(&settings, json!({"daemon": {"port": lab.h.port}, "limits": {"warn_database_mib": 1}}).to_string()).unwrap();
+    let before = std::fs::read(&settings).unwrap();
+    let db_path = lab.h.path().join("membaton.db");
+    drop(membaton::db::open(&db_path).unwrap());
+    const MIB: u64 = 1024 * 1024;
+    let main = std::fs::metadata(&db_path).unwrap().len();
+    let wal = lab.h.path().join("membaton.db-wal");
+    // the database alone is below, the WAL brings the sum exactly to the boundary, one more byte is above
+    for (log, warn) in [(MIB - main - 1, false), (MIB - main, true), (MIB - main + 1, true)] {
+        std::fs::write(&wal, vec![0u8; log as usize]).unwrap();
+        let r = lab.run();
+        assert_eq!(has(&r, "[warn] database size:", &format!("WAL {log}")), warn, "WAL {log}: {}", r.text());
+        assert_eq!(has(&r, "[ok] database size:", &format!("WAL {log}")), !warn, "WAL {log}: {}", r.text());
+    }
+    // a WAL that is not a file cannot be measured
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] database size:", "unknown"), "{}", r.text());
+    assert_eq!(std::fs::read(&settings).unwrap(), before, "doctor never changes the settings");
+}
+
+/// 0018 spec 7: reached calls and known tokens by backend, today and over the last 7 UTC days, with unknown tokens counted apart.
+#[test]
+fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let today = now - now.rem_euclid(86_400_000);
+    let call = |at: i64, backend: &str, latency: Option<i64>, i: Option<i64>, o: Option<i64>| {
+        conn.execute("INSERT INTO summary_log(at_ms, backend, outcome, in_tokens, out_tokens, latency_ms) VALUES (?1, ?2, 'written', ?3, ?4, ?5)", rusqlite::params![at, backend, i, o, latency]).unwrap();
+    };
+    call(today + 1, "codex", Some(5), Some(100), Some(10));
+    call(today + 2, "codex", Some(5), None, None);
+    call(today + 3, "claude", Some(5), Some(7), Some(3));
+    call(today + 4, "codex", None, Some(999), Some(999)); // reached no backend
+    call(today + 5, "codex", Some(5), Some(20), None); // only the output tokens are unknown
+    call(today - 3 * 86_400_000, "codex", Some(5), Some(50), Some(5)); // inside the 7 days
+    call(today - 7 * 86_400_000, "codex", Some(5), Some(1000), Some(1000)); // outside them
+    let r = lab.run();
+    let line = r.lines.iter().find(|l| l.starts_with("[ok] summarizer usage:")).unwrap_or_else(|| panic!("{}", r.text()));
+    assert!(line.contains("today: claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 3 calls, 120 input and 10 output tokens known, 2 with unknown tokens."), "{line}");
+    assert!(line.contains("Last 7 UTC days: claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");
+}
+
+/// 0018 spec 7: pending and delayed counts, the oldest wait, the next eligible time, held input, missing sources, open circuits and
+/// usage pauses; never text.
+#[test]
+fn the_waits_line_counts_pending_delayed_held_missing_circuits_and_pauses() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 0}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let line = |lab: &Lab| lab.run().lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
+    assert!(line(&lab).starts_with("[ok] summarizer waits: 0 pending (none), 0 delayed (next retry none)") && line(&lab).contains("daily setting: 0 (automatic calls paused)"), "{}", line(&lab));
+    let ses = |sid: &str, extra: &str| {
+        conn.execute(
+            &format!("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex', '{sid}', 'w', 'p', 'c', 0, 0, 0, 0)"),
+            [],
+        )
+        .unwrap();
+        conn.execute(&format!("UPDATE session SET {extra} WHERE session_id='{sid}'"), []).unwrap();
+    };
+    ses("a", &format!("pending_ms={}", now - 120 * 60_000));
+    ses("b", &format!("pending_ms={}, retry_ms={}, retry_reason='transient'", now - 5 * 60_000, now + 30 * 60_000));
+    ses("c", &format!("pending_ms={}, retry_ms={}, retry_reason='source_gone'", now - 5 * 60_000, now + 90 * 60_000));
+    ses("d", &format!("pending_ms={}, hold_reason='policy'", now - 5 * 60_000));
+    ses("e", &format!("pending_ms={}, hold_reason='input'", now - 5 * 60_000));
+    ses("f", &format!("retry_ms={}, retry_reason='transient'", now - 1000)); // a retry time in the past is not delayed
+    conn.execute("INSERT INTO meta(k, v) VALUES ('summary_breaker_codex', ?1), ('summary_breaker_claude', ?2), ('summary_limit_until_codex', ?3)", rusqlite::params![
+        json!({"streak": 3, "stage": 1, "until": now + 600_000, "reason": "transient"}).to_string(),
+        json!({"streak": 1, "stage": 0, "until": 0, "reason": ""}).to_string(), // closed
+        (now + 3_600_000).to_string(),
+    ])
+    .unwrap();
+    let l = line(&lab);
+    assert!(l.starts_with("[warn] summarizer waits: 5 pending (oldest 12"), "{l}");
+    assert!(l.contains(", 2 delayed (next retry ") && l.contains("held input: 1 by a refused write, 1 refused by the backend; 1 with a missing source;"), "{l}");
+    assert!(l.contains("open circuits: codex until ") && !l.contains("claude until ") && l.contains("usage pauses: codex until "), "{l}");
+}
+
+/// 0018 spec 7 at the default thresholds (10,000 live checkpoints in a worktree, 1,000 live agent decisions in a project): just below,
+/// at and above, on rows of the real schema.
+#[test]
+fn the_default_warning_thresholds_are_10000_checkpoints_and_1000_agent_decisions() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let live = membaton::auth::now_ms() + 86_400_000;
+    let fill = |kind: &str, from: i64, to: i64| {
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO memory(seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, occurred_ms, verified_ms, created_ms, expires_ms)
+             SELECT i, 'p', CASE ?3 WHEN 'checkpoint' THEN 'w1' END, ?3, CASE ?3 WHEN 'decision' THEN 'topic' || i END, 't', '{}', '', '', 'agent', 1, 0, 'codex', 0, ?4, 0, ?4 FROM n",
+            rusqlite::params![from, to, kind, live],
+        )
+        .unwrap();
+    };
+    let warns = |lab: &Lab| {
+        let r = lab.run();
+        (r.lines.iter().find(|l| l.starts_with("[warn] checkpoint count:")).cloned(), r.lines.iter().find(|l| l.starts_with("[warn] decision count:")).cloned())
+    };
+    fill("checkpoint", 1, 9_999);
+    fill("decision", 100_000, 100_998);
+    assert_eq!(warns(&lab), (None, None), "9,999 checkpoints and 999 decisions");
+    fill("checkpoint", 10_000, 10_000);
+    fill("decision", 100_999, 100_999);
+    let (c, d) = warns(&lab);
+    assert!(c.is_some_and(|l| l.contains("10000 live checkpoints") && l.contains("(warning at 10000,")), "at 10,000");
+    assert!(d.is_some_and(|l| l.contains("1000 live agent decisions") && l.contains("(warning at 1000,")), "at 1,000");
+    fill("checkpoint", 10_001, 10_001);
+    fill("decision", 101_000, 101_000);
+    let (c, d) = warns(&lab);
+    assert!(c.is_some_and(|l| l.contains("10001 live checkpoints")) && d.is_some_and(|l| l.contains("1001 live agent decisions")), "above");
+}
+
+/// A read that fails is reported unknown, never as an empty list, a zero or a pass.
+#[test]
+fn a_failed_read_is_reported_unknown_never_as_zero_or_none() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"warn_checkpoints_per_worktree": 1, "warn_decisions_per_project": 1}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let live = membaton::auth::now_ms() + 86_400_000;
+    memory_row(&conn, 1, "checkpoint", ("p", Some("w1")), ("agent", "active"), live);
+    memory_row(&conn, 2, "decision", ("p", None), ("agent", "active"), live);
+    // the sessions cannot be read: the waits line says so instead of showing zero pending
+    conn.execute_batch("DROP TABLE session").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer waits:", "unknown") && !r.text().contains("[ok] summarizer waits:"), "{}", r.text());
+    // the scope names cannot be read: the count warnings still say that a threshold was reached or that they cannot tell
+    conn.execute_batch("DROP TABLE scope").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] checkpoint count:", "unknown") && has(&r, "[warn] decision count:", "unknown"), "{}", r.text());
+}
