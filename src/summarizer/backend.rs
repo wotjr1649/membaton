@@ -56,6 +56,34 @@ pub enum Failure {
     /// Time limit, process exit, an HTTP status that is neither of the above. The text is for the log and
     /// holds no key value.
     Transient(String),
+    /// A transient failure whose provider named a retry time (HTTP 503 or 529 with a valid `Retry-After`), as Unix
+    /// ms: a lower bound for the retry, never a reason to call another backend.
+    Delayed(String, i64),
+}
+
+impl Failure {
+    /// The log text and the provider's retry time of a transient failure; None for any other failure.
+    pub fn transient(&self) -> Option<(&str, Option<i64>)> {
+        match self {
+            Failure::Transient(m) => Some((m, None)),
+            Failure::Delayed(m, t) => Some((m, Some(*t))),
+            _ => None,
+        }
+    }
+}
+
+/// The latest deadline (Unix ms) a provider may name: the end of year 9999, so every accepted deadline can be stored and
+/// printed. Anything later, and any overflow on the way, is invalid data and never a wait.
+pub const MAX_DEADLINE_MS: i64 = 253_402_300_799_000;
+
+/// `base` plus `delay` (both ms), or None on overflow or past `MAX_DEADLINE_MS`.
+pub fn deadline_after(base: i64, delay: i64) -> Option<i64> {
+    base.checked_add(delay).filter(|d| (1..=MAX_DEADLINE_MS).contains(d))
+}
+
+/// Unix seconds as a deadline in ms, with the same checks.
+pub fn deadline_at_secs(secs: i64) -> Option<i64> {
+    secs.checked_mul(1000).filter(|d| (1..=MAX_DEADLINE_MS).contains(d))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,6 +240,8 @@ pub mod fake {
         Unreached,
         TimeLimit,
         Other,
+        /// HTTP 503 with a retry time (ms).
+        Delayed(i64),
         Setup(&'static str),
     }
 
@@ -264,6 +294,7 @@ pub mod fake {
                 Step::Unreached => fail(Failure::Transient("not reached".into()), false),
                 Step::TimeLimit => fail(Failure::Transient("time limit".into()), true),
                 Step::Other => fail(Failure::Transient("HTTP 500".into()), true),
+                Step::Delayed(t) => fail(Failure::Delayed("HTTP 503".into(), t), true),
                 Step::Setup(c) => fail(Failure::Setup(c), true),
             }
         }

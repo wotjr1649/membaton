@@ -28,6 +28,8 @@ const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const CRED: &str = ".credentials.json";
 /// The `result` prefixes of a rejected login; only which one matched is logged, never the text.
 const LOGIN_PREFIXES: [&str; 2] = ["Failed to authenticate", "Not logged in"];
+/// The exact structured `api_error` value of a plan usage limit.
+const USAGE_LIMIT: &str = "usage_limit_reached";
 
 /// `~/.membaton/state/claude-home`.
 pub fn claude_home(home: &Path) -> PathBuf {
@@ -145,9 +147,13 @@ pub fn classify(out: &[u8]) -> (Result<Answer, Failure>, Option<String>) {
             let subtype = v["subtype"].as_str().filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).unwrap_or("-");
             let shown = status.map_or_else(|| "null".to_string(), |n| n.to_string());
             let note = format!("claude result is_error: api_error_status {shown}, subtype {subtype}, prefix {}", prefix.unwrap_or("none"));
+            // the structured value alone names a limit when the status is null (a synthetic compatibility case, 0018 spec 5); a
+            // null status, a message substring or any other value does not
+            let structured = v["api_error"].as_str() == Some(USAGE_LIMIT);
             let f = match status {
                 _ if matches!(status, Some(401 | 403)) || prefix.is_some() => Failure::Setup(TOKEN_REJECTED),
                 Some(429) => Failure::Limit(None),
+                _ if structured => Failure::Limit(None),
                 Some(400) => Failure::InputFault,
                 _ if subtype == "error_max_structured_output_retries" => Failure::Unusable,
                 // a plan usage limit that comes with api_error_status null stays here

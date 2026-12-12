@@ -2,7 +2,7 @@
 //! `%SystemRoot%\System32\curl.exe`, with the whole request (URL, headers with the key, body and `write-out`)
 //! written to curl's stdin as a curl config, so no key reaches a command line or a file.
 
-use super::backend::{self, Answer, Backend, Failure, Reply, Request};
+use super::backend::{self, Answer, Backend, Failure, Reply, Request, deadline_after, MAX_DEADLINE_MS};
 // a quoted curl config value escapes `\` and `"` as a TOML basic string does (the body is serialized JSON, so it
 // holds no raw line break)
 use super::codex::toml_basic as quote;
@@ -130,6 +130,8 @@ pub fn config(api: Api, url: &str, key: &str, body: &str) -> String {
     let mut lines = vec![format!("url = {}", quote(url)), "request = \"POST\"".into(), "header = \"content-type: application/json\"".into()];
     lines.extend(auth.iter().map(|h| format!("header = {}", quote(h))));
     lines.push(format!("data-binary = {}", quote(body)));
+    // the response head comes before the body, so the retry and reset fields are read from the final response
+    lines.push("include".into());
     lines.push("write-out = \"\\n%{http_code}\"".into());
     lines.join("\n") + "\n"
 }
@@ -160,8 +162,9 @@ impl Backend for Http {
         let result = out.and_then(|out| {
             // the last line is the status from `write-out`; curl writes "000" when no response came
             let out = String::from_utf8_lossy(&out);
-            let (body, status) = out.rsplit_once('\n').unwrap_or(("", &out));
-            classify(self.api, status.trim().parse().ok().filter(|&s| s != 0), body)
+            let (headers, out) = split_head(&out);
+            let (body, status) = out.rsplit_once('\n').unwrap_or(("", out));
+            classify_with(self.api, status.trim().parse().ok().filter(|&s| s != 0), &headers, crate::policy::wall_ms(), body)
         });
         Reply { result, reached: true }
     }
@@ -170,6 +173,196 @@ impl Backend for Http {
 /// The status rules in their order (a credit or spend limit, 401/403/404, 400, anything else), and with HTTP 200
 /// the answer.
 pub fn classify(api: Api, status: Option<u16>, body: &str) -> Result<Answer, Failure> {
+    classify_with(api, status, &Headers::new(), crate::policy::wall_ms(), body)
+}
+
+/// The response fields the rules read, by lower-case name: nothing else of a response head is kept, and none of it is
+/// ever logged.
+pub type Headers = Vec<(String, String)>;
+
+const KEPT: [&str; 13] = [
+    "retry-after", "x-ratelimit-remaining-requests", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens",
+    "anthropic-ratelimit-requests-remaining", "anthropic-ratelimit-requests-reset", "anthropic-ratelimit-tokens-remaining",
+    "anthropic-ratelimit-tokens-reset", "anthropic-ratelimit-input-tokens-remaining", "anthropic-ratelimit-input-tokens-reset",
+    "anthropic-ratelimit-output-tokens-remaining", "anthropic-ratelimit-output-tokens-reset",
+];
+/// A kept value longer than this is dropped as invalid.
+const VALUE_MAX: usize = 64;
+/// Kept fields per response, repeats included.
+const KEPT_MAX: usize = 64;
+
+/// Splits curl's `include` output into the kept fields of the final response head and the rest (body and status line).
+/// Interim heads (`100 Continue`, a proxy tunnel) are passed over; text that is not a response head stays in the rest.
+pub fn split_head(out: &str) -> (Headers, &str) {
+    let (mut rest, mut kept) = (out, Headers::new());
+    while rest.starts_with("HTTP/") {
+        let Some(end) = rest.find("\r\n\r\n") else { break };
+        kept = rest[..end]
+            .split("\r\n")
+            .skip(1)
+            .filter_map(|l| {
+                let (n, v) = l.split_once(':')?;
+                let (n, v) = (n.trim().to_ascii_lowercase(), v.trim());
+                (KEPT.contains(&n.as_str()) && v.len() <= VALUE_MAX).then(|| (n, v.to_string()))
+            })
+            .take(KEPT_MAX)
+            .collect();
+        rest = &rest[end + 4..];
+    }
+    (kept, rest)
+}
+
+/// The value of one field: absent, or repeated with different values (conflicting), is None.
+fn one<'a>(h: &'a Headers, name: &str) -> Option<&'a str> {
+    let mut v = h.iter().filter(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let first = v.next()?;
+    v.all(|x| x == first).then_some(first)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Exactly `n` ASCII digits, as a number: no sign, no blank, no other character.
+fn digits(s: &str, n: usize) -> Option<i64> {
+    if s.len() == n && s.bytes().all(|c| c.is_ascii_digit()) { s.parse().ok() } else { None }
+}
+
+/// Unix ms of a valid civil date and time (UTC), None for an impossible one. Every field is range-checked before any
+/// arithmetic, so no input can overflow.
+fn civil_ms(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, frac_ms: i64) -> Option<i64> {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let len = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].get(usize::try_from(mo.checked_sub(1)?).ok()?).copied()?;
+    if !(1970..=9999).contains(&y) || !(1..=len).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=59).contains(&s) || !(0..=1000).contains(&frac_ms) {
+        return None;
+    }
+    Some((days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s) * 1000 + frac_ms).filter(|&t| t <= MAX_DEADLINE_MS)
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT` (the preferred HTTP date form of RFC 9110; the obsolete forms are not read): a known day
+/// name that agrees with the date, and fixed-width unsigned digit fields.
+pub fn http_date(s: &str) -> Option<i64> {
+    let p: Vec<&str> = s.split(' ').collect();
+    let [wd, d, mon, y, t, gmt] = p[..] else { return None };
+    let wd = WEEKDAYS.iter().position(|x| Some(*x) == wd.strip_suffix(','))? as i64;
+    let mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == mon)? as i64 + 1;
+    let mut t = t.split(':');
+    let (h, mi, sec) = (digits(t.next()?, 2)?, digits(t.next()?, 2)?, digits(t.next()?, 2)?);
+    if t.next().is_some() || gmt != "GMT" {
+        return None;
+    }
+    let ms = civil_ms(digits(y, 4)?, mo, digits(d, 2)?, h, mi, sec, 0)?;
+    // 1970-01-01 was a Thursday
+    ((ms.div_euclid(86_400_000) + 4).rem_euclid(7) == wd).then_some(ms)
+}
+
+/// RFC 3339 `2026-01-01T00:00:00Z`, with an optional fraction and a `+hh:mm` offset (Anthropic's reset fields). ASCII only,
+/// fixed-width unsigned digit fields, offset hour 0-23 and minute 0-59; the result must be a representable future-capable
+/// time (positive, at most `MAX_DEADLINE_MS`). A fraction is read to the millisecond and rounded up, never down.
+pub fn rfc3339(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if !s.is_ascii() || b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (mut i, mut frac) = (19, 0);
+    if b[19] == b'.' {
+        let n = b[20..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return None;
+        }
+        let kept = n.min(3);
+        frac = s[20..20 + kept].parse::<i64>().ok()? * 10_i64.pow(3 - kept as u32);
+        if b[20 + kept..20 + n].iter().any(|&c| c != b'0') {
+            frac += 1;
+        }
+        i = 20 + n;
+    }
+    let rest = &s[i..];
+    let off = match rest {
+        "Z" | "z" => 0,
+        _ if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' => {
+            let (h, m) = (digits(&rest[1..3], 2)?, digits(&rest[4..6], 2)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let o = h * 60 + m;
+            if rest.starts_with('+') { o } else { -o }
+        }
+        _ => return None,
+    };
+    let t = civil_ms(digits(&s[0..4], 4)?, digits(&s[5..7], 2)?, digits(&s[8..10], 2)?, digits(&s[11..13], 2)?, digits(&s[14..16], 2)?, digits(&s[17..19], 2)?, frac)?;
+    t.checked_sub(off * 60_000).filter(|t| (1..=MAX_DEADLINE_MS).contains(t))
+}
+
+/// OpenAI's relative reset durations: `1s`, `6m0s`, `20ms`, `1h2m3.5s` (units ms, s, m, h, d), as ms.
+pub fn go_duration(s: &str) -> Option<i64> {
+    let (mut rest, mut total) = (s, 0.0_f64);
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let n = rest.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(n);
+        let u = tail.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(tail.len());
+        let unit = match &tail[..u] {
+            "ms" => 1.0,
+            "s" => 1e3,
+            "m" => 6e4,
+            "h" => 3.6e6,
+            "d" => 8.64e7,
+            _ => return None,
+        };
+        if num.is_empty() || num.len() > 16 {
+            return None;
+        }
+        total += num.parse::<f64>().ok()? * unit;
+        rest = &tail[u..];
+    }
+    // rounded up: a fraction of a millisecond is never a zero wait
+    (total.is_finite() && total < 1e15).then_some(total.ceil() as i64)
+}
+
+/// `Retry-After`: whole seconds or an HTTP date, as a Unix-ms deadline judged against `now`.
+fn retry_after(v: &str, now: i64) -> Option<i64> {
+    if v.bytes().all(|c| c.is_ascii_digit()) && !v.is_empty() && v.len() <= 18 {
+        return deadline_after(now, i64::try_from(v.parse::<u64>().ok()?).ok()?.checked_mul(1000)?);
+    }
+    http_date(v)
+}
+
+/// The latest future deadline a rate-limited response names: `Retry-After`, and the reset field of each exhausted limit
+/// (OpenAI relative durations, Anthropic absolute timestamps). Invalid, conflicting, past or overflowing fields name none.
+pub fn limit_deadline(api: Api, h: &Headers, now: i64) -> Option<i64> {
+    let exhausted = |name: String| one(h, &name).and_then(|v| v.parse::<f64>().ok()).is_some_and(|n| n.is_finite() && n <= 0.0);
+    let mut c = vec![one(h, "retry-after").and_then(|v| retry_after(v, now))];
+    match api {
+        Api::OpenAi => {
+            for k in ["requests", "tokens"] {
+                if exhausted(format!("x-ratelimit-remaining-{k}")) {
+                    c.push(one(h, &format!("x-ratelimit-reset-{k}")).and_then(go_duration).and_then(|d| deadline_after(now, d)));
+                }
+            }
+        }
+        Api::Anthropic => {
+            for k in ["requests", "tokens", "input-tokens", "output-tokens"] {
+                if exhausted(format!("anthropic-ratelimit-{k}-remaining")) {
+                    c.push(one(h, &format!("anthropic-ratelimit-{k}-reset")).and_then(rfc3339));
+                }
+            }
+        }
+    }
+    c.into_iter().flatten().filter(|&d| d > now).max()
+}
+
+/// `classify` with the kept response fields and the clock: a non-spend 429 is a usage limit with the deadline the fields
+/// name, a 503 or 529 with a valid `Retry-After` a transient failure with that lower bound.
+pub fn classify_with(api: Api, status: Option<u16>, h: &Headers, now: i64, body: &str) -> Result<Answer, Failure> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let e = &v["error"];
     let spend = match api {
@@ -180,6 +373,11 @@ pub fn classify(api: Api, status: Option<u16>, body: &str) -> Result<Answer, Fai
         _ if spend => Err(Failure::Setup(api.spend())),
         Some(401 | 403 | 404) => Err(Failure::Setup(api.refused())),
         Some(400) => Err(Failure::InputFault),
+        Some(429) => Err(Failure::Limit(limit_deadline(api, h, now))),
+        Some(s @ (503 | 529)) => Err(match one(h, "retry-after").and_then(|r| retry_after(r, now)).filter(|&d| d > now) {
+            Some(d) => Failure::Delayed(format!("HTTP {s}"), d),
+            None => Failure::Transient(format!("HTTP {s}")),
+        }),
         Some(200) => answer(api, &v),
         Some(s) => Err(Failure::Transient(format!("HTTP {s}"))),
         None => Err(Failure::Transient("no HTTP status".into())),

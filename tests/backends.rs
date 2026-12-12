@@ -481,7 +481,7 @@ struct Got {
     body: Vec<u8>,
 }
 
-type Replies = Arc<Mutex<VecDeque<(u16, String)>>>;
+type Replies = Arc<Mutex<VecDeque<(u16, Vec<String>, String)>>>;
 
 /// A local HTTP server answering each request with the next scripted reply (500 when none is left).
 struct Stub {
@@ -512,15 +512,21 @@ impl Stub {
                 let mut body = vec![0; n];
                 rd.read_exact(&mut body).unwrap();
                 g.lock().unwrap().push(Got { head, body });
-                let (status, text) = r.lock().unwrap().pop_front().unwrap_or((500, "{}".into()));
-                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+                let (status, extra, text) = r.lock().unwrap().pop_front().unwrap_or((500, vec![], "{}".into()));
+                let extra: String = extra.iter().map(|h| format!("{h}\r\n")).collect();
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
             }
         });
         Stub { url, got, replies }
     }
 
     fn reply(&self, status: u16, body: impl ToString) {
-        self.replies.lock().unwrap().push_back((status, body.to_string()));
+        self.reply_with(status, &[], body);
+    }
+
+    /// A reply with these extra response header lines.
+    fn reply_with(&self, status: u16, headers: &[&str], body: impl ToString) {
+        self.replies.lock().unwrap().push_back((status, headers.iter().map(|h| h.to_string()).collect(), body.to_string()));
     }
 
     fn got(&self) -> Vec<Got> {
@@ -609,7 +615,7 @@ fn the_status_comes_from_the_write_out_line_and_the_rules_apply_in_order() {
     assert_eq!(via(oa, 429, r#"{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}"#), Err(Failure::Setup(oa.spend())));
     assert_eq!(via(an, 400, r#"{"type":"error","error":{"type":"invalid_request_error"}}"#), Err(Failure::InputFault));
     assert_eq!(via(an, 500, "{}"), Err(Failure::Transient("HTTP 500".into())));
-    assert_eq!(via(oa, 429, "Too Many Requests"), Err(Failure::Transient("HTTP 429".into())), "a 429 whose body is not JSON");
+    assert_eq!(via(oa, 429, "Too Many Requests"), Err(Failure::Limit(None)), "a 429 whose body is not JSON is a usage limit without a deadline");
     assert_eq!(via(an, 200, &anthropic_ok("not json").to_string()).map(|a| a.text), Ok("not json".to_string()), "the schema check is the scheduler's");
     // nothing listening: no status
     let closed = format!("http://127.0.0.1:{}", common::harness::free_port());
@@ -636,14 +642,14 @@ fn every_status_rule_and_answer_sign_of_both_apis() {
     assert_eq!(c(oa, Some(429), json!({"error": {"type": "insufficient_quota", "code": null}})), Err(Failure::Setup(oa.spend())));
     assert!(an.spend().contains("Anthropic") && oa.spend().contains("OpenAI"));
     // the billing codes belong to their own API only
-    assert!(matches!(c(an, Some(429), json!({"error": {"code": "credit_balance_exhausted"}})), Err(Failure::Transient(_))));
+    assert_eq!(c(an, Some(429), json!({"error": {"code": "credit_balance_exhausted"}})), Err(Failure::Limit(None)), "another API's billing code is no spend limit");
     assert!(matches!(c(oa, Some(402), json!({})), Err(Failure::Transient(_))));
     // 2. 401, 403, 404; 3. 400; 4. the rest, or no status
     for (api, s) in [(an, 401), (an, 403), (an, 404), (oa, 401), (oa, 403), (oa, 404)] {
         assert_eq!(c(api, Some(s), json!({})), Err(Failure::Setup(api.refused())), "{api:?} {s}");
     }
     assert_eq!(c(oa, Some(400), json!({})), Err(Failure::InputFault));
-    for s in [Some(429), Some(500), Some(529), Some(201), None] {
+    for s in [Some(500), Some(502), Some(529), Some(503), Some(201), None] {
         assert!(matches!(c(an, s, json!({"error": {"type": "rate_limit_error"}})), Err(Failure::Transient(_))), "{s:?}");
         assert!(matches!(c(oa, s, json!({"error": {"code": "rate_limit_exceeded"}})), Err(Failure::Transient(_))), "{s:?}");
     }
@@ -700,16 +706,20 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
         assert_eq!((n() - before, rig.ses(&sid), rig.hold(&sid).as_deref()), (2, (0, true, 0), Some("input")), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause_anthropic"));
         assert!(tp.exists());
     }
-    // other 429s and 500 are retried
-    for (k, (status, body)) in [(429, json!({"error": {"type": "rate_limit_error"}})), (500, json!({}))].into_iter().enumerate() {
-        stub.reply(status, body);
-        let sid = format!("T{k}");
-        let w = t + (60 + 10 * k as i64) * MIN;
-        rig.pending(&sid, w);
-        rig.check(w + 6 * MIN);
-        assert_eq!((rig.outcomes().last().map(String::as_str), rig.ses(&sid).2), (Some("failed"), 1), "{status}");
-        rig.core.conn().execute("UPDATE session SET pending_ms=NULL WHERE session_id=?1", [&sid]).unwrap();
-    }
+    // a 500 is retried
+    stub.reply(500, json!({}));
+    rig.pending("T0", t + 60 * MIN);
+    rig.check(t + 66 * MIN);
+    assert_eq!((rig.outcomes().last().map(String::as_str), rig.ses("T0").2), (Some("failed"), 1));
+    rig.core.conn().execute("UPDATE session SET pending_ms=NULL WHERE session_id='T0'", []).unwrap();
+    // a rate limit that is no spend limit pauses the backend for `limit_retry_minutes`: fails unchanged, no further call
+    stub.reply(429, json!({"error": {"type": "rate_limit_error"}}));
+    rig.pending("T1", t + 70 * MIN);
+    rig.check(t + 76 * MIN);
+    assert_eq!((rig.outcomes().last().map(String::as_str), rig.ses("T1").2), (Some("limited"), 0));
+    assert_eq!(rig.meta("summary_limit_until_anthropic"), Some((t + 136 * MIN).to_string()));
+    rig.core.conn().execute("DELETE FROM meta WHERE k='summary_limit_until_anthropic'", []).unwrap();
+    rig.core.conn().execute("UPDATE session SET pending_ms=NULL WHERE session_id='T1'", []).unwrap();
     // a 400 the sample also gets stops runs, with the anthropic hint
     stub.reply(400, json!({}));
     stub.reply(400, json!({}));
@@ -1223,4 +1233,232 @@ fn a_shutdown_ending_after_4_75_s_but_before_5_s_ends_normally() {
 fn timed() -> std::sync::MutexGuard<'static, ()> {
     static TIMED: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TIMED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+
+#[test]
+fn claude_structured_usage_limit_is_a_limit_even_with_a_null_status() {
+    let err = |status: Value, api_error: Value| json!({"type": "result", "is_error": true, "api_error_status": status, "api_error": api_error, "result": "x", "subtype": "success"});
+    let c = |v: Value| claude::classify(v.to_string().as_bytes()).0;
+    assert_eq!(c(err(Value::Null, json!("usage_limit_reached"))), Err(Failure::Limit(None)));
+    // a near miss, a message substring or an unknown value is no limit
+    assert!(matches!(c(err(Value::Null, json!("usage_limit_reached_soon"))), Err(Failure::Transient(_))));
+    assert!(matches!(c(err(Value::Null, json!("overloaded_error"))), Err(Failure::Transient(_))));
+}
+
+#[test]
+fn an_api_rate_limit_without_a_spend_code_is_a_usage_limit() {
+    let c = |api: Api, body: &str| api::classify(api, Some(429), body);
+    assert_eq!(c(Api::OpenAi, r#"{"error":{"type":"requests","code":"rate_limit_exceeded"}}"#), Err(Failure::Limit(None)));
+    assert_eq!(c(Api::Anthropic, r#"{"error":{"type":"rate_limit_error"}}"#), Err(Failure::Limit(None)));
+    // a credit or spend limit is still a setup error, whatever its status
+    assert_eq!(c(Api::OpenAi, r#"{"error":{"code":"credit_balance_exhausted"}}"#), Err(Failure::Setup(Api::OpenAi.spend())));
+}
+
+
+#[test]
+fn http_dates_and_timestamps_are_read_strictly() {
+    // RFC 9110's example: Sunday 6 November 1994
+    assert_eq!(api::http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777_000));
+    assert_eq!(api::http_date("Thu, 01 Jan 2026 00:00:00 GMT"), Some(1_767_225_600_000));
+    for bad in [
+        "Fri, 01 Jan 2026 00:00:00 GMT",  // the day name disagrees with the date
+        "Xyz, 01 Jan 2026 00:00:00 GMT",
+        "Thu 01 Jan 2026 00:00:00 GMT",
+        "Thursday, 01 Jan 2026 00:00:00 GMT",
+        "Thu, 1 Jan 2026 00:00:00 GMT",
+        "Thu, 01 Jan 2026 0:00:00 GMT",
+        "Thu, 01 Jan 2026 +1:00:00 GMT",
+        "Thu, 01 Jan 2026 -1:00:00 GMT",
+        "Thu, 01 Jan 2026 24:00:00 GMT",
+        "Thu, 01 Jan 2026 00:60:00 GMT",
+        "Thu, 01 Jan 2026 00:00:60 GMT",
+        "Thu, 01 Jan 2026 00:00:00 UTC",
+        "Thu, 01 Jan 2026 00:00 GMT",
+        "Thu, 01 Jan 2026 00:00:00:00 GMT",
+        "Thu, 01 Jan 2026 -9223372036854775808:00:00 GMT",
+        "Thu, 01 Jan 2026 99999999999999999999:00:00 GMT",
+        "Thu, 01 Jan +026 00:00:00 GMT",
+        "Thu, 30 Feb 2026 00:00:00 GMT",
+        "Thu, 01 Foo 2026 00:00:00 GMT",
+        "Thu,  01 Jan 2026 00:00:00 GMT",
+        "Sat, 31 Dec 9999 23:59:59 GMT",
+        "Thu, 01 Jan 1969 00:00:00 GMT",
+        "",
+    ] {
+        assert_eq!(api::http_date(bad), None, "{bad:?}");
+    }
+    assert_eq!(api::http_date("Fri, 31 Dec 9999 23:59:59 GMT"), Some(253_402_300_799_000), "the last representable instant");
+    // RFC 3339: the offset's digits, hour and minute, and the final bounds
+    assert_eq!(api::rfc3339("2026-01-01T00:00:00Z"), Some(1_767_225_600_000));
+    assert_eq!(api::rfc3339("2026-01-01T09:00:00+09:00"), Some(1_767_225_600_000));
+    assert_eq!(api::rfc3339("2025-12-31T15:00:00-09:00"), Some(1_767_225_600_000));
+    assert_eq!(api::rfc3339("2026-01-01T00:00:00.5Z"), Some(1_767_225_600_500));
+    assert_eq!(api::rfc3339("2026-01-01T00:00:00.0004Z"), Some(1_767_225_600_001), "a fraction is rounded up, never down");
+    assert_eq!(api::rfc3339("2026-01-01T00:00:00.000Z"), Some(1_767_225_600_000));
+    for bad in [
+        "2026-01-01T00:00:00",
+        "2026-01-01T00:00:00+9:00",
+        "2026-01-01T00:00:00+-5:00",
+        "2026-01-01T00:00:00++5:00",
+        "2026-01-01T00:00:00+24:00",
+        "2026-01-01T00:00:00+09:60",
+        "2026-01-01T00:00:00+09:0a",
+        "2026-01-01T00:00:00+09-00",
+        "2026-01-01T00:00:00 Z",
+        "2026-01-01T00:00:00.Z",
+        "2026-01-01T00:00:60Z",
+        "2026-01-01T24:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-02-30T00:00:00Z",
+        "+026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00Zx",
+        "1970-01-01T00:00:00Z",
+        "1969-12-31T23:59:59Z",
+        "9999-12-31T23:59:59-23:59",
+        "10000-01-01T00:00:00Z",
+        "２０２６-01-01T00:00:00Z",
+        "2026-01-01T00:00:00+０９:00",
+        "",
+    ] {
+        assert_eq!(api::rfc3339(bad), None, "{bad:?}");
+    }
+    assert_eq!(api::rfc3339("9999-12-31T23:59:59Z"), Some(253_402_300_799_000));
+    // OpenAI's relative durations, rounded up
+    assert_eq!(api::go_duration("1s"), Some(1000));
+    assert_eq!(api::go_duration("6m0s"), Some(360_000));
+    assert_eq!(api::go_duration("20ms"), Some(20));
+    assert_eq!(api::go_duration("1h2m3.5s"), Some(3_723_500));
+    assert_eq!(api::go_duration("0.0001ms"), Some(1), "a fraction of a millisecond is not a zero wait");
+    for bad in ["", "5", "s", "1x", "1.2.3s", "-1s", "+1s", "1e5s", "99999999999999999999s", "1s ", " 1s", "1s2"] {
+        assert_eq!(api::go_duration(bad), None, "{bad:?}");
+    }
+}
+
+/// The kept fields of a response head, the rules over them and the deadlines they give.
+#[test]
+fn rate_limit_fields_give_the_latest_applicable_future_deadline_and_nothing_invalid() {
+    let now = 1_790_000_000_000_i64;
+    let h = |v: &[(&str, &str)]| -> api::Headers { v.iter().map(|(n, x)| (n.to_string(), x.to_string())).collect() };
+    let (an, oa) = (Api::Anthropic, Api::OpenAi);
+    assert_eq!(api::limit_deadline(oa, &h(&[("retry-after", "30")]), now), Some(now + 30_000));
+    // seconds or an HTTP date, the latest of the applicable fields; only an exhausted limit's reset applies
+    let date = "Fri, 15 Jan 2027 08:00:00 GMT";
+    let at = api::http_date(date).unwrap();
+    assert!(at > now);
+    assert_eq!(api::limit_deadline(oa, &h(&[("retry-after", date)]), now), Some(at));
+    let both = h(&[("retry-after", "30"), ("x-ratelimit-remaining-requests", "0"), ("x-ratelimit-reset-requests", "6m0s"), ("x-ratelimit-remaining-tokens", "5"), ("x-ratelimit-reset-tokens", "1h")]);
+    assert_eq!(api::limit_deadline(oa, &both, now), Some(now + 360_000), "the tokens limit is not exhausted, so its reset does not apply");
+    let an_h = h(&[("anthropic-ratelimit-requests-remaining", "0"), ("anthropic-ratelimit-requests-reset", "2027-01-15T08:00:00Z"), ("anthropic-ratelimit-tokens-remaining", "0"), ("anthropic-ratelimit-tokens-reset", "2027-01-15T09:00:00+00:00"), ("retry-after", "10")]);
+    assert_eq!(api::limit_deadline(an, &an_h, now), Some(at + 3_600_000));
+    assert_eq!(api::limit_deadline(oa, &an_h, now), Some(now + 10_000), "each API reads its own fields");
+    // invalid, conflicting, past and overflowing fields name no deadline (never an immediate retry)
+    for bad in ["", "-5", "+5", "1.5", "abc", "99999999999999999999", "999999999999999999", "Thu, 01 Jan 2026 00:00:00 GMT", "Mon, 15 Jan 2027 08:00:00 GMT", "0"] {
+        assert_eq!(api::limit_deadline(oa, &h(&[("retry-after", bad)]), now), None, "{bad:?}");
+    }
+    assert_eq!(api::limit_deadline(oa, &h(&[("retry-after", "30"), ("retry-after", "31")]), now), None, "conflicting repeats");
+    assert_eq!(api::limit_deadline(oa, &h(&[("retry-after", "30"), ("retry-after", "30")]), now), Some(now + 30_000), "identical repeats are one value");
+    assert_eq!(api::limit_deadline(an, &h(&[("anthropic-ratelimit-requests-remaining", "0"), ("anthropic-ratelimit-requests-reset", "2020-01-01T00:00:00Z")]), now), None, "past");
+    assert_eq!(api::limit_deadline(oa, &h(&[("x-ratelimit-remaining-requests", "0"), ("x-ratelimit-reset-requests", "99999999999999999999s")]), now), None);
+    // a remaining value that is not a finite number is no exhausted limit, so its valid reset does not apply; a valid Retry-After still does
+    for bad in ["-inf", "inf", "NaN", "-1e999", "1e999", "x", ""] {
+        let o = h(&[("x-ratelimit-remaining-requests", bad), ("x-ratelimit-reset-requests", "1h")]);
+        let a = h(&[("anthropic-ratelimit-requests-remaining", bad), ("anthropic-ratelimit-requests-reset", "2027-01-15T08:00:00Z")]);
+        assert_eq!(api::limit_deadline(oa, &o, now), None, "openai {bad:?}");
+        assert_eq!(api::limit_deadline(an, &a, now), None, "anthropic {bad:?}");
+        let (o, a) = ([o, h(&[("retry-after", "30")])].concat(), [a, h(&[("retry-after", "30")])].concat());
+        assert_eq!(api::limit_deadline(oa, &o, now), Some(now + 30_000), "openai {bad:?} with Retry-After");
+        assert_eq!(api::limit_deadline(an, &a, now), Some(now + 30_000), "anthropic {bad:?} with Retry-After");
+    }
+    // finite zero and negative values stay exhausted
+    assert_eq!(api::limit_deadline(oa, &h(&[("x-ratelimit-remaining-requests", "-3"), ("x-ratelimit-reset-requests", "1h")]), now), Some(now + 3_600_000));
+    assert_eq!(api::limit_deadline(an, &h(&[("anthropic-ratelimit-requests-remaining", "0.0"), ("anthropic-ratelimit-requests-reset", "2027-01-15T08:00:00Z")]), now), Some(at));
+    // the head of the final response only, allowlisted, with interim heads passed over and nothing but the body left
+    let out = "HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 429 Too Many\r\nRetry-After: 7\r\nSet-Cookie: CANARY-COOKIE\r\nX-RateLimit-Remaining-Requests: 0\r\nX-Long: ".to_string()
+        + &"x".repeat(500)
+        + "\r\nretry-after: 7\r\n\r\n{\"error\":{\"CANARY\":1}}\n429";
+    let (kept, rest) = api::split_head(&out);
+    assert_eq!(kept, h(&[("retry-after", "7"), ("x-ratelimit-remaining-requests", "0"), ("retry-after", "7")]));
+    assert_eq!(rest, "{\"error\":{\"CANARY\":1}}\n429");
+    assert_eq!(api::split_head("{\"a\":1}\n200").1, "{\"a\":1}\n200");
+    // the status rules: a spend limit before any rate rule, 429 a usage limit, 503 and 529 a transient failure with a retry hint
+    let c = |s: u16, hs: &[(&str, &str)], body: &str| api::classify_with(Api::OpenAi, Some(s), &h(hs), now, body);
+    assert_eq!(c(429, &[("retry-after", "20")], "{}"), Err(Failure::Limit(Some(now + 20_000))));
+    assert_eq!(c(429, &[("retry-after", "20")], r#"{"error":{"code":"credit_balance_exhausted"}}"#), Err(Failure::Setup(Api::OpenAi.spend())));
+    assert_eq!(c(429, &[("retry-after", "x")], "{}"), Err(Failure::Limit(None)));
+    assert_eq!(c(503, &[("retry-after", "20")], "{}"), Err(Failure::Delayed("HTTP 503".into(), now + 20_000)));
+    assert_eq!(c(529, &[("retry-after", date)], "{}"), Err(Failure::Delayed("HTTP 529".into(), at)));
+    assert_eq!(c(503, &[("retry-after", "0")], "{}"), Err(Failure::Transient("HTTP 503".into())));
+    assert_eq!(c(503, &[("retry-after", "20"), ("retry-after", "21")], "{}"), Err(Failure::Transient("HTTP 503".into())));
+    assert_eq!(c(500, &[("retry-after", "20")], "{}"), Err(Failure::Transient("HTTP 500".into())), "only 503 and 529 take the hint");
+    assert_eq!(c(301, &[("retry-after", "20")], "{}"), Err(Failure::Transient("HTTP 301".into())), "a redirect is not followed");
+}
+
+/// Through the real curl against the local server: the head is read apart from the body, and no header or body text reaches
+/// a failure, a log or the ledger.
+#[test]
+fn response_fields_are_kept_apart_from_the_body_and_never_reach_a_log() {
+    let stub = Stub::start();
+    let before = policy::wall_ms();
+    stub.reply_with(429, &["Retry-After: 120", "Set-Cookie: CANARY-COOKIE-77", "X-Canary: CANARY-HEADER-77"], r#"{"error":{"message":"CANARY-BODY-77"}}"#);
+    let r = call_api(Api::OpenAi, &stub.url, "x", "low");
+    let Err(Failure::Limit(Some(until))) = r.result else { panic!("{r:?}") };
+    assert!((before + 119_000..policy::wall_ms() + 121_000).contains(&until), "{until}");
+    assert!(!format!("{r:?}").contains("CANARY"));
+    stub.reply_with(503, &["retry-after: 90", "Retry-After: 90"], "CANARY-BODY-77");
+    let r = call_api(Api::Anthropic, &stub.url, "x", "low");
+    assert!(matches!(r.result, Err(Failure::Delayed(ref m, t)) if m == "HTTP 503" && t > before + 89_000), "{r:?}");
+    stub.reply_with(503, &["Retry-After: 90", "retry-after: 91"], "{}");
+    assert!(matches!(call_api(Api::Anthropic, &stub.url, "x", "low").result, Err(Failure::Transient(_))), "conflicting repeats");
+    stub.reply_with(302, &["Location: http://127.0.0.1:9/CANARY-REDIRECT", "Retry-After: 5"], "");
+    assert_eq!(call_api(Api::Anthropic, &stub.url, "x", "low").result, Err(Failure::Transient("HTTP 302".into())));
+    assert_eq!(stub.got().len(), 4, "the redirect was not followed");
+    // an HTTP 200 still carries its answer with the include option on
+    stub.reply_with(200, &["Retry-After: 5"], anthropic_ok(ANSWER));
+    assert_eq!(call_api(Api::Anthropic, &stub.url, "x", "low").result.map(|a| a.text), Ok(ANSWER.to_string()));
+    // through the scheduler: a 429 pauses with the deadline, a 503 retries no earlier than its hint; nothing leaks
+    let rig = Rig::api(Api::Anthropic, &stub);
+    let t = rig.t;
+    stub.reply_with(429, &["Retry-After: 7200", "X-Canary: CANARY-HEADER-77"], r#"{"error":{"message":"CANARY-BODY-77"}}"#);
+    rig.pending("A", t);
+    rig.check(t + 6 * MIN);
+    assert_eq!(rig.outcomes(), ["limited"]);
+    let until: i64 = rig.meta("summary_limit_until_anthropic").unwrap().parse().unwrap();
+    assert!((before + 119 * MIN..=policy::wall_ms() + 121 * MIN).contains(&until), "the 2 hours of Retry-After, past the 60 minute default: {until}");
+    rig.core.conn().execute("DELETE FROM meta WHERE k='summary_limit_until_anthropic'", []).unwrap();
+    rig.core.conn().execute("UPDATE session SET pending_ms=NULL WHERE session_id='A'", []).unwrap();
+    stub.reply_with(503, &["Retry-After: 7200", "X-Canary: CANARY-HEADER-77"], "CANARY-BODY-77");
+    rig.pending("B", t + 10 * MIN);
+    rig.check(t + 16 * MIN);
+    let retry: i64 = rig.core.conn().query_row("SELECT retry_ms FROM session WHERE session_id='B'", [], |r| r.get(0)).unwrap();
+    assert!(retry >= before + 7_200_000 - 1000, "the provider's time is a lower bound over the 5 minute backoff: {retry}");
+    let dump: String = {
+        let c = rig.core.conn();
+        let mut st = c.prepare("SELECT k || '=' || v FROM meta UNION ALL SELECT outcome || backend || model FROM summary_log").unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join("\n")
+    };
+    assert!(!dump.contains("CANARY") && !rig.hook_log().contains("CANARY"), "{}", rig.hook_log());
+}
+
+
+#[test]
+fn claude_usage_limits_follow_authentication_and_spend_checks_and_a_warning_never_fails_a_success() {
+    let c = |v: Value| claude::classify(v.to_string().as_bytes()).0;
+    let err = |status: Value, api_error: Value, result: &str| json!({"type": "result", "is_error": true, "api_error_status": status, "api_error": api_error, "result": result, "subtype": "success"});
+    let limit = json!("usage_limit_reached");
+    // the login checks come first, whatever the structured value says
+    assert_eq!(c(err(json!(401), limit.clone(), "x")), Err(Failure::Setup(claude::TOKEN_REJECTED)));
+    assert_eq!(c(err(Value::Null, limit.clone(), "Not logged in · Please run /login")), Err(Failure::Setup(claude::TOKEN_REJECTED)));
+    // HTTP 429, or the exact structured value with any status; a message substring alone and a null status alone are not a limit
+    assert_eq!(c(err(json!(429), Value::Null, "x")), Err(Failure::Limit(None)));
+    assert_eq!(c(err(Value::Null, limit.clone(), "x")), Err(Failure::Limit(None)));
+    for other in [json!("Usage_Limit_Reached"), json!(" usage_limit_reached"), json!(["usage_limit_reached"]), json!({"type": "usage_limit_reached"}), json!(true), Value::Null] {
+        assert!(matches!(c(err(Value::Null, other.clone(), "usage_limit_reached: you hit the usage limit")), Err(Failure::Transient(_))), "{other}");
+    }
+    // a success that carries the value (a warning) is an answer
+    let ok = json!({"type": "result", "is_error": false, "api_error": "usage_limit_reached", "structured_output": {"skip": true}, "usage": {"input_tokens": 1, "output_tokens": 2}});
+    assert!(c(ok).is_ok());
+    // the log line names the status, subtype and prefix only
+    let (_, note) = claude::classify(err(Value::Null, limit, "CANARY-RESULT-TEXT").to_string().as_bytes());
+    assert_eq!(note.as_deref(), Some("claude result is_error: api_error_status null, subtype success, prefix none"));
 }

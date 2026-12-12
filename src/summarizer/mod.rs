@@ -207,12 +207,14 @@ fn lift_stop(conn: &Connection, b: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// A usage limit pauses one backend until the reset time it gave, or 60 minutes after the call when it gave none,
-/// one not after the call, or one more than 8 days after it. A recorded pause of that backend continues, and so
+/// A usage limit pauses one backend until the reset time it gave (any representable future time), or `limit_retry_minutes`
+/// after the call when it gave none, one not after the call or an invalid one. A recorded pause of that backend continues, and so
 /// does its notice. Returns the end.
-fn set_pause(core: &Core, conn: &Connection, host: &str, b: &str, reset: Option<i64>, w: i64) -> rusqlite::Result<i64> {
-    let until = reset.filter(|&r| r > w && r <= w + 8 * DAY).unwrap_or(w + 60 * MINUTE);
+fn set_pause(core: &Core, conn: &Connection, host: &str, b: &str, reset: Option<i64>, s: &SummarizerSettings, w: i64) -> rusqlite::Result<i64> {
+    let until = reset.filter(|&r| r > w && r <= backend::MAX_DEADLINE_MS).unwrap_or(w + i64::from(s.limit_retry_minutes) * MINUTE);
     let k = format!("summary_limit_until_{b}");
+    // a new limit can extend a wait; nothing shortens one
+    let until = until.max(meta_i64(conn, &k)?.unwrap_or(0));
     if db::meta_get(conn, &k)?.is_none() {
         conn.execute("DELETE FROM meta WHERE k LIKE ?1", [format!("summary_notice_limit_{b}_%")])?;
     }
@@ -579,13 +581,13 @@ pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
 
 // ---- notices ----
 
+fn calls_between(conn: &Connection, lo: i64, hi: i64) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", params![lo, hi], |r| r.get(0))
+}
+
 fn calls_today(conn: &Connection, w: i64) -> rusqlite::Result<i64> {
     let day = w.div_euclid(DAY) * DAY;
-    conn.query_row(
-        "SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2",
-        params![day, day + DAY],
-        |r| r.get(0),
-    )
+    calls_between(conn, day, day + DAY)
 }
 
 /// The calls of this UTC day reached `summarizer.daily_calls` (0 stops all runs).
@@ -773,8 +775,8 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// A backend's stop, and its usage-limit pause, are lifted when `settings.json` or `.env` was modified after them,
-/// whether or not it is listed.
+/// A backend's stop is lifted when `settings.json` or `.env` was modified after it, whether or not it is listed. A usage-limit
+/// pause is not: a timestamp change cannot shorten a wait (0018 spec 5); a successful `summarizer test` lifts it.
 fn lift_stops(core: &Core) -> rusqlite::Result<()> {
     let conn = core.conn();
     let home = &core.summarizer.home;
@@ -782,13 +784,6 @@ fn lift_stops(core: &Core) -> rusqlite::Result<()> {
     for b in BACKENDS {
         if meta_i64(&conn, &format!("summary_stop_ms_{b}"))?.is_some_and(changed) {
             lift_stop(&conn, b)?;
-        }
-        if db::meta_get(&conn, &format!("summary_limit_until_{b}"))?.is_some() {
-            // a pause starts at that backend's newest `limited` row, written in the transaction that set or continued it
-            let set: Option<i64> = conn.query_row("SELECT max(at_ms) FROM summary_log WHERE outcome='limited' AND backend=?1", [b], |r| r.get(0))?;
-            if set.is_some_and(changed) {
-                end_pause(&conn, b)?;
-            }
         }
     }
     Ok(())
@@ -1469,6 +1464,8 @@ fn path_form(tok: &str) -> Option<(String, String)> {
 /// One `summary_log` row.
 #[derive(Debug, Clone)]
 struct LogRow {
+    /// The attempt's own time; None: the time the outcome is applied.
+    at_ms: Option<i64>,
     outcome: &'static str,
     in_chars: Option<i64>,
     in_tokens: Option<i64>,
@@ -1480,6 +1477,7 @@ impl LogRow {
     fn of(outcome: &'static str, input: Option<&str>, r: &Reply, latency: Option<i64>) -> LogRow {
         let a = r.result.as_ref().ok();
         LogRow {
+            at_ms: None,
             outcome,
             in_chars: input.map(|i| i.chars().count() as i64),
             in_tokens: a.and_then(|a| a.in_tokens),
@@ -1487,6 +1485,22 @@ impl LogRow {
             latency_ms: latency,
         }
     }
+    fn at(self, at: i64) -> LogRow {
+        LogRow { at_ms: Some(at), ..self }
+    }
+}
+
+/// What a reached call told about its provider, for the transient-failure circuit.
+#[derive(Clone, Copy)]
+enum Seen {
+    /// Any reached call that did not fail transiently: the provider answered.
+    Fine,
+    /// A transient failure, with the retry time the provider named.
+    Fail(Option<i64>),
+}
+
+fn saw(r: &Reply) -> Option<Seen> {
+    r.reached.then(|| r.result.as_ref().err().and_then(Failure::transient).map_or(Seen::Fine, |t| Seen::Fail(t.1)))
 }
 
 enum Fails {
@@ -1542,6 +1556,12 @@ struct Fin {
     first: Option<(Pos, String)>,
     /// The position restarted at 0 because the file shrank: partial state goes.
     rebased: bool,
+    /// What each reached call of this outcome told about the provider, in order (the backend's circuit).
+    seen: Vec<Seen>,
+    /// The provider's retry time after a transient failure: a lower bound for the retry.
+    hint: Option<i64>,
+    /// A guard that held the attempt back: the same input is due at this time, for this reason; no failure is counted.
+    defer: Option<(i64, &'static str)>,
 }
 
 /// A checkpoint to write, its event id and what it supersedes: S and each A, and older own summaries up to S's `seq`.
@@ -1575,6 +1595,9 @@ impl Fin {
             mark: Mark::None,
             first: None,
             rebased: false,
+            seen: vec![],
+            hint: None,
+            defer: None,
         }
     }
     /// Position, pending and `fails` unchanged; the backend stops.
@@ -1619,15 +1642,114 @@ fn leave_out(core: &Core, a: &mut Answer, scripts: &[&str]) -> i64 {
     n
 }
 
-/// The corrective call passes the checks before any later call: the settings unchanged (so the backend still listed),
-/// the backend available, and the daily cap not reached with the first call counted (its row is not written yet).
-fn corrective_allowed(core: &Core, s: &SummarizerSettings, b: &str, first_reached: bool, w: i64) -> rusqlite::Result<bool> {
+const HOUR: i64 = 60 * MINUTE;
+
+/// Whether an attempt may start (0018 spec 4 and 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Go,
+    /// Not now and nothing to record: the settings changed, the daemon stops or the backend is stopped or paused.
+    No,
+    /// The day's calls reached `summarizer.daily_calls` (zero pauses all automatic work).
+    Daily,
+    /// The same input is due at this time: `hourly` (the session's calls in the trailing hour) or `circuit` (the backend's
+    /// transient-failure circuit is open).
+    Wait(i64, &'static str),
+}
+
+/// The guards before one automatic attempt at backend `b`: the day's reached calls (UTC, by their own times), the session's
+/// reached calls in the trailing hour and the backend's circuit. `unwritten` are the attempt times of this run's reached calls
+/// whose rows are not written yet, so each counts exactly once, on the day and in the hour it was made.
+fn gate(conn: &Connection, s: &SummarizerSettings, b: &str, host: &str, sid: &str, unwritten: &[i64], w: i64) -> rusqlite::Result<Gate> {
+    let day = w.div_euclid(DAY) * DAY;
+    let today = calls_between(conn, day, day + DAY)? + unwritten.iter().filter(|&&t| (day..day + DAY).contains(&t)).count() as i64;
+    if !s.daily_calls.allows(today) {
+        return Ok(Gate::Daily);
+    }
+    let mut st = conn.prepare("SELECT at_ms FROM summary_log WHERE host=?1 AND session_id=?2 AND latency_ms IS NOT NULL AND at_ms > ?3")?;
+    let mut hour = st.query_map(params![host, sid, w - HOUR], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
+    hour.extend(unwritten.iter().filter(|&&t| t > w - HOUR));
+    hour.sort_unstable();
+    let limit = s.session_calls_per_hour as usize;
+    // the oldest call that must leave the hour to make room
+    if hour.len() >= limit {
+        return Ok(Gate::Wait(hour[hour.len() - limit] + HOUR, "hourly"));
+    }
+    match breaker(conn, b)? {
+        Some(c) if c.until > w => Ok(Gate::Wait(c.until, "circuit")),
+        _ => Ok(Gate::Go),
+    }
+}
+
+/// A backend's transient-failure circuit, kept in `meta` as one JSON value (streak, stage, deadline and reason).
+#[derive(Debug, Clone, Default)]
+struct Breaker {
+    streak: i64,
+    /// 0 closed, 1 first, 2 second, 3 later cooldown.
+    stage: i64,
+    until: i64,
+    reason: String,
+}
+
+fn breaker_key(b: &str) -> String {
+    format!("summary_breaker_{b}")
+}
+
+fn breaker(conn: &Connection, b: &str) -> rusqlite::Result<Option<Breaker>> {
+    let v: Option<Value> = db::meta_get(conn, &breaker_key(b))?.and_then(|t| serde_json::from_str(&t).ok());
+    Ok(v.map(|v| Breaker { streak: v["streak"].as_i64().unwrap_or(0), stage: v["stage"].as_i64().unwrap_or(0), until: v["until"].as_i64().unwrap_or(0), reason: v["reason"].as_str().unwrap_or("").into() }))
+}
+
+/// A usable response (or a successful test) closes the circuit and ends the streak.
+fn breaker_reset(conn: &Connection, b: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM meta WHERE k=?1", [breaker_key(b)])?;
+    Ok(())
+}
+
+/// Applies a run's reached calls in order. At `breaker_failures` in a row the circuit opens for the first cooldown; a failed
+/// probe after it advances to the second and then the later one. The provider's retry time is a lower bound.
+fn breaker_apply(conn: &Connection, s: &SummarizerSettings, b: &str, seen: &[Seen], w: i64) -> rusqlite::Result<()> {
+    for x in seen {
+        let Seen::Fail(hint) = x else {
+            breaker_reset(conn, b)?;
+            continue;
+        };
+        let mut c = breaker(conn, b)?.unwrap_or_default();
+        c.streak += 1;
+        if c.streak >= i64::from(s.breaker_failures) {
+            c.stage = (c.stage + 1).min(3);
+            let minutes = [s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes][c.stage as usize - 1];
+            c.until = (w + i64::from(minutes) * MINUTE).max(hint.unwrap_or(0));
+            c.reason = "transient".into();
+        }
+        meta_put(conn, &breaker_key(b), &json!({"streak": c.streak, "stage": c.stage, "until": c.until, "reason": c.reason}).to_string())?;
+    }
+    Ok(())
+}
+
+/// The checks before any attempt after the run began: the settings unchanged (so the backend still listed), no shutdown, the
+/// backend available, then the guards.
+fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, unwritten: &[i64], w: i64) -> rusqlite::Result<Gate> {
     core.summarizer.reload();
-    if core.summarizer.settings() != *s {
-        return Ok(false);
+    if core.summarizer.settings() != *s || core.summarizer.stopping() {
+        return Ok(Gate::No);
     }
     let conn = core.conn();
-    Ok(available(&conn, b, w)? && s.daily_calls.allows(calls_today(&conn, w)? + i64::from(first_reached)))
+    if !available(&conn, b, w)? {
+        return Ok(Gate::No);
+    }
+    gate(&conn, s, b, p.host.as_str(), &p.session_id, unwritten, w)
+}
+
+/// Records when a guard lets this session's input go out again (never earlier than a retry already stored). A result for a
+/// session that moved on is not applied.
+fn defer(core: &Core, p: &Pending, until: i64, reason: &str) -> rusqlite::Result<()> {
+    core.conn().execute(
+        "UPDATE session SET retry_ms=?5, retry_reason=?6 WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset=?4
+           AND (retry_ms IS NULL OR retry_ms < ?5)",
+        params![p.host.as_str(), p.session_id, p.path, p.offset as i64, until, reason],
+    )?;
+    Ok(())
 }
 
 /// Delay after the `n`th failure in a row: 5, 15 and 60 minutes, from the eighth `summarizer.stuck_retry_minutes`.
@@ -1707,20 +1829,27 @@ fn sample_phase(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pendin
     if !available(&core.conn(), &b, w)? {
         return Ok(true);
     }
-    // the cap, the settings and the shutdown, as before any attempt: a deferred sample stays owed
-    if core.summarizer.stopping() || !corrective_allowed(core, s, &b, false, w)? {
-        return Ok(true);
-    }
     let Some(backend) = backend_for(core, s, &b) else {
         drop_range()?;
         return Ok(false);
     };
+    // the cap, the hour, the circuit, the settings and the shutdown, immediately before the attempt (after the preparation): a
+    // deferred sample stays owed
+    match recheck(core, s, &b, p, &[], now())? {
+        Gate::Go => {}
+        Gate::Wait(until, why) => {
+            defer(core, p, until, why)?;
+            return Ok(true);
+        }
+        Gate::No | Gate::Daily => return Ok(true),
+    }
     let keys = backend::read_env(&core.summarizer.home);
+    let at = now();
     let (r, latency, after) = attempt(core, s, &b, &*backend, p.host.as_str(), SAMPLE, &keys);
     if core.summarizer.stopping() {
         return Ok(true);
     }
-    let row = |outcome| vec![LogRow::of(outcome, Some(SAMPLE), &r, latency)];
+    let row = |outcome| vec![LogRow::of(outcome, Some(SAMPLE), &r, latency).at(at)];
     let fin = match judge(&r) {
         // the smallest piece failed before the sample was deferred: hold it now
         Ok(_) if p.fault.prefix == Some(0) => Fin { pos: held_pos(a), ..Fin::new(None, Some(true), Fails::Reset, row("sample")) }.marked(held(s, &b, a)),
@@ -1729,11 +1858,13 @@ fn sample_phase(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pendin
         Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, row("setup_error")),
         Err(Failure::Setup(c)) => Fin::stopped(c, row("setup_error")),
         Err(Failure::Limit(x)) => Fin::limited(x, row("limited")),
-        Err(Failure::Transient(m)) => {
+        Err(f) => {
+            let (m, hint) = f.transient().unwrap_or_default();
             log(core, p.host.as_str(), &format!("call to {b} failed ({m}); retried later"));
-            Fin::new(None, None, Fails::Bump, row("failed"))
+            Fin { hint, ..Fin::new(None, None, Fails::Bump, row("failed")) }
         }
     };
+    let fin = Fin { seen: saw(&r).into_iter().collect(), ..fin };
     finish(core, s, &b, p, fin, now())?;
     if let Some(c) = after {
         set_stop(core, &core.conn(), p.host.as_str(), &b, c, now())?;
@@ -1768,7 +1899,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         }
         Read::Unreadable(k) => {
             log(core, host, &format!("cannot read the transcript ({k}); retried later"));
-            let row = LogRow { outcome: "failed", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
+            let row = LogRow { outcome: "failed", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };
             return finish(core, s, &first, p, Fin::new(None, None, Fails::Bump, vec![row]), w);
         }
         Read::Nothing { tail } => return finish(core, s, &first, p, Fin { more: Some(false), ..Fin::new(None, Some(tail && fresh), Fails::Reset, vec![]) }, w),
@@ -1855,7 +1986,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         vec![]
     };
     if rule_skip(core.summarizer.rule_on(), failed) {
-        let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
+        let row = LogRow { outcome: "skipped_clean", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };
         return finish(core, s, &first, p, Fin { metrics, sources: prev.sources.clone(), ..consumed(vec![row]) }, w);
     }
     // a failed git call, or facts not read whole, skips the path check
@@ -1889,7 +2020,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     let halt = |why: Result<(), String>, b: &str| -> rusqlite::Result<()> {
         match why {
             Ok(()) => {
-                let row = LogRow { outcome: "source_gone", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None };
+                let row = LogRow { outcome: "source_gone", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };
                 finish(core, s, b, p, Fin { sources: prev.sources.clone(), ..consumed(vec![row]) }, now())
             }
             Err(e) => {
@@ -1898,65 +2029,70 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             }
         }
     };
-    let mut called = false;
     // the list in order: a backend this run stopped or paused is no longer available
     for b in list {
-        {
-            let conn = core.conn();
-            if !available(&conn, b, now())? {
-                continue;
-            }
-            // before each call after the first: the cap, then the settings
-            if called && cap_reached(&conn, s, now())? {
-                return Ok(());
-            }
+        if !available(&core.conn(), b, now())? {
+            continue;
         }
-        if called {
-            core.summarizer.reload();
-            if core.summarizer.settings() != *s {
-                log(core, host, "the settings changed during the run; it ends before its next call");
-                core.summarizer.wake();
-                return Ok(());
-            }
-        }
-        // the daemon's shutdown: no new call, and the run writes nothing
-        if core.summarizer.stopping() {
-            return Ok(());
-        }
-        called = true;
         let Some(backend) = backend_for(core, s, b) else { continue };
         if let Some(why) = revalidate()? {
             return halt(why, b);
         }
+        // immediately before the attempt, after the backend's preparation and the source checks (both take time): the settings,
+        // the shutdown, then the cap, the session's hour and the backend's circuit. A closed door ends the run with the same
+        // input still due and no failure counted; an open circuit at the head never moves it on to another backend (U32)
+        match recheck(core, s, b, p, &[], now())? {
+            Gate::Go => {}
+            Gate::Daily => return Ok(()),
+            Gate::Wait(until, why) => {
+                return finish(core, s, b, p, Fin { defer: Some((until, why)), ..Fin::new(None, None, Fails::Keep, vec![]) }, now());
+            }
+            Gate::No => {
+                if !core.summarizer.stopping() && core.summarizer.settings() != *s {
+                    log(core, host, "the settings changed during the run; it ends before its next call");
+                    core.summarizer.wake();
+                }
+                return Ok(());
+            }
+        }
         // claude: a `.credentials.json` that cannot be deleted after a call stops it once that call's outcome is applied
         let after = std::cell::Cell::new(None);
+        // this run's reached calls whose rows are not written yet (their own times), and what each told about the provider
+        let unwritten = std::cell::RefCell::new(Vec::<i64>::new());
+        let seen = std::cell::RefCell::new(Vec::<Seen>::new());
         let call = |input: &str| {
+            let at = now();
             let (r, latency, a) = attempt(core, s, b, &*backend, host, input, &keys);
             if a.is_some() {
                 after.set(a);
             }
-            (r, latency)
+            if r.reached {
+                unwritten.borrow_mut().push(at);
+            }
+            seen.borrow_mut().extend(saw(&r));
+            (r, latency, at)
         };
-        let (reply, latency) = call(&input);
+        let (reply, latency, at1) = call(&input);
         if core.summarizer.stopping() {
             return Ok(());
         }
-        let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency);
+        let row = |outcome| LogRow::of(outcome, Some(&input), &reply, latency).at(at1);
         let failed = |m: &str| log(core, host, &format!("call to {b} failed ({m}); retried later"));
+        let gate_now = || recheck(core, s, b, p, &unwritten.borrow(), now());
         let mut fin = match judge(&reply) {
             Ok(x) if x.skip => consumed(vec![row("skip")]),
             Ok(x) => {
                 let checked = |x: Answer| paths.as_ref().map_or(x.clone(), |c| c.check(x));
                 // the language rule (0014 spec 7): one corrective call when the existing before-call checks allow it
-                let (mut rows, mut fin_row, mut stop, mut limit) = (vec![row("written")], 0, None, None);
+                let (mut rows, mut fin_row, mut stop, mut limit, mut corr_hint) = (vec![row("written")], 0, None, None, None::<i64>);
                 let mut applied = x;
                 if let Some(&script) = violating(core, &fit(&checked(applied.clone())).0).first()
-                    && corrective_allowed(core, s, b, latency.is_some(), now())?
                     && revalidate()?.is_none()
+                    && gate_now()? == Gate::Go
                 {
                     let again = format!("{input}\n\n{}", core.language.note(script));
-                    let (r2, l2) = call(&again);
-                    let row2 = |outcome| LogRow::of(outcome, Some(&again), &r2, l2);
+                    let (r2, l2, at2) = call(&again);
+                    let row2 = |outcome| LogRow::of(outcome, Some(&again), &r2, l2).at(at2);
                     match judge(&r2) {
                         Ok(a2) if !a2.skip => {
                             (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, a2);
@@ -1970,8 +2106,9 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                             rows.push(row2("limited"));
                             limit = Some(r);
                         }
-                        Err(Failure::Transient(m)) => {
-                            failed(&m);
+                        Err(f) => {
+                            failed(f.transient().map_or("", |t| t.0));
+                            corr_hint = f.transient().and_then(|t| t.1);
                             rows.push(row2("failed"));
                         }
                     }
@@ -1980,7 +2117,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
                 let write = Write { answer, loss, event_id: eid.clone(), old_id: old_id.clone(), own: prev.own.clone(), s_seq: prev.s_seq, left_out };
-                Fin { write: Some(write), fin_row, stop, limit, ..consumed(rows) }
+                Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, ..consumed(rows) }
             }
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
             Err(f @ (Failure::InputFault | Failure::Unusable)) => {
@@ -1993,11 +2130,13 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 let end = p.fault.end.unwrap_or((a.end.offset as i64, a.end.item));
                 let fault = |sample: bool| Mark::Fault { end, prefix: n / 2, backend: b.to_string(), sample, record_sha: a.first.as_ref().map(|f| f.1.clone()) };
                 let keepfin = |rows| Fin::new(None, Some(true), Fails::Reset, rows);
-                if !corrective_allowed(core, s, b, latency.is_some(), now())? {
-                    keepfin(vec![row("input_fault")]).marked(fault(true))
+                let g = gate_now()?;
+                if g != Gate::Go {
+                    let wait = if let Gate::Wait(u, why) = g { Some((u, why)) } else { None };
+                    Fin { defer: wait, ..keepfin(vec![row("input_fault")]) }.marked(fault(true))
                 } else {
-                    let (sr, sl) = call(SAMPLE);
-                    let rows = |outcome| vec![row(outcome), LogRow::of("sample", Some(SAMPLE), &sr, sl)];
+                    let (sr, sl, sat) = call(SAMPLE);
+                    let rows = |outcome| vec![row(outcome), LogRow::of("sample", Some(SAMPLE), &sr, sl).at(sat)];
                     match judge(&sr) {
                         // the smallest piece failed: hold just this session at it
                         Ok(_) if n <= 1 => Fin { pos: held_pos(&a), ..keepfin(rows("input_fault")) }.marked(held(s, b, &a)),
@@ -2006,9 +2145,10 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                         Err(Failure::Unusable) => Fin::stopped(backend::SAMPLE_UNUSABLE, rows("setup_error")),
                         Err(Failure::Setup(c)) => Fin::stopped(c, rows("setup_error")),
                         Err(Failure::Limit(r)) => Fin::limited(r, rows("limited")).marked(fault(true)),
-                        Err(Failure::Transient(m)) => {
-                            failed(&m);
-                            Fin::new(None, None, Fails::Bump, rows("failed")).marked(fault(true))
+                        Err(f) => {
+                            let (m, hint) = f.transient().unwrap_or_default();
+                            failed(m);
+                            Fin { hint, ..Fin::new(None, None, Fails::Bump, rows("failed")) }.marked(fault(true))
                         }
                     }
                 }
@@ -2016,11 +2156,13 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             Err(Failure::Setup(c)) => Fin::stopped(c, vec![row("setup_error")]),
             Err(Failure::Limit(r)) => Fin::limited(r, vec![row("limited")]),
             // a transient failure stays on this backend (U32)
-            Err(Failure::Transient(m)) => {
-                failed(&m);
-                Fin::new(None, None, Fails::Bump, vec![row("failed")])
+            Err(f) => {
+                let (m, hint) = f.transient().unwrap_or_default();
+                failed(m);
+                Fin { hint, ..Fin::new(None, None, Fails::Bump, vec![row("failed")]) }
             }
         };
+        fin.seen = seen.take();
         fin.metrics = metrics.clone();
         fin.sources = prev.sources.clone();
         fin.recv = prev.recv;
@@ -2034,7 +2176,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
         if core.summarizer.stopping() {
             return Ok(());
         }
-        let rows = fin.rows.clone();
+        let (rows, seen_all, hint_all) = (fin.rows.clone(), fin.seen.clone(), fin.hint);
         let r = match finish(core, s, b, p, fin, now()) {
             // a call that reached the backend still counts toward the cap and backs off, so a repeating
             // database error cannot resend paid calls
@@ -2042,7 +2184,8 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 log(core, host, &format!("cannot store the run's result (database error: {e}); retried later"));
                 next = false;
                 let rows = rows.into_iter().map(|r| LogRow { outcome: if r.outcome == "sample" { "sample" } else { "failed" }, ..r }).collect();
-                finish(core, s, b, p, Fin::new(None, None, Fails::Bump, rows), now())
+                // what the calls told about the provider, and its retry time, are kept
+                finish(core, s, b, p, Fin { seen: seen_all, hint: hint_all, ..Fin::new(None, None, Fails::Bump, rows) }, now())
             }
             r => r,
         };
@@ -2203,7 +2346,8 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 // pending stays however many times it fails; from the eighth failure the delay is `stuck_retry_minutes`
                 tx.execute(
                     "UPDATE session SET fails=fails+1, retry_ms=?3, retry_reason='transient' WHERE host=?1 AND session_id=?2",
-                    params![h, sid, w + retry_after(fails + 1, s)],
+                    // the provider's own retry time is a lower bound even when the local delay is shorter
+                    params![h, sid, (w + retry_after(fails + 1, s)).max(f.hint.unwrap_or(0))],
                 )?;
             }
             Fails::Keep => {}
@@ -2264,6 +2408,15 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 }
             }
         }
+        // a guard held the attempt back: the same input is due later, no failure counted (never earlier than a stored retry)
+        if let Some((until, reason)) = f.defer
+            && !gone
+        {
+            tx.execute(
+                "UPDATE session SET retry_ms=?3, retry_reason=?4 WHERE host=?1 AND session_id=?2 AND (retry_ms IS NULL OR retry_ms < ?3)",
+                params![h, sid, until, reason],
+            )?;
+        }
         // pending stays when a Stop arrived during the run, work remains, the 8 MB limit cut the content or a fresh line is unfinished
         if clear == Some(false) && seq_now == p.stop_seq {
             tx.execute("UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
@@ -2285,7 +2438,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
     }
     match f.limit {
         Some(reset) => {
-            set_pause(core, &tx, h, b, reset, w)?;
+            set_pause(core, &tx, h, b, reset, s, w)?;
         }
         // spec: "the first run after that time tries again": a call that reached the backend without meeting the
         // limit ends its pause, so the next limit starts a new one (with its own notice); other backends' stay
@@ -2306,11 +2459,13 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             tx.execute("DELETE FROM meta WHERE k='summary_vendor_open'", [])?;
         }
     }
+    // the backend's circuit follows its reached calls, in the transaction of the attempt log
+    breaker_apply(&tx, s, b, &f.seen, w)?;
     for r in &rows {
         tx.execute(
             "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![w, h, sid, b, s.model(b), r.outcome, r.in_chars, r.in_tokens, r.out_tokens, r.latency_ms],
+            params![r.at_ms.unwrap_or(w), h, sid, b, s.model(b), r.outcome, r.in_chars, r.in_tokens, r.out_tokens, r.latency_ms],
         )?;
     }
     tx.commit()

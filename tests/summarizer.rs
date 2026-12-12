@@ -3352,25 +3352,31 @@ fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
         let s = lab.ses(Host::Codex, sid);
         assert_eq!((s.pending.is_some(), s.fails), (true, 0), "{sid}");
     }
-    // bounds: a time not after the call, or more than 8 days after it, gives 60 minutes; a successful test lifts it
+    // bounds: a time not after the call gives the 60 minutes of `limit_retry_minutes`; a representable time beyond the old eight
+    // days is honored (0018 spec 5); a successful test lifts it
     for (n, reset) in [(1, Some(t)), (2, Some(t + 9 * policy::DAY))] {
         let w = t + 7 * policy::HOUR + n * MIN;
         lab.sql("DELETE FROM meta WHERE k LIKE 'summary_limit_%'");
         lab.fake.push(Step::Limit(reset));
         lab.check(w);
-        assert_eq!(until(&lab), Some(w + 60 * MIN), "case {n}");
+        assert_eq!(until(&lab), Some(if n == 1 { w + 60 * MIN } else { t + 9 * policy::DAY }), "case {n}");
     }
     let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
     assert_eq!(v["ok"], json!(true), "the test runs during the pause");
     assert_eq!(until(&lab), None, "a successful test lifts the pause");
-    // a settings change lifts it too
+    // a settings timestamp change cannot shorten the wait: no call is made and the pause stays
     let w = t + 8 * policy::HOUR;
     lab.fake.push(Step::Limit(None));
     lab.check(w);
-    assert!(until(&lab).is_some());
+    let paused = until(&lab);
+    assert!(paused.is_some());
+    let calls = lab.fake.inputs().len();
     set_mtime(&lab.home().join("settings.json"), w + 1000);
     lab.check(w + 2000);
-    assert_eq!(until(&lab), None);
+    assert_eq!((until(&lab), lab.fake.inputs().len()), (paused, calls), "the same wait, no call");
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!((v["ok"].clone(), until(&lab)), (json!(true), None), "only a successful test lifts it");
+    lab.check(w + 3000);
     let last: String = lab.core.conn().query_row("SELECT outcome FROM summary_log ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(last, "written", "runs went on");
 }
@@ -3584,7 +3590,7 @@ fn stops_and_pauses_survive_a_restart_and_lift_by_settings_env_or_a_test_of_that
     assert_eq!((lab.meta("summary_stop_cause_claude"), lab.meta("summary_limit_until_anthropic").is_some()), (None, true));
     lab.check(t + 8 * MIN);
     assert_eq!(outs(&lab)[2..], ["test", "written"]);
-    // .env modified after a stop and a pause lifts both
+    // .env modified after a stop lifts the stop; the pause stays (a timestamp cannot shorten a wait)
     work(&lab, "B", t + 9 * MIN);
     c.push(Step::Setup("y"));
     lab.check(t + 15 * MIN);
@@ -3593,18 +3599,17 @@ fn stops_and_pauses_survive_a_restart_and_lift_by_settings_env_or_a_test_of_that
     std::fs::write(&env, "ANTHROPIC_API_KEY=sk-ant-test\n").unwrap();
     set_mtime(&env, t + 16 * MIN);
     lab.check(t + 17 * MIN);
-    assert_eq!((lab.meta("summary_stop_cause_claude"), lab.meta("summary_limit_until_anthropic")), (None, None));
+    assert_eq!((lab.meta("summary_stop_cause_claude"), lab.meta("summary_limit_until_anthropic").is_some()), (None, true));
     assert_eq!(outs(&lab)[5..], ["written"]);
     // and settings.json too
     work(&lab, "C", t + 18 * MIN);
     c.push(Step::Setup("z"));
-    a.push(Step::Setup("z"));
     lab.check(t + 24 * MIN);
-    assert_eq!(outs(&lab)[6..], ["setup_error", "setup_error"]);
+    assert_eq!(outs(&lab)[6..], ["setup_error"], "anthropic is still paused");
     set_mtime(&lab.home().join("settings.json"), t + 25 * MIN);
     lab.check(t + 26 * MIN);
-    assert_eq!(outs(&lab)[8..], ["written"]);
-    // a stop or pause of a backend that is not listed has no effect, is not shown, and is lifted the same way
+    assert_eq!(outs(&lab)[7..], ["written"]);
+    // a stop or pause of a backend that is not listed has no effect and is not shown; its stop is lifted by a timestamp, its pause not
     lab.sql(&format!(
         "INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'x'), ('summary_stop_ms_codex', '{}'), ('summary_limit_until_openai', '{}')",
         t + 27 * MIN,
@@ -3614,10 +3619,12 @@ fn stops_and_pauses_survive_a_restart_and_lift_by_settings_env_or_a_test_of_that
     work(&lab, "D", t + 28 * MIN);
     lab.check(t + 34 * MIN);
     assert_eq!(outs(&lab).last().map(String::as_str), Some("written"));
-    assert_eq!(lab.hook(Host::Codex, "session-start", "n", None, t + 35 * MIN).notice, None);
+    // only the listed backend's own pause is shown (it still stands: a timestamp change did not lift it)
+    let shown = lab.hook(Host::Codex, "session-start", "n", None, t + 35 * MIN).notice.unwrap_or_default();
+    assert!(shown.contains("anthropic usage limit") && !shown.contains("openai") && !shown.contains("codex"), "{shown}");
     set_mtime(&lab.home().join("settings.json"), t + 36 * MIN);
     lab.check(t + 37 * MIN);
-    assert_eq!((lab.meta("summary_stop_cause_codex"), lab.meta("summary_limit_until_openai")), (None, None));
+    assert_eq!((lab.meta("summary_stop_cause_codex"), lab.meta("summary_limit_until_openai").is_some()), (None, true));
 }
 
 #[test]
@@ -5441,4 +5448,349 @@ fn a_test_whose_time_ran_out_during_its_preparation_makes_no_call() {
     let v = test.join().unwrap().unwrap();
     assert_eq!((&v["ok"], &v["error"]), (&json!(false), &json!("busy, try again")), "{v}");
     assert_eq!((g.inputs().len(), lab.log()), (0, vec![]));
+}
+
+
+// ---- 0018 P3: call accounting ----
+
+#[test]
+fn an_hourly_guard_defers_a_session_without_a_failure_and_the_oldest_call_frees_a_place() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work 0")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    for (i, at) in [(1, 7), (2, 14)] {
+        append(&tp, &[xu(&format!("work {i}"))]);
+        lab.stop(Host::Codex, "A", &tp, t + at * MIN);
+        lab.check(t + (at + 6) * MIN);
+    }
+    // two reached calls of this session within the hour: the third is deferred, not failed, and not sent
+    assert_eq!(lab.fake.inputs().len(), 2, "no call beyond session_calls_per_hour");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.fails, s.pending.is_some()), (0, true));
+    assert_eq!(s.retry, Some(t + 6 * MIN + 60 * MIN), "due when the oldest counted call leaves the hour");
+    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("hourly"));
+    // the oldest call has left the hour: the same input goes out
+    lab.check(t + 67 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3);
+    assert_eq!(lab.ses(Host::Codex, "A").pending, None);
+}
+
+
+/// A backend that answers like the fake but moves the shared clock on by `step` ms during each call, so the run's own
+/// calls carry their own times.
+struct Ticking {
+    clock: Arc<std::sync::atomic::AtomicI64>,
+    step: i64,
+    script: Mutex<std::collections::VecDeque<Step>>,
+    calls: Mutex<Vec<(i64, String)>>,
+}
+
+impl Ticking {
+    fn new(clock: &Arc<std::sync::atomic::AtomicI64>, step: i64, script: impl IntoIterator<Item = Step>) -> Arc<Ticking> {
+        Arc::new(Ticking { clock: clock.clone(), step, script: Mutex::new(script.into_iter().collect()), calls: Mutex::default() })
+    }
+}
+
+impl Backend for Ticking {
+    fn call(&self, req: &Request) -> Reply {
+        let at = self.clock.fetch_add(self.step, std::sync::atomic::Ordering::SeqCst);
+        self.calls.lock().unwrap().push((at, req.input.chars().take(12).collect()));
+        let step = self.script.lock().unwrap().pop_front().unwrap_or_else(|| fake::checkpoint("tick"));
+        Fake::new([step]).call(req)
+    }
+}
+
+#[test]
+fn the_daily_count_uses_each_calls_own_time_across_utc_midnight_and_counts_a_run_s_calls_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    // the input call is made 20 s before UTC midnight, the sample 20 s after it: each call counts on its own day, so the
+    // cap of one does not stop the sample
+    let midnight = (t.div_euclid(policy::DAY) + 1) * policy::DAY;
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(midnight - 20_000));
+    let b = Ticking::new(&clock, 40_000, [Step::InputFault]);
+    lab.core.summarizer.set_test_backend("anthropic", b.clone());
+    // due at once, without waiting for idle time
+    lab.sql("UPDATE session SET handoff=1");
+    summarizer::check(&lab.core, &|| clock.load(std::sync::atomic::Ordering::SeqCst));
+    let calls = b.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1].1, summarizer::SAMPLE.chars().take(12).collect::<String>());
+    let times: Vec<i64> = {
+        let c = lab.core.conn();
+        let mut st = c.prepare("SELECT at_ms FROM summary_log ORDER BY rowid").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(times, [midnight - 20_000, midnight + 20_000], "rows carry the times of their calls");
+    let conn = lab.core.conn();
+    let per_day = |d: i64| conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [d, d + policy::DAY], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((per_day(midnight - policy::DAY), per_day(midnight)), (1, 1));
+}
+
+#[test]
+fn a_call_that_reached_nothing_is_not_counted_by_the_hourly_guard() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "daily_calls": 50}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    for k in 0..3 {
+        lab.fake.push(Step::Unreached);
+        lab.check(t + (6 + 70 * k) * MIN);
+        lab.sql("UPDATE session SET retry_ms=NULL");
+    }
+    // three failed launches (a local failure, no row with a latency) leave the room of two untouched
+    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'summary_breaker_%'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "and never advance a provider streak");
+    lab.check(t + 6 * MIN + 210 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes().last().map(String::as_str)), (1, Some("written")));
+}
+
+#[test]
+fn the_hourly_count_is_per_host_and_session_and_a_fixed_sample_counts() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "daily_calls": 50}));
+    let (t, ta, tb) = (lab.t, lab.transcript("a"), lab.transcript("b"));
+    append(&ta, &[xu("work a")]);
+    append(&tb, &[cu("work b")]);
+    // an input fault and its sample are two reached calls of the codex session: its room of two is used
+    lab.pending(Host::Codex, "A", &ta, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["input_fault", "sample"]);
+    lab.sql("UPDATE session SET hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL, retry_ms=NULL");
+    append(&ta, &[xu("more a")]);
+    lab.stop(Host::Codex, "A", &ta, t + 10 * MIN);
+    // the same id on the other host is another session
+    lab.pending(Host::Claude, "A", &tb, t + 10 * MIN);
+    lab.check(t + 16 * MIN);
+    let by_host = |h: &str| lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE host=?1 AND latency_ms IS NOT NULL", [h], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((by_host("codex"), by_host("claude")), (2, 1), "the claude session ran, the codex one waits");
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.fails, s.retry), (0, Some(t + 6 * MIN + 60 * MIN)));
+    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("hourly"));
+    // a restart keeps the deferral; no call before it, the same input after it
+    let mut lab = lab;
+    lab.reopen();
+    lab.check(t + 30 * MIN);
+    assert_eq!(by_host_codex(&lab), 2);
+    lab.check(t + 6 * MIN + 61 * MIN);
+    assert_eq!(by_host_codex(&lab), 3);
+}
+
+fn by_host_codex(lab: &Lab) -> i64 {
+    lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE host='codex' AND latency_ms IS NOT NULL", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_language_correction_is_guarded_like_any_other_attempt() {
+    // a room of one: the first answer stands, the corrective call is not made, and no failure is counted
+    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 1}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (1, vec!["written".to_string()]));
+    assert_eq!(lab.ses(Host::Codex, "A").fails, 0);
+}
+
+
+/// `n` pending sessions of the codex host, each with one turn of work.
+fn pending_n(lab: &Lab, n: usize, w: i64) {
+    for k in 0..n {
+        let tp = lab.transcript(&format!("s{k}"));
+        append(&tp, &[xu(&format!("work {k}"))]);
+        lab.pending(Host::Codex, &format!("S{k}"), &tp, w + k as i64);
+    }
+}
+
+fn breaker_state(lab: &Lab, b: &str) -> Option<Value> {
+    lab.meta(&format!("summary_breaker_{b}")).map(|v| serde_json::from_str(&v).unwrap())
+}
+
+#[test]
+fn consecutive_transient_failures_open_a_circuit_probe_once_and_close_it_on_a_usable_response() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "breaker_failures": 3, "daily_calls": 100, "session_calls_per_hour": 50}));
+    let t = lab.t;
+    pending_n(&lab, 8, t);
+    // the six calls that reach the failing backend: three, then one probe at each of the next three cooldowns
+    for _ in 0..6 {
+        lab.fake.push(Step::Other);
+    }
+    // one pass: three reached failures open the circuit, the rest wait without a call and without a failure
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3);
+    let st = breaker_state(&lab, "anthropic").unwrap();
+    assert_eq!((st["streak"].as_i64(), st["stage"].as_i64(), st["until"].as_i64()), (Some(3), Some(1), Some(t + 11 * MIN)));
+    assert_eq!(st["reason"], "transient");
+    let waiting: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE fails=0 AND retry_reason='circuit' AND retry_ms=?1", [t + 11 * MIN], |r| r.get(0)).unwrap();
+    assert_eq!(waiting, 5, "the others are due when the circuit allows a probe");
+    lab.check(t + 9 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3, "no extra probe while blocked");
+    // a restart keeps the circuit
+    lab.reopen();
+    lab.check(t + 10 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3);
+    // after the first cooldown a single probe goes out; its failure opens the second cooldown for everyone
+    lab.check(t + 12 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 4, "one probe for many pending sessions");
+    let st = breaker_state(&lab, "anthropic").unwrap();
+    assert_eq!((st["streak"].as_i64(), st["stage"].as_i64(), st["until"].as_i64()), (Some(4), Some(2), Some(t + 12 * MIN + 15 * MIN)));
+    // the later cooldown after the next failed probe, and it stays the later one
+    lab.check(t + 28 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 5);
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 28 * MIN + 60 * MIN);
+    lab.check(t + 89 * MIN);
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["stage"], 3);
+    assert_eq!(lab.fake.inputs().len(), 6);
+    // a usable response closes it: the probe succeeds and the waiting sessions go on in the same pass
+    let w = t + 89 * MIN + 61 * MIN;
+    lab.check(w);
+    assert_eq!(breaker_state(&lab, "anthropic").map(|_| ()), None, "closed");
+    assert!(lab.fake.inputs().len() > 7, "the other sessions went on: {}", lab.fake.inputs().len());
+}
+
+#[test]
+fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_test_may_bypass_and_close_it() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "breaker_failures": 2, "daily_calls": 100, "session_calls_per_hour": 50}));
+    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+    let t = lab.t;
+    pending_n(&lab, 3, t);
+    // failures that reached nothing (a failed launch) do not advance the streak
+    for _ in 0..3 {
+        c.push(Step::Unreached);
+    }
+    lab.check(t + 6 * MIN);
+    assert_eq!(breaker_state(&lab, "claude").map(|_| ()), None);
+    lab.sql("UPDATE session SET retry_ms=NULL, fails=0");
+    // a usable response between failures resets the streak
+    for s in [Step::Other, fake::checkpoint("ok"), Step::Other] {
+        c.push(s);
+    }
+    lab.check(t + 80 * MIN);
+    assert_eq!(breaker_state(&lab, "claude").and_then(|s| s["streak"].as_i64()), Some(1));
+    // two in a row open it: the head backend's circuit defers the run, and the second backend is never called
+    lab.sql("UPDATE session SET retry_ms=NULL, fails=0, pending_ms=0");
+    c.push(Step::Other);
+    lab.check(t + 160 * MIN);
+    let st = breaker_state(&lab, "claude").unwrap();
+    assert_eq!(st["stage"], 1);
+    lab.sql("UPDATE session SET retry_ms=NULL, pending_ms=0");
+    lab.check(t + 161 * MIN);
+    assert_eq!(a.inputs().len(), 0, "a transient outage never routes work to another vendor");
+    // an explicit test runs through the open circuit, is no session's call, and a success closes it
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "claude", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(breaker_state(&lab, "claude").map(|_| ()), None);
+    let nulls: i64 = lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE outcome='test' AND session_id IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(nulls, 1);
+}
+
+#[test]
+fn a_provider_retry_time_is_a_lower_bound_for_the_session_and_the_circuit_and_a_pause_only_grows() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "breaker_failures": 1, "limit_retry_minutes": 30, "daily_calls": 100}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    // a 503 with a retry time 3 hours out: the 5 minute backoff and the 5 minute first cooldown both wait for it
+    lab.fake.push(Step::Delayed(t + 6 * MIN + 180 * MIN));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.ses(Host::Codex, "A").retry, Some(t + 186 * MIN));
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 186 * MIN);
+    // limit_retry_minutes is the wait of a limit without a time
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_breaker_%'");
+    lab.sql("UPDATE session SET retry_ms=NULL");
+    lab.fake.push(Step::Limit(None));
+    lab.check(t + 10 * MIN);
+    let until = |lab: &Lab| lab.meta("summary_limit_until_anthropic").map(|v| v.parse::<i64>().unwrap()).unwrap();
+    assert_eq!(until(&lab), t + 40 * MIN);
+    // a test meeting a shorter limit cannot shorten the wait; a longer one extends it
+    let test = |lab: &Lab| summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+    lab.fake.push(Step::Limit(Some(policy::wall_ms() + 5 * MIN)));
+    assert_eq!(test(&lab)["outcome"], "limited");
+    assert_eq!(until(&lab), t + 40 * MIN);
+    lab.fake.push(Step::Limit(Some(policy::wall_ms() + 100 * MIN)));
+    assert_eq!(test(&lab)["outcome"], "limited");
+    assert!(until(&lab) > t + 90 * MIN);
+}
+
+
+/// A backend that holds its call for 300 ms before it answers.
+struct Nap;
+
+impl Backend for Nap {
+    fn call(&self, _: &Request) -> Reply {
+        std::thread::sleep(Duration::from_millis(300));
+        answered()
+    }
+}
+
+#[test]
+fn an_explicit_test_is_logged_at_its_start_not_its_completion() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
+    lab.core.summarizer.set_test_backend("anthropic", Arc::new(Nap));
+    let before = policy::wall_ms();
+    let v = summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(1_830_000))).unwrap();
+    assert_eq!(v["outcome"], "test", "{v}");
+    let at: i64 = lab.core.conn().query_row("SELECT at_ms FROM summary_log WHERE outcome='test'", [], |r| r.get(0)).unwrap();
+    let done = policy::wall_ms();
+    let session: Option<String> = lab.core.conn().query_row("SELECT session_id FROM summary_log WHERE outcome='test'", [], |r| r.get(0)).unwrap();
+    assert_eq!(session, None, "a diagnostic is no session's call");
+    assert!(at >= before && at <= done - 250, "{before} {at} {done}: stamped when the call started, so a midnight inside the call counts on the earlier day");
+}
+
+#[test]
+fn settings_changed_during_a_backends_preparation_stop_the_run_and_its_sample_before_the_call() {
+    for withdrawn in [json!({"backends": ["anthropic"], "daily_calls": 0}), json!({"backends": [], "daily_calls": 50})] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 50}));
+        let (prepared, go) = hold_prepare(&lab);
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &[xu("work")]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        let before = lab.ses(Host::Codex, "A");
+        let core = lab.core.clone();
+        let w = t + 8 * MIN;
+        let run = std::thread::spawn(move || summarizer::check(&core, &move || w));
+        prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+        // consent withdrawn or the cap lowered after the settings were read and while the backend was being prepared
+        lab.set(withdrawn.clone());
+        go.send(()).unwrap();
+        run.join().unwrap();
+        assert_eq!((lab.fake.inputs().len(), lab.log()), (0, vec![]), "{withdrawn}: no call, no row");
+        assert_eq!(lab.ses(Host::Codex, "A"), before, "{withdrawn}");
+    }
+}
+
+#[test]
+fn a_store_failure_after_a_transient_language_correction_keeps_the_streak_and_the_retry_floor() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "breaker_failures": 1, "daily_calls": 100}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let tb = lab.transcript("b");
+    append(&tb, &[xu("work b")]);
+    lab.pending(Host::Codex, "B", &tb, t + 1);
+    // the answer is in the wrong language; the corrective call fails transiently with a provider retry time 3 hours out; then
+    // the write fails with a database error
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    lab.fake.push(Step::Delayed(t + 6 * MIN + 180 * MIN));
+    lab.sql("CREATE TEMP TRIGGER fail_cp BEFORE INSERT ON memory WHEN NEW.kind = 'checkpoint' BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "the other pending session is held back by the circuit, not called");
+    let b = lab.ses(Host::Codex, "B");
+    assert_eq!((b.fails, b.retry), (0, Some(t + 186 * MIN)));
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.fails, s.pending.is_some()), (1, true));
+    assert!(s.retry >= Some(t + 186 * MIN), "{:?}", s.retry);
+    let st = breaker_state(&lab, "anthropic").expect("the transient failure of the correction was seen");
+    assert_eq!((st["streak"].as_i64(), st["until"].as_i64()), (Some(1), Some(t + 186 * MIN)));
+    // a restart keeps it: still no call before the deadline
+    let mut lab = lab;
+    lab.reopen();
+    lab.check(t + 60 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 186 * MIN);
 }

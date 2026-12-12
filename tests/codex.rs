@@ -1026,3 +1026,131 @@ fn a_hanging_app_server_ends_at_the_limit_without_a_further_grace() {
     let pid = rig.starts()[0]["pid"].as_i64().unwrap();
     assert!(membaton::proc::creation_time(pid).is_none_or(|c| membaton::proc::has_ended(pid, c)), "the app-server {pid} still ran when the call returned");
 }
+
+
+// ---- 0018 P3: rate-limit buckets and the optional read ----
+
+/// A failed turn with this `codexErrorInfo` and these extra `error` fields, after these `account/rateLimits/updated` params.
+fn limit_turn(extra: Value, updates: &[Value]) -> Value {
+    let mut turn: Vec<Value> = updates.iter().map(|p| json!({"method": "account/rateLimits/updated", "params": p})).collect();
+    let mut error = json!({"message": "m", "codexErrorInfo": "usageLimitExceeded"});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        error[k] = v.clone();
+    }
+    turn.push(json!({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "items": [], "error": error}}}));
+    json!({"turn": turn})
+}
+
+/// One bucket's snapshot; `windows` are (name, used percent, resetsAt).
+fn bucket(id: Option<&str>, windows: &[(&str, Value, Value)]) -> Value {
+    let mut b = json!({"limitName": null, "rateLimitReachedType": null});
+    if let Some(id) = id {
+        b["limitId"] = json!(id);
+    }
+    for (k, used, resets) in windows {
+        b[k] = json!({"usedPercent": used, "windowDurationMins": 300, "resetsAt": resets});
+    }
+    b
+}
+
+const A: i64 = 2_000_000_000;
+const B: i64 = 2_000_007_200;
+
+#[test]
+fn a_usage_limit_reads_the_failed_limits_bucket_by_exact_id_and_ignores_the_rest() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let run = |extra: Value, updates: &[Value]| {
+        rig.script(limit_turn(extra, updates));
+        rig.call(Duration::from_secs(30)).result
+    };
+    let full = |id: &str, at: i64| bucket(Some(id), &[("primary", json!(100), json!(at))]);
+    let two = json!({"rateLimits": full("codex", A), "rateLimitsByLimitId": {"codex": full("codex", A), "other": full("other", B)}});
+    // the failed turn's own id picks its bucket; another bucket's full window is unrelated
+    assert_eq!(run(json!({"limitId": "codex"}), std::slice::from_ref(&two)), Err(Failure::Limit(Some(A * 1000))));
+    assert_eq!(run(json!({"limitId": "other"}), std::slice::from_ref(&two)), Err(Failure::Limit(Some(B * 1000))));
+    assert_eq!(run(json!({"limitId": "none"}), std::slice::from_ref(&two)), Err(Failure::Limit(None)), "no bucket of that id, never by position or name");
+    // without an id only an unambiguous legacy view counts: a competing bucket makes it ambiguous
+    assert_eq!(run(json!({}), std::slice::from_ref(&two)), Err(Failure::Limit(None)));
+    let alone = json!({"rateLimits": full("codex", A), "rateLimitsByLimitId": {"codex": full("codex", B)}});
+    assert_eq!(run(json!({}), &[alone]), Err(Failure::Limit(Some(B * 1000))), "the matching rateLimitsByLimitId data comes before the legacy view");
+    assert_eq!(run(json!({}), &[json!({"rateLimits": full("codex", A)})]), Err(Failure::Limit(Some(A * 1000))), "an unambiguous legacy view");
+    assert_eq!(run(json!({}), &[json!({"rateLimits": bucket(None, &[("primary", json!(100), json!(A))])})]), Err(Failure::Limit(Some(A * 1000))), "legacy without an identity");
+    // an unrelated bucket's full window is no reason for a wait; neither is a legacy view that is not full
+    let unrelated = json!({"rateLimits": bucket(Some("codex"), &[("primary", json!(20), json!(A))]), "rateLimitsByLimitId": {"other": full("other", B)}});
+    assert_eq!(run(json!({"limitId": "codex"}), &[unrelated]), Err(Failure::Limit(None)));
+    // a map key that differs from the snapshot's own id is a conflicting identity: ignored
+    let conflict = json!({"rateLimitsByLimitId": {"codex": full("other", B)}});
+    assert_eq!(run(json!({"limitId": "codex"}), &[conflict]), Err(Failure::Limit(None)));
+    // two legacy identities: that view is dropped, a named bucket still counts
+    let legacy2 = [json!({"rateLimits": full("a", A)}), json!({"rateLimits": full("b", A)}), json!({"rateLimitsByLimitId": {"b": full("b", B)}})];
+    assert_eq!(run(json!({}), &legacy2), Err(Failure::Limit(None)));
+    assert_eq!(run(json!({"limitId": "b"}), &legacy2), Err(Failure::Limit(Some(B * 1000))));
+    // sparse updates: each window of each bucket keeps its own last update
+    let sparse = [
+        json!({"rateLimitsByLimitId": {"codex": bucket(Some("codex"), &[("primary", json!(100), json!(A)), ("secondary", json!(100), json!(B))])}}),
+        json!({"rateLimitsByLimitId": {"codex": bucket(Some("codex"), &[("primary", json!(10), json!(A))])}}),
+        json!({"rateLimitsByLimitId": {"other": full("other", B + 99)}}),
+    ];
+    assert_eq!(run(json!({"limitId": "codex"}), &sparse), Err(Failure::Limit(Some(B * 1000))), "the primary window was replaced, the secondary kept");
+    // malformed, past-the-range and overflowing values name no reset
+    for (used, at) in [(json!("100"), json!(A)), (json!(100), json!("2000000000")), (json!(100), json!(2.5e9)), (json!(100), json!(i64::MAX)), (json!(100), json!(-5)), (json!(100), json!(0)), (json!(null), json!(A)), (json!(100), json!(300_000_000_000_i64))] {
+        assert_eq!(run(json!({}), &[json!({"rateLimits": bucket(Some("codex"), &[("primary", used.clone(), at.clone())])})]), Err(Failure::Limit(None)), "{used} {at}");
+    }
+    // a successful turn is never failed by a full window it reports
+    rig.script(json!({"before": [{"method": "account/rateLimits/updated", "params": {"rateLimits": full("codex", A)}}]}));
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    // spend and login errors come before any rate classification
+    let mut spend = limit_turn(json!({}), &[json!({"rateLimits": full("codex", A)})]);
+    spend["turn"][1]["params"]["turn"]["error"]["codexErrorInfo"] = json!("organizationSpendLimitExceeded");
+    rig.script(spend);
+    assert_eq!(rig.call(Duration::from_secs(30)).result, Err(Failure::Setup(codex::SPEND)));
+}
+
+#[test]
+fn the_optional_rate_limit_read_never_masks_the_original_usage_limit() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let reads = || std::fs::read_to_string(rig.bin.join("fake_codex.log")).unwrap_or_default().matches("account/rateLimits/read").count();
+    let full = |id: &str, at: i64| bucket(Some(id), &[("primary", json!(100), json!(at))]);
+    let go = |script: Value| {
+        let _ = std::fs::remove_file(rig.bin.join("fake_codex.log"));
+        rig.script(script);
+        let t = Instant::now();
+        (rig.call(Duration::from_secs(30)).result, t.elapsed())
+    };
+    let mut s = limit_turn(json!({"limitId": "codex"}), &[]);
+    // no reset from the notifications: one read on the same connection gives it
+    s["rate_limits_read"] = json!({"rateLimits": full("codex", A), "rateLimitsByLimitId": {"codex": full("codex", A)}});
+    assert_eq!(go(s.clone()).0, Err(Failure::Limit(Some(A * 1000))));
+    assert_eq!(reads(), 1);
+    // the read's bucket must match the failed turn's id
+    let mut other = s.clone();
+    other["turn"][0]["params"]["turn"]["error"]["limitId"] = json!("other");
+    assert_eq!(go(other).0, Err(Failure::Limit(None)));
+    // a reset the notifications gave needs no read
+    let mut known = limit_turn(json!({}), &[json!({"rateLimits": full("codex", B)})]);
+    known["rate_limits_read"] = json!({"rateLimits": full("codex", A)});
+    assert_eq!(go(known).0, Err(Failure::Limit(Some(B * 1000))));
+    assert_eq!(reads(), 0);
+    // unsupported, an error answer, a malformed answer and an answer without a full window leave the outcome as it was
+    let base = limit_turn(json!({}), &[]);
+    assert_eq!(go(base.clone()).0, Err(Failure::Limit(None)), "unsupported");
+    assert_eq!(reads(), 1);
+    let mut err = base.clone();
+    err["rate_limits_read"] = json!({});
+    err["error"] = json!({"method": "account/rateLimits/read"});
+    assert_eq!(go(err).0, Err(Failure::Limit(None)), "an error answer");
+    for bad in [json!("x"), json!(null), json!({"rateLimits": "x"}), json!({"rateLimits": bucket(Some("codex"), &[("primary", json!(30), json!(A))])})] {
+        let mut m = base.clone();
+        m["rate_limits_read"] = bad.clone();
+        assert_eq!(go(m).0, Err(Failure::Limit(None)), "{bad}");
+    }
+    // a late answer: the usage limit is reported within the short wait, far inside the call's deadline
+    let mut late = base;
+    late["rate_limits_read"] = json!({"rateLimits": full("codex", A)});
+    late["rate_limits_read_delay_ms"] = json!(15_000);
+    let (r, took) = go(late);
+    assert_eq!(r, Err(Failure::Limit(None)));
+    assert!(took < Duration::from_secs(25), "{took:?}");
+}

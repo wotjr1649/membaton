@@ -320,7 +320,7 @@ impl Backend for Codex {
                 }
             });
         }
-        let mut s = Session { sp, exited: None, stdin: Some(to_child), rx, until, id: 0, answer: None, usage: None, turn: None, windows: [None, None] };
+        let mut s = Session { sp, exited: None, stdin: Some(to_child), rx, until, id: 0, answer: None, usage: None, turn: None, legacy: [None, None], legacy_ids: Vec::new(), by_id: Default::default() };
         let result = s.run(req, self);
         s.end();
         Reply { result, reached: true }
@@ -455,9 +455,18 @@ struct Session {
     answer: Option<(bool, String)>,
     usage: Option<Value>,
     turn: Option<Value>,
-    /// The `primary` and `secondary` rate-limit windows, each from the last `account/rateLimits/updated` carrying it.
-    windows: [Option<Value>; 2],
+    /// The legacy single-bucket view (`rateLimits`): its `primary` and `secondary` windows, each from the last update carrying
+    /// it, and the limit ids that view named.
+    legacy: [Option<Value>; 2],
+    legacy_ids: Vec<String>,
+    /// The windows of each bucket of `rateLimitsByLimitId`, kept independently per exact id.
+    by_id: std::collections::HashMap<String, [Option<Value>; 2]>,
 }
+
+/// The optional `account/rateLimits/read` after a usage limit without a usable reset waits at most this long.
+const READ_WAIT: Duration = Duration::from_secs(10);
+/// Buckets and legacy identities kept per call.
+const BUCKETS_MAX: usize = 64;
 
 impl Session {
     fn send(&mut self, v: &Value) -> Result<(), Failure> {
@@ -543,13 +552,8 @@ impl Session {
                 self.turn = Some(p["turn"].clone());
                 Ok(())
             }
-            // a sparse update: a window it does not carry keeps its earlier value
             "account/rateLimits/updated" => {
-                for (slot, k) in self.windows.iter_mut().zip(["primary", "secondary"]) {
-                    if p["rateLimits"][k].is_object() {
-                        *slot = Some(p["rateLimits"][k].clone());
-                    }
-                }
+                self.absorb(p);
                 Ok(())
             }
             _ => Ok(()),
@@ -627,7 +631,15 @@ impl Session {
             (Some("completed"), _) => {}
             (Some("failed"), Some("unauthorized")) => return Err(Failure::Setup(LOGIN)),
             (Some("failed"), Some("apiKeySpendLimitExceeded" | "projectSpendLimitExceeded" | "organizationSpendLimitExceeded")) => return Err(Failure::Setup(SPEND)),
-            (Some("failed"), Some("usageLimitExceeded")) => return Err(Failure::Limit(self.reset())),
+            (Some("failed"), Some("usageLimitExceeded")) => {
+                // the failed turn's own limit id, when it names one; the read below is optional and never changes the outcome
+                let want = turn["error"]["limitId"].as_str().map(String::from);
+                let mut reset = self.reset(want.as_deref());
+                if reset.is_none() {
+                    reset = self.read_limits(want.as_deref());
+                }
+                return Err(Failure::Limit(reset));
+            }
             // anything else, an object-valued codexErrorInfo included
             (s, _) => return Err(Failure::Transient(format!("the turn ended {}", s.unwrap_or("without a status")))),
         }
@@ -638,11 +650,67 @@ impl Session {
 }
 
 impl Session {
-    /// The latest `resetsAt` (Unix seconds, as ms) among the windows at `usedPercent` 100 or more.
-    fn reset(&self) -> Option<i64> {
-        let full = |w: &&Value| w["usedPercent"].as_f64().is_some_and(|u| u >= 100.0);
-        self.windows.iter().flatten().filter(full).filter_map(|w| w["resetsAt"].as_i64()).max().map(|s| s.saturating_mul(1000))
+    /// Takes the windows of an `account/rateLimits/updated` notification or an `account/rateLimits/read` result. A sparse
+    /// update changes only the windows it carries. A bucket whose map key and `limitId` differ is a conflicting identity
+    /// and is ignored.
+    fn absorb(&mut self, p: &Value) {
+        let take = |slots: &mut [Option<Value>; 2], s: &Value| {
+            for (slot, k) in slots.iter_mut().zip(["primary", "secondary"]) {
+                if s[k].is_object() {
+                    *slot = Some(s[k].clone());
+                }
+            }
+        };
+        if p["rateLimits"].is_object() {
+            if let Some(id) = p["rateLimits"]["limitId"].as_str()
+                && !self.legacy_ids.iter().any(|x| x == id)
+                && self.legacy_ids.len() < BUCKETS_MAX
+            {
+                self.legacy_ids.push(id.to_string());
+            }
+            take(&mut self.legacy, &p["rateLimits"]);
+        }
+        for (id, s) in p["rateLimitsByLimitId"].as_object().into_iter().flatten() {
+            if !s.is_object() || s["limitId"].as_str().is_some_and(|x| x != id) || (!self.by_id.contains_key(id) && self.by_id.len() >= BUCKETS_MAX) {
+                continue;
+            }
+            take(self.by_id.entry(id.clone()).or_default(), s);
+        }
     }
+
+    /// The latest checked `resetsAt` (Unix seconds, as ms) among the exhausted windows (`usedPercent` 100 or more) of the
+    /// limit that failed the turn. `want` is the failed turn's explicit limit id: its bucket by exact id, with the legacy view
+    /// only when that view names the same id. Without one, only an unambiguous legacy view with no competing bucket counts.
+    /// Matching `rateLimitsByLimitId` windows come before the legacy view's.
+    fn reset(&self, want: Option<&str>) -> Option<i64> {
+        let legacy_id = match self.legacy_ids.as_slice() {
+            [] => None,
+            [x] => Some(x.as_str()),
+            _ => return want.and_then(|w| self.by_id.get(w)).and_then(|b| best_reset(b.iter().flatten())),
+        };
+        let (id, legacy_ok) = match want {
+            Some(w) => (Some(w), legacy_id == Some(w)),
+            None if self.by_id.keys().all(|k| Some(k.as_str()) == legacy_id) => (legacy_id, true),
+            None => return None,
+        };
+        let bucket = id.and_then(|i| self.by_id.get(i));
+        let w: Vec<&Value> = (0..2).filter_map(|k| bucket.and_then(|b| b[k].as_ref()).or(if legacy_ok { self.legacy[k].as_ref() } else { None })).collect();
+        best_reset(w.into_iter())
+    }
+
+    /// One optional `account/rateLimits/read` on this connection, within the call's deadline and a short wait. An error, an
+    /// unsupported method, a malformed or late answer leaves the usage-limit outcome as it was.
+    fn read_limits(&mut self, want: Option<&str>) -> Option<i64> {
+        self.until = self.until.min(Instant::now() + READ_WAIT);
+        let r = self.request("account/rateLimits/read", json!({}), REFUSED).ok()?;
+        self.absorb(&r);
+        self.reset(want)
+    }
+}
+
+fn best_reset<'a>(w: impl Iterator<Item = &'a Value>) -> Option<i64> {
+    let full = |w: &&Value| w["usedPercent"].as_f64().is_some_and(|u| u >= 100.0);
+    w.filter(full).filter_map(|w| w["resetsAt"].as_i64()).filter_map(backend::deadline_at_secs).max()
 }
 
 /// `thread/start`: ephemeral, read-only, approvals on request (all declined), no base instructions, and a

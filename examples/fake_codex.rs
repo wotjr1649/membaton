@@ -11,6 +11,7 @@
 //!   bytes before answering `initialize`; `grandchild`: at start, start a copy of itself that inherits stdout and
 //!   sleeps 120 s (its pid recorded); `flood`: after the `turn/start` answer, write notification lines of this many bytes
 //!   until stdout breaks;
+//! - `rate_limits_read`: the result of `account/rateLimits/read` (unsupported without it), after `rate_limits_read_delay_ms`;
 //! - `before`: messages sent after the `turn/start` answer and before the default turn; `turn`: messages that
 //!   replace the default turn (an agent message with `answer`, token usage, `turn/completed`). A message with `id`
 //!   and `method` is a server request whose answer is read before going on; `{"hang": true}` waits until killed.
@@ -82,6 +83,13 @@ fn main() {
                 json!({"data": script.get("mcp_status").cloned().unwrap_or(json!(derived)), "nextCursor": null})
             }
             "turn/start" => json!({"turn": {"id": "turn-1", "status": "inProgress", "items": []}}),
+            // `rate_limits_read`: the result of the optional rate-limit read; without it the method is unsupported
+            "account/rateLimits/read" if script.get("rate_limits_read").is_some() => {
+                if let Some(ms) = script["rate_limits_read_delay_ms"].as_u64() {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                script["rate_limits_read"].clone()
+            }
             _ => {
                 send(&json!({"id": id, "error": {"code": -32601, "message": "not supported"}}));
                 continue;

@@ -4,7 +4,7 @@
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{SAMPLE, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
+use super::{SAMPLE, breaker_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
@@ -262,7 +262,8 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)).min(left),
         keys: &keys,
     };
-    let t = Instant::now();
+    // the row carries the attempt's own start time: the daily count belongs to the UTC day the call was sent in
+    let (at, t) = (policy::wall_ms(), Instant::now());
     let r = match before {
         Err(c) => backend::Reply { result: Err(Failure::Setup(c)), reached: false },
         Ok(_) => bk.call(&req),
@@ -284,7 +285,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         Err(Failure::Unusable) => ("setup_error", Some(backend::SAMPLE_UNUSABLE), None),
         Err(Failure::Setup(c)) => ("setup_error", Some(*c), None),
         Err(Failure::Limit(_)) => ("limited", None, None),
-        Err(Failure::Transient(m)) => ("failed", None, Some(m.clone())),
+        Err(f) => ("failed", None, f.transient().map(|t| t.0.to_string())),
     };
     let w = policy::wall_ms();
     {
@@ -295,11 +296,12 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
             (None, Ok(_)) => {
                 lift_stop(&tx, b).map_err(db)?;
                 end_pause(&tx, b).map_err(db)?;
+                breaker_reset(&tx, b).map_err(db)?;
                 // a successful explicit test of the affected backend releases an input hold (0018 spec 3, U106)
                 tx.execute(&format!("UPDATE session SET {} , fault_backend=NULL WHERE hold_reason='input' AND fault_backend=?1", super::RESET_HOLD), [b]).map_err(db)?;
             }
             (None, Err(Failure::Limit(reset))) => {
-                let until = set_pause(core, &tx, "-", b, *reset, w).map_err(db)?;
+                let until = set_pause(core, &tx, "-", b, *reset, &s, w).map_err(db)?;
                 error = Some(format!("the {b} usage limit was reached; {b} is used again after {} UTC", utc(until)));
             }
             _ => {}
@@ -310,7 +312,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         }
         tx.execute(
             "INSERT INTO summary_log(at_ms, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![w, b, s.model(b), outcome, SAMPLE.chars().count() as i64, a.and_then(|a| a.in_tokens), a.and_then(|a| a.out_tokens), latency],
+            params![at, b, s.model(b), outcome, SAMPLE.chars().count() as i64, a.and_then(|a| a.in_tokens), a.and_then(|a| a.out_tokens), latency],
         )
         .map_err(db)?;
         tx.commit().map_err(db)?;
