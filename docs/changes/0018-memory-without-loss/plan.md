@@ -17,7 +17,7 @@ Follow [process](../../specs/process.md) and [decisions](../../specs/decisions.m
 
 ## Provider observations at P0
 
-Under [U107](../../specs/decisions.md#u107), use the marked test Codex home for one `account/rateLimits/read` query, no turn. Use a plain shell with an existing Claude login for one synthetic print-mode input with tools, MCP, hooks and persistence disabled. Run in an isolated test directory. Record only allowlisted shape information, never payloads or credentials. If authentication or isolation is missing, record the limitation without changing login state. Never repeat either attempt on error. A healthy response does not establish the shape of an exhausted quota.
+Both isolated attempts under [U107](../../specs/decisions.md#u107) are complete. Neither established a reset payload. Under [U108](../../specs/decisions.md#u108), use official documentation and synthetic fixtures only for these checks. Keep Claude in JSON print mode. Do not retry either probe.
 
 ## Regression matrix
 
