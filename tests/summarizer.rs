@@ -5963,8 +5963,8 @@ fn the_open_turn_threshold_counts_eligible_characters_and_a_full_piece_just_unde
     append(&tp, &[xu(&"r".repeat(1900))]);
     lab.check(t + 2 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1, "3,800 eligible characters");
-    // a size above the piece budget: the piece that stopped at its budget fires, though it holds just under 24,000
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 100000}));
+    // a size at the piece budget: the piece that stopped at its budget fires, though it holds just under 24,000
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 24000}));
     let (t, tp) = (lab.t, lab.transcript("b"));
     open_turn(&lab, Host::Codex, "B", &tp, t);
     append(&tp, &vec![xu(&"q".repeat(1900)); 12]);
@@ -5975,6 +5975,492 @@ fn the_open_turn_threshold_counts_eligible_characters_and_a_full_piece_just_unde
     assert_eq!(lab.fake.inputs().len(), 1, "the 13th does not fit: the piece is full though under 24,000");
     assert!(lab.fake.inputs()[0].chars().count() < 24_000 + 2000 && !lab.fake.inputs()[0].contains("rrrr"));
     assert_eq!(lab.col(Host::Codex, "B", "summary_more").as_deref(), Some("1"));
+}
+
+/// P7: a configured size above one piece's budget is the exact number of eligible characters across the pieces in order (each piece's
+/// joined length: items and their separators), not "one piece is full". An item line is `User: ` and the text: 12 of 1,900
+/// characters make a piece of 22,883 and the 13th would pass 24,000.
+#[test]
+fn an_open_turn_size_above_one_piece_fires_at_exactly_that_many_characters_for_both_hosts() {
+    // 4 full pieces and 3 items are 97,252 characters; the 52nd item makes 99,159
+    const AT: u32 = 99_159;
+    for (host, item) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
+        let text = if host == Host::Codex { "가".repeat(1900) } else { "q".repeat(1900) };
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": AT}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        open_turn(&lab, host, "A", &tp, t);
+        // bookkeeping between the items counts nothing
+        let skip = if host == Host::Codex { xev("task_started") } else { cend() };
+        let rows: Vec<Value> = (0..51).flat_map(|_| [item(&text), skip.clone()]).collect();
+        append(&tp, &rows);
+        lab.check(t + MIN);
+        assert!(lab.fake.inputs().is_empty(), "{host:?}: 51 items, 97,252 characters, four of the five pieces full: not yet");
+        append(&tp, &[item(&text)]);
+        lab.check(t + 2 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}: 99,159 characters reach the size exactly");
+        let sent = lab.fake.inputs().remove(0);
+        assert!(sent.matches(text.as_str()).count() <= 12, "{host:?}: the call is the first piece, within its 24,000-character budget");
+        assert_eq!(lab.col(host, "A", "summary_more").as_deref(), Some("1"), "{host:?}: the rest remains");
+
+        // one character more and the same 52 items do not reach it, until a hot reload lowers the size by one
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": AT + 1}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        open_turn(&lab, host, "B", &tp, t);
+        append(&tp, &vec![item(&text); 52]);
+        lab.check(t + MIN);
+        assert!(lab.fake.inputs().is_empty(), "{host:?}: one character short");
+        lab.set(json!({"backends": ["anthropic"], "open_turn_chars": AT}));
+        lab.check(t + 2 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}: measured again under the lowered size");
+    }
+}
+
+/// P7: the count starts at the saved position, stops at the first unknown record, and goes on across the 8 MB read window.
+#[test]
+fn the_size_above_one_piece_counts_from_the_cursor_to_the_first_unknown_record_and_across_a_read_window() {
+    // consumed content before the cursor counts nothing
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let mut lab = lab;
+    lab.set(json!({"backends": ["anthropic"], "open_turn_chars": 30000, "open_turn_interval_minutes": 1}));
+    // the remainder of the first call is a resumed piece: it goes on whatever its size; take it first
+    for at in [3, 5, 7] {
+        lab.check(t + at * MIN);
+    }
+    let sent = lab.fake.inputs().len();
+    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("0"), "the whole input is consumed");
+    append(&tp, &vec![xu(&"r".repeat(1900)); 13]);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), sent, "13 new items, 24,700 characters: the consumed 30 do not count");
+    lab.reopen();
+    append(&tp, &vec![xu(&"s".repeat(1900)); 3]);
+    lab.check(t + 22 * MIN);
+    assert_eq!(lab.fake.inputs().len(), sent + 1, "16 new items, 30,500 characters");
+
+    // an unknown record stops the count: what follows it cannot be sent
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 60000}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    open_turn(&lab, Host::Codex, "B", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
+    append_bytes(&tp, "{not json\n");
+    append(&tp, &vec![xu(&"r".repeat(1900)); 30]);
+    lab.check(t + 2 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "45,766 characters before the unknown record, the rest is behind it");
+
+    // the window: 36 items (3 pieces, 68,649 characters), over 8 MB of left-out records, then 5 items (9,534 characters)
+    let item = |c: &str| xu(&c.repeat(1900));
+    let rows = |n: usize, c: &str| vec![item(c); n];
+    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
+    for (at, expect) in [(78_184u32, 0usize), (78_183, 1)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": at}));
+        let (t, tp) = (lab.t, lab.transcript("w"));
+        open_turn(&lab, Host::Codex, "W", &tp, t);
+        append(&tp, &rows(36, "q"));
+        append(&tp, &vec![pad.clone(); 9]);
+        append(&tp, &rows(5, "r"));
+        assert!(len(&tp) > 8 * 1024 * 1024 + 70_000, "the second window holds the last items");
+        lab.check(t + MIN);
+        assert_eq!(lab.fake.inputs().len(), expect, "size {at}");
+    }
+}
+
+/// P7: a transcript that became shorter than the saved offset restarts at 0 durably when it is seen, with or without a complete line
+/// left, so its regrowth past the old offset is read from its start; the partial state of the old position goes with it.
+#[test]
+fn a_transcript_shorter_than_the_offset_restarts_at_zero_when_seen_whatever_it_holds() {
+    for (host, item) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
+        for left in ["", "{\"type\": \"user\", \"mess"] {
+            // pending under a Stop
+            let lab = Lab::new(json!({"backends": ["anthropic"]}));
+            let (t, tp) = (lab.t, lab.transcript("a"));
+            append(&tp, &vec![item(&"q".repeat(1900)); 6]);
+            lab.pending(host, "A", &tp, t);
+            lab.check(t + 6 * MIN);
+            assert_eq!(lab.fake.inputs().len(), 1, "{host:?}");
+            let old = lab.ses(host, "A").offset.unwrap();
+            assert!(old > 10_000);
+            std::fs::write(&tp, left).unwrap();
+            lab.stop(host, "A", &tp, t + 10 * MIN);
+            lab.check(t + 20 * MIN);
+            assert_eq!(lab.fake.inputs().len(), 1, "{host:?}: nothing to send");
+            assert_eq!(lab.ses(host, "A").offset, Some(0), "{host:?} {left:?}: the position restarted, durably");
+            std::fs::write(&tp, "").unwrap();
+            append(&tp, &[item("first-marker")]);
+            append(&tp, &vec![item(&"r".repeat(1900)); 8]);
+            assert!(len(&tp) > old);
+            lab.stop(host, "A", &tp, t + 30 * MIN);
+            lab.check(t + 40 * MIN);
+            let sent = lab.fake.inputs();
+            assert_eq!(sent.len(), 2, "{host:?}");
+            assert!(sent[1].contains("first-marker"), "{host:?} {left:?}: the regrown file is read from its beginning");
+        }
+    }
+    // an open turn: no Stop, no call, the same reset
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("o"));
+    open_turn(&lab, Host::Codex, "O", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let old = lab.ses(Host::Codex, "O").offset.unwrap();
+    std::fs::write(&tp, "").unwrap();
+    lab.check(t + 3 * MIN);
+    assert_eq!((lab.ses(Host::Codex, "O").offset, lab.fake.inputs().len()), (Some(0), 1), "seen at once, no call");
+    assert_eq!(lab.col(Host::Codex, "O", "open_call_ms").as_deref(), Some((t + 2 * MIN).to_string().as_str()));
+    append(&tp, &[xu("first-marker")]);
+    append(&tp, &vec![xu(&"r".repeat(1900)); 6]);
+    assert!(len(&tp) > old);
+    lab.check(t + 20 * MIN);
+    assert!(lab.fake.inputs()[1].contains("first-marker"), "the beginning of the regrown file is not skipped");
+
+    // a held session: the length of the file releases nothing, the position and the hold stay (a cut-short source that is restored
+    // is the same source); only a failed range without a hold goes with the position
+    // (an `input` hold is released by a change of the backend's settings, which the test would have to compute; the policy hold shows it)
+    {
+        let reason = "policy";
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("h"));
+        append(&tp, &vec![xu(&"q".repeat(1900)); 3]);
+        lab.pending(Host::Codex, "H", &tp, t);
+        lab.sql(&format!("UPDATE session SET summary_offset=1000000, summary_item=2, summary_record_sha='x', summary_more=1, hold_reason='{reason}', hold_record_sha='x',
+                 hold_settings_sha='x', fault_end_offset=2000000, fault_end_item=1, fault_prefix=1, fault_backend='anthropic' WHERE session_id='H'"));
+        let row = |lab: &Lab| ["summary_offset", "summary_item", "summary_more", "hold_reason", "hold_record_sha", "fault_end_offset"].map(|c| lab.col(Host::Codex, "H", c));
+        let held = row(&lab);
+        lab.check(t + 6 * MIN);
+        std::fs::write(&tp, "").unwrap();
+        lab.check(t + 7 * MIN);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 3]);
+        lab.check(t + 8 * MIN);
+        assert_eq!((lab.fake.inputs().len(), row(&lab)), (0, held), "{reason}: still held at the same position");
+    }
+    // a failed range without a hold is dropped with the position
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("h"));
+    append(&tp, &vec![xu(&"q".repeat(1900)); 3]);
+    lab.pending(Host::Codex, "H", &tp, t);
+    lab.sql("UPDATE session SET summary_offset=1000000, summary_item=2, summary_record_sha='x', summary_more=1, fault_end_offset=2000000, fault_end_item=1, fault_prefix=1, fault_backend='anthropic' WHERE session_id='H'");
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the file is read again from its start");
+    for c in ["summary_item", "summary_more", "fault_end_offset", "fault_prefix", "fault_backend", "summary_record_sha"] {
+        let v = lab.col(Host::Codex, "H", c);
+        assert!(matches!(v.as_deref(), None | Some("0")), "{c}: {v:?}");
+    }
+    assert!(lab.ses(Host::Codex, "H").offset.unwrap() < 1_000_000);
+}
+
+/// P7: windows with nothing eligible do not end the count, and the count of a very large size ends with the daemon's stop.
+#[test]
+fn a_size_above_one_piece_goes_over_empty_windows_and_ends_with_the_daemons_stop() {
+    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
+    // 17 left-out MB (two whole windows and a part), then 24 items: two pieces of 22,883
+    let file = |lab: &Lab, name: &str| {
+        let tp = lab.transcript(name);
+        open_turn(lab, Host::Codex, name, &tp, lab.t);
+        append(&tp, &vec![pad.clone(); 17]);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
+        tp
+    };
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 45_766}));
+    file(&lab, "A");
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s2 = seen.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "window" {
+            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    lab.check(lab.t + MIN);
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3, "the size is reached in the third window, behind two with nothing eligible");
+    // the run then moves over the empty windows without a call (0018 spec 3) and sends the items
+    for k in 2..6 {
+        lab.check(lab.t + k * MIN);
+    }
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": u32::MAX}));
+    file(&lab, "B");
+    let (windows, core) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), lab.core.clone());
+    let w2 = windows.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "window" && w2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            core.summarizer.stop();
+        }
+    }));
+    lab.check(lab.t + MIN);
+    assert_eq!((windows.load(std::sync::atomic::Ordering::SeqCst), lab.fake.inputs().len()), (2, 0), "the third window is not read");
+    assert!(lab.core.summarizer.measured_sessions().is_empty(), "an interrupted count is not a measurement of \"too small\"");
+}
+
+/// P7: one look reads a bounded number of windows (4), keeps where it stood and goes on from there; the file is not read again.
+#[test]
+fn a_count_over_many_windows_yields_after_its_windows_and_resumes_where_it_stood() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 45_766}));
+    let (t, tp) = (lab.t, lab.transcript("Y"));
+    open_turn(&lab, Host::Codex, "Y", &tp, t);
+    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
+    append(&tp, &vec![pad; 40]);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s2 = seen.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "window" {
+            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let windows = || seen.load(std::sync::atomic::Ordering::SeqCst);
+    lab.check(t + MIN);
+    assert_eq!((windows(), lab.fake.inputs().len()), (4, 0), "four windows, then the look ends");
+    assert!(lab.core.summarizer.measured_sessions().is_empty());
+    assert_eq!(lab.ses(Host::Codex, "Y").offset, Some(0));
+    lab.check(t + 2 * MIN);
+    assert_eq!(windows(), 5, "the next look goes on at the fifth window (it holds the items), not from the start");
+}
+
+/// P7 (recheck R1): a shorter source restarts its position at once, durably and guarded, but the usual rules still decide whether
+/// the session is called: a small complete input, an open turn's interval, a retry time and a hold's release.
+#[test]
+fn a_shorter_source_restarts_its_position_without_deciding_whether_the_session_is_called() {
+    // a small complete record after the shrink: below the size, no call
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000, "open_turn_interval_minutes": 10}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("small")]);
+    lab.check(t + 2 * MIN);
+    assert_eq!((lab.ses(Host::Codex, "A").offset, lab.fake.inputs().len()), (Some(0), 1), "restarted, not called: 5 characters");
+    // enough for the size, but inside the interval of the last open-turn call
+    append(&tp, &vec![xu(&"r".repeat(1900)); 3]);
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "the interval holds");
+    lab.check(t + 12 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "and then it is called, from the start");
+    assert!(lab.fake.inputs()[1].contains("small"));
+
+    // a Stop's session under a retry time: the position restarts, the retry time stays
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.pending(Host::Codex, "B", &tp, t);
+    lab.sql(&format!("UPDATE session SET summary_offset={}, retry_ms={}, retry_reason='transient', fails=1 WHERE session_id='B'", len(&tp), t + 60 * MIN));
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("small")]);
+    lab.check(t + 10 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 0, "the retry time has not come");
+    assert_eq!(lab.col(Host::Codex, "B", "summary_offset").as_deref(), Some("0"));
+    assert_eq!(lab.col(Host::Codex, "B", "retry_ms"), Some((t + 60 * MIN).to_string()));
+
+    // a failed range (no hold) under an open turn: restarts with the position, the small new content is not sent early
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+    let (t, tp) = (lab.t, lab.transcript("c"));
+    open_turn(&lab, Host::Codex, "C", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.sql("UPDATE session SET summary_offset=1, summary_item=1, summary_record_sha='x', summary_more=1, fault_end_offset=5, fault_end_item=0, fault_prefix=1, fault_backend='anthropic' WHERE session_id='C'");
+    std::fs::write(&tp, "").unwrap();
+    append(&tp, &[xu("small")]);
+    lab.core.conn().execute("UPDATE session SET summary_offset=?1 WHERE session_id='C'", [1_000_000]).unwrap();
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 0);
+    for c in ["summary_offset", "summary_item", "summary_more"] {
+        assert_eq!(lab.col(Host::Codex, "C", c).as_deref(), Some("0"), "{c}");
+    }
+    for c in ["fault_end_offset", "fault_backend", "summary_record_sha"] {
+        assert_eq!(lab.col(Host::Codex, "C", c), None, "{c}");
+    }
+
+    // a row that moved after the read (a position, a hook generation) is not reset: the next check decides
+    for (moved, plus) in [("summary_offset=summary_offset+1", 1), ("hook_seq=hook_seq+1", 0)] {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+    let (t, tp) = (lab.t, lab.transcript("d"));
+    open_turn(&lab, Host::Codex, "D", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + MIN);
+    std::fs::write(&tp, "").unwrap();
+    let c = lab.core.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "rebase" {
+            c.conn().execute(&format!("UPDATE session SET {moved} WHERE session_id='D'"), []).unwrap();
+        }
+    }));
+    let before = lab.ses(Host::Codex, "D").offset.unwrap();
+    lab.check(t + 2 * MIN);
+    assert_eq!(lab.ses(Host::Codex, "D").offset, Some(before + plus), "{moved}: stale, left as it is");
+    }
+}
+
+/// A probe that, once armed, replaces the transcript with `content` right before the next read of it: a shrink after the metadata check.
+fn shrink_on_read(lab: &Lab, tp: &Path, content: Vec<u8>) -> Arc<std::sync::atomic::AtomicBool> {
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (a2, tp) = (armed.clone(), tp.to_path_buf());
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "read" && a2.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::write(&tp, &content).unwrap();
+        }
+    }));
+    armed
+}
+
+/// P7 (recheck R1 follow-up): a shrink that happens after the length check and is seen by the read itself restarts the position
+/// too, whichever the read finds (nothing, an over-long line, a short complete record), in the size measurement and in a run.
+#[test]
+fn a_shrink_seen_only_by_the_read_restarts_the_position_in_the_measurement_and_in_a_run() {
+    let small = format!("{}\n", xu("small"));
+    let nothing = || Vec::<u8>::new();
+    let skip = || [vec![b'x'; 8_500_000], b"\n".to_vec()].concat();
+    let line = || small.clone().into_bytes();
+    // an open turn measured against its size
+    for (name, content, offset) in [("nothing", nothing(), None), ("line", line(), None), ("skip", skip(), Some(8_900_000))] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        open_turn(&lab, Host::Codex, "A", &tp, t);
+        let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
+        if offset.is_some() {
+            append(&tp, &vec![pad; 9]);
+        }
+        append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+        if let Some(o) = offset {
+            lab.sql(&format!("UPDATE session SET summary_offset={o} WHERE session_id='A'"));
+        } else {
+            lab.check(t + MIN);
+            assert_eq!(lab.fake.inputs().len(), 1, "{name}");
+        }
+        let before = lab.fake.inputs().len();
+        // longer than the offset when it is measured, then replaced by the shorter one
+        append(&tp, &[xu("more")]);
+        assert!(len(&tp) as u64 >= lab.col(Host::Codex, "A", "summary_offset").unwrap().parse::<u64>().unwrap());
+        let armed = shrink_on_read(&lab, &tp, content);
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        lab.check(t + 20 * MIN);
+        assert!(!armed.load(std::sync::atomic::Ordering::SeqCst), "{name}: the file was replaced before the read");
+        assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.fake.inputs().len()), (Some("0"), before), "{name}");
+    }
+    // a run of a Stop's session
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.pending(Host::Codex, "B", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    append(&tp, &[xu("more")]);
+    lab.stop(Host::Codex, "B", &tp, t + 10 * MIN);
+    let armed = shrink_on_read(&lab, &tp, format!("{}\n", xu("first-marker")).into_bytes());
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.col(Host::Codex, "B", "summary_offset").as_deref(), lab.fake.inputs().len()), (Some("0"), 1), "restarted, no call this check");
+    assert!(lab.ses(Host::Codex, "B").pending.is_some(), "the Stop's work is still owed");
+    lab.check(t + 21 * MIN);
+    assert!(lab.fake.inputs()[1].contains("first-marker"), "and sent from the start of the new file");
+}
+
+/// P7: a reset that cannot be saved is an error of the check (logged, retried at the next one), never ignored: nothing is called or moved.
+#[test]
+fn a_shrink_seen_by_the_measurement_whose_reset_cannot_be_saved_fails_the_check_and_is_retried() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    lab.check(t + MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let offset = lab.col(Host::Codex, "A", "summary_offset");
+    append(&tp, &[xu("more")]);
+    lab.sql("CREATE TRIGGER no_reset BEFORE UPDATE OF summary_offset ON session WHEN NEW.summary_offset=0 AND OLD.summary_offset>0 BEGIN SELECT RAISE(ABORT, 'forced'); END");
+    let armed = shrink_on_read(&lab, &tp, format!("{}\n", xu("small")).into_bytes());
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    lab.check(t + 20 * MIN);
+    assert!(!armed.load(std::sync::atomic::Ordering::SeqCst), "the read saw the shorter file");
+    assert!(hook_log(&lab).contains("check failed: database error"), "the failure is reported: {}", hook_log(&lab));
+    assert_eq!((lab.col(Host::Codex, "A", "summary_offset"), lab.fake.inputs().len()), (offset.clone(), 1), "nothing moved, nothing called");
+    // still failing: the next check reports it again (the length check sees the shorter file now)
+    lab.check(t + 21 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), offset);
+    lab.sql("DROP TRIGGER no_reset");
+    lab.check(t + 22 * MIN);
+    assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.fake.inputs().len()), (Some("0"), 1), "retried and saved");
+}
+
+/// P7 (recheck R3): the count follows what runs send. A run's next call starts where its piece ended and reads a window of its own, so
+/// the piece a window cut goes on into the next one: 18 eligible items (pieces of 12 and 6 so far), left-out records up to the window
+/// end, then 6 more are pieces of 12 and 12 (22,883 each), not 12, 6 and 6.
+#[test]
+fn the_count_of_a_size_above_one_piece_is_what_the_runs_send_across_shifted_windows() {
+    let pad_of = |n: usize| json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(n)});
+    let base = pad_of(0).to_string().len() + 1;
+    for (at, calls) in [(45_766u32, 2usize), (45_767, 0)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": at, "open_turn_interval_minutes": 1}));
+        let (t, tp) = (lab.t, lab.transcript("S"));
+        open_turn(&lab, Host::Codex, "S", &tp, t);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 12]);
+        append(&tp, &vec![xu(&"r".repeat(1900)); 6]);
+        // the first window of the file ends 1,000 bytes short of 8 MiB: after the padding, inside the first record that follows
+        let pad = 8 * 1024 * 1024 - 1000 - len(&tp) as usize;
+        append(&tp, &[pad_of(pad - base)]);
+        append(&tp, &vec![xu(&"u".repeat(1900)); 6]);
+        for k in 1..6 {
+            lab.check(t + k * 2 * MIN);
+        }
+        let sent = lab.fake.inputs();
+        assert_eq!(sent.len(), calls, "size {at}");
+        if calls == 2 {
+            assert!(sent[0].contains(&"q".repeat(1900)) && !sent[0].contains(&"r".repeat(1900)), "the first piece: 12 items");
+            assert!(sent[1].contains(&"r".repeat(1900)) && sent[1].contains(&"u".repeat(1900)), "the second: the 6 left of the window and the 6 behind the padding");
+        }
+    }
+}
+
+/// P7 (recheck): a count that went on past the session's position and then finds the file shorter than where it had got to, but not
+/// shorter than the committed position, drops its own work and counts again; the committed position is not restarted. A file shorter
+/// than the committed position restarts it. A file that cannot be read mid-count leaves no measurement behind.
+#[test]
+fn a_shrink_below_the_count_cursor_alone_never_restarts_the_committed_position() {
+    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
+    let setup = |name: &str| {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 45_766}));
+        let (t, tp) = (lab.t, lab.transcript(name));
+        open_turn(&lab, Host::Codex, name, &tp, t);
+        append(&tp, &[xu("committed")]);
+        let at = len(&tp);
+        lab.sql(&format!("UPDATE session SET summary_offset={at} WHERE session_id='{name}'"));
+        append(&tp, &vec![pad.clone(); 40]);
+        append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
+        (lab, t, tp, at)
+    };
+    // the look has counted two windows (its cursor is near 16 MB) when the file is replaced by one of 12 MB: longer than the committed
+    // position, shorter than the cursor
+    let (lab, t, tp, at) = setup("A");
+    let keep = std::fs::read(&tp).unwrap()[..12_100_000].to_vec();
+    let end = keep.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+    let (n, tp2) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), tp.clone());
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "window" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+            std::fs::write(&tp2, &keep[..end]).unwrap();
+        }
+    }));
+    lab.check(t + MIN);
+    assert!((end as i64) > at && len(&tp) == end as i64, "the file was replaced in the middle of the look");
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(at.to_string()), "the committed position stays");
+    assert_eq!(lab.fake.inputs().len(), 0, "and the 12 MB hold nothing eligible to the size");
+    lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
+    // shorter than the committed position: it restarts
+    std::fs::write(&tp, "").unwrap();
+    lab.check(t + 3 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
+
+    // the file goes away between two windows of one look: nothing is remembered of it
+    let (lab, t, tp, at) = setup("B");
+    let (n, tp2) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), tp.clone());
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "window" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            std::fs::remove_file(&tp2).unwrap();
+        }
+    }));
+    lab.check(t + MIN);
+    assert!(lab.core.summarizer.measured_sessions().is_empty());
+    assert_eq!((lab.col(Host::Codex, "B", "summary_offset"), lab.fake.inputs().len()), (Some(at.to_string()), 0));
 }
 
 #[test]

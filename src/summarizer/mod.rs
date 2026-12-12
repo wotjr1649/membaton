@@ -48,8 +48,15 @@ type Probe = Arc<dyn Fn(&str) + Send + Sync>;
 /// judged against. A change of any of them measures again.
 type Measured = (String, u64, i64, u64, usize);
 
+/// What a count of a size above one piece took before it yielded: the input it counts (path, start, item, size), the byte its next
+/// window starts at, the characters before it and the file length then.
+type Counting = ((String, u64, i64, usize), Pos, usize, u64);
+
+/// Read windows (8 MiB each) one look at a candidate counts before it yields to the others.
+const WINDOWS_PER_LOOK: usize = 4;
+
 /// Candidates of a round looked at per check at most; the rest of the round continues at the next check.
-// shortcut: a count, not a time; each look can read up to 8 MiB, so lower it if a check ever runs long.
+// shortcut: a count, not a time; each look reads one 8 MiB window, or up to WINDOWS_PER_LOOK of them counting a size above one piece, so lower either if a check ever runs long.
 const EXAMINE_PER_CHECK: usize = 300;
 
 /// The rule skip's switch (0009 spec section 4): off in the first release, so the rule only measures. The functions that
@@ -68,6 +75,7 @@ const RESET: &str = "summary_item=0, summary_record_sha=NULL, summary_more=0, re
     fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
     hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
 const RESET_FAULT: &str = "fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL";
+const SOURCE_LOSS: &str = "possible source loss: the transcript is shorter than the saved offset; restarted at 0";
 const RESET_HOLD: &str = "hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
 
 /// The summarizer instruction (section 16 "Input"); item 5 names the user's language (0014 spec 7).
@@ -283,6 +291,8 @@ pub struct State {
     pass: Mutex<()>,
     /// Size trigger: the transcript length at the last measurement, per session.
     measured: Mutex<HashMap<(&'static str, String), Measured>>,
+    /// A count of a size above one piece that yielded: where the next look resumes (0018 spec 4), per session.
+    counting: Mutex<HashMap<(&'static str, String), Counting>>,
     /// The round in progress (0018 spec 4): the sessions that have not had their turn, in order. A round ends the check that
     /// empties it; later arrivals wait for the next one, and a round the run bound cut off continues at the next check.
     round: Mutex<VecDeque<Key>>,
@@ -312,6 +322,7 @@ impl State {
             tests: std::sync::atomic::AtomicUsize::new(0),
             pass: Mutex::new(()),
             measured: Mutex::default(),
+            counting: Mutex::default(),
             round: Mutex::default(),
             running: Mutex::default(),
             #[cfg(debug_assertions)]
@@ -332,6 +343,7 @@ impl State {
     /// Keeps the size trigger's measurements of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
     pub(crate) fn keep_measured(&self, keep: impl Fn(&str, &str) -> bool) {
         self.measured.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
+        self.counting.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
     }
 
     /// The sessions the size trigger has measured (tests: the tick keeps live sessions' entries only).
@@ -370,7 +382,8 @@ impl State {
         self.examine_limit.store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Debug builds only: `f(what)` runs at `"examine"` (before each candidate of a round is judged) and `"bind"` (between the
+    /// Debug builds only: `f(what)` runs at `"examine"` (before each candidate of a round is judged), `"rebase"` (between the read of a shorter source and its guarded reset), `"window"` (before each read window
+    /// of a size above one piece is counted) and `"bind"` (between the
     /// Git read and the generation check of an open turn).
     #[cfg(debug_assertions)]
     pub fn set_test_probe(&self, f: Probe) {
@@ -535,6 +548,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     if changed {
         // 0017 D2: the size trigger measures the new file afresh
         core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ses.host.as_str(), ses.session_id.clone()));
+        core.summarizer.counting.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ses.host.as_str(), ses.session_id.clone()));
     }
     // the end of the last complete line: for a NULL offset, a changed path, and for Stop under `none`
     let need = (given.is_some() && (offset.is_none() || (changed && !fresh))) || (stop && none);
@@ -1184,11 +1198,21 @@ fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut VecDeque<Ke
             .query_row(&format!("SELECT {PENDING_COLUMNS} FROM session WHERE host=?1 AND session_id=?2 AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL"), params![host, sid], pending_of)
             .optional()?;
         let Some(mut p) = row else { continue };
-        if p.speculative && !p.turn_open || !p.speculative && p.stop_worktree.is_empty() || !ready(core, s, &p, w) {
+        if p.speculative && !p.turn_open || !p.speculative && p.stop_worktree.is_empty() {
+            continue;
+        }
+        // a shorter source restarts its position first, whatever else decides whether the session is called now
+        if !rebase_seen(core, &mut p)? || !ready(core, s, &p, w) {
             continue;
         }
         match due(core, s, &p, w) {
             Due::No => continue,
+            // a shrink the look read: its position restarts, durably (a failure to save it is the check's error, retried at the next
+            // one), and the session is judged again then, its input measured from 0 by the usual rules
+            Due::Shrunk => {
+                reset_position(core, &p, p.hold.is_some())?;
+                continue;
+            }
             Due::Yes => {}
             // the input waiting under a Stop of another worktree stays with that Stop; the open turn is not attributed to it
             Due::Open if !p.speculative && p.stop_worktree != p.worktree => continue,
@@ -1200,6 +1224,50 @@ fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut VecDeque<Ke
         return Ok(Some(p));
     }
     Ok(None)
+}
+
+/// A transcript shorter than the saved position (rewritten) restarts at 0 and loses the partial state of the old position (item,
+/// record digest, remaining work, failed range, hold, the open input's attribution), in one guarded update and without a call:
+/// whether the session is called is judged afterwards by the usual rules. `p` becomes what the row now holds. False when the row
+/// moved since it was read (another generation, path or position, or a hold set): the next check decides. A held session is left
+/// as it is: a hold is released only by a complete replaced record or an explicit action (`hold_released`), never by the length of the
+/// file, so a source that is cut short and then restored holds the same position.
+fn rebase_seen(core: &Core, p: &mut Pending) -> rusqlite::Result<bool> {
+    if p.hold.is_some() || !std::fs::metadata(&p.path).is_ok_and(|m| m.len() < p.offset) {
+        return Ok(true);
+    }
+    core.summarizer.probe("rebase");
+    if !reset_position(core, p, false)? {
+        return Ok(false);
+    }
+    (p.offset, p.item, p.sha, p.more, p.fault, p.hold) = (0, 0, None, false, Fault::default(), None);
+    Ok(true)
+}
+
+/// The guarded update of `rebase_seen`, also for a shrink seen by the read itself (`Read::Shrunk`), which a metadata check before it
+/// cannot rule out. A hold is cleared only when `clear_hold` (the run of a hold that `hold_released` released). False: the row moved.
+fn reset_position(core: &Core, p: &Pending, clear_hold: bool) -> rusqlite::Result<bool> {
+    let (h, sid) = (p.host.as_str(), &p.session_id);
+    let unheld = if clear_hold { "" } else { " AND hold_reason IS NULL" };
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = tx.execute(
+        &format!("UPDATE session SET summary_offset=0, summary_item=0, summary_record_sha=NULL, summary_more=0, {RESET_FAULT}, {RESET_HOLD} WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset=?4 AND summary_item=?5 AND hook_seq=?6{unheld}"),
+        params![h, sid, p.path, p.offset as i64, p.item, p.hook_seq],
+    )?;
+    if n == 1 {
+        tx.execute("DELETE FROM meta WHERE k=?1", [open_key(h, sid)])?;
+    }
+    tx.commit()?;
+    drop(conn);
+    if n == 0 {
+        return Ok(false);
+    }
+    log(core, h, SOURCE_LOSS);
+    let key = (p.host.as_str(), p.session_id.clone());
+    core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    core.summarizer.counting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    Ok(true)
 }
 
 /// The meta key holding what an open input that no Stop has reached was first read under.
@@ -1282,6 +1350,8 @@ fn bind(core: &Core, p: &mut Pending) -> rusqlite::Result<bool> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Due {
     No,
+    /// The file is shorter than the position, as the look read it.
+    Shrunk,
     Yes,
     Open,
 }
@@ -1370,8 +1440,22 @@ fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> Due {
     if core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&taken) {
         return Due::No;
     }
-    // a piece that stopped at its budget is full even when its last item left it just under the limit
-    let fired = matches!(assemble(core, p, false), Read::Piece(a) if a.n > 0 && (a.full || transcript::joined(&a.part).chars().count() >= least));
+    let fired = if least > transcript::SESSION_PART_MAX {
+        match reaches(core, p, least, len) {
+            Reach::Yes => true,
+            Reach::No => false,
+            // not measured: nothing is remembered of it, the next look goes on
+            Reach::Yield => return Due::No,
+            Reach::Shrunk => return Due::Shrunk,
+        }
+    } else {
+        // a piece that stopped at its budget is full even when its last item left it just under the limit
+        match assemble(core, p, false, None) {
+            Read::Shrunk { .. } => return Due::Shrunk,
+            Read::Piece(a) => a.n > 0 && (a.full || transcript::joined(&a.part).chars().count() >= least),
+            _ => false,
+        }
+    };
     if !fired {
         core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).insert(key, taken);
     }
@@ -1380,6 +1464,69 @@ fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> Due {
         (true, true) => Due::Open,
         (true, false) => Due::Yes,
     }
+}
+
+enum Reach {
+    Yes,
+    No,
+    /// The file is shorter than the position, as read now.
+    Shrunk,
+    /// The look's windows are used up, or the daemon stops or a test waits: the count resumes at the next look.
+    Yield,
+}
+
+/// Whether the pieces a run would send in order, window by window, hold `least` characters (a size above one piece's budget):
+/// the sum of their joined lengths. Each read is one bounded window, at most `WINDOWS_PER_LOOK` of them per look; the count then
+/// yields, keeping where it stood while the file only grows.
+fn reaches(core: &Core, p: &Pending, least: usize, len: u64) -> Reach {
+    let key = (p.host.as_str(), p.session_id.clone());
+    let id = (p.path.clone(), p.offset, p.item, least);
+    let (mut q, mut sum) = (p.clone(), 0);
+    let saved = core.summarizer.counting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    if let Some(c) = saved
+        && c.0 == id
+        && c.3 <= len
+    {
+        (q.offset, q.item, q.sha, sum) = (c.1.offset, c.1.item, c.1.sha, c.2);
+    }
+    for _ in 0..WINDOWS_PER_LOOK {
+        core.summarizer.probe("window");
+        if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        let a = match assemble(core, &q, false, Some(least - sum)) {
+            Read::Piece(a) => a,
+            // shorter than the position the count had reached, as read now: what is counted is dropped, and counted again from the
+            // session's own position unless the file is shorter than that too (the committed position is never replayed for it)
+            Read::Shrunk { len: seen } if seen >= p.offset => {
+                (q, sum) = (p.clone(), 0);
+                continue;
+            }
+            Read::Shrunk { .. } => return Reach::Shrunk,
+            // an over-long line is left out, as a run does, and the count goes on after it
+            Read::Skip { end, cut: true } => {
+                (q.offset, q.item, q.sha) = (end, 0, None);
+                continue;
+            }
+            // a file that cannot be read now says nothing about its size: no measurement is kept, the next look reads it again
+            Read::Missing | Read::Unreadable(_) => return Reach::Yield,
+            Read::Nothing { .. } | Read::Skip { .. } => return Reach::No,
+        };
+        sum += a.total;
+        if sum >= least {
+            return if a.n > 0 { Reach::Yes } else { Reach::No };
+        }
+        // the window was cut and nothing blocks the next one; the next call of a run starts where its piece ended, so the next window
+        // starts where the piece the window cut began (unless the window held no more than that one piece)
+        let next = a.restart.unwrap_or(a.end);
+        if !a.cut || a.unknown.is_some() || (next.offset, next.item) <= (q.offset, q.item) {
+            return Reach::No;
+        }
+        (q.offset, q.item, q.sha) = (next.offset, next.item, next.sha);
+    }
+    let at = Pos { offset: q.offset, item: q.item, sha: q.sha };
+    core.summarizer.counting.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (id, at, sum, len));
+    Reach::Yield
 }
 
 /// One piece of a session's pending input, in source order (0018 spec 3).
@@ -1393,6 +1540,11 @@ struct Assembly {
     more: bool,
     /// The piece stopped at its character budget.
     full: bool,
+    /// Counting: the joined length of the pieces of the window (`assemble`'s `count`), without the last one when it goes on in the
+    /// next window.
+    total: usize,
+    /// Counting: where that last piece began.
+    restart: Option<Pos>,
     cut: bool,
     tail: bool,
     /// The bytes of the unknown run the piece stops before (saturating above the log threshold) and its reason.
@@ -1400,8 +1552,6 @@ struct Assembly {
     /// The digest of the first unknown record: a record fixed to the same length is a source change too.
     unknown_sha: Option<String>,
     len: i64,
-    /// The file is shorter than the saved offset: the position restarted at 0.
-    rebased: bool,
     /// The position of the piece's first item and the digest of its record.
     first: Option<(Pos, String)>,
 }
@@ -1411,29 +1561,36 @@ enum Read {
     Unreadable(std::io::ErrorKind),
     Nothing { tail: bool },
     Skip { end: u64, cut: bool },
+    /// The file is shorter than the saved offset, as read now: its position has to restart at 0 (`reset_position`).
+    /// `len`: the file's length at that read.
+    Shrunk { len: u64 },
     Piece(Box<Assembly>),
 }
 
+/// With `count` the window is not cut into one piece: every piece is measured, in order, until their joined lengths reach it.
 /// Packs the longest prefix of the eligible items from the session's position that fits the 24,000-character budget
 /// (and, `bounded`, the failed range's prefix and end), stopping before the first unknown record. A complete record
 /// whose items do not all fit is split at an item boundary and its digest saved.
-fn assemble(core: &Core, p: &Pending, bounded: bool) -> Read {
+fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Read {
     let path = Path::new(&p.path);
+    core.summarizer.probe("read");
     let (start, text, cut, tail) = match transcript::read_window(path, p.offset) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
         Err(e) => return Read::Unreadable(e.kind()),
-        Ok(Window::Nothing { tail }) => return Read::Nothing { tail },
-        Ok(Window::Skip { end, cut }) => return Read::Skip { end, cut },
+        Ok(Window::Nothing { rebased: true, len, .. } | Window::Skip { rebased: true, len, .. }) => return Read::Shrunk { len },
+        Ok(Window::Lines { start, len, .. }) if start != p.offset => return Read::Shrunk { len },
+        Ok(Window::Nothing { tail, .. }) => return Read::Nothing { tail },
+        Ok(Window::Skip { end, cut, .. }) => return Read::Skip { end, cut },
         Ok(Window::Lines { start, text, cut, tail, .. }) => (start, text, cut, tail),
     };
     let len = std::fs::metadata(path).map_or(0, |m| m.len() as i64);
-    let rebased = start != p.offset;
     // a failed range bounds the piece only while its fixed sample is not owed
     let (bound, limit) = match (bounded && !p.fault.sample, p.fault.end) {
         (true, Some(e)) => (Some(e), p.fault.prefix.map(|x| x.max(1) as usize)),
         _ => (None, None),
     };
     let mut pk = Packer::default();
+    let (mut done, mut completed, mut pstart, mut reached) = (0, 0, None, false);
     let (mut pos, mut end, mut first, mut stopped, mut full) = (start, Pos::at(start), None, false, false);
     let mut unknown: Option<(usize, &'static str)> = None;
     let mut unknown_sha = None;
@@ -1455,7 +1612,7 @@ fn assemble(core: &Core, p: &Pending, bounded: bool) -> Read {
             break;
         }
         let sha = scope::sha256_hex(line);
-        let mut from = if i == 0 && !rebased { p.item.max(0) as usize } else { 0 };
+        let mut from = if i == 0 { p.item.max(0) as usize } else { 0 };
         if from > 0 && p.sha.as_deref() != Some(sha.as_str()) {
             log(core, p.host.as_str(), "the record at the saved position changed; it restarts from its first item");
             from = 0;
@@ -1470,8 +1627,23 @@ fn assemble(core: &Core, p: &Pending, bounded: bool) -> Read {
                     let at_bound = bound.is_some_and(|b| (rs as i64, idx as i64) >= b);
                     let at_limit = limit.is_some_and(|l| pk.n >= l);
                     if at_bound || at_limit || !pk.add(it) {
-                        full = !at_bound && !at_limit;
-                        (stopped, end) = (true, Pos { offset: rs, item: idx as i64, sha: (idx > 0).then_some(sha) });
+                        if count.is_some() && !at_bound && !at_limit {
+                            // the next piece starts with this item (the first item always goes in)
+                            done += pk.chars();
+                            completed += 1;
+                            pk = Packer::default();
+                            pk.add(it);
+                        } else {
+                            full = !at_bound && !at_limit;
+                            (stopped, end) = (true, Pos { offset: rs, item: idx as i64, sha: (idx > 0).then_some(sha) });
+                            break 'lines;
+                        }
+                    }
+                    if count.is_some() && pk.n == 1 {
+                        pstart = Some(Pos { offset: rs, item: idx as i64, sha: (idx > 0).then(|| sha.clone()) });
+                    }
+                    if count.is_some_and(|c| done + pk.chars() >= c) {
+                        reached = true;
                         break 'lines;
                     }
                     first.get_or_insert_with(|| (Pos { offset: rs, item: idx as i64, sha: (idx > 0).then(|| sha.clone()) }, sha.clone()));
@@ -1480,7 +1652,10 @@ fn assemble(core: &Core, p: &Pending, bounded: bool) -> Read {
             }
         }
     }
-    Read::Piece(Box::new(Assembly { n: pk.n, part: pk.part, end, more: stopped || cut, full, cut, tail, unknown, unknown_sha, len, rebased, first }))
+    // a run's next call starts at the piece the cut window ended in, with a window of its own: the count goes on from there
+    let restart = if count.is_some() && !reached && cut && completed > 0 && unknown.is_none() { pstart } else { None };
+    let total = done + if restart.is_some() { 0 } else { pk.chars() };
+    Read::Piece(Box::new(Assembly { n: pk.n, part: pk.part, end, more: stopped || cut, full, total, restart, cut, tail, unknown, unknown_sha, len, first }))
 }
 
 /// Sanitization (section 8) and redaction with the daemon token (section 12), for every input string.
@@ -1920,8 +2095,6 @@ struct Fin {
     mark: Mark,
     /// The position and record digest of the piece's first item: a refused write holds there.
     first: Option<(Pos, String)>,
-    /// The position restarted at 0 because the file shrank: partial state goes.
-    rebased: bool,
     /// What each reached call of this outcome told about the provider, in order (the backend's circuit).
     seen: Vec<Seen>,
     /// The provider's retry time after a transient failure: a lower bound for the retry.
@@ -1960,7 +2133,6 @@ impl Fin {
             fin_row: 0,
             mark: Mark::None,
             first: None,
-            rebased: false,
             seen: vec![],
             hint: None,
             defer: None,
@@ -2192,7 +2364,7 @@ fn sample_phase(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pendin
     }
     // position and content: the failed piece's first record must still be there, unchanged (a replaced or rewritten source
     // starts over); a record that cannot be read at all never reaches here, the run ended on the missing or unreadable source
-    if a.n == 0 || a.rebased || a.first.as_ref().map(|f| f.1.as_str()) != p.fault.record_sha.as_deref() {
+    if a.n == 0 || a.first.as_ref().map(|f| f.1.as_str()) != p.fault.record_sha.as_deref() {
         drop_range()?;
         return Ok(false);
     }
@@ -2267,10 +2439,15 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     // a released hold: the blocked input is considered again from its start, once its source has been read whole
     let released = p.hold.is_some();
     let p = &if released { Pending { hold: None, fault: Fault::default(), ..p.clone() } } else { p.clone() };
-    let read = assemble(core, p, true);
+    let read = assemble(core, p, true, None);
     // read after the window: a line written since reads as fresh, never as old; an unreadable time counts as old
     let fresh = mtime_ms(Path::new(&p.path)).is_some_and(|m| w - m < i64::from(s.idle_minutes) * MINUTE);
     let a = match read {
+        Read::Shrunk { .. } => {
+            // the session is judged again at the next check, from 0; a released hold goes with the position
+            reset_position(core, p, released)?;
+            return Ok(());
+        }
         Read::Missing => {
             log(core, host, "the transcript is missing; its position and pending input are kept");
             return finish(core, s, &first, p, Fin::new(None, None, Fails::Keep, vec![]).marked(Mark::Block { reason: "source_missing", len: -1, sha: None }), w);
@@ -2304,9 +2481,6 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             log(core, host, "format_unknown: more than 64 KiB of unknown records wait");
         }
     }
-    if a.rebased {
-        log(core, host, "possible source loss: the transcript is shorter than the saved offset; restarted at 0");
-    }
     if p.fault.sample && sample_phase(core, s, list, p, &a, now)? {
         return Ok(());
     }
@@ -2315,7 +2489,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
     let keep = a.more || a.cut || a.unknown.is_some() || (a.tail && fresh);
     // the outcome that consumes the piece: its position, the work that remains and an unknown record that waits behind it
     let consumed = |rows: Vec<LogRow>| {
-        let f = Fin { more: Some(a.more || a.cut), rebased: a.rebased, first: a.first.clone(), ..Fin::new(Some(a.end.clone()), Some(keep), Fails::Reset, rows) };
+        let f = Fin { more: Some(a.more || a.cut), first: a.first.clone(), ..Fin::new(Some(a.end.clone()), Some(keep), Fails::Reset, rows) };
         if a.unknown.is_some() { f.marked(Mark::Block { reason: "format_unknown", len: a.len, sha: a.unknown_sha.clone() }) } else { f }
     };
     if a.n == 0 {
@@ -2741,9 +2915,6 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 "UPDATE session SET summary_offset=?3, summary_item=?4, summary_record_sha=?5 WHERE host=?1 AND session_id=?2",
                 params![h, sid, o.offset as i64, o.item, o.sha],
             )?;
-            if f.rebased {
-                tx.execute(&format!("UPDATE session SET {RESET_FAULT}, {RESET_HOLD} WHERE host=?1 AND session_id=?2"), params![h, sid])?;
-            }
             // progress is a recovery: a later wait is a new episode
             tx.execute(&format!("UPDATE session SET {} WHERE host=?1 AND session_id=?2", wait::END), params![h, sid])?;
             // a failed range is consumed when the position reaches its end; short of it the rest is tried whole, never past it

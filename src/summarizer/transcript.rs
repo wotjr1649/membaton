@@ -57,12 +57,13 @@ pub enum Window {
     /// Complete lines from `start` (0 when the file got shorter than the offset) to `end`, just after
     /// the last LF; `cut` when the 8 MB limit left content after the window; `tail` when, without a cut,
     /// an unfinished line (bytes without an LF) follows `end`.
-    Lines { start: u64, end: u64, text: Vec<u8>, cut: bool, tail: bool },
+    Lines { start: u64, end: u64, text: Vec<u8>, cut: bool, tail: bool, len: u64 },
     /// 8 MB without an LF: the line up to the next LF, ending at `end`, is left out.
-    Skip { end: u64, cut: bool },
+    Skip { end: u64, cut: bool, rebased: bool, len: u64 },
     /// No complete line after the offset (and no later LF): nothing moves. `tail` when bytes without an LF,
     /// within 8 MB, follow the offset.
-    Nothing { tail: bool },
+    /// `rebased` (also of `Lines`'s `start`): the file is shorter than the offset.
+    Nothing { tail: bool, rebased: bool, len: u64 },
 }
 
 /// Reads the window of a run. `NotFound` is a missing transcript; any other error (a file the host holds
@@ -79,10 +80,10 @@ pub fn read_window(path: &Path, offset: u64) -> io::Result<Window> {
     if let Some(i) = text.iter().rposition(|&b| b == b'\n') {
         text.truncate(i + 1);
         let end = start + i as u64 + 1;
-        return Ok(Window::Lines { start, end, text, cut: more, tail: !more && end < len });
+        return Ok(Window::Lines { start, end, text, cut: more, tail: !more && end < len, len });
     }
     if !more {
-        return Ok(Window::Nothing { tail: n > 0 });
+        return Ok(Window::Nothing { tail: n > 0, rebased: start != offset, len });
     }
     // the over-long line: skip to the next LF, if the file has one yet
     let mut pos = start + n;
@@ -90,11 +91,11 @@ pub fn read_window(path: &Path, offset: u64) -> io::Result<Window> {
     loop {
         let got = f.read(&mut buf)?;
         if got == 0 {
-            return Ok(Window::Nothing { tail: false });
+            return Ok(Window::Nothing { tail: false, rebased: start != offset, len });
         }
         if let Some(i) = buf[..got].iter().position(|&b| b == b'\n') {
             let end = pos + i as u64 + 1;
-            return Ok(Window::Skip { end, cut: end < len });
+            return Ok(Window::Skip { end, cut: end < len, rebased: start != offset, len });
         }
         pos += got as u64;
     }
@@ -575,6 +576,11 @@ pub struct Packer {
 }
 
 impl Packer {
+    /// The joined length of the piece so far.
+    pub fn chars(&self) -> usize {
+        self.len_with(&Item { text: String::new(), files: vec![] })
+    }
+
     /// The joined length after adding `it`'s lines and the files it brings.
     fn len_with(&self, it: &Item) -> usize {
         let (text, lines) = (self.text_chars + it.text.chars().count(), self.lines + usize::from(!it.text.is_empty()));
