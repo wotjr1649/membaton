@@ -1049,7 +1049,8 @@ fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
     let log = lab.log();
     assert_eq!(log.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("A", "failed", false), ("B", "written", true), ("C", "written", true)]);
     assert!(lab.ses(Host::Codex, "D").pending.is_some(), "D waits for the next UTC day");
-    let next_day = (t / policy::DAY + 1) * policy::DAY + MIN;
+    // From the last check, not t: a lab made minutes before 00:00 UTC has its first check on the next day.
+    let next_day = ((t + 6 * MIN) / policy::DAY + 1) * policy::DAY + MIN;
     lab.check(next_day);
     assert!(lab.ses(Host::Codex, "D").pending.is_none());
     // 0 stops all runs
@@ -2298,7 +2299,8 @@ fn env_changes_take_effect_at_the_next_run_and_no_key_reaches_summary_log() {
 #[test]
 fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     let lab = Lab::new(json!({}));
-    let t = lab.t;
+    // The next 00:00 UTC, so the same-day steps below never straddle a real midnight.
+    let t = (lab.t / policy::DAY + 1) * policy::DAY;
     let start = |host: Host, sid: &str, w: i64| lab.hook(host, "session-start", sid, None, w).notice;
     // no backend: once per host
     assert_eq!(start(Host::Codex, "a", t).as_deref(), Some(summarizer::NO_BACKEND));
@@ -2315,7 +2317,8 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     assert_eq!(start(Host::Claude, "f", t + 5000).as_deref(), Some(setup), "per host");
     stop(t + 6000);
     assert_eq!(start(Host::Codex, "g", t + 7000).as_deref(), Some(setup), "a new stop");
-    let tomorrow = (t / policy::DAY + 1) * policy::DAY + 1000;
+    // From the last start, not t, so a lab made just before 00:00 UTC still moves forward a day.
+    let tomorrow = ((t + 7000) / policy::DAY + 1) * policy::DAY + 1000;
     assert_eq!(start(Host::Codex, "h", tomorrow).as_deref(), Some(setup), "the next UTC day");
     lab.sql("DELETE FROM meta WHERE k IN ('summary_stop_cause_anthropic', 'summary_stop_ms_anthropic')");
     // cap reached: at most once per UTC day, independent of the others

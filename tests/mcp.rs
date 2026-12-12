@@ -344,6 +344,8 @@ fn recall_lists_checkpoints_since_newest_first_and_filters() {
     git(&r, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
     env.hook_ok("session-start", &hreq("codex", "session-start", "q", &linked));
     let call = |tool: &str, args: Value, sid: &str| env.call_ok(Era::Init, tool, args, None, Some(sid));
+    // a date bound no later than cp1, even when cp1 and the clock read below straddle 00:00 UTC
+    let before = utc(membaton::auth::now_ms());
     call("work_checkpoint", json!({"goal": "cp1 before"}), "p");
     // a whole-second boundary that cp1 is before and cp2, cp3 are after
     let since_ms = (membaton::auth::now_ms() / 1000 + 1) * 1000;
@@ -360,7 +362,7 @@ fn recall_lists_checkpoints_since_newest_first_and_filters() {
     let v = recall(json!({"kinds": ["checkpoint"], "since": since}));
     assert_eq!(titles(&v), ["cp4 other worktree", "cp3 second after", "cp2 first after"], "{v}");
     assert_eq!(v[2]["preview"], "alpha", "a checkpoint previews its fields");
-    assert_eq!(titles(&recall(json!({"kinds": ["checkpoint"], "since": since[..10]}))).len(), 4, "a date alone is the UTC start of the day");
+    assert_eq!(titles(&recall(json!({"kinds": ["checkpoint"], "since": before[..10]}))).len(), 4, "a date alone is the UTC start of the day");
     assert_eq!(titles(&recall(json!({"kinds": ["checkpoint"], "since": utc(since_ms + 3_600_000)}))), Vec::<String>::new());
     assert_eq!(titles(&recall(json!({"since": "2999-12-31"}))).len(), 0);
     // scope=worktree: this worktree's checkpoints and the decisions; scope=project (default): all
