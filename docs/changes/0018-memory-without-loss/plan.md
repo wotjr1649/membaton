@@ -19,6 +19,13 @@ Follow [process](../../specs/process.md) and [decisions](../../specs/decisions.m
 
 Both isolated attempts under [U107](../../specs/decisions.md#u107) are complete. Neither established a reset payload. Under [U108](../../specs/decisions.md#u108), use official documentation and synthetic fixtures only for these checks. Keep Claude in JSON print mode. Do not retry either probe.
 
+## P7 handoff evaluation
+
+After the [U109](../../specs/decisions.md#u109) authentication stop, verify the [evaluation harness](../../../spikes/eval/) with synthetic cases before resuming. Keep the [U86](../../specs/decisions.md#u86) and [U87](../../specs/decisions.md#u87) conditions and scoring. This is separate from the product's [Claude summarizer](../../specs/summarizer-backends.md#backends).
+
+- Let only the Claude evaluation host inherit its existing subscription login. Keep it out of the Python driver, Codex and test daemon. Never read, copy, print or archive credentials. Isolate profiles, working data and hooks by role. Retire completed test records before the next condition without following links.
+- Stop the entire run on authentication, isolation or cleanup failure. Only a scripted session A miss is eligible for another attempt. Verify the stop across turns, conditions and directions, including a failed summarizer check. Confirm that no host is called by the synthetic checks and that temporary state is cleaned up.
+
 ## Regression matrix
 
 - **Input.** Place unique markers before, inside and after a former middle cut. Assert fake backend receives each eligible marker exactly once in order on successful consecutive pieces. Include multiple items per record, Unicode at limits, modified paths, blocks spanning records, a record over one piece, 8 MiB boundaries, no LF, stale and fresh tails, no content, partial UTF-8, malformed and unknown records. Check no excluded content, secret or future item reaches an earlier piece. Preserve redaction and all per-item rules. Test metadata mixed with unknown content, wrapper changes, bad block types and malformed inner fields on both hosts. Split the unknown run across small reads and restart at exactly 64 KiB and just above it. Confirm the cursor stops before that record.
