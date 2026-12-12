@@ -1,6 +1,6 @@
 # 0016 Process and resource ownership: Status
 
-- State: building (opened 2026-12-11 by U93's handoff to this session).
+- State: paused on 2026-12-12 (0017 opened by U99); its carried measurements are still read when due, and it closes after them.
 - Scope: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md); P0 rulings [U97](../../specs/decisions.md#u97) (D1 U93's items plus P0 rows 1 to 11; D2 an unanswering old daemon with the installed image is ended; D3 proxy variables to summarizer children only; D4 no handoff evaluation); build defects [U98](../../specs/decisions.md#u98) (rows 20, 21).
 - Spec audit: PASS (audit 6 of 6, 2026-12-11; reports private in `artifacts/0016/`).
 - Built P1 (runner with suspended start into a job; git cap and incomplete facts; breakaway script identities) and P2 (backends on the runner, the daemon's job, spawn errors, proxy): each to Codex ACCEPT after CHANGES; tests, clippy, breakaway, Codex c8 and load tests pass. The fixture-git flake was a leaked test folder reused under a recycled pid; tests that do not test git's limit give it 20 s.
