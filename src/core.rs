@@ -317,6 +317,10 @@ impl Core {
             }
             _ => false,
         };
+        // bounded maintenance of the planner statistics, outside any hook request (0018 spec 6)
+        if let Err(e) = db::refresh_stats(&self.conn()) {
+            log(&format!("statistics: failed: database error: {e}"));
+        }
         self.keep_live(w);
         self.scoper.clear_found();
         Tick { prune, swept }
@@ -429,30 +433,7 @@ impl Core {
                     other => Err(format!("not written: {other:?}")),
                 }
             }
-            "list" => {
-                let (now, rows) = policy::list(&self.conn(), p, b["all"].as_bool().unwrap_or(false), w).map_err(db)?;
-                let rows: Vec<Value> = rows
-                    .iter()
-                    .map(|r| {
-                        let mut v = item(r);
-                        v["trust"] = json!(r.trust);
-                        v["revision"] = json!(r.revision);
-                        v["expires_ms"] = json!(r.expires_ms);
-                        let retired = r.state == "superseded" && r.retired_ms.is_some();
-                        if r.state == "forgotten" {
-                            v["forget_root_id"] = json!(r.forget_root_id);
-                        }
-                        if retired {
-                            v["retired"] = json!(true);
-                        }
-                        if retired || r.state == "forgotten" {
-                            v["restorable_until"] = json!(policy::restorable_until(r, s).filter(|&u| u > now));
-                        }
-                        v
-                    })
-                    .collect();
-                Ok(json!({"rows": rows}))
-            }
+            "list" => self.list_answer(p, b, s, w),
             "show" => {
                 let id = b["id"].as_i64().ok_or("give an id")?;
                 let (r, sources) = policy::show(&self.conn(), p, id).map_err(db)?.ok_or(NOT_FOUND_ID)?;
@@ -519,6 +500,85 @@ impl Core {
                     PurgeOutcome::Done(x) => Ok(json!({"deleted": x.deleted, "complete": x.complete})),
                 }
             }
+        }
+    }
+}
+
+/// Rows of one `list` page at most (the database fetch is this plus one), and the bytes one page's JSON may take (a page's
+/// cursor and framing stay far below the client's 4 MiB cap, `client::MAX_BODY`).
+const LIST_PAGE_ROWS: usize = 500;
+const LIST_PAGE_BYTES: usize = 2 * 1024 * 1024;
+/// What a client that does not page may be sent whole: its 4 MiB body cap less the framing.
+const LIST_WHOLE_BYTES: usize = 4 * 1024 * 1024 - 1024;
+
+impl Core {
+    /// `list` (0018 spec 6). With `paged` the answer is one page: `rows` in strictly descending `seq` and `next` (null on the last
+    /// page, else the project, the filter and the exclusive last `seq`, which the client sends back as `cursor`). Without it
+    /// (an older client) the answer is the whole list when it fits the client's body cap, else an error advising an update.
+    /// Each page is a fresh read of the project's rows with `seq` below the cursor, so newer inserts never appear mid-walk.
+    fn list_answer(&self, project: &str, b: &Value, s: &Settings, w: i64) -> Result<Value, String> {
+        let db = |e: rusqlite::Error| format!("database error: {e}");
+        let (all, paged) = (b["all"].as_bool().unwrap_or(false), b["paged"].as_bool().unwrap_or(false));
+        let before = match b.get("cursor").filter(|c| !c.is_null()) {
+            None => None,
+            Some(_) if !paged => return Err("invalid list cursor: the request is not paged".into()),
+            Some(c) => {
+                let bad = |why: &str| format!("invalid list cursor: {why}");
+                if c["project"].as_str() != Some(project) {
+                    return Err(bad("another project"));
+                }
+                if c["all"].as_bool() != Some(all) {
+                    return Err(bad("another filter"));
+                }
+                Some(c["before"].as_i64().filter(|&x| x > 0).ok_or_else(|| bad("bad position"))?)
+            }
+        };
+        let (budget, mut bytes, mut cursor, mut rows) = (if paged { LIST_PAGE_BYTES } else { LIST_WHOLE_BYTES }, 0, before, Vec::<Value>::new());
+        let next = loop {
+            let (now, page, more) = policy::list_page(&self.conn(), project, all, w, cursor, LIST_PAGE_ROWS, s).map_err(db)?;
+            // the byte budget ended the page before its last row
+            let mut stopped = false;
+            for r in &page {
+                let title = if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
+                let mut v = json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title, "trust": r.trust, "revision": r.revision, "expires_ms": r.expires_ms});
+                if r.state == "forgotten" {
+                    v["forget_root_id"] = json!(r.forget_root_id);
+                }
+                if r.retired {
+                    v["retired"] = json!(true);
+                }
+                if r.retired || r.state == "forgotten" {
+                    v["restorable_until"] = json!(r.restorable_until.filter(|&u| u > now));
+                }
+                if paged {
+                    v["seq"] = json!(r.seq);
+                }
+                let size = v.to_string().len() + 1;
+                if bytes + size > budget {
+                    if rows.is_empty() {
+                        return Err(format!("row {} is too large to list", r.id));
+                    }
+                    stopped = true;
+                    break;
+                }
+                bytes += size;
+                rows.push(v);
+                cursor = Some(r.seq);
+            }
+            match (stopped || more, paged) {
+                (false, _) => break None,
+                (true, true) => break cursor,
+                (true, false) if stopped => break cursor,
+                // a whole answer goes on with the next page while the bytes allow
+                (true, false) => {}
+            }
+        };
+        if paged {
+            return Ok(json!({"rows": rows, "next": next.map(|before| json!({"project": project, "all": all, "before": before}))}));
+        }
+        match next {
+            None => Ok(json!({"rows": rows})),
+            Some(_) => Err("the list is too long for this version of membaton to read whole; update membaton, then list again".into()),
         }
     }
 }

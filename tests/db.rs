@@ -1017,12 +1017,16 @@ fn schema_7_indexes_serve_the_live_reads_they_are_for() {
         ("memory_ckpt_branch", format!("SELECT id FROM memory INDEXED BY memory_ckpt_branch WHERE project_id='p' AND worktree_id='w' AND branch='main' AND {live} ORDER BY seq DESC LIMIT 5")),
         ("memory_ckpt_session", format!("SELECT id FROM memory INDEXED BY memory_ckpt_session WHERE project_id='p' AND worktree_id='w' AND host='claude' AND session_id='s' AND {live} ORDER BY seq DESC LIMIT 5")),
         ("memory_dec_trust", "SELECT id FROM memory INDEXED BY memory_dec_trust WHERE project_id='p' AND kind='decision' AND state='active' AND trust='agent' AND expires_ms > 5 ORDER BY verified_ms DESC, seq DESC LIMIT 5".into()),
+        ("memory_delta", "SELECT id FROM memory INDEXED BY memory_delta WHERE project_id='p' AND state='active' AND expires_ms > 5 AND seq > 1 AND seq <= 9 AND NOT (host='h' AND session_id IS 's') AND (kind='decision' OR worktree_id='w') ORDER BY seq LIMIT 3".into()),
     ] {
         // INDEXED BY refuses to prepare when the partial predicate does not cover the query
         let p = plan(&c, &sql);
         assert!(p.contains(index), "{index}: {p}");
         assert!(!p.contains("TEMP B-TREE"), "{index} serves the order without a sort: {p}");
     }
+    // the prompt delta's count of a long range reads index entries only (a covering index), never the rows and their bodies
+    let cnt = plan(&c, "SELECT count(*) FROM memory INDEXED BY memory_delta WHERE project_id='p' AND state='active' AND expires_ms > 5 AND (seq > 1 AND seq <= 9 AND NOT (host='h' AND session_id IS 's') AND (kind='decision' OR worktree_id='w'))");
+    assert!(cnt.contains("COVERING INDEX memory_delta"), "{cnt}");
     // the daily and hourly counts of the summarizer
     let day = plan(&c, "SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= 1 AND at_ms < 2");
     assert!(day.contains("summary_log_at"), "{day}");

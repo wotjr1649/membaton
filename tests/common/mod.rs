@@ -52,7 +52,7 @@ pub const SESSION_7: [&str; 21] = [
 ];
 
 /// The indexes schema 7 adds.
-pub const INDEXES_7: [&str; 6] = ["memory_ckpt_worktree", "memory_ckpt_branch", "memory_ckpt_session", "memory_dec_trust", "summary_log_at", "summary_log_session"];
+pub const INDEXES_7: [&str; 7] = ["memory_ckpt_worktree", "memory_ckpt_branch", "memory_ckpt_session", "memory_dec_trust", "memory_delta", "summary_log_at", "summary_log_session"];
 
 /// Turns a fresh database back into schema 6 by dropping what schema 7 added, for migration fixtures.
 pub fn to_schema_6(conn: &Connection) {

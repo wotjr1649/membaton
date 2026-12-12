@@ -535,9 +535,13 @@ struct L7 {
 
 impl L7 {
     fn new(tag: &str, seed: usize) -> L7 {
+        let s = Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() };
+        L7::with(tag, seed, s)
+    }
+
+    fn with(tag: &str, seed: usize, s: Settings) -> L7 {
         let home = TempDir::new(tag);
         let (t, r) = repo(tag);
-        let s = Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() };
         // git's 20-s test limit: these runs do not exercise it, and each tick clears the scope cache (0016 P0 row 7), so the
         // next hooks of all 20 clients look their folder up again at once
         let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), common::loaded_git("git"), home.path().join("user")).unwrap());
@@ -1382,4 +1386,417 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
     eprintln!("P4 scheduler load: slowest hook {hs:?}");
     assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
     done("P4 scheduler", t0);
+}
+
+
+// ---- 0018 P5: the capacity run (spec 6): a project of over 50,000 live rows, over 512 MiB, read and written beside prune ----
+
+const CAP_MIB: u64 = 512;
+
+fn file_mib(dir: &Path) -> (u64, u64) {
+    let len = |n: &str| std::fs::metadata(dir.join(n)).map(|m| m.len()).unwrap_or(0);
+    (len("membaton.db") >> 20, len("membaton.db-wal") >> 20)
+}
+
+/// Counts the SQLite virtual-machine steps (in units of 100) of a connection while it lives; the handler stays on the
+/// connection after its guard is released, so a call that locks the Core's connection itself is counted too.
+struct Steps(Box<AtomicU64>, *mut rusqlite::ffi::sqlite3);
+
+impl Steps {
+    fn on(c: &Connection) -> Steps {
+        unsafe extern "C" fn tick(arg: *mut std::ffi::c_void) -> std::ffi::c_int {
+            unsafe { &*(arg as *const AtomicU64) }.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let n = Box::new(AtomicU64::new(0));
+        let h = unsafe { c.handle() };
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(h, 100, Some(tick), &*n as *const AtomicU64 as *mut _) };
+        Steps(n, h)
+    }
+    fn read(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.1, 0, None, std::ptr::null_mut()) };
+    }
+}
+
+/// 0018 P5: 10,000 live checkpoints in each of three worktrees and 20,000 in a fourth (skew: 97% of a worktree's rows on one
+/// branch, a NULL and an unknown group, expired-within-grace and superseded rows among them, the newest row of each worktree
+/// not live), written by the product's own write path with every checkpoint field at its limit; 1,000 live agent decisions;
+/// linked sources; another project; and 600 seed rows for prune. The database and its WAL are over 512 MiB. A reader walks the
+/// paged list and starts sessions while 20 clients write, and a tick that prunes overlaps a client hook. Each bounded read is
+/// checked against a full scan of the same data, by its plan, by what it builds and by the steps SQLite takes.
+#[test]
+#[ignore = "0018 P5 capacity run, several minutes in a debug build: cargo test --test concurrency p5_capacity -- --ignored --nocapture"]
+fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_prune() {
+    use membaton::inject::{self, StartCtx};
+    use membaton::policy::{CheckpointInput, DecisionInput};
+    let _g = serial();
+    let t0 = Instant::now();
+    const SEED: usize = 600;
+    const EARLY: usize = 100;
+    // the storage defaults are off: nothing here is evicted or refused by count
+    let l = L7::with("p5cap", SEED, Settings::default());
+    let dir = l.mh.dir.clone();
+    let (project, mine): (String, String) = l.core.conn().query_row("SELECT project_id, worktree_id FROM session WHERE session_id='t00'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let now = policy::wall_ms();
+    let wts: Vec<(String, usize)> = vec![(mine.clone(), 10_000), ("cap-w1".into(), 10_000), ("cap-w2".into(), 10_000), ("cap-w3".into(), 20_000)];
+    // ---- the fixture: the write path itself, fields at their limits (goal 120, why 400, changed 5x60, tried 3x66, open 3x50, next 3x66) ----
+    let (changed, verified, open, next): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (
+        (0..5).map(|i| format!("{i}{}", "변".repeat(59))).collect(),
+        (0..3).map(|i| format!("{i}{}", "검".repeat(65))).collect(),
+        (0..3).map(|i| format!("{i}{}", "열".repeat(49))).collect(),
+        (0..3).map(|i| format!("{i}{}", "다".repeat(65))).collect(),
+    );
+    let why = "이".repeat(400);
+    let chr: Vec<&str> = changed.iter().map(String::as_str).collect();
+    let ver: Vec<&str> = verified.iter().map(String::as_str).collect();
+    let opr: Vec<&str> = open.iter().map(String::as_str).collect();
+    let ner: Vec<&str> = next.iter().map(String::as_str).collect();
+    let s = Settings::default();
+    let tl = Instant::now();
+    let mut fixture_rows = 0i64;
+    {
+        let mut c = l.core.conn();
+        let tx = c.transaction().unwrap();
+        let mut put = |tx: &rusqlite::Transaction, project: &str, wt: &str, branch: Option<&str>, goal: &str| -> i64 {
+            let git = match branch {
+                Some(b) => gs(b, Some('a')),
+                None => GitState::unknown(),
+            };
+            let o = Origin { project_id: project, worktree_id: wt, host: "codex", session_id: Some("fx"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
+            let input = CheckpointInput { goal, changed: &chr, why: &why, verified: &ver, open: &opr, next: &ner, source_ids: &[], event_id: None };
+            fixture_rows += 1;
+            match policy::write_checkpoint_in(tx, &o, &input, &s, now, &[]).unwrap() {
+                Outcome::Written { id, .. } => id,
+                o => panic!("{goal}: {o:?}"),
+            }
+        };
+        let in_grace = |tx: &rusqlite::Transaction, id: i64| tx.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![id, now - policy::DAY]).unwrap();
+        for (wi, (wt, live)) in wts.iter().enumerate() {
+            for i in 0..*live {
+                // 97% on main, the rest over a NULL group, an unknown group and two named branches (b19 and b39 by the numbers)
+                let branch = match i % 100 {
+                    0..=96 => Some("main".to_string()),
+                    97 => None,
+                    98 => Some("(unknown)".to_string()),
+                    _ => Some(format!("b{}", i % 40)),
+                };
+                put(&tx, &project, wt, branch.as_deref(), &format!("w{wi} {i:05} {}", word(i)));
+                if i % 20 == 0 {
+                    let id = put(&tx, &project, wt, Some("main"), &format!("grace w{wi} {i:05}"));
+                    in_grace(&tx, id);
+                }
+                if i % 25 == 0 {
+                    let id = put(&tx, &project, wt, Some("main"), &format!("sup w{wi} {i:05}"));
+                    tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2 WHERE id=?1", params![id, now]).unwrap();
+                }
+            }
+            // the newest row of the worktree is not live, so a read by seq alone would pick it
+            let id = put(&tx, &project, wt, Some("b19"), "newest but expired");
+            in_grace(&tx, id);
+        }
+        // the other project, 3,000 rows
+        for i in 0..3_000 {
+            put(&tx, "elsewhere", "cap-other", Some("main"), &format!("other {i:05}"));
+        }
+        tx.commit().unwrap();
+        // 1,000 live agent decisions with tied verification times, 20 user decisions and 300 expired within grace
+        let git = gs("main", Some('a'));
+        for i in 0..1_320 {
+            let trust = if i < 20 { Trust::User } else { Trust::Agent };
+            let o = Origin { project_id: &project, worktree_id: &mine, host: "codex", session_id: Some("fx"), trust, git: &git, daemon_token: None, language: None };
+            let (topic, title) = (format!("cap-{i:04}"), format!("decision {i:04} {}", "결".repeat(30)));
+            let d = DecisionInput { topic_key: &topic, title: &title, body: "body", evidence: None, expected_revision: None, event_id: None };
+            let Outcome::Written { id, .. } = policy::write_decision(&mut c, &o, &d, &s, now).unwrap() else { panic!("decision {i}") };
+            c.execute("UPDATE memory SET verified_ms=?2 WHERE id=?1", params![id, now - (i as i64 % 50) * policy::DAY]).unwrap();
+            if i >= 1_020 {
+                c.execute("UPDATE memory SET expires_ms=?2 WHERE id=?1", params![id, now - policy::DAY]).unwrap();
+            }
+            fixture_rows += 1;
+        }
+        // unrelated sources: each of 5,000 checkpoints links three earlier rows of the project, titles copied as the write path does
+        c.execute(
+            "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
+             SELECT m.id, s.id, s.topic_key, s.title FROM (SELECT id FROM memory WHERE project_id=?1 AND kind='checkpoint' ORDER BY id LIMIT 5000 OFFSET 100) m,
+                  (SELECT 1 AS n UNION SELECT 2 UNION SELECT 3) k JOIN memory s ON s.id = m.id - k.n AND s.project_id = ?1 WHERE true ON CONFLICT DO NOTHING",
+            [&project],
+        )
+        .unwrap();
+    }
+    membaton::db::refresh_stats(&l.core.conn()).unwrap();
+    let (db_mib, wal_mib) = file_mib(&dir);
+    eprintln!("P5 capacity: fixture {:?}, {fixture_rows} rows; database {db_mib} MiB + WAL {wal_mib} MiB", tl.elapsed());
+    assert!(db_mib + wal_mib >= CAP_MIB, "the synthetic database and WAL are {} MiB", db_mib + wal_mib);
+    let count = |sql: &str| -> i64 { l.core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let live_where = format!("project_id='{project}' AND state='active' AND expires_ms > {now}");
+    for (wt, n) in &wts {
+        assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE {live_where} AND kind='checkpoint' AND worktree_id='{wt}'")), (*n) as i64, "live checkpoints of {wt}");
+    }
+    assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE {live_where} AND kind='decision' AND trust='agent'")), 1_000);
+    let live_rows = count(&format!("SELECT count(*) FROM memory WHERE {live_where}"));
+    assert_eq!(live_rows, 50_000 + 1_020);
+    // the shape the renderer reads: a stored body parses to the fields that went in
+    let (title, body): (String, String) = l.core.conn().query_row(&format!("SELECT title, body FROM memory WHERE {live_where} AND kind='checkpoint' ORDER BY seq DESC LIMIT 1"), [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let newest_id = count(&format!("SELECT id FROM memory WHERE {live_where} AND kind='checkpoint' ORDER BY seq DESC LIMIT 1"));
+    let stored = policy::Checkpoint::from_row(&policy::row_any(&l.core.conn(), &project, newest_id).unwrap().unwrap());
+    assert_eq!((stored.goal.as_str(), stored.changed.len(), stored.why.chars().count(), stored.verified.len(), stored.open.len(), stored.next.len()), (title.as_str(), 5, 400, 3, 3, 3), "{}", body.chars().take(80).collect::<String>());
+
+    // ---- the plans, with statistics, of the statements the reads send ----
+    {
+        let c = l.core.conn();
+        let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
+        for (index, tail, extra) in [
+            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 ORDER BY m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
+            ("memory_ckpt_branch", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4 ORDER BY m.seq DESC LIMIT 1", vec![&mine, &"main"]),
+            ("memory_dec_trust", "m.kind = 'decision' AND m.trust = ?3 ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 15", vec![&"agent"]),
+            ("memory_ckpt_session", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5 ORDER BY m.seq DESC LIMIT 8", vec![&mine, &"codex", &"fx"]),
+        ] {
+            let mut args: Vec<&dyn rusqlite::ToSql> = vec![&now, &project];
+            args.extend(extra);
+            let p = query_plan(&c, &format!("SELECT m.id FROM memory m INDEXED BY {index} WHERE {live} AND {tail}"), &args);
+            assert!(p.contains(index) && !p.contains("TEMP B-TREE"), "{index}: {p}");
+        }
+        // the prompt delta of a session far behind the range: the page walks seq, and the count reads index entries only
+        let cond = "m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)";
+        let (zero, top) = (0i64, i64::MAX);
+        let dargs: Vec<&dyn rusqlite::ToSql> = vec![&now, &project, &zero, &"codex", &"t00", &mine, &top];
+        let page = query_plan(&c, &format!("SELECT m.id FROM memory m INDEXED BY memory_delta WHERE {live} AND ({cond}) ORDER BY m.seq LIMIT 30"), &dargs);
+        assert!(page.contains("memory_delta") && !page.contains("TEMP B-TREE"), "delta page: {page}");
+        let sql = format!("SELECT count(*) FROM memory m INDEXED BY memory_delta WHERE {live} AND ({cond})");
+        let cplan = query_plan(&c, &sql, &dargs);
+        assert!(cplan.contains("COVERING INDEX memory_delta"), "delta count: {cplan}");
+        let (steps, tq) = (Steps::on(&c), Instant::now());
+        let n: i64 = c.query_row(&sql, dargs.as_slice(), |r| r.get(0)).unwrap();
+        eprintln!("P5 capacity: delta count over the whole range {n} rows: {:?}, {} step units; plan: {cplan}", tq.elapsed(), steps.read());
+        for all in [false, true] {
+            let sql = policy::list_page_sql(all);
+            let big = i64::MAX;
+            let args: Vec<&dyn rusqlite::ToSql> = if all { vec![&project, &big, &501i64] } else { vec![&project, &big, &501i64, &now] };
+            let p = query_plan(&c, &sql, &args);
+            assert!(!p.contains("TEMP B-TREE") && !p.contains("memory_live"), "list page (all={all}) must walk the seq index, not sort the project: {p}");
+            eprintln!("P5 capacity: list page plan (all={all}): {p}");
+        }
+    }
+
+    // ---- exact parity of the session start with a full scan, what it builds and the steps it takes ----
+    let ses = l.core.bind(None, Some("t00")).unwrap();
+    let seeded = "b19";
+    // step and build budgets are collected and asserted together after the run, so one slow read does not hide the others
+    let mut problems: Vec<String> = Vec::new();
+    {
+        let mut c = l.core.conn();
+        let git = gs(seeded, Some('a'));
+        let before = policy::rows_built();
+        let steps = Steps::on(&c);
+        let tq = Instant::now();
+        let a = inject::assemble(&c, &StartCtx { session: &ses, git: &git, settings: &s }, now).unwrap().expect("a start block");
+        let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
+        eprintln!("P5 capacity: session start {took:?}, {units} step units, {built} rows built");
+        if built > 2 + 15 + 3 {
+            problems.push(format!("start built {built} rows for a project of {live_rows} live rows"));
+        }
+        if units >= 3_000 {
+            problems.push(format!("start took {units} step units: it walks indexes, not the project"));
+        }
+        let scan = |sql: &str| -> Vec<i64> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        let base = format!("FROM memory NOT INDEXED WHERE project_id='{project}' AND state='active' AND expires_ms > {now}");
+        let latest = scan(&format!("SELECT id {base} AND kind='checkpoint' AND worktree_id='{mine}' ORDER BY seq DESC LIMIT 1"))[0];
+        let on_branch = scan(&format!("SELECT id {base} AND kind='checkpoint' AND worktree_id='{mine}' AND branch='{seeded}' ORDER BY seq DESC LIMIT 1"))[0];
+        assert_ne!(latest, on_branch, "the newest of the worktree is on another branch than the one asked");
+        assert_eq!(a.checkpoint_id, Some(on_branch), "the newest live checkpoint of the branch");
+        assert!(a.other_branch.as_deref().is_some_and(|t| t.starts_with("[other branch: b39]")), "{:?}", a.other_branch);
+        // 15 decisions in all (the 20 user ones first), the rest counted
+        assert_eq!((a.cli.len(), a.agent.len(), a.omitted), (15, 0, 1_020 - 15));
+        let others: Vec<String> = c
+            .prepare(&format!("SELECT title, max(seq) AS s {base} AND kind='checkpoint' AND worktree_id <> '{mine}' GROUP BY worktree_id ORDER BY s DESC LIMIT 3"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|t| format!("[other worktree] {}", t.unwrap()))
+            .collect();
+        assert_eq!(a.other_worktrees, others);
+        // the retention plan and the doctor's list read no row into memory
+        let before = policy::rows_built();
+        let tq = Instant::now();
+        let plan = policy::retention_apply(&mut c, &s, now, None).unwrap();
+        eprintln!("P5 capacity: retention plan {plan:?} in {:?}", tq.elapsed());
+        assert_eq!(policy::rows_built(), before);
+        let mut rep = membaton::doctor::Report::default();
+        let tq = Instant::now();
+        membaton::doctor::decisions(&c, now, &s, &mut rep);
+        eprintln!("P5 capacity: doctor decisions item in {:?}", tq.elapsed());
+        assert!(tq.elapsed() < Duration::from_secs(10));
+    }
+    // a list page at the top and one in the middle of the table, and the delta of a fresh session after 30 other rows
+    {
+        let cwd = l.r.to_string_lossy().to_string();
+        let mid: i64 = count(&format!("SELECT seq FROM memory WHERE {live_where} ORDER BY seq LIMIT 1 OFFSET {}", live_rows / 2));
+        for (what, cursor) in [("top", None), ("middle", Some(mid))] {
+            let steps = Steps::on(&l.core.conn());
+            let mut body = json!({"cwd": cwd, "all": false, "paged": true});
+            if let Some(m) = cursor {
+                body["cursor"] = json!({"project": project, "all": false, "before": m});
+            }
+            let before = policy::rows_built();
+            let tq = Instant::now();
+            let v = l.core.admin_memory("list", &body, policy::wall_ms()).unwrap();
+            let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
+            assert_eq!(v["rows"].as_array().unwrap().len(), 500);
+            eprintln!("P5 capacity: list page {what}: {took:?}, {units} step units, {built} rows built");
+            if built > 501 || units >= 40_000 {
+                problems.push(format!("list page {what}: {units} step units, {built} rows built"));
+            }
+        }
+        l.hook("dl00", "session-start", &|| {});
+        let ses2 = l.core.bind(None, Some("dl00")).unwrap();
+        {
+            let mut c = l.core.conn();
+            let git = gs("main", Some('a'));
+            for i in 0..30 {
+                let o = Origin { project_id: &project, worktree_id: &mine, host: "codex", session_id: Some("fx2"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
+                let input = CheckpointInput { goal: &format!("backlog {i}"), changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+                policy::write_checkpoint(&mut c, &o, &input, &s, policy::wall_ms()).unwrap();
+            }
+        }
+        let steps = Steps::on(&l.core.conn());
+        let before = policy::rows_built();
+        let tq = Instant::now();
+        l.hook("dl00", "prompt", &|| {});
+        let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
+        eprintln!("P5 capacity: prompt delta of 30 rows {took:?}, {units} step units, {built} rows built");
+        if built > 3 + 2 || units >= 5_000 {
+            problems.push(format!("delta of {}: {units} step units, {built} rows built", ses2.session_id));
+        }
+    }
+
+    // ---- the run: 20 clients, a reader walking the list and starting sessions, a ticker that prunes; one tick overlaps a hook ----
+    let due_all = count("SELECT count(*) FROM memory WHERE project_id='seed-p'");
+    assert_eq!(due_all, SEED as i64);
+    let fixture_before = count("SELECT count(*) FROM memory WHERE session_id IN ('fx')");
+    l.expire(&l.seeds[..EARLY]);
+    // reading: the overlap window opens once the clients finished half of their iterations, as in L7b
+    const HALF: usize = CLIENTS * 50;
+    let (stop, open, ticking) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+    let (entered, walks, pages, starts) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (hooks, ticked, (slowest_page, reader_hooks)) = std::thread::scope(|sc| {
+        let ticker = sc.spawn(|| {
+            let (_open, _ticking) = (SetOnDrop(&open), SetOnDrop(&ticking));
+            // early ticks prune the first seed rows beside the clients
+            let mut deleted = l.tick();
+            while l.progress.load(Ordering::SeqCst) < HALF {
+                if stop.load(Ordering::SeqCst) && l.progress.load(Ordering::SeqCst) < HALF {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            l.expire(&l.seeds[EARLY..]);
+            open.store(true, Ordering::SeqCst);
+            // the tick begins only once a hook has started; that hook waits for the tick, so it spans the tick's start
+            while entered.load(Ordering::SeqCst) == 0 {
+                if stop.load(Ordering::SeqCst) && entered.load(Ordering::SeqCst) == 0 {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let from = Instant::now();
+            ticking.store(true, Ordering::SeqCst);
+            deleted += l.tick();
+            Some((from, Instant::now(), deleted))
+        });
+        let reader = sc.spawn(|| {
+            let (mut slowest_page, mut hooks, mut n) = (Duration::ZERO, Vec::new(), 0usize);
+            let cwd = l.r.to_string_lossy().to_string();
+            while !stop.load(Ordering::SeqCst) {
+                let (mut cursor, mut last) = (Value::Null, i64::MAX);
+                loop {
+                    let mut body = json!({"cwd": cwd, "all": false, "paged": true});
+                    if !cursor.is_null() {
+                        body["cursor"] = cursor.clone();
+                    }
+                    let t = Instant::now();
+                    let v = l.core.admin_memory("list", &body, policy::wall_ms()).unwrap();
+                    slowest_page = slowest_page.max(t.elapsed());
+                    pages.fetch_add(1, Ordering::SeqCst);
+                    for r in v["rows"].as_array().unwrap() {
+                        let seq = r["seq"].as_i64().unwrap();
+                        assert!(seq < last, "strictly descending, no row twice");
+                        last = seq;
+                    }
+                    cursor = v["next"].clone();
+                    if cursor.is_null() || stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                walks.fetch_add(1, Ordering::SeqCst);
+                hooks.push(l.hook(&format!("rd{n:03}"), "session-start", &|| {}));
+                starts.fetch_add(1, Ordering::SeqCst);
+                n += 1;
+            }
+            (slowest_page, hooks)
+        });
+        // past the mark, clients wait at the gate until the window opens (or the ticker ended)
+        let gate = || {
+            if l.progress.load(Ordering::SeqCst) >= HALF {
+                while !open.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        // the first hook started once open stays running (its start taken) until the tick begins, within 60 s
+        let started = || {
+            if open.load(Ordering::SeqCst) && entered.fetch_add(1, Ordering::SeqCst) == 0 {
+                let until = Instant::now() + Duration::from_secs(60);
+                while !ticking.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < until, "the tick did not begin within 60 s");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let hooks = {
+            let _stop = SetOnDrop(&stop);
+            l.clients(&gate, &started)
+        };
+        stop.store(true, Ordering::SeqCst);
+        (hooks, ticker.join().unwrap(), reader.join().unwrap())
+    });
+    let (from, to, deleted) = ticked.expect("the overlapping tick ran");
+    let mut all = hooks;
+    let client_hooks = all.clone();
+    all.extend(reader_hooks);
+    let overlap: Vec<_> = client_hooks.iter().copied().filter(|(a, _, b)| *a < to && *b > from).collect();
+    let hs = slowest(&all);
+    eprintln!(
+        "P5 capacity: slowest hook {hs:?}, slowest overlapping the tick {:?} ({} overlapped, tick {:?}), slowest list page {slowest_page:?}; {} walks of {} pages, {} session starts; {} hooks",
+        slowest(&overlap),
+        overlap.len(),
+        to - from,
+        walks.load(Ordering::SeqCst),
+        pages.load(Ordering::SeqCst),
+        starts.load(Ordering::SeqCst),
+        all.len()
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(!overlap.is_empty(), "a prompt hook ran inside the tick window");
+    assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
+    assert!(slowest(&overlap) < Duration::from_secs(30));
+    assert!(slowest_page < Duration::from_secs(30), "a list page took {slowest_page:?}");
+    assert!(walks.load(Ordering::SeqCst) >= 1, "the reader finished a walk beside the clients");
+    // exactly the due seed rows were pruned: none of the fixture's grace-period rows and none of the client rows
+    assert_eq!(deleted, SEED, "every due seed row was pruned");
+    assert_eq!(count("SELECT count(*) FROM memory WHERE project_id='seed-p'"), 0);
+    assert_eq!(count("SELECT count(*) FROM memory WHERE session_id IN ('fx')"), fixture_before, "no fixture row was pruned");
+    assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE project_id='{project}' AND session_id LIKE 't__'")), (CLIENTS * 100) as i64, "every client write is kept");
+    let (db_mib, wal_mib) = file_mib(&dir);
+    assert!(db_mib + wal_mib >= CAP_MIB, "{} MiB at the end", db_mib + wal_mib);
+    let ic: String = l.core.conn().query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ic, "ok");
+    let log = std::fs::read_to_string(dir.join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
+    eprintln!("P5 capacity: database {db_mib} MiB + WAL {wal_mib} MiB at the end");
+    done("P5 capacity", t0);
 }

@@ -232,3 +232,98 @@ fn confirm_does_not_apply_to_purge() {
     assert_eq!(e, "--confirm does not apply to --purge");
     assert!(called.is_empty() && ui.asked.is_empty());
 }
+
+// ---- 0018 P5: the list walks pages and never ends in a silent short success ----
+
+fn item(seq: i64) -> Value {
+    json!({"id": seq, "seq": seq, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 0, "title": format!("t{seq}")})
+}
+
+fn page(seqs: &[i64], next: Option<(&str, bool, i64)>) -> Value {
+    json!({"rows": seqs.iter().map(|s| item(*s)).collect::<Vec<_>>(), "next": next.map(|(p, a, b)| json!({"project": p, "all": a, "before": b}))})
+}
+
+/// The list walk against canned answers in order; the requests it sent, the output and the result.
+fn walk(answers: Vec<Result<Value, String>>, all: bool) -> (Vec<Value>, Vec<String>, Result<bool, String>) {
+    let mut left: VecDeque<_> = answers.into();
+    let mut asked = Vec::new();
+    let mut call = |op: &str, body: Value| {
+        assert_eq!(op, "list");
+        asked.push(body);
+        left.pop_front().expect("one more request than answers")
+    };
+    let mut ui = Script::default();
+    let r = memcli::list(&mut call, &mut ui, "D:/p", all);
+    (asked, ui.lines, r)
+}
+
+#[test]
+fn the_list_walks_pages_in_order_and_sends_the_cursor_back() {
+    let (asked, lines, r) = walk(vec![Ok(page(&[9, 8], Some(("p", false, 8)))), Ok(page(&[7, 3], Some(("p", false, 3)))), Ok(page(&[2], None))], false);
+    assert!(r.unwrap());
+    assert_eq!(lines.iter().map(|l| l.split(' ').next().unwrap()).collect::<Vec<_>>(), ["9", "8", "7", "3", "2"]);
+    assert_eq!(asked[0], json!({"cwd": "D:/p", "all": false, "paged": true}));
+    assert_eq!(asked[1]["cursor"], json!({"project": "p", "all": false, "before": 8}));
+    assert_eq!(asked[2]["cursor"], json!({"project": "p", "all": false, "before": 3}));
+    // an empty first page is the only "(none)"
+    let (_, lines, r) = walk(vec![Ok(page(&[], None))], true);
+    assert!(r.unwrap());
+    assert_eq!(lines, ["(none)"]);
+}
+
+#[test]
+fn an_older_daemons_whole_answer_is_accepted_as_the_first_answer_only() {
+    let whole = json!({"rows": [{"id": 4, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 0, "title": "old"}]});
+    let (_, lines, r) = walk(vec![Ok(whole.clone())], false);
+    assert!(r.unwrap());
+    assert_eq!(lines.len(), 1);
+    // a later answer without a cursor is a broken walk
+    let (_, lines, r) = walk(vec![Ok(page(&[5], Some(("p", false, 5)))), Ok(whole)], false);
+    let e = r.unwrap_err();
+    assert!(e.starts_with("the list is incomplete after 1 rows: "), "{e}");
+    assert_eq!(lines.len(), 1, "what was printed stays printed");
+}
+
+#[test]
+fn a_malformed_answer_is_an_error_never_an_empty_list_or_an_early_end() {
+    for (what, bad) in [
+        ("null", Value::Null),
+        ("no rows", json!({"next": null})),
+        ("rows not an array", json!({"rows": 5, "next": null})),
+        ("a row that is not an object", json!({"rows": [3], "next": null})),
+        ("a row without seq", json!({"rows": [{"id": 1}], "next": null})),
+        ("rows out of order", page(&[3, 4], None)),
+        ("a cursor that does not stop at the last row", page(&[9, 8], Some(("p", false, 9)))),
+        ("a cursor of another filter", page(&[9], Some(("p", true, 9)))),
+        ("a cursor without a project", json!({"rows": [item(9)], "next": {"all": false, "before": 9}})),
+        ("a cursor that is not an object", json!({"rows": [item(9)], "next": 9})),
+        ("an empty page with a cursor", page(&[], Some(("p", false, 1)))),
+    ] {
+        let (_, lines, r) = walk(vec![Ok(bad.clone())], false);
+        assert!(r.is_err(), "{what}: {lines:?}");
+        assert!(lines.is_empty(), "{what}: nothing is printed from an answer that is not whole: {lines:?}");
+    }
+    // the same after a good page: incomplete, with the rows already printed kept
+    let first = page(&[9], Some(("p", false, 9)));
+    for (what, bad) in [
+        ("a page that moves up", page(&[9], Some(("p", false, 9)))),
+        ("another project", page(&[5], Some(("q", false, 5)))),
+        ("a cursor that does not move", page(&[6], Some(("p", false, 9)))),
+        ("null", Value::Null),
+    ] {
+        let (_, lines, r) = walk(vec![Ok(first.clone()), Ok(bad)], false);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("the list is incomplete after 1 rows: "), "{what}: {e}");
+        assert_eq!(lines.len(), 1, "{what}");
+    }
+}
+
+#[test]
+fn a_first_error_is_plain_and_a_later_one_says_the_list_is_incomplete() {
+    let (_, lines, r) = walk(vec![Err("the list is too long for this version of membaton to read whole; update membaton, then list again".into())], false);
+    assert!(r.unwrap_err().starts_with("the list is too long"));
+    assert!(lines.is_empty());
+    let (_, lines, r) = walk(vec![Ok(page(&[9], Some(("p", false, 9)))), Err("daemon: transport".into())], false);
+    assert_eq!(r.unwrap_err(), "the list is incomplete after 1 rows: daemon: transport");
+    assert_eq!(lines.len(), 1);
+}

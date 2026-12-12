@@ -517,30 +517,43 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
 pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
     const CAP: usize = 5;
     let (soon, old) = (crate::policy::ms(s.stale_promote_before_expiry), crate::policy::ms(s.stale_reverify_after));
-    let rows: rusqlite::Result<Vec<(String, i64, i64)>> = conn
-        .prepare(
-            "SELECT coalesce(s.display_path, m.project_id), m.id, m.expires_ms FROM memory m LEFT JOIN scope s ON s.id = m.project_id AND s.kind = 'project'
-             WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?1 AND (m.expires_ms - ?1 <= ?2 OR ?1 - m.verified_ms >= ?3)
-             ORDER BY 1, m.project_id, m.expires_ms, m.id",
-        )
-        .and_then(|mut st| st.query_map(rusqlite::params![now, soon, old], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
-    let Ok(rows) = rows else { return };
-    if rows.is_empty() {
+    // the candidates by one predicate: a count, the first CAP display names, and the first CAP rows of each of those, so what is
+    // held is at most CAP x CAP short tuples however many decisions qualify
+    let from = "FROM memory m LEFT JOIN scope s ON s.id = m.project_id AND s.kind = 'project'
+                WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?1 AND (m.expires_ms - ?1 <= ?2 OR ?1 - m.verified_ms >= ?3)";
+    let name = "coalesce(s.display_path, m.project_id)";
+    let p = rusqlite::params![now, soon, old];
+    type Group = (String, Vec<(i64, i64)>);
+    let found: rusqlite::Result<(i64, Vec<Group>)> = (|| {
+        let total: i64 = conn.query_row(&format!("SELECT count(*) {from}"), p, |row| row.get(0))?;
+        let names: Vec<String> = conn
+            .prepare(&format!("SELECT {name} AS d {from} GROUP BY d ORDER BY d LIMIT {CAP}"))?
+            .query_map(p, |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut each = conn.prepare(&format!("SELECT m.id, m.expires_ms {from} AND {name} = ?4 ORDER BY m.project_id, m.expires_ms, m.id LIMIT {CAP}"))?;
+        let mut groups = Vec::new();
+        for n in names {
+            let ids = each.query_map(rusqlite::params![now, soon, old, n], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            groups.push((n, ids));
+        }
+        Ok((total, groups))
+    })();
+    let Ok((total, groups)) = found else { return };
+    if total == 0 {
         return;
     }
     let mut shown = 0;
     let mut projects: Vec<String> = Vec::new();
-    for chunk in rows.chunk_by(|a, b| a.0 == b.0).take(CAP) {
-        let ids: Vec<String> = chunk.iter().take(CAP).map(|(_, id, at)| format!("{id} (expires {})", crate::inject::ymd(*at))).collect();
+    for (name, ids) in &groups {
+        let ids: Vec<String> = ids.iter().map(|(id, at)| format!("{id} (expires {})", crate::inject::ymd(*at))).collect();
         shown += ids.len();
-        projects.push(format!("{}: {}", chunk[0].0, ids.join(", ")));
+        projects.push(format!("{name}: {}", ids.join(", ")));
     }
-    let more = if shown < rows.len() { format!("; +{} more", rows.len() - shown) } else { String::new() };
+    let more = if (shown as i64) < total { format!("; +{} more", total - shown as i64) } else { String::new() };
     r.warn(
         "decisions",
         format!(
-            "{} near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. {}{more}",
-            rows.len(),
+            "{total} near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. {}{more}",
             projects.join("; ")
         ),
     );

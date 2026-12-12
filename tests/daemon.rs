@@ -64,16 +64,29 @@ fn finish_within(mut c: Command, limit: Duration, stdin: Option<&[u8]>) -> Outpu
     if let Some(input) = stdin {
         child.stdin.take().unwrap().write_all(input).unwrap();
     }
+    // both pipes are read while the child runs: a command that prints more than a pipe holds would otherwise wait for a reader
+    let drain = |mut p: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    };
+    let (out, err) = (drain(Box::new(child.stdout.take().unwrap())), drain(Box::new(child.stderr.take().unwrap())));
     let until = Instant::now() + limit;
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
         if Instant::now() > until {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = child.wait(); // the pipes close with the child, so the readers end
+            let _ = (out.join(), err.join());
             panic!("command did not end");
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-    child.wait_with_output().unwrap()
+    };
+    Output { status, stdout: out.join().unwrap(), stderr: err.join().unwrap() }
 }
 
 fn cli(h: &Home, args: &[&str]) -> (bool, String, String) {
@@ -941,4 +954,103 @@ fn admin_retire_restore_list_and_forget_plan_routes() {
     assert_eq!((plan["would_hide"].clone(), plan["ids"].clone(), plan["changed"].clone()), (json!(2), json!([a, b]), json!(false)), "{plan}");
     let done = am("forget", json!({"cwd": cwd, "id": dec, "confirm": plan["confirm"]})).unwrap();
     assert!(done["root_id"] == dec && done["cascade"].as_array().unwrap().len() == 2, "{done}");
+}
+
+/// Stops a background writer however its scope ends, unwinding included.
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 0018 spec 6 through the real debug exe: checkpoints with titles of the longest size in Korean, so that each mode prints over
+/// 4 MiB of real stdout, listed while another connection inserts a bounded number of rows. The output is the database's own
+/// order, whole and once; no page nears the client's body cap; a client that does not page is told to update instead of being
+/// given part of the list.
+#[test]
+fn list_prints_over_4_mib_in_both_modes_and_tells_an_unpaging_client_to_update() {
+    let h = home(true);
+    let _d = Daemon::start(&h);
+    let p = project();
+    let (code, out, err) = in_dir(&h, p.path(), &["decision", "add", "seed", "a decision", "body"], &[]);
+    assert_eq!(code, Some(0), "{out} {err}");
+    let db_path = h.dir.path().join("membaton.db");
+    let conn = membaton::db::open(&db_path).unwrap();
+    let scope = |kind: &str| -> String { conn.query_row("SELECT id FROM scope WHERE kind=?1", [kind], |r| r.get(0)).unwrap() };
+    let (project_id, worktree_id) = (scope("project"), scope("worktree"));
+    let now = policy::wall_ms();
+    let insert = |c: &rusqlite::Connection, n: usize, expires: i64, state: &str| {
+        let goal = format!("{n:06}{}", "가".repeat(114));
+        let seq = policy::next_seq(c).unwrap();
+        let (norm, fts) = membaton::search::index_row(&goal, "");
+        c.execute(
+            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
+               branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms, state)
+             VALUES (?1, ?2, ?3, 'checkpoint', ?4, '{}', ?5, ?6, 'agent', 1, ?7, 'codex', 's', 'main', ?8, ?7, ?7, ?7, ?9, ?10)",
+            rusqlite::params![seq, project_id, worktree_id, goal, norm, fts, now, "a".repeat(40), expires, state],
+        )
+        .unwrap();
+    };
+    // a line of the listing is about 400 bytes: 11,900 live rows are over 4.7 MB of stdout in the default mode
+    const ROWS: usize = 14_000;
+    let tx = conn.unchecked_transaction().unwrap();
+    for n in 0..ROWS {
+        match n % 20 {
+            1 => insert(&tx, n, 1, "active"), // expired
+            2 => insert(&tx, n, now + 30 * 86_400_000, "superseded"),
+            3 => insert(&tx, n, now + 30 * 86_400_000, "forgotten"),
+            _ => insert(&tx, n, now + 30 * 86_400_000, "active"),
+        }
+    }
+    tx.commit().unwrap();
+    membaton::db::refresh_stats(&conn).unwrap();
+    let ids = |sql: &str| -> Vec<i64> {
+        conn.prepare(sql).unwrap().query_map(rusqlite::params![project_id, now], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let live = ids("SELECT id FROM memory WHERE project_id=?1 AND state='active' AND expires_ms > ?2 ORDER BY seq DESC");
+    let every = ids("SELECT id FROM memory WHERE project_id=?1 AND ?2 > 0 ORDER BY seq DESC");
+    assert_eq!((live.len(), every.len()), (ROWS * 17 / 20 + 1, ROWS + 1));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    for (args, want, all) in [(&["list"][..], &live, false), (&["list", "--all"][..], &every, true)] {
+        let (code, out, err) = std::thread::scope(|sc| {
+            // another connection inserts while the CLI walks its pages: bounded in count and time, and stopped by the guard
+            // on every way out of this scope
+            let _stop = StopOnDrop(&stop);
+            let w = sc.spawn(|| {
+                let c = membaton::db::open(&db_path).unwrap();
+                let end = Instant::now() + Duration::from_secs(60);
+                for n in 0..400 {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() > end {
+                        break;
+                    }
+                    insert(&c, 900_000 + n, now + 86_400_000, "active");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let r = in_dir(&h, p.path(), args, &[]);
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            w.join().unwrap();
+            r
+        });
+        stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(out.len() > 4 * 1024 * 1024, "all={all}: {} bytes of stdout", out.len());
+        let got: Vec<i64> = out.lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect();
+        assert!(got.windows(2).all(|w| w[0] > w[1]), "descending and no id twice (all={all})");
+        // the rows that existed before the walk, in the database's own order; later inserts may or may not appear, never twice
+        let late: Vec<i64> = got.iter().copied().filter(|g| !want.contains(g)).collect();
+        assert!(late.iter().all(|g| *g > want[0]), "only newer rows are extra (all={all})");
+        assert_eq!(got.iter().copied().filter(|g| want.contains(g)).collect::<Vec<_>>(), *want, "all={all}");
+    }
+    // a client that does not page: the whole list is far over the body cap, so an explicit error, never a short success
+    let cwd = p.path().to_string_lossy().to_string();
+    let (status, v) = admin(&h, "list", TOKEN, &json!({"cwd": cwd, "all": true}));
+    assert_ne!(status, 200, "{}", v.to_string().chars().take(200).collect::<String>());
+    assert!(v.to_string().contains("update membaton"), "{v}");
+    // a page sent to a paging client is far under the cap and names its next page
+    let (status, v) = admin(&h, "list", TOKEN, &json!({"cwd": cwd, "all": true, "paged": true}));
+    assert_eq!(status, 200);
+    assert!(v.to_string().len() < 2 * 1024 * 1024 + 4096 && v["rows"].as_array().unwrap().len() == 500 && v["next"]["before"].is_i64(), "{}", v.to_string().len());
 }

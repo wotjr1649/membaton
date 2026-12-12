@@ -1527,32 +1527,54 @@ fn previous(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Prev> {
     let conn = core.conn();
     let now = policy::clock(&conn, w)?.now;
     let (host, sid, project) = (p.host.as_str(), p.session_id.as_str(), p.project_id.as_str());
-    let own = policy::live(&conn, project, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5", &[&p.stop_worktree, &host, &sid])?;
-    let summary = |r: &&policy::Row| r.event_id.as_deref().is_some_and(|e| e.starts_with("sum-"));
-    let s = match own.iter().rev().find(summary) {
+    // S, the session's newest summary in this worktree, then the newest eligible agent rows, then the newest delivered handoff:
+    // each read is ordered and limited, and a page of rows that are not eligible never hides a candidate behind it (0018 spec 6)
+    let own_cond = "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5";
+    // the ordered partial index of exactly these equalities, named so the plan does not depend on the day's statistics
+    let own_via = "INDEXED BY memory_ckpt_session";
+    let newest_summary = policy::live_by(&conn, own_via, project, now, &format!("{own_cond} AND substr(m.event_id, 1, 4) = 'sum-'"), &[&p.stop_worktree, &host, &sid], "ORDER BY m.seq DESC LIMIT 1")?.pop();
+    let s = match newest_summary {
         Some(r) => policy::eligible_source(&conn, project, r.id)?,
         None => None,
     };
     let mut agents = Vec::new();
-    for r in own.iter().rev().filter(|r| !summary(r)) {
-        if agents.len() == 3 {
-            break;
+    let mut before = i64::MAX;
+    'agents: loop {
+        const PAGE: usize = 8;
+        let cond = format!("{own_cond} AND (m.event_id IS NULL OR substr(m.event_id, 1, 4) <> 'sum-') AND m.seq < ?6");
+        let page = policy::live_by(&conn, own_via, project, now, &cond, &[&p.stop_worktree, &host, &sid, &before], &format!("ORDER BY m.seq DESC LIMIT {PAGE}"))?;
+        for r in &page {
+            agents.extend(policy::eligible_source(&conn, project, r.id)?);
+            if agents.len() == 3 {
+                break 'agents;
+            }
         }
-        agents.extend(policy::eligible_source(&conn, project, r.id)?);
+        match page.last() {
+            Some(r) if page.len() == PAGE => before = r.seq,
+            _ => break,
+        }
     }
     agents.reverse();
-    let ledger: Vec<(i64, i64)> = {
-        let mut st = conn.prepare(
-            "SELECT d.rowid, d.memory_id FROM delivery d JOIN memory m ON m.id = d.memory_id
-             WHERE d.host=?1 AND d.session_id=?2 AND d.state='delivered' AND m.retired_ms IS NULL ORDER BY d.rowid DESC",
-        )?;
-        st.query_map(params![host, sid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
-    };
     let mut r = None;
-    for (n, id) in ledger {
-        if let Some(m) = policy::eligible_source(&conn, project, id)?.filter(|m| m.kind == "checkpoint" && m.worktree_id.as_deref() == Some(p.stop_worktree.as_str())) {
-            r = Some((n, m));
-            break;
+    let mut before = i64::MAX;
+    'ledger: loop {
+        const PAGE: usize = 20;
+        let page: Vec<(i64, i64)> = {
+            let mut st = conn.prepare_cached(
+                "SELECT d.rowid, d.memory_id FROM delivery d JOIN memory m ON m.id = d.memory_id
+                 WHERE d.host=?1 AND d.session_id=?2 AND d.state='delivered' AND m.retired_ms IS NULL AND d.rowid < ?3 ORDER BY d.rowid DESC LIMIT ?4",
+            )?;
+            st.query_map(params![host, sid, before, PAGE as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        for &(n, id) in &page {
+            if let Some(m) = policy::eligible_source(&conn, project, id)?.filter(|m| m.kind == "checkpoint" && m.worktree_id.as_deref() == Some(p.stop_worktree.as_str())) {
+                r = Some((n, m));
+                break 'ledger;
+            }
+        }
+        match page.last() {
+            Some(&(n, _)) if page.len() == PAGE => before = n,
+            _ => break,
         }
     }
     let recv_rowid: i64 = conn
@@ -1675,11 +1697,15 @@ fn rule_failed(core: &Core, p: &Pending, wt: Option<&str>, part: &Part, facts: &
         let rel = part.files.iter().map(|f| relative_to(wt?, f)).collect::<Option<Vec<_>>>()?;
         g.any_ignored(dir?, &rel.iter().map(String::as_str).collect::<Vec<_>>())
     };
+    // an existence query: the rule needs to know that this session has a live checkpoint here, not the checkpoints
     let own_live = || -> rusqlite::Result<bool> {
         let conn = core.conn();
         let now = policy::clock(&conn, w)?.now;
-        let live = policy::live(&conn, &p.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&p.stop_worktree])?;
-        Ok(live.iter().any(|r| r.host == p.host.as_str() && r.session_id.as_deref() == Some(p.session_id.as_str())))
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint' AND state='active' AND expires_ms > ?5)",
+            params![p.project_id, p.stop_worktree, p.host.as_str(), p.session_id, now],
+            |r| r.get(0),
+        )
     };
     Ok(Some(if part.files.is_empty() {
         1

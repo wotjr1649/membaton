@@ -56,13 +56,65 @@ pub fn decision_add(call: Call, ui: &mut dyn Ui, cwd: &str, topic: &str, title: 
     Ok(true)
 }
 
+/// `membaton list` (0018 spec 6): pages of the project's rows, printed as received. Each request repeats the same `cwd`, `all`
+/// and the cursor the last page gave. A page is checked whole before any of it is printed: an object with a `rows` array,
+/// rows in strictly descending `seq` below the last cursor, and a `next` that names the same project and filter and
+/// stops exactly at the page's last row, so the walk always moves down. An answer without `next` is an older daemon's whole
+/// list and is accepted only as the first answer; a later one without it, a bad shape, a cursor that does not move, or any
+/// error ends the walk with how much was printed. "(none)" is only for a valid empty first page.
 pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, String> {
-    let v = call("list", json!({"cwd": cwd, "all": all}))?;
-    let rows = v["rows"].as_array().cloned().unwrap_or_default();
-    if rows.is_empty() {
-        ui.say("(none)");
+    let (mut cursor, mut printed, mut project): (Option<Value>, usize, Option<String>) = (None, 0, None);
+    // the exclusive bound of the next rows
+    let mut bound = i64::MAX;
+    loop {
+        let mut body = json!({"cwd": cwd, "all": all, "paged": true});
+        if let Some(c) = &cursor {
+            body["cursor"] = c.clone();
+        }
+        let first = cursor.is_none();
+        let fail = |printed: usize, why: &str| if first { why.to_string() } else { format!("the list is incomplete after {printed} rows: {why}") };
+        let v = call("list", body).map_err(|e| fail(printed, &e))?;
+        let Some(rows) = v["rows"].as_array() else { return Err(fail(printed, "the daemon's answer has no list of rows")) };
+        let paged = v.get("next").is_some();
+        if !paged && !first {
+            return Err(fail(printed, "the daemon stopped sending a cursor"));
+        }
+        if paged {
+            let mut prev = bound;
+            for r in rows {
+                match r["seq"].as_i64() {
+                    Some(seq) if seq < prev && r.is_object() => prev = seq,
+                    _ => return Err(fail(printed, "a row is out of order")),
+                }
+            }
+        } else if !rows.iter().all(Value::is_object) {
+            return Err(fail(printed, "a row is not an object"));
+        }
+        let next = &v["next"];
+        let mut moved = None;
+        if paged && !next.is_null() {
+            let before = next["before"].as_i64();
+            let named = next["project"].as_str().filter(|p| !p.is_empty());
+            let same_project = named.is_some() && project.get_or_insert_with(|| named.unwrap_or_default().to_string()).as_str() == named.unwrap_or_default();
+            match (before, rows.last().and_then(|r| r["seq"].as_i64())) {
+                (Some(b), Some(last)) if b == last && b < bound && same_project && next["all"].as_bool() == Some(all) => moved = Some(b),
+                _ => return Err(fail(printed, "the daemon sent a cursor that does not move down the list or names another project or filter")),
+            }
+        }
+        if rows.is_empty() && first {
+            ui.say("(none)");
+        }
+        print_rows(ui, rows);
+        printed += rows.len();
+        match moved {
+            Some(b) => (bound, cursor) = (b, Some(next.clone())),
+            None => return Ok(true),
+        }
     }
-    for r in &rows {
+}
+
+fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
+    for r in rows {
         let mut line = format!("{} {} {} {} r{} expires {}", r["id"], s(r, "kind"), s(r, "state"), s(r, "trust"), r["revision"], inject::ymd(r["expires_ms"].as_i64().unwrap_or(0)));
         if s(r, "state") == "forgotten" {
             line += &r["forget_root_id"].as_i64().map_or(" evicted".into(), |x| format!(" root {x}"));
@@ -73,7 +125,6 @@ pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, S
         }
         ui.say(&format!("{line} {}", s(r, "title")));
     }
-    Ok(true)
 }
 
 /// `membaton show <id>` (0009 spec section 8): the state line, the whole body, then evidence and source titles.

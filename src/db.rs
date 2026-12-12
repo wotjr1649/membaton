@@ -143,6 +143,7 @@ CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, seq) WHERE 
 CREATE INDEX memory_ckpt_branch ON memory(project_id, worktree_id, branch, seq) WHERE kind='checkpoint' AND state='active';
 CREATE INDEX memory_ckpt_session ON memory(project_id, worktree_id, host, session_id, seq) WHERE kind='checkpoint' AND state='active';
 CREATE INDEX memory_dec_trust ON memory(project_id, trust, verified_ms, seq) WHERE kind='decision' AND state='active';
+CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, kind, worktree_id, expires_ms) WHERE state='active';
 CREATE INDEX summary_log_at ON summary_log(at_ms);
 CREATE INDEX summary_log_session ON summary_log(host, session_id, at_ms) WHERE latency_ms IS NOT NULL;
 UPDATE meta SET v='7' WHERE k='schema_version';
@@ -352,10 +353,17 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     if meta_get(&tx, "schema_version")?.as_deref() == Some("5") {
         tx.execute_batch(MIGRATE_6)?;
     }
-    if meta_get(&tx, "schema_version")?.as_deref() == Some("6") {
+    let indexed = meta_get(&tx, "schema_version")?.as_deref() == Some("6");
+    if indexed {
         tx.execute_batch(MIGRATE_7)?;
     }
-    tx.commit()
+    tx.commit()?;
+    // the new indexes have no statistics yet; the planner's choice does not wait for the tick. A failure here is not the
+    // migration's: the data is migrated, and the tick refreshes again.
+    if indexed {
+        let _ = refresh_stats(conn);
+    }
+    Ok(())
 }
 
 /// Schema 4 to 5 (0012 spec 3) inside the caller's transaction: indexes, closure reduction, missing-source cleanup,
@@ -410,6 +418,12 @@ pub fn trim_missing_sources(conn: &Connection, only: Option<&[i64]>) -> rusqlite
         ),
         [],
     )
+}
+
+/// Refreshes the planner statistics (0018 spec 6): `ANALYZE` over at most 10,000 rows of each index, so it stays bounded on a large
+/// database. Run it after a migration that creates indexes and from the daemon's tick, never in a hook request.
+pub fn refresh_stats(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA analysis_limit=10000; ANALYZE; PRAGMA analysis_limit=0;")
 }
 
 pub fn meta_get(conn: &Connection, k: &str) -> rusqlite::Result<Option<String>> {

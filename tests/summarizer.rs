@@ -6768,3 +6768,47 @@ fn turning_the_summarizer_off_clears_the_summary_state_of_a_session_that_is_not_
         assert_eq!(rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count(), first, "failure={failure}");
     }
 }
+
+// ---- 0018 P5: the inputs are found by pages, so a long run of rows that cannot be read hides nothing ----
+
+/// Forgets `id` with itself as the root while its descendants stay active: they are no longer eligible sources (0012 spec 3).
+fn forget_root_only(lab: &Lab, id: i64) {
+    lab.core.conn().execute("UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=?1 WHERE id=?1", [id]).unwrap();
+}
+
+#[test]
+fn more_blocked_newest_agent_rows_than_a_page_do_not_hide_the_older_eligible_ones() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let ok: Vec<i64> = (1..=3).map(|i| agent_row(&lab, "A", &format!("Ok{i}"), &[])).collect();
+    let gone = sum_row(&lab, "claude", "gone", "GoneGoal", &[], &[]);
+    let blocked: Vec<i64> = (1..=20).map(|i| agent_row(&lab, "A", &format!("Blocked{i}"), &[gone])).collect();
+    forget_root_only(&lab, gone);
+    pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Ok1{AGENT}Goal: Ok2{AGENT}Goal: Ok3\n\nSession transcript")), "{input}");
+    assert!(!input.contains("Blocked"), "{input}");
+    assert_eq!(ok.iter().chain(&blocked).map(|&i| state_of(&lab, i) == "active").filter(|a| *a).count(), blocked.len(), "only the three read are superseded");
+    assert_eq!(prev_items(&lab), [("prev:own".to_string(), 0), ("prev:agent".to_string(), 3)]);
+}
+
+#[test]
+fn more_blocked_received_rows_than_a_page_do_not_hide_the_eligible_one_before_them() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let x = sum_row(&lab, "claude", "x", "XGoal", &[], &[]);
+    served(&lab, "B", "first", t, "delivered", Some(x));
+    // a run of 45 received handoffs, each with a forgotten ancestor: none is an eligible source
+    let gone = sum_row(&lab, "claude", "gone", "GoneGoal", &[], &[]);
+    let zs: Vec<i64> = (0..45).map(|i| agent_row(&lab, &format!("Z{i}"), &format!("Z{i}"), &[gone])).collect();
+    forget_root_only(&lab, gone);
+    for (i, z) in zs.iter().enumerate() {
+        served(&lab, "B", &format!("n{i}"), t + 1, "delivered", Some(*z));
+    }
+    pend(&lab, "B", "b work", t);
+    lab.check(t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: XGoal"), "{input}");
+    assert_eq!(sources_of(&lab, newest(&lab)), [x]);
+}

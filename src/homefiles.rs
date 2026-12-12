@@ -47,8 +47,8 @@ pub fn example() -> serde_json::Value {
             "prompt_delta": {"max_items": 3},
             "stale": {"reverify_after": "60d", "promote_before_expiry": "14d"}
         },
-        // the three caps show today's defaults; an explicit "off" is unlimited
-        "limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300, "warn_checkpoints_per_worktree": 10000, "warn_decisions_per_project": 1000, "warn_database_mib": 512},
+        // the three caps default to unlimited (null); an explicit number is a limit
+        "limits": {"decisions_per_project": null, "checkpoints_per_worktree": null, "warn_checkpoints_per_worktree": 10000, "warn_decisions_per_project": 1000, "warn_database_mib": 512},
         "daemon": {"port": null},
         "git": {"path": null},
         "metrics": {"enabled": true},

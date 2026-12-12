@@ -55,12 +55,12 @@ impl Cap {
     }
 }
 
-// The staged defaults of the three caps (0018 plan P1): the daily calls are unlimited since P4 (its guards: the hourly and
-// circuit gates, the open-turn share); the storage limits keep today's finite values until P5, where each becomes `Cap::Off`.
-// An explicit "off" in the file already means unlimited.
+// The defaults of the three caps (0018 spec 2): all unlimited. The daily calls are guarded by the hourly and circuit gates and
+// the open-turn share (P4), the storage limits by the bounded reads and the branch-protecting eviction (P5). An explicit number
+// in the file, the old default written out included, stays a limit.
 pub const DEFAULT_DAILY_CALLS: Cap = Cap::Off;
-pub const DEFAULT_DECISIONS_PER_PROJECT: Cap = Cap::Limit(200);
-pub const DEFAULT_CHECKPOINTS_PER_WORKTREE: Cap = Cap::Limit(300);
+pub const DEFAULT_DECISIONS_PER_PROJECT: Cap = Cap::Off;
+pub const DEFAULT_CHECKPOINTS_PER_WORKTREE: Cap = Cap::Off;
 
 /// The four summarizer backends.
 pub const BACKENDS: [&str; 4] = ["codex", "claude", "anthropic", "openai"];

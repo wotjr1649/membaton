@@ -185,7 +185,35 @@ const COLS: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_ke
   m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
   m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms";
 
+/// `COLS` without the body: the management paths (forget, purge, restore) read a whole chain or cascade, so they take
+/// what they decide on and never collect the bodies of a range (0018 spec 6). `Row.body` is empty in these rows.
+const META: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, '' AS body, m.trust, m.state,
+  m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
+  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms";
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Debug builds count the rows (and list lines) this thread has built from the database, so a test can assert how many
+/// a read held (0018 P5). Release builds count nothing and return 0.
+pub fn rows_built() -> u64 {
+    #[cfg(debug_assertions)]
+    return BUILT.with(std::cell::Cell::get);
+    #[cfg(not(debug_assertions))]
+    0
+}
+
+pub(crate) fn built(n: u64) {
+    #[cfg(debug_assertions)]
+    BUILT.with(|c| c.set(c.get() + n));
+    #[cfg(not(debug_assertions))]
+    let _ = n;
+}
+
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+    built(1);
     Ok(Row {
         id: r.get(0)?,
         seq: r.get(1)?,
@@ -218,7 +246,18 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
 }
 
 fn rows(conn: &Connection, where_: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Row>> {
-    let mut st = conn.prepare(&format!("SELECT {COLS} FROM memory m WHERE {where_} ORDER BY m.seq"))?;
+    rows_by(conn, "", where_, args, "ORDER BY m.seq")
+}
+
+/// `rows` without the bodies (`META`), for a chain or cascade of unbounded size.
+fn meta_rows(conn: &Connection, where_: &str, args: &[&dyn ToSql]) -> rusqlite::Result<Vec<Row>> {
+    let mut st = conn.prepare_cached(&format!("SELECT {META} FROM memory m WHERE {where_} ORDER BY m.seq"))?;
+    st.query_map(args, row)?.collect()
+}
+
+/// `rows` with its own tail (ORDER BY and LIMIT), for the bounded reads.
+fn rows_by(conn: &Connection, via: &str, where_: &str, args: &[&dyn ToSql], tail: &str) -> rusqlite::Result<Vec<Row>> {
+    let mut st = conn.prepare_cached(&format!("SELECT {COLS} FROM memory m {via} WHERE {where_} {tail}"))?;
     st.query_map(args, row)?.collect()
 }
 
@@ -228,6 +267,24 @@ pub fn live(conn: &Connection, project: &str, now: i64, cond: &str, args: &[&dyn
     let mut all: Vec<&dyn ToSql> = vec![&now, &project];
     all.extend_from_slice(args);
     rows(conn, &format!("m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND ({cond})"), &all)
+}
+
+/// `live` with its own ORDER BY and LIMIT (`tail`, for example `ORDER BY m.seq DESC LIMIT 1`), so a read that needs a few rows
+/// of a large scope never builds the rest (0018 spec 6). The same predicate and the same parameter numbers as `live`.
+/// `via` is `INDEXED BY <partial index>` or empty: a bounded read names the ordered index its order needs, so its work does not
+/// depend on the planner's statistics of the day (a skewed project made the planner sort the live rows of the whole project).
+pub fn live_by(conn: &Connection, via: &str, project: &str, now: i64, cond: &str, args: &[&dyn ToSql], tail: &str) -> rusqlite::Result<Vec<Row>> {
+    let mut all: Vec<&dyn ToSql> = vec![&now, &project];
+    all.extend_from_slice(args);
+    rows_by(conn, via, &format!("m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND ({cond})"), &all, tail)
+}
+
+/// How many rows `live` would return, without building them.
+pub fn live_count(conn: &Connection, via: &str, project: &str, now: i64, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<i64> {
+    let mut all: Vec<&dyn ToSql> = vec![&now, &project];
+    all.extend_from_slice(args);
+    conn.prepare_cached(&format!("SELECT count(*) FROM memory m {via} WHERE m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND ({cond})"))?
+        .query_row(all.as_slice(), |r| r.get(0))
 }
 
 /// Any row of the project regardless of state: CLI management paths only.
@@ -244,12 +301,77 @@ pub fn list(conn: &Connection, project: &str, all: bool, w: i64) -> rusqlite::Re
     Ok((now, v))
 }
 
+/// One line of `membaton list`: the columns the listing shows, never the body (0018 spec 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRow {
+    pub id: i64,
+    pub seq: i64,
+    pub kind: String,
+    pub state: String,
+    pub title: String,
+    pub trust: String,
+    pub revision: i64,
+    pub expires_ms: i64,
+    pub forget_root_id: Option<i64>,
+    pub retired: bool,
+    /// `restorable_until` of a forgotten or retired row, before the comparison with `now`.
+    pub restorable_until: Option<i64>,
+}
+
+/// The statement of one list page. The unary plus keeps the planner off `memory_live`, which would sort every live row of the
+/// project below the cursor for each page; the walk goes down the unique `seq` index from the cursor and stops at the page, so
+/// a whole walk reads each row of the table once, and a page costs the rows it passes, not the project's rows.
+pub fn list_page_sql(all: bool) -> String {
+    let live = if all { "" } else { " AND +m.state = 'active' AND +m.expires_ms > ?4" };
+    format!(
+        "SELECT m.id, m.seq, m.kind, m.state, m.title, m.trust, m.revision, m.expires_ms, m.forget_root_id, m.retired_ms, m.state_changed_ms, m.created_ms
+         FROM memory m WHERE +m.project_id = ?1 AND m.seq < ?2{live} ORDER BY m.seq DESC LIMIT ?3"
+    )
+}
+
+/// One page of the list: at most `limit` rows with `seq < before` (all of them when None) in descending `seq`, and whether
+/// more follow. The read takes one extra projected row to know, never the full list, and without `all` only the rows
+/// recall sees. Returns `now` too.
+pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Option<i64>, limit: usize, s: &Settings) -> rusqlite::Result<(i64, Vec<ListRow>, bool)> {
+    let now = clock(conn, w)?.now;
+    let mut st = conn.prepare_cached(&list_page_sql(all))?;
+    let (before, take) = (before.unwrap_or(i64::MAX), limit as i64 + 1);
+    let args: &[&dyn ToSql] = if all { &[&project, &before, &take] } else { &[&project, &before, &take, &now] };
+    let mut rows: Vec<ListRow> = st
+        .query_map(args, |r| {
+            built(1);
+            let (state, retired_ms, root): (String, Option<i64>, Option<i64>) = (r.get(3)?, r.get(9)?, r.get(8)?);
+            let (changed, created, expires): (Option<i64>, i64, i64) = (r.get(10)?, r.get(11)?, r.get(7)?);
+            Ok(ListRow {
+                id: r.get(0)?,
+                seq: r.get(1)?,
+                kind: r.get(2)?,
+                title: r.get(4)?,
+                trust: r.get(5)?,
+                revision: r.get(6)?,
+                expires_ms: expires,
+                forget_root_id: root,
+                retired: state == "superseded" && retired_ms.is_some(),
+                restorable_until: restore_deadline(&state, retired_ms, root, changed, created, expires, s),
+                state,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok((now, rows, more))
+}
+
 /// When prune may delete a forgotten or retired row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
 /// None for a limit eviction (no root), which is never restored, and for a row neither forgotten by a root nor retired.
 pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
-    let retired = r.state == "superseded" && r.retired_ms.is_some();
+    restore_deadline(&r.state, r.retired_ms, r.forget_root_id, r.state_changed_ms, r.created_ms, r.expires_ms, s)
+}
+
+fn restore_deadline(state: &str, retired_ms: Option<i64>, root: Option<i64>, changed: Option<i64>, created: i64, expires: i64, s: &Settings) -> Option<i64> {
+    let retired = state == "superseded" && retired_ms.is_some();
     // reading: a row without state_changed_ms counts from created_ms, as prune does
-    (r.forget_root_id.is_some() || retired).then(|| r.state_changed_ms.unwrap_or(r.created_ms).min(r.expires_ms) + ms(s.retention_grace))
+    (root.is_some() || retired).then(|| changed.unwrap_or(created).min(expires) + ms(s.retention_grace))
 }
 
 /// `memory_get`: a live row of the bound project and its copied source titles.
@@ -280,12 +402,12 @@ const SOURCE_TITLES: usize = 10;
 
 /// The one helper behind `memory_get` and `membaton show`; a title is the copy in `memory_source`, so a pruned source still shows.
 fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Sources> {
-    let mut st = conn.prepare("SELECT source_title FROM memory_source WHERE memory_id=?1 GROUP BY source_title ORDER BY max(source_id) DESC")?;
-    let mut titles: Vec<String> = st.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let more = titles.len().saturating_sub(SOURCE_TITLES);
-    titles.truncate(SOURCE_TITLES);
+    // the newest 10 distinct titles and a separate count of all of them, never the whole list
+    let mut st = conn.prepare_cached("SELECT source_title FROM memory_source WHERE memory_id=?1 GROUP BY source_title ORDER BY max(source_id) DESC LIMIT ?2")?;
+    let mut titles: Vec<String> = st.query_map(params![id, SOURCE_TITLES as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let all: i64 = conn.query_row("SELECT count(DISTINCT source_title) FROM memory_source WHERE memory_id=?1", [id], |r| r.get(0))?;
     titles.reverse();
-    Ok(Sources { titles, more })
+    Ok(Sources { titles, more: (all as usize).saturating_sub(SOURCE_TITLES) })
 }
 
 /// An eligible source (0012 spec 3): a row of the project that is `active` or `superseded` (expired or not) and has no
@@ -296,15 +418,13 @@ pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::R
     if !matches!(r.state.as_str(), "active" | "superseded") {
         return Ok(None);
     }
-    let up = ancestors(conn, id)?;
-    let blocked = !rows(conn, &format!("m.id IN ({}) AND m.state = 'forgotten' AND m.forget_root_id IS NOT NULL", id_list(&up)), &[])?.is_empty();
+    // an existence query over the recursive reach: no ancestor is read as a row, and a missing one ends its path
+    let blocked: bool = conn.prepare_cached(&format!(
+        "{} SELECT EXISTS(SELECT 1 FROM up JOIN memory a ON a.id = up.id WHERE a.state = 'forgotten' AND a.forget_root_id IS NOT NULL)",
+        db::ANCESTORS
+    ))?
+    .query_row(named_params! {":id": id}, |r| r.get(0))?;
     Ok((!blocked).then_some(r))
-}
-
-/// The ids of row `id`'s ancestors (0012 spec 3), missing ones included.
-fn ancestors(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
-    let mut st = conn.prepare_cached(&format!("{} SELECT id FROM up", db::ANCESTORS))?;
-    st.query_map(named_params! {":id": id}, |r| r.get(0))?.collect()
 }
 
 /// The ids of the rows descending from the rows `ids` and, unless None, from topic `topic` (0012 spec 3), in any state.
@@ -898,20 +1018,28 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
 fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64) -> rusqlite::Result<()> {
     // off: no count eviction; invalid: none either, until the setting is fixed
     let Cap::Limit(limit) = s.checkpoints_per_worktree else { return Ok(()) };
-    let ids: Vec<i64> = {
-        let mut st = tx.prepare(
-            "SELECT id FROM memory WHERE project_id=?1 AND worktree_id=?2 AND kind='checkpoint'
-               AND state='active' AND expires_ms > ?3 ORDER BY seq",
-        )?;
-        st.query_map(params![o.project_id, o.worktree_id, now], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
-    let over = ids.len().saturating_sub(limit as usize);
-    for id in &ids[..over] {
-        tx.execute(
-            "UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?2 WHERE id=?1",
-            params![id, now],
-        )?;
+    // the live rows, grouped by branch (NULL and `(unknown)` are one group): each group's newest row (greatest seq) is protected
+    // (0018 spec 6), so the count may stay above the limit by the number of groups beyond it
+    let live = "project_id=?1 AND worktree_id=?2 AND kind='checkpoint' AND state='active' AND expires_ms > ?3";
+    let group = format!("coalesce(branch, '{}')", crate::scope::UNKNOWN_BRANCH);
+    let (count, groups): (i64, i64) = tx.query_row(
+        &format!("SELECT count(*), count(DISTINCT {group}) FROM memory WHERE {live}"),
+        params![o.project_id, o.worktree_id, now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let over = count - i64::from(limit).max(groups);
+    if over <= 0 {
+        return Ok(());
     }
+    // the oldest unprotected rows, in this transaction: the selection and the marking cannot interleave with another write
+    tx.execute(
+        &format!(
+            "UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?4
+             WHERE id IN (SELECT id FROM memory WHERE {live}
+               AND seq NOT IN (SELECT max(seq) FROM memory WHERE {live} GROUP BY {group}) ORDER BY seq LIMIT ?5)"
+        ),
+        params![o.project_id, o.worktree_id, now, now, over],
+    )?;
     Ok(())
 }
 
@@ -996,7 +1124,7 @@ fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: 
             None => return Ok(None),
         },
     };
-    let chain = rows(tx, "m.project_id = ?1 AND m.kind = 'decision' AND m.topic_key = ?2", &[&project, &topic])?;
+    let chain = meta_rows(tx, "m.project_id = ?1 AND m.kind = 'decision' AND m.topic_key = ?2", &[&project, &topic])?;
     if chain.is_empty() || (trust == Trust::Agent && !chain.iter().any(|r| r.state == "active" && r.expires_ms > now)) {
         return Ok(None);
     }
@@ -1012,7 +1140,7 @@ fn id_list(ids: &[i64]) -> String {
 fn dependents(tx: &Transaction, project: &str, f: &Found) -> rusqlite::Result<Vec<Row>> {
     let ids: Vec<i64> = f.chain.iter().map(|r| r.id).collect();
     let down = descendants(tx, &ids, f.topic.as_deref())?;
-    rows(tx, &format!("m.project_id = ?1 AND m.kind = 'checkpoint' AND m.id IN ({})", id_list(&down)), &[&project])
+    meta_rows(tx, &format!("m.project_id = ?1 AND m.kind = 'checkpoint' AND m.id IN ({})", id_list(&down)), &[&project])
 }
 
 fn tombstones(tx: &Transaction, project: &str, f: &Found, deps: &[Row], now: i64, until: i64) -> rusqlite::Result<()> {
@@ -1115,7 +1243,7 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<RestoreOutcome> {
-        let rs = rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten' AND m.project_id = ?2", &[&root_id, &project])?;
+        let rs = meta_rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten' AND m.project_id = ?2", &[&root_id, &project])?;
         if rs.is_empty() {
             // no forget root: a retired checkpoint of that id (0012 spec 4) returns to active within its grace period
             let Some(r) = row_any(&tx, project, root_id)?.filter(|r| r.kind == "checkpoint" && r.state == "superseded" && r.retired_ms.is_some()) else {
@@ -1433,35 +1561,32 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
         // reading: for a pending jump, "after" names the end of the hold `membaton prune` would start now
         return Ok(RetentionOutcome::ClockJump { until: hold.unwrap_or(w + DAY) });
     }
+    // the new expiry of every live row by the write rules, computed in SQL: the plan is three counts per kind and the apply one
+    // UPDATE, so no row is read into memory. A row hidden at once (new == now) is not also counted as earlier.
+    let new = "max(CASE WHEN kind = 'decision' THEN min(verified_ms + ?2, chain_created_ms + ?3) ELSE occurred_ms + ?4 END, ?1)";
+    let args = params![n.now, ms(s.retention_decision), DECISION_ABS_LIMIT, ms(s.retention_checkpoint)];
     let mut plan = RetentionPlan::default();
-    let mut changes = Vec::new();
-    for r in rows(&tx, "m.state = 'active' AND m.expires_ms > ?1", &[&n.now])? {
-        let decision = r.kind == "decision";
-        let new = if decision {
-            (r.verified_ms + ms(s.retention_decision)).min(r.chain_created_ms + DECISION_ABS_LIMIT)
-        } else {
-            r.occurred_ms + ms(s.retention_checkpoint)
+    {
+        let mut st = tx.prepare(&format!(
+            "SELECT kind = 'decision', CASE WHEN new = ?1 THEN 0 WHEN new < expires_ms THEN 1 ELSE 2 END, count(*)
+             FROM (SELECT kind, expires_ms, {new} AS new FROM memory WHERE state = 'active' AND expires_ms > ?1) WHERE new <> expires_ms GROUP BY 1, 2"
+        ))?;
+        let mut counts = st.query(args)?;
+        while let Some(r) = counts.next()? {
+            let (decision, how, n): (bool, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let k = if decision { &mut plan.decision } else { &mut plan.checkpoint };
+            match how {
+                0 => k.hidden += n as usize,
+                1 => k.earlier += n as usize,
+                _ => k.later += n as usize,
+            }
         }
-        .max(n.now);
-        if new == r.expires_ms {
-            continue;
-        }
-        let k = if decision { &mut plan.decision } else { &mut plan.checkpoint };
-        // reading: the three counts are disjoint; a row hidden at once is not also counted as earlier
-        match new {
-            x if x == n.now => k.hidden += 1,
-            x if x < r.expires_ms => k.earlier += 1,
-            _ => k.later += 1,
-        }
-        changes.push((r.id, new));
     }
     let out = match apply {
         None => RetentionOutcome::Plan(plan),
         Some(p) if *p != plan => RetentionOutcome::Changed,
         Some(_) => {
-            for (id, new) in &changes {
-                tx.execute("UPDATE memory SET expires_ms=?2 WHERE id=?1", params![id, new])?;
-            }
+            tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE state = 'active' AND expires_ms > ?1 AND {new} <> expires_ms"), args)?;
             RetentionOutcome::Applied(plan)
         }
     };

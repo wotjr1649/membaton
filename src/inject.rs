@@ -5,9 +5,8 @@ use crate::policy::{self, Checkpoint, Row};
 use crate::sanitize;
 use crate::scope::{GitState, Host, Session, UNKNOWN_BRANCH};
 use crate::settings::Settings;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use serde_json::json;
-use std::cmp::Reverse;
 use std::time::Instant;
 
 /// Claude: at most 9,000 characters of output (below the host's 10,000).
@@ -323,8 +322,8 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         a.other_branch = Some(format!("[other branch: {}] {}", l.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), l.title));
     }
 
-    let mut ds = policy::live(conn, &ses.project_id, now, "m.kind = 'decision'", &[])?;
-    ds.sort_by_key(|r| Reverse((r.verified_ms, r.seq)));
+    // the decisions: the newest of each trust group by verified time and sequence (the CLI group first, the agent group in what is
+    // left of the limit) and a separate count for the omitted ones, never the whole list (0018 spec 6)
     let line = |r: &Row| {
         let stale = now - r.verified_ms >= policy::ms(s.stale_reverify_after);
         let expiring = r.expires_ms - now <= policy::ms(s.stale_promote_before_expiry);
@@ -336,20 +335,18 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         )
     };
     let limit = s.session_start_decisions as usize;
-    let cli: Vec<&Row> = ds.iter().filter(|r| r.trust == "user").take(limit).collect();
-    let agent: Vec<&Row> = ds.iter().filter(|r| r.trust == "agent").take(limit - cli.len()).collect();
-    (a.cli, a.cli_previews) = (cli.iter().map(|r| line(r)).collect(), cli.iter().map(|r| preview(&r.body)).collect());
-    (a.agent, a.agent_previews) = (agent.iter().map(|r| line(r)).collect(), agent.iter().map(|r| preview(&r.body)).collect());
-    a.omitted = ds.len() - a.cli.len() - a.agent.len();
+    let of = |trust: &str, n: usize| {
+        policy::live_by(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3", &[&trust], &format!("ORDER BY m.verified_ms DESC, m.seq DESC LIMIT {n}"))
+    };
+    let cli = of("user", limit)?;
+    let agent = of("agent", limit - cli.len())?;
+    (a.cli, a.cli_previews) = (cli.iter().map(line).collect(), cli.iter().map(|r| preview(&r.body)).collect());
+    (a.agent, a.agent_previews) = (agent.iter().map(line).collect(), agent.iter().map(|r| preview(&r.body)).collect());
+    // counted per trust group, so each count walks the decision index and not the project's checkpoints
+    let count = |trust: &str| policy::live_count(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3", &[&trust]);
+    a.omitted = (count("user")? + count("agent")?) as usize - a.cli.len() - a.agent.len();
 
-    let others = policy::live(conn, &ses.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id <> ?3", &[&ses.worktree_id])?;
-    let mut seen = Vec::new();
-    for r in others.iter().rev() {
-        if seen.len() < s.session_start_other_worktrees as usize && !seen.contains(&r.worktree_id) {
-            seen.push(r.worktree_id.clone());
-            a.other_worktrees.push(format!("[other worktree] {}", r.title));
-        }
-    }
+    a.other_worktrees = other_worktrees(conn, &ses.project_id, &ses.worktree_id, now, s.session_start_other_worktrees as usize)?.into_iter().map(|t| format!("[other worktree] {t}")).collect();
     Ok((!a.is_empty()).then_some(a))
 }
 
@@ -357,13 +354,43 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
 /// it is `(unknown)`), else the worktree's latest; and the worktree's latest when it is newer than a
 /// branch match (the `[other branch]` line). The summarizer uses the same rule for the previous checkpoint.
 pub fn pick_checkpoint(conn: &Connection, project: &str, worktree: &str, branch: &str, now: i64) -> rusqlite::Result<(Option<Row>, Option<Row>)> {
-    let mut cps = policy::live(conn, project, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&worktree])?;
-    let on_branch = if branch == UNKNOWN_BRANCH { None } else { cps.iter().rposition(|r| r.branch.as_deref() == Some(branch)) };
-    let latest = cps.pop();
-    Ok(match on_branch {
-        Some(i) if i < cps.len() => (Some(cps.swap_remove(i)), latest),
-        _ => (latest, None),
+    // the newest live checkpoint of the worktree and the newest of the branch, two ordered lookups of one row each
+    let newest = |via: &str, cond: &str, args: &[&dyn ToSql]| -> rusqlite::Result<Option<Row>> {
+        Ok(policy::live_by(conn, via, project, now, cond, args, "ORDER BY m.seq DESC LIMIT 1")?.pop())
+    };
+    let latest = newest("INDEXED BY memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&worktree])?;
+    let on_branch = match branch == UNKNOWN_BRANCH {
+        true => None,
+        false => newest("INDEXED BY memory_ckpt_branch", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4", &[&worktree, &branch])?,
+    };
+    Ok(match (on_branch, latest) {
+        (Some(b), Some(l)) if b.id != l.id => (Some(b), Some(l)),
+        (_, latest) => (latest, None),
     })
+}
+
+/// The titles of the newest live checkpoint of each other worktree of the project, newest first, at most `n`, in one
+/// statement: a recursive skip scan hops over the worktrees of the partial index (one lookup each), a correlated lookup takes each
+/// worktree's newest live `seq`, and the global ordered limit keeps only `n` titles. The work grows with the number of worktrees,
+/// never with their rows, and nothing but the answer is held.
+fn other_worktrees(conn: &Connection, project: &str, mine: &str, now: i64, n: usize) -> rusqlite::Result<Vec<String>> {
+    let mut st = conn.prepare_cached(
+        "WITH RECURSIVE wt(w) AS (
+           SELECT min(worktree_id) FROM memory INDEXED BY memory_ckpt_worktree WHERE project_id = ?1 AND kind = 'checkpoint' AND state = 'active'
+           UNION ALL
+           SELECT (SELECT min(worktree_id) FROM memory INDEXED BY memory_ckpt_worktree WHERE project_id = ?1 AND kind = 'checkpoint' AND state = 'active' AND worktree_id > wt.w)
+           FROM wt WHERE w IS NOT NULL)
+         SELECT m.title FROM (
+           SELECT (SELECT seq FROM memory INDEXED BY memory_ckpt_worktree WHERE project_id = ?1 AND worktree_id = wt.w AND kind = 'checkpoint' AND state = 'active' AND expires_ms > ?2
+                   ORDER BY seq DESC LIMIT 1) AS s
+           FROM wt WHERE w IS NOT NULL AND w <> ?3) h
+         JOIN memory m ON m.seq = h.s ORDER BY h.s DESC LIMIT ?4",
+    )?;
+    let rows = st.query_map(params![project, now, mine, n as i64], |r| {
+        policy::built(1);
+        r.get(0)
+    })?;
+    rows.collect()
 }
 
 /// One `metrics` row; not shown in the injection.
@@ -438,57 +465,131 @@ fn cursor(conn: &Connection, ses: &Session) -> rusqlite::Result<i64> {
 }
 
 /// The delta targets with `from < seq <= upto` (section 8): same project, not this session, a decision or a
-/// checkpoint of this worktree.
-fn delta_rows(conn: &Connection, ses: &Session, now: i64, from: i64, upto: i64) -> rusqlite::Result<Vec<Row>> {
-    policy::live(
-        conn,
-        &ses.project_id,
-        now,
-        "m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)",
-        &[&from, &ses.host.as_str(), &ses.session_id, &ses.worktree_id, &upto],
-    )
+/// checkpoint of this worktree. `tail` is the ORDER BY and LIMIT of the bounded read; `extra` narrows the predicate.
+fn delta_rows(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), extra: &str, tail: &str) -> rusqlite::Result<Vec<Row>> {
+    policy::live_by(conn, DELTA_VIA, &ses.project_id, now, &format!("{DELTA_COND}{extra}"), &[&from, &ses.host.as_str(), &ses.session_id, &ses.worktree_id, &upto], tail)
+}
+
+/// The covering partial index of the range's predicate: the count of a long range reads index entries, not rows and bodies.
+const DELTA_VIA: &str = "INDEXED BY memory_delta";
+
+const DELTA_COND: &str = "m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)";
+
+/// How many targets the range holds, counted without building them.
+fn delta_count(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64)) -> rusqlite::Result<usize> {
+    Ok(policy::live_count(conn, DELTA_VIA, &ses.project_id, now, DELTA_COND, &[&from, &ses.host.as_str(), &ses.session_id, &ses.worktree_id, &upto])? as usize)
+}
+
+/// The id of the newest checkpoint of the whole range: the one block 2 may show in full, whichever rows a limited read holds.
+fn delta_whole_candidate(conn: &Connection, ses: &Session, now: i64, range: (i64, i64)) -> rusqlite::Result<Option<i64>> {
+    Ok(delta_rows(conn, ses, now, range, " AND m.kind = 'checkpoint'", "ORDER BY m.seq DESC LIMIT 1")?.pop().map(|r| r.id))
 }
 
 /// Every prompt: titles (a decision with its preview) left by other sessions since the cursor, ascending seq, at most
 /// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq,
 /// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
-/// host limit never stalls the session.
+/// host limit never stalls the session. Only the first `max` rows are read; the rest is a count (0018 spec 6).
 fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta, Option<i64>)>> {
     let max = s.prompt_delta_max_items as usize;
     if max == 0 {
         return Ok(None);
     }
-    let rows = delta_rows(conn, ses, now, cursor(conn, ses)?, i64::MAX)?;
-    let most = rows.len().min(max);
+    let range = (cursor(conn, ses)?, i64::MAX);
+    let rows = delta_rows(conn, ses, now, range, "", &format!("ORDER BY m.seq LIMIT {max}"))?;
+    // a full read means there may be more; fewer rows than the limit are all of them
+    let total = if rows.len() < max { rows.len() } else { delta_count(conn, ses, now, range)? };
+    let whole = if total > rows.len() { delta_whole_candidate(conn, ses, now, range)? } else { rows.iter().rev().find(|r| r.kind == "checkpoint").map(|r| r.id) };
+    let most = rows.len();
     let least = if alone { 1 } else { most };
-    Ok((least..=most).rev().filter_map(|k| render_delta(&rows, k, true).map(|(d, id)| (k, d, id))).find(|(_, d, _)| fits(&d.text)))
+    Ok((least..=most).rev().filter_map(|k| render_delta(&rows[..k], total, whole, true, fits).map(|(d, id)| (k, d, id))).find(|(_, d, _)| fits(&d.text)))
 }
 
-/// The delta block of `rows` (ascending seq): the first `max` titles (decisions with their previews when `previews`), None
-/// when there is none, and the id of the checkpoint it shows whole.
-fn render_delta(rows: &[Row], max: usize, previews: bool) -> Option<(Delta, Option<i64>)> {
-    let shown = &rows[..rows.len().min(max)];
-    let served = shown.last()?.seq;
-    // the newest checkpoint of this worktree is shown in full (block 2 with its head line): a handoff summary;
-    // when it is past `max`, none here is (it comes in full at a later prompt)
-    let full = rows.iter().rposition(|r| r.kind == "checkpoint").filter(|&i| i < shown.len());
-    let mut b = String::from("Changes from other sessions:");
-    for (i, r) in shown.iter().enumerate() {
-        if Some(i) == full {
-            checkpoint_lines(&mut |l| b.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
+/// The delta text being built: the heading and one entry per row.
+struct Block<'a> {
+    text: String,
+    shown: usize,
+    served: i64,
+    whole: Option<i64>,
+    /// The host fitting of the finished block (monotone in its length): once the text so far does not fit, no row is added
+    /// and the block is not sent, so a range that grew never builds more text than the limit allows.
+    fits: &'a dyn Fn(&str) -> bool,
+    over: bool,
+}
+
+impl<'a> Block<'a> {
+    fn new(fits: &'a dyn Fn(&str) -> bool) -> Block<'a> {
+        Block { text: String::from("Changes from other sessions:"), shown: 0, served: 0, whole: None, fits, over: false }
+    }
+
+    /// One row. The newest checkpoint of the range (`whole_id`) is shown in full (block 2 with its head line): a handoff summary;
+    /// when it is past the rows shown, none here is (it comes in full at a later prompt).
+    fn add(&mut self, r: &Row, whole_id: Option<i64>, previews: bool) {
+        if self.over {
+            return;
+        }
+        if r.kind == "checkpoint" && Some(r.id) == whole_id {
+            checkpoint_lines(&mut |l| self.text.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
+            self.whole = Some(r.id);
         } else if r.kind == "checkpoint" {
             // one line: the goal and the first next step; the id opens the rest (memory_get, membaton show)
             let next = Checkpoint::from_row(r).next.first().map(|n| format!(" | next: {}", n.replace('\n', " "))).unwrap_or_default();
-            b.push_str(&format!("\n- [checkpoint · {} · #{}] {}{next}", r.host, r.id, r.title));
+            self.text.push_str(&format!("\n- [checkpoint · {} · #{}] {}{next}", r.host, r.id, r.title));
         } else {
             let line = format!("- [{} · {}] {}", r.kind, r.host, r.title);
-            b.push_str(&format!("\n{}", if previews { with_preview(&line, Some(&preview(&r.body))) } else { line }));
+            self.text.push_str(&format!("\n{}", if previews { with_preview(&line, Some(&preview(&r.body))) } else { line }));
+        }
+        (self.shown, self.served) = (self.shown + 1, r.seq);
+        self.over = !(self.fits)(&sanitize::data_block(&self.text));
+    }
+
+    /// The block with `more` rows left for the next prompt, None when no row was added or the text passed the host limit.
+    fn finish(mut self, more: usize) -> Option<(Delta, Option<i64>)> {
+        if self.shown == 0 || self.over {
+            return None;
+        }
+        if more > 0 {
+            self.text.push_str(&format!("\n{more} more at the next prompt"));
+        }
+        Some((Delta { text: sanitize::data_block(&self.text), served_seq: self.served }, self.whole))
+    }
+}
+
+/// The delta block of `shown` (ascending seq, the first rows of a range of `total`), None when there is none, and the id
+/// of the checkpoint it shows whole. `whole_id` is the newest checkpoint of the whole range.
+fn render_delta(shown: &[Row], total: usize, whole_id: Option<i64>, previews: bool, fits: &dyn Fn(&str) -> bool) -> Option<(Delta, Option<i64>)> {
+    let mut b = Block::new(fits);
+    shown.iter().for_each(|r| b.add(r, whole_id, previews));
+    b.finish(total.saturating_sub(shown.len()))
+}
+
+/// What a whole range again comes to.
+enum Range {
+    /// No live row is left in it.
+    Empty,
+    Fits(Delta, Option<i64>),
+    /// Its text passed the host limit; reading stopped there and nothing partial is sent.
+    TooBig,
+}
+
+/// A whole range again (a missed prompt sent anew), read in pages of 100 rows so only a page is held at a time, and rendered
+/// only until the text stops fitting (`fits`, on the finished block's text).
+fn range_delta(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), previews: bool, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Range> {
+    const PAGE: usize = 100;
+    let whole_id = delta_whole_candidate(conn, ses, now, (from, upto))?;
+    let (mut block, mut after) = (Block::new(fits), from);
+    loop {
+        let page = delta_rows(conn, ses, now, (after, upto), "", &format!("ORDER BY m.seq LIMIT {PAGE}"))?;
+        for r in &page {
+            block.add(r, whole_id, previews);
+            if block.over {
+                return Ok(Range::TooBig);
+            }
+        }
+        match page.last() {
+            Some(r) if page.len() == PAGE => after = r.seq,
+            _ => return Ok(block.finish(0).map_or(Range::Empty, |(d, id)| Range::Fits(d, id))),
         }
     }
-    if rows.len() > max {
-        b.push_str(&format!("\n{} more at the next prompt", rows.len() - max));
-    }
-    Some((Delta { text: sanitize::data_block(&b), served_seq: served }, full.map(|i| shown[i].id)))
 }
 
 /// The prompt hook's answer (0004 section 3).
@@ -561,12 +662,16 @@ pub fn prompt_answer(conn: &mut Connection, cx: &PromptCtx, w: i64) -> rusqlite:
             },
             (_, Some((from, upto))) => {
                 // the whole range again; titles only when its previews do not fit (a range an older version sent without them)
-                let rows = delta_rows(&tx, ses, now, from, upto)?;
-                match render_delta(&rows, usize::MAX, true) {
-                    Some((d, _)) if !fits(&parts, &d.text) => render_delta(&rows, usize::MAX, false),
-                    whole => whole,
+                let range = match range_delta(&tx, ses, now, (from, upto), true, &|t| fits(&parts, t))? {
+                    Range::TooBig => range_delta(&tx, ses, now, (from, upto), false, &|t| fits(&parts, t))?,
+                    r => r,
+                };
+                match range {
+                    Range::Empty => None,
+                    Range::Fits(d, id) => Some((d.text, id)),
+                    // still over the limit: the row waits as it does for any part that does not fit
+                    Range::TooBig => continue,
                 }
-                .map(|(d, id)| (d.text, id))
             }
             _ => None,
         };

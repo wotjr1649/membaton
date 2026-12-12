@@ -24,7 +24,7 @@ fn defaults_without_a_file() {
     let s = l.settings;
     assert_eq!((s.retention_checkpoint, s.retention_decision, s.retention_grace), (days(30), days(90), days(7)));
     assert_eq!((s.session_start_max_tokens, s.session_start_decisions, s.session_start_other_worktrees), (1200, 15, 3));
-    assert_eq!((s.prompt_delta_max_items, s.decisions_per_project, s.checkpoints_per_worktree), (3, Cap::Limit(200), Cap::Limit(300)));
+    assert_eq!((s.prompt_delta_max_items, s.decisions_per_project, s.checkpoints_per_worktree), (3, Cap::Off, Cap::Off));
     assert_eq!((s.stale_reverify_after, s.stale_promote_before_expiry), (days(60), days(14)));
     assert_eq!((s.daemon_port, s.git_path, s.metrics_enabled), (None, None, true));
 }
@@ -180,7 +180,7 @@ fn environment_is_ignored_for_keys_marked_no() {
     assert_eq!(l.settings.retention_checkpoint, days(40));
     assert_eq!(l.settings.retention_decision, days(90));
     assert_eq!(l.settings.retention_grace, days(7));
-    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Limit(200), Cap::Limit(300)));
+    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Off));
     assert_eq!((l.settings.daemon_port, l.settings.git_path.clone()), (None, None));
     // the Yes keys did change
     assert_eq!(l.settings.session_start_max_tokens, 9);
@@ -278,14 +278,14 @@ fn the_seven_deferred_keys_are_unknown_keys_that_the_file_keeps() {
     assert_eq!(json_of(d.path()), v);
 }
 
-/// 0018 spec 2 and the staging of P1: an explicit "off" is unlimited, a number is a cap, and the key omitted or null keeps
-/// today's finite default until the guards of P4 (daily calls) and P5 (storage) land and flip the default.
+/// 0018 spec 2 and 6: an explicit "off" is unlimited, a number is a cap, and the key omitted or null is the default, which is
+/// off for all three caps since P5 (storage) joined P4 (daily calls).
 #[test]
-fn the_three_caps_take_off_or_a_number_and_keep_the_staged_default() {
+fn the_three_caps_take_off_or_a_number_and_default_to_off() {
     let d = TempDir::new("set");
     let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.summarizer.daily_calls, l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Limit(200), Cap::Limit(300)));
-    assert_eq!((DEFAULT_DAILY_CALLS, DEFAULT_DECISIONS_PER_PROJECT, DEFAULT_CHECKPOINTS_PER_WORKTREE), (Cap::Off, Cap::Limit(200), Cap::Limit(300)), "one place to flip at P5");
+    assert_eq!((l.settings.summarizer.daily_calls, l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Off, Cap::Off));
+    assert_eq!((DEFAULT_DAILY_CALLS, DEFAULT_DECISIONS_PER_PROJECT, DEFAULT_CHECKPOINTS_PER_WORKTREE), (Cap::Off, Cap::Off, Cap::Off));
     let caps = |s: &Settings| [s.summarizer.daily_calls, s.decisions_per_project, s.checkpoints_per_worktree];
     let keys3 = ["summarizer.daily_calls", "limits.decisions_per_project", "limits.checkpoints_per_worktree"];
     put(&d, br#"{"summarizer": {"daily_calls": "off"}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#);
@@ -299,7 +299,7 @@ fn the_three_caps_take_off_or_a_number_and_keep_the_staged_default() {
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty());
     assert_eq!(l.settings.summarizer.daily_calls, Cap::Limit(0));
-    // null is the key's default (settings.md): the staged default, no error
+    // null is the key's default (settings.md): the default, no error
     put(&d, br#"{"summarizer": {"daily_calls": null}, "limits": {"decisions_per_project": null, "checkpoints_per_worktree": null}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty());
@@ -374,8 +374,8 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
         (r#"{"limits": 5}"#, [Cap::Off, Cap::Invalid, Cap::Invalid]),
         (r#"{"limits": null}"#, [Cap::Off, Cap::Invalid, Cap::Invalid]),
         (r#"{"limits": "off"}"#, [Cap::Off, Cap::Invalid, Cap::Invalid]),
-        (r#"{"summarizer": [1]}"#, [Cap::Invalid, Cap::Limit(200), Cap::Limit(300)]),
-        (r#"{"summarizer": null}"#, [Cap::Invalid, Cap::Limit(200), Cap::Limit(300)]),
+        (r#"{"summarizer": [1]}"#, [Cap::Invalid, Cap::Off, Cap::Off]),
+        (r#"{"summarizer": null}"#, [Cap::Invalid, Cap::Off, Cap::Off]),
         (r#"{"summarizer": {"daily_calls": "off"}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#, [Cap::Off; 3]),
         // keys are read in sorted order, so the dotted key after its parent wins, as for any key
         (r#"{"limits": 5, "limits.decisions_per_project": 7}"#, [Cap::Off, Cap::Limit(7), Cap::Invalid]),
