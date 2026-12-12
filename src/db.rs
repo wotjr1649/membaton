@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "6";
+pub const SCHEMA_VERSION: &str = "7";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,58 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 6 to 7 (0018 spec 3, 4, 7): the durable state of ordered processing, input faults, scheduling and wait notices, and
+/// the indexes of the bounded reads. Every column is NULL or 0 for existing rows (nothing is in progress), and no
+/// existing column, receipt number or offset is touched. A fresh database runs it right after `MIGRATE_5`, so the columns
+/// sit last in both.
+///
+/// - Position (spec 3): `summary_item` is the next item of the record at `summary_offset`, `summary_record_sha` the digest of
+///   that record while mid-record, `summary_more` the remaining-work flag of a split.
+/// - Retry (spec 3, 4): `retry_reason` names why `retry_ms` is set (the time itself stays in `retry_ms`); `block_len` and
+///   `block_parser` are the source length and parser version at the last unknown-format or missing-source block, so a
+///   retry happens on a change of either.
+/// - Input fault and hold (U106): `fault_end_offset` and `fault_end_item` end the failed range, `fault_prefix` is the next
+///   prefix item count, `fault_backend` the backend that failed, `fault_phase` is `sample` while the fixed sample is due
+///   first; `hold_reason` is set while the session is held, with the digests of the blocked record and of the model and
+///   backend settings. No source text and no credential.
+/// - Open turn (spec 4): `open_call_ms` is the time of the last open-turn call.
+/// - Wait episode (spec 7): `wait_id` (from `meta.next_seq`), its reason and start UTC day, the day last issued to the host
+///   and the last acknowledged id and day.
+///
+/// Backend state (circuit streak, stage, reason and deadline, usage-limit time) stays in `meta`; receipts of the
+/// ledger and `recv_rowid` need no new column. The indexes serve the active-only partial reads (`expires_ms` stays a
+/// filter) and the daily and hourly call counts.
+const MIGRATE_7: &str = "
+ALTER TABLE session ADD COLUMN summary_item INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN summary_record_sha TEXT;
+ALTER TABLE session ADD COLUMN summary_more INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN retry_reason TEXT;
+ALTER TABLE session ADD COLUMN block_len INTEGER;
+ALTER TABLE session ADD COLUMN block_parser INTEGER;
+ALTER TABLE session ADD COLUMN fault_end_offset INTEGER;
+ALTER TABLE session ADD COLUMN fault_end_item INTEGER;
+ALTER TABLE session ADD COLUMN fault_prefix INTEGER;
+ALTER TABLE session ADD COLUMN fault_backend TEXT;
+ALTER TABLE session ADD COLUMN fault_phase TEXT;
+ALTER TABLE session ADD COLUMN hold_reason TEXT;
+ALTER TABLE session ADD COLUMN hold_record_sha TEXT;
+ALTER TABLE session ADD COLUMN hold_settings_sha TEXT;
+ALTER TABLE session ADD COLUMN open_call_ms INTEGER;
+ALTER TABLE session ADD COLUMN wait_id INTEGER;
+ALTER TABLE session ADD COLUMN wait_reason TEXT;
+ALTER TABLE session ADD COLUMN wait_day INTEGER;
+ALTER TABLE session ADD COLUMN wait_issued_day INTEGER;
+ALTER TABLE session ADD COLUMN wait_ack_id INTEGER;
+ALTER TABLE session ADD COLUMN wait_ack_day INTEGER;
+CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, seq) WHERE kind='checkpoint' AND state='active';
+CREATE INDEX memory_ckpt_branch ON memory(project_id, worktree_id, branch, seq) WHERE kind='checkpoint' AND state='active';
+CREATE INDEX memory_ckpt_session ON memory(project_id, worktree_id, host, session_id, seq) WHERE kind='checkpoint' AND state='active';
+CREATE INDEX memory_dec_trust ON memory(project_id, trust, verified_ms, seq) WHERE kind='decision' AND state='active';
+CREATE INDEX summary_log_at ON summary_log(at_ms);
+CREATE INDEX summary_log_session ON summary_log(host, session_id, at_ms) WHERE latency_ms IS NOT NULL;
+UPDATE meta SET v='7' WHERE k='schema_version';
 ";
 
 /// Schema 5 to 6 (0014 spec 3.2): `delivery` rebuilt with `abandoned` in its state `CHECK`, every column and `rowid` (the
@@ -203,7 +255,7 @@ pub fn open_with(path: &Path, token: Option<&str>) -> rusqlite::Result<Connectio
 pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    if has_meta(&conn)? && !matches!(meta_get(&conn, "schema_version")?.as_deref(), Some("1" | "2" | "3" | "4" | "5" | SCHEMA_VERSION)) {
+    if has_meta(&conn)? && !matches!(meta_get(&conn, "schema_version")?.as_deref(), Some("1" | "2" | "3" | "4" | "5" | "6" | SCHEMA_VERSION)) {
         return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into()));
     }
     conn.execute_batch(PRAGMAS)?;
@@ -214,6 +266,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(DELIVERY)?;
         tx.execute_batch(MIGRATE_4)?;
         migrate_5(&tx)?;
+        tx.execute_batch(MIGRATE_7)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -264,7 +317,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 5, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 7, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -298,6 +351,9 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("5") {
         tx.execute_batch(MIGRATE_6)?;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("6") {
+        tx.execute_batch(MIGRATE_7)?;
     }
     tx.commit()
 }

@@ -44,8 +44,30 @@ pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, 
     conn.last_insert_rowid()
 }
 
+/// The columns schema 7 adds to `session`, in the order of the migration (0018 spec 3, 4, 7).
+pub const SESSION_7: [&str; 21] = [
+    "summary_item", "summary_record_sha", "summary_more", "retry_reason", "block_len", "block_parser",
+    "fault_end_offset", "fault_end_item", "fault_prefix", "fault_backend", "fault_phase", "hold_reason", "hold_record_sha", "hold_settings_sha",
+    "open_call_ms", "wait_id", "wait_reason", "wait_day", "wait_issued_day", "wait_ack_id", "wait_ack_day",
+];
+
+/// The indexes schema 7 adds.
+pub const INDEXES_7: [&str; 6] = ["memory_ckpt_worktree", "memory_ckpt_branch", "memory_ckpt_session", "memory_dec_trust", "summary_log_at", "summary_log_session"];
+
+/// Turns a fresh database back into schema 6 by dropping what schema 7 added, for migration fixtures.
+pub fn to_schema_6(conn: &Connection) {
+    for i in INDEXES_7 {
+        conn.execute_batch(&format!("DROP INDEX {i};")).unwrap();
+    }
+    for c in SESSION_7 {
+        conn.execute_batch(&format!("ALTER TABLE session DROP COLUMN {c};")).unwrap();
+    }
+    conn.execute_batch("UPDATE meta SET v='6' WHERE k='schema_version';").unwrap();
+}
+
 /// Turns a fresh database back into schema 5: the ledger rebuilt as schema 5 had it (no `abandoned`), rows and rowids kept.
 pub fn to_schema_5(conn: &Connection) {
+    to_schema_6(conn);
     conn.execute_batch(
         "CREATE TABLE delivery_5(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT NOT NULL,
            kind TEXT NOT NULL CHECK(kind IN ('start','prompt')), source TEXT, attempt INTEGER NOT NULL,

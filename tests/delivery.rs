@@ -196,7 +196,7 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
         c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','old','w','p','x',0,0,0,0)", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("7"));
     let served = |sid: &str| -> i64 { c.query_row("SELECT start_served FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap() };
     assert_eq!(served("old"), 1, "an existing session gets no second start injection");
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();

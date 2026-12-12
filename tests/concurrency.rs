@@ -517,7 +517,7 @@ use membaton::hook::HookRequest;
 use membaton::policy::{self, CheckpointInput, Origin, Outcome, PruneOutcome, Trust};
 use membaton::scope::{GitState, Host};
 use membaton::search::{self as msearch, Params};
-use membaton::settings::Settings;
+use membaton::settings::{Cap, Settings};
 use std::sync::Arc;
 
 /// A shared `Core` on a test home (no daemon), 20 registered Codex sessions in a real repository, and `seed` live
@@ -537,7 +537,7 @@ impl L7 {
     fn new(tag: &str, seed: usize) -> L7 {
         let home = TempDir::new(tag);
         let (t, r) = repo(tag);
-        let s = Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() };
+        let s = Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() };
         // git's 20-s test limit: these runs do not exercise it, and each tick clears the scope cache (0016 P0 row 7), so the
         // next hooks of all 20 clients look their folder up again at once
         let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), common::loaded_git("git"), home.path().join("user")).unwrap());
@@ -846,7 +846,7 @@ fn host_of(n: usize) -> (&'static str, &'static str) {
 }
 
 fn wide() -> Settings {
-    Settings { decisions_per_project: 100_000, checkpoints_per_worktree: 100_000, ..Settings::default() }
+    Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() }
 }
 
 /// A database with the lineage written through the policy's write paths at T0; the connection closes first.
@@ -1226,7 +1226,7 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let open = t.elapsed();
     eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
     assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
-    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("6"));
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("7"));
 
     // exactly the direct sources remain
     let mut want = BTreeSet::new();

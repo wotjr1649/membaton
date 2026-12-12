@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use membaton::policy::{self, ForgetOutcome, Now, Outcome, PruneOutcome, Target, Trust};
-use membaton::settings::{Loaded, Settings};
+use membaton::settings::{Cap, Loaded, Settings};
 use rusqlite::Connection;
 use std::time::Duration;
 
@@ -121,7 +121,7 @@ fn during_a_forward_jump_an_agent_cannot_take_over_a_user_head_that_only_looks_e
 #[test]
 fn eviction_at_the_limit_follows_seq_not_time() {
     let mut d = db();
-    let s = Settings { checkpoints_per_worktree: 2, ..Default::default() };
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(2), ..Default::default() };
     let first = cp_at(&mut d.conn, "first, stamped in the future", &s, T0 + 30 * D);
     clock(&d.conn, T0 + M); // back to normal
     let second = cp_at(&mut d.conn, "second", &s, T0 + 2 * M);

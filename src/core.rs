@@ -273,7 +273,7 @@ impl Core {
         if !file.errors.is_empty() {
             return Some("settings error".into());
         }
-        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace, s.retention_standing_grace, s.retention_backup, s.retention_codex_logs);
+        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace);
         (r(&file.settings) != r(&self.settings)).then(|| "settings.json changed since the daemon started; run `membaton daemon stop`".into())
     }
 
@@ -423,7 +423,7 @@ impl Core {
                         Ok(json!({"id": id, "topic": topic, "revision": revision}))
                     }
                     Outcome::TooLong(ex) => Err(format!("too long: {}", ex.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))),
-                    Outcome::Rejected(m) => Err(m),
+                    Outcome::Rejected(m) | Outcome::LimitInvalid(m) => Err(m),
                     other => Err(format!("not written: {other:?}")),
                 }
             }

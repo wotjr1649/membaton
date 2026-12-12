@@ -16,7 +16,7 @@ use crate::hook::HookRequest;
 use crate::policy::{self, CheckpointInput, Origin, Outcome, Trust, DAY, HOUR};
 use crate::redact::{self, Opts};
 use crate::scope::{self, GitState, Host, NO_GIT_BRANCH, Session, UNKNOWN_BRANCH};
-use crate::settings::{self, BACKENDS, SummarizerSettings, vendor};
+use crate::settings::{self, BACKENDS, Cap, SummarizerSettings, vendor};
 use crate::language::{self, Language};
 use crate::{db, hooklog, inject, proc, sanitize};
 use backend::{Backend, Failure, Reply, Request};
@@ -574,7 +574,7 @@ fn calls_today(conn: &Connection, w: i64) -> rusqlite::Result<i64> {
 
 /// The calls of this UTC day reached `summarizer.daily_calls` (0 stops all runs).
 pub fn cap_reached(conn: &Connection, s: &SummarizerSettings, w: i64) -> rusqlite::Result<bool> {
-    Ok(calls_today(conn, w)? >= i64::from(s.daily_calls))
+    Ok(!s.daily_calls.allows(calls_today(conn, w)?))
 }
 
 /// The session-start notices of section 16 (0002 section 4), each kind on its own schedule, joined with a space.
@@ -618,10 +618,13 @@ pub fn notices(core: &Core, host: Host, w: i64) -> rusqlite::Result<Option<Strin
             }
         }
     }
-    if s.daily_calls > 0 && cap_reached(&tx, &s, w)? && meta_i64(&tx, &key("cap"))?.is_none_or(|at| at.div_euclid(DAY) != day) {
+    if let Cap::Limit(daily) = s.daily_calls
+        && daily > 0
+        && cap_reached(&tx, &s, w)?
+        && meta_i64(&tx, &key("cap"))?.is_none_or(|at| at.div_euclid(DAY) != day)
+    {
         out.push(format!(
-            "MemBaton's summarizer reached its daily limit of {} calls; summaries wait until 00:00 UTC. Change `summarizer.daily_calls` in `~/.membaton/settings.json`.",
-            s.daily_calls
+            "MemBaton's summarizer reached its daily limit of {daily} calls; summaries wait until 00:00 UTC. Change `summarizer.daily_calls` in `~/.membaton/settings.json`."
         ));
         meta_put(&tx, &key("cap"), &w.to_string())?;
     }
@@ -1374,7 +1377,7 @@ fn corrective_allowed(core: &Core, s: &SummarizerSettings, b: &str, first_reache
         return Ok(false);
     }
     let conn = core.conn();
-    Ok(available(&conn, b, w)? && calls_today(&conn, w)? + i64::from(first_reached) < i64::from(s.daily_calls))
+    Ok(available(&conn, b, w)? && s.daily_calls.allows(calls_today(&conn, w)? + i64::from(first_reached)))
 }
 
 /// Minutes until the retry after the `n`th failure: 5, 15, then 60.
@@ -1647,6 +1650,8 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
         // or no longer eligible, nothing is written and the run changes nothing about the session but its retry deadline, so
         // a later check runs it again with its inputs chosen anew
         let mut gone = false;
+        // an invalid storage limit refused the write (0018 spec 2): like a gone source, nothing moves and the window waits
+        let mut held = false;
         if f.offset.is_some() {
             for id in &f.sources {
                 if policy::eligible_source(&tx, &p.project_id, *id)?.is_none() {
@@ -1712,9 +1717,15 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                         }
                     }
                 }
+                Outcome::LimitInvalid(_) => {
+                    held = true;
+                    rows[f.fin_row].outcome = "cap_invalid";
+                    tx.execute("UPDATE session SET retry_ms=?3 WHERE host=?1 AND session_id=?2", params![h, sid, w + retry_after(3)])?;
+                }
                 _ => rows[f.fin_row].outcome = "rejected",
             }
         }
+        let gone = gone || held;
         let (mut clear, fails_mode, offset, metrics) = if gone { (None, Fails::Keep, None, vec![]) } else { (f.clear, f.fails, f.offset, f.metrics) };
         match fails_mode {
             Fails::Reset => {

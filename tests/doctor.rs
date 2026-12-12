@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 6"),
+        ("[ok] database:", "integrity ok, schema 7"),
         ("[ok] last prune:", "not yet"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[ok] summarizer calls:", "0 today"),
@@ -802,6 +802,23 @@ fn the_clock_line_tells_forward_from_backward_and_the_hold_follows_acceptance() 
     policy::accept_jump(&conn, now - D - 60_000).unwrap();
     let r = lab.run();
     assert!(!r.text().contains("[warn] clock:") && !has(&r, "[warn] prune:", held), "{}", r.text());
+}
+
+/// 0018 spec 2: the calls line says "no daily limit" for off and that automatic calls are stopped for an invalid value; the
+/// settings error itself is reported by the settings line.
+#[test]
+fn the_calls_line_names_an_off_and_an_invalid_daily_limit() {
+    let lab = Lab::good();
+    let write = |v: serde_json::Value| std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": v}}).to_string()).unwrap();
+    drop(membaton::db::open(&lab.h.path().join("membaton.db")).unwrap());
+    write(json!("off"));
+    let r = lab.run();
+    assert!(has(&r, "[ok] summarizer calls:", "0 today, no daily limit (UTC day)"), "{}", r.text());
+    assert_eq!(r.errors, 0, "{}", r.text());
+    write(json!("off ")); // not the exact string
+    let r = lab.run();
+    assert!(has(&r, "[ok] summarizer calls:", "summarizer.daily_calls` is invalid, so automatic calls are stopped"), "{}", r.text());
+    assert!(has(&r, "[error] settings:", "summarizer.daily_calls"), "{}", r.text());
 }
 
 /// 0017 spec 8: the summarizer calls line counts the UTC days of the last 7 on which the calls reached the cap.

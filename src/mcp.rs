@@ -254,7 +254,7 @@ fn outcome(o: Outcome) -> ToolOut {
         Outcome::Conflict { current_revision } => Err(format!("conflict: the current revision is {current_revision}; read it and write again")),
         Outcome::EventConflict => Err("conflict: this event_id was already used with different content".into()),
         Outcome::Forgotten => Err("forgotten: this event_id or topic was forgotten".into()),
-        Outcome::Rejected(m) => Err(m),
+        Outcome::Rejected(m) | Outcome::LimitInvalid(m) => Err(m),
         Outcome::TooLong(ex) => Err(format!("too long: {}", ex.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))),
     }
 }

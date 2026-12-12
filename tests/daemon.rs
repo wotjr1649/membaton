@@ -583,13 +583,18 @@ fn retention_apply_is_refused_when_the_files_retention_differs() {
     let h = home(true);
     let _d = Daemon::start(&h);
     let want = "settings.json changed since the daemon started; run `membaton daemon stop`, then try again";
-    // 0017 spec 2: the new retention keys count as retention too
-    for key in ["decision", "standing_grace", "backup", "codex_logs"] {
+    for key in ["checkpoint", "decision", "grace"] {
         std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {key: "5d"}}).to_string()).unwrap();
         for (op, body) in [("retention-plan", json!({})), ("retention-apply", json!({"plan": policy::RetentionPlan::default()}))] {
             let (s, v) = admin(&h, op, TOKEN, &body);
             assert_eq!((s, v["error"].as_str()), (400, Some(want)), "{key} {op}");
         }
+    }
+    // 0018 spec 1: the deferred keys are unknown keys, not retention: they neither stop nor change prune
+    for key in ["standing_grace", "backup", "codex_logs"] {
+        std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {key: "5d"}}).to_string()).unwrap();
+        let (_, v) = admin(&h, "retention-plan", TOKEN, &json!({}));
+        assert_ne!(v["error"].as_str(), Some(want), "{key}");
     }
 }
 
@@ -763,6 +768,26 @@ fn tick_stops_after_a_start_load_with_errors() {
     core.start_errors = vec!["retention.grace: expected a duration".into()];
     assert!(matches!(core.tick(&mhome(&h), common::T0).prune, Some(PruneOutcome::Stopped { .. })));
     assert!(log_text(&h).contains("prune: stopped: settings error; fix it, then run `membaton daemon stop`"));
+}
+
+/// 0018 spec 2: the daemon reads `limits.*` once at start (a change needs `membaton daemon stop`) and a change of them is
+/// not a retention change, so it never stops prune; a wrong cap does stop prune as any settings error does, and the
+/// started core keeps the values it loaded.
+#[test]
+fn limits_are_read_at_start_and_a_wrong_cap_stops_prune_like_any_settings_error() {
+    let h = home(true);
+    let core = core_in(&h);
+    let started = core.settings.clone();
+    let write = |limits: serde_json::Value| std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "limits": limits}).to_string()).unwrap();
+    write(json!({"checkpoints_per_worktree": "off", "decisions_per_project": 7, "warn_database_mib": 1}));
+    assert_eq!(core.settings_stop(), None, "limits are not retention");
+    assert_eq!(core.settings, started, "no hot reload of the daemon's settings");
+    write(json!({"checkpoints_per_worktree": "OFF"}));
+    assert_eq!(core.settings_stop().as_deref(), Some("settings error"), "an invalid cap is a settings error");
+    // a start with a wrong cap keeps its stop and never treats the cap as unlimited
+    let loaded = membaton::settings::load(h.dir.path(), &|_| None);
+    assert_eq!(loaded.settings.checkpoints_per_worktree, membaton::settings::Cap::Invalid);
+    assert!(!loaded.prune_allowed());
 }
 
 #[test]

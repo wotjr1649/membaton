@@ -1128,6 +1128,141 @@ fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
     assert!(lab.ses(Host::Codex, "E").pending.is_some());
 }
 
+/// 0018 spec 2: "off" has no daily ceiling and shows no cap notice. An invalid cap suspends every automatic call
+/// without consuming pending input, and the hot reload applies a valid value without a restart.
+#[test]
+fn the_daily_cap_off_has_no_ceiling_and_an_invalid_one_suspends_automatic_calls() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": "off"}));
+    let t = lab.t;
+    for sid in ["A", "B", "C", "D", "E"] {
+        let tp = lab.transcript(sid);
+        append(&tp, &[xu(sid)]);
+        lab.pending(Host::Codex, sid, &tp, t);
+    }
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.log().iter().filter(|r| r.1 == "written").count(), 5, "every session ran");
+    assert!(!summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), t + 6 * MIN).unwrap());
+    let start = |sid: &str, w: i64| lab.hook(Host::Codex, "session-start", sid, None, w).notice;
+    assert_eq!(start("n1", t + 7 * MIN), None, "no cap notice");
+    // an invalid value: nothing runs, nothing is consumed, no cap notice, the problem is a settings error
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": "soon"}));
+    lab.core.summarizer.reload();
+    assert_eq!(lab.core.summarizer.settings().daily_calls, membaton::settings::Cap::Invalid);
+    let calls = lab.fake.inputs().len();
+    let tp = lab.transcript("F");
+    append(&tp, &[xu("F")]);
+    lab.pending(Host::Codex, "F", &tp, t + 8 * MIN);
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls, "no call");
+    let s = lab.ses(Host::Codex, "F");
+    assert!(s.pending.is_some() && s.fails == 0, "pending input kept, no failure counted");
+    assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), t + 20 * MIN).unwrap());
+    assert!(!start("n2", t + 21 * MIN).is_some_and(|n| n.contains("daily limit")), "an invalid setting is no cap notice");
+    // a valid value reloads without a restart and the pending session runs
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": "off"}));
+    lab.check(t + 30 * MIN);
+    assert!(lab.ses(Host::Codex, "F").pending.is_none());
+}
+
+/// 0018 spec 2: with an invalid storage limit a summary that would raise the worktree's live count is refused as a whole:
+/// nothing is stored, the window stays unconsumed and pending, no failure is counted and the run retries later. A summary
+/// that supersedes this session's own live checkpoint is no increase and still writes.
+#[test]
+fn an_invalid_checkpoint_limit_holds_a_summary_that_adds_and_lets_one_that_replaces_through() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let live = |lab: &Lab| lab.checkpoints().into_iter().filter(|r| r.state == "active").count();
+    let a = lab.transcript("a");
+    append(&a, &[xu("a one")]);
+    lab.pending(Host::Codex, "A", &a, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    assert_eq!(live(&lab), 1);
+    // an invalid limit at the next daemon start (the daemon reads limits.* once)
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"checkpoints_per_worktree": "soon"}}).to_string()).unwrap();
+    lab.reopen();
+    assert_eq!(lab.core.settings.checkpoints_per_worktree, membaton::settings::Cap::Invalid);
+    // another session's first summary would add one: refused whole
+    let b = lab.transcript("b");
+    append(&b, &[xu("b one")]);
+    lab.pending(Host::Codex, "B", &b, t + 7 * MIN);
+    let before: Vec<i64> = lab.checkpoints().iter().map(|r| r.id).collect();
+    let recv: Option<i64> = lab.core.conn().query_row("SELECT recv_rowid FROM session WHERE session_id='B'", [], |r| r.get(0)).unwrap();
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes()[1..], ["cap_invalid"]);
+    assert_eq!(lab.checkpoints().iter().map(|r| r.id).collect::<Vec<_>>(), before, "nothing stored");
+    let s = lab.ses(Host::Codex, "B");
+    assert_eq!((s.offset, s.fails), (Some(0), 0), "the window is not consumed and no failure is counted");
+    assert!(s.pending.is_some(), "pending input is kept");
+    assert_eq!(s.retry, Some(t + 13 * MIN + 60 * MIN), "it waits an hour");
+    let recv_now: Option<i64> = lab.core.conn().query_row("SELECT recv_rowid FROM session WHERE session_id='B'", [], |r| r.get(0)).unwrap();
+    assert_eq!(recv_now, recv, "no receipt is acknowledged");
+    // A's next summary replaces its own live checkpoint: not an increase
+    append(&a, &[xu("a two")]);
+    lab.pending(Host::Codex, "A", &a, t + 20 * MIN);
+    lab.check(t + 26 * MIN);
+    assert_eq!(lab.outcomes()[2..].iter().filter(|o| *o == "written").count(), 1, "{:?}", lab.outcomes());
+    assert_eq!(live(&lab), 1, "the count did not rise");
+    // fixing the file and restarting lets B's held window through
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}}).to_string()).unwrap();
+    lab.reopen();
+    lab.check(t + 13 * MIN + 61 * MIN + 30 * MIN);
+    assert_eq!(live(&lab), 2);
+    assert!(lab.ses(Host::Codex, "B").pending.is_none());
+}
+
+/// Hot reload of a malformed file and of a malformed parent: every automatic call stops while the file cannot be read
+/// (even with the cap omitted or "off" before), nothing pending is consumed, and a repaired file runs again without a restart.
+#[test]
+fn a_malformed_settings_file_or_parent_stops_automatic_calls_until_a_valid_reload() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": "off"}));
+    let t = lab.t;
+    let raw = |bytes: &[u8]| {
+        let p = lab.home().join("settings.json");
+        std::fs::write(&p, bytes).unwrap();
+        let mut b = lab.bump.lock().unwrap();
+        *b += 1;
+        set_mtime(&p, policy::wall_ms() + *b * 1000);
+    };
+    let tp = lab.transcript("A");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let calls = lab.fake.inputs().len();
+    for (name, bytes) in [("not json", &b"{ \"summarizer\": "[..]), ("not an object", b"[1]"), ("parent is a number", br#"{"summarizer": 5}"#)] {
+        raw(bytes);
+        lab.core.summarizer.reload();
+        let s = lab.core.summarizer.settings();
+        assert_eq!(s.daily_calls, membaton::settings::Cap::Invalid, "{name}");
+        assert!(summarizer::cap_reached(&lab.core.conn(), &s, t).unwrap(), "{name}");
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), calls, "{name}: no call");
+        let ses = lab.ses(Host::Codex, "A");
+        assert!(ses.pending.is_some() && ses.fails == 0 && ses.offset == Some(0), "{name}: pending input kept");
+    }
+    // repaired: the next check reloads and runs
+    raw(json!({"summarizer": {"backends": ["anthropic"], "daily_calls": "off"}}).to_string().as_bytes());
+    lab.check(t + 12 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    assert!(lab.ses(Host::Codex, "A").pending.is_none());
+}
+
+/// 0018 spec 2: the keys of the policy table reach the summarizer's settings through the same reload, and a change
+/// is seen by the next run.
+#[test]
+fn the_new_policy_keys_reload_with_the_summarizer_settings() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let s = lab.core.summarizer.settings();
+    assert_eq!((s.session_calls_per_hour, s.breaker_failures, s.open_turn_chars), (20, 3, 10_000));
+    lab.set(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "breaker_second_minutes": 30, "open_turn_cap_percent": 50}));
+    lab.core.summarizer.reload();
+    let s = lab.core.summarizer.settings();
+    assert_eq!((s.session_calls_per_hour, s.breaker_second_minutes, s.open_turn_cap_percent), (2, 30, 50));
+    // a wrong value falls back to its default
+    lab.set(json!({"backends": ["anthropic"], "session_calls_per_hour": 0}));
+    lab.core.summarizer.reload();
+    assert_eq!(lab.core.summarizer.settings().session_calls_per_hour, 20);
+}
+
 #[test]
 fn every_row_of_the_outcome_table() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));

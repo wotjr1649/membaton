@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetireOutcome, RetentionPlan, Shift, Target, Trust};
 use membaton::scope::GitState;
-use membaton::settings::{Loaded, Settings};
+use membaton::settings::{Cap, Loaded, Settings};
 use rusqlite::Connection;
 
 fn st() -> Settings {
@@ -351,7 +351,7 @@ fn a_tombstone_blocks_a_rewrite_even_after_purge() {
 #[test]
 fn purge_removes_forgotten_and_evicted_dependents_with_their_copied_titles() {
     let mut d = db();
-    let s = Settings { checkpoints_per_worktree: 2, ..st() };
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(2), ..st() };
     let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "zebrasecret rule", &gs("main", Some('a')), T0));
     let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &s, T0);
     let c2 = agent_cp(&mut d.conn, "c2", &[dec_id], &s, T0);
@@ -373,7 +373,7 @@ fn purge_removes_forgotten_and_evicted_dependents_with_their_copied_titles() {
 #[test]
 fn forget_cascade_passes_through_an_evicted_intermediate_row() {
     let mut d = db();
-    let s = Settings { checkpoints_per_worktree: 1, ..st() };
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(1), ..st() };
     let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some('a')), T0));
     let c1 = agent_cp(&mut d.conn, "c1", &[dec_id], &s, T0);
     let c2 = agent_cp(&mut d.conn, "c2", &[c1], &s, T0);
@@ -472,13 +472,134 @@ fn over_limit_fields_are_rejected_with_the_excess() {
 fn agent_decision_limit_counts_only_agent_rows() {
     let mut d = db();
     let g = gs("main", None);
-    let s = Settings { decisions_per_project: 2, ..st() };
+    let s = Settings { decisions_per_project: Cap::Limit(2), ..st() };
     let w = |c: &mut Connection, t: Trust, topic: &str| policy::write_decision(c, &origin(t, "s", &g), &dec(topic, "x"), &s, T0).unwrap();
     written(w(&mut d.conn, Trust::Agent, "a"));
     written(w(&mut d.conn, Trust::Agent, "b"));
     written(w(&mut d.conn, Trust::User, "u"));
     assert!(matches!(w(&mut d.conn, Trust::Agent, "c"), Outcome::Rejected(_)));
     written(w(&mut d.conn, Trust::Agent, "a")); // an existing topic is not a new topic
+}
+
+/// 0018 spec 2: "off" has no limit, a finite limit names its setting and never suggests forgetting another decision, and an
+/// invalid limit is never unlimited: it refuses a new topic and leaves every row, tombstone and sequence number as it was.
+/// (The off case runs no count statement: the count sits only in the finite arm of the write.)
+#[test]
+fn the_decision_limit_off_has_no_ceiling_finite_names_its_setting_and_invalid_refuses_new_topics_only() {
+    let g = gs("main", None);
+    let write = |c: &mut Connection, s: &Settings, topic: &str| policy::write_decision(c, &origin(Trust::Agent, "s", &g), &dec(topic, "x"), s, T0).unwrap();
+    let mut d = db();
+    let off = Settings { decisions_per_project: Cap::Off, ..st() };
+    for i in 0..205 {
+        written(write(&mut d.conn, &off, &format!("t{i}")));
+    }
+    let before = trace(&d.conn);
+    let bad = Settings { decisions_per_project: Cap::Invalid, ..st() };
+    let o = write(&mut d.conn, &bad, "new-topic");
+    assert!(matches!(&o, Outcome::LimitInvalid(m) if m.contains("limits.decisions_per_project") && !m.to_lowercase().contains("forget")), "{o:?}");
+    assert_eq!(trace(&d.conn), before, "a refusal leaves every row, tombstone, source and sequence number as it was");
+    // an existing live topic is a replacement, not an increase: it still writes and supersedes its head
+    let (id, rev) = written(write(&mut d.conn, &bad, "t3"));
+    assert_eq!(rev, 2);
+    assert_eq!(state(&d.conn, id), "active");
+    let heads: i64 = d.conn.query_row("SELECT count(*) FROM memory WHERE topic_key='t3' AND state='active'", [], |r| r.get(0)).unwrap();
+    assert_eq!(heads, 1);
+    // a user's own decision is not counted, so it is not refused
+    let user = policy::write_decision(&mut d.conn, &origin(Trust::User, "s", &g), &dec("mine", "x"), &bad, T0).unwrap();
+    written(user);
+    // a finite limit keeps its count and now names the setting, with no advice to forget or supersede anything
+    let one = Settings { decisions_per_project: Cap::Limit(1), ..st() };
+    let before = trace(&d.conn);
+    let o = write(&mut d.conn, &one, "other");
+    let Outcome::Rejected(m) = &o else { panic!("{o:?}") };
+    assert!(m.contains("(1)") && m.contains("limits.decisions_per_project"), "{m}");
+    assert!(!m.to_lowercase().contains("forget") && !m.to_lowercase().contains("supersede"), "never suggests removing another decision: {m}");
+    assert_eq!(trace(&d.conn), before);
+}
+
+/// A snapshot of everything a refused write could leave behind: rows, source links, tombstones and the sequence counter.
+fn trace(c: &Connection) -> Vec<String> {
+    let mut st = c.prepare("SELECT json_array(id, seq, kind, state, revision, forget_root_id, expires_ms) FROM memory ORDER BY id").unwrap();
+    let mut v: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    v.push(c.query_row("SELECT json_array((SELECT count(*) FROM memory_source), (SELECT count(*) FROM tombstone), (SELECT v FROM meta WHERE k='next_seq'))", [], |r| r.get(0)).unwrap());
+    v
+}
+
+fn live_checkpoints(c: &Connection) -> i64 {
+    c.query_row("SELECT count(*) FROM memory WHERE kind='checkpoint' AND state='active'", [], |r| r.get(0)).unwrap()
+}
+
+/// An invalid checkpoint limit never evicts and refuses a write that would raise the worktree's live count, atomically:
+/// nothing is stored, no sequence number or source link is left, existing rows stay. A replay is not an increase. Off
+/// evicts nothing and refuses nothing.
+#[test]
+fn the_checkpoint_limit_off_evicts_nothing_and_invalid_refuses_net_increases_atomically() {
+    // off: more than the old default of 300, none forgotten, none refused
+    let mut d = db();
+    let off = Settings { checkpoints_per_worktree: Cap::Off, ..st() };
+    for i in 0..320 {
+        agent_cp(&mut d.conn, &format!("c{i}"), &[], &off, T0);
+    }
+    assert_eq!(live_checkpoints(&d.conn), 320);
+    // invalid: the same 320 stay (no count eviction), and nothing more is added, from the agent path
+    let bad = Settings { checkpoints_per_worktree: Cap::Invalid, ..st() };
+    let g = gs("main", Some('a'));
+    let write = |c: &mut Connection, goal: &str, src: &[i64], event: Option<&str>| {
+        policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &g), &policy::CheckpointInput { event_id: event, ..cp(goal, src) }, &bad, T0).unwrap()
+    };
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "rule", &g, T0));
+    let before = trace(&d.conn);
+    let o = write(&mut d.conn, "more", &[dec_id], None);
+    assert!(matches!(&o, Outcome::LimitInvalid(m) if m.contains("limits.checkpoints_per_worktree") && !m.to_lowercase().contains("forget")), "{o:?}");
+    assert_eq!(trace(&d.conn), before, "no row, source link, tombstone or sequence number from the refused write");
+    assert_eq!(live_checkpoints(&d.conn), 320, "and nothing evicted");
+    // a write with the same event id that already exists is a replay, not an increase
+    let mut e = db();
+    let ev = policy::CheckpointInput { event_id: Some("ev-1"), ..cp("kept", &[]) };
+    let (first, _) = written(policy::write_checkpoint(&mut e.conn, &origin(Trust::Agent, "s1", &g), &ev, &st(), T0).unwrap());
+    let again = policy::write_checkpoint(&mut e.conn, &origin(Trust::Agent, "s1", &g), &ev, &bad, T0 + H).unwrap();
+    assert!(matches!(again, Outcome::Written { id, replayed: true, .. } if id == first), "{again:?}");
+    // another worktree has its own count: an increase there is refused as well
+    let o = policy::write_checkpoint(&mut e.conn, &policy::Origin { worktree_id: "w2", ..origin(Trust::Agent, "s1", &g) }, &cp("elsewhere", &[]), &bad, T0).unwrap();
+    assert!(matches!(o, Outcome::LimitInvalid(_)), "{o:?}");
+    assert_eq!(live_checkpoints(&e.conn), 1);
+}
+
+/// The summarizer's write is in the caller's transaction and supersedes rows in it: under an invalid limit it is refused
+/// unless it supersedes a live checkpoint of the same worktree (then the count does not rise).
+#[test]
+fn an_invalid_checkpoint_limit_refuses_a_summary_write_unless_it_supersedes_a_live_checkpoint_of_its_worktree() {
+    let mut d = db();
+    let g = gs("main", Some('a'));
+    let bad = Settings { checkpoints_per_worktree: Cap::Invalid, ..st() };
+    let o = origin(Trust::Agent, "s1", &g);
+    let other = policy::Origin { worktree_id: "w2", ..origin(Trust::Agent, "s2", &g) };
+    let live = agent_cp(&mut d.conn, "live", &[], &st(), T0);
+    let elsewhere = written(policy::write_checkpoint(&mut d.conn, &other, &cp("elsewhere", &[]), &st(), T0).unwrap()).0;
+    let gone = agent_cp(&mut d.conn, "to-supersede", &[], &st(), T0);
+    d.conn.execute("UPDATE memory SET state='superseded' WHERE id=?1", [gone]).unwrap();
+    let expired = agent_cp(&mut d.conn, "to-expire", &[], &st(), T0);
+    d.conn.execute("UPDATE memory SET expires_ms=?2 WHERE id=?1", [expired, T0 + 5]).unwrap();
+    let write = |c: &mut Connection, goal: &str, supersede: &[i64]| {
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &cp(goal, &[]), &bad, T0 + H, supersede).unwrap();
+        tx.commit().unwrap();
+        out
+    };
+    let before = trace(&d.conn);
+    // nothing to supersede, a row of another worktree, an already superseded row and an expired one free no room
+    for (name, ids) in [("none", vec![]), ("other worktree", vec![elsewhere]), ("superseded", vec![gone]), ("expired", vec![expired]), ("unknown id", vec![9999])] {
+        let out = write(&mut d.conn, name, &ids);
+        assert!(matches!(&out, Outcome::LimitInvalid(m) if m.contains("limits.checkpoints_per_worktree")), "{name}: {out:?}");
+        assert_eq!(trace(&d.conn), before, "{name}: atomic");
+    }
+    // one live checkpoint of this worktree superseded in the same transaction: the count stays, the old row is superseded
+    let live_before = live_checkpoints(&d.conn);
+    let (id, _) = written(write(&mut d.conn, "replacement", &[live]));
+    assert_eq!(state(&d.conn, live), "superseded");
+    assert_eq!(state(&d.conn, id), "active");
+    assert_eq!(live_checkpoints(&d.conn), live_before, "net zero");
+    assert_eq!(state(&d.conn, elsewhere), "active", "other worktrees untouched");
 }
 
 // ---- 0005 L1 ----
@@ -808,7 +929,7 @@ fn a_restored_row_with_a_still_forgotten_ancestor_shows_but_is_not_eligible_unti
 fn eviction_and_prune_of_an_ancestor_do_not_block_and_an_expired_active_row_is_forgotten_in_the_cascade() {
     let mut d = db();
     // a limit-evicted ancestor (no root) does not block
-    let s = Settings { checkpoints_per_worktree: 1, ..st() };
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(1), ..st() };
     let c1 = agent_cp(&mut d.conn, "c1", &[], &s, T0);
     let c2 = agent_cp(&mut d.conn, "c2", &[c1], &s, T0);
     assert_eq!((row(&d.conn, c1).state.as_str(), row(&d.conn, c1).forget_root_id), ("forgotten", None));
@@ -893,7 +1014,7 @@ fn source_titles_are_distinct_the_newest_ten_oldest_first_with_a_count_of_the_re
 #[test]
 fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
     // the limit-1 worktree: the agent's own previous row A is superseded (and stays eligible), not evicted
-    let s = Settings { checkpoints_per_worktree: 1, ..st() };
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(1), ..st() };
     let write = |c: &mut Connection, eid: &str, sources: &[i64], supersede: &[i64], w: i64| {
         let g = gs("main", Some('a'));
         let o = origin(Trust::Agent, "s1", &g);
@@ -919,7 +1040,7 @@ fn a_summarizer_write_retires_its_previous_row_before_the_limit_eviction() {
     assert_eq!((state(c, a), state(c, b)), ("superseded".into(), "active".into()));
 
     // a full worktree: another session's older row survives once the writer's own previous row retires
-    let s2 = Settings { checkpoints_per_worktree: 2, ..st() };
+    let s2 = Settings { checkpoints_per_worktree: Cap::Limit(2), ..st() };
     let mut d = db();
     let c = &mut d.conn;
     let other = written(policy::write_checkpoint(c, &origin(Trust::Agent, "s2", &gs("main", Some('a'))), &cp("other", &[]), &s2, T0).unwrap()).0;
@@ -970,7 +1091,7 @@ fn prune_at(c: &mut Connection, w: i64) -> usize {
 }
 
 fn wide() -> Settings {
-    Settings { checkpoints_per_worktree: 100, ..st() }
+    Settings { checkpoints_per_worktree: Cap::Limit(100), ..st() }
 }
 
 #[test]

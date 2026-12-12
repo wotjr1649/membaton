@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use membaton::policy::{self, CheckpointInput, DecisionInput, Outcome, Trust};
 use membaton::search::{self, Params};
-use membaton::settings::Settings;
+use membaton::settings::{Cap, Settings};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ fn fixture(name: &str) -> Vec<Value> {
 
 /// No limit evicts or refuses the synthetic copies.
 fn settings() -> Settings {
-    Settings { decisions_per_project: 1_000_000, checkpoints_per_worktree: 1_000_000, ..Settings::default() }
+    Settings { decisions_per_project: Cap::Limit(1_000_000), checkpoints_per_worktree: Cap::Limit(1_000_000), ..Settings::default() }
 }
 
 fn strs(v: &Value) -> Vec<&str> {

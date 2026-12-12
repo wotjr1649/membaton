@@ -41,13 +41,14 @@ the logs.
 /// Every key of settings.md's table at its default, nested; `null` where there is none.
 pub fn example() -> serde_json::Value {
     json!({
-        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d", "standing_grace": "90d", "backup": "30d", "codex_logs": "14d"},
+        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d"},
         "inject": {
             "session_start": {"max_tokens": 1200, "decisions": 15, "other_worktrees": 3},
             "prompt_delta": {"max_items": 3},
-            "stale": {"reverify_after": "60d", "promote_before_expiry": "14d", "standing_review_after": "180d", "handoff_before_expiry": "7d"}
+            "stale": {"reverify_after": "60d", "promote_before_expiry": "14d"}
         },
-        "limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300, "standing_per_project": 30, "standing_per_session": 3},
+        // the three caps show today's defaults; an explicit "off" is unlimited
+        "limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300, "warn_checkpoints_per_worktree": 10000, "warn_decisions_per_project": 1000, "warn_database_mib": 512},
         "daemon": {"port": null},
         "git": {"path": null},
         "metrics": {"enabled": true},
@@ -61,6 +62,16 @@ pub fn example() -> serde_json::Value {
             "idle_minutes": 5,
             "daily_calls": 200,
             "timeout_seconds": 120,
+            "session_calls_per_hour": 20,
+            "breaker_failures": 3,
+            "breaker_first_minutes": 5,
+            "breaker_second_minutes": 15,
+            "breaker_later_minutes": 60,
+            "stuck_retry_minutes": 360,
+            "limit_retry_minutes": 60,
+            "open_turn_chars": 10000,
+            "open_turn_interval_minutes": 10,
+            "open_turn_cap_percent": 80,
             "codex_path": null,
             "claude_path": null
         }

@@ -476,16 +476,23 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     let next = day + 86_400_000;
     let calls: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [day, next], |row| row.get(0)).unwrap_or(0);
     // 0017 spec 8: the UTC days of the last 7, today included, whose calls reached the cap
-    let cap = i64::from(s.summarizer.daily_calls);
-    let reached: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM (SELECT at_ms / 86400000 FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?3 GROUP BY 1 HAVING count(*) >= ?2)",
-            [day - 6 * 86_400_000, cap, next],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    let days = if cap > 0 { format!("; cap reached on {reached} of the last 7 UTC days") } else { String::new() };
-    r.ok("summarizer calls", format!("{calls} today of {} (UTC day){days}", s.summarizer.daily_calls));
+    // P1 keeps the line as it was for a number; off and an invalid value get their own wording (the fuller report is P6)
+    let line = match s.summarizer.daily_calls {
+        settings::Cap::Limit(cap) => {
+            let reached: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM (SELECT at_ms / 86400000 FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?3 GROUP BY 1 HAVING count(*) >= ?2)",
+                    [day - 6 * 86_400_000, i64::from(cap), next],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            let days = if cap > 0 { format!("; cap reached on {reached} of the last 7 UTC days") } else { String::new() };
+            format!("{calls} today of {cap} (UTC day){days}")
+        }
+        settings::Cap::Off => format!("{calls} today, no daily limit (UTC day)"),
+        settings::Cap::Invalid => format!("{calls} today; `summarizer.daily_calls` is invalid, so automatic calls are stopped (UTC day)"),
+    };
+    r.ok("summarizer calls", line);
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
         .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))

@@ -6,7 +6,7 @@ use crate::language::Language;
 use crate::redact::{self, Opts};
 use crate::sanitize::{self, CheckpointFields, Excess};
 use crate::scope::{GitState, sha256_hex};
-use crate::settings::{Loaded, Settings};
+use crate::settings::{Cap, Loaded, Settings};
 use crate::{db, search};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params};
 use serde_json::{Value, json};
@@ -430,8 +430,16 @@ pub enum Outcome {
     /// The `event_id` is tombstoned or its row is forgotten.
     Forgotten,
     Rejected(String),
+    /// A storage limit in `settings.json` is invalid (0018 spec 2): a write that would raise the live count is refused, with
+    /// nothing stored and nothing evicted. The text names the setting.
+    LimitInvalid(String),
     /// Fields over their limits; nothing was stored.
     TooLong(Vec<Excess>),
+}
+
+/// The refusal text of an invalid storage limit: it names the setting and never suggests removing another memory.
+pub fn limit_invalid(setting: &str) -> String {
+    format!("`{setting}` in settings.json is invalid, so this write that adds to the stored count is refused; fix it, then write again")
 }
 
 pub struct DecisionInput<'a> {
@@ -645,18 +653,23 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
             return Ok(Outcome::Conflict { current_revision: current });
         }
         if o.trust == Trust::Agent && live_head.is_none() {
-            // Reading: "active" counts live rows; an expired row awaiting prune no longer counts.
-            let count: i64 = tx.query_row(
-                "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND trust='agent'
-                   AND state='active' AND expires_ms > ?2",
-                params![o.project_id, n.now],
-                |r| r.get(0),
-            )?;
-            if count >= i64::from(s.decisions_per_project) {
-                return Ok(Outcome::Rejected(format!(
-                    "agent decision limit reached ({}); forget or supersede an existing topic",
-                    s.decisions_per_project
-                )));
+            // off: no count at all. An invalid limit is never unlimited: a new topic waits until it is fixed. Both checks come
+            // before the first write of this transaction, so a refusal leaves every row, tombstone and chain as it was.
+            match s.decisions_per_project {
+                Cap::Off => {}
+                Cap::Invalid => return Ok(Outcome::LimitInvalid(limit_invalid("limits.decisions_per_project"))),
+                Cap::Limit(limit) => {
+                    // Reading: "active" counts live rows; an expired row awaiting prune no longer counts.
+                    let count: i64 = tx.query_row(
+                        "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND trust='agent'
+                           AND state='active' AND expires_ms > ?2",
+                        params![o.project_id, n.now],
+                        |r| r.get(0),
+                    )?;
+                    if count >= i64::from(limit) {
+                        return Ok(Outcome::Rejected(format!("agent decision limit reached ({limit}); raise or turn off `limits.decisions_per_project` in settings.json")));
+                    }
+                }
             }
         }
         if let Some(h) = &head {
@@ -705,7 +718,7 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
         return Ok(r);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, false)?;
+    let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, None)?;
     if let Outcome::Written { replayed: false, .. } = out {
         evict(&tx, o, s, clock(&tx, w)?.now)?;
     }
@@ -726,7 +739,7 @@ pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s:
     if let Some(r) = language_rejection(o, &p.stored_text()) {
         return Ok(r);
     }
-    let out = store_checkpoint(tx, o, &p, c.event_id, s, w, true)?;
+    let out = store_checkpoint(tx, o, &p, c.event_id, s, w, Some(supersede))?;
     if !supersede.is_empty()
         && let Outcome::Written { id, replayed: false, .. } = out
     {
@@ -801,7 +814,10 @@ fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput) -> Result<Prepared
     Ok(PreparedCheckpoint { cp, body, payload, sources })
 }
 
-fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_id: Option<&str>, s: &Settings, w: i64, provenance: bool) -> rusqlite::Result<Outcome> {
+/// `supersede`: None for an agent write (sources must be live); Some for the summarizer's write, whose sources are checked by
+/// provenance and which supersedes these rows (possibly none) in the same transaction once the write succeeds.
+fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_id: Option<&str>, s: &Settings, w: i64, supersede: Option<&[i64]>) -> rusqlite::Result<Outcome> {
+    let provenance = supersede.is_some();
     let n = clock(tx, w)?;
     let (cp, body, payload) = (&p.cp, &p.body, &p.payload);
     if let Some(r) = replay(tx, o.project_id, event_id, payload, n.hw)? {
@@ -813,6 +829,24 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
         match found {
             Some(r) => src.push(r),
             None => return Ok(Outcome::Rejected(format!("source {id} is not {} item of this project", if provenance { "an eligible" } else { "a live" }))),
+        }
+    }
+    // An invalid checkpoint limit refuses a write that raises the worktree's live count (never evicts, never unlimited). A write
+    // that supersedes a live checkpoint of this worktree in the same transaction is not an increase. Nothing is written yet.
+    if s.checkpoints_per_worktree == Cap::Invalid {
+        let freed: i64 = match supersede {
+            Some(ids) if !ids.is_empty() => tx.query_row(
+                &format!(
+                    "SELECT count(*) FROM memory WHERE project_id=?1 AND worktree_id=?2 AND kind='checkpoint' AND state='active' AND expires_ms > ?3 AND id IN ({})",
+                    id_list(ids)
+                ),
+                params![o.project_id, o.worktree_id, n.now],
+                |r| r.get(0),
+            )?,
+            _ => 0,
+        };
+        if freed < 1 {
+            return Ok(Outcome::LimitInvalid(limit_invalid("limits.checkpoints_per_worktree")));
         }
     }
     let new = NewRow {
@@ -845,6 +879,8 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
 /// Section 6 item 8: over the limit, the oldest (smallest seq) live checkpoints of the worktree
 /// become forgotten with `forget_root_id` NULL. The new checkpoint is never rejected.
 fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64) -> rusqlite::Result<()> {
+    // off: no count eviction; invalid: none either, until the setting is fixed
+    let Cap::Limit(limit) = s.checkpoints_per_worktree else { return Ok(()) };
     let ids: Vec<i64> = {
         let mut st = tx.prepare(
             "SELECT id FROM memory WHERE project_id=?1 AND worktree_id=?2 AND kind='checkpoint'
@@ -852,7 +888,7 @@ fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64) -> rusqlite::Resu
         )?;
         st.query_map(params![o.project_id, o.worktree_id, now], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
-    let over = ids.len().saturating_sub(s.checkpoints_per_worktree as usize);
+    let over = ids.len().saturating_sub(limit as usize);
     for id in &ids[..over] {
         tx.execute(
             "UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?2 WHERE id=?1",

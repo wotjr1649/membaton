@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_DURATION_HOURS: u64 = 365 * 24;
+/// The longest minutes setting: the same 365 days as a duration, so no minutes-to-milliseconds product can overflow.
+const MAX_MINUTES: u32 = 365 * 24 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -18,18 +20,12 @@ pub struct Settings {
     pub prompt_delta_max_items: u32,
     pub stale_reverify_after: Duration,
     pub stale_promote_before_expiry: Duration,
-    pub decisions_per_project: u32,
-    pub checkpoints_per_worktree: u32,
-    /// 0017 spec 2 (U102): `limits.standing_per_project` and `limits.standing_per_session`.
-    pub standing_per_project: u32,
-    pub standing_per_session: u32,
-    /// `retention.standing_grace`, `retention.backup`, `retention.codex_logs`.
-    pub retention_standing_grace: Duration,
-    pub retention_backup: Duration,
-    pub retention_codex_logs: Duration,
-    /// `inject.stale.standing_review_after` and `inject.stale.handoff_before_expiry`.
-    pub stale_standing_review_after: Duration,
-    pub stale_handoff_before_expiry: Duration,
+    pub decisions_per_project: Cap,
+    pub checkpoints_per_worktree: Cap,
+    /// 0018 spec 2: the capacity warnings of doctor (`limits.warn_*`); a warning never writes or deletes.
+    pub warn_checkpoints_per_worktree: u32,
+    pub warn_decisions_per_project: u32,
+    pub warn_database_mib: u32,
     /// Optional here: the per-user default is computed in M2.
     pub daemon_port: Option<u16>,
     pub git_path: Option<String>,
@@ -37,6 +33,34 @@ pub struct Settings {
     /// The `summarizer.*` keys (section 16), which the daemon re-reads without a restart.
     pub summarizer: SummarizerSettings,
 }
+
+/// A count limit that can be off (0018 spec 2). `Invalid` is the state of a wrong value in the file: never unlimited and
+/// never the default, so each caller fails safe (no automatic call, no count eviction, no increase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cap {
+    Off,
+    Limit(u32),
+    Invalid,
+}
+
+impl Cap {
+    /// Whether one more may be added to `used`: always when off, below the number when limited, never when invalid
+    /// (and never under `Limit(0)`, the pause of `summarizer.daily_calls`).
+    pub fn allows(self, used: i64) -> bool {
+        match self {
+            Cap::Off => true,
+            Cap::Limit(n) => used < i64::from(n),
+            Cap::Invalid => false,
+        }
+    }
+}
+
+// The staged defaults of the three caps (0018 plan P1): today's finite values stay until the guards that make "off"
+// safe land (P4 for daily calls, P5 for the storage limits), where each becomes `Cap::Off`. An explicit "off" in the file
+// already means unlimited.
+pub const DEFAULT_DAILY_CALLS: Cap = Cap::Limit(200);
+pub const DEFAULT_DECISIONS_PER_PROJECT: Cap = Cap::Limit(200);
+pub const DEFAULT_CHECKPOINTS_PER_WORKTREE: Cap = Cap::Limit(300);
 
 /// The four summarizer backends.
 pub const BACKENDS: [&str; 4] = ["codex", "claude", "anthropic", "openai"];
@@ -48,6 +72,7 @@ pub fn vendor(backend: &str) -> &'static str {
 
 // The reasons of the list error (a fixed set of texts: no value from the file is shown).
 pub const LIST_FILE: &str = "settings.json cannot be read as a JSON object";
+pub const LIST_PARENT: &str = "`summarizer` is not an object of settings";
 pub const LIST_NOT_NAMES: &str = "`summarizer.backends` is not a list of backend names";
 pub const LIST_UNKNOWN: &str = "`summarizer.backends` names an unknown backend";
 pub const LIST_TWICE: &str = "`summarizer.backends` names a backend twice";
@@ -66,11 +91,26 @@ pub struct SummarizerSettings {
     pub anthropic_effort: String,
     pub openai_effort: String,
     pub idle_minutes: u32,
-    /// 0 stops all runs.
-    pub daily_calls: u32,
+    /// `Limit(0)` stops all runs; `Invalid` stops them until a valid reload.
+    pub daily_calls: Cap,
     pub timeout_seconds: u32,
     pub codex_path: Option<String>,
     pub claude_path: Option<String>,
+    /// 0018 spec 2 (U102), file only, in the units named: reached automatic calls of one session per hour.
+    pub session_calls_per_hour: u32,
+    /// Consecutive reached transient failures of a backend that open its circuit, then the three cooldowns.
+    pub breaker_failures: u32,
+    pub breaker_first_minutes: u32,
+    pub breaker_second_minutes: u32,
+    pub breaker_later_minutes: u32,
+    /// The retry delay from the eighth failure, and the wait for a usage limit that gave no reset time.
+    pub stuck_retry_minutes: u32,
+    pub limit_retry_minutes: u32,
+    /// The open-turn size trigger, the least gap between two open-turn calls and the share of a finite daily cap after
+    /// which they stop (1 to 100).
+    pub open_turn_chars: u32,
+    pub open_turn_interval_minutes: u32,
+    pub open_turn_cap_percent: u32,
 }
 
 impl Default for SummarizerSettings {
@@ -82,10 +122,20 @@ impl Default for SummarizerSettings {
             anthropic_effort: "low".into(),
             openai_effort: "low".into(),
             idle_minutes: 5,
-            daily_calls: 200,
+            daily_calls: DEFAULT_DAILY_CALLS,
             timeout_seconds: 120,
             codex_path: None,
             claude_path: None,
+            session_calls_per_hour: 20,
+            breaker_failures: 3,
+            breaker_first_minutes: 5,
+            breaker_second_minutes: 15,
+            breaker_later_minutes: 60,
+            stuck_retry_minutes: 360,
+            limit_retry_minutes: 60,
+            open_turn_chars: 10_000,
+            open_turn_interval_minutes: 10,
+            open_turn_cap_percent: 80,
         }
     }
 }
@@ -145,15 +195,11 @@ impl Default for Settings {
             prompt_delta_max_items: 3,
             stale_reverify_after: days(60),
             stale_promote_before_expiry: days(14),
-            decisions_per_project: 200,
-            checkpoints_per_worktree: 300,
-            standing_per_project: 30,
-            standing_per_session: 3,
-            retention_standing_grace: days(90),
-            retention_backup: days(30),
-            retention_codex_logs: days(14),
-            stale_standing_review_after: days(180),
-            stale_handoff_before_expiry: days(7),
+            decisions_per_project: DEFAULT_DECISIONS_PER_PROJECT,
+            checkpoints_per_worktree: DEFAULT_CHECKPOINTS_PER_WORKTREE,
+            warn_checkpoints_per_worktree: 10_000,
+            warn_decisions_per_project: 1000,
+            warn_database_mib: 512,
             daemon_port: None,
             git_path: None,
             metrics_enabled: true,
@@ -166,6 +212,8 @@ impl Default for Settings {
 enum Kind {
     Duration,
     Count { min: u32 },
+    /// A count of at least `min`, or the exact string `"off"` (0018 spec 2): becomes a `Cap`.
+    Cap { min: u32 },
     Port,
     Bool,
     Str,
@@ -183,21 +231,17 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("retention.checkpoint", Kind::Duration, false),
     ("retention.decision", Kind::Duration, false),
     ("retention.grace", Kind::Duration, false),
-    ("retention.standing_grace", Kind::Duration, false),
-    ("retention.backup", Kind::Duration, false),
-    ("retention.codex_logs", Kind::Duration, false),
     ("inject.session_start.max_tokens", Kind::Count { min: 1 }, true),
     ("inject.session_start.decisions", Kind::Count { min: 0 }, true),
     ("inject.session_start.other_worktrees", Kind::Count { min: 0 }, true),
     ("inject.prompt_delta.max_items", Kind::Count { min: 0 }, true), // 0 turns the delta off
     ("inject.stale.reverify_after", Kind::Duration, true),
     ("inject.stale.promote_before_expiry", Kind::Duration, true),
-    ("inject.stale.standing_review_after", Kind::Duration, false),
-    ("inject.stale.handoff_before_expiry", Kind::Duration, false),
-    ("limits.decisions_per_project", Kind::Count { min: 1 }, false),
-    ("limits.checkpoints_per_worktree", Kind::Count { min: 1 }, false),
-    ("limits.standing_per_project", Kind::Count { min: 1 }, false),
-    ("limits.standing_per_session", Kind::Count { min: 1 }, false),
+    ("limits.decisions_per_project", Kind::Cap { min: 1 }, false),
+    ("limits.checkpoints_per_worktree", Kind::Cap { min: 1 }, false),
+    ("limits.warn_checkpoints_per_worktree", Kind::Count { min: 1 }, false),
+    ("limits.warn_decisions_per_project", Kind::Count { min: 1 }, false),
+    ("limits.warn_database_mib", Kind::Count { min: 1 }, false),
     ("daemon.port", Kind::Port, false),
     ("git.path", Kind::Str, false),
     ("metrics.enabled", Kind::Bool, true),
@@ -210,8 +254,18 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.anthropic.effort", Kind::OneOf(&["low", "none"]), false),
     ("summarizer.openai.effort", Kind::OneOf(&["low", "none"]), false),
     ("summarizer.idle_minutes", Kind::Between { min: 1, max: 1440 }, false),
-    ("summarizer.daily_calls", Kind::Count { min: 0 }, false),
+    ("summarizer.daily_calls", Kind::Cap { min: 0 }, false),
     ("summarizer.timeout_seconds", Kind::Between { min: 10, max: 600 }, false),
+    ("summarizer.session_calls_per_hour", Kind::Count { min: 1 }, false),
+    ("summarizer.breaker_failures", Kind::Count { min: 1 }, false),
+    ("summarizer.breaker_first_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.breaker_second_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.breaker_later_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.stuck_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.limit_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.open_turn_chars", Kind::Count { min: 1 }, false),
+    ("summarizer.open_turn_interval_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
+    ("summarizer.open_turn_cap_percent", Kind::Between { min: 1, max: 100 }, false),
     ("summarizer.codex_path", Kind::Exe, false),
     ("summarizer.claude_path", Kind::Exe, false),
 ];
@@ -254,6 +308,9 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
         (Kind::Duration, _) => Err("expected a duration such as \"30d\" or \"12h\" (1h to 365d)".into()),
         (Kind::Count { min }, Value::Number(n)) if n.as_u64().is_some_and(|x| x >= min as u64 && x <= u32::MAX as u64) => Ok(()),
         (Kind::Count { min }, _) => Err(format!("expected an integer of at least {min}")),
+        (Kind::Cap { .. }, Value::String(s)) if s == "off" => Ok(()),
+        (Kind::Cap { min }, Value::Number(n)) if n.as_u64().is_some_and(|x| x >= min as u64 && x <= u32::MAX as u64) => Ok(()),
+        (Kind::Cap { min }, _) => Err(format!("expected an integer of at least {min} or \"off\"")),
         (Kind::Port, Value::Number(n)) if n.as_u64().is_some_and(|x| (1..=65535).contains(&x)) => Ok(()),
         (Kind::Port, _) => Err("expected a port from 1 to 65535".into()),
         (Kind::Bool, Value::Bool(_)) => Ok(()),
@@ -274,7 +331,8 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
 fn from_text(kind: Kind, s: &str) -> Value {
     match kind {
         Kind::Duration | Kind::Str | Kind::OneOf(_) | Kind::Exe => Value::String(s.to_string()),
-        Kind::Count { .. } | Kind::Port | Kind::Between { .. } => s.parse::<u64>().map_or(Value::Null, Value::from),
+        Kind::Cap { .. } if s == "off" => Value::String(s.to_string()),
+        Kind::Count { .. } | Kind::Cap { .. } | Kind::Port | Kind::Between { .. } => s.parse::<u64>().map_or(Value::Null, Value::from),
         Kind::Backends => serde_json::from_str(s).unwrap_or(Value::Null),
         Kind::Bool => match s.to_ascii_lowercase().as_str() {
             "true" | "1" => Value::Bool(true),
@@ -285,10 +343,25 @@ fn from_text(kind: Kind, s: &str) -> Value {
 }
 
 impl Settings {
+    /// `warn_database_mib` in bytes, widened before the multiplication.
+    pub fn warn_database_bytes(&self) -> u64 {
+        u64::from(self.warn_database_mib) * 1024 * 1024
+    }
+
+    fn set_cap(&mut self, key: &str, cap: Cap) {
+        match key {
+            "limits.decisions_per_project" => self.decisions_per_project = cap,
+            "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap,
+            "summarizer.daily_calls" => self.summarizer.daily_calls = cap,
+            _ => {}
+        }
+    }
+
     /// `v` has passed `check`.
     fn apply(&mut self, key: &str, v: &Value) {
         let dur = || parse_duration(v.as_str().unwrap_or("")).unwrap_or_default();
         let num = || v.as_u64().unwrap_or(0) as u32;
+        let cap = || v.as_u64().map_or(Cap::Off, |n| Cap::Limit(n as u32));
         match key {
             "retention.checkpoint" => self.retention_checkpoint = dur(),
             "retention.decision" => self.retention_decision = dur(),
@@ -299,15 +372,11 @@ impl Settings {
             "inject.prompt_delta.max_items" => self.prompt_delta_max_items = num(),
             "inject.stale.reverify_after" => self.stale_reverify_after = dur(),
             "inject.stale.promote_before_expiry" => self.stale_promote_before_expiry = dur(),
-            "limits.decisions_per_project" => self.decisions_per_project = num(),
-            "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = num(),
-            "limits.standing_per_project" => self.standing_per_project = num(),
-            "limits.standing_per_session" => self.standing_per_session = num(),
-            "retention.standing_grace" => self.retention_standing_grace = dur(),
-            "retention.backup" => self.retention_backup = dur(),
-            "retention.codex_logs" => self.retention_codex_logs = dur(),
-            "inject.stale.standing_review_after" => self.stale_standing_review_after = dur(),
-            "inject.stale.handoff_before_expiry" => self.stale_handoff_before_expiry = dur(),
+            "limits.decisions_per_project" => self.decisions_per_project = cap(),
+            "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap(),
+            "limits.warn_checkpoints_per_worktree" => self.warn_checkpoints_per_worktree = num(),
+            "limits.warn_decisions_per_project" => self.warn_decisions_per_project = num(),
+            "limits.warn_database_mib" => self.warn_database_mib = num(),
             "daemon.port" => self.daemon_port = Some(num() as u16),
             "git.path" => self.git_path = v.as_str().map(String::from),
             "metrics.enabled" => self.metrics_enabled = v.as_bool().unwrap_or(true),
@@ -320,8 +389,18 @@ impl Settings {
             "summarizer.anthropic.effort" => self.summarizer.anthropic_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.openai.effort" => self.summarizer.openai_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.idle_minutes" => self.summarizer.idle_minutes = num(),
-            "summarizer.daily_calls" => self.summarizer.daily_calls = num(),
+            "summarizer.daily_calls" => self.summarizer.daily_calls = cap(),
             "summarizer.timeout_seconds" => self.summarizer.timeout_seconds = num(),
+            "summarizer.session_calls_per_hour" => self.summarizer.session_calls_per_hour = num(),
+            "summarizer.breaker_failures" => self.summarizer.breaker_failures = num(),
+            "summarizer.breaker_first_minutes" => self.summarizer.breaker_first_minutes = num(),
+            "summarizer.breaker_second_minutes" => self.summarizer.breaker_second_minutes = num(),
+            "summarizer.breaker_later_minutes" => self.summarizer.breaker_later_minutes = num(),
+            "summarizer.stuck_retry_minutes" => self.summarizer.stuck_retry_minutes = num(),
+            "summarizer.limit_retry_minutes" => self.summarizer.limit_retry_minutes = num(),
+            "summarizer.open_turn_chars" => self.summarizer.open_turn_chars = num(),
+            "summarizer.open_turn_interval_minutes" => self.summarizer.open_turn_interval_minutes = num(),
+            "summarizer.open_turn_cap_percent" => self.summarizer.open_turn_cap_percent = num(),
             "summarizer.codex_path" => self.summarizer.codex_path = v.as_str().map(String::from),
             "summarizer.claude_path" => self.summarizer.claude_path = v.as_str().map(String::from),
             _ => {}
@@ -382,9 +461,25 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                             Ok(()) => l.settings.apply(&key, &v),
                             // the list does not behave as its default: the list error holds (reported below)
                             Err(_) if matches!(kind, Kind::Backends) => l.settings.summarizer.backends = backend_list(&v),
-                            Err(e) => l.errors.push(format!("{key}: {e}")),
+                            // a wrong cap is neither its default nor unlimited: callers fail safe on `Cap::Invalid`
+                            Err(e) => {
+                                if matches!(kind, Kind::Cap { .. }) {
+                                    l.settings.set_cap(&key, Cap::Invalid);
+                                }
+                                l.errors.push(format!("{key}: {e}"))
+                            }
                         },
                         None if KEYS.iter().any(|k| k.0.starts_with(&format!("{key}."))) => {
+                            // a parent that is not an object hides its caps: they are unknown, so none of them is unlimited
+                            for (k, kind, _) in KEYS {
+                                if matches!(kind, Kind::Cap { .. }) && k.starts_with(&format!("{key}.")) {
+                                    l.settings.set_cap(k, Cap::Invalid);
+                                }
+                            }
+                            // and a `summarizer` that is no object hides the list: an explicit opt-out must not be guessed from it
+                            if key == "summarizer" {
+                                l.settings.summarizer.backends = Err(LIST_PARENT);
+                            }
                             l.errors.push(format!("{key}: expected an object of settings"))
                         }
                         None => l.warnings.push(format!("unknown key {key}")),
@@ -399,6 +494,10 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     }
     if l.errors.last().is_some_and(|e| e.starts_with("settings.json: ")) {
         l.settings.summarizer.backends = Err(LIST_FILE);
+        // a file that cannot be read as an object hides every cap: the user's "off" or number is unknown, so each fails safe
+        for k in ["limits.decisions_per_project", "limits.checkpoints_per_worktree", "summarizer.daily_calls"] {
+            l.settings.set_cap(k, Cap::Invalid);
+        }
     }
     for (key, kind, env_ok) in KEYS {
         if !env_ok {
@@ -413,8 +512,16 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
             }
         }
     }
-    // a wrong `cross_vendor` behaves as false, so a two-vendor list is then invalid
+    // the cooldowns never decrease; a wrong sequence is reported on the later key and all three are the defaults
     let sum = &mut l.settings.summarizer;
+    let (a, b, c) = (sum.breaker_first_minutes, sum.breaker_second_minutes, sum.breaker_later_minutes);
+    if a > b || b > c {
+        let (key, then) = if a > b { ("breaker_second_minutes", "breaker_first_minutes") } else { ("breaker_later_minutes", "breaker_second_minutes") };
+        l.errors.push(format!("summarizer.{key}: must not be less than summarizer.{then}"));
+        let d = SummarizerSettings::default();
+        (sum.breaker_first_minutes, sum.breaker_second_minutes, sum.breaker_later_minutes) = (d.breaker_first_minutes, d.breaker_second_minutes, d.breaker_later_minutes);
+    }
+    // a wrong `cross_vendor` behaves as false, so a two-vendor list is then invalid
     if let Ok(list) = &sum.backends
         && !sum.cross_vendor
         && list.iter().any(|b| vendor(b) != vendor(&list[0]))
@@ -423,6 +530,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     }
     if let Err(reason) = sum.backends
         && reason != LIST_FILE
+        && reason != LIST_PARENT
     {
         l.errors.push(format!("summarizer.backends: {reason}"));
     }
