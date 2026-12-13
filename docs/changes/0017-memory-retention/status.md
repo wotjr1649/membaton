@@ -8,4 +8,5 @@
 - 0018 shipped the fixes and deferred the unused P1 settings. Recheck Codex log maintenance at P7. Only 0017 P8 host spikes and one evaluation are approved under [U102](../../specs/decisions.md#u102), with notice first. Release and installation need separate approval.
 - P2: revised settings and examples, ordinary priority, within-grace decision reads and doctor warnings on schema 7. Full tests, Clippy and load checks passed. Estimated fixed cost remains 498 of 500. Independent review ACCEPT. See `artifacts/0017/p2-worker.md` and `p2-review.md`.
 - P2 test follow-up: removed reference cycles in summarizer fixtures. Reproduced the teardown failure and verified normal cleanup on the corrected tree. Earlier residuals, final checks and independent ACCEPT are recorded in `artifacts/0017/p2-lab-inventory.md`, `p2-clean-worker.md` and `p2-clean-review.md`.
-- Next, P3 schema 8 migration and session-start expiry and handoff notices.
+- [U114](../../specs/decisions.md#u114) adds a [file-order correction](spec.md#file-order) as P3a before P4. Independent [U15](../../specs/decisions.md#u15) amendment audit PASS on 2026-12-14. See `artifacts/0017/u114-audit.md`.
+- Next, finish P3 schema 8 migration and session-start expiry and handoff notices, then implement P3a.

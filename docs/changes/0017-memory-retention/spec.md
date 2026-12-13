@@ -23,6 +23,12 @@ File-only settings follow [validation and restart rules](../../specs/settings.md
 
 Keep the [released defaults](../../specs/settings.md). Add `retention.codex_logs` (`14d`) only if the P7 source check requires MemBaton cleanup. Format limits remain constants. Quotes take 8–300 characters, previews 120, `decisions` 5 ids, `conflicts` 3 entries and notices 3 titles per kind.
 
+### File order
+
+[U114](../../specs/decisions.md#u114) applies to every file setting. Resolve object members in source order, descending into groups in place. Keep the last complete member for an identical JSON name at its final position. When nested and dotted paths name the same leaf, validate only the last occurrence. A winning `null` restores the default, including an unlimited optional cap or the empty backend list. An invalid winner takes the existing error path. Never recover an earlier value. Preserve errors for malformed parent groups, protections for hidden keys, environment precedence, reload boundaries and the prune guard.
+
+Keep this ordering local to settings. Preserve the relative order and values of unrelated members on locked atomic writes, including unknown settings. An explicit write must update the effective leaf even if its winning representation is dotted. Do not reorder or rewrite the file on read. Keep payload hashes, summary ids and protocol JSON unchanged. The release notes must warn that duplicate configurations can change effective values.
+
 ## 3. Released safeguards
 
 Keep [branch protection and bounded reads](../../specs/storage.md#bounded-reads), [paging](../../specs/daemon.md#list-pages), [waits](../../specs/delivery.md#summary-wait-notices) and [ordered summarization](../../specs/summarizer-runs.md). Project-filter every id. Select narrow fields, counts and ordered limits per group before loading bodies. Extend the warning-size load tests.
@@ -144,4 +150,4 @@ Follow [plan checks](plan.md#tests), including the unchanged 500-token ceiling. 
 
 ## 13. Contracts changed at closing
 
-Sections 2–9 amend [settings](../../specs/settings.md), [storage](../../specs/storage.md), [scope-session](../../specs/scope-session.md), [injection](../../specs/injection.md), [delivery](../../specs/delivery.md), [hosts](../../specs/hosts.md), [MCP](../../specs/mcp-tools.md), [summarizer runs](../../specs/summarizer-runs.md), [backends](../../specs/summarizer-backends.md), [transcripts](../../specs/transcript.md), [doctor](../../specs/distribution.md#doctor) and [CLI](../../specs/cli.md). At close update [decisions](../../specs/decisions.md) D4, U99–U102 and U105.
+Sections 2–9 amend [settings](../../specs/settings.md), [storage](../../specs/storage.md), [scope-session](../../specs/scope-session.md), [injection](../../specs/injection.md), [delivery](../../specs/delivery.md), [hosts](../../specs/hosts.md), [MCP](../../specs/mcp-tools.md), [summarizer runs](../../specs/summarizer-runs.md), [backends](../../specs/summarizer-backends.md), [transcripts](../../specs/transcript.md), [doctor](../../specs/distribution.md#doctor) and [CLI](../../specs/cli.md). At close update [decisions](../../specs/decisions.md) D2, D4, U99–U102, U105 and U114.
