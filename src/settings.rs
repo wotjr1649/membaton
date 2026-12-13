@@ -1,7 +1,11 @@
 //! Settings (spec section 10): `settings.json` in the MemBaton home, nested by dotted key,
 //! with environment variable overrides for the keys that allow them.
 
-use serde_json::{Map, Value};
+use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, Serializer};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -502,17 +506,116 @@ pub fn settings_path(home: &Path) -> PathBuf {
     home.join("settings.json")
 }
 
-/// Flattens nested objects into dotted keys; a known key is a leaf even if its value is an object.
-fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
-    match v {
-        Value::Object(m) if spec(prefix).is_none() => {
-            for (k, v) in m {
-                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-                flatten(&key, v, out);
+/// A JSON document that keeps object members in file order (serde_json's map sorts them, which loses which of a nested and a
+/// dotted spelling comes last). A repeated name in one object keeps only its last member, at its last position (0017 U114).
+enum Node {
+    Leaf(Value),
+    Arr(Vec<Node>),
+    Obj(Vec<(String, Node)>),
+}
+
+struct NodeVisitor;
+
+impl<'de> Visitor<'de> for NodeVisitor {
+    type Value = Node;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Node, E> {
+        Ok(Node::Leaf(v.into()))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Node, E> {
+        Ok(Node::Leaf(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Node, E> {
+        Ok(Node::Leaf(v.into()))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Node, E> {
+        Ok(Node::Leaf(v.into()))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Node, E> {
+        Ok(Node::Leaf(v.into()))
+    }
+    fn visit_unit<E>(self) -> Result<Node, E> {
+        Ok(Node::Leaf(Value::Null))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
+        let mut items = Vec::new();
+        while let Some(n) = a.next_element()? {
+            items.push(n);
+        }
+        Ok(Node::Arr(items))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
+        let mut all: Vec<(String, Node)> = Vec::new();
+        while let Some(e) = a.next_entry()? {
+            all.push(e);
+        }
+        let mut seen = HashSet::new();
+        let mut kept: Vec<_> = all.into_iter().rev().filter(|(k, _)| seen.insert(k.clone())).collect();
+        kept.reverse();
+        Ok(Node::Obj(kept))
+    }
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Node, D::Error> {
+        d.deserialize_any(NodeVisitor)
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Node::Leaf(v) => v.serialize(s),
+            Node::Arr(a) => a.serialize(s),
+            Node::Obj(m) => {
+                let mut o = s.serialize_map(Some(m.len()))?;
+                for (k, v) in m {
+                    o.serialize_entry(k, v)?;
+                }
+                o.end()
             }
         }
-        _ => out.push((prefix.to_string(), v.clone())),
     }
+}
+
+impl Node {
+    fn value(&self) -> Value {
+        match self {
+            Node::Leaf(v) => v.clone(),
+            Node::Arr(a) => Value::Array(a.iter().map(Node::value).collect()),
+            Node::Obj(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), v.value())).collect()),
+        }
+    }
+}
+
+/// `settings.json` text (a leading BOM allowed) in file order.
+fn parse(text: &str) -> Result<Node, serde_json::Error> {
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+/// The dotted key of member `k` under `prefix`; a top-level member, and one of a group with an empty name, has no prefix.
+/// `flatten` and `last_at` both use this, so they never disagree on where a key is.
+fn join(prefix: &str, k: &str) -> String {
+    if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") }
+}
+
+/// Flattens nested objects into dotted keys in file order; a known key is a leaf even if its value is an object.
+fn flatten(prefix: &str, n: &Node, out: &mut Vec<(String, Value)>) {
+    match n {
+        Node::Obj(m) if spec(prefix).is_none() => {
+            for (k, n) in m {
+                flatten(&join(prefix, k), n, out);
+            }
+        }
+        _ => out.push((prefix.to_string(), n.value())),
+    }
+}
+
+/// A key that names a group of known keys, not one of them.
+fn is_group(key: &str) -> bool {
+    spec(key).is_none() && KEYS.iter().any(|k| k.0.starts_with(&format!("{key}.")))
 }
 
 /// Loads `<home>/settings.json`, then applies the environment (`env` returns a variable's value).
@@ -520,10 +623,17 @@ fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
 pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     let mut l = Loaded { settings: Settings::default(), errors: vec![], warnings: vec![] };
     match std::fs::read_to_string(settings_path(home)) {
-        Ok(text) => match serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
-            Ok(root @ Value::Object(_)) => {
+        Ok(text) => match parse(&text) {
+            Ok(root @ Node::Obj(_)) => {
                 let mut leaves = Vec::new();
                 flatten("", &root, &mut leaves);
+                // the last occurrence of a key, nested or dotted, is the only one that counts; a null there is the default
+                let mut seen = HashSet::new();
+                leaves = leaves.into_iter().rev().filter(|(k, _)| seen.insert(k.clone())).collect();
+                leaves.reverse();
+                // a malformed group first, so an explicit child keeps its value wherever the group stands in the file; then by key,
+                // so the diagnostics keep their order (what is left no longer depends on the order)
+                leaves.sort_by_cached_key(|(k, _)| (!is_group(k), k.clone()));
                 for (key, v) in leaves {
                     if key == "$schema" {
                         continue;
@@ -542,7 +652,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                                 l.errors.push(format!("{key}: {e}"))
                             }
                         },
-                        None if KEYS.iter().any(|k| k.0.starts_with(&format!("{key}."))) => {
+                        None if is_group(&key) => {
                             // a parent that is not an object hides its caps: they are unknown, so none of them is unlimited
                             for (k, kind, _) in KEYS {
                                 if matches!(kind, Kind::Cap { .. }) && k.starts_with(&format!("{key}.")) {
@@ -629,24 +739,15 @@ pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {
     let _lock = lock(home)?;
     let path = settings_path(home);
     let mut root = match std::fs::read_to_string(&path) {
-        Ok(t) => match serde_json::from_str::<Value>(t.strip_prefix('\u{feff}').unwrap_or(&t)) {
-            Ok(Value::Object(m)) => m,
+        Ok(t) => match parse(&t) {
+            Ok(Node::Obj(m)) => m,
             _ => return Err("settings.json is broken; fix or remove it first".into()),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("settings.json: {e}")),
     };
-    let parts: Vec<&str> = key.split('.').collect();
-    let mut node = &mut root;
-    for part in &parts[..parts.len() - 1] {
-        let entry = node.entry(part.to_string()).or_insert_with(|| Value::Object(Map::new()));
-        if !entry.is_object() {
-            *entry = Value::Object(Map::new());
-        }
-        node = entry.as_object_mut().unwrap();
-    }
-    node.insert(parts[parts.len() - 1].to_string(), v);
-    let body = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    store(&mut root, key, Node::Leaf(v))?;
+    let body = serde_json::to_string_pretty(&Node::Obj(root)).map_err(|e| e.to_string())?;
     let tmp = home.join(format!("settings.json.{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         use std::io::Write;
@@ -659,6 +760,55 @@ pub fn set(home: &Path, key: &str, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
+}
+
+/// The position (member indexes from the root) of the last occurrence of `key`, nested or dotted: the one `load` honors.
+fn last_at(m: &[(String, Node)], prefix: &str, key: &str, path: &mut Vec<usize>, best: &mut Option<Vec<usize>>) {
+    for (i, (k, n)) in m.iter().enumerate() {
+        let full = join(prefix, k);
+        path.push(i);
+        if full == key {
+            *best = Some(path.clone());
+        } else if let Node::Obj(c) = n
+            && (full.is_empty() || key.starts_with(&format!("{full}.")))
+        {
+            last_at(c, &full, key, path, best);
+        }
+        path.pop();
+    }
+}
+
+/// Replaces the effective occurrence of `key` in place, so an unrelated member keeps its place; a key with none is added under
+/// its nested groups at the end. A group that is no object is never replaced: that would turn a hidden `summarizer` or `limits`
+/// into a valid empty one (an opt-out, a default cap), so the write is refused and the file stays.
+fn store(root: &mut Vec<(String, Node)>, key: &str, v: Node) -> Result<(), String> {
+    let (mut path, mut best) = (Vec::new(), None);
+    last_at(root, "", key, &mut path, &mut best);
+    if let Some(p) = best {
+        let mut node = &mut root[p[0]].1;
+        for &i in &p[1..] {
+            node = match node {
+                Node::Obj(m) => &mut m[i].1,
+                _ => unreachable!("last_at only descends into objects"),
+            };
+        }
+        *node = v;
+        return Ok(());
+    }
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut m = root;
+    for (n, part) in parts[..parts.len() - 1].iter().enumerate() {
+        let i = m.iter().position(|(k, _)| k == part).unwrap_or_else(|| {
+            m.push((part.to_string(), Node::Obj(Vec::new())));
+            m.len() - 1
+        });
+        let Node::Obj(c) = &mut m[i].1 else {
+            return Err(format!("`{}` in settings.json is not an object of settings; fix it first", parts[..=n].join(".")));
+        };
+        m = c;
+    }
+    m.push((parts[parts.len() - 1].to_string(), v));
+    Ok(())
 }
 
 /// The exclusive lock on `settings.json.lock` (kept, never deleted), retried every 50 ms up to 5 seconds; released when dropped.

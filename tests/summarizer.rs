@@ -2026,6 +2026,34 @@ fn a_malformed_settings_file_or_parent_stops_automatic_calls_until_a_valid_reloa
     assert!(lab.ses(Host::Codex, "A").pending.is_none());
 }
 
+/// 0017 P3a (U114): the hot reload resolves a nested and a dotted spelling of one key by file order, a final null is the default, and
+/// a malformed parent keeps hiding the list and the cap whichever side of it an explicit null stands.
+#[test]
+fn the_hot_reload_reads_the_last_spelling_of_a_key_in_file_order() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let raw = |text: &str| {
+        let p = lab.home().join("settings.json");
+        std::fs::write(&p, text).unwrap();
+        let mut b = lab.bump.lock().unwrap();
+        *b += 1;
+        set_mtime(&p, policy::wall_ms() + *b * 1000);
+        drop(b);
+        lab.core.summarizer.reload();
+        lab.core.summarizer.settings()
+    };
+    use membaton::settings::{Cap, LIST_PARENT};
+    let s = raw(r#"{"summarizer.backends": ["anthropic"], "summarizer": {"backends": []}}"#);
+    assert!(s.list().is_empty());
+    let s = raw(r#"{"summarizer": {"backends": []}, "summarizer.backends": ["anthropic"]}"#);
+    assert_eq!(s.list(), ["anthropic"]);
+    let s = raw(r#"{"summarizer": {"daily_calls": 5}, "summarizer.daily_calls": null}"#);
+    assert_eq!(s.daily_calls, Cap::Off);
+    for text in [r#"{"summarizer": 5, "summarizer.backends": null}"#, r#"{"summarizer.backends": null, "summarizer": 5}"#] {
+        let s = raw(text);
+        assert_eq!((s.backends.clone(), s.daily_calls), (Err(LIST_PARENT), Cap::Invalid), "{text}");
+    }
+}
+
 /// 0018 spec 2: the keys of the policy table reach the summarizer's settings through the same reload, and a change
 /// is seen by the next run.
 #[test]

@@ -1527,14 +1527,18 @@ fn dropped_log_lines_are_counted_on_the_next_line() {
 }
 
 /// `server/discover` reads the settings on one local thread with a queue of 16: past that, the busy answer; the
-/// reader keeps reading while the read is held, EOF included.
+/// reader keeps reading while the read is held, EOF included. The thread holds id 1 before the rest are sent, so the
+/// queue takes exactly 2..=17 and ids 18..=20 are busy.
 #[test]
 fn discovers_wait_on_one_local_thread_with_a_queue_of_16() {
     let home = TestHome::new(true);
+    std::fs::write(home.path().join("test-relay-trace"), "").unwrap();
     let hold = home.path().join("test-relay-settings-hold");
     std::fs::write(&hold, "").unwrap();
     let mut r = Relay::start("codex", home.path());
-    for id in 1..=20 {
+    r.send(&req(1, "server/discover", json!({"_meta": meta(MODERN)})));
+    wait_log(&home, " codex mcp-relay-test discover 1", 1);
+    for id in 2..=20 {
         r.send(&req(id, "server/discover", json!({"_meta": meta(MODERN)})));
     }
     r.send(&req(99, "tools/list", json!({})));
@@ -1547,12 +1551,12 @@ fn discovers_wait_on_one_local_thread_with_a_queue_of_16() {
         assert_eq!(a["error"], json!({"code": -32006, "message": BUSY_MESSAGE}), "{a}");
         busy.push(a["id"].as_i64().unwrap());
     }
-    // sixteen queued, and the one the local thread holds if it took it before the queue filled
-    assert!(busy == (17..=20).collect::<Vec<_>>() || busy == (18..=20).collect::<Vec<_>>(), "{busy:?}");
+    // the one the local thread holds, then sixteen queued
+    assert_eq!(busy, (18..=20).collect::<Vec<_>>());
     std::fs::remove_file(&hold).unwrap();
     let mut ids: Vec<i64> = (0..20 - busy.len()).map(|_| r.next(Duration::from_secs(20))).inspect(|a| assert!(a["result"]["instructions"].is_string(), "{a}")).map(|a| a["id"].as_i64().unwrap()).collect();
     ids.sort();
-    assert_eq!(ids, (1..=20 - busy.len() as i64).collect::<Vec<_>>());
+    assert_eq!(ids, (1..=17).collect::<Vec<_>>());
     std::fs::write(&hold, "").unwrap();
     r.send(&req(50, "server/discover", json!({"_meta": meta(MODERN)})));
     let took = r.close();

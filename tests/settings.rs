@@ -555,7 +555,7 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
         (r#"{"summarizer": [1]}"#, [Cap::Invalid, Cap::Off, Cap::Off]),
         (r#"{"summarizer": null}"#, [Cap::Invalid, Cap::Off, Cap::Off]),
         (r#"{"summarizer": {"daily_calls": "off"}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#, [Cap::Off; 3]),
-        // keys are read in sorted order, so the dotted key after its parent wins, as for any key
+        // an explicit valid child keeps its value wherever the malformed group stands in the file (U114 keeps this protection)
         (r#"{"limits": 5, "limits.decisions_per_project": 7}"#, [Cap::Off, Cap::Limit(7), Cap::Invalid]),
     ] {
         put(&d, body.as_bytes());
@@ -781,3 +781,284 @@ fn after_a_lock_holder_exits_or_is_killed_the_next_writer_proceeds() {
     }
 }
 
+/// 0017 P3a (U114): the last occurrence in file order wins, whether it is nested or dotted.
+fn limit(d: &TempDir) -> Cap {
+    load(d.path(), &no_env).settings.decisions_per_project
+}
+
+#[test]
+fn p3a_a_dotted_key_before_its_nested_equivalent_loses_to_it() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"limits.decisions_per_project": 5, "limits": {"decisions_per_project": 3}}"#);
+    assert_eq!(limit(&d), Cap::Limit(3));
+}
+
+#[test]
+fn p3a_a_nested_key_before_its_dotted_equivalent_loses_to_it() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"limits": {"decisions_per_project": 3}, "limits.decisions_per_project": 5}"#);
+    assert_eq!(limit(&d), Cap::Limit(5));
+}
+
+#[test]
+fn p3a_a_final_null_restores_the_default_not_the_earlier_value() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"limits": {"decisions_per_project": 3}, "limits.decisions_per_project": null}"#);
+    let l = load(d.path(), &no_env);
+    assert_eq!(l.settings.decisions_per_project, Cap::Off);
+    assert!(l.errors.is_empty(), "{:?}", l.errors);
+}
+
+#[test]
+fn p3a_a_write_to_the_winning_nested_key_updates_it_and_keeps_the_order() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"zeta": 1, "limits.decisions_per_project": 5, "limits": {"decisions_per_project": 3}, "alpha": 2}"#);
+    set(d.path(), "limits.decisions_per_project", "7").unwrap();
+    assert_eq!(limit(&d), Cap::Limit(7));
+    let text = std::fs::read_to_string(settings_path(d.path())).unwrap();
+    assert!(text.find("zeta").unwrap() < text.find("alpha").unwrap(), "{text}");
+}
+
+#[test]
+fn p3a_an_unrelated_set_round_trips_a_mixed_order_file_without_changing_any_effective_value() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"zeta": 1, "limits.decisions_per_project": 5, "limits": {"decisions_per_project": 3}, "alpha": [{"b": 1, "a": 2}]}"#);
+    assert_eq!(limit(&d), Cap::Limit(3));
+    set(d.path(), "daemon.port", "41234").unwrap();
+    set(d.path(), "git.path", "C:\\git\\git.exe").unwrap();
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.decisions_per_project, l.settings.daemon_port), (Cap::Limit(3), Some(41234)), "{:?}", l.errors);
+    let text = std::fs::read_to_string(settings_path(d.path())).unwrap();
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} missing in {text}"));
+    assert!(at("\"zeta\"") < at("\"limits.decisions_per_project\"") && at("\"limits.decisions_per_project\"") < at("\"limits\":") && at("\"limits\":") < at("\"alpha\""), "{text}");
+    assert!(at("\"b\": 1") < at("\"a\": 2"), "nested order inside unknown data: {text}");
+    assert!(text.contains("5") && text.contains("3"), "both limit spellings are kept: {text}");
+}
+
+#[test]
+fn p3a_a_write_to_the_winning_dotted_key_with_the_nested_one_first_takes_effect_after_a_restart() {
+    for (body, want) in [
+        (r#"{"limits": {"decisions_per_project": 3}, "limits.decisions_per_project": 5}"#, "7"),
+        (r#"{"limits": {"decisions_per_project": 3}, "limits.decisions_per_project": null}"#, "off"),
+    ] {
+        let d = TempDir::new("set");
+        put(&d, body.as_bytes());
+        set(d.path(), "limits.decisions_per_project", want).unwrap();
+        let expect = if want == "off" { Cap::Off } else { Cap::Limit(7) };
+        assert_eq!(limit(&d), expect, "{body}");
+        let text = std::fs::read_to_string(settings_path(d.path())).unwrap();
+        assert!(text.find("\"limits\":").unwrap() < text.find("\"limits.decisions_per_project\"").unwrap(), "{text}");
+        assert!(load(d.path(), &no_env).errors.is_empty());
+    }
+}
+
+fn raw(d: &TempDir) -> String {
+    std::fs::read_to_string(settings_path(d.path())).unwrap()
+}
+
+#[test]
+fn p3a_a_malformed_group_keeps_hiding_its_other_keys_with_a_null_or_valid_dotted_child_in_either_order() {
+    let caps = ["limits.decisions_per_project", "limits.checkpoints_per_worktree"];
+    for body in [r#"{"limits": 5, "limits.decisions_per_project": null}"#, r#"{"limits.decisions_per_project": null, "limits": 5}"#] {
+        let d = TempDir::new("set");
+        put(&d, body.as_bytes());
+        let l = load(d.path(), &no_env);
+        assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Invalid, Cap::Invalid), "{body}");
+        assert!(l.errors.iter().any(|e| e.starts_with("limits:")) && l.settings.standing_policy_invalid && !l.prune_allowed(), "{body}");
+    }
+    for body in [r#"{"limits": 5, "limits.decisions_per_project": 7}"#, r#"{"limits.decisions_per_project": 7, "limits": 5}"#] {
+        let d = TempDir::new("set");
+        put(&d, body.as_bytes());
+        let l = load(d.path(), &no_env);
+        assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Limit(7), Cap::Invalid), "{body} {caps:?}");
+        assert!(l.errors.iter().any(|e| e.starts_with("limits:")) && l.settings.standing_policy_invalid, "{body}");
+    }
+    for body in [r#"{"summarizer": 5, "summarizer.backends": null}"#, r#"{"summarizer.backends": null, "summarizer": 5}"#] {
+        let d = TempDir::new("set");
+        put(&d, body.as_bytes());
+        let s = load(d.path(), &no_env).settings.summarizer;
+        assert_eq!((s.backends, s.daily_calls), (Err(LIST_PARENT), Cap::Invalid), "{body}");
+    }
+    for body in [r#"{"summarizer": 5, "summarizer.backends": ["codex"]}"#, r#"{"summarizer.backends": ["codex"], "summarizer": 5}"#] {
+        let d = TempDir::new("set");
+        put(&d, body.as_bytes());
+        let l = load(d.path(), &no_env);
+        assert_eq!((l.settings.summarizer.backends, l.settings.summarizer.daily_calls), (Ok(vec!["codex".to_string()]), Cap::Invalid), "{body}");
+        assert!(l.errors.iter().any(|e| e.starts_with("summarizer:")), "{body}");
+    }
+}
+
+#[test]
+fn p3a_an_unrelated_set_never_turns_a_malformed_parent_into_a_valid_one() {
+    for (body, key, value) in [
+        (r#"{"summarizer": 5}"#, "summarizer.codex_path", "C:\\x\\codex.exe"),
+        (r#"{"limits": 5, "alpha": 1}"#, "limits.standing_per_project", "3"),
+        (r#"{"daemon": "x"}"#, "daemon.port", "41234"),
+        (r#"{"summarizer": {"codex": 5}}"#, "summarizer.codex.model", "m"),
+    ] {
+        let d = TempDir::new("set");
+        put(&d, body.as_bytes());
+        let e = set(d.path(), key, value).unwrap_err();
+        assert!(e.contains("is not an object of settings"), "{e}");
+        assert_eq!(raw(&d), body, "the file stays as it was");
+        assert!(!load(d.path(), &no_env).errors.is_empty(), "{body}");
+    }
+    // an explicit child that already wins is updated in place; the parent stays as it is and keeps hiding the rest
+    let d = TempDir::new("set");
+    put(&d, br#"{"summarizer": 5, "summarizer.codex_path": "C:\\a.exe"}"#);
+    set(d.path(), "summarizer.codex_path", "C:\\b.exe").unwrap();
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.summarizer.codex_path.as_deref(), l.settings.summarizer.backends, l.settings.summarizer.daily_calls), (Some("C:\\b.exe"), Err(LIST_PARENT), Cap::Invalid));
+    assert!(raw(&d).contains("\"summarizer\": 5"), "{}", raw(&d));
+}
+
+#[test]
+fn p3a_a_repeated_member_keeps_only_its_last_whole_object_at_its_last_position() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"retention": {"grace": "1d"}, "retention.checkpoint": "9d", "retention": {"checkpoint": "3d"}}"#);
+    let s = load(d.path(), &no_env).settings;
+    assert_eq!((s.retention_checkpoint, s.retention_grace), (days(3), days(7)));
+    set(d.path(), "daemon.port", "41234").unwrap();
+    let s = load(d.path(), &no_env).settings;
+    assert_eq!((s.retention_checkpoint, s.retention_grace, s.daemon_port), (days(3), days(7), Some(41234)));
+}
+
+#[test]
+fn p3a_an_object_with_an_empty_name_is_read_and_written_at_the_same_place() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"limits": {"decisions_per_project": 4}, "": {"limits.decisions_per_project": 3}}"#);
+    assert_eq!(limit(&d), Cap::Limit(3)); // the group named "" has always read as the top level
+    set(d.path(), "limits.decisions_per_project", "7").unwrap();
+    assert_eq!(limit(&d), Cap::Limit(7));
+    assert!(raw(&d).contains("\"decisions_per_project\": 4"), "the earlier spelling is untouched: {}", raw(&d));
+}
+
+fn loaded(body: &str) -> Loaded {
+    let d = TempDir::new("set");
+    put(&d, body.as_bytes());
+    load(d.path(), &no_env)
+}
+
+#[test]
+fn p3a_only_the_winner_is_checked_so_an_overridden_bad_value_is_silent_and_a_bad_winner_never_recovers() {
+    // overridden bad value: no error, no Invalid, prune stays allowed, the standing policy stays valid
+    for body in [
+        r#"{"limits": {"decisions_per_project": 0}, "limits.decisions_per_project": 5}"#,
+        r#"{"limits.decisions_per_project": 0, "limits": {"decisions_per_project": 5}}"#,
+    ] {
+        let l = loaded(body);
+        assert_eq!(l.settings.decisions_per_project, Cap::Limit(5), "{body}");
+        assert!(l.errors.is_empty() && l.prune_allowed(), "{body}: {:?}", l.errors);
+    }
+    let l = loaded(r#"{"limits": {"standing_per_project": 0, "standing_per_session": "no"}, "limits.standing_per_project": 4, "limits.standing_per_session": "off"}"#);
+    assert!(l.errors.is_empty() && !l.settings.standing_policy_invalid, "{:?}", l.errors);
+    assert_eq!((l.settings.standing_per_project, l.settings.standing_per_session), (4, Cap::Off));
+    // a bad winner: the key's error path, never the earlier good value
+    let l = loaded(r#"{"limits": {"decisions_per_project": 5}, "limits.decisions_per_project": 0}"#);
+    assert_eq!(l.settings.decisions_per_project, Cap::Invalid);
+    assert!(l.errors.len() == 1 && !l.prune_allowed());
+    let l = loaded(r#"{"limits.standing_per_project": 4, "limits": {"standing_per_project": 0}}"#);
+    assert_eq!(l.settings.standing_per_project, Settings::default().standing_per_project, "a wrong ordinary key behaves as its default");
+    assert!(l.settings.standing_policy_invalid && l.errors.len() == 1, "{:?}", l.errors);
+    let l = loaded(r#"{"retention": {"checkpoint": "3d"}, "retention.checkpoint": "never"}"#);
+    assert_eq!(l.settings.retention_checkpoint, days(30));
+    assert!(!l.prune_allowed());
+    let l = loaded(r#"{"retention.checkpoint": "never", "retention": {"checkpoint": "3d"}}"#);
+    assert_eq!((l.settings.retention_checkpoint, l.errors.len()), (days(3), 0));
+}
+
+#[test]
+fn p3a_the_backend_list_and_the_consent_follow_the_last_spelling_including_a_final_null() {
+    let two = r#"["codex", "claude"]"#;
+    for (body, ok) in [
+        (format!(r#"{{"summarizer": {{"backends": {two}, "cross_vendor": true}}, "summarizer.cross_vendor": null}}"#), false),
+        (format!(r#"{{"summarizer.cross_vendor": true, "summarizer": {{"backends": {two}, "cross_vendor": null}}}}"#), false),
+        (format!(r#"{{"summarizer": {{"backends": {two}, "cross_vendor": null}}, "summarizer.cross_vendor": true}}"#), true),
+        (format!(r#"{{"summarizer.cross_vendor": null, "summarizer": {{"backends": {two}, "cross_vendor": true}}}}"#), true),
+    ] {
+        let s = loaded(&body).settings.summarizer;
+        assert_eq!(s.backends.is_ok(), ok, "{body}");
+        if !ok {
+            assert_eq!(s.backends, Err(LIST_VENDORS), "{body}");
+        }
+    }
+    // the list: a final null is the empty list (an explicit opt-out), a bad winner is the list error, an overridden bad list is silent
+    let l = loaded(r#"{"summarizer": {"backends": ["codex"]}, "summarizer.backends": null}"#);
+    assert_eq!((l.settings.summarizer.backends, l.errors.len()), (Ok(vec![]), 0));
+    let l = loaded(r#"{"summarizer.backends": ["nope"], "summarizer": {"backends": ["codex"]}}"#);
+    assert_eq!((l.settings.summarizer.backends, l.errors.len()), (Ok(vec!["codex".to_string()]), 0));
+    let l = loaded(r#"{"summarizer": {"backends": ["codex"]}, "summarizer.backends": ["nope"]}"#);
+    assert_eq!((l.settings.summarizer.backends, l.errors.len()), (Err(LIST_UNKNOWN), 1));
+    let l = loaded(r#"{"summarizer": {"backends": ["codex"]}, "summarizer.backends": ["codex", "codex"]}"#);
+    assert_eq!(l.settings.summarizer.backends, Err(LIST_TWICE));
+}
+
+#[test]
+fn p3a_relative_dotted_groups_in_the_middle_of_a_path_resolve_by_file_order() {
+    let s = |b: &str| loaded(b).settings.summarizer;
+    assert_eq!(s(r#"{"summarizer.codex": {"model": "a"}, "summarizer": {"codex": {"model": "b"}}}"#).model("codex"), "b");
+    assert_eq!(s(r#"{"summarizer": {"codex": {"model": "b"}}, "summarizer.codex": {"model": "a"}}"#).model("codex"), "a");
+    assert_eq!(s(r#"{"summarizer": {"codex.model": "b"}, "summarizer.codex.model": "a"}"#).model("codex"), "a");
+    assert_eq!(s(r#"{"summarizer.codex.model": "a", "summarizer": {"codex.model": null}}"#).model("codex"), "gpt-6-luna");
+    assert_eq!(s(r#"{"summarizer": {"anthropic.effort": "none"}, "summarizer.anthropic": {"effort": "low"}}"#).effort("anthropic"), "low");
+    assert_eq!(s(r#"{"summarizer.anthropic": {"effort": "low"}, "summarizer": {"anthropic.effort": "none"}}"#).effort("anthropic"), "none");
+    // a deeper repeated object keeps only its own last members
+    assert_eq!(s(r#"{"summarizer": {"codex": {"model": "x"}}, "summarizer.openai.model": "o", "summarizer": {"claude": {"model": "c"}}}"#).models, [None, Some("c".into()), None, Some("o".into())]);
+}
+
+#[test]
+fn p3a_environment_and_file_only_keys_after_resolution() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"inject.session_start.max_tokens": 500, "inject": {"session_start": {"max_tokens": 700}}, "retention.backup": "2d", "retention": {"backup": "9d"}}"#);
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (700, days(9)));
+    let env = |n: &str| match n {
+        "MEMBATON_INJECT__SESSION_START__MAX_TOKENS" => Some("900".to_string()),
+        "MEMBATON_RETENTION__BACKUP" => Some("1d".to_string()),
+        _ => None,
+    };
+    let l = load(d.path(), &env);
+    assert_eq!(l.settings.session_start_max_tokens, 900, "the environment still overrides a key that allows it");
+    assert_eq!(l.settings.retention_backup, days(9), "a file-only key ignores the environment");
+    assert!(l.errors.is_empty() && l.prune_allowed());
+    // a winning null leaves the default for the environment to override only where allowed
+    put(&d, br#"{"inject": {"session_start": {"max_tokens": 700}}, "inject.session_start.max_tokens": null, "retention": {"backup": "9d"}, "retention.backup": null}"#);
+    let l = load(d.path(), &env);
+    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (900, days(30)));
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.session_start_max_tokens, l.settings.retention_backup), (1200, days(30)));
+}
+
+#[test]
+fn p3a_a_write_changes_only_settings_json_and_keeps_other_home_files_and_unknown_data() {
+    let d = TempDir::new("set");
+    let others: [(&str, &[u8]); 3] = [(".env", b"K=v\n"), ("token", b"t0k3n"), ("notes.txt", b"free text")];
+    for (n, b) in others {
+        std::fs::write(d.path().join(n), b).unwrap();
+    }
+    let body = "\u{feff}{\"zeta\": {\"b\": [1, 2.5, {\"y\": 1, \"x\": null}], \"a\": \"s\"}, \"limits.decisions_per_project\": 5, \"alpha\": true}";
+    put(&d, body.as_bytes());
+    set(d.path(), "retention.checkpoint", "2d").unwrap();
+    for (n, b) in others {
+        assert_eq!(std::fs::read(d.path().join(n)).unwrap(), b, "{n}");
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw(&d)).unwrap();
+    assert_eq!(v["zeta"], serde_json::json!({"b": [1, 2.5, {"y": 1, "x": null}], "a": "s"}));
+    let text = raw(&d);
+    let at = |s: &str| text.find(s).unwrap();
+    assert!(at("\"b\"") < at("\"a\"") && at("\"y\"") < at("\"x\"") && at("\"zeta\"") < at("\"limits.decisions_per_project\"") && at("\"limits.decisions_per_project\"") < at("\"alpha\""), "{text}");
+    assert!(!text.starts_with('\u{feff}') && at("\"retention\"") > at("\"alpha\""), "the new key goes last: {text}");
+    assert_eq!(load(d.path(), &no_env).settings.retention_checkpoint, days(2));
+}
+
+#[test]
+fn p3a_files_without_a_repeated_key_are_unchanged_by_the_resolution() {
+    // the standalone behavior of published files: errors, warnings, hidden keys and null stay as they were
+    let l = loaded(r#"{"retention": {"checkpoint": "x", "grace": "2d"}, "limits": {"decisions_per_project": "off"}, "unknown": 1, "$schema": "s", "summarizer": {"codex": {"model": null}}}"#);
+    assert_eq!((l.settings.retention_grace, l.settings.decisions_per_project, l.settings.retention_checkpoint), (days(2), Cap::Off, days(30)));
+    assert_eq!((l.errors.len(), l.warnings), (1, vec!["unknown key unknown".to_string()]));
+    let l = loaded("not json");
+    assert_eq!((l.settings.decisions_per_project, l.settings.summarizer.backends, l.settings.standing_policy_invalid), (Cap::Invalid, Err(LIST_FILE), true));
+    let l = loaded(r#"{"limits": {"decisions_per_project": {}}}"#);
+    assert_eq!((l.settings.decisions_per_project, l.errors.len()), (Cap::Invalid, 1));
+}

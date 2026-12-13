@@ -10,4 +10,5 @@
 - P2 test follow-up: removed reference cycles in summarizer fixtures. Reproduced the teardown failure and verified normal cleanup on the corrected tree. Earlier residuals, final checks and independent ACCEPT are recorded in `artifacts/0017/p2-lab-inventory.md`, `p2-clean-worker.md` and `p2-clean-review.md`.
 - [U114](../../specs/decisions.md#u114) adds a [file-order correction](spec.md#file-order) as P3a before P4. Independent [U15](../../specs/decisions.md#u15) amendment audit PASS on 2026-12-14. See `artifacts/0017/u114-audit.md`.
 - P3: schema 8, version rechecks, expiry and handoff notices, acknowledgements and event cleanup. Repeated one unwrapped build under `tether` and fixed hook test cleanup. Full tests, Clippy and load checks passed. Independent review ACCEPT. See `artifacts/0017/p3-worker.md`, `p3-h9-worker.md`, `p3-guard-worker.md` and `p3-recheck.md`.
-- Next, implement P3a. Include the duplicate-setting compatibility note at release.
+- P3a: common settings reads and merges use the last value in file order, including `null` for defaults. Fixed timing assumptions in pagination and relay tests. Full tests, Clippy and load checks passed. Independent review ACCEPT. See `artifacts/0017/p3a-worker.md` and `p3a-review.md`.
+- Next, implement P4. Include the duplicate-setting compatibility note at release.

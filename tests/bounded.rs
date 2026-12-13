@@ -584,6 +584,11 @@ fn mixed_list(l: &Lab, n: usize) {
 
 /// Walks the pages of a list; the rows in order and the number of requests.
 fn walk(l: &Lab, all: bool) -> (Vec<serde_json::Value>, usize) {
+    walk_with(l, all, |_| {})
+}
+
+/// `walk`, calling `after_page(requests so far)` once a page was read and before the next one is asked for.
+fn walk_with(l: &Lab, all: bool, mut after_page: impl FnMut(usize)) -> (Vec<serde_json::Value>, usize) {
     let (mut rows, mut cursor, mut requests) = (Vec::new(), serde_json::Value::Null, 0);
     loop {
         let mut body = json!({"cwd": l.cwd, "all": all, "paged": true});
@@ -601,6 +606,7 @@ fn walk(l: &Lab, all: bool) -> (Vec<serde_json::Value>, usize) {
         rows.extend(page.iter().cloned());
         requests += 1;
         cursor = v["next"].clone();
+        after_page(requests);
         if cursor.is_null() {
             return (rows, requests);
         }
@@ -694,29 +700,64 @@ fn a_page_ends_at_its_byte_budget_and_the_walk_goes_on() {
 
 #[test]
 fn a_walk_beside_inserts_and_deletions_has_no_duplicate_and_no_newer_row() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     let l = lab();
     mixed_list(&l, 1_200);
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    // every row the list shows before the walk: the only rows the walk may ever show
+    let before: HashSet<i64> = policy::list(&l.core.conn(), &l.project, true, policy::wall_ms()).unwrap().1.iter().map(|r| r.id).collect();
+    let (go, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (inserted, deleted) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let (rows, _) = std::thread::scope(|sc| {
         // set on every way out of this scope, a failed or panicking walk included, or the scope would wait for the writer
         let _stop = StopOnDrop(&stop);
         let writer = sc.spawn(|| {
-            let (mut i, end) = (0, Instant::now() + Duration::from_secs(60));
+            let end = Instant::now() + Duration::from_secs(60);
+            // the writer starts only after page one was read: a head start would only add rows to the list that the cursor does not exclude
+            while !go.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut i = 0;
             while !stop.load(Ordering::Relaxed) && i < 5_000 && Instant::now() < end {
                 let c = l.core.conn();
                 put_cp(&c, &l.project, &l.worktree, "w", Some("dev"), &format!("late {i}"), FAR + policy::wall_ms());
+                inserted.fetch_add(1, Ordering::Relaxed);
                 // deletion of an old row mid-walk is allowed to show or not
-                c.execute("DELETE FROM memory WHERE id = (SELECT min(id) FROM memory WHERE project_id=?1 AND session_id='s' AND id % 13 = 0)", [&l.project]).unwrap();
+                let n = c.execute("DELETE FROM memory WHERE id = (SELECT min(id) FROM memory WHERE project_id=?1 AND session_id='s' AND id % 13 = 0)", [&l.project]).unwrap();
+                deleted.fetch_add(n, Ordering::Relaxed);
                 i += 1;
             }
         });
-        let out = walk(&l, true);
+        let out = walk_with(&l, true, |requests| {
+            if requests == 1 {
+                go.store(true, Ordering::Relaxed);
+                // page two is asked for only after a real insertion and a real deletion happened beside the walk
+                let end = Instant::now() + Duration::from_secs(30);
+                while inserted.load(Ordering::Relaxed) == 0 || deleted.load(Ordering::Relaxed) == 0 {
+                    assert!(Instant::now() < end, "the writer made no insertion and deletion within 30 s of page one");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
         out
     });
+    assert!(inserted.load(Ordering::Relaxed) > 0 && deleted.load(Ordering::Relaxed) > 0);
+    let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
     let seqs: Vec<i64> = rows.iter().map(|r| r["seq"].as_i64().unwrap()).collect();
     assert!(seqs.windows(2).all(|w| w[0] > w[1]), "no duplicate and no disorder");
+    let listed: HashSet<i64> = ids.iter().copied().collect();
+    assert_eq!(listed.len(), ids.len(), "no row twice");
+    assert!(listed.is_subset(&before), "a row inserted after page one never appears");
+    // a row that was shown before the walk and was never deleted must be in the walk
+    let kept: HashSet<i64> = {
+        let c = l.core.conn();
+        let mut st = c.prepare("SELECT id FROM memory WHERE project_id=?1").unwrap();
+        st.query_map([&l.project], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let missing = before.iter().filter(|id| kept.contains(id) && !listed.contains(id)).count();
+    assert_eq!(missing, 0, "every original row that survived is listed");
     assert!(seqs.len() < 1_300 + 1_200, "bounded");
 }
 
