@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "7";
+pub const SCHEMA_VERSION: &str = "8";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,51 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 7 to 8 (0017 spec 5.3): the standing and notice state, prepared for the steps that fill it. Every column is 0 or NULL for
+/// existing rows (all start ordinary, with no attestation, flag or event) and no existing column, id, receipt number or position
+/// is touched. A fresh database runs it right after `MIGRATE_7`, so the columns sit last in both.
+///
+/// - `memory`: `standing` and `attest_sha` (the quote evidence of a standing row), `standing_note`, `decision_retired` (an explicit
+///   retirement of the current decision).
+/// - `decision_attest`: the distinct sessions that verified one ordinary decision (`session_sha` hashes the host/session pair).
+/// - `decision_flag`: conflict, drift and age labels of a standing decision.
+/// - `standing_event`: the admission and change history, numbered from `meta.next_seq`; no foreign key and no text, so a purge
+///   or a deleted row leaves no title, quote or digest in it.
+/// - `notice_seen`: per host and scope the mark of what the user was shown (the UTC day of an `expiry` or `handoff` notice; for
+///   `standing` the last event number, with the counts `held` and `held_upto` that pruned events were folded into).
+/// - `notice_issued`: the receipts `notice1:<id>` the hook acknowledges after it wrote its output.
+///
+/// The indexes serve the admission window, the notice count above a mark and the standing order. The planner statistics are
+/// refreshed after the migration, as for schema 7.
+const MIGRATE_8: &str = "
+ALTER TABLE memory ADD COLUMN standing INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE memory ADD COLUMN attest_sha TEXT;
+ALTER TABLE memory ADD COLUMN standing_note TEXT;
+ALTER TABLE memory ADD COLUMN decision_retired INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE decision_attest(memory_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+  session_sha TEXT NOT NULL, first_ms INTEGER NOT NULL, attest_sha TEXT NOT NULL,
+  PRIMARY KEY(memory_id, session_sha));
+ALTER TABLE session ADD COLUMN standing_promotions INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE decision_flag(memory_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('conflict','drift','age')), worktree_id TEXT NOT NULL DEFAULT '',
+  at_ms INTEGER NOT NULL, detail TEXT,
+  PRIMARY KEY(memory_id, kind, worktree_id));
+CREATE TABLE standing_event(seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL,
+  memory_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  at_ms INTEGER NOT NULL);
+CREATE INDEX standing_rate ON standing_event(project_id, kind, at_ms);
+CREATE INDEX standing_notice ON standing_event(project_id, seq);
+CREATE INDEX standing_order ON memory(project_id, standing, verified_ms, seq) WHERE kind='decision' AND state='active';
+CREATE TABLE notice_seen(host TEXT NOT NULL, scope_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('expiry','handoff','standing')), mark INTEGER NOT NULL,
+  held INTEGER NOT NULL DEFAULT 0, held_upto INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(host, scope_id, kind));
+CREATE TABLE notice_issued(id INTEGER PRIMARY KEY,
+  host TEXT NOT NULL, session_id TEXT NOT NULL, kind TEXT NOT NULL, scope_id TEXT NOT NULL,
+  mark INTEGER NOT NULL, issued_ms INTEGER NOT NULL);
+UPDATE meta SET v='8' WHERE k='schema_version';
 ";
 
 /// Schema 6 to 7 (0018 spec 3, 4, 7): the durable state of ordered processing, input faults, scheduling and wait notices, and
@@ -241,10 +286,11 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 pub fn open_with(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
     let mut conn = open_until_scrub(path, token)?;
     if meta_get(&conn, "scrub_cleanup")?.is_some() {
-        // incomplete: the key stays and the next open or `membaton prune` retries
+        // incomplete: the key stays and the next open or `membaton prune` retries; the file cleanup is not run for a version this build refuses
+        version_of(&conn)?;
         crate::policy::finish_delete(&conn)?;
     }
-    if meta_get(&conn, "schema_version")?.as_deref() != Some(SCHEMA_VERSION) {
+    if version_of(&conn)? != SCHEMA_VERSION {
         migrate(&mut conn, path)?;
     }
     Ok(conn)
@@ -256,8 +302,8 @@ pub fn open_with(path: &Path, token: Option<&str>) -> rusqlite::Result<Connectio
 pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    if has_meta(&conn)? && !matches!(meta_get(&conn, "schema_version")?.as_deref(), Some("1" | "2" | "3" | "4" | "5" | "6" | SCHEMA_VERSION)) {
-        return Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into()));
+    if has_meta(&conn)? {
+        version_of(&conn)?;
     }
     conn.execute_batch(PRAGMAS)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -268,6 +314,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_4)?;
         migrate_5(&tx)?;
         tx.execute_batch(MIGRATE_7)?;
+        tx.execute_batch(MIGRATE_8)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -275,10 +322,23 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         ] {
             tx.execute("INSERT INTO meta(k, v) VALUES (?1, ?2)", params![k, v])?;
         }
+    } else {
+        // another opener may have created or changed it since the first read
+        version_of(&tx)?;
     }
     tx.commit()?;
     scrub(&mut conn, token)?;
     Ok(conn)
+}
+
+/// The version of a database that has `meta`, when this build supports it. A newer, malformed or missing version is refused with
+/// one error, wherever a read or write that depends on the schema is about to happen (storage spec: unknown versions are refused
+/// untouched). Only a version this returns may be put in a file name.
+fn version_of(conn: &Connection) -> rusqlite::Result<String> {
+    match meta_get(conn, "schema_version")? {
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | SCHEMA_VERSION) => Ok(v),
+        _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
+    }
 }
 
 fn has_meta(conn: &Connection) -> rusqlite::Result<bool> {
@@ -291,6 +351,8 @@ fn has_meta(conn: &Connection) -> rusqlite::Result<bool> {
 fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     use crate::policy::{event_id_problem, event_key, is_event_key};
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // the version is read again under the write lock, before any row of a schema this build may not know is touched
+    version_of(&tx)?;
     let raw: Vec<(String, String, i64, i64)> = tx
         .prepare("SELECT project_id, key, at_ms, until_ms FROM tombstone WHERE key_type='event'")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)))?
@@ -318,23 +380,63 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 7, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 8, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
-    let from = meta_get(conn, "schema_version")?.unwrap_or_default();
+    let backup = make_backup(conn, path)?;
+    if write_migration(conn, &backup)? {
+        // the new indexes have no statistics yet; the planner's choice does not wait for the tick. A failure here is not the
+        // migration's: the data is migrated, and the tick refreshes again.
+        let _ = refresh_stats(conn);
+    }
+    Ok(())
+}
+
+/// The backup `VACUUM INTO` next to the database; its name, which this attempt created and owns.
+fn make_backup(conn: &Connection, path: &Path) -> rusqlite::Result<String> {
+    // validated before it names a file: an unsupported version never reaches a path or a backup
+    let from = version_of(conn)?;
     let stem = format!("{}.v{from}-{}", path.display(), crate::policy::wall_ms());
-    // an empty file reserves the name, so two openers in one millisecond never collide; VACUUM INTO fills it
-    let taken = |b: &String| matches!(std::fs::OpenOptions::new().write(true).create_new(true).open(b), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists);
-    // another failure to create it leaves VACUUM INTO to report the error
-    let backup = (0..).map(|i| if i == 0 { format!("{stem}.bak") } else { format!("{stem}-{i}.bak") }).find(|b| !taken(b)).expect("a free backup name");
+    let backup = reserve(&stem).map_err(|e| {
+        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN), Some(format!("cannot reserve the backup file: {e}")))
+    })?;
     if let Err(e) = conn.execute("VACUUM INTO ?1", [&backup]) {
         let _ = std::fs::remove_file(&backup);
         return Err(e);
     }
+    Ok(backup)
+}
+
+/// Reserves the first free `{stem}.bak`, `{stem}-1.bak`, ... with an empty file, so two openers in one millisecond never collide
+/// (`VACUUM INTO` fills it). A taken name is skipped and left as it is; the file returned is this attempt's own. Any other
+/// failure is returned with nothing owned, so nothing is ever removed for it.
+fn reserve(stem: &str) -> std::io::Result<String> {
+    let mut i = 0;
+    loop {
+        let b = if i == 0 { format!("{stem}.bak") } else { format!("{stem}-{i}.bak") };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&b) {
+            Ok(_) => return Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => i += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The migration steps in one immediate transaction; true when it added indexes. `backup` is this attempt's own file.
+fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if meta_get(&tx, "schema_version")?.as_deref() == Some(SCHEMA_VERSION) {
-        let _ = std::fs::remove_file(&backup);
+    // under the write lock, before any step: another opener may have migrated (the backup this attempt made is not needed) or an
+    // unsupported version may have been written (refused; the backup is this attempt's own, and the transaction rolls back)
+    match version_of(&tx) {
+        Ok(v) if v == SCHEMA_VERSION => {
+            let _ = std::fs::remove_file(backup);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(backup);
+            return Err(e);
+        }
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("1") {
         tx.execute_batch(MIGRATE_2)?;
@@ -353,17 +455,17 @@ fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
     if meta_get(&tx, "schema_version")?.as_deref() == Some("5") {
         tx.execute_batch(MIGRATE_6)?;
     }
-    let indexed = meta_get(&tx, "schema_version")?.as_deref() == Some("6");
-    if indexed {
+    let mut indexed = false;
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("6") {
         tx.execute_batch(MIGRATE_7)?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("7") {
+        tx.execute_batch(MIGRATE_8)?;
+        indexed = true;
     }
     tx.commit()?;
-    // the new indexes have no statistics yet; the planner's choice does not wait for the tick. A failure here is not the
-    // migration's: the data is migrated, and the tick refreshes again.
-    if indexed {
-        let _ = refresh_stats(conn);
-    }
-    Ok(())
+    Ok(indexed)
 }
 
 /// Schema 4 to 5 (0012 spec 3) inside the caller's transaction: indexes, closure reduction, missing-source cleanup,
@@ -455,4 +557,186 @@ pub fn reindex_if_stale(conn: &mut Connection) -> rusqlite::Result<bool> {
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+/// The version guard (0017 P3): an unsupported or missing version is refused wherever a read or write lock that depends on the
+/// schema is taken, not only at the first read. The race is a version written between the earlier read and the lock; it is
+/// tested at the deterministic boundary, by writing the version first and then calling the function that takes the lock.
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A folder of its own. A pid is reused once its process ends, so a folder an ended run left with this name is skipped, never
+    /// reused; the folder goes with the value, also when a test fails.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Dir {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            loop {
+                let p = std::env::temp_dir().join(format!("membaton-test-{}-dbguard-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return Dir(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
+        }
+        fn db(&self) -> PathBuf {
+            self.0.join("m.db")
+        }
+        /// Every name in the folder except the database's own live files (the exact names, so a \`m.db.v7-….bak\` backup shows).
+        fn others(&self) -> Vec<String> {
+            let mut v: Vec<String> =
+                std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !["m.db", "m.db-wal", "m.db-shm"].contains(&n.as_str())).collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Ordinary malformed values; none is path-like.
+    const BAD: [Option<&str>; 6] = [Some("9"), Some("08"), Some("7x"), Some(" 8"), Some(""), None];
+
+    fn set_version(path: &Path, v: Option<&str>) {
+        let c = Connection::open(path).unwrap();
+        match v {
+            Some(v) => c.execute("UPDATE meta SET v=?1 WHERE k='schema_version'", [v]).unwrap(),
+            None => c.execute("DELETE FROM meta WHERE k='schema_version'", []).unwrap(),
+        };
+    }
+
+    const RAW: &str = "raw-event-key";
+
+    fn raw_tombstone(c: &Connection) {
+        c.execute("INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES ('p', 'event', ?1, 1, 2)", [RAW]).unwrap();
+    }
+
+    fn keys(c: &Connection) -> Vec<String> {
+        c.prepare("SELECT key FROM tombstone ORDER BY key").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn unsupported(e: &rusqlite::Error) -> bool {
+        e.to_string().contains("unsupported schema_version")
+    }
+
+    #[test]
+    fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
+        let d = Dir::new();
+        let c = open(&d.db()).unwrap();
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+            set_version(&d.db(), Some(v));
+            assert_eq!(version_of(&c).unwrap(), v);
+        }
+        for v in BAD.into_iter().chain([Some("0"), Some("10")]) {
+            set_version(&d.db(), v);
+            assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn the_scrub_refuses_a_version_written_before_its_write_lock_and_changes_nothing() {
+        for v in BAD {
+            let d = Dir::new();
+            let mut c = open(&d.db()).unwrap();
+            raw_tombstone(&c);
+            set_version(&d.db(), v);
+            let e = scrub(&mut c, None).expect_err(&format!("{v:?}: the scrub must refuse"));
+            assert!(unsupported(&e), "{v:?}: {e}");
+            assert_eq!(keys(&c), [RAW], "{v:?}: the raw key was not rewritten");
+            assert_eq!(meta_get(&c, "scrub_cleanup").unwrap(), None, "{v:?}: no cleanup is owed");
+            assert_eq!(meta_get(&c, "schema_version").unwrap().as_deref(), v, "{v:?}: the version is as the other writer left it");
+        }
+    }
+
+    #[test]
+    fn a_supported_version_still_scrubs_under_every_label() {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+            let d = Dir::new();
+            let mut c = open(&d.db()).unwrap();
+            raw_tombstone(&c);
+            set_version(&d.db(), Some(v));
+            scrub(&mut c, None).unwrap();
+            assert_eq!(meta_get(&c, "scrub_cleanup").unwrap().as_deref(), Some("1"), "{v}: the scrub ran");
+            assert!(!keys(&c).contains(&RAW.to_string()), "{v}");
+        }
+    }
+
+    #[test]
+    fn the_migration_refuses_an_unsupported_version_before_it_names_or_makes_a_backup_and_keeps_an_existing_one() {
+        for v in BAD {
+            let d = Dir::new();
+            let mut c = open(&d.db()).unwrap();
+            // an earlier backup of its own name pattern: seen by the listing, never touched
+            let old = d.0.join("m.db.v6-1.bak");
+            std::fs::write(&old, b"an earlier backup").unwrap();
+            assert_eq!(d.others(), ["m.db.v6-1.bak"], "{v:?}: the listing sees a backup-named file");
+            set_version(&d.db(), v);
+            let e = migrate(&mut c, &d.db()).expect_err(&format!("{v:?}: the migration must refuse"));
+            assert!(unsupported(&e), "{v:?}: {e}");
+            assert_eq!(d.others(), ["m.db.v6-1.bak"], "{v:?}: no backup was named or made");
+            assert_eq!(std::fs::read(&old).unwrap(), b"an earlier backup", "{v:?}: the earlier backup is as it was");
+            assert_eq!(meta_get(&c, "schema_version").unwrap().as_deref(), v);
+        }
+    }
+
+    #[test]
+    fn the_writer_refuses_a_version_written_after_the_backup_and_removes_only_its_own_backup() {
+        for v in BAD {
+            let d = Dir::new();
+            let mut c = open(&d.db()).unwrap();
+            set_version(&d.db(), Some("6"));
+            let old = d.0.join("m.db.v6-1.bak");
+            std::fs::write(&old, b"an earlier backup").unwrap();
+            let mine = make_backup(&c, &d.db()).unwrap();
+            let mine_name = Path::new(&mine).file_name().unwrap().to_string_lossy().into_owned();
+            let mut both = vec!["m.db.v6-1.bak".to_string(), mine_name];
+            both.sort();
+            assert_eq!(d.others(), both, "{v:?}: the listing sees both backups");
+            set_version(&d.db(), v);
+            let e = write_migration(&mut c, &mine).expect_err(&format!("{v:?}: the writer must refuse"));
+            assert!(unsupported(&e), "{v:?}: {e}");
+            assert_eq!(d.others(), ["m.db.v6-1.bak"], "{v:?}: the backup of this attempt is gone, the earlier one is not");
+            assert_eq!(std::fs::read(&old).unwrap(), b"an earlier backup");
+            assert_eq!(meta_get(&c, "schema_version").unwrap().as_deref(), v, "{v:?}: nothing was migrated");
+        }
+    }
+
+    #[test]
+    fn a_reservation_skips_a_taken_name_untouched_and_a_failed_one_owns_nothing() {
+        let d = Dir::new();
+        let stem = d.0.join("m.db.v6-5").to_string_lossy().into_owned();
+        std::fs::write(format!("{stem}.bak"), b"taken").unwrap();
+        std::fs::write(format!("{stem}-1.bak"), b"taken too").unwrap();
+        let mine = reserve(&stem).unwrap();
+        assert!(mine.ends_with("m.db.v6-5-2.bak"), "{mine}");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"", "the reserved file is empty, this attempt's own");
+        assert_eq!(std::fs::read(format!("{stem}.bak")).unwrap(), b"taken");
+        assert_eq!(std::fs::read(format!("{stem}-1.bak")).unwrap(), b"taken too");
+        // any other failure (here: no such folder) is an error that owns and removes nothing
+        let before = d.others();
+        let missing = d.0.join("no-such-folder").join("m.db.v6-5").to_string_lossy().into_owned();
+        assert!(reserve(&missing).is_err());
+        assert_eq!(d.others(), before);
+        assert_eq!(std::fs::read(format!("{stem}.bak")).unwrap(), b"taken");
+    }
+
+    #[test]
+    fn a_winning_opener_ends_the_migration_and_this_attempts_backup_goes() {
+        let d = Dir::new();
+        let mut c = open(&d.db()).unwrap();
+        set_version(&d.db(), Some("6"));
+        let mine = make_backup(&c, &d.db()).unwrap();
+        assert_eq!(d.others().len(), 1, "the backup is visible");
+        set_version(&d.db(), Some(SCHEMA_VERSION));
+        assert!(!write_migration(&mut c, &mine).unwrap(), "nothing to migrate");
+        assert_eq!(d.others(), Vec::<String>::new(), "the winner's version is current: this attempt's backup is removed");
+        assert_eq!(meta_get(&c, "schema_version").unwrap().as_deref(), Some(SCHEMA_VERSION));
+    }
 }

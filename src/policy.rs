@@ -383,18 +383,50 @@ pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Resul
 }
 
 /// The visibility selections of 0017 spec 4 as narrow relations of (id, project_id, worktree_id, expires_ms), so doctor and the
-/// session-start notices use one definition. Named parameters: `:now`, `:grace` (`retention.grace`), and for handoffs `:before`
-/// (`inject.stale.handoff_before_expiry`). A row is expired from `expires_ms <= :now`, as recall stops, and is gone from
-/// `expires_ms + :grace <= :now`, as prune deletes it.
-pub const EXPIRED_DECISIONS: &str = "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m
-    WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms <= :now AND m.expires_ms + :grace > :now";
+/// session-start notices use one definition. Named parameters: `:now`, `:grace` (`retention.grace`), for expiring decisions `:soon`
+/// (`inject.stale.promote_before_expiry`) and for handoffs `:before` (`inject.stale.handoff_before_expiry`). A row is expired from
+/// `expires_ms <= :now`, as recall stops, and is gone from `expires_ms + :grace <= :now`, as prune deletes it. Each has an `_IN`
+/// form with the same text limited by `:project` (and for handoffs `:worktree`), the pruned path of the session-start hook,
+/// which must not enumerate every project in a latency-sensitive call.
+macro_rules! expiring_decisions {
+    ($via:literal, $also:literal, $scope:literal) => {
+        concat!(
+            "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m",
+            $via,
+            "
+    WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > :now AND (m.expires_ms <= :now + :soon",
+            $also,
+            ")",
+            $scope
+        )
+    };
+}
+
+macro_rules! expired_decisions {
+    ($via:literal, $scope:literal) => {
+        concat!(
+            "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m",
+            $via,
+            "
+    WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms <= :now AND m.expires_ms + :grace > :now",
+            $scope
+        )
+    };
+}
 
 /// Per worktree the newest live checkpoint by `seq`, or only if none is live the newest active one that expired within grace,
 /// kept when it expires within `:before` or has expired. The candidates are the worktrees with a row in that window; one ordered
 /// lookup each finds the head, so a newer live handoff hides an older expiring one.
-pub const HANDOFFS: &str = "WITH cand(p, w) AS (
-      SELECT DISTINCT m.project_id, m.worktree_id FROM memory m
-      WHERE m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms <= :now + :before AND m.expires_ms + :grace > :now),
+macro_rules! handoffs {
+    ($via:literal, $scope:literal) => {
+        concat!(
+            "WITH cand(p, w) AS (
+      SELECT DISTINCT m.project_id, m.worktree_id FROM memory m",
+            $via,
+            "
+      WHERE m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms <= :now + :before AND m.expires_ms + :grace > :now",
+            $scope,
+            "),
     head(s) AS (
       SELECT coalesce(
         (SELECT m.seq FROM memory m INDEXED BY memory_ckpt_worktree
@@ -404,7 +436,22 @@ pub const HANDOFFS: &str = "WITH cand(p, w) AS (
          WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms <= :now AND m.expires_ms + :grace > :now
          ORDER BY m.seq DESC LIMIT 1))
       FROM cand)
-    SELECT m.id, m.project_id, m.worktree_id, m.expires_ms FROM head JOIN memory m ON m.seq = head.s WHERE m.expires_ms <= :now + :before";
+    SELECT m.id, m.project_id, m.worktree_id, m.expires_ms FROM head JOIN memory m ON m.seq = head.s WHERE m.expires_ms <= :now + :before"
+        )
+    };
+}
+
+/// The doctor's near-expiry selection: expiring within `:soon` or, with `:old`, verified that long ago (0011 spec 8); the notices use the
+/// same text without the verification clause.
+pub const EXPIRING_OR_OLD_DECISIONS: &str = expiring_decisions!("", " OR :now - m.verified_ms >= :old", "");
+/// The scoped forms read the project's active decisions through the partial decision index (`memory_dec_trust`), so the project's
+/// checkpoints, other worktrees and other projects are never crossed.
+pub const EXPIRING_DECISIONS_IN: &str = expiring_decisions!(" INDEXED BY memory_dec_trust", "", " AND m.project_id = :project");
+pub const EXPIRED_DECISIONS: &str = expired_decisions!("", "");
+pub const EXPIRED_DECISIONS_IN: &str = expired_decisions!(" INDEXED BY memory_dec_trust", " AND m.project_id = :project");
+pub const HANDOFFS: &str = handoffs!("", "");
+/// The scoped candidates read only that worktree's active checkpoints (its index), not every expiring row of the project.
+pub const HANDOFFS_IN: &str = handoffs!(" INDEXED BY memory_ckpt_worktree", " AND m.project_id = :project AND m.worktree_id = :worktree");
 
 /// What `memory_get` adds for an ordinary decision (0017 spec 4, table F): the displayed row's state and its topic's head,
 /// read in the snapshot of the row. `standing` is false until schema 8.
@@ -1584,6 +1631,7 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
     tx.execute("DELETE FROM delivery WHERE served_ms < ?1", [n.now - crate::delivery::KEEP])?;
     // reading: `deleted` counts memory rows; deleted tombstones (purged topic keys, event ids) also start the cleanup
     let tombs = tx.execute("DELETE FROM tombstone WHERE until_ms <= ?1", [n.now])?;
+    crate::notice::prune(&tx, n.now)?;
     tx.execute(
         "DELETE FROM scope WHERE id NOT IN (SELECT project_id FROM memory UNION SELECT worktree_id FROM memory
            WHERE worktree_id IS NOT NULL UNION SELECT project_id FROM session UNION SELECT worktree_id FROM session)",

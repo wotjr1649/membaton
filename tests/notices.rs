@@ -1,0 +1,979 @@
+//! 0017 P3: schema 8 and the session-start eligibility notices with their receipts.
+//! The first three tests were written before any product edit and failed on the released schema 7 code
+//! (artifacts/0017/p3-red.log); they compile against the unchanged product.
+#![cfg(debug_assertions)]
+mod common;
+
+use common::*;
+use common::{Db};
+use membaton::core::Core;
+use membaton::db;
+use membaton::hook::{HookRequest, HookResponse};
+use membaton::policy;
+use membaton::scope::{self, Host};
+use membaton::settings::Settings;
+use membaton::inject;
+use membaton::notice;
+use rusqlite::{Connection, ToSql, params};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A core on a real repository; the folder goes last so the database closes before it is removed.
+struct Rig {
+    core: Arc<Core>,
+    repo: PathBuf,
+    _dir: TempDir,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let dir = TempDir::new("ntc");
+        let repo = dir.path().join("repo");
+        new_repo(&repo);
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let core = Arc::new(Core::open(&home, "t".repeat(64), Settings::default(), loaded_git("git"), dir.path().join("userhome")).unwrap());
+        Rig { core, repo, _dir: dir }
+    }
+
+    fn req(&self, host: Host, event: &str, sid: &str) -> HookRequest {
+        HookRequest {
+            host: host.as_str().into(),
+            event: event.into(),
+            session_id: sid.into(),
+            cwd: self.repo.to_string_lossy().into_owned(),
+            claude_project_dir: (host == Host::Claude).then(|| self.repo.to_string_lossy().into_owned()),
+            source: (event == "session-start").then(|| "startup".into()),
+            ..Default::default()
+        }
+    }
+
+    fn start(&self, host: Host, sid: &str, w: i64) -> HookResponse {
+        let a = self.core.hook_at(host, &self.req(host, "session-start", sid), w);
+        assert!(a.log.is_none(), "{a:?}");
+        a
+    }
+
+    /// The ack the hook sends after it wrote its output: the receipts of the answer.
+    fn ack(&self, host: Host, sid: &str, shown: &[String], w: i64) {
+        let a = self.core.hook_at(host, &HookRequest { shown: shown.to_vec(), ..self.req(host, "ack", sid) }, w);
+        assert!(a.log.is_none(), "{a:?}");
+    }
+
+    fn project(&self, host: Host, sid: &str) -> String {
+        scope::load_session(&self.core.conn(), host, sid).unwrap().unwrap().project_id
+    }
+
+    fn decision(&self, project: &str, topic: &str, title: &str, expires: i64) -> i64 {
+        let c = self.core.conn();
+        insert_decision(&c, project, policy::next_seq(&c).unwrap(), topic, title, "body", expires)
+    }
+
+    /// Many decisions in one transaction: (topic, title) from the index.
+    fn decisions(&self, project: &str, prefix: &str, n: usize, expires: impl Fn(usize) -> i64) {
+        let c = self.core.conn();
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 0..n {
+            insert_decision(&tx, project, policy::next_seq(&tx).unwrap(), &format!("{prefix}-{i}"), &format!("{prefix} {i}"), "body", expires(i));
+        }
+        tx.commit().unwrap();
+    }
+
+    fn checkpoint(&self, project: &str, worktree: &str, goal: &str, expires: i64) -> i64 {
+        let c = self.core.conn();
+        let seq = policy::next_seq(&c).unwrap();
+        let body = r#"{"changed":[],"why":"","verified":[],"open":[],"next":[]}"#;
+        let (norm, fts) = membaton::search::index_row(goal, "");
+        c.execute(
+            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
+               branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
+             VALUES (?1, ?2, ?3, 'checkpoint', ?4, ?5, ?6, ?7, 'agent', 1, ?8, 'codex', NULL, 'main', NULL, ?8, ?8, ?8, ?9)",
+            params![seq, project, worktree, goal, body, norm, fts, W0, expires],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn worktree(&self, host: Host, sid: &str) -> String {
+        scope::load_session(&self.core.conn(), host, sid).unwrap().unwrap().worktree_id
+    }
+
+    fn session(&self, host: Host, sid: &str) -> scope::Session {
+        scope::load_session(&self.core.conn(), host, sid).unwrap().unwrap()
+    }
+
+    /// A start in another folder of the same repository.
+    fn start_in(&self, host: Host, sid: &str, cwd: &Path, w: i64) -> HookResponse {
+        let mut q = self.req(host, "session-start", sid);
+        q.cwd = cwd.to_string_lossy().into_owned();
+        q.claude_project_dir = (host == Host::Claude).then(|| q.cwd.clone());
+        let a = self.core.hook_at(host, &q, w);
+        assert!(a.log.is_none(), "{a:?}");
+        a
+    }
+
+    fn event(&self, project: &str, at_ms: i64) -> i64 {
+        let c = self.core.conn();
+        let seq = policy::next_seq(&c).unwrap();
+        c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, 0, 'added', ?3)", params![seq, project, at_ms]).unwrap();
+        seq
+    }
+
+    /// The rows of one query as JSON text.
+    fn rows(&self, sql: &str) -> Vec<String> {
+        let c = self.core.conn();
+        let mut st = c.prepare(sql).unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// (scope, mark, held, held_upto) of the host's marks of one kind.
+    fn marks(&self, host: Host, kind: &str) -> Vec<(String, i64, i64, i64)> {
+        let c = self.core.conn();
+        let mut st = c.prepare("SELECT scope_id, mark, held, held_upto FROM notice_seen WHERE host=?1 AND kind=?2 ORDER BY scope_id").unwrap();
+        st.query_map(params![host.as_str(), kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn receipts(&self) -> i64 {
+        count(&self.core.conn(), "SELECT count(*) FROM notice_issued")
+    }
+
+    fn prune(&self, w: i64) -> policy::PruneOutcome {
+        let loaded = membaton::settings::load(&self._dir.path().join("home"), &|_| None);
+        policy::prune(&mut self.core.conn(), &loaded, w, false).unwrap()
+    }
+
+    /// A restart of the daemon: a new core on the same database.
+    fn restart(&mut self) {
+        let core = Arc::new(Core::open(&self._dir.path().join("home"), "t".repeat(64), Settings::default(), loaded_git("git"), self._dir.path().join("userhome")).unwrap());
+        self.core = core;
+    }
+}
+
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn receipts_of(a: &HookResponse) -> Vec<String> {
+    a.lost.iter().filter(|t| t.starts_with("notice1:")).cloned().collect()
+}
+
+fn day(w: i64) -> i64 {
+    w.div_euclid(policy::DAY)
+}
+
+fn quoted(text: &str) -> usize {
+    text.matches('"').count() / 2
+}
+
+const W0: i64 = 1_800_000_000_000 - 1_800_000_000_000 % policy::DAY + 12 * policy::HOUR;
+
+/// Red 1 (notice): a session start tells the user about a decision that expires soon, once per host and UTC day, and only the
+/// ack after the hook wrote its output counts it as seen.
+#[test]
+fn a_session_start_notice_names_an_expiring_decision_and_its_ack_marks_the_day_seen() {
+    let r = Rig::new();
+    r.start(Host::Codex, "first", W0);
+    let p = r.project(Host::Codex, "first");
+    r.decision(&p, "soon", "rotate the signing key", W0 + 3 * policy::DAY);
+    let a = r.start(Host::Codex, "second", W0 + policy::HOUR);
+    let text = a.notice.clone().unwrap_or_default();
+    assert!(text.contains("rotate the signing key"), "notice: {text:?}");
+    let receipts: Vec<String> = a.lost.iter().filter(|t| t.starts_with("notice1:")).cloned().collect();
+    assert_eq!(receipts.len(), 1, "{:?}", a.lost);
+    // not acked (the output was lost): the same notice comes again
+    assert!(r.start(Host::Codex, "third", W0 + 2 * policy::HOUR).notice.is_some());
+    r.ack(Host::Codex, "second", &receipts, W0 + 3 * policy::HOUR);
+    assert!(r.start(Host::Codex, "fourth", W0 + 4 * policy::HOUR).notice.is_none(), "seen today");
+}
+
+/// Red 2 (schema): a fresh database is schema 8 with every table of 0017 spec 5.3.
+#[test]
+fn a_fresh_database_is_schema_8_with_the_standing_and_notice_tables() {
+    let dir = TempDir::new("ntc-db");
+    let c = db::open(&dir.path().join("m.db")).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("8"));
+    for t in ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"] {
+        let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "table {t}");
+    }
+}
+
+/// Red 3 (migration): a schema 7 database migrates to 8 after one backup and keeps its rows.
+#[test]
+fn a_schema_7_database_migrates_to_8_after_one_backup() {
+    let dir = TempDir::new("ntc-mig");
+    let p = dir.path().join("m.db");
+    {
+        // written against schema 7 (red: the fresh database was still 7); now turned back into 7 from a fresh 8
+        let c = db::open(&p).unwrap();
+        to_schema_7(&c);
+        insert_decision(&c, "p", 1, "t", "kept title", "kept body", 100);
+    }
+    let c = db::open(&p).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("8"));
+    let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
+    assert_eq!(title, "kept title");
+    let backups = std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak")).count();
+    assert_eq!(backups, 1, "one backup of the schema 7 file");
+}
+
+// ---- selection: the P2 rules inside the project, exact counts, at most three titles in all ----
+
+#[test]
+fn the_expiry_notice_follows_the_p2_selection_inside_the_project() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "edge", "edge soon", W0 + 14 * D);
+    r.decision(&p, "past-edge", "beyond the window", W0 + 14 * D + 1);
+    r.decision(&p, "now", "expired just now", W0);
+    r.decision(&p, "late", "expired long ago but kept", W0 - 7 * D + 1);
+    r.decision(&p, "gone", "deleted by now", W0 - 7 * D);
+    r.decision("other-project", "o", "other project near", W0 + D);
+    r.checkpoint(&p, "some-worktree", "a checkpoint is no decision", W0 + D);
+    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
+    assert!(text.contains("1 decision expires soon: \"edge soon\""), "{text}");
+    assert!(text.contains("2 decisions have expired and are no longer given to the agent: \"expired long ago but kept\", \"expired just now\""), "{text}");
+    for hidden in ["beyond the window", "deleted by now", "other project near", "a checkpoint is no decision"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+    assert!(text.contains("until its grace period ends") && !text.contains("membaton doctor") && !text.contains("until it is deleted"), "{text}");
+}
+
+#[test]
+fn the_expiry_notice_names_three_titles_in_all_with_exact_omitted_counts() {
+    // five soon and four expired: the three titles go to the soon ones, the expired are counted
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decisions(&p, "soon", 5, |i| W0 + (i as i64 + 1) * D);
+    r.decisions(&p, "past", 4, |i| W0 - (i as i64) * D);
+    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
+    assert_eq!(quoted(&text), 3, "{text}");
+    assert!(text.contains("5 decisions expire soon: \"soon 0\", \"soon 1\", \"soon 2\" and 2 more"), "{text}");
+    assert!(text.contains("4 decisions have expired and are no longer given to the agent;") || text.contains("4 decisions have expired and are no longer given to the agent."), "{text}");
+    // two soon and five expired: two titles, then one of the expired, the earliest to be deleted
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decisions(&p, "soon", 2, |i| W0 + (i as i64 + 1) * D);
+    r.decisions(&p, "past", 5, |i| W0 - (i as i64) * D);
+    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
+    assert_eq!(quoted(&text), 3, "{text}");
+    assert!(text.contains("2 decisions expire soon: \"soon 0\", \"soon 1\";"), "{text}");
+    assert!(text.contains("5 decisions have expired and are no longer given to the agent: \"past 4\" and 4 more"), "{text}");
+    // one of each reads as one
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "a", "alpha", W0 + D);
+    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
+    assert!(text.starts_with("MemBaton: in this project, 1 decision expires soon: \"alpha\"."), "{text}");
+}
+
+#[test]
+fn counts_are_exact_beyond_a_thousand_with_titles_for_three_only() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decisions(&p, "soon", 1100, |i| W0 + D + i as i64);
+    r.decisions(&p, "past", 1200, |i| W0 - (i as i64) - 1);
+    let a = r.start(Host::Codex, "s1", W0);
+    let text = a.notice.unwrap();
+    assert!(text.contains("1100 decisions expire soon: \"soon 0\", \"soon 1\", \"soon 2\" and 1097 more"), "{text}");
+    assert!(text.contains("1200 decisions have expired and are no longer given to the agent"), "{text}");
+    assert_eq!(quoted(&text), 3, "{text}");
+    assert!(!text.contains("1000+"), "{text}");
+    // the standing count reads every event above the mark, and the mark issued is the last of them
+    let first = r.event(&p, W0);
+    for _ in 1..1500 {
+        r.event(&p, W0);
+    }
+    let last = first + 1499;
+    let b = r.start(Host::Codex, "s2", W0 + H);
+    let text = b.notice.clone().unwrap();
+    assert!(text.contains("1500 changes were made to this project's standing decisions"), "{text}");
+    let id: i64 = receipts_of(&b).iter().find_map(|t| t.strip_prefix("notice1:").and_then(|n| n.parse().ok()).filter(|id| count(&r.core.conn(), &format!("SELECT count(*) FROM notice_issued WHERE id={id} AND kind='standing'")) == 1)).unwrap();
+    let mark: i64 = count(&r.core.conn(), &format!("SELECT mark FROM notice_issued WHERE id={id}"));
+    assert_eq!(mark, last, "the mark is the greatest event counted");
+    r.ack(Host::Codex, "s2", &receipts_of(&b), W0 + 2 * H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), last, 0, 0)]);
+    let c = r.start(Host::Codex, "s3", W0 + 3 * H).notice.unwrap_or_default();
+    assert!(!c.contains("standing decisions"), "{c}");
+}
+
+#[test]
+fn a_handoff_notice_is_the_newest_handoff_of_the_sessions_own_worktree() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    r.checkpoint(&p, &wt, "release train", W0 + 3 * D);
+    r.checkpoint(&p, "another-worktree", "someone else's handoff", W0 + D);
+    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
+    assert!(text.contains(&format!("this worktree's latest handoff \"release train\" expires on {} UTC.", inject::ymd(W0 + 3 * D))), "{text}");
+    assert!(!text.contains("someone else"), "{text}");
+    // a newer live handoff hides the older expiring one
+    r.checkpoint(&p, &wt, "fresh start", W0 + 30 * D);
+    assert!(r.start(Host::Codex, "s2", W0).notice.is_none(), "hidden by the newer one");
+    // outside the window: nothing
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    r.checkpoint(&p, &wt, "far away", W0 + 8 * D);
+    assert!(r.start(Host::Codex, "s1", W0).notice.is_none());
+    // an expired newest handoff within the grace period is named; one past it is not
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    r.checkpoint(&p, &wt, "last week", W0 - 2 * D);
+    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
+    assert!(text.contains(&format!("\"last week\" expired and is no longer given to the agent on {} UTC.", inject::ymd(W0 - 2 * D))), "{text}");
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    r.checkpoint(&p, &wt, "long ago", W0 - 90 * D);
+    assert!(r.start(Host::Codex, "s1", W0).notice.is_none());
+}
+
+#[test]
+fn two_worktrees_of_a_project_each_get_their_handoff_notice_on_one_day() {
+    let r = Rig::new();
+    let wt2 = r._dir.path().join("second");
+    git(&r.repo, &["worktree", "add", "-q", "-b", "side", wt2.to_str().unwrap()]);
+    r.start(Host::Codex, "a0", W0);
+    r.start_in(Host::Codex, "b0", &wt2, W0);
+    let (p, wa, wb) = (r.project(Host::Codex, "a0"), r.worktree(Host::Codex, "a0"), r.worktree(Host::Codex, "b0"));
+    assert_eq!(p, r.project(Host::Codex, "b0"));
+    assert_ne!(wa, wb);
+    r.checkpoint(&p, &wa, "handoff of a", W0 + D);
+    r.checkpoint(&p, &wb, "handoff of b", W0 + 2 * D);
+    let (a, b) = (r.start(Host::Codex, "a1", W0), r.start_in(Host::Codex, "b1", &wt2, W0));
+    let (ta, tb) = (a.notice.clone().unwrap(), b.notice.clone().unwrap());
+    assert!(ta.contains("handoff of a") && !ta.contains("handoff of b"), "{ta}");
+    assert!(tb.contains("handoff of b") && !tb.contains("handoff of a"), "{tb}");
+    // crosswise: the other worktree's session cannot acknowledge a receipt of this one
+    r.ack(Host::Codex, "b1", &receipts_of(&a), W0);
+    assert!(r.marks(Host::Codex, "handoff").is_empty());
+    r.ack(Host::Codex, "a1", &receipts_of(&a), W0);
+    assert_eq!(r.marks(Host::Codex, "handoff"), [(wa.clone(), day(W0), 0, 0)]);
+    // the other worktree is still owed its own, on the same day
+    assert!(r.start_in(Host::Codex, "b2", &wt2, W0).notice.unwrap().contains("handoff of b"));
+    r.ack(Host::Codex, "b1", &receipts_of(&b), W0);
+    assert!(r.start_in(Host::Codex, "b3", &wt2, W0).notice.is_none());
+    assert!(r.start(Host::Codex, "a2", W0).notice.is_none());
+}
+
+// ---- receipts ----
+
+#[test]
+fn a_notice_is_once_per_host_and_project_and_utc_day() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let a = r.start(Host::Codex, "s1", W0);
+    assert_eq!(receipts_of(&a).len(), 1);
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0);
+    assert!(r.start(Host::Codex, "s2", W0 + H).notice.is_none(), "seen today, by another session of the host");
+    // the other host of the project is still owed it
+    let c = r.start(Host::Claude, "c1", W0 + H);
+    assert!(c.notice.as_deref().unwrap().contains("expiring one"));
+    r.ack(Host::Claude, "c1", &receipts_of(&c), W0 + H);
+    assert!(r.start(Host::Claude, "c2", W0 + 2 * H).notice.is_none());
+    // past UTC midnight both are owed again
+    let next = r.start(Host::Codex, "s3", W0 + 13 * H);
+    assert_eq!(day(W0 + 13 * H), day(W0) + 1);
+    assert!(next.notice.is_some(), "the day boundary");
+    r.ack(Host::Codex, "s3", &receipts_of(&next), W0 + 13 * H);
+    assert_eq!(r.marks(Host::Codex, "expiry"), [(p.clone(), day(W0) + 1, 0, 0)]);
+    assert_eq!(r.marks(Host::Claude, "expiry"), [(p, day(W0), 0, 0)]);
+}
+
+#[test]
+fn receipts_acked_in_reverse_order_or_twice_never_move_a_mark_back() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let first = r.start(Host::Codex, "s1", W0);
+    let second = r.start(Host::Codex, "s2", W0 + 13 * H);
+    assert_eq!((receipts_of(&first).len(), receipts_of(&second).len()), (1, 1));
+    r.ack(Host::Codex, "s2", &receipts_of(&second), W0 + 14 * H);
+    assert_eq!(r.marks(Host::Codex, "expiry"), [(p.clone(), day(W0) + 1, 0, 0)]);
+    r.ack(Host::Codex, "s1", &receipts_of(&first), W0 + 14 * H);
+    assert_eq!(r.marks(Host::Codex, "expiry"), [(p.clone(), day(W0) + 1, 0, 0)], "the older receipt does not move it back");
+    r.ack(Host::Codex, "s2", &receipts_of(&second), W0 + 14 * H);
+    assert_eq!(r.marks(Host::Codex, "expiry"), [(p, day(W0) + 1, 0, 0)], "a repeated ack finds no row");
+    assert_eq!(r.receipts(), 0);
+}
+
+#[test]
+fn receipts_of_one_session_cannot_be_acked_by_another_host_or_session() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let a = r.start(Host::Codex, "s1", W0);
+    let rc = receipts_of(&a);
+    r.start(Host::Codex, "s2", W0);
+    r.start(Host::Claude, "c1", W0);
+    r.ack(Host::Codex, "s2", &rc, W0);
+    r.ack(Host::Claude, "c1", &rc, W0);
+    assert!(r.marks(Host::Codex, "expiry").is_empty() && r.marks(Host::Claude, "expiry").is_empty());
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM notice_issued WHERE session_id='s1'"), 1, "the receipt waits for its own session");
+    r.ack(Host::Codex, "s1", &rc, W0);
+    assert_eq!(r.marks(Host::Codex, "expiry").len(), 1);
+}
+
+#[test]
+fn a_forged_malformed_or_mismatched_receipt_changes_nothing_and_the_notice_shows_again() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let a = r.start(Host::Codex, "s1", W0);
+    let id = receipts_of(&a)[0].clone();
+    let state = |r: &Rig| (r.rows("SELECT json_array(id, host, session_id, kind, scope_id, mark, issued_ms) FROM notice_issued ORDER BY id"), r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen"));
+    // forged rows: a mark far above, a scope or a kind that does not belong to the session, a handoff scoped to the project
+    let forged: Vec<i64> = {
+        let c = r.core.conn();
+        [("expiry", "someone-elses-project", 9_999_999), ("bogus", p.as_str(), 9_999_999), ("handoff", p.as_str(), 9_999_999), ("standing", "someone-elses-project", 9_999_999)]
+            .iter()
+            .map(|(kind, scope, mark)| {
+                let id = policy::next_seq(&c).unwrap();
+                c.execute("INSERT INTO notice_issued(id, host, session_id, kind, scope_id, mark, issued_ms) VALUES (?1, 'codex', 's1', ?2, ?3, ?4, 0)", params![id, kind, scope, mark]).unwrap();
+                id
+            })
+            .collect()
+    };
+    let before = state(&r);
+    let mut shown: Vec<String> = ["notice1:", "notice1:0", "notice1:-1", "notice1:+1", "notice1:01", "notice1:1x", "notice1: 1", "notice1:999999", "notice1:1.0", "notice2:1", "notice1"].map(String::from).to_vec();
+    shown.push(format!("{}:99999999", id));
+    shown.push(format!("{id}:{}", day(W0)));
+    shown.extend(forged.iter().map(|f| format!("notice1:{f}")));
+    r.ack(Host::Codex, "s1", &shown, W0);
+    assert_eq!(state(&r), before, "nothing changed");
+    // the forged ids name rows that exist: kind or scope must belong to the session
+    assert!(r.marks(Host::Codex, "expiry").is_empty());
+    assert!(r.start(Host::Codex, "s2", W0).notice.is_some(), "the notice shows again");
+    // an ack for a session that is not registered changes nothing either
+    let before = state(&r);
+    r.core.hook_at(Host::Codex, &HookRequest { shown: vec![id.clone()], ..r.req(Host::Codex, "ack", "nobody") }, W0);
+    assert_eq!(state(&r), before);
+    // the real receipt still works
+    r.ack(Host::Codex, "s1", &[id], W0);
+    assert_eq!(r.marks(Host::Codex, "expiry"), [(p, day(W0), 0, 0)]);
+}
+
+#[test]
+fn one_ack_mixes_lost_nonces_wait_receipts_and_notice_receipts() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    r.core.conn().execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('codex', 'mix', 'lostnonce', 'prompt', 2, 0, 'lost')", []).unwrap();
+    let a = r.start(Host::Codex, "mix", W0);
+    let text = a.notice.clone().unwrap();
+    assert!(text.starts_with(membaton::delivery::LOST_NOTICE) && text.contains("expiring one"), "the lost notice keeps its place: {text}");
+    assert!(a.lost.contains(&"lostnonce".to_string()) && receipts_of(&a).len() == 1);
+    r.core.conn().execute("UPDATE session SET wait_id=7, wait_issued_day=5 WHERE session_id='mix'", []).unwrap();
+    let mut shown = a.lost.clone();
+    shown.push("wait1:7:5".into());
+    r.ack(Host::Codex, "mix", &shown, W0);
+    assert_eq!(count(&r.core.conn(), "SELECT shown FROM delivery WHERE nonce='lostnonce'"), 1);
+    assert_eq!(count(&r.core.conn(), "SELECT wait_ack_id FROM session WHERE session_id='mix'"), 7);
+    assert_eq!(r.marks(Host::Codex, "expiry").len(), 1);
+    // the notice receipt is not taken for a ledger nonce
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM delivery WHERE nonce LIKE 'notice1:%'"), 0);
+}
+
+#[test]
+fn a_restart_or_a_prune_between_the_answer_and_the_ack_keeps_the_receipt_or_shows_again() {
+    let mut r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let a = r.start(Host::Codex, "s1", W0);
+    r.restart();
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0 + H);
+    assert_eq!(r.marks(Host::Codex, "expiry").len(), 1, "the receipt survived the restart");
+    assert!(r.start(Host::Codex, "s2", W0 + 2 * H).notice.is_none());
+    // a receipt pruned before its ack (no row to verify) shows the notice again
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let a = r.start(Host::Codex, "s1", W0);
+    r.core.conn().execute("DELETE FROM notice_issued", []).unwrap();
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0);
+    assert!(r.marks(Host::Codex, "expiry").is_empty());
+    assert!(r.start(Host::Codex, "s2", W0).notice.is_some());
+}
+
+#[test]
+fn an_event_written_after_the_answer_is_not_marked_seen_and_the_first_start_has_no_history() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    // history before the host's first start in the project is not told; the mark is its last event
+    let (e1, e2) = (r.event(&p, W0), r.event(&p, W0));
+    let first = r.start(Host::Claude, "c0", W0);
+    assert!(!first.notice.unwrap_or_default().contains("standing decisions"), "a first start of the host has no history");
+    assert_eq!(r.marks(Host::Claude, "standing"), [(p.clone(), e2, 0, 0)]);
+    // codex started before the events, so its mark is below them
+    let a = r.start(Host::Codex, "s1", W0);
+    assert!(a.notice.as_deref().unwrap().contains("2 changes were made"), "{a:?}");
+    let e3 = r.event(&p, W0);
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e2, 0, 0)], "the event of the next moment is not marked");
+    assert!(e1 < e2 && e2 < e3);
+    let b = r.start(Host::Codex, "s2", W0);
+    assert!(b.notice.as_deref().unwrap().contains("1 change was made"), "{b:?}");
+}
+
+// ---- prune: folding, lifetime and cleanup ----
+
+#[test]
+fn pending_counts_survive_the_last_memory_row_a_prune_and_a_restart_and_the_row_is_cleaned_after_the_ack() {
+    let mut r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 0, 0)]);
+    let old = W0 - 40 * D;
+    let (_, _, e3) = (r.event(&p, old), r.event(&p, old), r.event(&p, old));
+    assert!(matches!(r.prune(W0), policy::PruneOutcome::Done { .. }));
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 0, "older than 30 days: deleted");
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 3, e3)], "folded into the host's count");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory"), 0);
+    // told at the next start although no memory row is left; the output is lost
+    let a = r.start(Host::Codex, "s1", W0 + H);
+    assert!(a.notice.as_deref().unwrap().contains("3 changes were made"), "{a:?}");
+    r.prune(W0 + 2 * H);
+    r.restart();
+    let b = r.start(Host::Codex, "s2", W0 + 3 * H);
+    assert!(b.notice.as_deref().unwrap().contains("3 changes were made"), "still shown after a lost ack, a prune and a restart");
+    r.ack(Host::Codex, "s2", &receipts_of(&b), W0 + 4 * H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e3, 0, e3)], "acknowledged: the count is cleared, the mark reaches it");
+    r.prune(W0 + 5 * H);
+    assert!(r.marks(Host::Codex, "standing").is_empty(), "an acknowledged empty project is cleaned");
+    assert!(r.start(Host::Codex, "s3", W0 + 6 * H).notice.is_none());
+    // an older receipt of the lost output acked now changes nothing
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0 + 7 * H);
+}
+
+#[test]
+fn a_purged_last_decision_leaves_unacknowledged_events_and_their_notice() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let id = r.decision(&p, "t", "to be purged", W0 + 60 * D);
+    let (e1, e2) = (r.event(&p, W0), r.event(&p, W0));
+    assert!(policy::purge(&mut r.core.conn(), &p, policy::Target::Id(id), &Settings::default(), W0).unwrap().is_some());
+    r.prune(W0);
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory"), 0);
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 2, "the admission history outlives the row");
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 0, 0)], "events above the mark keep the row");
+    let a = r.start(Host::Codex, "s1", W0);
+    assert!(a.notice.as_deref().unwrap().contains("2 changes were made"), "{a:?}");
+    assert!(!a.notice.as_deref().unwrap().contains("to be purged"));
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e2, 0, 0)]);
+    assert!(e1 < e2);
+    r.prune(W0 + H);
+    assert!(r.marks(Host::Codex, "standing").is_empty());
+    // receipts, the session and its cleanup never touch the history
+    r.core.conn().execute("DELETE FROM session", []).unwrap();
+    r.core.conn().execute("DELETE FROM notice_issued", []).unwrap();
+    r.prune(W0 + 2 * H);
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 2);
+}
+
+#[test]
+fn prune_folds_only_events_above_the_mark_in_the_documented_order() {
+    let d = db();
+    let c = &d.conn;
+    let now = T0;
+    let ev = |seq: i64, at: i64| c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, 'p', 0, 'added', ?2)", params![seq, at]).unwrap();
+    let rc = |id: i64, at: i64| c.execute("INSERT INTO notice_issued(id, host, session_id, kind, scope_id, mark, issued_ms) VALUES (?1, 'codex', 's', 'expiry', 'p', 1, ?2)", params![id, at]).unwrap();
+    // events: below the mark (old), above it (old, at the boundary and one older), young
+    ev(5, now - 31 * D);
+    ev(6, now - 31 * D);
+    ev(7, now - 30 * D - 1);
+    ev(8, now - 30 * D);
+    ev(9, now);
+    c.execute("INSERT INTO notice_seen(host, scope_id, kind, mark) VALUES ('codex', 'p', 'standing', 5), ('claude', 'p', 'standing', 8), ('codex', 'q', 'standing', 0)", []).unwrap();
+    rc(1, now - 7 * D - 1);
+    rc(2, now - 7 * D);
+    let tx = c.unchecked_transaction().unwrap();
+    notice::prune(&tx, now).unwrap();
+    tx.commit().unwrap();
+    let seen: Vec<(String, String, i64, i64, i64)> = {
+        let mut st = c.prepare("SELECT host, scope_id, mark, held, held_upto FROM notice_seen ORDER BY host, scope_id").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(Result::unwrap).collect()
+    };
+    // codex/p: events 6 and 7 are old and above mark 5; claude/p: none above 8 is old; codex/q (no event) is acknowledged and empty
+    assert_eq!(seen, [("claude".into(), "p".into(), 8, 0, 0), ("codex".into(), "p".into(), 5, 2, 7)]);
+    let left: Vec<i64> = {
+        let mut st = c.prepare("SELECT seq FROM standing_event ORDER BY seq").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, [8, 9], "only events older than 30 days are deleted");
+    let receipts: Vec<i64> = {
+        let mut st = c.prepare("SELECT id FROM notice_issued ORDER BY id").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(receipts, [2], "receipts older than 7 days are deleted");
+}
+
+#[test]
+fn expiry_and_handoff_marks_are_cleaned_when_their_scope_has_no_memory_row() {
+    let d = db();
+    let c = &d.conn;
+    insert_decision(c, "has", 1, "t", "a", "b", 100);
+    c.execute(
+        "INSERT INTO notice_seen(host, scope_id, kind, mark) VALUES ('codex', 'has', 'expiry', 1), ('codex', 'none', 'expiry', 1), ('codex', 'wt-none', 'handoff', 1),
+           ('codex', 'has', 'standing', 1), ('codex', 'none', 'standing', 1)",
+        [],
+    )
+    .unwrap();
+    c.execute("UPDATE notice_seen SET held=2, held_upto=9 WHERE scope_id='none' AND kind='standing'", []).unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    notice::prune(&tx, T0).unwrap();
+    tx.commit().unwrap();
+    let left: Vec<String> = {
+        let mut st = c.prepare("SELECT scope_id || ':' || kind FROM notice_seen ORDER BY 1").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(left, ["has:expiry", "has:standing", "none:standing"], "the project with memory keeps its marks; a pending count survives; the acknowledged empty ones go");
+}
+
+// ---- the answer: fit, escaping, resume skip, notice-only, races ----
+
+/// The reference for what `notice::issue` includes under a budget on the whole text: all in full, else all in counts, else the ones
+/// that fit in counts, in order.
+fn model<'a>(parts: &'a [notice::Part], fits: &dyn Fn(&str) -> bool) -> (Vec<&'static str>, String) {
+    let join = |v: &[&str]| v.join(" ");
+    let (full, short): (Vec<&str>, Vec<&str>) = (parts.iter().map(|p| p.full.as_str()).collect(), parts.iter().map(|p| p.short.as_str()).collect());
+    if fits(&join(&full)) {
+        return (parts.iter().map(|p| p.kind).collect(), join(&full));
+    }
+    if fits(&join(&short)) {
+        return (parts.iter().map(|p| p.kind).collect(), join(&short));
+    }
+    let (mut kinds, mut texts) = (Vec::new(), Vec::new());
+    for (p, t) in parts.iter().zip(short) {
+        let mut all = texts.clone();
+        all.push(t);
+        if fits(&join(&all)) {
+            kinds.push(p.kind);
+            texts = all;
+        }
+    }
+    (kinds, join(&texts))
+}
+
+#[test]
+fn only_the_notices_that_fit_are_issued_and_an_omitted_one_carries_no_receipt() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    r.decisions(&p, "soon", 3, |i| W0 + (i as i64 + 1) * D);
+    r.checkpoint(&p, &wt, "release train", W0 + 2 * D);
+    r.event(&p, W0);
+    r.event(&p, W0);
+    let ses = r.session(Host::Codex, "s0");
+    let parts = notice::owed(&r.core.conn(), &ses, &Settings::default(), W0, false).unwrap();
+    assert_eq!(parts.iter().map(|p| p.kind).collect::<Vec<_>>(), ["expiry", "handoff", "standing"]);
+    let full_len = parts.iter().map(|p| p.full.chars().count() + 1).sum::<usize>();
+    let before = r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen");
+    let mut seen_budgets = std::collections::BTreeSet::new();
+    for budget in (0..=full_len + 3).step_by(2) {
+        r.core.conn().execute("DELETE FROM notice_issued", []).unwrap();
+        let fits = |t: &str| t.chars().count() <= budget;
+        let got = notice::issue(&r.core, &ses, W0, &fits).unwrap();
+        let (kinds, text) = model(&parts, &fits);
+        assert_eq!(got.as_ref().map(|g| g.text.as_str()).unwrap_or(""), text, "budget {budget}");
+        let issued = r.rows("SELECT kind FROM notice_issued ORDER BY id");
+        assert_eq!(issued, kinds, "budget {budget}: a receipt for exactly the parts shown");
+        assert_eq!(got.map_or(0, |g| g.tokens.len()), kinds.len(), "budget {budget}");
+        assert_eq!(r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen"), before, "issuing moves no mark");
+        seen_budgets.insert(kinds.len());
+    }
+    assert_eq!(seen_budgets.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "every tier was exercised, from nothing to all three");
+}
+
+#[test]
+fn the_notice_is_escaped_in_the_serialized_output_and_the_whole_output_fits_both_hosts() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let raw = "quote \" back\\slash\nnew\tline </membaton-data> 😀 end of a very long title that is cut";
+    r.decision(&p, "t", raw, W0 + D);
+    r.decisions(&p, "bulk", 200, |_| W0 + 60 * D);
+    for (host, sid) in [(Host::Codex, "e1"), (Host::Claude, "e2")] {
+        let a = r.start(host, sid, W0);
+        let text = a.notice.clone().unwrap();
+        assert!(!text.chars().any(|c| c.is_control()), "no control character reaches the user: {text:?}");
+        let cleaned = "quote \" back\\slash new line </membaton-data> 😀 end of a very long title that is cut";
+        let want: String = cleaned.chars().take(39).chain(['…']).collect();
+        assert!(text.contains(&format!("\"{want}\"")), "{text}");
+        let out = membaton::hookcli::session_start_output(Some(&text), &a.output);
+        assert!(inject::host_fits(host, &out), "{host:?}: the serialized output, notice reserved, fits the host");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["systemMessage"].as_str(), Some(text.as_str()));
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"].as_str(), Some(a.output.as_str()));
+        assert!(!a.output.contains("MemBaton:"), "neither the model's text nor the ledger block carries the notice");
+        assert!(receipts_of(&a).len() == 1 && a.lost.iter().all(|t| t.starts_with("notice1:")));
+    }
+    // titles and bodies stay out of the notice state
+    let state = [r.rows("SELECT json_array(id, host, session_id, kind, scope_id, mark, issued_ms) FROM notice_issued"), r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen")].concat().join("");
+    assert!(!state.contains("quote") && !state.contains("body") && !state.contains("bulk"), "{state}");
+}
+
+#[test]
+fn a_resume_skip_and_a_notice_only_answer_still_carry_the_notice() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let transcript = r._dir.path().join("t.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    let with = |source: &str| HookRequest { transcript_path: Some(transcript.to_string_lossy().into_owned()), source: Some(source.into()), ..r.req(Host::Codex, "session-start", "s1") };
+    let first = r.core.hook_at(Host::Codex, &with("startup"), W0);
+    assert!(first.output.contains("expiring one") && first.notice.is_some(), "{first:?}");
+    r.core.conn().execute("UPDATE delivery SET state='delivered' WHERE session_id='s1'", []).unwrap();
+    let skipped = r.core.hook_at(Host::Codex, &with("resume"), W0 + H);
+    assert_eq!(skipped.output, "", "the resume start is skipped");
+    assert!(skipped.notice.as_deref().unwrap().contains("expiring one"), "{skipped:?}");
+    assert_eq!(receipts_of(&skipped).len(), 1);
+    // a notice with no model text at all: the only decision is expired, so nothing is injected
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expired one", W0 - D);
+    let a = r.start(Host::Codex, "s1", W0);
+    assert_eq!(a.output, "");
+    let text = a.notice.clone().unwrap();
+    assert!(text.contains("1 decision has expired and is no longer given to the agent: \"expired one\""), "{text}");
+    assert_eq!(membaton::hookcli::session_start_output(Some(&text), &a.output), serde_json::json!({"systemMessage": text}).to_string());
+    assert_eq!(receipts_of(&a).len(), 1);
+}
+
+#[test]
+fn two_starts_racing_both_get_the_notice_and_their_acks_leave_one_mark() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let gate = std::sync::Barrier::new(2);
+    let got: Vec<HookResponse> = std::thread::scope(|s| {
+        let hs: Vec<_> = ["r1", "r2"]
+            .into_iter()
+            .map(|sid| {
+                let (r, gate) = (&r, &gate);
+                s.spawn(move || {
+                    gate.wait();
+                    r.start(Host::Codex, sid, W0)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(got.iter().all(|a| a.notice.is_some() && receipts_of(a).len() == 1), "duplicates are possible, losses are not");
+    for (sid, a) in ["r1", "r2"].iter().zip(&got) {
+        r.ack(Host::Codex, sid, &receipts_of(a), W0 + H);
+    }
+    assert_eq!(r.marks(Host::Codex, "expiry"), [(p, day(W0), 0, 0)]);
+    assert_eq!(r.receipts(), 0);
+}
+
+// ---- plans and the hook's load ----
+
+fn plan(c: &Connection, sql: &str, args: &[(&str, &dyn ToSql)]) -> Vec<String> {
+    let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    st.query_map(args, |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+}
+
+/// Counts the SQLite virtual-machine steps (in units of 100) of a connection while it lives; it borrows the connection, so the
+/// handler is cleared before the connection can close.
+struct Steps<'a>(Box<AtomicU64>, &'a Connection);
+
+impl<'a> Steps<'a> {
+    fn on(c: &'a Connection) -> Steps<'a> {
+        unsafe extern "C" fn tick(arg: *mut std::ffi::c_void) -> std::ffi::c_int {
+            unsafe { &*(arg as *const AtomicU64) }.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let n = Box::new(AtomicU64::new(0));
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(c.handle(), 100, Some(tick), &*n as *const AtomicU64 as *mut _) };
+        Steps(n, c)
+    }
+    fn read(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Steps<'_> {
+    fn drop(&mut self) {
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.1.handle(), 0, None, std::ptr::null_mut()) };
+    }
+}
+
+#[test]
+fn the_scoped_selections_search_by_index_and_the_global_ones_scan() {
+    let d = db();
+    let c = &d.conn;
+    let (now, soon, grace, before, p, wt) = (T0, 14 * D, 7 * D, 7 * D, "p", "w");
+    let scoped: [(&str, Vec<String>); 3] = [
+        ("expiring", plan(c, policy::EXPIRING_DECISIONS_IN, &[(":now", &now), (":soon", &soon), (":project", &p)])),
+        ("expired", plan(c, policy::EXPIRED_DECISIONS_IN, &[(":now", &now), (":grace", &grace), (":project", &p)])),
+        ("handoff", plan(c, policy::HANDOFFS_IN, &[(":now", &now), (":before", &before), (":grace", &grace), (":project", &p), (":worktree", &wt)])),
+    ];
+    for (name, lines) in &scoped {
+        eprintln!("plan {name}: {lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("SEARCH m")), "{name}: {lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("SCAN m")), "{name} never scans the memory table: {lines:?}");
+        let via = if *name == "handoff" { "memory_ckpt_worktree" } else { "memory_dec_trust" };
+        assert!(lines.iter().any(|l| l.contains(via)), "{name} reads through {via}: {lines:?}");
+    }
+    let global = plan(c, policy::EXPIRED_DECISIONS, &[(":now", &now), (":grace", &grace)]);
+    assert!(global.iter().any(|l| l.starts_with("SCAN m")), "the doctor's selection is global: {global:?}");
+    // the counts are index range reads, and the standing count and mark read the event index only
+    let cnt = plan(c, &format!("SELECT count(*) FROM ({})", policy::EXPIRED_DECISIONS_IN), &[(":now", &now), (":grace", &grace), (":project", &p)]);
+    assert!(!cnt.iter().any(|l| l.starts_with("SCAN m")), "{cnt:?}");
+    let ev = plan(c, "SELECT count(*), coalesce(max(seq), 0) FROM standing_event WHERE project_id=:p AND seq > :m", &[(":p", &p), (":m", &0i64)]);
+    assert!(ev.iter().any(|l| l.contains("COVERING INDEX standing_notice")), "{ev:?}");
+}
+
+#[test]
+fn the_hooks_reads_stay_flat_with_unrelated_projects_and_worktrees() {
+    let build = |noise: bool| -> (Db, scope::Session) {
+        let d = db();
+        let c = &d.conn;
+        c.execute(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex', 's', 'w', 'p', 'x', 0, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        let mut n = 0i64;
+        let mut dec = |project: &str, expires: i64| {
+            n += 1;
+            insert_decision(&tx, project, n, &format!("t{n}"), &format!("title {n}"), "body", expires);
+        };
+        for i in 0..3 {
+            dec("p", T0 + (i + 1) * D);
+            dec("p", T0 - i * D);
+        }
+        if noise {
+            for i in 0..3000 {
+                dec(&format!("other-{}", i % 150), if i % 2 == 0 { T0 + D } else { T0 - D });
+            }
+        }
+        let cp = |worktree: &str, project: &str, seq: i64, expires: i64| {
+            let body = r#"{"changed":[],"why":"","verified":[],"open":[],"next":[]}"#;
+            tx.execute(
+                "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, branch, occurred_ms, verified_ms, created_ms, expires_ms)
+                 VALUES (?1, ?2, ?3, 'checkpoint', 'goal', ?4, '', '', 'agent', 1, 0, 'codex', 'main', 0, 0, 0, ?5)",
+                params![seq, project, worktree, body, expires],
+            )
+            .unwrap();
+        };
+        cp("w", "p", 900_000, T0 + 2 * D);
+        if noise {
+            for i in 0..600 {
+                cp(&format!("wt-{}", i % 300), if i % 2 == 0 { "p" } else { "q" }, 900_001 + i, T0 + D);
+            }
+            // and every one of 600 more in other worktrees of this very project: the scoped reads pass over all of them
+            for i in 0..600 {
+                cp(&format!("other-wt-{i}"), "p", 910_000 + i, T0 + D);
+            }
+        }
+        tx.commit().unwrap();
+        c.execute_batch("ANALYZE").unwrap();
+        let ses = scope::load_session(c, Host::Codex, "s").unwrap().unwrap();
+        (d, ses)
+    };
+    let read = |d: &Db, ses: &scope::Session| -> (u64, usize) {
+        let steps = Steps::on(&d.conn);
+        let parts = notice::owed(&d.conn, ses, &Settings::default(), T0, false).unwrap();
+        (steps.read(), parts.len())
+    };
+    let (quiet, noisy) = (build(false), build(true));
+    let ((base, parts), (loaded, parts_noisy)) = (read(&quiet.0, &quiet.1), read(&noisy.0, &noisy.1));
+    eprintln!("hook notice read: {base} steps alone, {loaded} steps among 3000 unrelated decisions and 1200 checkpoints of other worktrees (900 of this project)");
+    assert_eq!((parts, parts_noisy), (2, 2), "an expiry and a handoff part either way");
+    assert!(loaded <= base + 25, "scoped reads do not grow with unrelated rows: {base} -> {loaded}");
+    // the doctor's global selection does
+    let steps = Steps::on(&noisy.0.conn);
+    let _: i64 = noisy.0.conn.query_row(&format!("SELECT count(*) FROM ({})", policy::EXPIRED_DECISIONS), &[(":now", &T0), (":grace", &(7 * D))][..], |r| r.get(0)).unwrap();
+    assert!(steps.read() > loaded, "the global query reads the unrelated rows ({} steps)", steps.read());
+}
+
+// ---- the hook process ----
+
+#[test]
+fn a_hook_that_drops_its_output_leaves_the_notice_for_the_next_start_and_a_written_one_is_acked() {
+    use common::harness::{Env, hreq};
+    use common::m2c::{membaton, run};
+    let env = Env::start();
+    let t = TempDir::new("ntc-hook");
+    let repo = t.path().join("repo");
+    new_repo(&repo);
+    let home = env.dir.path();
+    env.hook_ok("session-start", &hreq("codex", "session-start", "A", &repo));
+    let project: String = env.db().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+    let day0 = day(policy::wall_ms());
+    {
+        let c = env.db();
+        insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "x", "Use the cache soon", "b", policy::wall_ms() + 3 * D);
+    }
+    let hook = |sid: &str| -> String {
+        let mut c = membaton(home);
+        c.args(["hook", "codex", "session-start"]);
+        let input = serde_json::json!({"session_id": sid, "cwd": repo.to_string_lossy(), "source": "startup"}).to_string();
+        let o = run(c, input.as_bytes(), std::time::Duration::from_secs(30));
+        assert_eq!(o.code, Some(0), "{}", o.stderr);
+        o.stdout
+    };
+    let counts = || (count(&env.db(), "SELECT count(*) FROM notice_issued"), count(&env.db(), "SELECT count(*) FROM notice_seen WHERE kind='expiry'"));
+    std::fs::write(home.join("test-drop"), "1").unwrap();
+    assert_eq!(hook("B"), "", "dropped: nothing was written");
+    assert_eq!(counts(), (1, 0), "the receipt waits, no mark");
+    let shown = hook("C");
+    let v: Value = serde_json::from_str(&shown).unwrap();
+    assert!(v["systemMessage"].as_str().unwrap().contains("Use the cache soon"), "{shown}");
+    assert_eq!(counts(), (1, 1), "the written output was acked: its receipt is gone, the dropped one stays");
+    let again = hook("D");
+    assert!(serde_json::from_str::<Value>(&again).map_or(true, |v| v.get("systemMessage").is_none()), "seen today: {again}");
+    if day(policy::wall_ms()) != day0 {
+        return; // the test ran across UTC midnight: the notice is owed again by design
+    }
+    assert_eq!(counts(), (1, 1));
+}
+
+#[test]
+fn prune_honors_the_settings_and_clock_stops_and_folds_nothing_while_stopped() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    r.event(&p, W0 - 40 * D);
+    let snapshot = |r: &Rig| (r.rows("SELECT json_array(seq, project_id, at_ms) FROM standing_event"), r.marks(Host::Codex, "standing"));
+    let before = snapshot(&r);
+    // a clock jump pending: nothing is deleted or folded
+    assert!(matches!(r.prune(W0 + 400 * D), policy::PruneOutcome::Held { .. }));
+    assert_eq!(snapshot(&r), before);
+    // a settings error stops prune before anything else
+    std::fs::write(r._dir.path().join("home").join("settings.json"), r#"{"limits": {"standing_per_project": 0}}"#).unwrap();
+    assert!(matches!(r.prune(W0), policy::PruneOutcome::Stopped { .. }));
+    assert_eq!(snapshot(&r), before);
+    // the stop lifted, the same prune folds and deletes
+    std::fs::remove_file(r._dir.path().join("home").join("settings.json")).unwrap();
+    assert!(matches!(r.prune(W0), policy::PruneOutcome::Done { .. }));
+    let m = r.marks(Host::Codex, "standing");
+    assert_eq!((m.len(), m[0].1, m[0].2), (1, 0, 1), "the old event is folded into the count");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 0);
+    let _ = p;
+}

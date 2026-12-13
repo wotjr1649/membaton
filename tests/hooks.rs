@@ -17,6 +17,36 @@ fn repo(tag: &str) -> (TempDir, PathBuf) {
     (t, p)
 }
 
+/// Drops the fixture and checks at once that its folder is gone: a daemon or child still using the repo would keep it (0017 P3 follow-up).
+fn dropped(t: TempDir) {
+    let p = t.path().to_path_buf();
+    drop(t);
+    match p.try_exists() {
+        Ok(false) => {}
+        Ok(true) => panic!("{} was not removed on drop", p.display()),
+        Err(e) => panic!("{}: cannot tell whether it was removed: {e}", p.display()),
+    }
+}
+
+/// Waits until the Stop just answered has its branch read stored. The daemon reads it after the answer, running git in the repo, and
+/// stores it only while `stop_seq` is still this Stop's; an earlier Stop's read finds a newer `stop_seq` and stores nothing.
+/// The read is at most three sequential git calls (locating the scope, `rev-parse HEAD`, `symbolic-ref`), each limited by the
+/// daemon's test git limit (`test-git-timeout-ms` in the test home, the file the daemon reads), plus bounded overhead for the
+/// answer, the database and the process exits; a slower git is a failed read, not a longer wait.
+fn stop_read_stored(env: &Env, host: &str, sid: &str) {
+    const GIT_CALLS: u32 = 3;
+    const OVERHEAD: std::time::Duration = std::time::Duration::from_secs(5);
+    let limit: u64 = std::fs::read_to_string(env.dir.path().join("test-git-timeout-ms")).unwrap().trim().parse().unwrap();
+    let budget = std::time::Duration::from_millis(limit) * GIT_CALLS + OVERHEAD;
+    let q = |sql: &str| env.db().query_row(sql, [host, sid], |r| r.get::<_, i64>(0)).unwrap();
+    let seq = q("SELECT stop_seq FROM session WHERE host=?1 AND session_id=?2");
+    let until = std::time::Instant::now() + budget;
+    while q(&format!("SELECT stop_worktree IS NOT NULL AND stop_seq={seq} FROM session WHERE host=?1 AND session_id=?2")) == 0 {
+        assert!(std::time::Instant::now() < until, "the Stop's branch read was not stored within its git budget ({budget:?})");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn session_row(db: &rusqlite::Connection, host: &str, sid: &str) -> (String, String, Option<i64>, Option<i64>, i64, i64, i64) {
     db.query_row(
         "SELECT worktree_id, project_id, host_pid, host_ctime, hook_seq, cursor_seq, served_seq FROM session WHERE host=?1 AND session_id=?2",
@@ -289,7 +319,7 @@ fn worktree_follows_cwd_only_within_the_project() {
 #[test]
 fn stop_prints_nothing_and_never_registers_a_session() {
     let env = Env::start();
-    let (_t, r) = repo("h9");
+    let (t, r) = repo("h9");
     env.hook_ok("session-start", &hreq("codex", "session-start", "s", &r));
     let seq0 = session_row(&env.db(), "codex", "s").4;
     // a changed working tree, then a moved HEAD: Stop still prints nothing (U28)
@@ -297,15 +327,20 @@ fn stop_prints_nothing_and_never_registers_a_session() {
     let mut b = hreq("codex", "stop", "s", &r);
     b["stop_hook_active"] = json!(false);
     assert_eq!(out(&env.hook_ok("stop", &b)), "");
+    stop_read_stored(&env, "codex", "s");
     git(&r, &["add", "-A"]);
     commit(&r, "second.txt");
     let v = env.hook_ok("stop", &hreq("codex", "stop", "s", &r));
     assert_eq!((out(&v), &v["seq"]), ("", &Value::Null), "{v}");
+    stop_read_stored(&env, "codex", "s");
     assert!(session_row(&env.db(), "codex", "s").4 > seq0, "Stop still refreshes the session");
     // a stop never registers a session
     let ghost = env.hook_ok("stop", &hreq("codex", "stop", "ghost", &r));
     assert!(log(&ghost).contains("unknown session") && out(&ghost).is_empty());
     assert_eq!(count(&env.db(), "SELECT count(*) FROM session WHERE session_id='ghost'"), 0);
+    // the daemon ends before the repo goes, and a Stop's read of it has been stored
+    drop(env);
+    dropped(t);
 }
 
 #[test]
@@ -333,4 +368,6 @@ fn the_debug_override_file_switches_the_resume_rule_at_each_session_start_answer
     assert_eq!(count(&env.db(), "SELECT count(*) FROM delivery WHERE session_id='B' AND kind='start'"), 2, "a skip writes no ledger row");
     switch("off");
     assert!(out(&start("resume")).starts_with("<membaton-data nonce="));
+    drop(env);
+    dropped(t);
 }

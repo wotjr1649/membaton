@@ -118,6 +118,7 @@ impl Core {
             }
             // the wait receipts (spec 7) are split out first; the ledger sees only its own nonces
             let shown = summarizer::wait::acknowledge(&self.conn(), host, &r.session_id, &r.shown)?;
+            let shown = crate::notice::acknowledge(&self.conn(), host, &r.session_id, &shown)?;
             delivery::mark_shown(&self.conn(), host, &r.session_id, &shown)?;
             return match r.seq.map(|a| inject::ack(&self.conn(), host, &r.session_id, a)).transpose()? {
                 Some(None) => Err(HookFail::Log("ack for an unknown session".into())),
@@ -180,9 +181,15 @@ impl Core {
                 let wait = summarizer::wait::issue(self, ses, w, &|t| {
                     inject::host_fits(host, &crate::hookcli::session_start_output(Some(&join(&[global.as_deref(), lost_notice.as_deref(), Some(t)])), ""))
                 })?;
-                let text = join(&[global.as_deref(), lost_notice.as_deref(), wait.as_ref().map(|x| x.text.as_str())]);
+                // the eligibility notices come last and only take the room the others leave (0017 spec 8)
+                let wait_text = wait.as_ref().map(|x| x.text.as_str());
+                let eligible = crate::notice::issue(self, ses, w, &|t| {
+                    inject::host_fits(host, &crate::hookcli::session_start_output(Some(&join(&[global.as_deref(), lost_notice.as_deref(), wait_text, Some(t)])), ""))
+                })?;
+                let text = join(&[global.as_deref(), lost_notice.as_deref(), wait_text, eligible.as_ref().map(|x| x.text.as_str())]);
                 notice = (!text.is_empty()).then_some(text);
                 lost.extend(wait.map(|x| x.token));
+                lost.extend(eligible.into_iter().flat_map(|x| x.tokens));
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, lost)
             }
             "prompt" => {

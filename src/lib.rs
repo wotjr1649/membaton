@@ -16,6 +16,7 @@ pub mod inject;
 pub mod language;
 pub mod mcp;
 pub mod memcli;
+pub mod notice;
 pub mod policy;
 pub mod port;
 pub mod proc;

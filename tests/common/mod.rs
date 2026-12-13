@@ -54,8 +54,29 @@ pub const SESSION_7: [&str; 21] = [
 /// The indexes schema 7 adds.
 pub const INDEXES_7: [&str; 7] = ["memory_ckpt_worktree", "memory_ckpt_branch", "memory_ckpt_session", "memory_dec_trust", "memory_delta", "summary_log_at", "summary_log_session"];
 
+/// What schema 8 adds (0017 spec 5.3): the `memory` columns in the order of the migration, the tables, the indexes, and the
+/// column of `session`.
+pub const MEMORY_8: [&str; 4] = ["standing", "attest_sha", "standing_note", "decision_retired"];
+pub const TABLES_8: [&str; 5] = ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"];
+pub const INDEXES_8: [&str; 3] = ["standing_rate", "standing_notice", "standing_order"];
+
+/// Turns a fresh database back into schema 7 by dropping what schema 8 added, for migration fixtures.
+pub fn to_schema_7(conn: &Connection) {
+    for i in INDEXES_8 {
+        conn.execute_batch(&format!("DROP INDEX {i};")).unwrap();
+    }
+    for t in TABLES_8 {
+        conn.execute_batch(&format!("DROP TABLE {t};")).unwrap();
+    }
+    for c in MEMORY_8 {
+        conn.execute_batch(&format!("ALTER TABLE memory DROP COLUMN {c};")).unwrap();
+    }
+    conn.execute_batch("ALTER TABLE session DROP COLUMN standing_promotions; UPDATE meta SET v='7' WHERE k='schema_version';").unwrap();
+}
+
 /// Turns a fresh database back into schema 6 by dropping what schema 7 added, for migration fixtures.
 pub fn to_schema_6(conn: &Connection) {
+    to_schema_7(conn);
     for i in INDEXES_7 {
         conn.execute_batch(&format!("DROP INDEX {i};")).unwrap();
     }

@@ -716,9 +716,7 @@ fn named(total: i64, groups: &[Group], entry: &dyn Fn(i64, Option<&str>, i64) ->
 /// dates and display paths, never a title or body.
 pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
     let (soon, old, grace) = (crate::policy::ms(s.stale_promote_before_expiry), crate::policy::ms(s.stale_reverify_after), crate::policy::ms(s.retention_grace));
-    let near = "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m
-                WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > :now AND (m.expires_ms - :now <= :soon OR :now - m.verified_ms >= :old)";
-    if let Ok((total, groups)) = grouped(conn, near, &[(":now", &now), (":soon", &soon), (":old", &old)])
+    if let Ok((total, groups)) = grouped(conn, crate::policy::EXPIRING_OR_OLD_DECISIONS, &[(":now", &now), (":soon", &soon), (":old", &old)])
         && total > 0
     {
         r.warn(
