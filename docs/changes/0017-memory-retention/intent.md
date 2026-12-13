@@ -1,33 +1,28 @@
-# 0017 Memory retention and defects: Intent
+# 0017 Memory retention and defects
 
-- Opened on 2026-12-12 by [U99](../../specs/decisions.md#u99), which sets the scope; [U100](../../specs/decisions.md#u100) rules standing decisions, [U101](../../specs/decisions.md#u101) their retirement and [U102](../../specs/decisions.md#u102) the P0 answers (settings, cleanups, spikes, evaluation). It takes the 0017 slot that [U93](../../specs/decisions.md#u93) gave to freshness; [0016](../0016-process-ownership/status.md) is paused and still reads its carried measurements when due.
-- Private inputs: the read-only analyses `artifacts/0016/next-dev-codex.md` and `next-dev-claude.md` (the measurements on the user's machine stay there) and the durable-decision research `artifacts/0016/durable-claude.md` and `durable-codex.md`.
-- The lineage contracts of [0012](../0012-lineage/spec.md) are not yet in `docs/specs/` (0012 is paused until its P10); where [storage.md](../../specs/storage.md) still describes a transitive closure, the 0012 spec and the code are current, and this change builds on them.
+## Starting point
+
+[U99](../../specs/decisions.md#u99) opened this change in the [U93](../../specs/decisions.md#u93) slot. [U100](../../specs/decisions.md#u100) and [U101](../../specs/decisions.md#u101) govern standing decisions and retirement. [U102](../../specs/decisions.md#u102) sets policy defaults, cleanup and host checks. [U105](../../specs/decisions.md#u105) changes promotion sources and limits and adds promotion on repeated statements. [0016](../0016-process-ownership/status.md) remains paused with its carried measurements.
+
+[0018](../0018-memory-without-loss/status.md) shipped 0017 P1’s size, clock, restore, queue and cap-history fixes, and deferred its unused settings. Start from the released [storage](../../specs/storage.md), [summarizer](../../specs/summarizer-runs.md) and [delivery](../../specs/delivery.md) contracts. Keep the optional limits and safety checks of [U103](../../specs/decisions.md#u103) and [U104](../../specs/decisions.md#u104), branch protection, bounded reads and user-visible waits. The earlier audit covers only the pre-pause scope.
 
 ## Problem
 
-Knowledge the user still needs leaves memory without anyone seeing it go, and nothing short of a CLI command, which the user never runs, keeps a lasting decision.
-
-- **Checkpoints go early.** The per-worktree limit evicts the oldest live checkpoint by `seq` whatever its branch, so in a busy worktree with many branches a branch left alone loses its last handoff, unrestorable, well before the 30-day lifetime (measurements in the private inputs).
-- **Expiry is silent.** Doctor lists decisions only before they expire; nothing tells the user that a decision expired and is deleted 7 days later, or that a worktree's last handoff is gone. A project nobody opens never shows the `[expiring]` label.
-- **Injection drops the decisions near expiry first.** Decision lines are sorted by `verified_ms`, newest first, and both the 15-line limit and the budget cut from the end, so the lines that would carry `[expiring]` go first.
-- **Nothing renews a decision.** `verified_ms` moves only through the CLI or a HEAD change between two writes; an agent re-writing the same decision on the same HEAD gets a new revision with the old expiry, and the 365-day limit ends every chain. Lasting rules have no place that survives time.
-- **Retirement is all or nothing.** A decision ends by supersession, forget or expiry; there is no "the user withdrew it" that stays restorable, and a decision copied into checkpoint `why` texts lives on there after it ends.
-- **Defects** (each confirmed in the code): the summarizer's size trigger keeps a stale measured length after a transcript path change or shrink; doctor says "the clock went back" for a forward jump; `restore` judges the grace period from the state change while `list` and prune use `min(state change, expiry)`; the Codex backend's stdout queue has no bound; migration `.bak` backups keep the full memory text forever, forgotten and purged items included; logs in MemBaton's own Codex home grow without cleanup.
+- A decision can expire and disappear during a project’s quiet period. A worktree can lose its last handoff without a warning. Even live decision lines near expiry are among the first lost when an injection is full.
+- An agent repeating a decision on the same HEAD cannot renew it. An ordinary chain expires within 365 days even when the user wants a lasting rule. A memory read or a model repeating it proves nothing about the user’s intent.
+- A user can reverse a rule. Forgetting its whole chain can also hide dependent work, while the old wording may survive in earlier checkpoints.
+- A migration backup can keep memory from before a forget or purge. The user needs to know what remains on disk and when it goes.
 
 ## Outcome
 
-1. Checkpoint eviction keeps each branch's newest live checkpoint (U99 a).
-2. Expiring and expired-within-grace decisions and a worktree's last handoff are shown to the user in a session-start notice the model does not receive, and in doctor, with no CLI command needed (U99 b).
-3. Injection keeps decisions near expiry or due for re-verification ahead of the others, and a user's verified re-statement renews an ordinary decision (U99 c).
-4. A decision the agent marks standing with the user's own words, verified by the daemon against what the user typed in the bound session, has no time expiry; nothing else can create, change, retire or restore one (U100).
-5. A standing decision retires only by a new revision or the user's verified reversal; conflicts, drift and age only label it and tell the user; a retired one stays restorable for 90 days; checkpoints refer to standing decisions by id instead of copying them (U101).
-6. The six defects above are fixed or decided by a test; old migration backups, and Codex logs that Codex itself neither rotates nor caps, are deleted automatically (U102).
-7. Every new policy number is a user setting with a default (U102).
+1. Show nearby and recent expiries, including each worktree’s last handoff, at session start to the user and in doctor. Put ordinary decisions needing attention earlier within each trust group. Allow verified restatements to renew them within their chain limit.
+2. Keep a lasting decision without time expiry when the agent supplies the user’s verified words and the required write guards. Also promote the same ordinary decision on verified statements in distinct interactive sessions over time. No question, elicitation or CLI command is required.
+3. Enforce live and rolling project limits independently, with no session limit by default. Neither non-interactive nor overlong input promotes. Never count injected memory, recall, revisions, references or the summarizer’s words.
+4. Require verified user evidence for a standing change, retirement or restoration. Show changes, conflicts, drift and age. Only the user’s verified reversal retires a decision. Preserve explicit forget and purge rules. Refer to live standing decisions by id in new summaries.
+5. Explain and age out migration backups safely. Show the space used by MemBaton’s own Codex logs and respect Codex’s own maintenance. Make the policy thresholds configurable.
 
-## Not in scope
+## Boundaries
 
-- Asking the user anything, MCP elicitation, and any CLI command the outcome depends on (U100).
-- The summarizer's daily cap (a user setting; doctor only reports how often it was reached).
-- Freshness and validation (U71, U72), the four-condition comparison (U74), privacy tests and the backend wizard (U39), memory-poisoning defence beyond U100's guards (U45).
-- Moving 0012's contracts into `docs/specs/` (0012's own close).
+No automatic extension from use, new model call for conflict detection, rewrite of existing checkpoint text, instruction-file edit, change to the released count defaults, or general freshness and validation work. [U72](../../specs/decisions.md#u72) follows this change. The four-condition comparison, broader privacy work, backend wizard and additional poisoning defenses remain separate.
+
+Private evidence stays in `artifacts/0016/` (next-development and durable-decision reports) and `artifacts/0017/` (standing analyses, earlier audits and P1).
