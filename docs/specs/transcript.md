@@ -1,0 +1,53 @@
+# Transcript records
+
+Classify a complete line before consuming it under the [position rules](summarizer-runs.md#what-a-run-changes). Require a JSON object with a string `type`. An unknown discriminator, invalid required field or malformed sibling blocks the whole record. Exclusions below add no text or file evidence. Never log or inject the contents of bookkeeping records. Record shapes describe the parser in [transcript.rs](../../src/summarizer/transcript.rs). Increase its version when adding a supported shape so unchanged blocked input gets another chance.
+
+## Ordinary messages
+
+Apply [harness filtering](summarizer-runs.md#harness-records) and [input limits](summarizer-runs.md#input) to eligible messages. Attach the record’s modified files to its last eligible item, or carry them as one item if there is no text. In Codex message and tool-result arrays and Claude tool-result arrays, `text`, `Text`, `input_text` and `output_text` elements require string `text`. Exclude `image`, `localImage`, `input_image`, `output_image`, `skill`, `mention`, `document`, `thinking` and `redacted_thinking` only without a `text` field. Missing or null tool-result content gives no text.
+
+### Claude
+
+- Check side-chain, metadata, compact-summary and API-error flags on `user` and `assistant` messages as booleans or absent/null. Leave out side chains, metadata or compact-summary user records, API-error assistant records and the housekeeping types in `CLAUDE_LEFT`.
+- Require `message.content` as a string or block array. Keep string `text` on text blocks. For assistant `tool_use` require a string name and object, absent or null input. For user `tool_result` check the optional boolean or null `is_error` and validate the string or array content. Keep failure text and require a string `filePath` on `toolUseResult` with `structuredPatch`. Skip ordinary thinking, redacted thinking, image and document blocks.
+- Only in a user `tool_result.content` array, a [tool reference](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) with exactly `type: "tool_reference"` and a nonblank string `tool_name` contributes no text. Validate all other elements as usual.
+
+### Codex
+
+- Require an object payload for `event_msg`, `response_item`, `session_meta`, `turn_context` and `compacted`. Only `event_msg` with `payload.type` equal to `item_completed` contributes content. The other four wrappers, the known events in `CODEX_EVENTS` and completed items in `CODEX_ITEMS_LEFT` are exclusions.
+- Check `payload.item.type`. `UserMessage` and `AgentMessage` take a string or checked content array. `CommandExecution` takes `command` or `cmd` as a string or string array. If present and non-null, `exit_code` must be an integer and `status` and `aggregated_output` must be strings. Keep failure output for a nonzero exit or a failed status without a code.
+- `FileChange` takes `changes` as an object keyed by path or an array with a string `path` per entry. `McpToolCall` requires string `server` and `tool`. Check optional non-null arguments and result as objects, `isError` as a boolean if non-null and content as for tool results. Keep error text.
+
+## Claude bookkeeping records
+
+These exclusions use exact outer fields. Require the named type, nonempty string `sessionId` and the fields below. A question mark marks an optional field. Field types are strings unless otherwise specified. Reject missing, extra or ill-typed fields as unknown. Check the shape of opaque data without using its values. Never render the envelope or its contents.
+
+| Type | Other fields |
+| --- | --- |
+| `api-request-route` | `provider`, `credential` (opaque) |
+| `api-request-shape` | `shapeHash`, `timestamp`, `version`, `shape` object with `system` and `tools` arrays |
+| `api-request-blob` | `hash`, `message` object with role, content array and optional object `output_config`. Check system text and user text or tool results with the ordinary block guards, including tool references. Check assistant tool use as below. Extract nothing. Other roles or variants are unknown |
+| `api-request` | `id`, `timestamp`, `version`, `querySource`, `shapeHash`, `requestDigest`, `base?`, objects `params` and `thread`, boolean `echoWireToolInputs`, nonnegative integer `keep`, string array `tail`, object array `cacheControl` |
+| `data-flow-records` | integer `v`, object array `records`, boolean `snapshot?` |
+| `atis-latch` | `atis` |
+| `tools-used` | string array `tools` |
+| `cost-state` | object `modelUsage`, boolean `hasUnknownModelCost`, numbers `startTime`, `totalCostUSD`, `totalAPIDuration`, `totalAPIDurationWithoutRetries`, `totalDuration`, `totalLinesAdded`, `totalLinesRemoved` and `totalToolDuration` |
+
+An assistant request copy must contain a valid `tool_use` block. [Alongside tool use](https://platform.claude.com/cookbook/extended-thinking-extended-thinking-with-tool-use), allow further tool uses, text and either form of reasoning in any order. Apply the ordinary assistant guards to tool use and text. A `thinking` block has exactly `type`, string `thinking` (possibly empty) and nonempty string `signature`. A `redacted_thinking` block has exactly `type` and nonempty string `data`. Treat both as opaque. Validate every sibling. An invalid or unknown block, or no tool use, makes the whole record unknown. These rules apply only inside the validated assistant request envelope.
+
+## Codex bookkeeping records
+
+Exclude only the following [rollout](https://github.com/openai/codex/blob/main/codex-rs/history/src/rollout_payload.rs) variants under their exact discriminators. Each [line](https://github.com/openai/codex/blob/main/codex-rs/history/src/lib.rs#L644-L649) has a nonblank string `timestamp`, optional unsigned 64-bit integer `ordinal`, `type` and object `payload`. In these shapes require exactly the listed fields, allowing omissions marked `?`. Strings must be nonblank unless specified. Opaque objects are checked as objects only. Do not extract, log or inject any of this data. Reject mixed, malformed or unknown shapes before advancing.
+
+- [`world_state`](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs#L3534-L3549) has boolean `full` and opaque object `state`.
+- [`token_usage_record`](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs#L2472-L2507) has strings `thread_id`, `turn_id`, `session_id`, `root_turn_id`, `response_id`, `model?` and objects `usage`, `turn_token_usage`, `thread_token_usage`. Each object has nonnegative signed 64-bit integers `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens?`, `output_tokens`, `reasoning_output_tokens`, `total_tokens`.
+- `event_msg` with payload `type` equal to [`thread_settings_applied`](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs#L2401-L2471) has string `thread_id?` and object `thread_settings` alongside that type. Validate the snapshot against the field matrix below.
+
+| Shape | Fields |
+| --- | --- |
+| String | `model`, `model_provider_id`, `cwd`, `approvals_reviewer`, `requested_approvals_reviewer?`, `service_tier?`, `reasoning_effort?`, `reasoning_summary?`, `personality?` |
+| String or object with only the opaque object `granular` | `approval_policy` |
+| Opaque object | `permission_profile`, `collaboration_mode`, `active_permission_profile?` |
+| Array of strings | `runtime_workspace_roots?`, `disabled_plugin_ids?`, `spawn_environment_ids?` |
+| Object with only string `inherited_service_tier?` | `spawn_service_tier_override?` |
+| Object with only unsigned 64-bit integers `assistant_record_bytes?`, `user_record_bytes?` | `guardian_retention?` |

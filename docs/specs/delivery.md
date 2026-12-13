@@ -49,13 +49,21 @@ All parts go into one answer within the host limit of [injection.md](injection.m
 3. The delta of [injection.md](injection.md), with no seq (so no ack) when it does not fit. With no other part in the answer it shrinks to the most items that fit, at least one, so a delta too large for the host limit does not stall the session.
 
 - A start part is also within `inject.session_start.max_tokens`, and is rendered with the budget left after the earlier parts and the notice ([injection.md](injection.md) reduction order). A part that does not fit stays where it is (a `start_served = 0` session, a `missed` row, the delta) and waits for a later prompt, when the notice is gone.
-- A session-start answer counts the daemon's notice (the summarizer notices and the lost notice) in the host limit; the hook's own short notices (start failure, install and setup, update) are not counted.
+- Count the daemon’s notices, including [summary waits](#summary-wait-notices), in the host budget before fitting memory. Hook-local start failure, install, setup and update notices remain separate.
 
 ## The notice
 
-- An answer for a session with `lost` rows not yet `shown` carries "MemBaton's memory did not reach this session after it was sent again (checked in the host's record). Run `membaton doctor`." as `systemMessage`: at a prompt in the JSON form `{"systemMessage": …, "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": …}}` (`additionalContext` only with text); at a session start joined with the other notices as in [network-auth.md](network-auth.md).
+- An answer for a session with `lost` rows not yet `shown` carries "MemBaton's memory did not reach this session after it was sent again (checked in the host's record). Run `membaton doctor`." as `systemMessage`: at a prompt in the JSON form `{"systemMessage": …, "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": …}}` (`additionalContext` only with text); at a session start joined with the other notices under [summary wait notices](#summary-wait-notices).
 - The answer lists those rows. The hook sends them as `shown` in its ack after writing its output ([hosts.md](hosts.md); prompt and session-start alike), and only that ack sets `shown`, so a hook killed before writing shows the notice again next time.
 - The cursor and ack rules of [injection.md](injection.md) stay: a delta's cursor moves by its ack, so a delta sent again may show twice, and nothing is lost.
+
+## Summary wait notices
+
+- At session start or prompt, tell the user about a [summary wait](summarizer-runs.md#what-a-run-changes) in `systemMessage` only. Keep it out of memory, model context and delivery rows. Explain when work can resume or what needs attention without transcript text, provider payloads or credentials. This requires no model call.
+- Consider the affected host and session with pending, held, split, retrying or diagnostic work. An empty backend list opts out. Choose the first applicable cause in order of bad file or backend list, session hold, daily setting or cap, future retry, then all listed backends stopped or usage-paused. Include each applicable backend cause in the last case. At start suppress host notices already covered by this episode, including an acknowledged one.
+- Keep an episode per session with `wait_id` from `meta.next_seq`, reason and UTC start day. End it on recovery, progress or reason change. Recheck on hooks and scheduler passes. Acknowledgement suppresses repeats across restarts. An ongoing zero pause or daily cap may remind once per UTC day.
+- Reserve notice space before fitting data. At start join other summarizer notices, the lost notice and then the wait. At prompt allow room for the lost notice too. Issue `wait1:<id>:<UTC-day>` in `lost` only for a wait that fits. Persist the issued day before serving, never moving backward within the episode.
+- The [hook](hosts.md) returns receipts in `shown` only after successful output, including notice-only and resume-skip answers. Separate `wait1:` receipts before processing ledger nonces. Record `wait_ack_id` and `wait_ack_day` only for the matching host, session, current episode and issued day. Ignore malformed, duplicate or stale receipts. Until acknowledged, retry at the next eligible hook. A lost ack can repeat a warning and never changes memory delivery.
 
 ## Doctor
 

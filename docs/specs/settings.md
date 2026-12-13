@@ -4,7 +4,10 @@ The contract for `~/.membaton/settings.json`: its format, validation, environmen
 
 - The location is the single file `~/.membaton/settings.json`. Only keys the user changed are stored. MemBaton writes the file only when `membaton summarizer test` stores an executable path ([summarizer-backends.md](summarizer-backends.md)) or setup stores `daemon.port` ([distribution.md](distribution.md), Setup): atomically (the temporary file `settings.json.<pid>.tmp`, then replace), as indented JSON without a BOM, and never over a file that cannot be parsed as a JSON object. The write holds an exclusive lock on the lock byte of `settings.json.lock` in the home, a file that is kept, never deleted, and opened without inheritance, taken as the daemon's lock is (`LockFileEx`, failing at once) and retried every 50 ms up to a monotonic 5-second deadline, then `settings.json is being changed by another MemBaton command; try again` with the file unchanged. The lock covers read, merge, write and replace and ends when its handle drops; only this write takes it, so older executables and hand edits are not serialized.
 - Keys are stored nested by their dotted path (`{"retention": {"checkpoint": "30d"}}`); a top-level dotted key is read the same way. A UTF-8 BOM is allowed. When a key appears both nested and dotted, the later one in the file wins.
-- If the file is broken or a value is wrong, that key behaves as its default, but prune stops and doctor reports the error. The daemon loads the file once at start; prune also stops when that load had an error or `retention.*` in the file differ from the loaded values, until the daemon is restarted ([storage.md](storage.md), Lifetime rules item 7). `summarizer.backends` is the exception: it then holds the list error of [summarizer-backends.md](summarizer-backends.md) instead of its default, and prune stops and doctor reports it as well. This is to prevent memory from being deleted because the default retention period is shorter than the user's value. Counts are integers (at least 1 for `inject.session_start.max_tokens` and `limits.*`, at least 0 for the other counts, or within the range stated in the table), and a value outside them is an error, never clamped. An unknown key only warns. A `null` value is the key's default, no error.
+- The daemon loads settings at startup. See [backend reloads](summarizer-backends.md#backends) for the live `summarizer.*` keys. Restart it to apply storage limits. An unknown key warns. A missing or null key uses its default. An invalid value falls back to its default except for the [backend list](summarizer-backends.md#backend-list) and the three count limits below. Doctor reports errors. The [prune guard](storage.md#lifetime-rules) also checks startup errors and changes to retention.
+- Counts are unsigned 32-bit integers unless a narrower range is given. Reject out-of-range values. The minimum is one for `inject.session_start.max_tokens`, `limits.*` and the new guard settings below. Other counts allow zero where the table permits it.
+- [U103](decisions.md#u103) and [U104](decisions.md#u104) make `summarizer.daily_calls`, `limits.decisions_per_project` and `limits.checkpoints_per_worktree` optional. Each defaults to the exact string `"off"` (unlimited). Explicit numbers survive an update. Only the daily limit accepts zero. A malformed settings file invalidates all three limits. An invalid daily limit suspends automatic calls and keeps pending input. An invalid storage limit rejects increases in its live count and causes no eviction. See [call limits](summarizer-runs.md#limits-setup-errors-and-notices) and [storage limits](storage.md#lifetime-rules).
+- Each new minute interval below accepts 1–525600. The first, second and later cooldowns must be nondecreasing. A bad ordering reports an error and resets the sequence to its defaults.
 - Duration syntax: `^[1-9][0-9]{0,3}(h|d)$`, from 1 hour to 365 days. There is no `off`. Decisions have a 365-day absolute limit, so a longer value has no meaning.
 - Environment variables: the name is `MEMBATON_` plus the key in uppercase with `.` replaced by `__` (for example `MEMBATON_INJECT__PROMPT_DELTA__MAX_ITEMS`). In that process it takes precedence over the file. A key whose "Environment variable" column in the table below is "No" is read only from the file. The daemon started by `ensure` has the minimal environment ([daemon.md](daemon.md)), so an environment variable for a daemon-side key has an effect only when the user starts the daemon directly from a terminal with `membaton daemon run`. Environment booleans accept `true`, `false`, `1` and `0`.
 - Test-only environment variables (debug builds only; release builds ignore them):
@@ -31,8 +34,11 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `inject.session_start.other_worktrees` | 3 | Yes |
 | `inject.prompt_delta.max_items` | 3 | Yes |
 | `inject.stale.reverify_after` / `.promote_before_expiry` | `60d` / `14d` | Yes |
-| `limits.decisions_per_project` | 200 (agent decisions only) | No |
-| `limits.checkpoints_per_worktree` | 300 | No |
+| `limits.decisions_per_project` | `"off"` (live agent decisions) | No |
+| `limits.checkpoints_per_worktree` | `"off"` | No |
+| `limits.warn_checkpoints_per_worktree` | 10000 | No |
+| `limits.warn_decisions_per_project` | 1000 (live agent decisions) | No |
+| `limits.warn_database_mib` | 512 (database and WAL) | No |
 | `daemon.port` | 43851 until setup stores another ([network-auth.md](network-auth.md)) | No |
 | `git.path` | none (looked up in the registry) | No |
 | `metrics.enabled` | true | Yes |
@@ -41,8 +47,14 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `summarizer.codex.model` / `.claude.model` / `.anthropic.model` / `.openai.model` | `gpt-6-luna` / `haiku` / `claude-haiku-5-5` / `gpt-6-luna` | No |
 | `summarizer.anthropic.effort` / `.openai.effort` | `low` (or `none`) | No |
 | `summarizer.idle_minutes` | 5 (1-1440) | No |
-| `summarizer.daily_calls` | 200 (0 stops all runs) | No |
+| `summarizer.daily_calls` | `"off"` (0 pauses automatic calls) | No |
+| `summarizer.session_calls_per_hour` | 20 | No |
+| `summarizer.breaker_failures` | 3 | No |
+| `summarizer.breaker_first_minutes` / `.breaker_second_minutes` / `.breaker_later_minutes` | 5 / 15 / 60 | No |
+| `summarizer.stuck_retry_minutes` / `.limit_retry_minutes` | 360 / 60 | No |
+| `summarizer.open_turn_chars` / `.open_turn_interval_minutes` | 10000 / 10 | No |
+| `summarizer.open_turn_cap_percent` | 80 (1–100) | No |
 | `summarizer.timeout_seconds` | 120 (10-600) | No |
 | `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
 
-The `summarizer.*` keys are described in [summarizer-backends.md](summarizer-backends.md) (`backends`, `cross_vendor`, `<backend>.model`, `<backend>.effort`, `codex_path`, `claude_path`) and [summarizer-runs.md](summarizer-runs.md) (`idle_minutes`, `daily_calls`, `timeout_seconds`).
+[Summarizer backends](summarizer-backends.md) defines the ordered list, cross-vendor consent, models, effort, executable paths and timeouts. [Summarizer runs](summarizer-runs.md) defines scheduling, retries and limits. [Doctor](distribution.md#doctor) uses the warning thresholds without changing stored data.
