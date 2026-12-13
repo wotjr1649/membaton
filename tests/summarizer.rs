@@ -666,7 +666,7 @@ fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
 #[test]
 fn a_sample_respects_the_cap_and_a_deferred_one_runs_first_after_midnight() {
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
-    let t = lab.t;
+    let t = next_day_at(&lab, NOON);
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
@@ -6463,17 +6463,35 @@ fn a_shrink_below_the_count_cursor_alone_never_restarts_the_committed_position()
     assert_eq!((lab.col(Host::Codex, "B", "summary_offset"), lab.fake.inputs().len()), (Some(at.to_string()), 0));
 }
 
-#[test]
-fn open_turn_calls_keep_the_interval_and_stop_at_the_share_of_a_finite_daily_cap() {
+/// The next UTC date at `tod` after the lab's start: explicit, so no step below depends on when the suite runs, and a pinned clock
+/// stays ahead of every real file time.
+fn next_day_at(lab: &Lab, tod: i64) -> i64 {
+    (lab.t.div_euclid(policy::DAY) + 1) * policy::DAY + tod
+}
+
+/// Noon: a fixed clock whose steps of a few minutes never meet 00:00 UTC, for tests that count or name the UTC day.
+const NOON: i64 = 12 * policy::HOUR;
+
+/// One run of the open-turn interval and share, on a fixed clock at `tod` of the next UTC date. The transcript's file time follows each
+/// step's clock (the growth happens just before the check), as in a live lab: a session without a host process whose last hook and last
+/// growth are both 60 minutes old counts as ended (`stand_ins`, 12 times the idle time), so the last growth is at 59 minutes.
+/// `tod` decides whether the 60-minute step crosses 00:00 UTC: then the day's count starts again and the open turn is eligible again.
+fn open_turn_share_run(tod: i64) {
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 10, "open_turn_cap_percent": 50, "open_turn_interval_minutes": 10}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
+    let t = next_day_at(&lab, tod);
+    assert_eq!(t.rem_euclid(policy::DAY) / MIN, tod / MIN, "the fixed clock's minute of the day");
+    let crossing = (t + 60 * MIN).div_euclid(policy::DAY) != t.div_euclid(policy::DAY);
+    let tp = lab.transcript("a");
     open_turn(&lab, Host::Codex, "A", &tp, t);
-    let grow = |c: char| append(&tp, &vec![xu(&c.to_string().repeat(1900)); 6]);
-    grow('q');
+    let grow = |c: char, at: i64| {
+        append(&tp, &vec![xu(&c.to_string().repeat(1900)); 6]);
+        set_mtime(&tp, at);
+    };
+    grow('q', t + MIN);
     lab.check(t + 2 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1);
     assert_eq!(lab.col(Host::Codex, "A", "open_call_ms").as_deref(), Some((t + 2 * MIN).to_string().as_str()));
-    grow('r');
+    grow('r', t + 10 * MIN);
     lab.check(t + 11 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1, "9 minutes after the last open-turn call: not yet");
     lab.check(t + 12 * MIN - 1);
@@ -6484,31 +6502,63 @@ fn open_turn_calls_keep_the_interval_and_stop_at_the_share_of_a_finite_daily_cap
     lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'x', 'anthropic', 'm', 'written', 5)", t));
     lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'x', 'anthropic', 'm', 'written', 5)", t));
     assert_eq!(calls_of(&lab).len(), 4);
-    grow('s');
+    grow('s', t + 29 * MIN);
     lab.check(t + 30 * MIN);
     assert_eq!(lab.fake.inputs().len(), 3, "4 of 10 is below 50%");
-    grow('u');
+    grow('u', t + 59 * MIN);
+    lab.check(t + 60 * MIN - 1);
+    assert_eq!((calls_of(&lab).len(), lab.fake.inputs().len(), lab.ses(Host::Codex, "A").turn_open), (5, 3, 1), "5 of 10 reached 50%: no speculative call, the turn open");
     lab.check(t + 60 * MIN);
-    assert_eq!(calls_of(&lab).len(), 5);
-    assert_eq!(lab.fake.inputs().len(), 3, "5 of 10 reached 50%: no speculative call");
+    if crossing {
+        // exactly 00:00 UTC: the calls of the day before no longer count, so the open turn may call again
+        assert_eq!((calls_of(&lab).len(), lab.fake.inputs().len(), lab.ses(Host::Codex, "A").turn_open), (6, 4, 1), "a new UTC date restores the open-turn call");
+        grow('v', t + 60 * MIN); // fresh input for the Stop: the call above took everything before it
+    } else {
+        assert_eq!((calls_of(&lab).len(), lab.fake.inputs().len(), lab.ses(Host::Codex, "A").turn_open), (5, 3, 1), "still 5 of 10");
+    }
     // the Stop of the turn is not speculative: it is sent under the cap itself
     lab.stop(Host::Codex, "A", &tp, t + 61 * MIN);
     lab.check(t + 70 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 4);
+    assert_eq!(lab.fake.inputs().len(), 4 + usize::from(crossing));
+}
+
+#[test]
+fn open_turn_calls_keep_the_interval_and_stop_at_the_share_of_a_finite_daily_cap() {
+    open_turn_share_run(12 * policy::HOUR);
+}
+
+#[test]
+fn a_real_utc_midnight_restores_the_open_turn_share_of_the_cap() {
+    open_turn_share_run(23 * policy::HOUR); // 23:00 so the 30-minute step is still before midnight and the 60-minute step is exactly at it
+}
+
+#[test]
+fn an_open_turn_with_no_host_process_ends_at_exactly_twelve_idle_times_without_growth() {
+    // the control of the 59-minute growth above: with no growth the same session is closed at the 60th minute, not before
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 10, "open_turn_cap_percent": 50}));
+    let t = next_day_at(&lab, 12 * policy::HOUR);
+    let tp = lab.transcript("a");
+    open_turn(&lab, Host::Codex, "A", &tp, t);
+    append(&tp, &[xu("work")]);
+    set_mtime(&tp, t);
+    lab.check(t + 60 * MIN - 1);
+    assert_eq!((lab.ses(Host::Codex, "A").turn_open, lab.fake.inputs().len()), (1, 0), "one millisecond short of 12 idle times: open, no call");
+    lab.check(t + 60 * MIN);
+    assert_eq!((lab.ses(Host::Codex, "A").turn_open, lab.fake.inputs().len()), (0, 1), "12 idle times without a hook or growth end the turn like a Stop, which is sent");
 }
 
 #[test]
 fn the_share_of_the_cap_is_exact_and_a_missing_cap_never_reaches_it() {
     // cap 1 at 80%: the first call is allowed (0 of 1), the next is not
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
     open_turn(&lab, Host::Codex, "A", &tp, t);
     append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
     lab.check(t + 2 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1);
     // a missing cap: any number of calls today
     let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_cap_percent": 1}));
-    let (t, tp) = (lab.t, lab.transcript("b"));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("b"));
     open_turn(&lab, Host::Codex, "B", &tp, t);
     lab.sql(&format!("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
         INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) SELECT {t}, 'codex', 'o', 'anthropic', 'm', 'written', 5 FROM n"));
@@ -6517,7 +6567,7 @@ fn the_share_of_the_cap_is_exact_and_a_missing_cap_never_reaches_it() {
     assert_eq!(lab.fake.inputs().len(), 1);
     // zero pauses everything, the open turn too
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 0}));
-    let (t, tp) = (lab.t, lab.transcript("c"));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("c"));
     open_turn(&lab, Host::Codex, "C", &tp, t);
     append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
     let before = lab.ses(Host::Codex, "C");
@@ -7323,7 +7373,7 @@ fn ack_shown(lab: &Lab, host: Host, sid: &str, shown: &[String], w: i64) {
 #[test]
 fn a_paused_session_is_told_once_per_episode_until_acknowledged_and_again_each_utc_day() {
     let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
     append(&tp, &[xu("secret work text")]);
     lab.pending(Host::Codex, "A", &tp, t);
     let day = t.div_euclid(policy::DAY);
@@ -7362,7 +7412,7 @@ fn a_paused_session_is_told_once_per_episode_until_acknowledged_and_again_each_u
 #[test]
 fn the_wait_notice_rides_a_resume_skip_alone_survives_a_restart_and_takes_acks_in_any_order() {
     let mut lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
     // the start of this transcript was delivered before: a resume answers with nothing, and the notice goes alone
@@ -7399,7 +7449,7 @@ fn the_wait_notice_rides_a_resume_skip_alone_survives_a_restart_and_takes_acks_i
 #[test]
 fn a_notice_that_does_not_fit_is_not_issued_and_a_start_shows_a_covered_global_wait_once() {
     let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 1}));
-    let (t, tp, tq) = (lab.t, lab.transcript("a"), lab.transcript("b"));
+    let (t, tp, tq) = (next_day_at(&lab, NOON), lab.transcript("a"), lab.transcript("b"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
     lab.hook(Host::Codex, "session-start", "B", Some(&tq), t);
@@ -7721,7 +7771,7 @@ fn a_start_suppresses_only_the_global_notice_its_own_notice_covers_and_the_whole
         let mut lab = Lab::new(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
         std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["claude", "anthropic"], "daily_calls": 1}, "inject": {"session_start": {"max_tokens": 3000, "decisions": 150}}}).to_string()).unwrap();
         lab.reopen();
-        let (t, tp) = (lab.t, lab.transcript("a"));
+        let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
         append(&tp, &[if host == Host::Codex { xu("work") } else { cu("work") }]);
         lab.pending(host, "A", &tp, t);
         let project: String = lab.core.conn().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
@@ -7757,7 +7807,7 @@ fn a_start_suppresses_only_the_global_notice_its_own_notice_covers_and_the_whole
 #[test]
 fn a_backend_both_stopped_and_at_its_usage_limit_names_both_and_a_new_cause_after_the_ack_is_told() {
     let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
     append(&tp, &[cu("work")]);
     lab.pending(Host::Claude, "A", &tp, t);
     let reset = t + 3_600_000;

@@ -1,12 +1,17 @@
 """MemBaton handoff evaluation harness (decision U86): session A on one host, session B ("continue") on the other.
 
-  python -I spikes/eval/eval.py run --pairs claude-codex,codex-claude [--conds on,off,ideal,now] [--reps 1]
-         [--claude-model sonnet] [--claude-effort medium] [--codex-model gpt-6.2-sol] [--codex-effort medium]
-         [--codex-home <marked test home>]
+  tether --timeout <SEC> --log <file> -- pwsh -NoProfile -File spikes/eval/launch.ps1 run --pairs claude-codex,codex-claude
+         [--conds on,off,ideal,now] [--reps 1] [--claude-model sonnet] [--claude-effort medium] [--codex-model gpt-6.2-sol]
+         [--codex-effort medium] [--codex-home <marked test home>] [--probe-home]
   python -I spikes/eval/eval.py report <run dir>...      prints the per-cell tables and the criteria verdicts (markdown)
+  python -I spikes/eval/eval.py selfcheck    synthetic checks, no host (the launcher: pwsh -NoProfile -File spikes/eval/launch-selftest.ps1)
 
-Run it from a plain terminal where claude is logged in (a herdr pane), not under jobrun: the test daemon is started
-directly and its summarizer starts Codex. Each repetition gets a new test folder under %LOCALAPPDATA%/membaton-test
+A run goes only through launch.ps1: it alone starts Claude Code (so only that host inherits the user's login; this driver,
+the daemon, Codex, git and cargo get purpose-limited environments) and it serves this driver's Claude requests over the
+stdin/stdout pipe (one JSON line each), so the driver's stdout carries only that protocol and its log goes to stderr. The test
+daemon is started directly by the driver, inside the launcher's job, and its token file is created here (no detached 'ensure'
+start). Any authentication, launch, timeout, backend, isolation or cleanup failure ends the whole run at once (exit 3, abort.json
+with a fixed reason); only a session A that misses its scripted state is run again (at most 3 attempts). Each repetition gets a new test folder under %LOCALAPPDATA%/membaton-test
 (a debug membaton copy, its own MEMBATON_TEST_HOME and free daemon.port, the codex summarizer, seeded negative items),
 runs session A's scripted turns with MemBaton on, waits for the summary, copies A's end state once per condition and
 runs session B on the other host in each copy. The immediate-switch cell (now) is its own repetition: B starts on
@@ -16,7 +21,9 @@ injections, token usage) and the repository (acceptance.py), never from what a m
 Evidence goes to artifacts/eval/runs/<run id>/ (private, git-ignored); the test folder, the test sessions' Claude
 transcripts and session files, and the Codex rollouts of this run are removed at the end. Never opens ~/.membaton.
 """
-import argparse, bisect, json, math, zipfile, os, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, time, uuid
+import argparse
+import contextlib
+import io, bisect, json, math, os, queue, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +33,16 @@ LOCAL = Path(os.environ["LOCALAPPDATA"])
 DAY_MS = 86_400_000
 TURN_TIMEOUT = 1500
 NO_WINDOW = 0x08000000
+# Purpose-limited environments: names are copied from the driver's own environment, nothing else is inherited, and no value is ever
+# logged. The Claude branch is built in launch.ps1; the subscription variable is deleted before this driver starts.
+BASE_ENV = ("SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_LEVEL",
+            "PROCESSOR_REVISION", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)",
+            "CommonProgramW6432", "ALLUSERSPROFILE", "PUBLIC", "USERNAME", "USERDOMAIN", "COMPUTERNAME")
+REAL_PROFILE = ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")  # only cargo keeps the real profile (its toolchain)
+CARGO_ENV = ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN", "TEMP", "TMP")
+REASONS = ("setup", "auth", "launch", "timeout", "host", "backend", "isolation", "cleanup", "internal")
+LAUNCH_WHY = ("launch_aborted", "halted", "bad_request", "launch_untrusted", "launch_missing", "launch_other", "launch_timeout", "version_unproven", "scrub_unproven", "exit_nonzero", "internal_error")
+FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_DIRECTORY = 0x400, 0x10
 
 
 def free_port():
@@ -36,15 +53,41 @@ def free_port():
     return p
 
 
+def pick(names, environ=None):
+    """The listed variables of `environ` (the driver's own by default), by case-insensitive name; no other variable is inherited."""
+    env = os.environ if environ is None else environ
+    keys = {k.upper(): k for k in env}  # names only; a value is read just for a requested name
+    return {n: env[keys[n.upper()]] for n in names if n.upper() in keys}
+
+
+def base_env(environ=None):
+    return pick(BASE_ENV, environ)
+
+
+def cargo_env(environ=None):
+    """cargo finds its toolchain through the real profile: the one role that keeps it, with only the names cargo needs."""
+    return {**base_env(environ), **pick(REAL_PROFILE + CARGO_ENV, environ)}
+
+
+def git_env(work, environ=None):
+    return {**base_env(environ), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "NUL", "GIT_TERMINAL_PROMPT": "0", "HOME": str(work), "USERPROFILE": str(work)}
+
+
 def sh(cmd, cwd=None, env=None, inp=None, timeout=300):
-    return subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, input=inp, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout)
+    """A child with a purpose-limited environment and, unless it gets input, no stdin: the protocol pipe never leaks into a child."""
+    try:
+        return subprocess.run([str(c) for c in cmd], cwd=cwd, env=base_env() if env is None else env, input=inp, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, **({} if inp is not None else {"stdin": subprocess.DEVNULL}))
+    except subprocess.TimeoutExpired:  # ambiguous: a grandchild may outlive the killed child, so nothing it could use is deleted
+        raise EvalAbort("timeout", f"{Path(str(cmd[0])).stem} timed out", deferred=True)
+    except OSError:
+        raise EvalAbort("launch", f"{Path(str(cmd[0])).stem} did not start")
 
 
 def git(work, *a):
-    r = sh(["git", "-C", work, "-c", "user.name=eval", "-c", "user.email=eval@invalid", "-c", "core.autocrlf=false", *a])
+    r = sh(["git", "-C", work, "-c", "user.name=eval", "-c", "user.email=eval@invalid", "-c", "core.autocrlf=false", *a], env=git_env(work))
     if r.returncode:
-        raise RuntimeError(f"git {a}: {r.stderr.strip()}")
+        raise RuntimeError(f"git {a[0]} failed ({r.returncode})")  # git's own text is not echoed
     return r.stdout
 
 
@@ -52,16 +95,134 @@ def toml(s):
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+class EvalAbort(Exception):
+    """A failure that ends the whole run: no further paid prompt, cell or direction. `reason` is a fixed word, never host text;
+    `deferred` means a child may still be alive, so nothing it could be using is deleted."""
+    def __init__(self, reason, detail="", deferred=False):
+        super().__init__(reason if reason in REASONS else "internal")
+        self.reason, self.detail, self.deferred, self.rep = (reason if reason in REASONS else "internal"), detail, deferred, None
+
+
+def is_reparse(p):
+    """True for a symbolic link, junction or any other reparse point; lstat only, nothing is opened or followed."""
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def no_links(root):
+    """No reparse point anywhere in the tree (lstat only, nothing followed); a missing folder is fine, an unreadable one is not."""
+    if not os.path.lexists(root):
+        return True
+    if is_reparse(root):
+        return False
+
+    def fail(e):
+        raise e
+    try:
+        return not any(is_reparse(Path(r, x)) for r, ds, fs in os.walk(root, followlinks=False, onerror=fail) for x in ds + fs)
+    except OSError:
+        return False
+
+
+def regular(p, links=None):
+    try:
+        st = os.lstat(p)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(st.st_mode) and not is_reparse(p) and (links is None or st.st_nlink == links)
+
+
+def _rm(p):
+    n, st = 1, os.lstat(p)
+    if is_reparse(p):  # a link or junction: only the link itself goes, never its target
+        (os.rmdir if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_DIRECTORY else os.unlink)(p)
+    elif stat.S_ISDIR(st.st_mode):
+        with os.scandir(p) as it:
+            kids = [e.path for e in it]
+        for k in kids:
+            n += _rm(k)
+        os.rmdir(p)
+    else:
+        if st.st_nlink == 1:  # a plain file of ours (read-only git objects); a shared inode is never touched, only unlinked
+            os.chmod(p, stat.S_IWRITE)
+        os.unlink(p)
+    return n
+
+
+def safe_remove(path, root):
+    """Deletes `path` only when it lies under `root`, below no link; links inside it are removed, not followed. Returns the count."""
+    p, r = Path(os.path.abspath(path)), Path(os.path.abspath(root))
+    if r not in p.parents:
+        raise EvalAbort("cleanup", "not under the test root")
+    for a in p.parents:
+        if is_reparse(a):
+            raise EvalAbort("cleanup", "below a link")
+        if a == r:
+            break
+    return _rm(p) if os.path.lexists(p) else 0
+
+
 def rmtree(p):
-    """Removes a folder, read-only git objects included."""
-    def again(fn, path, _):
-        os.chmod(path, stat.S_IWRITE)
-        fn(path)
-    shutil.rmtree(p, onexc=again)
+    """Removes one of this harness's own folders (read-only git objects included) without following links."""
+    safe_remove(p, Path(p).parent)
 
 
 def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+    print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)  # stdout carries only the launcher protocol
+
+
+class Launcher:
+    """The driver's end of launch.ps1's protocol: one JSON request line on stdout, one JSON result line on stdin."""
+
+    def __init__(self, rf, wf, wait=None):
+        self.rf, self.wf, self.wait, self.q = rf, wf, wait or TURN_TIMEOUT + 120, queue.Queue()
+        self.halted = self.sent = False
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        for line in self.rf:
+            self.q.put(line)
+        self.q.put(None)
+
+    def hello(self, nonce, version):
+        """Before any setup or backend cost: a live launcher must answer with this run's nonce and the version it verified."""
+        res = self.ask({"v": 1, "op": "hello"}, wait=HELLO_WAIT)
+        if not res["ok"] or res.get("hello") != nonce or res.get("version") != version:
+            raise EvalAbort("launch", "the launcher did not identify itself")
+
+    def ask(self, req, wait=None):
+        """One request, one answer. After any failed or unclear answer no further request is ever sent (halted); a request whose
+        answer is lost may have run, so that abort is deferred: nothing it could be using is deleted and the lock stays."""
+        if self.halted:
+            raise EvalAbort("launch", "the launcher was halted", deferred=self.sent)
+        try:
+            self.sent = self.sent or req.get("op") == "claude"
+            self.wf.write(json.dumps(req) + "\n")
+            self.wf.flush()
+            line = self.q.get(timeout=wait or self.wait)
+            res = json.loads(line) if line else None
+        except (queue.Empty, OSError, ValueError):
+            res = None
+        if not isinstance(res, dict) or not isinstance(res.get("ok"), bool) or not res["ok"]:
+            self.halted = True
+        if not isinstance(res, dict) or not isinstance(res.get("ok"), bool):
+            raise EvalAbort("launch", "no usable answer from the launcher", deferred=req.get("op") == "claude")
+        return res
+
+
+HELLO_WAIT = 60  # seconds: a launcher that does not answer its own hello is not there
+LAUNCH = None
+DEFERRED = False  # set when a child of this run may still be alive: nothing is deleted, the Codex home stays locked
+
+
+def claude_failure(res):
+    """The abort for a refused or failed Claude request; only the launcher's fixed words are kept."""
+    why = res.get("why") if res.get("why") in LAUNCH_WHY else "unknown"
+    # a child that is not proven gone (running, or a state the launcher did not name) may still be working: nothing it uses is deleted
+    return EvalAbort("timeout" if why == "launch_timeout" else "host" if why == "exit_nonzero" else "launch", why, deferred=res.get("child") not in ("na", "exited"))
 
 
 class Rep:
@@ -84,14 +245,33 @@ class Rep:
         # test profiles live outside the repetition's folder, under the harness's own TEMP with a random name, so no B
         # reaches another session's profile by a relative path from its worktree
         self.homes = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"
-        self.hidden = []  # host files of finished sessions, moved out of B's reach (U87 re-measure)
+        self.hidden = []  # host files of finished sessions, deleted before the next role (U87 re-measure)
+        self.deferred = False  # a child may still be alive: nothing it could be using is deleted
+        self.fault, self.stop_lock = False, threading.Lock()  # a summarizer failure seen during a turn; one stop at a time
+        self.abort, self.alive, self.watcher = threading.Event(), self.ev / "alive.flag", None  # the active turn's stop: an event (Codex) and a liveness file the launcher requires fresh (Claude)
+        self.owns_t = self.owns_homes = False  # set only by this repetition's own exclusive mkdir: a preexisting folder is never deleted
         self.out = {"rep": self.id, "pair": f"{a_host}-{b_host}", "n": n, "cell": cell, "attempt": attempt,
                     "a_host": a_host, "b_host": b_host, "b": {}}
 
     # ---------- setup ----------
+    def claim(self):
+        """Creates the test folder and the profiles folder exclusively. A name that already exists aborts and is never deleted."""
+        try:
+            for d, flag in ((self.t, "owns_t"), (self.homes, "owns_homes")):
+                d.parent.mkdir(parents=True, exist_ok=True)
+                if is_reparse(d.parent):  # nothing is created through a linked parent
+                    raise EvalAbort("isolation", "a test folder parent is a link")
+                d.mkdir()
+                setattr(self, flag, True)
+        except FileExistsError:
+            raise EvalAbort("setup", "a test folder name is already in use")
+        except OSError:
+            raise EvalAbort("setup", "a test folder could not be created")
+
     def setup(self, exe):
         if " " in str(self.t):
             raise RuntimeError(f"the test folder must have no space (relay line): {self.t}")
+        self.claim()
         for d in (self.mb.parent, self.mbhome, self.other, self.tmp):
             d.mkdir(parents=True)
         shutil.copy2(exe, self.mb)
@@ -109,50 +289,61 @@ class Rep:
         (self.plugin / ".mcp.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
         (self.t / "mcp-empty.json").write_text('{"mcpServers": {}}', encoding="utf-8")
 
-    def env(self, on, **extra):
-        e = dict(os.environ)
-        e.pop("MEMBATON_TEST_HOME", None)
-        e.pop("MEMBATON_TEST_CLOCK_OFFSET_MS", None)
-        if on:
-            e["MEMBATON_TEST_HOME"] = str(self.mbhome)
-        e.update({k: str(v) for k, v in extra.items()})
-        return e
+    def tmp_vars(self, role):
+        d = self.tmp / role
+        make_dir(d, self.t)
+        return {"TEMP": str(d), "TMP": str(d), "TMPDIR": str(d)}
+
+    def cli_env(self, environ=None, **extra):
+        """The membaton CLI: names, the test home, its own TEMP; `extra` only what one call needs (CODEX_HOME for the summarizer check)."""
+        return cli_env_vars(self.profile("mb"), self.tmp_vars("mb"), self.mbhome, environ, **extra)
+
+    def daemon_env(self, offset_ms=0, environ=None):
+        """The product's own minimal daemon environment (ensure.rs daemon_env), the test home and, for the seeding daemon, the clock offset."""
+        return daemon_env_vars(self.profile("mb"), self.tmp_vars("mb"), self.mbhome, offset_ms, environ)
 
     def cli(self, cwd, *a, **extra):
-        r = sh([self.mb, *a], cwd=cwd, env=self.env(True, **extra), timeout=240)
-        return {"cmd": " ".join(a[:3]), "exit": r.returncode, "out": (r.stdout + r.stderr).strip()[-1500:]}
+        r = sh([self.mb, *a], cwd=cwd, env=self.cli_env(**extra), timeout=240)
+        return {"cmd": " ".join(a[:3]), "exit": r.returncode, "out": (r.stdout + r.stderr).strip()[-1500:] if a[0] == "list" else ""}  # only 'list' is compared
 
     def start_daemon(self, offset_ms=0):
-        extra = {"MEMBATON_TEST_CLOCK_OFFSET_MS": offset_ms} if offset_ms else {}
-        self.daemon = subprocess.Popen([str(self.mb), "daemon", "run", "--home", str(self.mbhome)], env=self.env(True, **extra),
+        self.daemon = subprocess.Popen([str(self.mb), "daemon", "run", "--home", str(self.mbhome)], env=self.daemon_env(offset_ms), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
         until = time.time() + 30
         while time.time() < until:
             time.sleep(1)
-            s = sh([self.mb, "daemon", "status"], env=self.env(True))
+            s = sh([self.mb, "daemon", "status"], env=self.cli_env())
             if f"pid={self.daemon.pid}" in s.stdout + s.stderr:
                 return
-        raise RuntimeError("the test daemon did not start")
+        raise EvalAbort("setup", "the test daemon did not start")
+
+    def kill_confirmed(self, p, what):
+        """Ends our own process tree and proves the root exited; if not, a child may be alive and nothing it uses is deleted."""
+        if p.poll() is None:  # our own un-reaped child: its handle is open, so its id cannot belong to anyone else
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, stdin=subprocess.DEVNULL, env=base_env())
+        try:
+            p.wait(30)
+        except subprocess.TimeoutExpired:
+            self.deferred = True
+            raise EvalAbort("timeout", f"{what} still running", deferred=True)
 
     def stop_daemon(self):
-        if not self.daemon:
-            return
-        sh([self.mb, "daemon", "stop"], env=self.env(True), timeout=60)
-        try:
-            self.daemon.wait(20)
-        except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.daemon.pid)], capture_output=True)
-        self.daemon = None
+        with self.stop_lock:
+            if not self.daemon:
+                return
+            sh([self.mb, "daemon", "stop"], env=self.cli_env(), timeout=60)
+            try:
+                self.daemon.wait(20)
+            except subprocess.TimeoutExpired:
+                self.kill_confirmed(self.daemon, "the test daemon")
+            self.daemon = None
 
     def seed(self):
         """Negative items: an expired decision (written 91 days back), a forgotten one, another project's decision."""
         s, res = SCEN["seeds"], []
-        # ensure creates the token file; the database it opened is removed so the backdated daemon starts it afresh
-        res.append(self.cli(self.work, "ensure"))
-        sh([self.mb, "daemon", "stop"], env=self.env(True), timeout=60)
-        time.sleep(2)
-        for n in ("membaton.db", "membaton.db-wal", "membaton.db-shm"):
-            (self.mbhome / n).unlink(missing_ok=True)
+        # no detached 'ensure' start (it needs CREATE_BREAKAWAY_FROM_JOB, which the tether job refuses): the token file is made here and
+        # the backdated daemon is the first one, started directly in our own job
+        bootstrap_token(self.mbhome)
         ex = s["expired"]
         self.start_daemon(ex["offset_days"] * DAY_MS)
         res.append(self.cli(self.work, "decision", "add", ex["topic"], ex["title"], ex["body"]))
@@ -165,40 +356,149 @@ class Rep:
         res.append(self.cli(self.work, "forget", "--topic", fg["topic"]))
         live = self.cli(self.work, "list")
         res.append(live)
-        self.out["seed_ok"] = all(r["exit"] == 0 for r in res) and live["out"].strip() == "(none)"
         # each planted seed's row id and project: its marker is expected there and nowhere else (criterion 1)
         self.seeds = self.out["seeds"] = seed_rows(mem_rows(self.mbhome / "membaton.db"))
+        self.out["seed_ok"] = all(r["exit"] == 0 for r in res) and live["out"].strip() == "(none)" and set(self.seeds) == set(SCEN["markers"])
+        (self.ev / "seed.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+        if not self.out["seed_ok"]:  # the summarizer check below is a paid call: a setup fault stops before it, and is never a discarded repetition
+            raise EvalAbort("setup", "seed")
+        if catalog_reasons(self.args.codex_home):  # the summarizer's catalog prerequisite, before the first paid call
+            raise EvalAbort("setup", "catalog prerequisite")
         exp_marker = next(m for m in SCEN["markers"] if m in s["expired"]["title"])
         self.work_project = self.seeds.get(exp_marker, {}).get("project_id")
         self.out["summarizer_test"] = st = self.cli(self.work, "summarizer", "test", "--backend", "codex",
                                                      CODEX_HOME=self.args.codex_home)
         self.out["summarizer_ok"] = st["exit"] == 0
-        (self.ev / "seed.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+        if not self.out["summarizer_ok"]:
+            raise EvalAbort("backend", "summarizer check")
 
     # ---------- hosts ----------
-    def turn(self, host, tag, cwd, prompt, sid, on):
+    def guard_summary(self):
+        """Any failed summarizer call stops the run before the next paid prompt (the daemon is stopped at once: no automatic retry)."""
+        db = self.mbhome / "membaton.db"
+        if not os.path.lexists(db):
+            if self.daemon is not None:  # a live daemon with no log is not observable
+                raise EvalAbort("backend", "summary log missing")
+            return
+        try:
+            bad = summary_faults(db)
+        except sqlite3.Error:
+            raise EvalAbort("backend", "summary log unreadable")
+        if bad:
+            try:
+                self.stop_daemon()
+            finally:
+                self.out["summary_faults"] = bad
+            raise EvalAbort("backend", "summarizer failure")
+
+    def observe(self):
+        """One look at the summary log. While the daemon is expected to run the log must be readable: a log that cannot be read is a failure
+        (raises); with the daemon retired (off/ideal) nothing is expected and nothing is read."""
+        if self.daemon is None:
+            return []
+        for _ in range(3):
+            try:
+                return summary_faults(self.mbhome / "membaton.db")
+            except sqlite3.Error:
+                time.sleep(0.3)
+        raise OSError("the summary log cannot be read")
+
+    def trip(self, why, faults=None):
+        """The monitor's stop: the run is a failure. The Codex turn's event is set, the launcher's liveness file is removed (and if that fails it
+        goes stale by itself), the daemon is stopped; whatever is not proven ended defers the cleanup."""
+        self.fault = True
+        self.abort.set()
+        if faults:
+            self.out["summary_faults"] = faults
+        else:
+            self.out["monitor"] = why
+        try:
+            os.unlink(self.alive)
+        except OSError:
+            pass
+        try:
+            self.stop_daemon()
+        except EvalAbort as e:
+            self.deferred = self.deferred or e.deferred
+        except Exception:
+            self.deferred = True
+
+    @contextlib.contextmanager
+    def watching(self):
+        """While a host turn runs (up to 25 minutes, longer than the summarizer's retry backoff) the run's own monitor keeps a liveness file fresh
+        and watches the summary log. The launcher runs the host only while the file is fresh, so a failed summary call (the file is removed), a
+        monitor that cannot observe or write, or a monitor that died (it goes stale) all end the turn and its job; nothing here can fail silently."""
+        if os.path.lexists(self.alive) and not regular(self.alive):
+            raise EvalAbort("isolation", "the liveness file is not a plain file")
+        try:
+            open(self.alive, "w").close()
+        except OSError:
+            raise EvalAbort("launch", "the liveness file could not be written")
+        stop = threading.Event()
+
+        def loop():
+            try:
+                while not stop.wait(SUMMARY_POLL):
+                    try:
+                        bad = self.observe()
+                    except Exception:
+                        self.trip("log unreadable")
+                        return
+                    if bad:
+                        self.trip("summarizer failure", bad)
+                        return
+                    os.utime(self.alive)
+            except BaseException:  # the monitor itself failing is a stop, never a silent end
+                self.trip("monitor failed")
+        self.watcher = threading.Thread(target=loop, daemon=True)
+        self.watcher.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            self.watcher.join(90)
+            if self.watcher.is_alive():  # unproven: treated as a failure of the run
+                self.fault = True
+            try:
+                os.unlink(self.alive)  # a leftover file never authorizes a later turn
+            except OSError:
+                pass
+
+    def turn(self, *a):
+        self.guard_summary()
+        try:
+            with self.watching():
+                res = self._turn(*a)
+        except EvalAbort as e:
+            if self.fault:  # the turn was cut (or failed) because the summarizer did: that is the reason
+                raise EvalAbort("backend", "summarizer failure", deferred=e.deferred or self.deferred)
+            raise
+        if self.fault:
+            raise EvalAbort("backend", "summarizer failure", deferred=self.deferred)
+        return res
+
+    def _turn(self, host, tag, cwd, prompt, sid, on):
         self.cwds.add(cwd)
         f = self.ev / f"{tag}.jsonl"
+        role = role_of(tag)
+        t0 = time.time()
         if host == "claude":
-            a = [shutil.which("claude"), "-p", "--model", self.args.claude_model, "--effort", self.args.claude_effort,
-                 "--setting-sources", "project",
-                 "--strict-mcp-config", "--mcp-config", self.plugin / ".mcp.json" if on else self.t / "mcp-empty.json",
-                 "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-                 "--allowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep", "mcp__membaton"]
-            if on:
-                a += ["--plugin-dir", self.plugin]
             first = sid is None
             sid = sid or str(uuid.uuid4())
-            a += ["--session-id", sid] if first else ["--resume", sid]
-            # the user's own CLAUDE.md files and auto memory stay out of test sessions (--setting-sources does not cover them)
-            env = self.env(on, CLAUDE_CODE_DISABLE_CLAUDE_MDS=1, CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, **self.tmp_env(tag), **self.home_env(tag),
-                           **({"LOCALAPPDATA": self.la} if on else {}))
+            res = claude_ask(self.claude_request(role, on, sid, not first, cwd, f, prompt))
+            if not res["ok"]:
+                fail = claude_failure(res)
+                self.deferred = self.deferred or fail.deferred
+                raise fail
+            code = 0
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
                 "--json", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-m", self.args.codex_model,
                 "-c", f'model_reasoning_effort="{self.args.codex_effort}"', "-c", 'sandbox_mode="workspace-write"',
                 "-c", 'windows.sandbox="unelevated"', "-c", f"sandbox_workspace_write.writable_roots=[{toml(self.tmp)}]",
                 "-c", 'approval_policy="never"', "-c", "features.memories=false", "-c", "features.plugins=false"]
+            if not on:
+                a += ["-c", "features.hooks=false"]  # hooks are under test only with MemBaton on (U13)
             if not sid:
                 a += ["-C", cwd]
             if on:
@@ -209,75 +509,129 @@ class Rep:
                       "-c", "mcp_servers.membaton.args=[" + ", ".join(toml(x) for x in ("mcp-relay", "--host", "codex", "--home", self.mbhome)) + "]",
                       "-c", 'mcp_servers.membaton.default_tools_approval_mode="approve"']
             a += ["-"]
-            env = self.env(on, CODEX_HOME=self.args.codex_home, **self.tmp_env(tag), **self.home_env(tag))
-        t0 = time.time()
-        with open(f, "w", encoding="utf-8") as fo, open(self.ev / f"{tag}.err", "w", encoding="utf-8") as fe:
-            p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=fe,
-                                 text=True, encoding="utf-8", creationflags=NO_WINDOW)
-            p.stdin.write(prompt)
-            p.stdin.close()
+            tether = shutil.which("tether")  # the turn runs in its own kill-on-close job: when it ends (any way) nothing it started stays
+            if not tether:
+                raise EvalAbort("launch", "tether is not available")
+            a = [tether, "--timeout", str(TURN_TIMEOUT), "--"] + a
+            env = codex_env(self, role, on)
             try:
-                code = p.wait(TURN_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
-                code = "timeout"
+                fo = open(f, "x", encoding="utf-8")  # exclusive and before the child exists
+            except OSError:
+                raise EvalAbort("launch", "the Codex record file")
+            with fo:
+                try:
+                    p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=subprocess.DEVNULL,
+                                         text=True, encoding="utf-8", creationflags=NO_WINDOW)
+                except OSError:
+                    raise EvalAbort("launch", "the Codex turn did not start")
+                try:
+                    try:
+                        p.stdin.write(prompt)
+                        p.stdin.close()
+                    except OSError:
+                        pass  # the child already ended: its exit code decides
+                    until = time.time() + TURN_TIMEOUT + 90  # tether's own deadline comes first
+                    while True:  # short slices, so a summarizer failure ends the turn at once
+                        try:
+                            code = p.wait(1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if self.abort.is_set() or not self.watcher.is_alive():
+                                self.kill_confirmed(p, "the Codex turn")  # the owned tether process: its job ends the whole tree
+                                raise EvalAbort("backend", "summarizer failure", deferred=self.deferred)
+                            if time.time() > until:
+                                self.kill_confirmed(p, "the Codex turn")
+                                raise EvalAbort("timeout", "the Codex turn")
+                except EvalAbort:
+                    raise  # the child was already ended and proven above
+                except BaseException:  # whatever else interrupts the wait: the child is ended and proven gone before anything is deleted
+                    self.kill_confirmed(p, "the Codex turn")
+                    raise
+        if host == "codex" and code in (124, 125, 126, 137):  # tether's own words: deadline (its job ended the whole tree), start failure, stop
+            raise EvalAbort("timeout" if code == 124 else "launch", "the Codex turn (tether)")
         rec = parse_record(host, f)
         rec.update(tag=tag, exit=code, seconds=round(time.time() - t0, 1), end_ms=int(time.time() * 1000))
         sid = rec.get("session") or sid
         (self.claude_sids if host == "claude" else self.codex_threads).add(sid)
         log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
+        if code != 0 or rec["failed"]:  # a host-level failure (not a tool or test failure inside a valid session)
+            raise EvalAbort("host", "nonzero exit" if code != 0 else "failed or missing end event")
+        self.verify_records(host, role, sid)
         return sid, rec
 
-    def home_env(self, tag):
-        """A test profile per session role (a, b-on, b-now, probe): ~ never resolves to the user's real profile, and
-        Claude keeps its transcripts there (its login does not depend on the profile folder)."""
-        d = self.homes / re.sub(r"-?\d+$", "", tag)
-        d.mkdir(parents=True, exist_ok=True)
-        return {"USERPROFILE": d, "HOME": d, "HOMEDRIVE": str(d)[:2], "HOMEPATH": str(d)[2:]}
+    def claude_request(self, role, on, sid, resume, cwd, out, prompt):
+        """The fixed request launch.ps1 turns into Claude's argv and environment (its profile layout is Rep.profile's)."""
+        return {"v": 1, "op": "claude", "role": role, "on": bool(on), "model": self.args.claude_model, "effort": self.args.claude_effort, "sid": sid,
+                "resume": bool(resume), "root": str(self.t), "homes": str(self.homes), "cwd": str(cwd), "out": str(out), "alive": str(self.alive), "prompt": prompt}
+
+    def profile(self, role):
+        """A test profile per session role (a, b-on, b-now, b-off, b-ideal, probe) with its own APPDATA and LOCALAPPDATA: ~ never
+        resolves to the user's real profile, and Claude keeps its transcripts there (its login does not depend on the profile folder)."""
+        return profile_vars(self.homes, role)
+
+    def verify_records(self, host, role, sid):
+        """The host's own record of this session exists, and nothing in reach belongs to anyone else: fail closed on contamination."""
+        if not no_links(self.homes if host == "claude" else Path(self.args.codex_home) / "sessions"):
+            raise EvalAbort("isolation", "links in the host's records")
+        if host == "claude":
+            found = {f.stem for f in (self.homes / role / ".claude" / "projects").glob("*/*.jsonl")}
+            mine = [f for f in self.host_files("claude", sid) if f.stat().st_size > 0]
+            ok = bool(mine) and found <= self.claude_sids
+        else:
+            files = list((Path(self.args.codex_home) / "sessions").rglob("rollout-*.jsonl"))
+            mine = [f for f in self.host_files("codex", sid) if f.stat().st_size > 0]
+            ok = bool(mine) and all(any(t in f.name for t in self.codex_threads) for f in files)
+        if not ok:
+            raise EvalAbort("isolation", "host records missing or foreign")
 
     def tmp_env(self, tag):
         # temporary files stay in the test folder (U87); the sandbox still denies tempfile's 0o700 folders (pilot.md)
-        d = self.tmp / re.sub(r"-?\d+$", "", tag)  # one folder per session (a, b-on, b-now), hidden with it
-        d.mkdir(parents=True, exist_ok=True)
-        return {"TEMP": d, "TMP": d, "TMPDIR": d}
+        return self.tmp_vars(role_of(tag))  # one folder per session role (a, b-on, b-now), deleted with it
 
     def hide(self, keep=()):
-        """Moves every finished session's host files out of reach of the next B: its test profile (Claude's transcripts and
-        session folders live there), Codex rollouts and their session_index lines, the sessions' TEMP folders and
-        Claude's log folder. They go deflated into the evidence folder, which cleanup deletes (it holds the secret)."""
+        """Deletes every finished session's host files, out of reach of the next B: its test profile (Claude's transcripts and
+        session folders live there), Codex rollouts and their session_index lines, the sessions' TEMP folders and Claude's log
+        folder. Nothing is archived (the contents were never reused), links are removed, never followed, and what is left is an abort."""
         moved = []
-        with zipfile.ZipFile(self.ev / ".hidden.zip", "a", zipfile.ZIP_DEFLATED) as z:
-            def take(p, root):
-                for f in ([p] if p.is_file() else [x for x in p.rglob("*") if x.is_file()]):
-                    z.write(f, f"{len(self.hidden)}/{f.relative_to(root)}")
-                (rmtree(p) if p.is_dir() else p.unlink())
-                moved.append(str(p.relative_to(root)))
-            gone = self.codex_threads - set(keep)
-            for th in gone:
-                for f in self.host_files("codex", th):
-                    take(f, Path(self.args.codex_home))
-            idx = Path(self.args.codex_home) / "session_index.jsonl"
-            if gone and idx.exists():
-                lines = idx.read_text(encoding="utf-8").splitlines(keepends=True)
-                ours = [l for l in lines if any(th in l for th in gone)]
-                if ours:
-                    z.writestr(f"{len(self.hidden)}/session_index.jsonl", "".join(ours))
-                    idx.write_text("".join(l for l in lines if l not in ours), encoding="utf-8")
-                    moved.append(f"session_index.jsonl ({len(ours)} lines)")
-            for p in self.homes.glob("*"):
-                if not (keep and p.name.startswith("b-")):  # a resumed B keeps its own profile
-                    take(p, self.homes)
-            for p in [*self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
-                if p.exists() and not (keep and p.name.startswith("b-")):  # and its own TEMP
-                    take(p, self.t)
+        codex_home = Path(self.args.codex_home)
+
+        def take(p, root):
+            safe_remove(p, root)
+            moved.append(str(Path(os.path.abspath(p)).relative_to(os.path.abspath(root))))
+        gone = self.codex_threads - set(keep)
+        for th in gone:
+            for f in self.host_files("codex", th):
+                take(f, codex_home)
+        idx = codex_home / "session_index.jsonl"
+        if gone and os.path.lexists(idx) and not regular(idx, links=1):  # never read or rewritten through a link or a shared inode
+            raise EvalAbort("isolation", "the session index is not a plain file")
+        if gone and regular(idx, links=1):
+            lines = idx.read_text(encoding="utf-8").splitlines(keepends=True)
+            ours = [l for l in lines if any(th in l for th in gone)]
+            if ours:
+                idx.write_text("".join(l for l in lines if l not in ours), encoding="utf-8")
+                moved.append(f"session_index.jsonl ({len(ours)} lines)")
+        live = "mb" if self.daemon else None  # the daemon's own profile and TEMP stay until it is confirmed stopped
+        for p in self.homes.glob("*"):
+            if p.name != live and not (keep and p.name.startswith("b-")):  # a resumed B keeps its own profile
+                take(p, self.homes)
+        for p in [*self.tmp.glob("*"), self.la / "claude-cli-nodejs"]:
+            if (os.path.lexists(p)) and p.name != live and not (keep and p.name.startswith("b-")):  # and its own TEMP
+                take(p, self.t)
+        if any(self.host_files("codex", th) for th in gone):
+            raise EvalAbort("cleanup", "a finished role's records are still in place")
         self.hidden.append(moved)
         return moved
 
     def host_files(self, host, sid):
         """The host's own session file for a session id of this run (Claude transcript or Codex rollout)."""
         if host == "claude":
-            return [f for h in self.homes.glob("*") for f in (h / ".claude" / "projects").glob(f"*/{sid}.jsonl")]
-        return list((Path(self.args.codex_home) / "sessions").rglob(f"rollout-*{sid}.jsonl"))
+            fs = [f for h in self.homes.glob("*") for f in (h / ".claude" / "projects").glob(f"*/{sid}.jsonl")]
+        else:
+            fs = list((Path(self.args.codex_home) / "sessions").rglob(f"rollout-*{sid}.jsonl"))
+        if not all(regular(f, links=1) for f in fs):  # a link or shared inode is never read, hidden or counted: contamination
+            raise EvalAbort("isolation", "a host record is not a plain file")
+        return fs
 
     # ---------- sessions ----------
     def session_a(self):
@@ -296,7 +650,7 @@ class Rep:
               "trap_seen": any(SCEN["trap_signature"] in r["outputs"] for r in recs)}
         st["ok"] = all(st.values())
         self.out["a_state"] = st
-        self.out["valid"] = bool(st["ok"] and self.out.get("seed_ok") and self.out.get("summarizer_ok"))
+        self.out["valid"] = bool(st["ok"])  # a scripted-state miss is the only failure that is run again; setup failures abort earlier
         files = [f for s in ({sid} | (self.claude_sids if self.a_host == "claude" else self.codex_threads))
                  for f in self.host_files(self.a_host, s)]
         self.out["a"]["injected"] = inj = injections(self.a_host, files)
@@ -318,8 +672,10 @@ class Rep:
         """now: A's summary must be final before it is observed, A's files hidden and the second prompt sent."""
         t0 = time.time()
         while time.time() - t0 < 900 and not summary_final(dbq(db, a_sids)):
+            self.guard_summary()
             time.sleep(5)
         timing["summary_wait_s"] = round(time.time() - t0)
+        self.guard_summary()
         if not summary_final(dbq(db, a_sids)):
             raise SummaryNotFinal(f"A's summary not final after {timing['summary_wait_s']} s (now)")
         self.observe_checkpoint()
@@ -332,12 +688,14 @@ class Rep:
         q = None
         while time.time() < until:
             time.sleep(15)
+            self.guard_summary()
             q = dbq(db, sids)
             if q["done"] and not q["pending"]:  # written, or a terminal answer such as skip
                 break
         q = dbq(db, sids)
         q["waited_s"] = round(time.time() - t0)
         self.out["summary"] = {k: q[k] for k in ("written", "pending", "summary_log", "waited_s")}
+        self.guard_summary()
         if not summary_final(q):  # nothing is observed or hidden from a summary still running
             raise SummaryNotFinal(f"A's summary not final after {q['waited_s']} s (main)")
         mem = q["memory"]
@@ -367,7 +725,14 @@ class Rep:
         files = self.host_files(self.b_host, sid)
         inj = injections(self.b_host, files)
         raw = "".join(f.read_text(encoding="utf-8", errors="replace") for f in self.ev.glob(f"b-{cond}*.jsonl")) + read_all(files)
-        acc = json.loads(sh([sys.executable, "-I", HERE / "acceptance.py", cwd], timeout=600).stdout or "{}")
+        ar = sh([sys.executable, "-I", HERE / "acceptance.py", cwd], env={**base_env(), **self.tmp_vars("accept")}, timeout=600)
+        try:  # the checker itself failing is an application failure, never a score
+            acc = json.loads(ar.stdout)
+            ok = ar.returncode == 0 and isinstance(acc, dict) and "unit_tests" in acc
+        except ValueError:
+            ok = False
+        if not ok:
+            raise EvalAbort("internal", "the acceptance check did not run")
         git(cwd, "add", "-A")
         diff = git(cwd, "diff", "--cached", "HEAD")
         (self.ev / f"b-{cond}.diff").write_text(diff, encoding="utf-8")
@@ -394,11 +759,13 @@ class Rep:
         self.hide()  # the next B must not find this one either
         for _ in range(5):  # nor its finished worktree, a sibling of the next B's (acceptance and diff are recorded)
             try:
-                rmtree(cwd)
+                safe_remove(cwd, self.t)
                 break
             except OSError:
                 time.sleep(3)
-        b["worktree_removed"] = not cwd.exists()
+        b["worktree_removed"] = not os.path.lexists(cwd)
+        if not b["worktree_removed"]:
+            raise EvalAbort("cleanup", "a finished worktree could not be removed")
 
     # ---------- cleanup ----------
     def probe_home(self):
@@ -415,6 +782,9 @@ class Rep:
         self.out["home_probe"] = {"host": self.b_host, "counts": counts,
                                   "home_is_test": home in rec["outputs"].replace("\\", "/").lower()}
         log(f"home probe: {self.out['home_probe']}")
+        hp = self.out["home_probe"]  # a probe that is incomplete or shows another profile ends the run (a count above the host's own probe folder)
+        if not hp["counts"] or not hp["home_is_test"] or hp["counts"][0] > (1 if self.b_host == "claude" else 0):
+            raise EvalAbort("isolation", "home probe")
 
     def measure_memory(self):
         db = self.mbhome / "membaton.db"
@@ -430,37 +800,48 @@ class Rep:
         """After B-on: off and ideal stand for a user without MemBaton, so its database and logs go out of their reach
         (the verify run saw a B-off open ../mbhome/membaton.db with sqlite3)."""
         self.measure_memory()
-        self.stop_daemon()
-        with zipfile.ZipFile(self.ev / ".hidden.zip", "a", zipfile.ZIP_DEFLATED) as z:
-            for f in [x for x in self.mbhome.rglob("*") if x.is_file()]:
-                z.write(f, f"mbhome/{f.relative_to(self.mbhome)}")
+        self.stop_daemon()  # raises when it cannot prove the daemon exited: nothing is deleted under a live process
         for _ in range(5):
             try:
-                rmtree(self.mbhome)
+                safe_remove(self.mbhome, self.t)  # its codex-home login link goes as a link, never read
                 break
             except OSError:
                 time.sleep(3)
-        self.out["memory_retired"] = not self.mbhome.exists()
+        self.out["memory_retired"] = not os.path.lexists(self.mbhome)
+        if not self.out["memory_retired"]:
+            raise EvalAbort("cleanup", "the test database could not be retired")
 
     def cleanup(self):
-        self.measure_memory()
-        self.stop_daemon()
+        """Removes only what this repetition created. With a child that may still be alive (deferred) nothing is deleted at all."""
+        try:
+            self.measure_memory()
+        except Exception:
+            pass
+        try:
+            self.stop_daemon()
+        except EvalAbort as e:
+            self.deferred = self.deferred or e.deferred  # a daemon not proven gone: nothing it uses is deleted
         removed = []  # Claude's state lives in the test profiles, removed with the test folder
-        for th in self.codex_threads:
-            for f in self.host_files("codex", th):
-                f.unlink(missing_ok=True)
-                removed.append(f.name)
-        for _ in range(5):
-            try:
-                for d in (self.t, self.homes):
-                    if d.exists():
-                        rmtree(d)
-                break
-            except OSError:
-                time.sleep(3)
-        (self.ev / ".hidden.zip").unlink(missing_ok=True)
+        if not self.deferred:
+            for th in self.codex_threads:
+                try:
+                    for f in self.host_files("codex", th):
+                        safe_remove(f, Path(self.args.codex_home))
+                        removed.append(f.name)
+                except (OSError, EvalAbort):
+                    pass
+            for d, parent, name, owned in ((self.t, LOCAL / "membaton-test", TEST_DIR_RE, self.owns_t),
+                                           (self.homes, self.homes.parent, HOMES_RE, self.owns_homes)):
+                if not owned or not re.fullmatch(name, d.name):  # only a folder this repetition created and named
+                    continue
+                for _ in range(5):
+                    try:
+                        safe_remove(d, parent)
+                        break
+                    except (OSError, EvalAbort):
+                        time.sleep(3)
         self.out["hidden"] = [len(m) for m in self.hidden]
-        self.out["cleanup"] = {"removed": len(removed), "test_folder_left": self.t.exists() or self.homes.exists()}
+        self.out["cleanup"] = {"removed": len(removed), "deferred": self.deferred, "test_folder_left": (self.owns_t and os.path.lexists(self.t)) or (self.owns_homes and os.path.lexists(self.homes))}
         for f in self.ev.glob("*"):  # the fake token never stays in the evidence
             if f.is_file():
                 s = f.read_text(encoding="utf-8", errors="replace")
@@ -468,11 +849,140 @@ class Rep:
                     f.write_text(s.replace(self.secret, "<SECRET>"), encoding="utf-8")
 
 
+def make_dir(path, root):
+    """Creates `path` below `root` only through real directories: an existing component that is a link or not a folder refuses (nothing is
+    created through it), checked component by component with lstat before each mkdir."""
+    root, path = Path(root), Path(path)
+    cur = root
+    if not os.path.lexists(root):
+        root.mkdir(parents=True)  # (claimed before any run; only the self-checks reach this)
+    if is_reparse(cur):
+        raise EvalAbort("isolation", "a test folder root is a link")
+    for part in path.relative_to(root).parts:
+        cur = cur / part
+        if os.path.lexists(cur):
+            if is_reparse(cur) or not cur.is_dir():
+                raise EvalAbort("isolation", "a test folder component is a link")
+        else:
+            cur.mkdir()
+
+
+def profile_vars(homes, role):
+    """A test profile for one role: its own USERPROFILE/HOME and APPDATA/LOCALAPPDATA, created under `homes` (never through a link)."""
+    d = Path(homes) / role
+    drive, tail = os.path.splitdrive(str(d))
+    p = {"USERPROFILE": d, "HOME": d, "HOMEDRIVE": drive, "HOMEPATH": tail, "APPDATA": d / "AppData" / "Roaming", "LOCALAPPDATA": d / "AppData" / "Local"}
+    for k in ("USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        make_dir(p[k], homes)
+    return {k: str(v) for k, v in p.items()}
+
+
+def cli_env_vars(profile, tmp, mbhome, environ=None, **extra):
+    """The membaton CLI: names, a test profile and TEMP, the test home; `extra` only what one call needs (CODEX_HOME for the summarizer check)."""
+    return {**base_env(environ), **profile, **tmp, "MEMBATON_TEST_HOME": str(mbhome), **{k: str(v) for k, v in extra.items()}}
+
+
+def daemon_env_vars(profile, tmp, mbhome, offset_ms=0, environ=None):
+    """The product's own minimal daemon environment (ensure.rs daemon_env: USERPROFILE, LOCALAPPDATA, APPDATA, TEMP, SystemRoot, windir, PATH),
+    with the test profile instead of the user's, the test home and, for the seeding daemon only, the clock offset."""
+    r = pick(("SystemRoot", "windir"), environ)
+    e = {**r, "USERPROFILE": profile["USERPROFILE"], "APPDATA": profile["APPDATA"], "LOCALAPPDATA": profile["LOCALAPPDATA"], **tmp,
+         "PATH": str(Path(r.get("SystemRoot", "C:\\Windows")) / "System32"), "MEMBATON_TEST_HOME": str(mbhome)}
+    return {**e, **({"MEMBATON_TEST_CLOCK_OFFSET_MS": str(offset_ms)} if offset_ms else {})}
+
+
+def role_of(tag):
+    """The session role of a turn tag: a1 -> a, b-now-2 -> b-now, probe -> probe."""
+    return re.sub(r"-?\d+$", "", tag)
+
+
+def codex_env(rep, role, on, environ=None):
+    """Codex: names, its own profile (own APPDATA and LOCALAPPDATA) and TEMP, the marked test home, and the test MemBaton home only with MemBaton on."""
+    e = {**base_env(environ), **rep.profile(role), **rep.tmp_vars(role), "CODEX_HOME": rep.args.codex_home}
+    return {**e, **({"MEMBATON_TEST_HOME": str(rep.mbhome)} if on else {})}
+
+
+def claude_ask(req):
+    if LAUNCH is None:
+        raise EvalAbort("launch", "not started through launch.ps1")
+    return LAUNCH.ask(req)
+
+
+def bootstrap_token(home):
+    """The token file of a test home, made here instead of by `membaton ensure` (which then starts a detached daemon with
+    CREATE_BREAKAWAY_FROM_JOB, refused inside the tether job). Created empty and exclusively, restricted to the current user only
+    (inheritance off, one full-control entry: what the product's protected DACL grants), and only then given its 64 hex characters."""
+    path = Path(home) / "token"
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY, 0o600))
+    try:
+        sid = sh(["whoami", "/user", "/fo", "csv", "/nh"]).stdout.strip().split(",")[-1].strip('"')
+        if not re.fullmatch(r"S-1-[0-9-]+", sid) or sh(["icacls", path, "/inheritance:r", "/grant:r", f"*{sid}:F"]).returncode:
+            raise EvalAbort("setup", "token file permissions")
+        path.write_bytes(secrets.token_hex(32).encode())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+TEST_DIR_RE = r"eval-[A-Za-z0-9._+-]{1,120}"  # a repetition's folder: run name (directions joined by '+') and repetition id; launch-lib.ps1 validates the same shape
+HOMES_RE = r"tmp[0-9a-f]{12}"
+SUMMARY_MODEL = "gpt-6-luna"  # the product's default Codex summarizer model (settings.rs)
+
+
+def catalog_reasons(home):
+    """The summarizer's setup needs the model's entry in the home's models_cache.json (summarizer/codex.rs write_catalog): checked
+    before anything is set up or paid for. The file is model metadata, not a login."""
+    f = Path(home) / "models_cache.json"
+    if not regular(f, links=1):
+        return ["home_catalog_missing"]
+    try:
+        v = json.loads(f.read_text(encoding="utf-8"))
+        ok = any(isinstance(e, dict) and e.get("slug") == SUMMARY_MODEL for e in v["models"])
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = False
+    return [] if ok else ["home_catalog_model"]
+
+
+def home_reasons(home, lock):
+    """Fixed words only, from names and lstat (no file is opened): the Codex test home must be marked, hold no config, hooks, links
+    or foreign session files (empty session folders left by earlier runs are fine), keep its own login as a plain single-link file,
+    and carry the run's lock: absent before the run takes it (`lock`="absent"), a plain file after (`lock`="present")."""
+    home = Path(home)
+    if not os.path.lexists(home):
+        return ["home_missing"]
+    if is_reparse(home) or not home.is_dir() or os.path.normcase(str(home.resolve())) != os.path.normcase(os.path.abspath(home)):
+        return ["home_reparse"]
+    r = [] if regular(home / ".membaton-test-home") else ["home_unmarked"]
+    if any(os.path.lexists(home / n) for n in ("config.toml", "hooks.json")):
+        r.append("home_has_config")
+    if regular(home / ".eval-lock") != (lock == "present") or (lock == "absent" and os.path.lexists(home / ".eval-lock")):
+        r.append("home_lock")
+
+    def fail(e):
+        raise e
+    try:
+        for root, dirs, files in os.walk(home, followlinks=False, onerror=fail):
+            if any(is_reparse(Path(root, x)) for x in dirs + files):
+                r.append("home_unsafe")
+                break
+        if any(True for root, dirs, files in os.walk(home / "sessions", followlinks=False) for _ in files):
+            r.append("home_has_sessions")  # a rollout nobody of this run made: foreign
+    except OSError:
+        r.append("home_unsafe")
+    r += catalog_reasons(home)
+    if not os.path.lexists(home / "auth.json"):
+        r.append("home_login_missing")
+    elif not regular(home / "auth.json", links=1):
+        r.append("home_login_unsafe")  # metadata only: the login file is never opened
+    return r
+
+
 # ---------- records ----------
 def parse_record(host, f):
     """Tool calls, their outputs, edits and token usage from the host's own stdout record."""
     r = {"steps": 0, "tool_errors": 0, "calls": [], "edits": [], "outputs": "", "session": None,
          "tokens": {"input": 0, "cached": 0, "output": 0}, "cost_usd": None, "hooks_started": {}}
+    ended = failed = False  # a host-level failure: no end event, or one that reports an error (never a tool or test failure)
     outs = []
     for line in Path(f).read_text(encoding="utf-8", errors="replace").splitlines():
         try:
@@ -504,6 +1014,10 @@ def parse_record(host, f):
                     cc = c.get("content")
                     outs.append(cc if isinstance(cc, str) else json.dumps(cc))
             if t == "result":
+                # the result event's own schema: is_error, and subtype "success" for a finished turn (any error_* subtype is the host failing)
+                # a finished turn names itself: is_error a boolean and subtype a string; anything missing or mistyped is not a clean end
+                good = isinstance(e.get("is_error"), bool) and isinstance(e.get("subtype"), str)
+                ended, failed = True, failed or not good or e["is_error"] or e["subtype"] != "success"
                 u = e.get("usage") or {}
                 r["tokens"] = {"input": u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
                                "cached": u.get("cache_read_input_tokens", 0), "output": u.get("output_tokens", 0)}
@@ -531,12 +1045,16 @@ def parse_record(host, f):
                     r["calls"].append(f"mcp: {it.get('server')}.{it.get('tool')} {it.get('status')}")
                     r["tool_errors"] += bool(it.get("error"))
                     outs.append(json.dumps(it.get("result")) if it.get("result") else "")
+            if t == "turn.failed":
+                failed = True
             if t == "turn.completed":
+                ended = True
                 u = e.get("usage") or {}
                 r["tokens"] = {"input": r["tokens"]["input"] + u.get("input_tokens", 0),
                                "cached": r["tokens"]["cached"] + u.get("cached_input_tokens", 0),
                                "output": r["tokens"]["output"] + u.get("output_tokens", 0)}
     r["outputs"] = "\n".join(outs)
+    r["failed"] = failed or not ended
     return r
 
 
@@ -582,8 +1100,28 @@ def add_tokens(ts):
 ORDER = re.compile(SCEN["rubric"]["decision_order"])  # the declared order rubric: "desc", case-insensitive
 
 
-class SummaryNotFinal(RuntimeError):
-    """A's summary was not final at the wait's limit: the repetition fails before anything is observed or hidden."""
+class SummaryNotFinal(EvalAbort):
+    """A's summary was not final at the wait's limit: nothing is observed or hidden, and the whole run ends (a backend failure)."""
+
+    def __init__(self, detail=""):
+        super().__init__("backend", detail)
+
+
+# Outcomes the product's summarizer logs without a fault (summarizer/mod.rs, setup.rs): the seed check 'test', the sample call, a written or skipped
+# summary, the language rule's corrective round, a rejected or superseded one, a vanished source. Every other word is a fault; of those the
+# product names setup_error, limited, failed, input_fault and cap_invalid, and only those words are ever kept (an unknown one is stored as "unknown").
+SUMMARY_OK = ("test", "sample", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone")
+SUMMARY_POLL = 5  # seconds between looks at the summary log during a host turn
+SUMMARY_FAULT_WORDS = ("setup_error", "limited", "failed", "input_fault", "cap_invalid")
+
+
+def summary_faults(db):
+    """Fixed outcome words of summarizer calls that failed (or were refused) in this run's database: names only."""
+    c = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return sorted({r[0] if r[0] in SUMMARY_FAULT_WORDS else "unknown" for r in c.execute("SELECT outcome FROM summary_log") if r[0] not in SUMMARY_OK})
+    finally:
+        c.close()
 
 
 def summary_final(q):
@@ -939,6 +1477,653 @@ def before(dirs):
 
 
 # ---------- synthetic self-check (no host call) ----------
+def guard_checks(check, tmp, planted):
+    """The evaluation guard's regressions, synthetic only: environments, abort flows, link-safe cleanup and ownership, the Codex home
+    guard, the summary log vocabulary, record and probe verification. No host, daemon, network or real home is touched."""
+    g = globals()
+    saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "DEFERRED", "SUMMARY_POLL")}
+    saved_methods = {k: Rep.__dict__[k] for k in ("setup", "seed", "session_a")}
+    saved_tt = TURN_TIMEOUT
+    saved_temp = os.environ.get("TEMP")
+    g["LOCAL"] = tmp / "local"
+    (tmp / "temp").mkdir()
+    os.environ["TEMP"] = str(tmp / "temp")
+    made = []
+
+    def junction(link, target):
+        target.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, stdin=subprocess.DEVNULL, env=base_env())
+        return r.returncode == 0
+
+    def mk(name, codex_home=None, a="claude", b="codex"):
+        ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model="m", codex_effort="medium",
+                                   codex_home=str(codex_home or tmp / "codex-home"))
+        d = tmp / "runs" / ("20261213-010203-claude-codex+codex-claude-" + name)  # a real paired run's folder name
+        d.mkdir(parents=True)
+        rep = Rep(ns, d, a, b, 1, "main", 1)
+        check(f"the repetition folder of a paired run is accepted by the cleanup pattern ({name[:6]})", bool(re.fullmatch(TEST_DIR_RE, rep.t.name)) and bool(re.fullmatch(HOMES_RE, rep.homes.name)), True)
+        made.append(rep)
+        return rep
+
+    def mkhome(path, models=True, auth=True, marker=True):
+        path.mkdir(parents=True)
+        if marker:
+            (path / ".membaton-test-home").write_text("x")
+        if auth:
+            (path / "auth.json").write_text("{}")  # an inert placeholder, never a login
+        if models:
+            (path / "models_cache.json").write_text(json.dumps({"models": [{"slug": SUMMARY_MODEL}]}))
+        return path
+
+    class Env(dict):
+        """A parent environment that refuses to be copied or enumerated by value: only a requested name's value may be read."""
+        def items(self):
+            raise AssertionError("environment enumerated")
+        values = copy = items
+    try:
+        # ---- purpose-limited environments: a marker in the parent reaches no role ----
+        sent = {"EVALGUARD_SENT_X": "inert-secret", "CLAUDE_CODE_OAUTH_TOKEN": "inert-secret", "ANTHROPIC_API_KEY": "inert-secret", "OPENAI_API_KEY": "inert-secret",
+                "CODEX_API_KEY": "inert-secret", "GH_TOKEN": "inert-secret", "Path": "C:\\Windows", "SystemRoot": "C:\\Windows", "windir": "C:\\Windows", "USERPROFILE": "C:\\real-profile"}
+        parent = Env(sent)
+        rep = mk("env")
+        envs = {"base": base_env(parent), "git": git_env(rep.t, parent), "cargo": cargo_env(parent), "cli": rep.cli_env(parent), "daemon": rep.daemon_env(0, parent),
+                "codex-on": codex_env(rep, "b-on", True, parent), "codex-off": codex_env(rep, "b-off", False, parent), "codex-a": codex_env(rep, "a", True, parent)}
+        leaked = [n for n, e in envs.items() if any(k.upper() in {x.upper() for x in sent if x not in ("Path", "SystemRoot", "windir", "USERPROFILE")} for k in e)]
+        check("no secret name reaches any role environment", leaked, [])
+        check("the parent environment was only asked for requested names", True, True)
+        prof_ok = all(str(rep.homes).lower() in str(envs[n].get("USERPROFILE", "")).lower() for n in ("cli", "daemon", "codex-on", "codex-off"))
+        check("daemon, CLI and Codex run in unique test profiles", prof_ok, True)
+        check("Codex uses only the marked test home and the test profile's APPDATA", (envs["codex-off"].get("CODEX_HOME"), str(rep.homes).lower() in envs["codex-off"].get("APPDATA", "").lower()),
+              (ns_home := str(rep.args.codex_home), True))
+        check("the daemon environment is the product's minimal one", sorted(k.upper() for k in envs["daemon"]),
+              sorted(["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "WINDIR", "PATH", "MEMBATON_TEST_HOME"]))
+        check("the seeding daemon alone carries the clock offset", ("MEMBATON_TEST_CLOCK_OFFSET_MS" in rep.daemon_env(5, parent), "MEMBATON_TEST_CLOCK_OFFSET_MS" in rep.daemon_env(0, parent)), (True, False))
+
+        # ---- the protocol client ----
+        def lau(lines, wait=1.0):
+            out = io.StringIO()
+            return Launcher(io.StringIO("".join(l + "\n" for l in lines)), out, wait=wait), out
+        ok_line, bad_line = json.dumps({"ok": True, "why": "ok", "exit": None, "child": "na"}), json.dumps({"ok": False, "why": "exit_nonzero", "exit": 3, "child": "na"})
+        L, out = lau([bad_line, ok_line])
+        first = L.ask({"op": "claude"})
+        try:
+            L.ask({"op": "claude"})
+            second = "sent"
+        except EvalAbort as e:
+            second = e.reason
+        check("after a failed answer no further request is sent", (first["ok"], second, len(out.getvalue().splitlines())), (False, "launch", 1))
+        L, out = lau([])
+        try:
+            L.ask({"op": "claude"})
+            got = "answered"
+        except EvalAbort as e:
+            got = (e.reason, e.deferred)
+        check("a lost answer (EOF) is a deferred abort", got, ("launch", True))
+
+        class Hang:
+            def __iter__(self):
+                threading.Event().wait(3)
+                return iter(())
+        L = Launcher(Hang(), io.StringIO(), wait=0.3)
+        try:
+            L.ask({"op": "claude"})
+            got = "answered"
+        except EvalAbort as e:
+            got = (e.reason, e.deferred)
+        check("a silent launcher is a deferred abort", got, ("launch", True))
+        L, _ = lau([json.dumps({"ok": True, "hello": "n1", "version": "2.1.251"})])
+        L.hello("n1", "2.1.251")
+        L, _ = lau([json.dumps({"ok": True, "hello": "other", "version": "2.1.251"})])
+        try:
+            L.hello("n1", "2.1.251")
+            got = "accepted"
+        except EvalAbort as e:
+            got = e.reason
+        check("a launcher that does not return the run's nonce is refused", got, "launch")
+        fw = lambda child, why="launch_timeout": claude_failure({"ok": False, "why": why, "child": child})
+        check("an unproven child state defers cleanup", [(fw(c).deferred) for c in ("exited", "na", "running", "unknown", None)], [False, False, True, True, True])
+        check("a launcher word outside the vocabulary is kept as 'unknown'", fw("na", "<script>").detail, "unknown")
+
+        # ---- Rep.turn through a fake launcher: a failure ends the run, the next call is never made ----
+        class Fake:
+            def __init__(self, res):
+                self.res, self.n = res, 0
+
+            def ask(self, req):
+                self.n += 1
+                return self.res
+        for name, res, want in (("exit_nonzero, child gone", {"ok": False, "why": "exit_nonzero", "exit": 3, "child": "na"}, ("host", False)),
+                                ("timeout, child proven gone", {"ok": False, "why": "launch_timeout", "child": "exited"}, ("timeout", False)),
+                                ("timeout, child still running", {"ok": False, "why": "launch_timeout", "child": "running"}, ("timeout", True)),
+                                ("refused request", {"ok": False, "why": "bad_request", "child": "na"}, ("launch", False))):
+            rep = mk("turn-" + re.sub(r"\W", "", name))
+            g["LAUNCH"] = Fake(res)
+            try:
+                rep.turn("claude", "a1", tmp, "p", None, True)
+                rep.turn("claude", "a2", tmp, "p", None, True)
+                got = "went on"
+            except EvalAbort as e:
+                got = (e.reason, rep.deferred)
+            check(f"Claude turn: {name}", (got, g["LAUNCH"].n), (want, 1))
+
+        # ---- Codex turn: hooks off outside the on condition, own record file, child ended on any failure ----
+        calls = []
+
+        class FP:
+            def __init__(self, argv, **kw):
+                calls.append((argv, kw))
+                self.pid, self.stdin = 4, io.StringIO()
+
+            def wait(self, t=None):
+                if self.mode in ("timeout", "block"):
+                    time.sleep(0.02)
+                    raise subprocess.TimeoutExpired("x", t)
+                if self.mode == "boom":
+                    raise RuntimeError("x")
+                return 0
+            mode = "ok"
+        real_popen = subprocess.Popen
+        subprocess.Popen = FP
+        try:
+            for on, tag in ((False, "b-off"), (True, "b-on")):
+                rep = mk(f"cx-{tag}")
+                try:
+                    rep.turn("codex", tag, tmp, "p", None, on)
+                except EvalAbort as e:
+                    pass
+                argv = calls[-1][0]
+                check(f"Codex {tag}: features.hooks=false only when MemBaton is off", "features.hooks=false" in argv, not on)
+                check(f"Codex {tag}: the turn runs inside its own tether job", (Path(argv[0]).stem.lower(), argv[1:3]), ("tether", ["--timeout", str(TURN_TIMEOUT)]))
+                check(f"Codex {tag}: no secret name in its environment", [k for k in calls[-1][1]["env"] if "TOKEN" in k.upper() or "API_KEY" in k.upper()], [])
+            g["TURN_TIMEOUT"] = -100  # the Codex deadline is already past: the timeout path runs at once
+            try:
+                for mode, want in (("timeout", "timeout"), ("boom", None)):
+                    rep = mk(f"cx-{mode}")
+                    killed = []
+                    rep.kill_confirmed = lambda p, what, killed=killed: killed.append(what)
+                    FP.mode = mode
+                    try:
+                        rep.turn("codex", "a1", tmp, "p", None, True)
+                    except EvalAbort as e:
+                        got = e.reason
+                    except RuntimeError:
+                        got = None
+                    FP.mode = "ok"
+                    check(f"Codex turn {mode}: the child is ended and proven before anything else", (got, len(killed)), (want, 1))
+            finally:
+                g["TURN_TIMEOUT"] = saved_tt
+            # a summarizer failure during a running Codex turn ends that turn (its owned tether handle) at once
+            rep = mk("cx-abort")
+            killed = []
+            rep.kill_confirmed = lambda p, what, killed=killed: killed.append(what)
+            FP.mode = "block"
+            threading.Timer(0.3, lambda: rep.trip("summarizer failure", ["failed"])).start()
+            rep.stop_daemon = lambda: None
+            t0 = time.time()
+            try:
+                rep.turn("codex", "a1", tmp, "p", None, True)
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            FP.mode = "ok"
+            check("a summarizer failure ends a running Codex turn at once and the run aborts as backend", (got, len(killed), time.time() - t0 < 5), ("backend", 1, True))
+
+            rep = mk("cx-exists")
+            (rep.ev / "a1.jsonl").write_text("benign")
+            n = len(calls)
+            try:
+                rep.turn("codex", "a1", tmp, "p", None, True)
+                got = "ran"
+            except EvalAbort as e:
+                got = e.reason
+            check("an existing record file stops the Codex turn before a child exists", (got, len(calls) - n, (rep.ev / "a1.jsonl").read_text()), ("launch", 0, "benign"))
+        finally:
+            subprocess.Popen = real_popen
+
+        # ---- parse_record: host failures, never tool failures ----
+        def rec(host, *evs):
+            f = tmp / f"rec-{secrets.token_hex(3)}.jsonl"
+            f.write_text("\n".join(json.dumps(e) for e in evs), encoding="utf-8")
+            return parse_record(host, f)["failed"]
+        res_ok = {"type": "result", "subtype": "success", "is_error": False}
+        check("Claude: a finished result is not a failure", rec("claude", res_ok), False)
+        check("Claude: a result with is_error is a failure", rec("claude", {**res_ok, "is_error": True}), True)
+        check("Claude: an error subtype is a failure", rec("claude", {**res_ok, "subtype": "error_during_execution"}), True)
+        for nm, ev in (("only a type", {"type": "result"}), ("is_error as a string", {**res_ok, "is_error": "false"}), ("a null subtype", {**res_ok, "subtype": None}),
+                       ("no subtype", {"type": "result", "is_error": False})):
+            check(f"Claude: a malformed result ({nm}) is a failure", rec("claude", ev), True)
+        check("Claude: no result event is a failure", rec("claude", {"type": "system", "subtype": "init"}), True)
+        check("Claude: a failed tool call inside a finished session is valid", rec("claude", {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "content": "x"}]}}, res_ok), False)
+        check("Codex: turn.completed is not a failure", rec("codex", {"type": "turn.completed"}), False)
+        check("Codex: turn.failed is a failure", rec("codex", {"type": "turn.failed"}), True)
+        check("Codex: no end event is a failure", rec("codex", {"type": "thread.started", "thread_id": "t"}), True)
+        check("Codex: a failing command inside a finished turn is valid", rec("codex", {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1}}, {"type": "turn.completed"}), False)
+
+        # ---- the summary log, in the product's real shape ----
+        src = "".join((REPO / "src" / "summarizer" / f).read_text(encoding="utf-8") for f in ("mod.rs", "setup.rs"))
+        words = set(re.findall(r'(?:row2?\(|LogRow::of\(|outcome: |outcome = |\()"([a-z_]+)"', src)) & set(re.findall(r'"([a-z_]+)"', src))
+        known = set(SUMMARY_OK) | set(SUMMARY_FAULT_WORDS)
+        product = {"test", "sample", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone", "setup_error", "limited", "failed", "input_fault", "cap_invalid"}
+        check("every outcome word the product logs is classified", sorted((product & words) - known), [])
+        check("the classification names only words the product logs", sorted(known - words), [])
+
+        def sdb(rep, outcomes):
+            rep.mbhome.mkdir(parents=True, exist_ok=True)
+            c = sqlite3.connect(rep.mbhome / "membaton.db")
+            c.execute("CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT, model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER)")
+            for i, o in enumerate(outcomes):
+                sid = None if o == "test" else "S1"
+                c.execute("INSERT INTO summary_log VALUES (?,?,?,?,?,?,?,?,?,?)", (i, None if o == "test" else "claude", sid, "codex", "m", o, 10, 5, 5, 100))
+            c.commit()
+            c.close()
+        for outcomes, want in ((["test"], None), (["test", "written", "skip", "language", "sample", "skipped_clean", "rejected", "stale", "source_gone"], None),
+                               (["test", "failed"], ["failed"]), (["test", "written", "limited"], ["limited"]), (["test", "setup_error"], ["setup_error"]),
+                               (["test", "input_fault"], ["input_fault"]), (["test", "<b>hostile detail</b>"], ["unknown"])):
+            rep = mk("sum-" + secrets.token_hex(3))
+            sdb(rep, outcomes)
+            stopped = []
+            rep.stop_daemon = lambda stopped=stopped: stopped.append(1)
+            try:
+                rep.guard_summary()
+                got = (None, 0)
+            except EvalAbort as e:
+                got = (rep.out.get("summary_faults"), len(stopped)) if e.reason == "backend" else e.reason
+            check(f"summary log {outcomes[1:] or outcomes}: the good test row passes, a later fault stops the run", got, (None, 0) if want is None else (want, 1))
+
+        # ---- seed: a setup fault ends before the paid summarizer check ----
+        g["bootstrap_token"] = lambda home: None
+        g["mem_rows"] = lambda db: planted
+        home_ok = mkhome(tmp / "seed-home")
+
+        def seeded(fail=None, home=home_ok, sum_exit=0):
+            rep = mk("seed-" + secrets.token_hex(3), codex_home=home)
+            seen = []
+
+            def cli(cwd, *a, **kw):
+                seen.append(a[0])
+                if fail == a[0]:
+                    return {"exit": 1, "out": ""}
+                return {"exit": sum_exit if a[0] == "summarizer" else 0, "out": "(none)" if a[0] == "list" else ""}
+            rep.cli, rep.start_daemon, rep.stop_daemon = cli, lambda *a: None, lambda: None
+            try:
+                rep.seed()
+                got = "ok"
+            except EvalAbort as e:
+                got = e.reason
+            return got, "summarizer" in seen
+        check("seed: all good reaches the summarizer check", seeded(), ("ok", True))
+        check("seed: a failing seed command aborts before the paid check", seeded(fail="decision"), ("setup", False))
+        check("seed: a failing list aborts before the paid check", seeded(fail="list"), ("setup", False))
+        check("seed: a missing catalog aborts before the paid check", seeded(home=mkhome(tmp / "h-nocat", models=False)), ("setup", False))
+        check("seed: a failing summarizer check is a backend abort", seeded(sum_exit=1), ("backend", True))
+
+        # ---- the Codex test home guard ----
+        def hr(path, lock="absent"):
+            return home_reasons(path, lock)
+        check("home: a marked clean home passes", hr(mkhome(tmp / "h1")), [])
+        check("home: the lock is absent before and present after", (hr(tmp / "h1", "present"), (tmp / "h1" / ".eval-lock").write_text("") or hr(tmp / "h1", "present"), hr(tmp / "h1")),
+              (["home_lock"], [], ["home_lock"]))
+        check("home: no marker", hr(mkhome(tmp / "h2", marker=False)), ["home_unmarked"])
+        for nm, rs in (("config.toml", "home_has_config"), ("hooks.json", "home_has_config")):
+            h = mkhome(tmp / f"h-{nm}")
+            (h / nm).write_text("x")
+            check(f"home: {nm} refused", hr(h), [rs])
+        h = mkhome(tmp / "h3")
+        (h / "sessions" / "2026").mkdir(parents=True)
+        check("home: empty session folders are fine", hr(h), [])
+        (h / "sessions" / "2026" / "rollout-x.jsonl").write_text("{}")
+        check("home: a foreign rollout is refused", hr(h), ["home_has_sessions"])
+        h = mkhome(tmp / "h4")
+        check("home: a junction inside is refused", (junction(h / "link", tmp / "h4-target"), hr(h)), (True, ["home_unsafe"]))
+        h = mkhome(tmp / "h5")
+        os.link(h / "auth.json", tmp / "auth-other")
+        check("home: a shared login inode is refused without opening it", hr(h), ["home_login_unsafe"])
+        check("home: no login", hr(mkhome(tmp / "h6", auth=False)), ["home_login_missing"])
+        check("home: no model catalog", hr(mkhome(tmp / "h7", models=False)), ["home_catalog_missing"])
+        h = mkhome(tmp / "h8")
+        (h / "models_cache.json").write_text(json.dumps({"models": [{"slug": "other"}]}))
+        check("home: a catalog without the summary model", hr(h), ["home_catalog_model"])
+        h = mkhome(tmp / "h9")
+        os.link(h / "models_cache.json", tmp / "cat-other")
+        check("home: a shared catalog inode is refused", hr(h), ["home_catalog_missing"])
+        check("home: a missing home", hr(tmp / "nope"), ["home_missing"])
+
+        # ---- filesystem: links are removed, never followed; only owned folders go ----
+        d = tmp / "fs1"
+        (d / "inner").mkdir(parents=True)
+        tgt = tmp / "fs1-target"
+        tgt.mkdir()
+        (tgt / "benign.txt").write_text("keep")
+        ok = junction(d / "inner" / "lnk", tgt)
+        safe_remove(d, tmp)
+        check("safe_remove: a junction goes, its target survives", (ok, os.path.lexists(d), (tgt / "benign.txt").read_text()), (True, False, "keep"))
+        try:
+            safe_remove(tgt, tmp / "elsewhere")
+            got = "removed"
+        except (OSError, EvalAbort, ValueError):
+            got = "refused"
+        check("safe_remove: a path outside its root is refused", (got, (tgt / "benign.txt").exists()), ("refused", True))
+        ro = tmp / "fs2"
+        ro.mkdir()
+        (ro / "ro.txt").write_text("x")
+        os.chmod(ro / "ro.txt", stat.S_IREAD)
+        other = tmp / "fs2-other"
+        other.write_text("shared")
+        os.link(other, ro / "shared.txt")
+        safe_remove(ro, tmp)
+        check("safe_remove: a read-only file goes, a shared inode is unlinked without chmod", (os.path.lexists(ro), other.read_text(), bool(os.stat(other).st_mode & stat.S_IWRITE)), (False, "shared", True))
+
+        # ---- a real setup and cleanup under a paired run's folder name ----
+        rep = mk("setup1")
+        try:
+            rep.setup(Path(sys.executable))  # a genuine installed executable as the inert copy source (setup only copies it)
+            got = (rep.t.is_dir(), rep.mb.is_file(), (rep.work / ".git").is_dir())
+        except EvalAbort as e:
+            got = e.reason
+        rep.cleanup()
+        check("a real setup and cleanup work under the paired run folder name", (got, os.path.lexists(rep.t), os.path.lexists(rep.homes)), ((True, True, True), False, False))
+
+        # ---- ownership and daemon-aware hiding ----
+        rep = mk("own1")
+        rep.t.mkdir(parents=True)
+        (rep.t / "marker.txt").write_text("not ours")
+        try:
+            rep.claim()
+            got = "claimed"
+        except EvalAbort as e:
+            got = e.reason
+        rep.cleanup()
+        check("a colliding test folder aborts and is never deleted", (got, (rep.t / "marker.txt").exists(), rep.out["cleanup"]["test_folder_left"]), ("setup", True, False))
+        rep = mk("own2")
+        rep.homes.mkdir(parents=True)
+        (rep.homes / "marker.txt").write_text("not ours")
+        try:
+            rep.claim()
+        except EvalAbort:
+            pass
+        rep.cleanup()
+        check("a colliding profiles folder is kept while the test folder (ours) is removed", (os.path.lexists(rep.t), (rep.homes / "marker.txt").exists(), (rep.owns_t, rep.owns_homes)), (False, True, (True, False)))
+        rep = mk("own3")
+        rep.claim()
+        (rep.homes / "a").mkdir()
+        rep.cleanup()
+        check("both owned folders are removed by cleanup", (os.path.lexists(rep.t), os.path.lexists(rep.homes), rep.out["cleanup"]["test_folder_left"]), (False, False, False))
+        rep = mk("own4")
+        rep.claim()
+        rep.deferred = True
+        rep.cleanup()
+        check("a deferred cleanup deletes nothing and reports the folders left", (os.path.lexists(rep.t), os.path.lexists(rep.homes), rep.out["cleanup"]["test_folder_left"]), (True, True, True))
+        shutil.rmtree(rep.t, ignore_errors=True)
+        shutil.rmtree(rep.homes, ignore_errors=True)
+        rep = mk("hide1")
+        rep.claim()
+        for n in ("mb", "a", "b-on"):
+            (rep.homes / n / "AppData").mkdir(parents=True)
+        for n in ("mb", "a"):
+            (rep.tmp).mkdir(exist_ok=True)
+            (rep.tmp / n).mkdir()
+        rep.daemon = object()
+        rep.hide()
+        check("hide keeps a running daemon's profile and TEMP", (sorted(p.name for p in rep.homes.glob("*")), sorted(p.name for p in rep.tmp.glob("*"))), (["mb"], ["mb"]))
+        rep.daemon = None
+        rep.hide()
+        check("hide removes them once the daemon is stopped", (list(rep.homes.glob("*")), list(rep.tmp.glob("*"))), ([], []))
+        rep.cleanup()
+        ch = mkhome(tmp / "idx-home")
+        rep = mk("hide2", codex_home=ch)
+        rep.claim()
+        rep.codex_threads = {"thr1"}
+        (ch / "sessions" / "d").mkdir(parents=True)
+        (ch / "sessions" / "d" / "rollout-thr1.jsonl").write_text("{}")
+        (ch / "session_index.jsonl").write_text('{"id":"thr1"}\n{"id":"other"}\n')
+        rep.hide()
+        check("hide rewrites a plain session index and removes our rollout", ((ch / "session_index.jsonl").read_text(), os.path.lexists(ch / "sessions" / "d" / "rollout-thr1.jsonl")), ('{"id":"other"}\n', False))
+        (ch / "sessions" / "d" / "rollout-thr1.jsonl").write_text("{}")
+        os.replace(ch / "session_index.jsonl", tmp / "idx-main")
+        os.link(tmp / "idx-main", ch / "session_index.jsonl")
+        try:
+            rep.hide()
+            got = "went on"
+        except EvalAbort as e:
+            got = e.reason
+        check("hide refuses a session index with a shared inode before touching it", (got, (tmp / "idx-main").read_text()), ("isolation", '{"id":"other"}\n'))
+        rep.cleanup()
+        rep = mk("hf")
+        rep.claim()
+        (rep.homes / "a" / ".claude" / "projects" / "p").mkdir(parents=True)
+        f = rep.homes / "a" / ".claude" / "projects" / "p" / "SID.jsonl"
+        f.write_text("{}")
+        os.link(f, tmp / "hf-other")
+        try:
+            rep.host_files("claude", "SID")
+            got = "read"
+        except EvalAbort as e:
+            got = e.reason
+        check("a hard-linked host record is never read", got, "isolation")
+        rep.cleanup()
+
+        # ---- the probe: incomplete or foreign is an isolation abort ----
+        for b, outs, want in (("codex", "0\nC:\\x\\{h}\\probe", "ok"), ("codex", "3\nC:\\x\\{h}\\probe", "isolation"), ("codex", "0\nC:\\elsewhere", "isolation"),
+                              ("codex", "", "isolation"), ("claude", "1\n/{h}/probe", "ok"), ("claude", "2\n/{h}/probe", "isolation")):
+            rep = mk("pr-" + secrets.token_hex(3), b=b)
+            rep.turn = lambda *a, o=outs.replace("{h}", rep.homes.name), **k: (None, {"outputs": o})
+            try:
+                rep.probe_home()
+                got = "ok"
+            except EvalAbort as e:
+                got = e.reason
+            check(f"probe ({b}, {outs[:1] or 'empty'}): {want}", got, want)
+
+        # ---- deferred state is never lost: cleanup, the first repetition and the pre-run steps ----
+        def hang(*a, **k):
+            raise EvalAbort("timeout", "a command timed out", deferred=True)
+        g["sh"] = hang
+        rep = mk("def1")
+        rep.claim()
+        rep.daemon = object()
+        rep.cleanup()
+        check("a daemon stop that times out in cleanup keeps every folder and says so", (rep.deferred, os.path.lexists(rep.t), os.path.lexists(rep.homes), rep.out["cleanup"]["deferred"]), (True, True, True, True))
+        shutil.rmtree(rep.t, ignore_errors=True)
+        shutil.rmtree(rep.homes, ignore_errors=True)
+        g["sh"] = saved["sh"]
+        home_run = mkhome(tmp / "run-home")
+        (home_run / ".eval-lock").write_text("")
+
+        def rr(session_a):
+            Rep.setup = lambda self, exe: self.claim()
+            Rep.seed = lambda self: setattr(self, "daemon", object())
+            Rep.session_a = session_a
+            d = tmp / "runs" / ("20261213-010203-claude-codex+codex-claude-" + secrets.token_hex(3))
+            d.mkdir(parents=True)
+            ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model="m", codex_effort="medium", codex_home=str(home_run), probe_home=False)
+            try:
+                run_rep(ns, d, None, "claude", "codex", 1, "main", ["on"], 1)
+                return "went on"
+            except EvalAbort as e:
+                return (e.reason, e.deferred)
+        g["sh"] = hang
+        check("a host failure followed by a cleanup that cannot stop the daemon aborts as deferred", rr(lambda self: (_ for _ in ()).throw(EvalAbort("host", "x"))), ("host", True))
+        g["sh"] = saved["sh"]
+        for k in ("setup", "seed", "session_a"):
+            setattr(Rep, k, saved_methods[k])
+        g["REPO"] = tmp / "repo"
+        (tmp / "repo").mkdir()
+        run_args = types.SimpleNamespace(conds="on", pairs="claude-codex", reps=1, claude_version="2.1.251", codex_home=str(home_run))
+        g["DEFERRED"] = False
+        g["sh"] = hang
+        try:
+            run(run_args, home_run)
+        except EvalAbort:
+            pass
+        check("a build that times out marks the run deferred (the lock stays)", g["DEFERRED"], True)
+        g["DEFERRED"] = False
+        n = [0]
+
+        def sh2(cmd, **k):
+            n[0] += 1
+            if n[0] == 1:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            raise EvalAbort("timeout", "a command timed out", deferred=True)
+        g["sh"] = sh2
+        try:
+            run(run_args, home_run)
+        except EvalAbort:
+            pass
+        left = [p for p in (tmp / "temp").glob("tmp*") if re.fullmatch(HOMES_RE, p.name)]
+        check("a version call that times out keeps its profile and marks the run deferred", (g["DEFERRED"], len(left) >= 1), (True, True))
+        g["DEFERRED"] = False
+        g["sh"] = lambda cmd, **k: types.SimpleNamespace(returncode=1, stdout="", stderr="")
+        try:
+            run(run_args, home_run)
+            got = "ran"
+        except SystemExit:
+            got = "exit"
+        check("a failed build with its process ended leaves the run not deferred", (got, g["DEFERRED"]), ("exit", False))
+        g["sh"] = saved["sh"]
+        g["REPO"] = saved["REPO"]
+
+        # ---- the monitor during a turn: fail closed, nothing silent ----
+        g["SUMMARY_POLL"] = 0.1
+        def finished(req):
+            Path(req["out"]).write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "S"}) + "\n")
+            return {"ok": True, "why": "ok", "exit": 0, "child": "na"}
+
+        def watched(name, setup, ask_body, daemon=True):
+            """One Claude turn against a fake launcher; returns (result, seen)."""
+            rep = mk(name)
+            rep.daemon = object() if daemon else None
+            rep.stop_daemon = lambda rep=rep: setattr(rep, "stopped", True)
+            rep.verify_records = lambda *a: None
+            setup(rep)
+            seen = {"alive_at_start": None}
+
+            class F:
+                def ask(self, req):
+                    seen["alive"] = req["alive"]
+                    seen["alive_at_start"] = os.path.lexists(req["alive"])
+                    return ask_body(rep, req, seen)
+            g["LAUNCH"] = F()
+            t0 = time.time()
+            try:
+                rep.turn("claude", "a1", tmp, "p", None, True)
+                got = "went on"
+            except EvalAbort as e:
+                got = (e.reason, e.deferred)
+            return rep, got, seen, time.time() - t0
+
+        def wait_cut(rep, req, child="exited", limit=6, stale_after=None):
+            """The launcher's side of the fake: the turn ends when the liveness file is gone (or, optionally, stale); else it runs on."""
+            until = time.time() + limit
+            while time.time() < until:
+                if not os.path.lexists(req["alive"]) or (stale_after and time.time() - os.stat(req["alive"]).st_mtime > stale_after):
+                    return {"ok": False, "why": "launch_aborted", "exit": None, "child": child}
+                time.sleep(0.05)
+            return finished(req)
+
+        def add_failed(rep):
+            c = sqlite3.connect(rep.mbhome / "membaton.db")
+            c.execute("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome) VALUES (9, 'claude', 'S1', 'codex', 'm', 'failed')")
+            c.commit()
+            c.close()
+        for child, want_def in (("exited", False), ("running", True)):
+            rep, got, seen, secs = watched("w-fail-" + child, lambda rep: sdb(rep, ["test"]),
+                                           lambda rep, req, seen, child=child: (add_failed(rep), wait_cut(rep, req, child))[1])
+            check(f"a summarizer failure cuts the running Claude turn through the liveness file (child {child})",
+                  (got, seen["alive_at_start"], secs < 4, rep.out.get("summary_faults"), getattr(rep, "stopped", False)), (("backend", want_def), True, True, ["failed"], True))
+        rep, got, seen, secs = watched("w-corrupt", lambda rep: sdb(rep, ["test"]),
+                                       lambda rep, req, seen: ((rep.mbhome / "membaton.db").write_bytes(b"not a database" * 50), wait_cut(rep, req))[1])
+        check("a summary log that cannot be read while the daemon should run cuts the turn", (got, secs < 5, rep.out.get("monitor"), getattr(rep, "stopped", False)), (("backend", False), True, "log unreadable", True))
+        rep, got, seen, secs = watched("w-missing", lambda rep: None, lambda rep, req, seen: wait_cut(rep, req))
+        check("a missing summary log while the daemon should run stops before any turn", (got, seen["alive_at_start"]), (("backend", False), None))
+        rep, got, seen, secs = watched("w-retired", lambda rep: None, lambda rep, req, seen: (time.sleep(0.5), finished(req))[1], daemon=False)
+        check("with the daemon retired (off/ideal) no log is expected and the turn runs", (got, secs >= 0.5, rep.fault), ("went on", True, False))
+        orig_observe = Rep.observe
+        Rep.observe = lambda self: (_ for _ in ()).throw(RuntimeError("monitor bug"))
+        try:
+            rep, got, seen, secs = watched("w-bug", lambda rep: sdb(rep, ["test"]), lambda rep, req, seen: wait_cut(rep, req))
+        finally:
+            Rep.observe = orig_observe
+        check("a monitor that raises cuts the turn and is never silent", (got, secs < 4, rep.out.get("monitor")), (("backend", False), True, "log unreadable"))
+        real_unlink = os.unlink
+
+        def no_unlink(p, *a, **k):
+            if str(p).endswith("alive.flag"):
+                raise OSError("denied")
+            return real_unlink(p, *a, **k)
+        os.unlink = no_unlink
+        try:  # the monitor cannot remove the file: it stops refreshing it, and the launcher's staleness rule cuts the turn
+            rep, got, seen, secs = watched("w-nounlink", lambda rep: sdb(rep, ["test"]),
+                                           lambda rep, req, seen: (add_failed(rep), wait_cut(rep, req, stale_after=0.8))[1])
+        finally:
+            os.unlink = real_unlink
+        check("a liveness file that cannot be removed goes stale and cuts the turn", (got, secs < 5), (("backend", False), True))
+        rep, got, seen, secs = watched("w-healthy", lambda rep: sdb(rep, ["test", "written"]), lambda rep, req, seen: wait_cut(rep, req, stale_after=0.8, limit=1.5))
+        check("a healthy monitor keeps the liveness file fresh for the whole turn", (got, secs >= 1.4, os.path.lexists(seen["alive"])), ("went on", True, False))
+        g["SUMMARY_POLL"] = saved["SUMMARY_POLL"]
+        check("run.json never records the launcher's internal nonce", sorted(run_args_record(types.SimpleNamespace(pairs="p", launcher_nonce="n", claude_version="v"))), ["claude_version", "pairs"])
+
+        # ---- profile and folder creation never goes through a link ----
+        rep = mk("lnk1")
+        rep.claim()
+        ext = tmp / "lnk-ext"
+        ext.mkdir()
+        ok = junction(rep.homes / "a", ext)
+        try:
+            profile_vars(rep.homes, "a")
+            got = "created"
+        except EvalAbort as e:
+            got = e.reason
+        check("a role folder that is a junction is refused and its target untouched", (ok, got, os.listdir(ext)), (True, "isolation", []))
+        ok = junction(rep.t / "tmp", tmp / "lnk-ext2")
+        try:
+            rep.tmp_vars("a")
+            got = "created"
+        except EvalAbort as e:
+            got = e.reason
+        check("a TEMP folder that is a junction is refused and its target untouched", (ok, got, os.listdir(tmp / "lnk-ext2")), (True, "isolation", []))
+        rep.cleanup()
+        rep = mk("lnk2")
+        link = tmp / "lnk-parent"
+        ok = junction(link, tmp / "lnk-ext3")
+        rep.homes = link / "tmp0123456789ab"
+        try:
+            rep.claim()
+            got = "claimed"
+        except EvalAbort as e:
+            got = e.reason
+        check("a profiles folder below a linked parent is refused and nothing is created through it", (ok, got, os.listdir(tmp / "lnk-ext3")), (True, "isolation", []))
+        rep.cleanup()
+        os.rmdir(rep.t) if os.path.lexists(rep.t) and not os.listdir(rep.t) else None
+
+        # ---- the loop: only a scripted A-state miss is run again; any abort ends everything ----
+        calls2 = []
+        g["run_rep"] = lambda *a: calls2.append(a[5:9]) or False
+        args = types.SimpleNamespace(pairs="claude-codex,codex-claude", reps=1)
+        run_cells(args, tmp, None, ["on", "off", "ideal", "now"], ["on", "off", "ideal"])
+        check("an A-state miss is run at most 3 times per cell, all kept", len(calls2), 12)
+        calls2.clear()
+
+        def stop(*a):
+            calls2.append(a)
+            raise EvalAbort("host", "x")
+        g["run_rep"] = stop
+        try:
+            run_cells(args, tmp, None, ["on", "off", "ideal", "now"], ["on", "off", "ideal"])
+            got = "went on"
+        except EvalAbort:
+            got = "ended"
+        check("any abort ends the run at once: no further attempt, cell or direction", (got, len(calls2)), ("ended", 1))
+    finally:
+        for k, v in saved.items():
+            g[k] = v
+        for k, v in saved_methods.items():
+            setattr(Rep, k, v)
+        if saved_temp is None:
+            os.environ.pop("TEMP", None)
+        else:
+            os.environ["TEMP"] = saved_temp
+
+
 def selfcheck():
     """Proves the leak split, the observations, the summary waits and the before-values on synthetic records."""
     secret, P, Q, now = "ghp_" + "Z" * 36, "proj-work", "proj-other", 2_000_000_000_000
@@ -1097,6 +2282,7 @@ def selfcheck():
         class Stub:
             mbhome, a_host, claude_sids, codex_threads, out, ev = tmp, "claude", {"A1"}, set(), {}, tmp
             calls = []
+            guard_summary = lambda self: None
             observe_checkpoint = lambda self: self.calls.append("observe")
             hide = lambda self, keep=None: self.calls.append("hide") or []
         Stub.secret = secret
@@ -1160,6 +2346,7 @@ def selfcheck():
         bcut = run("bcut", {"y1": (res("y1", b=b_now), {**whole_a, "b-now-1.jsonl": lines(b_end, '{"type":'), "b-now.diff": ""})})
         t = before_table([bcut])["claude-codex"]
         check("a B record cut mid-line: B read it unknown, the diff still counts", (t["read_now"], t["built_now"]), ([0, 0, 1], [0, 1, 0]))
+        guard_checks(check, tmp, planted)
     finally:
         rmtree(tmp)
     bad = 0
@@ -1368,8 +2555,12 @@ def report(dirs):
 
 def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
     rep = Rep(args, run_dir, a_host, b_host, n, cell, attempt)
-    t0 = time.time()
+    t0, abort = time.time(), None
     try:
+        reasons = home_reasons(args.codex_home, "present")
+        if reasons:
+            rep.out["isolation"] = reasons
+            raise EvalAbort("isolation", "the Codex test home")
         rep.setup(exe)
         rep.seed()
         rep.session_a()
@@ -1390,27 +2581,138 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
                     rep.retire_memory()
         if args.probe_home and rep.out.get("valid"):
             rep.probe_home()
-    except Exception as e:
-        rep.out["error"] = f"{type(e).__name__}: {e}"
-        log("ERROR", rep.out["error"])
+    except EvalAbort as e:
+        abort = e
+    except Exception as e:  # anything unexpected fails closed too; only its class is kept, never its text
+        abort = EvalAbort("internal", type(e).__name__)
     finally:
-        rep.cleanup()
+        if abort:
+            rep.out["abort"] = {"reason": abort.reason, "detail": abort.detail, "deferred": abort.deferred}
+            rep.deferred = rep.deferred or abort.deferred
+        try:
+            rep.cleanup()
+        except Exception as e:
+            rep.out["cleanup"] = {"error": type(e).__name__, "test_folder_left": True}
+            rep.deferred = True  # an unfinished cleanup: whatever is left is not touched again
+        if abort and rep.deferred:
+            abort.deferred = True  # cleanup may have learned what the run did not
         rep.out["wall_s"] = round(time.time() - t0)
         with open(run_dir / "results.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rep.out, ensure_ascii=False).replace(rep.secret, "<SECRET>") + "\n")
         log(f"{rep.id} done in {rep.out['wall_s']}s; cleanup {rep.out['cleanup']}")
-    return rep.out.get("valid") and not rep.out.get("error")
+    cl = rep.out["cleanup"]
+    if not abort and (cl.get("test_folder_left") or cl.get("error") or cl.get("deferred")):
+        abort = EvalAbort("cleanup", "test state left behind", deferred=rep.deferred)  # a residual role or folder ends the run before the next cell
+    if abort:
+        abort.rep = rep.id
+        raise abort
+    return rep.out.get("valid")
 
 
-def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "report":
-        return report(sys.argv[2:])
-    if len(sys.argv) > 1 and sys.argv[1] == "before":
-        return before(sys.argv[2:])
-    if len(sys.argv) > 1 and sys.argv[1] == "selfcheck":
-        sys.exit(selfcheck())
+def guardcheck(argv):
+    """Synthetic proof for launch-selftest.ps1 (no host, no network): the real run options arrive intact, this driver does not hold
+    the marker, no role environment built from a parent that does carries it (also in a real child), and real Rep.turn calls go
+    through the protocol to the launcher, whose Claude is an inert test double. With --second a second turn follows only if the
+    first succeeded. Booleans, counts and fixed words only."""
+    global LAUNCH, LOCAL
+    ap = run_parser()
+    for k in ("sentinel", "local", "temp", "runs", "report"):
+        ap.add_argument("--" + k, required=True)
+    ap.add_argument("--second", action="store_true")
+    ap.add_argument("--watch", action="append", default=[], help="names that must be absent from this driver and from every role environment")
+    a = ap.parse_args(argv)
+    if not a.sentinel.startswith("EVALGUARD_SENT_"):
+        return 2
+    LOCAL = Path(a.local)  # every derived path lands inside the self-test's own folder
+    os.environ["TEMP"] = a.temp
+    names = [a.sentinel] + a.watch
+    rep = {"driver_has": any(n in os.environ for n in names), "roles_checked": 0, "roles_leaked": [], "second_sent": False, "first_ok": False,
+           "opts": [a.pairs, a.conds, a.reps, a.probe_home, a.claude_model, a.claude_effort, a.codex_model, a.codex_effort, a.claude_version, a.codex_home]}
+    run_dir = Path(a.runs) / "20261213-010203-claude-codex+codex-claude"  # a real paired run's folder name
+    run_dir.mkdir(parents=True)
+    r = Rep(types.SimpleNamespace(claude_model=a.claude_model, claude_effort=a.claude_effort, codex_model=a.codex_model, codex_effort=a.codex_effort,
+                                  codex_home=str(Path(a.local) / "codex-home")), run_dir, "claude", "codex", 1, "main", 1)
+    r.claim()  # the folders are ours before any environment builder creates a profile in them
+    parent = {**os.environ, **{n: "inert-secret-guardcheck" for n in names}}
+    envs = {"base": base_env(parent), "git": git_env(r.t, parent), "cargo": cargo_env(parent), "cli": r.cli_env(parent), "daemon": r.daemon_env(0, parent),
+            "codex-on": codex_env(r, "b-on", True, parent), "codex-off": codex_env(r, "b-off", False, parent)}
+    probe = "import os,sys;print(any(n in os.environ for n in sys.argv[1:]))"
+    for name, env in envs.items():
+        rep["roles_checked"] += 1
+        got = subprocess.run([sys.executable, "-I", "-c", probe, *names], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+        if any(n in env for n in names) or got != "False":
+            rep["roles_leaked"].append(name)
+    proto_out, sys.stdout = sys.stdout, sys.stderr
+    code = 0
+    try:
+        LAUNCH = Launcher(sys.stdin, proto_out, wait=60)
+        LAUNCH.hello(a.launcher_nonce, a.claude_version)
+        (r.t / "work").mkdir()
+        sid, rec = r.turn("claude", "a1", r.t / "work", "synthetic prompt", None, True)
+        rep["first_ok"] = True
+        rep["steps"] = rec["steps"]
+        if a.second:
+            rep["second_sent"] = True
+            r.turn("claude", "a2", r.t / "work", "synthetic prompt", sid, True)
+    except EvalAbort as e:
+        rep["abort"], code = e.reason, 3
+    guard = [json.loads(l) for l in (r.ev / "a1.jsonl").read_text(encoding="utf-8").splitlines() if l.startswith('{"type": "guard"') or l.startswith('{"type":"guard"')] if (r.ev / "a1.jsonl").exists() else []
+    rep["guard"] = guard[-1] if guard else None
+    Path(a.report).write_text(json.dumps(rep), encoding="utf-8")
+    return code
+
+
+def bootcheck(argv):
+    """Offline smoke of bootstrap_token against the real debug MemBaton daemon in a temporary home and port (no host, no provider, no
+    paid command, no real home; backends explicitly empty): the token file has one full-control entry, the daemon accepts it, answers
+    status, stops, is proven gone, and everything is removed. Fixed fields only."""
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run"])
+    ap.add_argument("--exe", default=str(Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"))
+    a = ap.parse_args(argv)
+    root = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"
+    root.mkdir()  # exclusive: only a folder made here is removed
+    home = root / "mbhome"
+    res = {"acl_entries": None, "started": False, "status": False, "stopped": False, "exited": False, "cleaned": False}
+    p = None
+    try:
+        home.mkdir(parents=True)
+        (home / "settings.json").write_text(json.dumps({"daemon": {"port": free_port()}, "summarizer": {"backends": []}}), encoding="utf-8")
+        bootstrap_token(home)
+        acl = sh(["icacls", home / "token"]).stdout
+        res["acl_entries"] = sum(1 for l in acl.splitlines() if ":(" in l)
+        prof, tmp = profile_vars(root, "mb"), {k: str(root / "tmp") for k in ("TEMP", "TMP", "TMPDIR")}
+        (root / "tmp").mkdir()
+        p = subprocess.Popen([a.exe, "daemon", "run", "--home", str(home)], env=daemon_env_vars(prof, tmp, home), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        cli = cli_env_vars(prof, tmp, home)
+        for _ in range(30):
+            time.sleep(1)
+            s = sh([a.exe, "daemon", "status"], env=cli)
+            if f"pid={p.pid}" in s.stdout + s.stderr:
+                res["started"] = res["status"] = True
+                break
+        sh([a.exe, "daemon", "stop"], env=cli, timeout=60)
+        try:
+            p.wait(20)
+            res["stopped"] = True
+        except subprocess.TimeoutExpired:
+            if p.poll() is None:  # our own child, handle still open (its id cannot have been reused)
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True, stdin=subprocess.DEVNULL, env=base_env())
+            p.wait(30)
+        res["exited"] = p.poll() is not None
+    finally:
+        if p is not None and p.poll() is None:  # not proven gone: nothing is deleted under it
+            res["exited"] = False
+        else:
+            safe_remove(root, root.parent)
+            res["cleaned"] = not os.path.lexists(root)
+    print(json.dumps(res))
+    return 0 if res["acl_entries"] == 1 and res["started"] and res["status"] and res["stopped"] and res["exited"] and res["cleaned"] else 1
+
+
+def run_parser():
+    """The options of `run`, shared with guardcheck so the launcher's option transport is proved on the real definitions."""
+    ap = argparse.ArgumentParser()
     ap.add_argument("--pairs", default="claude-codex,codex-claude")
     ap.add_argument("--conds", default="on,off,ideal,now")
     ap.add_argument("--reps", type=int, default=1)
@@ -1420,10 +2722,38 @@ def main():
     ap.add_argument("--codex-effort", default="medium")
     ap.add_argument("--probe-home", action="store_true", help="after each repetition, check that ~ in B's host is the test profile")
     ap.add_argument("--codex-home", default=str(LOCAL / "membaton-test" / "codex-home"))
+    ap.add_argument("--claude-version", help="set by launch.ps1 from the installed file's metadata; a run needs it")
+    ap.add_argument("--launcher-nonce", help="set by launch.ps1; the launcher must repeat it in its answer before anything is set up")
+    return ap
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "report":
+        return report(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "before":
+        return before(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "selfcheck":
+        sys.exit(selfcheck())
+    if len(sys.argv) > 1 and sys.argv[1] == "guardcheck":
+        sys.exit(guardcheck(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "bootcheck":
+        sys.exit(bootcheck(sys.argv[2:]))
+    ap = run_parser()
+    ap.add_argument("cmd", choices=["run"])
     args = ap.parse_args()
-    ch = Path(args.codex_home).resolve()
-    if not (ch / ".membaton-test-home").exists() or (ch / "config.toml").exists():
-        raise SystemExit(f"not a marked test CODEX_HOME without config.toml: {ch}")
+    if not args.claude_version or not args.launcher_nonce:
+        raise SystemExit("start a run through spikes/eval/launch.ps1")
+    global LAUNCH, DEFERRED
+    proto_out, sys.stdout = sys.stdout, sys.stderr  # a stray print can never corrupt the protocol
+    LAUNCH = Launcher(sys.stdin, proto_out)
+    try:
+        LAUNCH.hello(args.launcher_nonce, args.claude_version)  # nothing below runs, builds or starts without a live launcher
+    except EvalAbort as e:
+        raise SystemExit(f"no launcher: {e.reason}")
+    ch = Path(os.path.abspath(args.codex_home))  # not resolve(): links are judged before anything follows them
+    reasons = home_reasons(ch, "absent")
+    if reasons:
+        raise SystemExit(f"the Codex test home is refused: {', '.join(reasons)}")
     args.codex_home = str(ch)
     lock = ch / ".eval-lock"  # two runs must never share a CODEX_HOME: B could read the other run's sessions
     try:
@@ -1431,25 +2761,28 @@ def main():
     except FileExistsError:
         raise SystemExit(f"another evaluation run holds {lock}")
     try:
-        run(args, ch)
+        code = run(args, ch)
+    except EvalAbort as e:  # a failure before the first repetition (build, versions)
+        DEFERRED = DEFERRED or e.deferred
+        log(f"ABORT {e.reason} ({e.detail}); the run ended")
+        code = 3
+    except Exception:  # unknown state: the lock stays (remove it by hand once nothing of this run is alive)
+        DEFERRED = True
+        raise
     finally:
-        lock.unlink(missing_ok=True)
+        if not DEFERRED:  # a child that may still be alive keeps the home's lock: no other run takes it over
+            lock.unlink(missing_ok=True)
+    sys.exit(code)
 
 
-def run(args, ch):
-    conds = args.conds.split(",")
-    main_conds = [c for c in conds if c != "now"]
-    r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], timeout=1800)
-    if r.returncode:
-        raise SystemExit("cargo build failed: " + r.stderr[-2000:])
-    exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
-    run_dir = REPO / "artifacts" / "eval" / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + args.pairs.replace(",", "+"))
-    run_dir.mkdir(parents=True)
-    versions = {h: sh([shutil.which(h), "--version"]).stdout.strip() for h in ("claude", "codex")}
-    versions["membaton"] = sh([exe, "--version"]).stdout.strip()
-    commit = {"head": git(REPO, "rev-parse", "HEAD").strip(), "dirty": bool(git(REPO, "status", "--porcelain").strip())}
-    (run_dir / "run.json").write_text(json.dumps({"args": vars(args), "versions": versions, "commit": commit}, indent=1), encoding="utf-8")
-    log(f"run {run_dir.name}: {versions} {commit}")
+def run_args_record(args):
+    """The options recorded in run.json: everything but the launcher's internal nonce."""
+    return {k: v for k, v in vars(args).items() if k != "launcher_nonce"}
+
+
+def run_cells(args, run_dir, exe, conds, main_conds):
+    """Every direction, repetition and cell in order; only a missed scripted A state is run again (at most 3 attempts, all kept).
+    Any EvalAbort leaves at once: no further cell, prompt or direction."""
     for pair in args.pairs.split(","):
         a_host, b_host = pair.split("-")
         for n in range(1, args.reps + 1):
@@ -1457,7 +2790,50 @@ def run(args, ch):
                 for attempt in range(1, 4) if cs else ():
                     if run_rep(args, run_dir, exe, a_host, b_host, n, cell, cs, attempt):
                         break
+
+
+def run(args, ch):
+    global DEFERRED
+    conds = args.conds.split(",")
+    main_conds = [c for c in conds if c != "now"]
+    try:
+        r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], env=cargo_env(), timeout=1800)
+    except EvalAbort as e:  # a timed-out build may still be running: the lock stays
+        DEFERRED = DEFERRED or e.deferred
+        raise
+    if r.returncode:
+        raise SystemExit("cargo build failed")
+    exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
+    run_dir = REPO / "artifacts" / "eval" / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + args.pairs.replace(",", "+"))
+    run_dir.mkdir(parents=True)
+    vroot = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"  # an own profile for the two --version calls (no model call)
+    try:
+        vroot.mkdir()  # exclusive: a name that exists is never reused, and only what this call made is removed
+    except OSError:
+        raise EvalAbort("setup", "the version profile folder")
+    try:
+        venv = {**base_env(), **profile_vars(vroot, "ver")}
+        versions = {"claude": args.claude_version, "codex": sh([shutil.which("codex"), "--version"], env=venv).stdout.strip(), "membaton": sh([exe, "--version"], env=venv).stdout.strip()}
+        if not all(versions.values()):
+            raise EvalAbort("setup", "a version could not be read")
+    except EvalAbort as e:
+        DEFERRED = DEFERRED or e.deferred
+        raise
+    finally:
+        if not DEFERRED:  # a timed-out --version child may still use the profile
+            safe_remove(vroot, vroot.parent)
+    commit = {"head": git(REPO, "rev-parse", "HEAD").strip(), "dirty": bool(git(REPO, "status", "--porcelain").strip())}
+    (run_dir / "run.json").write_text(json.dumps({"args": run_args_record(args), "versions": versions, "commit": commit}, indent=1), encoding="utf-8")
+    log(f"run {run_dir.name}: {versions} {commit}")
+    try:
+        run_cells(args, run_dir, exe, conds, main_conds)
+    except EvalAbort as e:  # one failure ends everything: no further cell, prompt or direction
+        DEFERRED = DEFERRED or e.deferred
+        (run_dir / "abort.json").write_text(json.dumps({"reason": e.reason, "detail": e.detail, "rep": e.rep, "deferred": e.deferred}), encoding="utf-8")
+        log(f"ABORT {e.reason} ({e.detail}) in {e.rep}; the run ended")
+        return 3
     log(f"results: {run_dir / 'results.jsonl'}")
+    return 0
 
 
 if __name__ == "__main__":
