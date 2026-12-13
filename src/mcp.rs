@@ -315,7 +315,7 @@ impl Mcp {
     async fn memory_get(&self, Parameters(a): Parameters<GetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_get", ctx, move |core, ses| {
             let conn = core.conn();
-            let Some((r, src)) = policy::get(&conn, &ses.project_id, a.id, policy::wall_ms()).map_err(db_err)? else {
+            let Some((r, src, view)) = policy::get_view(&conn, &ses.project_id, a.id, policy::wall_ms(), &core.settings).map_err(db_err)? else {
                 return Err(format!("not found: {}", a.id));
             };
             let body = if r.kind == "checkpoint" {
@@ -329,6 +329,14 @@ impl Mcp {
                                "body": body, "evidence": evidence, "sources": src.titles});
             if src.more > 0 {
                 v["sources_more"] = json!(src.more);
+            }
+            // an ordinary decision also tells its state and its topic's head (0017 table F); a checkpoint's answer is unchanged
+            if let Some(w) = view {
+                v["state"] = json!(w.state);
+                v["standing"] = json!(false);
+                v["until"] = json!(w.until);
+                v["current_revision"] = json!(w.current_revision);
+                v["current_state"] = json!(w.current_state);
             }
             Ok(v.to_string())
         })

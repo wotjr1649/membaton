@@ -20,6 +20,26 @@ pub struct Settings {
     pub prompt_delta_max_items: u32,
     pub stale_reverify_after: Duration,
     pub stale_promote_before_expiry: Duration,
+    /// 0017 spec 2 (U102), file only: the standing-decision policy. Nothing reads these before P4 except the ordinary-decision
+    /// reads of P2 (grace and the handoff window). A wrong value behaves as its default and sets `standing_policy_invalid`.
+    pub stale_standing_review_after: Duration,
+    pub stale_handoff_before_expiry: Duration,
+    pub retention_standing_grace: Duration,
+    pub retention_backup: Duration,
+    /// Live standing decisions per project (at least 1; never unlimited) and per session (`Off` by default).
+    pub standing_per_project: u32,
+    pub standing_per_session: Cap,
+    /// New standing entries (added and restored) per project within `standing_window` (at most 30 days).
+    pub standing_per_project_window: u32,
+    pub standing_window: Duration,
+    /// The longest user input, in characters, that may promote.
+    pub standing_quote_text_max: u32,
+    /// Distinct interactive sessions (at least 2) at least `standing_repeat_gap` apart that promote by repetition.
+    pub standing_repeat_sessions: u32,
+    pub standing_repeat_gap: Duration,
+    /// True when any admission key above, a parent object of one or the whole file is wrong. Every standing admission
+    /// must refuse while it holds: a fallback default or an unlimited cap never admits.
+    pub standing_policy_invalid: bool,
     pub decisions_per_project: Cap,
     pub checkpoints_per_worktree: Cap,
     /// 0018 spec 2: the capacity warnings of doctor (`limits.warn_*`); a warning never writes or deletes.
@@ -195,6 +215,18 @@ impl Default for Settings {
             prompt_delta_max_items: 3,
             stale_reverify_after: days(60),
             stale_promote_before_expiry: days(14),
+            stale_standing_review_after: days(180),
+            stale_handoff_before_expiry: days(7),
+            retention_standing_grace: days(90),
+            retention_backup: days(30),
+            standing_per_project: 30,
+            standing_per_session: Cap::Off,
+            standing_per_project_window: 30,
+            standing_window: days(1),
+            standing_quote_text_max: 2000,
+            standing_repeat_sessions: 2,
+            standing_repeat_gap: days(1),
+            standing_policy_invalid: false,
             decisions_per_project: DEFAULT_DECISIONS_PER_PROJECT,
             checkpoints_per_worktree: DEFAULT_CHECKPOINTS_PER_WORKTREE,
             warn_checkpoints_per_worktree: 10_000,
@@ -211,6 +243,8 @@ impl Default for Settings {
 #[derive(Clone, Copy)]
 enum Kind {
     Duration,
+    /// A duration of at most `hours`.
+    DurationUpTo { hours: u64 },
     Count { min: u32 },
     /// A count of at least `min`, or the exact string `"off"` (0018 spec 2): becomes a `Cap`.
     Cap { min: u32 },
@@ -231,14 +265,25 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("retention.checkpoint", Kind::Duration, false),
     ("retention.decision", Kind::Duration, false),
     ("retention.grace", Kind::Duration, false),
+    ("retention.standing_grace", Kind::Duration, false),
+    ("retention.backup", Kind::Duration, false),
     ("inject.session_start.max_tokens", Kind::Count { min: 1 }, true),
     ("inject.session_start.decisions", Kind::Count { min: 0 }, true),
     ("inject.session_start.other_worktrees", Kind::Count { min: 0 }, true),
     ("inject.prompt_delta.max_items", Kind::Count { min: 0 }, true), // 0 turns the delta off
     ("inject.stale.reverify_after", Kind::Duration, true),
     ("inject.stale.promote_before_expiry", Kind::Duration, true),
+    ("inject.stale.standing_review_after", Kind::Duration, false),
+    ("inject.stale.handoff_before_expiry", Kind::Duration, false),
     ("limits.decisions_per_project", Kind::Cap { min: 1 }, false),
     ("limits.checkpoints_per_worktree", Kind::Cap { min: 1 }, false),
+    ("limits.standing_per_project", Kind::Count { min: 1 }, false),
+    ("limits.standing_per_session", Kind::Cap { min: 1 }, false),
+    ("limits.standing_per_project_window", Kind::Count { min: 1 }, false),
+    ("limits.standing_window", Kind::DurationUpTo { hours: STANDING_WINDOW_MAX_HOURS }, false),
+    ("limits.standing_quote_text_max", Kind::Count { min: 1 }, false),
+    ("limits.standing_repeat_sessions", Kind::Count { min: 2 }, false),
+    ("limits.standing_repeat_gap", Kind::Duration, false),
     ("limits.warn_checkpoints_per_worktree", Kind::Count { min: 1 }, false),
     ("limits.warn_decisions_per_project", Kind::Count { min: 1 }, false),
     ("limits.warn_database_mib", Kind::Count { min: 1 }, false),
@@ -268,6 +313,20 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.open_turn_cap_percent", Kind::Between { min: 1, max: 100 }, false),
     ("summarizer.codex_path", Kind::Exe, false),
     ("summarizer.claude_path", Kind::Exe, false),
+];
+
+/// The longest `limits.standing_window`: the 30-day lifetime of the standing events it counts.
+const STANDING_WINDOW_MAX_HOURS: u64 = 30 * 24;
+
+/// The keys whose error or hidden state makes the standing policy invalid (`Settings::standing_policy_invalid`).
+const STANDING_POLICY: [&str; 7] = [
+    "limits.standing_per_project",
+    "limits.standing_per_session",
+    "limits.standing_per_project_window",
+    "limits.standing_window",
+    "limits.standing_quote_text_max",
+    "limits.standing_repeat_sessions",
+    "limits.standing_repeat_gap",
 ];
 
 /// Every key settings.md's table names, dotted.
@@ -305,6 +364,8 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 fn check(kind: Kind, v: &Value) -> Result<(), String> {
     match (kind, v) {
         (Kind::Duration, Value::String(s)) if parse_duration(s).is_some() => Ok(()),
+        (Kind::DurationUpTo { hours }, Value::String(s)) if parse_duration(s).is_some_and(|d| d <= Duration::from_secs(hours * 3600)) => Ok(()),
+        (Kind::DurationUpTo { hours }, _) => Err(format!("expected a duration such as \"24h\" or \"2d\" (1h to {hours}h)")),
         (Kind::Duration, _) => Err("expected a duration such as \"30d\" or \"12h\" (1h to 365d)".into()),
         (Kind::Count { min }, Value::Number(n)) if n.as_u64().is_some_and(|x| x >= min as u64 && x <= u32::MAX as u64) => Ok(()),
         (Kind::Count { min }, _) => Err(format!("expected an integer of at least {min}")),
@@ -330,7 +391,7 @@ fn check(kind: Kind, v: &Value) -> Result<(), String> {
 /// Text from the environment or the CLI to a JSON value of the key's kind.
 fn from_text(kind: Kind, s: &str) -> Value {
     match kind {
-        Kind::Duration | Kind::Str | Kind::OneOf(_) | Kind::Exe => Value::String(s.to_string()),
+        Kind::Duration | Kind::DurationUpTo { .. } | Kind::Str | Kind::OneOf(_) | Kind::Exe => Value::String(s.to_string()),
         Kind::Cap { .. } if s == "off" => Value::String(s.to_string()),
         Kind::Count { .. } | Kind::Cap { .. } | Kind::Port | Kind::Between { .. } => s.parse::<u64>().map_or(Value::Null, Value::from),
         Kind::Backends => serde_json::from_str(s).unwrap_or(Value::Null),
@@ -353,6 +414,7 @@ impl Settings {
             "limits.decisions_per_project" => self.decisions_per_project = cap,
             "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap,
             "summarizer.daily_calls" => self.summarizer.daily_calls = cap,
+            "limits.standing_per_session" => self.standing_per_session = cap,
             _ => {}
         }
     }
@@ -372,6 +434,17 @@ impl Settings {
             "inject.prompt_delta.max_items" => self.prompt_delta_max_items = num(),
             "inject.stale.reverify_after" => self.stale_reverify_after = dur(),
             "inject.stale.promote_before_expiry" => self.stale_promote_before_expiry = dur(),
+            "inject.stale.standing_review_after" => self.stale_standing_review_after = dur(),
+            "inject.stale.handoff_before_expiry" => self.stale_handoff_before_expiry = dur(),
+            "retention.standing_grace" => self.retention_standing_grace = dur(),
+            "retention.backup" => self.retention_backup = dur(),
+            "limits.standing_per_project" => self.standing_per_project = num(),
+            "limits.standing_per_session" => self.standing_per_session = cap(),
+            "limits.standing_per_project_window" => self.standing_per_project_window = num(),
+            "limits.standing_window" => self.standing_window = dur(),
+            "limits.standing_quote_text_max" => self.standing_quote_text_max = num(),
+            "limits.standing_repeat_sessions" => self.standing_repeat_sessions = num(),
+            "limits.standing_repeat_gap" => self.standing_repeat_gap = dur(),
             "limits.decisions_per_project" => self.decisions_per_project = cap(),
             "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap(),
             "limits.warn_checkpoints_per_worktree" => self.warn_checkpoints_per_worktree = num(),
@@ -495,7 +568,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     if l.errors.last().is_some_and(|e| e.starts_with("settings.json: ")) {
         l.settings.summarizer.backends = Err(LIST_FILE);
         // a file that cannot be read as an object hides every cap: the user's "off" or number is unknown, so each fails safe
-        for k in ["limits.decisions_per_project", "limits.checkpoints_per_worktree", "summarizer.daily_calls"] {
+        for k in ["limits.decisions_per_project", "limits.checkpoints_per_worktree", "limits.standing_per_session", "summarizer.daily_calls"] {
             l.settings.set_cap(k, Cap::Invalid);
         }
     }
@@ -534,6 +607,9 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     {
         l.errors.push(format!("summarizer.backends: {reason}"));
     }
+    // a wrong admission key, a `limits` that is no object or a file that cannot be read: no default or unlimited cap may admit
+    l.settings.standing_policy_invalid =
+        l.errors.iter().any(|e| e.starts_with("settings.json: ") || e.starts_with("limits:") || STANDING_POLICY.iter().any(|k| e.starts_with(&format!("{k}:"))));
     l
 }
 

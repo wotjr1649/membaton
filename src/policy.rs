@@ -382,6 +382,102 @@ pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Resul
     Ok(Some((r, titles)))
 }
 
+/// The visibility selections of 0017 spec 4 as narrow relations of (id, project_id, worktree_id, expires_ms), so doctor and the
+/// session-start notices use one definition. Named parameters: `:now`, `:grace` (`retention.grace`), and for handoffs `:before`
+/// (`inject.stale.handoff_before_expiry`). A row is expired from `expires_ms <= :now`, as recall stops, and is gone from
+/// `expires_ms + :grace <= :now`, as prune deletes it.
+pub const EXPIRED_DECISIONS: &str = "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m
+    WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms <= :now AND m.expires_ms + :grace > :now";
+
+/// Per worktree the newest live checkpoint by `seq`, or only if none is live the newest active one that expired within grace,
+/// kept when it expires within `:before` or has expired. The candidates are the worktrees with a row in that window; one ordered
+/// lookup each finds the head, so a newer live handoff hides an older expiring one.
+pub const HANDOFFS: &str = "WITH cand(p, w) AS (
+      SELECT DISTINCT m.project_id, m.worktree_id FROM memory m
+      WHERE m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms <= :now + :before AND m.expires_ms + :grace > :now),
+    head(s) AS (
+      SELECT coalesce(
+        (SELECT m.seq FROM memory m INDEXED BY memory_ckpt_worktree
+         WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms > :now
+         ORDER BY m.seq DESC LIMIT 1),
+        (SELECT m.seq FROM memory m INDEXED BY memory_ckpt_worktree
+         WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms <= :now AND m.expires_ms + :grace > :now
+         ORDER BY m.seq DESC LIMIT 1))
+      FROM cand)
+    SELECT m.id, m.project_id, m.worktree_id, m.expires_ms FROM head JOIN memory m ON m.seq = head.s WHERE m.expires_ms <= :now + :before";
+
+/// What `memory_get` adds for an ordinary decision (0017 spec 4, table F): the displayed row's state and its topic's head,
+/// read in the snapshot of the row. `standing` is false until schema 8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionView {
+    /// `live`, or `expired` (active, past `expires_ms`, before `expires_ms + retention.grace`).
+    pub state: &'static str,
+    /// The deletion time of an expired row; None while live.
+    pub until: Option<i64>,
+    /// The revision of the topic's active head, 0 without one; `current_state` is `active` or `none`.
+    pub current_revision: i64,
+    pub current_state: &'static str,
+}
+
+/// `memory_get` (0017 spec 4): `get`, and for an ordinary decision also its expired state until its grace ends, with the topic's
+/// head read in one snapshot. A checkpoint stays live only; no forgotten, superseded or other project's row is ever returned.
+pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings) -> rusqlite::Result<Option<(Row, Sources, Option<DecisionView>)>> {
+    let now = clock(conn, w)?.now;
+    let tx = conn.unchecked_transaction()?; // read only: it ends with the snapshot
+    let Some(r) = row_any(&tx, project, id)?.filter(|r| r.state == "active") else { return Ok(None) };
+    let view = if r.kind == "decision" {
+        let until = r.expires_ms.saturating_add(ms(s.retention_grace));
+        let state = if r.expires_ms > now {
+            "live"
+        } else if until > now {
+            "expired"
+        } else {
+            return Ok(None);
+        };
+        let head: Option<i64> =
+            tx.query_row("SELECT revision FROM memory WHERE project_id = ?1 AND kind = 'decision' AND topic_key = ?2 AND state = 'active'", params![project, r.topic_key], |x| x.get(0)).optional()?;
+        Some(DecisionView { state, until: (state == "expired").then_some(until), current_revision: head.unwrap_or(0), current_state: if head.is_some() { "active" } else { "none" } })
+    } else if r.expires_ms > now {
+        None
+    } else {
+        return Ok(None);
+    };
+    let titles = source_titles(&tx, id)?;
+    Ok(Some((r, titles, view)))
+}
+
+/// The live decisions of one trust group for the start block (0017 spec 4): up to `n` rows, the labelled ones first (expiring
+/// within `inject.stale.promote_before_expiry` or verified `inject.stale.reverify_after` ago, both inclusive as the lines label
+/// them) by earliest expiry, then newest `verified_ms`, then greatest `seq`; the rest by newest `verified_ms`, then `seq`. The order
+/// is chosen on narrow reads (one `seq` per row, at most `n` of them) and only the chosen rows are built.
+// shortcut: no index holds `expires_ms` beside the trust order, so the label test visits every live row of the group (its
+// `expires_ms` column, not its body); add an expiry-ordered partial decision index with a later schema if a group grows far past
+// the warning size.
+pub fn ordinary_first(conn: &Connection, project: &str, trust: &str, now: i64, s: &Settings, n: usize) -> rusqlite::Result<Vec<Row>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let labelled = "(m.expires_ms - ?1 <= ?4 OR ?1 - m.verified_ms >= ?5)";
+    let seqs = |extra: &str, order: &str, limit: usize| -> rusqlite::Result<Vec<i64>> {
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT m.seq FROM memory m INDEXED BY memory_dec_trust
+             WHERE m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND m.kind = 'decision' AND m.trust = ?3 AND {extra}
+             ORDER BY {order} LIMIT {limit}"
+        ))?;
+        st.query_map(params![now, project, trust, ms(s.stale_promote_before_expiry), ms(s.stale_reverify_after)], |r| r.get(0))?.collect()
+    };
+    let mut chosen = seqs(labelled, "m.expires_ms, m.verified_ms DESC, m.seq DESC", n)?;
+    if chosen.len() < n {
+        chosen.extend(seqs(&format!("NOT {labelled}"), "m.verified_ms DESC, m.seq DESC", n - chosen.len())?);
+    }
+    // one lookup by the unique `seq` per chosen row, in the chosen order: no sort, no mapping and no SQL list that grows with the limit
+    let mut rows = Vec::with_capacity(chosen.len());
+    for seq in chosen {
+        rows.extend(live_by(conn, "", project, now, "m.seq = ?3", &[&seq], "")?);
+    }
+    Ok(rows)
+}
+
 /// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state, and its source titles.
 pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Option<(Row, Sources)>> {
     let Some(r) = row_any(conn, project, id)? else { return Ok(None) };

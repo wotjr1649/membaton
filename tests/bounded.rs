@@ -248,8 +248,11 @@ fn old_parts(c: &Connection, ses: &scope::Session, s: &Settings, branch: &str, n
             _ => (latest, None),
         }
     };
+    // 0017 spec 4: labelled decisions first by earliest expiry, the rest and the ties by newest verification and sequence; without a
+    // labelled row this is the previous order, which the quiet settings of the parity test check
     let mut ds = policy::live(c, &ses.project_id, now, "m.kind = 'decision'", &[]).unwrap();
-    ds.sort_by_key(|r| std::cmp::Reverse((r.verified_ms, r.seq)));
+    let labelled = |r: &policy::Row| now - r.verified_ms >= policy::ms(s.stale_reverify_after) || r.expires_ms - now <= policy::ms(s.stale_promote_before_expiry);
+    ds.sort_by_key(|r| (!labelled(r), if labelled(r) { r.expires_ms } else { 0 }, std::cmp::Reverse((r.verified_ms, r.seq))));
     let line = |r: &policy::Row| {
         let stale = now - r.verified_ms >= policy::ms(s.stale_reverify_after);
         let expiring = r.expires_ms - now <= policy::ms(s.stale_promote_before_expiry);
@@ -314,7 +317,14 @@ fn skewed(seed: u64) -> Db {
         };
     }
     for i in 0..40 {
-        let id = put_dec(&tx, &format!("t{i}"), if g.next(3) == 0 { "user" } else { "agent" }, T0 - g.next(6) as i64 * D, if g.next(9) == 0 { T0 - 1 } else { FAR });
+        // 0017: some decisions are stale or expire within the window, so the labelled-first order is exercised
+        let verified = if g.next(6) == 0 { T0 - (55 + g.next(15)) as i64 * D } else { T0 - g.next(6) as i64 * D };
+        let expires = match (g.next(9), g.next(5)) {
+            (0, _) => T0 - 1,
+            (_, 0) => T0 + (1 + g.next(13)) as i64 * D,
+            _ => FAR,
+        };
+        let id = put_dec(&tx, &format!("t{i}"), if g.next(3) == 0 { "user" } else { "agent" }, verified, expires);
         if g.next(10) == 0 {
             tx.execute("UPDATE memory SET state='superseded' WHERE id=?1", [id]).unwrap();
         }
@@ -331,8 +341,12 @@ fn the_bounded_start_selection_equals_the_previous_one_on_skewed_projects() {
         let ses = session(&d.conn, "me", "w0");
         let mut g = Rng(seed + 99);
         for branch in ["main", "dev", "(unknown)", "elsewhere"] {
-            for (decisions, others) in [(15, 3), (0, 0), (1, 1), (3, 2)] {
-                let s = Settings { session_start_decisions: decisions, session_start_other_worktrees: others, ..Settings::default() };
+            // quiet: no row is labelled (a 365-day review, a one-hour window), so the previous order must come out unchanged
+            for (decisions, others, quiet) in [(15, 3, false), (0, 0, false), (1, 1, false), (3, 2, false), (15, 3, true), (1, 1, true), (3, 2, true)] {
+                let mut s = Settings { session_start_decisions: decisions, session_start_other_worktrees: others, ..Settings::default() };
+                if quiet {
+                    (s.stale_reverify_after, s.stale_promote_before_expiry) = (Duration::from_secs(365 * 86_400), Duration::from_secs(3600));
+                }
                 let git = gs(branch, Some('a'));
                 let cx = StartCtx { session: &ses, git: &git, settings: &s };
                 let before = policy::rows_built();

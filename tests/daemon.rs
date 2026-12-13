@@ -596,19 +596,18 @@ fn retention_apply_is_refused_when_the_files_retention_differs() {
     let h = home(true);
     let _d = Daemon::start(&h);
     let want = "settings.json changed since the daemon started; run `membaton daemon stop`, then try again";
-    for key in ["checkpoint", "decision", "grace"] {
+    // 0017 P2: the standing grace and the backup age are retention as well
+    for key in ["checkpoint", "decision", "grace", "standing_grace", "backup"] {
         std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {key: "5d"}}).to_string()).unwrap();
         for (op, body) in [("retention-plan", json!({})), ("retention-apply", json!({"plan": policy::RetentionPlan::default()}))] {
             let (s, v) = admin(&h, op, TOKEN, &body);
             assert_eq!((s, v["error"].as_str()), (400, Some(want)), "{key} {op}");
         }
     }
-    // 0018 spec 1: the deferred keys are unknown keys, not retention: they neither stop nor change prune
-    for key in ["standing_grace", "backup", "codex_logs"] {
-        std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {key: "5d"}}).to_string()).unwrap();
-        let (_, v) = admin(&h, "retention-plan", TOKEN, &json!({}));
-        assert_ne!(v["error"].as_str(), Some(want), "{key}");
-    }
+    // 0018 spec 1: the deferred key is an unknown key, not retention: it neither stops nor changes prune
+    std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "retention": {"codex_logs": "5d"}}).to_string()).unwrap();
+    let (_, v) = admin(&h, "retention-plan", TOKEN, &json!({}));
+    assert_ne!(v["error"].as_str(), Some(want), "codex_logs");
 }
 
 // ---- 0013 P3: the MCP era record ----
@@ -772,6 +771,28 @@ fn tick_prunes_and_logs_each_condition_once() {
     core.conn().execute_batch("DROP TABLE summary_log").unwrap();
     assert!(core.tick(&mh, off + 40 * D).prune.is_none());
     assert_eq!(log_text(&h).matches("prune: failed: database error").count(), 1);
+}
+
+/// 0017 P2: the two new retention keys are retention for the prune guard (a change needs a restart); the standing limits are not.
+#[test]
+fn the_new_retention_keys_stop_prune_when_changed_and_the_standing_limits_do_not() {
+    let h = home(true);
+    let core = core_in(&h);
+    let write = |body: serde_json::Value| {
+        let mut v = json!({"daemon": {"port": h.port}});
+        v.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+        std::fs::write(h.dir.path().join("settings.json"), v.to_string()).unwrap();
+    };
+    let changed = "settings.json changed since the daemon started; run `membaton daemon stop`";
+    write(json!({"limits": {"standing_per_project": 12, "standing_per_session": 3, "standing_window": "2d"}, "inject": {"stale": {"handoff_before_expiry": "2d"}}}));
+    assert_eq!(core.settings_stop(), None);
+    for retention in [json!({"standing_grace": "30d"}), json!({"backup": "10d"})] {
+        write(json!({"retention": retention}));
+        assert_eq!(core.settings_stop().as_deref(), Some(changed));
+    }
+    // the value the daemon started with is no change
+    write(json!({"retention": {"standing_grace": "90d", "backup": "30d"}}));
+    assert_eq!(core.settings_stop(), None);
 }
 
 #[test]

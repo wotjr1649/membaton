@@ -90,9 +90,12 @@ fn a_corrupt_file_stops_prune_and_keys_fall_back_to_defaults() {
     let l = load(d.path(), &no_env);
     // 0002 section 1: except `summarizer.backends`, which holds the list error instead of its default
     // 0018 spec 2: a file that cannot be read hides the caps, so none of them is unlimited or its default (they are `Invalid`)
+    // 0017 spec 2: and the standing policy is invalid with its session cap, so no admission can fall back to a default
     let want = Settings {
         decisions_per_project: Cap::Invalid,
         checkpoints_per_worktree: Cap::Invalid,
+        standing_per_session: Cap::Invalid,
+        standing_policy_invalid: true,
         summarizer: SummarizerSettings { backends: Err(LIST_FILE), daily_calls: Cap::Invalid, ..Default::default() },
         ..Settings::default()
     };
@@ -231,51 +234,226 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     assert_eq!(l.warnings, ["unknown key summarizer.codex.effort"]);
 }
 
-const DEFERRED: [&str; 7] = [
+/// Only the Codex log age stays deferred: 0017 P2 activates the other ten keys of the seven-key regression, and
+/// `retention.codex_logs` waits for the P7 source check (Codex caps its own logs, so no unconditional key).
+const DEFERRED: [&str; 1] = ["retention.codex_logs"];
+
+/// The eleven keys 0017 P2 turned into typed, file-only settings.
+const STANDING: [&str; 11] = [
     "limits.standing_per_project",
     "limits.standing_per_session",
+    "limits.standing_per_project_window",
+    "limits.standing_window",
+    "limits.standing_quote_text_max",
+    "limits.standing_repeat_sessions",
+    "limits.standing_repeat_gap",
     "retention.standing_grace",
     "retention.backup",
-    "retention.codex_logs",
     "inject.stale.standing_review_after",
     "inject.stale.handoff_before_expiry",
 ];
 
-/// 0018 spec 1: the seven unused keys of 0017 P1 are unknown keys again: a warning, never an error, no typed value, and
-/// the user's file keeps them through unrelated edits. Every previously released stale key stays.
+/// 0018 spec 1 as 0017 P2 amends it: a deferred key is an unknown key (a warning, never an error, no typed value, kept by
+/// unrelated edits) and every previously released stale key stays. The audited keys are no longer unknown.
 #[test]
-fn the_seven_deferred_keys_are_unknown_keys_that_the_file_keeps() {
+fn the_deferred_key_is_an_unknown_key_that_the_file_keeps_and_the_audited_keys_are_typed() {
     let d = TempDir::new("set");
     assert!(keys().all(|k| !DEFERRED.contains(&k)), "no validation entry");
-    for k in ["inject.stale.reverify_after", "inject.stale.promote_before_expiry", "retention.grace"] {
-        assert!(keys().any(|x| x == k), "{k} is kept");
+    for k in STANDING.iter().chain(&["inject.stale.reverify_after", "inject.stale.promote_before_expiry", "retention.grace"]) {
+        assert!(keys().any(|x| x == *k), "{k} is typed");
     }
     // any value, even one the old validation rejected, only warns; the typed settings are the defaults
-    let body = br#"{"limits": {"standing_per_project": 0, "standing_per_session": "3"}, "retention": {"standing_grace": "off", "backup": "0d", "codex_logs": 14},
-        "inject": {"stale": {"standing_review_after": "366d", "handoff_before_expiry": "7w", "reverify_after": "20d"}}, "extra": {"note": [1, 2]}}"#;
+    let body = br#"{"retention": {"codex_logs": 14}, "inject": {"stale": {"reverify_after": "20d"}}, "extra": {"note": [1, 2]}}"#;
     put(&d, body);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.prune_allowed(), "{:?}", l.errors);
-    let mut want: Vec<String> = DEFERRED.iter().map(|k| format!("unknown key {k}")).collect();
-    want.push("unknown key extra.note".into());
     let mut got = l.warnings.clone();
     got.sort();
-    want.sort();
-    assert_eq!(got, want);
+    assert_eq!(got, ["unknown key extra.note", "unknown key retention.codex_logs"]);
     assert_eq!(l.settings, Settings { stale_reverify_after: days(20), ..Settings::default() });
-    // file only before, and now nothing at all: their variables change nothing
-    let env = |n: &str| DEFERRED.iter().any(|k| env_name(k) == n).then(|| "2d".to_string());
+    // file only: its variable changes nothing
+    let env = |n: &str| (n == env_name("retention.codex_logs")).then(|| "2d".to_string());
     assert_eq!(load(d.path(), &env).settings, l.settings);
-    // an edit of another key round trips the whole file, unknown and deferred keys included
+    // an edit of another key round trips the whole file, unknown keys included
     set(d.path(), "daemon.port", "41234").unwrap();
     let mut v: serde_json::Value = serde_json::from_slice(body).unwrap();
     v["daemon"] = serde_json::json!({"port": 41234});
     assert_eq!(json_of(d.path()), v);
-    // the deferred keys cannot be set through the settings writer
+    // the deferred key cannot be set through the settings writer
     for k in DEFERRED {
-        assert!(set(d.path(), k, "1").is_err(), "{k}");
+        assert!(set(d.path(), k, "1d").is_err(), "{k}");
     }
     assert_eq!(json_of(d.path()), v);
+}
+
+fn one(d: &TempDir, key: &str, value: &str) -> Loaded {
+    let (a, b) = key.rsplit_once('.').unwrap();
+    let (head, mid) = a.split_once('.').map_or((a, None), |(h, m)| (h, Some(m)));
+    let leaf = format!("{{\"{b}\": {value}}}");
+    let body = match mid {
+        Some(m) => format!("{{\"{head}\": {{\"{m}\": {leaf}}}}}"),
+        None => format!("{{\"{head}\": {leaf}}}"),
+    };
+    put(d, body.as_bytes());
+    load(d.path(), &no_env)
+}
+
+/// 0017 spec 2: defaults, units and both edges of every new threshold; a wrong value is an error that stops prune, behaves as
+/// the default for its key and, for an admission key, marks the standing policy invalid (never a fallback that admits).
+#[test]
+fn the_standing_keys_have_defaults_and_both_edges_of_every_bound() {
+    let d = TempDir::new("set");
+    let s = load(d.path(), &no_env).settings;
+    assert_eq!((s.standing_per_project, s.standing_per_session, s.standing_per_project_window), (30, Cap::Off, 30));
+    assert_eq!((s.standing_window, s.standing_quote_text_max, s.standing_repeat_sessions, s.standing_repeat_gap), (days(1), 2000, 2, days(1)));
+    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.stale_handoff_before_expiry, s.retention_backup), (days(90), days(180), days(7), days(30)));
+    assert!(!s.standing_policy_invalid);
+    let hours = |h: u64| Duration::from_secs(h * 3600);
+    // (key, accepted values with their typed result, rejected values); each rejected one is an error naming the key
+    type Check = Box<dyn Fn(&Settings) -> bool>;
+    let ok: Vec<(&str, &str, Check)> = vec![
+        ("limits.standing_per_project", "1", Box::new(|s| s.standing_per_project == 1)),
+        ("limits.standing_per_project", "4294967295", Box::new(|s| s.standing_per_project == u32::MAX)),
+        ("limits.standing_per_session", "\"off\"", Box::new(|s| s.standing_per_session == Cap::Off)),
+        ("limits.standing_per_session", "1", Box::new(|s| s.standing_per_session == Cap::Limit(1))),
+        ("limits.standing_per_session", "4294967295", Box::new(|s| s.standing_per_session == Cap::Limit(u32::MAX))),
+        ("limits.standing_per_project_window", "1", Box::new(|s| s.standing_per_project_window == 1)),
+        ("limits.standing_per_project_window", "4294967295", Box::new(|s| s.standing_per_project_window == u32::MAX)),
+        ("limits.standing_window", "\"1h\"", Box::new(move |s| s.standing_window == hours(1))),
+        ("limits.standing_window", "\"720h\"", Box::new(move |s| s.standing_window == hours(720))),
+        ("limits.standing_window", "\"30d\"", Box::new(move |s| s.standing_window == hours(720))),
+        ("limits.standing_quote_text_max", "1", Box::new(|s| s.standing_quote_text_max == 1)),
+        ("limits.standing_quote_text_max", "4294967295", Box::new(|s| s.standing_quote_text_max == u32::MAX)),
+        ("limits.standing_repeat_sessions", "2", Box::new(|s| s.standing_repeat_sessions == 2)),
+        ("limits.standing_repeat_sessions", "4294967295", Box::new(|s| s.standing_repeat_sessions == u32::MAX)),
+        ("limits.standing_repeat_gap", "\"1h\"", Box::new(move |s| s.standing_repeat_gap == hours(1))),
+        ("limits.standing_repeat_gap", "\"365d\"", Box::new(|s| s.standing_repeat_gap == days(365))),
+        ("retention.standing_grace", "\"1h\"", Box::new(move |s| s.retention_standing_grace == hours(1))),
+        ("retention.standing_grace", "\"365d\"", Box::new(|s| s.retention_standing_grace == days(365))),
+        ("retention.backup", "\"1h\"", Box::new(move |s| s.retention_backup == hours(1))),
+        ("retention.backup", "\"365d\"", Box::new(|s| s.retention_backup == days(365))),
+        ("inject.stale.standing_review_after", "\"1h\"", Box::new(move |s| s.stale_standing_review_after == hours(1))),
+        ("inject.stale.standing_review_after", "\"365d\"", Box::new(|s| s.stale_standing_review_after == days(365))),
+        ("inject.stale.handoff_before_expiry", "\"1h\"", Box::new(move |s| s.stale_handoff_before_expiry == hours(1))),
+        ("inject.stale.handoff_before_expiry", "\"365d\"", Box::new(|s| s.stale_handoff_before_expiry == days(365))),
+    ];
+    for (key, v, test) in &ok {
+        let l = one(&d, key, v);
+        assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed() && !l.settings.standing_policy_invalid, "{key}={v}: {:?} {:?}", l.errors, l.warnings);
+        assert!(test(&l.settings), "{key}={v}");
+    }
+    let counts = ["limits.standing_per_project", "limits.standing_per_project_window", "limits.standing_quote_text_max"];
+    let durations = ["retention.standing_grace", "retention.backup", "inject.stale.standing_review_after", "inject.stale.handoff_before_expiry", "limits.standing_repeat_gap"];
+    let mut bad: Vec<(&str, &str)> = vec![
+        ("limits.standing_per_project", "\"off\""),
+        ("limits.standing_per_session", "0"),
+        ("limits.standing_per_session", "\"OFF\""),
+        ("limits.standing_per_session", "4294967296"),
+        ("limits.standing_window", "\"721h\""),
+        ("limits.standing_window", "\"31d\""),
+        ("limits.standing_window", "\"0h\""),
+        ("limits.standing_window", "\"off\""),
+        ("limits.standing_window", "30"),
+        ("limits.standing_repeat_sessions", "1"),
+        ("limits.standing_repeat_sessions", "0"),
+        ("limits.standing_repeat_sessions", "4294967296"),
+        ("limits.standing_repeat_sessions", "\"2\""),
+    ];
+    for k in counts {
+        bad.extend([(k, "0"), (k, "4294967296"), (k, "-1"), (k, "1.5"), (k, "\"3\"")]);
+    }
+    for k in durations {
+        bad.extend([(k, "\"0d\""), (k, "\"366d\""), (k, "\"8761h\""), (k, "\"off\""), (k, "\"7w\""), (k, "7")]);
+    }
+    for (key, v) in bad {
+        let l = one(&d, key, v);
+        assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with(key), "{key}={v}: {:?}", l.errors);
+        let admission = key.starts_with("limits.");
+        assert_eq!(l.settings.standing_policy_invalid, admission, "{key}={v}");
+        // the key behaves as its default (a session cap that is wrong is Invalid, never Off), everything else is untouched
+        let want = Settings { standing_policy_invalid: admission, standing_per_session: if key == "limits.standing_per_session" { Cap::Invalid } else { Cap::Off }, ..Settings::default() };
+        assert_eq!(l.settings, want, "{key}={v}");
+    }
+}
+
+/// A missing or null key is its default; a parent that is no object, a file that cannot be read and a top level that is no object
+/// invalidate the standing policy and the session cap; a limit written before 0017 stays as the user wrote it.
+#[test]
+fn a_hidden_standing_policy_is_invalid_and_null_or_missing_is_the_default() {
+    let d = TempDir::new("set");
+    put(&d, br#"{"limits": {"standing_per_session": null, "standing_per_project": null, "standing_window": null}, "retention": {"backup": null}}"#);
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.warnings.is_empty(), "{:?}", l.errors);
+    assert_eq!(l.settings, Settings::default());
+    for body in [&br#"{"limits": 5}"#[..], br#"{"limits": "x"}"#, b"{broken", b"[1]"] {
+        put(&d, body);
+        let l = load(d.path(), &no_env);
+        assert!(!l.prune_allowed() && l.settings.standing_policy_invalid && l.settings.standing_per_session == Cap::Invalid, "{}", String::from_utf8_lossy(body));
+        assert!(!l.settings.standing_per_session.allows(0));
+    }
+    // a wrong retention or inject parent stops prune but only the admission keys invalidate the policy
+    put(&d, br#"{"retention": 5}"#);
+    let l = load(d.path(), &no_env);
+    assert!(!l.prune_allowed() && !l.settings.standing_policy_invalid);
+    // numbers written before 0017 stay limits
+    put(&d, br#"{"limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300}, "inject": {"stale": {"reverify_after": "60d"}}}"#);
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree, l.settings.stale_reverify_after), (Cap::Limit(200), Cap::Limit(300), days(60)));
+    assert!(l.errors.is_empty() && !l.settings.standing_policy_invalid);
+}
+
+/// The example file written by setup names every newly activated key at its default (a key missing there would still pass a
+/// default-equality check), has no `retention.codex_logs`, and loaded as settings gives exactly the defaults.
+#[test]
+fn the_example_file_names_each_activated_key_at_its_default_and_leaves_the_deferred_key_out() {
+    let ex = membaton::homefiles::example();
+    let at = |key: &str| key.split('.').try_fold(&ex, |v, part| v.get(part)).cloned();
+    let want = [
+        ("limits.standing_per_project", serde_json::json!(30)),
+        ("limits.standing_per_session", serde_json::Value::Null),
+        ("limits.standing_per_project_window", serde_json::json!(30)),
+        ("limits.standing_window", serde_json::json!("24h")),
+        ("limits.standing_quote_text_max", serde_json::json!(2000)),
+        ("limits.standing_repeat_sessions", serde_json::json!(2)),
+        ("limits.standing_repeat_gap", serde_json::json!("24h")),
+        ("retention.standing_grace", serde_json::json!("90d")),
+        ("retention.backup", serde_json::json!("30d")),
+        ("inject.stale.standing_review_after", serde_json::json!("180d")),
+        ("inject.stale.handoff_before_expiry", serde_json::json!("7d")),
+    ];
+    assert_eq!(want.len(), STANDING.len());
+    for (key, value) in want {
+        assert!(STANDING.contains(&key), "{key} is one of the activated keys");
+        assert_eq!(at(key), Some(value), "{key} in settings.example.json");
+    }
+    for key in DEFERRED {
+        assert_eq!(at(key), None, "{key} is deferred and stays out of the example");
+        assert!(!keys().any(|k| k == key));
+    }
+    let d = TempDir::new("set");
+    std::fs::write(settings_path(d.path()), serde_json::to_string_pretty(&ex).unwrap()).unwrap();
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.warnings.is_empty(), "{:?} {:?}", l.errors, l.warnings);
+    assert_eq!(l.settings.standing_per_session, Cap::Off);
+    let mut s = l.settings;
+    s.summarizer.models = Default::default();
+    assert_eq!(s, Settings::default());
+}
+
+/// The new keys are file only: every variable is ignored, whatever its value, and the writer accepts each through its own check.
+#[test]
+fn the_standing_keys_ignore_the_environment_and_the_writer_validates_them() {
+    let d = TempDir::new("set");
+    let env = |n: &str| STANDING.iter().any(|k| env_name(k) == n).then(|| if n.contains("LIMITS") { "9" } else { "2d" }.to_string());
+    let l = load(d.path(), &env);
+    assert!(l.errors.is_empty());
+    assert_eq!(l.settings, Settings::default());
+    set(d.path(), "limits.standing_window", "30d").unwrap();
+    set(d.path(), "limits.standing_per_session", "off").unwrap();
+    assert!(set(d.path(), "limits.standing_window", "31d").is_err());
+    assert!(set(d.path(), "limits.standing_repeat_sessions", "1").is_err());
+    let l = load(d.path(), &no_env);
+    assert_eq!((l.settings.standing_window, l.settings.standing_per_session), (days(30), Cap::Off));
 }
 
 /// 0018 spec 2 and 6: an explicit "off" is unlimited, a number is a cap, and the key omitted or null is the default, which is

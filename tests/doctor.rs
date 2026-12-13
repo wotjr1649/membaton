@@ -669,11 +669,20 @@ mod decisions_line {
         id
     }
 
-    fn line(c: &Connection, now: i64, s: &Settings) -> Option<String> {
+    /// The near-expiry line; 0017 P2 adds a second line for the decisions that expired within the grace period (`expired_line`).
+    fn lines(c: &Connection, now: i64, s: &Settings) -> Vec<String> {
         let mut r = Report::default();
         doctor::decisions(c, now, s, &mut r);
-        assert!(r.lines.len() <= 1, "{}", r.text());
-        r.lines.pop()
+        assert!(r.lines.len() <= 2, "{}", r.text());
+        r.lines
+    }
+
+    fn line(c: &Connection, now: i64, s: &Settings) -> Option<String> {
+        lines(c, now, s).into_iter().find(|l| l.contains("near expiry"))
+    }
+
+    fn expired_line(c: &Connection, now: i64, s: &Settings) -> Option<String> {
+        lines(c, now, s).into_iter().find(|l| l.contains("expired within the grace period"))
     }
 
     #[test]
@@ -700,10 +709,23 @@ mod decisions_line {
         );
         assert_eq!(l, expect);
         assert!(!l.contains("SECRET-TITLE"));
-        let _ = (late, newer, at_now, expired);
-        // no line when nothing qualifies
+        let _ = (late, newer);
+        // 0017 spec 4: the two expired decisions (the one expiring exactly now included) are a line of their own, by expiry
+        let e = expired_line(&c, now, &Settings::default()).unwrap();
+        let grace = 7 * D;
+        let want = format!(
+            "[warn] decisions: 2 expired within the grace period (retention.grace); each can still be read until it is deleted, and writing its topic again starts a new chain. D:/alpha: {expired} (expired {}, deleted from {}), {at_now} (expired {}, deleted from {})",
+            membaton::inject::ymd(now - D),
+            membaton::inject::ymd(now - D + grace),
+            membaton::inject::ymd(now),
+            membaton::inject::ymd(now + grace)
+        );
+        assert_eq!(e, want);
+        assert!(!e.contains("SECRET-TITLE"));
+        // no near-expiry line when nothing qualifies; the expired line stays
         c.execute("UPDATE memory SET state = 'forgotten' WHERE id IN (?1, ?2)", [soon, old]).unwrap();
         assert_eq!(line(&c, now, &Settings::default()), None);
+        assert!(expired_line(&c, now, &Settings::default()).is_some());
     }
 
     #[test]

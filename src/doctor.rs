@@ -512,6 +512,7 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     }
     delivery(&conn, now, r);
     decisions(&conn, now, s, r);
+    handoffs(&conn, now, s, r);
     counts(&conn, now, s, r);
     size(&db, s.warn_database_bytes(), s.warn_database_mib, r);
 }
@@ -668,51 +669,97 @@ fn size(db: &Path, limit: u64, mib: u32, r: &mut Report) {
     }
 }
 
-/// Active decisions that expire within `inject.stale.promote_before_expiry` or were verified `reverify_after` ago, both
-/// inclusive as injection labels them (0011 spec section 8): ids, expiry dates and display paths, never a title or body.
-pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
-    const CAP: usize = 5;
-    let (soon, old) = (crate::policy::ms(s.stale_promote_before_expiry), crate::policy::ms(s.stale_reverify_after));
-    // the candidates by one predicate: a count, the first CAP display names, and the first CAP rows of each of those, so what is
-    // held is at most CAP x CAP short tuples however many decisions qualify
-    let from = "FROM memory m LEFT JOIN scope s ON s.id = m.project_id AND s.kind = 'project'
-                WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?1 AND (m.expires_ms - ?1 <= ?2 OR ?1 - m.verified_ms >= ?3)";
+/// At most this many projects, and this many rows of each, are named by one doctor visibility line.
+const CAP: usize = 5;
+
+/// One project's first rows of a visibility selection: (id, worktree path, expiry).
+type Group = (String, Vec<(i64, Option<String>, i64)>);
+
+/// A visibility selection (the relation of ids, project, worktree and expiry of `policy`) as its count, the first `CAP` display names
+/// and the first `CAP` rows of each of those, so what is held is at most CAP x CAP short tuples however many rows qualify; never a title or
+/// body. `p` holds the relation's named parameters.
+fn grouped(conn: &rusqlite::Connection, relation: &str, p: &[(&str, &dyn rusqlite::ToSql)]) -> rusqlite::Result<(i64, Vec<Group>)> {
+    let from = format!("FROM ({relation}) m LEFT JOIN scope s ON s.id = m.project_id AND s.kind = 'project' LEFT JOIN scope w ON w.id = m.worktree_id");
     let name = "coalesce(s.display_path, m.project_id)";
-    let p = rusqlite::params![now, soon, old];
-    type Group = (String, Vec<(i64, i64)>);
-    let found: rusqlite::Result<(i64, Vec<Group>)> = (|| {
-        let total: i64 = conn.query_row(&format!("SELECT count(*) {from}"), p, |row| row.get(0))?;
-        let names: Vec<String> = conn
-            .prepare(&format!("SELECT {name} AS d {from} GROUP BY d ORDER BY d LIMIT {CAP}"))?
-            .query_map(p, |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut each = conn.prepare(&format!("SELECT m.id, m.expires_ms {from} AND {name} = ?4 ORDER BY m.project_id, m.expires_ms, m.id LIMIT {CAP}"))?;
-        let mut groups = Vec::new();
-        for n in names {
-            let ids = each.query_map(rusqlite::params![now, soon, old, n], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            groups.push((n, ids));
-        }
-        Ok((total, groups))
-    })();
-    let Ok((total, groups)) = found else { return };
-    if total == 0 {
-        return;
+    let total: i64 = conn.query_row(&format!("SELECT count(*) {from}"), p, |row| row.get(0))?;
+    let names: Vec<String> = conn
+        .prepare(&format!("SELECT {name} AS d {from} GROUP BY d ORDER BY d LIMIT {CAP}"))?
+        .query_map(p, |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut each = conn.prepare(&format!(
+        "SELECT m.id, coalesce(w.display_path, m.worktree_id), m.expires_ms {from} WHERE {name} = :group ORDER BY m.project_id, m.expires_ms, m.id LIMIT {CAP}"
+    ))?;
+    let mut groups = Vec::new();
+    for n in names {
+        let mut q: Vec<(&str, &dyn rusqlite::ToSql)> = p.to_vec();
+        q.push((":group", &n));
+        let rows = each.query_map(q.as_slice(), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        groups.push((n, rows));
     }
+    Ok((total, groups))
+}
+
+/// The groups as "project: entry, entry" joined by "; " and the "+n more" tail, each entry made by `entry`.
+fn named(total: i64, groups: &[Group], entry: &dyn Fn(i64, Option<&str>, i64) -> String) -> String {
     let mut shown = 0;
     let mut projects: Vec<String> = Vec::new();
-    for (name, ids) in &groups {
-        let ids: Vec<String> = ids.iter().map(|(id, at)| format!("{id} (expires {})", crate::inject::ymd(*at))).collect();
-        shown += ids.len();
-        projects.push(format!("{name}: {}", ids.join(", ")));
+    for (name, rows) in groups {
+        shown += rows.len();
+        projects.push(format!("{name}: {}", rows.iter().map(|(id, wt, at)| entry(*id, wt.as_deref(), *at)).collect::<Vec<_>>().join(", ")));
     }
     let more = if (shown as i64) < total { format!("; +{} more", total - shown as i64) } else { String::new() };
-    r.warn(
-        "decisions",
-        format!(
-            "{total} near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. {}{more}",
-            projects.join("; ")
-        ),
-    );
+    format!("{}{more}", projects.join("; "))
+}
+
+/// Active decisions that expire within `inject.stale.promote_before_expiry` or were verified `reverify_after` ago, both
+/// inclusive as injection labels them (0011 spec section 8), then those that expired within `retention.grace` (0017 spec 4): ids,
+/// dates and display paths, never a title or body.
+pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    let (soon, old, grace) = (crate::policy::ms(s.stale_promote_before_expiry), crate::policy::ms(s.stale_reverify_after), crate::policy::ms(s.retention_grace));
+    let near = "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m
+                WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > :now AND (m.expires_ms - :now <= :soon OR :now - m.verified_ms >= :old)";
+    if let Ok((total, groups)) = grouped(conn, near, &[(":now", &now), (":soon", &soon), (":old", &old)])
+        && total > 0
+    {
+        r.warn(
+            "decisions",
+            format!(
+                "{total} near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. {}",
+                named(total, &groups, &|id, _, at| format!("{id} (expires {})", crate::inject::ymd(at)))
+            ),
+        );
+    }
+    if let Ok((total, groups)) = grouped(conn, crate::policy::EXPIRED_DECISIONS, &[(":now", &now), (":grace", &grace)])
+        && total > 0
+    {
+        r.warn(
+            "decisions",
+            format!(
+                "{total} expired within the grace period (retention.grace); each can still be read until it is deleted, and writing its topic again starts a new chain. {}",
+                named(total, &groups, &|id, _, at| format!("{id} (expired {}, deleted from {})", crate::inject::ymd(at), crate::inject::ymd(at.saturating_add(grace))))
+            ),
+        );
+    }
+}
+
+/// The newest handoff of each worktree (the newest live checkpoint, or only without one the newest that expired within
+/// `retention.grace`) when it expires within `inject.stale.handoff_before_expiry` or has expired (0017 spec 4): ids, dates and paths.
+pub fn handoffs(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    let (before, grace) = (crate::policy::ms(s.stale_handoff_before_expiry), crate::policy::ms(s.retention_grace));
+    if let Ok((total, groups)) = grouped(conn, crate::policy::HANDOFFS, &[(":now", &now), (":before", &before), (":grace", &grace)])
+        && total > 0
+    {
+        r.warn(
+            "handoffs",
+            format!(
+                "{total} worktree(s) whose newest handoff expires within inject.stale.handoff_before_expiry or expired within the grace period (retention.grace); save a new one there. {}",
+                named(total, &groups, &|id, wt, at| {
+                    let (verb, wt) = (if at > now { "expires" } else { "expired" }, wt.unwrap_or("?"));
+                    format!("{id} ({wt}, {verb} {})", crate::inject::ymd(at))
+                })
+            ),
+        );
+    }
 }
 
 /// The delivery ledger of the last 7 days (0004 section 3); nothing before the daemon migrated the database.

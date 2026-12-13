@@ -322,8 +322,9 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         a.other_branch = Some(format!("[other branch: {}] {}", l.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), l.title));
     }
 
-    // the decisions: the newest of each trust group by verified time and sequence (the CLI group first, the agent group in what is
-    // left of the limit) and a separate count for the omitted ones, never the whole list (0018 spec 6)
+    // the decisions: of each trust group the labelled ones first by earliest expiry, then the newest by verified time and sequence
+    // (the CLI group first, the agent group in what is left of the limit; 0017 spec 4) and a separate count for the omitted ones,
+    // never the whole list (0018 spec 6)
     let line = |r: &Row| {
         let stale = now - r.verified_ms >= policy::ms(s.stale_reverify_after);
         let expiring = r.expires_ms - now <= policy::ms(s.stale_promote_before_expiry);
@@ -335,9 +336,7 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         )
     };
     let limit = s.session_start_decisions as usize;
-    let of = |trust: &str, n: usize| {
-        policy::live_by(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3", &[&trust], &format!("ORDER BY m.verified_ms DESC, m.seq DESC LIMIT {n}"))
-    };
+    let of = |trust: &str, n: usize| policy::ordinary_first(conn, &ses.project_id, trust, now, s, n);
     let cli = of("user", limit)?;
     let agent = of("agent", limit - cli.len())?;
     (a.cli, a.cli_previews) = (cli.iter().map(line).collect(), cli.iter().map(|r| preview(&r.body)).collect());

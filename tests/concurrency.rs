@@ -1632,6 +1632,82 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         eprintln!("P5 capacity: doctor decisions item in {:?}", tq.elapsed());
         assert!(tq.elapsed() < Duration::from_secs(10));
     }
+    // ---- 0017 P2: the labelled-first selection, the expired read and the doctor visibility lines at the warning size ----
+    {
+        let c = l.core.conn();
+        let (soon, old) = (policy::ms(s.stale_promote_before_expiry), policy::ms(s.stale_reverify_after));
+        // a third of the live agent decisions become labelled: half expire within the window (day by day), half are stale; undone below
+        let marked: Vec<(i64, i64, i64)> = c
+            .prepare("SELECT id, verified_ms, expires_ms FROM memory WHERE project_id = ?1 AND kind = 'decision' AND trust = 'agent' AND state = 'active' AND expires_ms > ?2 AND id % 3 = 0")
+            .unwrap()
+            .query_map(params![project, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(marked.len() > 300, "{}", marked.len());
+        for (n, (id, ..)) in marked.iter().enumerate() {
+            if n % 2 == 0 {
+                c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![id, now + (n as i64 % 13 + 1) * policy::DAY]).unwrap();
+            } else {
+                c.execute("UPDATE memory SET verified_ms = ?2 WHERE id = ?1", params![id, now - 70 * policy::DAY]).unwrap();
+            }
+        }
+        let reference = |trust: &str, n: i64| -> Vec<i64> {
+            let label = format!("(expires_ms - {now} <= {soon} OR {now} - verified_ms >= {old})");
+            c.prepare(&format!(
+                "SELECT id FROM memory NOT INDEXED WHERE project_id = '{project}' AND kind = 'decision' AND trust = '{trust}' AND state = 'active' AND expires_ms > {now}
+                 ORDER BY CASE WHEN {label} THEN 0 ELSE 1 END, CASE WHEN {label} THEN expires_ms ELSE 0 END, verified_ms DESC, seq DESC LIMIT {n}"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        for n in [15usize, 40, 400, 1_100, u32::MAX as usize] {
+            let (before, steps, tq) = (policy::rows_built(), Steps::on(&c), Instant::now());
+            let got: Vec<i64> = policy::ordinary_first(&c, &project, "agent", now, &s, n).unwrap().iter().map(|r| r.id).collect();
+            let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
+            assert_eq!(got, reference("agent", n.min(1_100) as i64), "limit {n}");
+            eprintln!("P2 capacity: labelled-first agent group, limit {n}: {} rows in {took:?}, {units} step units, {built} rows built", got.len());
+            if built != got.len() as u64 || (n <= 40 && units >= 3_000) || took > Duration::from_secs(10) {
+                problems.push(format!("labelled-first read at limit {n}: {units} step units, {built} rows built for {} rows, {took:?}", got.len()));
+            }
+        }
+        // the start block takes 20 user and then 20 agent decisions this way, with the rest counted
+        let wide = Settings { session_start_decisions: 40, ..s.clone() };
+        let git = gs(seeded, Some('a'));
+        let a = inject::assemble(&c, &StartCtx { session: &ses, git: &git, settings: &wide }, now).unwrap().expect("a start block");
+        assert_eq!((a.cli.len(), a.agent.len(), a.omitted), (20, 20, 1_020 - 40));
+        assert!(a.agent.iter().take(10).all(|l| l.ends_with(" [expiring]") || l.ends_with(" [reverify]")), "{:?}", a.agent);
+        // an expired decision within grace reads with its state and deadline from one snapshot; one past the grace is gone
+        let expired: i64 = c.query_row(&format!("SELECT id FROM memory WHERE project_id = '{project}' AND kind = 'decision' AND state = 'active' AND expires_ms <= {now} LIMIT 1"), [], |r| r.get(0)).unwrap();
+        let (_, _, view) = policy::get_view(&c, &project, expired, now, &s).unwrap().expect("expired within grace");
+        let view = view.unwrap();
+        assert_eq!((view.state, view.current_state), ("expired", "active"));
+        assert_eq!(view.until, Some(now - policy::DAY + policy::ms(s.retention_grace)));
+        assert!(policy::get_view(&c, &project, expired, now + 7 * policy::DAY, &s).unwrap().is_none());
+        // the doctor's lines: the expired decisions and the handoff of a worktree whose newest checkpoint expires soon
+        let head: i64 = c.query_row(&format!("SELECT id FROM memory WHERE {live_where} AND kind = 'checkpoint' AND worktree_id = 'cap-w1' ORDER BY seq DESC LIMIT 1"), [], |r| r.get(0)).unwrap();
+        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![head, now + 2 * policy::DAY]).unwrap();
+        let (before, steps, tq) = (policy::rows_built(), Steps::on(&c), Instant::now());
+        let mut rep = membaton::doctor::Report::default();
+        membaton::doctor::decisions(&c, now, &s, &mut rep);
+        membaton::doctor::handoffs(&c, now, &s, &mut rep);
+        let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
+        let text = rep.text();
+        eprintln!("P2 capacity: doctor decisions and handoffs {took:?}, {units} step units, {built} rows built");
+        assert!(text.contains("300 expired within the grace period") && text.contains(&format!("{head} (")), "{text}");
+        assert!(!text.contains("decision 0"), "ids, dates and paths only, never a title");
+        if built != 0 || took > Duration::from_secs(20) {
+            problems.push(format!("doctor lines: {built} rows built, {took:?}"));
+        }
+        // undo
+        for (id, verified, expires) in marked {
+            c.execute("UPDATE memory SET verified_ms = ?2, expires_ms = ?3 WHERE id = ?1", params![id, verified, expires]).unwrap();
+        }
+        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![head, now + 30 * policy::DAY]).unwrap();
+    }
     // a list page at the top and one in the middle of the table, and the delta of a fresh session after 30 other rows
     {
         let cwd = l.r.to_string_lossy().to_string();

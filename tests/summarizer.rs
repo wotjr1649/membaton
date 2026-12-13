@@ -61,8 +61,32 @@ struct Lab {
     /// The test clock's start: the real wall clock when the lab was made, so file times agree with it.
     t: i64,
     bump: Mutex<i64>,
-    /// Last: the core's database must be closed before the folder is removed.
+    /// Before the last: the core's database must be closed before the folder is removed.
     dir: TempDir,
+    /// Last: checks that the folder is gone once every field above is dropped.
+    _gone: Gone,
+}
+
+/// 0017 P2 follow-up: a lab's folder must not survive its lab. A core still held somewhere (a probe or hook that owns an
+/// `Arc<Core>`, a thread) keeps the database open, so the folder cannot be removed, and the test used to pass anyway.
+struct Gone(PathBuf);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let name = self.0.file_name().map(|n| n.to_string_lossy().into_owned());
+            assert!(!self.0.exists(), "the lab folder {name:?} survived its lab (test {:?}): its core or database is still held", std::thread::current().name());
+        }
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        // only this lab may hold its core when it ends: a probe, hook or thread that kept one is a cycle or a leak
+        if !std::thread::panicking() {
+            assert_eq!(Arc::strong_count(&self.core), 1, "the core of a lab is still held after the test (test {:?})", std::thread::current().name());
+        }
+    }
 }
 
 impl Lab {
@@ -94,7 +118,8 @@ impl Lab {
         for b in settings::BACKENDS {
             core.summarizer.set_test_backend(b, fake.clone());
         }
-        Lab { dir, core, fake, repo, t, bump: Mutex::new(0) }
+        let _gone = Gone(dir.path().to_path_buf());
+        Lab { dir, core, fake, repo, t, bump: Mutex::new(0), _gone }
     }
 
     fn home(&self) -> PathBuf {
@@ -6182,11 +6207,11 @@ fn a_size_above_one_piece_goes_over_empty_windows_and_ends_with_the_daemons_stop
     assert_eq!(lab.fake.inputs().len(), 1);
     let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": u32::MAX}));
     file(&lab, "B");
-    let (windows, core) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), lab.core.clone());
+    let (windows, core) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::downgrade(&lab.core)); // weak: the probe is owned by the core
     let w2 = windows.clone();
     lab.core.summarizer.set_test_probe(Arc::new(move |what| {
         if what == "window" && w2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            core.summarizer.stop();
+            core.upgrade().unwrap().summarizer.stop();
         }
     }));
     lab.check(lab.t + MIN);
@@ -6281,10 +6306,10 @@ fn a_shorter_source_restarts_its_position_without_deciding_whether_the_session_i
     append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
     lab.check(t + MIN);
     std::fs::write(&tp, "").unwrap();
-    let c = lab.core.clone();
+    let c = Arc::downgrade(&lab.core); // weak: the probe is owned by the core it reads
     lab.core.summarizer.set_test_probe(Arc::new(move |what| {
         if what == "rebase" {
-            c.conn().execute(&format!("UPDATE session SET {moved} WHERE session_id='D'"), []).unwrap();
+            c.upgrade().unwrap().conn().execute(&format!("UPDATE session SET {moved} WHERE session_id='D'"), []).unwrap();
         }
     }));
     let before = lab.ses(Host::Codex, "D").offset.unwrap();
@@ -6869,11 +6894,12 @@ fn a_hook_during_the_git_read_of_an_open_turn_defers_it_to_the_next_check() {
     let (t, tp) = (lab.t, lab.transcript("a"));
     open_turn(&lab, Host::Codex, "A", &tp, t);
     append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    let core = lab.core.clone();
+    // a weak handle: the probe lives in the core's own summarizer state, so a strong one would keep the core and its database forever
+    let core = Arc::downgrade(&lab.core);
     let (req, once) = (lab.req(Host::Codex, "prompt", "A", Some(&tp)), std::sync::atomic::AtomicBool::new(true));
     lab.core.summarizer.set_test_probe(Arc::new(move |what| {
         if what == "bind" && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            core.hook_at(Host::Codex, &req, t + 2 * MIN);
+            core.upgrade().unwrap().hook_at(Host::Codex, &req, t + 2 * MIN);
         }
     }));
     lab.check(t + 2 * MIN);
@@ -6999,15 +7025,16 @@ fn the_examination_of_a_round_stops_between_candidates_for_shutdown_and_an_expli
             open_turn(&lab, Host::Codex, &format!("D{i}"), &tp, t + i);
         }
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (s2, core) = (seen.clone(), lab.core.clone());
+        let (s2, core) = (seen.clone(), Arc::downgrade(&lab.core)); // weak: the probe is owned by the core
         let waiter: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
         let w2 = waiter.clone();
         lab.core.summarizer.set_test_probe(Arc::new(move |what| {
             if what == "examine" && s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let core = core.upgrade().unwrap();
                 if stop {
                     core.summarizer.stop();
                 } else {
-                    let c = core.clone();
+                    let c = core.clone(); // the thread is joined below, before the lab ends
                     *w2.lock().unwrap() = Some(std::thread::spawn(move || {
                         let _ = summarizer::setup::admin_test(&c, br#"{"backend": "anthropic", "wait_ms": 30000}"#);
                     }));
