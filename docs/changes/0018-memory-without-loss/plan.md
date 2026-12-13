@@ -26,6 +26,10 @@ After the [U109](../../specs/decisions.md#u109) authentication stop, verify the 
 - Let only the Claude evaluation host inherit its existing subscription login. Keep it out of the Python driver, Codex and test daemon. Never read, copy, print or archive credentials. Isolate profiles, working data and hooks by role. Retire completed test records before the next condition without following links.
 - Stop the entire run on authentication, isolation or cleanup failure. Only a scripted session A miss is eligible for another attempt. Verify the stop across turns, conditions and directions, including a failed summarizer check. Confirm that no host is called by the synthetic checks and that temporary state is cleaned up.
 
+## P7 Claude records
+
+Verify the [Claude bookkeeping contract](spec.md#claude-bookkeeping-records) using synthetic records only. Test ordered ordinary input around the exclusions, metadata alone, malformed and unknown neighbors, tool references and ordinary failures, restart at a previous parser block, unchanged bytes, exact progress and absence of payload markers. Keep Codex and evaluation conditions unchanged. Repeat all required checks and the final independent review before any further paid evaluation decision.
+
 ## Regression matrix
 
 - **Input.** Place unique markers before, inside and after a former middle cut. Assert fake backend receives each eligible marker exactly once in order on successful consecutive pieces. Include multiple items per record, Unicode at limits, modified paths, blocks spanning records, a record over one piece, 8 MiB boundaries, no LF, stale and fresh tails, no content, partial UTF-8, malformed and unknown records. Check no excluded content, secret or future item reaches an earlier piece. Preserve redaction and all per-item rules. Test metadata mixed with unknown content, wrapper changes, bad block types and malformed inner fields on both hosts. Split the unknown run across small reads and restart at exactly 64 KiB and just above it. Confirm the cursor stops before that record.
