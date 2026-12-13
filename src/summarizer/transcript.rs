@@ -14,7 +14,8 @@ pub const SESSION_PART_MAX: usize = 24_000;
 /// A run of unknown records longer than this many bytes also logs `format_unknown`.
 pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// The parser's version: a blocked unknown format or missing source is read again after it changes (0018 spec 3).
-pub const PARSER: i64 = 1;
+/// 2: Claude request and state records, and tool references in Claude tool results.
+pub const PARSER: i64 = 2;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 const TEXT_MAX: usize = 2000;
@@ -370,6 +371,117 @@ fn flag_ok(r: &Value, k: &str) -> Result<bool, &'static str> {
     }
 }
 
+/// Field kinds of a Claude request or state record. Opaque data is checked by shape only and never read.
+#[derive(Clone, Copy)]
+enum FieldKind {
+    Str,
+    Bool,
+    Obj,
+    Int,
+    Uint,
+    Num,
+    Strs,
+    Objs,
+    /// `system` and `tools` arrays.
+    Shape,
+    /// A request blob's message.
+    Msg,
+}
+
+/// Claude request and state records (0018 spec 3, Claude bookkeeping records): every field besides `type` and a nonempty
+/// string `sessionId`; a `?` marks an optional field. A missing, extra or ill-typed field makes the record unknown.
+const CLAUDE_META: &[(&str, &[(&str, FieldKind)])] = &[
+    ("api-request-route", &[("provider", FieldKind::Str), ("credential", FieldKind::Str)]),
+    ("api-request-shape", &[("shapeHash", FieldKind::Str), ("timestamp", FieldKind::Str), ("version", FieldKind::Str), ("shape", FieldKind::Shape)]),
+    ("api-request-blob", &[("hash", FieldKind::Str), ("message", FieldKind::Msg)]),
+    (
+        "api-request",
+        &[
+            ("id", FieldKind::Str),
+            ("timestamp", FieldKind::Str),
+            ("version", FieldKind::Str),
+            ("querySource", FieldKind::Str),
+            ("shapeHash", FieldKind::Str),
+            ("requestDigest", FieldKind::Str),
+            ("base?", FieldKind::Str),
+            ("params", FieldKind::Obj),
+            ("thread", FieldKind::Obj),
+            ("echoWireToolInputs", FieldKind::Bool),
+            ("keep", FieldKind::Uint),
+            ("tail", FieldKind::Strs),
+            ("cacheControl", FieldKind::Objs),
+        ],
+    ),
+    ("data-flow-records", &[("v", FieldKind::Int), ("records", FieldKind::Objs), ("snapshot?", FieldKind::Bool)]),
+    ("atis-latch", &[("atis", FieldKind::Str)]),
+    ("tools-used", &[("tools", FieldKind::Strs)]),
+    (
+        "cost-state",
+        &[
+            ("modelUsage", FieldKind::Obj),
+            ("hasUnknownModelCost", FieldKind::Bool),
+            ("startTime", FieldKind::Num),
+            ("totalCostUSD", FieldKind::Num),
+            ("totalAPIDuration", FieldKind::Num),
+            ("totalAPIDurationWithoutRetries", FieldKind::Num),
+            ("totalDuration", FieldKind::Num),
+            ("totalLinesAdded", FieldKind::Num),
+            ("totalLinesRemoved", FieldKind::Num),
+            ("totalToolDuration", FieldKind::Num),
+        ],
+    ),
+];
+
+fn kind_ok(k: FieldKind, v: &Value) -> bool {
+    let all = |f: fn(&Value) -> bool| v.as_array().is_some_and(|a| a.iter().all(f));
+    match k {
+        FieldKind::Str => v.is_string(),
+        FieldKind::Bool => v.is_boolean(),
+        FieldKind::Obj => v.is_object(),
+        FieldKind::Int => v.is_i64() || v.is_u64(),
+        FieldKind::Uint => v.is_u64(),
+        FieldKind::Num => v.is_number(),
+        FieldKind::Strs => all(Value::is_string),
+        FieldKind::Objs => all(Value::is_object),
+        FieldKind::Shape => ["system", "tools"].iter().all(|k| v[k].is_array()),
+        FieldKind::Msg => blob_message_ok(v),
+    }
+}
+
+/// `r` has exactly the fields of one `CLAUDE_META` record.
+fn meta_ok(r: &Value, fields: &[(&str, FieldKind)]) -> Result<(), &'static str> {
+    let o = r.as_object().ok_or("record")?;
+    if !o.get("sessionId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        return Err("sessionId");
+    }
+    // `type` and `sessionId` are counted; anything else must be named
+    let mut seen = 2;
+    for (name, k) in fields {
+        let (key, optional) = name.strip_suffix('?').map_or((*name, false), |n| (n, true));
+        match o.get(key) {
+            None if optional => {}
+            Some(v) if kind_ok(*k, v) => seen += 1,
+            _ => return Err("record"),
+        }
+    }
+    (o.len() == seen).then_some(()).ok_or("record")
+}
+
+/// A request blob's message: a system text, a user text or tool result, an assistant tool use, each with the ordinary block
+/// guards. Only validated, never read out: the replay stands for no message.
+fn blob_message_ok(m: &Value) -> bool {
+    let (Some(o), Some(role), Some(Value::Array(content))) = (m.as_object(), m["role"].as_str(), m.get("content")) else { return false };
+    let allowed: &[&str] = match role {
+        "system" => &["text"],
+        "user" => &["text", "tool_result"],
+        "assistant" => &["tool_use"],
+        _ => return false,
+    };
+    o.len() == 2 + usize::from(o.contains_key("output_config"))
+        && o.get("output_config").is_none_or(Value::is_object)
+        && content.iter().all(|b| b["type"].as_str().is_some_and(|t| allowed.contains(&t)) && block_ok(b, role == "user").is_ok())
+}
+
 /// Content that `text_of` reads: a string, or an array of objects; absent or null is empty.
 fn text_content(c: &Value) -> bool {
     match c {
@@ -379,8 +491,39 @@ fn text_content(c: &Value) -> bool {
     }
 }
 
+/// A Claude tool_result's content: as `text_content`, and in an array also a tool reference, which carries no text.
+fn claude_result_content(c: &Value) -> bool {
+    match c {
+        Value::Array(a) => a.iter().all(|e| element_ok(e) || tool_reference(e)),
+        _ => text_content(c),
+    }
+}
+
+/// Exactly `{type: "tool_reference", tool_name}` with a nonblank name.
+fn tool_reference(e: &Value) -> bool {
+    e.as_object().is_some_and(|o| {
+        o.len() == 2 && o.get("type").is_some_and(|t| t == "tool_reference") && o.get("tool_name").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty())
+    })
+}
+
+/// The ordinary guards of one Claude content block; nothing is read out of it.
+fn block_ok(blk: &Value, user: bool) -> Result<(), &'static str> {
+    match (blk["type"].as_str().ok_or("block")?, user) {
+        ("text", _) => blk["text"].is_string().then_some(()).ok_or("text"),
+        ("tool_result", true) => {
+            (blk.get("is_error").is_none_or(|e| e.is_null() || e.is_boolean()) && blk.get("content").is_none_or(claude_result_content)).then_some(()).ok_or("tool_result")
+        }
+        ("tool_use", false) => (blk.get("input").is_none_or(|i| i.is_null() || i.is_object()) && blk["name"].is_string()).then_some(()).ok_or("tool_use"),
+        (k, _) if CLAUDE_BLOCK_LEFT.contains(&k) => Ok(()),
+        _ => Err("block"),
+    }
+}
+
 fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     let t = r["type"].as_str().ok_or("type")?;
+    if let Some((_, fields)) = CLAUDE_META.iter().find(|(n, _)| *n == t) {
+        return meta_ok(r, fields).map(|()| false);
+    }
     if !matches!(t, "user" | "assistant") {
         return CLAUDE_LEFT.contains(&t).then_some(false).ok_or("type");
     }
@@ -410,24 +553,12 @@ fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
         text(b, s);
     }
     for blk in content.as_array().into_iter().flatten() {
-        match (blk["type"].as_str().ok_or("block")?, user) {
-            ("text", _) => text(b, blk["text"].as_str().ok_or("text")?),
-            ("tool_result", true) => {
-                if !(blk.get("is_error").is_none_or(|e| e.is_null() || e.is_boolean()) && blk.get("content").is_none_or(text_content)) {
-                    return Err("tool_result");
-                }
-                if flag(blk, "is_error") {
-                    b.failed(&text_of(&blk["content"]));
-                }
-            }
-            ("tool_use", false) => {
-                if !blk.get("input").is_none_or(|i| i.is_null() || i.is_object()) {
-                    return Err("tool_use");
-                }
-                b.item("Tool", &tool_line(blk["name"].as_str().ok_or("tool_use")?, &blk["input"]), TOOL_MAX)
-            }
-            (k, _) if CLAUDE_BLOCK_LEFT.contains(&k) => {}
-            _ => return Err("block"),
+        block_ok(blk, user)?;
+        match blk["type"].as_str() {
+            Some("text") => text(b, blk["text"].as_str().ok_or("text")?),
+            Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"])),
+            Some("tool_use") => b.item("Tool", &tool_line(blk["name"].as_str().ok_or("tool_use")?, &blk["input"]), TOOL_MAX),
+            _ => {}
         }
     }
     let tur = &r["toolUseResult"];

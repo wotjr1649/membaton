@@ -7836,3 +7836,493 @@ fn a_backend_both_stopped_and_at_its_usage_limit_names_both_and_a_new_cause_afte
     let n3 = other.notice.clone().unwrap_or_default();
     assert!(n3.contains("backend claude is stopped") && n3.contains("usage limit") && wait_token(&other).is_none(), "{n3}");
 }
+
+
+// ---- 0018 P7: Claude request and state records (synthetic, inert content only) ----
+
+const CSID: &str = "synthetic-session-0";
+
+fn cm_route() -> Value {
+    json!({"type": "api-request-route", "sessionId": CSID, "provider": "PAYLOAD-provider", "credential": "PAYLOAD-opaque-placeholder"})
+}
+fn cm_shape() -> Value {
+    json!({"type": "api-request-shape", "sessionId": CSID, "shapeHash": "sh-0", "timestamp": "2000-01-01T00:00:00Z", "version": "v-0",
+        "shape": {"system": ["PAYLOAD-shape-system"], "tools": ["PAYLOAD-shape-tool"]}})
+}
+fn cm_blob(message: Value) -> Value {
+    json!({"type": "api-request-blob", "sessionId": CSID, "hash": "bh-0", "message": message})
+}
+fn cm_request(base: bool) -> Value {
+    let mut r = json!({"type": "api-request", "sessionId": CSID, "id": "rq-0", "timestamp": "2000-01-01T00:00:00Z", "version": "v-0",
+        "querySource": "PAYLOAD-source", "shapeHash": "sh-0", "requestDigest": "dg-0", "params": {"PAYLOAD": 1}, "thread": {"PAYLOAD": 1},
+        "echoWireToolInputs": false, "keep": 3, "tail": ["bh-0", "PAYLOAD-tail"], "cacheControl": [{"PAYLOAD": 1}]});
+    if base {
+        r["base"] = json!("rq-base");
+    }
+    r
+}
+fn cm_flow(snapshot: bool) -> Value {
+    let mut r = json!({"type": "data-flow-records", "sessionId": CSID, "v": 1, "records": [{"PAYLOAD-field": "PAYLOAD-value"}]});
+    if snapshot {
+        r["snapshot"] = json!(true);
+    }
+    r
+}
+fn cm_atis() -> Value {
+    json!({"type": "atis-latch", "sessionId": CSID, "atis": "PAYLOAD-atis"})
+}
+fn cm_tools() -> Value {
+    json!({"type": "tools-used", "sessionId": CSID, "tools": ["PAYLOAD-tool-a"]})
+}
+fn cm_cost() -> Value {
+    json!({"type": "cost-state", "sessionId": CSID, "modelUsage": {"PAYLOAD-model": {}}, "hasUnknownModelCost": false, "startTime": 1, "totalCostUSD": 0.5,
+        "totalAPIDuration": 2, "totalAPIDurationWithoutRetries": 2, "totalDuration": 3, "totalLinesAdded": 0, "totalLinesRemoved": 0, "totalToolDuration": 1})
+}
+fn cref(name: &str) -> Value {
+    json!({"type": "tool_reference", "tool_name": name})
+}
+fn bm(role: &str, content: Value) -> Value {
+    json!({"role": role, "content": content})
+}
+fn btext(s: &str) -> Value {
+    json!({"type": "text", "text": s})
+}
+fn buse() -> Value {
+    json!({"type": "tool_use", "id": "t9", "name": "PAYLOAD-tool", "input": {"command": "PAYLOAD-command", "file_path": "PAYLOAD/path.rs"}})
+}
+fn bres(is_error: bool, content: Value) -> Value {
+    json!({"type": "tool_result", "tool_use_id": "t9", "is_error": is_error, "content": content})
+}
+/// A Claude user record carrying one tool_result block.
+fn cres(is_error: bool, content: Value) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": [bres(is_error, content)]}})
+}
+
+/// The valid blob messages of every observed role and block form.
+fn cm_messages() -> Vec<Value> {
+    vec![
+        bm("system", json!([btext("PAYLOAD-system")])),
+        bm("user", json!([btext("PAYLOAD-user")])),
+        bm("user", json!([bres(false, json!("PAYLOAD-result"))])),
+        bm("user", json!([bres(true, json!("PAYLOAD-failure"))])),
+        bm("user", json!([bres(false, json!([btext("PAYLOAD-nested"), cref("PAYLOAD-ref")]))])),
+        bm("user", json!([btext("PAYLOAD-mixed"), bres(false, json!([cref("PAYLOAD-ref")]))])),
+        bm("assistant", json!([buse()])),
+        json!({"role": "user", "content": [btext("PAYLOAD-user")], "output_config": {"PAYLOAD": 1}}),
+    ]
+}
+
+/// All eight kinds in both observed optional forms and every blob variant.
+fn cm_all() -> Vec<Value> {
+    let mut v = vec![cm_route(), cm_shape(), cm_request(false), cm_request(true), cm_flow(false), cm_flow(true), cm_atis(), cm_tools(), cm_cost()];
+    v.extend(cm_messages().into_iter().map(cm_blob));
+    v
+}
+
+fn kind(h: Host, v: &Value) -> transcript::Class {
+    transcript::classify(h, v.to_string().as_bytes(), &ident)
+}
+
+fn is_unknown(h: Host, v: &Value) -> bool {
+    matches!(kind(h, v), transcript::Class::Unknown(_))
+}
+
+/// Classifies each record as a run does (an unknown record fails the test) and packs the eligible items in order.
+fn packed(host: Host, recs: &[Value]) -> transcript::Part {
+    let mut pk = transcript::Packer::default();
+    for r in recs {
+        match kind(host, r) {
+            transcript::Class::Items(v) => v.iter().for_each(|i| assert!(pk.add(i), "{i:?}")),
+            transcript::Class::Left => {}
+            transcript::Class::Unknown(why) => panic!("unknown ({why}): {r}"),
+        }
+    }
+    pk.part
+}
+
+/// The session part of a backend input: what follows the previous checkpoint it was given.
+fn session_part(input: &str) -> &str {
+    input.split_once("Session transcript since then:\n").map_or(input, |(_, part)| part)
+}
+
+/// The bytes a record takes in a transcript file.
+fn rec_len(r: &Value) -> i64 {
+    r.to_string().len() as i64 + 1
+}
+
+#[test]
+fn claude_request_and_state_records_of_every_observed_form_are_left_out_and_codex_does_not_accept_them() {
+    for v in cm_all() {
+        assert_eq!(kind(Host::Claude, &v), transcript::Class::Left, "{v}");
+        assert!(is_unknown(Host::Codex, &v), "a Codex transcript has no such record: {v}");
+    }
+}
+
+#[test]
+fn ordinary_records_around_bookkeeping_pack_in_order_without_any_replay_payload_or_reference_name() {
+    let mut recs = vec![cu("alpha-before")];
+    recs.extend(cm_all());
+    recs.push(ctool("Edit", json!({"file_path": "src/synthetic.rs"})));
+    recs.push(cres(false, json!([btext("edited-ok"), cref("synthetic-ref-name")])));
+    recs.push(ca("beta-between"));
+    recs.push(cres(true, json!([btext("FAILURE-ordinary"), cref("synthetic-ref-name")])));
+    recs.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
+    recs.extend(cm_all());
+    recs.push(cu("gamma-last"));
+    let p = packed(Host::Claude, &recs);
+    assert_eq!(p.items, ["User: alpha-before", "Tool: Edit: src/synthetic.rs", "Assistant: beta-between", "Tool failed: FAILURE-ordinary", "User: gamma-last"]);
+    assert_eq!(p.files, ["src/synthetic.rs"]);
+    let all = transcript::joined(&p);
+    assert!(!all.contains("PAYLOAD") && !all.contains("synthetic-ref-name"), "{all}");
+}
+
+/// Every field of every record, removed, nulled and extended; the optional ones may be absent.
+#[test]
+fn bookkeeping_records_with_missing_extra_or_ill_typed_fields_or_a_bare_type_are_unknown() {
+    let bases = [cm_route(), cm_shape(), cm_blob(bm("user", json!([btext("x")]))), cm_request(true), cm_flow(true), cm_atis(), cm_tools(), cm_cost()];
+    for b in bases {
+        assert_eq!(kind(Host::Claude, &b), transcript::Class::Left, "{b}");
+        let t = b["type"].as_str().unwrap().to_string();
+        assert!(is_unknown(Host::Claude, &json!({"type": t})), "a type alone is no exemption: {t}");
+        assert!(is_unknown(Host::Claude, &json!({"type": t, "sessionId": CSID})), "{t}");
+        for k in b.as_object().unwrap().keys().filter(|k| *k != "type") {
+            let (mut gone, mut nulled) = (b.clone(), b.clone());
+            gone.as_object_mut().unwrap().remove(k);
+            nulled[k] = Value::Null;
+            let optional = matches!(k.as_str(), "base" | "snapshot");
+            assert_eq!(is_unknown(Host::Claude, &gone), !optional, "{t} without {k}");
+            assert!(is_unknown(Host::Claude, &nulled), "{t} with {k} null");
+        }
+        let mut extra = b.clone();
+        extra["unexpected"] = json!("x");
+        assert!(is_unknown(Host::Claude, &extra), "{t} with an extra field");
+        // a metadata record that also carries a message envelope
+        let mut mixed = b.clone();
+        mixed["message"] = json!({"role": "user", "content": "mixed"});
+        assert!(is_unknown(Host::Claude, &mixed), "{t} mixed with a message");
+        for bad in [json!(""), json!(7), Value::Null] {
+            let mut c = b.clone();
+            c["sessionId"] = bad;
+            assert!(is_unknown(Host::Claude, &c), "{t} with a bad sessionId");
+        }
+    }
+    // the finer types: integers, numbers, arrays and the opaque objects checked by shape only
+    let set = |mut r: Value, k: &str, v: Value| {
+        r[k] = v;
+        r
+    };
+    let bad = [
+        set(cm_request(false), "keep", json!(-1)),
+        set(cm_request(false), "keep", json!(1.5)),
+        set(cm_request(false), "keep", json!("3")),
+        set(cm_request(false), "tail", json!(["a", 1])),
+        set(cm_request(false), "tail", json!("a")),
+        set(cm_request(false), "cacheControl", json!(["a"])),
+        set(cm_request(false), "cacheControl", json!({})),
+        set(cm_request(false), "params", json!([])),
+        set(cm_request(false), "thread", json!("t")),
+        set(cm_request(false), "echoWireToolInputs", json!("false")),
+        set(cm_request(false), "echoWireToolInputs", json!(0)),
+        set(cm_request(false), "base", json!(7)),
+        set(cm_flow(false), "v", json!(1.5)),
+        set(cm_flow(false), "v", json!("1")),
+        set(cm_flow(false), "records", json!(["a"])),
+        set(cm_flow(false), "records", json!({})),
+        set(cm_flow(false), "snapshot", json!("true")),
+        set(cm_tools(), "tools", json!([1])),
+        set(cm_tools(), "tools", json!("a")),
+        set(cm_atis(), "atis", json!(1)),
+        set(cm_route(), "credential", json!({})),
+        set(cm_route(), "provider", json!(1)),
+        set(cm_shape(), "shape", json!({"system": []})),
+        set(cm_shape(), "shape", json!({"tools": []})),
+        set(cm_shape(), "shape", json!({"system": {}, "tools": []})),
+        set(cm_shape(), "shape", json!({"system": [], "tools": null})),
+        set(cm_shape(), "shape", json!([])),
+        set(cm_cost(), "modelUsage", json!([])),
+        set(cm_cost(), "hasUnknownModelCost", json!(0)),
+        set(cm_cost(), "totalCostUSD", json!("1")),
+        set(cm_cost(), "startTime", Value::Null),
+        set(cm_cost(), "totalLinesAdded", json!(true)),
+    ];
+    for v in &bad {
+        assert!(is_unknown(Host::Claude, v), "{v}");
+    }
+    // optional forms stay valid
+    assert_eq!(kind(Host::Claude, &set(cm_cost(), "totalCostUSD", json!(2))), transcript::Class::Left);
+    assert!(is_unknown(Host::Claude, &json!({"type": "api-request-future", "sessionId": CSID})));
+}
+
+#[test]
+fn a_request_blob_checks_role_and_block_variants_without_extracting_anything() {
+    for m in cm_messages() {
+        assert_eq!(kind(Host::Claude, &cm_blob(m.clone())), transcript::Class::Left, "{m}");
+    }
+    let bad = [
+        bm("assistant", json!([btext("x")])),
+        bm("assistant", json!([bres(false, json!("x"))])),
+        bm("assistant", json!([json!({"type": "thinking", "thinking": "x"})])),
+        bm("assistant", json!([cref("n")])),
+        bm("system", json!([buse()])),
+        bm("system", json!([bres(false, json!("x"))])),
+        bm("user", json!([buse()])),
+        bm("user", json!([json!({"type": "image", "source": {}})])),
+        bm("user", json!([json!({"type": "thinking", "thinking": "x"})])),
+        bm("user", json!([cref("n")])),
+        bm("tool", json!([btext("x")])),
+        bm("developer", json!([btext("x")])),
+        bm("user", json!("plain string")),
+        json!({"role": "user"}),
+        json!({"content": [btext("x")]}),
+        json!({"role": 7, "content": [btext("x")]}),
+        json!({"role": "user", "content": [btext("x")], "extra": 1}),
+        json!({"role": "user", "content": [btext("x")], "output_config": "text"}),
+        json!({"role": "user", "content": [btext("x")], "output_config": null}),
+        json!({"role": "user", "content": [btext("x")], "output_config": []}),
+        bm("user", json!([json!({"type": "text"})])),
+        bm("user", json!([json!({"type": "text", "text": 1})])),
+        bm("user", json!([bres(false, json!([btext("x"), json!({"type": "new_block", "data": "x"})]))])),
+        bm("user", json!([bres(false, json!([cref("")]))])),
+        bm("user", json!([bres(false, json!([cref("ok"), json!({"type": "tool_reference", "tool_name": "x", "extra": 1})]))])),
+        bm("user", json!([bres(false, json!({"type": "tool_reference", "tool_name": "x"}))])),
+        bm("user", json!([json!({"type": "tool_result", "is_error": "yes", "content": "x"})])),
+        bm("assistant", json!([json!({"type": "tool_use", "id": "t", "input": {}})])),
+        bm("assistant", json!([json!({"type": "tool_use", "id": "t", "name": "n", "input": "text"})])),
+        json!("text"),
+        json!([]),
+        Value::Null,
+    ];
+    for m in bad {
+        assert!(is_unknown(Host::Claude, &cm_blob(m.clone())), "{m}");
+    }
+    assert!(is_unknown(Host::Claude, &json!({"type": "api-request-blob", "sessionId": CSID, "hash": "h"})));
+}
+
+#[test]
+fn a_tool_reference_is_read_only_inside_a_claude_tool_result_and_every_sibling_stays_audited() {
+    // a failure keeps its text and the file change stays; the reference name is never text
+    let mut failed = cres(true, json!([btext("FAILURE-ordinary"), cref("synthetic-ref-name")]));
+    failed["toolUseResult"] = json!({"filePath": "src/ref.rs", "structuredPatch": []});
+    match kind(Host::Claude, &failed) {
+        transcript::Class::Items(i) => {
+            assert_eq!(i.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["Tool failed: FAILURE-ordinary"]);
+            assert_eq!(i[0].files, ["src/ref.rs"]);
+        }
+        c => panic!("{c:?}"),
+    }
+    // references alone contribute nothing, with and without a file
+    assert_eq!(kind(Host::Claude, &cres(false, json!([cref("a"), cref("b")]))), transcript::Class::Items(vec![]));
+    assert!(matches!(kind(Host::Claude, &cres(true, json!([cref("a")]))), transcript::Class::Items(_)));
+    // malformed references, wrong contexts and unknown siblings
+    let bad_contents = [
+        json!([cref("")]),
+        json!([cref("  ")]),
+        json!([json!({"type": "tool_reference"})]),
+        json!([json!({"type": "tool_reference", "tool_name": 7})]),
+        json!([json!({"type": "tool_reference", "tool_name": null})]),
+        json!([json!({"type": "tool_reference", "tool_name": "n", "extra": 1})]),
+        json!([json!({"type": "tool_reference", "tool_name": "n", "text": "looks like text"})]),
+        json!([json!({"type": "Tool_Reference", "tool_name": "n"})]),
+        json!([json!({"tool_name": "n"})]),
+        json!([cref("n"), json!({"type": "new_block", "data": "unread"})]),
+        json!([cref("n"), json!({"type": "text"})]),
+        json!([cref("n"), cref("")]),
+        json!([cref("n"), "bare"]),
+        json!({"type": "tool_reference", "tool_name": "n"}),
+    ];
+    for c in bad_contents {
+        for err in [true, false] {
+            assert!(is_unknown(Host::Claude, &cres(err, c.clone())), "{err} {c}");
+        }
+    }
+    let at_top = json!({"type": "user", "message": {"role": "user", "content": [cref("n")]}});
+    let in_assistant = json!({"type": "assistant", "message": {"role": "assistant", "content": [cref("n")]}});
+    let in_result_of_assistant = json!({"type": "assistant", "message": {"role": "assistant", "content": [bres(false, json!([cref("n")]))]}});
+    for v in [at_top, in_assistant, in_result_of_assistant] {
+        assert!(is_unknown(Host::Claude, &v), "{v}");
+    }
+    // Codex keeps its own shapes: no reference passes in a message or an MCP result
+    let codex_msg = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [cref("n")]}}});
+    let codex_mcp = |c: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "McpToolCall", "server": "s", "tool": "t", "result": {"isError": true, "content": c}}}});
+    assert!(is_unknown(Host::Codex, &codex_msg));
+    assert!(is_unknown(Host::Codex, &codex_mcp(json!([cref("n")]))));
+    assert!(is_unknown(Host::Codex, &codex_mcp(json!([btext("x"), cref("n")]))));
+    let p = packed(Host::Codex, &[xu("codex-user"), xa("codex-reply"), xcmd("cargo test", 1, "codex-output")]);
+    assert_eq!(p.items, ["User: codex-user", "Assistant: codex-reply", "Tool: shell: cargo test", "Tool failed: codex-output"]);
+}
+
+#[test]
+fn ordinary_input_around_bookkeeping_reaches_the_backend_once_in_order_and_alone_costs_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // bookkeeping alone: no call, no log row, no checkpoint; the position advances past it
+    let tm = lab.transcript("meta");
+    append(&tm, &cm_all());
+    lab.pending(Host::Claude, "M", &tm, t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "{:?}", lab.fake.inputs());
+    assert!(lab.log().is_empty() && lab.checkpoints().is_empty());
+    let s = lab.ses(Host::Claude, "M");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
+    assert_eq!(lab.col(Host::Claude, "M", "block_len"), None);
+    // ordinary records around it
+    let tp = lab.transcript("a");
+    let mut recs = vec![cu("alpha-before")];
+    recs.extend(cm_all());
+    recs.push(ctool("Edit", json!({"file_path": "src/synthetic.rs"})));
+    recs.push(cres(false, json!([btext("edited-ok"), cref("synthetic-ref-name")])));
+    recs.push(cm_route());
+    recs.push(ca("beta-between"));
+    recs.push(cres(true, json!([btext("FAILURE-ordinary"), cref("synthetic-ref-name")])));
+    recs.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
+    recs.push(cm_cost());
+    recs.push(cu("gamma-last"));
+    append(&tp, &recs);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 7 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
+    let order = ["User: alpha-before", "Tool: Edit: src/synthetic.rs", "Assistant: beta-between", "Tool failed: FAILURE-ordinary", "User: gamma-last", "Modified files:\n- src/synthetic.rs"];
+    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
+    for absent in ["PAYLOAD", "synthetic-ref-name", "edited-ok"] {
+        assert!(!ins[0].contains(absent), "{absent} in {}", ins[0]);
+    }
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
+    // bookkeeping appended later alone does not call again
+    append(&tp, &cm_all());
+    lab.stop(Host::Claude, "A", &tp, t + 8 * MIN);
+    lab.check(t + 14 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp)));
+}
+
+#[test]
+fn a_malformed_or_unsupported_neighbor_stops_at_its_exact_line_and_later_input_never_passes_it() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let set = |mut r: Value, k: &str, v: Value| {
+        r[k] = v;
+        r
+    };
+    let bad = vec![
+        json!({"type": "api-request-route", "sessionId": CSID, "provider": "p"}),
+        set(cm_route(), "extra", json!(1)),
+        set(cm_route(), "message", json!({"role": "user", "content": "mixed"})),
+        set(cm_shape(), "shape", json!({"system": []})),
+        cm_blob(bm("assistant", json!([btext("x")]))),
+        cm_blob(bm("system", json!([buse()]))),
+        cm_blob(bm("user", json!([bres(false, json!([cref("")]))]))),
+        cm_blob(bm("user", json!([bres(false, json!([cref("n"), json!({"type": "new_block"})]))]))),
+        set(cm_request(false), "keep", json!(-1)),
+        set(cm_cost(), "totalDuration", json!("3")),
+        json!({"type": "api-request-future", "sessionId": CSID}),
+        cres(true, json!([btext("x"), json!({"type": "tool_reference", "tool_name": "n", "extra": 1})])),
+        json!({"type": "user", "message": {"role": "user", "content": [cref("n")]}}),
+    ];
+    let mut cases = vec![];
+    for (n, b) in bad.iter().enumerate() {
+        let tp = lab.transcript(&format!("s{n}"));
+        let head = vec![cu(&format!("keep-{n:02}x")), cm_route(), cm_request(true)];
+        append(&tp, &head);
+        append(&tp, &[b.clone(), cu(&format!("late-{n:02}x")), cm_route()]);
+        lab.pending(Host::Claude, &format!("S{n}"), &tp, t);
+        cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
+    }
+    // every call skips: no generated summary reaches another session as its previous checkpoint
+    for _ in &bad {
+        lab.fake.push(Step::Skip);
+    }
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), bad.len(), "{ins:?}");
+    assert!(lab.checkpoints().is_empty());
+    let parts: Vec<&str> = ins.iter().map(|i| session_part(i)).collect();
+    for (n, tp, prefix) in &cases {
+        assert_eq!(parts.iter().filter(|p| p.contains(&format!("keep-{n:02}x"))).count(), 1, "case {n}");
+        assert!(!ins.iter().any(|i| i.contains(&format!("late-{n:02}x"))), "case {n}");
+        let s = lab.ses(Host::Claude, &format!("S{n}"));
+        assert_eq!((s.offset, s.pending.is_some()), (Some(*prefix), true), "case {n}: stops at the first byte of the record");
+        assert_eq!(lab.col(Host::Claude, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "case {n}");
+        // more input cannot pass it
+        append(tp, &[cu(&format!("later-{n:02}x"))]);
+    }
+    lab.reopen();
+    for (i, w) in [30, 90, 600].into_iter().enumerate() {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), bad.len(), "no repeated call at pass {i}");
+    }
+    for (n, _, prefix) in &cases {
+        assert_eq!(lab.ses(Host::Claude, &format!("S{n}")).offset, Some(*prefix), "case {n}");
+    }
+}
+
+/// The real scheduler and fake backend: a block stored by the earlier parser, unchanged bytes and a retry far ahead.
+#[test]
+fn a_stored_earlier_parser_block_is_read_again_without_replaying_the_prefix_and_current_blocks_wait() {
+    const { assert!(transcript::PARSER > 1, "the parser version moves past the one that blocked on these records") };
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[cu("alpha-consumed")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let consumed = len(&tp);
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(consumed));
+    // the earlier parser stopped at the first request record; the file then held everything below
+    let rest = vec![cm_route(), cm_shape(), cm_blob(bm("user", json!([btext("PAYLOAD-user")]))), cm_request(false), ca("beta-after-bookkeeping"), cm_flow(true)];
+    let unknown = json!({"type": "api-request-future", "sessionId": CSID});
+    append(&tp, &rest);
+    append(&tp, &[unknown.clone(), cu("late-secret")]);
+    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
+    let route_sha = membaton::scope::sha256_hex(cm_route().to_string().as_bytes());
+    let blocked_len = len(&tp);
+    let deadline = t + 6 * 60 * MIN;
+    lab.sql(&format!(
+        "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={}, hold_record_sha='{route_sha}' WHERE session_id='A'",
+        transcript::PARSER - 1
+    ));
+    let bytes = std::fs::read(&tp).unwrap();
+    lab.reopen();
+    lab.check(t + 20 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 2, "{ins:?}");
+    assert!(ins[1].contains("beta-after-bookkeeping"), "{}", ins[1]);
+    for absent in ["alpha-consumed", "late-secret", "PAYLOAD"] {
+        assert!(!ins[1].contains(absent), "{absent} in {}", ins[1]);
+    }
+    let stop_at = blocked_len - rec_len(&unknown) - rec_len(&cu("late-secret"));
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the unknown record, not past it");
+    assert_eq!(lab.col(Host::Claude, "A", "block_parser"), Some(transcript::PARSER.to_string()));
+    assert_eq!(lab.col(Host::Claude, "A", "block_len"), Some(blocked_len.to_string()));
+    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
+    let retry = lab.col(Host::Claude, "A", "retry_ms");
+    // the block is current now: no more calls, before or after the long retry, with the position fixed
+    for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
+        lab.check(t + w);
+        assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
+        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop_at));
+    }
+    assert_eq!(std::fs::read(&tp).unwrap(), bytes, "the file bytes never changed");
+    assert!(retry.is_some());
+
+    // an unknown block of the current parser keeps waiting for its deadline: unchanged bytes, nothing read again
+    let tq = lab.transcript("b");
+    let odd = json!({"type": "api-request-route", "sessionId": CSID, "provider": "p", "credential": "c", "extra": 1});
+    append(&tq, &[cu("keep-b"), odd, cu("late-b")]);
+    lab.pending(Host::Claude, "B", &tq, t + 40 * MIN);
+    lab.check(t + 46 * MIN);
+    let calls = lab.fake.inputs().len();
+    let at = |c: &str| lab.col(Host::Claude, "B", c);
+    let state = (at("summary_offset"), at("retry_ms"), at("block_len"), at("block_parser"));
+    assert_eq!(state.3, Some(transcript::PARSER.to_string()));
+    assert_eq!(state.0, Some(rec_len(&cu("keep-b")).to_string()));
+    for w in [50, 90, 300] {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), calls);
+        assert_eq!((at("summary_offset"), at("retry_ms"), at("block_len"), at("block_parser")), state, "at {w}");
+    }
+}
