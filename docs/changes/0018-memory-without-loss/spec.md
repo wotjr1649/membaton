@@ -54,12 +54,14 @@ These exclusions use exact outer fields. Require the named type, nonempty string
 | --- | --- |
 | `api-request-route` | `provider`, `credential` (opaque) |
 | `api-request-shape` | `shapeHash`, `timestamp`, `version`, `shape` object with `system` and `tools` arrays |
-| `api-request-blob` | `hash`, `message` object with role, content array and optional object `output_config`. Check system text, user text or tool results and assistant tool use with the ordinary block guards, including tool references, without extracting any items. Other roles or variants are unknown |
+| `api-request-blob` | `hash`, `message` object with role, content array and optional object `output_config`. Check system text and user text or tool results with the ordinary block guards, including tool references. Check assistant tool use as below. Extract nothing. Other roles or variants are unknown |
 | `api-request` | `id`, `timestamp`, `version`, `querySource`, `shapeHash`, `requestDigest`, `base?`, objects `params` and `thread`, boolean `echoWireToolInputs`, nonnegative integer `keep`, string array `tail`, object array `cacheControl` |
 | `data-flow-records` | integer `v`, object array `records`, boolean `snapshot?` |
 | `atis-latch` | `atis` |
 | `tools-used` | string array `tools` |
 | `cost-state` | object `modelUsage`, boolean `hasUnknownModelCost`, numbers `startTime`, `totalCostUSD`, `totalAPIDuration`, `totalAPIDurationWithoutRetries`, `totalDuration`, `totalLinesAdded`, `totalLinesRemoved` and `totalToolDuration` |
+
+An assistant request copy must contain a valid `tool_use` block. [Alongside tool use](https://platform.claude.com/cookbook/extended-thinking-extended-thinking-with-tool-use), allow further tool uses, text and either form of reasoning in any order. Apply the ordinary assistant guards to tool use and text. A `thinking` block has exactly `type`, string `thinking` (possibly empty) and nonempty string `signature`. A `redacted_thinking` block has exactly `type` and nonempty string `data`. Treat both as opaque. Validate every sibling. An invalid or unknown block, or no tool use, makes the whole record unknown. These rules apply only inside the validated assistant request envelope. Advance the parser version for saved blocks.
 
 ### Input-specific failure ([U106](../../specs/decisions.md#u106))
 
