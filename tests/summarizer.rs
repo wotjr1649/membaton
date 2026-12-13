@@ -8282,7 +8282,7 @@ fn a_stored_earlier_parser_block_is_read_again_without_replaying_the_prefix_and_
     let deadline = t + 6 * 60 * MIN;
     lab.sql(&format!(
         "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={}, hold_record_sha='{route_sha}' WHERE session_id='A'",
-        transcript::PARSER - 1
+        1
     ));
     let bytes = std::fs::read(&tp).unwrap();
     lab.reopen();
@@ -8325,4 +8325,411 @@ fn a_stored_earlier_parser_block_is_read_again_without_replaying_the_prefix_and_
         assert_eq!(lab.fake.inputs().len(), calls);
         assert_eq!((at("summary_offset"), at("retry_ms"), at("block_len"), at("block_parser")), state, "at {w}");
     }
+}
+
+
+// ---- 0018 P7: mixed assistant request copies (synthetic, inert content only) ----
+
+fn bthink(thinking: &str, signature: &str) -> Value {
+    json!({"type": "thinking", "thinking": thinking, "signature": signature})
+}
+fn bredacted(data: &str) -> Value {
+    json!({"type": "redacted_thinking", "data": data})
+}
+fn buse2() -> Value {
+    json!({"type": "tool_use", "id": "t8", "name": "PAYLOAD-tool-2", "input": {"command": "PAYLOAD-command-2", "file_path": "PAYLOAD/second.rs"}})
+}
+fn mx_think() -> Value {
+    bthink("PAYLOAD-reasoning", "PAYLOAD-signature")
+}
+fn mx_redacted() -> Value {
+    bredacted("PAYLOAD-redacted")
+}
+fn mx_text() -> Value {
+    btext("PAYLOAD-sibling-text")
+}
+fn asst(content: Vec<Value>) -> Value {
+    bm("assistant", Value::Array(content))
+}
+
+/// Valid mixed request copies: at least one tool use and any supported siblings in any order.
+fn mx_valid() -> Vec<Value> {
+    let mut with_config = asst(vec![mx_think(), buse()]);
+    with_config["output_config"] = json!({"PAYLOAD": 1});
+    vec![
+        asst(vec![mx_think(), buse()]),
+        asst(vec![buse(), mx_think()]),
+        asst(vec![mx_text(), buse()]),
+        asst(vec![buse(), mx_text()]),
+        asst(vec![mx_redacted(), buse()]),
+        asst(vec![buse(), mx_redacted()]),
+        asst(vec![buse(), buse2()]),
+        asst(vec![mx_think(), buse(), buse2(), buse()]),
+        asst(vec![mx_think(), mx_text(), buse(), mx_redacted()]),
+        asst(vec![mx_redacted(), mx_text(), mx_think(), buse(), mx_text(), buse2()]),
+        asst(vec![buse(), mx_redacted(), buse2(), mx_think(), mx_text()]),
+        asst(vec![bthink("", "PAYLOAD-signature"), buse()]),
+        with_config,
+    ]
+}
+
+/// Messages that must stay unknown: no tool use, a malformed or unknown sibling beside a valid tool use, reasoning in the
+/// wrong place, other roles and message envelopes.
+fn mx_invalid() -> Vec<Value> {
+    let mut v = vec![
+        asst(vec![]),
+        asst(vec![mx_think()]),
+        asst(vec![mx_redacted()]),
+        asst(vec![mx_text()]),
+        asst(vec![mx_think(), mx_text(), mx_redacted()]),
+        bm("assistant", json!("PAYLOAD")),
+        bm("assistant", json!({"type": "tool_use", "name": "n", "input": {}})),
+        bm("assistant", json!([bres(false, json!("PAYLOAD")), buse()])),
+        bm("user", json!([mx_text(), mx_think()])),
+        bm("user", json!([mx_redacted(), mx_text()])),
+        bm("user", json!([bres(false, json!("x")), mx_think()])),
+        bm("user", json!([mx_think(), buse()])),
+        bm("system", json!([mx_text(), mx_think()])),
+        bm("system", json!([mx_redacted()])),
+        bm("system", json!([mx_think(), buse()])),
+        json!({"role": "assistant", "content": [mx_think(), buse()], "extra": 1}),
+        json!({"role": "assistant", "content": [mx_think(), buse()], "output_config": null}),
+        json!({"role": "assistant", "content": [mx_think(), buse()], "output_config": "text"}),
+        json!({"role": "assistant", "content": [mx_think(), buse()], "output_config": []}),
+        json!({"role": "assistant", "content": [mx_think(), buse()], "type": "message"}),
+        json!({"content": [mx_think(), buse()]}),
+        json!({"role": "assistant"}),
+        json!({"role": 7, "content": [mx_think(), buse()]}),
+    ];
+    for role in ["tool", "developer", "Assistant", "assistant ", ""] {
+        v.push(bm(role, json!([mx_think(), buse()])));
+    }
+    let bad_blocks = [
+        json!({"type": "thinking", "thinking": "PAYLOAD"}),
+        json!({"type": "thinking", "signature": "PAYLOAD-signature"}),
+        json!({"type": "thinking", "thinking": "PAYLOAD", "signature": ""}),
+        json!({"type": "thinking", "thinking": "PAYLOAD", "signature": 7}),
+        json!({"type": "thinking", "thinking": "PAYLOAD", "signature": null}),
+        json!({"type": "thinking", "thinking": null, "signature": "PAYLOAD-signature"}),
+        json!({"type": "thinking", "thinking": 7, "signature": "PAYLOAD-signature"}),
+        json!({"type": "thinking", "thinking": ["PAYLOAD"], "signature": "PAYLOAD-signature"}),
+        json!({"type": "thinking", "thinking": "PAYLOAD", "signature": "PAYLOAD-signature", "extra": 1}),
+        json!({"type": "thinking", "thinking": "PAYLOAD", "signature": "PAYLOAD-signature", "data": "PAYLOAD"}),
+        json!({"type": "thinking", "data": "PAYLOAD"}),
+        json!({"type": "Thinking", "thinking": "PAYLOAD", "signature": "PAYLOAD-signature"}),
+        json!({"type": "redacted_thinking"}),
+        json!({"type": "redacted_thinking", "data": ""}),
+        json!({"type": "redacted_thinking", "data": 7}),
+        json!({"type": "redacted_thinking", "data": null}),
+        json!({"type": "redacted_thinking", "data": "PAYLOAD", "extra": 1}),
+        json!({"type": "redacted_thinking", "data": "PAYLOAD", "signature": "PAYLOAD-signature"}),
+        json!({"type": "redacted_thinking", "thinking": "PAYLOAD"}),
+        json!({"type": "redacted_thinking", "thinking": "PAYLOAD", "signature": "PAYLOAD-signature"}),
+        json!({"type": "image", "source": {}}),
+        json!({"type": "document", "source": {}}),
+        bres(false, json!("PAYLOAD")),
+        cref("PAYLOAD-ref"),
+        json!({"type": "server_tool_use", "id": "s", "name": "PAYLOAD", "input": {}}),
+        json!({"type": "new_block", "data": "PAYLOAD"}),
+        json!({"type": "text"}),
+        json!({"type": "text", "text": 1}),
+        json!({"type": "tool_use", "id": "t", "input": {}}),
+        json!({"type": "tool_use", "id": "t", "name": 7, "input": {}}),
+        json!({"type": "tool_use", "id": "t", "name": "n", "input": "PAYLOAD"}),
+        json!({"text": "PAYLOAD"}),
+        json!({"type": 7}),
+        json!("PAYLOAD-bare"),
+        Value::Null,
+        json!([]),
+    ];
+    for b in bad_blocks {
+        v.push(asst(vec![buse(), b.clone()]));
+        v.push(asst(vec![b.clone(), buse()]));
+        v.push(asst(vec![mx_think(), buse(), b.clone(), buse2(), mx_text()]));
+    }
+    v
+}
+
+fn parse_of(m: &Value) -> transcript::Class {
+    kind(Host::Claude, &cm_blob(m.clone()))
+}
+
+#[test]
+fn a_mixed_assistant_request_copy_with_a_tool_use_and_supported_siblings_is_left_out_in_any_order() {
+    let valid = mx_valid();
+    assert!(valid.len() >= 13);
+    for m in &valid {
+        assert_eq!(parse_of(m), transcript::Class::Left, "{m}");
+        assert!(is_unknown(Host::Codex, &cm_blob(m.clone())), "a Codex transcript has no such record: {m}");
+    }
+    // the replay stands for no message: neither the user nor the system role takes the assistant forms
+    for m in &valid {
+        for role in ["user", "system"] {
+            let mut other = m.clone();
+            other["role"] = json!(role);
+            assert!(is_unknown(Host::Claude, &cm_blob(other.clone())), "{other}");
+        }
+    }
+}
+
+#[test]
+fn a_request_copy_with_no_tool_use_an_invalid_or_unknown_sibling_or_another_role_stays_unknown() {
+    let invalid = mx_invalid();
+    assert!(invalid.len() >= 100, "{}", invalid.len());
+    for m in &invalid {
+        assert!(is_unknown(Host::Claude, &cm_blob(m.clone())), "{m}");
+    }
+}
+
+#[test]
+fn a_mixed_request_copy_in_a_mixed_outer_envelope_stays_unknown_and_ordinary_assistant_records_keep_their_guards() {
+    let set = |mut r: Value, k: &str, v: Value| {
+        r[k] = v;
+        r
+    };
+    for m in mx_valid().into_iter().take(4) {
+        let b = cm_blob(m.clone());
+        assert_eq!(kind(Host::Claude, &b), transcript::Class::Left);
+        for (k, v) in [("extra", json!(1)), ("isSidechain", json!(false)), ("toolUseResult", json!({"filePath": "PAYLOAD/x.rs", "structuredPatch": []})), ("parentUuid", json!("PAYLOAD"))] {
+            assert!(is_unknown(Host::Claude, &set(b.clone(), k, v.clone())), "{k} {m}");
+        }
+        for k in ["hash", "sessionId", "message"] {
+            let mut gone = b.clone();
+            gone.as_object_mut().unwrap().remove(k);
+            assert!(is_unknown(Host::Claude, &gone), "without {k}");
+        }
+        for bad in [json!(""), json!(7), Value::Null] {
+            assert!(is_unknown(Host::Claude, &set(b.clone(), "sessionId", bad)), "{m}");
+        }
+        assert!(is_unknown(Host::Claude, &set(b.clone(), "hash", json!(7))));
+        // the other metadata records cannot carry it, and no bare type is an exemption
+        for meta in [cm_route(), cm_shape(), cm_request(false), cm_flow(false), cm_atis(), cm_tools(), cm_cost()] {
+            assert!(is_unknown(Host::Claude, &set(meta, "message", m.clone())), "{m}");
+        }
+        assert!(is_unknown(Host::Claude, &json!({"type": "api-request-blob", "sessionId": CSID, "message": m.clone()})));
+    }
+    // an ordinary assistant record keeps its own rules: a tool use is a tool line, reasoning is left out, no tool is needed,
+    // and an unknown block is still unknown
+    let ord = |c: Vec<Value>| json!({"type": "assistant", "message": {"role": "assistant", "content": c}});
+    match kind(Host::Claude, &ord(vec![mx_think(), mx_text(), buse(), mx_redacted()])) {
+        transcript::Class::Items(i) => assert_eq!(i.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), ["Assistant: PAYLOAD-sibling-text", "Tool: PAYLOAD-tool: PAYLOAD-command"]),
+        c => panic!("{c:?}"),
+    }
+    assert_eq!(kind(Host::Claude, &ord(vec![mx_think()])), transcript::Class::Items(vec![]));
+    assert!(is_unknown(Host::Claude, &ord(vec![mx_think(), json!({"type": "new_block", "data": "x"})])));
+    assert!(is_unknown(Host::Claude, &ord(vec![buse(), json!({"type": "tool_use", "id": "t", "input": {}})])));
+    // a user record never takes the request forms either
+    assert!(is_unknown(Host::Claude, &json!({"type": "user", "message": {"role": "user", "content": [json!({"type": "new_block"})]}})));
+}
+
+#[test]
+fn ordinary_records_around_mixed_request_copies_pack_in_order_without_any_copy_payload_or_file() {
+    let mut recs = vec![cu("alpha-before")];
+    for (i, m) in mx_valid().into_iter().enumerate() {
+        recs.push(cm_blob(m));
+        if i % 4 == 0 {
+            recs.push(cm_request(false));
+        }
+    }
+    recs.extend(cm_all());
+    recs.push(cres(true, json!([btext("FAILURE-before-copy")])));
+    recs.push(cm_blob(asst(vec![mx_think(), buse(), mx_redacted()])));
+    recs.push(ctool("Edit", json!({"file_path": "src/synthetic.rs"})));
+    recs.push(cm_blob(asst(vec![mx_redacted(), buse(), buse2(), mx_text()])));
+    recs.push(ca("beta-between"));
+    recs.push(cm_blob(asst(vec![buse(), mx_think()])));
+    recs.push(cres(true, json!([btext("FAILURE-after-copy")])));
+    recs.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
+    recs.push(cm_blob(asst(vec![buse(), mx_text(), mx_redacted()])));
+    recs.push(cu("gamma-last"));
+    let p = packed(Host::Claude, &recs);
+    assert_eq!(
+        p.items,
+        ["User: alpha-before", "Tool failed: FAILURE-before-copy", "Tool: Edit: src/synthetic.rs", "Assistant: beta-between", "Tool failed: FAILURE-after-copy", "User: gamma-last"]
+    );
+    assert_eq!(p.files, ["src/synthetic.rs"], "no copy contributes a modified file");
+    let all = transcript::joined(&p);
+    assert!(!all.contains("PAYLOAD") && !all.contains("second.rs"), "{all}");
+}
+
+#[test]
+fn mixed_request_copies_alone_cost_no_call_and_around_ordinary_input_stop_at_the_exact_unknown_record() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // copies alone: no call, no log row, no checkpoint; the position advances past them
+    let tm = lab.transcript("meta");
+    let mut only: Vec<Value> = mx_valid().into_iter().map(cm_blob).collect();
+    only.extend(cm_all());
+    append(&tm, &only);
+    lab.pending(Host::Claude, "M", &tm, t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty() && lab.log().is_empty() && lab.checkpoints().is_empty());
+    let s = lab.ses(Host::Claude, "M");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
+    assert_eq!(lab.col(Host::Claude, "M", "block_len"), None);
+
+    // ordinary records around copies, then a copy with an invalid sibling, then later input
+    let tp = lab.transcript("a");
+    let valid: Vec<Value> = mx_valid().into_iter().map(cm_blob).collect();
+    let mut head = vec![cu("alpha-keep-x")];
+    head.extend(valid.iter().take(6).cloned());
+    head.extend([ctool("Edit", json!({"file_path": "src/synthetic.rs"})), cm_blob(asst(vec![mx_think(), buse()]))]);
+    head.extend([ca("beta-keep-x"), cm_blob(asst(vec![buse(), mx_redacted(), mx_text()])), cres(true, json!([btext("FAILURE-keep-x")]))]);
+    head.extend(valid.iter().skip(6).cloned());
+    head.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
+    head.push(cu("gamma-keep-x"));
+    let odd = cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block", "data": "PAYLOAD"}), mx_text()]));
+    append(&tp, &head);
+    append(&tp, &[odd, cu("late-x"), valid[0].clone()]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    // another session with ordinary input after copies
+    let tq = lab.transcript("b");
+    append(&tq, &[valid[1].clone(), cu("other-session-x"), valid[2].clone()]);
+    lab.pending(Host::Claude, "B", &tq, t + MIN);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 2, "{ins:?}");
+    let (a, b) = (ins.iter().find(|i| i.contains("alpha-keep-x")).expect("session A"), ins.iter().find(|i| i.contains("other-session-x")).expect("session B"));
+    let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("{s} in {a}"));
+    let order = ["User: alpha-keep-x", "Tool: Edit: src/synthetic.rs", "Assistant: beta-keep-x", "Tool failed: FAILURE-keep-x", "User: gamma-keep-x", "Modified files:\n- src/synthetic.rs"];
+    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{a}");
+    for i in [a, b] {
+        assert!(!i.contains("PAYLOAD") && !i.contains("second.rs") && !i.contains("late-x"), "{i}");
+    }
+    assert!(!b.contains("alpha-keep-x") && !b.contains("src/synthetic.rs"), "no other session's input reaches this one: {b}");
+    let stop_at = head.iter().map(rec_len).sum::<i64>();
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the first byte of the record with the invalid sibling");
+    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
+    assert_eq!(lab.ses(Host::Claude, "B").offset, Some(len(&tq)));
+    // the later records never pass it, before or after a restart
+    lab.reopen();
+    for w in [30, 90, 600] {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
+        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop_at));
+    }
+}
+
+#[test]
+fn near_miss_mixed_request_copies_stop_at_their_exact_line_and_later_input_never_passes_them() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let bad = vec![
+        asst(vec![mx_think()]),
+        asst(vec![mx_text(), mx_redacted()]),
+        asst(vec![buse(), bthink("PAYLOAD", "")]),
+        asst(vec![bthink("PAYLOAD", "PAYLOAD-signature"), json!({"type": "thinking", "thinking": "PAYLOAD"}), buse()]),
+        asst(vec![buse(), json!({"type": "thinking", "thinking": "PAYLOAD", "signature": "PAYLOAD-signature", "extra": 1})]),
+        asst(vec![buse(), bredacted("")]),
+        asst(vec![bredacted("PAYLOAD"), buse(), json!({"type": "redacted_thinking", "data": 7})]),
+        asst(vec![mx_think(), buse(), json!({"type": "new_block"})]),
+        asst(vec![mx_think(), buse(), json!({"type": "text", "text": 1})]),
+        asst(vec![mx_think(), buse(), json!({"type": "tool_use", "id": "t", "input": {}})]),
+        asst(vec![mx_think(), buse(), cref("PAYLOAD-ref")]),
+        bm("user", json!([mx_text(), mx_think()])),
+        json!({"role": "assistant", "content": [mx_think(), buse()], "extra": 1}),
+    ];
+    let mut cases = vec![];
+    for (n, m) in bad.iter().enumerate() {
+        let tp = lab.transcript(&format!("s{n}"));
+        let head = vec![cu(&format!("keep-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()])), cm_route(), cm_blob(asst(vec![buse(), mx_redacted()]))];
+        append(&tp, &head);
+        append(&tp, &[cm_blob(m.clone()), cu(&format!("late-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()]))]);
+        lab.pending(Host::Claude, &format!("S{n}"), &tp, t);
+        cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
+    }
+    // every call skips: no generated summary reaches another session as its previous checkpoint
+    for _ in &bad {
+        lab.fake.push(Step::Skip);
+    }
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), bad.len(), "{ins:?}");
+    assert!(lab.checkpoints().is_empty());
+    let parts: Vec<&str> = ins.iter().map(|i| session_part(i)).collect();
+    for p in &parts {
+        assert!(!p.contains("PAYLOAD"), "{p}");
+    }
+    for (n, tp, prefix) in &cases {
+        assert_eq!(parts.iter().filter(|p| p.contains(&format!("keep-{n:02}x"))).count(), 1, "case {n}");
+        assert!(!ins.iter().any(|i| i.contains(&format!("late-{n:02}x"))), "case {n}");
+        let s = lab.ses(Host::Claude, &format!("S{n}"));
+        assert_eq!((s.offset, s.pending.is_some()), (Some(*prefix), true), "case {n}: stops at the first byte of the record");
+        assert_eq!(lab.col(Host::Claude, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "case {n}");
+        assert_eq!(lab.col(Host::Claude, &format!("S{n}"), "block_parser"), Some(transcript::PARSER.to_string()), "case {n}");
+        append(tp, &[cu(&format!("later-{n:02}x"))]);
+    }
+    lab.reopen();
+    for (i, w) in [30, 90, 600].into_iter().enumerate() {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), bad.len(), "no repeated call at pass {i}");
+    }
+    for (n, _, prefix) in &cases {
+        assert_eq!(lab.ses(Host::Claude, &format!("S{n}")).offset, Some(*prefix), "case {n}");
+    }
+}
+
+/// The real scheduler and fake backend: a block stored by parser 2 after earlier input was summarized (a nonzero position),
+/// unchanged bytes and a retry far ahead. The state is written as the earlier parser stores it; the genuine earlier-parser
+/// run is the private upgrade exercise of the change.
+#[test]
+fn a_stored_parser_two_block_at_a_mixed_request_copy_resumes_with_only_the_new_eligible_suffix() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[cu("alpha-consumed")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    let consumed = len(&tp);
+    assert!(consumed > 0 && lab.ses(Host::Claude, "A").offset == Some(consumed));
+    let first = cm_blob(asst(vec![mx_think(), buse(), buse2()]));
+    let rest = vec![
+        cm_blob(asst(vec![buse(), mx_redacted()])),
+        cm_request(false),
+        ctool("Edit", json!({"file_path": "src/synthetic.rs"})),
+        cm_blob(asst(vec![mx_text(), buse()])),
+        ca("beta-after-copies"),
+        cres(true, json!([btext("FAILURE-after-copies")])),
+        cm_blob(asst(vec![mx_redacted(), mx_think(), buse()])),
+    ];
+    let unknown = cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block"})]));
+    append(&tp, std::slice::from_ref(&first));
+    append(&tp, &rest);
+    let stop_at = len(&tp);
+    append(&tp, &[unknown.clone(), cu("late-secret"), first.clone()]);
+    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
+    // parser 2 blocked at the first copy: the stored deadline is hours ahead and the bytes never change
+    let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
+    let sha = membaton::scope::sha256_hex(first.to_string().as_bytes());
+    lab.sql(&format!("UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser=2, hold_record_sha='{sha}' WHERE session_id='A'"));
+    let bytes = std::fs::read(&tp).unwrap();
+    lab.reopen();
+    lab.check(t + 20 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 2, "{ins:?}");
+    for want in ["Tool: Edit: src/synthetic.rs", "Assistant: beta-after-copies", "Tool failed: FAILURE-after-copies"] {
+        assert!(ins[1].contains(want), "{want} in {}", ins[1]);
+    }
+    for absent in ["alpha-consumed", "late-secret", "PAYLOAD", "second.rs"] {
+        assert!(!ins[1].contains(absent), "{absent} in {}", ins[1]);
+    }
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the unknown record, not past it");
+    assert_eq!(lab.col(Host::Claude, "A", "block_parser"), Some(transcript::PARSER.to_string()));
+    assert_eq!(lab.col(Host::Claude, "A", "block_len"), Some(blocked_len.to_string()));
+    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
+    // the block is current now: no more calls, before or after the long retry, with the position fixed
+    for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
+        lab.check(t + w);
+        assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
+        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop_at));
+    }
+    assert_eq!(std::fs::read(&tp).unwrap(), bytes, "the file bytes never changed");
+}
+
+#[test]
+fn the_parser_version_moves_to_three_for_the_mixed_request_copy_correction() {
+    assert_eq!(transcript::PARSER, 3);
 }

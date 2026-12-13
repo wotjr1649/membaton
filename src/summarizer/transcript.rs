@@ -15,7 +15,8 @@ pub const SESSION_PART_MAX: usize = 24_000;
 pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// The parser's version: a blocked unknown format or missing source is read again after it changes (0018 spec 3).
 /// 2: Claude request and state records, and tool references in Claude tool results.
-pub const PARSER: i64 = 2;
+/// 3: mixed assistant request copies (tool uses beside text and reasoning).
+pub const PARSER: i64 = 3;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 const TEXT_MAX: usize = 2000;
@@ -467,19 +468,32 @@ fn meta_ok(r: &Value, fields: &[(&str, FieldKind)]) -> Result<(), &'static str> 
     (o.len() == seen).then_some(()).ok_or("record")
 }
 
-/// A request blob's message: a system text, a user text or tool result, an assistant tool use, each with the ordinary block
-/// guards. Only validated, never read out: the replay stands for no message.
+/// A request blob's message: a system text, a user text or tool result, an assistant request with at least one tool use beside
+/// text and reasoning in any order, each with the ordinary block guards. Only validated, never read out: the replay stands
+/// for no message.
 fn blob_message_ok(m: &Value) -> bool {
     let (Some(o), Some(role), Some(Value::Array(content))) = (m.as_object(), m["role"].as_str(), m.get("content")) else { return false };
     let allowed: &[&str] = match role {
         "system" => &["text"],
         "user" => &["text", "tool_result"],
-        "assistant" => &["tool_use"],
+        "assistant" => &["tool_use", "text", "thinking", "redacted_thinking"],
         _ => return false,
     };
+    let known = |b: &Value| b["type"].as_str().is_some_and(|t| allowed.contains(&t));
     o.len() == 2 + usize::from(o.contains_key("output_config"))
         && o.get("output_config").is_none_or(Value::is_object)
-        && content.iter().all(|b| b["type"].as_str().is_some_and(|t| allowed.contains(&t)) && block_ok(b, role == "user").is_ok())
+        && content.iter().all(|b| known(b) && reasoning_ok(b) && block_ok(b, role == "user").is_ok())
+        && (role != "assistant" || content.iter().any(|b| b["type"] == "tool_use"))
+}
+
+/// A reasoning block of a request copy has exactly its fields (opaque: the values are never read); other blocks pass.
+fn reasoning_ok(b: &Value) -> bool {
+    let (o, nonempty) = (b.as_object(), |k: &str| b[k].as_str().is_some_and(|s| !s.is_empty()));
+    match b["type"].as_str() {
+        Some("thinking") => o.is_some_and(|o| o.len() == 3) && b["thinking"].is_string() && nonempty("signature"),
+        Some("redacted_thinking") => o.is_some_and(|o| o.len() == 2) && nonempty("data"),
+        _ => true,
+    }
 }
 
 /// Content that `text_of` reads: a string, or an array of objects; absent or null is empty.
