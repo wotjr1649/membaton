@@ -8730,6 +8730,618 @@ fn a_stored_parser_two_block_at_a_mixed_request_copy_resumes_with_only_the_new_e
 }
 
 #[test]
-fn the_parser_version_moves_to_three_for_the_mixed_request_copy_correction() {
-    assert_eq!(transcript::PARSER, 3);
+fn the_parser_version_moves_to_four_for_the_codex_bookkeeping_correction() {
+    assert_eq!(transcript::PARSER, 4);
+}
+
+
+// ---- 0018 P7: Codex bookkeeping records (synthetic, inert content only) ----
+
+const CX_TS: &str = "2000-01-01T00:00:00.000Z";
+
+/// A Codex rollout line: timestamp, optional ordinal, type and payload.
+fn cx_env(t: &str, payload: Value) -> Value {
+    json!({"timestamp": CX_TS, "ordinal": 7, "type": t, "payload": payload})
+}
+fn cx_counts(cache_write: bool) -> Value {
+    let mut c = json!({"input_tokens": 11, "cached_input_tokens": 2, "output_tokens": 5, "reasoning_output_tokens": 1, "total_tokens": 16});
+    if cache_write {
+        c["cache_write_input_tokens"] = json!(3);
+    }
+    c
+}
+fn cx_world(full: bool) -> Value {
+    cx_env("world_state", json!({"full": full, "state": {"PAYLOAD-state": {"PAYLOAD-key": ["PAYLOAD-value"]}}}))
+}
+/// A world state far larger than any line of the ordinary records.
+fn cx_world_big() -> Value {
+    cx_env("world_state", json!({"full": true, "state": {"PAYLOAD-pad": "x".repeat(100_000)}}))
+}
+fn cx_usage(rich: bool) -> Value {
+    let mut p = json!({"thread_id": "th-0", "turn_id": "tu-0", "session_id": "se-0", "root_turn_id": "ro-0", "response_id": "re-0",
+        "usage": cx_counts(rich), "turn_token_usage": cx_counts(rich), "thread_token_usage": cx_counts(rich)});
+    if rich {
+        p["model"] = json!("PAYLOAD-model");
+    }
+    cx_env("token_usage_record", p)
+}
+/// The required fields of a thread settings snapshot.
+fn cx_settings_core() -> Value {
+    json!({"model": "PAYLOAD-model", "model_provider_id": "PAYLOAD-provider", "approval_policy": "PAYLOAD-policy", "approvals_reviewer": "PAYLOAD-reviewer",
+        "permission_profile": {"PAYLOAD": 1}, "cwd": "PAYLOAD/cwd/path", "collaboration_mode": {"PAYLOAD": 1}})
+}
+/// Every optional field present as well.
+fn cx_settings_rich() -> Value {
+    let mut s = cx_settings_core();
+    for (k, v) in [
+        ("requested_approvals_reviewer", json!("PAYLOAD-reviewer-2")),
+        ("service_tier", json!("PAYLOAD-tier")),
+        ("reasoning_effort", json!("PAYLOAD-effort")),
+        ("reasoning_summary", json!("PAYLOAD-summary")),
+        ("personality", json!("PAYLOAD-personality")),
+        ("active_permission_profile", json!({"PAYLOAD": 1})),
+        ("runtime_workspace_roots", json!(["PAYLOAD/root-a", "PAYLOAD/root-b"])),
+        ("disabled_plugin_ids", json!([])),
+        ("spawn_environment_ids", json!(["PAYLOAD-env"])),
+        ("spawn_service_tier_override", json!({"inherited_service_tier": "PAYLOAD-tier"})),
+        ("guardian_retention", json!({"assistant_record_bytes": 1, "user_record_bytes": 2})),
+    ] {
+        s[k] = v;
+    }
+    s
+}
+fn cx_settings(settings: Value, thread: bool) -> Value {
+    let mut p = json!({"type": "thread_settings_applied", "thread_settings": settings});
+    if thread {
+        p["thread_id"] = json!("th-0");
+    }
+    cx_env("event_msg", p)
+}
+fn cx_mcp(server: &str, tool: &str, is_error: bool, text: &str) -> Value {
+    json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "McpToolCall", "server": server, "tool": tool, "arguments": {"path": "src/m.rs"},
+        "result": {"isError": is_error, "content": [{"type": "text", "text": text}]}}}})
+}
+
+/// Every observed form of the three kinds.
+fn cx_all() -> Vec<Value> {
+    let mut granular = cx_settings_core();
+    granular["approval_policy"] = json!({"granular": {"PAYLOAD": 1}});
+    let mut empty = cx_settings_rich();
+    empty["spawn_service_tier_override"] = json!({});
+    empty["guardian_retention"] = json!({});
+    vec![
+        cx_world(true),
+        cx_world(false),
+        cx_usage(false),
+        cx_usage(true),
+        cx_settings(cx_settings_core(), false),
+        cx_settings(cx_settings_core(), true),
+        cx_settings(cx_settings_rich(), true),
+        cx_settings(granular, true),
+        cx_settings(empty, false),
+    ]
+}
+
+/// The node at a dotted path (an empty path is the root).
+fn cx_node<'a>(mut n: &'a mut Value, path: &str) -> &'a mut Value {
+    for k in path.split('.').filter(|p| !p.is_empty()) {
+        n = &mut n[k];
+    }
+    n
+}
+/// A copy of v with the member at the dotted path set.
+fn cx_put(v: &Value, path: &str, to: Value) -> Value {
+    let mut out = v.clone();
+    let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
+    cx_node(&mut out, parent)[key] = to;
+    out
+}
+/// A copy of v without the member at the dotted path.
+fn cx_del(v: &Value, path: &str) -> Value {
+    let mut out = v.clone();
+    let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
+    cx_node(&mut out, parent).as_object_mut().unwrap().remove(key);
+    out
+}
+fn cx_left(v: &Value) -> bool {
+    kind(Host::Codex, v) == transcript::Class::Left
+}
+/// A value above every unsigned 64-bit integer (read as a float).
+fn cx_over() -> Value {
+    serde_json::from_str("18446744073709551616").unwrap()
+}
+/// Each ok value passes and each bad one is unknown, at the path of the base record.
+fn cx_check(base: &Value, path: &str, ok: &[Value], bad: &[Value]) {
+    for v in ok {
+        assert!(cx_left(&cx_put(base, path, v.clone())), "{path} = {v} passes");
+    }
+    for v in bad {
+        assert!(is_unknown(Host::Codex, &cx_put(base, path, v.clone())), "{path} = {v} is unknown");
+    }
+}
+/// A field is present or absent as stated, and never null.
+fn cx_need(base: &Value, path: &str, optional: bool) {
+    assert_eq!(cx_left(&cx_del(base, path)), optional, "{path} removed");
+    assert!(is_unknown(Host::Codex, &cx_put(base, path, Value::Null)), "{path} null");
+}
+/// The session part of a backend input, without the Git facts after it.
+fn cx_session(input: &str) -> &str {
+    session_part(input).split("\n\nGit facts:\n").next().unwrap()
+}
+fn cx_git_facts(input: &str) -> &str {
+    input.split_once("\n\nGit facts:\n").map_or("", |(_, g)| g)
+}
+
+/// Genuine input with exclusions of every kind between its records: the records, the rendered items and the modified file.
+fn cx_around() -> (Vec<Value>, Vec<&'static str>) {
+    let mut r = vec![xu("alpha-before"), xa("beta-before"), cx_world(true)];
+    r.extend(cx_all());
+    r.push(xcmd("cargo test", 0, "quiet-success"));
+    r.push(cx_usage(true));
+    r.push(xcmd("cargo build", 1, "FAILURE-ordinary"));
+    r.push(cx_world_big());
+    r.push(cx_mcp("srv", "lookup", true, "FAILURE-mcp"));
+    r.push(cx_settings(cx_settings_rich(), true));
+    r.push(cx_mcp("srv", "read", false, "mcp-quiet-success"));
+    r.push(xpatch(&["src/synthetic.rs"]));
+    r.extend(cx_all());
+    r.push(xu("gamma-last"));
+    r.push(cx_usage(false));
+    r.push(xa("delta-last"));
+    let items = vec![
+        "User: alpha-before",
+        "Assistant: beta-before",
+        "Tool: shell: cargo test",
+        "Tool: shell: cargo build",
+        "Tool failed: FAILURE-ordinary",
+        "Tool: srv.lookup: src/m.rs",
+        "Tool failed: FAILURE-mcp",
+        "Tool: srv.read: src/m.rs",
+        "Tool: patch: src/synthetic.rs",
+        "User: gamma-last",
+        "Assistant: delta-last",
+    ];
+    (r, items)
+}
+
+#[test]
+fn codex_bookkeeping_records_of_every_observed_form_are_left_out_and_claude_does_not_accept_them() {
+    let all = cx_all();
+    assert!(all.len() >= 9);
+    for v in &all {
+        assert_eq!(kind(Host::Codex, v), transcript::Class::Left, "{v}");
+        assert!(is_unknown(Host::Claude, v), "a Claude transcript has no such record: {v}");
+    }
+    // alone they leave no item, no file and no surface
+    let text = all.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let p = transcript::parse(Host::Codex, &text, &ident);
+    assert!(p.items.is_empty() && p.files.is_empty() && p.known, "{p:?}");
+    assert_eq!(transcript::joined(&p), "");
+    assert_eq!(packed(Host::Codex, &all), transcript::Part::default());
+}
+
+#[test]
+fn ordinary_codex_records_around_bookkeeping_pack_in_order_without_any_payload_or_file() {
+    let (recs, items) = cx_around();
+    let p = packed(Host::Codex, &recs);
+    assert_eq!(p.items, items);
+    assert_eq!(p.files, ["src/synthetic.rs"]);
+    let all = transcript::joined(&p);
+    for absent in ["PAYLOAD", "th-0", "se-0", "quiet-success", "2000-01-01"] {
+        assert!(!all.contains(absent), "{absent} in {all}");
+    }
+}
+
+#[test]
+fn a_codex_bookkeeping_record_needs_its_exact_outer_line() {
+    for b in [cx_world(true), cx_usage(false), cx_settings(cx_settings_core(), false)] {
+        assert!(cx_left(&b), "{b}");
+        let t = b["type"].as_str().unwrap().to_string();
+        assert!(cx_left(&cx_del(&b, "ordinal")), "ordinal is optional: {t}");
+        for k in ["timestamp", "type", "payload"] {
+            assert!(is_unknown(Host::Codex, &cx_del(&b, k)), "{t} without {k}");
+        }
+        cx_check(&b, "timestamp", &[json!("t"), json!("2000-01-01")], &[Value::Null, json!(""), json!("  "), json!(7), json!(true), json!(["t"]), json!({})]);
+        cx_check(
+            &b,
+            "ordinal",
+            &[json!(0), json!(7), json!(u64::MAX)],
+            &[Value::Null, json!(-1), json!(1.5), json!("7"), json!(true), json!([7]), json!({}), cx_over()],
+        );
+        cx_check(&b, "payload", &[], &[Value::Null, json!([]), json!("x"), json!(7), json!(true)]);
+        cx_check(&b, "type", &[], &[Value::Null, json!(7), json!(""), json!(["event_msg"])]);
+        // a neighbor of the outer line: another member, however harmless it looks
+        for extra in ["metadata", "extra", "item", "message", "sessionId", "thread_id", "Ordinal", "timestamp "] {
+            for v in [json!({}), json!(1), json!("x"), Value::Null] {
+                assert!(is_unknown(Host::Codex, &cx_put(&b, extra, v.clone())), "{t} with {extra} = {v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_world_state_needs_exactly_a_boolean_full_and_an_object_state() {
+    let b = cx_world(false);
+    assert!(cx_left(&b) && cx_left(&cx_world(true)));
+    for k in ["full", "state"] {
+        cx_need(&b, &format!("payload.{k}"), false);
+    }
+    cx_check(&b, "payload.full", &[json!(true), json!(false)], &[json!("true"), json!(1), json!(0), json!([]), json!({}), json!("")]);
+    cx_check(&b, "payload.state", &[json!({}), json!({"a": [1, {"b": null}]})], &[json!([]), json!("x"), json!(7), json!(true), json!([{}]), json!("{}")]);
+    for extra in ["type", "thread_id", "item", "usage", "message", "thread_settings", "extra"] {
+        for v in [json!({}), json!("x"), json!(1), json!(true)] {
+            assert!(is_unknown(Host::Codex, &cx_put(&b, &format!("payload.{extra}"), v.clone())), "payload.{extra} = {v}");
+        }
+    }
+    assert!(is_unknown(Host::Codex, &cx_put(&b, "payload", json!({}))));
+}
+
+#[test]
+fn a_token_usage_record_needs_its_exact_strings_and_three_exact_counter_objects() {
+    let b = cx_usage(true);
+    assert!(cx_left(&b) && cx_left(&cx_usage(false)));
+    for k in ["thread_id", "turn_id", "session_id", "root_turn_id", "response_id"] {
+        let path = format!("payload.{k}");
+        cx_need(&b, &path, false);
+        cx_check(&b, &path, &[json!("x")], &[json!(""), json!("  "), json!(7), json!(true), json!([]), json!({}), json!(["x"])]);
+    }
+    cx_need(&b, "payload.model", true);
+    cx_check(&b, "payload.model", &[json!("m")], &[json!(""), json!("  "), json!(7), json!(true), json!([]), json!({})]);
+    for extra in ["type", "info", "item", "message", "extra", "total_tokens"] {
+        assert!(is_unknown(Host::Codex, &cx_put(&b, &format!("payload.{extra}"), json!(1))), "payload.{extra}");
+    }
+    let (max, over) = (json!(i64::MAX), json!(i64::MAX as u64 + 1));
+    for obj in ["usage", "turn_token_usage", "thread_token_usage"] {
+        let op = format!("payload.{obj}");
+        cx_need(&b, &op, false);
+        cx_check(&b, &op, &[], &[json!([]), json!("x"), json!(7), json!(true), json!({})]);
+        for k in ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens", "cache_write_input_tokens"] {
+            let path = format!("{op}.{k}");
+            cx_need(&b, &path, k == "cache_write_input_tokens");
+            // the optional counter may be absent in the base of the other check too
+            cx_check(
+                &b,
+                &path,
+                &[json!(0), json!(5), max.clone()],
+                &[json!(-1), json!(1.5), json!("1"), json!(true), json!([1]), json!({}), over.clone(), json!(u64::MAX), cx_over()],
+            );
+        }
+        assert!(is_unknown(Host::Codex, &cx_put(&b, &format!("{op}.extra_tokens"), json!(1))), "{op} with an extra counter");
+        assert!(cx_left(&cx_del(&cx_usage(false), &format!("{op}.cache_write_input_tokens"))));
+    }
+}
+
+#[test]
+fn a_thread_settings_snapshot_follows_the_field_matrix_exactly() {
+    let b = cx_settings(cx_settings_rich(), true);
+    assert!(cx_left(&b) && cx_left(&cx_settings(cx_settings_core(), false)));
+    let s = |k: &str| format!("payload.thread_settings.{k}");
+    // the payload around the snapshot
+    cx_need(&b, "payload.thread_id", true);
+    cx_check(&b, "payload.thread_id", &[json!("x")], &[json!(""), json!("  "), json!(7), json!(true), json!([]), json!({})]);
+    cx_need(&b, "payload.thread_settings", false);
+    cx_check(&b, "payload.thread_settings", &[], &[json!({}), json!([]), json!("x"), json!(7), json!(true)]);
+    for extra in ["item", "message", "turn_id", "info", "extra", "thread_settings_applied"] {
+        assert!(is_unknown(Host::Codex, &cx_put(&b, &format!("payload.{extra}"), json!({}))), "payload.{extra}");
+    }
+    cx_check(&b, "payload.type", &[], &[Value::Null, json!(7), json!("thread_settings_applied "), json!("Thread_Settings_Applied"), json!(" thread_settings_applied"), json!("")]);
+    // required and optional strings
+    let strings = ["model", "model_provider_id", "cwd", "approvals_reviewer", "requested_approvals_reviewer", "service_tier", "reasoning_effort", "reasoning_summary", "personality"];
+    for (n, k) in strings.iter().enumerate() {
+        cx_need(&b, &s(k), n >= 4);
+        cx_check(&b, &s(k), &[json!("x")], &[json!(""), json!("  "), json!(7), json!(true), json!([]), json!({}), json!(["x"])]);
+    }
+    // the approval policy: a string or exactly one opaque object
+    cx_need(&b, &s("approval_policy"), false);
+    cx_check(
+        &b,
+        &s("approval_policy"),
+        &[json!("never"), json!({"granular": {}}), json!({"granular": {"a": 1}})],
+        &[
+            json!(""), json!(" "), json!(7), json!(true), json!([]), json!({}), json!({"granular": 1}), json!({"granular": null}), json!({"granular": []}),
+            json!({"granular": "x"}), json!({"granular": {}, "extra": 1}), json!({"other": {}}), json!({"Granular": {}}),
+        ],
+    );
+    // the opaque objects
+    for (k, optional) in [("permission_profile", false), ("collaboration_mode", false), ("active_permission_profile", true)] {
+        cx_need(&b, &s(k), optional);
+        cx_check(&b, &s(k), &[json!({}), json!({"a": [1]})], &[json!([]), json!("x"), json!(7), json!(true)]);
+    }
+    // the optional string arrays
+    for k in ["runtime_workspace_roots", "disabled_plugin_ids", "spawn_environment_ids"] {
+        cx_need(&b, &s(k), true);
+        cx_check(
+            &b,
+            &s(k),
+            &[json!([]), json!(["a"]), json!(["a", "b"])],
+            &[json!("a"), json!({}), json!(7), json!(true), json!([1]), json!([""]), json!(["  "]), json!(["a", null]), json!([["a"]]), json!([{}]), json!(["a", 1])],
+        );
+    }
+    // an object with only one optional string
+    cx_need(&b, &s("spawn_service_tier_override"), true);
+    cx_check(
+        &b,
+        &s("spawn_service_tier_override"),
+        &[json!({}), json!({"inherited_service_tier": "x"})],
+        &[
+            json!([]), json!("x"), json!(7), json!(true), json!({"inherited_service_tier": ""}), json!({"inherited_service_tier": " "}), json!({"inherited_service_tier": 7}),
+            json!({"inherited_service_tier": null}), json!({"extra": 1}), json!({"inherited_service_tier": "x", "extra": 1}),
+        ],
+    );
+    // an object with only two optional unsigned counts
+    cx_need(&b, &s("guardian_retention"), true);
+    cx_check(
+        &b,
+        &s("guardian_retention"),
+        &[json!({}), json!({"assistant_record_bytes": 0}), json!({"user_record_bytes": 5}), json!({"assistant_record_bytes": u64::MAX, "user_record_bytes": 1})],
+        &[
+            json!([]), json!("x"), json!(7), json!(true), json!({"assistant_record_bytes": -1}), json!({"user_record_bytes": 1.5}), json!({"user_record_bytes": "1"}),
+            json!({"assistant_record_bytes": null}), json!({"assistant_record_bytes": true}), json!({"user_record_bytes": cx_over()}), json!({"extra": 1}),
+            json!({"assistant_record_bytes": 1, "other_bytes": 1}),
+        ],
+    );
+    // a field the matrix does not name, however harmless it looks
+    for extra in ["PAYLOAD_future", "model_provider", "thread_id", "type", "item"] {
+        assert!(is_unknown(Host::Codex, &cx_put(&b, &s(extra), json!("x"))), "{extra}");
+    }
+}
+
+#[test]
+fn bookkeeping_payloads_under_another_discriminator_or_mixed_with_a_message_stay_unknown() {
+    let (w, u, s) = (cx_world(true)["payload"].clone(), cx_usage(true)["payload"].clone(), cx_settings(cx_settings_rich(), true)["payload"].clone());
+    let tag = |p: &Value, t: &str| cx_put(p, "type", json!(t));
+    let item = json!({"type": "UserMessage", "content": [{"type": "text", "text": "PAYLOAD-mixed"}]});
+    let payloads = [
+        w.clone(),
+        u.clone(),
+        s.clone(),
+        tag(&w, "world_state"),
+        tag(&u, "token_usage_record"),
+        tag(&s, "world_state"),
+        tag(&s, "token_usage_record"),
+        tag(&s, "item_completed"),
+        cx_put(&s, "item", item.clone()),
+        cx_put(&w, "item", item.clone()),
+        cx_put(&u, "item", item.clone()),
+    ];
+    for top in ["world_state", "token_usage_record", "event_msg", "thread_settings_applied"] {
+        for (n, p) in payloads.iter().enumerate() {
+            let right = matches!((top, n), ("world_state", 0) | ("token_usage_record", 1) | ("event_msg", 2));
+            assert_eq!(cx_left(&cx_env(top, p.clone())), right, "{top} with payload {n}");
+            assert!(right || is_unknown(Host::Codex, &cx_env(top, p.clone())), "{top} with payload {n}");
+        }
+    }
+    // the mixed cases never yield the message: no wrapper validates another record
+    for p in &payloads[8..] {
+        for top in ["world_state", "token_usage_record", "event_msg"] {
+            assert!(is_unknown(Host::Codex, &cx_env(top, p.clone())), "{top}");
+        }
+    }
+    // other spellings of the discriminators
+    for top in ["World_State", "WORLD_STATE", " world_state", "world_state ", "world-state", "token_usage", "Token_Usage_Record", "thread_settings", "events_msg", "Event_Msg"] {
+        for p in [&w, &u, &s] {
+            assert!(is_unknown(Host::Codex, &cx_env(top, p.clone())), "{top}");
+        }
+    }
+    // a bookkeeping line is not a Claude record whatever the host says
+    for v in [cx_world(true), cx_usage(true), cx_settings(cx_settings_rich(), true)] {
+        assert!(is_unknown(Host::Claude, &cx_put(&v, "sessionId", json!(CSID))), "{v}");
+    }
+}
+
+#[test]
+fn ordinary_codex_input_around_bookkeeping_reaches_the_backend_once_in_order_and_alone_costs_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    // bookkeeping alone: no call, no log row, no checkpoint; the position advances past it and holds no item
+    let tm = lab.transcript("meta");
+    let mut only = cx_all();
+    only.push(cx_world_big());
+    append(&tm, &only);
+    lab.pending(Host::Codex, "M", &tm, t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "{:?}", lab.fake.inputs());
+    assert!(lab.log().is_empty() && lab.checkpoints().is_empty());
+    let s = lab.ses(Host::Codex, "M");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
+    assert_eq!(lab.col(Host::Codex, "M", "block_len"), None);
+    assert_eq!(lab.col(Host::Codex, "M", "summary_item").as_deref(), Some("0"));
+    // genuine records around it
+    let tp = lab.transcript("a");
+    let (recs, items) = cx_around();
+    append(&tp, &recs);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 7 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    let want: Vec<&str> = items.iter().copied().chain(["Modified files:", "- src/synthetic.rs"]).collect();
+    assert_eq!(cx_session(&ins[0]).lines().collect::<Vec<_>>(), want, "{}", ins[0]);
+    assert!(!cx_git_facts(&ins[0]).contains("synthetic.rs"), "the changed path comes from the session, not from Git facts");
+    for absent in ["PAYLOAD", "quiet-success", "th-0", "se-0"] {
+        assert!(!ins[0].contains(absent), "{absent} in {}", ins[0]);
+    }
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
+    assert_eq!(lab.col(Host::Codex, "A", "summary_item").as_deref(), Some("0"));
+    // bookkeeping appended later alone does not call again and moves the position to the byte after it
+    append(&tp, &cx_all());
+    lab.stop(Host::Codex, "A", &tp, t + 8 * MIN);
+    lab.check(t + 14 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
+}
+
+#[test]
+fn a_malformed_or_unsupported_codex_neighbor_stops_at_its_exact_line_and_later_input_never_passes_it() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let user_item = json!({"type": "UserMessage", "content": [{"type": "text", "text": "PAYLOAD-mixed"}]});
+    let (w, u, s) = (cx_world(true), cx_usage(true), cx_settings(cx_settings_rich(), true));
+    let bad = vec![
+        cx_put(&w, "payload.full", json!("true")),
+        cx_del(&w, "payload.state"),
+        cx_put(&w, "payload.extra", json!(1)),
+        cx_put(&w, "type", json!("event_msg")),
+        cx_put(&w, "ordinal", json!(-1)),
+        cx_put(&w, "metadata", json!({})),
+        cx_del(&w, "timestamp"),
+        cx_del(&u, "payload.response_id"),
+        cx_put(&u, "payload.model", Value::Null),
+        cx_put(&u, "payload.usage.total_tokens", json!(-1)),
+        cx_put(&u, "payload.thread_token_usage.input_tokens", json!(i64::MAX as u64 + 1)),
+        cx_put(&u, "payload.turn_token_usage.extra", json!(1)),
+        cx_put(&s, "payload.thread_settings.cwd", json!("")),
+        cx_put(&s, "payload.thread_settings.guardian_retention", json!({"extra": 1})),
+        cx_put(&s, "payload.item", user_item.clone()),
+        cx_env("thread_settings_applied", s["payload"].clone()),
+        cx_env("world_state_next", json!({"full": true, "state": {}})),
+        cx_env("event_msg", json!({"type": "thread_settings_changed", "thread_settings": cx_settings_core()})),
+    ];
+    let mut cases = vec![];
+    for (n, b) in bad.iter().enumerate() {
+        let tp = lab.transcript(&format!("s{n}"));
+        let head = vec![xu(&format!("keep-{n:02}x")), cx_world(true), cx_usage(false)];
+        append(&tp, &head);
+        append(&tp, &[b.clone(), xu(&format!("late-{n:02}x")), cx_world(false)]);
+        lab.pending(Host::Codex, &format!("S{n}"), &tp, t);
+        cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
+    }
+    // every call skips: no generated summary reaches another session as its previous checkpoint
+    for _ in &bad {
+        lab.fake.push(Step::Skip);
+    }
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), bad.len(), "{ins:?}");
+    assert!(lab.checkpoints().is_empty());
+    let parts: Vec<&str> = ins.iter().map(|i| cx_session(i)).collect();
+    for (n, tp, prefix) in &cases {
+        assert_eq!(parts.iter().filter(|p| p.contains(&format!("keep-{n:02}x"))).count(), 1, "case {n}");
+        assert!(!ins.iter().any(|i| i.contains(&format!("late-{n:02}x")) || i.contains("PAYLOAD")), "case {n}");
+        let s = lab.ses(Host::Codex, &format!("S{n}"));
+        assert_eq!((s.offset, s.pending.is_some()), (Some(*prefix), true), "case {n}: stops at the first byte of the record");
+        assert_eq!(lab.col(Host::Codex, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "case {n}");
+        assert_eq!(lab.col(Host::Codex, &format!("S{n}"), "block_parser"), Some(transcript::PARSER.to_string()), "case {n}");
+        // more input cannot pass it
+        append(tp, &[xu(&format!("later-{n:02}x"))]);
+    }
+    lab.reopen();
+    for (i, w) in [30, 90, 600].into_iter().enumerate() {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), bad.len(), "no repeated call at pass {i}");
+    }
+    for (n, _, prefix) in &cases {
+        assert_eq!(lab.ses(Host::Codex, &format!("S{n}")).offset, Some(*prefix), "case {n}");
+    }
+}
+
+/// The records after a consumed prefix: bookkeeping around genuine input, then a record of a changed shape and what follows it.
+fn cx_resume_records() -> (Vec<Value>, Value, Vec<Value>) {
+    let rest = vec![
+        cx_world(true),
+        cx_usage(false),
+        xcmd("cargo test", 0, "quiet-success"),
+        cx_settings(cx_settings_rich(), true),
+        xpatch(&["src/synthetic.rs"]),
+        xa("beta-after-bookkeeping"),
+        cx_world(false),
+        xcmd("cargo build", 1, "FAILURE-after"),
+        cx_usage(true),
+    ];
+    (rest, cx_put(&cx_world(true), "payload.full", json!("yes")), vec![xu("late-secret"), cx_world(true)])
+}
+
+const CX_RESUMED: [&str; 7] =
+    ["Tool: shell: cargo test", "Tool: patch: src/synthetic.rs", "Assistant: beta-after-bookkeeping", "Tool: shell: cargo build", "Tool failed: FAILURE-after", "Modified files:", "- src/synthetic.rs"];
+
+/// The real scheduler and fake backend: a block stored by an earlier parser after earlier input was summarized (a nonzero
+/// position), unchanged bytes and a retry far ahead. The state is written as the earlier parser stores it; the genuine
+/// parser-3 run is the private upgrade exercise of the change.
+#[test]
+fn a_stored_earlier_parser_block_at_a_codex_bookkeeping_record_resumes_with_only_the_new_eligible_suffix() {
+    for stored in [1, 2, 3] {
+        assert_ne!(stored, transcript::PARSER, "the stored version is an earlier one");
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let tp = lab.transcript("a");
+        append(&tp, &[xu("alpha-consumed")]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1);
+        let consumed = len(&tp);
+        assert!(consumed > 0 && lab.ses(Host::Codex, "A").offset == Some(consumed));
+        let (rest, unknown, late) = cx_resume_records();
+        append(&tp, &rest);
+        let stop_at = len(&tp);
+        append(&tp, std::slice::from_ref(&unknown));
+        append(&tp, &late);
+        lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+        // the earlier parser blocked at the first bookkeeping record: the stored deadline is hours ahead and the bytes never change
+        let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
+        let sha = membaton::scope::sha256_hex(rest[0].to_string().as_bytes());
+        lab.sql(&format!("UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={stored}, hold_record_sha='{sha}' WHERE session_id='A'"));
+        let bytes = std::fs::read(&tp).unwrap();
+        lab.reopen();
+        lab.check(t + 20 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 2, "parser {stored}: {ins:?}");
+        assert_eq!(cx_session(&ins[1]).lines().collect::<Vec<_>>(), CX_RESUMED, "parser {stored}: {}", ins[1]);
+        for absent in ["alpha-consumed", "late-secret", "PAYLOAD", "quiet-success"] {
+            assert!(!ins[1].contains(absent), "{absent} in {}", ins[1]);
+        }
+        assert!(!cx_git_facts(&ins[1]).contains("synthetic.rs"), "the changed path comes from the session, not from Git facts");
+        let s = lab.ses(Host::Codex, "A");
+        assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "parser {stored}: stops at the unknown record, not past it");
+        assert_eq!(lab.col(Host::Codex, "A", "block_parser"), Some(transcript::PARSER.to_string()));
+        assert_eq!(lab.col(Host::Codex, "A", "block_len"), Some(blocked_len.to_string()));
+        assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"));
+        assert_eq!(lab.col(Host::Codex, "A", "summary_item").as_deref(), Some("0"));
+        // the block is current now: no more calls, before or after the long retry, with the position fixed
+        for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
+            lab.check(t + w);
+            assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
+            assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at));
+        }
+        assert_eq!(std::fs::read(&tp).unwrap(), bytes, "the file bytes never changed");
+    }
+}
+
+/// The control: a block of the current parser waits for its deadline whatever the bookkeeping records ahead of it look like.
+#[test]
+fn a_current_parser_block_at_a_codex_record_waits_for_its_deadline_unchanged() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[xu("alpha-consumed")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let consumed = len(&tp);
+    let (rest, unknown, late) = cx_resume_records();
+    append(&tp, &rest);
+    let stop_at = len(&tp);
+    append(&tp, std::slice::from_ref(&unknown));
+    append(&tp, &late);
+    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
+    let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
+    let sha = membaton::scope::sha256_hex(rest[0].to_string().as_bytes());
+    lab.sql(&format!(
+        "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={}, hold_record_sha='{sha}' WHERE session_id='A'",
+        transcript::PARSER
+    ));
+    lab.reopen();
+    let at = |lab: &Lab, c: &str| lab.col(Host::Codex, "A", c);
+    let state = |lab: &Lab| (at(lab, "summary_offset"), at(lab, "retry_ms"), at(lab, "block_len"), at(lab, "block_parser"));
+    let before = state(&lab);
+    assert_eq!(before.0, Some(consumed.to_string()));
+    for w in [20, 60, 120, 5 * 60, 6 * 60 - 1] {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "no call at {w}");
+        assert_eq!(state(&lab), before, "at {w}");
+    }
+    // the deadline itself reads the block again with the current parser
+    lab.check(t + 6 * 60 * MIN + 1000);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 2, "{ins:?}");
+    assert_eq!(cx_session(&ins[1]).lines().collect::<Vec<_>>(), CX_RESUMED);
+    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at));
 }

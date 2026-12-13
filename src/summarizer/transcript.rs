@@ -16,7 +16,8 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// The parser's version: a blocked unknown format or missing source is read again after it changes (0018 spec 3).
 /// 2: Claude request and state records, and tool references in Claude tool results.
 /// 3: mixed assistant request copies (tool uses beside text and reasoning).
-pub const PARSER: i64 = 3;
+/// 4: Codex world state, token usage and thread settings records.
+pub const PARSER: i64 = 4;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 const TEXT_MAX: usize = 2000;
@@ -372,7 +373,7 @@ fn flag_ok(r: &Value, k: &str) -> Result<bool, &'static str> {
     }
 }
 
-/// Field kinds of a Claude request or state record. Opaque data is checked by shape only and never read.
+/// Field kinds of a Claude or Codex bookkeeping record. Opaque data is checked by shape only and never read.
 #[derive(Clone, Copy)]
 enum FieldKind {
     Str,
@@ -387,6 +388,22 @@ enum FieldKind {
     Shape,
     /// A request blob's message.
     Msg,
+    /// A string that is not blank.
+    Name,
+    /// A nonnegative signed 64-bit integer.
+    Count,
+    /// An array of nonblank strings.
+    Names,
+    /// The counters of a Codex token usage record.
+    Counts,
+    /// A Codex thread settings snapshot.
+    Settings,
+    /// A Codex approval policy: a nonblank string, or an object with only the opaque object `granular`.
+    Policy,
+    /// An object with only the optional nonblank string `inherited_service_tier`.
+    Tier,
+    /// An object with only the optional unsigned counts `assistant_record_bytes` and `user_record_bytes`.
+    Retention,
 }
 
 /// Claude request and state records (0018 spec 3, Claude bookkeeping records): every field besides `type` and a nonempty
@@ -446,7 +463,36 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Objs => all(Value::is_object),
         FieldKind::Shape => ["system", "tools"].iter().all(|k| v[k].is_array()),
         FieldKind::Msg => blob_message_ok(v),
+        FieldKind::Name => nonblank(v),
+        FieldKind::Count => v.as_i64().is_some_and(|n| n >= 0),
+        FieldKind::Names => all(nonblank),
+        FieldKind::Counts => object_ok(v, CODEX_COUNTS),
+        FieldKind::Settings => object_ok(v, CODEX_SETTINGS),
+        FieldKind::Policy => nonblank(v) || object_ok(v, &[("granular", FieldKind::Obj)]),
+        FieldKind::Tier => object_ok(v, &[("inherited_service_tier?", FieldKind::Name)]),
+        FieldKind::Retention => object_ok(v, &[("assistant_record_bytes?", FieldKind::Uint), ("user_record_bytes?", FieldKind::Uint)]),
     }
+}
+
+fn nonblank(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn object_ok(v: &Value, fields: &[(&str, FieldKind)]) -> bool {
+    v.as_object().is_some_and(|o| exact(o, fields, 0))
+}
+
+/// `o` has exactly the fields named (`?` marks an optional one) and `seen` members already counted.
+fn exact(o: &serde_json::Map<String, Value>, fields: &[(&str, FieldKind)], mut seen: usize) -> bool {
+    for (name, k) in fields {
+        let (key, optional) = name.strip_suffix('?').map_or((*name, false), |n| (n, true));
+        match o.get(key) {
+            None if optional => {}
+            Some(v) if kind_ok(*k, v) => seen += 1,
+            _ => return false,
+        }
+    }
+    o.len() == seen
 }
 
 /// `r` has exactly the fields of one `CLAUDE_META` record.
@@ -456,16 +502,7 @@ fn meta_ok(r: &Value, fields: &[(&str, FieldKind)]) -> Result<(), &'static str> 
         return Err("sessionId");
     }
     // `type` and `sessionId` are counted; anything else must be named
-    let mut seen = 2;
-    for (name, k) in fields {
-        let (key, optional) = name.strip_suffix('?').map_or((*name, false), |n| (n, true));
-        match o.get(key) {
-            None if optional => {}
-            Some(v) if kind_ok(*k, v) => seen += 1,
-            _ => return Err("record"),
-        }
-    }
-    (o.len() == seen).then_some(()).ok_or("record")
+    exact(o, fields, 2).then_some(()).ok_or("record")
 }
 
 /// A request blob's message: a system text, a user text or tool result, an assistant request with at least one tool use beside
@@ -599,6 +636,61 @@ const CODEX_ITEMS_LEFT: &[&str] = &[
     "Plan", "EnteredReviewMode", "ExitedReviewMode",
 ];
 
+const CODEX_COUNTS: &[(&str, FieldKind)] = &[
+    ("input_tokens", FieldKind::Count),
+    ("cached_input_tokens", FieldKind::Count),
+    ("cache_write_input_tokens?", FieldKind::Count),
+    ("output_tokens", FieldKind::Count),
+    ("reasoning_output_tokens", FieldKind::Count),
+    ("total_tokens", FieldKind::Count),
+];
+/// A `thread_settings` snapshot (0018 plan, P7 Codex records): exactly these fields, `?` marks an optional one.
+const CODEX_SETTINGS: &[(&str, FieldKind)] = &[
+    ("model", FieldKind::Name),
+    ("model_provider_id", FieldKind::Name),
+    ("approval_policy", FieldKind::Policy),
+    ("approvals_reviewer", FieldKind::Name),
+    ("requested_approvals_reviewer?", FieldKind::Name),
+    ("permission_profile", FieldKind::Obj),
+    ("active_permission_profile?", FieldKind::Obj),
+    ("cwd", FieldKind::Name),
+    ("runtime_workspace_roots?", FieldKind::Names),
+    ("service_tier?", FieldKind::Name),
+    ("reasoning_effort?", FieldKind::Name),
+    ("reasoning_summary?", FieldKind::Name),
+    ("personality?", FieldKind::Name),
+    ("collaboration_mode", FieldKind::Obj),
+    ("disabled_plugin_ids?", FieldKind::Names),
+    ("spawn_environment_ids?", FieldKind::Names),
+    ("spawn_service_tier_override?", FieldKind::Tier),
+    ("guardian_retention?", FieldKind::Retention),
+];
+/// The fields of a record: each name (`?` marks an optional one) and its kind.
+type Fields = &'static [(&'static str, FieldKind)];
+/// The outer line of the Codex records below.
+const CODEX_OUTER: &[(&str, FieldKind)] = &[("timestamp", FieldKind::Name), ("ordinal?", FieldKind::Uint), ("type", FieldKind::Str), ("payload", FieldKind::Obj)];
+/// Codex bookkeeping records (0018 spec 3, Codex bookkeeping records): the outer `type`, the payload `type` where the record
+/// is an `event_msg`, and the exact payload fields. Nothing is read out of them.
+const CODEX_META: &[(&str, Option<&str>, Fields)] = &[
+    ("world_state", None, &[("full", FieldKind::Bool), ("state", FieldKind::Obj)]),
+    (
+        "token_usage_record",
+        None,
+        &[
+            ("thread_id", FieldKind::Name),
+            ("turn_id", FieldKind::Name),
+            ("session_id", FieldKind::Name),
+            ("root_turn_id", FieldKind::Name),
+            ("response_id", FieldKind::Name),
+            ("model?", FieldKind::Name),
+            ("usage", FieldKind::Counts),
+            ("turn_token_usage", FieldKind::Counts),
+            ("thread_token_usage", FieldKind::Counts),
+        ],
+    ),
+    ("event_msg", Some("thread_settings_applied"), &[("type", FieldKind::Str), ("thread_id?", FieldKind::Name), ("thread_settings", FieldKind::Settings)]),
+];
+
 /// Message `content`: a string, or elements that are objects of a known type: a text type with a string `text`, or a
 /// non-text type (images, skills, mentions). A text under an unknown type is a changed shape.
 fn codex_message(c: &Value) -> Result<(), &'static str> {
@@ -611,6 +703,11 @@ fn codex_message(c: &Value) -> Result<(), &'static str> {
 
 fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     let t = r["type"].as_str().ok_or("type")?;
+    // a bookkeeping record is left out only whole: the exact outer line and payload under its own discriminators
+    if let Some((_, _, fields)) = CODEX_META.iter().find(|(top, inner, _)| *top == t && inner.is_none_or(|i| r["payload"]["type"] == i)) {
+        let ok = r.as_object().is_some_and(|o| exact(o, CODEX_OUTER, 0)) && r["payload"].as_object().is_some_and(|p| exact(p, fields, 0));
+        return ok.then_some(false).ok_or("record");
+    }
     if matches!(t, "event_msg" | "response_item" | "session_meta" | "turn_context" | "compacted") && !r["payload"].is_object() {
         return Err("payload");
     }
