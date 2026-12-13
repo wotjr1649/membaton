@@ -32,6 +32,21 @@ Verify the [Claude bookkeeping contract](spec.md#claude-bookkeeping-records) usi
 
 Exercise mixed assistant request copies with several tool calls, signed or redacted blocks and text. Test malformed siblings before and after the tools, a missing tool, other roles, an unknown record after a valid copy and ordinary messages on both sides. Reopen a partially summarized session with unchanged bytes and an old parser block, consume the remaining eligible input exactly once and never include replay material. Retain the earlier upgrade and current-version controls. Use the same scoring and stop rules for any subsequent authorized evaluation.
 
+## P7 Codex records
+
+For the [Codex bookkeeping exclusions](spec.md#codex-bookkeeping-records), use this supported `thread_settings` matrix. Require exact keys, with `?` for optional fields. Strings are nonblank.
+
+| Shape | Fields |
+| --- | --- |
+| String | `model`, `model_provider_id`, `cwd`, `approvals_reviewer`, `requested_approvals_reviewer?`, `service_tier?`, `reasoning_effort?`, `reasoning_summary?`, `personality?` |
+| String or object with only the opaque object `granular` | `approval_policy` |
+| Opaque object | `permission_profile`, `collaboration_mode`, `active_permission_profile?` |
+| Array of strings | `runtime_workspace_roots?`, `disabled_plugin_ids?`, `spawn_environment_ids?` |
+| Object with only string `inherited_service_tier?` | `spawn_service_tier_override?` |
+| Object with only unsigned 64-bit integers `assistant_record_bytes?`, `user_record_bytes?` | `guardian_retention?` |
+
+Reproduce each new shape and their combined order synthetically. Test omissions, bad types, extras, wrong nesting or role, mixed envelopes, invalid counts and unknown neighbors. Keep eligible messages, commands, MCP calls, failures and changed files in order, with no material from metadata. Check exclusions alone cost no call. Reopen unchanged input at a previous parser block before its retry, consume the eligible suffix once and verify the exact final offset. Retain all previous upgrade and same-parser controls. Repeat full checks and independent step and whole-change review. Any further paid evaluation needs a separate decision and keeps the declared scoring and stop rules.
+
 ## Regression matrix
 
 - **Input.** Place unique markers before, inside and after a former middle cut. Assert fake backend receives each eligible marker exactly once in order on successful consecutive pieces. Include multiple items per record, Unicode at limits, modified paths, blocks spanning records, a record over one piece, 8 MiB boundaries, no LF, stale and fresh tails, no content, partial UTF-8, malformed and unknown records. Check no excluded content, secret or future item reaches an earlier piece. Preserve redaction and all per-item rules. Test metadata mixed with unknown content, wrapper changes, bad block types and malformed inner fields on both hosts. Split the unknown run across small reads and restart at exactly 64 KiB and just above it. Confirm the cursor stops before that record.
