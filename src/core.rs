@@ -340,6 +340,16 @@ impl Core {
         {
             log(&format!("review: failed: database error: {e}"));
         }
+        // old migration backups (0017 spec 9) go only after a prune that ran, so its settings, hold and clock rules apply, and only while
+        // settings.json still holds the values this daemon started with; no database connection is held for the file work
+        if matches!(prune, Some(PruneOutcome::Done { .. })) && self.settings_stop().is_none() {
+            match crate::backups::clean(&home.dir, "membaton.db", w, self.settings.retention_backup, |name| log(&format!("backup: deleted {name}"))) {
+                Err(crate::backups::Problem::Link) => log("backup: cleanup skipped: a folder on the way is a link or not a folder"),
+                Err(crate::backups::Problem::Unavailable) => log("backup: cleanup skipped: a folder on the way cannot be opened"),
+                Ok(c) if c.unreadable > 0 => log(&format!("backup: cleanup incomplete: {} entries could not be read", c.unreadable)),
+                Ok(_) => {}
+            }
+        }
         let swept = match daemon::hold(&upgrade::lock_path(home)) {
             Ok(Some(_held)) => {
                 upgrade::sweep(home);

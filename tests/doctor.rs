@@ -121,6 +121,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] Codex plugin:", "plugin "),
         ("[ok] database:", "integrity ok, schema 8"),
         ("[ok] last prune:", "not yet"),
+        ("[ok] backups:", "no migration backups; the daemon's hourly tick deletes a backup once its name time and its file time are both more than 30d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
         ("[ok] summarizer calls:", "0 today"),
         ("[warn] summarizer:", "no backend is listed"),
@@ -1330,4 +1331,130 @@ mod standing_lines {
         std::fs::remove_file(logs.join("hook.log")).unwrap();
         assert!(!lab.run().text().contains("quote checks failed"));
     }
+}
+
+/// 0017 spec 9: doctor counts the exact backups with their bytes and oldest, warns about forgotten text, shows the sizes of the
+/// Codex diagnostic database and sandbox logs of MemBaton's own Codex home only, and changes nothing.
+#[test]
+fn backups_and_own_codex_logs_are_reported_without_changing_a_file() {
+    let lab = Lab::good();
+    let home = lab.h.path().to_path_buf();
+    let old = 1_700_000_000_000_i64;
+    for (name, body) in [(format!("membaton.db.v7-{old}.bak"), "12345678"), (format!("membaton.db.v6-{}-1.bak", old + 5), "1234"), (format!("membaton.db.v7-{old}-0.bak"), "impostor"), ("MEMBATON.DB.v7-1.bak".into(), "impostor")] {
+        std::fs::write(home.join(name), body).unwrap();
+    }
+    let own = home.join("state").join("codex-home");
+    std::fs::create_dir_all(own.join(".sandbox")).unwrap();
+    std::fs::write(own.join("logs_2.sqlite"), b"12345").unwrap();
+    std::fs::write(own.join("logs_2.sqlite-wal"), b"123").unwrap();
+    std::fs::write(own.join(".sandbox").join("sandbox.2026-01-02.log"), b"abcd").unwrap();
+    std::fs::write(own.join(".sandbox").join("sandbox.log"), b"not a rotated log").unwrap();
+    // the user's own Codex home (here the fallback home of the Ctx) is never read
+    std::fs::create_dir_all(lab.codex_home.path().join(".sandbox")).unwrap();
+    std::fs::write(lab.codex_home.path().join(".sandbox").join("sandbox.2026-01-02.log"), vec![b'x'; 5000]).unwrap();
+    std::fs::write(lab.codex_home.path().join("logs_2.sqlite"), vec![b'x'; 7000]).unwrap();
+    // each entry is opened for its metadata: a listing alone can carry a directory time NTFS has not refreshed yet
+    let snapshot = |dirs: &[&Path]| -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+        let mut v = Vec::new();
+        for d in dirs {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let m = std::fs::symlink_metadata(e.path()).unwrap();
+                v.push((e.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+        v.sort();
+        v
+    };
+    let dirs = [home.as_path(), own.as_path(), &own.join(".sandbox"), lab.codex_home.path(), &lab.codex_home.path().join(".sandbox")];
+    let _settle = snapshot(&dirs);
+    let before = snapshot(&dirs);
+    let r = lab.run();
+    assert_eq!(snapshot(&dirs), before, "doctor changes no file");
+    assert!(has(&r, "[warn] backups:", "2 migration backups, 12 bytes, the oldest from 2023-11-14 22:13 UTC;"), "{}", r.text());
+    assert!(has(&r, "[warn] backups:", "forgotten or purged") && has(&r, "[warn] backups:", "30d"), "{}", r.text());
+    assert!(has(&r, "[ok] codex logs:", "diagnostic database 8 bytes in 2 files; 1 sandbox logs, 4 bytes"), "{}", r.text());
+    let mine: String = r.lines.iter().filter(|l| l.contains("backups:") || l.contains("codex logs:")).cloned().collect::<Vec<_>>().join("\n");
+    assert!(!mine.contains("impostor") && !mine.contains("membaton.db.v") && !mine.contains("sandbox.20") && !mine.contains(&home.to_string_lossy().into_owned()), "no name, content or path: {mine}");
+    // output stays one line however many backups there are
+    for i in 0..300 {
+        std::fs::write(home.join(format!("membaton.db.v7-{}.bak", old + 10 + i)), b"x").unwrap();
+    }
+    let r = lab.run();
+    assert_eq!(r.lines.iter().filter(|l| l.contains("backups:")).count(), 1);
+    assert!(has(&r, "[warn] backups:", "302 migration backups, 312 bytes"), "{}", r.text());
+}
+
+/// A link on the way to the Codex home or its folders is never listed or followed, and is not reported as empty.
+#[test]
+fn a_link_in_the_codex_home_chain_is_reported_not_read() {
+    let lab = Lab::good();
+    let elsewhere = TempDir::new("doctor-elsewhere");
+    std::fs::create_dir_all(elsewhere.path().join("codex-home").join(".sandbox")).unwrap();
+    std::fs::write(elsewhere.path().join("codex-home").join("logs_2.sqlite"), b"12345").unwrap();
+    std::fs::write(elsewhere.path().join("codex-home").join(".sandbox").join("sandbox.2026-01-02.log"), b"abcd").unwrap();
+    let state = lab.h.path().join("state");
+    let junction = |link: &Path, target: &Path| {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(made.status.success(), "a junction: {made:?}");
+    };
+    // the state parent is a link (the real one is set aside and put back)
+    let aside = lab.h.path().join("state-aside");
+    std::fs::rename(&state, &aside).unwrap();
+    junction(&state, elsewhere.path());
+    let r = lab.run();
+    assert!(has(&r, "[warn] codex logs:", "a folder on the way is a link"), "{}", r.text());
+    assert!(!r.text().contains("diagnostic database"), "{}", r.text());
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::rename(&aside, &state).unwrap();
+    // the Codex home is a plain folder and its .sandbox a link
+    std::fs::create_dir_all(state.join("codex-home")).unwrap();
+    std::fs::write(state.join("codex-home").join("logs_2.sqlite"), b"123").unwrap();
+    junction(&state.join("codex-home").join(".sandbox"), &elsewhere.path().join("codex-home").join(".sandbox"));
+    let r = lab.run();
+    assert!(has(&r, "[warn] codex logs:", "a folder on the way is a link"), "{}", r.text());
+    assert!(has(&r, "[warn] codex logs:", "diagnostic database 3 bytes in 1 files; 0 sandbox logs"), "the partial total is a warning\n{}", r.text());
+    assert!(!r.text().contains("[ok] codex logs:"), "{}", r.text());
+    std::fs::remove_dir(state.join("codex-home").join(".sandbox")).unwrap();
+    // the MemBaton folder itself reached through a link above it
+    assert!(elsewhere.path().join("codex-home").join(".sandbox").join("sandbox.2026-01-02.log").exists());
+}
+
+/// A Codex log measurement that left a file unverified is a warning, never an ok total; an unavailable backup folder keeps the
+/// retention and privacy warning.
+#[test]
+fn an_incomplete_measurement_and_an_unavailable_backup_folder_are_warnings() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+    let lab = Lab::good();
+    let own = lab.h.path().join("state").join("codex-home").join(".sandbox");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("sandbox.2026-01-02.log"), b"abcd").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[ok] codex logs:", "1 sandbox logs, 4 bytes"), "complete: ok\n{}", r.text());
+    // a second name for the file, so it cannot be verified; and a name that is no possible date, which is not counted at all
+    let outside = TempDir::new("doctor-outside");
+    std::fs::write(outside.path().join("target"), b"0123456789").unwrap();
+    std::fs::hard_link(outside.path().join("target"), own.join("sandbox.2026-01-08.log")).unwrap();
+    std::fs::write(own.join("sandbox.2026-02-31.log"), b"not a date").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] codex logs:", "1 sandbox logs, 4 bytes (plus 1 files that could not be verified") && has(&r, "[warn] codex logs:", "the count is incomplete"), "{}", r.text());
+    assert!(!r.text().contains("[ok] codex logs:"), "{}", r.text());
+    // the backup folder cannot be opened: not checked, never "no backups", and the warnings stay
+    let _held = std::fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).share_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(lab.h.path()).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] backups:", "not checked: a folder on the way cannot be opened"), "{}", r.text());
+    assert!(has(&r, "[warn] backups:", "forgotten or purged") && has(&r, "[warn] backups:", "30d"), "{}", r.text());
+    assert!(!r.text().contains("[ok] backups:"), "{}", r.text());
+}
+
+/// The same suffix rule as the cleanup: the last name `reserve` can write counts, the first impossible one does not.
+#[test]
+fn doctor_counts_only_collision_suffixes_that_reserve_can_write() {
+    let lab = Lab::good();
+    let ms = 1_700_000_000_000_i64;
+    for (name, body) in [(format!("membaton.db.v7-{ms}-2147483647.bak"), "123"), (format!("membaton.db.v7-{ms}-2147483648.bak"), "impossible"), (format!("membaton.db.v7-{ms}-4294967295.bak"), "impossible")] {
+        std::fs::write(lab.h.path().join(name), body).unwrap();
+    }
+    let r = lab.run();
+    assert!(has(&r, "[warn] backups:", "1 migration backups, 3 bytes, the oldest from 2023-11-14 22:13 UTC;"), "{}", r.text());
 }

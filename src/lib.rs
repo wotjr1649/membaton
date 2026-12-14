@@ -1,5 +1,6 @@
 pub mod account;
 pub mod auth;
+pub mod backups;
 pub mod client;
 pub mod core;
 pub mod daemon;

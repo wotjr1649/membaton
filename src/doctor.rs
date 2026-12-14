@@ -65,6 +65,7 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
         None => r.warn("git", "not found (neither Git for Windows' registry entry nor git.path): Git scopes are unavailable"),
     }
     database(c, s, &mut r);
+    backups(c, s, &mut r);
     summarizer(c, s, &mut r);
     log_items(c, &mut r);
     // where Path may lack the install folder, commands name the installed exe by its full path (spec 5)
@@ -424,6 +425,53 @@ fn hosts(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
 }
 
 // ---- the database and the summarizer ----
+
+/// 0017 spec 9: the migration backups beside the database (count, bytes, oldest), when the daemon deletes one, and the sizes of the
+/// Codex diagnostic database and sandbox logs in MemBaton's own Codex home, which Codex limits itself (never the user's Codex home).
+/// Read only; every folder is checked whole before it is listed, and what could not be read or verified is counted, never dropped.
+fn backups(c: &Ctx, s: &settings::Settings, r: &mut Report) {
+    let secs = s.retention_backup.as_secs();
+    let age = [(86_400, 'd'), (3_600, 'h')].into_iter().find(|(u, _)| secs.is_multiple_of(*u)).map_or_else(|| format!("{secs}s"), |(u, l)| format!("{}{l}", secs / u));
+    let when = format!(
+        "the daemon's hourly tick deletes a backup once its name time and its file time are both more than {age} old (`retention.backup`), after a prune that ran; a backup can still hold text forgotten or purged after it was made"
+    );
+    let partial = |t: &crate::backups::Tally| {
+        if t.unverified + t.unreadable == 0 {
+            String::new()
+        } else {
+            format!(" (plus {} files that could not be verified and {} entries that could not be read: the count is incomplete)", t.unverified, t.unreadable)
+        }
+    };
+    let reason = |p: crate::backups::Problem| match p {
+        crate::backups::Problem::Link => "a folder on the way is a link or not a folder",
+        crate::backups::Problem::Unavailable => "a folder on the way cannot be opened (access or another error)",
+    };
+    match crate::backups::stock(&c.home.dir, "membaton.db") {
+        Err(p) => r.warn("backups", format!("not checked: {}; {when}", reason(p))),
+        Ok(t) if t.count + t.unverified + t.unreadable == 0 => r.ok("backups", format!("no migration backups; {when}")),
+        Ok(t) => {
+            let oldest = t.oldest_ms.map_or_else(String::new, |o| format!(", the oldest from {} UTC", crate::summarizer::utc(o)));
+            let line = format!("{} migration backups, {} bytes{oldest}{}; {when}", t.count, t.bytes, partial(&t));
+            r.warn("backups", line);
+        }
+    }
+    let l = crate::backups::codex_logs(&codex::codex_home(&c.home.dir));
+    if let Some(p) = l.problem {
+        r.warn("codex logs", format!("not fully checked in MemBaton's own Codex home: {}", reason(p)));
+    }
+    if l.db.count + l.db.unverified + l.sandbox.count + l.sandbox.unverified + l.sandbox.unreadable > 0 {
+        let text = format!(
+            "diagnostic database {} bytes in {} files{}; {} sandbox logs, {} bytes{}; in MemBaton's own Codex home; Codex limits them itself, so MemBaton deletes none",
+            l.db.bytes, l.db.count, partial(&l.db), l.sandbox.count, l.sandbox.bytes, partial(&l.sandbox)
+        );
+        // a measurement that left a file or folder unverified is never shown as a verified total
+        if l.problem.is_some() || l.db.unverified + l.sandbox.unverified + l.sandbox.unreadable > 0 {
+            r.warn("codex logs", text);
+        } else {
+            r.ok("codex logs", text);
+        }
+    }
+}
 
 fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     let db = c.home.dir.join("membaton.db");
