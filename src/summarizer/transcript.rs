@@ -2,6 +2,9 @@
 //! (0001 evidence, S1c), the last turn record, and the item and total limits.
 
 use crate::scope::Host;
+use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -17,7 +20,8 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// 2: Claude request and state records, and tool references in Claude tool results.
 /// 3: mixed assistant request copies (tool uses beside text and reasoning).
 /// 4: Codex world state, token usage and thread settings records.
-pub const PARSER: i64 = 4;
+/// 5: Claude `repl-mode` and Codex web search extension records (U115).
+pub const PARSER: i64 = 5;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 pub const TEXT_MAX: usize = 2000;
@@ -414,6 +418,16 @@ enum FieldKind {
     Msg,
     /// A string that is not blank.
     Name,
+    /// A string equal to the literal.
+    Lit(&'static str),
+    /// A string or null.
+    StrOrNull,
+    /// An array of strings, or null.
+    StrsOrNull,
+    /// An array of any values (opaque: never read).
+    Arr,
+    /// A web search extension item (U115).
+    Web,
     /// A nonnegative signed 64-bit integer.
     Count,
     /// An array of nonblank strings.
@@ -457,6 +471,7 @@ const CLAUDE_META: &[(&str, &[(&str, FieldKind)])] = &[
     ("data-flow-records", &[("v", FieldKind::Int), ("records", FieldKind::Objs), ("snapshot?", FieldKind::Bool)]),
     ("atis-latch", &[("atis", FieldKind::Str)]),
     ("tools-used", &[("tools", FieldKind::Strs)]),
+    ("repl-mode", &[("replMode", FieldKind::Bool)]),
     (
         "cost-state",
         &[
@@ -488,6 +503,11 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Shape => ["system", "tools"].iter().all(|k| v[k].is_array()),
         FieldKind::Msg => blob_message_ok(v),
         FieldKind::Name => nonblank(v),
+        FieldKind::Lit(s) => v.as_str() == Some(s),
+        FieldKind::StrOrNull => v.is_null() || v.is_string(),
+        FieldKind::StrsOrNull => v.is_null() || all(Value::is_string),
+        FieldKind::Arr => v.is_array(),
+        FieldKind::Web => object_ok(v, CODEX_WEB_ITEM) && web_action_ok(&v["action"]),
         FieldKind::Count => v.as_i64().is_some_and(|n| n >= 0),
         FieldKind::Names => all(nonblank),
         FieldKind::Counts => object_ok(v, CODEX_COUNTS),
@@ -496,6 +516,93 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Tier => object_ok(v, &[("inherited_service_tier?", FieldKind::Name)]),
         FieldKind::Retention => object_ok(v, &[("assistant_record_bytes?", FieldKind::Uint), ("user_record_bytes?", FieldKind::Uint)]),
     }
+}
+
+/// The one parse of a line (U115). Besides the value it learns, at the structural levels only (the line, its `payload`, the payload's
+/// `item` and the item's `action`), whether a key repeats and whether a `type` of any occurrence names a new record (`repl-mode`
+/// on the line, `Extension` on the item). The parsed map keeps only the last of a repeated key and cannot show either, and a repeat
+/// next to a new discriminator is ambiguous: the line is unknown, whichever spelling (an escape and its character are one key or
+/// value) or order the pair has. It also notes whether any `type` of the line itself says `session_meta`: an ambiguous line that may be
+/// a Codex session boundary still has a say about ownership, copied history and origin (the evidence reader), though never about text.
+/// Everything else is read as before, opaque data included.
+struct Scan<'a> {
+    level: Option<u8>,
+    seen: &'a std::cell::Cell<(bool, bool, bool)>,
+}
+
+impl<'de> DeserializeSeed<'de> for Scan<'_> {
+    type Value = Value;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Scan<'_> {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut v = Vec::new();
+        while let Some(x) = a.next_element::<Value>()? {
+            v.push(x);
+        }
+        Ok(Value::Array(v))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let Some(level) = self.level else { return Value::deserialize(MapAccessDeserializer::new(a)) };
+        let mut map = serde_json::Map::new();
+        while let Some(k) = a.next_key::<String>()? {
+            let below = match (level, k.as_str()) {
+                (0, "payload") => Some(1),
+                (1, "item") => Some(2),
+                (2, "action") => Some(3),
+                _ => None,
+            };
+            let v = a.next_value_seed(Scan { level: below, seen: self.seen })?;
+            let (mut repeated, mut new, mut boundary) = self.seen.get();
+            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode")) | (2, Some("Extension")));
+            boundary |= level == 0 && k == "type" && v.as_str() == Some("session_meta");
+            repeated |= map.insert(k, v).is_some();
+            self.seen.set((repeated, new, boundary));
+        }
+        Ok(Value::Object(map))
+    }
+}
+
+/// A parsed line: its value, whether it is ambiguous (see `Scan`) and whether any `type` of it says `session_meta`. The summarizer's
+/// classification and the quote evidence reader both treat an ambiguous line as unknown.
+pub struct Line {
+    pub value: Value,
+    pub ambiguous: bool,
+    pub boundary: bool,
+}
+
+pub fn parse_line(text: &str) -> serde_json::Result<Line> {
+    let seen = std::cell::Cell::new((false, false, false));
+    let mut d = serde_json::Deserializer::from_str(text);
+    let v = Scan { level: Some(0), seen: &seen }.deserialize(&mut d)?;
+    d.end()?;
+    let (repeated, new, boundary) = seen.get();
+    Ok(Line { value: v, ambiguous: repeated && new, boundary })
 }
 
 fn nonblank(v: &Value) -> bool {
@@ -730,8 +837,49 @@ fn codex_message(c: &Value) -> Result<(), &'static str> {
     }
 }
 
+/// The payload of a completed web search extension (U115, transcript.md): the item's own fields are `CODEX_WEB_ITEM`.
+const CODEX_WEB_PAYLOAD: &[(&str, FieldKind)] = &[
+    ("type", FieldKind::Lit("item_completed")),
+    ("thread_id", FieldKind::Name),
+    ("turn_id", FieldKind::Name),
+    ("started_at_ms", FieldKind::Uint),
+    ("completed_at_ms", FieldKind::Uint),
+    ("item", FieldKind::Web),
+];
+const CODEX_WEB_ITEM: &[(&str, FieldKind)] = &[
+    ("type", FieldKind::Lit("Extension")),
+    ("kind", FieldKind::Lit("web.search")),
+    ("id", FieldKind::Name),
+    ("query", FieldKind::Str),
+    ("action", FieldKind::Obj),
+    ("results", FieldKind::Arr),
+];
+
+/// The three actions of a web search, each with exactly its fields; any other action is unknown.
+fn web_action_ok(a: &Value) -> bool {
+    let kind = FieldKind::Name;
+    match a["type"].as_str() {
+        Some("openPage") => object_ok(a, &[("type", FieldKind::Lit("openPage")), ("url", kind)]),
+        Some("findInPage") => object_ok(a, &[("type", FieldKind::Lit("findInPage")), ("url", kind), ("pattern", kind)]),
+        Some("search") => {
+            object_ok(a, &[("type", FieldKind::Lit("search")), ("query", FieldKind::StrOrNull), ("queries", FieldKind::StrsOrNull)])
+                && (nonblank(&a["query"]) || a["queries"].as_array().is_some_and(|q| q.iter().any(nonblank)))
+        }
+        _ => false,
+    }
+}
+
+/// A completed web search extension is left out only whole: the exact outer line, payload, item and action (an ambiguous line never
+/// gets here: `classify` refuses it first).
+fn web_search_ok(r: &Value) -> bool {
+    r.as_object().is_some_and(|o| exact(o, CODEX_OUTER, 0)) && r["payload"].as_object().is_some_and(|p| exact(p, CODEX_WEB_PAYLOAD, 0))
+}
+
 fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     let t = r["type"].as_str().ok_or("type")?;
+    if t == "event_msg" && r["payload"]["type"] == "item_completed" && r["payload"]["item"]["type"] == "Extension" {
+        return web_search_ok(r).then_some(false).ok_or("record");
+    }
     // a bookkeeping record is left out only whole: the exact outer line and payload under its own discriminators
     if let Some((_, _, fields)) = CODEX_META.iter().find(|(top, inner, _)| *top == t && inner.is_none_or(|i| r["payload"]["type"] == i)) {
         let ok = r.as_object().is_some_and(|o| exact(o, CODEX_OUTER, 0)) && r["payload"].as_object().is_some_and(|p| exact(p, fields, 0));
@@ -804,8 +952,8 @@ fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
 /// exclusion advances without a call; anything not understood, whatever its wrapper says, is `Unknown`.
 pub fn classify(host: Host, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
     let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };
-    let Ok(r) = serde_json::from_str::<Value>(text) else { return Class::Unknown("json") };
-    if !r.is_object() {
+    let Ok(Line { value: r, ambiguous, .. }) = parse_line(text) else { return Class::Unknown("json") };
+    if !r.is_object() || ambiguous {
         return Class::Unknown("record");
     }
     let mut b = Builder { items: vec![], files: vec![], clean };

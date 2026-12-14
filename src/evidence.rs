@@ -8,7 +8,7 @@ use crate::redact::{self, Opts};
 use crate::sanitize;
 use crate::scope::{Host, sha256_hex};
 use crate::search::bigram;
-use crate::summarizer::transcript::WINDOW;
+use crate::summarizer::transcript::{Line, WINDOW, parse_line};
 use serde_json::Value;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -29,10 +29,10 @@ const HOST_TAGS: [&str; 13] = [
     "bash-input", "bash-stdout", "bash-stderr", "task-notification", "user-prompt-submit-hook", "membaton-data",
 ];
 const INTERRUPTED: &str = "[Request interrupted by user";
-const CLAUDE_TYPES: [&str; 24] = [
+const CLAUDE_TYPES: [&str; 25] = [
     "user", "assistant", "system", "attachment", "progress", "summary", "file-history-snapshot", "queue-operation", "ai-title", "custom-title", "last-prompt",
     "permission-mode", "pr-link", "agent-name", "tag", "mode", "api-request-route", "api-request-shape", "api-request-blob", "api-request", "data-flow-records",
-    "atis-latch", "tools-used", "cost-state",
+    "atis-latch", "tools-used", "cost-state", "repl-mode",
 ];
 const CODEX_TYPES: [&str; 7] = ["event_msg", "response_item", "session_meta", "turn_context", "compacted", "world_state", "token_usage_record"];
 const TEXT_TYPES: [&str; 4] = ["text", "Text", "input_text", "output_text"];
@@ -265,7 +265,11 @@ fn origin(p: &Value) -> Option<&'static str> {
 
 /// The head of a Codex rollout from its first complete line.
 pub fn codex_head(first: Option<&[u8]>, session: &str) -> Head {
-    let Some(r) = first.and_then(|l| serde_json::from_slice::<Value>(l).ok()) else { return Head::Missing };
+    let Some(Line { value: r, ambiguous, boundary }) = first.and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| parse_line(l).ok()) else { return Head::Missing };
+    if ambiguous {
+        // an unreadable line gives no own head, and one that may be a session_meta must not turn a foreign file into a verifiable one
+        return if boundary { Head::Foreign } else { Head::Missing };
+    }
     if r["type"] != "session_meta" || !r["payload"].is_object() {
         return Head::Missing;
     }
@@ -286,11 +290,21 @@ pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Ty
     for line in text.split_inclusive(|&b| b == b'\n') {
         let offset = at;
         at += line.len() as u64;
-        let r = std::str::from_utf8(line).ok().and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_object);
-        let Some(r) = r else {
+        let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line(s).ok()).filter(|l| l.value.is_object());
+        let Some(Line { value: r, ambiguous, boundary }) = parsed else {
             out.unknown += 1;
             continue;
         };
+        // a line with a repeated key beside a new record's discriminator is ambiguous: no evidence, as a malformed one, and no neighbor
+        // hidden. Codex only: one that may be a session_meta is still a possible boundary of unknown owner and origin, so what follows is
+        // no longer attributed (until the session's own clean record) and the origin is in doubt; nothing it says is read
+        if ambiguous {
+            out.unknown += 1;
+            if host == Host::Codex && boundary {
+                (current, conflict) = (false, true);
+            }
+            continue;
+        }
         let Some(t) = r["type"].as_str() else {
             out.unknown += 1;
             continue;

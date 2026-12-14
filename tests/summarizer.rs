@@ -8785,8 +8785,14 @@ fn a_stored_parser_two_block_at_a_mixed_request_copy_resumes_with_only_the_new_e
 }
 
 #[test]
-fn the_parser_version_moves_to_four_for_the_codex_bookkeeping_correction() {
-    assert_eq!(transcript::PARSER, 4);
+fn the_parser_version_moves_past_four_for_the_codex_bookkeeping_correction() {
+    const { assert!(transcript::PARSER >= 4) };
+}
+
+/// 0017 P7a: the version that makes parser 4's blocks readable again.
+#[test]
+fn p7a_the_parser_version_moves_to_five_for_the_claude_mode_and_codex_web_search_records() {
+    assert_eq!(transcript::PARSER, 5);
 }
 
 
@@ -9314,7 +9320,7 @@ const CX_RESUMED: [&str; 7] =
 /// parser-3 run is the private upgrade exercise of the change.
 #[test]
 fn a_stored_earlier_parser_block_at_a_codex_bookkeeping_record_resumes_with_only_the_new_eligible_suffix() {
-    for stored in [1, 2, 3] {
+    for stored in [1, 2, 3, 4] {
         assert_ne!(stored, transcript::PARSER, "the stored version is an earlier one");
         let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
@@ -10651,4 +10657,750 @@ fn p6r_an_answer_must_be_a_json_object_and_keeps_rejecting_duplicate_and_unknown
     assert!(summarizer::parse_answer(&p6r_answer("[]", &format!(r#","extra":"{m}""#), "[]")).is_none(), "unknown field");
     assert!(summarizer::parse_answer(&format!(r#"{},"conflicts":[]}}"#, object.trim_end_matches('}'))).is_none(), "duplicate field");
     assert!(summarizer::parse_answer(&object.replace(r#""goal":"g","#, "")).is_none(), "missing field");
+}
+
+
+// ---- 0017 P7a (U115): Claude repl-mode and Codex web search extension records; the wait notice of an unchanged blocked position ----
+// Synthetic, inert content only: every value that must never reach a backend, a log or a store carries the word PAYLOAD.
+
+/// The one observed form of a Claude mode record.
+fn p7a_mode(on: bool) -> Value {
+    json!({"type": "repl-mode", "sessionId": CSID, "replMode": on})
+}
+
+/// A Codex completed web search extension with the given action; results are opaque.
+fn p7a_web(action: Value) -> Value {
+    cx_env(
+        "event_msg",
+        json!({"type": "item_completed", "thread_id": "th-0", "turn_id": "tu-0", "started_at_ms": 1, "completed_at_ms": 2,
+            "item": {"type": "Extension", "kind": "web.search", "id": "ws-0", "query": "PAYLOAD-query", "action": action,
+                "results": [{"PAYLOAD-r": ["PAYLOAD-x"]}, "PAYLOAD-s", 3, null]}}),
+    )
+}
+fn p7a_open() -> Value {
+    json!({"type": "openPage", "url": "https://PAYLOAD.invalid/page"})
+}
+fn p7a_find() -> Value {
+    json!({"type": "findInPage", "url": "https://PAYLOAD.invalid/page", "pattern": "PAYLOAD-pattern"})
+}
+fn p7a_search() -> Value {
+    json!({"type": "search", "query": "PAYLOAD-q", "queries": ["PAYLOAD-q1", "PAYLOAD-q2"]})
+}
+
+#[test]
+fn p7a_claude_a_repl_mode_record_is_a_confirmed_exclusion_only_for_claude() {
+    for on in [true, false] {
+        assert_eq!(kind(Host::Claude, &p7a_mode(on)), transcript::Class::Left, "replMode {on}");
+        assert!(is_unknown(Host::Codex, &p7a_mode(on)), "a Codex transcript has no such record");
+    }
+}
+
+#[test]
+fn p7a_claude_the_text_after_a_repl_mode_record_is_summarized_and_the_position_passes_it() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[cu("alpha-before"), p7a_mode(true), ca("beta-after"), p7a_mode(false), cu("gamma-last")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
+    let order = ["User: alpha-before", "Assistant: beta-after", "User: gamma-last"];
+    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
+    assert!(!ins[0].contains("repl"), "{}", ins[0]);
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes both mode records");
+    assert_eq!(lab.col(Host::Claude, "A", "block_len"), None);
+}
+
+#[test]
+fn p7a_codex_a_web_search_extension_is_a_confirmed_exclusion_only_for_codex() {
+    for v in [p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search())] {
+        assert_eq!(kind(Host::Codex, &v), transcript::Class::Left, "{v}");
+        assert!(is_unknown(Host::Claude, &v), "a Claude transcript has no such record");
+    }
+}
+
+#[test]
+fn p7a_codex_the_text_after_a_web_search_extension_is_summarized_and_the_position_passes_it() {
+    let all = [p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search())];
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    let mut recs = vec![xu("alpha-before")];
+    recs.push(all[0].clone());
+    recs.push(xa("beta-after"));
+    recs.push(all[1].clone());
+    recs.push(all[2].clone());
+    recs.push(xu("gamma-last"));
+    append(&tp, &recs);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert_eq!(cx_session(&ins[0]).lines().collect::<Vec<_>>(), ["User: alpha-before", "Assistant: beta-after", "User: gamma-last"], "{}", ins[0]);
+    assert!(!ins[0].contains("PAYLOAD"), "{}", ins[0]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes all three searches");
+    assert_eq!(lab.col(Host::Codex, "A", "block_len"), None);
+}
+
+/// 0017 P7a follow-up (delivery.md, Summary wait notices: acknowledgement suppresses repeats across restarts; an episode ends on
+/// recovery, progress or reason change). A recheck of the same still-unknown record at the same position is none of those.
+#[test]
+fn p7a_an_acknowledged_format_unknown_wait_survives_a_recheck_without_progress_and_a_restart_and_a_real_move_starts_a_new_one() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
+    let unknown = json!({"type": "api-request-future", "sessionId": CSID});
+    for tp in [&ta, &tb] {
+        append(tp, &[cu("keep-x"), unknown.clone(), cu("late-x")]);
+    }
+    lab.pending(Host::Claude, "A", &ta, t);
+    lab.pending(Host::Claude, "B", &tb, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    let keep = rec_len(&cu("keep-x"));
+    for s in ["A", "B"] {
+        assert_eq!(lab.ses(Host::Claude, s).offset, Some(keep), "{s} stops at the unknown record");
+        assert_eq!(lab.col(Host::Claude, s, "retry_reason").as_deref(), Some("format_unknown"));
+    }
+    // both are told once; A's hook wrote its output and acknowledged, B's output was lost
+    let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 7 * MIN), lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 7 * MIN));
+    let (token_a, token_b) = (wait_token(&ra).expect("A is told"), wait_token(&rb).expect("B is told"));
+    ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&token_a), t + 8 * MIN);
+    let episode = |lab: &Lab, s: &str| {
+        ["summary_offset", "summary_item", "retry_reason", "wait_id", "wait_reason", "wait_ack_id", "wait_issued_day"].map(|c| lab.col(Host::Claude, s, c))
+    };
+    let before = (episode(&lab, "A"), episode(&lab, "B"));
+    assert!(before.0[3].is_some() && before.0[5] == before.0[3], "A's episode is acknowledged");
+    // the file grows while the old deadline is still ahead: the scheduler reads the same blocked record again
+    let old_deadline = lab.col(Host::Claude, "A", "retry_ms").unwrap().parse::<i64>().unwrap();
+    for (tp, s) in [(&ta, "A"), (&tb, "B")] {
+        append(tp, &[cu("more-x")]);
+        lab.stop(Host::Claude, s, tp, t + 9 * MIN);
+    }
+    lab.check(t + 16 * MIN);
+    assert!(t + 16 * MIN < old_deadline, "the recheck came under the old deadline");
+    assert_eq!(lab.fake.inputs().len(), 2, "no call: nothing eligible precedes the unknown record");
+    assert_eq!(lab.col(Host::Claude, "A", "block_len"), Some(len(&ta).to_string()), "the same blocked record was read again");
+    assert_eq!((episode(&lab, "A"), episode(&lab, "B")), before, "no progress: position, item, reason and both episodes are as they were");
+    // no duplicate warning, now or after a restart; the receipt that was never acknowledged is the same one
+    for restart in [false, true] {
+        if restart {
+            lab.reopen();
+        }
+        let w = t + (20 + 5 * i64::from(restart)) * MIN;
+        let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), w), lab.hook(Host::Claude, "prompt", "B", Some(&tb), w));
+        assert_eq!(wait_token(&ra), None, "restart {restart}: an acknowledged wait is not repeated");
+        assert_eq!(wait_token(&rb), Some(token_b.clone()), "restart {restart}: an unacknowledged receipt keeps its identity");
+    }
+    // real progress: the blocked record is replaced by input and a new blocker; that is a new episode, told anew
+    let f = std::fs::OpenOptions::new().write(true).open(&ta).unwrap();
+    f.set_len(keep as u64).unwrap();
+    drop(f);
+    append(&ta, &[cu("progress-x"), json!({"type": "api-request-future-2", "sessionId": CSID}), cu("tail-x")]);
+    lab.stop(Host::Claude, "A", &ta, t + 30 * MIN);
+    lab.check(t + 37 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3, "the new input before the new blocker is summarized once");
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(keep + rec_len(&cu("progress-x"))), "stops at the new blocker");
+    let fresh = wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 38 * MIN)).expect("real progress to a new blocker is told anew");
+    assert_ne!(fresh, token_a);
+    assert_ne!(lab.col(Host::Claude, "A", "wait_id"), before.0[3]);
+}
+
+
+// ---- 0017 P7a: strict shapes of the two new records, ordinary lines unchanged, scheduler and stored state ----
+
+fn p7a_class(h: Host, raw: &str) -> transcript::Class {
+    transcript::classify(h, raw.as_bytes(), &ident)
+}
+
+fn p7a_is_left(h: Host, raw: &str) -> bool {
+    p7a_class(h, raw) == transcript::Class::Left
+}
+
+fn p7a_is_unknown(h: Host, raw: &str) -> bool {
+    matches!(p7a_class(h, raw), transcript::Class::Unknown(_))
+}
+
+fn append_raw(p: &Path, lines: &[String]) {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+    for l in lines {
+        writeln!(f, "{l}").unwrap();
+    }
+}
+
+/// Every structural key of the record's four levels repeated in each spelling and order: the same value, another value, the key
+/// escaped character by character, before and after the original.
+fn p7a_repeats(v: &Value) -> Vec<String> {
+    let raw = v.to_string();
+    let mut out = vec![];
+    for level in [v, &v["payload"], &v["payload"]["item"], &v["payload"]["item"]["action"]] {
+        for (k, val) in level.as_object().unwrap() {
+            let pair = format!("\"{k}\":{val}");
+            assert_eq!(raw.matches(&pair).count(), 1, "{pair}");
+            let esc: String = k.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+            for twin in [pair.clone(), format!("\"{k}\":null"), format!("\"{esc}\":{val}"), format!("\"{esc}\":\"other\"")] {
+                out.push(raw.replacen(&pair, &format!("{pair},{twin}"), 1));
+                out.push(raw.replacen(&pair, &format!("{twin},{pair}"), 1));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn p7a_a_repl_mode_record_needs_its_exact_fields_and_no_repeated_key() {
+    let ok = p7a_mode(true);
+    let put = |k: &str, v: Value| {
+        let mut r = ok.clone();
+        r[k] = v;
+        r
+    };
+    for v in [json!(null), json!("true"), json!(1), json!(0), json!([]), json!({})] {
+        assert!(is_unknown(Host::Claude, &put("replMode", v.clone())), "replMode {v}");
+    }
+    for v in [json!(null), json!(""), json!(1), json!(true), json!([])] {
+        assert!(is_unknown(Host::Claude, &put("sessionId", v.clone())), "sessionId {v}");
+    }
+    // a changed discriminator of the same length or case is another type, not this record
+    for v in ["repl-modx", "repl_mode", "REPL-mode", "Repl-mode", "repl-mode ", "repl-mod", "replmode", " repl-mode"] {
+        assert!(is_unknown(Host::Claude, &put("type", json!(v))), "type {v}");
+    }
+    for k in ["replMode", "sessionId"] {
+        let mut r = ok.clone();
+        r.as_object_mut().unwrap().remove(k);
+        assert!(is_unknown(Host::Claude, &r), "{k} removed");
+    }
+    for extra in ["extra", "message", "isMeta", "timestamp", "uuid", "mode"] {
+        for v in [json!(true), json!(null), json!("x")] {
+            assert!(is_unknown(Host::Claude, &put(extra, v.clone())), "{extra} = {v}");
+        }
+    }
+    for v in [json!([]), json!("repl-mode"), json!(null), json!(1)] {
+        assert!(is_unknown(Host::Claude, &v), "{v}");
+    }
+    // any key order and any spelling of the same keys and discriminator is the same record
+    for raw in [
+        r#"{"sessionId":"s","replMode":false,"type":"repl-mode"}"#,
+        r#"{"type":"repl\u002dmode","sessionId":"s","replMode":true}"#,
+        r#"{"t\u0079pe":"repl-mode","sessionId":"s","replMode":true}"#,
+        r#"{"type":"repl-mode","sessionId":"s","repl\u004dode":true}"#,
+        r#"{"type":"\u0072\u0065\u0070\u006c\u002d\u006d\u006f\u0064\u0065","sessionId":"s","replMode":true}"#,
+    ] {
+        assert!(p7a_is_left(Host::Claude, raw), "{raw}");
+        assert!(p7a_is_unknown(Host::Codex, raw), "{raw}");
+    }
+    // a repeated key, whatever its value, spelling or place, makes the whole record unknown
+    for raw in [
+        r#"{"type":"repl-mode","type":"repl-mode","sessionId":"s","replMode":true}"#,
+        r#"{"type":"repl-mode","sessionId":"s","sessionId":"t","replMode":true}"#,
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"replMode":false}"#,
+        r#"{"type":"repl-mode","sessionId":"s","replMode":false,"replMode":true}"#,
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"repl\u004dode":true}"#,
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"\u0072eplMode":false}"#,
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"s\u0065ssionId":"s"}"#,
+        r#"{"type":"repl-mode","t\u0079pe":"repl-mode","sessionId":"s","replMode":true}"#,
+        r#"{"sessionId":"s","replMode":true,"t\u0079pe":"repl-mode","type":"repl-mode"}"#,
+    ] {
+        assert!(p7a_is_unknown(Host::Claude, raw), "{raw}");
+    }
+}
+
+#[test]
+fn p7a_a_web_search_extension_needs_every_exact_field_at_every_level() {
+    let u = |n: u64| json!(n);
+    for action in [p7a_open(), p7a_find(), p7a_search()] {
+        let base = p7a_web(action.clone());
+        assert!(cx_left(&base), "{base}");
+        cx_need(&base, "ordinal", true);
+        cx_need(&base, "timestamp", false);
+        for k in ["thread_id", "turn_id", "started_at_ms", "completed_at_ms", "item"] {
+            cx_need(&base, &format!("payload.{k}"), false);
+        }
+        for k in ["type", "kind", "id", "query", "action", "results"] {
+            cx_need(&base, &format!("payload.item.{k}"), false);
+        }
+        let search = action["type"] == "search";
+        for k in action.as_object().unwrap().keys() {
+            let path = format!("payload.item.action.{k}");
+            assert!(is_unknown(Host::Codex, &cx_del(&base, &path)), "{path} removed");
+            if !(search && k != "type") {
+                assert!(is_unknown(Host::Codex, &cx_put(&base, &path, Value::Null)), "{path} null");
+            }
+        }
+        // extra fields at every level, whatever they hold
+        for path in ["metadata", "payload.extra", "payload.item.extra", "payload.item.action.extra"] {
+            for v in [json!(null), json!(1), json!("x"), json!({}), json!([])] {
+                assert!(is_unknown(Host::Codex, &cx_put(&base, path, v.clone())), "{path} = {v}");
+            }
+        }
+        cx_check(&base, "timestamp", &[json!("x")], &[json!(""), json!("  "), json!(1), json!(null)]);
+        cx_check(&base, "ordinal", &[u(0), u(7), json!(u64::MAX)], &[json!(-1), json!("7"), json!(1.5), json!(null), cx_over()]);
+        for k in ["thread_id", "turn_id"] {
+            cx_check(&base, &format!("payload.{k}"), &[json!("t")], &[json!(""), json!("  "), json!(1), json!(null), json!([]), json!({})]);
+        }
+        for k in ["started_at_ms", "completed_at_ms"] {
+            cx_check(&base, &format!("payload.{k}"), &[u(0), u(1), json!(u64::MAX)], &[json!(-1), json!("1"), json!(1.5), json!(true), json!(null), cx_over()]);
+        }
+        cx_check(&base, "payload.item.id", &[json!("x")], &[json!(""), json!(" "), json!(1), json!(null), json!({})]);
+        // only the item's own query may be blank
+        cx_check(&base, "payload.item.query", &[json!(""), json!("q"), json!(" ")], &[json!(1), json!(null), json!([]), json!({}), json!(true)]);
+        cx_check(&base, "payload.item.results", &[json!([]), json!([1]), json!([{"a": 1}]), json!([null, "x", []])], &[json!({}), json!("x"), json!(1), json!(null), json!(true)]);
+        cx_check(&base, "payload.item.action", &[], &[json!([]), json!(null), json!("openPage"), json!(1), json!({})]);
+        cx_check(&base, "payload.item.kind", &[json!("web.search")], &[json!("web.serach"), json!("Web.Search"), json!("web.search "), json!("web.fetch"), json!("web.searcx"), json!(""), json!(1), json!(null)]);
+        cx_check(&base, "payload.item.type", &[json!("Extension")], &[json!("extension"), json!("Extensiom"), json!("Extension "), json!("Extensions"), json!(1)]);
+        cx_check(&base, "payload.type", &[json!("item_completed")], &[json!("item_completef"), json!("item_complete"), json!("item_completed ")]);
+        cx_check(&base, "type", &[json!("event_msg")], &[json!("event_msh"), json!("Event_msg"), json!("event_msg ")]);
+        cx_check(&base, "payload.item.action.type", &[], &[json!("click"), json!("openpage"), json!("OpenPage"), json!("search_"), json!(""), json!(1), json!(null), json!("findinpage")]);
+    }
+    for (a, keys) in [(p7a_open(), ["url"].as_slice()), (p7a_find(), ["url", "pattern"].as_slice())] {
+        let base = p7a_web(a);
+        for k in keys {
+            cx_check(&base, &format!("payload.item.action.{k}"), &[json!("x"), json!("https://x/y")], &[json!(""), json!(" "), json!(1), json!(null), json!([]), json!({})]);
+        }
+    }
+    // mixed siblings: an action with another action's field
+    let (open, find, search) = (p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search()));
+    for bad in [
+        cx_put(&open, "payload.item.action.pattern", json!("p")),
+        cx_put(&open, "payload.item.action.query", json!("q")),
+        cx_put(&find, "payload.item.action.queries", json!(["q"])),
+        cx_put(&search, "payload.item.action.url", json!("u")),
+        cx_put(&search, "payload.item.action.pattern", json!("p")),
+        cx_put(&open, "payload.item.action", json!({"type": "openPage", "url": "u", "action": {"type": "openPage", "url": "u"}})),
+    ] {
+        assert!(is_unknown(Host::Codex, &bad), "{bad}");
+    }
+    // other extensions and actions stay unknown
+    for bad in [
+        cx_put(&open, "payload.item.kind", json!("web.fetch")),
+        cx_put(&open, "payload.item.kind", json!("web.search.v2")),
+        cx_put(&open, "payload.item.action", json!({"type": "click", "url": "u"})),
+        cx_put(&open, "payload.item.action", json!({"type": "open_page", "url": "u"})),
+        cx_put(&open, "payload.item.type", json!("Extension2")),
+    ] {
+        assert!(is_unknown(Host::Codex, &bad), "{bad}");
+    }
+}
+
+#[test]
+fn p7a_a_search_action_needs_a_nonblank_query_in_one_of_its_two_nullable_fields() {
+    let with = |q: Value, qs: Value| p7a_web(json!({"type": "search", "query": q, "queries": qs}));
+    let n = Value::Null;
+    for (q, qs, ok) in [
+        (n.clone(), n.clone(), false),
+        (json!(""), json!([]), false),
+        (json!(""), json!(["", " "]), false),
+        (n.clone(), json!([]), false),
+        (json!(" "), n.clone(), false),
+        (json!("q"), n.clone(), true),
+        (json!("q"), json!([]), true),
+        (n.clone(), json!(["q"]), true),
+        (json!(""), json!(["", "q"]), true),
+        (json!(" "), json!(["x"]), true),
+        (json!("q"), json!(["", ""]), true),
+        (json!(1), json!(["q"]), false),
+        (json!("q"), json!([1]), false),
+        (json!("q"), json!("x"), false),
+        (n.clone(), json!(["q", null]), false),
+        (json!("q"), json!({}), false),
+        (json!(["q"]), json!(["q"]), false),
+    ] {
+        assert_eq!(cx_left(&with(q.clone(), qs.clone())), ok, "query {q}, queries {qs}");
+    }
+    // both keys are required, only their values may be null
+    for k in ["query", "queries"] {
+        assert!(is_unknown(Host::Codex, &cx_del(&with(json!("q"), json!(["q"])), &format!("payload.item.action.{k}"))), "{k} removed");
+    }
+}
+
+#[test]
+fn p7a_a_web_search_extension_with_a_repeated_structural_key_is_unknown_and_opaque_results_are_not_examined() {
+    // eight spellings per key (four twins, before and after) over the line's 4 keys, the payload's 6, the item's 6 and the action's own
+    for (action, want) in [(p7a_open(), 144), (p7a_find(), 152), (p7a_search(), 152)] {
+        let base = p7a_web(action.clone());
+        assert!(p7a_is_left(Host::Codex, &base.to_string()));
+        let all = p7a_repeats(&base);
+        assert_eq!(all.len(), 8 * (4 + 6 + 6 + action.as_object().unwrap().len()), "{action}");
+        assert_eq!(all.len(), want, "{action}");
+        for raw in &all {
+            assert!(p7a_is_unknown(Host::Codex, raw), "{raw}");
+            assert!(p7a_is_unknown(Host::Claude, raw), "{raw}");
+        }
+    }
+    // the opaque results carry repeated keys, deep nesting and a large body, and none of it matters
+    let mut w = p7a_web(p7a_open());
+    let many: Vec<Value> = (0..40_000).map(|i| json!({"PAYLOAD": i, "k": [1, {"a": null}]})).collect();
+    w["payload"]["item"]["results"] = json!(many);
+    assert!(cx_left(&w));
+    let raw = p7a_web(p7a_open()).to_string().replace(r#""results":[{"PAYLOAD-r":["PAYLOAD-x"]},"PAYLOAD-s",3,null]"#, r#""results":[{"PAYLOAD":1,"PAYLOAD":2},[[[{"k":1,"k":2,"\u006b":3}]]],"x"]"#);
+    assert!(raw.contains(r#""PAYLOAD":1,"PAYLOAD":2"#));
+    assert!(p7a_is_left(Host::Codex, &raw), "{raw}");
+    // the same records spelled with escapes in their values are still the record
+    let esc = p7a_web(p7a_find()).to_string().replace(r#""Extension""#, r#""Ext\u0065nsion""#).replace("web.search", r"web\u002esearch").replace("findInPage", r"find\u0049nPage");
+    assert!(esc.contains(r"\u0065") && esc.contains(r"\u002e") && esc.contains(r"\u0049"));
+    assert!(p7a_is_left(Host::Codex, &esc), "{esc}");
+}
+
+/// Plain text, unrelated shapes and ordinary repeated keys keep the class they had before the two records were known.
+#[test]
+fn p7a_ordinary_lines_mentioning_the_new_names_or_with_unrelated_shapes_keep_their_class() {
+    let items = |h: Host, raw: &str| matches!(p7a_class(h, raw), transcript::Class::Items(_));
+    // text that talks about the new records
+    assert!(items(Host::Claude, &cu("the repl-mode record, web.search and the Extension item").to_string()));
+    assert!(items(Host::Codex, &xu("the repl-mode record, web.search and the Extension item").to_string()));
+    assert!(p7a_is_left(Host::Claude, r#"{"type":"system","subtype":"x","content":"repl-mode Extension web.search"}"#));
+    // an ordinary wrapper whose payload carries the words, with an item that is no object, an array or nothing
+    for item in [r#""web.search""#, "1", "null", r#"["Extension"]"#, "true", r#"[{"type":"Extension"}]"#] {
+        let raw = format!(r#"{{"type":"response_item","payload":{{"item":{item},"text":"Extension web.search repl-mode"}}}}"#);
+        assert!(p7a_is_left(Host::Codex, &raw), "{raw}");
+        let raw = format!(r#"{{"type":"event_msg","payload":{{"type":"turn_aborted","item":{item},"type":"turn_aborted"}}}}"#);
+        assert!(p7a_is_left(Host::Codex, &raw), "{raw}");
+    }
+    assert!(p7a_is_left(Host::Codex, r#"{"type":"response_item","payload":{"type":"message","item":"web.search"}}"#));
+    // the earlier web search item and an item that only names an extension without being one
+    let old = r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"WebSearch","id":"w","query":"PAYLOAD","action":{"type":"search"}}}}"#;
+    assert!(p7a_is_left(Host::Codex, old));
+    assert!(p7a_is_unknown(Host::Codex, r#"{"type":"event_msg","payload":{"type":"item_completed","item":"Extension"}}"#));
+    // repeated keys of an ordinary record keep reading as the last value, as before
+    assert!(p7a_is_left(Host::Claude, r#"{"type":"system","type":"system"}"#));
+    assert!(p7a_is_left(Host::Claude, r#"{"type":"user","type":"system","message":"x"}"#));
+    let twice = r#"{"type":"user","message":{"role":"user","content":"first"},"message":{"role":"user","content":"last-wins"}}"#;
+    match p7a_class(Host::Claude, twice) {
+        transcript::Class::Items(v) => assert_eq!(v.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["User: last-wins"]),
+        other => panic!("{other:?}"),
+    }
+    assert!(items(Host::Claude, r#"{"type":"us\u0065r","message":{"role":"user","content":"x"}}"#));
+    assert!(p7a_is_unknown(Host::Claude, r#"{"type":"repl-mode"#));
+    assert!(p7a_is_unknown(Host::Claude, r#"{"type":"repl-mode"} x"#));
+}
+
+/// A repeated key next to a discriminator of a new record leaves the line ambiguous, in any order and spelling.
+#[test]
+fn p7a_a_new_discriminator_beside_another_one_is_unknown_in_every_order_and_spelling() {
+    for raw in [
+        r#"{"type":"repl-mode","type":"mode","sessionId":"s","replMode":true}"#,
+        r#"{"type":"mode","type":"repl-mode","sessionId":"s","replMode":true}"#,
+        r#"{"type":"repl\u002dmode","type":"user","message":{"role":"user","content":"typed"}}"#,
+        r#"{"type":"user","message":{"role":"user","content":"typed"},"type":"repl\u002dmode"}"#,
+        r#"{"\u0074ype":"repl-mode","type":"system"}"#,
+        r#"{"type":"\u0072\u0065\u0070\u006c\u002d\u006d\u006f\u0064\u0065","type":"api-request-route","sessionId":"s","provider":"p","credential":"c"}"#,
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"type":"tools-used","tools":[]}"#,
+    ] {
+        assert!(p7a_is_unknown(Host::Claude, raw), "{raw}");
+    }
+    let item = |outer: &str, inner: &str| {
+        format!(r#"{{"timestamp":"x","type":{outer},"payload":{{"type":"item_completed","item":{inner}}}}}"#)
+    };
+    for raw in [
+        item(r#""event_msg""#, r#"{"type":"Extension","type":"WebSearch","id":"w","query":"","action":{"type":"openPage","url":"u"},"results":[]}"#),
+        item(r#""event_msg""#, r#"{"type":"WebSearch","type":"Extension","id":"w","query":"","action":{"type":"openPage","url":"u"},"results":[]}"#),
+        item(r#""event_msg""#, r#"{"type":"\u0045xtension","type":"WebSearch","id":"w"}"#),
+        item(r#""event_msg""#, r#"{"\u0074ype":"\u0045\u0078tension","type":"UserMessage","content":[{"type":"text","text":"typed"}]}"#),
+        item(r#""response_item""#, r#"{"type":"Extension","type":"x"}"#),
+        item(r#""event_msg","type":"response_item""#, r#"{"type":"Extension","id":"w","query":"","action":{"type":"openPage","url":"u"},"results":[]}"#),
+    ] {
+        assert!(p7a_is_unknown(Host::Codex, &raw), "{raw}");
+    }
+    // without a repeat the same pieces are what they say
+    assert!(p7a_is_left(Host::Codex, &item(r#""response_item""#, r#"{"type":"Extension","kind":"x"}"#)));
+}
+
+/// Confirmed exclusions alone cost nothing; an unrecognized record behind them, or any malformed sibling of either family, stops
+/// at its exact first byte: what stands before it is summarized once and never again, nothing after it passes. One synthetic lab
+/// per host: a lab's fake clock only moves forward, so the second host never starts its sessions before the first one's last check.
+#[test]
+fn p7a_exclusions_alone_cost_no_call_and_a_later_blocker_or_malformed_sibling_stops_at_its_exact_line() {
+    let m = p7a_mode(true).to_string();
+    let claude_bad: Vec<String> = vec![
+        m.replace("true", "\"true\""),
+        m.replacen('{', "{\"extra\":1,", 1),
+        r#"{"type":"repl-mode","sessionId":"","replMode":true}"#.into(),
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"replMode":false}"#.into(),
+        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"repl\u004dode":false}"#.into(),
+        r#"{"type":"repl\u002dmode","type":"user","message":{"role":"user","content":"reversed-secret"}}"#.into(),
+        r#"{"type":"repl-modx","sessionId":"s","replMode":true}"#.into(),
+        json!({"type": "api-request-future", "sessionId": CSID}).to_string(),
+    ];
+    let open = p7a_web(p7a_open());
+    let mut codex_bad: Vec<String> = [
+        cx_put(&open, "payload.item.kind", json!("web.fetch")),
+        cx_put(&open, "payload.item.action", json!({"type": "click", "url": "u"})),
+        cx_put(&open, "payload.item.extra", json!(1)),
+        cx_put(&open, "payload.item.results", json!({})),
+        cx_put(&open, "payload.item.id", json!("")),
+        cx_del(&open, "payload.thread_id"),
+        cx_put(&open, "payload.item.action.pattern", json!("p")),
+        cx_put(&p7a_web(p7a_search()), "payload.item.action", json!({"type": "search", "query": " ", "queries": [""]})),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect();
+    let reps = p7a_repeats(&open);
+    codex_bad.extend([reps[0].clone(), reps[reps.len() / 2].clone(), reps[reps.len() - 1].clone()]);
+    codex_bad.push(open.to_string().replacen(r#""type":"Extension""#, r#""type":"Extension","type":"WebSearch""#, 1));
+    let claude_only = vec![p7a_mode(true), p7a_mode(false)];
+    let codex_only = vec![p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search())];
+    for (host, bad, head, only) in [
+        (Host::Claude, claude_bad, vec![cu("keep-x"), p7a_mode(true)], claude_only),
+        (Host::Codex, codex_bad, vec![xu("keep-x"), p7a_web(p7a_open())], codex_only),
+    ] {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let tag = host.as_str();
+        // exclusions alone: no call, no log row, no checkpoint, the position at the end
+        let tm = lab.transcript("only");
+        append(&tm, &only);
+        lab.pending(host, "O", &tm, t);
+        lab.check(t + 6 * MIN);
+        assert!(lab.fake.inputs().is_empty() && lab.log().is_empty() && lab.checkpoints().is_empty(), "{tag}");
+        let s = lab.ses(host, "O");
+        assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None), "{tag}");
+        assert_eq!(lab.col(host, "O", "block_len"), None);
+        let (late, later, tail) = if host == Host::Claude { (cu("late-x"), cu("later-x"), p7a_mode(false)) } else { (xu("late-x"), xu("later-x"), p7a_web(p7a_find())) };
+        let prefix: i64 = head.iter().map(rec_len).sum();
+        let mut cases = vec![];
+        for (n, b) in bad.iter().enumerate() {
+            let tp = lab.transcript(&format!("{tag}{n}"));
+            append(&tp, &head);
+            append_raw(&tp, std::slice::from_ref(b));
+            append(&tp, &[late.clone(), tail.clone()]);
+            lab.pending(host, &format!("S{n}"), &tp, t);
+            cases.push((n, tp));
+            // every call skips: no generated summary reaches another session as its previous checkpoint
+            lab.fake.push(Step::Skip);
+        }
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), bad.len(), "{tag}: one call each, for the text before the record: {ins:?}");
+        assert!(ins.iter().all(|i| i.contains("User: keep-x") && !i.contains("late-x") && !i.contains("reversed-secret") && !i.contains("PAYLOAD")), "{tag}: {ins:?}");
+        for (n, tp) in &cases {
+            let s = lab.ses(host, &format!("S{n}"));
+            assert_eq!((s.offset, s.pending.is_some()), (Some(prefix), true), "{tag} case {n}: stops at the first byte of the record");
+            assert_eq!(lab.col(host, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "{tag} case {n}");
+            assert_eq!(lab.col(host, &format!("S{n}"), "block_parser"), Some(transcript::PARSER.to_string()), "{tag} case {n}");
+            // more input cannot pass it
+            append(tp, std::slice::from_ref(&later));
+        }
+        lab.reopen();
+        for w in [30, 90, 600] {
+            lab.check(t + w * MIN);
+        }
+        assert_eq!(lab.fake.inputs().len(), bad.len(), "{tag}: no repeated call and no replay of the earlier text");
+        for (n, _) in &cases {
+            assert_eq!(lab.ses(host, &format!("S{n}")).offset, Some(prefix), "{tag} case {n}");
+        }
+        assert!(lab.checkpoints().is_empty(), "{tag}");
+    }
+}
+
+/// A block that parser 4 stored at the first new record, with its retry far ahead and the bytes unchanged, is read again at once
+/// by parser 5, after a restart and after a schema 7 to 8 migration of the database that holds it. Real scheduler, real stored state.
+#[test]
+fn p7a_a_parser_four_block_with_a_far_deadline_is_read_again_at_once_after_a_restart_and_a_schema_migration() {
+    for (host, migrate) in [(Host::Claude, false), (Host::Claude, true), (Host::Codex, false), (Host::Codex, true)] {
+        let claude = host == Host::Claude;
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let tp = lab.transcript("a");
+        let user = |s: &str| if claude { cu(s) } else { xu(s) };
+        let said = |s: &str| if claude { ca(s) } else { xa(s) };
+        let ext = || if claude { p7a_mode(true) } else { p7a_web(p7a_open()) };
+        let unknown = if claude { json!({"type": "api-request-future", "sessionId": CSID}) } else { cx_put(&p7a_web(p7a_open()), "payload.item.kind", json!("web.fetch")) };
+        append(&tp, &[user("alpha-consumed")]);
+        lab.pending(host, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1);
+        let consumed = len(&tp);
+        append(&tp, &[ext(), said("beta-after"), if claude { p7a_mode(false) } else { p7a_web(p7a_find()) }, user("gamma-last")]);
+        let stop_at = len(&tp);
+        append(&tp, &[unknown, user("late-secret")]);
+        lab.stop(host, "A", &tp, t + 7 * MIN);
+        // parser 4 stopped at the first of them: the stored deadline is hours ahead and the bytes never change
+        let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
+        let sha = membaton::scope::sha256_hex(ext().to_string().as_bytes());
+        lab.sql(&format!("UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser=4, hold_record_sha='{sha}' WHERE session_id='A'"));
+        let bytes = std::fs::read(&tp).unwrap();
+        if migrate {
+            to_schema_7(&lab.core.conn());
+        }
+        lab.reopen();
+        let tag = format!("{host:?} migrate {migrate}");
+        assert_eq!(lab.meta("schema_version").as_deref(), Some("8"), "{tag}");
+        let baks: Vec<_> = std::fs::read_dir(lab.home()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bak")).collect();
+        assert_eq!(baks.len(), usize::from(migrate), "{tag}: {baks:?}");
+        let stored = ["summary_offset", "retry_ms", "retry_reason", "block_len", "block_parser", "hold_record_sha"].map(|c| lab.col(host, "A", c));
+        assert_eq!(stored.map(|c| c.unwrap()), [consumed.to_string(), deadline.to_string(), "format_unknown".into(), blocked_len.to_string(), "4".into(), sha.clone()], "{tag}: the state is as parser 4 left it");
+        lab.check(t + 20 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 2, "{tag}: {ins:?}");
+        let at = |s: &str| ins[1].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[1]));
+        assert!(at("beta-after") < at("gamma-last"), "{tag}");
+        for absent in ["alpha-consumed", "late-secret", "PAYLOAD", "repl"] {
+            assert!(!ins[1].contains(absent), "{tag}: {absent} in {}", ins[1]);
+        }
+        let s = lab.ses(host, "A");
+        assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "{tag}: stops at the unknown record, not past it");
+        assert_eq!(lab.col(host, "A", "block_parser"), Some(transcript::PARSER.to_string()), "{tag}");
+        assert_eq!(lab.col(host, "A", "retry_reason").as_deref(), Some("format_unknown"));
+        assert_eq!(lab.col(host, "A", "summary_item").as_deref(), Some("0"));
+        for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
+            lab.check(t + w);
+            assert_eq!(lab.fake.inputs().len(), 2, "{tag}: no repeated call at {w}");
+            assert_eq!(lab.ses(host, "A").offset, Some(stop_at));
+        }
+        assert_eq!(std::fs::read(&tp).unwrap(), bytes, "{tag}: the file bytes never changed");
+    }
+}
+
+/// A durable hold keeps its own release rules: a parser change releases none of it.
+#[test]
+fn p7a_a_policy_hold_is_not_released_by_the_parser_change() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[cu("alpha-consumed")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    append(&tp, &[p7a_mode(true), cu("held-after")]);
+    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
+    let sha = membaton::scope::sha256_hex(p7a_mode(true).to_string().as_bytes());
+    let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
+    lab.sql(&format!(
+        "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser=4, hold_reason='policy', hold_record_sha='{sha}', hold_settings_sha='no-such-event' WHERE session_id='A'"
+    ));
+    let state = |lab: &Lab| ["summary_offset", "retry_ms", "block_parser", "hold_reason", "hold_record_sha", "hold_settings_sha"].map(|c| lab.col(Host::Claude, "A", c));
+    let before = state(&lab);
+    lab.reopen();
+    for w in [20, 60, 8 * 60] {
+        lab.check(t + w * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "no call at {w}");
+        assert_eq!(state(&lab), before, "at {w}");
+    }
+}
+
+
+/// 0017 P7a: typed text beside the new records keeps its provenance, and words carried only by a new record are no quote, no input,
+/// no stored cell and no log line.
+#[test]
+fn p7a_a_conflict_quote_typed_beside_the_new_records_verifies_and_words_found_only_in_them_never_do() {
+    let hidden = "never type the hidden marker phrase";
+    for host in [Host::Claude, Host::Codex] {
+        for in_record in [false, true] {
+            let lab = Lab::new(json!({"backends": ["anthropic"]}));
+            let t = lab.t;
+            let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+            let claude = host == Host::Claude;
+            let carrying = |action: Value| cx_put(&cx_put(&cx_put(&p7a_web(action), "payload.item.query", json!(hidden)), "payload.item.results", json!([hidden, {"k": hidden}])), "payload.item.id", json!(hidden));
+            let (before, after) = if claude {
+                (json!({"type": "repl-mode", "sessionId": hidden, "replMode": true}), p7a_mode(false))
+            } else {
+                (carrying(p7a_open()), carrying(json!({"type": "search", "query": hidden, "queries": [hidden]})))
+            };
+            let typed = if claude { cus("A", &format!("{PHRASE}, thanks")) } else { codex_user(&[format!("{PHRASE}, thanks")]) };
+            let tp = lab.transcript("a");
+            append(&tp, &[before, typed, after, if claude { ca("Understood.") } else { xa("Understood.") }]);
+            lab.pending(host, "A", &tp, t);
+            lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": if in_record { hidden } else { PHRASE }}])));
+            lab.check(t + 6 * MIN);
+            let tag = format!("{host:?} quote from the record: {in_record}");
+            assert_eq!(lab.outcomes(), ["written"], "{tag}");
+            assert_eq!(flags_of(&lab), if in_record { vec![] } else { vec![(id, "conflict".to_string())] }, "{tag}");
+            let sent = &lab.fake.inputs()[0];
+            assert!(sent.contains(PHRASE) && !sent.contains(hidden) && !sent.contains("PAYLOAD"), "{tag}: {sent}");
+            assert!(!hook_log(&lab).contains(hidden), "{tag}");
+            assert!(every_cell(&lab).iter().all(|c| !c.contains(hidden) && !c.contains("PAYLOAD")), "{tag}: no stored cell holds the records' words");
+        }
+    }
+}
+
+
+/// 0017 P7a: an ambiguous record (a repeated key beside a new record's discriminator) is unknown to the run and no evidence to a
+/// quote: the run stops in front of it, what precedes it keeps its provenance, and its own words verify nothing.
+#[test]
+fn p7a_an_ambiguous_typed_record_stops_the_run_and_its_words_are_no_conflict_quote() {
+    let bad_text = "never type the ambiguous marker phrase";
+    for host in [Host::Claude, Host::Codex] {
+        for from_bad in [false, true] {
+            let lab = Lab::new(json!({"backends": ["anthropic"]}));
+            let t = lab.t;
+            let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+            let claude = host == Host::Claude;
+            let typed = if claude { cus("A", &format!("{PHRASE}, thanks")) } else { codex_user(&[format!("{PHRASE}, thanks")]) };
+            let bad = if claude {
+                format!(r#"{{"type":"repl\u002dmode","type":"user","sessionId":"A","entrypoint":"cli","message":{{"role":"user","content":"{bad_text}"}}}}"#)
+            } else {
+                format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"\u0045xtension","type":"UserMessage","content":[{{"type":"text","text":"{bad_text}"}}]}}}}}}"#)
+            };
+            let tp = lab.transcript("a");
+            append(&tp, &[typed]);
+            let stop_at = len(&tp);
+            append_raw(&tp, &[bad]);
+            append(&tp, &[if claude { ca("Understood.") } else { xa("Understood.") }]);
+            lab.pending(host, "A", &tp, t);
+            lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": if from_bad { bad_text } else { PHRASE }}])));
+            lab.check(t + 6 * MIN);
+            let tag = format!("{host:?} quote from the ambiguous record: {from_bad}");
+            assert_eq!(lab.outcomes(), ["written"], "{tag}");
+            assert_eq!(flags_of(&lab), if from_bad { vec![] } else { vec![(id, "conflict".to_string())] }, "{tag}");
+            let sent = &lab.fake.inputs()[0];
+            assert!(sent.contains(PHRASE) && !sent.contains(bad_text) && !sent.contains("Understood"), "{tag}: {sent}");
+            let s = lab.ses(host, "A");
+            assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "{tag}: stops in front of it");
+            assert_eq!(lab.col(host, "A", "retry_reason").as_deref(), Some("format_unknown"), "{tag}");
+            assert!(every_cell(&lab).iter().all(|c| !c.contains(bad_text)) && !hook_log(&lab).contains(bad_text), "{tag}");
+        }
+    }
+}
+
+
+/// 0017 P7a follow-up (R1): the summary conflict path shares head_of and scan with the quote check; an ambiguous Codex line that may
+/// be a session boundary stops the run in front of it, so nothing after it is ever sent or attributed, and an ambiguous first line
+/// leaves the session with nothing sent at all.
+#[test]
+fn p7ar_an_ambiguous_codex_boundary_stops_the_summary_and_no_text_after_it_is_a_conflict_quote() {
+    let copied = "never type the copied marker phrase";
+    let boundary = |id: &str, kind: usize| match kind {
+        0 => format!(r#"{{"type":"repl-mode","type":"session_meta","payload":{{"id":"{id}","originator":"codex-tui"}}}}"#),
+        1 => format!(r#"{{"type":"session_meta","type":"repl-mode","payload":{{"id":"{id}","originator":"codex-tui"}}}}"#),
+        _ => format!(r#"{{"\u0074ype":"repl\u002dmode","type":"\u0073ession_meta","payload":{{"id":"{id}","originator":"codex-tui"}}}}"#),
+    };
+    for kind in 0..3 {
+        for id in ["A", "other"] {
+            for from_copied in [false, true] {
+                let lab = Lab::new(json!({"backends": ["anthropic"]}));
+                let t = lab.t;
+                let decision = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+                let tp = lab.transcript("a");
+                append(&tp, &[codex_user(&[format!("{PHRASE}, thanks")])]);
+                let stop_at = len(&tp);
+                append_raw(&tp, &[boundary(id, kind)]);
+                append(&tp, &[codex_user(&[format!("{copied}, said another session")])]);
+                lab.pending(Host::Codex, "A", &tp, t);
+                lab.fake.push(refs_answer(json!([decision]), json!([{"id": decision, "quote": if from_copied { copied } else { PHRASE }}])));
+                lab.check(t + 6 * MIN);
+                let tag = format!("kind {kind} id {id} quote after the boundary: {from_copied}");
+                assert_eq!(flags_of(&lab), if from_copied { vec![] } else { vec![(decision, "conflict".to_string())] }, "{tag}");
+                let sent = &lab.fake.inputs()[0];
+                assert!(sent.contains(PHRASE) && !sent.contains(copied), "{tag}: {sent}");
+                assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at), "{tag}");
+                assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"), "{tag}");
+            }
+        }
+        // an ambiguous first line: the run stops at the start, nothing is sent and nothing is flagged
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let decision = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+        let tp = lab.transcript("a");
+        append_raw(&tp, &[boundary("A", kind)]);
+        append(&tp, &[codex_user(&[format!("{PHRASE}, thanks")])]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        lab.fake.push(refs_answer(json!([decision]), json!([{"id": decision, "quote": PHRASE}])));
+        lab.check(t + 6 * MIN);
+        assert!(lab.fake.inputs().is_empty() && flags_of(&lab).is_empty(), "kind {kind}: nothing is sent or attributed past an ambiguous first line");
+        assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"), "kind {kind}");
+    }
 }

@@ -623,3 +623,251 @@ fn a_wrapper_that_nests_repeats_a_nonce_or_hides_behind_an_interruption_notice_i
     let p: Vec<&str> = flanks.iter().map(String::as_str).collect();
     assert_eq!(both(&p, q), ("strong".into(), "strong".into()));
 }
+
+
+// ---- 0017 P7a: the two new summary exclusions and the typed-evidence safeguards ----
+// evidence.rs counts a type name only as known or unknown: it never reads the new records for anything. "repl-mode" joins its Claude
+// type list (a window of nothing else is then no format_unknown; a quote is simply not found), and the Codex extension is an event_msg,
+// which is already known. A line the summarizer refuses as ambiguous (a repeated key beside a new record's discriminator) provides no
+// typed input here either, because scan and codex_head use the same one-pass parse; the p7ar tests below pin what such a line that may
+// be a Codex session boundary still does to ownership and origin.
+
+fn p7a_raw(dir: &Path, name: &str, lines: &[String]) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+fn p7a_web(query: &str) -> Value {
+    json!({"timestamp": "2000-01-01T00:00:00.000Z", "type": "event_msg", "payload": {"type": "item_completed", "thread_id": "s1", "turn_id": "tu-0", "started_at_ms": 1, "completed_at_ms": 2,
+        "item": {"type": "Extension", "kind": "web.search", "id": "ws-0", "query": query, "action": {"type": "search", "query": query, "queries": [query]}, "results": [query, {"k": query}]}}})
+}
+
+#[test]
+fn p7a_a_repl_mode_record_holds_no_evidence_is_known_and_leaves_the_typed_input_around_it_alone() {
+    let (q, typed) = ("keep the report order stable", "Please keep the report order stable, always.");
+    let mode = json!({"type": "repl-mode", "sessionId": "s1", "replMode": true});
+    // a window of mode records only: known bookkeeping, nothing typed
+    assert_eq!(claude_check(&[mode.clone(), mode.clone()], q), "not_found");
+    // the quote text in the fields of a mode record (even one shaped like input) is no input
+    let decoy = json!({"type": "repl-mode", "sessionId": "s1", "replMode": true, "entrypoint": "cli", "message": {"role": "user", "content": typed}});
+    assert_eq!(claude_check(&[decoy], q), "not_found");
+    assert_eq!(claude_check(&[mode.clone(), claude("s1", json!(typed)), mode.clone()], q), "strong");
+    // the typed input keeps its own offset, and the mode records count as known, never as unknown
+    let recs = [mode.clone(), claude("s1", json!(typed)), mode.clone()];
+    let bytes: Vec<u8> = recs.iter().flat_map(|r| format!("{r}\n").into_bytes()).collect();
+    let typed_scan = scan(Host::Claude, "s1", Head::Missing, &bytes, 0);
+    assert_eq!((typed_scan.known, typed_scan.unknown, typed_scan.inputs.len()), (3, 0, 1));
+    assert_eq!(typed_scan.inputs[0].offset, format!("{mode}\n").len() as u64);
+    // a line that merely names the record elsewhere is what it was
+    assert_eq!(claude_check(&[json!({"type": "system", "content": "repl-mode"}), claude("s1", json!(typed))], q), "strong");
+}
+
+#[test]
+fn p7a_a_web_search_extension_holds_no_evidence_whatever_its_fields_say() {
+    let (q, typed) = ("keep the report order stable", "Please keep the report order stable, always.");
+    let web = p7a_web(typed);
+    assert_eq!(codex_check(std::slice::from_ref(&web), q), "not_found");
+    assert_eq!(codex_check(&[web.clone(), codex(&["something unrelated"])], q), "not_found");
+    assert_eq!(codex_check(&[web.clone(), codex(&[typed]), web.clone()], q), "weak");
+    let bytes: Vec<u8> = [web.clone(), codex(&[typed]), web.clone()].iter().flat_map(|r| format!("{r}\n").into_bytes()).collect();
+    let s = scan(Host::Codex, "s1", Head::Missing, &bytes, 0);
+    assert_eq!((s.known, s.unknown, s.inputs.len()), (3, 0, 1));
+    assert_eq!(s.inputs[0].offset, format!("{web}\n").len() as u64);
+    // an ordinary wrapper that names the words and has a scalar item changes nothing
+    let plain = json!({"type": "response_item", "payload": {"item": "web.search", "text": typed}});
+    assert_eq!(codex_check(&[plain, codex(&[typed])], q), "weak");
+}
+
+#[test]
+fn p7a_reversed_discriminator_pairs_provide_no_evidence_in_either_order_or_spelling_and_hide_no_neighbor() {
+    let (q, typed, other) = ("keep the report order stable", "Please keep the report order stable, always.", "Another typed line about something else entirely.");
+    let d = TempDir::new("ev");
+    // an ambiguous line (a repeated key beside a new record's discriminator) is the summarizer's unknown and here "malformed or ambiguous":
+    // it provides no evidence, counts as unknown, and never hides its neighbors, whatever the host would make of it
+    let claude_bad = [
+        format!(r#"{{"type":"repl\u002dmode","type":"user","sessionId":"s1","entrypoint":"cli","message":{{"role":"user","content":"{typed}"}}}}"#),
+        format!(r#"{{"type":"user","sessionId":"s1","entrypoint":"cli","message":{{"role":"user","content":"{typed}"}},"type":"repl-mode"}}"#),
+        format!(r#"{{"\u0074ype":"\u0072\u0065\u0070\u006c\u002d\u006d\u006f\u0064\u0065","type":"user","sessionId":"s1","entrypoint":"cli","message":{{"role":"user","content":"{typed}"}}}}"#),
+        format!(r#"{{"type":"repl-mode","type":"mode","sessionId":"s1","replMode":true,"entrypoint":"cli","message":{{"role":"user","content":"{typed}"}}}}"#),
+    ];
+    let neighbor = claude("s1", json!(other)).to_string();
+    for (n, bad) in claude_bad.iter().enumerate() {
+        let p = p7a_raw(d.path(), &format!("c{n}.jsonl"), &[neighbor.clone(), bad.clone(), neighbor.clone()]);
+        assert_eq!(check(Host::Claude, "s1", &p, q), "not_found", "claude {n}: the quote of an ambiguous record is not found");
+        assert_eq!(check(Host::Claude, "s1", &p, "Another typed line about something"), "strong", "claude {n}: its neighbors keep theirs");
+        let bytes = std::fs::read(&p).unwrap();
+        let s = scan(Host::Claude, "s1", Head::Missing, &bytes, 0);
+        assert_eq!((s.known, s.unknown, s.inputs.len()), (2, 1, 2), "claude {n}");
+        assert_eq!(s.inputs[1].offset, (neighbor.len() + 1 + bad.len() + 1) as u64, "claude {n}: the second neighbor keeps its own offset");
+        // alone it is no known record at all
+        let p = p7a_raw(d.path(), &format!("a{n}.jsonl"), std::slice::from_ref(bad));
+        assert_eq!(check(Host::Claude, "s1", &p, q), "format_unknown", "claude {n}");
+    }
+    let text = json!([{"type": "text", "text": typed}]);
+    let codex_bad = [
+        format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"\u0045xtension","type":"UserMessage","content":{text}}}}}}}"#),
+        format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"UserMessage","type":"\u0045xtension","content":{text}}}}}}}"#),
+        format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"Extension","type":"UserMessage","content":{text}}}}}}}"#),
+        format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"\u0074ype":"Extension","t\u0079pe":"UserMessage","content":{text}}}}}}}"#),
+    ];
+    let other_line = codex(&[other]).to_string();
+    for (n, bad) in codex_bad.iter().enumerate() {
+        let p = p7a_raw(d.path(), &format!("x{n}.jsonl"), &[other_line.clone(), bad.clone(), other_line.clone()]);
+        assert_eq!(check(Host::Codex, "s1", &p, q), "not_found", "codex {n}");
+        assert_eq!(check(Host::Codex, "s1", &p, "Another typed line about something"), "weak", "codex {n}");
+        let bytes = std::fs::read(&p).unwrap();
+        let s = scan(Host::Codex, "s1", Head::Missing, &bytes, 0);
+        assert_eq!((s.known, s.unknown, s.inputs.len()), (2, 1, 2), "codex {n}");
+        assert_eq!(s.inputs[1].offset, (other_line.len() + 1 + bad.len() + 1) as u64, "codex {n}");
+        let p = p7a_raw(d.path(), &format!("y{n}.jsonl"), std::slice::from_ref(bad));
+        assert_eq!(check(Host::Codex, "s1", &p, q), "format_unknown", "codex {n}");
+    }
+    // an ambiguous first line is no head: it names no session and no originator
+    let meta_line = |originator: &str| format!(r#"{{"type":"session_meta","payload":{{"id":"s1","originator":"{originator}"}}}}"#);
+    let good = meta_line("codex-tui");
+    assert!(matches!(evidence::codex_head(Some(good.as_bytes()), "s1"), Head::Meta { origin: Some(_) }));
+    let bad_head = r#"{"type":"repl-mode","type":"session_meta","payload":{"id":"s1","originator":"codex-tui"}}"#;
+    // stricter than the first version of this test (Missing): a line that may be a session_meta is no own head and no verifiable one
+    // either (Foreign, as the p7ar tests pin), so the original coverage, no positive attribution, holds a fortiori
+    let head = evidence::codex_head(Some(bad_head.as_bytes()), "s1");
+    assert!(!matches!(head, Head::Meta { .. }) && head == Head::Foreign);
+    // ordinary user shapes and unrelated JSON are read exactly as before
+    let ok = [claude("s1", json!(typed)).to_string(), r#"{"type":"user","type":"user","sessionId":"s1","entrypoint":"cli","message":{"role":"user","content":"Please keep the report order stable, always."}}"#.into()];
+    for (n, line) in ok.iter().enumerate() {
+        let p = p7a_raw(d.path(), &format!("o{n}.jsonl"), std::slice::from_ref(line));
+        assert_eq!(check(Host::Claude, "s1", &p, q), "strong", "ordinary {n}");
+    }
+}
+
+
+// ---- 0017 P7a follow-up (R1, R2): an ambiguous Codex line that may be a session boundary ----
+// An ambiguous line gives no typed input, but it may be the head or a copied section's marker or a second origin record: the file's
+// ownership, the copied-section cut and the origin doubt must not vanish with it, whichever order or spelling its discriminators have
+// and whatever the last value of a repeated key says. Nothing a boundary candidate says is trusted to recover own or interactive rights.
+
+fn p7ar_amb(id: &str, originator: &str, kind: usize) -> String {
+    let p = format!(r#"{{"id":"{id}","originator":"{originator}"}}"#);
+    match kind {
+        0 => format!(r#"{{"type":"repl-mode","type":"session_meta","payload":{p}}}"#),
+        1 => format!(r#"{{"type":"session_meta","type":"repl-mode","payload":{p}}}"#),
+        2 => format!(r#"{{"\u0074ype":"repl\u002dmode","type":"\u0073ession_meta","payload":{p}}}"#),
+        _ => format!(r#"{{"type":"repl-mode","payload":{{"id":"x"}},"type":"session_meta","payload":{p}}}"#),
+    }
+}
+
+const P7AR_KINDS: std::ops::Range<usize> = 0..4;
+
+fn p7ar_check(dir: &Path, name: &str, recs: &[String], quote: &str) -> String {
+    check(Host::Codex, "s1", &p7a_raw(dir, name, recs), quote)
+}
+
+fn s(v: Value) -> String {
+    v.to_string()
+}
+
+#[test]
+fn p7ar_an_ambiguous_codex_first_line_that_may_be_a_session_meta_never_makes_the_file_verifiable() {
+    let d = TempDir::new("ev");
+    let (said, own) = (s(codex(&[SAID])), s(codex_in(json!("s1"), &[SAID])));
+    for id in ["other", "s1"] {
+        for kind in P7AR_KINDS {
+            let head = p7ar_amb(id, "codex-tui", kind);
+            let tag = format!("id {id} kind {kind}");
+            assert_eq!(evidence::codex_head(Some(head.as_bytes()), "s1"), Head::Foreign, "{tag}: not an own head, whatever its last value says");
+            for (n, input) in [&said, &own].into_iter().enumerate() {
+                assert_eq!(p7ar_check(d.path(), "h.jsonl", &[head.clone(), input.clone()], QUOTE), "unbound", "{tag}: input {n}");
+            }
+            // the first line is read on its own: far before the tail window it still names the file
+            let p = d.path().join("big.jsonl");
+            let big = padded(d.path(), Host::Codex, &[], &[codex(&[SAID])], 9);
+            let mut b = format!("{head}\n").into_bytes();
+            b.extend(std::fs::read(&big).unwrap());
+            std::fs::write(&p, b).unwrap();
+            assert_eq!(check(Host::Codex, "s1", &p.to_string_lossy(), QUOTE), "unbound", "{tag}: first line outside the tail window");
+        }
+    }
+    // a first line that is ambiguous but cannot be a session_meta stays what a missing head always was: weak, never strong
+    let not_meta = r#"{"type":"repl-mode","type":"turn_context","payload":{}}"#.to_string();
+    assert_eq!(evidence::codex_head(Some(not_meta.as_bytes()), "s1"), Head::Missing);
+    assert_eq!(p7ar_check(d.path(), "m.jsonl", &[not_meta, said], QUOTE), "weak");
+}
+
+#[test]
+fn p7ar_an_ambiguous_codex_boundary_cuts_copied_history_and_keeps_the_origin_in_doubt() {
+    let d = TempDir::new("ev");
+    let copied_text = "Another session said: keep the report order stable, always.";
+    let (head, said, copied) = (s(meta("s1", "codex-tui")), s(codex(&[SAID])), s(codex(&[copied_text])));
+    let own_item = s(codex_in(json!("s1"), &[SAID]));
+    for id in ["other", "s1"] {
+        for kind in P7AR_KINDS {
+            let amb = p7ar_amb(id, "codex-tui", kind);
+            let tag = format!("id {id} kind {kind}");
+            // the section after it is possibly copied: an id-less input there is no evidence, before it the input is the session's
+            assert_eq!(p7ar_check(d.path(), "a.jsonl", &[head.clone(), amb.clone(), copied.clone()], QUOTE), "not_found", "{tag}: copied after");
+            // the boundary doubts the origin, so even an input before it is no strong one
+            assert_eq!(p7ar_check(d.path(), "b.jsonl", &[head.clone(), said.clone(), amb.clone()], QUOTE), "weak", "{tag}: before the boundary");
+            // the session's own clean record ends the doubt about whose input it is, never the doubt about the origin; what came
+            // between stays unattributed
+            let back = [head.clone(), amb.clone(), copied.clone(), s(meta("s1", "codex-tui")), said.clone()];
+            assert_eq!(p7ar_check(d.path(), "c.jsonl", &back, "Another session said"), "not_found", "{tag}: the copied section stays out");
+            assert_eq!(p7ar_check(d.path(), "c.jsonl", &back, QUOTE), "weak", "{tag}: after the session's own record");
+            // an explicit own conversation id counts after it (the existing rule), a foreign or malformed one never
+            assert_eq!(p7ar_check(d.path(), "e.jsonl", &[head.clone(), amb.clone(), own_item.clone()], QUOTE), "weak", "{tag}: explicit own id");
+            for bad in [json!("other"), json!(null), json!(7)] {
+                assert_eq!(p7ar_check(d.path(), "f.jsonl", &[head.clone(), amb.clone(), s(codex_in(bad.clone(), &[SAID]))], QUOTE), "not_found", "{tag}: {bad}");
+            }
+            // the same at the edge of the tail window
+            let p = padded(d.path(), Host::Codex, &[meta("s1", "codex-tui")], &[codex(&[copied_text])], 9);
+            let mut b = std::fs::read(&p).unwrap();
+            b.extend(format!("{amb}\n{said}\n").into_bytes());
+            std::fs::write(&p, b).unwrap();
+            assert_eq!(check(Host::Codex, "s1", &p, QUOTE), "not_found", "{tag}: window edge");
+        }
+    }
+}
+
+#[test]
+fn p7ar_an_ambiguous_codex_record_of_the_own_session_never_keeps_a_strong_quote_in_either_order() {
+    let d = TempDir::new("ev");
+    let (head, said) = (s(meta("s1", "codex-tui")), s(codex(&[SAID])));
+    // the same originator too: a record that cannot be read leaves no origin to vote for
+    for originator in ["codex-tui", "Codex Desktop", "codex_exec", ""] {
+        for kind in P7AR_KINDS {
+            let amb = p7ar_amb("s1", originator, kind);
+            let tag = format!("originator {originator:?} kind {kind}");
+            assert_eq!(p7ar_check(d.path(), "p.jsonl", &[head.clone(), said.clone(), amb.clone()], QUOTE), "weak", "{tag}: after the input");
+            assert_eq!(p7ar_check(d.path(), "q.jsonl", &[head.clone(), amb.clone(), s(codex_in(json!("s1"), &[SAID]))], QUOTE), "weak", "{tag}: before an explicit input");
+        }
+    }
+    // the clean records of the same shape keep their rules
+    assert_eq!(p7ar_check(d.path(), "r.jsonl", &[head.clone(), said.clone(), head.clone()], QUOTE), "strong");
+    assert_eq!(p7ar_check(d.path(), "r.jsonl", &[head.clone(), said.clone(), s(meta("s1", "codex_exec"))], QUOTE), "weak");
+}
+
+#[test]
+fn p7ar_a_simple_exclusion_or_an_ambiguous_record_that_is_no_boundary_consumes_no_valid_evidence() {
+    let d = TempDir::new("ev");
+    let head = s(meta("s1", "codex-tui"));
+    let text = json!([{"type": "text", "text": "never type this ambiguous marker"}]);
+    let amb_input = format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"Extension","type":"UserMessage","content":{text}}}}}}}"#);
+    for (n, recs) in [
+        vec![head.clone(), s(p7a_web("lookup")), s(codex(&[SAID]))],
+        vec![head.clone(), amb_input.clone(), s(codex(&[SAID]))],
+        vec![head.clone(), s(codex(&[SAID])), amb_input.clone()],
+        vec![head.clone(), s(codex_in(json!("s1"), &[SAID])), amb_input.clone(), s(p7a_web("lookup"))],
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(p7ar_check(d.path(), "n.jsonl", recs, QUOTE), "strong", "case {n}");
+        assert_eq!(p7ar_check(d.path(), "n.jsonl", recs, "never type this ambiguous marker"), "not_found", "case {n}");
+    }
+    // the ambiguous boundary counts as one unknown line and moves no neighbor's offset
+    let amb = p7ar_amb("other", "codex-tui", 0);
+    let lines = [head.clone(), s(codex(&[SAID])), amb.clone(), s(codex(&[SAID]))];
+    let bytes: Vec<u8> = lines.iter().flat_map(|l| format!("{l}\n").into_bytes()).collect();
+    let t = scan(Host::Codex, "s1", Head::Meta { origin: Some("codex-tui") }, &bytes, 0);
+    assert_eq!((t.known, t.unknown, t.inputs.len()), (3, 1, 1));
+    assert_eq!(t.inputs[0].offset, (lines[0].len() + 1) as u64);
+}

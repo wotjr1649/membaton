@@ -3184,12 +3184,16 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             Fails::Keep => {}
         }
         if let Some(o) = &pos {
+            // the guard above proved the stored position is the run's start: a run that stopped there (the same unknown record read
+            // again) made no progress
             tx.execute(
                 "UPDATE session SET summary_offset=?3, summary_item=?4, summary_record_sha=?5 WHERE host=?1 AND session_id=?2",
                 params![h, sid, o.offset as i64, o.item, o.sha],
             )?;
-            // progress is a recovery: a later wait is a new episode
-            tx.execute(&format!("UPDATE session SET {} WHERE host=?1 AND session_id=?2", wait::END), params![h, sid])?;
+            // progress is a recovery: a later wait is a new episode; a position that did not move keeps its episode and receipts
+            if (o.offset, o.item) != (p.offset, p.item) {
+                tx.execute(&format!("UPDATE session SET {} WHERE host=?1 AND session_id=?2", wait::END), params![h, sid])?;
+            }
             // a failed range is consumed when the position reaches its end; short of it the rest is tried whole, never past it
             if let Some((fo, fi)) = p.fault.end {
                 if (o.offset as i64, o.item) >= (fo, fi) {
