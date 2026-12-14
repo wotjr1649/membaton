@@ -10,8 +10,17 @@ use crate::scope::{Host, sha256_hex};
 use crate::search::bigram;
 use crate::summarizer::transcript::{Line, WINDOW, parse_line};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+};
 
 /// A quote is 8 to 300 Unicode scalars after normalization.
 pub const QUOTE_MIN: usize = 8;
@@ -401,6 +410,9 @@ pub struct Bound {
     pub pid: Option<i64>,
     pub ctime: Option<i64>,
     pub path: String,
+    /// `Some`: `path` is no stored binding but the one a hook named before its file existed (U116), valid only while that registration
+    /// (`seq`) is the session's latest and the registry still offers exactly this path; `None`: the stored path.
+    pub cand: Option<Cand>,
 }
 
 /// A quote found as typed text of the bound session (`strong`: an identified interactive source and a whole input within the
@@ -483,29 +495,223 @@ fn attest(b: &Bound, i: &Input, token: Option<&str>) -> String {
     sha256_hex(&buf)
 }
 
+/// One key for the spellings of a Windows path that name the same file: the verbatim prefix and doubled or trailing separators dropped, `/` read as
+/// `\\`, and every character folded to upper case by its simple mapping (so `É` and `é` agree, as on NTFS), never only ASCII.
+pub fn path_key(p: &str) -> String {
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let mut out = String::with_capacity(p.len());
+    let mut sep = false;
+    for c in p.chars() {
+        let c = if c == '/' { '\\' } else { c };
+        if c == '\\' && std::mem::replace(&mut sep, true) {
+            continue;
+        }
+        sep = c == '\\';
+        let mut up = c.to_uppercase();
+        out.push(match (up.next(), up.next()) {
+            (Some(u), None) => u,
+            _ => c,
+        });
+    }
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+/// Whether a session other than (`host`, `session`) stores `path` (by `path_key`) as its transcript. A database error is an error.
+pub fn path_taken(conn: &rusqlite::Connection, host: &str, session: &str, path: &str) -> rusqlite::Result<bool> {
+    let key = path_key(path);
+    let mut st = conn.prepare_cached("SELECT transcript_path FROM session WHERE transcript_path IS NOT NULL AND NOT (host=?1 AND session_id=?2)")?;
+    let mut rows = st.query(rusqlite::params![host, session])?;
+    while let Some(r) = rows.next()? {
+        if path_key(&r.get::<_, String>(0)?) == key {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The ephemeral candidate paths (U116): per session, the hook sequence of its latest registration and the one path that hook named while
+/// its file did not exist (none when it named none, which supersedes the former). Memory only; one entry per session row.
+#[derive(Default)]
+pub struct Candidates(Mutex<Offers>);
+
+type Offers = HashMap<(&'static str, String), (i64, Option<String>)>;
+
+impl Candidates {
+    fn map(&self) -> std::sync::MutexGuard<'_, Offers> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records registration `seq`'s offer; a completion older than the one recorded is dropped.
+    pub fn set(&self, host: &'static str, session: &str, seq: i64, path: Option<String>) {
+        let mut m = self.map();
+        if m.get(&(host, session.to_string())).is_none_or(|(s, _)| *s <= seq) {
+            m.insert((host, session.to_string()), (seq, path));
+        }
+    }
+
+    /// The path registration `seq` offered, if it is still the latest recorded.
+    pub fn get(&self, host: &'static str, session: &str, seq: i64) -> Option<String> {
+        self.map().get(&(host, session.to_string())).filter(|(s, _)| *s == seq).and_then(|(_, p)| p.clone())
+    }
+
+    /// Whether registration `seq` is still the latest recorded and offered exactly `path`, and no other session offers it too.
+    pub fn holds(&self, host: &'static str, session: &str, seq: i64, path: &str) -> bool {
+        let m = self.map();
+        let key = path_key(path);
+        m.get(&(host, session.to_string())).is_some_and(|(s, p)| *s == seq && p.as_deref() == Some(path))
+            && !m.iter().any(|((h, s), (_, p))| (*h != host || s != session) && p.as_deref().is_some_and(|p| path_key(p) == key))
+    }
+
+    /// Drops the entries of sessions `keep(host, session)` does not name, except any whose registration is newer than `cutoff`: a
+    /// registration made after the live snapshot was taken (its `hook_seq` is above the counter read before the snapshot) keeps its offer.
+    pub fn keep_upto(&self, cutoff: i64, keep: impl Fn(&str, &str) -> bool) {
+        self.map().retain(|(h, s), (seq, _)| *seq > cutoff || keep(h, s));
+    }
+
+    pub fn len(&self) -> usize {
+        self.map().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The generation a candidate proof was read under, with the registry that can still confirm it.
+#[derive(Clone)]
+pub struct Cand {
+    pub seq: i64,
+    pub reg: Arc<Candidates>,
+}
+
+impl PartialEq for Cand {
+    fn eq(&self, o: &Cand) -> bool {
+        self.seq == o.seq && Arc::ptr_eq(&self.reg, &o.reg)
+    }
+}
+
+impl Eq for Cand {}
+
+impl std::fmt::Debug for Cand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cand({})", self.seq)
+    }
+}
+
+/// GetDriveTypeW's values of a local disk a transcript can be written to: removable (2), fixed (3) and RAM disk (6). Never unknown (0),
+/// no root (1), remote (4) or optical (5, read-only media).
+fn local_disk(t: u32) -> bool {
+    matches!(t, 2 | 3 | 6)
+}
+
+/// A drive path (`X:\\…`) on a local disk: not a UNC name and not a network, optical, unknown or invalid drive.
+fn local_drive(p: &str) -> bool {
+    let b = p.as_bytes();
+    if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')) {
+        return false;
+    }
+    let root: Vec<u16> = p[..3].encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated buffer
+    local_disk(unsafe { GetDriveTypeW(root.as_ptr()) })
+}
+
+fn handle_info(f: &std::fs::File) -> Option<BY_HANDLE_FILE_INFORMATION> {
+    let mut i: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid handle and a writable structure
+    (unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } != 0).then_some(i)
+}
+
+fn identity(f: &std::fs::File) -> Option<(u32, u64)> {
+    handle_info(f).map(|i| (i.dwVolumeSerialNumber, u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow)))
+}
+
+/// Every folder above a candidate file is a plain folder: no symbolic link, junction or other reparse point (the final path of the handle
+/// is compared too, but each ancestor is looked at itself). `no_transcript`: a folder is not there; `unbound`: one is not plain.
+fn plain_ancestors(p: &Path) -> Result<(), &'static str> {
+    let mut chain: Vec<&Path> = p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).collect();
+    chain.reverse();
+    for a in chain {
+        match std::fs::symlink_metadata(a) {
+            Ok(m) if m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !m.is_dir() => return Err("unbound"),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err("no_transcript"),
+            Err(_) => return Err("unreadable"),
+        }
+    }
+    Ok(())
+}
+
+/// What the open handle of a candidate file is (U116), not what its name looked like: a disk file with no directory or reparse attribute and
+/// one name only (no hard link), on a fixed drive, at exactly the path it was named by (no link, junction, short name or substituted drive
+/// anywhere on the way).
+fn plain_handle(f: &std::fs::File, spelled: &Path) -> Result<(), &'static str> {
+    let info = handle_info(f).ok_or("unreadable")?;
+    // SAFETY: a valid handle
+    if unsafe { GetFileType(f.as_raw_handle()) } != FILE_TYPE_DISK || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 || info.nNumberOfLinks != 1 {
+        return Err("unbound");
+    }
+    let mut buf = vec![0u16; 32_768];
+    // SAFETY: the buffer is as long as the length passed
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("unreadable");
+    }
+    let real = String::from_utf16(&buf[..n]).map_err(|_| "unbound")?;
+    let real = real.strip_prefix(r"\\?\").unwrap_or(&real);
+    let spelled = spelled.to_string_lossy().replace('/', "\\");
+    if !local_drive(real) || path_key(real) != path_key(&spelled) {
+        return Err("unbound");
+    }
+    Ok(())
+}
+
+/// Whether `path`, opened again without following a link, is the very file `f` holds (the volume and file index agree).
+#[doc(hidden)]
+pub fn same_file(f: &std::fs::File, path: &Path) -> bool {
+    let Ok(g) = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) else { return false };
+    matches!((identity(f), identity(&g)), (Some(a), Some(b)) if a == b)
+}
+
 /// Checks `q` against the typed text of the transcript at `b.path`, with no database held. `max_input` is
-/// `limits.standing_quote_text_max`. The newest strong match is preferred, else the newest match.
+/// `limits.standing_quote_text_max`. The newest strong match is preferred, else the newest match. A candidate path
+/// (`b.cand`, U116) must also be a plain local file with only plain folders above it, a Codex one must open with its own session's
+/// metadata record, and the file read must still be the one at the path afterwards.
 pub fn verify(b: Bound, q: &str, max_input: usize, token: Option<&str>) -> Proof {
     let nq = match quote(q, token) {
         Ok(n) => n,
         Err(c) => return Proof::Failed(c),
     };
-    // one handle for the first line and the tail, and a file that got shorter meanwhile is not the file the first line came from
-    let mut f = match std::fs::File::open(Path::new(&b.path)) {
+    let cand = b.cand.is_some();
+    if cand && !local_drive(&b.path) {
+        return Proof::Failed("unbound");
+    }
+    if cand && let Err(c) = plain_ancestors(Path::new(&b.path)) {
+        return Proof::Failed(c);
+    }
+    // one handle for the first line and the tail, and a file that got shorter meanwhile is not the file the first line came from; a
+    // candidate's is opened without following a final link and judged by what the handle is
+    let opened = if cand { OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&b.path) } else { std::fs::File::open(Path::new(&b.path)) };
+    let mut f = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Proof::Failed("no_transcript"),
         Err(_) => return Proof::Failed("unreadable"),
     };
+    if cand && let Err(c) = plain_handle(&f, Path::new(&b.path)) {
+        return Proof::Failed(c);
+    }
     let before = f.metadata().map_or(0, |m| m.len());
     let head = match b.host {
         Host::Claude => Ok(Head::Missing),
         Host::Codex => first_line(&mut f).map(|l| codex_head(l.as_deref(), &b.session)),
     };
     let (Ok(head), Ok((base, text))) = (head, tail(&mut f)) else { return Proof::Failed("unreadable") };
-    if f.metadata().map_or(0, |m| m.len()) < before {
+    if f.metadata().map_or(0, |m| m.len()) < before || (cand && !(plain_ancestors(Path::new(&b.path)).is_ok() && plain_handle(&f, Path::new(&b.path)).is_ok() && same_file(&f, Path::new(&b.path)))) {
         return Proof::Failed("unreadable");
     }
-    if head == Head::Foreign {
+    if head == Head::Foreign || (cand && b.host == Host::Codex && !matches!(head, Head::Meta { .. })) {
         return Proof::Failed("unbound");
     }
     let typed = scan(b.host, &b.session, head, &text, base);

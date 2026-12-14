@@ -1933,7 +1933,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
             }
         }
         // the calls, with the steps SQLite takes and the rows the product builds
-        let proof = |strong: bool| Proof::Verified(Verified { strong, attest: "a".repeat(64), bound: Bound { host: Host::Codex, session: "p4load".into(), project: project.clone(), worktree: mine.clone(), pid: None, ctime: None, path: "T-p4load".into() } });
+        let proof = |strong: bool| Proof::Verified(Verified { strong, attest: "a".repeat(64), bound: Bound { host: Host::Codex, session: "p4load".into(), project: project.clone(), worktree: mine.clone(), pid: None, ctime: None, path: "T-p4load".into(), cand: None } });
         let git = gs("main", Some('a'));
         let o = Origin { project_id: &project, worktree_id: &mine, host: "codex", session_id: Some("p4load"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
         let mut measured = |what: &str, c: &mut Connection, f: &mut dyn FnMut(&mut Connection) -> String| {
@@ -2064,7 +2064,7 @@ fn the_last_standing_slot_goes_to_exactly_one_writer() {
                     let proof = Proof::Verified(Verified {
                         strong: true,
                         attest: "a".repeat(64),
-                        bound: Bound { host: Host::Codex, session: sid.clone(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: format!("T-{sid}") },
+                        bound: Bound { host: Host::Codex, session: sid.clone(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: format!("T-{sid}"), cand: None },
                     });
                     let it = Intent { standing: Some(true), expected_state: Some("none"), proof: Some(&proof), observed: None };
                     barrier.wait();

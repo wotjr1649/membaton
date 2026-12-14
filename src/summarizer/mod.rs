@@ -362,6 +362,9 @@ pub struct State {
     measured: Mutex<HashMap<(&'static str, String), Measured>>,
     /// A count of a size above one piece that yielded: where the next look resumes (0018 spec 4), per session.
     counting: Mutex<HashMap<(&'static str, String), Counting>>,
+    /// U116: per session, the hook sequence of its latest registration and the one path that hook named while its file did not
+    /// exist. Memory only: a restart ends it; one entry per session row, dropped with the row at the tick.
+    pub(crate) candidates: Arc<crate::evidence::Candidates>,
     /// The round in progress (0018 spec 4): the sessions that have not had their turn, in order. A round ends the check that
     /// empties it; later arrivals wait for the next one, and a round the run bound cut off continues at the next check.
     round: Mutex<VecDeque<Key>>,
@@ -392,6 +395,7 @@ impl State {
             pass: Mutex::new(()),
             measured: Mutex::default(),
             counting: Mutex::default(),
+            candidates: Arc::default(),
             round: Mutex::default(),
             running: Mutex::default(),
             #[cfg(debug_assertions)]
@@ -413,6 +417,23 @@ impl State {
     pub(crate) fn keep_measured(&self, keep: impl Fn(&str, &str) -> bool) {
         self.measured.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.counting.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
+    }
+
+    /// The tick's prune of the candidate offers (see `Candidates::keep_upto`).
+    pub(crate) fn keep_candidates(&self, cutoff: i64, keep: impl Fn(&str, &str) -> bool) {
+        self.candidates.keep_upto(cutoff, keep);
+    }
+
+    /// The path registration `seq` of a session offered, if still the latest (tests).
+    #[doc(hidden)]
+    pub fn candidate_offer(&self, host: &'static str, session: &str, seq: i64) -> Option<String> {
+        self.candidates.get(host, session, seq)
+    }
+
+    /// Candidate entries held (tests: the tick keeps live sessions' entries only).
+    #[doc(hidden)]
+    pub fn candidate_count(&self) -> usize {
+        self.candidates.len()
     }
 
     /// The sessions the size trigger has measured (tests: the tick keeps live sessions' entries only).
@@ -602,13 +623,20 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     // `[]` means no summarizer; under the list error Stop still sets pending
     let none = core.summarizer.settings().backends.is_ok_and(|l| l.is_empty());
     // used only in its stored form, absolute, and naming a regular file
-    let given = r.transcript_path.as_deref().and_then(transcript::path_form).filter(|p| Path::new(p).is_file());
+    // one look at the file, before the connection is taken: a regular file (given), or absent (a candidate to offer, U116)
+    let stat = r.transcript_path.as_deref().and_then(transcript::path_form).map(|p| (p, std::fs::metadata(p)));
+    let given = stat.as_ref().filter(|(_, m)| m.as_ref().is_ok_and(|m| m.is_file())).map(|(p, _)| *p);
+    let absent = stat.as_ref().filter(|(p, m)| p.len() <= CANDIDATE_PATH_MAX && matches!(m, Err(e) if e.kind() == std::io::ErrorKind::NotFound)).map(|(p, _)| *p);
     let key = (ses.host.as_str(), ses.session_id.as_str());
-    let (stored, offset, unsent): (Option<String>, Option<i64>, bool) = core.conn().query_row(
-        "SELECT transcript_path, summary_offset, pending_ms IS NOT NULL OR summary_more=1 FROM session WHERE host=?1 AND session_id=?2",
+    let (stored, offset, unsent, latest): (Option<String>, Option<i64>, bool, i64) = core.conn().query_row(
+        "SELECT transcript_path, summary_offset, pending_ms IS NOT NULL OR summary_more=1, hook_seq FROM session WHERE host=?1 AND session_id=?2",
         key,
-        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)),
     )?;
+    // a hook that a newer registration of the session overtook changes no summary state, here or below in the transaction
+    if latest != ses.hook_seq {
+        return Ok(());
+    }
     // a new conversation starts at 0; a row first seen on any other hook or source starts after its
     // history (NULL until the first path is stored), and so does a changed path outside a new conversation
     let fresh = r.event == "session-start" && matches!(r.source.as_deref(), Some("startup" | "clear"));
@@ -621,10 +649,14 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     }
     // the end of the last complete line: for a NULL offset, a changed path, and for Stop under `none`
     let need = (given.is_some() && (offset.is_none() || (changed && !fresh))) || (stop && none);
+    let had_stored = stored.is_some();
     let path = given.map(String::from).or(stored);
     let end = need.then(|| path.and_then(|p| transcript::last_lf_end(Path::new(&p)).ok())).flatten().map(|e| e as i64);
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if tx.query_row("SELECT hook_seq FROM session WHERE host=?1 AND session_id=?2", key, |x| x.get::<_, i64>(0))? != ses.hook_seq {
+        return Ok(());
+    }
     if new && !fresh {
         tx.execute("UPDATE session SET summary_offset=NULL WHERE host=?1 AND session_id=?2", key)?;
     }
@@ -680,8 +712,17 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
         }
         _ => {}
     }
-    tx.commit()
+    tx.commit()?;
+    // U116: a start or prompt hook that names a path whose file is not there yet, in a session with nothing stored, offers that one path to
+    // a quote check; any other registration (Stop, no path, a file already there) withdraws the former offer
+    let offer = absent.filter(|_| !had_stored && given.is_none() && matches!(r.event.as_str(), "session-start" | "prompt")).map(String::from);
+    core.summarizer.candidates.set(key.0, key.1, ses.hook_seq, offer);
+    Ok(())
 }
+
+/// The longest candidate path kept (bytes).
+const CANDIDATE_PATH_MAX: usize = 4096;
+
 
 /// At open: stored transcript paths put in `transcript::path_form` (0014 spec 4), so a `\\?\C:\...` stored before
 /// compares equal to the plain path of a later hook. Idempotent.

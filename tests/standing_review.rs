@@ -815,7 +815,7 @@ fn a_real_same_topic_standing_revision_during_the_probe_supersedes_the_checked_r
     let proof = Proof::Verified(Verified {
         strong: true,
         attest: "a".repeat(64),
-        bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into() },
+        bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into(), cand: None },
     });
     let git = gs("main", Some('a'));
     let o = Origin { project_id: &p, worktree_id: &wt, host: "codex", session_id: Some("s0"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };

@@ -332,17 +332,30 @@ fn origin<'a>(core: &'a Core, ses: &'a Session, git: &'a crate::scope::GitState)
 /// lock, the file after it. A failure is logged as its fixed code only; a database error is an error, not a failed quote.
 fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String> {
     use rusqlite::OptionalExtension;
-    let path: Option<Option<String>> = core
+    let row: Option<(Option<String>, i64)> = core
         .conn()
-        .query_row("SELECT transcript_path FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3", rusqlite::params![ses.host.as_str(), ses.session_id, ses.project_id], |r| r.get(0))
+        .query_row("SELECT transcript_path, hook_seq FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3", rusqlite::params![ses.host.as_str(), ses.session_id, ses.project_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(db_err)?;
-    let proof = match path.flatten() {
+    let bound = |path: String, cand: Option<evidence::Cand>| Bound { host: ses.host, session: ses.session_id.clone(), project: ses.project_id.clone(), worktree: ses.worktree_id.clone(), pid: ses.host_pid, ctime: ses.host_ctime, path, cand };
+    let max = core.settings.standing_quote_text_max as usize;
+    let proof = match row {
+        Some((Some(path), _)) => evidence::verify(bound(path, None), quote, max, Some(&core.token)),
+        // U116: nothing stored. Only the path offered by the very registration this call is bound to (never a newer or older one), when no other
+        // session stores or offers it; the write transaction confirms the same facts again
+        Some((None, seq)) if seq == ses.hook_seq => match core.summarizer.candidates.get(ses.host.as_str(), &ses.session_id, seq) {
+            None => Proof::Failed("no_transcript"),
+            Some(path) => {
+                if evidence::path_taken(&core.conn(), ses.host.as_str(), &ses.session_id, &path).map_err(db_err)? || !core.summarizer.candidates.holds(ses.host.as_str(), &ses.session_id, seq, &path) {
+                    Proof::Failed("unbound")
+                } else {
+                    let cand = evidence::Cand { seq, reg: core.summarizer.candidates.clone() };
+                    evidence::verify(bound(path, Some(cand)), quote, max, Some(&core.token))
+                }
+            }
+        },
+        Some((None, _)) => Proof::Failed("unbound"),
         None => Proof::Failed("no_transcript"),
-        Some(path) => {
-            let b = Bound { host: ses.host, session: ses.session_id.clone(), project: ses.project_id.clone(), worktree: ses.worktree_id.clone(), pid: ses.host_pid, ctime: ses.host_ctime, path };
-            evidence::verify(b, quote, core.settings.standing_quote_text_max as usize, Some(&core.token))
-        }
     };
     if let Proof::Failed(code) = &proof {
         quote_log(core, ses, code);

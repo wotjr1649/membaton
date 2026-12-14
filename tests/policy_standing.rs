@@ -27,7 +27,7 @@ fn proof(sid: &str, strong: bool, attest: char) -> Proof {
     Proof::Verified(Verified {
         strong,
         attest: attest.to_string().repeat(64),
-        bound: Bound { host: Host::Codex, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: format!("T-{sid}") },
+        bound: Bound { host: Host::Codex, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: format!("T-{sid}"), cand: None },
     })
 }
 
@@ -665,7 +665,7 @@ fn claude_proof(sid: &str, attest: char) -> Proof {
     Proof::Verified(Verified {
         strong: true,
         attest: attest.to_string().repeat(64),
-        bound: Bound { host: Host::Claude, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: Some(100), ctime: Some(7), path: format!("T-{sid}") },
+        bound: Bound { host: Host::Claude, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: Some(100), ctime: Some(7), path: format!("T-{sid}"), cand: None },
     })
 }
 
@@ -953,7 +953,7 @@ fn a_proof_of_a_claude_session_that_lost_the_binding_is_unbound() {
     d.conn.execute("UPDATE session SET hook_seq=12 WHERE session_id='a'", []).unwrap();
     assert!(matches!(put_claude(&mut d.conn, "a", &W { rev: Some(2), state: Some("active"), proof: Some(&pa), body: "by a again", ..w("rule") }, T0 + 4, &s), Outcome::Written { .. }));
     // a Claude proof without the process pair cannot name a winner: unbound
-    let nopid = Proof::Verified(Verified { strong: true, attest: "c".repeat(64), bound: Bound { host: Host::Claude, session: "a".into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: "T-a".into() } });
+    let nopid = Proof::Verified(Verified { strong: true, attest: "c".repeat(64), bound: Bound { host: Host::Claude, session: "a".into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: "T-a".into(), cand: None } });
     let (y, _) = written(put_claude(&mut d.conn, "a", &W { rev: Some(0), state: Some("none"), standing: Some(true), proof: Some(&nopid), ..w("other") }, T0 + 5, &s));
     assert_eq!(reason(&d.conn, y, T0 + 5, &s).as_deref(), Some("unbound"));
 }
@@ -1243,7 +1243,7 @@ fn typed_session(c: &Connection, dir: &std::path::Path, sid: &str, originator: &
 
 /// The daemon's own check of a quote against a session's transcript.
 fn checked(sid: &str, path: &str, quote: &str, max: usize) -> Proof {
-    membaton::evidence::verify(Bound { host: Host::Codex, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: path.into() }, quote, max, None)
+    membaton::evidence::verify(Bound { host: Host::Codex, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: path.into(), cand: None }, quote, max, None)
 }
 
 fn kind_of(p: &Proof) -> String {

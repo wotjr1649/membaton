@@ -995,7 +995,7 @@ fn the_last_true_standing_decision_is_deleted_at_its_exact_grace_and_its_pending
     let proof = Proof::Verified(Verified {
         strong: true,
         attest: "a".repeat(64),
-        bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into() },
+        bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into(), cand: None },
     });
     let git = gs("main", Some('a'));
     let o = Origin { project_id: &p, worktree_id: &wt, host: "codex", session_id: Some("s0"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };

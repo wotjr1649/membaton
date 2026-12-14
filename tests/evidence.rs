@@ -26,7 +26,7 @@ fn lines(dir: &Path, name: &str, recs: &[Value]) -> String {
 }
 
 fn bound(host: Host, sid: &str, path: &str) -> Bound {
-    Bound { host, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: path.into() }
+    Bound { host, session: sid.into(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: path.into(), cand: None }
 }
 
 fn claude(sid: &str, content: Value) -> Value {

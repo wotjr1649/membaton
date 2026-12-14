@@ -8,6 +8,7 @@
 
 ## Problem
 
+- A host can name its transcript before creating it. The first tool call may then miss a complete user line that already exists, leaving a requested standing decision ordinary.
 - A decision can expire and disappear during a project’s quiet period. A worktree can lose its last handoff without a warning. Even live decision lines near expiry are among the first lost when an injection is full.
 - An agent repeating a decision on the same HEAD cannot renew it. An ordinary chain expires within 365 days even when the user wants a lasting rule. A memory read or a model repeating it proves nothing about the user’s intent.
 - A user can reverse a rule. Forgetting its whole chain can also hide dependent work, while the old wording may survive in earlier checkpoints.
