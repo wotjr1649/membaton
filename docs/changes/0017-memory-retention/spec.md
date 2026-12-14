@@ -118,6 +118,10 @@ Keep tool descriptions and instruction within the [fixed-cost gate](../../specs/
 - After normal answer checks, drop bad entries individually. Require a listed id still live and standing at commit. Each conflict quote must verify within one sent typed span, including a weak source. Flag conflicts and record events only in the transaction of an applied new checkpoint. A failed, stale, rejected, skipped or replayed result cannot add a flag or move a position outside [released rules](../../specs/summarizer-runs.md#what-a-run-changes).
 - Add `decisions` to the summary body and payload hash, with no `memory_source` link or cascade. Render a reducible `Relies on` line with current live standing ids and titles cut to 40 at each full render in table D. Resolve within this project. Existing `why` stays. A missing or reduced reference line does not change a whole checkpoint’s delivery identity.
 
+### Blocked transcripts
+
+[U115](../../specs/decisions.md#u115) adds the two exact [bookkeeping families](../../specs/transcript.md) to the [ordered reader](../../specs/summarizer-runs.md#what-a-run-changes). Advance the parser version from 4 to 5 so an unchanged blocked line becomes eligible without waiting for the old retry deadline. Consume each validated exclusion whole without output, files, quotes, conflict evidence or a call of its own. Preserve surrounding input, retry order, replay protection and durable holds. Keep the next unknown line pending.
+
 ## 8. Injection, notices, doctor
 
 - Fill block 3 in group order up to the configured line limit. Show “Standing decisions (quoted from the user)” by newest verification, breaking ties by newest sequence, then ordinary CLI and agent decisions (section 4). Reduce block 4 first, then previews and then lines, each pass in reverse group order from each group’s end. Next reduce `Relies on`, `why`, `verified`, `changed`. Mark the standing group in delta lines.
@@ -151,4 +155,4 @@ Follow [plan checks](plan.md#tests), including the unchanged 500-token ceiling. 
 
 ## 13. Contracts changed at closing
 
-Sections 2–9 amend [settings](../../specs/settings.md), [storage](../../specs/storage.md), [scope-session](../../specs/scope-session.md), [injection](../../specs/injection.md), [delivery](../../specs/delivery.md), [hosts](../../specs/hosts.md), [MCP](../../specs/mcp-tools.md), [summarizer runs](../../specs/summarizer-runs.md), [backends](../../specs/summarizer-backends.md), [transcripts](../../specs/transcript.md), [doctor](../../specs/distribution.md#doctor) and [CLI](../../specs/cli.md). At close update [decisions](../../specs/decisions.md) D2, D4, U99–U102, U105 and U114.
+Sections 2–9 amend [settings](../../specs/settings.md), [storage](../../specs/storage.md), [scope-session](../../specs/scope-session.md), [injection](../../specs/injection.md), [delivery](../../specs/delivery.md), [hosts](../../specs/hosts.md), [MCP](../../specs/mcp-tools.md), [summarizer runs](../../specs/summarizer-runs.md), [backends](../../specs/summarizer-backends.md), [transcripts](../../specs/transcript.md), [doctor](../../specs/distribution.md#doctor) and [CLI](../../specs/cli.md). At close update [decisions](../../specs/decisions.md) D2, D4, U99–U102, U105, U114 and U115.

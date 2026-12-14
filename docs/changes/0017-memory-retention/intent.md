@@ -21,6 +21,7 @@
 4. Require verified user evidence for a standing change, retirement or restoration. Show changes, conflicts, drift and age. Only the user’s verified reversal retires a decision. Preserve explicit forget and purge rules. Refer to live standing decisions by id in new summaries.
 5. Explain and age out migration backups safely. Show the space used by MemBaton’s own Codex logs and respect Codex’s own maintenance. Make the policy thresholds configurable.
 6. Honor the [U114](../../specs/decisions.md#u114) setting order on read and when another setting is saved. A duplicate representation can otherwise change retention, summary cost or standing limits.
+7. Resume automatic summaries at supported Claude mode records and Codex web search extensions under [U115](../../specs/decisions.md#u115). Preserve unclassified input at its original position.
 
 ## Boundaries
 

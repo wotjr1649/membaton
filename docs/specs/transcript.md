@@ -30,6 +30,7 @@ These exclusions use exact outer fields. Require the named type, nonempty string
 | `api-request` | `id`, `timestamp`, `version`, `querySource`, `shapeHash`, `requestDigest`, `base?`, objects `params` and `thread`, boolean `echoWireToolInputs`, nonnegative integer `keep`, string array `tail`, object array `cacheControl` |
 | `data-flow-records` | integer `v`, object array `records`, boolean `snapshot?` |
 | `atis-latch` | `atis` |
+| `repl-mode` | boolean `replMode` ([U115](decisions.md#u115)) |
 | `tools-used` | string array `tools` |
 | `cost-state` | object `modelUsage`, boolean `hasUnknownModelCost`, numbers `startTime`, `totalCostUSD`, `totalAPIDuration`, `totalAPIDurationWithoutRetries`, `totalDuration`, `totalLinesAdded`, `totalLinesRemoved` and `totalToolDuration` |
 
@@ -51,3 +52,17 @@ Exclude only the following [rollout](https://github.com/openai/codex/blob/main/c
 | Array of strings | `runtime_workspace_roots?`, `disabled_plugin_ids?`, `spawn_environment_ids?` |
 | Object with only string `inherited_service_tier?` | `spawn_service_tier_override?` |
 | Object with only unsigned 64-bit integers `assistant_record_bytes?`, `user_record_bytes?` | `guardian_retention?` |
+
+### Web search extensions
+
+Under [U115](decisions.md#u115), exclude a completed [web search](https://github.com/openai/codex/blob/main/codex-rs/ext/items/src/web_search.rs) only with the [Codex envelope](#codex-bookkeeping-records) above and these exact fields. Require unique structural fields at every checked level of this shape and in the Claude mode record, including discriminators. Leave the contents of opaque results unexamined. Never take text, file changes, decisions or quote evidence from either record.
+
+- Outer `type` is `event_msg`. The payload has `type` equal to `item_completed`, strings `thread_id` and `turn_id`, unsigned 64-bit integers `started_at_ms` and `completed_at_ms`, and object `item`.
+- The item has `type` equal to `Extension`, [`kind`](https://github.com/openai/codex/blob/main/codex-rs/ext/items/src/lib.rs) equal to `web.search`, a nonblank string `id`, string `query` (possibly empty), object `action` and an array `results` of opaque JSON values.
+- The action has `type` and exactly the fields in its row. All listed keys are required. Leave any other extension or action unknown. Continue to treat the original `WebSearch` item under the [ordinary rules](#codex).
+
+| Action type | Fields alongside `type` |
+| --- | --- |
+| `openPage` | string `url` |
+| `findInPage` | strings `url` and `pattern` |
+| `search` | `query` string or null and `queries` array of strings or null, with at least one nonblank query across the two fields |
