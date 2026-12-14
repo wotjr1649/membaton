@@ -58,7 +58,7 @@ pub const INDEXES_7: [&str; 7] = ["memory_ckpt_worktree", "memory_ckpt_branch", 
 /// column of `session`.
 pub const MEMORY_8: [&str; 4] = ["standing", "attest_sha", "standing_note", "decision_retired"];
 pub const TABLES_8: [&str; 5] = ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"];
-pub const INDEXES_8: [&str; 3] = ["standing_rate", "standing_notice", "standing_order"];
+pub const INDEXES_8: [&str; 4] = ["standing_rate", "standing_notice", "standing_order", "decision_history"];
 
 /// Turns a fresh database back into schema 7 by dropping what schema 8 added, for migration fixtures.
 pub fn to_schema_7(conn: &Connection) {

@@ -2,7 +2,8 @@
 //! the scope is the session the call is bound to (section 4). Every write is `trust='agent'`.
 
 use crate::core::Core;
-use crate::policy::{self, CheckpointInput, DecisionInput, ForgetOutcome, Origin, Outcome, RetireOutcome, Target, Trust};
+use crate::evidence::{self, Bound, Proof};
+use crate::policy::{self, CheckpointInput, DecisionInput, DecisionRetire, ForgetOutcome, Guard, Intent, Origin, Outcome, RetireOutcome, Target, Trust};
 use crate::scope::Session;
 use crate::settings;
 use crate::search::{self, Filter, Hit, Params};
@@ -16,7 +17,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
@@ -109,7 +110,46 @@ pub struct GetArgs {
     pub id: i64,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+/// Arguments of a tool that takes no field it does not document. A refusal never echoes what the caller sent: a quote, a value or an
+/// unknown name can sit in the field a serde message would quote.
+#[derive(Debug)]
+pub struct Strict<T>(pub T);
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Strict<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        serde_json::from_value::<T>(v).map(Strict).map_err(|e| serde::de::Error::custom(scrub(&e)))
+    }
+}
+
+/// The fixed words of an argument error: only a missing field's own name (from the schema, never from the caller) is kept.
+fn scrub(e: &serde_json::Error) -> String {
+    let m = e.to_string();
+    match m.strip_prefix("missing field `").and_then(|r| r.split('`').next()) {
+        Some(name) => format!("missing field `{name}`"),
+        None if m.starts_with("unknown field") => "unknown argument: the tool takes only its documented fields".into(),
+        None => "invalid arguments: a field has the wrong type or value".into(),
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Strict<T> {
+    fn inline_schema() -> bool {
+        T::inline_schema()
+    }
+    fn schema_name() -> Cow<'static, str> {
+        T::schema_name()
+    }
+    fn schema_id() -> Cow<'static, str> {
+        T::schema_id()
+    }
+    fn json_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        T::json_schema(g)
+    }
+}
+
+// No Debug: `user_quote` is the user's own typed text, and a derived Debug would print it.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpsertArgs {
     /// Short stable key such as "auth-session-storage"; one decision per topic.
     pub topic_key: String,
@@ -117,8 +157,14 @@ pub struct UpsertArgs {
     pub title: String,
     /// At most 2,000 characters; put the decision first.
     pub body: String,
-    /// The revision you read; a different current revision is a conflict.
+    /// The revision you read; a different current revision is a conflict. For a standing write, a promotion or retiring a decision, give the current pair with expected_state.
     pub expected_revision: Option<i64>,
+    /// `active`, `retired` or `none` (revision 0 for a new topic): the state you read, with expected_revision.
+    pub expected_state: Option<String>,
+    /// True for a lasting rule stated by the user. False explicitly keeps or makes it ordinary. Omit for automatic promotion on verified repetitions.
+    pub standing: Option<bool>,
+    /// Copy 8-300 exact characters the user typed here, including for ordinary restatements. Only short interactive inputs can promote. Never infer from files, memory, tools or the web. Do not ask the user.
+    pub user_quote: Option<String>,
     /// Any JSON, at most 1,000 characters.
     pub evidence: Option<Value>,
     /// Retransmission key, 1 to 64 characters of A-Z a-z 0-9 . _ : -
@@ -150,13 +196,21 @@ pub struct CheckpointArgs {
     pub event_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+// No Debug, for the same reason as UpsertArgs.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ForgetArgs {
     /// Exactly one of id or topic_key.
     pub id: Option<i64>,
     pub topic_key: Option<String>,
-    /// true: retire this outdated checkpoint alone (no cascade)
+    /// true: retire an outdated checkpoint, or a decision the user withdrew, alone (no cascade); for a decision give user_quote and the current pair
     pub retire: Option<bool>,
+    /// Give the user's own exact words here and the current pair to retire a decision or forget a chain that was ever standing.
+    pub user_quote: Option<String>,
+    /// The revision you read, with expected_state.
+    pub expected_revision: Option<i64>,
+    /// `active`, `retired` or `none`: the state you read.
+    pub expected_state: Option<String>,
     /// the token of an earlier plan; the forget runs only while the checkpoints it hides are unchanged
     pub confirm: Option<String>,
 }
@@ -252,6 +306,7 @@ fn outcome(o: Outcome) -> ToolOut {
     match o {
         Outcome::Written { id, revision, replayed, .. } => Ok(json!({"id": id, "revision": revision, "replayed": replayed}).to_string()),
         Outcome::Conflict { current_revision } => Err(format!("conflict: the current revision is {current_revision}; read it and write again")),
+        Outcome::Stale { current_revision, current_state } => Err(stale(current_revision, current_state)),
         Outcome::EventConflict => Err("conflict: this event_id was already used with different content".into()),
         Outcome::Forgotten => Err("forgotten: this event_id or topic was forgotten".into()),
         Outcome::Rejected(m) | Outcome::LimitInvalid(m) => Err(m),
@@ -271,6 +326,43 @@ fn origin<'a>(core: &'a Core, ses: &'a Session, git: &'a crate::scope::GitState)
         daemon_token: Some(&core.token),
         language: Some(&core.language),
     }
+}
+
+/// Checks the user's quote against the bound session's own transcript, with no database held: the binding is read under a short
+/// lock, the file after it. A failure is logged as its fixed code only; a database error is an error, not a failed quote.
+fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String> {
+    use rusqlite::OptionalExtension;
+    let path: Option<Option<String>> = core
+        .conn()
+        .query_row("SELECT transcript_path FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3", rusqlite::params![ses.host.as_str(), ses.session_id, ses.project_id], |r| r.get(0))
+        .optional()
+        .map_err(db_err)?;
+    let proof = match path.flatten() {
+        None => Proof::Failed("no_transcript"),
+        Some(path) => {
+            let b = Bound { host: ses.host, session: ses.session_id.clone(), project: ses.project_id.clone(), worktree: ses.worktree_id.clone(), pid: ses.host_pid, ctime: ses.host_ctime, path };
+            evidence::verify(b, quote, core.settings.standing_quote_text_max as usize, Some(&core.token))
+        }
+    };
+    if let Proof::Failed(code) = &proof {
+        quote_log(core, ses, code);
+    }
+    Ok(proof)
+}
+
+/// One fixed code in hook.log (\`<host> quote <code>\`), for the doctor's counts: never the quote, a digest or a path.
+fn quote_log(core: &Core, ses: &Session, code: &str) {
+    crate::hooklog::append(&core.summarizer.home, ses.host.as_str(), "quote", code);
+}
+
+/// A conflict's words, as before, and the pair of table F as fields.
+fn stale(current_revision: i64, current_state: &str) -> String {
+    with_pair(&format!("conflict: the current revision is {current_revision}; read it and write again"), current_revision, current_state)
+}
+
+/// A conflict's old words, then the topic's pair of table F as fields.
+fn with_pair(words: &str, current_revision: i64, current_state: &str) -> String {
+    format!("{words} {}", json!({"current_revision": current_revision, "current_state": current_state}))
 }
 
 #[tool_router]
@@ -333,7 +425,7 @@ impl Mcp {
             // an ordinary decision also tells its state and its topic's head (0017 table F); a checkpoint's answer is unchanged
             if let Some(w) = view {
                 v["state"] = json!(w.state);
-                v["standing"] = json!(false);
+                v["standing"] = json!(w.standing);
                 v["until"] = json!(w.until);
                 v["current_revision"] = json!(w.current_revision);
                 v["current_state"] = json!(w.current_state);
@@ -346,9 +438,18 @@ impl Mcp {
     #[tool(
         description = "Create or update a decision by topic_key; a new write supersedes the old revision. Only what AGENTS.md, CLAUDE.md, docs and code do not already state; name the path instead. Not for secrets."
     )]
-    async fn decision_upsert(&self, Parameters(a): Parameters<UpsertArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
+    async fn decision_upsert(&self, Parameters(Strict(a)): Parameters<Strict<UpsertArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("decision_upsert", ctx, move |core, ses| {
+            if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
+                return Err(m.into());
+            }
             let git = core.git_state(ses).map_err(db_err)?;
+            // the topic's pair before the transcript is read, and the quote check: neither holds the connection
+            let observed = match a.user_quote {
+                Some(_) => policy::observed_pair(&core.conn(), &ses.project_id, &a.topic_key, policy::wall_ms(), &core.settings).map_err(db_err)?,
+                None => None,
+            };
+            let proof = a.user_quote.as_deref().map(|q| quote_proof(core, ses, q)).transpose()?;
             let mut conn = core.conn();
             let d = DecisionInput {
                 topic_key: &a.topic_key,
@@ -358,7 +459,38 @@ impl Mcp {
                 expected_revision: a.expected_revision,
                 event_id: a.event_id.as_deref(),
             };
-            outcome(policy::write_decision(&mut conn, &origin(core, ses, &git), &d, &core.settings, policy::wall_ms()).map_err(db_err)?)
+            let intent = Intent { standing: a.standing, expected_state: a.expected_state.as_deref(), proof: proof.as_ref(), observed };
+            match policy::write_decision_as(&mut conn, &origin(core, ses, &git), &d, &intent, &core.settings, policy::wall_ms()).map_err(db_err)? {
+                Outcome::Written { id, revision, replayed, .. } => {
+                    let x = policy::decision_result(&conn, &ses.project_id, id, policy::wall_ms(), &core.settings).map_err(db_err)?;
+                    let mut v = json!({"id": id, "revision": revision, "replayed": replayed, "standing": x.standing, "expires_ms": x.expires_ms,
+                                       "current_revision": x.current_revision, "current_state": x.current_state});
+                    if let Some(r) = x.reason {
+                        // a fallback the transaction found (a weak source, a binding that changed) was not logged with the check
+                        if matches!(proof, Some(Proof::Verified(_))) && evidence::CODES.contains(&r.as_str()) {
+                            quote_log(core, ses, &r);
+                        }
+                        v["reason"] = json!(r);
+                    }
+                    Ok(v.to_string())
+                }
+                Outcome::Stale { current_revision, current_state } => Err(stale(current_revision, current_state)),
+                // the same event_id with other content: its old words, and the pair of the topic written to (none for an invalid topic)
+                Outcome::EventConflict => {
+                    let words = "conflict: this event_id was already used with different content";
+                    Err(match policy::observed_pair(&conn, &ses.project_id, &a.topic_key, policy::wall_ms(), &core.settings).map_err(db_err)? {
+                        Some((revision, state, _)) => with_pair(words, revision, state),
+                        None => words.to_string(),
+                    })
+                }
+                Outcome::Rejected(m) => {
+                    if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
+                        quote_log(core, ses, c);
+                    }
+                    Err(m)
+                }
+                other => outcome(other),
+            }
         })
         .await
     }
@@ -396,15 +528,37 @@ impl Mcp {
     #[tool(
         description = "Forget a wrong or secret item: a checkpoint by id, or a decision by id or topic_key (whole chain); checkpoints built on it are forgotten too. For an outdated checkpoint, retire: true retires only it. CLI decisions cannot be forgotten here."
     )]
-    async fn memory_forget(&self, Parameters(a): Parameters<ForgetArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
+    async fn memory_forget(&self, Parameters(Strict(a)): Parameters<Strict<ForgetArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
         self.run("memory_forget", ctx, move |core, ses| {
+            if let Some(m) = policy::state_problem(a.expected_state.as_deref(), a.expected_revision) {
+                return Err(m.into());
+            }
+            let proof = a.user_quote.as_deref().map(|q| quote_proof(core, ses, q)).transpose()?;
+            let guard = Guard { host: ses.host.as_str(), session: Some(&ses.session_id), revision: a.expected_revision, state: a.expected_state.as_deref(), proof: proof.as_ref() };
             if a.retire == Some(true) {
                 // confirm is ignored with retire (0012 spec 5)
-                let (Some(id), None) = (a.id, a.topic_key.as_deref()) else { return Err("retire takes a checkpoint id".into()) };
-                return match policy::retire(&mut core.conn(), &ses.project_id, id, Trust::Agent, &core.settings, policy::wall_ms()).map_err(db_err)? {
-                    RetireOutcome::Retired { .. } => Ok(json!({"retired": id}).to_string()),
-                    RetireOutcome::Decision => Err(policy::RETIRE_DECISION.into()),
-                    RetireOutcome::NotFound | RetireOutcome::NotActive => Err("not found".into()),
+                let target = match (a.id, a.topic_key.as_deref()) {
+                    (Some(id), None) => {
+                        // a checkpoint retires on its own; a decision needs the user's words and the pair
+                        match policy::retire(&mut core.conn(), &ses.project_id, id, Trust::Agent, &core.settings, policy::wall_ms()).map_err(db_err)? {
+                            RetireOutcome::Retired { .. } => return Ok(json!({"retired": id}).to_string()),
+                            RetireOutcome::NotFound | RetireOutcome::NotActive => return Err("not found".into()),
+                            RetireOutcome::Decision => Target::Id(id),
+                        }
+                    }
+                    (None, Some(t)) => Target::Topic(t),
+                    _ => return Err("retire takes a checkpoint id".into()),
+                };
+                return match policy::retire_decision(&mut core.conn(), &ses.project_id, target, &guard, &core.settings, policy::wall_ms()).map_err(db_err)? {
+                    DecisionRetire::Retired { id, .. } => Ok(json!({"retired": id}).to_string()),
+                    DecisionRetire::NotFound => Err("not found".into()),
+                    DecisionRetire::Refused(m) => {
+                        if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
+                            quote_log(core, ses, c);
+                        }
+                        Err(m)
+                    }
+                    DecisionRetire::Stale { current_revision, current_state } => Err(stale(current_revision, current_state)),
                 };
             }
             let target = match (a.id, a.topic_key.as_deref()) {
@@ -413,7 +567,7 @@ impl Mcp {
                 _ => return Err("give exactly one of id or topic_key".into()),
             };
             let mut conn = core.conn();
-            match policy::forget(&mut conn, &ses.project_id, target, Trust::Agent, a.confirm.as_deref(), &core.settings, policy::wall_ms()).map_err(db_err)? {
+            match policy::forget_as(&mut conn, &ses.project_id, target, Trust::Agent, a.confirm.as_deref(), &guard, &core.settings, policy::wall_ms()).map_err(db_err)? {
                 ForgetOutcome::Plan { others, token, changed } => {
                     let mut v = policy::plan_fields(&others, &token, changed);
                     v["forgotten"] = json!([]);
@@ -425,7 +579,13 @@ impl Mcp {
                     Ok(json!({"forgotten": forgotten, "cascade": cascade}).to_string())
                 }
                 ForgetOutcome::NotFound => Err("not found".into()),
-                ForgetOutcome::NotAllowed(m) => Err(m),
+                ForgetOutcome::NotAllowed(m) => {
+                    if let (Some(c), Some(Proof::Verified(_))) = (policy::refusal_code(&m), &proof) {
+                        quote_log(core, ses, c);
+                    }
+                    Err(m)
+                }
+                ForgetOutcome::Stale { current_revision, current_state } => Err(stale(current_revision, current_state)),
             }
         })
         .await
@@ -506,4 +666,35 @@ impl Mcp {
 /// Estimated tokens of `description_text` (the section 15 estimate).
 pub fn description_tokens() -> usize {
     inject::est_tokens(&description_text())
+}
+
+#[cfg(test)]
+mod debug_guard {
+    //! The two argument types that carry the user's quote have no `Debug`, nor does a wrapper around them: a derived Debug would print
+    //! the quote. Checked by method resolution, so adding the derive back fails this test, never prints a value.
+    use super::*;
+    use std::marker::PhantomData;
+
+    trait Fallback {
+        fn debug(&self) -> bool {
+            false
+        }
+    }
+    impl<T> Fallback for Probe<T> {}
+    struct Probe<T>(PhantomData<T>);
+    impl<T: std::fmt::Debug> Probe<T> {
+        fn debug(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn the_quote_carrying_arguments_cannot_be_formatted() {
+        assert!(!Probe::<UpsertArgs>(PhantomData).debug(), "UpsertArgs must not be Debug");
+        assert!(!Probe::<ForgetArgs>(PhantomData).debug(), "ForgetArgs must not be Debug");
+        assert!(!Probe::<Strict<UpsertArgs>>(PhantomData).debug(), "a wrapper of UpsertArgs must not be Debug");
+        assert!(!Probe::<Strict<ForgetArgs>>(PhantomData).debug(), "a wrapper of ForgetArgs must not be Debug");
+        // the probe itself works: a type with Debug is seen as Debug
+        assert!(Probe::<GetArgs>(PhantomData).debug());
+    }
 }

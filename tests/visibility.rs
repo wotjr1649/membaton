@@ -298,7 +298,7 @@ fn get_view_reads_live_and_expired_decisions_to_the_exact_millisecond_and_never_
     };
     // live up to the last millisecond, expired from expires_ms, readable until expires_ms + grace and not at it
     let (_, _, v) = at(T0 + 5 * D - 1, id, "p").unwrap();
-    assert_eq!(v, Some(policy::DecisionView { state: "live", until: None, current_revision: 1, current_state: "active" }));
+    assert_eq!(v, Some(policy::DecisionView { state: "live", standing: false, until: None, current_revision: 1, current_state: "active" }));
     let (r, _, v) = at(T0 + 5 * D, id, "p").unwrap();
     assert_eq!((r.id, v.as_ref().map(|v| (v.state, v.until))), (id, Some(("expired", Some(T0 + 5 * D + grace)))));
     let last = T0 + 5 * D + grace - 1;

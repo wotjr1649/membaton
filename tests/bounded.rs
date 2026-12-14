@@ -1062,3 +1062,83 @@ fn forget_purge_and_restore_of_a_large_cascade_take_no_bodies_and_keep_their_pla
     assert_eq!(gone, want);
     assert_eq!(c.query_row("SELECT count(*) FROM memory", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "only the row outside the cascade remains");
 }
+
+// ---- 0017 P4: a decision topic's history, read by its own index ----
+
+fn put_decision(c: &Connection, project: &str, topic: &str, rev: i64, state: &str, marked: bool, retired_ms: Option<i64>) -> i64 {
+    let seq = policy::next_seq(c).unwrap();
+    c.execute(
+        "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms, host,
+           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, retired_ms, decision_retired, forgotten_from)
+         VALUES (?1, ?2, 'decision', ?3, 'title', 'a body that the lookup must not load', '', '', 'agent', ?4, ?5, ?6, 'codex', ?6, ?6, ?6, ?7, ?6, ?8, ?9,
+           CASE WHEN ?4 = 'forgotten' THEN 'superseded' END)",
+        params![seq, project, topic, state, rev, T0, T0 + 400 * D, retired_ms, marked],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+#[test]
+fn a_topics_history_is_read_by_its_own_index_with_a_scalar_projection_whatever_else_the_project_holds() {
+    let s = Settings::default();
+    let d = db();
+    let c = &d.conn;
+    // unrelated: 3,000 live checkpoints of the project, and the same topic names in another project
+    for i in 0..3_000 {
+        put_cp(c, "p", "w", "s", Some("main"), &format!("cp {i}"), FAR);
+    }
+    for r in 1..=40 {
+        put_decision(c, "other", "long", r + 5_000, "superseded", false, None);
+    }
+    // a long topic: 1,500 superseded revisions, then 40 forgotten ones above them
+    for r in 1..=1_500 {
+        put_decision(c, "p", "long", r, "superseded", false, None);
+    }
+    for r in 1_501..=1_540 {
+        put_decision(c, "p", "long", r, "forgotten", false, None);
+    }
+    for r in 1..=20 {
+        put_decision(c, "p", "short", r, "superseded", false, None);
+    }
+    let retired = put_decision(c, "p", "retired", 7, "superseded", true, Some(T0));
+    put_decision(c, "p", "hidden", 3, "superseded", true, Some(T0 - 400 * D));
+    let active = put_decision(c, "p", "live", 9, "active", false, None);
+    membaton::db::refresh_stats(c).unwrap();
+    let now = T0 + D;
+    let measure = |topic: &str| {
+        let (before, steps) = (policy::rows_built(), Steps::on(c));
+        let t = policy::topic_of(c, "p", topic, now, &s).unwrap();
+        (t, steps.read(), policy::rows_built() - before)
+    };
+    // the long history: the newest retained revision, no row built, steps independent of the 1,500 older rows
+    let (t, long_steps, built) = measure("long");
+    assert_eq!((t.active.is_none(), t.retired.is_none(), t.old_revision, t.top_revision(), built), (true, true, 1_500, 1_500, 0));
+    let (t, short_steps, _) = measure("short");
+    assert_eq!(t.top_revision(), 20);
+    eprintln!("0017 P4 history: long topic (1,500 + 40 forgotten) {long_steps} step units, short topic {short_steps}");
+    assert!(long_steps <= short_steps + 5, "the 1,500 older rows are not walked: {long_steps} against {short_steps}");
+    // a retired head: one row, without its body; a hidden marker: no head and the marker named; absent and live topics
+    let (t, _, built) = measure("retired");
+    let h = t.retired.as_ref().expect("a retired head");
+    assert_eq!((h.id, h.revision, built, h.body.as_str(), t.stale_marks.is_empty(), t.state()), (retired, 7, 1, "", true, "retired"));
+    let (t, _, built) = measure("hidden");
+    assert_eq!((t.head().is_none(), t.stale_marks.len(), t.old_revision, built), (true, 1, 3, 1), "one narrow row, read only to see that its grace is over");
+    let (t, _, built) = measure("absent");
+    assert_eq!((t.head().is_none(), t.top_revision(), t.stale_marks.len(), built), (true, 0, 0, 0));
+    let (t, live_steps, built) = measure("live");
+    assert_eq!((t.active.as_ref().map(|a| a.id), built), (Some(active), 1));
+    assert!(live_steps <= 5);
+    // another project's rows of the same topic never count
+    let seen = policy::topic_of(c, "p", "long", now, &s).unwrap();
+    assert_eq!(seen.old_revision, 1_500);
+    assert_eq!(policy::topic_of(c, "other", "long", now, &s).unwrap().old_revision, 5_040);
+    // the active head's read, as the product sends it: the unique one-active index by project and topic, never the history index and no sort
+    let active_sql = policy::active_head_sql();
+    let p = plan(c, &active_sql, &[&"p", &"live"]);
+    assert!(p.contains("USING INDEX one_active_decision (project_id=? AND topic_key=?)") && !p.contains("decision_history") && !p.contains("TEMP B-TREE") && !p.contains("SCAN"), "{p}");
+    // the statement itself, as the product sends it: the topic's index, a search by project and topic, no sort
+    for topic in ["long", "retired", "absent"] {
+        let p = plan(c, policy::TOPIC_NEWEST_SQL, &[&"p", &topic]);
+        assert!(p.contains("USING INDEX decision_history (project_id=? AND topic_key=?)") && !p.contains("TEMP B-TREE") && !p.contains("SCAN"), "{topic}: {p}");
+    }
+}

@@ -502,10 +502,13 @@ fn memory_forget_plans_confirms_and_retires() {
     assert_eq!(ok(json!({"id": a, "confirm": token})), json!({"forgotten": [a], "cascade": [{"id": b, "title": "b"}]}));
     // retire: an id only; confirm is ignored; a superseded or expired row is not found
     let c = cp(json!({"goal": "c"}));
-    for args in [json!({"topic_key": "x", "retire": true}), json!({"id": c, "topic_key": "x", "retire": true}), json!({"retire": true})] {
+    for args in [json!({"id": c, "topic_key": "x", "retire": true}), json!({"retire": true})] {
         let (err, text) = call(args);
         assert!(err && text == "retire takes a checkpoint id", "{text}");
     }
+    // 0017 spec 6: a topic names a decision to retire (with the user's words); a topic nothing has is just not found
+    let (err, text) = call(json!({"topic_key": "x", "retire": true}));
+    assert!(err && text == "not found", "{text}");
     assert_eq!(ok(json!({"id": c, "retire": true, "confirm": "ignored"})), json!({"retired": c}));
     assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM memory WHERE id={c} AND state='superseded' AND retired_ms IS NOT NULL")), 1);
     let e = cp(json!({"goal": "e"}));

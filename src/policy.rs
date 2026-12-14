@@ -2,10 +2,11 @@
 //! supersede, `event_id` retransmission, forget and restore, purge, tombstones, prune and eviction.
 //! Every time is integer UTC milliseconds; the caller passes the wall clock `w`, so tests inject it.
 
+use crate::evidence::{Proof, Verified};
 use crate::language::Language;
 use crate::redact::{self, Opts};
 use crate::sanitize::{self, CheckpointFields, Excess};
-use crate::scope::{GitState, sha256_hex};
+use crate::scope::{GitState, Host, sha256_hex};
 use crate::settings::{Cap, Loaded, Settings};
 use crate::{db, search};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params};
@@ -179,17 +180,23 @@ pub struct Row {
     pub state_changed_ms: Option<i64>,
     /// Set by a retire (0012 spec 4): the row is `superseded` without a cascade.
     pub retired_ms: Option<i64>,
+    /// 0017 spec 5.2: a standing decision (never expires; its history keeps the flag).
+    pub standing: bool,
+    /// 0017 spec 6: the current decision was retired explicitly (a revision clears it, keeping `retired_ms`).
+    pub decision_retired: bool,
 }
 
-const COLS: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, m.body, m.trust, m.state,
+pub const COLS: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, m.body, m.trust, m.state,
   m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
-  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms";
+  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms,
+  m.standing, m.decision_retired";
 
 /// `COLS` without the body: the management paths (forget, purge, restore) read a whole chain or cascade, so they take
 /// what they decide on and never collect the bodies of a range (0018 spec 6). `Row.body` is empty in these rows.
-const META: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, '' AS body, m.trust, m.state,
+pub const META: &str = "m.id, m.seq, m.project_id, m.worktree_id, m.kind, m.topic_key, m.title, '' AS body, m.trust, m.state,
   m.forgotten_from, m.forget_root_id, m.revision, m.chain_created_ms, m.host, m.session_id, m.event_id, m.payload_sha,
-  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms";
+  m.branch, m.head_sha, m.evidence, m.occurred_ms, m.verified_ms, m.created_ms, m.expires_ms, m.state_changed_ms, m.retired_ms,
+  m.standing, m.decision_retired";
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -242,6 +249,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         expires_ms: r.get(24)?,
         state_changed_ms: r.get(25)?,
         retired_ms: r.get(26)?,
+        standing: r.get(27)?,
+        decision_retired: r.get(28)?,
     })
 }
 
@@ -324,7 +333,7 @@ pub struct ListRow {
 pub fn list_page_sql(all: bool) -> String {
     let live = if all { "" } else { " AND +m.state = 'active' AND +m.expires_ms > ?4" };
     format!(
-        "SELECT m.id, m.seq, m.kind, m.state, m.title, m.trust, m.revision, m.expires_ms, m.forget_root_id, m.retired_ms, m.state_changed_ms, m.created_ms
+        "SELECT m.id, m.seq, m.kind, m.state, m.title, m.trust, m.revision, m.expires_ms, m.forget_root_id, m.retired_ms, m.state_changed_ms, m.created_ms, m.standing, m.decision_retired
          FROM memory m WHERE +m.project_id = ?1 AND m.seq < ?2{live} ORDER BY m.seq DESC LIMIT ?3"
     )
 }
@@ -342,17 +351,19 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
             built(1);
             let (state, retired_ms, root): (String, Option<i64>, Option<i64>) = (r.get(3)?, r.get(9)?, r.get(8)?);
             let (changed, created, expires): (Option<i64>, i64, i64) = (r.get(10)?, r.get(11)?, r.get(7)?);
+            let kind: String = r.get(2)?;
+            let left = Left { kind: &kind, state: &state, retired_ms, standing: r.get(12)?, explicit: r.get(13)? };
             Ok(ListRow {
+                retired: left.retired(),
+                restorable_until: restore_deadline(&left, root, changed, created, expires, s),
                 id: r.get(0)?,
                 seq: r.get(1)?,
-                kind: r.get(2)?,
                 title: r.get(4)?,
                 trust: r.get(5)?,
                 revision: r.get(6)?,
                 expires_ms: expires,
                 forget_root_id: root,
-                retired: state == "superseded" && retired_ms.is_some(),
-                restorable_until: restore_deadline(&state, retired_ms, root, changed, created, expires, s),
+                kind,
                 state,
             })
         })?
@@ -365,13 +376,36 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
 /// When prune may delete a forgotten or retired row and restore stops: `min(state_changed_ms, expires_ms) + retention.grace`;
 /// None for a limit eviction (no root), which is never restored, and for a row neither forgotten by a root nor retired.
 pub fn restorable_until(r: &Row, s: &Settings) -> Option<i64> {
-    restore_deadline(&r.state, r.retired_ms, r.forget_root_id, r.state_changed_ms, r.created_ms, r.expires_ms, s)
+    restore_deadline(&Left { kind: &r.kind, state: &r.state, retired_ms: r.retired_ms, standing: r.standing, explicit: r.decision_retired }, r.forget_root_id, r.state_changed_ms, r.created_ms, r.expires_ms, s)
 }
 
-fn restore_deadline(state: &str, retired_ms: Option<i64>, root: Option<i64>, changed: Option<i64>, created: i64, expires: i64, s: &Settings) -> Option<i64> {
-    let retired = state == "superseded" && retired_ms.is_some();
+/// A retired decision or checkpoint, or a standing row replaced by a revision: it carries `retired_ms`.
+struct Left<'a> {
+    kind: &'a str,
+    state: &'a str,
+    retired_ms: Option<i64>,
+    standing: bool,
+    explicit: bool,
+}
+
+impl Left<'_> {
+    /// An explicit retirement (a checkpoint's, or a decision's marked one): what `retired` labels.
+    fn retired(&self) -> bool {
+        self.state == "superseded" && self.retired_ms.is_some() && (self.kind == "checkpoint" || self.explicit)
+    }
+}
+
+fn restore_deadline(l: &Left, root: Option<i64>, changed: Option<i64>, created: i64, expires: i64, s: &Settings) -> Option<i64> {
+    // a standing row that left `active` waits `retention.standing_grace` from `retired_ms`
+    if let (true, "superseded", Some(r)) = (l.standing, l.state, l.retired_ms) {
+        return Some(r.saturating_add(ms(s.retention_standing_grace)));
+    }
+    // an explicitly retired decision waits `retention.grace` from its retirement, which neither forget nor restore moves
+    if let (true, "superseded", Some(r)) = (l.explicit, l.state, l.retired_ms) {
+        return Some(r.saturating_add(ms(s.retention_grace)));
+    }
     // reading: a row without state_changed_ms counts from created_ms, as prune does
-    (root.is_some() || retired).then(|| changed.unwrap_or(created).min(expires) + ms(s.retention_grace))
+    (root.is_some() || l.retired()).then(|| changed.unwrap_or(created).min(expires) + ms(s.retention_grace))
 }
 
 /// `memory_get`: a live row of the bound project and its copied source titles.
@@ -394,7 +428,7 @@ macro_rules! expiring_decisions {
             "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m",
             $via,
             "
-    WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > :now AND (m.expires_ms <= :now + :soon",
+    WHERE m.kind = 'decision' AND m.state = 'active' AND m.standing = 0 AND m.expires_ms > :now AND (m.expires_ms <= :now + :soon",
             $also,
             ")",
             $scope
@@ -408,7 +442,7 @@ macro_rules! expired_decisions {
             "SELECT m.id, m.project_id, NULL AS worktree_id, m.expires_ms FROM memory m",
             $via,
             "
-    WHERE m.kind = 'decision' AND m.state = 'active' AND m.expires_ms <= :now AND m.expires_ms + :grace > :now",
+    WHERE m.kind = 'decision' AND m.state = 'active' AND m.standing = 0 AND m.expires_ms <= :now AND m.expires_ms + :grace > :now",
             $scope
         )
     };
@@ -453,38 +487,39 @@ pub const HANDOFFS: &str = handoffs!("", "");
 /// The scoped candidates read only that worktree's active checkpoints (its index), not every expiring row of the project.
 pub const HANDOFFS_IN: &str = handoffs!(" INDEXED BY memory_ckpt_worktree", " AND m.project_id = :project AND m.worktree_id = :worktree");
 
-/// What `memory_get` adds for an ordinary decision (0017 spec 4, table F): the displayed row's state and its topic's head,
-/// read in the snapshot of the row. `standing` is false until schema 8.
+/// What `memory_get` adds for a decision (0017 spec 4, tables C and F): the displayed row's state and its topic's pair, read in the
+/// snapshot of the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionView {
-    /// `live`, or `expired` (active, past `expires_ms`, before `expires_ms + retention.grace`).
+    /// `live`, `expired` (active, past `expires_ms`, before `expires_ms + retention.grace`), `retired` (explicitly, within its grace) or
+    /// `superseded` (a standing row a revision replaced, within `retention.standing_grace`).
     pub state: &'static str,
-    /// The deletion time of an expired row; None while live.
+    pub standing: bool,
+    /// The deletion time of a row that is not live; None while live.
     pub until: Option<i64>,
-    /// The revision of the topic's active head, 0 without one; `current_state` is `active` or `none`.
+    /// The revision of the topic's head (an active row, else a retired one within grace), 0 without one; `current_state` is `active`,
+    /// `retired` or `none`.
     pub current_revision: i64,
     pub current_state: &'static str,
 }
 
-/// `memory_get` (0017 spec 4): `get`, and for an ordinary decision also its expired state until its grace ends, with the topic's
-/// head read in one snapshot. A checkpoint stays live only; no forgotten, superseded or other project's row is ever returned.
+/// `memory_get` (0017 spec 4): `get`, and for a decision also its expired, retired or superseded state until its deadline, with the
+/// topic's head read in one snapshot. A checkpoint stays live only; no forgotten, ordinary superseded or other project's row is returned.
 pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings) -> rusqlite::Result<Option<(Row, Sources, Option<DecisionView>)>> {
     let now = clock(conn, w)?.now;
     let tx = conn.unchecked_transaction()?; // read only: it ends with the snapshot
-    let Some(r) = row_any(&tx, project, id)?.filter(|r| r.state == "active") else { return Ok(None) };
+    let Some(r) = row_any(&tx, project, id)? else { return Ok(None) };
     let view = if r.kind == "decision" {
-        let until = r.expires_ms.saturating_add(ms(s.retention_grace));
-        let state = if r.expires_ms > now {
-            "live"
-        } else if until > now {
-            "expired"
-        } else {
-            return Ok(None);
+        let (state, until) = match r.state.as_str() {
+            "active" if r.expires_ms > now => ("live", None),
+            "active" if !r.standing && r.expires_ms.saturating_add(ms(s.retention_grace)) > now => ("expired", Some(r.expires_ms.saturating_add(ms(s.retention_grace)))),
+            "superseded" if r.decision_retired && retired_until(&r, s) > now => ("retired", Some(retired_until(&r, s))),
+            "superseded" if r.standing && r.retired_ms.is_some() && retired_until(&r, s) > now => ("superseded", Some(retired_until(&r, s))),
+            _ => return Ok(None),
         };
-        let head: Option<i64> =
-            tx.query_row("SELECT revision FROM memory WHERE project_id = ?1 AND kind = 'decision' AND topic_key = ?2 AND state = 'active'", params![project, r.topic_key], |x| x.get(0)).optional()?;
-        Some(DecisionView { state, until: (state == "expired").then_some(until), current_revision: head.unwrap_or(0), current_state: if head.is_some() { "active" } else { "none" } })
-    } else if r.expires_ms > now {
+        let t = topic_of(&tx, project, r.topic_key.as_deref().unwrap_or(""), now, s)?;
+        Some(DecisionView { state, standing: r.standing, until, current_revision: t.revision(), current_state: t.state() })
+    } else if r.state == "active" && r.expires_ms > now {
         None
     } else {
         return Ok(None);
@@ -688,6 +723,8 @@ pub enum Outcome {
     Written { id: i64, revision: i64, seq: i64, replayed: bool },
     /// `expected_revision` differs from the head (0 when there is no live head).
     Conflict { current_revision: i64 },
+    /// The guarded pair (`expected_revision`, `expected_state`) is not the topic's (0017 table F).
+    Stale { current_revision: i64, current_state: &'static str },
     /// The same `event_id` with different content.
     EventConflict,
     /// The `event_id` is tombstoned or its row is forgotten.
@@ -781,6 +818,10 @@ struct NewRow<'a> {
     expires_ms: i64,
     event_id: Option<&'a str>,
     payload_sha: &'a str,
+    /// 0017 schema 8: a standing decision, the digest of its attesting input and the fixed reason it is not standing.
+    standing: bool,
+    attest: Option<&'a str>,
+    note: Option<&'a str>,
 }
 
 fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Result<(i64, i64)> {
@@ -789,8 +830,8 @@ fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Resul
     tx.execute(
         "INSERT INTO memory(seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust,
            revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence,
-           occurred_ms, verified_ms, created_ms, expires_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, ?22)",
+           occurred_ms, verified_ms, created_ms, expires_ms, standing, attest_sha, standing_note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, ?22, ?23, ?24, ?25)",
         params![
             seq,
             o.project_id,
@@ -813,7 +854,10 @@ fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Resul
             r.evidence,
             now,
             r.verified_ms,
-            r.expires_ms
+            r.expires_ms,
+            r.standing,
+            r.attest,
+            r.note
         ],
     )?;
     Ok((tx.last_insert_rowid(), seq))
@@ -874,13 +918,307 @@ fn bad_event_id(e: Option<&str>, token: Option<&str>) -> Option<Outcome> {
     e.and_then(|e| event_id_problem(e, token)).map(|m| Outcome::Rejected(m.into()))
 }
 
-/// Section 6 item 3: decision write (supersede) in one transaction, after git ran.
+// ---- standing decisions (0017 spec 5 and 6) ----
+
+/// `expires_ms` of a standing decision: the end of year 9999. Nothing expires, recalculates or renews it by time.
+pub const STANDING_EXPIRES: i64 = 253_402_300_799_999;
+pub const STANDING_CLI: &str = "this topic is a standing decision; it changes only through an agent with the user's words";
+pub const STANDING_FORGET_CLI: &str = "this topic is a standing decision; it changes only through an agent with the user's words; for a secret use `forget --purge`";
+pub const STANDING_NEEDS: &str = "a standing decision changes only with the user's own words in user_quote and the current expected_revision and expected_state";
+pub const RESTORE_ONLY: &str = "a retired standing decision comes back only through an explicit quoted restoration within its grace; standing: false does not bring it back";
+pub const PROMOTE_NEEDS: &str = "standing: true needs expected_revision and expected_state, the pair you read (0 and none for a new topic)";
+pub const STATES: [&str; 3] = ["active", "retired", "none"];
+
+/// The state words of table F: `active` (live or expired), `retired` (within grace), `none`.
+pub fn state_problem(expected_state: Option<&str>, expected_revision: Option<i64>) -> Option<&'static str> {
+    let es = expected_state?;
+    if !STATES.contains(&es) {
+        return Some("expected_state must be active, retired or none");
+    }
+    expected_revision.is_none().then_some("expected_state needs expected_revision (0 for none)")
+}
+
+/// A topic's head as it was observed: its revision and state (table F) and the row that held it, so a head that vanished and a
+/// later row that took the same number are told apart.
+pub type Observed = (i64, &'static str, Option<i64>);
+
+/// What an agent adds to a decision write (0017 spec 5.2). The default is a plain write.
+#[derive(Default)]
+pub struct Intent<'a> {
+    /// `standing`: Some(true) asks for or keeps standing, Some(false) is explicit ordinary, None is omitted.
+    pub standing: Option<bool>,
+    /// `expected_state`, beside `DecisionInput::expected_revision`: the pair of table F.
+    pub expected_state: Option<&'a str>,
+    /// The quote check made before the transaction; None when no quote was given.
+    pub proof: Option<&'a Proof>,
+    /// The topic's head read before that check: the base the write must still find.
+    pub observed: Option<Observed>,
+}
+
+/// A topic's decisions in one snapshot (0017 table F): its active row (live or expired) or else its explicitly retired
+/// row still within grace. Older superseded rows are never the head.
+pub struct Topic {
+    pub active: Option<Row>,
+    pub retired: Option<Row>,
+    /// Rows still marked as an explicit retirement that are not the head: past their grace (hidden before a prune) or older than the
+    /// retired head. A new row of the topic clears the marker of each (transactionally, keeping `retired_ms`), so a longer grace or a
+    /// pruned successor never brings one back as a head.
+    pub stale_marks: Vec<i64>,
+    /// The highest revision of the topic's older (superseded) rows when it has no active row; 0 otherwise.
+    pub old_revision: i64,
+}
+
+impl Topic {
+    pub fn head(&self) -> Option<&Row> {
+        self.active.as_ref().or(self.retired.as_ref())
+    }
+    pub fn revision(&self) -> i64 {
+        self.head().map_or(0, |h| h.revision)
+    }
+    /// The revision a new row follows: a head is the newest row of its topic; without one, the highest retained older row.
+    pub fn top_revision(&self) -> i64 {
+        self.head().map_or(self.old_revision, |h| h.revision)
+    }
+    pub fn state(&self) -> &'static str {
+        match (&self.active, &self.retired) {
+            (Some(_), _) => "active",
+            (None, Some(_)) => "retired",
+            _ => "none",
+        }
+    }
+    /// The head when it is standing: it protects the topic.
+    pub fn standing(&self) -> Option<&Row> {
+        self.head().filter(|h| h.standing)
+    }
+}
+
+/// When a retired decision leaves the database: `retired_ms` plus its grace (`retention.standing_grace` for a standing row).
+pub fn retired_until(r: &Row, s: &Settings) -> i64 {
+    r.retired_ms.or(r.state_changed_ms).unwrap_or(r.created_ms).saturating_add(ms(if r.standing { s.retention_standing_grace } else { s.retention_grace }))
+}
+
+pub fn topic_of(conn: &Connection, project: &str, topic: &str, now: i64, s: &Settings) -> rusqlite::Result<Topic> {
+    let active = conn.prepare_cached(&active_head_sql())?.query_map(params![project, topic], row)?.collect::<rusqlite::Result<Vec<_>>>()?.pop();
+    if active.is_some() {
+        return Ok(Topic { active, retired: None, stale_marks: Vec::new(), old_revision: 0 });
+    }
+    // no active row: the newest retained older row of the topic is the only one that can matter (a retired head is always the newest;
+    // forgotten rows never count, older ones are history), read by the index of the topic's history as one scalar row, then at most that
+    // one row in full
+    let newest: Option<(i64, i64, bool)> = conn
+        .query_row(TOPIC_NEWEST_SQL, params![project, topic], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((id, old_revision, marked)) = newest else { return Ok(Topic { active, retired: None, stale_marks: Vec::new(), old_revision: 0 }) };
+    if !marked {
+        return Ok(Topic { active, retired: None, stale_marks: Vec::new(), old_revision });
+    }
+    let head = meta_rows(conn, "m.id = ?1", &[&id])?.pop().filter(|r| retired_until(r, s) > now);
+    let stale_marks = if head.is_some() { Vec::new() } else { vec![id] };
+    Ok(Topic { active, retired: head, stale_marks, old_revision })
+}
+
+/// The active head's read: at most one row by the unique `one_active_decision` index, named so the planner cannot take the topic's whole
+/// history (`decision_history`) and sort it, and no ORDER BY since the index allows one row. The plan checks judge this very text.
+pub fn active_head_sql() -> String {
+    format!("SELECT {COLS} FROM memory m INDEXED BY one_active_decision WHERE m.project_id = ?1 AND m.topic_key = ?2 AND m.kind = 'decision' AND m.state = 'active'")
+}
+
+/// The newest retained older row of a topic that has no active one, as (id, revision, explicitly retired): a scalar projection read
+/// backwards along `decision_history` and stopped at the first superseded row. Per topic and per project, whatever the project holds
+/// besides; `INDEXED BY` makes a missing index an error, never a silent scan.
+pub const TOPIC_NEWEST_SQL: &str = "SELECT id, revision, decision_retired FROM memory INDEXED BY decision_history
+    WHERE project_id = ?1 AND topic_key = ?2 AND kind = 'decision' AND state = 'superseded' ORDER BY revision DESC LIMIT 1";
+
+/// The writer a proof must belong to.
+pub struct Who<'a> {
+    pub host: &'a str,
+    pub session: Option<&'a str>,
+    pub project: &'a str,
+    pub trust: Trust,
+}
+
+fn who<'a>(o: &'a Origin) -> Who<'a> {
+    Who { host: o.host, session: o.session_id, project: o.project_id, trust: o.trust }
+}
+
+/// The pair of table F a topic has now, read before a quote is checked: the base an automatic promotion must still find.
+pub fn observed_pair(conn: &Connection, project: &str, topic_key: &str, w: i64, s: &Settings) -> rusqlite::Result<Option<Observed>> {
+    let Some(topic) = stored_topic(topic_key, None) else { return Ok(None) };
+    let now = clock(conn, w)?.now;
+    let t = topic_of(conn, project, &topic, now, s)?;
+    Ok(Some((t.revision(), t.state(), t.head().map(|h| h.id))))
+}
+
+/// What a written decision row says: whether it is standing, the fixed reason it is not when a standing intent could not be applied,
+/// its expiry (read by id, so a replay answers as the first write did) and the topic's pair as it is now, in the same snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub standing: bool,
+    pub reason: Option<String>,
+    pub expires_ms: i64,
+    pub current_revision: i64,
+    pub current_state: &'static str,
+}
+
+pub fn decision_result(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings) -> rusqlite::Result<Written> {
+    let now = clock(conn, w)?.now;
+    let tx = conn.unchecked_transaction()?;
+    let (standing, reason, expires_ms, topic): (bool, Option<String>, i64, Option<String>) = tx.query_row(
+        "SELECT standing, standing_note, expires_ms, topic_key FROM memory WHERE project_id=?1 AND id=?2",
+        params![project, id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let t = topic_of(&tx, project, topic.as_deref().unwrap_or(""), now, s)?;
+    Ok(Written { standing, reason, expires_ms, current_revision: t.revision(), current_state: t.state() })
+}
+
+/// The fixed code of a refusal for an unverified quote (`quote_refusal`), for the log; None for any other text.
+pub fn refusal_code(msg: &str) -> Option<&'static str> {
+    let code = msg.strip_prefix("the user's quote was not verified (")?.split(')').next()?;
+    crate::evidence::CODES.iter().find(|c| **c == code).copied()
+}
+
+/// The quote of a write as the transaction sees it.
+enum Q<'a> {
+    Absent,
+    Failed(&'static str),
+    Ok(&'a Verified),
+}
+
+/// The proof, if its session is the writer's and the stored binding still is the one the transcript was read for.
+fn resolve_quote<'a>(tx: &Connection, who: &Who, p: Option<&'a Proof>) -> rusqlite::Result<Q<'a>> {
+    Ok(match p {
+        None => Q::Absent,
+        Some(Proof::Failed(c)) => Q::Failed(c),
+        Some(Proof::Verified(v)) => {
+            let b = &v.bound;
+            let mine = who.trust == Trust::Agent && b.host.as_str() == who.host && Some(b.session.as_str()) == who.session && b.project == who.project;
+            // the binding of the call, not only the path: the same worktree and host process, and the path stored for them
+            type Binding = (Option<String>, String, Option<i64>, Option<i64>);
+            let now: Option<Binding> = tx
+                .query_row(
+                    "SELECT transcript_path, worktree_id, host_pid, host_ctime FROM session WHERE host=?1 AND session_id=?2 AND project_id=?3",
+                    params![b.host.as_str(), b.session, b.project],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let same = now.is_some_and(|(path, wt, pid, ctime)| path.as_deref() == Some(b.path.as_str()) && wt == b.worktree && pid == b.pid && ctime == b.ctime);
+            // a Claude session is the bound one only while it is the latest of its process (the rule of `scope::bind`): after a /clear
+            // an older row of the same process, with its path and pair unchanged, no longer speaks for the caller
+            let current = b.host != Host::Claude
+                || match (b.pid, b.ctime) {
+                    (Some(pid), Some(ctime)) => {
+                        let top: Option<String> = tx
+                            .query_row(
+                                "SELECT session_id FROM session WHERE host='claude' AND host_pid=?1 AND host_ctime=?2 ORDER BY hook_seq DESC LIMIT 1",
+                                params![pid, ctime],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        top.as_deref() == Some(b.session.as_str())
+                    }
+                    _ => false,
+                };
+            if mine && same && current { Q::Ok(v) } else { Q::Failed("unbound") }
+        }
+    })
+}
+
+fn quote_refusal(code: &str) -> String {
+    format!("the user's quote was not verified ({code}); give 8 to 300 exact characters the user typed in this session")
+}
+
+/// The clock of the admission window and the repeat gap: the earlier of the wall clock and the high-water mark while a jump is pending.
+fn rate_clock(n: &Now, w: i64) -> i64 {
+    if n.jump { w.min(n.hw) } else { n.now }
+}
+
+fn standing_event(tx: &Connection, project: &str, id: i64, kind: &str, at: i64) -> rusqlite::Result<()> {
+    let seq = next_seq(tx)?;
+    tx.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)", params![seq, project, id, kind, at])?;
+    Ok(())
+}
+
+/// The hash of an unambiguous host and session pair (`decision_attest.session_sha`).
+fn session_sha(host: &str, session: &str) -> String {
+    let mut b = b"membaton-session-1".to_vec();
+    for s in [host, session] {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+    sha256_hex(&b)
+}
+
+/// The live standing count of a project (`standing_order`), the very text of the admission and of its capacity plan check.
+pub const STANDING_LIVE_SQL: &str = "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND state='active' AND standing=1";
+
+/// Whether one more standing entry fits (0017 spec 5.2): the live count, the rolling count of added and restored entries, and
+/// for a promotion the optional per-session count. None: it fits; else the fixed code. An invalid policy admits nothing.
+fn admission(tx: &Connection, o: &Origin, s: &Settings, n: &Now, w: i64, restore: bool) -> rusqlite::Result<Option<&'static str>> {
+    if s.standing_policy_invalid {
+        return Ok(Some("policy_invalid"));
+    }
+    let live: i64 = tx.query_row(STANDING_LIVE_SQL, [o.project_id], |r| r.get(0))?;
+    if live >= i64::from(s.standing_per_project) {
+        return Ok(Some("limit_project"));
+    }
+    // future timestamps count: the window has no upper bound
+    let cutoff = rate_clock(n, w).saturating_sub(ms(s.standing_window));
+    let recent: i64 = tx.query_row(
+        "SELECT count(*) FROM standing_event WHERE project_id=?1 AND kind IN ('added', 'restored') AND at_ms > ?2",
+        params![o.project_id, cutoff],
+        |r| r.get(0),
+    )?;
+    if recent >= i64::from(s.standing_per_project_window) {
+        return Ok(Some("limit_window"));
+    }
+    if !restore {
+        match s.standing_per_session {
+            Cap::Off => {}
+            Cap::Invalid => return Ok(Some("policy_invalid")),
+            Cap::Limit(l) => {
+                let n: Option<i64> = tx
+                    .query_row("SELECT standing_promotions FROM session WHERE host=?1 AND session_id=?2", params![o.host, o.session_id], |r| r.get(0))
+                    .optional()?;
+                match n {
+                    Some(n) if n < i64::from(l) => {}
+                    Some(_) => return Ok(Some("limit_session")),
+                    None => return Ok(Some("unbound")),
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A decision revision replaces its head (an active row, or a retired one whose marker it clears, keeping the departure time).
+fn supersede(tx: &Connection, h: &Row, now: i64) -> rusqlite::Result<()> {
+    if h.state == "active" {
+        tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2, retired_ms=CASE WHEN standing=1 THEN ?2 ELSE retired_ms END WHERE id=?1", params![h.id, now])?;
+    } else {
+        tx.execute("UPDATE memory SET decision_retired=0 WHERE id=?1", [h.id])?;
+    }
+    Ok(())
+}
+
+/// Section 6 item 3: a decision write, as the CLI and the old callers make it (no standing intent).
 pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
+    Ok(match write_decision_as(conn, o, d, &Intent::default(), s, w)? {
+        Outcome::Stale { current_revision, .. } => Outcome::Conflict { current_revision },
+        o => o,
+    })
+}
+
+/// Section 6 item 3 with the standing intent of 0017 spec 5.2: one transaction after git ran and the quote was checked.
+pub fn write_decision_as(conn: &mut Connection, o: &Origin, d: &DecisionInput, it: &Intent, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
     let Some(topic) = stored_topic(d.topic_key, o.daemon_token) else {
         return Ok(Outcome::Rejected("invalid topic_key".into()));
     };
     if let Some(r) = bad_event_id(d.event_id, o.daemon_token) {
         return Ok(r);
+    }
+    if let Some(m) = state_problem(it.expected_state, d.expected_revision) {
+        return Ok(Outcome::Rejected(m.into()));
     }
     let title = sanitize::sanitize(d.title, false);
     let body = sanitize::sanitize(d.body, true);
@@ -903,8 +1241,14 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
         return Ok(r);
     }
     let evidence = evidence.map(|v| map_strings(&v, &|x| red(x, tok)).to_string());
-    // Reading: payload_sha hashes the stored (sanitized, then redacted) content, so no secret is hashed.
-    let payload = sha256_hex(json!(["decision", topic, title, body, evidence]).to_string().as_bytes());
+    // Reading: payload_sha hashes the stored (sanitized, then redacted) content, so no secret is hashed. A standing intent joins
+    // it, so a retransmission with another intent conflicts; an omitted intent keeps the hash of every earlier write. The quote
+    // and the guards never enter it.
+    let mut parts = vec![json!("decision"), json!(topic), json!(title), json!(body), json!(evidence)];
+    if let Some(b) = it.standing {
+        parts.push(json!({"standing": b}));
+    }
+    let payload = sha256_hex(Value::Array(parts).to_string().as_bytes());
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n = clock(&tx, w)?;
@@ -912,29 +1256,65 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
         if let Some(r) = replay(&tx, o.project_id, d.event_id, &payload, n.hw)? {
             return Ok(r);
         }
-        let head = rows(
-            &tx,
-            "m.project_id = ?1 AND m.topic_key = ?2 AND m.kind = 'decision' AND m.state = 'active'",
-            &[&o.project_id, &topic],
-        )?
-        .pop();
-        let live_head = head.as_ref().filter(|h| h.expires_ms > n.now);
+        let t = topic_of(&tx, o.project_id, &topic, n.now, s)?;
+        let live_head = t.active.as_ref().filter(|h| h.expires_ms > n.now);
+        let pair = (t.revision(), t.state());
+        let head_now: Observed = (pair.0, pair.1, t.head().map(|h| h.id));
+        let stale = || Outcome::Stale { current_revision: pair.0, current_state: pair.1 };
+        if o.trust == Trust::User && t.standing().is_some() {
+            return Ok(Outcome::Rejected(STANDING_CLI.into()));
+        }
         if o.trust == Trust::Agent {
-            if head.as_ref().is_some_and(|h| h.trust == "user" && h.expires_ms > n.hw) {
+            if t.active.as_ref().is_some_and(|h| h.trust == "user" && h.expires_ms > n.hw) {
                 return Ok(Outcome::Rejected(USER_DECISION.into()));
             }
             if tombstone_live(&tx, o.project_id, "topic", &topic, n.hw)? {
                 return Ok(Outcome::Rejected(FORGOTTEN_TOPIC.into()));
             }
         }
-        let current = live_head.map_or(0, |h| h.revision);
-        // Reading: without expected_revision there is no revision check (plain upsert).
-        if d.expected_revision.is_some_and(|e| e != current) {
-            return Ok(Outcome::Conflict { current_revision: current });
+        let q = resolve_quote(&tx, &who(o), it.proof)?;
+        // spec 5.2: a quote was checked against the topic as it stood before the transcript was read. When that head moved meanwhile, the
+        // write it was meant for is stale however the intervening edit changed the votes: nothing is written, no vote and no event
+        if t.standing().is_none() && it.expected_state.is_none() && matches!(q, Q::Ok(_)) && it.observed.is_some_and(|b| b != head_now) {
+            return Ok(stale());
         }
+        let g = rate_clock(&n, w);
+        // The row to write: (revision, chain, verified, expires, standing, evidence digest, reason).
+        let mut standing_row = None;
+        let mut note: Option<&'static str> = None;
+        if let Some(h) = t.standing() {
+            // every write on a standing topic: the user's words and the current pair
+            let v = match &q {
+                Q::Ok(v) => *v,
+                Q::Failed(c) => return Ok(Outcome::Rejected(quote_refusal(c))),
+                Q::Absent => return Ok(Outcome::Rejected(STANDING_NEEDS.into())),
+            };
+            let (Some(er), Some(es)) = (d.expected_revision, it.expected_state) else { return Ok(Outcome::Rejected(STANDING_NEEDS.into())) };
+            if (er, es) != pair {
+                return Ok(stale());
+            }
+            let restore = t.active.is_none();
+            if it.standing != Some(false) {
+                if restore && let Some(code) = admission(&tx, o, s, &n, w, true)? {
+                    return Ok(Outcome::Rejected(format!("standing limit reached ({code}); the decision stays retired")));
+                }
+                standing_row = Some((h.chain_created_ms, v.attest.clone(), if restore { "restored" } else { "changed" }));
+            } else if restore {
+                // never a way round the restoration limits: a retired head comes back only as an explicit quoted restoration
+                return Ok(Outcome::Rejected(RESTORE_ONLY.into()));
+            } else {
+                note = Some("demoted");
+            }
+        } else if let Some(es) = it.expected_state {
+            if d.expected_revision != Some(pair.0) || es != pair.1 {
+                return Ok(stale());
+            }
+        } else if d.expected_revision.is_some_and(|e| e != live_head.map_or(0, |h| h.revision)) {
+            // the legacy check (a live head's revision, else 0), answered with the pair of table F
+            return Ok(stale());
+        }
+        // the agent's live-count limit counts every new live row, a restoration or a demotion from retired included
         if o.trust == Trust::Agent && live_head.is_none() {
-            // off: no count at all. An invalid limit is never unlimited: a new topic waits until it is fixed. Both checks come
-            // before the first write of this transaction, so a refusal leaves every row, tombstone and chain as it was.
             match s.decisions_per_project {
                 Cap::Off => {}
                 Cap::Invalid => return Ok(Outcome::LimitInvalid(limit_invalid("limits.decisions_per_project"))),
@@ -952,20 +1332,83 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
                 }
             }
         }
-        if let Some(h) = &head {
-            tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2 WHERE id=?1", params![h.id, n.now])?;
+        // repeat evidence of an ordinary live decision: the sessions that verified exactly this text (spec 5.2)
+        let same = live_head.is_some_and(|h| !h.standing && h.title == title && h.body == body);
+        let mut votes: Vec<(String, i64, String)> = Vec::new();
+        if same && let Some(h) = live_head {
+            let mut st = tx.prepare("SELECT session_sha, first_ms, attest_sha FROM decision_attest WHERE memory_id=?1")?;
+            votes = st.query_map([h.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         }
-        let revision = head.as_ref().map_or(1, |h| h.revision + 1);
-        let chain = live_head.map_or(n.now, |h| h.chain_created_ms);
-        let verified = match live_head {
-            None => n.now, // first row of a chain: occurred_ms
-            Some(h) => {
-                // NULL on either side is unknown, not a reverification
-                let moved = matches!((&o.git.head_sha, &h.head_sha), (Some(a), Some(b)) if a != b);
-                if o.trust == Trust::User || moved { n.now } else { h.verified_ms }
+        if standing_row.is_none() && t.standing().is_none() && o.trust == Trust::Agent {
+            let strong = if let Q::Ok(v) = &q { v.strong.then_some(v) } else { None };
+            let mut promote = None;
+            if it.standing == Some(true) {
+                match (&q, strong) {
+                    (_, Some(v)) => {
+                        let (Some(er), Some(es)) = (d.expected_revision, it.expected_state) else { return Ok(Outcome::Rejected(PROMOTE_NEEDS.into())) };
+                        debug_assert_eq!((er, es), pair);
+                        match admission(&tx, o, s, &n, w, false)? {
+                            None => promote = Some(v),
+                            Some(c) => note = Some(c),
+                        }
+                    }
+                    (Q::Ok(_), None) => note = Some("weak_source"),
+                    (Q::Failed(c), _) => note = Some(c),
+                    (Q::Absent, _) => note = Some("no_quote"),
+                }
+            } else if it.standing.is_none() && let Some(v) = strong {
+                let sha = session_sha(o.host, o.session_id.unwrap_or(""));
+                if !votes.iter().any(|(x, ..)| *x == sha) {
+                    // never earlier than a vote already held: a clock that went back cannot make a gap
+                    let at = votes.iter().map(|x| x.1).max().map_or(g, |m| m.max(g));
+                    votes.push((sha, at, v.attest.clone()));
+                    let first = votes.iter().map(|x| x.1).min().unwrap_or(g);
+                    let last = votes.iter().map(|x| x.1).max().unwrap_or(g);
+                    if votes.len() >= s.standing_repeat_sessions as usize && last - first >= ms(s.standing_repeat_gap) {
+                        // never on the strength of a head that changed since before the transcript was read
+                        if it.observed.is_some_and(|b| b != head_now) {
+                            return Ok(stale());
+                        }
+                        match admission(&tx, o, s, &n, w, false)? {
+                            None => promote = Some(v),
+                            Some(c) => note = Some(c),
+                        }
+                    }
+                }
+            }
+            if let Some(v) = promote {
+                standing_row = Some((live_head.map_or(n.now, |h| h.chain_created_ms), v.attest.clone(), "added"));
+            }
+        }
+        if standing_row.is_some() {
+            // a promotion drops the set; explicit false adds nothing and keeps what an unchanged identity holds
+            votes.clear();
+        }
+        // the next revision follows the highest retained one that was not forgotten: a head gone from view (a pruned successor, a
+        // retired head past its grace) never becomes current, and never lets a number repeat
+        let top = t.top_revision();
+        let (revision, moved) = (top + 1, live_head.is_some_and(|h| matches!((&o.git.head_sha, &h.head_sha), (Some(a), Some(b)) if a != b)));
+        let renewed = matches!(q, Q::Ok(_));
+        let (chain, verified, expires, standing, digest, kind) = match (&standing_row, t.standing()) {
+            (Some((chain, digest, kind)), _) => (*chain, n.now, STANDING_EXPIRES, true, Some(digest.as_str()), Some(*kind)),
+            (None, demoted) => {
+                // an ordinary row: a retired or demoted topic starts a new chain, a live head continues its own
+                let chain = live_head.filter(|h| demoted.is_none() && !h.standing).map_or(n.now, |h| h.chain_created_ms);
+                let verified = match live_head.filter(|_| demoted.is_none()) {
+                    None => n.now, // first row of a chain: occurred_ms
+                    // NULL on either side is unknown, not a reverification; a verified quote renews
+                    Some(h) => if o.trust == Trust::User || moved || renewed { n.now } else { h.verified_ms },
+                };
+                (chain, verified, (verified + ms(s.retention_decision)).min(chain + DECISION_ABS_LIMIT), false, None, demoted.map(|_| "demoted"))
             }
         };
-        let expires = (verified + ms(s.retention_decision)).min(chain + DECISION_ABS_LIMIT);
+        if let Some(h) = t.head() {
+            supersede(&tx, h, n.now)?;
+        }
+        // a marker left on an older row (hidden past its grace, or older than the head) goes: only a current retirement is explicit
+        for id in &t.stale_marks {
+            tx.execute("UPDATE memory SET decision_retired=0 WHERE id=?1", [id])?;
+        }
         let new = NewRow {
             kind: "decision",
             worktree_id: None,
@@ -980,8 +1423,23 @@ pub fn write_decision(conn: &mut Connection, o: &Origin, d: &DecisionInput, s: &
             expires_ms: expires,
             event_id: d.event_id,
             payload_sha: &payload,
+            standing,
+            attest: digest,
+            note: note.filter(|c| *c != "demoted"),
         };
         let (id, seq) = insert(&tx, o, &new, n.now)?;
+        if let Some(h) = t.head() {
+            tx.execute("DELETE FROM decision_attest WHERE memory_id=?1", [h.id])?;
+        }
+        for (sha, first, attest) in &votes {
+            tx.execute("INSERT INTO decision_attest(memory_id, session_sha, first_ms, attest_sha) VALUES (?1, ?2, ?3, ?4)", params![id, sha, first, attest])?;
+        }
+        if let Some(kind) = kind {
+            standing_event(&tx, o.project_id, id, kind, n.now)?;
+        }
+        if kind == Some("added") && it.standing != Some(false) && o.trust == Trust::Agent {
+            tx.execute("UPDATE session SET standing_promotions = standing_promotions + 1 WHERE host=?1 AND session_id=?2", params![o.host, o.session_id])?;
+        }
         Ok(Outcome::Written { id, revision, seq, replayed: false })
     })()?;
     tx.commit()?; // also keeps the clock state of a rejected call
@@ -1143,6 +1601,9 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
         expires_ms: n.now + ms(s.retention_checkpoint),
         event_id,
         payload_sha: payload,
+        standing: false,
+        attest: None,
+        note: None,
     };
     let (id, seq) = insert(tx, o, &new, n.now)?;
     // direct sources only (0012 spec 3); reach is recursive
@@ -1223,6 +1684,52 @@ pub fn retire(conn: &mut Connection, project: &str, id: i64, trust: Trust, s: &S
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionRetire {
+    /// `restore_until`: the end of the grace in which a rewrite with the user's words brings it back.
+    Retired { id: i64, restore_until: i64 },
+    NotFound,
+    Refused(String),
+    Stale { current_revision: i64, current_state: &'static str },
+}
+
+/// 0017 spec 6: a verified user reversal retires the live decision of a topic (by its id or the topic) without tombstone or
+/// cascade: `superseded`, `retired_ms` and the explicit marker. It needs the user's words and the current pair; a live CLI
+/// decision is never retired by an agent.
+pub fn retire_decision(conn: &mut Connection, project: &str, target: Target, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<DecisionRetire> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let n = clock(&tx, w)?;
+    let out = (|| -> rusqlite::Result<DecisionRetire> {
+        let topic = match target {
+            Target::Id(id) => live(&tx, project, n.now, "m.id = ?3 AND m.kind = 'decision'", &[&id])?.pop().and_then(|r| r.topic_key),
+            Target::Topic(t) => stored_topic(t, None),
+        };
+        let Some(topic) = topic else { return Ok(DecisionRetire::NotFound) };
+        let t = topic_of(&tx, project, &topic, n.now, s)?;
+        let Some(h) = t.active.as_ref().filter(|h| h.expires_ms > n.now) else { return Ok(DecisionRetire::NotFound) };
+        if matches!(target, Target::Id(id) if id != h.id) {
+            return Ok(DecisionRetire::NotFound);
+        }
+        if h.trust == "user" && h.expires_ms > n.hw {
+            return Ok(DecisionRetire::Refused(USER_DECISION.into()));
+        }
+        match guard_check(&tx, project, g, &t)? {
+            Ok(()) => {}
+            Err(ForgetOutcome::Stale { current_revision, current_state }) => return Ok(DecisionRetire::Stale { current_revision, current_state }),
+            Err(ForgetOutcome::NotAllowed(m)) => return Ok(DecisionRetire::Refused(m)),
+            Err(_) => return Ok(DecisionRetire::NotFound),
+        }
+        tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2, retired_ms=?2, decision_retired=1 WHERE id=?1", params![h.id, n.now])?;
+        tx.execute("DELETE FROM decision_attest WHERE memory_id=?1", [h.id])?;
+        if h.standing {
+            standing_event(&tx, project, h.id, "retired", n.now)?;
+        }
+        Ok(DecisionRetire::Retired { id: h.id, restore_until: retired_until(&Row { retired_ms: Some(n.now), state_changed_ms: Some(n.now), ..h.clone() }, s) })
+    })()?;
+    tx.commit()?;
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Target<'a> {
     Id(i64),
@@ -1239,6 +1746,8 @@ pub enum ForgetOutcome {
     Plan { others: Vec<i64>, token: String, changed: bool },
     NotFound,
     NotAllowed(String),
+    /// The pair given is not the topic's (0017 table F).
+    Stale { current_revision: i64, current_state: &'static str },
 }
 
 struct Found {
@@ -1249,11 +1758,16 @@ struct Found {
 
 /// The target and its chain (for a decision, every row of the topic). The agent path sees only
 /// live rows (id lookup goes through `live`); the CLI sees every row of the project.
-fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: i64) -> rusqlite::Result<Option<Found>> {
+/// What an agent sees by id besides live rows: a decision `memory_get` shows as retired or superseded (0017 table C).
+fn agent_sees(r: &Row, now: i64, s: &Settings) -> bool {
+    r.kind == "decision" && r.state == "superseded" && (r.decision_retired || (r.standing && r.retired_ms.is_some())) && retired_until(r, s) > now
+}
+
+fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: i64, s: &Settings) -> rusqlite::Result<Option<Found>> {
     let (topic, root) = match target {
         Target::Id(id) => {
             let r = match trust {
-                Trust::Agent => live(tx, project, now, "m.id = ?3", &[id])?.pop(),
+                Trust::Agent => live(tx, project, now, "m.id = ?3", &[id])?.pop().or(row_any(tx, project, *id)?.filter(|r| agent_sees(r, now, s))),
                 Trust::User => row_any(tx, project, *id)?,
             };
             let Some(r) = r else { return Ok(None) };
@@ -1268,7 +1782,7 @@ fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: 
         },
     };
     let chain = meta_rows(tx, "m.project_id = ?1 AND m.kind = 'decision' AND m.topic_key = ?2", &[&project, &topic])?;
-    if chain.is_empty() || (trust == Trust::Agent && !chain.iter().any(|r| r.state == "active" && r.expires_ms > now)) {
+    if chain.is_empty() || (trust == Trust::Agent && !chain.iter().any(|r| (r.state == "active" && r.expires_ms > now) || (r.state == "superseded" && r.decision_retired && retired_until(r, s) > now))) {
         return Ok(None);
     }
     let root = root.unwrap_or(chain.last().unwrap().id);
@@ -1318,12 +1832,59 @@ pub fn plan_fields(others: &[i64], token: &str, changed: bool) -> Value {
 /// `active` or `superseded`) and its token are computed; a given token that differs, or no token while the set holds
 /// rows outside the chain, returns the plan and changes nothing; otherwise the rows are marked as before.
 pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+    forget_as(conn, project, target, trust, confirm, &Guard::default(), s, w)
+}
+
+/// The user's words and the pair of table F that an agent gives to retire a decision or forget a chain with standing history.
+#[derive(Default)]
+pub struct Guard<'a> {
+    pub host: &'a str,
+    pub session: Option<&'a str>,
+    pub revision: Option<i64>,
+    pub state: Option<&'a str>,
+    pub proof: Option<&'a Proof>,
+}
+
+pub const RETIRE_NEEDS: &str = "retiring a decision, or forgetting a chain that was ever standing, needs the user's own words in user_quote and the current expected_revision and expected_state";
+
+/// What the guard of an agent write on a decision's topic decides: the quote and the matching pair, or the refusal.
+fn guard_check(tx: &Connection, project: &str, g: &Guard, topic: &Topic) -> rusqlite::Result<Result<(), ForgetOutcome>> {
+    if let Some(m) = state_problem(g.state, g.revision) {
+        return Ok(Err(ForgetOutcome::NotAllowed(m.into())));
+    }
+    let refuse = |m: String| Ok(Err(ForgetOutcome::NotAllowed(m)));
+    match resolve_quote(tx, &Who { host: g.host, session: g.session, project, trust: Trust::Agent }, g.proof)? {
+        Q::Ok(_) => {}
+        Q::Failed(c) => return refuse(quote_refusal(c)),
+        Q::Absent => return refuse(RETIRE_NEEDS.into()),
+    }
+    let (Some(r), Some(st)) = (g.revision, g.state) else { return refuse(RETIRE_NEEDS.into()) };
+    if (r, st) != (topic.revision(), topic.state()) {
+        return Ok(Err(ForgetOutcome::Stale { current_revision: topic.revision(), current_state: topic.state() }));
+    }
+    Ok(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<ForgetOutcome> {
-        let Some(f) = resolve(&tx, project, &target, trust, now)? else { return Ok(ForgetOutcome::NotFound) };
+        let Some(f) = resolve(&tx, project, &target, trust, now, s)? else { return Ok(ForgetOutcome::NotFound) };
         if trust == Trust::Agent && f.chain.iter().any(|r| r.trust == "user") {
             return Ok(ForgetOutcome::NotAllowed(USER_DECISION.into()));
+        }
+        // a chain that was ever standing changes through the user's words only (0017 table B)
+        if f.chain.iter().any(|r| r.standing) {
+            match (trust, &f.topic) {
+                (Trust::User, _) | (_, None) => return Ok(ForgetOutcome::NotAllowed(STANDING_FORGET_CLI.into())),
+                (Trust::Agent, Some(t)) => {
+                    let topic = topic_of(&tx, project, t, now, s)?;
+                    if let Err(refusal) = guard_check(&tx, project, g, &topic)? {
+                        return Ok(refusal);
+                    }
+                }
+            }
         }
         let deps = dependents(&tx, project, &f)?;
         let mut affected: Vec<&Row> = f.chain.iter().chain(&deps).filter(|r| r.state != "forgotten").collect();
@@ -1362,6 +1923,11 @@ pub fn forget(conn: &mut Connection, project: &str, target: Target, trust: Trust
             }
         }
         tombstones(&tx, project, &f, &deps, now, now + ms(s.retention_grace))?;
+        // the evidence of a forgotten row never comes back with a restore
+        tx.execute(&format!("DELETE FROM decision_attest WHERE memory_id IN ({})", id_list(&f.chain.iter().map(|r| r.id).collect::<Vec<_>>())), [])?;
+        for r in f.chain.iter().filter(|r| r.standing && r.state == "active") {
+            standing_event(&tx, project, r.id, "retired", now)?;
+        }
         Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade, superseded })
     })()?;
     tx.commit()?;
@@ -1378,6 +1944,8 @@ pub enum RestoreOutcome {
     GraceOver,
     /// A new active decision exists for this topic; nothing was restored.
     ActiveExists(String),
+    /// The root's rows include a standing decision: it comes back only through an agent with the user's words.
+    Standing,
 }
 
 /// `membaton restore <forget_root_id>` (CLI, within the grace period), limited to the project: a root of
@@ -1398,6 +1966,9 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
             }
             tx.execute("UPDATE memory SET state='active', retired_ms=NULL, state_changed_ms=?2 WHERE id=?1", params![root_id, now])?;
             return Ok(RestoreOutcome::Unretired(root_id));
+        }
+        if rs.iter().any(|r| r.standing) {
+            return Ok(RestoreOutcome::Standing);
         }
         // 0017 F5: each row by the helper `list` and prune use
         if rs.iter().any(|r| restorable_until(r, s).is_none_or(|u| u <= now)) {
@@ -1457,7 +2028,7 @@ pub struct PurgePlan {
 pub fn purge_plan(conn: &mut Connection, project: &str, target: Target, s: &Settings, w: i64) -> rusqlite::Result<Option<PurgePlan>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
-    let plan = match resolve(&tx, project, &target, Trust::User, now)? {
+    let plan = match resolve(&tx, project, &target, Trust::User, now, s)? {
         None => None,
         Some(f) => {
             let deps = dependents(&tx, project, &f)?;
@@ -1496,7 +2067,7 @@ pub fn purge_planned(conn: &mut Connection, project: &str, target: Target, plann
 fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Option<&[i64]>, s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
-    let Some(f) = resolve(&tx, project, &target, Trust::User, now)? else {
+    let Some(f) = resolve(&tx, project, &target, Trust::User, now, s)? else {
         tx.commit()?;
         return Ok(PurgeOutcome::NotFound);
     };
@@ -1605,10 +2176,19 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
         return Ok(PruneOutcome::Held { now: n, until: hold, accepted, complete: cleanup(conn, false)? });
     }
     let grace = ms(loaded.settings.retention_grace);
-    // the rows this prune deletes, as a condition on alias `a` with ?1 grace and ?2 now
-    let gone = |a: &str| format!("({a}.expires_ms + ?1 <= ?2 OR ({a}.state <> 'active' AND coalesce({a}.state_changed_ms, {a}.created_ms) + ?1 <= ?2))");
-    let children = relink(&tx, &gone, grace, n.now)?;
-    let deleted = tx.execute(&format!("DELETE FROM memory WHERE {}", gone("memory")), params![grace, n.now])?;
+    let standing_grace = ms(loaded.settings.retention_standing_grace);
+    // the rows this prune deletes, as a condition on alias `a` with ?1 grace, ?2 now and ?4 the standing grace: a standing row that
+    // a revision or a retirement replaced, and a decision retired explicitly, wait from `retired_ms` (forget and restore move
+    // `state_changed_ms`, never that); every other row that left `active` waits from its state change
+    let gone = |a: &str| {
+        format!(
+            "({a}.expires_ms + ?1 <= ?2 OR ({a}.state <> 'active' AND
+               coalesce(CASE WHEN {a}.state = 'superseded' AND ({a}.standing = 1 OR {a}.decision_retired = 1) THEN {a}.retired_ms END, {a}.state_changed_ms, {a}.created_ms)
+               + CASE WHEN {a}.standing = 1 AND {a}.state = 'superseded' THEN ?4 ELSE ?1 END <= ?2))"
+        )
+    };
+    let children = relink(&tx, &gone, grace, standing_grace, n.now)?;
+    let deleted = tx.execute(&format!("DELETE FROM memory WHERE {}", gone("memory")), params![grace, n.now, 0, standing_grace])?;
     db::trim_missing_sources(&tx, Some(&children))?;
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
@@ -1646,10 +2226,10 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
 /// parent of its own that exists and survives this prune, and every parent row with a topic (an anchor). A parent this
 /// prune deletes is older, so its own parents already reached the row. The child keeps its row naming the deleted one.
 /// Returns the children: the checkpoints the missing-source cleanup then trims.
-fn relink(tx: &Transaction, gone: &dyn Fn(&str) -> String, grace: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
+fn relink(tx: &Transaction, gone: &dyn Fn(&str) -> String, grace: i64, standing_grace: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
     let ids: Vec<i64> = tx
         .prepare(&format!("SELECT m.id FROM memory m WHERE {} ORDER BY m.seq", gone("m")))?
-        .query_map(params![grace, now], |r| r.get(0))?
+        .query_map(params![grace, now, 0, standing_grace], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let mut link = tx.prepare(&format!(
         "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
@@ -1660,7 +2240,7 @@ fn relink(tx: &Transaction, gone: &dyn Fn(&str) -> String, grace: i64, now: i64)
         gone("e")
     ))?;
     for m in &ids {
-        link.execute(params![grace, now, m])?;
+        link.execute(params![grace, now, m, standing_grace])?;
     }
     tx.prepare(&format!("SELECT DISTINCT memory_id FROM memory_source WHERE source_id IN ({})", id_list(&ids)))?
         .query_map([], |r| r.get(0))?
@@ -1713,7 +2293,7 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
     {
         let mut st = tx.prepare(&format!(
             "SELECT kind = 'decision', CASE WHEN new = ?1 THEN 0 WHEN new < expires_ms THEN 1 ELSE 2 END, count(*)
-             FROM (SELECT kind, expires_ms, {new} AS new FROM memory WHERE state = 'active' AND expires_ms > ?1) WHERE new <> expires_ms GROUP BY 1, 2"
+             FROM (SELECT kind, expires_ms, {new} AS new FROM memory WHERE state = 'active' AND standing = 0 AND expires_ms > ?1) WHERE new <> expires_ms GROUP BY 1, 2"
         ))?;
         let mut counts = st.query(args)?;
         while let Some(r) = counts.next()? {
@@ -1730,7 +2310,7 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
         None => RetentionOutcome::Plan(plan),
         Some(p) if *p != plan => RetentionOutcome::Changed,
         Some(_) => {
-            tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE state = 'active' AND expires_ms > ?1 AND {new} <> expires_ms"), args)?;
+            tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE state = 'active' AND standing = 0 AND expires_ms > ?1 AND {new} <> expires_ms"), args)?;
             RetentionOutcome::Applied(plan)
         }
     };

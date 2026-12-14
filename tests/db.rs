@@ -1174,6 +1174,7 @@ fn schema_7_migrates_to_8_once_keeping_every_row_position_and_receipt() {
     // the new indexes have statistics at once; the empty table has no rows to count
     let stat = |idx: &str| -> i64 { c.query_row("SELECT count(*) FROM sqlite_stat1 WHERE idx=?1", [idx], |r| r.get(0)).unwrap() };
     assert_eq!(stat("standing_order"), 1, "ANALYZE ran after the migration");
+    assert!(index_sql(&c).contains(&("decision_history".to_string(), DECISION_HISTORY_SQL.to_string())), "the migrated database has the accepted history index, as written");
     drop(c);
     // one backup, holding the schema 7 database as it was
     let b = backups(dir.path());
@@ -1306,6 +1307,7 @@ fn every_earlier_schema_reaches_8_in_one_open_with_one_backup() {
             assert_eq!(columns(&c, t), columns(&fresh, t), "schema {n}: {t}");
         }
         assert_eq!(index_sql(&c), index_sql(&fresh), "schema {n}");
+        assert!(index_sql(&c).contains(&("decision_history".to_string(), DECISION_HISTORY_SQL.to_string())), "schema {n}: the history index, as written");
         let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
         assert_eq!(title, "kept title", "schema {n}");
         assert_eq!(backups(dir.path()).len(), 1, "schema {n}: one backup");
@@ -1333,4 +1335,38 @@ fn a_newer_malformed_or_missing_version_is_refused_untouched_by_every_open_befor
         }
         assert!(backups(dir.path()).is_empty(), "{v:?}");
     }
+}
+
+/// 0017 spec 5.3, the amendment audited for P4: exactly this statement, unique nowhere, partial on decisions.
+const DECISION_HISTORY_SQL: &str = "CREATE INDEX decision_history ON memory(project_id, topic_key, revision) WHERE kind='decision'";
+
+#[test]
+fn the_decision_history_index_is_the_accepted_non_unique_partial_index_and_serves_the_topic_lookup() {
+    let dir = TempDir::new("hist8");
+    let c = db::open(&dir.path().join("m.db")).unwrap();
+    assert!(index_sql(&c).contains(&("decision_history".to_string(), DECISION_HISTORY_SQL.to_string())), "{:?}", index_sql(&c));
+    // not unique, partial
+    let (unique, partial): (i64, i64) = c.query_row("SELECT \"unique\", partial FROM pragma_index_list('memory') WHERE name='decision_history'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((unique, partial), (0, 1));
+    let cols: Vec<String> = c.prepare("SELECT name FROM pragma_index_info('decision_history') ORDER BY seqno").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(cols, ["project_id", "topic_key", "revision"]);
+    // the one-active-decision guarantee is untouched, and a second row of a topic is no violation
+    let sql_of = |n: &str| -> String { c.query_row("SELECT sql FROM sqlite_master WHERE name=?1", [n], |r| r.get(0)).unwrap() };
+    assert_eq!(sql_of("one_active_decision"), "CREATE UNIQUE INDEX one_active_decision ON memory(project_id, topic_key)\n  WHERE kind='decision' AND state='active'");
+    let a = insert_decision(&c, "p", 1, "t", "a", "b", 100);
+    c.execute("UPDATE memory SET state='superseded' WHERE id=?1", [a]).unwrap();
+    insert_decision(&c, "p", 2, "t", "a", "b", 100);
+    assert!(c.execute("INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, occurred_ms, verified_ms, created_ms, expires_ms)
+                       VALUES (99, 'p', 'decision', 't', 'x', 'y', '', '', 'agent', 3, 0, 'codex', 0, 0, 0, 100)", []).is_err(), "still one active decision per topic");
+    // the topic lookups the write path makes search the project's topic, in revision order, with no sort
+    for sql in [
+        "SELECT id, revision, decision_retired FROM memory INDEXED BY decision_history WHERE project_id = 'p' AND topic_key = 't' AND kind = 'decision' AND state = 'superseded' ORDER BY revision DESC LIMIT 1",
+        "SELECT id, revision, decision_retired FROM memory INDEXED BY decision_history WHERE project_id = 'p' AND topic_key = 'absent' AND kind = 'decision' AND state = 'superseded' ORDER BY revision DESC LIMIT 1",
+    ] {
+        let p = plan(&c, sql);
+        assert!(p.contains("USING INDEX decision_history (project_id=? AND topic_key=?)") && !p.contains("TEMP B-TREE") && !p.contains("SCAN"), "{p}");
+    }
+    // the planner reaches it without a hint too, once there is data and statistics
+    let p = plan(&c, "SELECT id FROM memory WHERE project_id = 'p' AND topic_key = 't' AND kind = 'decision' ORDER BY revision DESC LIMIT 1");
+    assert!(p.contains("decision_history") || p.contains("one_active_decision"), "{p}");
 }

@@ -977,3 +977,79 @@ fn prune_honors_the_settings_and_clock_stops_and_folds_nothing_while_stopped() {
     assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 0);
     let _ = p;
 }
+
+/// 0017 P4/P3 together, through the real policy: the last true standing decision is retired with the user's words, kept to the exact end
+/// of its standing grace (one millisecond short keeps it, a small step back of the clock changes nothing), then deleted. Its events are
+/// folded into the host's pending count at their age, and that count outlives the last memory row, a prune, a backward step and a
+/// restart until the session start shows it and the acknowledgement clears it.
+#[test]
+fn the_last_true_standing_decision_is_deleted_at_its_exact_grace_and_its_pending_count_survives() {
+    use membaton::evidence::{Bound, Proof, Verified};
+    use membaton::policy::{DecisionInput, DecisionRetire, Guard, Intent, Origin, Target, Trust};
+    let mut r = Rig::new();
+    let s = Settings::default();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let wt = r.worktree(Host::Codex, "s0");
+    r.core.conn().execute("UPDATE session SET transcript_path='T-s0' WHERE session_id='s0'", []).unwrap();
+    let proof = Proof::Verified(Verified {
+        strong: true,
+        attest: "a".repeat(64),
+        bound: Bound { host: Host::Codex, session: "s0".into(), project: p.clone(), worktree: wt.clone(), pid: None, ctime: None, path: "T-s0".into() },
+    });
+    let git = gs("main", Some('a'));
+    let o = Origin { project_id: &p, worktree_id: &wt, host: "codex", session_id: Some("s0"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
+    let (t1, t2) = (W0 + H, W0 + 2 * H);
+    // made standing at t1 (one event), retired at t2 (a second): the project's only standing decision and its only row
+    let d = DecisionInput { topic_key: "rule", title: "Rule", body: "body", evidence: None, expected_revision: Some(0), event_id: None };
+    let it = Intent { standing: Some(true), expected_state: Some("none"), proof: Some(&proof), observed: None };
+    walk(&r.core.conn(), t1);
+    let policy::Outcome::Written { id, .. } = policy::write_decision_as(&mut r.core.conn(), &o, &d, &it, &s, t1).unwrap() else { panic!("a standing decision") };
+    walk(&r.core.conn(), t2);
+    let g = Guard { host: "codex", session: Some("s0"), revision: Some(1), state: Some("active"), proof: Some(&proof) };
+    let deadline = match policy::retire_decision(&mut r.core.conn(), &p, Target::Id(id), &g, &s, t2).unwrap() {
+        DecisionRetire::Retired { restore_until, .. } => restore_until,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(deadline, t2 + 90 * D, "the standing grace counts from the retirement");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory WHERE standing=1 AND state='active'"), 0, "no true standing decision is left");
+    let events = r.rows("SELECT json_array(seq, kind) FROM standing_event ORDER BY seq");
+    assert_eq!(events.len(), 2, "{events:?}");
+    let e2: i64 = serde_json::from_str::<Value>(&events[1]).unwrap()[0].as_i64().unwrap();
+    // the events are older than 30 days well before the row's grace ends: the first prune past that folds them into the host's count
+    let fold_at = t2 + 31 * D;
+    walk(&r.core.conn(), fold_at);
+    assert!(matches!(r.prune(fold_at), policy::PruneOutcome::Done { .. }));
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 0);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 2, e2)], "folded: two pending changes");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory"), 1, "the retired row waits for its grace");
+    // one millisecond short of the deadline the row stays, and a small step back of the clock (it uses the high water) changes nothing
+    walk(&r.core.conn(), deadline - 1);
+    r.prune(deadline - 1);
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory"), 1, "one millisecond short");
+    policy::clock(&r.core.conn(), deadline - 1 - H).unwrap();
+    r.prune(deadline - 1 - H);
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory"), 1, "a backward step does not delete early");
+    // exactly at the deadline it is deleted, and the pending count stays though no memory row is left
+    walk(&r.core.conn(), deadline);
+    assert!(matches!(r.prune(deadline), policy::PruneOutcome::Done { .. }));
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM memory"), 0, "deleted at the exact standing grace");
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 2, e2)], "the pending count survives the last row");
+    // a backward step, a second prune and a restart: no change
+    policy::clock(&r.core.conn(), deadline - H).unwrap();
+    r.prune(deadline - H);
+    r.prune(deadline + H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 2, e2)]);
+    r.restart();
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 2, e2)], "and after a restart");
+    // the next start says so (the output is lost once), then the acknowledgement clears it and a prune cleans the mark
+    let lost = r.start(Host::Codex, "s1", deadline + 2 * H);
+    assert!(lost.notice.as_deref().unwrap_or_default().contains("2 changes were made"), "{lost:?}");
+    let shown = r.start(Host::Codex, "s2", deadline + 3 * H);
+    assert!(shown.notice.as_deref().unwrap_or_default().contains("2 changes were made"), "still pending after an unacknowledged start");
+    r.ack(Host::Codex, "s2", &receipts_of(&shown), deadline + 4 * H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e2, 0, e2)], "acknowledged: cleared, the mark at the count");
+    r.prune(deadline + 5 * H);
+    assert!(r.marks(Host::Codex, "standing").is_empty(), "an acknowledged empty project is cleaned");
+    assert!(r.start(Host::Codex, "s3", deadline + 6 * H).notice.is_none());
+}

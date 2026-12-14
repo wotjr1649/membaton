@@ -495,6 +495,7 @@ impl Core {
                     }
                     ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
                     ForgetOutcome::NotAllowed(m) => Err(m),
+                    ForgetOutcome::Stale { .. } => Err("not allowed".into()),
                 }
             }
             "restore" => {
@@ -506,6 +507,7 @@ impl Core {
                     RestoreOutcome::NotFound => Err(format!("not found: no forgotten rows with root {root} and no retired checkpoint {root} in this project")),
                     RestoreOutcome::GraceOver => Err("the grace period is over; not restored".into()),
                     RestoreOutcome::ActiveExists(m) => Err(m),
+                    RestoreOutcome::Standing => Err(policy::STANDING_CLI.into()),
                 }
             }
             "purge-plan" => {

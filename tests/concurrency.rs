@@ -254,7 +254,10 @@ fn event_id_retransmission_under_contention() {
         let (tool, args) = write(e, "other");
         let (err, text) = call(&env, Era::Init, tool, args, "b00");
         assert!(err);
-        assert_eq!(text, "conflict: this event_id was already used with different content");
+        // a decision names the topic's pair after the old words (table F); a checkpoint has none and keeps the old text as it was
+        let words = "conflict: this event_id was already used with different content";
+        let expected = if e == 0 { format!(r#"{words} {{"current_revision":1,"current_state":"active"}}"#) } else { words.to_string() };
+        assert_eq!(text, expected);
     }
     assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), EVENTS as i64);
     // the same event_id in another project writes a new row there
@@ -277,9 +280,12 @@ fn event_id_retransmission_under_contention() {
 
 const STALE: &str = "conflict: the current revision is ";
 
-/// N of "conflict: the current revision is N; read it and write again".
+/// N of "conflict: the current revision is N; read it and write again {"current_revision":N,"current_state":"active"}": the old
+/// words exactly, then exactly the pair of plan table F (these topics always have a live head). Anything else is not a conflict here.
 fn conflict_revision(text: &str) -> Option<i64> {
-    text.strip_prefix(STALE)?.strip_suffix("; read it and write again")?.parse().ok()
+    let (n, pair) = text.strip_prefix(STALE)?.split_once("; read it and write again ")?;
+    let n: i64 = n.parse().ok()?;
+    (pair == format!(r#"{{"current_revision":{n},"current_state":"active"}}"#)).then_some(n)
 }
 
 fn chain(env: &Env, project: &str, topic: &str) -> Vec<(i64, String)> {
@@ -362,7 +368,7 @@ fn same_topic_contention() {
     for stale in [0, 1, 2, 4] {
         let (err, text) = call(&env, Era::Discover, "decision_upsert", det(Some(stale), 9), "s01");
         assert!(err);
-        assert_eq!(text, "conflict: the current revision is 3; read it and write again");
+        assert_eq!(text, r#"conflict: the current revision is 3; read it and write again {"current_revision":3,"current_state":"active"}"#);
         assert_eq!(chain(&env, &project, "shared-det").len(), 3);
         assert_eq!(head(&env), before);
     }
@@ -1874,5 +1880,267 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     let log = std::fs::read_to_string(dir.join("logs").join("hook.log")).unwrap_or_default();
     assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
     eprintln!("P5 capacity: database {db_mib} MiB + WAL {wal_mib} MiB at the end");
+    // ---- 0017 P4: the decision lookup, retained revision, attestation transfer and admission at the warning size ----
+    // The project holds about 52,000 live and superseded checkpoints and 1,320 decisions beside the topic these writes touch: each
+    // statement must walk an index by its topic or by the standing and rate keys, never the project's checkpoints.
+    {
+        use membaton::evidence::{Bound, Proof, Verified};
+        use membaton::policy::Intent;
+        use membaton::scope::Host;
+        let mut c = l.core.conn();
+        c.execute(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, transcript_path)
+             VALUES ('codex', 'p4load', ?1, ?2, 'x', 0, 0, 0, 0, 'T-p4load')",
+            params![mine, project],
+        )
+        .unwrap();
+        let w = policy::wall_ms();
+        let (soon, project_s) = (w + policy::DAY, project.as_str());
+        // the plans of the new statements, with statistics
+        let (t, one, zero) = ("cap-0500".to_string(), 1i64, 0i64);
+        // The topic reads are the product's own statements (the active head's full row, policy::TOPIC_NEWEST_SQL, the narrow row of a
+        // retired head by id), not look-alikes: a plan is evidence only for the text that runs. Each must SEARCH by the project AND the
+        // topic (the active head by its unique index, the history by decision_history); a plan by the project's state range
+        // (memory_live), a scan or a sort of the topic is a failure.
+        let active_sql = policy::active_head_sql();
+        let head_sql = format!("SELECT {} FROM memory m WHERE m.id = ?1 ORDER BY m.seq", policy::META);
+        let shapes: [(&str, &str, &str, Vec<&dyn rusqlite::ToSql>); 7] = [
+            ("active head", "one_active_decision (project_id=? AND topic_key=?)", active_sql.as_str(), vec![&project_s, &t]),
+            ("newest older row of a topic without an active head", "decision_history (project_id=? AND topic_key=?)", policy::TOPIC_NEWEST_SQL, vec![&project_s, &t]),
+            ("retired head row by id", "INTEGER PRIMARY KEY", head_sql.as_str(), vec![&one]),
+            ("live standing count", "standing_order (project_id=? AND standing=?)", policy::STANDING_LIVE_SQL, vec![&project_s]),
+            ("rolling window count", "standing_rate (project_id=? AND kind=? AND at_ms>?)", "SELECT count(*) FROM standing_event WHERE project_id=?1 AND kind IN ('added', 'restored') AND at_ms > ?2", vec![&project_s, &zero]),
+            ("votes of a head", "(memory_id=?)", "SELECT session_sha, first_ms, attest_sha FROM decision_attest WHERE memory_id=?1", vec![&one]),
+            ("agent live count", "memory_dec_trust (project_id=? AND trust=?)", "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND trust='agent' AND state='active' AND expires_ms > ?2", vec![&project_s, &soon]),
+        ];
+        for (what, key, sql, args) in &shapes {
+            let p = query_plan(&c, sql, args);
+            eprintln!("P4 capacity: plan of {what}: {p}");
+            // an index search by the topic (or the standing, rate and vote keys): never a scan, never the project's state range
+            if p.contains("SCAN") || p.contains("memory_live") || p.contains("TEMP B-TREE") || !p.contains(key) {
+                problems.push(format!("P4 {what} does not search by {key}: {p}"));
+            }
+        }
+        // the calls, with the steps SQLite takes and the rows the product builds
+        let proof = |strong: bool| Proof::Verified(Verified { strong, attest: "a".repeat(64), bound: Bound { host: Host::Codex, session: "p4load".into(), project: project.clone(), worktree: mine.clone(), pid: None, ctime: None, path: "T-p4load".into() } });
+        let git = gs("main", Some('a'));
+        let o = Origin { project_id: &project, worktree_id: &mine, host: "codex", session_id: Some("p4load"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
+        let mut measured = |what: &str, c: &mut Connection, f: &mut dyn FnMut(&mut Connection) -> String| {
+            let (before, steps, tq) = (policy::rows_built(), Steps::on(c), Instant::now());
+            let note = f(c);
+            let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
+            eprintln!("P4 capacity: {what}: {took:?}, {units} step units, {built} rows built ({note})");
+            if units >= 3_000 || built > 8 {
+                problems.push(format!("P4 {what}: {units} step units, {built} rows built"));
+            }
+            note
+        };
+        // a measured action must also reach its intended outcome: a fast refusal would be cheap and wrong
+        let q = |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let end_of_9999 = policy::STANDING_EXPIRES;
+        let (strong, weak) = (proof(true), proof(false));
+        let write = |c: &mut Connection, topic: &str, title: &str, rev: Option<i64>, state: Option<&str>, standing: Option<bool>, p: Option<&Proof>| {
+            let d = DecisionInput { topic_key: topic, title, body: "body", evidence: None, expected_revision: rev, event_id: None };
+            let observed = policy::observed_pair(c, &project, topic, w, &s).unwrap();
+            let it = Intent { standing, expected_state: state, proof: p, observed };
+            format!("{:?}", policy::write_decision_as(c, &o, &d, &it, &s, w).unwrap()).split(',').next().unwrap().to_string()
+        };
+        measured("observed pair of an existing topic", &mut c, &mut |c| format!("{:?}", policy::observed_pair(c, &project, "cap-0500", w, &s).unwrap()));
+        measured("observed pair of a new topic", &mut c, &mut |c| format!("{:?}", policy::observed_pair(c, &project, "p4-absent", w, &s).unwrap()));
+        let r = measured("ordinary write of a new topic", &mut c, &mut |c| write(c, "p4-new-ordinary", "ordinary", None, None, None, None));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!(q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-new-ordinary' AND state='active' AND standing=0 AND revision=1"), 1);
+        let r = measured("explicit standing promotion of a new topic", &mut c, &mut |c| write(c, "p4-new-standing", "standing", Some(0), Some("none"), Some(true), Some(&strong)));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!(q(&c, &format!("SELECT count(*) FROM memory WHERE topic_key='p4-new-standing' AND state='active' AND standing=1 AND revision=1 AND expires_ms={end_of_9999}")), 1);
+        assert_eq!(q(&c, "SELECT count(*) FROM standing_event e JOIN memory m ON m.id=e.memory_id WHERE m.topic_key='p4-new-standing' AND e.kind='added'"), 1);
+        let title = format!("decision 0500 {}", "결".repeat(30));
+        let votes_of = |c: &Connection| q(c, "SELECT count(*) FROM decision_attest a JOIN memory m ON m.id=a.memory_id WHERE m.topic_key='cap-0500' AND m.state='active'");
+        assert_eq!(votes_of(&c), 0);
+        let r = measured("first vote on an existing ordinary decision (same text)", &mut c, &mut |c| write(c, "cap-0500", &title, None, None, None, Some(&strong)));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!((votes_of(&c), q(&c, "SELECT revision FROM memory WHERE topic_key='cap-0500' AND state='active'")), (1, 2), "the vote is on the new head");
+        let r = measured("revision carrying the votes", &mut c, &mut |c| write(c, "cap-0500", &title, None, None, None, Some(&strong)));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!((votes_of(&c), q(&c, "SELECT revision FROM memory WHERE topic_key='cap-0500' AND state='active'"), q(&c, "SELECT count(*) FROM decision_attest a JOIN memory m ON m.id=a.memory_id WHERE m.topic_key='cap-0500' AND m.state='superseded'")), (1, 3, 0), "carried to revision 3, none left behind");
+        let r = measured("change of a standing decision", &mut c, &mut |c| write(c, "p4-new-standing", "standing changed", Some(1), Some("active"), None, Some(&weak)));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!(q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-new-standing' AND ((state='active' AND revision=2 AND standing=1) OR (state='superseded' AND revision=1 AND standing=1 AND retired_ms IS NOT NULL))"), 2);
+        let g = membaton::policy::Guard { host: "codex", session: Some("p4load"), revision: Some(2), state: Some("active"), proof: Some(&strong) };
+        let r = measured("retirement of a standing decision", &mut c, &mut |c| format!("{:?}", policy::retire_decision(c, &project, Target::Topic("p4-new-standing"), &g, &s, w).unwrap()).split(' ').next().unwrap().to_string());
+        assert_eq!(r, "Retired");
+        assert_eq!(q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-new-standing' AND state='superseded' AND decision_retired=1 AND revision=2"), 1);
+        let r = measured("restoration of a retired standing decision", &mut c, &mut |c| write(c, "p4-new-standing", "standing restored", Some(2), Some("retired"), None, Some(&strong)));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!(q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-new-standing' AND state='active' AND revision=3 AND standing=1"), 1);
+        assert_eq!(q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-new-standing' AND decision_retired=1"), 0, "the marker went with the restoration");
+        assert_eq!(q(&c, "SELECT count(*) FROM standing_event e JOIN memory m ON m.id=e.memory_id WHERE m.topic_key='p4-new-standing' AND e.kind IN ('added','changed','retired','restored')"), 4);
+        let id: i64 = c.query_row("SELECT id FROM memory WHERE topic_key='p4-new-standing' AND state='active'", [], |r| r.get(0)).unwrap();
+        let r = measured("memory_get view of the standing decision", &mut c, &mut |c| format!("{}", policy::get_view(c, &project, id, w, &s).unwrap().is_some()));
+        assert_eq!(r, "true");
+        // a long history of one topic beside the warning-size project: 2,000 retained older revisions of two topics, one of them
+        // explicitly retired. Reading the head, the next revision and writing must not load the history (rows built stay under the
+        // ceiling above) and must reach the intended rows.
+        {
+            let tx = c.transaction().unwrap();
+            for topic in ["p4-long-old", "p4-long-retired"] {
+                for rev in 1..=2_000i64 {
+                    let seq = policy::next_seq(&tx).unwrap();
+                    let marked = topic == "p4-long-retired" && rev == 2_000;
+                    tx.execute(
+                        "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms, host,
+                           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, retired_ms, decision_retired)
+                         VALUES (?1, ?2, 'decision', ?3, 'older', ?4, '', '', 'agent', 'superseded', ?5, ?6, 'codex', ?6, ?6, ?6, ?7, ?6, ?8, ?9)",
+                        params![seq, project, topic, "an older body ".repeat(20), rev, w - 3_000 + rev, w + 100 * policy::DAY, if marked { Some(w) } else { None }, marked],
+                    )
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        let older = |c: &Connection, topic: &str| q(c, &format!("SELECT count(*) FROM memory WHERE topic_key='{topic}' AND state='superseded'"));
+        let r = measured("observed pair of a topic with a long retired history", &mut c, &mut |c| format!("{:?}", policy::observed_pair(c, &project, "p4-long-retired", w, &s).unwrap()));
+        assert!(r.starts_with("Some((2000, \"retired\""), "{r}");
+        let r = measured("ordinary write of a topic with 2,000 older revisions", &mut c, &mut |c| write(c, "p4-long-old", "newest", None, None, None, None));
+        assert!(r.starts_with("Written"), "{r}");
+        assert_eq!(
+            (older(&c, "p4-long-old"), q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-long-old' AND state='active' AND revision=2001 AND standing=0")),
+            (2_000, 1),
+            "the next revision follows the newest retained one and nothing else changed"
+        );
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
     done("P5 capacity", t0);
+}
+
+/// 0017 P4: the last standing slot under contention. Many connections to one database promote different topics at once while
+/// the live count allows one: exactly one wins, the others keep an ordinary decision, and no event or counter is lost.
+#[test]
+#[ignore = "P4 load test: cargo test --test concurrency -- --ignored"]
+fn the_last_standing_slot_goes_to_exactly_one_writer() {
+    use membaton::evidence::{Bound, Proof, Verified};
+    use membaton::policy::{Intent, Outcome};
+    use membaton::scope::Host;
+    const N: usize = 16;
+    let _serial = serial();
+    let dir = TempDir::new("slot");
+    let path = dir.path().join("m.db");
+    {
+        let c = membaton::db::open(&path).unwrap();
+        policy::clock(&c, T0).unwrap();
+        for i in 0..N {
+            c.execute(
+                "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, transcript_path)
+                 VALUES ('codex', ?1, 'w', 'p', 'x', 0, 0, 0, 0, ?2)",
+                rusqlite::params![format!("s{i}"), format!("T-s{i}")],
+            )
+            .unwrap();
+        }
+    }
+    let s = membaton::settings::Settings { standing_per_project: 1, standing_per_project_window: 1000, ..Default::default() };
+    let barrier = Barrier::new(N);
+    let outcomes: Vec<(i64, i64)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..N)
+            .map(|i| {
+                let (path, s, barrier) = (&path, &s, &barrier);
+                sc.spawn(move || {
+                    let mut c = membaton::db::open(path).unwrap();
+                    let sid = format!("s{i}");
+                    let g = gs("main", Some('a'));
+                    let o = Origin { project_id: "p", worktree_id: "w", host: "codex", session_id: Some(&sid), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+                    let topic = format!("topic-{i}");
+                    let d = DecisionInput { topic_key: &topic, title: "rule", body: "body", evidence: None, expected_revision: Some(0), event_id: None };
+                    let proof = Proof::Verified(Verified {
+                        strong: true,
+                        attest: "a".repeat(64),
+                        bound: Bound { host: Host::Codex, session: sid.clone(), project: "p".into(), worktree: "w".into(), pid: None, ctime: None, path: format!("T-{sid}") },
+                    });
+                    let it = Intent { standing: Some(true), expected_state: Some("none"), proof: Some(&proof), observed: None };
+                    barrier.wait();
+                    loop {
+                        match policy::write_decision_as(&mut c, &o, &d, &it, s, T0) {
+                            Ok(Outcome::Written { id, .. }) => return (id, 1),
+                            Ok(other) => panic!("{other:?}"),
+                            Err(e) if e.to_string().contains("locked") || e.to_string().contains("busy") => std::thread::sleep(Duration::from_millis(5)),
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(outcomes.len(), N);
+    let c = membaton::db::open(&path).unwrap();
+    assert_eq!(count(&c, "SELECT count(*) FROM memory"), N as i64);
+    assert_eq!(count(&c, "SELECT count(*) FROM memory WHERE standing=1"), 1, "exactly one live standing decision");
+    assert_eq!(count(&c, "SELECT count(*) FROM standing_event WHERE kind='added'"), 1);
+    assert_eq!(count(&c, "SELECT count(*) FROM memory WHERE standing=0 AND standing_note='limit_project'"), N as i64 - 1);
+    assert_eq!(count(&c, "SELECT sum(standing_promotions) FROM session"), 1);
+}
+
+/// 0017 P4: quote reads of large transcripts run outside the database lock. Several sessions verify quotes in rollouts of more than
+/// the 8 MiB window at once (their own items name their thread, with no record of the session in the window) while ordinary writes
+/// and reads on the same daemon keep being answered.
+#[test]
+#[ignore = "P4 load test: cargo test --test concurrency -- --ignored"]
+fn quote_reads_of_large_transcripts_leave_the_database_available() {
+    use std::io::Write;
+    const SESSIONS: usize = 6;
+    let _serial = serial();
+    let env = Env::start();
+    let (t, r) = repo("quote-load");
+    let said = "Please keep the report order stable, always.";
+    for i in 0..SESSIONS {
+        let sid = format!("q{i}");
+        let tp = t.path().join(format!("{sid}.jsonl"));
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tp).unwrap());
+        writeln!(f, "{}", json!({"type": "session_meta", "payload": {"id": sid, "originator": "codex-tui"}})).unwrap();
+        let pad = json!({"type": "turn_context", "payload": {"x": "p".repeat(100_000)}}).to_string();
+        for _ in 0..100 {
+            writeln!(f, "{pad}").unwrap();
+        }
+        let item = json!({"type": "UserMessage", "content": [{"type": "text", "text": said}]});
+        writeln!(f, "{}", json!({"type": "event_msg", "payload": {"type": "item_completed", "thread_id": sid, "item": item}})).unwrap();
+        f.flush().unwrap();
+        let mut b = hreq("codex", "session-start", &sid, &r);
+        b["transcript_path"] = json!(tp.to_string_lossy());
+        env.hook_ok("session-start", &b);
+    }
+    env.hook_ok("session-start", &hreq("codex", "session-start", "plain", &r));
+    let done = AtomicBool::new(false);
+    let slowest = AtomicU64::new(0);
+    std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..SESSIONS)
+            .map(|i| {
+                let env = &env;
+                sc.spawn(move || {
+                    let sid = format!("q{i}");
+                    let args = json!({"topic_key": format!("rule-{i}"), "title": "Rule", "body": "Keep it stable.", "standing": true, "user_quote": "keep the report order stable", "expected_revision": 0, "expected_state": "none"});
+                    let a = env.call_ok(Era::Init, "decision_upsert", args, None, Some(&sid));
+                    assert_eq!(a["standing"], json!(true), "{a}");
+                })
+            })
+            .collect();
+        let env = &env;
+        let (done, slowest) = (&done, &slowest);
+        let ordinary = sc.spawn(move || {
+            let mut calls = 0;
+            while !done.load(Ordering::SeqCst) || calls < 20 {
+                let t = Instant::now();
+                let a = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": format!("plain-{calls}"), "title": "Note", "body": "b"}), None, Some("plain"));
+                env.call_ok(Era::Init, "memory_get", json!({"id": a["id"]}), None, Some("plain"));
+                slowest.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
+                calls += 1;
+            }
+            calls
+        });
+        for w in workers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        let calls = ordinary.join().unwrap();
+        eprintln!("0017 P4 quote load: {calls} ordinary write+read pairs meanwhile, slowest {} ms", slowest.load(Ordering::SeqCst));
+    });
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE standing=1"), SESSIONS as i64);
 }
