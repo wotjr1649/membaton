@@ -24,6 +24,11 @@ fn is_removed(c: char, multiline: bool) -> bool {
     }
 }
 
+/// Whether section 8 removes `c` from a multi-line field (the characters `sanitize(_, true)` drops before it normalizes).
+pub fn removed(c: char) -> bool {
+    is_removed(c, true)
+}
+
 /// Removes the characters of section 8, then NFC-normalizes. `multiline` keeps LF only.
 pub fn sanitize(s: &str, multiline: bool) -> String {
     s.chars().filter(|&c| !is_removed(c, multiline)).nfc().collect()

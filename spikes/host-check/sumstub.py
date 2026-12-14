@@ -12,7 +12,7 @@ class H(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         calls[0] += 1
         answer = {"skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "changed": ["synthetic change"], "why": "",
-                  "verified": [], "open": [], "next": ["synthetic next step"]}
+                  "verified": [], "open": [], "next": ["synthetic next step"], "decisions": [], "conflicts": []}
         body = json.dumps({"type": "message", "content": [{"type": "text", "text": json.dumps(answer)}], "stop_reason": "end_turn",
                            "usage": {"input_tokens": 100, "output_tokens": 50}}).encode()
         self.send_response(200)

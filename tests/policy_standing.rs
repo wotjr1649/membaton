@@ -1471,3 +1471,37 @@ fn the_list_flags_every_row_of_a_forget_root_that_holds_a_standing_row_even_afte
     assert_eq!(by(&rows(&d, T0 + 9), plain), Some(("forgotten".to_string(), false)));
     assert!(matches!(policy::restore(&mut d.conn, "p", r2, &s, T0 + 9).unwrap(), RestoreOutcome::Restored { .. }));
 }
+
+/// 0017 P6: a decision that only a checkpoint relies on (a reference, no source link) is forgotten by an agent with a verified quote and the
+/// expected pair (table B, `policy::forget_as` with `Trust::Agent`): no plan step, no cascade, the checkpoint and its why stay as they were.
+/// The CLI path (`Trust::User`) is refused for a standing chain (`STANDING_FORGET_CLI`); retire and purge are covered in tests/summarizer.rs.
+/// SYNTHETIC: the reference is written to the checkpoint's body by this test; the product writes it only from a summary.
+#[test]
+fn p6_a_decision_only_referenced_by_a_checkpoint_is_forgotten_by_an_agent_without_a_cascade_and_the_checkpoint_stays() {
+    let mut d = db();
+    sessions(&d.conn);
+    let s = Settings::default();
+    let id = stand(&mut d, "rule", &s);
+    let g = gs("main", Some('a'));
+    let o = origin(Trust::Agent, "s1", &g);
+    let input = policy::CheckpointInput { why: "the original why of this work", ..cp("a goal", &[]) };
+    let (cp_id, _) = written(policy::write_checkpoint(&mut d.conn, &o, &input, &s, T0 + 2).unwrap());
+    d.conn.execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cp_id, format!("[{id}]")]).unwrap();
+    assert_eq!(n(&d.conn, &format!("SELECT count(*) FROM memory_source WHERE memory_id = {cp_id}")), 0, "a reference is no source link");
+    let relies = |d: &Db, at: i64| policy::get_view(&d.conn, "p", cp_id, at, &s).unwrap().unwrap().1.relies;
+    assert_eq!(relies(&d, T0 + 3), vec![format!("#{id} Rule rule")], "live while the decision is");
+    // the CLI never forgets a standing chain
+    assert_eq!(common::forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &s, T0 + 4).unwrap(), ForgetOutcome::NotAllowed(policy::STANDING_FORGET_CLI.into()));
+    assert_eq!((row(&d.conn, id).state.as_str(), row(&d.conn, cp_id).state.as_str()), ("active", "active"));
+    // an agent with the verified quote and the current pair forgets it at once: nothing depends on it
+    let p = strong("s1");
+    let out = policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, None, &guard(&p, 1, "active"), &s, T0 + 5).unwrap();
+    let ForgetOutcome::Done { forgotten, cascade, superseded, .. } = out else { panic!("done: {out:?}") };
+    assert_eq!((forgotten, cascade, superseded), (vec![id], vec![], vec![]));
+    assert_eq!(row(&d.conn, id).state, "forgotten", "the target is really forgotten");
+    let cp_row = row(&d.conn, cp_id);
+    assert_eq!(cp_row.state, "active", "the checkpoint is untouched");
+    assert!(cp_row.body.contains("the original why of this work"));
+    assert!(relies(&d, T0 + 6).is_empty(), "the reference is gone from the live view");
+    assert_eq!(kinds(&d.conn), vec!["added", "retired"]);
+}

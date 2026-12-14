@@ -58,12 +58,22 @@ impl std::fmt::Debug for Span {
 
 /// One user input (one complete record): the scalars of all its text blocks before any cleaning, whether its origin is an
 /// interactive one, and its typed spans in order. A span never joins text around a removed block, record or line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Input {
     pub offset: u64,
     pub len: usize,
     pub interactive: bool,
+    /// The raw text of every text block of the record in order, those left out of the spans included (a host record, an interruption
+    /// notice): the source the byte offsets of the spans refer to. Never printed.
+    pub blocks: Vec<String>,
     pub spans: Vec<Span>,
+}
+
+/// Debug output never carries the typed text.
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Input {{ offset: {}, len: {}, interactive: {}, blocks: {}, spans: {:?} }}", self.offset, self.len, self.interactive, self.blocks.len(), self.spans)
+    }
 }
 
 /// What a window of complete lines holds: the typed inputs in file order, and how many lines were recognized or not.
@@ -182,7 +192,7 @@ fn input(offset: u64, interactive: bool, blocks: &[String]) -> Input {
             }
         }
     }
-    Input { offset, len, interactive, spans }
+    Input { offset, len, interactive, blocks: blocks.to_vec(), spans }
 }
 
 /// The text blocks of a Claude user message: a string, or an array of text blocks beside images and documents. Any other
@@ -354,6 +364,18 @@ fn first_line(f: &mut std::fs::File) -> io::Result<Option<Vec<u8>>> {
     Ok(buf.iter().position(|&b| b == b'\n').map(|i| buf[..i].to_vec()))
 }
 
+/// The head of the transcript at `path` for `host`: Claude has none; a Codex rollout's first complete line says whose it is. None when the
+/// file cannot be read (no evidence). The summarizer's conflict evidence (0017 P6) uses it with `scan`, as the quote check does.
+pub fn head_of(host: Host, path: &Path, session: &str) -> Option<Head> {
+    match host {
+        Host::Claude => Some(Head::Missing),
+        Host::Codex => {
+            let mut f = std::fs::File::open(path).ok()?;
+            first_line(&mut f).ok().map(|l| codex_head(l.as_deref(), session))
+        }
+    }
+}
+
 /// The bound session a quote is checked against: the session row as the MCP call bound it (host, session, project, worktree and, for
 /// Claude, the host process) and the transcript path stored for it. The transaction that stores the result checks all of them again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +432,12 @@ fn opts(token: Option<&str>) -> Opts<'_> {
 /// secret the redactor finds in that original text, so no piece joins text around a removed area, and a piece that redaction
 /// would still change, as written or case-folded, is dropped. Pieces are normalized and never blank.
 pub fn pieces(text: &str, token: Option<&str>) -> Vec<String> {
+    let (s, ranges) = piece_ranges(text, token);
+    ranges.into_iter().map(|(a, b)| normalize(&s[a..b])).collect()
+}
+
+/// The sanitized text of a span and the byte ranges of it that are its pieces (see `pieces`, which normalizes them).
+pub fn piece_ranges(text: &str, token: Option<&str>) -> (String, Vec<(usize, usize)>) {
     let s = sanitize::sanitize(text, true);
     let mut found = redact::find(&s, &opts(token));
     found.sort_by_key(|m| (m.start, std::cmp::Reverse(m.end)));
@@ -419,12 +447,12 @@ pub fn pieces(text: &str, token: Option<&str>) -> Vec<String> {
             let piece = &s[at..m.0];
             let n = normalize(piece);
             if !n.is_empty() && !redacts(piece, token) && !redacts(&n, token) {
-                out.push(n);
+                out.push((at, m.0));
             }
         }
         at = at.max(m.1);
     }
-    out
+    (s, out)
 }
 
 /// The digest of one input: its host and session and every typed span, redacted as written and then normalized, each with its length.

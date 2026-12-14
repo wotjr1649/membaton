@@ -469,7 +469,13 @@ impl Core {
             "show" => {
                 let id = b["id"].as_i64().ok_or("give an id")?;
                 let (r, sources) = policy::show(&self.conn(), p, id).map_err(db)?.ok_or(NOT_FOUND_ID)?;
-                let text = if r.kind == "checkpoint" { crate::inject::checkpoint_block(&r) } else { format!("{}\n{}", r.title, r.body) };
+                let text = if r.kind == "checkpoint" {
+                    let conn = self.conn();
+                    let now = policy::clock(&conn, w).map_err(db)?.now;
+                    crate::inject::checkpoint_block(&conn, &r, now).map_err(db)?
+                } else {
+                    format!("{}\n{}", r.title, r.body)
+                };
                 let evidence = r.evidence.as_deref().and_then(|e| serde_json::from_str::<Value>(e).ok()).map(|e| e.to_string());
                 let mut v = item(&r);
                 v["trust"] = json!(r.trust);

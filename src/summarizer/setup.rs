@@ -319,7 +319,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     }
     Ok(json!({
         "ok": outcome == "test", "backend": b, "outcome": outcome, "error": stop.map(String::from).or(error),
-        "answer": a.map(|a| a.text.as_str()), "in_tokens": a.and_then(|a| a.in_tokens), "out_tokens": a.and_then(|a| a.out_tokens),
+        "answer": a.filter(|_| judged.is_ok()).map(|a| super::shown_answer(&a.text)), "in_tokens": a.and_then(|a| a.in_tokens), "out_tokens": a.and_then(|a| a.out_tokens),
         "latency_ms": latency, "login_deleted": login_deleted
     }))
 }

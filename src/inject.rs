@@ -159,7 +159,7 @@ pub fn head_line(r: &Row) -> String {
 }
 
 /// Block 2: the head line and the fields, why, verified and changed limited by `caps` (truncation step 4).
-fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, caps: &[Option<usize>; 3]) {
+fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, caps: &[Option<usize>; 3], relies: &[String]) {
     // continuation lines of a multi-line field are indented so they cannot pose as a heading
     let list = |line: &mut dyn FnMut(&str), name: &str, items: &[String]| {
         if !items.is_empty() {
@@ -175,16 +175,31 @@ fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, caps
     if let Some(why) = capped(std::slice::from_ref(&c.why), caps[0]).first().filter(|w| !w.is_empty()) {
         line(&format!("Why: {}", why.replace('\n', "\n  ")));
     }
+    if !relies.is_empty() {
+        line(&format!("Relies on: {}", relies.join("; ")));
+    }
     list(line, "Tried", &capped(&c.verified, caps[1]));
     list(line, "Open", &c.open);
     list(line, "Next", &c.next);
 }
 
-/// A checkpoint row in the start block's format, nothing cut (`membaton show`).
-pub fn checkpoint_block(r: &Row) -> String {
+/// The references of the `Relies on` line of a checkpoint (0017 spec 7, table D): the standing decisions its body refers to that are live
+/// in the row's project now, each `#id title` with the title cut to 40, in the order stored; empty when none is left. Resolved at every
+/// full render, never stored, so a retired, forgotten or purged target is gone from it and a reference supplies no source and no
+/// delivery identity. The reduction drops whole references from the end, never part of one.
+pub fn relies_items(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<Vec<String>> {
+    if r.kind != "checkpoint" {
+        return Ok(Vec::new());
+    }
+    let found = policy::live_standing_titles(conn, &r.project_id, now, &policy::decisions_of(&r.body))?;
+    Ok(found.iter().map(|(id, t)| format!("#{id} {}", cut(&t.replace('\n', " "), DECISION_TITLE_CHARS))).collect())
+}
+
+/// A checkpoint row in the start block's format, nothing cut, with its `Relies on` line resolved at `now` (`membaton show`).
+pub fn checkpoint_block(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<String> {
     let mut out = Vec::new();
-    checkpoint_lines(&mut |l| out.push(l.to_string()), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
-    out.join("\n")
+    checkpoint_lines(&mut |l| out.push(l.to_string()), &head_line(r), &Checkpoint::from_row(r), &[None; 3], &relies_items(conn, r, now)?);
+    Ok(out.join("\n"))
 }
 
 /// The characters of why, verified and changed, the fields the caps limit.
@@ -198,6 +213,10 @@ fn field_chars(c: &Checkpoint) -> [usize; 3] {
 pub struct Assembly {
     /// Block 2: head line and fields.
     pub checkpoint: Option<(String, Checkpoint)>,
+    /// Block 2's `Relies on` references and how many of them the reduction kept (None: all), the first thing it shortens, one whole
+    /// reference at a time (0017 spec 8). They never count toward `whole_id`: a reduced or missing line leaves the delivery identity as it was.
+    pub relies: Vec<String>,
+    pub relies_keep: Option<usize>,
     /// The id of block 2's checkpoint.
     pub checkpoint_id: Option<i64>,
     /// `[other branch: name] goal`, appended to block 2 and never truncated.
@@ -248,7 +267,8 @@ impl Assembly {
             line(PREFACE);
         }
         if let Some((head, c)) = &self.checkpoint {
-            checkpoint_lines(&mut line, head, c, &self.caps);
+            let kept = &self.relies[..self.relies_keep.unwrap_or(self.relies.len()).min(self.relies.len())];
+            checkpoint_lines(&mut line, head, c, &self.caps, kept);
             if let Some(o) = &self.other_branch {
                 line(o);
             }
@@ -271,8 +291,9 @@ impl Assembly {
     }
 
     /// Truncation order: (1) block 4, (2) previews, agent, CLI then standing, oldest first, (3) agent decisions oldest first,
-    /// (4) CLI decisions oldest first, (4b) standing decisions oldest first, (5) the checkpoint's why, verified, changed. Goal, open and next stay; if they alone
-    /// exceed a very low budget, the result stays over it.
+    /// (4) CLI decisions oldest first, (4b) standing decisions oldest first, (5) the checkpoint's `Relies on` references, last first and each whole
+    /// (the line goes when none is left), then its why, verified, changed. Goal, open and next stay; if they alone exceed a very low budget,
+    /// the result stays over it.
     pub fn fit(&mut self, b: &Budget) {
         self.fit_to(&|t| b.fits(t));
     }
@@ -292,6 +313,12 @@ impl Assembly {
         }
         while !ok(self) && self.standing.pop().is_some() {
             self.omitted += 1;
+        }
+        // the reference line goes first: it is derived, and the fields below it are the checkpoint itself
+        let mut keep = self.relies.len();
+        while !ok(self) && keep > 0 {
+            keep -= 1;
+            self.relies_keep = Some(keep);
         }
         for i in 0..3 {
             if ok(self) {
@@ -328,6 +355,7 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     if let Some(c) = &chosen {
         a.checkpoint = Some((head_line(c), Checkpoint::from_row(c)));
         a.checkpoint_id = Some(c.id);
+        a.relies = relies_items(conn, c, now)?;
     }
     if let Some(l) = newer {
         a.other_branch = Some(format!("[other branch: {}] {}", l.branch.as_deref().unwrap_or(UNKNOWN_BRANCH), l.title));
@@ -519,7 +547,21 @@ fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn
     let whole = if total > rows.len() { delta_whole_candidate(conn, ses, now, range)? } else { rows.iter().rev().find(|r| r.kind == "checkpoint").map(|r| r.id) };
     let most = rows.len();
     let least = if alone { 1 } else { most };
-    Ok((least..=most).rev().filter_map(|k| render_delta(&rows[..k], total, whole, true, fits).map(|(d, id)| (k, d, id))).find(|(_, d, _)| fits(&d.text)))
+    for k in (least..=most).rev() {
+        // the whole checkpoint's references go first: a row given up would change the range and the checkpoint this delta carries
+        let mut cap = usize::MAX;
+        loop {
+            let (out, refs) = render_delta(conn, now, &View { shown: &rows[..k], total, whole, previews: true }, cap, fits)?;
+            if let Some((d, id)) = out.filter(|(d, _)| fits(&d.text)) {
+                return Ok(Some((k, d, id)));
+            }
+            match fewer(cap, refs) {
+                Some(c) => cap = c,
+                None => break,
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The delta text being built: the heading and one entry per row.
@@ -532,21 +574,31 @@ struct Block<'a> {
     /// and the block is not sent, so a range that grew never builds more text than the limit allows.
     fits: &'a dyn Fn(&str) -> bool,
     over: bool,
+    /// Where a full checkpoint's `Relies on` line is resolved: now, from the live rows.
+    conn: &'a Connection,
+    now: i64,
+    /// The most references the whole checkpoint's `Relies on` line shows, and how many it has live (before this cap): the reduction
+    /// of that optional line, by whole references from the end, before a row is given up or a range is called too big.
+    cap: usize,
+    refs: usize,
 }
 
 impl<'a> Block<'a> {
-    fn new(fits: &'a dyn Fn(&str) -> bool) -> Block<'a> {
-        Block { text: String::from("Changes from other sessions:"), shown: 0, served: 0, whole: None, fits, over: false }
+    fn new(conn: &'a Connection, now: i64, cap: usize, fits: &'a dyn Fn(&str) -> bool) -> Block<'a> {
+        Block { text: String::from("Changes from other sessions:"), shown: 0, served: 0, whole: None, fits, over: false, conn, now, cap, refs: 0 }
     }
 
     /// One row. The newest checkpoint of the range (`whole_id`) is shown in full (block 2 with its head line): a handoff summary;
     /// when it is past the rows shown, none here is (it comes in full at a later prompt).
-    fn add(&mut self, r: &Row, whole_id: Option<i64>, previews: bool) {
+    fn add(&mut self, r: &Row, whole_id: Option<i64>, previews: bool) -> rusqlite::Result<()> {
         if self.over {
-            return;
+            return Ok(());
         }
         if r.kind == "checkpoint" && Some(r.id) == whole_id {
-            checkpoint_lines(&mut |l| self.text.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3]);
+            let mut relies = relies_items(self.conn, r, self.now)?;
+            self.refs = relies.len();
+            relies.truncate(self.cap);
+            checkpoint_lines(&mut |l| self.text.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3], &relies);
             self.whole = Some(r.id);
         } else if r.kind == "checkpoint" {
             // one line: the goal and the first next step; the id opens the rest (memory_get, membaton show)
@@ -559,6 +611,7 @@ impl<'a> Block<'a> {
         }
         (self.shown, self.served) = (self.shown + 1, r.seq);
         self.over = !(self.fits)(&sanitize::data_block(&self.text));
+        Ok(())
     }
 
     /// The block with `more` rows left for the next prompt, None when no row was added or the text passed the host limit.
@@ -575,10 +628,31 @@ impl<'a> Block<'a> {
 
 /// The delta block of `shown` (ascending seq, the first rows of a range of `total`), None when there is none, and the id
 /// of the checkpoint it shows whole. `whole_id` is the newest checkpoint of the whole range.
-fn render_delta(shown: &[Row], total: usize, whole_id: Option<i64>, previews: bool, fits: &dyn Fn(&str) -> bool) -> Option<(Delta, Option<i64>)> {
-    let mut b = Block::new(fits);
-    shown.iter().for_each(|r| b.add(r, whole_id, previews));
-    b.finish(total.saturating_sub(shown.len()))
+type Rendered = Option<(Delta, Option<i64>)>;
+
+/// With the references the whole checkpoint has before `cap` cut them, so a caller can tell whether reducing them can help.
+fn render_delta(conn: &Connection, now: i64, view: &View, cap: usize, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<(Rendered, usize)> {
+    let mut b = Block::new(conn, now, cap, fits);
+    for r in view.shown {
+        b.add(r, view.whole, view.previews)?;
+    }
+    let refs = b.refs;
+    Ok((b.finish(view.total.saturating_sub(view.shown.len())), refs))
+}
+
+/// What a delta block shows: the first rows of a range of `total`, the newest checkpoint of the whole range (shown in full when it is
+/// among them) and whether the decision lines carry previews.
+struct View<'a> {
+    shown: &'a [Row],
+    total: usize,
+    whole: Option<i64>,
+    previews: bool,
+}
+
+/// The next cap of a whole checkpoint's references after one that did not fit: one fewer, never below none; None when nothing is left
+/// to reduce.
+fn fewer(cap: usize, refs: usize) -> Option<usize> {
+    (refs > 0 && cap > 0).then(|| cap.min(refs) - 1)
 }
 
 /// What a whole range again comes to.
@@ -586,22 +660,23 @@ enum Range {
     /// No live row is left in it.
     Empty,
     Fits(Delta, Option<i64>),
-    /// Its text passed the host limit; reading stopped there and nothing partial is sent.
-    TooBig,
+    /// Its text passed the host limit; reading stopped there and nothing partial is sent. The count is the references its whole
+    /// checkpoint has live, for the reduction of its `Relies on` line.
+    TooBig(usize),
 }
 
 /// A whole range again (a missed prompt sent anew), read in pages of 100 rows so only a page is held at a time, and rendered
 /// only until the text stops fitting (`fits`, on the finished block's text).
-fn range_delta(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), previews: bool, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Range> {
+fn range_delta(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), previews: bool, cap: usize, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Range> {
     const PAGE: usize = 100;
     let whole_id = delta_whole_candidate(conn, ses, now, (from, upto))?;
-    let (mut block, mut after) = (Block::new(fits), from);
+    let (mut block, mut after) = (Block::new(conn, now, cap, fits), from);
     loop {
         let page = delta_rows(conn, ses, now, (after, upto), "", &format!("ORDER BY m.seq LIMIT {PAGE}"))?;
         for r in &page {
-            block.add(r, whole_id, previews);
+            block.add(r, whole_id, previews)?;
             if block.over {
-                return Ok(Range::TooBig);
+                return Ok(Range::TooBig(block.refs));
             }
         }
         match page.last() {
@@ -688,15 +763,20 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             },
             (_, Some((from, upto))) => {
                 // the whole range again; titles only when its previews do not fit (a range an older version sent without them)
-                let range = match range_delta(&tx, ses, now, (from, upto), true, &|t| fits(&parts, t))? {
-                    Range::TooBig => range_delta(&tx, ses, now, (from, upto), false, &|t| fits(&parts, t))?,
-                    r => r,
+                // then the whole checkpoint's references one by one, from the last, while its range stays as it was
+                let (mut cap, mut previews) = (usize::MAX, true);
+                let range = loop {
+                    match range_delta(&tx, ses, now, (from, upto), previews, cap, &|t| fits(&parts, t))? {
+                        Range::TooBig(_) if previews => previews = false,
+                        Range::TooBig(refs) if fewer(cap, refs).is_some() => cap = fewer(cap, refs).unwrap_or(0),
+                        r => break r,
+                    }
                 };
                 match range {
                     Range::Empty => None,
                     Range::Fits(d, id) => Some((d.text, id)),
                     // still over the limit: the row waits as it does for any part that does not fit
-                    Range::TooBig => continue,
+                    Range::TooBig(_) => continue,
                 }
             }
             _ => None,

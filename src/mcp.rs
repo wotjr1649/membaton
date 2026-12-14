@@ -412,7 +412,12 @@ impl Mcp {
             };
             let body = if r.kind == "checkpoint" {
                 let c = policy::Checkpoint::from_row(&r);
-                json!({"goal": c.goal, "changed": c.changed, "why": c.why, "verified": c.verified, "open": c.open, "next": c.next})
+                let mut b = json!({"goal": c.goal, "changed": c.changed, "why": c.why, "verified": c.verified, "open": c.open, "next": c.next});
+                // the standing decisions it relies on, resolved in the read's own snapshot (a retired or purged one is gone); absent when none is left
+                if !src.relies.is_empty() {
+                    b["relies_on"] = json!(src.relies);
+                }
+                b
             } else {
                 Value::String(r.body.clone())
             };
@@ -422,7 +427,7 @@ impl Mcp {
             if src.more > 0 {
                 v["sources_more"] = json!(src.more);
             }
-            // an ordinary decision also tells its state and its topic's head (0017 table F); a checkpoint's answer is unchanged
+            // an ordinary decision also tells its state and its topic's head (0017 table F); a checkpoint only adds `relies_on` when it has live references
             if let Some(w) = view {
                 v["state"] = json!(w.state);
                 v["standing"] = json!(w.standing);

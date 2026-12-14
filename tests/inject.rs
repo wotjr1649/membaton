@@ -738,3 +738,240 @@ fn a_delta_decision_shows_its_full_title_and_preview_and_an_item_that_does_not_f
     let third = delta(&mut d.conn, &ses, &s).expect("the rest");
     assert!(third.text.contains(&format!("- [decision · codex] {} — ", title(3 + k))), "the item that did not fit comes next");
 }
+
+// ---- 0017 P6: the `Relies on` line of a checkpoint in a delta ----
+
+const CHARS: usize = inject::CLAUDE_MAX_CHARS;
+
+/// A scene of one session on Claude (a 9,000 character limit) and a range of rows left by others: the newest checkpoint first (its
+/// `why` and `changed` padded by `pad` characters, five live standing decisions of two-digit ids as references when `refs`), then `heavy`
+/// decisions with a long title and a one-character body, then `extra` more that the item limit holds back.
+struct Scene {
+    d: Db,
+    ses: Session,
+    s: Settings,
+    cp: i64,
+}
+
+fn scene(refs: bool, heavy: usize, extra: usize, pad: usize) -> Scene {
+    let mut d = db();
+    let s = Settings { prompt_delta_max_items: (1 + heavy) as u32, ..Default::default() };
+    let ses = session(&d.conn, Host::Claude, "me", "w");
+    // earlier rows, so every id has two digits; the standing ones are before the cursor: they are no delta rows
+    for i in 0..12 {
+        insert_decision(&d.conn, "p", policy::next_seq(&d.conn).unwrap(), &format!("old{i}"), "an older decision", "body", policy::STANDING_EXPIRES);
+    }
+    let ids: Vec<i64> = (0..5)
+        .map(|i| {
+            let id = insert_decision(&d.conn, "p", policy::next_seq(&d.conn).unwrap(), &format!("rule{i}"), &format!("Standing rule number {i}: a title longer than forty characters"), "body", policy::STANDING_EXPIRES);
+            d.conn.execute("UPDATE memory SET standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![id, T0]).unwrap();
+            id
+        })
+        .collect();
+    start(&mut d.conn, &ses, &gs("main", None), &s, T0);
+    let pad = pad.min(700);
+    let (why, changed) = ("w".repeat(pad.min(400)), "c".repeat(pad.saturating_sub(400)));
+    let changed_items = [changed.as_str()];
+    let input = policy::CheckpointInput { why: &why, changed: if changed.is_empty() { &[] } else { &changed_items }, ..cp("handoff goal", &[]) };
+    let cpid = write_cp(&mut d.conn, &Cp { wt: "w", sid: "other", git: gs("main", Some('a')) }, &input, &s, T0);
+    if refs {
+        d.conn.execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cpid, format!("{ids:?}")]).unwrap();
+    }
+    let g = gs("main", Some('a'));
+    for i in 0..heavy + extra {
+        let (t, k) = (format!("H{i:02}") + &"t".repeat(76), format!("h{i}"));
+        let mut input = dec(&k, &t);
+        input.body = "b";
+        written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "writer", &g), &input, &s, T0).unwrap());
+    }
+    Scene { d, ses, s, cp: cpid }
+}
+
+/// The full list of references of the scene's checkpoint, as `Relies on` shows them when nothing is cut.
+fn all_refs(sc: &Scene) -> Vec<String> {
+    let (_, src, _) = policy::get_view(&sc.d.conn, "p", sc.cp, T0, &sc.s).unwrap().unwrap();
+    assert_eq!(src.relies.len(), 5, "the scene's references are all live");
+    src.relies
+}
+
+/// The prompt answer of a fresh delta, or of a lost one sent again over the same range.
+fn answer(sc: &mut Scene, resend: bool) -> inject::Answer {
+    if resend {
+        let from = reload(&sc.d.conn, &sc.ses).cursor_seq;
+        let upto = policy::max_seq(&sc.d.conn).unwrap();
+        sc.d.conn.execute("UPDATE session SET served_seq=?1, cursor_seq=?1 WHERE session_id='me'", [upto]).unwrap();
+        sc.d.conn
+            .execute(
+                "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, from_seq, upto_seq, state) VALUES ('claude', 'me', 'old', 'prompt', 1, ?1, ?1, ?2, ?3, 'missed')",
+                rusqlite::params![T0, from, upto],
+            )
+            .unwrap();
+    }
+    inject::prompt_answer(&mut sc.d.conn, &inject::PromptCtx { session: &sc.ses, settings: &sc.s, git: None, record: Default::default() }, T0 + 1000).unwrap()
+}
+
+/// Everything a delta of this shape shows when it needs no reduction: every row, the checkpoint in full, within the limit.
+fn complete(out: &str, heavy: usize, extra: usize) -> bool {
+    let rows = (0..heavy).all(|i| out.contains(&format!("H{i:02}")));
+    let more = if extra > 0 { out.contains(&format!("{extra} more at the next prompt")) } else { !out.contains("more at the next prompt") };
+    rows && more && out.contains("\nGoal: handoff goal") && out.chars().count() <= CHARS
+}
+
+/// The padding at which the reference-free scene just fits, as many heavy rows as fit first and then as many characters of the checkpoint.
+/// `previews`: the fill is the one at which the reference-free range is still resent with its previews.
+fn fill(extra: usize, resend: bool, previews: bool) -> (usize, usize) {
+    let ok = |heavy: usize, pad: usize| {
+        let mut sc = scene(false, heavy, extra, pad);
+        let a = answer(&mut sc, resend);
+        complete(&a.output, heavy, extra) && (!previews || a.output.contains("— b"))
+    };
+    // the most heavy rows that fit (fitting is monotone in their number)
+    let (mut few, mut many) = (1usize, 400usize);
+    assert!(ok(few, 0) && !ok(many, 0), "the search range holds the limit");
+    while few < many {
+        let mid = (few + many).div_ceil(2);
+        if ok(mid, 0) { few = mid } else { many = mid - 1 }
+    }
+    let heavy = few;
+    let (mut lo, mut hi) = (0usize, 700usize);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if ok(heavy, mid) { lo = mid } else { hi = mid - 1 }
+    }
+    assert!(ok(heavy, lo) && (!ok(heavy, lo + 1) || lo == 700), "the padding is the largest that fits");
+    (heavy, lo)
+}
+
+/// The `Relies on` line of an output, as the references it names.
+fn relies_line(out: &str) -> Option<&str> {
+    out.lines().find_map(|l| l.strip_prefix("Relies on: "))
+}
+
+/// The line is a prefix of the full list cut at whole references, and one more of them would not have fit.
+fn assert_reduced(out: &str, refs: &[String], what: &str) {
+    let shown: Vec<&str> = relies_line(out).map(|l| l.split("; ").collect()).unwrap_or_default();
+    assert!(shown.len() < refs.len(), "{what}: the references are reduced: {out}");
+    assert_eq!(shown, refs[..shown.len()].iter().map(String::as_str).collect::<Vec<_>>(), "{what}: whole references from the end, nothing cut inside one");
+    let next = format!("{}{}", if shown.is_empty() { "\nRelies on: " } else { "; " }, refs[shown.len()]);
+    assert!(out.chars().count() + next.chars().count() > CHARS, "{what}: one more reference would have fit");
+}
+
+/// (kind, attempt, from_seq, upto_seq, memory_id)
+type Delivered = (String, i64, Option<i64>, Option<i64>, Option<i64>);
+
+fn delivery_rows(c: &Connection) -> Vec<Delivered> {
+    c.prepare("SELECT kind, attempt, from_seq, upto_seq, memory_id FROM delivery WHERE session_id='me' AND kind='prompt' ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_delta_reduces_the_references_of_its_checkpoint_before_it_gives_up_a_row() {
+    for extra in [0, 3] {
+        let (heavy, pad) = fill(extra, false, false);
+        let mut base = scene(false, heavy, extra, pad);
+        let plain = answer(&mut base, false);
+        assert!(complete(&plain.output, heavy, extra), "the reference-free delta is whole");
+        let mut with = scene(true, heavy, extra, pad);
+        let refs = all_refs(&with);
+        let a = answer(&mut with, false);
+        assert!(complete(&a.output, heavy, extra), "extra {extra}: every row, the checkpoint in full and the held-back count stay: {}", a.output);
+        assert_eq!(a.seq, plain.seq, "extra {extra}: the range it serves is the same");
+        assert_reduced(&a.output, &refs, &format!("delta, extra {extra}"));
+        let rows = delivery_rows(&with.d.conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].4, Some(with.cp), "the whole checkpoint is the one the delivery names, with its references reduced");
+        assert_eq!(delivery_rows(&base.d.conn)[0].4, Some(base.cp), "the same identity as without references");
+    }
+}
+
+#[test]
+fn a_delta_sent_again_reduces_the_references_of_its_checkpoint_before_it_is_too_big() {
+    // the range is sent as titles because even without references its previews do not fit: the references are reduced, the range stays
+    let (heavy, pad) = fill(0, true, false);
+    let mut base = scene(false, heavy, 0, pad);
+    let plain = answer(&mut base, true);
+    assert!(complete(&plain.output, heavy, 0) && !plain.output.contains("— b"), "the reference-free range is resent whole, as titles");
+    let mut with = scene(true, heavy, 0, pad);
+    let refs = all_refs(&with);
+    let a = answer(&mut with, true);
+    assert!(complete(&a.output, heavy, 0) && !a.output.contains("— b"), "every row and the checkpoint in full: {}", a.output);
+    assert_reduced(&a.output, &refs, "resend");
+    let rows = delivery_rows(&with.d.conn);
+    assert_eq!(rows.iter().map(|r| (r.1, r.2.is_some())).collect::<Vec<_>>(), [(1, true), (2, true)], "attempt 2 over the range of attempt 1");
+    assert_eq!((rows[1].2, rows[1].3), (rows[0].2, rows[0].3));
+    assert_eq!(rows[1].4, Some(with.cp));
+}
+
+#[test]
+fn a_delta_sent_again_gives_up_its_previews_before_any_reference() {
+    // the reference-free range fits with its previews; the references overflow it by less than the previews hold
+    let (heavy, pad) = fill(0, true, true);
+    let mut with = scene(true, heavy, 0, pad);
+    let refs = all_refs(&with);
+    let a = answer(&mut with, true);
+    assert!(complete(&a.output, heavy, 0) && !a.output.contains("— b"), "the previews are given up: {}", a.output);
+    assert_eq!(relies_line(&a.output), Some(refs.join("; ").as_str()), "every reference stays while the previews were enough");
+}
+
+#[test]
+fn references_that_cannot_make_a_delta_fit_do_not_hold_back_what_the_range_needs() {
+    // too many rows even without the line: the rows shrink as before, and the line is gone from the checkpoint that stays
+    let mut sc = scene(true, 120, 0, 0);
+    let a = answer(&mut sc, false);
+    assert!(a.output.chars().count() <= CHARS && a.output.contains("more at the next prompt"), "{}", a.output);
+    assert!(relies_line(&a.output).is_none_or(|l| l.split("; ").count() <= 5));
+}
+
+#[test]
+fn relies_on_is_reduced_by_whole_references_at_every_budget_with_multi_digit_ids() {
+    let refs: Vec<String> = ["#7 first rule", "#123 a rule with a three digit id", "#45 second rule", "#1000 four digits and a longer title", "#9 last rule"].map(String::from).to_vec();
+    let base = Assembly { relies: refs.clone(), checkpoint_id: Some(9), ..base_assembly() };
+    let full = est_tokens(&base.render());
+    let mut sizes = std::collections::BTreeSet::new();
+    for max in (1..=full + 5).rev() {
+        let mut a = base.clone();
+        a.fit(&Budget { host: Host::Codex, max_tokens: max });
+        let out = a.render();
+        let shown: Vec<&str> = out.lines().find_map(|l| l.strip_prefix("Relies on: ")).map(|l| l.split("; ").collect()).unwrap_or_default();
+        assert_eq!(shown, refs[..shown.len()].iter().map(String::as_str).collect::<Vec<_>>(), "whole references, in order, from the front: {out}");
+        assert!(!out.contains("Relies on: \n") && !out.contains("Relies on: ;"), "{out}");
+        sizes.insert(shown.len());
+        // the order of the contract: the line goes before why, verified and changed, after every decision and preview
+        if shown.len() < refs.len() {
+            assert!(a.cli.is_empty() && a.agent.is_empty() && a.other_worktrees.is_empty(), "decisions and block 4 first: {max}");
+        }
+        if a.caps[0].is_some() {
+            assert!(shown.is_empty(), "why is cut only when no reference is left: {max}");
+        }
+        // reducing the line never changes whether the checkpoint is whole: only the three fields do
+        assert_eq!(a.whole_id().is_some(), a.caps.iter().all(Option::is_none), "{max}");
+    }
+    assert!((0..=refs.len()).all(|n| sizes.contains(&n)), "every count between all and none is reached: {sizes:?}");
+}
+
+#[test]
+fn relies_on_renders_in_a_late_start_and_in_a_start_sent_again() {
+    let mut sc = scene(true, 0, 0, 0);
+    let refs = all_refs(&sc);
+    let want = format!("Relies on: {}", refs.join("; "));
+    let git = gs("main", None);
+    // a session that was never started gets the start block with its first prompt
+    let late = session(&sc.d.conn, Host::Claude, "late", "w");
+    let a = inject::prompt_answer(&mut sc.d.conn, &inject::PromptCtx { session: &late, settings: &sc.s, git: Some(&git), record: Default::default() }, T0 + 1000).unwrap();
+    assert!(a.output.contains(&want), "a late start: {}", a.output);
+    // a start the hook lost is rendered again from live memory
+    assert_eq!(sc.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND kind = 'start'", []).unwrap(), 1);
+    let a = inject::prompt_answer(&mut sc.d.conn, &inject::PromptCtx { session: &sc.ses, settings: &sc.s, git: Some(&git), record: Default::default() }, T0 + 2000).unwrap();
+    assert!(a.output.contains(&want), "a start sent again: {}", a.output);
+    let ids: Vec<Option<i64>> = sc.d.conn.prepare("SELECT memory_id FROM delivery WHERE kind = 'start' AND attempt = 2").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(ids, [Some(sc.cp)], "the resent start names the whole checkpoint");
+    // one reference retired: the line follows, the identity stays
+    sc.d.conn.execute("UPDATE memory SET state = 'superseded', state_changed_ms = 1 WHERE title LIKE 'Standing rule number 0%'", []).unwrap();
+    let late2 = session(&sc.d.conn, Host::Claude, "late2", "w");
+    let a = inject::prompt_answer(&mut sc.d.conn, &inject::PromptCtx { session: &late2, settings: &sc.s, git: Some(&git), record: Default::default() }, T0 + 3000).unwrap();
+    assert!(a.output.contains(&format!("Relies on: {}", refs[1..].join("; "))) && !a.output.contains(&refs[0]), "{}", a.output);
+}

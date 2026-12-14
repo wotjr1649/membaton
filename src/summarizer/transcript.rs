@@ -20,7 +20,7 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 pub const PARSER: i64 = 4;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
-const TEXT_MAX: usize = 2000;
+pub const TEXT_MAX: usize = 2000;
 const TOOL_MAX: usize = 200;
 const FAILED_MAX: usize = 300;
 pub const FILES_MAX: usize = 50;
@@ -121,6 +121,10 @@ pub struct Part {
 pub struct Item {
     pub text: String,
     pub files: Vec<String>,
+    /// For a `User:` item: the text blocks of its original input record that the line was built from (a Claude text block, or every
+    /// text entry of a Codex message, which one line joins). Provenance for the conflict evidence of 0017 P6 and nothing else: empty for
+    /// every other item, never rendered, never part of a digest.
+    pub typed: Vec<usize>,
 }
 
 /// What one complete transcript line is.
@@ -137,6 +141,16 @@ pub enum Class {
 /// An item over its limit keeps its first 60% and last 30% around the marker.
 pub fn limit_item(s: &str, max: usize) -> String {
     keep(s, max, max * 6 / 10, max * 3 / 10)
+}
+
+/// The character ranges of an `n`-character text that `limit_item` keeps: all of it, or its head and its tail.
+pub fn limit_parts(n: usize, max: usize) -> Vec<std::ops::Range<usize>> {
+    let mut parts = Vec::with_capacity(2);
+    parts.push(0..if n <= max { n } else { max * 6 / 10 });
+    if n > max {
+        parts.push(n - max * 3 / 10..n);
+    }
+    parts
 }
 
 fn keep(s: &str, max: usize, head: usize, tail: usize) -> String {
@@ -201,14 +215,17 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// A User or Assistant text: well-formed embedded data blocks are removed first.
-    fn text(&mut self, label: &str, s: &str) {
-        self.item(label, &without_blocks(s), TEXT_MAX);
+    /// A User or Assistant text: well-formed embedded data blocks are removed first. `typed`: the input blocks of a User line.
+    fn text(&mut self, label: &str, s: &str, typed: Vec<usize>) {
+        self.push(label, &without_blocks(s), TEXT_MAX, typed);
     }
     fn item(&mut self, label: &str, s: &str, max: usize) {
+        self.push(label, s, max, vec![]);
+    }
+    fn push(&mut self, label: &str, s: &str, max: usize, typed: Vec<usize>) {
         let c = (self.clean)(s);
         if !c.trim().is_empty() {
-            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![] });
+            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![], typed });
         }
     }
     /// Failed results keep their first 300 characters.
@@ -217,7 +234,7 @@ impl Builder<'_> {
         let n = c.chars().count();
         let first: String = c.chars().take(FAILED_MAX).collect();
         let tail = if n > FAILED_MAX { format!("[… {} characters left out …]", n - FAILED_MAX) } else { String::new() };
-        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![] });
+        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![], typed: vec![] });
     }
     fn file(&mut self, p: &str) {
         let c = limit_item(&(self.clean)(p), PATH_MAX);
@@ -230,7 +247,7 @@ impl Builder<'_> {
         if !self.files.is_empty() {
             match self.items.last_mut() {
                 Some(i) => i.files = self.files,
-                None => self.items.push(Item { text: String::new(), files: self.files }),
+                None => self.items.push(Item { text: String::new(), files: self.files, typed: vec![] }),
             }
         }
         self.items
@@ -324,9 +341,16 @@ fn host_record(s: &str) -> Rec {
 
 /// `s` without its well-formed `<membaton-data nonce=N>…</membaton-data nonce=N>` spans (N: 16 lowercase hex
 /// digits); anything else, a literal tag, another nonce shape, a missing or mismatched close, stays.
-fn without_blocks(s: &str) -> String {
+pub fn without_blocks(s: &str) -> String {
+    block_free(s).into_iter().map(|(a, b)| &s[a..b]).collect()
+}
+
+/// The byte ranges of `s` that `without_blocks` keeps, in order.
+pub fn block_free(s: &str) -> Vec<(usize, usize)> {
     const OPEN: &str = "<membaton-data nonce=";
-    let (mut out, mut rest) = (String::new(), s);
+    let (mut out, mut rest) = (Vec::new(), s);
+    // `at`: where the part of `s` not yet kept or dropped begins
+    let mut at = 0;
     while let Some(i) = rest.find(OPEN) {
         let after = &rest[i + OPEN.len()..];
         let span = after
@@ -338,16 +362,16 @@ fn without_blocks(s: &str) -> String {
             });
         match span {
             Some(len) => {
-                out.push_str(&rest[..i]);
+                let base = s.len() - rest.len();
+                out.push((at, base + i));
                 rest = &after[len..];
+                at = s.len() - rest.len();
             }
-            None => {
-                out.push_str(&rest[..i + OPEN.len()]);
-                rest = after;
-            }
+            None => rest = after,
         }
     }
-    out.push_str(rest);
+    out.push((at, s.len()));
+    out.retain(|r| r.0 < r.1);
     out
 }
 
@@ -590,23 +614,28 @@ fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
         return Err("content");
     }
     let user = t == "user";
-    let text = |b: &mut Builder, s: &str| {
+    // the index of a text block among the record's text blocks: the block number the quote verifier's spans carry
+    let text = |b: &mut Builder, s: &str, block: usize| {
         if !user {
-            return b.text("Assistant", s);
+            return b.text("Assistant", s, vec![]);
         }
         match host_record(s) {
-            Rec::Typed => b.text("User", s),
+            Rec::Typed => b.text("User", s, vec![block]),
             Rec::Left => {}
             Rec::Tool(l) => b.item("Tool", &without_blocks(&l), TOOL_MAX),
         }
     };
     if let Some(s) = content.as_str() {
-        text(b, s);
+        text(b, s, 0);
     }
+    let mut texts = 0;
     for blk in content.as_array().into_iter().flatten() {
         block_ok(blk, user)?;
         match blk["type"].as_str() {
-            Some("text") => text(b, blk["text"].as_str().ok_or("text")?),
+            Some("text") => {
+                text(b, blk["text"].as_str().ok_or("text")?, texts);
+                texts += 1;
+            }
             Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"])),
             Some("tool_use") => b.item("Tool", &tool_line(blk["name"].as_str().ok_or("tool_use")?, &blk["input"]), TOOL_MAX),
             _ => {}
@@ -722,7 +751,13 @@ fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     match it["type"].as_str().ok_or("item")? {
         "UserMessage" | "AgentMessage" => {
             codex_message(&it["content"])?;
-            b.text(if it["type"] == "UserMessage" { "User" } else { "Assistant" }, &text_of(&it["content"]));
+            // one line joins every text entry of a message, so its provenance is all of them
+            let user = it["type"] == "UserMessage";
+            let entries = match &it["content"] {
+                Value::Array(a) => a.iter().filter(|b| b["type"].as_str().is_some_and(|t| TEXT_TYPES.contains(&t))).count(),
+                _ => 1,
+            };
+            b.text(if user { "User" } else { "Assistant" }, &text_of(&it["content"]), if user { (0..entries).collect() } else { vec![] });
         }
         "CommandExecution" => {
             let has = |k: &str| it[k].is_string() || it[k].as_array().is_some_and(|a| a.iter().all(Value::is_string));
@@ -820,7 +855,7 @@ pub struct Packer {
 impl Packer {
     /// The joined length of the piece so far.
     pub fn chars(&self) -> usize {
-        self.len_with(&Item { text: String::new(), files: vec![] })
+        self.len_with(&Item { text: String::new(), files: vec![], typed: vec![] })
     }
 
     /// The joined length after adding `it`'s lines and the files it brings.

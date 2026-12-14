@@ -2101,7 +2101,7 @@ fn every_row_of_the_outcome_table() {
     // piece stays where it is (the smallest one: this session is held); so is an extra field
     for (n, (sid, step)) in [
         ("B", Step::BadSchema),
-        ("C", Step::Answer(json!({"skip": false, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string())),
+        ("C", Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string())),
     ]
     .into_iter()
     .enumerate()
@@ -2687,7 +2687,7 @@ fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_i
     assert!(input.contains("Tried:\n- a failed attempt and why") && !input.contains("Verified:"), "{input}");
     assert_eq!(
         summarizer::SAMPLE,
-        "Previous checkpoint:\n(none)\n\nSession transcript since then:\nUser: Add a unit test for the date parser.\nTool: Edit: src/date.rs\nAssistant: Added a leap-year test; cargo test passes.\nTool: Bash: cargo test\nModified files:\n- src/date.rs"
+        "Previous checkpoint:\n(none)\n\nSession transcript since then:\nUser: Add a unit test for the date parser.\nTool: Edit: src/date.rs\nAssistant: Added a leap-year test; cargo test passes.\nTool: Bash: cargo test\nModified files:\n- src/date.rs\n\nStanding decisions:\n#1 Test names: Name every test after the behavior it checks."
     );
 }
 
@@ -2703,7 +2703,7 @@ fn over_limit_output_is_fitted_and_another_session_sees_it_in_full_once() {
     lab.pending(Host::Codex, "A", &tp, t);
     let items = |n: usize, len: usize| (0..n).map(|i| format!("{i}{}", "x".repeat(len - 1))).collect::<Vec<_>>();
     lab.fake.push(Step::Answer(
-        json!({"skip": false, "goal": "g".repeat(200), "changed": items(7, 100), "why": "w".repeat(500), "verified": items(2, 50), "open": items(4, 10), "next": items(3, 90)}).to_string(),
+        json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g".repeat(200), "changed": items(7, 100), "why": "w".repeat(500), "verified": items(2, 50), "open": items(4, 10), "next": items(3, 90)}).to_string(),
     ));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["written"]);
@@ -2730,7 +2730,7 @@ fn a_400_character_why_is_stored_whole_401_is_cut_and_the_next_input_carries_it(
     let t = lab.t;
     let why = "w".repeat(400);
     let ta = pend(&lab, "A", "one", t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "g", "changed": [], "why": why, "verified": [], "open": [], "next": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": [], "why": why, "verified": [], "open": [], "next": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.outcomes(), ["written"]);
     assert!(policy::Checkpoint::from_row(&lab.checkpoints()[0]).why == why && fit_rows(&lab).is_empty(), "400: stored whole");
@@ -2739,7 +2739,7 @@ fn a_400_character_why_is_stored_whole_401_is_cut_and_the_next_input_carries_it(
     lab.check(t + 13 * MIN);
     assert!(lab.fake.inputs()[1].contains(&format!("\nWhy: {why}\n")), "the previous checkpoint's why of 400 reaches the next input");
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    fit_run(&lab, json!({"skip": false, "goal": "g", "changed": [], "why": "w".repeat(401), "verified": [], "open": [], "next": []}));
+    fit_run(&lab, json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": [], "why": "w".repeat(401), "verified": [], "open": [], "next": []}));
     assert!(policy::Checkpoint::from_row(&lab.checkpoints()[0]).why == format!("{}…", "w".repeat(399)), "401: cut to 400 ending in …");
     assert_eq!(fit_rows(&lab), [("fit:cut".to_string(), 1, 2)], "401: one cut of 2 characters");
 }
@@ -2757,12 +2757,12 @@ fn fit_run(lab: &Lab, answer: Value) {
 fn one_character_left_drops_the_item_and_nothing_lost_writes_no_fit_row() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     // 199 characters used, so 1 is left: the next item is dropped whole, not cut to "…"
-    fit_run(&lab, json!({"skip": false, "goal": "g", "changed": [], "why": "w", "verified": ["a".repeat(199), "bcd"], "open": [], "next": []}));
+    fit_run(&lab, json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": [], "why": "w", "verified": ["a".repeat(199), "bcd"], "open": [], "next": []}));
     let c = policy::Checkpoint::from_row(&lab.checkpoints()[0]);
     assert_eq!(c.verified, ["a".repeat(199)]);
     assert_eq!(fit_rows(&lab), [("fit:dropped".to_string(), 1, 3)]);
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    fit_run(&lab, json!({"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": []}));
+    fit_run(&lab, json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": []}));
     assert_eq!(fit_rows(&lab), []);
 }
 
@@ -2771,7 +2771,7 @@ fn with_metrics_off_no_fit_row_is_written() {
     let mut s = scn();
     std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "metrics": {"enabled": false}}).to_string()).unwrap();
     s.lab.reopen();
-    fit_run(&s.lab, json!({"skip": false, "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}));
+    fit_run(&s.lab, json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}));
     assert_eq!(fit_rows(&s.lab), []);
 }
 
@@ -2779,7 +2779,7 @@ fn with_metrics_off_no_fit_row_is_written() {
 fn a_replay_writes_no_fit_row() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    let long = json!({"skip": false, "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}).to_string();
+    let long = json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g".repeat(200), "changed": [], "why": "w", "verified": [], "open": [], "next": []}).to_string();
     let tp = pend(&lab, "A", "work", t);
     lab.fake.push(Step::Answer(long.clone()));
     lab.check(t + 6 * MIN);
@@ -2883,7 +2883,7 @@ fn add_remote(lab: &Lab) {
 }
 
 fn answer(goal: &str, changed: &[&str], why: &str, verified: &[&str], open: &[&str], next: &[&str]) -> Step {
-    Step::Answer(json!({"skip": false, "goal": goal, "changed": changed, "why": why, "verified": verified, "open": open, "next": next}).to_string())
+    Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": goal, "changed": changed, "why": why, "verified": verified, "open": open, "next": next}).to_string())
 }
 
 /// The pending session A (Codex) of `lab`, run at the idle time; the first call's input.
@@ -5289,7 +5289,7 @@ fn gate(lab: &Lab, b: &str) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::s
 }
 
 fn answered() -> Reply {
-    let text = json!({"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string();
+    let text = json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 
@@ -5678,7 +5678,7 @@ fn a_language_correction_is_guarded_like_any_other_attempt() {
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
     lab.check(t + 6 * MIN);
     assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (1, vec!["written".to_string()]));
     assert_eq!(lab.ses(Host::Codex, "A").fails, 0);
@@ -5862,7 +5862,7 @@ fn a_store_failure_after_a_transient_language_correction_keeps_the_streak_and_th
     lab.pending(Host::Codex, "B", &tb, t + 1);
     // the answer is in the wrong language; the corrective call fails transiently with a provider retry time 3 hours out; then
     // the write fails with a database error
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
     lab.fake.push(Step::Delayed(t + 6 * MIN + 180 * MIN));
     lab.sql("CREATE TEMP TRIGGER fail_cp BEFORE INSERT ON memory WHEN NEW.kind = 'checkpoint' BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
     lab.check(t + 6 * MIN);
@@ -9399,4 +9399,1256 @@ fn a_current_parser_block_at_a_codex_record_waits_for_its_deadline_unchanged() {
     assert_eq!(ins.len(), 2, "{ins:?}");
     assert_eq!(cx_session(&ins[1]).lines().collect::<Vec<_>>(), CX_RESUMED);
     assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at));
+}
+
+
+// ---- 0017 P6: standing decision references and verified conflicts ----
+
+/// A Claude user record of session `sid` (the shape the quote verifier reads: the bound session id, a plain string).
+fn cus(sid: &str, text: &str) -> Value {
+    json!({"type": "user", "sessionId": sid, "entrypoint": "cli", "message": {"role": "user", "content": text}})
+}
+
+/// A live standing decision of the lab's project, verified at `at`.
+fn standing_decision(lab: &Lab, topic: &str, title: &str, body: &str, at: i64) -> i64 {
+    let project = scope::scope_id(&lab.repo.join(".git").to_string_lossy());
+    let c = lab.core.conn();
+    let id = insert_decision(&c, &project, policy::next_seq(&c).unwrap(), topic, title, body, policy::STANDING_EXPIRES);
+    c.execute("UPDATE memory SET standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![id, at]).unwrap();
+    id
+}
+
+fn flags_of(lab: &Lab) -> Vec<(i64, String)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT memory_id, kind FROM decision_flag ORDER BY memory_id, kind").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn standing_events(lab: &Lab) -> Vec<(i64, String)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT memory_id, kind FROM standing_event ORDER BY seq").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn refs_answer(decisions: Value, conflicts: Value) -> Step {
+    Step::Answer(json!({"skip": false, "goal": "g", "changed": ["c"], "why": "w", "verified": [], "open": [], "next": ["n"], "decisions": decisions, "conflicts": conflicts}).to_string())
+}
+
+#[test]
+fn p6_a_conflict_quote_verified_in_a_sent_typed_span_flags_the_listed_decision_and_the_checkpoint_keeps_only_the_reference() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", "Please stop using tabs, always use spaces from now on."), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": "stop using tabs, always use spaces"}])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"], "an answer with references is a usable answer");
+    assert_eq!(flags_of(&lab), [(id, "conflict".to_string())], "the verified conflict labels the decision");
+    assert_eq!(standing_events(&lab), [(id, "flagged".to_string())]);
+    let body: Value = serde_json::from_str(&lab.checkpoints()[0].body).unwrap();
+    assert_eq!(body["decisions"], json!([id]), "the checkpoint stores the reference ids only");
+    let sources: i64 = lab.core.conn().query_row("SELECT count(*) FROM memory_source", [], |r| r.get(0)).unwrap();
+    assert_eq!(sources, 0, "a reference is no source and no cascade link");
+}
+
+/// Text of `n` characters or a little more, made of words that hold no part of the phrases the provenance tests look for.
+fn filler(n: usize) -> String {
+    "lorem ipsum dolor sit amet ".repeat(n / 27 + 1)
+}
+
+const PHRASE: &str = "stop using tabs right now";
+
+fn run_with_user_record(lab: &Lab, host: Host, record: Value, id_listed: i64, quote: &str) {
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[record, if host == Host::Claude { ca("Understood.") } else { xa("Understood.") }]);
+    lab.pending(host, "A", &tp, t);
+    lab.fake.push(refs_answer(json!([id_listed]), json!([{"id": id_listed, "quote": quote}])));
+    lab.check(t + 6 * MIN);
+}
+
+#[test]
+fn p6_a_phrase_across_two_codex_blocks_in_the_head_is_no_conflict_when_its_only_whole_form_sits_in_the_omitted_middle() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+    // block 1 ends "stop using", block 2 begins "tabs right now": one sent line joins them with a line feed, so the phrase reads across
+    // the blocks in the head. The only whole phrase inside one typed block is in block 2's middle, which the item cut leaves out.
+    let b1 = "Earlier I said we should stop using";
+    let b2 = format!("tabs right now {}{PHRASE} {}", filler(1400), filler(1000));
+    let record = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": b1}, {"type": "text", "text": b2}]}}});
+    run_with_user_record(&lab, Host::Codex, record, id, PHRASE);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let sent = &lab.fake.inputs()[0];
+    assert!(sent.contains("characters left out") && !sent.contains(&format!("{PHRASE} lorem")), "the middle is cut out of what was sent");
+    assert!(flags_of(&lab).is_empty(), "a phrase that is whole only in the omitted middle and across blocks in the head verifies nothing: {:?}", flags_of(&lab));
+}
+
+#[test]
+fn p6_a_phrase_across_a_removed_injected_block_in_the_head_is_no_conflict_when_its_only_whole_form_sits_in_the_omitted_middle() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+    let block = "<membaton-data nonce=0123456789abcdef>The following are records stored by MemBaton.</membaton-data nonce=0123456789abcdef>";
+    let text = format!("Earlier I said we should stop using {block} tabs right now {}{PHRASE} {}", filler(1400), filler(1000));
+    run_with_user_record(&lab, Host::Claude, cus("A", &text), id, PHRASE);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let sent = &lab.fake.inputs()[0];
+    assert!(sent.contains("characters left out") && !sent.contains("membaton-data nonce=0123456789abcdef"), "the block is removed and the middle cut out");
+    assert!(flags_of(&lab).is_empty(), "the halves around a removed block join only in the rendered text: {:?}", flags_of(&lab));
+}
+
+/// A Codex user message of the given text entries.
+fn codex_user(blocks: &[String]) -> Value {
+    let content: Vec<Value> = blocks.iter().map(|b| json!({"type": "text", "text": b})).collect();
+    json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": content}}})
+}
+
+fn reminder(inner: &str) -> String {
+    format!("<system-reminder>{inner}</system-reminder>")
+}
+
+fn conflict_flags(lab: &Lab, host: Host, blocks: &[String]) -> Vec<(i64, String)> {
+    let id = standing_decision(lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+    let record = if host == Host::Codex { codex_user(blocks) } else { cus("A", &blocks.concat()) };
+    run_with_user_record(lab, host, record, id, PHRASE);
+    assert_eq!(lab.outcomes(), ["written"]);
+    flags_of(lab)
+}
+
+#[test]
+fn p6_a_host_record_copy_of_the_phrase_in_the_head_does_not_stand_for_the_typed_copy_in_the_omitted_middle() {
+    // red3: block 1 is a balanced host record that holds the phrase near its start (excluded from the typed spans, but part of the text
+    // the item sends), block 2 is the phrase alone (eligible, in the omitted middle), block 3 is filler
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let blocks = [reminder(&format!("{PHRASE} {}", filler(1400))), PHRASE.to_string(), filler(1000)];
+    let flags = conflict_flags(&lab, Host::Codex, &blocks);
+    let sent = &lab.fake.inputs()[0];
+    assert!(sent.contains("characters left out") && sent.contains(&format!("<system-reminder>{PHRASE} ")), "the host copy is sent in the head");
+    assert!(flags.is_empty(), "a copy in a host record verifies nothing about the typed one the item cut left out: {flags:?}");
+}
+
+#[test]
+fn p6_a_host_record_copy_of_the_phrase_in_the_tail_does_not_stand_for_the_typed_copy_in_the_omitted_middle() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let blocks = [filler(1300), PHRASE.to_string(), reminder(&format!("{} {PHRASE}", filler(1400)))];
+    let flags = conflict_flags(&lab, Host::Codex, &blocks);
+    let sent = &lab.fake.inputs()[0];
+    assert!(sent.contains("characters left out") && sent.contains(&format!("{PHRASE}</system-reminder>")), "the host copy is sent in the tail");
+    assert!(flags.is_empty(), "{flags:?}");
+}
+
+#[test]
+fn p6_the_typed_phrase_after_a_host_record_in_the_head_still_verifies() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let blocks = [reminder("The session started on a Tuesday."), format!("I decided: {PHRASE}."), filler(1000)];
+    assert_eq!(conflict_flags(&lab, Host::Codex, &blocks).len(), 1, "a typed sibling of an excluded block keeps its evidence");
+}
+
+#[test]
+fn p6_the_typed_phrase_in_the_retained_head_or_tail_of_an_overlong_item_verifies() {
+    let head = Lab::new(json!({"backends": ["anthropic"]}));
+    assert_eq!(conflict_flags(&head, Host::Claude, &[format!("{PHRASE} {}", filler(3000))]).len(), 1, "head");
+    let tail = Lab::new(json!({"backends": ["anthropic"]}));
+    assert_eq!(conflict_flags(&tail, Host::Claude, &[format!("{} {PHRASE}", filler(3000))]).len(), 1, "tail");
+    let mid = Lab::new(json!({"backends": ["anthropic"]}));
+    let blocks = [filler(1500), PHRASE.to_string(), filler(1500)];
+    assert!(conflict_flags(&mid, Host::Codex, &blocks).is_empty(), "the omitted middle verifies nothing");
+}
+
+#[test]
+fn p6_nfc_text_keeps_its_evidence_decomposed_korean_quote_unrelated_decomposed_accent_and_a_cut_item() {
+    // decomposed Hangul typed, the quote the writer gives is composed: the same text once normalized
+    let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}\u{110B}\u{1175} \u{110B}\u{1161}\u{1102}\u{1175}\u{1105}\u{1161} \u{1109}\u{1175}\u{11A8}\u{1103}\u{1161}\u{11BC} \u{110C}\u{1169}\u{11BC}\u{1105}\u{116D}";
+    let nfc_q = "한글이 아니라 식당 종료";
+    let a = Lab::new(json!({"backends": ["anthropic"]}));
+    let id = standing_decision(&a, "ko", "Korean", "Answer in Korean.", a.t);
+    run_with_user_record(&a, Host::Claude, cus("A", &format!("{nfd} 이제 그만")), id, nfc_q);
+    assert_eq!(a.outcomes(), ["written"]);
+    assert_eq!(flags_of(&a).len(), 1, "decomposed Hangul typed, composed quote: the same normalized text");
+    // an unrelated decomposed accent earlier in the same retained line leaves the phrase in its place
+    let b = Lab::new(json!({"backends": ["anthropic"]}));
+    let accent = "Cafe\u{301} owners say: ";
+    assert_eq!(conflict_flags(&b, Host::Claude, &[format!("{accent}{PHRASE}")]).len(), 1, "an unrelated decomposed accent");
+    // a decomposed accent in the omitted middle of an overlong item: the head and the tail verify, the middle does not
+    let c = Lab::new(json!({"backends": ["anthropic"]}));
+    assert_eq!(conflict_flags(&c, Host::Claude, &[format!("{PHRASE} {}e\u{301} {}", filler(1500), filler(3000))]).len(), 1, "head, accent in the middle");
+    let d = Lab::new(json!({"backends": ["anthropic"]}));
+    assert_eq!(conflict_flags(&d, Host::Claude, &[format!("{} Cafe\u{301} {PHRASE}", filler(3000))]).len(), 1, "tail after a decomposed accent");
+    let e = Lab::new(json!({"backends": ["anthropic"]}));
+    let blocks = [format!("Cafe\u{301} {}", filler(1500)), PHRASE.to_string(), filler(1500)];
+    assert!(conflict_flags(&e, Host::Codex, &blocks).is_empty(), "the omitted middle verifies nothing, also in a text that normalization rewrites");
+}
+
+const MARKER: &str = "zqxmark-7781-private-words";
+
+/// Every text and blob cell of every table of the database, as one string per cell.
+fn every_cell(lab: &Lab) -> Vec<String> {
+    let c = lab.core.conn();
+    let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let mut out = Vec::new();
+    for t in tables {
+        let mut st = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let n = st.column_count();
+        let mut rows = st.query([]).unwrap();
+        while let Some(r) = rows.next().unwrap() {
+            for i in 0..n {
+                match r.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => out.push(String::from_utf8_lossy(b).into_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn tabs_lab() -> (Lab, Vec<i64>) {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let ids = (0..6).map(|i| standing_decision(&lab, &format!("rule{i}"), &format!("Rule {i}"), &format!("Rule number {i} of the project."), lab.t + i)).collect();
+    (lab, ids)
+}
+
+const TYPED: &str = "Please stop using tabs now. Also never use semicolons again. And drop the lint rule entirely. Plus remove the cache layer soon.";
+
+fn run_typed(lab: &Lab, text: &str, answer: Step) -> Vec<String> {
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", text), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, lab.t);
+    lab.fake.push(answer);
+    lab.check(lab.t + 6 * MIN);
+    lab.outcomes()
+}
+
+#[test]
+fn p6_references_are_judged_entry_by_entry_valid_ones_after_many_bad_ones_count_and_only_five_and_three_are_kept() {
+    let (lab, ids) = tabs_lab();
+    // a long run of bad entries first: none of them may use up the room of the valid ones that follow
+    let junk = [json!("x"), json!(null), json!(1.5), json!({"a": 1}), json!(9999), json!(-3), json!(true), json!(0)];
+    let mut decisions: Vec<Value> = (0..40).map(|i| junk[i % junk.len()].clone()).collect();
+    decisions.extend(ids.iter().map(|i| json!(i)));
+    decisions.push(json!(ids[0]));
+    let bad = |i: usize| match i % 5 {
+        0 => json!({"id": "x", "quote": "stop using tabs now"}),
+        1 => json!({"id": 9999, "quote": "stop using tabs now"}),
+        2 => json!({"id": ids[0], "quote": "tabs"}),
+        3 => json!({"id": ids[0], "quote": "never typed this sentence at all"}),
+        _ => json!({"id": ids[0], "quote": "stop using tabs now", "extra": 1}),
+    };
+    let mut conflicts: Vec<Value> = (0..40).map(bad).collect();
+    conflicts.push(json!("not an object"));
+    for (i, q) in ["stop using tabs now", "never use semicolons again", "drop the lint rule entirely", "remove the cache layer soon"].iter().enumerate() {
+        conflicts.push(json!({"id": ids[i], "quote": q}));
+    }
+    assert_eq!(run_typed(&lab, TYPED, refs_answer(json!(decisions), json!(conflicts))), ["written"], "bad entries never fail the answer");
+    assert_eq!(lab.fake.inputs().len(), 1, "no extra call");
+    let body: Value = serde_json::from_str(&lab.checkpoints()[0].body).unwrap();
+    assert_eq!(body["decisions"], json!(ids[..5]), "the first five valid ids, once each");
+    assert_eq!(flags_of(&lab), ids[..3].iter().map(|i| (*i, "conflict".to_string())).collect::<Vec<_>>(), "the first three verified conflicts");
+    assert_eq!(standing_events(&lab).len(), 3);
+}
+
+#[test]
+fn p6_a_skip_answer_ignores_its_references() {
+    let (lab, ids) = tabs_lab();
+    let skip = Step::Answer(json!({"skip": true, "goal": "", "changed": [], "why": "", "verified": [], "open": [], "next": [], "decisions": [ids[0]], "conflicts": [{"id": ids[0], "quote": "stop using tabs now"}]}).to_string());
+    assert_eq!(run_typed(&lab, TYPED, skip), ["skip"]);
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty() && lab.checkpoints().is_empty());
+}
+
+#[test]
+fn p6_a_stale_result_or_one_of_a_replaced_binding_flags_nothing() {
+    for (what, sql) in [("another transcript", "UPDATE session SET transcript_path = transcript_path || '.moved' WHERE session_id = 'A'"), ("another project", "UPDATE session SET project_id = 'another-project' WHERE session_id = 'A'")] {
+        let (lab, ids) = tabs_lab();
+        let tp = lab.transcript("a");
+        append(&tp, &[cus("A", TYPED), ca("Understood.")]);
+        lab.pending(Host::Claude, "A", &tp, lab.t);
+        lab.fake.push(refs_answer(json!([ids[0]]), json!([{"id": ids[0], "quote": "stop using tabs now"}])));
+        let core = Arc::downgrade(&lab.core);
+        during_the_call(&lab, move || {
+            core.upgrade().unwrap().conn().execute(sql, []).unwrap();
+        });
+        lab.check(lab.t + 6 * MIN);
+        assert_eq!(lab.outcomes(), ["stale"], "{what}");
+        assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty() && lab.checkpoints().is_empty(), "{what}: nothing is flagged, recorded or written");
+    }
+}
+
+#[test]
+fn p6_a_replayed_write_flags_and_records_nothing_again() {
+    let (lab, ids) = tabs_lab();
+    let answer = refs_answer(json!([ids[0]]), json!([{"id": ids[0], "quote": "stop using tabs now"}]));
+    assert_eq!(run_typed(&lab, TYPED, answer.clone()), ["written"]);
+    assert_eq!(flags_of(&lab).len(), 1);
+    // the same input is run again after the flag and its event were taken away: the identical checkpoint is a replay
+    lab.sql("DELETE FROM decision_flag");
+    lab.sql("DELETE FROM standing_event");
+    lab.sql("UPDATE memory SET expires_ms = 1 WHERE kind = 'checkpoint'");
+    lab.sql("UPDATE session SET summary_offset = 0 WHERE session_id = 'A'");
+    lab.stop(Host::Claude, "A", &lab.transcript("a"), lab.t + 7 * MIN);
+    lab.fake.push(answer);
+    lab.check(lab.t + 13 * MIN);
+    assert_eq!(lab.fake.inputs()[0], lab.fake.inputs()[1], "the same input, so the same event id");
+    assert_eq!(lab.outcomes(), ["written", "written"]);
+    assert_eq!(lab.checkpoints().len(), 1, "no new checkpoint: a replay");
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "a replay applies nothing new, so it labels nothing");
+}
+
+#[test]
+fn p6_no_conflict_quote_reaches_a_debug_text_the_admin_answer_a_log_or_any_stored_cell() {
+    let (lab, ids) = tabs_lab();
+    let typed = format!("Please {MARKER} in every file from now on.");
+    let quote = format!("{MARKER} in every file");
+    let answer = refs_answer(json!([ids[0]]), json!([{"id": ids[0], "quote": quote}]));
+    assert_eq!(run_typed(&lab, &typed, answer.clone()), ["written"]);
+    assert_eq!(flags_of(&lab), [(ids[0], "conflict".to_string())], "the quote verified");
+    assert!(!hook_log(&lab).contains(MARKER), "no log line");
+    assert!(every_cell(&lab).iter().all(|c| !c.contains(MARKER)), "no stored cell holds the user's words");
+    // the derived Debug text of the parsed answer and of the backend's reply shows counts, never the words
+    let Step::Answer(text) = answer else { unreachable!() };
+    let parsed = summarizer::parse_answer(&text).unwrap();
+    let reply = Reply { result: Ok(backend::Answer { text: text.clone(), in_tokens: Some(1), out_tokens: Some(1) }), reached: true };
+    for shown in [format!("{parsed:?}"), format!("{reply:?}"), format!("{:?}", reply.result), format!("{:#?}", parsed)] {
+        assert!(!shown.contains(MARKER), "{shown}");
+    }
+    assert!(format!("{parsed:?}").contains("conflicts: 1"));
+    // the fixed sample's answer, as the admin test returns it: the quote withheld, the rest and the outcome as they were
+    lab.fake.push(refs_answer(json!([1]), json!([{"id": 1, "quote": quote}])));
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert!(!v.to_string().contains(MARKER), "{v}");
+    assert!(v["answer"].as_str().unwrap().contains("[withheld]"));
+    assert!(!hook_log(&lab).contains(MARKER) && every_cell(&lab).iter().all(|c| !c.contains(MARKER)));
+    // an answer without conflicts is returned exactly as it came
+    lab.fake.push(fake::checkpoint("plain goal"));
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+    assert!(v["answer"].as_str().unwrap().contains("\"goal\":\"plain goal\""), "{v}");
+}
+
+#[test]
+fn p6_every_backend_gets_one_schema_that_is_the_common_subset() {
+    // Anthropic's structured output allows no maxItems, minLength, maxLength or numeric range, OpenAI no more than a subset either:
+    // one schema for the four backends, with closed objects, every property required and only plain types
+    fn walk(v: &Value, path: &str) {
+        let Some(o) = v.as_object() else { return };
+        for k in ["maxItems", "minItems", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern", "format", "uniqueItems", "oneOf", "anyOf", "allOf", "not", "$ref", "default", "enum", "const"] {
+            assert!(!o.contains_key(k), "{path}: {k} is outside the common subset");
+        }
+        match o.get("type").and_then(Value::as_str) {
+            Some("object") => {
+                assert_eq!(o["additionalProperties"], json!(false), "{path}: a closed object");
+                let props: Vec<&String> = o["properties"].as_object().unwrap().keys().collect();
+                let mut required: Vec<String> = o["required"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
+                let mut want: Vec<String> = props.iter().map(|p| p.to_string()).collect();
+                required.sort();
+                want.sort();
+                assert_eq!(required, want, "{path}: every property required");
+                for (k, p) in o["properties"].as_object().unwrap() {
+                    walk(p, &format!("{path}.{k}"));
+                }
+            }
+            Some("array") => walk(&o["items"], &format!("{path}[]")),
+            Some("string" | "integer" | "boolean") => {}
+            other => panic!("{path}: type {other:?}"),
+        }
+    }
+    let s = summarizer::schema();
+    walk(&s, "$");
+    for k in ["decisions", "conflicts"] {
+        assert!(s["required"].as_array().unwrap().contains(&json!(k)), "{k} is a required array");
+    }
+    assert_eq!(s["properties"]["conflicts"]["items"]["required"], json!(["id", "quote"]));
+    // the limits are told in words
+    let i = summarizer::instructions(&Language::english());
+    assert!(i.contains("decisions (at most 5)") && i.contains("conflicts (at most 3)") && i.contains("8 to 300 characters"), "{i}");
+}
+
+fn line_of(text: &str, heading: &str) -> Option<String> {
+    text.lines().find_map(|l| l.strip_prefix(heading).map(String::from))
+}
+
+#[test]
+fn p6_relies_on_renders_live_in_every_place_and_never_moves_the_delivery_identity() {
+    let (lab, ids) = tabs_lab();
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", "Work on the parser please."), ca("Done.")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(refs_answer(json!([ids[0], ids[1]]), json!([])));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let cp = lab.checkpoints()[0].id;
+    let want = format!("#{} Rule 0; #{} Rule 1", ids[0], ids[1]);
+    let show = |w: i64| -> String {
+        let v = lab.core.admin_memory("show", &json!({"cwd": lab.repo.to_string_lossy(), "id": cp}), w).unwrap();
+        v["text"].as_str().unwrap().to_string()
+    };
+    // membaton show
+    assert_eq!(line_of(&show(t + 7 * MIN), "Relies on: ").as_deref(), Some(want.as_str()));
+    // a start block of another session in the worktree, and what its delivery names
+    let start = |sid: &str, w: i64| lab.hook(Host::Claude, "session-start", sid, None, w).output;
+    let first = start("B", t + 8 * MIN);
+    assert_eq!(line_of(&first, "Relies on: ").as_deref(), Some(want.as_str()), "{first}");
+    let delivery = |sid: &str| -> Option<i64> { lab.core.conn().query_row("SELECT memory_id FROM delivery WHERE session_id = ?1 AND kind = 'start'", [sid], |r| r.get(0)).unwrap() };
+    assert_eq!(delivery("B"), Some(cp), "the start names the whole checkpoint");
+    // the summarizer's next input holds the line in its previous checkpoint
+    append(&tp, &[cus("A", "More work on the parser."), ca("Done again.")]);
+    lab.stop(Host::Claude, "A", &tp, t + 20 * MIN);
+    lab.fake.push(refs_answer(json!([ids[0], ids[1]]), json!([])));
+    lab.check(t + 30 * MIN);
+    let input = &lab.fake.inputs()[1];
+    assert!(input.contains(&format!("Relies on: {want}")), "the previous checkpoint part: {input}");
+    // one reference is retired, one purged: each is gone from every place, and the delivery names the checkpoint all the same
+    lab.sql(&format!("UPDATE memory SET state = 'superseded', state_changed_ms = 1 WHERE id = {}", ids[1]));
+    let (cp2, cp_old) = (lab.checkpoints().last().unwrap().id, cp);
+    let only = format!("#{} Rule 0", ids[0]);
+    assert_eq!(line_of(&show(t + 40 * MIN), "Relies on: ").as_deref(), Some(only.as_str()));
+    let second = start("C", t + 41 * MIN);
+    assert_eq!(line_of(&second, "Relies on: ").as_deref(), Some(only.as_str()), "{second}");
+    assert_eq!(delivery("C"), Some(cp2), "the same kind of identity: the whole checkpoint, with or without a line");
+    assert!(cp2 != cp_old || delivery("B") == delivery("C"));
+    lab.sql(&format!("DELETE FROM memory WHERE id = {}", ids[0]));
+    assert_eq!(line_of(&show(t + 50 * MIN), "Relies on: "), None, "a purged reference leaves no line");
+}
+
+#[test]
+fn p6_a_record_of_many_text_blocks_costs_its_size_once_and_only_the_blocks_sent_count() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let a = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+    let b = standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", lab.t + 1);
+    let blocks: Vec<Value> = (0..15_000)
+        .map(|i| {
+            let text = match i {
+                3 => "I say we should stop using tabs right now, really.".to_string(),
+                14_000 => "And never use semicolons again, from today on.".to_string(),
+                _ => format!("block number {i} of plain filler text for the volume of this record, nothing to find in it"),
+            };
+            json!({"type": "text", "text": text})
+        })
+        .collect();
+    let record = json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": blocks}});
+    let tp = lab.transcript("a");
+    append(&tp, &[record, ca("Understood.")]);
+    assert!(std::fs::metadata(&tp).unwrap().len() > 1_000_000, "a large record inside the 8 MiB window");
+    lab.pending(Host::Claude, "A", &tp, lab.t);
+    lab.fake.push(refs_answer(
+        json!([a, b]),
+        json!([{"id": a, "quote": "stop using tabs right now"}, {"id": b, "quote": "never use semicolons again"}]),
+    ));
+    let started = std::time::Instant::now();
+    lab.check(lab.t + 6 * MIN);
+    let took = started.elapsed();
+    assert_eq!(lab.outcomes(), ["written"]);
+    assert_eq!(flags_of(&lab), [(a, "conflict".to_string())], "the block that went out counts, the one far past the budget does not");
+    assert!(took < Duration::from_secs(120), "the work follows the record's size: {took:?}");
+}
+
+#[test]
+fn p6_input_length_and_a_weak_source_do_not_matter_for_a_conflict() {
+    // promotion needs an interactive source and a short input; a conflict only labels, so neither applies (0017 spec 7)
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+    let mut record = cus("A", &format!("{PHRASE} {}", filler(5000)));
+    record["entrypoint"] = json!("sdk-py");
+    run_with_user_record(&lab, Host::Claude, record, id, PHRASE);
+    assert_eq!(lab.outcomes(), ["written"]);
+    assert_eq!(flags_of(&lab), [(id, "conflict".to_string())], "a non-interactive source, a text far above the quote input limit");
+}
+
+// ---- 0017 P6 coverage: the list, the evidence, the commit, the parts of the input ----
+
+/// SYNTHETIC: gives the checkpoint `id` the references the summarizer's own transaction would have stored. The product has no other writer.
+fn seed_refs(lab: &Lab, id: i64, refs: &[i64]) {
+    lab.core.conn().execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![id, format!("{refs:?}")]).unwrap();
+}
+
+fn typed_lab() -> Lab {
+    Lab::new(json!({"backends": ["anthropic"]}))
+}
+
+#[test]
+fn p6_the_listing_holds_this_projects_live_standing_rows_newest_first_cut_cleaned_and_capped_beside_a_full_session_budget() {
+    let mut lab = typed_lab();
+    // the cap lowered to 3: the listing is the three newest, the rest is unlisted
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"standing_per_project": 3}}).to_string()).unwrap();
+    lab.reopen();
+    let t = lab.t;
+    let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA2b3C");
+    let old = standing_decision(&lab, "old", "OldRule", "an old body", t);
+    let tie_low = standing_decision(&lab, "tie1", "TieLow", "tie body low", t + 10);
+    let tie_high = standing_decision(&lab, "tie2", "TieHigh", "tie body high", t + 10);
+    let long_body = format!("{}나다라 {token}", "가".repeat(119));
+    let newest = standing_decision(&lab, "new", "NewestRule", &long_body, t + 20);
+    // never listed: an ordinary decision, a retired one, and one of another project
+    let c = lab.core.conn();
+    let ordinary = insert_decision(&c, &project_of(&lab), policy::next_seq(&c).unwrap(), "ord", "OrdinaryRule", "plain", policy::STANDING_EXPIRES);
+    let retired = insert_decision(&c, &project_of(&lab), policy::next_seq(&c).unwrap(), "ret", "RetiredRule", "gone", policy::STANDING_EXPIRES);
+    c.execute("UPDATE memory SET standing = 1, verified_ms = ?2, state = 'superseded' WHERE id = ?1", rusqlite::params![retired, t + 30]).unwrap();
+    let foreign = insert_decision(&c, "another-project", policy::next_seq(&c).unwrap(), "frn", "ForeignRule", "x", policy::STANDING_EXPIRES);
+    c.execute("UPDATE memory SET standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![foreign, t + 40]).unwrap();
+    drop(c);
+    let _ = (old, ordinary);
+    // a session part that fills its whole 24,000 character budget: the listing is outside it
+    let tp = lab.transcript("a");
+    let blocks: Vec<Value> = (0..14).map(|i| json!({"type": "text", "text": format!("record {i}: {}", filler(1900))})).collect();
+    append(&tp, &[json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": blocks}}), ca("ok")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(fake::checkpoint("G"));
+    lab.check(t + 6 * MIN);
+    let input = lab.fake.inputs()[0].clone();
+    let (session, listing) = input.split_once("\n\nStanding decisions:\n").expect("the listing follows the session part");
+    let (_, session) = session.split_once("Session transcript since then:\n").unwrap();
+    assert!(session.chars().count() <= 24_000 && session.chars().count() > 23_000, "the session part keeps its own full budget: {}", session.chars().count());
+    let listing = listing.split("\n\nGit facts:").next().unwrap();
+    let lines: Vec<&str> = listing.lines().collect();
+    assert_eq!(lines.len(), 3, "{listing}");
+    assert!(lines[0].starts_with(&format!("#{newest} NewestRule: ")) && lines[1].starts_with(&format!("#{tie_high} TieHigh: ")) && lines[2].starts_with(&format!("#{tie_low} TieLow: ")), "newest verification, a tie by the greater sequence: {listing}");
+    // 120 scalars of the body, cleaned like any input string: the secret is redacted, never cut in half
+    let body = lines[0].split_once(": ").unwrap().1;
+    assert!(body.chars().count() <= 120 + "[REDACTED]".len() && body.starts_with(&"가".repeat(119)) && !input.contains(&token), "{body}");
+    for hidden in ["OldRule", "OrdinaryRule", "RetiredRule", "ForeignRule"] {
+        assert!(!listing.contains(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn p6_references_and_conflicts_are_revalidated_live_at_commit_each_on_its_own() {
+    let lab = typed_lab();
+    let t = lab.t;
+    let keep = standing_decision(&lab, "keep", "Keep", "kept", t);
+    let keep2 = standing_decision(&lab, "keep2", "Keep two", "kept two", t + 1);
+    let retired = standing_decision(&lab, "ret", "Retired", "r", t + 2);
+    let purged = standing_decision(&lab, "pur", "Purged", "p", t + 3);
+    let revised = standing_decision(&lab, "rev", "Revised", "v", t + 4);
+    let c = lab.core.conn();
+    // an ordinary row now: it is not listed, and becomes standing only during the call
+    let unlisted = insert_decision(&c, &project_of(&lab), policy::next_seq(&c).unwrap(), "unl", "Unlisted", "u", policy::STANDING_EXPIRES);
+    drop(c);
+    let typed = "First stop using tabs now. Second never use semicolons again. Third drop the lint rule entirely. Fourth remove the cache layer soon. Fifth rename the module today. Sixth delete the old tests later.";
+    let quotes = ["stop using tabs now", "never use semicolons again", "drop the lint rule entirely", "remove the cache layer soon", "rename the module today", "delete the old tests later"];
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", typed), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let all = [keep, keep2, retired, purged, revised, unlisted];
+    // references and conflicts name different rows, so each check stands alone
+    lab.fake.push(refs_answer(
+        json!([keep, retired, purged, revised, unlisted]),
+        json!(all.iter().zip(quotes).map(|(id, q)| json!({"id": id, "quote": q})).collect::<Vec<_>>()),
+    ));
+    let core = Arc::downgrade(&lab.core);
+    let project = project_of(&lab);
+    during_the_call(&lab, move || {
+        let core = core.upgrade().unwrap();
+        retire_in(&core, retired);
+        policy::purge(&mut core.conn(), &project, Target::Id(purged), &core.settings, policy::wall_ms()).unwrap().unwrap();
+        // the latest revision is a new row: the old id is history, and nothing replaces it
+        let c = core.conn();
+        c.execute("UPDATE memory SET state = 'superseded', state_changed_ms = 1 WHERE id = ?1", [revised]).unwrap();
+        let rev = insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "rev", "Revised", "v2", policy::STANDING_EXPIRES);
+        c.execute("UPDATE memory SET standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![rev, policy::wall_ms()]).unwrap();
+        // an unlisted row that turns standing while the model works
+        c.execute("UPDATE memory SET standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![unlisted, policy::wall_ms()]).unwrap();
+    });
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    let body: Value = serde_json::from_str(&lab.checkpoints()[0].body).unwrap();
+    assert_eq!(body["decisions"], json!([keep]), "only the listed row that is still live and standing");
+    assert_eq!(flags_of(&lab), [(keep, "conflict".to_string()), (keep2, "conflict".to_string())], "the conflicts of live listed rows only, whether or not the checkpoint relies on them");
+    assert_eq!(standing_events(&lab).len(), 2);
+}
+
+#[test]
+fn p6_a_refused_write_with_a_would_be_valid_conflict_flags_and_records_nothing_and_keeps_the_input() {
+    // the unsplit event id was taken by another session's row that is forgotten while the call is out: the write is refused
+    let lab = typed_lab();
+    let t = lab.t;
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    let old_id = summarizer::event_id(Host::Claude, "A", &lab.fake.inputs()[0]);
+    let taken = {
+        let (wt, project) = (lab.worktree_id(), project_of(&lab));
+        let g = gs("main", Some('a'));
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+        let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
+        let mut conn = lab.core.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+        tx.commit().unwrap();
+        written(out).0
+    };
+    lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
+    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
+    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
+    let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
+    during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes(), ["skip", "rejected"], "the reached call stays in the ledger");
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "a refused write labels nothing");
+    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")]);
+    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!((lab.col(Host::Claude, "A", "summary_offset").as_deref(), lab.col(Host::Claude, "A", "recv_rowid")), (Some("0"), None), "the input is kept for the next try");
+}
+
+#[test]
+fn p6_a_database_error_after_the_flag_or_its_event_rolls_the_whole_commit_back_and_the_retry_flags_once() {
+    for (table, sql_tail) in [("decision_flag", ""), ("standing_event", "")] {
+        let lab = typed_lab();
+        let t = lab.t;
+        let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+        let tp = lab.transcript("a");
+        append(&tp, &[cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]);
+        lab.pending(Host::Claude, "A", &tp, t);
+        let answer = refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}]));
+        lab.fake.push(answer.clone());
+        lab.fake.push(answer);
+        lab.sql(&format!("CREATE TEMP TRIGGER fail_{table} BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;{sql_tail}"));
+        lab.check(t + 6 * MIN);
+        let s = lab.ses(Host::Claude, "A");
+        assert_eq!(lab.outcomes(), ["failed"], "{table}");
+        assert!(lab.checkpoints().is_empty() && flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "{table}: nothing of the commit stays");
+        assert_eq!((s.fails, s.pending.is_some(), s.offset), (1, true, Some(0)), "{table}: the input is kept, the failure counted");
+        lab.sql(&format!("DROP TRIGGER fail_{table}"));
+        lab.check(t + 11 * MIN);
+        assert_eq!(lab.outcomes(), ["failed", "written"], "{table}");
+        assert_eq!(flags_of(&lab), [(id, "conflict".to_string())], "{table}");
+        assert_eq!(standing_events(&lab), [(id, "flagged".to_string())], "{table}: exactly one event for the first flag");
+    }
+}
+
+#[test]
+fn p6_a_second_run_flags_the_same_decision_again_without_a_second_event_for_the_same_kind() {
+    let (lab, ids) = tabs_lab();
+    let t = lab.t;
+    assert_eq!(run_typed(&lab, TYPED, refs_answer(json!([]), json!([{"id": ids[0], "quote": "stop using tabs now"}]))), ["written"]);
+    assert_eq!(flags_of(&lab), [(ids[0], "conflict".to_string())]);
+    // a later turn of the same session repeats the conflict: the flag exists, so no second event
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", "And again: please never use semicolons again, and stop using tabs now."), ca("Understood.")]);
+    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
+    lab.fake.push(refs_answer(json!([]), json!([{"id": ids[0], "quote": "stop using tabs now"}, {"id": ids[1], "quote": "never use semicolons again"}])));
+    lab.check(t + 13 * MIN);
+    assert_eq!(flags_of(&lab), [(ids[0], "conflict".to_string()), (ids[1], "conflict".to_string())]);
+    assert_eq!(standing_events(&lab), [(ids[0], "flagged".to_string()), (ids[1], "flagged".to_string())], "one event per first flag of a kind");
+}
+
+#[test]
+fn p6_a_replay_with_other_reference_ids_is_not_the_same_write_and_an_empty_list_keeps_the_old_payload() {
+    let (lab, ids) = tabs_lab();
+    let t = lab.t;
+    assert_eq!(run_typed(&lab, TYPED, refs_answer(json!([ids[0]]), json!([]))), ["written"]);
+    let replay = |decisions: Value, at: i64| {
+        lab.sql("UPDATE memory SET expires_ms = 1 WHERE kind = 'checkpoint'");
+        lab.sql("UPDATE session SET summary_offset = 0 WHERE session_id = 'A'");
+        lab.stop(Host::Claude, "A", &lab.transcript("a"), t + at * MIN);
+        lab.fake.push(refs_answer(decisions, json!([])));
+        lab.check(t + (at + 6) * MIN);
+    };
+    replay(json!([ids[1]]), 7);
+    assert_eq!(lab.outcomes(), ["written", "rejected"], "other references make it another payload under the same event id: a conflict, not a replay");
+    let live: Vec<Value> = lab.checkpoints().iter().map(|c| serde_json::from_str::<Value>(&c.body).unwrap()["decisions"].clone()).collect();
+    assert_eq!(live, [json!([ids[0]])], "the first payload stays");
+    // the same list is a replay: nothing new
+    lab.sql("UPDATE session SET hold_reason = NULL, hold_record_sha = NULL, hold_settings_sha = NULL");
+    replay(json!([ids[0]]), 20);
+    assert_eq!(lab.checkpoints().len(), 1);
+}
+
+#[test]
+fn p6_an_empty_reference_list_leaves_the_stored_payload_as_it_was_before_p6() {
+    let (lab, _) = tabs_lab();
+    assert_eq!(run_typed(&lab, TYPED, refs_answer(json!([]), json!([]))), ["written"]);
+    let body: Value = serde_json::from_str(&lab.checkpoints()[0].body).unwrap();
+    assert!(body.get("decisions").is_none(), "no empty key: the payload and its identity are those of a checkpoint without references: {body}");
+}
+
+#[test]
+fn p6_the_unsplit_event_id_forgotten_during_the_call_refuses_a_split_pieces_write_with_its_would_be_valid_conflict() {
+    let lab = typed_lab();
+    let t = lab.t;
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+    let tp = lab.transcript("a");
+    let mut recs: Vec<Value> = (0..16).map(|n| cus("A", &format!("mark{n:02}z {}", "q".repeat(1900)))).collect();
+    recs[0] = cus("A", &format!("Please {PHRASE}. {}", "q".repeat(1900)));
+    append(&tp, &recs);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    let old_id = summarizer::event_id(Host::Claude, "A", &lab.fake.inputs()[0]);
+    let taken = {
+        let (wt, project) = (lab.worktree_id(), project_of(&lab));
+        let g = gs("main", Some('a'));
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+        let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
+        let mut conn = lab.core.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+        tx.commit().unwrap();
+        written(out).0
+    };
+    lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
+    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
+    let calls = lab.fake.inputs().len();
+    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
+    let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
+    during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls + 1);
+    assert!(lab.fake.inputs()[calls].contains(PHRASE), "the piece that went out held the typed words");
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "the refused piece labels nothing");
+    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")]);
+    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"));
+}
+
+/// SYNTHETIC checkpoint rows: the agent checkpoint and the received handoff get their references from the test's own database
+/// write (`seed_refs`), never from a caller: only a summary supplies them. The input is assembled by the real summarizer path.
+fn parts_input(retire: &[usize]) -> (String, Vec<i64>) {
+    let (lab, ids) = tabs_lab();
+    let t = lab.t;
+    let tp = pend(&lab, "A", "one", t);
+    lab.fake.push(refs_answer(json!([ids[0]]), json!([])));
+    lab.check(t + 6 * MIN);
+    let own = lab.checkpoints().last().unwrap().id;
+    let agent = agent_row(&lab, "A", "AgentGoal", &[]);
+    let handoff = sum_row(&lab, "claude", "other", "OtherGoal", &[], &[]);
+    seed_refs(&lab, agent, &[ids[1]]);
+    seed_refs(&lab, handoff, &[ids[2]]);
+    served(&lab, "A", "n1", t, "delivered", Some(handoff));
+    for i in retire {
+        retire_in(&lab.core, ids[*i]);
+    }
+    let _ = own;
+    let input = next_turn(&lab, "A", &tp, "two", t + 7 * MIN);
+    (input, ids)
+}
+
+#[test]
+fn p6_the_previous_the_agent_and_the_received_parts_each_show_their_live_references_and_lose_gone_ones() {
+    let (input, ids) = parts_input(&[]);
+    let (previous, rest) = input.split_once(AGENT).expect("an agent part");
+    let (agent, received) = rest.split_once(HANDOFF).expect("a received part");
+    for (part, n, name) in [(previous, 0, "previous"), (agent, 1, "agent"), (received, 2, "received")] {
+        assert!(part.contains(&format!("Relies on: #{} Rule {n}", ids[n])), "the {name} part: {part}");
+    }
+    // each target gone (retired): no part keeps a line, and nothing else of the parts changes
+    let (gone, ids) = parts_input(&[0, 1, 2]);
+    assert!(!gone.contains("Relies on:"), "{gone}");
+    let (previous, rest) = gone.split_once(AGENT).unwrap();
+    let (agent, received) = rest.split_once(HANDOFF).unwrap();
+    assert!(previous.contains("Goal: g") && agent.contains("Goal: AgentGoal") && received.contains("Goal: OtherGoal"), "{gone}");
+    let _ = ids;
+}
+
+#[test]
+fn p6_retiring_or_purging_a_referenced_decision_leaves_the_checkpoint_and_its_why_and_cascades_nothing() {
+    let (lab, ids) = tabs_lab();
+    let t = lab.t;
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", "Work on the parser please."), ca("Done.")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "g", "changed": ["c"], "why": "the original why of this work", "verified": [], "open": [], "next": ["n"], "decisions": [ids[0], ids[1]], "conflicts": []}).to_string()));
+    lab.check(t + 6 * MIN);
+    let cp = lab.checkpoints()[0].id;
+    // a standing decision is not forgotten by a plain forget (0017); it is retired (its state changes) or purged
+    assert!(matches!(forget_row(&lab, ids[0]), policy::ForgetOutcome::NotAllowed(_)));
+    assert_eq!(state_of(&lab, cp), "active");
+    retire_in(&lab.core, ids[0]);
+    policy::purge(&mut lab.core.conn(), &project_of(&lab), Target::Id(ids[1]), &lab.core.settings, lab.t + MIN).unwrap().unwrap();
+    assert_eq!(state_of(&lab, cp), "active");
+    let v = lab.core.admin_memory("show", &json!({"cwd": lab.repo.to_string_lossy(), "id": cp}), t + 8 * MIN).unwrap();
+    let text = v["text"].as_str().unwrap();
+    assert!(text.contains("the original why of this work") && !text.contains("Relies on:"), "{text}");
+}
+
+fn user_blocks(texts: &[String]) -> Value {
+    json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": texts.iter().map(|t| json!({"type": "text", "text": t})).collect::<Vec<_>>()}})
+}
+
+#[test]
+fn p6_the_item_limit_exactly_and_one_scalar_above_keep_the_same_retained_quote_and_the_omitted_middle_never_counts() {
+    // 0017 spec 7 reuses the item limit of the transcript (TEXT_MAX = 2000 scalars): at it nothing is cut, one above cuts the middle
+    for (len, middle_ok) in [(2000usize, true), (2001, false)] {
+        let lab = typed_lab();
+        let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+        let id2 = standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", lab.t + 1);
+        let head = format!("Please {PHRASE}. ");
+        let middle = "never use semicolons again";
+        let mut text = head.clone();
+        // the head keeps 60% of the item limit (1200) and the tail 30% (600): this middle starts at 1250 and ends before the tail
+        text.push_str(&"가".repeat(1250 - head.chars().count()));
+        text.push_str(middle);
+        while text.chars().count() < len {
+            text.push('나');
+        }
+        assert_eq!(text.chars().count(), len);
+        let tp = lab.transcript("a");
+        append(&tp, &[cus("A", &text), ca("Understood.")]);
+        lab.pending(Host::Claude, "A", &tp, lab.t);
+        lab.fake.push(refs_answer(json!([]), json!([{"id": id, "quote": PHRASE}, {"id": id2, "quote": middle}])));
+        lab.check(lab.t + 6 * MIN);
+        assert_eq!(lab.outcomes(), ["written"], "{len}");
+        // the retained text itself (after cleaning and trim): whole at the limit; above it the first 1200 and last 600 scalars around the marker,
+        // so the whole middle (scalars 1200..len-600) is out, which is exactly what the quote check may rely on
+        let sent = &lab.fake.inputs()[0];
+        let chars: Vec<char> = text.chars().collect();
+        if middle_ok {
+            assert!(sent.contains(&text) && !sent.contains("characters left out"), "{len}: nothing cut at the limit");
+        } else {
+            let kept = format!("{}[… {} characters left out …]{}", chars[..1200].iter().collect::<String>(), len - 1800, chars[len - 600..].iter().collect::<String>());
+            assert!(sent.contains(&kept), "{len}: the head, the marker with the exact count, the tail");
+            assert!(!sent.contains(&text) && !sent.contains(middle), "{len}: the middle is out of what the model saw");
+        }
+        let want: Vec<(i64, String)> = if middle_ok { vec![(id, "conflict".into()), (id2, "conflict".into())] } else { vec![(id, "conflict".into())] };
+        assert_eq!(flags_of(&lab), want, "length {len}: the head quote counts at both; the middle only while nothing is cut");
+    }
+}
+
+#[test]
+fn p6_a_redacted_span_never_bridges_a_quote_and_typed_text_before_or_after_it_still_qualifies() {
+    let lab = typed_lab();
+    let ids: Vec<i64> = (0..3).map(|i| standing_decision(&lab, &format!("r{i}"), &format!("Rule {i}"), "body", lab.t + i)).collect();
+    let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3rS5tU7vW9xY1zA2b3C");
+    let text = format!("Please stop using tabs {token} right now and always add a final newline.");
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", &text), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, lab.t);
+    lab.fake.push(refs_answer(json!([]), json!([
+        {"id": ids[0], "quote": "stop using tabs right now"},
+        {"id": ids[1], "quote": "Please stop using tabs"},
+        {"id": ids[2], "quote": "right now and always add a final newline"},
+    ])));
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+    assert_eq!(flags_of(&lab), [(ids[1], "conflict".to_string()), (ids[2], "conflict".to_string())], "before and after the redacted span qualify; across it does not");
+    assert!(!lab.fake.inputs()[0].contains(&token));
+}
+
+#[test]
+fn p6_a_phrase_only_in_assistant_text_a_tool_result_or_an_injected_block_flags_nothing() {
+    let lab = typed_lab();
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
+    let tp = lab.transcript("a");
+    let tool = json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": format!("the file says: {PHRASE}")}]}});
+    let injected = cus("A", &format!("<system-reminder>{PHRASE} says the host</system-reminder>"));
+    append(&tp, &[cus("A", "Please continue."), ca(&format!("I could {PHRASE}.")), tool, injected, ca("Done.")]);
+    lab.pending(Host::Claude, "A", &tp, lab.t);
+    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["written"], "the answer stays usable");
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty());
+    assert!(lab.fake.inputs()[0].contains(PHRASE), "the words were visible to the model, only not typed by the user");
+}
+
+#[test]
+fn p6_a_u106_prefix_retry_accepts_quotes_only_from_the_items_it_sends() {
+    let lab = typed_lab();
+    let (t, a, b) = (lab.t, standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t), standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", lab.t + 1));
+    let texts: Vec<String> = (0..5).map(|i| match i {
+        1 => format!("item1x {PHRASE} item1x"),
+        3 => "item3x never use semicolons again item3x".to_string(),
+        i => format!("item{i}x"),
+    }).collect();
+    let tp = lab.transcript("a");
+    append(&tp, &[user_blocks(&texts)]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let col = |c: &str| lab.col(Host::Claude, "A", c);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(col("fault_prefix").as_deref(), Some("2"), "items 0 and 1 are the retry's piece");
+    // the prefix holds item 1: its own words count; an item sent only later (3) does not count in this piece
+    lab.fake.push(refs_answer(json!([]), json!([{"id": a, "quote": PHRASE}, {"id": b, "quote": "never use semicolons again"}])));
+    lab.check(t + 7 * MIN);
+    assert_eq!(flags_of(&lab), [(a, "conflict".to_string())], "a later item of the record is not evidence for the earlier prefix");
+    // the rest (items 2..) goes on: item 1 is a prior, consumed item and no longer counts, item 3 now does
+    lab.fake.push(refs_answer(json!([]), json!([{"id": b, "quote": "never use semicolons again"}, {"id": b, "quote": PHRASE}])));
+    lab.check(t + 8 * MIN);
+    assert_eq!(flags_of(&lab), [(a, "conflict".to_string()), (b, "conflict".to_string())]);
+    let ins = lab.fake.inputs();
+    let real: Vec<&String> = ins.iter().filter(|i| *i != summarizer::SAMPLE).collect();
+    assert!(!real.last().unwrap().contains("item1x"), "the consumed item is not sent again");
+}
+
+#[test]
+fn p6_a_conflicts_private_digest_never_surfaces_in_the_admin_projection_of_the_flagged_decision() {
+    let (lab, ids) = tabs_lab();
+    let typed = format!("Please {MARKER} in every file from now on.");
+    let answer = refs_answer(json!([]), json!([{"id": ids[0], "quote": format!("{MARKER} in every file")}]));
+    assert_eq!(run_typed(&lab, &typed, answer), ["written"]);
+    let detail: String = lab.core.conn().query_row("SELECT detail FROM decision_flag WHERE memory_id = ?1 AND kind = 'conflict'", [ids[0]], |r| r.get(0)).unwrap();
+    assert!(!detail.is_empty() && !detail.contains(MARKER), "the stored detail is a digest, not the words (no value printed here)");
+    let v = lab.core.admin_memory("show", &json!({"cwd": lab.repo.to_string_lossy(), "id": ids[0]}), lab.t + 7 * MIN).unwrap();
+    assert_eq!(v["flags"].as_array().unwrap().len(), 1);
+    let flag = v["flags"][0].as_object().unwrap();
+    let mut keys: Vec<&str> = flag.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!((keys, flag["kind"].as_str(), flag["count"].as_i64()), (vec!["at_ms", "count", "kind"], Some("conflict"), Some(1)), "kind, earliest time and count only");
+    let shown = v.to_string();
+    assert!(!shown.contains(&detail) && !shown.contains(MARKER), "neither the digest nor the words reach the projection");
+    // nor does the hook log
+    assert!(!hook_log(&lab).contains(&detail) && !hook_log(&lab).contains(MARKER));
+}
+
+/// 0017 P6 parity: the maintained stubs answer with the strict schema's key set (the host-check stub is Python, so only its keys are read).
+/// The retained S1 spike scripts under spikes/summarizer/ are historical (a frozen S1/S1a plan check, never run by the product or its tests)
+/// and keep their own old schema on purpose; they are not read here.
+#[test]
+fn p6_every_maintained_stub_answers_with_the_current_key_set() {
+    let schema = summarizer::schema();
+    let mut required: Vec<String> = schema["required"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
+    required.sort();
+    assert!(required.contains(&"decisions".to_string()) && required.contains(&"conflicts".to_string()));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rs in ["examples/fake_codex.rs", "tests/backends.rs", "tests/codex.rs"] {
+        let text = std::fs::read_to_string(root.join(rs)).unwrap();
+        let start = text.find("const ANSWER: &str = r#\"").unwrap_or_else(|| panic!("{rs}: no ANSWER literal")) + "const ANSWER: &str = r#\"".len();
+        let literal = &text[start..start + text[start..].find("\"#;").unwrap()];
+        let parsed = summarizer::parse_answer(literal);
+        assert!(parsed.is_some(), "{rs}: the literal is a usable answer");
+        let mut keys: Vec<String> = serde_json::from_str::<Value>(literal).unwrap().as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, required, "{rs}");
+    }
+    // answers built as a value (Rust) or a dict (Python): every key of the schema is spelled out
+    for file in ["examples/fake_claude.rs", "tests/language.rs", "spikes/host-check/sumstub.py"] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        for key in &required {
+            assert!(text.contains(&format!("\"{key}\":")), "{file} lacks {key}");
+        }
+    }
+}
+
+// ---- 0017 P6 review corrections (p6r): F6-I02, the P5-form event ids of an input under a standing listing ----
+
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    /// The P5-form event's row is forgotten and no tombstone is left.
+    Row,
+    /// Only the event tombstone is left: the row is gone.
+    TombstoneOnly,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Whole,
+    /// A split piece; the forgotten id is the unsplit form of the same input.
+    SplitUnsplitForm,
+    /// A split piece; the forgotten id carries the start (offset and item) of the first piece.
+    SplitFirst,
+    /// A split piece; the forgotten id carries the start of the second piece.
+    SplitSecond,
+}
+
+/// SYNTHETIC: an active checkpoint row of another session of the lab's worktree, holding `eid` as its event id.
+fn row_with_event(lab: &Lab, eid: &str) -> i64 {
+    let (wt, project) = (lab.worktree_id(), project_of(lab));
+    let g = gs("main", Some('a'));
+    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+    let input = policy::CheckpointInput { event_id: Some(eid), ..cp("TakenGoal", &[]) };
+    let mut conn = lab.core.conn();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+    tx.commit().unwrap();
+    written(out).0
+}
+
+fn col_num(lab: &Lab, c: &str) -> i64 {
+    lab.col(Host::Claude, "A", c).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// The transcript of the p6r scenes: one small record, or sixteen large ones (two pieces); the first record holds the phrase.
+fn p6r_transcript(lab: &Lab, split: bool) -> PathBuf {
+    let tp = lab.transcript("a");
+    let recs: Vec<Value> = if split {
+        (0..16).map(|n| if n == 0 { cus("A", &format!("Please {PHRASE}. {}", "q".repeat(1900))) } else { cus("A", &format!("mark{n:02}z {}", "q".repeat(1900))) }).collect()
+    } else {
+        vec![cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]
+    };
+    append(&tp, &recs);
+    tp
+}
+
+/// The oracle of the P5 form: a lab with no standing decision builds the layout of the previous release (an empty listing adds
+/// nothing), so what its fake backend receives is what that release sent. Runs every piece with a skip answer, which stores nothing.
+/// Returns each piece's input and its start (offset, item).
+fn p5_oracle(lab: &Lab, pieces: usize) -> (Vec<String>, Vec<(u64, i64)>) {
+    let (mut inputs, mut starts) = (Vec::new(), Vec::new());
+    for n in 0..pieces {
+        starts.push((col_num(lab, "summary_offset") as u64, col_num(lab, "summary_item")));
+        lab.fake.push(Step::Skip);
+        lab.check(lab.t + (6 + n as i64) * MIN);
+        inputs.push(lab.fake.inputs()[n].clone());
+    }
+    assert!(inputs.iter().all(|i| !i.contains("Standing decisions:") && !i.contains("Relies on:")), "the oracle input is the layout without the listing");
+    (inputs, starts)
+}
+
+fn p5_id(shape: Shape, inputs: &[String], starts: &[(u64, i64)]) -> String {
+    match shape {
+        Shape::Whole | Shape::SplitUnsplitForm => summarizer::event_id(Host::Claude, "A", &inputs[0]),
+        Shape::SplitFirst => summarizer::event_id_at(Host::Claude, "A", starts[0].0, starts[0].1, &inputs[0]),
+        Shape::SplitSecond => summarizer::event_id_at(Host::Claude, "A", starts[1].0, starts[1].1, &inputs[1]),
+    }
+}
+
+/// Back to the first piece with a new listing: a standing decision is added, the position and Stop are renewed.
+fn p6r_again(lab: &Lab, tp: &Path) -> i64 {
+    let dec = standing_decision(lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t + 1);
+    lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
+    lab.stop(Host::Claude, "A", tp, lab.t + 20 * MIN);
+    dec
+}
+
+fn assert_p5_refusal(lab: &Lab, id: &str, calls: usize, outcomes: &[&str], left: &[(i64, &str)], tag: &str) {
+    assert_eq!(lab.fake.inputs().len(), calls, "{tag}: no call after the refusal");
+    assert_eq!(lab.outcomes(), outcomes, "{tag}");
+    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"), "{tag}");
+    assert_eq!(lab.col(Host::Claude, "A", "hold_settings_sha").as_deref(), Some(id), "{tag}: the refused id is stored for a restoration");
+    assert!(flags_of(lab).is_empty() && standing_events(lab).is_empty(), "{tag}: no flag, no event");
+    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), left, "{tag}: no checkpoint");
+    assert_eq!(lab.col(Host::Claude, "A", "recv_rowid"), None, "{tag}: no receipt");
+}
+
+#[test]
+fn p6r_a_forgotten_p5_form_input_stays_refused_under_a_new_listing_whole_and_split() {
+    for form in [Form::Row, Form::TombstoneOnly] {
+        for shape in [Shape::Whole, Shape::SplitUnsplitForm, Shape::SplitFirst, Shape::SplitSecond] {
+            let tag = format!("{form:?} {shape:?}");
+            let lab = typed_lab();
+            let t = lab.t;
+            let split = !matches!(shape, Shape::Whole);
+            let tp = p6r_transcript(&lab, split);
+            lab.pending(Host::Claude, "A", &tp, t);
+            let pieces = if split { 2 } else { 1 };
+            let (inputs, starts) = p5_oracle(&lab, pieces);
+            let id = p5_id(shape, &inputs, &starts);
+            let taken = row_with_event(&lab, &id);
+            let (core, project) = (lab.core.clone(), project_of(&lab));
+            forget_in(&core, &project, taken);
+            match form {
+                Form::Row => lab.sql("DELETE FROM tombstone WHERE key_type = 'event'"),
+                Form::TombstoneOnly => lab.sql(&format!("DELETE FROM memory WHERE id = {taken}")),
+            }
+            drop(core);
+            let left: Vec<(i64, &str)> = match form {
+                Form::Row => vec![(taken, "forgotten")],
+                Form::TombstoneOnly => vec![],
+            };
+            // a listing now exists: the input differs from what was forgotten, and it changes once more before the run
+            let dec = p6r_again(&lab, &tp);
+            standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", t + 2);
+            let calls = lab.fake.inputs().len();
+            let mut outcomes = vec!["skip"; pieces];
+            if matches!(shape, Shape::SplitSecond) {
+                // the first piece sits at another position: no false hold, it goes to the backend with the listing
+                lab.fake.push(Step::Skip);
+                lab.check(t + 26 * MIN);
+                assert_eq!(lab.fake.inputs().len(), calls + 1, "{tag}: the first piece is not held");
+                assert!(lab.fake.inputs()[calls].contains("Standing decisions:"), "{tag}");
+                outcomes.push("skip");
+                lab.check(t + 27 * MIN);
+                assert_p5_refusal(&lab, &id, calls + 1, &outcomes, &left, &tag);
+            } else {
+                lab.check(t + 26 * MIN);
+                assert_p5_refusal(&lab, &id, calls, &outcomes, &left, &tag);
+            }
+            let _ = dec;
+        }
+    }
+}
+
+#[test]
+fn p6r_a_p5_form_event_forgotten_during_the_preparation_or_after_the_real_attempt_is_refused_before_the_call_or_at_the_commit() {
+    for shape in [Shape::Whole, Shape::SplitFirst] {
+        for during_call in [false, true] {
+            let tag = format!("{shape:?} during_call {during_call}");
+            let lab = typed_lab();
+            let t = lab.t;
+            let split = !matches!(shape, Shape::Whole);
+            let tp = p6r_transcript(&lab, split);
+            lab.pending(Host::Claude, "A", &tp, t);
+            let (inputs, starts) = p5_oracle(&lab, if split { 2 } else { 1 });
+            let id = p5_id(shape, &inputs, &starts);
+            let taken = row_with_event(&lab, &id);
+            let dec = p6r_again(&lab, &tp);
+            let calls = lab.fake.inputs().len();
+            let (core, project) = (lab.core.clone(), project_of(&lab));
+            if during_call {
+                // the real input is sent (the row is still live), and the event is forgotten before the commit
+                lab.fake.push(refs_answer(json!([dec]), json!([{"id": dec, "quote": PHRASE}])));
+                let (weak, project) = (Arc::downgrade(&core), project.clone());
+                during_the_call(&lab, move || forget_in(&weak.upgrade().unwrap(), &project, taken));
+                lab.check(t + 26 * MIN);
+                let mut outcomes = vec!["skip"; if split { 2 } else { 1 }];
+                outcomes.push("rejected");
+                assert_p5_refusal(&lab, &id, calls + 1, &outcomes, &[(taken, "forgotten")], &tag);
+            } else {
+                // forgotten after the early check, before the backend's call: the revalidation finds it
+                pass_with_prepare_hold(&lab, t + 26 * MIN, 1, |_| forget_in(&core, &project, taken));
+                assert_p5_refusal(&lab, &id, calls, &vec!["skip"; if split { 2 } else { 1 }], &[(taken, "forgotten")], &tag);
+            }
+        }
+    }
+}
+
+#[test]
+fn p6r_a_retry_of_the_same_range_keeps_the_current_form_for_its_write_and_a_restoration_releases_the_p5_refusal() {
+    let lab = typed_lab();
+    let t = lab.t;
+    let tp = p6r_transcript(&lab, false);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let (inputs, starts) = p5_oracle(&lab, 1);
+    let id = p5_id(Shape::Whole, &inputs, &starts);
+    let calls = lab.fake.inputs().len();
+    let dec = p6r_again(&lab, &tp);
+    // no tombstone: a failed call and the retry of the same range are not held, and the write keeps the current preimage
+    lab.fake.push(Step::Other);
+    lab.fake.push(refs_answer(json!([dec]), json!([])));
+    lab.check(t + 26 * MIN);
+    lab.check(t + 31 * MIN);
+    assert_eq!(lab.outcomes(), ["skip", "failed", "written"]);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins[calls], ins[calls + 1], "the same range, the same input");
+    assert!(ins[calls].contains("Standing decisions:"));
+    let stored: String = lab.core.conn().query_row("SELECT event_id FROM memory WHERE kind = 'checkpoint'", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, summarizer::event_id(Host::Claude, "A", &ins[calls]), "the write keeps the current form");
+    assert_ne!(stored, id);
+    assert_eq!(lab.col(Host::Claude, "A", "hold_reason"), None);
+    // a forgotten P5-form row: held, then an explicit restoration releases it
+    let lab = typed_lab();
+    let t = lab.t;
+    let tp = p6r_transcript(&lab, false);
+    lab.pending(Host::Claude, "A", &tp, t);
+    let (inputs, starts) = p5_oracle(&lab, 1);
+    let id = p5_id(Shape::Whole, &inputs, &starts);
+    let taken = row_with_event(&lab, &id);
+    let policy::ForgetOutcome::Done { root_id, .. } = forget_confirmed(&mut lab.core.conn(), &project_of(&lab), Target::Id(taken), Trust::User, &lab.core.settings, lab.t).unwrap() else { panic!("forgotten") };
+    p6r_again(&lab, &tp);
+    let calls = lab.fake.inputs().len();
+    lab.check(t + 26 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls);
+    assert_eq!(lab.col(Host::Claude, "A", "hold_settings_sha").as_deref(), Some(id.as_str()));
+    policy::restore(&mut lab.core.conn(), &project_of(&lab), root_id, &lab.core.settings, lab.t + 27 * MIN).unwrap();
+    lab.fake.push(fake::checkpoint("Restored"));
+    lab.check(t + 40 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls + 1, "the restoration releases the hold and the input is sent");
+    assert_eq!(lab.col(Host::Claude, "A", "hold_reason"), None);
+    assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"));
+}
+
+#[test]
+fn p6r_the_u106_prefix_judges_each_quote_by_its_own_target_so_one_id_cannot_hide_an_acceptance() {
+    let lab = typed_lab();
+    let t = lab.t;
+    let a = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+    let b = standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", t + 1);
+    let c = standing_decision(&lab, "lint", "Keep lint", "Keep the lint rule.", t + 2);
+    let texts: Vec<String> = (0..5)
+        .map(|i| match i {
+            1 => format!("item1x {PHRASE} item1x"),
+            3 => "item3x never use semicolons again item3x".to_string(),
+            i => format!("item{i}x"),
+        })
+        .collect();
+    let tp = lab.transcript("a");
+    append(&tp, &[user_blocks(&texts)]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(Step::InputFault);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.col(Host::Claude, "A", "fault_prefix").as_deref(), Some("2"));
+    // items 0 and 1 go out: a (item 1) counts; b (item 3, not sent yet) and c (no words at all) must not
+    lab.fake.push(refs_answer(json!([]), json!([{"id": a, "quote": PHRASE}, {"id": b, "quote": "never use semicolons again"}, {"id": c, "quote": "keep the lint rule"}])));
+    lab.check(t + 7 * MIN);
+    assert_eq!(flags_of(&lab), [(a, "conflict".to_string())]);
+    // the rest (items 2..4): b counts now; item 1 is consumed, so its words under c's id (a separate target) must not count
+    lab.fake.push(refs_answer(json!([]), json!([{"id": c, "quote": PHRASE}, {"id": b, "quote": "never use semicolons again"}])));
+    lab.check(t + 8 * MIN);
+    assert_eq!(flags_of(&lab), [(a, "conflict".to_string()), (b, "conflict".to_string())], "c stays unflagged");
+}
+
+// ---- 0017 P6 review corrections (p6r): F6-I01, the admin sample never returns an answer the schema check rejected ----
+
+fn p6r_answer(conflicts: &str, extra: &str, decisions: &str) -> String {
+    format!(r#"{{"skip":false,"goal":"g","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"],"decisions":{decisions},"conflicts":{conflicts}{extra}}}"#)
+}
+
+/// SYNTHETIC rejected answers, each one carrying the inert marker where a conflict's words would be.
+fn p6r_rejected() -> Vec<(&'static str, String)> {
+    let m = MARKER;
+    let dup_first = p6r_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#), "", "[]");
+    vec![
+        ("conflicts as an object", p6r_answer(&format!(r#"{{"id":1,"quote":"{m}"}}"#), "", "[]")),
+        ("conflicts as a string", p6r_answer(&format!(r#""{m}""#), "", "[]")),
+        ("clipped text", format!(r#"{{"skip":false,"goal":"g","changed":["c"],"conflicts":[{{"id":1,"quote":"{m} and the rest is cl"#)),
+        ("an unknown field", p6r_answer("[]", &format!(r#","extra":"{m}""#), "[]")),
+        ("a duplicate key with an empty last value", format!(r#"{},"conflicts":[]}}"#, dup_first.trim_end_matches('}'))),
+        ("an invalid item", p6r_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#), "", "[]").replace(r#""changed":["c"]"#, &format!(r#""changed":[7,"{m}"]"#))),
+        ("a missing field", p6r_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#), "", "[]").replace(r#","next":["n"]"#, "")),
+        ("a top-level array", format!(r#"["{m}"]"#)),
+        ("an array of the nine fields in their order", format!(r#"[false,"g",["c"],"w",["v"],["o"],["n"],[],[{{"id":1,"quote":"{m}"}}]]"#)),
+        ("not JSON", format!("the user wrote {m} here")),
+    ]
+}
+
+#[test]
+fn p6r_the_admin_sample_never_returns_an_answer_the_schema_check_rejected() {
+    let lab = typed_lab();
+    for (n, (what, text)) in p6r_rejected().into_iter().enumerate() {
+        let calls = lab.fake.inputs().len();
+        lab.fake.push(Step::Answer(text));
+        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+        // the classification and the request accounting stand: one request, a setup error that the schema check decided
+        assert_eq!((&v["ok"], &v["outcome"]), (&json!(false), &json!("setup_error")), "{what}: {}", v["outcome"]);
+        assert_eq!(lab.fake.inputs().len(), calls + 1, "{what}: one request");
+        assert_eq!(v["error"].as_str(), Some(backend::SAMPLE_UNUSABLE), "{what}");
+        assert!(v["answer"].is_null(), "{what}: a rejected answer is not returned");
+        assert!(!v.to_string().contains(MARKER), "{what}: nothing of the raw answer is in the admin result");
+        assert!(!hook_log(&lab).contains(MARKER), "{what}: nor in the log");
+        assert!(every_cell(&lab).iter().all(|c| !c.contains(MARKER)), "{what}: nor in a stored cell");
+        let rows: i64 = lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE outcome = 'setup_error'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, n as i64 + 1, "{what}: the setup error is recorded as before");
+    }
+}
+
+#[test]
+fn p6r_a_usable_answer_shows_only_integer_references_and_withheld_conflicts() {
+    let lab = typed_lab();
+    let m = MARKER;
+    // usable (every entry of the two arrays is judged on its own later), but with malformed entries that carry the marker
+    let conflicts = format!(r#"[{{"id":1,"quote":"{m}"}},"stray {m}",{{"id":"x","quote":"{m}"}},{{"id":2,"quote":"{m}","extra":"{m}"}},null,{{"quote":"{m}"}}]"#);
+    let decisions = format!(r#"[1,"{m}",{{"q":"{m}"}},2.5,null,3]"#);
+    lab.fake.push(Step::Answer(p6r_answer(&conflicts, "", &decisions)));
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!((&v["ok"], &v["outcome"]), (&json!(true), &json!("test")), "{v}");
+    assert!(!v.to_string().contains(m), "no marker anywhere in the result");
+    let shown: Value = serde_json::from_str(v["answer"].as_str().unwrap()).unwrap();
+    assert_eq!(shown["decisions"], json!([1, 3]), "only the integer references");
+    assert_eq!(shown["conflicts"], json!([{"id": 1, "quote": "[withheld]"}, {"id": 2, "quote": "[withheld]"}]), "only entries with an integer id, their words withheld");
+    assert_eq!(shown["goal"], json!("g"), "the rest of the answer is shown as before");
+    assert!(!hook_log(&lab).contains(m) && every_cell(&lab).iter().all(|c| !c.contains(m)));
+    // an answer with clean references is returned exactly as it came (the strict raw comparison stays)
+    let plain = p6r_answer("[]", "", "[4,5]");
+    lab.fake.push(Step::Answer(plain.clone()));
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!(v["answer"].as_str(), Some(plain.as_str()));
+}
+
+#[test]
+fn p6r_an_answer_must_be_a_json_object_and_keeps_rejecting_duplicate_and_unknown_fields() {
+    let m = MARKER;
+    let object = p6r_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#), "", "[1]");
+    let parsed = summarizer::parse_answer(&object).expect("the object form is usable");
+    assert_eq!((parsed.decisions.len(), parsed.conflicts.len()), (1, 1));
+    assert!(summarizer::parse_answer(&format!("  \n\t{object}\n ")).is_some(), "whitespace around the object is fine");
+    // a serde struct also reads a sequence of its fields in order: that is no object and no answer
+    let tuple = format!(r#"[false,"g",["c"],"w",["v"],["o"],["n"],[1],[{{"id":1,"quote":"{m}"}}]]"#);
+    assert!(summarizer::parse_answer(&tuple).is_none(), "an exact-length array of the nine fields");
+    assert!(summarizer::parse_answer(&format!("\n {tuple}")).is_none());
+    assert!(summarizer::parse_answer(&format!(r#"[{{"id":1,"quote":"{m}"}}]"#)).is_none() && summarizer::parse_answer("[]").is_none());
+    // the strict object checks stay
+    assert!(summarizer::parse_answer(&p6r_answer("[]", &format!(r#","extra":"{m}""#), "[]")).is_none(), "unknown field");
+    assert!(summarizer::parse_answer(&format!(r#"{},"conflicts":[]}}"#, object.trim_end_matches('}'))).is_none(), "duplicate field");
+    assert!(summarizer::parse_answer(&object.replace(r#""goal":"g","#, "")).is_none(), "missing field");
 }

@@ -74,7 +74,7 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
             policy::decision_stored_text(d[0].as_str().unwrap(), d[1].as_str().unwrap(), None)
         } else {
             // a summarizer answer: fitted, then stored
-            let mut a = json!({"skip": false, "goal": "", "changed": [], "why": "", "verified": [], "open": [], "next": []});
+            let mut a = json!({"skip": false, "decisions": [], "conflicts": [], "goal": "", "changed": [], "why": "", "verified": [], "open": [], "next": []});
             for (k, v) in c["checkpoint"].as_object().unwrap() {
                 a[k] = v.clone();
             }

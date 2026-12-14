@@ -511,6 +511,44 @@ fn apply(s: &str, mut m: Vec<Match>) -> String {
     out
 }
 
+/// The kept parts of a redaction: (output byte offset, byte offset in the input, byte length).
+pub type Kept = Vec<(usize, usize, usize)>;
+
+/// `apply` with its provenance: the output and its kept parts as (output byte offset, byte offset in `s`, byte length); what lies between
+/// two parts is a replacement marker.
+fn apply_map(s: &str, mut m: Vec<Match>) -> (String, Kept) {
+    m.sort_by_key(|x| (x.start, std::cmp::Reverse(x.end)));
+    let (mut out, mut parts, mut at) = (String::with_capacity(s.len()), Vec::new(), 0);
+    let keep = |from: usize, to: usize, out: &mut String, parts: &mut Kept| {
+        if to > from {
+            parts.push((out.len(), from, to - from));
+            out.push_str(&s[from..to]);
+        }
+    };
+    for x in m {
+        if x.end <= at {
+            continue;
+        }
+        keep(at, x.start.max(at), &mut out, &mut parts);
+        out.push_str(MARKER);
+        at = x.end;
+    }
+    keep(at, s.len(), &mut out, &mut parts);
+    (out, parts)
+}
+
+/// `redact(s, o)` with where its text comes from: the kept parts of `s` as (output byte offset, byte offset in `s`, byte length), the
+/// replacement markers in between. None when the result is no rewriting of `s`: the NFKC copy matched where `s` did not, and its
+/// redacted text is the result. For the code that must know which retained text is the writer's own (0017 spec 7), never for output.
+pub fn trace(s: &str, o: &Opts) -> Option<(String, Kept)> {
+    if cfg!(debug_assertions) && std::env::var("MEMBATON_TEST_NO_REDACT").as_deref() == Ok("1") {
+        return Some((s.to_string(), if s.is_empty() { Vec::new() } else { vec![(0, 0, s.len())] }));
+    }
+    let (r, parts) = apply_map(s, find(s, o));
+    let n: String = r.nfkc().collect();
+    (n == r || find(&n, o).is_empty()).then_some((r, parts))
+}
+
 /// Redacts `s`, then runs the patterns again on its NFKC copy. If only the copy matches
 /// (full-width bypass), the result is the redacted NFKC copy.
 /// Debug builds: `MEMBATON_TEST_NO_REDACT=1` turns redaction off.

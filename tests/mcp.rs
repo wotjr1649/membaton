@@ -545,3 +545,29 @@ fn secret_event_ids_are_rejected_on_both_writes_and_nothing_is_stored() {
     env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "g", "event_id": "evt-2"}), None, Some("w"));
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 3);
 }
+
+#[test]
+fn p6_memory_get_shows_the_live_references_of_a_checkpoint_and_no_caller_can_store_them() {
+    let env = Env::start();
+    let (_t, r) = repo("p6refs");
+    codex(&env, "w", &r);
+    let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "rule", "title": "Standing rule with a title longer than forty characters", "body": "b"}), None, Some("w"));
+    let id = d["id"].as_i64().unwrap();
+    env.db().execute("UPDATE memory SET standing = 1, expires_ms = ?2 WHERE id = ?1", rusqlite::params![id, membaton::policy::STANDING_EXPIRES]).unwrap();
+    // a caller writing a checkpoint cannot claim references: the field is refused, and an accepted write holds none
+    let _ = env.call(Era::Init, "work_checkpoint", json!({"goal": "claims", "decisions": [id]}), None, Some("w"));
+    let claimed: i64 = env.db().query_row("SELECT count(*) FROM memory WHERE kind = 'checkpoint' AND body LIKE '%decisions%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(claimed, 0, "the field is ignored or refused, never stored");
+    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "cp", "next": ["n"]}), None, Some("w"));
+    let cid = c["id"].as_i64().unwrap();
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));
+    assert!(g["body"].get("relies_on").is_none() && !env.db().query_row("SELECT body FROM memory WHERE id = ?1", [cid], |r| r.get::<_, String>(0)).unwrap().contains("decisions"), "{g}");
+    // the summarizer's references: set as its transaction would, the line is resolved live at every read
+    env.db().execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cid, format!("[{id}, 99999]")]).unwrap();
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));
+    assert_eq!(g["body"]["relies_on"], json!([format!("#{id} Standing rule with a title longer than …")]), "{g}");
+    // a retired decision is gone from it
+    env.db().execute("UPDATE memory SET state = 'superseded' WHERE id = ?1", [id]).unwrap();
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));
+    assert!(g["body"].get("relies_on").is_none(), "{g}");
+}

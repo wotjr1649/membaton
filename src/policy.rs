@@ -569,7 +569,9 @@ pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings)
     } else {
         return Ok(None);
     };
-    let titles = source_titles(&tx, id)?;
+    let mut titles = source_titles(&tx, id)?;
+    // resolved in this snapshot with the same `now`, so the read advances the clock once
+    titles.relies = crate::inject::relies_items(&tx, &r, now)?;
     Ok(Some((r, titles, view)))
 }
 
@@ -650,6 +652,9 @@ pub fn show(conn: &Connection, project: &str, id: i64) -> rusqlite::Result<Optio
 /// The source titles shown for a checkpoint (0011 spec 3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
+    /// A checkpoint's `Relies on` references (`#id title`), resolved from the live standing decisions in the snapshot that read it; empty for
+    /// every other row and for a reference that is no longer live. Never part of `titles`: a reference is no source.
+    pub relies: Vec<String>,
     /// Distinct titles of the closure: the 10 whose newest `source_id` is greatest, oldest first.
     pub titles: Vec<String>,
     /// Distinct titles beyond those.
@@ -665,7 +670,7 @@ fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Sources> {
     let mut titles: Vec<String> = st.query_map(params![id, SOURCE_TITLES as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let all: i64 = conn.query_row("SELECT count(DISTINCT source_title) FROM memory_source WHERE memory_id=?1", [id], |r| r.get(0))?;
     titles.reverse();
-    Ok(Sources { titles, more: (all as usize).saturating_sub(SOURCE_TITLES) })
+    Ok(Sources { relies: Vec::new(), titles, more: (all as usize).saturating_sub(SOURCE_TITLES) })
 }
 
 /// An eligible source (0012 spec 3): a row of the project that is `active` or `superseded` (expired or not) and has no
@@ -794,7 +799,7 @@ pub fn decision_stored_text(title: &str, body: &str, token: Option<&str>) -> Str
 
 /// A checkpoint's goal and JSON body as stored, as one text; None when the input would be rejected for another reason.
 pub fn checkpoint_stored_text(c: &CheckpointInput, token: Option<&str>) -> Option<String> {
-    prepare_checkpoint(token, c).ok().map(|p| p.stored_text())
+    prepare_checkpoint(token, c, &[]).ok().map(|p| p.stored_text())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -829,6 +834,37 @@ pub struct DecisionInput<'a> {
     pub evidence: Option<&'a Value>,
     pub expected_revision: Option<i64>,
     pub event_id: Option<&'a str>,
+}
+
+/// The most standing decisions one summary can refer to (0017 spec 7).
+pub const MAX_REFERENCES: usize = 5;
+
+/// The reference ids of a stored checkpoint body: positive integers, no duplicates, at most `MAX_REFERENCES`; anything else in
+/// the member (an older body has none) is ignored, so a changed or damaged body never supplies a reference.
+pub fn decisions_of(body: &str) -> Vec<i64> {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let mut out: Vec<i64> = Vec::new();
+    for id in v["decisions"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|i| *i > 0) {
+        if !out.contains(&id) && out.len() < MAX_REFERENCES {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// The titles of the live standing decisions of `project` among `ids`, in the order given: each id is one primary-key probe.
+/// A reference to a decision that is retired, expired, forgotten, purged, ordinary or of another project resolves to nothing.
+pub fn live_standing_titles(conn: &Connection, project: &str, now: i64, ids: &[i64]) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut st = conn.prepare_cached(
+        "SELECT title FROM memory WHERE id = ?1 AND project_id = ?2 AND kind = 'decision' AND standing = 1 AND state = 'active' AND expires_ms > ?3",
+    )?;
+    let mut out = Vec::new();
+    for id in ids.iter().take(MAX_REFERENCES) {
+        if let Some(t) = st.query_row(params![id, project, now], |r| r.get::<_, String>(0)).optional()? {
+            out.push((*id, t));
+        }
+    }
+    Ok(out)
 }
 
 /// The checkpoint fields of section 7, as given by the caller.
@@ -873,9 +909,14 @@ impl Checkpoint {
             next: list("next"),
         }
     }
-    fn body(&self) -> String {
-        json!({"changed": self.changed, "why": self.why, "verified": self.verified, "open": self.open, "next": self.next})
-            .to_string()
+    /// The body JSON. `decisions` (0017 P6) are the summarizer's references to standing decisions: ids only, and absent when
+    /// there are none, so a checkpoint without references keeps its body and its payload hash.
+    fn body(&self, decisions: &[i64]) -> String {
+        let mut v = json!({"changed": self.changed, "why": self.why, "verified": self.verified, "open": self.open, "next": self.next});
+        if !decisions.is_empty() {
+            v["decisions"] = json!(decisions);
+        }
+        v.to_string()
     }
     /// Plain text of the fields other than the goal, for the search index.
     pub fn text(&self) -> String {
@@ -1528,7 +1569,8 @@ pub fn write_decision_as(conn: &mut Connection, o: &Origin, d: &DecisionInput, i
 
 /// Section 6 item 4 and section 7: checkpoint write, with the source closure and the limit eviction.
 pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
-    let p = match prepare_checkpoint(o.daemon_token, c) {
+    // an agent's checkpoint never carries references: only the summarizer's transaction supplies them
+    let p = match prepare_checkpoint(o.daemon_token, c, &[]) {
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
@@ -1550,7 +1592,13 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
 /// it, so a superseded row is not evicted and counts no more toward the limit. Empty supersedes nothing (the eviction still
 /// runs); a replay supersedes and evicts nothing.
 pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: &[i64]) -> rusqlite::Result<Outcome> {
-    let p = match prepare_checkpoint(o.daemon_token, c) {
+    write_summary_in(tx, o, c, s, w, supersede, &[])
+}
+
+/// `write_checkpoint_in` for the summarizer's answer, which also carries `decisions`: the ids of live standing decisions it relies on,
+/// kept in the body and the payload hash (never as `memory_source` rows, so no cascade). The caller validated them in this transaction.
+pub fn write_summary_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: &[i64], decisions: &[i64]) -> rusqlite::Result<Outcome> {
+    let p = match prepare_checkpoint(o.daemon_token, c, decisions) {
         Ok(p) => p,
         Err(r) => return Ok(r),
     };
@@ -1586,7 +1634,7 @@ impl PreparedCheckpoint {
     }
 }
 
-fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput) -> Result<PreparedCheckpoint, Outcome> {
+fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput, decisions: &[i64]) -> Result<PreparedCheckpoint, Outcome> {
     if let Some(r) = bad_event_id(c.event_id, tok) {
         return Err(r);
     }
@@ -1627,7 +1675,7 @@ fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput) -> Result<Prepared
     if sources.len() > MAX_SOURCES {
         return Err(Outcome::Rejected(format!("source_ids holds at most {MAX_SOURCES} ids (got {})", sources.len())));
     }
-    let body = cp.body();
+    let body = cp.body(decisions);
     let payload = sha256_hex(json!(["checkpoint", cp.goal, body, sources]).to_string().as_bytes());
     Ok(PreparedCheckpoint { cp, body, payload, sources })
 }

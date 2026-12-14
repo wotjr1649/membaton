@@ -35,11 +35,18 @@ pub struct Request<'a> {
 }
 
 /// The model's answer: its JSON text (checked against the schema by the scheduler) and token counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Answer {
     pub text: String,
     pub in_tokens: Option<i64>,
     pub out_tokens: Option<i64>,
+}
+
+/// Debug output never carries the text: a conflict in it quotes what the user typed.
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Answer {{ text: {} characters, in_tokens: {:?}, out_tokens: {:?} }}", self.text.chars().count(), self.in_tokens, self.out_tokens)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +254,7 @@ pub mod fake {
 
     /// A checkpoint answer with this goal and one item in each list.
     pub fn checkpoint(goal: &str) -> Step {
-        Step::Answer(serde_json::json!({"skip": false, "goal": goal, "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string())
+        Step::Answer(serde_json::json!({"skip": false, "decisions": [], "conflicts": [], "goal": goal, "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string())
     }
 
     /// Answers from its script, then with `checkpoint("fake")`; records each input.
@@ -286,8 +293,8 @@ pub mod fake {
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };
             match step {
                 Step::Answer(t) => answer(t),
-                Step::Skip => answer(r#"{"skip":true,"goal":"","changed":[],"why":"","verified":[],"open":[],"next":[]}"#.into()),
-                Step::BadSchema => answer(r#"{"skip":false,"goal":"g"}"#.into()),
+                Step::Skip => answer(r#"{"skip":true,"goal":"","changed":[],"why":"","verified":[],"open":[],"next":[],"decisions":[],"conflicts":[]}"#.into()),
+                Step::BadSchema => answer(r#"{"skip":false,"decisions":[],"conflicts":[],"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
                 Step::Unusable => fail(Failure::Unusable, true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),
