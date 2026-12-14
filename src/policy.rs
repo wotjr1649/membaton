@@ -93,6 +93,25 @@ pub fn clock(conn: &Connection, w: i64) -> rusqlite::Result<Now> {
     clock_rule(conn, w, false)
 }
 
+/// The `:now` of the clock rule without recording anything, for work that must never start, extend or accept a clock jump (the tick's
+/// standing review): None while a jump is pending, when the wall clock `w` is more than a day from the high-water mark (the tick's own
+/// prune skips then, without calling the rule) and before any clock was recorded. Otherwise the rule's normal-case value, `max(hw, w)`.
+/// It reads `meta` only, so every clock key is unchanged afterwards.
+pub fn peek_now(conn: &Connection, w: i64) -> rusqlite::Result<Option<i64>> {
+    let (Some(hw), pending) = (meta_i64(conn, "high_water_ms")?, meta_i64(conn, "jump_since_ms")?.is_some()) else { return Ok(None) };
+    Ok((!pending && (w - hw).abs() <= DAY).then(|| hw.max(w)))
+}
+
+/// The clock of the admission window as a read-only reader (the doctor) sees it, without recording anything: as `rate_clock` gives it, the
+/// wall clock `w` near the high-water mark, else (a jump that is pending or not yet accepted) the earlier of the two.
+pub fn rate_now(conn: &Connection, w: i64) -> rusqlite::Result<i64> {
+    Ok(match meta_i64(conn, "high_water_ms")? {
+        Some(hw) if (w - hw).abs() <= DAY => hw.max(w),
+        Some(hw) => w.min(hw),
+        None => w,
+    })
+}
+
 /// `membaton prune`: like `clock`, but a pending jump is accepted at once (with the same hold).
 pub fn accept_jump(conn: &Connection, w: i64) -> rusqlite::Result<Now> {
     clock_rule(conn, w, true)
@@ -323,6 +342,12 @@ pub struct ListRow {
     pub expires_ms: i64,
     pub forget_root_id: Option<i64>,
     pub retired: bool,
+    /// A standing row: its stored expiry is the end-of-year-9999 sentinel and is never shown as a date (0017 spec 5.2).
+    pub standing: bool,
+    /// A standing row with a flag (conflict, drift or age) set.
+    pub flagged: bool,
+    /// A forgotten row whose forget root still holds a standing row: `restore` refuses it (table B), and nothing restores a forgotten standing chain.
+    pub root_standing: bool,
     /// `restorable_until` of a forgotten or retired row, before the comparison with `now`.
     pub restorable_until: Option<i64>,
 }
@@ -333,10 +358,18 @@ pub struct ListRow {
 pub fn list_page_sql(all: bool) -> String {
     let live = if all { "" } else { " AND +m.state = 'active' AND +m.expires_ms > ?4" };
     format!(
-        "SELECT m.id, m.seq, m.kind, m.state, m.title, m.trust, m.revision, m.expires_ms, m.forget_root_id, m.retired_ms, m.state_changed_ms, m.created_ms, m.standing, m.decision_retired
+        "SELECT m.id, m.seq, m.kind, m.state, m.title, m.trust, m.revision, m.expires_ms, m.forget_root_id, m.retired_ms, m.state_changed_ms, m.created_ms, m.standing, m.decision_retired,
+                (m.standing = 1 AND EXISTS (SELECT 1 FROM decision_flag f WHERE f.memory_id = m.id))
          FROM memory m WHERE +m.project_id = ?1 AND m.seq < ?2{live} ORDER BY m.seq DESC LIMIT ?3"
     )
 }
+
+/// Of the forget roots `?2` (a JSON array of this page's distinct root ids, at most the page size), those under which a standing row of the project still
+/// stands in the forgotten state: `restore` refuses a root with any such row (table B), whichever row heads the root and whether the root's own row still
+/// exists. At most the page's roots come back. There is no index on `forget_root_id`, so the project's forgotten rows are read once per page by
+/// `memory_live` (never once per row); no schema is added for the display.
+pub const STANDING_ROOTS_SQL: &str = "SELECT DISTINCT forget_root_id FROM memory INDEXED BY memory_live
+     WHERE project_id = ?1 AND state = 'forgotten' AND standing = 1 AND forget_root_id IN (SELECT value FROM json_each(?2))";
 
 /// One page of the list: at most `limit` rows with `seq < before` (all of them when None) in descending `seq`, and whether
 /// more follow. The read takes one extra projected row to know, never the full list, and without `all` only the rows
@@ -355,6 +388,9 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
             let left = Left { kind: &kind, state: &state, retired_ms, standing: r.get(12)?, explicit: r.get(13)? };
             Ok(ListRow {
                 retired: left.retired(),
+                standing: left.standing,
+                flagged: r.get(14)?,
+                root_standing: false,
                 restorable_until: restore_deadline(&left, root, changed, created, expires, s),
                 id: r.get(0)?,
                 seq: r.get(1)?,
@@ -370,6 +406,15 @@ pub fn list_page(conn: &Connection, project: &str, all: bool, w: i64, before: Op
         .collect::<rusqlite::Result<_>>()?;
     let more = rows.len() > limit;
     rows.truncate(limit);
+    let page_roots: std::collections::BTreeSet<i64> = rows.iter().filter(|r| r.state == "forgotten").filter_map(|r| r.forget_root_id).collect();
+    if !page_roots.is_empty() {
+        let json = format!("[{}]", page_roots.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        let standing: std::collections::HashSet<i64> =
+            conn.prepare_cached(STANDING_ROOTS_SQL)?.query_map(params![project, json], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for r in rows.iter_mut().filter(|r| r.state == "forgotten") {
+            r.root_standing = r.forget_root_id.is_some_and(|x| standing.contains(&x));
+        }
+    }
     Ok((now, rows, more))
 }
 
@@ -543,7 +588,7 @@ pub fn ordinary_first(conn: &Connection, project: &str, trust: &str, now: i64, s
     let seqs = |extra: &str, order: &str, limit: usize| -> rusqlite::Result<Vec<i64>> {
         let mut st = conn.prepare_cached(&format!(
             "SELECT m.seq FROM memory m INDEXED BY memory_dec_trust
-             WHERE m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND m.kind = 'decision' AND m.trust = ?3 AND {extra}
+             WHERE m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND m.kind = 'decision' AND m.trust = ?3 AND m.standing = 0 AND {extra}
              ORDER BY {order} LIMIT {limit}"
         ))?;
         st.query_map(params![now, project, trust, ms(s.stale_promote_before_expiry), ms(s.stale_reverify_after)], |r| r.get(0))?.collect()
@@ -558,6 +603,41 @@ pub fn ordinary_first(conn: &Connection, project: &str, trust: &str, now: i64, s
         rows.extend(live_by(conn, "", project, now, "m.seq = ?3", &[&seq], "")?);
     }
     Ok(rows)
+}
+
+/// The reads of the start block and of the review: one range of `standing_order` for the project, newest verification first (production text, so
+/// the load tests can check the plans at the warning sizes).
+pub const STANDING_FIRST_SQL: &str = "SELECT m.seq FROM memory m INDEXED BY standing_order
+     WHERE m.project_id = ?1 AND m.standing = 1 AND m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?2
+     ORDER BY m.verified_ms DESC, m.seq DESC LIMIT ?3";
+pub const STANDING_IDS_SQL: &str = "SELECT m.id FROM memory m INDEXED BY standing_order
+     WHERE m.project_id = ?1 AND m.standing = 1 AND m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?2
+     ORDER BY m.verified_ms DESC, m.seq DESC";
+
+/// The live standing decisions of a project for the start block (0017 spec 8): up to `n`, newest `verified_ms` first, then greatest `seq`, each with
+/// whether a flag (conflict, drift or age) is set on it. The order is read from `standing_order` in one bounded range (one `seq` per row); only the
+/// chosen rows are built, and the flag is one primary-key probe each.
+pub fn standing_first(conn: &Connection, project: &str, now: i64, n: usize) -> rusqlite::Result<Vec<(Row, bool)>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let seqs: Vec<i64> = conn
+        .prepare_cached(STANDING_FIRST_SQL)?
+        .query_map(params![project, now, n as i64], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut rows = Vec::with_capacity(seqs.len());
+    for seq in seqs {
+        for r in live_by(conn, "", project, now, "m.seq = ?3 AND m.standing = 1", &[&seq], "")? {
+            let flagged = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM decision_flag WHERE memory_id = ?1)")?.query_row([r.id], |x| x.get(0))?;
+            rows.push((r, flagged));
+        }
+    }
+    Ok(rows)
+}
+
+/// The ids of a project's live standing decisions, newest verification first (one narrow range of `standing_order`, no bodies).
+pub fn standing_ids(conn: &Connection, project: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare_cached(STANDING_IDS_SQL)?.query_map(params![project, now], |r| r.get(0))?.collect()
 }
 
 /// `membaton show` (0009 spec section 8): any row of the project still in the database, in any state, and its source titles.
@@ -1133,7 +1213,7 @@ fn rate_clock(n: &Now, w: i64) -> i64 {
     if n.jump { w.min(n.hw) } else { n.now }
 }
 
-fn standing_event(tx: &Connection, project: &str, id: i64, kind: &str, at: i64) -> rusqlite::Result<()> {
+pub(crate) fn standing_event(tx: &Connection, project: &str, id: i64, kind: &str, at: i64) -> rusqlite::Result<()> {
     let seq = next_seq(tx)?;
     tx.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)", params![seq, project, id, kind, at])?;
     Ok(())

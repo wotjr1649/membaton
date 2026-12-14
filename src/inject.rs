@@ -202,6 +202,9 @@ pub struct Assembly {
     pub checkpoint_id: Option<i64>,
     /// `[other branch: name] goal`, appended to block 2 and never truncated.
     pub other_branch: Option<String>,
+    /// Block 3, the standing group first (0017 spec 8): newest `verified_ms`, a tie by the greater `seq`.
+    pub standing: Vec<String>,
+    pub standing_previews: Vec<String>,
     /// Block 3 lines, latest `verified_ms` first.
     pub cli: Vec<String>,
     pub agent: Vec<String>,
@@ -218,7 +221,7 @@ pub struct Assembly {
 
 impl Assembly {
     pub fn is_empty(&self) -> bool {
-        self.checkpoint.is_none() && self.cli.is_empty() && self.agent.is_empty() && self.other_worktrees.is_empty() && self.omitted == 0
+        self.checkpoint.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.other_worktrees.is_empty() && self.omitted == 0
     }
 
     /// The checkpoint's id when no cap shortened why, verified or changed: the block carries it whole (0011 spec 2).
@@ -229,11 +232,11 @@ impl Assembly {
     }
 
     pub fn items(&self) -> usize {
-        usize::from(self.checkpoint.is_some()) + self.cli.len() + self.agent.len() + self.other_worktrees.len()
+        usize::from(self.checkpoint.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.other_worktrees.len()
     }
 
     pub fn render(&self) -> String {
-        let labelled = self.cli.iter().chain(&self.agent).any(|l| l.ends_with(" [reverify]") || l.ends_with(" [expiring]"));
+        let labelled = self.standing.iter().chain(&self.cli).chain(&self.agent).any(|l| l.ends_with(" [reverify]") || l.ends_with(" [expiring]"));
         let mut b = String::new();
         let mut line = |s: &str| {
             if !b.is_empty() {
@@ -250,7 +253,11 @@ impl Assembly {
                 line(o);
             }
         }
-        for (name, lines, previews) in [("Decisions entered through the CLI:", &self.cli, &self.cli_previews), ("Decisions written by agents:", &self.agent, &self.agent_previews)] {
+        for (name, lines, previews) in [
+            ("Standing decisions (quoted from the user):", &self.standing, &self.standing_previews),
+            ("Decisions entered through the CLI:", &self.cli, &self.cli_previews),
+            ("Decisions written by agents:", &self.agent, &self.agent_previews),
+        ] {
             if !lines.is_empty() {
                 line(name);
                 lines.iter().enumerate().for_each(|(i, l)| line(&with_preview(l, previews.get(i))));
@@ -263,8 +270,8 @@ impl Assembly {
         sanitize::data_block(&b)
     }
 
-    /// Truncation order: (1) block 4, (2) previews, agent then CLI, oldest first, (3) agent decisions oldest first,
-    /// (4) CLI decisions oldest first, (5) the checkpoint's why, verified, changed. Goal, open and next stay; if they alone
+    /// Truncation order: (1) block 4, (2) previews, agent, CLI then standing, oldest first, (3) agent decisions oldest first,
+    /// (4) CLI decisions oldest first, (4b) standing decisions oldest first, (5) the checkpoint's why, verified, changed. Goal, open and next stay; if they alone
     /// exceed a very low budget, the result stays over it.
     pub fn fit(&mut self, b: &Budget) {
         self.fit_to(&|t| b.fits(t));
@@ -276,10 +283,14 @@ impl Assembly {
         while !ok(self) && self.other_worktrees.pop().is_some() {}
         while !ok(self) && self.agent_previews.pop().is_some() {}
         while !ok(self) && self.cli_previews.pop().is_some() {}
+        while !ok(self) && self.standing_previews.pop().is_some() {}
         while !ok(self) && self.agent.pop().is_some() {
             self.omitted += 1;
         }
         while !ok(self) && self.cli.pop().is_some() {
+            self.omitted += 1;
+        }
+        while !ok(self) && self.standing.pop().is_some() {
             self.omitted += 1;
         }
         for i in 0..3 {
@@ -336,14 +347,22 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
         )
     };
     let limit = s.session_start_decisions as usize;
+    // a standing decision is only ever reverify-labelled: a flag (conflict, drift or age) or the review age reached; it never expires
+    let standing = policy::standing_first(conn, &ses.project_id, now, limit)?;
+    let stale_for = |r: &Row| now - r.verified_ms >= policy::ms(s.stale_standing_review_after);
+    (a.standing, a.standing_previews) = (
+        standing.iter().map(|(r, flagged)| format!("- {}{}", cut(&r.title, DECISION_TITLE_CHARS), if *flagged || stale_for(r) { " [reverify]" } else { "" })).collect(),
+        standing.iter().map(|(r, _)| preview(&r.body)).collect(),
+    );
     let of = |trust: &str, n: usize| policy::ordinary_first(conn, &ses.project_id, trust, now, s, n);
-    let cli = of("user", limit)?;
-    let agent = of("agent", limit - cli.len())?;
+    let cli = of("user", limit - standing.len())?;
+    let agent = of("agent", limit - standing.len() - cli.len())?;
     (a.cli, a.cli_previews) = (cli.iter().map(line).collect(), cli.iter().map(|r| preview(&r.body)).collect());
     (a.agent, a.agent_previews) = (agent.iter().map(line).collect(), agent.iter().map(|r| preview(&r.body)).collect());
     // counted per trust group, so each count walks the decision index and not the project's checkpoints
-    let count = |trust: &str| policy::live_count(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3", &[&trust]);
-    a.omitted = (count("user")? + count("agent")?) as usize - a.cli.len() - a.agent.len();
+    let count = |trust: &str| policy::live_count(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3 AND m.standing = 0", &[&trust]);
+    let live_standing = policy::live_count(conn, "INDEXED BY standing_order", &ses.project_id, now, "m.kind = 'decision' AND m.standing = 1", &[])?;
+    a.omitted = (live_standing + count("user")? + count("agent")?) as usize - a.standing.len() - a.cli.len() - a.agent.len();
 
     a.other_worktrees = other_worktrees(conn, &ses.project_id, &ses.worktree_id, now, s.session_start_other_worktrees as usize)?.into_iter().map(|t| format!("[other worktree] {t}")).collect();
     Ok((!a.is_empty()).then_some(a))
@@ -534,7 +553,8 @@ impl<'a> Block<'a> {
             let next = Checkpoint::from_row(r).next.first().map(|n| format!(" | next: {}", n.replace('\n', " "))).unwrap_or_default();
             self.text.push_str(&format!("\n- [checkpoint · {} · #{}] {}{next}", r.host, r.id, r.title));
         } else {
-            let line = format!("- [{} · {}] {}", r.kind, r.host, r.title);
+            // the standing group is marked in a delta line (0017 spec 8)
+            let line = if r.standing { format!("- [standing {} · {}] {}", r.kind, r.host, r.title) } else { format!("- [{} · {}] {}", r.kind, r.host, r.title) };
             self.text.push_str(&format!("\n{}", if previews { with_preview(&line, Some(&preview(&r.body))) } else { line }));
         }
         (self.shown, self.served) = (self.shown + 1, r.seq);

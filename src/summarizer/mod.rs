@@ -925,6 +925,36 @@ pub(crate) fn live_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<(String
     Ok(rows.into_iter().filter_map(|(h, s, wt, seen, path, pid, ct)| is_live(quiet, w, seen, path, pid, ct).then_some((h, s, wt))).collect())
 }
 
+/// The (project, worktree) pairs of the live sessions, each once, read as `live_sessions` does (0017 spec 6: the worktrees whose HEAD the
+/// tick's drift review reads): one pass over the session rows.
+pub(crate) fn live_worktrees(core: &Core, w: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    live_pairs(core, w, None)
+}
+
+/// Whether a session of the worktree is live, judged from that worktree's session rows alone (the review's recheck before it applies).
+pub(crate) fn worktree_is_live(core: &Core, project: &str, worktree: &str, w: i64) -> rusqlite::Result<bool> {
+    Ok(!live_pairs(core, w, Some((project, worktree)))?.is_empty())
+}
+
+fn live_pairs(core: &Core, w: i64, only: Option<(&str, &str)>) -> rusqlite::Result<Vec<(String, String)>> {
+    type Row = (String, String, i64, Option<String>, Option<i64>, Option<i64>);
+    let rows: Vec<Row> = {
+        let conn = core.conn();
+        let mut st = conn.prepare(
+            "SELECT project_id, worktree_id, last_seen_ms, transcript_path, host_pid, host_ctime FROM session WHERE (?1 IS NULL OR (project_id = ?1 AND worktree_id = ?2))",
+        )?;
+        st.query_map(params![only.map(|o| o.0), only.map(|o| o.1)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?
+    };
+    let quiet = 12 * i64::from(core.summarizer.settings().idle_minutes) * MINUTE;
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (p, wt, seen, path, pid, ct) in rows {
+        if is_live(quiet, w, seen, path, pid, ct) && !out.iter().any(|o| o.0 == p && o.1 == wt) {
+            out.push((p, wt));
+        }
+    }
+    Ok(out)
+}
+
 /// A recorded host process that has not ended (one that cannot be opened counts as live); without one, a hook or transcript growth
 /// within `quiet`.
 fn is_live(quiet: i64, w: i64, last_seen: i64, path: Option<String>, pid: Option<i64>, ctime: Option<i64>) -> bool {
@@ -1987,7 +2017,7 @@ impl PathCheck {
 
 /// A token's path form: (without quotes, brackets, trailing punctuation and a `:line[:col]` suffix, and with `/`
 /// for `\`), when it is path-like: no `://`, and its last segment ends in a dot and 1 to 8 letters or digits with a letter.
-fn path_form(tok: &str) -> Option<(String, String)> {
+pub(crate) fn path_form(tok: &str) -> Option<(String, String)> {
     let mut t = tok.trim_start_matches(['"', '\'', '`', '(', '[', '{', '<']).trim_end_matches(['"', '\'', '`', '.', ',', ';', ':', '!', '?', ')', ']', '}', '>']);
     for _ in 0..2 {
         match t.rsplit_once(':') {

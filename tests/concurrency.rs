@@ -662,6 +662,17 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// Sets its flag only when its thread is unwinding from a panic: the other loops then end at once instead of waiting out their bounds.
+struct OnPanic<'a>(&'a AtomicBool);
+
+impl Drop for OnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The longest hook call (from the call's start, so no test sync wait counts).
 fn slowest(hooks: &[(Instant, Instant, Instant)]) -> Duration {
     hooks.iter().map(|(_, call, end)| *end - *call).max().unwrap_or_default()
@@ -2143,4 +2154,230 @@ fn quote_reads_of_large_transcripts_leave_the_database_available() {
         eprintln!("0017 P4 quote load: {calls} ordinary write+read pairs meanwhile, slowest {} ms", slowest.load(Ordering::SeqCst));
     });
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE standing=1"), SESSIONS as i64);
+}
+
+
+/// 0017 P5 load run at the warning sizes (1000 decisions in the project, 20 projects of that size on the machine, tens of thousands of standing events):
+/// the production text of the standing reads is checked by plan and by time, then hooks, ticks (age and drift review) and real commits overlap.
+#[test]
+#[ignore = "0017 P5 load run: cargo test --test concurrency p5_standing -- --ignored --nocapture"]
+fn p5_standing_reads_notices_and_review_at_warning_size_beside_hooks_ticks_and_commits() {
+    use membaton::{notice, review};
+    let _serial = serial();
+    let t0 = Instant::now();
+    let home = TempDir::new("p5load");
+    let (_rt, repo) = repo("p5load-repo");
+    let core = Arc::new(Core::open(home.path(), "t".repeat(64), Settings::default(), common::loaded_git("git"), home.path().join("user")).unwrap());
+    let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
+    let req = |sid: &str, ev: &str| HookRequest {
+        host: "codex".into(),
+        event: ev.into(),
+        session_id: sid.into(),
+        cwd: repo.to_string_lossy().into_owned(),
+        source: (ev == "session-start").then(|| "startup".into()),
+        ..Default::default()
+    };
+    let now = policy::wall_ms();
+    for c in 0..CLIENTS {
+        let a = core.hook_at(Host::Codex, &req(&format!("c{c:02}"), "session-start"), now);
+        assert!(a.log.is_none(), "{a:?}");
+    }
+    let project: String = core.conn().query_row("SELECT project_id FROM session LIMIT 1", [], |r| r.get(0)).unwrap();
+    // seed: the real project (970 ordinary, 30 standing: 10 aged, 19 naming a missing path, 1 naming src/late.rs), 20 other projects of 1000
+    let late_id;
+    {
+        let c = core.conn();
+        let tx = c.unchecked_transaction().unwrap();
+        let put = |proj: &str, i: usize, body: &str, standing: bool, verified: i64| {
+            let id = insert_decision(&tx, proj, policy::next_seq(&tx).unwrap(), &format!("t{i}"), &format!("Rule {i}"), body, if standing { policy::STANDING_EXPIRES } else { now + 300 * D });
+            if standing {
+                tx.execute("UPDATE memory SET standing = 1, trust = 'user', verified_ms = ?2 WHERE id = ?1", rusqlite::params![id, verified]).unwrap();
+            }
+            id
+        };
+        for i in 0..970 {
+            put(&project, i, "b", false, now);
+        }
+        for i in 0..10 {
+            put(&project, 970 + i, "aged", true, now - 200 * D);
+        }
+        for i in 0..19 {
+            put(&project, 980 + i, &format!("Keep src/missing{i}.rs in step."), true, now - D);
+        }
+        late_id = put(&project, 999, "Keep src/late.rs in step.", true, now - D);
+        // 20 000 forgotten rows of the real project, each its own root, a hundred of them standing: the list's root read must stay a range of its index
+        for i in 0..20_000usize {
+            let id = put(&project, 2000 + i, "gone", i % 200 == 0, now - 100 * D);
+            tx.execute("UPDATE memory SET state = 'forgotten', forgotten_from = 'active', forget_root_id = ?1, state_changed_ms = ?2 WHERE id = ?1", rusqlite::params![id, now]).unwrap();
+        }
+        for p in 0..20 {
+            let name = format!("noise-{p:02}");
+            tx.execute("INSERT INTO scope(id, kind, project_id, display_path, last_seen_ms) VALUES (?1, 'project', ?1, ?2, 0)", rusqlite::params![name, format!("D:/noise/{p}")]).unwrap();
+            for i in 0..995 {
+                put(&name, i, "b", false, now);
+            }
+            for i in 0..5 {
+                put(&name, 995 + i, "aged", true, now - 200 * D);
+            }
+            for i in 0..1500 {
+                let seq = policy::next_seq(&tx).unwrap();
+                tx.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, 0, 'added', ?3)", rusqlite::params![seq, name, now]).unwrap();
+                let _ = i;
+            }
+        }
+        for i in 0..3000 {
+            let seq = policy::next_seq(&tx).unwrap();
+            let kind = ["added", "changed", "flagged"][i % 3];
+            tx.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![seq, project, late_id, kind, now]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // the plans of the production text: a range of its index, never a scan of the table (the page's root list is a bounded input, not memory)
+    {
+        let c = core.conn();
+        // this page's 500 distinct roots out of the project's 20 000 forgotten rows: the first 500, of which ids 0, 200 and 400 of the batch are standing
+        let roots: Vec<i64> = c.prepare("SELECT id FROM memory WHERE project_id = ?1 AND state = 'forgotten' ORDER BY id LIMIT 500").unwrap().query_map([&project], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(roots.len(), 500);
+        let roots_json = format!("[{}]", roots.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        let p: &dyn rusqlite::ToSql = &project;
+        let (n, one, big): (&dyn rusqlite::ToSql, &dyn rusqlite::ToSql, &dyn rusqlite::ToSql) = (&now, &1i64, &30i64);
+        let kind: &dyn rusqlite::ToSql = &"added";
+        let cutoff: &dyn rusqlite::ToSql = &(now - 180 * D);
+        // (name, production text, arguments, the index its plan must search, the rows it must return)
+        type Case<'a> = (&'a str, &'a str, Vec<&'a dyn rusqlite::ToSql>, &'a str, usize);
+        let cases: Vec<Case> = vec![
+            ("standing_first", policy::STANDING_FIRST_SQL, vec![p, n, big], "standing_order", 30),
+            ("standing_ids", policy::STANDING_IDS_SQL, vec![p, n], "standing_order", 30),
+            ("age_due", review::AGE_DUE_SQL, vec![p, cutoff, big], "standing_order", 10),
+            ("standing_roots", policy::STANDING_ROOTS_SQL, vec![p, &roots_json], "memory_live", 3),
+            ("notice_counts", notice::STANDING_COUNTS_SQL, vec![p, &0i64], "standing_notice", 3),
+            ("notice_titles", notice::STANDING_TITLES_SQL, vec![p, &0i64, kind, one], "standing_notice", 1),
+        ];
+        for (name, sql, args, index, expected) in cases {
+            let plan = query_plan(&c, sql, &args);
+            // the table-valued json_each of the page's roots is the one bounded input that may be listed as a scan
+            assert!(plan.contains("SEARCH") && plan.contains(index) && !plan.split("; ").any(|l| l.starts_with("SCAN") && !l.starts_with("SCAN json_each")), "{name}: {plan}");
+            let t = Instant::now();
+            let mut st = c.prepare(sql).unwrap();
+            let rows = st.query_map(args.as_slice(), |_| Ok(())).unwrap().collect::<Result<Vec<_>, _>>().unwrap().len();
+            let took = t.elapsed();
+            eprintln!("P5 plan {name}: {plan}; {rows} rows in {took:?}");
+            assert_eq!(rows, expected, "{name}: the rows it returns");
+            assert!(took < Duration::from_secs(2), "{name} took {took:?}");
+        }
+    }
+    // overlap, first deterministically: the drift review reads the files with no connection held; while it waits there, hooks of the other
+    // sessions must complete (at least a dozen of them), and a real commit moves the HEAD so its result is discarded and read again later
+    let late_dir = repo.join("src");
+    std::fs::create_dir_all(&late_dir).unwrap();
+    let in_probe = AtomicBool::new(false);
+    let during = AtomicUsize::new(0);
+    let probe_wait = Duration::from_secs(60);
+    std::thread::scope(|sc| {
+        let probe = sc.spawn(|| {
+            review::run_with(&core, policy::wall_ms(), &|| {
+                in_probe.store(true, Ordering::SeqCst);
+                let until = Instant::now() + probe_wait;
+                while during.load(Ordering::SeqCst) < 12 {
+                    assert!(Instant::now() < until, "no hook finished while the review was probing: {} done", during.load(Ordering::SeqCst));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                commit(&repo, "during-probe");
+            })
+            .unwrap();
+        });
+        let until = Instant::now() + probe_wait;
+        while !in_probe.load(Ordering::SeqCst) {
+            assert!(!probe.is_finished() || in_probe.load(Ordering::SeqCst), "the review ended without probing");
+            assert!(Instant::now() < until, "the review never reached its probe");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for i in 0..16 {
+            let a = core.hook_at(Host::Codex, &req(&format!("c{:02}", i % CLIENTS), "prompt"), policy::wall_ms());
+            assert!(a.log.is_none(), "{a:?}");
+            during.fetch_add(1, Ordering::SeqCst);
+        }
+        probe.join().unwrap();
+    });
+    assert_eq!(count(&core.conn(), "SELECT count(*) FROM decision_flag WHERE kind = 'drift'"), 0, "the HEAD moved while probing: nothing was applied");
+    // then hooks (new sessions and prompts), ticks with the review, and commits run free, each wait bounded and the loops stopped on a panic
+    let stop = AtomicBool::new(false);
+    let ticks = AtomicUsize::new(0);
+    let slowest_hook = Mutex::new(Duration::ZERO);
+    let waited = |what: &str, ok: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(120);
+        while !ok() {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    std::thread::scope(|sc| {
+        let _stop = SetOnDrop(&stop);
+        let ticker = sc.spawn(|| {
+            let _stop = OnPanic(&stop);
+            while !stop.load(Ordering::SeqCst) {
+                core.tick(&mh, policy::wall_ms());
+                ticks.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let committer = sc.spawn(|| {
+            let _stop = OnPanic(&stop);
+            waited("two ticks", &|| ticks.load(Ordering::SeqCst) >= 2 || stop.load(Ordering::SeqCst));
+            for i in 0..6 {
+                if i == 2 {
+                    std::fs::write(late_dir.join("late.rs"), "x").unwrap();
+                    git(&repo, &["add", "src/late.rs"]);
+                    git(&repo, &["commit", "-q", "-m", "late"]);
+                } else {
+                    commit(&repo, &format!("file{i}"));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let hooks: Vec<_> = (0..8)
+            .map(|c| {
+                let (core, req, slowest_hook, stop) = (&core, &req, &slowest_hook, &stop);
+                sc.spawn(move || {
+                    let _stop = OnPanic(stop);
+                    for i in 0..25 {
+                        let sid = format!("c{:02}", (c * 2 + i) % CLIENTS);
+                        let (ev, sid) = if i % 5 == 0 { ("session-start", format!("n{c}-{i}")) } else { ("prompt", sid) };
+                        let t = Instant::now();
+                        let a = core.hook_at(Host::Codex, &req(&sid, ev), policy::wall_ms());
+                        assert!(a.log.is_none(), "{a:?}");
+                        let took = t.elapsed();
+                        let mut s = slowest_hook.lock().unwrap();
+                        *s = (*s).max(took);
+                    }
+                })
+            })
+            .collect();
+        let mut failed = Vec::new();
+        for h in hooks {
+            failed.extend(h.join().err());
+        }
+        // the hooks are done: a hook thread that stopped the others by panicking must not hide behind the settled ticks below
+        let committed = committer.join();
+        let seen = ticks.load(Ordering::SeqCst);
+        if failed.is_empty() && committed.is_ok() {
+            // a few more ticks after the last commit settle the final HEAD
+            waited("the final ticks", &|| ticks.load(Ordering::SeqCst) >= seen + 3);
+        }
+        stop.store(true, Ordering::SeqCst);
+        let ticked = ticker.join();
+        assert!(failed.is_empty() && committed.is_ok() && ticked.is_ok(), "a hook, the committer or the ticker panicked");
+    });
+    let c = core.conn();
+    let n = |sql: &str| count(&c, sql);
+    assert_eq!(n("SELECT count(*) FROM decision_flag WHERE kind = 'age'"), 110, "10 in the project and 5 in each of 20 others, each once");
+    assert_eq!(n("SELECT count(*) FROM decision_flag WHERE kind = 'drift'"), 19, "the 19 missing paths; the late file was committed");
+    assert_eq!(n("SELECT count(*) FROM (SELECT memory_id FROM standing_event WHERE kind = 'flagged' AND memory_id <> ?1 GROUP BY memory_id HAVING count(*) > 1)".replace("?1", &late_id.to_string()).as_str()), 0, "never a second flagged event for a row");
+    let late: Vec<String> = c.prepare("SELECT kind FROM standing_event WHERE memory_id = ?1 AND at_ms >= ?2 AND seq > (SELECT max(seq) - 200 FROM standing_event) ORDER BY seq").unwrap().query_map(rusqlite::params![late_id, now], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(late.iter().filter(|k| *k == "unflagged").count() == 1 && n(&format!("SELECT count(*) FROM decision_flag WHERE memory_id = {late_id}")) == 0, "{late:?}");
+    let hs = *slowest_hook.lock().unwrap();
+    eprintln!("P5 load: {} ticks, slowest hook {hs:?}", ticks.load(Ordering::SeqCst));
+    assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
+    assert_eq!(n("SELECT count(*) FROM pragma_integrity_check WHERE integrity_check <> 'ok'"), 0);
+    done("P5 standing load", t0);
 }

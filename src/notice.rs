@@ -9,7 +9,8 @@
 //! host, session, kind, scope and mark counted when the answer was built, so an ack can neither forge nor raise a mark.
 //! Nothing here reads or prints a body, a quote, a digest or a credential: titles cut to 40, ids, dates and counts only.
 //!
-//! The standing text is count-only here; the step that writes the events renders their kinds and titles through `Part`.
+//! The standing text counts the events by kind (at most three titles, count-only once events were folded or too many) and is bounded; the
+//! events themselves are written by `policy` and by the tick's review (`review`).
 
 use crate::inject::{DECISION_TITLE_CHARS, cut, ymd};
 use crate::policy::{self, DAY, next_seq};
@@ -81,6 +82,63 @@ fn seen(conn: &Connection, host: &str, scope: &str, kind: &str) -> rusqlite::Res
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()
+}
+
+/// What each kind of standing event says, in the order shown.
+const STANDING_KINDS: [(&str, &str); 7] = [
+    ("added", "added"),
+    ("changed", "changed"),
+    ("demoted", "made ordinary"),
+    ("retired", "retired"),
+    ("restored", "restored"),
+    ("flagged", "flagged to re-verify"),
+    ("unflagged", "drift flag cleared"),
+];
+
+/// The number of events above a mark per kind: one pass over the project's range of `standing_notice`, counts only.
+pub const STANDING_COUNTS_SQL: &str = "SELECT kind, count(*) FROM standing_event INDEXED BY standing_notice WHERE project_id = ?1 AND seq > ?2 GROUP BY kind";
+
+/// The first events of one kind above a mark by event number, with the title of each row when it is still eligible (no sort, no grouping,
+/// at most the limit): the range of `standing_notice` is walked in order and stops at the limit.
+pub const STANDING_TITLES_SQL: &str = "SELECT e.memory_id, t.title FROM standing_event e INDEXED BY standing_notice
+    LEFT JOIN memory t ON t.id = e.memory_id AND t.project_id = e.project_id AND t.state <> 'forgotten'
+    WHERE e.project_id = ?1 AND e.seq > ?2 AND e.kind = ?3 ORDER BY e.seq LIMIT ?4";
+
+/// The events above `mark` of a project as one clause per kind, counted per event (a row flagged three ways, or cleared and flagged
+/// again, is that many events). Each clause lists the first `TITLES` events of its kind by number: a row that holds several of them
+/// shows once as `(n times)`, its title in quotes (cut to 40, one line) or, when the row is deleted or forgotten, `#<id> (deleted)` and
+/// no text; then the exact number of events left out. Events of a kind this version does not know are counted apart, never hidden.
+/// `unflagged` says only that a drift flag was cleared: another flag (age, conflict) may remain.
+fn standing_clauses(conn: &Connection, project: &str, mark: i64) -> rusqlite::Result<Vec<String>> {
+    let counts: Vec<(String, i64)> = conn.prepare_cached(STANDING_COUNTS_SQL)?.query_map(params![project, mark], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut rows = conn.prepare_cached(STANDING_TITLES_SQL)?;
+    let (mut out, mut known) = (Vec::new(), 0);
+    for (kind, what) in STANDING_KINDS {
+        let Some(n) = counts.iter().find(|c| c.0 == kind).map(|c| c.1) else { continue };
+        known += n;
+        let events: Vec<(i64, Option<String>)> = rows.query_map(params![project, mark, kind, TITLES as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut entries: Vec<(i64, Option<String>, i64)> = Vec::new();
+        for (id, t) in &events {
+            match entries.iter_mut().find(|e| e.0 == *id) {
+                Some(e) => e.2 += 1,
+                None => entries.push((*id, t.clone(), 1)),
+            }
+        }
+        let shown: Vec<String> = entries
+            .iter()
+            .map(|(id, t, times)| {
+                let name = t.as_deref().map_or_else(|| format!("#{id} (deleted)"), |t| format!("\"{}\"", title(t)));
+                if *times > 1 { format!("{name} ({times} times)") } else { name }
+            })
+            .collect();
+        let more = n - events.len() as i64;
+        out.push(format!("{what} {}{}", shown.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }));
+    }
+    let other: i64 = counts.iter().map(|c| c.1).sum::<i64>() - known;
+    if other > 0 {
+        out.push(format!("{other} other {}", if other == 1 { "change" } else { "changes" }));
+    }
+    Ok(out)
 }
 
 /// The notices this session is owed at `now`, in the order they are shown. `init` (inside the write transaction): a first start of
@@ -157,11 +215,15 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, now: i64, init: bool
         )?;
         let total = held + n;
         if total > 0 {
-            let text = format!(
-                "MemBaton: {total} {} made to this project's standing decisions since your last session here.",
-                if total == 1 { "change was" } else { "changes were" }
-            );
-            parts.push(Part { kind: "standing", scope: ses.project_id.clone(), mark: last.max(held_upto), full: text.clone(), short: text });
+            let head = format!("MemBaton: {total} {} made to this project's standing decisions since your last session here", if total == 1 { "change was" } else { "changes were" });
+            let short = format!("{head}.");
+            let mut clauses = standing_clauses(conn, &ses.project_id, mark)?;
+            // counts folded from pruned events have no titles
+            if held > 0 && !clauses.is_empty() {
+                clauses.push(format!("and {held} earlier {}", if held == 1 { "change" } else { "changes" }));
+            }
+            let full = if clauses.is_empty() { short.clone() } else { format!("{head}: {}.", clauses.join("; ")) };
+            parts.push(Part { kind: "standing", scope: ses.project_id.clone(), mark: last.max(held_upto), full, short });
         }
     }
     Ok(parts)

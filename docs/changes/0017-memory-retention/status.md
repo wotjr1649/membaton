@@ -10,4 +10,5 @@
 - [U114](../../specs/decisions.md#u114) added [P3a](spec.md#file-order). Independent U15 amendment audit PASS on 2026-12-14. Settings now use the last value in file order, including `null` for defaults. Full and load checks passed. Independent review ACCEPT. See `artifacts/0017/u114-audit.md` and `p3a-review.md`. Include the compatibility note at release.
 - P4 [schema 8](spec.md#53-schema-8) index for decision history: independent U15 amendment audit PASS on 2026-12-14. See `artifacts/0017/p4-index-audit.md`.
 - P4: implemented quote verification, standing writes, repetition, limits, retirement and restoration. Corrected binding, grace, conflict responses, history lookup, repeated forget and diagnostic output. Full, load and fixed-cost checks passed. Independent review ACCEPT after CHANGES. See `artifacts/0017/p4-review.md`, `p4r-worker.md` and `p4r-review.md`.
-- Next, implement P5.
+- P5: added standing decision groups, age and drift flags, notices, list and show details and doctor counts. Fixed incomplete checks of worktrees and linked paths. Full, load and fixed-cost checks passed. Independent review ACCEPT after CHANGES. See `artifacts/0017/p5-review.md`, `p5r-review.md`, `p5s-worker.md` and `p5s-review.md`.
+- Next, implement P6.

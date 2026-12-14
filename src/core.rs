@@ -42,6 +42,8 @@ pub struct Core {
     /// Per host, the MCP version and time this daemon last wrote to `mcp_era_<host>` (daemon-wide: stateless HTTP
     /// builds a new `Mcp` for every request).
     mcp_eras: Mutex<HashMap<&'static str, (String, i64)>>,
+    /// Per live worktree the HEAD and the standing rows whose paths the tick last checked completely (0017 spec 6); a new daemon checks them again.
+    pub(crate) drift_seen: Mutex<HashMap<String, crate::review::Seen>>,
 }
 
 impl Core {
@@ -51,7 +53,7 @@ impl Core {
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         summarizer::path_forms(&mut conn).map_err(|e| format!("cannot update the stored transcript paths: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
-        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default() })
+        Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default(), drift_seen: Mutex::default() })
     }
 
     pub fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -332,6 +334,12 @@ impl Core {
                 None
             }
         };
+        // the standing review (age and drift flags) runs only after a prune that ran, so its settings, hold and clock rules apply to it
+        if matches!(prune, Some(PruneOutcome::Done { .. }))
+            && let Err(e) = crate::review::run(self, w)
+        {
+            log(&format!("review: failed: database error: {e}"));
+        }
         let swept = match daemon::hold(&upgrade::lock_path(home)) {
             Ok(Some(_held)) => {
                 upgrade::sweep(home);
@@ -354,6 +362,8 @@ impl Core {
         let Ok(live) = summarizer::live_sessions(self, w) else { return };
         let sessions: HashSet<(&str, &str)> = live.iter().map(|(h, s, _)| (h.as_str(), s.as_str())).collect();
         self.summarizer.keep_measured(|h, s| sessions.contains(&(h, s)));
+        let worktrees: HashSet<&str> = live.iter().map(|l| l.2.as_str()).collect();
+        self.drift_seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|wt, _| worktrees.contains(wt.as_str()));
         let mut paths = HashSet::new();
         for wt in live.iter().map(|l| l.2.as_str()).collect::<HashSet<_>>() {
             match scope::worktree_path(&self.conn(), wt) {
@@ -465,6 +475,29 @@ impl Core {
                 v["trust"] = json!(r.trust);
                 v["revision"] = json!(r.revision);
                 v["expires_ms"] = json!(r.expires_ms);
+                if r.standing {
+                    v["standing"] = json!(true);
+                    // One entry per flag kind (at most three): the kind, the earliest time and the number of flags. Only a drift names paths
+                    // (the stored, redacted paths, at most `FLAG_PATHS` with the exact number left out); a conflict's detail is a digest of the
+                    // user's words (0017 spec 5.3) and no detail of any other kind is ever selected.
+                    let conn = self.conn();
+                    let mut st = conn.prepare("SELECT kind, min(at_ms), count(*) FROM decision_flag WHERE memory_id = ?1 GROUP BY kind ORDER BY kind").map_err(db)?;
+                    let kinds: Vec<(String, i64, i64)> = st.query_map([r.id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?))).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
+                    let mut flags = Vec::new();
+                    for (kind, at, count) in kinds {
+                        let mut flag = json!({"kind": kind, "at_ms": at, "count": count});
+                        if kind == "drift" {
+                            let mut st = conn
+                                .prepare("SELECT detail FROM decision_flag WHERE memory_id = ?1 AND kind = 'drift' AND detail IS NOT NULL ORDER BY at_ms, worktree_id LIMIT ?2")
+                                .map_err(db)?;
+                            let paths: Vec<String> = st.query_map(rusqlite::params![r.id, FLAG_PATHS], |x| x.get(0)).map_err(db)?.collect::<Result<_, _>>().map_err(db)?;
+                            flag["paths_omitted"] = json!(count - paths.len() as i64);
+                            flag["paths"] = json!(paths);
+                        }
+                        flags.push(flag);
+                    }
+                    v["flags"] = json!(flags);
+                }
                 v["topic"] = json!(r.topic_key);
                 v["text"] = json!(text);
                 v["evidence"] = json!(evidence);
@@ -530,6 +563,8 @@ impl Core {
 
 /// Rows of one `list` page at most (the database fetch is this plus one), and the bytes one page's JSON may take (a page's
 /// cursor and framing stay far below the client's 4 MiB cap, `client::MAX_BODY`).
+/// The drift paths `show` names for a standing row; the rest is a count.
+const FLAG_PATHS: i64 = 5;
 const LIST_PAGE_ROWS: usize = 500;
 const LIST_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// What a client that does not page may be sent whole: its 4 MiB body cap less the framing.
@@ -571,8 +606,21 @@ impl Core {
                 if r.retired {
                     v["retired"] = json!(true);
                 }
+                // a standing row's stored expiry is a sentinel: the client shows "standing", never that date
+                if r.standing {
+                    v["standing"] = json!(true);
+                    v["flagged"] = json!(r.flagged);
+                }
                 if r.retired || r.state == "forgotten" {
+                    // the date is table C's deletion deadline. The CLI restore refuses a forget root that holds a standing row (table B) and nothing
+                    // restores a forgotten standing chain; only an explicitly retired standing head returns, by a verified agent rewrite
                     v["restorable_until"] = json!(r.restorable_until.filter(|&u| u > now));
+                    if r.root_standing || (r.retired && r.standing) {
+                        v["cli_restore"] = json!(false);
+                    }
+                    if r.retired && r.standing {
+                        v["agent_restore"] = json!(true);
+                    }
                 }
                 if paged {
                     v["seq"] = json!(r.seq);

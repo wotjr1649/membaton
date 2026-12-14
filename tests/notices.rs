@@ -1053,3 +1053,475 @@ fn the_last_true_standing_decision_is_deleted_at_its_exact_grace_and_its_pending
     assert!(r.marks(Host::Codex, "standing").is_empty(), "an acknowledged empty project is cleaned");
     assert!(r.start(Host::Codex, "s3", deadline + 6 * H).notice.is_none());
 }
+
+
+// ---- P5: the standing notice names kinds and titles ----
+
+impl Rig {
+    /// A standing event of `kind` for the row `id`.
+    fn event_of(&self, project: &str, id: i64, kind: &str, at_ms: i64) -> i64 {
+        let c = self.core.conn();
+        let seq = policy::next_seq(&c).unwrap();
+        c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)", params![seq, project, id, kind, at_ms]).unwrap();
+        seq
+    }
+}
+
+#[test]
+fn the_standing_notice_names_each_kind_with_three_titles_and_exact_counts() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let ids: Vec<i64> = ["Rule A", "Rule B", "Rule C", "Rule D", "Rule E"].iter().enumerate().map(|(i, t)| r.decision(&p, &format!("t{i}"), t, W0 + 300 * D)).collect();
+    for id in &ids {
+        r.event_of(&p, *id, "added", W0);
+    }
+    let long = r.decision(&p, "long", &format!("Retired {}\n\"quoted\" title that is much longer than forty characters", "x".repeat(10)), W0 + 300 * D);
+    r.event_of(&p, long, "retired", W0);
+    // a purged row and a forgotten one carry no title: the first is "(deleted)", the second never shows its text
+    let gone = r.decision(&p, "gone", "Secret title", W0 + 300 * D);
+    r.core.conn().execute("UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=?1, state_changed_ms=0 WHERE id=?1", [gone]).unwrap();
+    r.event_of(&p, gone, "changed", W0);
+    r.event_of(&p, 987_654, "changed", W0);
+    let a = r.start(Host::Codex, "s1", W0 + H);
+    let text = a.notice.clone().unwrap();
+    assert!(text.contains("8 changes were made to this project's standing decisions"), "{text}");
+    assert!(text.contains("added \"Rule A\", \"Rule B\", \"Rule C\" and 2 more"), "{text}");
+    assert!(text.contains("retired \"Retired xxxxxxxxxx \"quoted\" title that …\""), "one line, cut to 40: {text}");
+    assert!(text.contains("changed #") && text.contains("(deleted)") && text.contains("#987654 (deleted)"), "{text}");
+    assert!(!text.contains("Secret title") && !text.contains("Rule D"), "{text}");
+    assert!(!text.contains('\n'), "{text}");
+    // acknowledged exactly: the mark is the greatest event counted
+    let last = count(&r.core.conn(), "SELECT max(seq) FROM standing_event");
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0 + H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), last, 0, 0)]);
+    assert!(r.start(Host::Codex, "s2", W0 + 2 * H).notice.is_none());
+}
+
+#[test]
+fn folded_counts_follow_the_titles_as_earlier_changes_and_a_count_only_notice_names_none() {
+    let mut r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let id = r.decision(&p, "t", "Kept rule", W0 + 300 * D);
+    // two old events fold into the host's count on prune; a young one keeps its title
+    r.event_of(&p, id, "added", W0 - 40 * D);
+    r.event_of(&p, id, "changed", W0 - 40 * D);
+    assert!(matches!(r.prune(W0), policy::PruneOutcome::Done { .. }));
+    let only = r.start(Host::Codex, "s1", W0 + H).notice.unwrap();
+    assert!(only.contains("2 changes were made to this project's standing decisions since your last session here."), "count only, no titles: {only}");
+    assert!(!only.contains("Kept rule"), "{only}");
+    r.event_of(&p, id, "retired", W0 + 2 * H);
+    r.restart();
+    let both = r.start(Host::Codex, "s2", W0 + 3 * H).notice.unwrap();
+    assert!(both.contains("3 changes were made") && both.contains("retired \"Kept rule\"") && both.contains("and 2 earlier changes"), "{both}");
+}
+
+
+// ---- P5: the notice counts events, not rows ----
+
+fn standing_text(a: &HookResponse) -> String {
+    a.notice.clone().unwrap_or_default()
+}
+
+#[test]
+fn the_standing_notice_reconciles_with_exact_event_counts_for_repeated_same_kind_events_on_one_row() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let a = r.decision(&p, "a", "Rule A", W0 + 300 * D);
+    let b = r.decision(&p, "b", "Rule B", W0 + 300 * D);
+    // four 'added' events, three of them on one row, in this order: A B A A
+    for id in [a, b, a, a] {
+        r.event_of(&p, id, "added", W0);
+    }
+    let first = standing_text(&r.start(Host::Codex, "s1", W0 + H));
+    assert!(first.contains("4 changes were made to this project's standing decisions"), "{first}");
+    // the first three events, one entry per row in the order of its first event, with how many events it holds in that window
+    assert!(first.contains("added \"Rule A\" (2 times), \"Rule B\" and 1 more"), "events, not rows, are counted and left out: {first}");
+}
+
+#[test]
+fn flags_of_one_row_count_per_event_and_a_cleared_drift_never_says_the_row_is_clear() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let a = r.decision(&p, "a", "Rule A", W0 + 300 * D);
+    // age, drift and conflict each flagged the row once; the drift was cleared, set again and cleared again
+    for kind in ["flagged", "flagged", "flagged", "unflagged", "flagged", "unflagged"] {
+        r.event_of(&p, a, kind, W0);
+    }
+    let text = standing_text(&r.start(Host::Codex, "s1", W0 + H));
+    assert!(text.contains("6 changes were made"), "{text}");
+    assert!(text.contains("flagged to re-verify \"Rule A\" (3 times)"), "{text}");
+    assert!(text.contains("drift flag cleared \"Rule A\" (2 times)"), "{text}");
+    assert!(!text.contains("no longer flagged") && !text.contains("unflagged"), "a cleared drift flag says nothing about age or conflict: {text}");
+}
+
+#[test]
+fn held_and_recent_events_add_up_and_an_unknown_kind_is_counted_not_hidden() {
+    let mut r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let a = r.decision(&p, "a", "Rule A", W0 + 300 * D);
+    r.event_of(&p, a, "added", W0 - 40 * D);
+    r.event_of(&p, a, "changed", W0 - 40 * D);
+    assert!(matches!(r.prune(W0), policy::PruneOutcome::Done { .. }));
+    r.event_of(&p, a, "flagged", W0 + H);
+    r.event_of(&p, a, "flagged", W0 + H);
+    r.event_of(&p, a, "unflagged", W0 + H);
+    r.event_of(&p, a, "from_a_later_version", W0 + H);
+    r.restart();
+    let text = standing_text(&r.start(Host::Codex, "s1", W0 + 2 * H));
+    assert!(text.contains("6 changes were made"), "2 held and 4 recent: {text}");
+    assert!(text.contains("flagged to re-verify \"Rule A\" (2 times)") && text.contains("drift flag cleared \"Rule A\""), "{text}");
+    assert!(text.contains("1 other change") && text.contains("and 2 earlier changes"), "every counted event is told: {text}");
+}
+
+#[test]
+fn the_titles_of_a_notice_are_one_bounded_ordered_read_with_no_grouping_of_the_project() {
+    let r = Rig::new();
+    let c = r.core.conn();
+    let plan = |sql: &str, args: &[&dyn ToSql]| -> String {
+        c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(args, |row| row.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    };
+    let counts = plan(notice::STANDING_COUNTS_SQL, &[&"p", &0]);
+    assert!(counts.contains("standing_notice"), "the project's events above the mark by their index: {counts}");
+    let titles = plan(notice::STANDING_TITLES_SQL, &[&"p", &0, &"added", &3]);
+    assert!(titles.contains("standing_notice"), "{titles}");
+    assert!(!titles.contains("TEMP B-TREE"), "no sort and no grouping to take three titles: {titles}");
+}
+
+
+// ---- P5: interactions of the standing notice with folding, the clock and the answer in flight ----
+
+#[test]
+fn a_prune_between_an_answer_and_its_ack_folds_old_events_and_the_ack_still_settles_exactly() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let id = r.decision(&p, "t", "Rule", W0 + 300 * D);
+    r.event_of(&p, id, "added", W0 - 40 * D);
+    let e2 = r.event_of(&p, id, "changed", W0 - 40 * D);
+    let e3 = r.event_of(&p, id, "retired", W0 - D);
+    let a = r.start(Host::Codex, "s1", W0);
+    assert!(standing_text(&a).contains("3 changes were made"), "{a:?}");
+    // the answer is out, its ack not yet in: the old events fold into the count above the mark
+    assert!(matches!(r.prune(W0), policy::PruneOutcome::Done { .. }));
+    assert_eq!(r.marks(Host::Codex, "standing").iter().map(|m| (m.1, m.2)).collect::<Vec<_>>(), [(0, 2)]);
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0 + H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e3, 0, e2)], "settled at the greatest event the answer counted, nothing held (the fold bound stays)");
+    assert!(r.start(Host::Codex, "s2", W0 + 2 * H).notice.is_none());
+    // a later event is one change, with no stale earlier count
+    r.event_of(&p, id, "restored", W0 + 3 * H);
+    let next = standing_text(&r.start(Host::Codex, "s3", W0 + 4 * H));
+    assert!(next.contains("1 change was made") && !next.contains("earlier"), "{next}");
+}
+
+#[test]
+fn a_backward_clock_neither_repeats_nor_folds_nor_hides_a_standing_notice() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    r.start(Host::Claude, "c0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let id = r.decision(&p, "t", "Rule", W0 + 300 * D);
+    // the event is dated later than the clock of the next starts: sequence numbers, not times, decide what is new
+    let e = r.event_of(&p, id, "added", W0 + 10 * D);
+    let a = r.start(Host::Codex, "s1", W0);
+    assert!(standing_text(&a).contains("1 change was made") && standing_text(&a).contains("added \"Rule\""), "{a:?}");
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e, 0, 0)]);
+    // a prune with the clock days behind the event, and one far behind, folds and deletes nothing
+    for w in [W0 - 2 * H, W0 - 3 * D] {
+        let _ = r.prune(w);
+    }
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM standing_event"), 1);
+    assert!(r.start(Host::Codex, "s2", W0 - H).notice.is_none(), "acknowledged once, however the clock turns");
+    // another host has its own mark and still sees it
+    assert!(standing_text(&r.start(Host::Claude, "c1", W0 - H)).contains("1 change was made"));
+}
+
+#[test]
+fn a_new_event_folded_before_an_old_ack_stays_owed_and_is_counted_once() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let p = r.project(Host::Codex, "s0");
+    let id = r.decision(&p, "t", "Rule", W0 + 300 * D);
+    let e1 = r.event_of(&p, id, "added", W0 - D);
+    let e2 = r.event_of(&p, id, "changed", W0 - D);
+    let a = r.start(Host::Codex, "s1", W0);
+    assert!(standing_text(&a).contains("2 changes were made"), "{a:?}");
+    // an event the answer did not count arrives already old enough to fold, and a prune folds it before the old answer is acknowledged
+    let e3 = r.event_of(&p, id, "retired", W0 - 40 * D);
+    assert!(matches!(r.prune(W0 + H), policy::PruneOutcome::Done { .. }));
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), 0, 1, e3)], "e3 above the mark folds into the count; the answer's own events stay");
+    r.ack(Host::Codex, "s1", &receipts_of(&a), W0 + 2 * H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e2, 1, e3)], "the ack reaches e2, below the fold bound: the folded change is still owed ({e1})");
+    // owed once, as a count: the next start names it as one change with no title, and its ack clears it
+    let next = r.start(Host::Codex, "s2", W0 + 3 * H);
+    let text = standing_text(&next);
+    assert!(text.contains("1 change was made") && !text.contains("Rule") && !text.contains("2 changes"), "{text}");
+    r.ack(Host::Codex, "s2", &receipts_of(&next), W0 + 4 * H);
+    assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), e3, 0, e3)]);
+    assert!(r.start(Host::Codex, "s3", W0 + 5 * H).notice.is_none());
+}
+
+#[test]
+fn a_standing_notice_whose_hook_wrote_nothing_waits_with_its_receipt_and_the_written_one_is_acked() {
+    use common::harness::{Env, hreq};
+    use common::m2c::{membaton, run};
+    let env = Env::start();
+    let t = TempDir::new("ntc-standing-hook");
+    let repo = t.path().join("repo");
+    new_repo(&repo);
+    let home = env.dir.path();
+    env.hook_ok("session-start", &hreq("codex", "session-start", "A", &repo));
+    let project: String = env.db().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+    {
+        let c = env.db();
+        let id = insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "x", "Standing hook rule", "b", 253_402_300_799_999);
+        let seq = policy::next_seq(&c).unwrap();
+        c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, ?3, 'added', ?4)", params![seq, project, id, policy::wall_ms()]).unwrap();
+    }
+    let hook = |sid: &str| -> String {
+        let mut c = membaton(home);
+        c.args(["hook", "codex", "session-start"]);
+        let input = serde_json::json!({"session_id": sid, "cwd": repo.to_string_lossy(), "source": "startup"}).to_string();
+        let o = run(c, input.as_bytes(), std::time::Duration::from_secs(30));
+        assert_eq!(o.code, Some(0), "{}", o.stderr);
+        o.stdout
+    };
+    let counts = || (count(&env.db(), "SELECT count(*) FROM notice_issued"), count(&env.db(), "SELECT count(*) FROM notice_seen WHERE kind='standing' AND mark > 0"));
+    std::fs::write(home.join("test-drop"), "1").unwrap();
+    assert_eq!(hook("B"), "", "dropped: nothing was written");
+    assert_eq!(counts(), (1, 0), "the receipt waits, no mark moved");
+    let shown = hook("C");
+    let v: Value = serde_json::from_str(&shown).unwrap();
+    assert!(v["systemMessage"].as_str().unwrap().contains("added \"Standing hook rule\""), "{shown}");
+    assert!(v["hookSpecificOutput"]["additionalContext"].as_str().is_none_or(|c| !c.contains("Standing hook rule changed") && !c.contains("standing decisions since")), "no model-context notice: {shown}");
+    assert_eq!(counts(), (1, 1), "the written output was acked, the dropped answer's receipt is still there");
+    let again = hook("D");
+    assert!(serde_json::from_str::<Value>(&again).map_or(true, |v| v.get("systemMessage").is_none()), "seen: {again}");
+    assert_eq!(counts(), (1, 1));
+}
+
+/// A loopback relay between a real hook process and the real daemon. It forwards everything, and fails the ack request as a test asks:
+/// `DROP_REQUEST` closes the connection before the daemon has seen the request, `DROP_ANSWER` delivers it and closes without the answer.
+struct AckFault {
+    port: u16,
+    mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    sent: std::sync::Arc<AtomicU64>,
+    delivered: std::sync::Arc<AtomicU64>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+const PASS: u8 = 0;
+const DROP_REQUEST: u8 = 1;
+const DROP_ANSWER: u8 = 2;
+
+impl AckFault {
+    fn start(daemon: u16) -> AckFault {
+        use std::sync::atomic::{AtomicBool, AtomicU8};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (mode, sent, delivered, stop) = (Arc::new(AtomicU8::new(PASS)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (m, s, d, st) = (mode.clone(), sent.clone(), delivered.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !st.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((c, _)) => {
+                        let (m, s, d) = (m.clone(), s.clone(), d.clone());
+                        handlers.push(std::thread::spawn(move || {
+                            let _ = relay(c, daemon, &m, &s, &d);
+                        }));
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+        AckFault { port, mode, sent, delivered, stop, thread: Some(thread) }
+    }
+
+    fn mode(&self, m: u8) {
+        self.mode.store(m, Ordering::SeqCst);
+    }
+
+    /// (ack requests the hook sent, ack requests the daemon received)
+    fn acks(&self) -> (u64, u64) {
+        (self.sent.load(Ordering::SeqCst), self.delivered.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for AckFault {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// One connection: each request is read whole, and forwarded to the daemon, whose answer is written back as it came.
+fn relay(c: std::net::TcpStream, daemon: u16, mode: &std::sync::atomic::AtomicU8, sent: &AtomicU64, delivered: &AtomicU64) -> std::io::Result<()> {
+    use std::io::{BufRead, Read, Write};
+    let limit = std::time::Duration::from_secs(3);
+    c.set_nonblocking(false)?;
+    c.set_read_timeout(Some(limit))?;
+    c.set_write_timeout(Some(limit))?;
+    let mut reader = std::io::BufReader::new(c.try_clone()?);
+    let mut out = c;
+    loop {
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        let (mut headers, mut len) = (Vec::new(), 0usize);
+        loop {
+            let mut l = String::new();
+            reader.read_line(&mut l)?;
+            let l = l.trim_end().to_string();
+            if l.is_empty() {
+                break;
+            }
+            let (n, v) = l.split_once(':').unwrap();
+            if n.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap();
+            } else if !n.eq_ignore_ascii_case("host") {
+                headers.push((n.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body)?;
+        let mut parts = request_line.split(' ');
+        let (method, path) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+        let ack = method == "POST" && path == "/hook/ack";
+        if ack {
+            sent.fetch_add(1, Ordering::SeqCst);
+            if mode.load(Ordering::SeqCst) == DROP_REQUEST {
+                return Ok(());
+            }
+        }
+        let until = std::time::Instant::now() + limit;
+        let s = membaton::client::connect(daemon, until)?;
+        let h: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let r = membaton::client::exchange(&s, daemon, &method, &path, &h, &body, until)?;
+        if ack {
+            delivered.fetch_add(1, Ordering::SeqCst);
+            if mode.load(Ordering::SeqCst) == DROP_ANSWER {
+                return Ok(());
+            }
+        }
+        let mut head = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\n", r.status, r.body.len());
+        if let Some(t) = r.header("content-type") {
+            head += &format!("Content-Type: {t}\r\n");
+        }
+        out.write_all(format!("{head}\r\n").as_bytes())?;
+        out.write_all(&r.body)?;
+    }
+}
+
+/// A real hook process through `fault`, a standing notice waiting for the second session, and what the daemon holds for it.
+struct AckRig {
+    env: common::harness::Env,
+    _t: TempDir,
+    repo: PathBuf,
+    project: String,
+    fault: AckFault,
+}
+
+impl AckRig {
+    fn new() -> AckRig {
+        use common::harness::{Env, hreq};
+        let env = Env::start();
+        let t = TempDir::new("ntc-ack");
+        let repo = t.path().join("repo");
+        new_repo(&repo);
+        env.hook_ok("session-start", &hreq("codex", "session-start", "A", &repo));
+        let project: String = env.db().query_row("SELECT project_id FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
+        {
+            let c = env.db();
+            let id = insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "x", "Standing ack rule", "b", 253_402_300_799_999);
+            let seq = policy::next_seq(&c).unwrap();
+            c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, ?2, ?3, 'added', ?4)", params![seq, project, id, policy::wall_ms()]).unwrap();
+        }
+        // from here the hook finds the daemon through the relay: the daemon keeps its own port, the settings the hook reads name the relay's
+        let fault = AckFault::start(env.port);
+        std::fs::write(env.dir.path().join("settings.json"), serde_json::json!({"daemon": {"port": fault.port}}).to_string()).unwrap();
+        AckRig { env, _t: t, repo, project, fault }
+    }
+
+    /// A session start by a real hook process; its standard output and how long it ran.
+    fn hook(&self, sid: &str) -> (String, std::time::Duration) {
+        use common::m2c::{membaton, run};
+        let mut c = membaton(self.env.dir.path());
+        c.args(["hook", "codex", "session-start"]);
+        let input = serde_json::json!({"session_id": sid, "cwd": self.repo.to_string_lossy(), "source": "startup"}).to_string();
+        let o = run(c, input.as_bytes(), std::time::Duration::from_secs(30));
+        assert_eq!(o.code, Some(0), "{}", o.stderr);
+        (o.stdout, o.elapsed)
+    }
+
+    fn shows(&self, out: &str) -> bool {
+        serde_json::from_str::<Value>(out).is_ok_and(|v| v["systemMessage"].as_str().is_some_and(|m| m.contains("added \"Standing ack rule\"")))
+    }
+
+    /// (receipts issued, standing marks above 0)
+    fn counts(&self) -> (i64, i64) {
+        (count(&self.env.db(), "SELECT count(*) FROM notice_issued"), count(&self.env.db(), "SELECT count(*) FROM notice_seen WHERE kind='standing' AND mark > 0"))
+    }
+
+    fn mark(&self) -> (i64, i64, i64) {
+        self.env.db().query_row("SELECT mark, held, held_upto FROM notice_seen WHERE kind='standing' AND scope_id = ?1", [&self.project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap_or((0, 0, 0))
+    }
+
+    fn log(&self) -> String {
+        common::m2c::read_log(self.env.dir.path())
+    }
+}
+
+#[test]
+fn a_notice_written_by_a_hook_whose_ack_request_fails_stays_owed_through_later_starts_and_is_acked_exactly_once() {
+    let r = AckRig::new();
+    r.fault.mode(DROP_REQUEST);
+    let (b, took) = r.hook("B");
+    assert!(r.shows(&b), "the notice was written: {b}");
+    assert!(took < std::time::Duration::from_secs(10), "bounded: {took:?}");
+    assert_eq!(r.fault.acks(), (1, 0), "the hook did send the ack request and the daemon never received it");
+    assert!(r.log().contains("ack failed:"), "the failure is logged: {}", r.log());
+    assert_eq!((r.counts(), r.mark()), ((1, 0), (0, 0, 0)), "the receipt waits, no mark moved");
+    // a later start shows it again, and its ack fails the same way
+    let (c, _) = r.hook("C");
+    assert!(r.shows(&c), "shown again: {c}");
+    assert_eq!((r.fault.acks(), r.counts(), r.mark()), ((2, 0), (2, 0), (0, 0, 0)), "still owed");
+    // the request reaches the daemon at the next start: acknowledged once, the mark is the event
+    r.fault.mode(PASS);
+    let event: i64 = r.env.db().query_row("SELECT seq FROM standing_event", [], |x| x.get(0)).unwrap();
+    let (d, _) = r.hook("D");
+    assert!(r.shows(&d), "shown a third time: {d}");
+    assert_eq!((r.fault.acks(), r.counts(), r.mark()), ((3, 1), (2, 1), (event, 0, 0)), "exactly one ack settled it");
+    // settled: nothing is shown and no ack is sent
+    let (e, _) = r.hook("E");
+    assert!(!r.shows(&e), "{e}");
+    assert_eq!((r.fault.acks(), r.counts(), r.mark()), ((3, 1), (2, 1), (event, 0, 0)));
+}
+
+#[test]
+fn an_ack_the_daemon_applied_but_whose_answer_was_lost_is_settled_and_not_shown_again() {
+    let r = AckRig::new();
+    r.fault.mode(DROP_ANSWER);
+    let (b, took) = r.hook("B");
+    assert!(r.shows(&b), "{b}");
+    assert!(took < std::time::Duration::from_secs(10), "bounded: {took:?}");
+    assert_eq!(r.fault.acks(), (1, 1), "the daemon received the request and its answer never reached the hook");
+    assert!(r.log().contains("ack failed:"), "the hook saw a failure: {}", r.log());
+    let event: i64 = r.env.db().query_row("SELECT seq FROM standing_event", [], |x| x.get(0)).unwrap();
+    assert_eq!(r.mark(), (event, 0, 0), "applied at the daemon all the same");
+    let (c, _) = r.hook("C");
+    assert!(!r.shows(&c), "{c}");
+}

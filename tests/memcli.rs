@@ -327,3 +327,55 @@ fn a_first_error_is_plain_and_a_later_one_says_the_list_is_incomplete() {
     assert_eq!(r.unwrap_err(), "the list is incomplete after 1 rows: daemon: transport");
     assert_eq!(lines.len(), 1);
 }
+
+#[test]
+fn a_standing_row_prints_standing_never_its_sentinel_date_in_list_and_show() {
+    let rows = json!({"rows": [
+        {"id": 9, "kind": "decision", "state": "active", "trust": "agent", "revision": 2, "expires_ms": 253_402_300_799_999i64, "title": "rule", "standing": true, "flagged": true},
+        {"id": 8, "kind": "decision", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 253_402_300_799_999i64, "title": "gone", "standing": true, "flagged": false, "retired": true, "restorable_until": 1_800_000_000_000i64},
+        {"id": 7, "kind": "decision", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "plain"}]});
+    let mut ui = Script::default();
+    let mut call = |_: &str, _: Value| Ok(rows.clone());
+    assert!(memcli::list(&mut call, &mut ui, "D:/p", true).unwrap());
+    assert_eq!(
+        ui.lines,
+        [
+            "9 decision active agent r2 standing flagged to re-verify rule",
+            "8 decision superseded agent r1 standing retired, restorable until 2027-01-15 08:00 UTC gone",
+            "7 decision active agent r1 expires 2027-01-15 plain"
+        ]
+    );
+    assert!(!ui.lines.iter().any(|l| l.contains("9999")));
+    let mut ui = Script::default();
+    let mut call = |_: &str, _: Value| {
+        Ok(json!({"id": 9, "kind": "decision", "state": "active", "trust": "agent", "revision": 2, "expires_ms": 253_402_300_799_999i64, "topic": "t", "standing": true, "text": "T\nB", "evidence": null,
+                  "flags": [{"kind": "drift", "at_ms": 1_800_000_000_000i64, "count": 7, "paths": ["src/a.rs", "src/b.rs"], "paths_omitted": 5, "detail": "DIGEST-SECRET"},
+                            {"kind": "conflict", "at_ms": 1_800_000_000_000i64, "count": 1, "detail": "DIGEST-SECRET-0123", "paths": ["DIGEST-SECRET-PATH"]}], "sources": [], "sources_more": 0}))
+    };
+    memcli::show(&mut call, &mut ui, "D:/p", 9).unwrap();
+    assert_eq!(ui.lines, ["9 decision active agent r2 standing topic t", "T\nB", "Flags: drift x7 since 2027-01-15 (src/a.rs, src/b.rs; +5 more paths), conflict since 2027-01-15"]);
+    assert!(!ui.lines.join("\n").contains("SECRET"));
+}
+
+#[test]
+fn a_forgotten_standing_root_and_a_retired_standing_head_never_promise_the_cli_restore() {
+    let rows = json!({"rows": [
+        {"id": 9, "kind": "decision", "state": "forgotten", "trust": "agent", "revision": 2, "expires_ms": 253_402_300_799_999i64, "title": "std", "standing": true, "flagged": false, "forget_root_id": 9, "restorable_until": 1_800_000_000_000i64, "cli_restore": false},
+        {"id": 8, "kind": "checkpoint", "state": "forgotten", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "child", "forget_root_id": 9, "restorable_until": 1_800_000_000_000i64, "cli_restore": false},
+        {"id": 7, "kind": "decision", "state": "superseded", "trust": "agent", "revision": 3, "expires_ms": 253_402_300_799_999i64, "title": "head", "standing": true, "flagged": false, "retired": true, "restorable_until": 1_800_000_000_000i64, "cli_restore": false, "agent_restore": true},
+        {"id": 6, "kind": "decision", "state": "forgotten", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "plain", "forget_root_id": 6, "restorable_until": 1_800_000_000_000i64},
+        {"id": 5, "kind": "decision", "state": "forgotten", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "late", "standing": true, "flagged": false, "forget_root_id": 5, "restorable_until": null, "cli_restore": false}]});
+    let mut ui = Script::default();
+    let mut call = |_: &str, _: Value| Ok(rows.clone());
+    assert!(memcli::list(&mut call, &mut ui, "D:/p", true).unwrap());
+    assert_eq!(
+        ui.lines,
+        [
+            "9 decision forgotten agent r2 standing root 9 deleted from 2027-01-15 08:00 UTC; the restore command refuses a root with a standing decision std".to_string(),
+            "8 checkpoint forgotten agent r1 expires 2027-01-15 root 9 deleted from 2027-01-15 08:00 UTC; the restore command refuses a root with a standing decision child".to_string(),
+            "7 decision superseded agent r3 standing retired, deleted from 2027-01-15 08:00 UTC; the restore command refuses it, an agent restores it only with a verified rewrite head".to_string(),
+            "6 decision forgotten agent r1 expires 2027-01-15 root 6 restorable until 2027-01-15 08:00 UTC plain".to_string(),
+            "5 decision forgotten agent r1 standing root 5 not restorable late".to_string(),
+        ]
+    );
+}

@@ -115,13 +115,32 @@ pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, S
 
 fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
     for r in rows {
-        let mut line = format!("{} {} {} {} r{} expires {}", r["id"], s(r, "kind"), s(r, "state"), s(r, "trust"), r["revision"], inject::ymd(r["expires_ms"].as_i64().unwrap_or(0)));
+        // a standing row never expires: its stored end-of-year-9999 expiry is a sentinel, not a date
+        let ends = if r["standing"] == true { "standing".to_string() } else { format!("expires {}", inject::ymd(r["expires_ms"].as_i64().unwrap_or(0))) };
+        let mut line = format!("{} {} {} {} r{} {ends}", r["id"], s(r, "kind"), s(r, "state"), s(r, "trust"), r["revision"]);
+        if r["flagged"] == true {
+            line += " flagged to re-verify";
+        }
+        // "cli_restore": false means the restore command refuses it (a forget root with a standing decision, table B); its date is then only when
+        // it is deleted. Nothing restores a forgotten standing chain; an explicitly retired standing head returns by a verified agent rewrite.
+        let refused = r["cli_restore"] == false;
+        let by_agent = r["agent_restore"] == true;
+        let until = r["restorable_until"].as_i64();
         if s(r, "state") == "forgotten" {
             line += &r["forget_root_id"].as_i64().map_or(" evicted".into(), |x| format!(" root {x}"));
-            line += &r["restorable_until"].as_i64().map_or(" not restorable".into(), |u| format!(" restorable until {} UTC", utc(u)));
+            line += &match (until, refused) {
+                (None, _) => " not restorable".into(),
+                (Some(u), false) => format!(" restorable until {} UTC", utc(u)),
+                (Some(u), true) => format!(" deleted from {} UTC; the restore command refuses a root with a standing decision", utc(u)),
+            };
         }
         if r["retired"] == true {
-            line += &r["restorable_until"].as_i64().map_or(" retired, not restorable".into(), |u| format!(" retired, restorable until {} UTC", utc(u)));
+            line += &match (until, refused, by_agent) {
+                (None, _, _) => " retired, not restorable".into(),
+                (Some(u), false, _) => format!(" retired, restorable until {} UTC", utc(u)),
+                (Some(u), true, true) => format!(" retired, deleted from {} UTC; the restore command refuses it, an agent restores it only with a verified rewrite", utc(u)),
+                (Some(u), true, false) => format!(" retired, deleted from {} UTC; the restore command refuses it", utc(u)),
+            };
         }
         ui.say(&format!("{line} {}", s(r, "title")));
     }
@@ -132,11 +151,35 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
     let v = call("show", json!({"cwd": cwd, "id": id}))?;
     let topic = s(&v, "topic");
     let topic = if topic.is_empty() { "-" } else { topic };
-    ui.say(&format!(
-        "{} {} {} {} r{} expires {} topic {topic}",
-        v["id"], s(&v, "kind"), s(&v, "state"), s(&v, "trust"), v["revision"], inject::ymd(v["expires_ms"].as_i64().unwrap_or(0))
-    ));
+    let ends = if v["standing"] == true { "standing".to_string() } else { format!("expires {}", inject::ymd(v["expires_ms"].as_i64().unwrap_or(0))) };
+    ui.say(&format!("{} {} {} {} r{} {ends} topic {topic}", v["id"], s(&v, "kind"), s(&v, "state"), s(&v, "trust"), v["revision"]));
     ui.say(s(&v, "text"));
+    // Only the kind, the time, the count and (of a drift) the paths are read: any other field of a flag, such as a detail, is never printed
+    let flags: Vec<String> = v["flags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let mut out = s(f, "kind").to_string();
+            let count = f["count"].as_i64().unwrap_or(1);
+            if count > 1 {
+                out += &format!(" x{count}");
+            }
+            out += &format!(" since {}", inject::ymd(f["at_ms"].as_i64().unwrap_or(0)));
+            if s(f, "kind") == "drift" {
+                let paths: Vec<&str> = f["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let more = f["paths_omitted"].as_i64().unwrap_or(0);
+                if !paths.is_empty() || more > 0 {
+                    let tail = if more > 0 { format!("; +{more} more paths") } else { String::new() };
+                    out += &format!(" ({}{tail})", paths.join(", "));
+                }
+            }
+            out
+        })
+        .collect();
+    if !flags.is_empty() {
+        ui.say(&format!("Flags: {}", flags.join(", ")));
+    }
     if let Some(e) = v["evidence"].as_str() {
         ui.say(&format!("Evidence: {e}"));
     }

@@ -1179,3 +1179,155 @@ fn a_failed_read_is_reported_unknown_never_as_zero_or_none() {
     let r = lab.run();
     assert!(has(&r, "[warn] checkpoint count:", "unknown") && has(&r, "[warn] decision count:", "unknown"), "{}", r.text());
 }
+
+/// 0017 P5: the standing lines hold counts, ids, dates and stored paths only.
+mod standing_lines {
+    use super::*;
+    use common::{D, H, T0};
+    use membaton::settings::Settings;
+    use rusqlite::Connection;
+
+    fn conn() -> (TempDir, Connection) {
+        let d = TempDir::new("doctor-standing");
+        let c = membaton::db::open(&d.path().join("m.db")).unwrap();
+        (d, c)
+    }
+
+    fn std_row(c: &Connection, project: &str, seq: i64, title: &str) -> i64 {
+        let id = common::insert_decision(c, project, seq, &format!("t{seq}"), title, "BODY-SECRET", T0 + 253_402_300_799_999 - T0);
+        c.execute("UPDATE memory SET standing = 1, trust = 'user' WHERE id = ?1", [id]).unwrap();
+        id
+    }
+
+    fn lines(c: &Connection, s: &Settings) -> Vec<String> {
+        let mut r = Report::default();
+        doctor::standing(c, T0, s, &mut r);
+        r.lines
+    }
+
+    #[test]
+    fn limits_and_flags_are_counted_with_ids_dates_and_paths_and_no_text() {
+        let (_d, c) = conn();
+        let mut s = Settings { standing_per_project: 3, ..Settings::default() };
+        assert!(lines(&c, &s).is_empty(), "nothing standing, nothing printed");
+        let ids: Vec<i64> = (1..=3).map(|i| std_row(&c, "p", i, &format!("SECRET-TITLE-{i}"))).collect();
+        std_row(&c, "q", 10, "SECRET-TITLE-Q");
+        for i in 0..8 {
+            c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, 'p', ?2, 'added', ?3)", rusqlite::params![i + 1, ids[0], T0 - i]).unwrap();
+        }
+        let out = lines(&c, &s);
+        assert_eq!(out, ["[warn] standing decisions: 4 live in 2 project(s); 1 at limits.standing_per_project (3); 0 at limits.standing_per_project_window (30 new or restored in the window); no per-session promotion limit"]);
+        s.standing_per_project_window = 8;
+        assert!(lines(&c, &s)[0].contains("1 at limits.standing_per_project_window (8"), "{:?}", lines(&c, &s));
+        // one decision with age, drift in two worktrees and a conflict; one with a conflict only; the conflict details are digests
+        c.execute(
+            "INSERT INTO decision_flag(memory_id, kind, worktree_id, at_ms, detail) VALUES
+               (?1, 'drift', 'w1', ?2, 'src/b.rs'), (?1, 'drift', 'w2', ?2, 'src/a.rs'), (?1, 'age', '', ?2, 'AGE-DETAIL-SECRET'), (?1, 'conflict', '', ?2, 'DIGEST-SECRET-0123'),
+               (?3, 'conflict', '', ?4, 'DIGEST-SECRET-4567')",
+            rusqlite::params![ids[0], T0 - 2 * D, ids[1], T0 - D],
+        )
+        .unwrap();
+        let out = lines(&c, &s);
+        assert_eq!(out.len(), 2);
+        let (d1, d2) = (membaton::inject::ymd(T0 - 2 * D), membaton::inject::ymd(T0 - D));
+        let want = format!(
+            "[warn] standing decisions: 2 flagged to re-verify; by reason: age 1, conflict 2, drift 1; re-verify each with decision_upsert (only a verified user withdrawal retires a standing decision), then open one with `membaton show <id>` in its project. {a} (age since {d1}), {a} (conflict since {d1}), {a} (drift since {d1}, src/b.rs), {b} (conflict since {d2})",
+            a = ids[0], b = ids[1]
+        );
+        assert_eq!(out[1], want, "a row with several kinds counts once; a drift in two worktrees is one example, the flag row of the lower worktree id (w1: src/b.rs)");
+        assert!(!out.join("\n").contains("SECRET"));
+        // 7 (decision, kind) pairs, 5 shown: the exact number left out is of pairs
+        for (i, id) in ids.iter().enumerate().skip(2) {
+            for kind in ["age", "conflict", "drift"] {
+                c.execute("INSERT INTO decision_flag(memory_id, kind, worktree_id, at_ms, detail) VALUES (?1, ?2, '', ?3, 'x')", rusqlite::params![id, kind, T0 - 3 * D + i as i64]).unwrap();
+            }
+        }
+        let more = lines(&c, &s)[1].clone();
+        assert!(more.starts_with("[warn] standing decisions: 3 flagged to re-verify; by reason: age 2, conflict 3, drift 2;") && more.ends_with("; +2 more flags"), "{more}");
+        // a retired or superseded row's flags are not counted
+        c.execute("UPDATE memory SET state = 'superseded' WHERE id IN (?1, ?2)", rusqlite::params![ids[0], ids[2]]).unwrap();
+        assert!(lines(&c, &s)[1].contains("1 flagged to re-verify; by reason: conflict 1;"), "{:?}", lines(&c, &s));
+    }
+
+    #[test]
+    fn a_drift_example_pairs_the_date_and_path_of_one_flag_row_in_reversed_lexical_order() {
+        let (_d, c) = conn();
+        let id = std_row(&c, "p", 1, "T");
+        // the older flag belongs to the worktree 'a-w' and the path z.rs; the newer one to 'z-w' and a.rs
+        c.execute(
+            "INSERT INTO decision_flag(memory_id, kind, worktree_id, at_ms, detail) VALUES (?1, 'drift', 'a-w', ?2, 'src/z.rs'), (?1, 'drift', 'z-w', ?3, 'src/a.rs')",
+            rusqlite::params![id, T0 - 3 * D, T0 - D],
+        )
+        .unwrap();
+        let out = lines(&c, &Settings::default());
+        let line = out.iter().find(|l| l.contains("flagged to re-verify")).unwrap();
+        assert!(line.contains(&format!("{id} (drift since {}, src/z.rs)", membaton::inject::ymd(T0 - 3 * D))), "{line}");
+        assert!(!line.contains("src/a.rs"), "one example, one flag row: {line}");
+        // the same earliest time in two worktrees: the lower worktree id decides, as the path with it
+        c.execute("UPDATE decision_flag SET at_ms = ?1", [T0 - D]).unwrap();
+        let out = lines(&c, &Settings::default());
+        assert!(out.iter().any(|l| l.contains(&format!("{id} (drift since {}, src/z.rs)", membaton::inject::ymd(T0 - D)))), "{out:?}");
+    }
+
+    #[test]
+    fn the_per_session_limit_the_invalid_policy_and_a_clock_jump_follow_the_admission() {
+        let (_d, c) = conn();
+        let ids: Vec<i64> = (1..=2).map(|i| std_row(&c, "p", i, "T")).collect();
+        let mut s = Settings::default();
+        // off: nothing extra; a limit: the sessions at it
+        assert!(lines(&c, &s)[0].starts_with("[ok] standing decisions: 2 live") && lines(&c, &s)[0].ends_with("no per-session promotion limit"));
+        s.standing_per_session = membaton::settings::Cap::Limit(2);
+        c.execute("INSERT INTO session(host, session_id, project_id, worktree_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, standing_promotions) VALUES ('claude', 'a', 'p', 'w', '', 0, 0, 0, 0, 2), ('claude', 'b', 'p', 'w', '', 0, 0, 0, 0, 1)", []).unwrap();
+        assert_eq!(lines(&c, &s), ["[warn] standing decisions: 2 live in 1 project(s); 0 at limits.standing_per_project (30); 0 at limits.standing_per_project_window (30 new or restored in the window); 1 session(s) at limits.standing_per_session (2 promotions)"]);
+        s.standing_per_session = membaton::settings::Cap::Invalid;
+        assert!(lines(&c, &s)[0].starts_with("[warn]") && lines(&c, &s)[0].contains("limits.standing_per_session is invalid, so promotions to standing are blocked"));
+        s.standing_per_session = membaton::settings::Cap::Off;
+        s.standing_policy_invalid = true;
+        assert!(lines(&c, &s)[0].ends_with("so promotions to standing and restores of retired standing decisions are blocked (edits of live standing decisions are not)"), "{:?}", lines(&c, &s));
+        s.standing_policy_invalid = false;
+        // the window cutoff is the admission's: with the clock held far from the high-water mark it is the earlier of the two
+        s.standing_per_project_window = 2;
+        for (i, at) in [T0 - H, T0 - 2 * H].into_iter().enumerate() {
+            c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, 'p', ?2, 'added', ?3)", rusqlite::params![i as i64 + 1, ids[0], at]).unwrap();
+        }
+        let busy = |c: &Connection, s: &Settings, now: i64| {
+            let mut r = Report::default();
+            doctor::standing(c, now, s, &mut r);
+            r.lines[0].contains(&format!("1 at limits.standing_per_project_window ({} ", s.standing_per_project_window))
+        };
+        assert!(busy(&c, &s, T0), "no clock recorded: the wall clock");
+        c.execute("INSERT INTO meta(k, v) VALUES ('high_water_ms', ?1)", [T0.to_string()]).unwrap();
+        assert!(busy(&c, &s, T0 + H), "near the high-water mark: the wall clock");
+        assert!(!busy(&c, &s, T0 + 23 * H), "23 hours on both events (1 and 2 hours before) are out of the 24h window");
+        // wall clock days ahead and the jump not accepted: the window ends at the high-water mark, as in the admission
+        c.execute("INSERT INTO meta(k, v) VALUES ('jump_since_ms', ?1)", [(T0 + 3 * D).to_string()]).unwrap();
+        assert!(busy(&c, &s, T0 + 3 * D), "a pending jump never moves the cutoff past the high-water mark");
+        // wall clock days behind: the wall clock is the earlier of the two, so older events count again
+        s.standing_per_project_window = 4;
+        for (i, at) in [T0 - 2 * D, T0 - 2 * D - 1].into_iter().enumerate() {
+            c.execute("INSERT INTO standing_event(seq, project_id, memory_id, kind, at_ms) VALUES (?1, 'p', ?2, 'added', ?3)", rusqlite::params![i as i64 + 3, ids[0], at]).unwrap();
+        }
+        assert!(!busy(&c, &s, T0), "at the high-water mark only the two recent events are in the window");
+        assert!(busy(&c, &s, T0 - 3 * D + 2 * H), "behind the mark the window is cut from the earlier wall clock");
+    }
+
+    #[test]
+    fn failed_quote_checks_are_counted_per_fixed_code_from_the_recent_log_only() {
+        let lab = Lab::good();
+        let logs = lab.h.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let now = membaton::auth::now_ms();
+        let mut text = String::new();
+        for (ago, host, code) in [(0, "claude", "too_short"), (1000, "codex", "too_short"), (2000, "claude", "unbound"), (9 * D, "claude", "not_found"), (0, "claude", "SECRET-CODE")] {
+            text.push_str(&membaton::hooklog::line(now - ago, host, "quote", code));
+        }
+        text.push_str(&membaton::hooklog::line(now, "claude", "other", "too_short"));
+        std::fs::write(logs.join("hook.log"), text).unwrap();
+        let r = lab.run();
+        let line: Vec<&String> = r.lines.iter().filter(|l| l.contains("quote checks failed")).collect();
+        assert_eq!(line, ["[warn] standing decisions: quote checks failed in the recent log: unbound 1, too_short 2"], "{}", r.text());
+        assert!(!r.text().contains("SECRET-CODE"));
+        std::fs::remove_file(logs.join("hook.log")).unwrap();
+        assert!(!lab.run().text().contains("quote checks failed"));
+    }
+}

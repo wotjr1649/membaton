@@ -1422,3 +1422,52 @@ fn a_replay_with_an_omitted_intent_matches_the_baseline_payload_hash() {
         }
     }
 }
+
+/// 0017 P5 display: the list and its restore flag for a genuinely demoted, then forgotten, chain with a cascaded checkpoint. The older standing
+/// revision stays under the same forget root as the ordinary head, so \`restore\` refuses the whole root (any standing row under it); the flag
+/// must follow the rows under the root, never the root's own row (which may be gone).
+#[test]
+fn the_list_flags_every_row_of_a_forget_root_that_holds_a_standing_row_even_after_a_demotion_and_a_pruned_root() {
+    let mut d = db();
+    sessions(&d.conn);
+    let s = Settings::default();
+    let id = stand(&mut d, "rule", &s);
+    let p = strong("s1");
+    // a genuine demotion with the verified quote and the pair: the standing revision departs, an ordinary head follows
+    let (head, _) = written(put(&mut d.conn, "s1", &W { rev: Some(1), state: Some("active"), standing: Some(false), proof: Some(&p), body: "ordinary now", ..w("rule") }, T0 + 2, &s));
+    assert!(!row(&d.conn, head).standing && row(&d.conn, id).standing, "setup: an ordinary head over an older standing revision");
+    let g = gs("main", Some('a'));
+    let o = origin(Trust::Agent, "s1", &g);
+    let (child, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cp("depends on the rule", &[head]), &s, T0 + 3).unwrap());
+    let other = written(put(&mut d.conn, "s1", &W { body: "x", ..w("plain") }, T0 + 3, &s)).0;
+    // the topic has a standing past, so the CLI refuses it and an agent forgets it with the quote and the pair: the plan step, then the confirmation
+    assert!(matches!(common::forget_confirmed(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 3), Ok(ForgetOutcome::NotAllowed(_))));
+    let rev = row(&d.conn, head).revision;
+    let ask = |d: &mut Db, confirm: Option<&str>, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, confirm, &guard(&p, rev, "active"), &s, at).unwrap();
+    let ForgetOutcome::Plan { token, others, .. } = ask(&mut d, None, T0 + 4) else { panic!("a plan") };
+    assert_eq!(others, vec![child]);
+    let out = ask(&mut d, Some(&token), T0 + 4);
+    let ForgetOutcome::Done { root_id, forgotten, cascade, .. } = out else { panic!("{out:?}") };
+    assert!(forgotten.contains(&head) && forgotten.contains(&id), "{forgotten:?}");
+    assert_eq!(cascade.iter().map(|c| c.0).collect::<Vec<_>>(), vec![child]);
+    let rows = |d: &Db, at: i64| policy::list_page(&d.conn, "p", true, at, None, 50, &s).unwrap().1;
+    let by = |rs: &[policy::ListRow], i: i64| rs.iter().find(|r| r.id == i).map(|r| (r.state.clone(), r.root_standing));
+    let before = rows(&d, T0 + 5);
+    let under: i64 = d.conn.query_row("SELECT count(*) FROM memory WHERE forget_root_id = ?1 AND standing = 1", [root_id], |r| r.get(0)).unwrap();
+    assert!(under >= 1, "an older standing revision is under the same root");
+    assert_eq!(policy::restore(&mut d.conn, "p", root_id, &s, T0 + 5).unwrap(), RestoreOutcome::Standing, "the policy refuses the whole root");
+    for i in [head, child, id] {
+        assert_eq!(by(&before, i), Some(("forgotten".to_string(), true)), "row {i}");
+    }
+    assert_eq!(by(&before, other), Some(("active".to_string(), false)));
+    // the root's own row is pruned away: the standing revision under the root still decides
+    d.conn.execute("DELETE FROM memory WHERE id = ?1", [root_id]).unwrap();
+    let after = rows(&d, T0 + 6);
+    assert!(after.iter().filter(|r| r.state == "forgotten" && r.id != id).all(|r| r.root_standing), "{:?}", after.iter().map(|r| (r.id, r.root_standing)).collect::<Vec<_>>());
+    assert_eq!(by(&after, id), Some(("forgotten".to_string(), true)));
+    // and a forgotten chain with no standing row stays restorable
+    let plain = written(put(&mut d.conn, "s1", &W { body: "y", ..w("ordinary") }, T0 + 7, &s)).0;
+    let ForgetOutcome::Done { root_id: r2, .. } = common::forget_confirmed(&mut d.conn, "p", Target::Id(plain), Trust::User, &s, T0 + 8).unwrap() else { panic!("done") };
+    assert_eq!(by(&rows(&d, T0 + 9), plain), Some(("forgotten".to_string(), false)));
+    assert!(matches!(policy::restore(&mut d.conn, "p", r2, &s, T0 + 9).unwrap(), RestoreOutcome::Restored { .. }));
+}

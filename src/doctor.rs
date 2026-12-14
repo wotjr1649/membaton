@@ -512,6 +512,7 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     }
     delivery(&conn, now, r);
     decisions(&conn, now, s, r);
+    standing(&conn, now, s, r);
     handoffs(&conn, now, s, r);
     counts(&conn, now, s, r);
     size(&db, s.warn_database_bytes(), s.warn_database_mib, r);
@@ -740,6 +741,92 @@ pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, 
     }
 }
 
+/// Standing decisions (0017 spec 8): live rows against `limits.standing_per_project`, projects at the rolling-window limit (its cutoff from
+/// the clock rule as `policy::admission` reads it, so a pending clock jump never moves it), the per-session promotion limit as it applies,
+/// and the flagged rows: the number of distinct decisions, the count per reason, and bounded examples with id, kind, date and, of a drift
+/// only, the stored (redacted) path. A conflict's detail is a digest of the user's words and is never selected; no title, body or quote
+/// is either. Every query is one aggregate or a `LIMIT CAP` read, whatever the number of rows; a failed read prints nothing wrong.
+pub fn standing(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    use settings::Cap;
+    let (limit, window_limit) = (i64::from(s.standing_per_project), i64::from(s.standing_per_project_window));
+    let cutoff = crate::policy::rate_now(conn, now).map(|n| n.saturating_sub(crate::policy::ms(s.standing_window)));
+    let live: rusqlite::Result<(i64, i64, i64)> = conn.query_row(
+        "SELECT coalesce(sum(n), 0), count(*), coalesce(sum(n >= ?1), 0) FROM
+           (SELECT count(*) AS n FROM memory INDEXED BY standing_order WHERE standing = 1 AND kind = 'decision' AND state = 'active' GROUP BY project_id)",
+        [limit],
+        |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+    );
+    let windowed = cutoff.and_then(|cutoff| {
+        conn.query_row(
+            "SELECT count(*) FROM (SELECT project_id FROM standing_event INDEXED BY standing_rate WHERE kind IN ('added', 'restored') AND at_ms > ?1 GROUP BY project_id HAVING count(*) >= ?2)",
+            [cutoff, window_limit],
+            |x| x.get::<_, i64>(0),
+        )
+    });
+    let session = match s.standing_per_session {
+        Cap::Off => Ok(("no per-session promotion limit".to_string(), false)),
+        Cap::Invalid => Ok(("limits.standing_per_session is invalid, so promotions to standing are blocked".to_string(), true)),
+        Cap::Limit(l) => conn
+            .query_row("SELECT count(*) FROM session WHERE standing_promotions >= ?1", [i64::from(l)], |x| x.get::<_, i64>(0))
+            .map(|n| (format!("{n} session(s) at limits.standing_per_session ({l} promotions)"), n > 0)),
+    };
+    if let (Ok((rows, projects, full)), Ok(busy), Ok((session, session_full))) = (live, windowed, session) {
+        let stopped = if s.standing_policy_invalid { "; a standing limit setting is invalid, so promotions to standing and restores of retired standing decisions are blocked (edits of live standing decisions are not)" } else { "" };
+        if rows > 0 || busy > 0 || session_full || !stopped.is_empty() {
+            let text = format!(
+                "{rows} live in {projects} project(s); {full} at limits.standing_per_project ({limit}); {busy} at limits.standing_per_project_window ({window_limit} new or restored in the window); {session}{stopped}"
+            );
+            if full + busy > 0 || session_full || !stopped.is_empty() {
+                r.warn("standing decisions", text);
+            } else {
+                r.ok("standing decisions", text);
+            }
+        }
+    }
+    let by_kind: rusqlite::Result<Vec<(String, i64)>> = conn
+        .prepare(
+            "SELECT f.kind, count(DISTINCT f.memory_id) FROM decision_flag f JOIN memory m ON m.id = f.memory_id
+             WHERE m.standing = 1 AND m.kind = 'decision' AND m.state = 'active' GROUP BY f.kind ORDER BY f.kind",
+        )
+        .and_then(|mut st| st.query_map([], |x| Ok((x.get(0)?, x.get(1)?)))?.collect());
+    let rows: rusqlite::Result<i64> = conn.query_row(
+        "SELECT count(DISTINCT f.memory_id) FROM decision_flag f JOIN memory m ON m.id = f.memory_id WHERE m.standing = 1 AND m.kind = 'decision' AND m.state = 'active'",
+        [],
+        |x| x.get(0),
+    );
+    // one example per decision and kind, from one deterministic flag row: the earliest (time, worktree) of that kind, so a drift's date and
+    // path belong together; the detail is read for a drift only (a conflict's is a digest of the user's words)
+    type Example = (i64, String, i64, Option<String>);
+    let examples: rusqlite::Result<Vec<Example>> = conn
+        .prepare(
+            "SELECT f.memory_id, f.kind, f.at_ms, CASE WHEN f.kind = 'drift' THEN f.detail END
+             FROM decision_flag f JOIN memory m ON m.id = f.memory_id
+             WHERE m.standing = 1 AND m.kind = 'decision' AND m.state = 'active'
+               AND f.worktree_id = (SELECT g.worktree_id FROM decision_flag g WHERE g.memory_id = f.memory_id AND g.kind = f.kind ORDER BY g.at_ms, g.worktree_id LIMIT 1)
+             ORDER BY f.at_ms, f.memory_id, f.kind LIMIT ?1",
+        )
+        .and_then(|mut st| st.query_map([CAP as i64], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?.collect());
+    if let (Ok(kinds), Ok(examples), Ok(rows)) = (by_kind, examples, rows)
+        && rows > 0
+    {
+        // examples are (decision, kind) pairs, so the pairs are what the omitted count is taken from
+        let pairs: i64 = kinds.iter().map(|k| k.1).sum();
+        let reasons = kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ");
+        let named: Vec<String> = examples
+            .iter()
+            .map(|(id, kind, at, path)| match path {
+                Some(p) => format!("{id} ({kind} since {}, {p})", crate::inject::ymd(*at)),
+                None => format!("{id} ({kind} since {})", crate::inject::ymd(*at)),
+            })
+            .collect();
+        let more = if (named.len() as i64) < pairs { format!("; +{} more flags", pairs - named.len() as i64) } else { String::new() };
+        r.warn(
+            "standing decisions",
+            format!("{rows} flagged to re-verify; by reason: {reasons}; re-verify each with decision_upsert (only a verified user withdrawal retires a standing decision), then open one with `membaton show <id>` in its project. {}{more}", named.join(", ")),
+        );
+    }
+}
+
 /// The newest handoff of each worktree (the newest live checkpoint, or only without one the newest that expired within
 /// `retention.grace`) when it expires within `inject.stale.handoff_before_expiry` or has expired (0017 spec 4): ids, dates and paths.
 pub fn handoffs(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
@@ -894,6 +981,17 @@ fn log_items(c: &Ctx, r: &mut Report) {
     let unbound = lines.iter().filter(|l| l.contains("no Claude host process") && **l >= week_ago.as_str()).count();
     if unbound > 0 {
         r.warn("sessions", format!("{unbound} Claude hook(s) in the recent log found no host process, so their sessions are not bound"));
+    }
+    // 0017 spec 8: failed quote checks of the last 7 days by their fixed code, as the bounded tail counts them (`<time> <host> quote <code>`)
+    let quotes: Vec<String> = crate::evidence::CODES
+        .iter()
+        .filter_map(|code| {
+            let n = lines.iter().filter(|l| **l >= week_ago.as_str() && { let mut f = l.splitn(4, ' ').skip(2); f.next() == Some("quote") && f.next() == Some(code) }).count();
+            (n > 0).then(|| format!("{code} {n}"))
+        })
+        .collect();
+    if !quotes.is_empty() {
+        r.warn("standing decisions", format!("quote checks failed in the recent log: {}", quotes.join(", ")));
     }
     let unknown = lines.iter().filter(|l| l.contains("format_unknown")).count();
     if unknown > 0 {
