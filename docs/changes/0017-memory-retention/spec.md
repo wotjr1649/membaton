@@ -81,6 +81,7 @@ CREATE TABLE standing_event(seq INTEGER PRIMARY KEY, project_id TEXT NOT NULL,
 CREATE INDEX standing_rate ON standing_event(project_id, kind, at_ms);
 CREATE INDEX standing_notice ON standing_event(project_id, seq);
 CREATE INDEX standing_order ON memory(project_id, standing, verified_ms, seq) WHERE kind='decision' AND state='active';
+CREATE INDEX decision_history ON memory(project_id, topic_key, revision) WHERE kind='decision';
 CREATE TABLE notice_seen(host TEXT NOT NULL, scope_id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('expiry','handoff','standing')), mark INTEGER NOT NULL,
   held INTEGER NOT NULL DEFAULT 0, held_upto INTEGER NOT NULL DEFAULT 0,   -- standing: folded counts (section 8)
