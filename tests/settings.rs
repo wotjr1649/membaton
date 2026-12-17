@@ -224,14 +224,37 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     let s = load(d.path(), &no_env).settings.summarizer;
     assert_eq!((s.list(), s.model("claude"), s.model("codex")), (&["claude".to_string()][..], "sonnet", "gpt-6-luna"));
     assert_eq!((s.idle_minutes, s.daily_calls, s.timeout_seconds), (1440, Cap::Limit(0), 10));
-    // each backend's own model; effort none only for the API backends, which have the key; the plan backends run at low
+    // each backend's own model; effort none for the API backends and codex (the catalog decides what codex may run); claude runs at low
     put(&d, br#"{"summarizer": {"codex": {"model": "m1"}, "openai": {"model": "m4", "effort": "none"}, "anthropic.effort": "none", "codex.effort": "none"}}"#);
     let l = load(d.path(), &no_env);
     let s = &l.settings.summarizer;
     assert_eq!((s.model("codex"), s.model("openai"), s.model("anthropic")), ("m1", "m4", "claude-haiku-5-5"));
-    assert_eq!((s.effort("codex"), s.effort("claude"), s.effort("anthropic"), s.effort("openai")), ("low", "low", "none", "none"));
-    assert!(l.errors.is_empty(), "{:?}", l.errors);
-    assert_eq!(l.warnings, ["unknown key summarizer.codex.effort"]);
+    assert_eq!((s.effort("codex"), s.effort("claude"), s.effort("anthropic"), s.effort("openai")), ("none", "low", "none", "none"));
+    assert!(l.errors.is_empty() && l.warnings.is_empty(), "{:?} {:?}", l.errors, l.warnings);
+    set(d.path(), "summarizer.codex.effort", "xhigh").unwrap();
+    assert!(set(d.path(), "summarizer.codex.effort", "").is_err());
+    assert!(set(d.path(), "summarizer.codex.effort", "5").is_ok(), "the writer cannot know the catalog: any non-empty word is stored");
+}
+
+/// A wrong Codex model or effort, or a parent that is no object, is neither its default nor guessed: the value turns empty, so the
+/// Codex setup check refuses it before any call (U163); null is the default.
+#[test]
+fn a_wrong_codex_pair_never_falls_back_to_its_defaults() {
+    let d = TempDir::new("set");
+    let pair = |body: &str| {
+        put(&d, body.as_bytes());
+        let l = load(d.path(), &no_env);
+        let s = l.settings.summarizer;
+        (s.model("codex").to_string(), s.effort("codex").to_string(), l.errors.len())
+    };
+    let g = |m: &str, e: &str, n| (m.to_string(), e.to_string(), n);
+    assert_eq!(pair(r#"{"summarizer": {"codex": {"effort": null, "model": null}}}"#), g("gpt-6-luna", "low", 0));
+    assert_eq!(pair(r#"{"summarizer": {"codex": {"effort": 5}}}"#), g("gpt-6-luna", "", 1));
+    assert_eq!(pair(r#"{"summarizer.codex.effort": ""}"#), g("gpt-6-luna", "", 1));
+    assert_eq!(pair(r#"{"summarizer": {"codex": {"model": 5, "effort": "none"}}}"#), g("", "none", 1));
+    assert_eq!(pair(r#"{"summarizer": {"codex": 5}}"#), g("", "", 1));
+    // an explicit child wins over a malformed parent wherever the parent stands in the file
+    assert_eq!(pair(r#"{"summarizer": {"codex": 5}, "summarizer.codex.effort": "none"}"#), g("", "none", 1));
 }
 
 /// Only the Codex log age stays deferred: 0017 P2 activates the other ten keys of the seven-key regression, and

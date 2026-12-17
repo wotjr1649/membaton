@@ -21,6 +21,8 @@ pub const LINK: &str = "the Codex login link is missing or changed";
 pub const NO_EXE: &str = "the Codex executable is missing";
 pub const STORE: &str = "Codex keeps its login outside auth.json (cli_auth_credentials_store is not file)";
 pub const NO_MODEL: &str = "the model is missing from Codex's model cache";
+pub const NO_EFFORT: &str = "the effort is not advertised for the model in Codex's model cache";
+pub const PAIR: &str = "the call's model and effort differ from the pair the catalog was checked for";
 pub const REFUSED: &str = "Codex refused the summarizer's settings or model catalog";
 pub const TURN_REFUSED: &str = "Codex refused the turn's model, effort or output schema";
 pub const INSTRUCTIONS: &str = "Codex loaded an instruction source MemBaton does not allow";
@@ -222,14 +224,22 @@ pub fn args(catalog: &Path) -> Vec<String> {
 }
 
 /// Writes `{"models": [<entry>]}` from the `model` entry of `cache`, with `apply_patch_tool_type` null so Codex
-/// registers no patch tool. A cache that cannot be read or lacks the model is a setup error.
-pub fn write_catalog(cache: &Path, model: &str, out: &Path) -> Result<(), Failure> {
+/// registers no patch tool. A cache that cannot be read or lacks the model is a setup error, and so is an `effort` the entry does
+/// not advertise in `supported_reasoning_levels` (an entry without that list, a legacy one, allows only `low`); nothing is written then.
+pub fn write_catalog(cache: &Path, model: &str, effort: &str, out: &Path) -> Result<(), Failure> {
     let v: Value = std::fs::read(cache).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or(Failure::Setup(NO_MODEL))?;
     let mut entry = v["models"]
         .as_array()
         .and_then(|m| m.iter().find(|e| e.is_object() && e["slug"] == model))
         .cloned()
         .ok_or(Failure::Setup(NO_MODEL))?;
+    let advertised = match entry["supported_reasoning_levels"].as_array() {
+        Some(l) => l.iter().any(|x| x.as_str().or(x["effort"].as_str()) == Some(effort)),
+        None => effort == "low",
+    };
+    if effort.is_empty() || !advertised {
+        return Err(Failure::Setup(NO_EFFORT));
+    }
     entry["apply_patch_tool_type"] = Value::Null;
     let tmp = out.with_extension("json.tmp");
     std::fs::write(&tmp, json!({"models": [entry]}).to_string())
@@ -239,7 +249,7 @@ pub fn write_catalog(cache: &Path, model: &str, out: &Path) -> Result<(), Failur
 
 /// The backend for one run, after the checks made before each run: the executable, the recorded
 /// login (the link still pointing at the recorded target, read without opening it), and the catalog,
-/// rewritten when its cache, the model or the executable changed (`summary_catalog_src`). A failure here
+/// rewritten when its cache, the model, the effort or the executable changed (`summary_catalog_src`). A failure here
 /// reaches no backend.
 pub fn prepare(core: &Core, s: &SummarizerSettings) -> Arc<dyn Backend> {
     match prepared(core, s) {
@@ -266,12 +276,13 @@ fn prepared(core: &Core, s: &SummarizerSettings) -> Result<Codex, Failure> {
     let cache = source.join("models_cache.json");
     let catalog = mine.join("models.json");
     let t = |p: &Path| super::mtime_ms(p).map_or("-".into(), |m| m.to_string());
-    let src = format!("{}|{}|{}|{}|{}", cache.display(), t(&cache), s.model("codex"), exe.display(), t(&exe));
+    let (model, effort) = (s.model("codex"), s.effort("codex"));
+    let src = format!("{}|{}|{}|{}|{}|{}", cache.display(), t(&cache), model, effort, exe.display(), t(&exe));
     if crate::db::meta_get(&core.conn(), "summary_catalog_src").map_err(db)?.as_deref() != Some(src.as_str()) || !catalog.is_file() {
-        write_catalog(&cache, s.model("codex"), &catalog)?;
+        write_catalog(&cache, model, effort, &catalog)?;
         super::meta_put(&core.conn(), "summary_catalog_src", &src).map_err(db)?;
     }
-    Ok(Codex { exe, env_home, catalog, work: work_dir(home), fallback })
+    Ok(Codex { exe, env_home, catalog, work: work_dir(home), fallback, pair: (model.into(), effort.into()) })
 }
 
 /// One prepared call: the executable, the `CODEX_HOME` it runs with, and in fallback the user's home
@@ -282,10 +293,15 @@ pub struct Codex {
     catalog: PathBuf,
     work: PathBuf,
     fallback: Option<PathBuf>,
+    /// The model and effort the catalog was checked for: a call with another pair never starts.
+    pair: (String, String),
 }
 
 impl Backend for Codex {
     fn call(&self, req: &Request) -> Reply {
+        if (req.model, req.effort) != (self.pair.0.as_str(), self.pair.1.as_str()) {
+            return Reply { result: Err(Failure::Setup(PAIR)), reached: false };
+        }
         // one deadline for the whole call, its end included (0016 spec 3)
         let until = Instant::now() + req.timeout;
         let Ok(env) = backend::child_env() else {

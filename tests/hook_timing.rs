@@ -9,7 +9,7 @@ use common::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static ALONE: Mutex<()> = Mutex::new(());
 
@@ -28,6 +28,71 @@ fn hook(home: &Path, host: &str, event: &str, stdin: &[u8]) -> Out {
     let mut c = membaton(home);
     c.args(["hook", host, event]);
     run(c, stdin, Duration::from_secs(30))
+}
+
+// Keep the obstructed pipe alive through the assertion, but always reap the child.
+fn exits_by(mut child: std::process::Child, started: Instant, limit: Duration) -> bool {
+    while started.elapsed() < limit {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    false
+}
+
+#[test]
+fn stalled_session_start_input_is_bounded() {
+    use std::process::Stdio;
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let h = TestHome::new(true);
+    let mut cmd = membaton(h.path());
+    cmd.args(["hook", "claude", "session-start"]).stdin(Stdio::piped()).stdout(Stdio::null());
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    let _open = child.stdin.take().unwrap();
+    assert!(exits_by(child, started, Duration::from_millis(9700)), "startup stuck on stdin");
+}
+
+#[test]
+fn stalled_prompt_output_is_bounded_and_the_delta_is_still_owed() {
+    use common::harness::{Env, Era, hreq};
+    use std::io::Write;
+    use std::process::Stdio;
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let env = Env::start();
+    let (_t, r) = repo("hc-stalled-pipe");
+    for sid in ["A", "B"] {
+        env.hook_ok("session-start", &hreq("codex", "session-start", sid, &r));
+    }
+    let positions = || env.db().query_row("SELECT cursor_seq, served_seq FROM session WHERE session_id='B'", [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    }).unwrap();
+    let before = positions().0;
+    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key":"pipe", "title":"Waiting delta", "body":"value"}), None, Some("A"));
+    let home = env.dir.path();
+    let data = input("B", &r);
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut cmd = membaton(home);
+    cmd.args(["hook", "codex", "prompt"]).stdin(Stdio::piped()).stdout(writer.try_clone().unwrap());
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    // Occupy the pipe before releasing stdin. Its reader stays open but consumes nothing.
+    let fill = std::thread::spawn(move || writer.write_all(&[0; 1024 * 256]));
+    std::thread::sleep(Duration::from_millis(100));
+    child.stdin.take().unwrap().write_all(&data).unwrap();
+    let finished = exits_by(child, started, Duration::from_millis(2200));
+    drop(reader);
+    assert!(fill.join().unwrap().is_err());
+    let (cursor, served) = positions();
+    assert!(served > before, "daemon must have produced a delta");
+    assert_eq!(cursor, before);
+    assert!(finished, "prompt stuck on stdout");
+    assert!(hook(home, "codex", "prompt", &data).stdout.contains("Waiting delta"));
+    assert_eq!(positions().0, served);
 }
 
 /// The hooks stop waiting at 1.5 s; 2.2 s leaves room for starting the process under load.

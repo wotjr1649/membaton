@@ -123,6 +123,17 @@ impl Rig {
         a
     }
 
+    /// A prompt of session `sid` whose first line is the control `line`.
+    fn hook_with(&self, host: Host, sid: &str, line: &str, w: i64) -> HookResponse {
+        let ctl = membaton::control::parse(line);
+        assert!(ctl.is_some(), "{line} is a control");
+        let a = self.send(host, &HookRequest { ctl, ..self.req(host, "prompt", sid) }, w);
+        if a.seq.is_some() {
+            self.send(host, &HookRequest { event: "ack".into(), seq: a.seq, ..self.req(host, "ack", sid) }, w);
+        }
+        a
+    }
+
     /// The other session of the same project and worktree, registered at `w` when it is new.
     fn other(&self, w: i64) -> scope::Session {
         if scope::load_session(&self.core.conn(), Host::Codex, "other").unwrap().is_none() {
@@ -196,7 +207,7 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
         c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','old','w','p','x',0,0,0,0)", []).unwrap();
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("8"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("9"));
     let served = |sid: &str| -> i64 { c.query_row("SELECT start_served FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap() };
     assert_eq!(served("old"), 1, "an existing session gets no second start injection");
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();
@@ -444,41 +455,46 @@ fn a_missed_injection_is_rendered_again_from_live_memory_under_a_new_nonce_then_
 }
 
 #[test]
-fn a_resent_delta_renders_the_same_checkpoint_lines() {
+fn a_resent_delta_renders_the_selected_head_the_same_and_no_other_checkpoint() {
     let rig = Rig::new();
     let (t, h) = (rig.t, Host::Codex);
     rig.hook(h, "session-start", "S", t + 1000);
-    let (a, b) = (rig.checkpoint("older goal", &["first step", "second step"], t + 2000), rig.checkpoint("newest goal", &["last step"], t + 2100));
-    let line = format!("- [checkpoint · codex · #{a}] older goal | next: first step");
+    rig.checkpoint("older goal", &["first step", "second step"], t + 2000);
+    let head = rig.checkpoint("newest goal", &["last step"], t + 2100);
+    select_head(&rig.core.conn(), "codex", "S", head);
     let p1 = rig.hook(h, "prompt", "S", t + 3000);
-    assert!(p1.output.contains(&line) && p1.output.contains("\nGoal: newest goal") && !p1.output.contains(&format!("#{b}")), "{}", p1.output);
+    assert!(p1.output.contains("\nGoal: newest goal") && p1.output.contains("- last step"), "{}", p1.output);
+    assert!(!p1.output.contains("older goal") && !p1.output.contains("[checkpoint ·"), "an unselected checkpoint is no delta row: {}", p1.output);
     rig.check(h, "S", t + 4000);
     let p2 = rig.hook(h, "prompt", "S", t + 5000);
-    assert!(p2.output.contains(&line) && p2.output.contains("\nGoal: newest goal") && !p2.output.contains("second step"), "{}", p2.output);
+    assert!(p2.output.contains("\nGoal: newest goal") && p2.output.contains("- last step") && !p2.output.contains("older goal"), "{}", p2.output);
 }
 
 // ---- 0011 H1: the id of the checkpoint a block carried whole ----
 
 #[test]
-fn a_block_with_the_whole_checkpoint_stores_its_id_at_start_late_start_resend_and_delta() {
+fn a_start_stores_no_checkpoint_id_and_a_delta_or_its_resend_stores_the_selected_head() {
     let rig = Rig::new();
     let (t, h) = (rig.t, Host::Codex);
+    rig.decide("d", "start decision", t);
     rig.checkpoint("older goal", &[], t);
-    let newest = rig.checkpoint("newest goal", &["step"], t + 10);
+    rig.checkpoint("newest goal", &["step"], t + 10);
+    // no start carries a checkpoint, so none names one
     let start = rig.hook(h, "session-start", "S", t + 1000).output;
-    assert!(start.contains("Goal: newest goal"), "{start}");
-    assert_eq!(rig.ids("S"), [("start".into(), 1, Some(newest))], "the id names the checkpoint shown");
+    assert!(start.contains("start decision") && !start.contains("Goal:"), "{start}");
+    assert_eq!(rig.ids("S"), [("start".into(), 1, None)]);
     // a late start: the first prompt carries the start block
     let late = rig.hook(h, "prompt", "L", t + 2000).output;
-    assert!(late.contains("Goal: newest goal"), "{late}");
-    assert_eq!(rig.ids("L"), [("start".into(), 1, Some(newest))]);
+    assert!(late.contains("start decision") && !late.contains("Goal:"), "{late}");
+    assert_eq!(rig.ids("L"), [("start".into(), 1, None)]);
     // a start sent again
     rig.hook(h, "prompt", "S", t + 2500); // the prompt makes the start row due
     rig.check(h, "S", t + 3000);
     rig.hook(h, "prompt", "S", t + 4000);
-    assert_eq!(rig.ids("S"), [("start".into(), 1, Some(newest)), ("start".into(), 2, Some(newest))]);
-    // a delta, then the delta sent again
+    assert_eq!(rig.ids("S"), [("start".into(), 1, None), ("start".into(), 2, None)]);
+    // a delta carrying the head of the selected task, then the delta sent again
     let delta_cp = rig.checkpoint("delta goal", &[], t + 5000);
+    select_head(&rig.core.conn(), "codex", "S", delta_cp);
     let p = rig.hook(h, "prompt", "S", t + 6000).output;
     assert!(p.contains("Goal: delta goal"), "{p}");
     rig.check(h, "S", t + 7000);
@@ -488,38 +504,29 @@ fn a_block_with_the_whole_checkpoint_stores_its_id_at_start_late_start_resend_an
 }
 
 #[test]
-fn a_start_that_cut_a_field_stores_null_and_so_does_a_resend_that_has_less_room() {
+fn a_start_with_a_long_selected_checkpoint_carries_none_of_it_and_a_requested_state_names_it_whole() {
     let long = |c: char, n: usize| c.to_string().repeat(n);
     let (why, verified, changed) = (long('w', 190), long('v', 190), long('c', 290));
     let (v, c) = ([verified.as_str()], [changed.as_str()]);
     let input = policy::CheckpointInput { why: &why, verified: &v, changed: &c, ..cp("goal", &[]) };
-    // a low start budget: the reduction cuts why, verified and changed, at a start and at a late start
+    // even a low start budget has nothing to cut: the start carries decisions and task labels only
     let rig = Rig::with(Settings { session_start_max_tokens: 100, ..Default::default() });
     let (t, h) = (rig.t, Host::Codex);
-    rig.checkpoint_with(&input, t);
-    let start = rig.hook(h, "session-start", "S", t + 1000).output;
-    assert!(start.contains("Goal: goal") && start.contains('…'), "{start}");
-    rig.hook(h, "prompt", "L", t + 2000);
-    assert_eq!((rig.ids("S"), rig.ids("L")), ([("start".into(), 1, None)].to_vec(), [("start".into(), 1, None)].to_vec()));
-    // whole at the first send, cut at the resend under a lower budget
-    let rig = Rig::new();
-    let t = rig.t;
+    rig.decide("d", "start decision", t);
     let id = rig.checkpoint_with(&input, t);
-    let first = rig.hook(h, "session-start", "S", t + 1000).output;
-    assert!(first.contains(&why), "whole at the first send");
-    rig.hook(h, "prompt", "S", t + 1500); // the prompt makes the start row due
-    rig.check(h, "S", t + 2000);
-    let ses = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap();
-    let git = GitState::new("main", None);
-    let s = Settings { session_start_max_tokens: 100, ..Default::default() };
-    let cx = inject::PromptCtx { session: &ses, settings: &s, git: Some(&git), record: Default::default() };
-    let a = inject::prompt_answer(&mut rig.core.conn(), &cx, t + 3000).unwrap();
-    assert!(a.output.contains('…'), "{}", a.output);
-    assert_eq!(rig.ids("S"), [("start".into(), 1, Some(id)), ("start".into(), 2, None)]);
+    let start = rig.hook(h, "session-start", "S", t + 1000).output;
+    assert!(start.contains("start decision") && !start.contains("Goal:") && !start.contains('…'), "{start}");
+    assert_eq!(rig.ids("S"), [("start".into(), 1, None)]);
+    // the request of the session that selected it: the whole checkpoint, and its id is the delivery's identity
+    select_head(&rig.core.conn(), "codex", "S", id);
+    let a = rig.hook_with(h, "S", "continue", t + 2000);
+    assert!(a.output.contains(&why) && a.output.contains(&verified) && a.output.contains(&changed), "{}", a.output);
+    let named: Option<i64> = rig.core.conn().query_row("SELECT memory_id FROM delivery WHERE session_id = 'S' AND source = 'task'", [], |r| r.get(0)).unwrap();
+    assert_eq!(named, Some(id));
 }
 
 #[test]
-fn a_delta_without_a_whole_checkpoint_stores_null() {
+fn a_delta_without_the_selected_head_stores_null_and_an_unselected_checkpoint_is_no_delta() {
     let s = Settings { prompt_delta_max_items: 1, ..Default::default() };
     let rig = Rig::with(s);
     let (t, h) = (rig.t, Host::Codex);
@@ -527,20 +534,38 @@ fn a_delta_without_a_whole_checkpoint_stores_null() {
     // decisions only
     rig.decide("a", "only a decision", t + 1000);
     rig.hook(h, "prompt", "S", t + 2000);
-    // a decision, then a checkpoint past max_items
+    // a decision, then the selected head past max_items: it waits
     rig.decide("b", "decision before", t + 3000);
-    rig.checkpoint("past the limit", &[], t + 3100);
-    rig.hook(h, "prompt", "S", t + 4000);
-    // two checkpoints, the newest past max_items: the older one is a line
+    let late = rig.checkpoint("past the limit", &[], t + 3100);
+    select_head(&rig.core.conn(), "codex", "S", late);
+    let p = rig.hook(h, "prompt", "S", t + 4000).output;
+    assert!(p.contains("decision before") && !p.contains("Goal:"), "{p}");
+    // checkpoints nobody selected are no delta for a session
     rig.hook(h, "prompt", "T", t + 4500);
-    let first = rig.checkpoint("first", &["a"], t + 5000);
+    rig.checkpoint("first", &["a"], t + 5000);
     rig.checkpoint("second", &["b"], t + 5100);
-    let p = rig.hook(h, "prompt", "T", t + 6000).output;
-    assert!(p.contains(&format!("#{first}")) && !p.contains("Goal:"), "{p}");
-    for sid in ["S", "T"] {
-        let prompts: Vec<_> = rig.ids(sid).into_iter().filter(|r| r.0 == "prompt").collect();
-        assert!(!prompts.is_empty() && prompts.iter().all(|r| r.2.is_none()), "{sid}: {:?}", rig.ids(sid));
+    assert_eq!(rig.hook(h, "prompt", "T", t + 6000).output, "");
+    let prompts: Vec<_> = rig.ids("S").into_iter().filter(|r| r.0 == "prompt").collect();
+    assert!(!prompts.is_empty() && prompts.iter().all(|r| r.2.is_none()), "{:?}", rig.ids("S"));
+    assert!(rig.ids("T").iter().all(|r| r.0 == "start"), "{:?}", rig.ids("T"));
+}
+
+#[test]
+fn turning_a_session_off_removes_exactly_its_request_digests() {
+    let rig = Rig::new();
+    let t = rig.t;
+    let digests = |host: Host, sid: &str| -> i64 {
+        let (lo, hi) = membaton::taskctl::rid_range(host.as_str(), sid);
+        rig.core.conn().query_row("SELECT count(*) FROM meta WHERE k >= ?1 AND k < ?2", params![lo, hi], |r| r.get(0)).unwrap()
+    };
+    for (host, sid) in [(Host::Codex, "S"), (Host::Codex, "S2"), (Host::Claude, "S")] {
+        rig.hook(host, "session-start", sid, t);
+        let ctl = membaton::control::parse("list tasks");
+        rig.send(host, &HookRequest { ctl, rid: Some(format!("{:032x}", 1)), ..rig.req(host, "prompt", sid) }, t + 1000);
+        assert_eq!(digests(host, sid), 1, "{host:?} {sid}");
     }
+    membaton::exclusion::turn_off(&rig.core, "codex", "S").unwrap();
+    assert_eq!((digests(Host::Codex, "S"), digests(Host::Codex, "S2"), digests(Host::Claude, "S")), (0, 1, 1), "only the excluded session's digests went");
 }
 
 #[test]
@@ -920,7 +945,7 @@ fn every_ledger_row_gets_a_receipt_number_above_every_earlier_row_and_every_seq_
     for h in [Host::Claude, Host::Codex] {
         let rig = Rig::new();
         let t = rig.t;
-        rig.checkpoint("goal", &["step"], t);
+        rig.decide("a", "a decision", t);
         let rowids = || -> Vec<i64> {
             let c = rig.core.conn();
             let mut st = c.prepare("SELECT rowid FROM delivery ORDER BY rowid").unwrap();
@@ -950,7 +975,8 @@ fn every_ledger_row_gets_a_receipt_number_above_every_earlier_row_and_every_seq_
             rig.hook(h, "prompt", "S", t + 4000);
         });
         step("delta", &|| {
-            rig.checkpoint("delta goal", &[], t + 5000);
+            let id = rig.checkpoint("delta goal", &[], t + 5000);
+            select_head(&rig.core.conn(), h.as_str(), "S", id);
             rig.hook(h, "prompt", "S", t + 6000);
         });
         step("resent delta", &|| {

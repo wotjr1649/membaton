@@ -1,33 +1,29 @@
 //! The hook CLI `membaton hook <claude|codex> <session-start|prompt|stop>` (spec section 3 "Common to
-//! hook processes"). It never blocks the host: every failure is one line in `hook.log` and exit code 0.
+//! hook processes"). Errors are logged when possible. A timed-out hook exits without waiting for I/O.
 
 use crate::client;
 use crate::daemon::{self, Home};
 use crate::ensure::{self, Outcome};
+use crate::exclusion;
 use crate::hook::{HookRequest, HookResponse, MAX_BODY};
 use crate::scope::Host;
-use crate::{auth, hooklog, proc, upgrade};
+use crate::{auth, hooklog, inject, proc, upgrade};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// prompt and stop end with no output when they have not finished in this time.
+/// Leave room for the host's shell around the 10-second session-start hook.
+const START_DEADLINE: Duration = Duration::from_secs(9);
 const DEADLINE: Duration = Duration::from_millis(1500);
 /// The ack's own limit, reserved inside prompt's 1.5 seconds (spec section 8).
 const ACK_LIMIT: Duration = Duration::from_millis(300);
 const MARKER_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
 
-/// Held while standard output is written, so the watchdog never cuts an output in half.
-static GATE: Mutex<()> = Mutex::new(());
-
-fn emit(text: &str) {
-    let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut o = std::io::stdout();
-    let _ = o.write_all(text.as_bytes());
-    let _ = o.flush();
+fn emit(mut out: impl Write, text: &str) -> std::io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
 }
 
 /// The `state` marker of a notice: `<prefix><first 16 hex characters of SHA-256(host|session_id)>`.
@@ -108,19 +104,33 @@ pub fn take_drop(home: &Path, output: &str) -> bool {
     }
 }
 
+/// An empty file, durable before it is relied on: the marker of a switched-off session (U120) and the record of its acknowledgement.
+fn seed(path: &Path) -> bool {
+    if !path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) {
+        return false;
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => f.sync_all().is_ok(),
+        // what is already there is never touched: only a valid, content-free marker counts
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => exclusion::local(path) == exclusion::Local::Present,
+        Err(_) => false,
+    }
+}
+
 pub fn run(host: Host, event: &str) {
     let t0 = Instant::now();
+    let limit = if event == "session-start" { START_DEADLINE } else { DEADLINE };
+    // This process handles exactly one hook. Never wait on the writer: a host
+    // may leave its pipe open without reading. A partial write gets no ack.
+    if std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(limit.saturating_sub(t0.elapsed()));
+        std::process::exit(0);
+    }).is_err() {
+        return;
+    }
     // No home, nowhere to log: end quietly.
     let Ok(home) = daemon::resolve_home(None) else { return };
     let log = |cause: &str| hooklog::append(&home.dir, host.as_str(), event, cause);
-    let timed = event != "session-start";
-    if timed {
-        std::thread::spawn(move || {
-            std::thread::sleep(DEADLINE.saturating_sub(t0.elapsed()));
-            let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
-            std::process::exit(0);
-        });
-    }
     let mut raw = Vec::new();
     if std::io::stdin().take(MAX_BODY as u64 + 1).read_to_end(&mut raw).is_err() {
         return log("cannot read standard input");
@@ -143,6 +153,34 @@ pub fn run(host: Host, event: &str) {
     let (Some(session_id), Some(cwd)) = (input["session_id"].as_str(), input["cwd"].as_str()) else {
         return log("standard input lacks session_id or cwd");
     };
+    // U120: a prompt whose first line is exactly a command switches the session off, on either host and only from the main
+    // thread of the conversation: any agent_id (a subagent signal) other than an absent, null or empty one is never a command.
+    // The marker is written before the daemon is contacted and carried by every later hook until the daemon confirms.
+    let subagent = !(input["agent_id"].is_null() || input["agent_id"].as_str() == Some(""));
+    let marker = exclusion::marker_path(&home.dir, host, session_id);
+    let command = event == "prompt" && !subagent && input["prompt"].as_str().is_some_and(exclusion::is_command);
+    if command {
+        seed(&marker);
+    }
+    // a marker whose state cannot be told (a lookup error is not "absent"): the hook serves nothing and contacts no daemon, and
+    // nothing is recorded anywhere on a guess
+    let marked = match exclusion::local(&marker) {
+        exclusion::Local::Present => true,
+        exclusion::Local::Absent => false,
+        // a command in hand still asks the daemon, which holds the durable record
+        exclusion::Local::Unknown if command => false,
+        exclusion::Local::Unknown => {
+            log("memory off: the local marker cannot be read; nothing is injected");
+            if matches!(event, "prompt" | "session-start") {
+                let text = if event == "prompt" { inject::prompt_output(Some(exclusion::UNCONFIRMED), "") } else { session_start_output(Some(exclusion::UNCONFIRMED), "") };
+                let _ = emit(std::io::stdout(), &text);
+            }
+            return;
+        }
+    };
+    if command && !marked {
+        log("memory off: the local marker could not be written; the daemon is asked all the same");
+    }
     let mut req = HookRequest {
         host: host.as_str().into(),
         event: event.into(),
@@ -150,8 +188,18 @@ pub fn run(host: Host, event: &str) {
         cwd: cwd.into(),
         source: input["source"].as_str().map(String::from),
         transcript_path: input["transcript_path"].as_str().filter(|p| !p.is_empty()).map(String::from),
+        off: command || marked,
+        // U122: the typed task control of a main prompt's first line, only where no exclusion applies; never the prompt itself
+        ctl: if event == "prompt" && !subagent && !command && !marked { input["prompt"].as_str().and_then(crate::control::parse) } else { None },
+        rid: request_digest(host, &input),
+        sub: event == "prompt" && subagent,
         ..Default::default()
     };
+    // the identity travels only with a control
+    if req.ctl.is_none() {
+        req.rid = None;
+    }
+    let asked = req.off;
     let host_process = if host == Host::Claude {
         req.claude_project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|v| !v.is_empty());
         let found = claude_host(&proc::ancestors_until(proc::MAX_WALK, &|a| !is_hook_shell(&a.image))).cloned();
@@ -168,13 +216,15 @@ pub fn run(host: Host, event: &str) {
         (req.host_pid, req.host_ctime) = (Some(p.pid), Some(p.ctime));
     }
     let wait = if event == "session-start" { Duration::from_secs(3) } else { Duration::ZERO };
-    let answer = exchange(&home, &req, wait, timed, t0);
+    let answer = exchange(&home, &req, wait, t0);
     let mut start_notice = None;
-    let (output, seq, conn, daemon_notice, running, lost) = match answer {
+    let mut answer_excluded = false;
+    let (output, seq, conn, mut daemon_notice, running, lost) = match answer {
         Ok((r, port, token, health)) => {
             if let Some(l) = &r.log {
                 log(l);
             }
+            answer_excluded = r.excluded;
             (r.output, r.seq, Some((port, token)), r.notice, Some(health), r.lost)
         }
         Err(e) => {
@@ -189,6 +239,30 @@ pub fn run(host: Host, event: &str) {
             (String::new(), None, None, None, None, Vec::new())
         }
     };
+    // U120: only the daemon's own word confirms a switch (an older daemon never sends it); an answer to a request that carried the
+    // switch, or to a session the daemon holds off, is never served whatever it holds, with its notice, and nothing of it is
+    // acknowledged back. The acknowledgement is this hook's: shown while its record is absent, recorded only after it was written.
+    let confirmed = answer_excluded;
+    let (mut output, mut seq, mut lost) = (output, seq, lost);
+    let mut off_notice = None;
+    let ack = exclusion::ack_path(&home.dir, host, session_id);
+    if asked || confirmed {
+        (output, seq, lost, daemon_notice) = (String::new(), None, Vec::new(), None);
+        if confirmed {
+            if !asked {
+                // a default the daemon applied: the later hooks carry it too
+                seed(&marker);
+            }
+            if matches!(event, "prompt" | "session-start") && exclusion::local(&ack) != exclusion::Local::Present {
+                off_notice = Some(exclusion::ACK);
+            }
+        } else {
+            log("memory off: not confirmed by the daemon; nothing is injected");
+            if matches!(event, "prompt" | "session-start") {
+                off_notice = Some(exclusion::UNCONFIRMED);
+            }
+        }
+    }
     let mut upgrade_with = None;
     let mut update_notice = None;
     let mut setup_notice = None;
@@ -201,16 +275,31 @@ pub fn run(host: Host, event: &str) {
         let check = upgrade::session_start_check(&home, root.as_deref(), running.as_ref().map(|h| h.version.as_str()), &log);
         (update_notice, upgrade_with) = (check.notice, check.start);
     }
+    // as late as possible, after everything else the hook did: an answer that was in flight when another hook of this session wrote
+    // the marker (or when the marker became unreadable) is dropped with its notice, never printed or acknowledged
+    if !asked && !confirmed && exclusion::local(&marker) != exclusion::Local::Absent {
+        log("memory off: the marker appeared while the daemon answered; the answer is dropped");
+        (output, seq, lost, daemon_notice) = (String::new(), None, Vec::new(), None);
+    }
     // the notices share one systemMessage, separated by a space (sections 2 and 16)
     let elevated = (event == "session-start" && running.as_ref().is_some_and(|h| h.elevated)).then_some(ELEVATED_NOTICE);
-    let notices = [start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice.as_deref(), elevated].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let notices = [off_notice, start_notice.as_deref(), daemon_notice.as_deref(), update_notice.as_deref(), setup_notice.as_deref(), elevated].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let notice = (!notices.is_empty()).then_some(notices.as_str());
-    let text = if event == "session-start" { session_start_output(notice, &output) } else { output };
+    let text = match (event, off_notice) {
+        ("session-start", _) => session_start_output(notice, &output),
+        // a prompt prints its answer, or only the user-only notice of the switch (an empty answer is never injected)
+        ("prompt", Some(n)) if output.is_empty() => inject::prompt_output(Some(n), ""),
+        _ => output,
+    };
     let dropped = take_drop(&home.dir, &text);
+    let output_failed = !dropped && !text.is_empty() && emit(std::io::stdout(), &text).is_err();
     if dropped {
         log("test-drop: output dropped");
-    } else if !text.is_empty() {
-        emit(&text);
+    } else if output_failed {
+        log("cannot write standard output");
+    } else if off_notice == Some(exclusion::ACK) {
+        // the user was shown it: not again
+        seed(&ack);
     }
     // a notice that was not written is not shown
     let lost = if dropped { Vec::new() } else { lost };
@@ -222,7 +311,8 @@ pub fn run(host: Host, event: &str) {
     }
     // the ack goes to the daemon whose proof `exchange` checked, with the same token; it also marks the lost rows
     // whose notice was just written (0004 section 3)
-    if let Some((port, token)) = conn
+    if !output_failed
+        && let Some((port, token)) = conn
         && (seq.is_some() || !lost.is_empty())
     {
         let ack = HookRequest { event: "ack".into(), seq, shown: lost, source: None, ..req };
@@ -231,6 +321,28 @@ pub fn run(host: Host, event: &str) {
             log(&format!("ack failed: {}", e.cause));
         }
     }
+}
+
+#[test]
+fn emit_requires_every_byte_and_a_successful_flush() {
+    use std::io::{ErrorKind, Result};
+    struct Pipe(usize);
+    impl Write for Pipe {
+        fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+            if self.0 == 0 {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            let n = bytes.len().min(self.0);
+            self.0 -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Err(ErrorKind::WriteZero.into())
+        }
+    }
+    assert_eq!(emit(Pipe(0), "abc").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(emit(Pipe(1), "abc").unwrap_err().kind(), ErrorKind::BrokenPipe);
+    assert_eq!(emit(Pipe(3), "abc").unwrap_err().kind(), ErrorKind::WriteZero);
 }
 
 struct Failure {
@@ -246,14 +358,14 @@ impl From<String> for Failure {
 }
 
 /// `ensure`, then the POST with the master token; also the answering daemon's `/health`.
-fn exchange(home: &Home, req: &HookRequest, wait: Duration, timed: bool, t0: Instant) -> Result<(HookResponse, u16, String, client::Health), Failure> {
+fn exchange(home: &Home, req: &HookRequest, wait: Duration, t0: Instant) -> Result<(HookResponse, u16, String, client::Health), Failure> {
     let exe = upgrade::start_exe(home)?;
     let ready = match ensure::ensure(home, &exe, wait) {
         Outcome::Ready(r) => r,
         o => return Err(Failure { cause: o.cause().unwrap_or("not ready").to_string(), start: Some(o) }),
     };
     let reserve = if req.event == "prompt" { ACK_LIMIT } else { Duration::ZERO };
-    let until = if timed { t0 + DEADLINE - reserve } else { Instant::now() + Duration::from_secs(5) };
+    let until = if req.event == "session-start" { Instant::now() + Duration::from_secs(5) } else { t0 + DEADLINE - reserve };
     let r = post(ready.port, &ready.token, &req.event, req, until)?;
     Ok((r, ready.port, ready.token, ready.health))
 }
@@ -331,4 +443,15 @@ fn post(port: u16, token: &str, route: &str, req: &HookRequest, until: Instant) 
         return Err(Failure::from(format!("/hook/{route} answered HTTP {}", r.status)));
     }
     serde_json::from_slice(&r.body).map_err(|e| Failure::from(format!("/hook/{route} answered unreadable JSON: {e}")))
+}
+
+/// The host's own identity of a prompt, as a digest (never the id itself): Claude's `prompt_id` or Codex's `turn_id`, each under its own
+/// domain so one host's value never stands for the other's. None when the host gave none or a malformed one.
+pub fn request_digest(host: Host, input: &serde_json::Value) -> Option<String> {
+    let (field, domain) = match host {
+        Host::Claude => ("prompt_id", "claude-prompt"),
+        Host::Codex => ("turn_id", "codex-turn"),
+    };
+    let id = input[field].as_str().filter(|s| (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)))?;
+    Some(crate::scope::sha256_hex(format!("membaton-request-v1\0{domain}\0{id}").as_bytes())[..32].to_string())
 }

@@ -520,13 +520,13 @@ fn the_local_discover_reads_the_instruction_variant_from_the_settings_file_at_ea
     let home = TestHome::new(true);
     let mut r = Relay::start("codex", home.path());
     let discover = |r: &mut Relay| r.ask(&req(1, "server/discover", json!({"_meta": meta(MODERN)}))).to_string();
-    assert!(discover(&mut r).contains("Before you stop after changing the repository"), "no backend: variant B");
+    assert!(discover(&mut r).contains("Before stopping after edits"), "no backend: variant B");
     let port = home.port;
     std::fs::write(home.path().join("settings.json"), json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();
     let text = discover(&mut r);
-    assert!(text.contains("The summarizer records handoffs") && !text.contains("Before you stop"), "a listed backend: variant A");
+    assert!(text.contains("Auto handoffs") && !text.contains("Before stopping"), "a listed backend: variant A");
     std::fs::write(home.path().join("settings.json"), "{").unwrap();
-    assert!(discover(&mut r).contains("Before you stop after changing the repository"), "an unreadable file: variant B");
+    assert!(discover(&mut r).contains("Before stopping after edits"), "an unreadable file: variant B");
     r.close();
 }
 

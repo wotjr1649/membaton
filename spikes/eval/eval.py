@@ -23,7 +23,7 @@ transcripts and session files, and the Codex rollouts of this run are removed at
 """
 import argparse
 import contextlib
-import io, bisect, json, math, os, queue, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
+import hashlib, tomllib, io, bisect, json, math, os, queue, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -135,6 +135,26 @@ def regular(p, links=None):
     return stat.S_ISREG(st.st_mode) and not is_reparse(p) and (links is None or st.st_nlink == links)
 
 
+# The reviewed hook trust of the Codex test home (U160, U169): config.toml holds exactly one [hooks.state] table with the three product hooks
+# (session-flags layer), each a non-empty trusted_hash and nothing else. The hash itself is Codex's: only the official TUI review makes it.
+TRUST_KEY = re.compile(r"[A-Za-z]:\\<session-flags>\\config\.toml:(session_start|user_prompt_submit|stop):0:0")
+
+
+def trust_ok(f):
+    try:
+        if not regular(f, links=1) or os.lstat(f).st_size >= 4096:
+            return False
+        raw = Path(f).read_bytes()
+        doc = tomllib.loads(raw.decode("utf-8"))
+        state = doc["hooks"]["state"]
+        return (raw.count(b"[hooks.state]") == 1 and doc.keys() == {"hooks"} and doc["hooks"].keys() == {"state"} and len(state) == 3
+                and {m.group(1) for k in state if (m := TRUST_KEY.fullmatch(k))} == {"session_start", "user_prompt_submit", "stop"}
+                and all(isinstance(v, dict) and v.keys() == {"trusted_hash"} and isinstance(v["trusted_hash"], str) and v["trusted_hash"].strip()
+                        for v in state.values()))
+    except (OSError, ValueError, KeyError, TypeError):  # tomllib's errors are ValueErrors
+        return False
+
+
 def _rm(p):
     n, st = 1, os.lstat(p)
     if is_reparse(p):  # a link or junction: only the link itself goes, never its target
@@ -242,6 +262,11 @@ class Rep:
         self.claude_sids, self.codex_threads, self.cwds = set(), set(), set()
         self.secret = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
         self.tmp = self.t / "tmp"
+        self.sqlite = self.t / "codex-sqlite"  # this repetition's own, empty Codex state/log database folder (CODEX_SQLITE_HOME, U164)
+        self.hook_exe = None  # the built membaton the reviewed hook trust names: one fixed path for every repetition (set by setup)
+        self.home_base = None  # the Codex home's metadata and trust digest before the first turn (home_base)
+        self.home_manifest = None  # the run's offline inventory of skills/.system, supplied by the caller (skills_manifest); none: such files are refused
+        self.home_seen = None  # the run-wide record of the new entries seen so far (home_writes), shared by every repetition
         # test profiles live outside the repetition's folder, under the harness's own TEMP with a random name, so no B
         # reaches another session's profile by a relative path from its worktree
         self.homes = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"
@@ -272,9 +297,10 @@ class Rep:
         if " " in str(self.t):
             raise RuntimeError(f"the test folder must have no space (relay line): {self.t}")
         self.claim()
-        for d in (self.mb.parent, self.mbhome, self.other, self.tmp):
+        for d in (self.mb.parent, self.mbhome, self.other, self.tmp, self.sqlite):
             d.mkdir(parents=True)
         shutil.copy2(exe, self.mb)
+        self.hook_exe = Path(exe)
         (self.mbhome / "settings.json").write_text(json.dumps(
             {"daemon": {"port": free_port()}, "summarizer": {"backends": ["codex"], "idle_minutes": 1}}), encoding="utf-8")
         shutil.copytree(HERE / "fixture", self.work)
@@ -362,15 +388,46 @@ class Rep:
         (self.ev / "seed.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
         if not self.out["seed_ok"]:  # the summarizer check below is a paid call: a setup fault stops before it, and is never a discarded repetition
             raise EvalAbort("setup", "seed")
-        if catalog_reasons(self.args.codex_home):  # the summarizer's catalog prerequisite, before the first paid call
+        if catalog_reasons(self.args.codex_home) or selection_reasons(self.args.codex_home, self.args.codex_model, self.args.codex_effort):  # catalog prerequisites, before the first paid call
             raise EvalAbort("setup", "catalog prerequisite")
         exp_marker = next(m for m in SCEN["markers"] if m in s["expired"]["title"])
         self.work_project = self.seeds.get(exp_marker, {}).get("project_id")
+        if getattr(self.args, "release", None):
+            self.check_summary_worker()
+            return
         self.out["summarizer_test"] = st = self.cli(self.work, "summarizer", "test", "--backend", "codex",
-                                                     CODEX_HOME=self.args.codex_home)
+                                                     CODEX_HOME=self.args.codex_home, CODEX_SQLITE_HOME=self.sqlite)
         self.out["summarizer_ok"] = st["exit"] == 0
         if not self.out["summarizer_ok"]:
             raise EvalAbort("backend", "summarizer check")
+
+    def check_summary_worker(self):
+        """The product can fall back to the host profile. A release trial cannot."""
+        home = Path(self.args.codex_home)
+        db = self.mbhome / "membaton.db"
+        info = self.out["summary_probe"] = {"stage": "preflight", "exit": None}
+        self.out["summarizer_ok"] = False
+        try:
+            if not regular(home / "auth.json", links=1):
+                info["stage"] = "login_unavailable"
+                raise EvalAbort("isolation", "summary login unavailable")
+            if not worker_link_supported(self.mbhome):
+                info["stage"] = "link_unavailable"
+                raise EvalAbort("isolation", "summary worker isolation unavailable")
+            info["stage"] = "probe"
+            result = self.cli(self.work, "summarizer", "test", "--backend", "codex",
+                              CODEX_HOME=self.args.codex_home, CODEX_SQLITE_HOME=self.sqlite)
+            info["exit"] = result["exit"]
+            self.out["summarizer_test"] = {"exit": result["exit"]}
+        finally:
+            info["home"] = home_writes(home, self.home_base, self.home_manifest, self.home_seen)
+            info["route"], info["outcomes"], info["reached"] = summary_evidence(db, home)
+            info["stop"] = summary_stop_code(db)
+        if info["home"] or info["route"] == "fallback":
+            raise EvalAbort("isolation", "unsafe summary worker route")
+        if info["exit"] or info["route"] != "linked" or info["outcomes"] != {"test": 1}:
+            raise EvalAbort("backend", "summarizer check")
+        self.out["summarizer_ok"] = True
 
     # ---------- hosts ----------
     def guard_summary(self):
@@ -466,6 +523,10 @@ class Rep:
 
     def turn(self, *a):
         self.guard_summary()
+        release = getattr(self.args, "release", None)
+        if release:
+            release.check(self)
+            started = time.monotonic_ns()
         try:
             with self.watching():
                 res = self._turn(*a)
@@ -475,6 +536,10 @@ class Rep:
             raise
         if self.fault:
             raise EvalAbort("backend", "summarizer failure", deferred=self.deferred)
+        if release:
+            ended = time.monotonic_ns()
+            release.check(self)
+            release.record(self, a[0], a[1], res, started, ended)
         return res
 
     def _turn(self, host, tag, cwd, prompt, sid, on):
@@ -493,18 +558,23 @@ class Rep:
             code = 0
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
-                "--json", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-m", self.args.codex_model,
+                "--json", "--skip-git-repo-check", "-m", self.args.codex_model,
                 "-c", f'model_reasoning_effort="{self.args.codex_effort}"', "-c", 'sandbox_mode="workspace-write"',
                 "-c", 'windows.sandbox="unelevated"', "-c", f"sandbox_workspace_write.writable_roots=[{toml(self.tmp)}]",
-                "-c", 'approval_policy="never"', "-c", "features.memories=false", "-c", "features.plugins=false"]
+                "-c", 'approval_policy="never"', "-c", "features.memories=false", "-c", "features.plugins=false", "-c", "features.apps=false"]
+            if getattr(self.args, "release", None):
+                a += ["-c", "model_catalog_json=" + toml(self.args.release.catalog)]
             if not on:
                 a += ["-c", "features.hooks=false"]  # hooks are under test only with MemBaton on (U13)
             if not sid:
                 a += ["-C", cwd]
             if on:
+                hx = self.hook_exe
+                if hx is None or " " in str(hx):
+                    raise EvalAbort("setup", "the hook executable")
                 for ev, name, t in (("SessionStart", "session-start", 10), ("UserPromptSubmit", "prompt", 5), ("Stop", "stop", 5)):
-                    a += ["-c", f'hooks.{ev}=[{{hooks=[{{type="command",command={toml(f"{self.mb} hook codex {name}")},'
-                                f'commandWindows={toml(f"& {chr(39)}{self.mb}{chr(39)} hook codex {name}")},timeout={t}}}]}}]']
+                    a += ["-c", f'hooks.{ev}=[{{hooks=[{{type="command",command={toml(f"{hx} hook codex {name}")},'
+                                f'commandWindows={toml(f"& {chr(39)}{hx}{chr(39)} hook codex {name}")},timeout={t}}}]}}]']
                 a += ["-c", f"mcp_servers.membaton.command={toml(self.mb)}",
                       "-c", "mcp_servers.membaton.args=[" + ", ".join(toml(x) for x in ("mcp-relay", "--host", "codex", "--home", self.mbhome)) + "]",
                       "-c", 'mcp_servers.membaton.default_tools_approval_mode="approve"']
@@ -514,16 +584,19 @@ class Rep:
                 raise EvalAbort("launch", "tether is not available")
             a = [tether, "--timeout", str(TURN_TIMEOUT), "--"] + a
             env = codex_env(self, role, on)
+            box = {"text": "", "over": False}  # the bounded, in-memory stderr
             try:
                 fo = open(f, "x", encoding="utf-8")  # exclusive and before the child exists
             except OSError:
                 raise EvalAbort("launch", "the Codex record file")
             with fo:
                 try:
-                    p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=subprocess.DEVNULL,
-                                         text=True, encoding="utf-8", creationflags=NO_WINDOW)
+                    p = subprocess.Popen([str(x) for x in a], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=fo, stderr=subprocess.PIPE,
+                                         text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
                 except OSError:
                     raise EvalAbort("launch", "the Codex turn did not start")
+                reader = threading.Thread(target=drain_stderr, args=(p.stderr, box), daemon=True)
+                reader.start()
                 try:
                     try:
                         p.stdin.write(prompt)
@@ -549,8 +622,15 @@ class Rep:
                     raise
         if host == "codex" and code in (124, 125, 126, 137):  # tether's own words: deadline (its job ended the whole tree), start failure, stop
             raise EvalAbort("timeout" if code == 124 else "launch", "the Codex turn (tether)")
+        if host == "codex":
+            reader.join(30)
+            adv = "other" if reader.is_alive() else codex_stderr(box)  # a pipe still open after the child ended is unproven
+        else:
+            adv = "none"
+        if adv == "other":  # any stderr but the exact known advisory is a warning or a fault: the run stops
+            raise EvalAbort("host", "Codex stderr")
         rec = parse_record(host, f)
-        rec.update(tag=tag, exit=code, seconds=round(time.time() - t0, 1), end_ms=int(time.time() * 1000))
+        rec.update(tag=tag, advisory=adv, exit=code, seconds=round(time.time() - t0, 1), end_ms=int(time.time() * 1000))
         sid = rec.get("session") or sid
         (self.claude_sids if host == "claude" else self.codex_threads).add(sid)
         log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
@@ -583,6 +663,8 @@ class Rep:
             ok = bool(mine) and all(any(t in f.name for t in self.codex_threads) for f in files)
         if not ok:
             raise EvalAbort("isolation", "host records missing or foreign")
+        if host == "codex" and (self.home_base is None or home_writes(self.args.codex_home, self.home_base, self.home_manifest, self.home_seen)):
+            raise EvalAbort("isolation", "the Codex home changed")
 
     def tmp_env(self, tag):
         # temporary files stay in the test folder (U87); the sandbox still denies tempfile's 0o700 folders (pilot.md)
@@ -801,6 +883,8 @@ class Rep:
         (the verify run saw a B-off open ../mbhome/membaton.db with sqlite3)."""
         self.measure_memory()
         self.stop_daemon()  # raises when it cannot prove the daemon exited: nothing is deleted under a live process
+        if getattr(self.args, "release", None):
+            self.args.release.measure(self)
         for _ in range(5):
             try:
                 safe_remove(self.mbhome, self.t)  # its codex-home login link goes as a link, never read
@@ -874,6 +958,9 @@ def profile_vars(homes, role):
     p = {"USERPROFILE": d, "HOME": d, "HOMEDRIVE": drive, "HOMEPATH": tail, "APPDATA": d / "AppData" / "Roaming", "LOCALAPPDATA": d / "AppData" / "Local"}
     for k in ("USERPROFILE", "APPDATA", "LOCALAPPDATA"):
         make_dir(p[k], homes)
+    if role == "mb":
+        # The daemon rebuilds its child's TEMP from the profile, independently of the CLI's TEMP.
+        make_dir(p["LOCALAPPDATA"] / "Temp", homes)
     return {k: str(v) for k, v in p.items()}
 
 
@@ -897,8 +984,8 @@ def role_of(tag):
 
 
 def codex_env(rep, role, on, environ=None):
-    """Codex: names, its own profile (own APPDATA and LOCALAPPDATA) and TEMP, the marked test home, and the test MemBaton home only with MemBaton on."""
-    e = {**base_env(environ), **rep.profile(role), **rep.tmp_vars(role), "CODEX_HOME": rep.args.codex_home}
+    """Codex: names, its own profile (own APPDATA and LOCALAPPDATA) and TEMP, the marked test home, the repetition's own state database folder, and the test MemBaton home only with MemBaton on."""
+    e = {**base_env(environ), **rep.profile(role), **rep.tmp_vars(role), "CODEX_HOME": rep.args.codex_home, "CODEX_SQLITE_HOME": str(rep.sqlite)}
     return {**e, **({"MEMBATON_TEST_HOME": str(rep.mbhome)} if on else {})}
 
 
@@ -927,6 +1014,8 @@ def bootstrap_token(home):
 TEST_DIR_RE = r"eval-[A-Za-z0-9._+-]{1,120}"  # a repetition's folder: run name (directions joined by '+') and repetition id; launch-lib.ps1 validates the same shape
 HOMES_RE = r"tmp[0-9a-f]{12}"
 SUMMARY_MODEL = "gpt-6-luna"  # the product's default Codex summarizer model (settings.rs)
+# SHA-256 of the exact four-line official noninteractive approval advisory of the reviewed CLI (its lines joined by LF): the only stderr a turn may have
+ADVISORY = "10002EF5D318D1C716212C0EA4ECF015D404EDB3D1C2396D9FD517D32894DF85"
 
 
 def catalog_reasons(home):
@@ -943,9 +1032,217 @@ def catalog_reasons(home):
     return [] if ok else ["home_catalog_model"]
 
 
+def selection_reasons(home, model, effort):
+    """Checked at use (before a batch and before each repetition's first paid call), for whatever pair the options name: the home's catalog
+    lists the model once and advertises the effort (a catalog without effort metadata supports only low, U163). Never replaces either value."""
+    try:
+        items = [e for e in json.loads((Path(home) / "models_cache.json").read_text(encoding="utf-8"))["models"] if isinstance(e, dict) and e.get("slug") == model]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ["selection_catalog"]
+    if len(items) != 1:
+        return ["selection_catalog"]
+    levels = items[0].get("supported_reasoning_levels")
+    ok = effort == "low" if levels is None else isinstance(levels, list) and any(isinstance(v, dict) and v.get("effort") == effort for v in levels)
+    return [] if ok else ["selection_effort"]
+
+
+def home_snap(home):
+    """Metadata of every entry of the Codex home, from lstat alone (no file is opened, no link followed): path -> (kind, size, mtime_ns, id).
+    The legacy sessions tree, its index and the trust file (judged by its digest) are left out; flags tell a reparse point or a sqlite name anywhere."""
+    home, snap, flags = Path(home), {}, set()
+
+    def fail(e):
+        raise e
+    for root, dirs, files in os.walk(home, followlinks=False, onerror=fail):
+        for n in dirs + files:
+            p = Path(root, n)
+            rel, st = p.relative_to(home).as_posix(), os.lstat(p)
+            kind = "l" if is_reparse(p) else "d" if stat.S_ISDIR(st.st_mode) else "f" if stat.S_ISREG(st.st_mode) else "o"
+            if kind in "lo":
+                flags.add("unsafe")
+            if ".sqlite" in n.lower():
+                flags.add("state")
+            if not (rel in ("sessions", "session_index.jsonl", "config.toml") or rel.startswith("sessions/")):
+                snap[rel] = (kind, st.st_size if kind == "f" else 0, st.st_mtime_ns if kind == "f" else 0, st.st_ino)
+    return snap, flags
+
+
+def skills_manifest(root):
+    """A trusted offline inventory of skills/.system (relative path -> size, None for a folder), read from a synthetic fixture's metadata only.
+    The marker file is judged by its shape, not listed."""
+    snap, flags = home_snap(root)
+    if flags:
+        raise ValueError("unsafe fixture")
+    return {k[len("skills/.system/"):]: (None if v[0] == "d" else v[1]) for k, v in snap.items()
+            if k.startswith("skills/.system/") and k != "skills/.system/.codex-system-skills.marker"}
+
+
+SANDBOX_LOG = re.compile(r"sandbox\.(\d{4}-\d{2}-\d{2})\.log")
+
+
+UUID_ID = re.compile(rb"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def generated(home, k, v, manifest, days):
+    """The six kinds of entry the official CLI makes in a home by itself, by exact path and shape; only ever asked about a path that is new.
+    A dated sandbox log must carry one of `days` (the UTC day of the baseline and the current one, so a run over midnight passes)."""
+    kind, size = v[0], v[1]
+    d = {".sandbox_migration": ("f", 3), "thread-writer-locks/.coordination.lock": ("f", 0)}
+    if k == "installation_id":  # the one file whose few bytes are read: its shape must be a UUID
+        try:
+            with open(Path(home) / k, "rb") as fh:
+                return (kind, size) == ("f", 36) and UUID_ID.fullmatch(fh.read(37)) is not None
+        except OSError:
+            return False
+    if k in d:
+        return (kind, size) == d[k]
+    if k in (".sandbox", "thread-writer-locks", "tmp", "tmp/arg0-windows", "skills", "skills/.system"):
+        return kind == "d"
+    if k.startswith(".sandbox/"):
+        return kind == "f" and (m := SANDBOX_LOG.fullmatch(k[9:])) is not None and m.group(1) in days
+    if k == "skills/.system/.codex-system-skills.marker":
+        return kind == "f" and size <= 64
+    if k.startswith("skills/.system/") and manifest:
+        rel = k[len("skills/.system/"):]
+        return rel in manifest and manifest[rel] == (None if kind == "d" else size)
+    return False
+
+
+def _ident(f):
+    st = os.lstat(f)
+    return st.st_size, st.st_mtime_ns, st.st_ino
+
+
+def home_base(home):
+    """The Codex home's metadata snapshot, the trust file's identity and digest and the UTC day, taken once the home passed its checks and before
+    the first turn. A baseline that holds a link, a state database or a trust file that is not the reviewed plain single-link file is refused
+    before anything is hashed."""
+    snap, flags = home_snap(home)
+    f = Path(home) / "config.toml"
+    if flags or not trust_ok(f):
+        raise EvalAbort("isolation", "the Codex home baseline")
+    return snap, (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()), time.strftime("%Y-%m-%d", time.gmtime())
+
+
+LOG_CAP = 8 << 20
+
+
+def _log_state(path, ino, prev):
+    """(inode, size, SHA-256) of a new daily log that has only grown since `prev` (the same file, every earlier byte unchanged), else None.
+    The bytes are hashed in memory and never kept or printed (U167)."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(LOG_CAP + 1)
+    except OSError:
+        return None
+    if len(data) > LOG_CAP or (prev and (prev[0] != ino or len(data) < prev[1] or hashlib.sha256(data[:prev[1]]).hexdigest() != prev[2])):
+        return None
+    return ino, len(data), hashlib.sha256(data).hexdigest()
+
+
+def _is_log(k):
+    return k.startswith(".sandbox/") and SANDBOX_LOG.fullmatch(k[9:]) is not None
+
+
+def home_writes(home, base, manifest=None, seen=None):
+    """After a Codex turn: every entry that was there is still the same file (metadata; the login is never opened), nothing new is there but the
+    legacy sessions and the generated entries of `generated` (skills/.system only through the run's offline `manifest`, none: refused), no reparse
+    point or state database exists, and the reviewed trust is the same file with the same bytes. A baseline daily log is an existing entry: any change stops.
+    With `seen` (one dict for the whole run) a new entry that was seen before must still be there, and a new daily log may only have grown by
+    appending to the bytes seen last time (U167). Fixed words only."""
+    snap0, trust0, day0 = base
+    f = Path(home) / "config.toml"
+    days = {day0, time.strftime("%Y-%m-%d", time.gmtime())} | {SANDBOX_LOG.fullmatch(k[9:]).group(1) for k in (seen or ()) if _is_log(k)}
+    try:
+        snap, flags = home_snap(home)
+        valid = trust_ok(f)  # a plain single-link file of the reviewed shape, judged before it is hashed
+        same = valid and (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()) == trust0
+    except OSError:
+        return ["home_unsafe"]
+    bad = "state" in flags or any(snap.get(k) != v for k, v in snap0.items()) or any(k not in snap0 and not generated(home, k, v, manifest, days) for k, v in snap.items())
+    if seen is not None and not bad:
+        now = {k: (_log_state(Path(home) / k, v[3], seen.get(k)) or False) if _is_log(k) else True for k, v in snap.items() if k not in snap0}
+        bad = any(k not in now for k in seen) or False in now.values()
+        if not bad:
+            seen.update(now)
+    return (["home_unsafe"] if "unsafe" in flags else []) + (["home_write"] if bad else []) + (["home_trust_invalid"] if not valid else [] if same else ["home_trust_changed"])
+
+
+def home_ready(base, manifest):
+    """Before the first paid turn: fixed words for a baseline that the first turn would certainly stop, so no paid attempt is spent on it: a home
+    without skills/.system and no inventory to explain the tree the CLI makes, or a daily log of today's UTC day already there (every turn appends to it)."""
+    snap0, _, day0 = base
+    days = {day0, time.strftime("%Y-%m-%d", time.gmtime())}
+    return (["home_inventory"] if "skills/.system" not in snap0 and not manifest else []) + (["home_dayfile"] if any(f".sandbox/sandbox.{d}.log" in snap0 for d in days) else [])
+
+
+def home_state(args):
+    """The run's one Codex home baseline, inventory and record of new entries, taken once (before the first repetition) and shared by every
+    repetition and turn, so what an earlier repetition made is not an existing entry for the next one. Refused when `home_ready` is not clean."""
+    st = getattr(args, "home_state", None)
+    if st is None:
+        base, manifest = home_base(args.codex_home), getattr(args, "home_manifest", None)
+        if reasons := home_ready(base, manifest):
+            raise EvalAbort("isolation", "the Codex home is not ready: " + ", ".join(reasons))
+        st = args.home_state = {"base": base, "manifest": manifest, "seen": {}}
+    return st
+
+
+INVENTORY_CAP = 1 << 20
+INVENTORY_PATH = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+
+
+def load_inventory(path, digest):
+    """The trusted offline inventory of skills/.system (relative path -> size, null for a folder) from a plain single-link JSON file whose SHA-256 is
+    pinned beside it (the hash is the trust; made from a synthetic account-free fixture with skills_manifest). Every folder of a path is listed;
+    the marker is not. SystemExit with fixed words, nothing of the file is echoed."""
+    p = Path(path)
+    try:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or not regular(p, links=1) or os.lstat(p).st_size > INVENTORY_CAP:
+            raise ValueError
+        raw = p.read_bytes()
+        inv = json.loads(raw)
+        ok = hashlib.sha256(raw).hexdigest() == digest and isinstance(inv, dict) and bool(inv) and all(
+            INVENTORY_PATH.fullmatch(k) and not {".", "..", ".codex-system-skills.marker"} & set(k.split("/")) and (v is None or (type(v) is int and v >= 0))
+            and ("/" not in k or inv.get(k.rpartition("/")[0], 0) is None)
+            for k, v in inv.items())
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        raise SystemExit("the skills inventory is refused")
+    return inv
+
+
+STDERR_CAP = 4096  # characters of a Codex turn's stderr ever held in memory; more than that is already not the advisory
+
+
+def drain_stderr(pipe, box):
+    """Reads a child's stderr pipe to its end, keeping at most STDERR_CAP characters in memory (never on disk) and only noting an overflow."""
+    try:
+        while chunk := pipe.read(512):
+            room = STDERR_CAP - len(box["text"])
+            box["text"] += chunk[:room]
+            box["over"] = box["over"] or len(chunk) > room
+    except (OSError, ValueError):
+        box["over"] = True  # an unreadable pipe is not a clean one
+
+
+def codex_stderr(box):
+    """'none' (nothing), 'official' (exactly the four reviewed advisory lines) or 'other' (a stop; also an overflow). The text is dropped here."""
+    text, over = box["text"], box["over"]
+    box["text"] = ""
+    if over:
+        return "other"
+    if not text.strip():
+        return "none"
+    lines = text.splitlines()
+    return "official" if len(lines) == 4 and hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest().upper() == ADVISORY else "other"
+
+
 def home_reasons(home, lock):
-    """Fixed words only, from names and lstat (no file is opened): the Codex test home must be marked, hold no config, hooks, links
-    or foreign session files (empty session folders left by earlier runs are fine), keep its own login as a plain single-link file,
+    """Fixed words only, from names and lstat (only the small trust file is read, never the login): the Codex test home must be marked, hold
+    exactly the reviewed hook trust as its only config (no hooks.json), no state database, links or foreign session files (empty session folders
+    left by earlier runs are fine), keep its own login as a plain single-link file,
     and carry the run's lock: absent before the run takes it (`lock`="absent"), a plain file after (`lock`="present")."""
     home = Path(home)
     if not os.path.lexists(home):
@@ -953,8 +1250,9 @@ def home_reasons(home, lock):
     if is_reparse(home) or not home.is_dir() or os.path.normcase(str(home.resolve())) != os.path.normcase(os.path.abspath(home)):
         return ["home_reparse"]
     r = [] if regular(home / ".membaton-test-home") else ["home_unmarked"]
-    if any(os.path.lexists(home / n) for n in ("config.toml", "hooks.json")):
+    if os.path.lexists(home / "hooks.json"):
         r.append("home_has_config")
+    r += ["home_trust_missing"] if not os.path.lexists(home / "config.toml") else [] if trust_ok(home / "config.toml") else ["home_trust_invalid"]
     if regular(home / ".eval-lock") != (lock == "present") or (lock == "absent" and os.path.lexists(home / ".eval-lock")):
         r.append("home_lock")
 
@@ -965,6 +1263,8 @@ def home_reasons(home, lock):
             if any(is_reparse(Path(root, x)) for x in dirs + files):
                 r.append("home_unsafe")
                 break
+            if any(".sqlite" in x.lower() for x in files) and "home_has_state" not in r:
+                r.append("home_has_state")  # the state database belongs in the run's CODEX_SQLITE_HOME
         if any(True for root, dirs, files in os.walk(home / "sessions", followlinks=False) for _ in files):
             r.append("home_has_sessions")  # a rollout nobody of this run made: foreign
     except OSError:
@@ -1045,8 +1345,9 @@ def parse_record(host, f):
                     r["calls"].append(f"mcp: {it.get('server')}.{it.get('tool')} {it.get('status')}")
                     r["tool_errors"] += bool(it.get("error"))
                     outs.append(json.dumps(it.get("result")) if it.get("result") else "")
-            if t == "turn.failed":
-                failed = True
+            it = e.get("item") if isinstance(e.get("item"), dict) else {}
+            if t in ("turn.failed", "error") or "warn" in str(t).lower() or it.get("type") == "error":
+                failed = True  # a warning or error event is a stop, never a tool failure
             if t == "turn.completed":
                 ended = True
                 u = e.get("usage") or {}
@@ -1113,6 +1414,71 @@ class SummaryNotFinal(EvalAbort):
 SUMMARY_OK = ("test", "sample", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone")
 SUMMARY_POLL = 5  # seconds between looks at the summary log during a host turn
 SUMMARY_FAULT_WORDS = ("setup_error", "limited", "failed", "input_fault", "cap_invalid")
+
+
+def worker_link_supported(mbhome):
+    """Check link privileges with an empty disposable file, never a login."""
+    import tempfile
+    try:
+        with tempfile.TemporaryDirectory(dir=mbhome) as folder:
+            target, link = Path(folder) / "empty", Path(folder) / "probe"
+            target.touch(exist_ok=False)
+            link.symlink_to(target)
+            return link.is_symlink() and link.samefile(target)
+    except OSError:
+        return False
+
+
+def summary_evidence(db, home):
+    """Only fixed labels and counts can leave this function. Never read login contents or provider text."""
+    if not regular(db, links=1):
+        return "unavailable", {}, None
+    try:
+        with contextlib.closing(sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            row = conn.execute("SELECT v FROM meta WHERE k='summary_codex_home'").fetchone()
+            mode = "unknown"
+            if row and isinstance(row[0], str):
+                if row[0].startswith("fallback "):
+                    mode = "fallback"
+                elif row[0] == str(home / "auth.json"):
+                    mode = "linked"
+            counts = {}
+            for outcome, n in conn.execute("SELECT outcome, count(*) FROM summary_log GROUP BY outcome"):
+                label = outcome if outcome in SUMMARY_FAULT_WORDS + SUMMARY_OK else "unknown"
+                counts[label] = counts.get(label, 0) + n
+            reached = conn.execute("SELECT count(latency_ms) FROM summary_log").fetchone()[0]
+            return mode, counts, reached
+    except (OSError, ValueError, sqlite3.Error):
+        return "unavailable", {}, None
+
+
+def summary_stop_code(db):
+    """Read only a fixed classification from a disposable evaluation store before it is retired."""
+    if not regular(db, links=1):
+        return "unavailable"
+    categories = {
+        "the Codex login link is missing or changed": "link",
+        "the Codex executable is missing": "executable",
+        "Codex keeps its login outside auth.json (cli_auth_credentials_store is not file)": "store",
+        "the model is missing from Codex's model cache": "model",
+        "the effort is not advertised for the model in Codex's model cache": "effort",
+        "the call's model and effort differ from the pair the catalog was checked for": "pair",
+        "Codex refused the summarizer's settings or model catalog": "configuration",
+        "Codex refused the turn's model, effort or output schema": "turn",
+        "Codex loaded an instruction source MemBaton does not allow": "instructions",
+        "Codex left an MCP server on": "mcp",
+        "Codex produced a tool item MemBaton does not allow": "tool",
+        "Codex rejected the login": "login",
+        "the Codex account reached its spend limit": "spend",
+        "the backend refused the fixed sample": "sample",
+        "the model's answers do not fit the schema": "schema",
+    }
+    try:
+        with contextlib.closing(sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            row = conn.execute("SELECT v FROM meta WHERE k='summary_stop_cause_codex'").fetchone()
+            return categories.get(row[0], "unknown") if row else "none"
+    except (OSError, ValueError, sqlite3.Error):
+        return "unavailable"
 
 
 def summary_faults(db):
@@ -1484,6 +1850,7 @@ def guard_checks(check, tmp, planted):
     saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "DEFERRED", "SUMMARY_POLL")}
     saved_methods = {k: Rep.__dict__[k] for k in ("setup", "seed", "session_a")}
     saved_tt = TURN_TIMEOUT
+    saved_adv = ADVISORY
     saved_temp = os.environ.get("TEMP")
     g["LOCAL"] = tmp / "local"
     (tmp / "temp").mkdir()
@@ -1496,17 +1863,23 @@ def guard_checks(check, tmp, planted):
         return r.returncode == 0
 
     def mk(name, codex_home=None, a="claude", b="codex"):
-        ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model="m", codex_effort="medium",
+        ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model=SUMMARY_MODEL, codex_effort="low",
                                    codex_home=str(codex_home or tmp / "codex-home"))
         d = tmp / "runs" / ("20261213-010203-claude-codex+codex-claude-" + name)  # a real paired run's folder name
         d.mkdir(parents=True)
         rep = Rep(ns, d, a, b, 1, "main", 1)
+        rep.hook_exe = tmp / "membaton.exe"
         check(f"the repetition folder of a paired run is accepted by the cleanup pattern ({name[:6]})", bool(re.fullmatch(TEST_DIR_RE, rep.t.name)) and bool(re.fullmatch(HOMES_RE, rep.homes.name)), True)
         made.append(rep)
         return rep
 
-    def mkhome(path, models=True, auth=True, marker=True):
+    good_trust = "[hooks.state]\n" + "".join(f'[hooks.state."C:\\\\<session-flags>\\\\config.toml:{n}:0:0"]\ntrusted_hash = "sha256:00"\n'
+                                           for n in ("session_start", "user_prompt_submit", "stop"))  # inert placeholders, never a real hash
+
+    def mkhome(path, models=True, auth=True, marker=True, trust=good_trust):
         path.mkdir(parents=True)
+        if trust is not None:
+            (path / "config.toml").write_text(trust, encoding="utf-8")
         if marker:
             (path / ".membaton-test-home").write_text("x")
         if auth:
@@ -1613,6 +1986,7 @@ def guard_checks(check, tmp, planted):
             def __init__(self, argv, **kw):
                 calls.append((argv, kw))
                 self.pid, self.stdin = 4, io.StringIO()
+                self.stderr = io.StringIO("WARNING: x" if self.mode == "err" else "")
 
             def wait(self, t=None):
                 if self.mode in ("timeout", "block"):
@@ -1633,6 +2007,12 @@ def guard_checks(check, tmp, planted):
                     pass
                 argv = calls[-1][0]
                 check(f"Codex {tag}: features.hooks=false only when MemBaton is off", "features.hooks=false" in argv, not on)
+                check(f"Codex {tag}: no hook trust bypass, plugins, apps and memories off, the model and effort explicit",
+                      ("--dangerously-bypass-hook-trust" in argv, {"features.plugins=false", "features.apps=false", "features.memories=false"} <= set(argv),
+                       argv[argv.index("-m") + 1], 'model_reasoning_effort="low"' in argv), (False, True, SUMMARY_MODEL, True))
+                check(f"Codex {tag}: its own state folder inside the repetition, and the hooks named at the fixed built executable",
+                      (calls[-1][1]["env"]["CODEX_SQLITE_HOME"] == str(rep.sqlite), rep.t in rep.sqlite.parents,
+                       any(toml(f"{rep.hook_exe} hook codex session-start") in x for x in argv), any(toml(f"{rep.mb} hook codex session-start") in x for x in argv)), (True, True, on, False))
                 check(f"Codex {tag}: the turn runs inside its own tether job", (Path(argv[0]).stem.lower(), argv[1:3]), ("tether", ["--timeout", str(TURN_TIMEOUT)]))
                 check(f"Codex {tag}: no secret name in its environment", [k for k in calls[-1][1]["env"] if "TOKEN" in k.upper() or "API_KEY" in k.upper()], [])
             g["TURN_TIMEOUT"] = -100  # the Codex deadline is already past: the timeout path runs at once
@@ -1668,6 +2048,26 @@ def guard_checks(check, tmp, planted):
             FP.mode = "ok"
             check("a summarizer failure ends a running Codex turn at once and the run aborts as backend", (got, len(killed), time.time() - t0 < 5), ("backend", 1, True))
 
+            # a stderr other than the known advisory ends the turn as a host failure; the text does not stay
+            FP.mode = "err"
+            rep = mk("cx-stderr")
+            try:
+                rep.turn("codex", "a1", tmp, "p", None, True)
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            FP.mode = "ok"
+            check("a Codex turn with an unknown stderr stops as a host failure and writes no stderr file", (got, [f.name for f in rep.ev.glob("*") if "err" in f.name]), ("host", []))
+            other = mk("cx-sqlite")
+            check("each repetition has its own state folder", rep.sqlite != other.sqlite, True)
+            rep.hook_exe = None
+            try:
+                rep.turn("codex", "a2", tmp, "p", None, True)
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            check("a Codex turn with MemBaton on and no fixed hook executable does not start", got, "setup")
+
             rep = mk("cx-exists")
             (rep.ev / "a1.jsonl").write_text("benign")
             n = len(calls)
@@ -1696,6 +2096,9 @@ def guard_checks(check, tmp, planted):
         check("Claude: a failed tool call inside a finished session is valid", rec("claude", {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "content": "x"}]}}, res_ok), False)
         check("Codex: turn.completed is not a failure", rec("codex", {"type": "turn.completed"}), False)
         check("Codex: turn.failed is a failure", rec("codex", {"type": "turn.failed"}), True)
+        for nm, ev in (("an error event", {"type": "error", "message": "x"}), ("an error item", {"type": "item.completed", "item": {"type": "error", "message": "x"}}),
+                       ("a warning event", {"type": "warning"})):
+            check(f"Codex: {nm} in a finished turn is a failure", rec("codex", ev, {"type": "turn.completed"}), True)
         check("Codex: no end event is a failure", rec("codex", {"type": "thread.started", "thread_id": "t"}), True)
         check("Codex: a failing command inside a finished turn is valid", rec("codex", {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1}}, {"type": "turn.completed"}), False)
 
@@ -1735,6 +2138,18 @@ def guard_checks(check, tmp, planted):
         g["mem_rows"] = lambda db: planted
         home_ok = mkhome(tmp / "seed-home")
 
+        private = tmp / "summary-profile"
+        worker_temp = Path(profile_vars(private, "mb")["LOCALAPPDATA"]) / "Temp"
+        check("summary child TEMP exists under the isolated profile", worker_temp.is_dir() and worker_temp.is_relative_to(private), True)
+        worker_temp.rmdir()
+        worker_temp.touch()
+        try:
+            profile_vars(private, "mb")
+        except EvalAbort as error:
+            check("summary child TEMP collision refused", error.reason, "isolation")
+        else:
+            check("summary child TEMP collision refused", False, True)
+
         def seeded(fail=None, home=home_ok, sum_exit=0):
             rep = mk("seed-" + secrets.token_hex(3), codex_home=home)
             seen = []
@@ -1757,6 +2172,57 @@ def guard_checks(check, tmp, planted):
         check("seed: a missing catalog aborts before the paid check", seeded(home=mkhome(tmp / "h-nocat", models=False)), ("setup", False))
         check("seed: a failing summarizer check is a backend abort", seeded(sum_exit=1), ("backend", True))
 
+        # No host or account. The executable stub must not even be called on a machine without link support.
+        def probe(kind):
+            home = mkhome(tmp / ("worker-" + kind))
+            rep = mk("worker-" + kind, codex_home=home)
+            rep.mbhome.mkdir(parents=True)
+            rep.home_base = home_base(home)
+            db = rep.mbhome / "membaton.db"
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                conn.executescript("CREATE TABLE meta(k,v); CREATE TABLE summary_log(outcome,latency_ms);")
+            called = []
+
+            def stub(*a, **kw):
+                called.append(True)
+                with contextlib.closing(sqlite3.connect(db)) as conn:
+                    route = "fallback " + str(home) if kind == "fallback" else str(home / "auth.json")
+                    conn.execute("INSERT INTO meta VALUES('summary_codex_home', ?)", (route,))
+                    conn.execute("INSERT INTO summary_log VALUES(?, 1)", ("test" if kind in ("ok", "fallback") else "private detail",))
+                    conn.commit()
+                if kind == "exception":
+                    (home / "state.sqlite").touch()
+                    raise EvalAbort("timeout", "fixture")
+                return {"exit": int(kind == "failed"), "out": "private detail"}
+
+            rep.cli = stub
+            try:
+                with unittest.mock.patch.dict(g, worker_link_supported=lambda _: kind != "unsupported"):
+                    rep.check_summary_worker()
+                reason = "ok"
+            except EvalAbort as err:
+                reason = err.reason
+            info = rep.out["summary_probe"]
+            check("summary diagnostic retains fixed codes only " + kind,
+                  any(x in json.dumps(rep.out) for x in ("private detail", home.name)), False)
+            return reason, len(called), info["route"], info["outcomes"], info["reached"], bool(info["home"])
+
+        import unittest.mock
+        check("summary refuses before CLI", probe("unsupported"), ("isolation", 0, "unknown", {}, 0, False))
+        check("summary linked route", probe("ok"), ("ok", 1, "linked", {"test": 1}, 1, False))
+        check("summary refuses fallback", probe("fallback"), ("isolation", 1, "fallback", {"test": 1}, 1, False))
+        check("summary failure kept", probe("failed"), ("backend", 1, "linked", {"unknown": 1}, 1, False))
+        check("summary exception still checks home", probe("exception"), ("timeout", 1, "linked", {"unknown": 1}, 1, True))
+        codes = tmp / "stop-codes.db"
+        with contextlib.closing(sqlite3.connect(codes)) as conn:
+            conn.execute("CREATE TABLE meta(k PRIMARY KEY,v)")
+            check("no recorded stop", summary_stop_code(codes), "none")
+            for value, label in [("Codex rejected the login", "login"), ("Codex left an MCP server on", "mcp"),
+                                 ("Codex rejected the login: untrusted text", "unknown")]:
+                conn.execute("INSERT OR REPLACE INTO meta VALUES('summary_stop_cause_codex', ?)", (value,))
+                conn.commit()
+                check("summary stop category " + label, summary_stop_code(codes), label)
+
         # ---- the Codex test home guard ----
         def hr(path, lock="absent"):
             return home_reasons(path, lock)
@@ -1764,10 +2230,234 @@ def guard_checks(check, tmp, planted):
         check("home: the lock is absent before and present after", (hr(tmp / "h1", "present"), (tmp / "h1" / ".eval-lock").write_text("") or hr(tmp / "h1", "present"), hr(tmp / "h1")),
               (["home_lock"], [], ["home_lock"]))
         check("home: no marker", hr(mkhome(tmp / "h2", marker=False)), ["home_unmarked"])
-        for nm, rs in (("config.toml", "home_has_config"), ("hooks.json", "home_has_config")):
-            h = mkhome(tmp / f"h-{nm}")
-            (h / nm).write_text("x")
-            check(f"home: {nm} refused", hr(h), [rs])
+        h = mkhome(tmp / "h-hooks.json")
+        (h / "hooks.json").write_text("x")
+        check("home: hooks.json refused", hr(h), ["home_has_config"])
+        check("home: no trust file", hr(mkhome(tmp / "h-notrust", trust=None)), ["home_trust_missing"])
+        k = good_trust.splitlines()
+        for nm, text in (("any other config", "x"), ("an extra table", good_trust + "[x]\na = 1\n"), ("an empty hash", good_trust.replace("sha256:00", "", 1)),
+                         ("an extra field", good_trust + 'other = "y"\n'), ("a missing hook", "\n".join(k[:-2]) + "\n"),
+                         ("a foreign key", good_trust.replace("session_start", "pre_tool_use")), ("a path outside the session flags", good_trust.replace("<session-flags>", "work")),
+                         ("a second header", good_trust + "[hooks.state]\n"), ("an oversize file", good_trust + "#" * 5000)):
+            check(f"home: trust with {nm} is refused", hr(mkhome(tmp / f"h-t-{secrets.token_hex(3)}", trust=text)), ["home_trust_invalid"])
+        h = mkhome(tmp / "h-tlink")
+        os.link(h / "config.toml", tmp / "trust-other")
+        check("home: a shared trust inode is refused", hr(h), ["home_trust_invalid"])
+        h = mkhome(tmp / "h-sqlite")
+        (h / "logs_2.sqlite").write_text("")
+        check("home: a state database in the home is refused", hr(h), ["home_has_state"])
+        # ---- the fixed Codex selection ----
+        def levels(*e):
+            return json.dumps({"models": [{"slug": SUMMARY_MODEL, "supported_reasoning_levels": [{"effort": x} for x in e]}]})
+        h = mkhome(tmp / "h-sel")
+        check("the comparison defaults of the options are unchanged unless a launcher overrides them",
+              (lambda ns: (ns.codex_model, ns.codex_effort))(run_parser().parse_args([])), ("gpt-6.2-sol", "medium"))
+        check("the options stay selectable", (lambda ns: (ns.codex_model, ns.codex_effort))(run_parser().parse_args(["--codex-model", "x-1", "--codex-effort", "high"])), ("x-1", "high"))
+        for nm, cat, pair, want in (("legacy catalog, low", None, (SUMMARY_MODEL, "low"), []), ("legacy catalog, medium", None, (SUMMARY_MODEL, "medium"), ["selection_effort"]),
+                                    ("advertised low", levels("low", "medium"), (SUMMARY_MODEL, "low"), []), ("advertised medium, the default effort", levels("low", "medium"), (SUMMARY_MODEL, "medium"), []),
+                                    ("advertised high", levels("high"), (SUMMARY_MODEL, "high"), []), ("advertised none", levels("none"), (SUMMARY_MODEL, "none"), []),
+                                    ("low not advertised", levels("medium"), (SUMMARY_MODEL, "low"), ["selection_effort"]),
+                                    ("two entries", json.dumps({"models": [{"slug": SUMMARY_MODEL}] * 2}), (SUMMARY_MODEL, "low"), ["selection_catalog"]),
+                                    ("a model the catalog lacks", levels("low"), ("gpt-6.2-sol", "low"), ["selection_catalog"])):
+            if cat:
+                (h / "models_cache.json").write_text(cat)
+            check(f"selection: {nm}", selection_reasons(h, *pair), want)
+        # ---- no unintended home writes after a turn ----
+        h = mkhome(tmp / "h-writes")
+        (h / "session_index.jsonl").write_text("{}")  # a legacy index already there may change
+        base = home_base(h)
+        check("home writes: nothing added is fine", home_writes(h, base), [])
+        (h / "sessions" / "d").mkdir(parents=True)
+        (h / "session_index.jsonl").write_text('{"id":"x"}')
+        check("home writes: sessions and their index are allowed", home_writes(h, base), [])
+        (h / "history.jsonl").write_text("")
+        check("home writes: any other new name is a write", home_writes(h, base), ["home_write"])
+        (h / "history.jsonl").unlink()
+        (h / "sessions" / "d" / "logs_2.sqlite-shm").write_text("")
+        check("home writes: a state database anywhere is a write", home_writes(h, base), ["home_write"])
+        (h / "sessions" / "d" / "logs_2.sqlite-shm").unlink()
+        (h / "config.toml").write_text(good_trust.replace("sha256:00", "sha256:01", 1))
+        check("home writes: changed trust is caught", home_writes(h, base), ["home_trust_changed"])
+        (h / "config.toml").write_text("x")
+        check("home writes: broken trust is caught", home_writes(h, base), ["home_trust_invalid"])
+
+        # the six generated kinds, by exact path and shape, and only when new
+        def gen(name, setup, want, manifest=None, pre=None):
+            hh = mkhome(tmp / f"h-gen-{secrets.token_hex(3)}")
+            if pre:
+                pre(hh)
+            b = home_base(hh)
+            setup(hh)
+            check(f"home writes: {name}", home_writes(hh, b, manifest), want)
+
+        def put(rel, data=b"", old=False):
+            def f(hh):
+                p = hh / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            return f
+
+        def all_of(*fs):
+            return lambda hh: [x(hh) for x in fs]
+        uuid36 = str(uuid.uuid4()).encode()
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        log_name = f".sandbox/sandbox.{today}.log"
+        skills = all_of(put("skills/.system/.codex-system-skills.marker", b"x" * 17), put("skills/.system/a/SKILL.md", b"s" * 30), put("skills/.system/a/agents/o.yaml", b"y" * 5))
+        man = {"a": None, "a/SKILL.md": 30, "a/agents": None, "a/agents/o.yaml": 5}
+        gen("installation_id of 36 bytes", put("installation_id", uuid36), [])
+        gen("installation_id of another size", put("installation_id", uuid36[:35]), ["home_write"])
+        gen("installation_id of 36 bytes that is no UUID", put("installation_id", b"x" * 36), ["home_write"])
+        gen(".sandbox_migration of 3 bytes", put(".sandbox_migration", b"abc"), [])
+        gen(".sandbox_migration of another size", put(".sandbox_migration", b"ab"), ["home_write"])
+        gen("a new dated sandbox log", put(log_name, b"l"), [])
+        gen("a sandbox log with another name", put(".sandbox/sandbox.today.log", b"l"), ["home_write"])
+        gen("a nested sandbox file", put(f".sandbox/x/sandbox.{today}.log", b"l"), ["home_write"])
+        gen("a sandbox log of another UTC day", put(".sandbox/sandbox.2020-01-01.log", b"l"), ["home_write"])
+        hh = mkhome(tmp / "h-midnight")
+        b = home_base(hh)
+        put(".sandbox/sandbox.2020-01-01.log", b"l")(hh)
+        check("home writes: the launch day's log passes after midnight, any other day does not", (home_writes(hh, (*b[:2], "2020-01-01")), home_writes(hh, (*b[:2], "2020-01-02"))), ([], ["home_write"]))
+        gen("the lock file of 0 bytes", put("thread-writer-locks/.coordination.lock"), [])
+        gen("a lock file with content", put("thread-writer-locks/.coordination.lock", b"1"), ["home_write"])
+        gen("another file in the lock folder", put("thread-writer-locks/other"), ["home_write"])
+        gen("the empty tmp/arg0-windows folder", lambda hh: (hh / "tmp" / "arg0-windows").mkdir(parents=True), [])
+        gen("a file inside tmp/arg0-windows", all_of(lambda hh: (hh / "tmp" / "arg0-windows").mkdir(parents=True), put("tmp/arg0-windows/x")), ["home_write"])
+        gen("a file in tmp", put("tmp/x"), ["home_write"])
+        gen("skills/.system with the marker and the manifest's files", skills, [], man)
+        gen("skills/.system without a manifest", skills, ["home_write"])
+        gen("skills/.system with a size differing from the manifest", skills, ["home_write"], {**man, "a/SKILL.md": 31})
+        gen("skills/.system with a file the manifest lacks", all_of(skills, put("skills/.system/a/extra")), ["home_write"], man)
+        gen("a file beside skills/.system", all_of(skills, put("skills/other")), ["home_write"], man)
+        gen("a new entry inside an existing folder", put(".sandbox/extra"), ["home_write"], pre=lambda hh: (hh / ".sandbox").mkdir())
+        gen("a new dated log inside an existing sandbox folder", put(log_name, b"l"), [], pre=lambda hh: (hh / ".sandbox").mkdir())
+
+        # what was there must stay the same file: never exempt, however the entry looks
+        def changed(name, pre, act):
+            hh = mkhome(tmp / f"h-chg-{secrets.token_hex(3)}")
+            pre(hh)
+            b = home_base(hh)
+            act(hh)
+            check(f"home writes: {name}", home_writes(hh, b), ["home_write"])
+
+        def bump(p):
+            st = os.stat(p)
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        changed("a preexisting file rewritten with the same size", lambda hh: None, lambda hh: ((hh / "models_cache.json").write_bytes(
+            (hh / "models_cache.json").read_bytes()[::-1]), bump(hh / "models_cache.json")))
+        changed("a preexisting file removed", lambda hh: None, lambda hh: (hh / "models_cache.json").unlink())
+        changed("a preexisting file replaced by a copy", lambda hh: None, lambda hh: (shutil.copy2(hh / "auth.json", hh / "auth.new"), os.replace(hh / "auth.new", hh / "auth.json")))
+        changed("a preexisting login grown", lambda hh: None, lambda hh: (hh / "auth.json").write_bytes(b"{}  "))
+        changed("a preexisting dated sandbox log appended", put(log_name, b"l"), put(log_name, b"ll"))
+        h = mkhome(tmp / "h-trust-ident")
+        b = home_base(h)
+        shutil.copy2(h / "config.toml", h / "c.new")
+        os.replace(h / "c.new", h / "config.toml")
+        check("home writes: a trust file replaced by an identical copy is a change", home_writes(h, b), ["home_trust_changed"])
+        for nm, mk_bad in (("a trust file with a second link", lambda hh: os.link(hh / "config.toml", tmp / f"cfg-other-{secrets.token_hex(3)}")),
+                           ("a state database", lambda hh: (hh / "logs_2.sqlite").write_text("")),
+                           ("a junction", lambda hh: junction(hh / "lnk", tmp / f"lnk-t-{secrets.token_hex(3)}"))):
+            hh = mkhome(tmp / f"h-badbase-{secrets.token_hex(3)}")
+            mk_bad(hh)
+            try:
+                home_base(hh)
+                got = "accepted"
+            except EvalAbort as e:
+                got = e.reason
+            check(f"home baseline: {nm} is refused before hashing", got, "isolation")
+        changed("a preexisting folder replaced", lambda hh: (hh / "tmp").mkdir(), lambda hh: (shutil.rmtree(hh / "tmp"), (hh / "tmp").mkdir()))
+        changed("a preexisting folder removed", lambda hh: (hh / "tmp").mkdir(), lambda hh: (hh / "tmp").rmdir())
+        h = mkhome(tmp / "h-wlink")
+        b = home_base(h)
+        check("home writes: a junction anywhere is unsafe", (junction(h / "sessions-link", tmp / "h-wlink-target"), home_writes(h, b)), (True, ["home_unsafe", "home_write"]))
+        man2 = tmp / "man-fix"
+        put("skills/.system/.codex-system-skills.marker", b"m")(man2)
+        put("skills/.system/a/SKILL.md", b"s" * 30)(man2)
+        check("the offline inventory comes from fixture metadata, minus the marker", skills_manifest(man2), {"a": None, "a/SKILL.md": 30})
+
+        # ---- the run-wide baseline: new daily logs only grow by appending, nothing seen is lost, a baseline log is untouched (U167) ----
+        def wide(name, steps):
+            hh = mkhome(tmp / f"h-wide-{secrets.token_hex(3)}")
+            b, seen, got = home_base(hh), {}, []
+            for act in steps:
+                act(hh)
+                got.append(home_writes(hh, b, man, seen))
+            check(f"run-wide home: {name}", got, [[]] * (len(steps) - 1) + [["home_write"]] if name.startswith("stops") else [[]] * len(steps))
+
+        def grow(data):
+            def f(hh):
+                with open(hh / log_name, "ab") as fh:
+                    fh.write(data)
+            return f
+        sb = all_of(skills, put("installation_id", uuid36), put("thread-writer-locks/.coordination.lock"), lambda hh: (hh / "tmp" / "arg0-windows").mkdir(parents=True))
+        wide("a new log grows by appending across turns and repetitions", [all_of(sb, put(log_name, b"abc")), grow(b"def"), lambda hh: None, grow(b"g" * 5000)])
+        wide("stops when a new log is rewritten inside the old bytes", [all_of(sb, put(log_name, b"abc")), put(log_name, b"abX_more")])
+        wide("stops when a new log shrinks", [all_of(sb, put(log_name, b"abcdef")), put(log_name, b"abc")])
+        wide("stops when a new log is replaced by a copy with more bytes", [all_of(sb, put(log_name, b"abc")), lambda hh: ((hh / "l.new").write_bytes((hh / log_name).read_bytes() + b"d"), os.replace(hh / "l.new", hh / log_name))])
+        wide("stops when a new log is lost", [all_of(sb, put(log_name, b"abc")), lambda hh: (hh / log_name).unlink()])
+        wide("stops when another new entry is lost", [all_of(sb, put(log_name, b"abc")), lambda hh: (hh / "installation_id").unlink()])
+        wide("stops when a new folder is lost", [all_of(sb, put(log_name, b"abc")), lambda hh: shutil.rmtree(hh / "tmp")])
+        wide("stops when a new log is too large", [all_of(sb, put(log_name, b"x" * (LOG_CAP + 1)))])
+        hh = mkhome(tmp / "h-wide-base")
+        put(log_name, b"old")(hh)
+        b = home_base(hh)
+        grow(b"x")(hh)
+        check("run-wide home: a baseline daily log stays an existing entry that must not change", home_writes(hh, b, man, {}), ["home_write"])
+        st_ns = types.SimpleNamespace(codex_home=str(hh), home_manifest=man)
+        check("the baseline day's log is refused before the first paid turn", [home_ready(home_base(hh), man), home_ready(home_base(mkhome(tmp / "h-ready")), None), home_ready(home_base(mkhome(tmp / "h-ready2")), man)], [["home_dayfile"], ["home_inventory"], []])
+        try:
+            home_state(st_ns)
+            got = "accepted"
+        except EvalAbort as e:
+            got = e.reason
+        check("home_state refuses such a baseline", got, "isolation")
+        st_ns = types.SimpleNamespace(codex_home=str(mkhome(tmp / "h-state")), home_manifest=man)
+        check("home_state keeps one baseline and record for every repetition", (home_state(st_ns) is home_state(st_ns), sorted(home_state(st_ns))), (True, ["base", "manifest", "seen"]))
+        check("home_state's record stays out of run.json", sorted(run_args_record(st_ns)), ["codex_home"])
+        with_inv = mkhome(tmp / "h-state2")
+        put("skills/.system/a/SKILL.md", b"s")(with_inv)
+        check("a home that already holds skills/.system needs no inventory", home_ready(home_base(with_inv), None), [])
+
+        # ---- the trusted inventory file: a plain file pinned by its SHA-256, folders listed, no marker, no dots ----
+        def inv_file(obj):
+            p = tmp / f"inv-{secrets.token_hex(3)}.json"
+            raw = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+            p.write_bytes(raw)
+            return p, hashlib.sha256(raw).hexdigest()
+
+        def inv_got(obj, digest=None):
+            p, d = inv_file(obj)
+            try:
+                return load_inventory(p, digest or d) == obj
+            except SystemExit:
+                return "refused"
+        check("inventory: the reviewed shape is accepted", inv_got(man), True)
+        for nm, bad_inv in (("an empty one", {}), ("a list", [1]), ("a folder missing for a file", {"a/SKILL.md": 30}), ("a file as a parent", {"a": 3, "a/b": 1}), ("a dot component", {"a": None, "a/..": 1}),
+                            ("the marker", {".codex-system-skills.marker": 3}), ("a negative size", {"a": None, "a/b": -1}), ("a float size", {"a": None, "a/b": 1.5}), ("a bool size", {"a": None, "a/b": True}),
+                            ("a path with a backslash", {"a\\b": 1}), ("a rooted path", {"/a": 1})):
+            check(f"inventory: {nm} is refused", inv_got(bad_inv), "refused")
+        check("inventory: another digest is refused", inv_got(man, "0" * 64), "refused")
+        check("inventory: a malformed digest is refused", inv_got(man, "A" * 64), "refused")
+        check("inventory: broken JSON is refused", inv_got(b"{not json"), "refused")
+        try:
+            load_inventory(tmp / "no-such.json", "0" * 64)
+            got = "accepted"
+        except SystemExit:
+            got = "refused"
+        check("inventory: a missing file is refused", got, "refused")
+
+        # ---- stderr: a bounded pipe, nothing or exactly the known four lines, never kept ----
+        four = ["one", "two", "three", "four"]
+        g["ADVISORY"] = hashlib.sha256("\n".join(four).encode()).hexdigest().upper()
+        try:
+            for nm, data, want in (("empty", "", "none"), ("blank", " \n", "none"), ("exact", "\n".join(four), "official"), ("exact with a final newline", "\n".join(four) + "\n", "official"),
+                                   ("three lines", "\n".join(four[:3]), "other"), ("a changed line", "\n".join([*four[:3], "4"]), "other"),
+                                   ("five lines", "\n".join([*four, "x"]), "other"), ("a warning", "WARNING: x", "other"),
+                                   ("more than the cap", "x" * (STDERR_CAP + 1), "other")):
+                box = {"text": "", "over": False}
+                drain_stderr(io.StringIO(data), box)
+                check(f"stderr {nm}: held at most the cap, then dropped", (len(box["text"]) <= STDERR_CAP, codex_stderr(box), box["text"]), (True, want, ""))
+        finally:
+            g["ADVISORY"] = saved_adv
         h = mkhome(tmp / "h3")
         (h / "sessions" / "2026").mkdir(parents=True)
         check("home: empty session folders are fine", hr(h), [])
@@ -1935,7 +2625,7 @@ def guard_checks(check, tmp, planted):
             Rep.session_a = session_a
             d = tmp / "runs" / ("20261213-010203-claude-codex+codex-claude-" + secrets.token_hex(3))
             d.mkdir(parents=True)
-            ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model="m", codex_effort="medium", codex_home=str(home_run), probe_home=False)
+            ns = types.SimpleNamespace(claude_model="sonnet", claude_effort="medium", codex_model="m", codex_effort="medium", codex_home=str(home_run), probe_home=False, home_manifest=man)
             try:
                 run_rep(ns, d, None, "claude", "codex", 1, "main", ["on"], 1)
                 return "went on"
@@ -1948,7 +2638,19 @@ def guard_checks(check, tmp, planted):
             setattr(Rep, k, saved_methods[k])
         g["REPO"] = tmp / "repo"
         (tmp / "repo").mkdir()
-        run_args = types.SimpleNamespace(conds="on", pairs="claude-codex", reps=1, claude_version="2.1.251", codex_home=str(home_run))
+        run_args = types.SimpleNamespace(conds="on", pairs="claude-codex", reps=1, claude_version="2.1.251", codex_home=str(home_run),
+                                         release_sha256=None)
+        # Even an invalid registration must take the staged path and stop before a build or version probe.
+        run_args.release_sha256 = "0" * 64
+        calls = []
+        g["sh"] = lambda *a, **kw: calls.append(a)
+        try:
+            run(run_args, home_run)
+        except EvalAbort as err:
+            check("registration refusal precedes every child", (err.reason, calls), ("isolation", []))
+        else:
+            check("invalid registration refused", False, True)
+        run_args.release_sha256 = None
         g["DEFERRED"] = False
         g["sh"] = hang
         try:
@@ -2146,6 +2848,8 @@ def selfcheck():
     def check(name, got, want, detail=""):
         results.append((name, got, want, detail))
     try:
+        import runpy
+        check("paired release schedule, boundaries and incomplete trials", runpy.run_path(str(HERE / "regression.py"))["selfcheck"](g), True)
         # the stored rows go through the same query as a live run: a synthetic database with the real text columns
         db = tmp / "membaton.db"
         c = sqlite3.connect(db)
@@ -2561,13 +3265,22 @@ def run_rep(args, run_dir, exe, a_host, b_host, n, cell, conds, attempt):
         if reasons:
             rep.out["isolation"] = reasons
             raise EvalAbort("isolation", "the Codex test home")
+        st = home_state(args)  # the run's one baseline, not one per repetition
+        rep.home_base, rep.home_manifest, rep.home_seen = st["base"], st["manifest"], st["seen"]
         rep.setup(exe)
+        if getattr(args, "release", None):
+            args.release.check(rep)
         rep.seed()
+        if getattr(args, "release", None):
+            args.release.check(rep)
         rep.session_a()
         if not rep.out["valid"]:
             log(f"{rep.id}: session A missed its scripted state {rep.out['a_state']}; discarded")
         elif cell == "now":
             rep.session_b("now", rep.work)  # before the summary: the second prompt carries the checkpoint
+            if getattr(args, "release", None):
+                rep.stop_daemon()
+                args.release.measure(rep)
         else:
             copies = {}
             for c in conds:
@@ -2627,7 +3340,7 @@ def guardcheck(argv):
     os.environ["TEMP"] = a.temp
     names = [a.sentinel] + a.watch
     rep = {"driver_has": any(n in os.environ for n in names), "roles_checked": 0, "roles_leaked": [], "second_sent": False, "first_ok": False,
-           "opts": [a.pairs, a.conds, a.reps, a.probe_home, a.claude_model, a.claude_effort, a.codex_model, a.codex_effort, a.claude_version, a.codex_home]}
+           "opts": [a.pairs, a.conds, a.reps, a.probe_home, a.claude_model, a.claude_effort, a.codex_model, a.codex_effort, a.claude_version, a.codex_home, a.skills_inventory, a.skills_inventory_sha256]}
     run_dir = Path(a.runs) / "20261213-010203-claude-codex+codex-claude"  # a real paired run's folder name
     run_dir.mkdir(parents=True)
     r = Rep(types.SimpleNamespace(claude_model=a.claude_model, claude_effort=a.claude_effort, codex_model=a.codex_model, codex_effort=a.codex_effort,
@@ -2716,6 +3429,8 @@ def run_parser():
     ap.add_argument("--pairs", default="claude-codex,codex-claude")
     ap.add_argument("--conds", default="on,off,ideal,now")
     ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--release-sha256", help="SHA-256 of the reviewed artifacts/eval/release/plan-staged.json")
+    ap.add_argument("--continuation-sha256", help="verified seal from the completed first direction")
     ap.add_argument("--claude-model", default="sonnet")
     ap.add_argument("--claude-effort", default="medium")
     ap.add_argument("--codex-model", default="gpt-6.2-sol")
@@ -2724,6 +3439,8 @@ def run_parser():
     ap.add_argument("--codex-home", default=str(LOCAL / "membaton-test" / "codex-home"))
     ap.add_argument("--claude-version", help="set by launch.ps1 from the installed file's metadata; a run needs it")
     ap.add_argument("--launcher-nonce", help="set by launch.ps1; the launcher must repeat it in its answer before anything is set up")
+    ap.add_argument("--skills-inventory", help="a JSON inventory of the CLI's skills/.system (path -> size); needed when the Codex home has no skills/.system yet")
+    ap.add_argument("--skills-inventory-sha256", help="the SHA-256 pinning --skills-inventory; both or neither")
     return ap
 
 
@@ -2741,6 +3458,8 @@ def main():
     ap = run_parser()
     ap.add_argument("cmd", choices=["run"])
     args = ap.parse_args()
+    if args.continuation_sha256 and not args.release_sha256:
+        raise SystemExit("a continuation needs the release registration")
     if not args.claude_version or not args.launcher_nonce:
         raise SystemExit("start a run through spikes/eval/launch.ps1")
     global LAUNCH, DEFERRED
@@ -2751,10 +3470,13 @@ def main():
     except EvalAbort as e:
         raise SystemExit(f"no launcher: {e.reason}")
     ch = Path(os.path.abspath(args.codex_home))  # not resolve(): links are judged before anything follows them
-    reasons = home_reasons(ch, "absent")
+    reasons = home_reasons(ch, "absent") + selection_reasons(ch, args.codex_model, args.codex_effort)
     if reasons:
         raise SystemExit(f"the Codex test home is refused: {', '.join(reasons)}")
     args.codex_home = str(ch)
+    if bool(args.skills_inventory) != bool(args.skills_inventory_sha256):
+        raise SystemExit("the skills inventory needs its SHA-256")
+    args.home_manifest = load_inventory(args.skills_inventory, args.skills_inventory_sha256) if args.skills_inventory else None  # refused here, before any paid turn
     lock = ch / ".eval-lock"  # two runs must never share a CODEX_HOME: B could read the other run's sessions
     try:
         lock.touch(exist_ok=False)
@@ -2777,7 +3499,7 @@ def main():
 
 def run_args_record(args):
     """The options recorded in run.json: everything but the launcher's internal nonce."""
-    return {k: v for k, v in vars(args).items() if k != "launcher_nonce"}
+    return {k: v for k, v in vars(args).items() if k not in ("launcher_nonce", "home_manifest", "home_state")}
 
 
 def run_cells(args, run_dir, exe, conds, main_conds):
@@ -2796,14 +3518,19 @@ def run(args, ch):
     global DEFERRED
     conds = args.conds.split(",")
     main_conds = [c for c in conds if c != "now"]
-    try:
-        r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], env=cargo_env(), timeout=1800)
-    except EvalAbort as e:  # a timed-out build may still be running: the lock stays
-        DEFERRED = DEFERRED or e.deferred
-        raise
-    if r.returncode:
-        raise SystemExit("cargo build failed")
-    exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
+    if args.release_sha256:
+        import runpy
+        release = runpy.run_path(str(HERE / "regression.py"))["Release"](globals(), args)
+        exe = release.images["candidate"]  # validated against both the registration and the c8 image before --version
+    else:
+        try:
+            r = sh(["cargo", "build", "-q", "--manifest-path", REPO / "Cargo.toml"], env=cargo_env(), timeout=1800)
+        except EvalAbort as e:  # a timed-out build may still be running: the lock stays
+            DEFERRED = DEFERRED or e.deferred
+            raise
+        if r.returncode:
+            raise SystemExit("cargo build failed")
+        exe = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target") / "debug" / "membaton.exe"
     run_dir = REPO / "artifacts" / "eval" / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + args.pairs.replace(",", "+"))
     run_dir.mkdir(parents=True)
     vroot = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"  # an own profile for the two --version calls (no model call)
@@ -2826,7 +3553,12 @@ def run(args, ch):
     (run_dir / "run.json").write_text(json.dumps({"args": run_args_record(args), "versions": versions, "commit": commit}, indent=1), encoding="utf-8")
     log(f"run {run_dir.name}: {versions} {commit}")
     try:
-        run_cells(args, run_dir, exe, conds, main_conds)
+        if args.release_sha256:
+            args.release = release
+            release.run(run_dir)
+        else:
+            home_state(args)
+            run_cells(args, run_dir, exe, conds, main_conds)
     except EvalAbort as e:  # one failure ends everything: no further cell, prompt or direction
         DEFERRED = DEFERRED or e.deferred
         (run_dir / "abort.json").write_text(json.dumps({"reason": e.reason, "detail": e.detail, "rep": e.rep, "deferred": e.deferred}), encoding="utf-8")

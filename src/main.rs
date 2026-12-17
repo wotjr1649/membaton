@@ -136,6 +136,26 @@ enum Cmd {
         #[command(subcommand)]
         action: RetentionCmd,
     },
+    /// Memory for new sessions of a host in this worktree: exclude, normal, or status (a running or excluded session is not changed)
+    Memory {
+        #[arg(value_enum)]
+        host: SessionHost,
+        #[arg(value_enum)]
+        action: SessionAction,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SessionHost {
+    Claude,
+    Codex,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SessionAction {
+    Exclude,
+    Normal,
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -309,6 +329,14 @@ fn main() -> ExitCode {
         }
         Cmd::Restore { id } => return memory(|call, ui, cwd, _| memcli::restore(call, ui, cwd, id)),
         Cmd::Prune => return memory(|call, ui, _, _| memcli::prune(call, ui)),
+        Cmd::Memory { host, action } => {
+            let (host, action) = (if let SessionHost::Claude = host { "claude" } else { "codex" }, match action {
+                SessionAction::Exclude => "exclude",
+                SessionAction::Normal => "normal",
+                SessionAction::Status => "status",
+            });
+            return memory(|call, ui, cwd, _| memcli::session_default(call, ui, cwd, host, action));
+        }
         Cmd::Retention { action: RetentionCmd::Apply { dry_run } } => return memory(|call, ui, _, _| memcli::retention_apply(call, ui, dry_run)),
     };
     let result = daemon::resolve_home(arg).and_then(|home| match action {

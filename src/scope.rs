@@ -20,7 +20,12 @@ pub const MARKER: &str = ".membaton";
 pub const MAX_HOST_PROCESSES: usize = 8;
 
 pub fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    sha256(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The 32 raw bytes of a SHA-256 (what a range reference stores, P8d4).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
 }
 
 /// Display form of a path: dunce (no `\\?` prefix), `/` separators, uppercase drive letter, NFC.
@@ -99,6 +104,18 @@ struct Ran {
     complete: bool,
 }
 
+/// U131: whether the path may not be answered by `stop`: a `.git` (file or folder, readable or not) lies between `start` and `stop`
+/// (`stop` excluded), which git skips when it cannot read it, or this cannot be told: a path that does not resolve, a `stop` that is not
+/// proven to be an ancestor, a `.git` whose state cannot be read. Stat calls only; all of it is one no-answer, never leave to a parent.
+fn skipped_git(start: &Path, stop: &Path) -> bool {
+    let (Ok(start), Ok(stop)) = (dunce::canonicalize(start), dunce::canonicalize(stop)) else { return true };
+    let held = |a: &Path| a.join(".git").symlink_metadata().map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true);
+    !start.starts_with(&stop) || start.ancestors().take_while(|a| *a != stop).any(held)
+}
+
+/// The variables that point git at a repository, a working tree or its stores (U134); none is inherited by a git child.
+const REPO_VARS: [&str; 6] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+
 /// git's stdout cap (0016 spec 3).
 pub const GIT_OUTPUT_CAP: usize = 256 * 1024;
 
@@ -160,12 +177,38 @@ impl Git {
     /// stdout is capped at 256 KiB; output not read to its end keeps only its whole records (0016 spec 3).
     fn exec(&self, dir: &Path, args: &[&str], locate: bool) -> std::io::Result<Option<Ran>> {
         use crate::proc::{self, Kind, Opts, Pipe};
+        let started = std::time::Instant::now();
+        let mut limit = self.timeout;
         let mut cmd = Command::new(&self.path);
-        cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "--no-optional-locks", "-C"]).arg(dir).args(args);
+        // U134: this child alone ignores a repository location it inherited; the folder it is given decides (ordinary configuration and trust stay)
+        for var in REPO_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "--no-optional-locks", "-C"]).arg(dir);
         if locate {
             cmd.env("LC_ALL", "C");
+        } else if let Some(parent) = dir.parent() {
+            // U131: a read of a known worktree root stops at that folder: a damaged checkout never answers with an enclosing repository's
+            // facts. Set on this child alone (replacing any inherited value). A root that is not absolute gets no answer.
+            match parent.to_str() {
+                Some(p) if dir.is_absolute() && !p.contains(';') => cmd.env("GIT_CEILING_DIRECTORIES", p),
+                // a parent the variable cannot hold (`;` is its separator, and Windows' `join_paths` would quote it for nobody to read): git's own
+                // discovery must first find this very folder as a top (its trust checks included), and the read is then fixed to its own `.git`;
+                // the two share the one time allowance of the read
+                _ if dir.is_absolute() && self.is_top(dir) => {
+                    limit = self.timeout.saturating_sub(started.elapsed());
+                    cmd.arg("--git-dir=.git")
+                }
+                _ => return Ok(None),
+            };
+        } else if !dir.has_root() {
+            return Ok(None);
         }
-        let o = Opts { stdout: Pipe::Read(GIT_OUTPUT_CAP), stderr: if locate { Pipe::Read(4096) } else { Pipe::Null }, ..Opts::new(Kind::Owned, self.timeout) };
+        if limit.is_zero() {
+            return Ok(None);
+        }
+        cmd.args(args);
+        let o = Opts { stdout: Pipe::Read(GIT_OUTPUT_CAP), stderr: if locate { Pipe::Read(4096) } else { Pipe::Null }, ..Opts::new(Kind::Owned, limit) };
         let out = match proc::run(&mut cmd, o) {
             Ok(o) => o,
             Err(proc::Error::Spawn(e)) => return Err(e),
@@ -175,6 +218,12 @@ impl Git {
         let text = if out.complete { &out.stdout[..] } else { whole_records(&out.stdout) };
         let lossy = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         Ok(Some(Ran { code: status.code(), out: lossy(text), err: lossy(&out.stderr), complete: out.complete }))
+    }
+
+    /// Whether git, by its own discovery and trust checks, finds `dir` itself as the top of a checkout, never an enclosing one.
+    fn is_top(&self, dir: &Path) -> bool {
+        let Located::Repo(top, _) = self.locate(dir) else { return false };
+        matches!((dunce::canonicalize(top), dunce::canonicalize(dir)), (Ok(a), Ok(b)) if a == b)
     }
 
     /// A call that exited with 0.
@@ -189,15 +238,20 @@ impl Git {
     /// Where `path` stands (spec 2.1): only git's own "not a git repository" answer, or no git at all (an empty
     /// path, or one naming no program), is `NotRepo`; a timeout, any other error and malformed output are `NoAnswer`.
     pub fn locate(&self, path: &Path) -> Located {
+        self.locate_ran(path).0
+    }
+
+    /// `locate`, and whether git itself ran and answered (false: no git at all, so a `.git` found later was never judged by it).
+    fn locate_ran(&self, path: &Path) -> (Located, bool) {
         if self.path.as_os_str().is_empty() {
-            return Located::NotRepo;
+            return (Located::NotRepo, false);
         }
         let ran = match self.exec(path, &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], true) {
             Ok(Some(r)) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Located::NotRepo,
-            _ => return Located::NoAnswer,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Located::NotRepo, false),
+            _ => return (Located::NoAnswer, true),
         };
-        match ran.code {
+        let found = match ran.code {
             Some(0) => {
                 let mut l = ran.out.lines().map(str::trim);
                 // exactly two non-empty lines: anything more is malformed output
@@ -208,7 +262,8 @@ impl Git {
             }
             Some(128) if ran.err.starts_with("fatal: not a git repository") => Located::NotRepo,
             _ => Located::NoAnswer,
-        }
+        };
+        (found, true)
     }
 
     /// Branch and HEAD; `(unknown)` and NULL on any failure (timeout, empty repository, safe.directory).
@@ -411,7 +466,10 @@ impl Scoper {
         if self.panic_at.as_deref() == Some(path) {
             panic!("injected lookup panic");
         }
-        let scope = match self.git.locate(Path::new(path)) {
+        let (located, git_ran) = self.git.locate_ran(Path::new(path));
+        let scope = match located {
+            // U131: a `.git` between the path and the found root is one git could not read, so the root is an enclosing repository's
+            Located::Repo(top, _) if skipped_git(Path::new(path), Path::new(&top)) => return Err(NoAnswer),
             Located::Repo(top, common) => {
                 let (wt, pr) = (display_path(&top), display_path(&common));
                 Scope { project_id: scope_id(&pr), worktree_id: scope_id(&wt), project_path: pr, worktree_path: wt, git: true }
@@ -421,6 +479,10 @@ impl Scoper {
                 let Ok(start) = dunce::canonicalize(path) else { return Ok(None) };
                 // a file only: a folder of that name, such as the home `~/.membaton`, is no marker (0003 D5d)
                 let Some(dir) = start.ancestors().find(|d| d.join(MARKER).is_file()) else { return Ok(None) };
+                // U131: the same for an unreadable checkout between the path and the marker
+                if git_ran && skipped_git(&start, dir) {
+                    return Err(NoAnswer);
+                }
                 let wt = display_path(&dir.to_string_lossy());
                 // Reading: the marker plays the role of the git common dir, so the two ids differ.
                 let pr = format!("{}/{MARKER}", wt.trim_end_matches('/'));
@@ -574,6 +636,8 @@ pub struct Registered {
     pub ignored_cwd: Option<String>,
     /// A new session in a Git scope: the branch read at registration, for its session-start injection.
     pub start_git: Option<GitState>,
+    /// A new session that the worktree's default (U120) switched off at its registration.
+    pub defaulted: bool,
 }
 
 pub fn upsert_scope(conn: &Connection, s: &Scope, now: i64) -> rusqlite::Result<()> {
@@ -681,9 +745,14 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
                     call.clear_host
                 ],
             )?;
+            // a session that really moves to another worktree leaves its transient task choice and any waiting handoff look behind: coming
+            // back later never silently applies them again (the selection of a worktree is not a fact of the next one)
+            if moved.is_some_and(|c| c.worktree_id != s.worktree_id) {
+                crate::taskctl::leave_worktree(&tx, call.host.as_str(), call.session_id)?;
+            }
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
-            Ok(Registered { session, new: false, ignored_cwd, start_git: None })
+            Ok(Registered { session, new: false, ignored_cwd, start_git: None, defaulted: false })
         }
         None => {
             let anchor = anchor(call)?;
@@ -714,9 +783,11 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
                     hook_seq
                 ],
             )?;
+            // U120: the host's default of this worktree applies at the first registration only, in the same transaction
+            let defaulted = crate::exclusion::default_on(&tx, call.host.as_str(), &scope.worktree_id)? && crate::exclusion::mark(&tx, call.host.as_str(), call.session_id)?;
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;
-            Ok(Registered { session, new: true, ignored_cwd, start_git: scope.git.then_some(git) })
+            Ok(Registered { session, new: true, ignored_cwd, start_git: scope.git.then_some(git), defaulted })
         }
     }
 }

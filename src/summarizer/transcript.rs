@@ -2,8 +2,6 @@
 //! (0001 evidence, S1c), the last turn record, and the item and total limits.
 
 use crate::scope::Host;
-use serde::Deserialize;
-use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fs::File;
@@ -21,7 +19,8 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// 3: mixed assistant request copies (tool uses beside text and reasoning).
 /// 4: Codex world state, token usage and thread settings records.
 /// 5: Claude `repl-mode` and Codex web search extension records (U115).
-pub const PARSER: i64 = 5;
+/// 6: Codex sleep completions and inter-agent communication metadata (U213).
+pub const PARSER: i64 = 6;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 pub const TEXT_MAX: usize = 2000;
@@ -129,6 +128,10 @@ pub struct Item {
     /// text entry of a Codex message, which one line joins). Provenance for the conflict evidence of 0017 P6 and nothing else: empty for
     /// every other item, never rendered, never part of a digest.
     pub typed: Vec<usize>,
+    /// For a `User:` item: the control of the prompt as it was typed, judged on the whole text before any trimming or cut for display, as
+    /// the hook judges it (the first physical line). Transient: an item is never stored; `Flow` reads it so a leading blank line or a
+    /// long line cut for display cannot change what the prompt was.
+    pub control: Option<crate::control::Kind>,
 }
 
 /// What one complete transcript line is.
@@ -177,12 +180,31 @@ pub fn joined(p: &Part) -> String {
     lines.join("\n")
 }
 
-/// The text of audited content (see `element_ok`): only elements of a known text type are read.
-fn text_of(v: &Value) -> String {
+/// The text of audited content (see `element_ok`): only elements of a known text type are read; and the number of elements of a text type
+/// (1 for a string). Err when `alive` says the time is up (looked at every `POLL` elements).
+fn text_of(v: &Value, alive: &dyn Fn() -> bool) -> Result<(String, usize), &'static str> {
     match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().filter(|b| b["type"].as_str().is_some_and(|t| TEXT_TYPES.contains(&t))).filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
-        _ => String::new(),
+        Value::String(s) => Ok((s.clone(), 1)),
+        Value::Array(a) => {
+            let (mut out, mut entries, mut pieces) = (String::new(), 0, 0);
+            for (n, b) in a.iter().enumerate() {
+                if n % POLL as usize == 0 && !alive() {
+                    return Err("time");
+                }
+                if b["type"].as_str().is_some_and(|t| TEXT_TYPES.contains(&t)) {
+                    entries += 1;
+                    if let Some(t) = b["text"].as_str() {
+                        if pieces > 0 {
+                            out.push('\n');
+                        }
+                        pieces += 1;
+                        out.push_str(t);
+                    }
+                }
+            }
+            Ok((out, entries))
+        }
+        _ => Ok((String::new(), 1)),
     }
 }
 
@@ -216,31 +238,48 @@ struct Builder<'a> {
     items: Vec<Item>,
     files: Vec<String>,
     clean: &'a dyn Fn(&str) -> String,
+    /// The time limit of an excerpt verification (always true for a summary input): looked at before each text is cleaned.
+    alive: &'a dyn Fn() -> bool,
 }
 
 impl Builder<'_> {
     /// A User or Assistant text: well-formed embedded data blocks are removed first. `typed`: the input blocks of a User line.
     fn text(&mut self, label: &str, s: &str, typed: Vec<usize>) {
-        self.push(label, &without_blocks(s), TEXT_MAX, typed);
+        if !(self.alive)() {
+            return;
+        }
+        // judged on the text exactly as typed, as the hook judges it: removing an embedded data block first could leave a control behind that
+        // the prompt never began with. Only the action and the work bit are kept, never an operand or a new name.
+        let control = if label == "User" { crate::control::parse(s).map(|c| c.kind()) } else { None };
+        self.push(label, &without_blocks(s), TEXT_MAX, typed, control);
     }
     fn item(&mut self, label: &str, s: &str, max: usize) {
-        self.push(label, s, max, vec![]);
+        self.push(label, s, max, vec![], None);
     }
-    fn push(&mut self, label: &str, s: &str, max: usize, typed: Vec<usize>) {
+    fn push(&mut self, label: &str, s: &str, max: usize, typed: Vec<usize>, control: Option<crate::control::Kind>) {
+        if !(self.alive)() {
+            return;
+        }
         let c = (self.clean)(s);
         if !c.trim().is_empty() {
-            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![], typed });
+            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![], typed, control });
         }
     }
     /// Failed results keep their first 300 characters.
     fn failed(&mut self, s: &str) {
+        if !(self.alive)() {
+            return;
+        }
         let c = (self.clean)(s);
         let n = c.chars().count();
         let first: String = c.chars().take(FAILED_MAX).collect();
         let tail = if n > FAILED_MAX { format!("[… {} characters left out …]", n - FAILED_MAX) } else { String::new() };
-        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![], typed: vec![] });
+        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![], typed: vec![], control: None });
     }
     fn file(&mut self, p: &str) {
+        if !(self.alive)() {
+            return;
+        }
         let c = limit_item(&(self.clean)(p), PATH_MAX);
         if !c.is_empty() && self.files.len() < FILES_MAX && !self.files.contains(&c) {
             self.files.push(c);
@@ -251,7 +290,7 @@ impl Builder<'_> {
         if !self.files.is_empty() {
             match self.items.last_mut() {
                 Some(i) => i.files = self.files,
-                None => self.items.push(Item { text: String::new(), files: self.files, typed: vec![] }),
+                None => self.items.push(Item { text: String::new(), files: self.files, typed: vec![], control: None }),
             }
         }
         self.items
@@ -426,8 +465,8 @@ enum FieldKind {
     StrsOrNull,
     /// An array of any values (opaque: never read).
     Arr,
-    /// A web search extension item (U115).
-    Web,
+    /// A recognized completed Codex extension.
+    Extension,
     /// A nonnegative signed 64-bit integer.
     Count,
     /// An array of nonblank strings.
@@ -507,7 +546,11 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::StrOrNull => v.is_null() || v.is_string(),
         FieldKind::StrsOrNull => v.is_null() || all(Value::is_string),
         FieldKind::Arr => v.is_array(),
-        FieldKind::Web => object_ok(v, CODEX_WEB_ITEM) && web_action_ok(&v["action"]),
+        FieldKind::Extension => match v["kind"].as_str() {
+            Some("web.search") => object_ok(v, CODEX_WEB_ITEM) && web_action_ok(&v["action"]),
+            Some("clock.sleep") => object_ok(v, CODEX_SLEEP_ITEM),
+            _ => false,
+        },
         FieldKind::Count => v.as_i64().is_some_and(|n| n >= 0),
         FieldKind::Names => all(nonblank),
         FieldKind::Counts => object_ok(v, CODEX_COUNTS),
@@ -525,9 +568,25 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
 /// value) or order the pair has. It also notes whether any `type` of the line itself says `session_meta`: an ambiguous line that may be
 /// a Codex session boundary still has a say about ownership, copied history and origin (the evidence reader), though never about text.
 /// Everything else is read as before, opaque data included.
+///
+/// `alive` is the verification's time limit (the excerpt reader's; always true elsewhere): looked at every `POLL` array elements and
+/// object members, so a record of very many of them stops with an error, as any malformed line does, when the time is up.
 struct Scan<'a> {
     level: Option<u8>,
     seen: &'a std::cell::Cell<(bool, bool, bool)>,
+    alive: &'a dyn Fn() -> bool,
+    steps: &'a std::cell::Cell<u32>,
+}
+
+/// How many elements of one record the parse reads between two looks at the time.
+const POLL: u32 = 64;
+
+impl Scan<'_> {
+    fn on_time<E: serde::de::Error>(&self) -> Result<(), E> {
+        let n = self.steps.get();
+        self.steps.set(n.wrapping_add(1));
+        if n.is_multiple_of(POLL) && !(self.alive)() { Err(E::custom("time limit")) } else { Ok(()) }
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Scan<'_> {
@@ -562,24 +621,39 @@ impl<'de> Visitor<'de> for Scan<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
         let mut v = Vec::new();
-        while let Some(x) = a.next_element::<Value>()? {
+        self.on_time::<A::Error>()?;
+        // an element is read by this same visitor, one level (None) that learns nothing: as `Value` reads it, with a look at the time
+        // every `POLL` elements and members of any depth (a large sub-document is no exception)
+        while let Some(x) = a.next_element_seed(Scan { level: None, seen: self.seen, alive: self.alive, steps: self.steps })? {
+            self.on_time::<A::Error>()?;
             v.push(x);
         }
         Ok(Value::Array(v))
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        let Some(level) = self.level else { return Value::deserialize(MapAccessDeserializer::new(a)) };
         let mut map = serde_json::Map::new();
+        // below the structural levels: the members of `Value`'s own reading (a repeated key keeps the last), nothing learnt, the time looked at
+        let Some(level) = self.level else {
+            self.on_time::<A::Error>()?;
+            while let Some(k) = a.next_key::<String>()? {
+                self.on_time::<A::Error>()?;
+                let v = a.next_value_seed(Scan { level: None, seen: self.seen, alive: self.alive, steps: self.steps })?;
+                map.insert(k, v);
+            }
+            return Ok(Value::Object(map));
+        };
+        self.on_time::<A::Error>()?;
         while let Some(k) = a.next_key::<String>()? {
+            self.on_time::<A::Error>()?;
             let below = match (level, k.as_str()) {
                 (0, "payload") => Some(1),
                 (1, "item") => Some(2),
                 (2, "action") => Some(3),
                 _ => None,
             };
-            let v = a.next_value_seed(Scan { level: below, seen: self.seen })?;
+            let v = a.next_value_seed(Scan { level: below, seen: self.seen, alive: self.alive, steps: self.steps })?;
             let (mut repeated, mut new, mut boundary) = self.seen.get();
-            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode")) | (2, Some("Extension")));
+            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata")) | (2, Some("Extension")));
             boundary |= level == 0 && k == "type" && v.as_str() == Some("session_meta");
             repeated |= map.insert(k, v).is_some();
             self.seen.set((repeated, new, boundary));
@@ -597,9 +671,15 @@ pub struct Line {
 }
 
 pub fn parse_line(text: &str) -> serde_json::Result<Line> {
+    parse_line_within(text, &|| true)
+}
+
+/// `parse_line` that fails, as for a malformed line, when `alive` says the time is up (looked at while the record is read).
+pub fn parse_line_within(text: &str, alive: &dyn Fn() -> bool) -> serde_json::Result<Line> {
     let seen = std::cell::Cell::new((false, false, false));
+    let steps = std::cell::Cell::new(0);
     let mut d = serde_json::Deserializer::from_str(text);
-    let v = Scan { level: Some(0), seen: &seen }.deserialize(&mut d)?;
+    let v = Scan { level: Some(0), seen: &seen, alive, steps: &steps }.deserialize(&mut d)?;
     d.end()?;
     let (repeated, new, boundary) = seen.get();
     Ok(Line { value: v, ambiguous: repeated && new, boundary })
@@ -726,10 +806,14 @@ fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
         if !user {
             return b.text("Assistant", s, vec![]);
         }
+        if !(b.alive)() {
+            return;
+        }
         match host_record(s) {
             Rec::Typed => b.text("User", s, vec![block]),
             Rec::Left => {}
-            Rec::Tool(l) => b.item("Tool", &without_blocks(&l), TOOL_MAX),
+            Rec::Tool(l) if (b.alive)() => b.item("Tool", &without_blocks(&l), TOOL_MAX),
+            Rec::Tool(_) => {}
         }
     };
     if let Some(s) = content.as_str() {
@@ -737,13 +821,16 @@ fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     }
     let mut texts = 0;
     for blk in content.as_array().into_iter().flatten() {
+        if !(b.alive)() {
+            return Err("time");
+        }
         block_ok(blk, user)?;
         match blk["type"].as_str() {
             Some("text") => {
                 text(b, blk["text"].as_str().ok_or("text")?, texts);
                 texts += 1;
             }
-            Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"])),
+            Some("tool_result") if flag(blk, "is_error") => b.failed(&text_of(&blk["content"], b.alive)?.0),
             Some("tool_use") => b.item("Tool", &tool_line(blk["name"].as_str().ok_or("tool_use")?, &blk["input"]), TOOL_MAX),
             _ => {}
         }
@@ -808,6 +895,7 @@ const CODEX_OUTER: &[(&str, FieldKind)] = &[("timestamp", FieldKind::Name), ("or
 /// Codex bookkeeping records (0018 spec 3, Codex bookkeeping records): the outer `type`, the payload `type` where the record
 /// is an `event_msg`, and the exact payload fields. Nothing is read out of them.
 const CODEX_META: &[(&str, Option<&str>, Fields)] = &[
+    ("inter_agent_communication_metadata", None, &[("trigger_turn", FieldKind::Bool)]),
     ("world_state", None, &[("full", FieldKind::Bool), ("state", FieldKind::Obj)]),
     (
         "token_usage_record",
@@ -829,22 +917,38 @@ const CODEX_META: &[(&str, Option<&str>, Fields)] = &[
 
 /// Message `content`: a string, or elements that are objects of a known type: a text type with a string `text`, or a
 /// non-text type (images, skills, mentions). A text under an unknown type is a changed shape.
-fn codex_message(c: &Value) -> Result<(), &'static str> {
+fn codex_message(c: &Value, alive: &dyn Fn() -> bool) -> Result<(), &'static str> {
     match c {
         Value::String(_) => Ok(()),
-        Value::Array(a) => a.iter().all(element_ok).then_some(()).ok_or("content"),
+        Value::Array(a) => {
+            for (n, e) in a.iter().enumerate() {
+                if n % POLL as usize == 0 && !alive() {
+                    return Err("time");
+                }
+                if !element_ok(e) {
+                    return Err("content");
+                }
+            }
+            Ok(())
+        }
         _ => Err("content"),
     }
 }
 
 /// The payload of a completed web search extension (U115, transcript.md): the item's own fields are `CODEX_WEB_ITEM`.
-const CODEX_WEB_PAYLOAD: &[(&str, FieldKind)] = &[
+const CODEX_EXTENSION_PAYLOAD: &[(&str, FieldKind)] = &[
     ("type", FieldKind::Lit("item_completed")),
     ("thread_id", FieldKind::Name),
     ("turn_id", FieldKind::Name),
     ("started_at_ms", FieldKind::Uint),
     ("completed_at_ms", FieldKind::Uint),
-    ("item", FieldKind::Web),
+    ("item", FieldKind::Extension),
+];
+const CODEX_SLEEP_ITEM: Fields = &[
+    ("type", FieldKind::Lit("Extension")),
+    ("kind", FieldKind::Lit("clock.sleep")),
+    ("id", FieldKind::Name),
+    ("durationMs", FieldKind::Uint),
 ];
 const CODEX_WEB_ITEM: &[(&str, FieldKind)] = &[
     ("type", FieldKind::Lit("Extension")),
@@ -869,16 +973,15 @@ fn web_action_ok(a: &Value) -> bool {
     }
 }
 
-/// A completed web search extension is left out only whole: the exact outer line, payload, item and action (an ambiguous line never
-/// gets here: `classify` refuses it first).
-fn web_search_ok(r: &Value) -> bool {
-    r.as_object().is_some_and(|o| exact(o, CODEX_OUTER, 0)) && r["payload"].as_object().is_some_and(|p| exact(p, CODEX_WEB_PAYLOAD, 0))
+/// Omit only a whole recognized completion. The parser rejects ambiguous keys first.
+fn extension_ok(r: &Value) -> bool {
+    object_ok(r, CODEX_OUTER) && object_ok(&r["payload"], CODEX_EXTENSION_PAYLOAD)
 }
 
 fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     let t = r["type"].as_str().ok_or("type")?;
     if t == "event_msg" && r["payload"]["type"] == "item_completed" && r["payload"]["item"]["type"] == "Extension" {
-        return web_search_ok(r).then_some(false).ok_or("record");
+        return extension_ok(r).then_some(false).ok_or("record");
     }
     // a bookkeeping record is left out only whole: the exact outer line and payload under its own discriminators
     if let Some((_, _, fields)) = CODEX_META.iter().find(|(top, inner, _)| *top == t && inner.is_none_or(|i| r["payload"]["type"] == i)) {
@@ -898,14 +1001,11 @@ fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
     let it = &r["payload"]["item"];
     match it["type"].as_str().ok_or("item")? {
         "UserMessage" | "AgentMessage" => {
-            codex_message(&it["content"])?;
+            codex_message(&it["content"], b.alive)?;
             // one line joins every text entry of a message, so its provenance is all of them
             let user = it["type"] == "UserMessage";
-            let entries = match &it["content"] {
-                Value::Array(a) => a.iter().filter(|b| b["type"].as_str().is_some_and(|t| TEXT_TYPES.contains(&t))).count(),
-                _ => 1,
-            };
-            b.text(if user { "User" } else { "Assistant" }, &text_of(&it["content"]), if user { (0..entries).collect() } else { vec![] });
+            let (joined, entries) = text_of(&it["content"], b.alive)?;
+            b.text(if user { "User" } else { "Assistant" }, &joined, if user { (0..entries).collect() } else { vec![] });
         }
         "CommandExecution" => {
             let has = |k: &str| it[k].is_string() || it[k].as_array().is_some_and(|a| a.iter().all(Value::is_string));
@@ -939,7 +1039,8 @@ fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
             let name = format!("{}.{}", it["server"].as_str().ok_or("mcp")?, it["tool"].as_str().ok_or("mcp")?);
             b.item("Tool", &tool_line(&name, &it["arguments"]), TOOL_MAX);
             if it["result"]["isError"].as_bool() == Some(true) {
-                b.failed(&text_of(&it["result"]["content"]));
+                let failed = text_of(&it["result"]["content"], b.alive)?.0;
+                b.failed(&failed);
             }
         }
         k if CODEX_ITEMS_LEFT.contains(&k) => return Ok(false),
@@ -952,16 +1053,24 @@ fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
 /// exclusion advances without a call; anything not understood, whatever its wrapper says, is `Unknown`.
 pub fn classify(host: Host, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
     let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };
-    let Ok(Line { value: r, ambiguous, .. }) = parse_line(text) else { return Class::Unknown("json") };
+    let Ok(parsed) = parse_line(text) else { return Class::Unknown("json") };
+    classify_parsed(host, &parsed, clean, &|| true)
+}
+
+/// `classify` of a line that is parsed already, with the same reading: a caller that needs the parsed record too interprets it once.
+/// `alive` is the time limit of an excerpt verification: a record being read when it passes is unknown (the caller looks at the time again).
+pub fn classify_parsed(host: Host, parsed: &Line, clean: &dyn Fn(&str) -> String, alive: &dyn Fn() -> bool) -> Class {
+    let (r, ambiguous) = (&parsed.value, parsed.ambiguous);
     if !r.is_object() || ambiguous {
         return Class::Unknown("record");
     }
-    let mut b = Builder { items: vec![], files: vec![], clean };
+    let mut b = Builder { items: vec![], files: vec![], clean, alive };
     let eligible = match host {
-        Host::Claude => claude_class(&mut b, &r),
-        Host::Codex => codex_class(&mut b, &r),
+        Host::Claude => claude_class(&mut b, r),
+        Host::Codex => codex_class(&mut b, r),
     };
     match eligible {
+        _ if !alive() => Class::Unknown("time"),
         Err(why) => Class::Unknown(why),
         Ok(false) => Class::Left,
         Ok(true) => Class::Items(b.done()),
@@ -1003,7 +1112,7 @@ pub struct Packer {
 impl Packer {
     /// The joined length of the piece so far.
     pub fn chars(&self) -> usize {
-        self.len_with(&Item { text: String::new(), files: vec![], typed: vec![] })
+        self.len_with(&Item { text: String::new(), files: vec![], typed: vec![], control: None })
     }
 
     /// The joined length after adding `it`'s lines and the files it brings.

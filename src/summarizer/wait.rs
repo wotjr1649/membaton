@@ -1,15 +1,17 @@
 //! Wait notices (0018 spec 7): what a running session is told, in the user-only `systemMessage`, while its summaries wait.
 //!
 //! The state sits in the session row (schema 7): the current episode (`wait_id` from `meta.next_seq`, its reason and start
-//! UTC day), the UTC day last issued to the host and the last acknowledged id and day. A notice is issued only when the
+//! daily window), the window last issued to the host and the last acknowledged id and window (the window identities of
+//! [`crate::localtime`], which continue the earlier UTC day numbers). A notice is issued only when the
 //! answer has room for it, and only the hook's ack after it wrote its output (the `lost`/`shown` path, receipts
-//! `wait1:<id>:<UTC day>`) stops the resending. Nothing here reads or prints transcript text, provider output or a credential.
+//! `wait1:<id>:<window>`) stops the resending. Nothing here reads or prints transcript text, provider output or a credential.
 //! An episode ends when its wait does: at the next hook, at the scheduler's sweep and when a run moves the position.
 
-use super::{calls_today, first_available, meta_i64, utc};
+use super::{cap_hit, first_available, meta_i64};
 use crate::core::Core;
 use crate::db;
-use crate::policy::{self, DAY};
+use crate::localtime::{self, Zone};
+use crate::policy;
 use crate::scope::{Host, Session};
 use crate::settings::{Cap, SummarizerSettings};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -77,6 +79,9 @@ struct Why {
 
 /// The machine-wide gates, read once however many sessions are judged against them.
 struct Machine {
+    zone: Zone,
+    /// The daily accounting window (U123) this judgment is made in.
+    day: localtime::Window,
     /// An explicit empty backend list: the opt-out, nothing waits.
     off: bool,
     /// The settings cannot be used (malformed file, invalid backend list), or the daily limit is invalid, 0 or reached.
@@ -93,8 +98,9 @@ fn global(reason: &str, daily: bool, covers: Covers, text: String) -> Why {
 }
 
 impl Machine {
-    fn read(conn: &Connection, s: &SummarizerSettings, w: i64) -> rusqlite::Result<Machine> {
-        let mut m = Machine { off: false, settings: None, daily: None, backend: None };
+    fn read(conn: &Connection, s: &SummarizerSettings, zone: &Zone, w: i64, write: bool) -> rusqlite::Result<Machine> {
+        let day = localtime::window(conn, zone, w, write)?;
+        let mut m = Machine { zone: zone.clone(), day, off: false, settings: None, daily: None, backend: None };
         let list = match &s.backends {
             Err(_) => {
                 m.settings = Some(global("setting", false, Covers { list: true, ..Covers::default() }, "MemBaton's automatic summaries are stopped: `~/.membaton/settings.json` cannot be read or has an invalid `summarizer.backends` or `summarizer.daily_calls`. Pending work is kept and resumes once it is fixed.".into()));
@@ -109,8 +115,11 @@ impl Machine {
         m.daily = match s.daily_calls {
             Cap::Invalid => Some(global("setting", false, DAILY, "MemBaton's automatic summaries are stopped: `summarizer.daily_calls` in `~/.membaton/settings.json` is invalid. Pending work is kept and resumes once the value is fixed.".into())),
             Cap::Limit(0) => Some(global("pause", true, DAILY, "MemBaton's automatic summaries are paused (`summarizer.daily_calls` is 0). Pending work is kept and resumes when the setting is raised or removed.".into())),
-            Cap::Limit(n) if calls_today(conn, w)? >= i64::from(n) => {
-                Some(global("daily", true, DAILY, format!("MemBaton reached its daily limit of {n} calls, so this session's pending summaries wait until 00:00 UTC. Change `summarizer.daily_calls` in `~/.membaton/settings.json`.")))
+            // a clock set back before the window's start (or a record that cannot be matched) says so and reads no usage. It keeps the
+            // reason "daily", so a limit already told and acknowledged in this window is not told again after the clock catches up
+            Cap::Limit(_) if m.day.broken || m.day.outside => Some(global("daily", true, DAILY, format!("MemBaton's automatic summaries wait because {} Pending work is kept.", super::pause_detail(zone, &m.day, w)))),
+            Cap::Limit(n) if cap_hit(s.daily_calls, &m.day, m.day.calls(conn)?) => {
+                Some(global("daily", true, DAILY, format!("MemBaton reached its daily limit of {n} calls, so this session's pending summaries wait until {}. Change `summarizer.daily_calls` in `~/.membaton/settings.json`.", zone.at(m.day.end))))
             }
             _ => None,
         };
@@ -125,7 +134,7 @@ impl Machine {
                     causes.push(format!("{b}+stop"));
                 }
                 if let Some(until) = meta_i64(conn, &format!("summary_limit_until_{b}"))?.filter(|&u| u > w) {
-                    parts.push(format!("{b} reached its usage limit and is used again after {} UTC", utc(until)));
+                    parts.push(format!("{b} reached its usage limit and is used again after {}", zone.at(until)));
                     causes.push(format!("{b}+limit"));
                 }
             }
@@ -166,12 +175,12 @@ fn judge(row: &Row, m: &Machine, w: i64) -> Option<Why> {
             "cap_invalid" => "an invalid storage limit in `~/.membaton/settings.json`",
             _ => "a temporary wait",
         };
-        return Some(Why { reason: reason.clone(), daily: false, covers: Covers::default(), text: format!("MemBaton's summary of this session is delayed by {what}. Pending work is kept; the next attempt is after {} UTC.", utc(*until)) });
+        return Some(Why { reason: reason.clone(), daily: false, covers: Covers::default(), text: format!("MemBaton's summary of this session is delayed by {what}. Pending work is kept; the next attempt is after {}.", m.zone.at(*until)) });
     }
     m.backend.clone()
 }
 
-/// Whether the notice is still owed to the host: a new episode, one not yet acknowledged, or a daily one on a new UTC day.
+/// Whether the notice is still owed to the host: a new episode, one not yet acknowledged, or a daily one in a new daily window.
 fn owed(row: &Row, f: &Why, day: i64) -> bool {
     let same = row.id.is_some() && row.reason.as_deref() == Some(f.reason.as_str());
     !same || row.ack_id != row.id || f.daily && row.ack_day.is_none_or(|d| d < day)
@@ -180,20 +189,20 @@ fn owed(row: &Row, f: &Why, day: i64) -> bool {
 /// What this session's own wait notice says of the host's global notices (nothing when it waits for nothing or for a cause of
 /// its own), read without writing: a start leaves out exactly these before it combines the notices. A wait already acknowledged
 /// still covers them, so the same session is never shown a cause again; a new cause is a new reason (an episode), told anew.
-pub fn covers(core: &Core, ses: &Session, w: i64) -> rusqlite::Result<Covers> {
+pub fn covers(core: &Core, ses: &Session, zone: &Zone, w: i64) -> rusqlite::Result<Covers> {
     let s = core.summarizer.settings();
     let conn = core.conn();
     let Some(row) = conn.query_row(&format!("SELECT {COLS} FROM session WHERE host=?1 AND session_id=?2"), params![ses.host.as_str(), ses.session_id], |r| row_of(r, 0)).optional()? else {
         return Ok(Covers::default());
     };
-    let judged = if row.work { judge(&row, &Machine::read(&conn, &s, w)?, w) } else { None };
+    let judged = if row.work { judge(&row, &Machine::read(&conn, &s, zone, w, false)?, w) } else { None };
     Ok(judged.map_or_else(Covers::default, |f| f.covers))
 }
 
 /// The notice this session is owed at a session start or prompt, if any, with its receipt. Keeps the session's episode: a new
 /// reason starts one, no wait ends it. `fits` says whether the whole answer still fits with the text, so an omitted notice is
 /// never issued (and never counts as delivered).
-pub fn issue(core: &Core, ses: &Session, w: i64, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<Wait>> {
+pub fn issue(core: &Core, ses: &Session, zone: &Zone, w: i64, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<Wait>> {
     let s = core.summarizer.settings();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -202,15 +211,16 @@ pub fn issue(core: &Core, ses: &Session, w: i64, fits: &dyn Fn(&str) -> bool) ->
         return Ok(None);
     };
     // a session with nothing to wait for reads no gate at all
-    let judged = if row.work { judge(&row, &Machine::read(&tx, &s, w)?, w) } else { None };
-    let Some(f) = judged else {
+    let machine = if row.work { Some(Machine::read(&tx, &s, zone, w, true)?) } else { None };
+    let judged = machine.as_ref().and_then(|m| judge(&row, m, w));
+    let (Some(f), Some(machine)) = (judged, machine) else {
         if row.id.is_some() {
             tx.execute(&format!("UPDATE session SET {END} WHERE host=?1 AND session_id=?2"), params![host, sid])?;
         }
         tx.commit()?;
         return Ok(None);
     };
-    let day = w.div_euclid(DAY);
+    let day = machine.day.id;
     let id = match row.id {
         Some(id) if row.reason.as_deref() == Some(f.reason.as_str()) => id,
         _ => {
@@ -236,7 +246,7 @@ pub fn issue(core: &Core, ses: &Session, w: i64, fits: &dyn Fn(&str) -> bool) ->
 /// Ends the episode of every session whose wait is over or whose reason changed, so a later wait is a new one even when no hook
 /// came between them. One read of the sessions that hold an episode, the machine's gates read once and judged in memory, and
 /// a write only for the episodes that end (each ends once, so a pass with nothing to end writes nothing).
-pub fn sweep(core: &Core, w: i64) -> rusqlite::Result<()> {
+pub fn sweep(core: &Core, zone: &Zone, w: i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
     let mut conn = core.conn();
     let held = conn
@@ -246,7 +256,7 @@ pub fn sweep(core: &Core, w: i64) -> rusqlite::Result<()> {
     if held.is_empty() {
         return Ok(());
     }
-    let m = Machine::read(&conn, &s, w)?;
+    let m = Machine::read(&conn, &s, zone, w, false)?;
     let ended: Vec<_> = held.iter().filter(|(_, _, r)| judge(r, &m, w).map(|f| f.reason) != r.reason).collect();
     if ended.is_empty() {
         return Ok(());

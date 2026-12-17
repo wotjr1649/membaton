@@ -695,3 +695,463 @@ fn a_status_over_256_kib_is_incomplete() {
     std::fs::write(repo.join(".gitignore"), "x*\n").unwrap();
     assert_eq!(g.status_paths(&repo), Some((vec![".gitignore".to_string()], true)));
 }
+
+
+#[test]
+fn a_session_that_really_moves_to_another_worktree_leaves_its_transient_choice_behind_and_a_return_does_not_bring_it_back() {
+    let mut f = fixture();
+    let (main, wt, other) = (f.p("main"), f.p("wt"), f.p("other"));
+    for (sid, parent) in [("s1", (100, 1)), ("s2", (200, 2)), ("s3", (300, 3))] {
+        f.claude(sid, Some(&main), &main, parent).unwrap();
+    }
+    // s1 and s2 chose a task and wait for a handoff; s3 chose nothing
+    f.db.conn.execute("UPDATE session SET task_id = 7, task_epoch = 3, recheck_host = 'codex', recheck_session = 'x', recheck_epoch = 4 WHERE session_id IN ('s1', 's2')", []).unwrap();
+    let read = |f: &Fixture, sid: &str| -> (Option<i64>, i64, Option<i64>) {
+        f.db.conn.query_row("SELECT task_id, task_epoch, recheck_epoch FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    };
+    // the same worktree again, and a cwd of another project (ignored): nothing moves
+    f.claude("s1", Some(&main), &main, (100, 1)).unwrap();
+    f.claude("s1", Some(&main), &other, (100, 1)).unwrap();
+    assert_eq!(read(&f, "s1"), (Some(7), 3, Some(4)));
+    // the move: the choice and the waiting look are gone, with a generation of the move
+    let seq = f.claude("s1", Some(&main), &wt, (100, 1)).unwrap().session.hook_seq;
+    assert_eq!(read(&f, "s1"), (None, seq, None));
+    // back again: nothing is reapplied; the other sessions are untouched
+    f.claude("s1", Some(&main), &main, (100, 1)).unwrap();
+    assert_eq!(read(&f, "s1").0, None);
+    assert_eq!(read(&f, "s1").2, None);
+    assert_eq!(read(&f, "s2"), (Some(7), 3, Some(4)));
+    // a session with nothing to leave behind keeps its generation
+    let before = read(&f, "s3");
+    f.claude("s3", Some(&main), &wt, (300, 3)).unwrap();
+    assert_eq!(read(&f, "s3"), before);
+}
+
+// ---- 0017 U131: a damaged checkout never borrows the Git facts of an enclosing repository ----
+
+struct Nest {
+    t: TempDir,
+    outer: std::path::PathBuf,
+    inner: std::path::PathBuf,
+    sub: std::path::PathBuf,
+    parent_head: String,
+    child_head: String,
+}
+
+/// An outer repository with an inner one inside it (a Korean name with a space, as real paths have) and a plain subfolder of the inner one.
+fn nest() -> Nest {
+    let t = TempDir::new("nest");
+    let outer = t.path().join("한글 outer");
+    new_repo(&outer);
+    commit(&outer, "parentonly");
+    let inner = outer.join("inner");
+    new_repo(&inner);
+    commit(&inner, "childonly");
+    let sub = inner.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join(".gitignore"), "").unwrap();
+    let g = loaded_git("git");
+    let (parent_head, child_head) = (g.head(&outer).unwrap(), g.head(&inner).unwrap());
+    assert_ne!(parent_head, child_head);
+    Nest { t, outer, inner, sub, parent_head, child_head }
+}
+
+/// Every Git read of a known worktree root: nothing is answered, whatever an enclosing repository holds.
+fn no_facts(g: &Git, root: &Path, other_head: &str, why: &str) {
+    assert_eq!(g.head(root), None, "{why}: head");
+    assert_eq!(g.status_paths(root), None, "{why}: status");
+    assert_eq!(g.commits(root, 3, &["HEAD"]), None, "{why}: commits");
+    assert_eq!(g.commits(root, 3, &["--since=@0", "HEAD"]), None, "{why}: window commits");
+    assert!(!g.is_ancestor(root, other_head), "{why}: ancestor");
+    assert_eq!(g.unpushed(root, other_head), None, "{why}: unpushed");
+    assert_eq!(g.any_ignored(root, &["x"]), None, "{why}: ignored");
+    assert!(!g.has_upstream(root), "{why}: upstream");
+    assert_eq!(g.state(root), GitState::unknown(), "{why}: state");
+    assert_eq!(g.branch(root), GitState::unknown(), "{why}: branch");
+}
+
+const DAMAGES: [&str; 6] = ["garbage HEAD", "missing HEAD", "a bad gitfile", "a gitfile to nowhere", "an empty .git folder", "an empty .git file"];
+
+/// Git itself ends its search at a gitfile that points nowhere ("not a git repository"): no scope then, never the enclosing one.
+const NOWHERE: &str = "a gitfile to nowhere";
+
+fn withheld(why: &str, found: Result<Option<scope::Scope>, NoAnswer>) -> bool {
+    if why == NOWHERE { matches!(found, Ok(None) | Err(NoAnswer)) } else { found == Err(NoAnswer) }
+}
+
+/// One way an inner checkout becomes unreadable to Git; `repair` puts the same checkout back exactly.
+fn damage(kind: &str, inner: &Path) {
+    let (dot, off) = (inner.join(".git"), inner.join(".git.off"));
+    match kind {
+        "garbage HEAD" => std::fs::write(dot.join("HEAD"), "garbage\n").unwrap(),
+        "missing HEAD" => std::fs::remove_file(dot.join("HEAD")).unwrap(),
+        _ => {
+            std::fs::rename(&dot, &off).unwrap();
+            match kind {
+                "a bad gitfile" => std::fs::write(&dot, "not a gitfile").unwrap(),
+                "a gitfile to nowhere" => std::fs::write(&dot, "gitdir: ./nowhere\n").unwrap(),
+                "an empty .git folder" => std::fs::create_dir(&dot).unwrap(),
+                _ => std::fs::write(&dot, "").unwrap(),
+            }
+        }
+    }
+}
+
+fn repair(kind: &str, inner: &Path) {
+    let (dot, off) = (inner.join(".git"), inner.join(".git.off"));
+    if kind.ends_with("HEAD") {
+        std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    } else {
+        if dot.is_dir() { std::fs::remove_dir(&dot).unwrap() } else { std::fs::remove_file(&dot).unwrap() }
+        std::fs::rename(&off, &dot).unwrap();
+    }
+}
+
+#[test]
+fn a_damaged_nested_checkout_never_borrows_the_enclosing_repository_and_recovers_without_a_restart() {
+    let n = nest();
+    let (g, home) = (loaded_git("git"), n.t.path().join("home"));
+    let (sub, outer_path) = (s(&n.sub), s(&n.outer));
+    for why in DAMAGES {
+        let sc = Scoper::new(g.clone(), &home);
+        let work = sc.fresh(&sub).unwrap().unwrap();
+        let outside = sc.fresh(&outer_path).unwrap().unwrap();
+        assert_ne!(outside.project_id, work.project_id, "{why}");
+        assert_eq!(sc.state(&work.worktree_path).head_sha, Some(n.child_head.clone()), "{why}");
+        damage(why, &n.inner);
+        // the registered worktree, cached and not: no facts at all, and nothing of the enclosing repository
+        no_facts(&g, &n.inner, &n.parent_head, why);
+        assert_eq!(sc.state(&work.worktree_path), GitState::unknown(), "{why}: cached state");
+        assert_eq!(sc.branch(&work.worktree_path), GitState::unknown(), "{why}: cached branch");
+        // a fresh lookup through the damage gives no answer, never the enclosing project, and drops what it had cached
+        assert!(withheld(why, sc.fresh(&sub)), "{why}: fresh");
+        assert_eq!(sc.identify(&sub), None, "{why}: no cached or enclosing scope");
+        // the folder and its root are different cache keys: the root's own entry is the registered scope at most, never the enclosing one ...
+        assert!(sc.identify(&work.worktree_path).is_none_or(|c| c == work), "{why}: the root's cached scope, never the enclosing one");
+        // ... and a fresh lookup of the root through the damage drops that key too, so nothing stale is served for it
+        assert!(withheld(why, sc.fresh(&work.worktree_path)), "{why}: fresh at the root");
+        assert_eq!(sc.identify(&work.worktree_path), None, "{why}: the root's key is invalidated");
+        assert_eq!(sc.state(&work.worktree_path), GitState::unknown(), "{why}: state after the invalidated lookup");
+        // a daemon restart (a new cache) changes nothing
+        let restarted = Scoper::new(g.clone(), &home);
+        assert!(withheld(why, restarted.fresh(&sub)), "{why}: restarted fresh");
+        assert_eq!(restarted.identify(&sub), None, "{why}: restarted");
+        assert_eq!(restarted.state(&work.worktree_path), GitState::unknown(), "{why}: restarted state");
+        // the damage repaired: the same Scoper finds it again, with its facts
+        repair(why, &n.inner);
+        assert_eq!(sc.fresh(&sub).unwrap().unwrap(), work, "{why}: recovered");
+        assert_eq!(sc.state(&work.worktree_path).head_sha, Some(n.child_head.clone()), "{why}: recovered state");
+        assert_eq!(g.head(&n.inner), Some(n.child_head.clone()), "{why}");
+        // the folder really gone from Git: a fresh lookup may now see the enclosing scope, the registered worktree still no facts of it
+        std::fs::rename(n.inner.join(".git"), n.inner.join(".git.gone")).unwrap();
+        assert_eq!(sc.fresh(&sub).unwrap().unwrap().project_id, outside.project_id, "{why}: after the removal the enclosing scope");
+        no_facts(&g, &n.inner, &n.parent_head, &format!("{why} removed"));
+        assert_eq!(sc.state(&work.worktree_path), GitState::unknown(), "{why}: removed state");
+        std::fs::rename(n.inner.join(".git.gone"), n.inner.join(".git")).unwrap();
+        assert_eq!(sc.fresh(&sub).unwrap().unwrap(), work, "{why}: back");
+    }
+}
+
+#[test]
+fn nested_repositories_linked_checkouts_and_subfolders_are_found_as_before() {
+    let n = nest();
+    let (g, home) = (loaded_git("git"), n.t.path().join("home"));
+    let sc = Scoper::new(g.clone(), &home);
+    let (outer, inner, sub) = (sc.fresh(&s(&n.outer)).unwrap().unwrap(), sc.fresh(&s(&n.inner)).unwrap().unwrap(), sc.fresh(&s(&n.sub)).unwrap().unwrap());
+    assert_eq!(inner, sub, "a subfolder is its checkout");
+    assert_ne!(outer.project_id, inner.project_id);
+    let deep = n.outer.join("plain").join("deep");
+    std::fs::create_dir_all(&deep).unwrap();
+    assert_eq!(sc.fresh(&s(&deep)).unwrap().unwrap(), outer, "a plain subfolder of the outer repository");
+    // a linked checkout of the inner repository, inside the outer one
+    let linked = n.outer.join("linked");
+    git(&n.inner, &["worktree", "add", "-q", "-b", "alternate", &s(&linked)]);
+    let ls = linked.join("sub");
+    std::fs::create_dir_all(&ls).unwrap();
+    let l = sc.fresh(&s(&ls)).unwrap().unwrap();
+    assert_eq!((l.project_id.as_str(), l.git), (inner.project_id.as_str(), true));
+    assert_ne!(l.worktree_id, inner.worktree_id);
+    for (root, head) in [(&n.outer, &n.parent_head), (&n.inner, &n.child_head), (&linked, &n.child_head)] {
+        assert_eq!(g.head(root).as_ref(), Some(head));
+        assert_eq!(sc.state(&s(root)).head_sha.as_ref(), Some(head), "{}", root.display());
+        assert!(g.status_paths(root).is_some() && g.commits(root, 3, &["HEAD"]).is_some());
+    }
+    assert!(g.commits(&n.inner, 3, &["HEAD"]).unwrap().0.iter().any(|(t, _)| t == "childonly"));
+    // a damaged linked checkout gives no facts of its main repository's parent either
+    std::fs::write(linked.join(".git"), "not a gitfile").unwrap();
+    no_facts(&g, &linked, &n.parent_head, "damaged linked checkout");
+    assert_eq!(sc.fresh(&s(&ls)), Err(NoAnswer));
+}
+
+#[test]
+fn a_damaged_checkout_below_a_marker_gives_no_marker_scope_and_a_removed_one_does() {
+    let t = TempDir::new("nest-marker");
+    let (parent, inner) = (t.path().join("parent"), t.path().join("parent").join("inner"));
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join(scope::MARKER), "").unwrap();
+    new_repo(&inner);
+    let sub = inner.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let sc = scoper(&t.path().join("home"));
+    let work = sc.fresh(&s(&sub)).unwrap().unwrap();
+    assert!(work.git);
+    for why in DAMAGES {
+        damage(why, &inner);
+        assert_eq!(sc.fresh(&s(&sub)), Err(NoAnswer), "{why}: not the marker's scope");
+        assert_eq!(sc.identify(&s(&sub)), None, "{why}");
+        assert_eq!(sc.state(&work.worktree_path), GitState::unknown(), "{why}");
+        repair(why, &inner);
+        assert_eq!(sc.fresh(&s(&sub)).unwrap().unwrap(), work, "{why}: recovered");
+    }
+    std::fs::rename(inner.join(".git"), inner.join(".git.gone")).unwrap();
+    let marker = sc.fresh(&s(&sub)).unwrap().unwrap();
+    assert!(!marker.git && marker.worktree_path.ends_with("/parent"), "after a real removal the marker scope");
+    std::fs::rename(inner.join(".git.gone"), inner.join(".git")).unwrap();
+}
+
+#[test]
+fn registered_sessions_of_both_hosts_keep_their_scope_and_new_ones_wait_while_a_checkout_is_damaged() {
+    let n = nest();
+    let core = core_at(&n.t, "db", loaded_git("git"));
+    let sub = s(&n.sub);
+    core.hook_at(Host::Codex, &codex("session-start", "old", &sub), T0);
+    let project = project_of(&core, "old").unwrap();
+    let work = core.scoper.identify(&sub).unwrap();
+    let old = scope::load_session(&core.conn(), Host::Codex, "old").unwrap().unwrap(); // the connection guard ends with this statement: git_state takes it again
+    assert_eq!(core.git_state(&old).unwrap().head_sha, Some(n.child_head.clone()));
+    let mut db = db();
+    let call = |sid, cwd| HookCall { host: Host::Claude, session_id: sid, cwd, claude_project_dir: Some(&sub), parent: Some((7, 7)), clear_host: false };
+    let claude = scope::register(&mut db.conn, &core.scoper, &call("c-old", &sub), T0).unwrap();
+    assert_eq!(claude.session.project_id, project);
+    for why in DAMAGES.into_iter().filter(|w| *w != NOWHERE) {
+        damage(why, &n.inner);
+        let ses = scope::load_session(&core.conn(), Host::Codex, "old").unwrap().unwrap();
+        assert_eq!(core.git_state(&ses).unwrap(), GitState::unknown(), "{why}: the registered worktree has no facts");
+        assert_eq!(core.worktree_git(&ses.worktree_id).unwrap().head_sha, None, "{why}");
+        let r = core.hook_at(Host::Codex, &codex("session-start", "new", &sub), T0);
+        assert_eq!(r.log.as_deref(), Some("scope unknown: git did not answer"), "{why}: a new Codex session waits");
+        assert_eq!(project_of(&core, "new"), None, "{why}");
+        assert!(matches!(scope::register(&mut db.conn, &core.scoper, &call("c-new", &sub), T0), Err(scope::RegisterError::NoAnswer)), "{why}: a new Claude session waits");
+        // a hook of the registered sessions keeps its project, and the damaged folder is not a worktree move
+        core.hook_at(Host::Codex, &codex("prompt", "old", &sub), T0);
+        assert_eq!(project_of(&core, "old"), Some(project.clone()), "{why}");
+        let again = scope::register(&mut db.conn, &core.scoper, &call("c-old", &sub), T0).unwrap();
+        assert_eq!((again.session.project_id.as_str(), again.session.worktree_id.as_str()), (project.as_str(), work.worktree_id.as_str()), "{why}");
+        repair(why, &n.inner);
+        core.hook_at(Host::Codex, &codex("session-start", "new", &sub), T0);
+        assert_eq!(project_of(&core, "new"), Some(project.clone()), "{why}: registered after the recovery");
+        core.conn().execute("DELETE FROM session WHERE session_id = 'new'", []).unwrap();
+        assert_eq!(core.git_state(&ses).unwrap().head_sha, Some(n.child_head.clone()), "{why}: facts again");
+        db.conn.execute("DELETE FROM session WHERE session_id = 'c-new'", []).unwrap();
+    }
+}
+
+#[test]
+fn a_boundary_that_cannot_be_proven_gives_no_answer_while_case_aliases_and_dot_segments_of_a_valid_checkout_still_resolve() {
+    let t = TempDir::new("amb");
+    let (outer, inner, other) = (t.path().join("outer"), t.path().join("outer").join("inner"), t.path().join("other"));
+    new_repo(&outer);
+    new_repo(&inner);
+    new_repo(&other);
+    let sub = inner.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let say = |top: &Path| {
+        let d = scope::display_path(&s(top));
+        bat(t.path(), &format!("say{}.bat", top.file_name().unwrap().to_string_lossy()), &format!("@echo {d}\n@echo {d}/.git\n"))
+    };
+    let (real, fake) = (scoper(&t.path().join("home")), |top: &Path| Scoper::new(Git::new(say(top)), t.path().join("home")));
+    let work = real.fresh(&s(&sub)).unwrap().unwrap();
+    // git's answer taken at its word: the checkout itself is the control
+    assert_eq!(fake(&inner).fresh(&s(&sub)).unwrap().unwrap().worktree_path, work.worktree_path);
+    // an enclosing root past a .git that is there, a root that is no ancestor and one that does not resolve: no answer
+    assert_eq!(fake(&outer).fresh(&s(&sub)), Err(NoAnswer), "a .git between the path and the root");
+    assert_eq!(fake(&other).fresh(&s(&sub)), Err(NoAnswer), "a root that is not proven to be an ancestor");
+    assert_eq!(fake(&t.path().join("nowhere")).fresh(&s(&sub)), Err(NoAnswer), "a root that does not resolve");
+    assert_eq!(fake(&inner).fresh(&s(&inner.join("missing"))), Err(NoAnswer), "a path that does not resolve");
+    // spellings of the one valid checkout, in other cases, through a junction and with dot segments, are still that checkout
+    let upper = s(&sub).to_uppercase();
+    let alias = t.path().join("alias");
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&alias).arg(&inner).output().unwrap();
+    assert!(made.status.success(), "a junction: {made:?}");
+    for (how, spelled) in [("upper case", upper), ("junction", s(&alias.join("sub"))), ("dot segments", s(&inner.join("sub").join("..").join("sub")))] {
+        assert_eq!(real.fresh(&spelled).unwrap().unwrap(), work, "{how}");
+    }
+}
+
+/// A valid checkout answers every read with its own data: the positive control of `no_facts` (one commit above the first, one untracked file).
+fn own_facts(g: &Git, root: &Path, head: &str, subject: &str, branch: &str, why: &str) {
+    assert_eq!(g.head(root).as_deref(), Some(head), "{why}: head");
+    assert_eq!(g.state(root), GitState::new(branch, Some(head.to_string())), "{why}: state");
+    assert_eq!(g.branch(root).branch, branch, "{why}: branch");
+    assert_eq!(g.status_paths(root), Some((vec!["mine".to_string()], true)), "{why}: status");
+    let (log, whole) = g.commits(root, 1, &["HEAD"]).unwrap_or_else(|| panic!("{why}: commits"));
+    assert!(whole && log.len() == 1 && log[0].0 == subject, "{why}: commits {log:?}");
+}
+
+/// Under `base` (and the heads of its valid, linked and damaged checkouts before the damage): a valid checkout, a linked one of it, a damaged one and a damaged linked one (each valid one has its own commit and an untracked file).
+struct Family {
+    valid: std::path::PathBuf,
+    linked: std::path::PathBuf,
+    damaged: std::path::PathBuf,
+    dlinked: std::path::PathBuf,
+}
+
+fn family(base: &Path) -> (Family, [String; 3]) {
+    let f = Family { valid: base.join("valid"), linked: base.join("linked"), damaged: base.join("damaged"), dlinked: base.join("dlinked") };
+    new_repo(&f.valid);
+    commit(&f.valid, "validonly");
+    git(&f.valid, &["worktree", "add", "-q", "-b", "alternate", &s(&f.linked)]);
+    commit(&f.linked, "linkedonly");
+    git(&f.valid, &["worktree", "add", "-q", "-b", "spare", &s(&f.dlinked)]);
+    std::fs::write(f.dlinked.join(".git"), "garbage\n").unwrap();
+    new_repo(&f.damaged);
+    let heads = [&f.valid, &f.linked, &f.damaged].map(|d| git(d, &["rev-parse", "HEAD"]));
+    for d in [&f.valid, &f.linked, &f.damaged, &f.dlinked] {
+        std::fs::write(d.join("mine"), "").unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+    }
+    std::fs::write(f.damaged.join(".git").join("HEAD"), "garbage\n").unwrap();
+    (f, heads)
+}
+
+/// Mends the damaged checkout of a family (the parent test alone writes; `exercise` only reads, so a subprocess may run it on a path it was given).
+fn mend(f: &Family) {
+    std::fs::write(f.damaged.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+/// What a family under one parent must do, read only: with the heads of its valid, linked and damaged checkouts and an enclosing repository's head,
+/// while `mended` is false the damaged ones answer nothing, and once `mend` ran the damaged checkout answers with its own facts and scope.
+fn exercise(g: &Git, sc: &Scoper, f: &Family, heads: [&str; 3], outer_head: &str, mended: bool, why: &str) {
+    let [valid, linked, damaged] = heads;
+    own_facts(g, &f.valid, valid, "validonly", "main", &format!("{why}: valid"));
+    own_facts(g, &f.linked, linked, "linkedonly", "alternate", &format!("{why}: linked"));
+    for (root, own) in [(&f.valid, &f.valid), (&f.linked, &f.valid)] {
+        let found = sc.fresh(&s(&root.join("sub"))).unwrap().unwrap_or_else(|| panic!("{why}: no scope below {}", root.display()));
+        assert_eq!(found.worktree_path, scope::display_path(&s(root)), "{why}: worktree of {}", root.display());
+        assert!(found.git && found.project_path.starts_with(&scope::display_path(&s(own))), "{why}: project {}", found.project_path);
+    }
+    let still = if mended { vec![&f.dlinked] } else { vec![&f.damaged, &f.dlinked] };
+    for root in still {
+        no_facts(g, root, outer_head, &format!("{why}: {}", root.display()));
+        assert_eq!(sc.fresh(&s(root)), Err(NoAnswer), "{why}: fresh {}", root.display());
+        assert_eq!(sc.fresh(&s(&root.join("sub"))), Err(NoAnswer), "{why}: fresh below {}", root.display());
+    }
+    if mended {
+        own_facts(g, &f.damaged, damaged, "first", "main", &format!("{why}: recovered"));
+        assert!(sc.fresh(&s(&f.damaged.join("sub"))).unwrap().is_some_and(|c| c.worktree_path == scope::display_path(&s(&f.damaged))), "{why}: scope recovered");
+    }
+}
+
+/// A repository holding families under a plain folder, one named with the path-list separator and a Korean one with spaces.
+const PARENTS: [&str; 3] = ["plain", "a;b", "한글 ;x y"];
+
+fn tree(t: &TempDir) -> (std::path::PathBuf, [(Family, [String; 3]); 3]) {
+    let outer = t.path().join("outer");
+    new_repo(&outer);
+    commit(&outer, "parentonly");
+    (outer.clone(), PARENTS.map(|p| family(&outer.join(p))))
+}
+
+#[test]
+fn valid_checkouts_answer_with_their_own_facts_and_damaged_ones_with_none_under_plain_and_separator_parents() {
+    let t = TempDir::new("semi");
+    let (outer, families) = tree(&t);
+    let (g, sc) = (loaded_git("git"), scoper(&t.path().join("home")));
+    let outer_head = git(&outer, &["rev-parse", "HEAD"]);
+    for (name, (f, h)) in PARENTS.iter().zip(&families) {
+        exercise(&g, &sc, f, [&h[0], &h[1], &h[2]], &outer_head, false, name);
+        mend(f);
+        exercise(&g, &sc, f, [&h[0], &h[1], &h[2]], &outer_head, true, name);
+    }
+    // a relative root is no known root, and an enclosing repository still answers for itself
+    assert_eq!(g.head(Path::new(".")), None);
+    assert!(g.head(&outer).is_some() && g.status_paths(&outer).is_some());
+}
+
+#[test]
+fn a_valid_root_under_a_separator_folder_cannot_fall_back_to_its_parent_when_it_is_damaged_after_it_was_checked() {
+    let t = TempDir::new("flip");
+    let outer = t.path().join("outer");
+    new_repo(&outer);
+    commit(&outer, "parentonly");
+    let (f, [own, ..]) = family(&outer.join("a;b"));
+    let outer_head = git(&outer, &["rev-parse", "HEAD"]);
+    assert_ne!(own, outer_head);
+    // git itself, except that the checkout is damaged right after its first call (the check): a later call must not find the parent
+    let head_file = f.valid.join(".git").join("HEAD");
+    let flip = bat(
+        t.path(),
+        "flip.bat",
+        &format!("@echo off\nif exist \"%~dp0seen\" goto later\ntype nul > \"%~dp0seen\"\ngit %*\nset RC=%ERRORLEVEL%\necho garbage> \"{}\"\nexit /b %RC%\n:later\ngit %*\nexit /b %ERRORLEVEL%\n", head_file.display()),
+    );
+    let g = Git { path: flip, timeout: Duration::from_secs(20) };
+    assert_eq!(g.head(&f.valid), None);
+    assert!(t.path().join("seen").exists(), "the first call was the check");
+    assert_eq!(std::fs::read_to_string(&head_file).unwrap().trim(), "garbage");
+    assert_eq!(g.head(&f.valid), None, "damaged now: nothing, and never the enclosing repository's {outer_head}");
+}
+
+#[test]
+fn the_check_of_a_separator_path_shares_the_time_allowance_of_the_read() {
+    let t = TempDir::new("slow");
+    let outer = t.path().join("outer");
+    new_repo(&outer);
+    let ((plain, [plain_head, ..]), (semi, [semi_head, ..])) = (family(&outer.join("plain")), family(&outer.join("a;b")));
+    // every call of this git takes about two seconds: one fits the three of the allowance, the check and the read after it do not
+    let slow = bat(t.path(), "slow.bat", "@echo off\nping -n 3 127.0.0.1 >nul\ngit %*\nexit /b %ERRORLEVEL%\n");
+    let g = Git { path: slow, timeout: Duration::from_secs(3) };
+    assert_eq!(g.head(&plain.valid).as_deref(), Some(plain_head.as_str()), "one call fits");
+    let at = Instant::now();
+    assert_eq!(g.head(&semi.valid), None, "{semi_head}: the check and the read are two calls");
+    assert!(at.elapsed() < Duration::from_secs(5), "the read ended with its allowance: {:?}", at.elapsed());
+}
+
+/// The child of `inherited_repository_variables_are_not_followed`: its environment (set by that test on this child alone) names the enclosing repository
+/// through every repository-location variable; every read must still be of the checkout it is asked about. It never writes: the fixture it
+/// reads is the parent's own folder, and the parent does the repair between its two runs.
+#[test]
+fn inherited_repository_variables_child() {
+    let Some(root) = std::env::var_os("MB_INHERIT_ROOT") else { return };
+    let mended = std::env::var("MB_INHERIT_MENDED").is_ok_and(|v| v == "1");
+    let root = std::path::PathBuf::from(root);
+    let heads = std::env::var("MB_INHERIT_HEADS").unwrap();
+    let heads: Vec<&str> = heads.split('|').collect();
+    let (g, sc) = (loaded_git("git"), scoper(&root.join("home")));
+    for (i, name) in PARENTS.iter().enumerate() {
+        let f = Family { valid: root.join("outer").join(name).join("valid"), linked: root.join("outer").join(name).join("linked"), damaged: root.join("outer").join(name).join("damaged"), dlinked: root.join("outer").join(name).join("dlinked") };
+        exercise(&g, &sc, &f, [heads[1 + 3 * i], heads[2 + 3 * i], heads[3 + 3 * i]], heads[0], mended, name);
+    }
+    // the enclosing repository itself, asked for directly, is its own
+    assert_eq!(g.head(&root.join("outer")).as_deref(), Some(heads[0]));
+}
+
+#[test]
+fn inherited_repository_variables_are_not_followed() {
+    let t = TempDir::new("inherit");
+    let (outer, families) = tree(&t);
+    let mut heads = vec![git(&outer, &["rev-parse", "HEAD"])];
+    heads.extend(families.iter().flat_map(|f| f.1.clone()));
+    let (common, objects) = (outer.join(".git"), outer.join(".git").join("objects"));
+    // the child only reads the fixture and its output is not shown: only its exit status and whether its one test passed
+    let run = |mended: &str| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "inherited_repository_variables_child", "--nocapture"])
+        .env("MB_INHERIT_ROOT", t.path())
+        .env("MB_INHERIT_MENDED", mended)
+        .env("MB_INHERIT_HEADS", heads.join("|"))
+        .env("GIT_DIR", &common)
+        .env("GIT_WORK_TREE", &outer)
+        .env("GIT_COMMON_DIR", &common)
+        .env("GIT_INDEX_FILE", common.join("index"))
+        .env("GIT_OBJECT_DIRECTORY", &objects)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects)
+        .output()
+        .unwrap();
+        (child.status.success(), String::from_utf8_lossy(&child.stdout).contains("1 passed"))
+    };
+    assert_eq!(run("0"), (true, true), "the child, before the repair");
+    for (f, _) in &families {
+        mend(f);
+    }
+    assert_eq!(run("1"), (true, true), "the child, after the repair");
+}

@@ -97,6 +97,27 @@ pub fn membaton(home: &Path) -> Command {
     command(EXE, home)
 }
 
+/// Close the only reader before supplying stdin, so no output can reach it.
+pub fn closed_stdout(mut cmd: Command, input: &[u8]) {
+    use std::io::Write;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    drop(child.stdout.take().unwrap());
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("hook did not exit after its output pipe closed");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 pub struct Out {
     pub pid: u32,
     /// The creation time read right after the spawn (None if the process was already gone).
@@ -342,6 +363,8 @@ pub enum Mode {
     /// Knows the token and reports `api`; an authenticated `/admin/shutdown` is answered 200 and the
     /// listener closes.
     Knows { api: u64 },
+    /// Knows the token like `Knows`; a hook POST is answered 200 with `body` after `delay_ms` (a slow daemon).
+    Hook { api: u64, delay_ms: u64, body: String },
 }
 
 pub struct Listener {
@@ -380,7 +403,11 @@ impl Listener {
                     }
                     Mode::WrongProof if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0", "api": 1, "proof": "0".repeat(64)}).to_string()),
                     Mode::Replay(b) if first.starts_with("GET /health") => (200, b.clone()),
-                    Mode::Knows { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0.0.1", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
+                    Mode::Hook { delay_ms, body, .. } if first.starts_with("POST /hook/") => {
+                        std::thread::sleep(Duration::from_millis(*delay_ms));
+                        (200, body.clone())
+                    }
+                    Mode::Hook { api, .. } | Mode::Knows { api } if first.starts_with("GET /health") => (200, json!({"ok": true, "version": "0.0.1", "api": api, "proof": auth::health_proof(TOKEN, &c)}).to_string()),
                     Mode::Knows { .. } if first.starts_with("POST /admin/shutdown") && req.contains(&format!("Bearer {TOKEN}")) => {
                         write_response(&mut s, 200, "{\"ok\":true}");
                         return; // the listener closes

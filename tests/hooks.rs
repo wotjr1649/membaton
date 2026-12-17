@@ -167,20 +167,20 @@ fn session_start_injects_and_writes_a_metrics_row() {
     let v = env.hook_ok("session-start", &hreq("codex", "session-start", "A", &r));
     assert_eq!(out(&v), "", "nothing stored yet");
     assert_eq!(count(&env.db(), "SELECT count(*) FROM metrics WHERE point='session_start'"), 1, "an empty injection writes a row too");
-    // A stores a decision and a checkpoint through MCP (Codex rule)
+    // A stores a decision and a checkpoint through MCP (Codex rule); only the decision reaches a start (0017 P8d2)
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "cache", "title": "Use Redis for the cache", "body": "decided"}), None, Some("A"));
     env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "Wire the cache", "next": ["add tests"]}), None, Some("A"));
     let v = env.hook_ok("session-start", &hreq("codex", "session-start", "B", &r));
     let text = out(&v);
     assert!(text.starts_with("<membaton-data nonce="), "{text}");
-    assert!(text.contains("Use Redis for the cache") && text.contains("Wire the cache") && text.contains("add tests"), "{text}");
+    assert!(text.contains("Use Redis for the cache") && text.contains("- T1 Wire the cache") && !text.contains("add tests") && !text.contains("Goal:"), "decisions and the task's label, no checkpoint body: {text}");
     assert!(text.contains("Decisions written by agents:"), "{text}");
     assert_eq!(v["seq"], Value::Null);
     let db = env.db();
     let (items, chars): (i64, i64) = db
         .query_row("SELECT items, chars FROM metrics WHERE session_id='B' AND point='session_start'", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
-    assert_eq!((items, chars), (2, text.chars().count() as i64));
+    assert_eq!((items, chars), (2, text.chars().count() as i64), "a decision and a task label");
     // seq is shared by memory rows and hook_seq (M1: max_seq = next_seq - 1)
     let max: i64 = db.query_row("SELECT CAST(v AS INTEGER) - 1 FROM meta WHERE k='next_seq'", [], |r| r.get(0)).unwrap();
     assert_eq!(session_row(&db, "codex", "B").5, max, "the cursor sits at the current maximum seq");

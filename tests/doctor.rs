@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 8"),
+        ("[ok] database:", "integrity ok, schema 9"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick deletes a backup once its name time and its file time are both more than 30d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
@@ -156,6 +156,7 @@ fn a_daemon_running_as_administrator_is_a_warning() {
 
 #[test]
 fn each_item_reports_its_error() {
+    let _zone = common::utc_labels();
     let mut lab = Lab::good();
     // a cut-off update: no exe, an old one beside it
     std::fs::rename(lab.install().join("membaton.exe"), lab.install().join("membaton.old-5.exe")).unwrap();
@@ -508,6 +509,7 @@ fn a_writer_that_finds_the_rotation_lock_busy_appends_without_waiting() {
 
 #[test]
 fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misses_and_stale_rows() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let now = membaton::auth::now_ms();
@@ -534,6 +536,7 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     let r = lab.run();
     for (item, needle) in [
         ("[ok] delivery:", "9 served, 1 delivered, 1 missed, 2 lost, 2 unverifiable (1 with a missing file), 1 unchecked, 1 abandoned"),
+        ("[ok] delivery:", "A retry after partial output may repeat memory."),
         ("[warn] delivery:", &format!("2 injection(s) did not reach their session after being sent again; the newest: codex at {} UTC", membaton::summarizer::utc(now - 3 * h))),
         ("[warn] delivery:", "1 check(s) found the session's transcript file missing or unreadable"),
         ("[warn] delivery:", "a missed injection of an active session is older than 24 hours: it waits to be sent again"),
@@ -549,6 +552,7 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
 /// version and a time reads as not observed and is never printed.
 #[test]
 fn the_mcp_lines_show_each_host_s_last_recorded_era() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     let put = |claude: &str, codex: &str| {
         let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
@@ -562,9 +566,9 @@ fn the_mcp_lines_show_each_host_s_last_recorded_era() {
     let lines = |r: &Report| r.lines.iter().filter(|l| l.contains("] mcp: ")).cloned().collect::<Vec<_>>();
     let none = |name: &str| format!("[ok] mcp: {name}: no MemBaton tool call observed yet");
     // 1796947199000 is 2026-12-10T23:59:59Z, already the next day in a zone east of UTC
-    let modern = |name: &str| format!("[ok] mcp: {name}'s last observed MemBaton tool call used MCP 2026-07-28 (recorded 2026-12-10)");
-    let codex_old = "[warn] mcp: Codex's last observed MemBaton tool call used MCP 2025-06-18 (recorded 2026-12-10). Possible causes: Codex's mcp_connection_sharing feature is off (in your Codex config or by a Codex default), the session reused an older connection, or another Codex fallback condition (such as Windows process containment). MemBaton works on both. If sharing is off, you may run `codex features enable mcp_connection_sharing` and start a new Codex session; for the other causes that may not change the version. MemBaton changes no Codex setting.";
-    let claude_old = "[warn] mcp: Claude Code's last observed MemBaton tool call used MCP 2025-06-18 (recorded 2026-12-10), a version Claude Code did not use with MemBaton in its checks; MemBaton works on both.";
+    let modern = |name: &str| format!("[ok] mcp: {name}'s last observed MemBaton tool call used MCP 2026-07-28 (recorded 2026-12-10 UTC)");
+    let codex_old = "[warn] mcp: Codex's last observed MemBaton tool call used MCP 2025-06-18 (recorded 2026-12-10 UTC). Possible causes: Codex's mcp_connection_sharing feature is off (in your Codex config or by a Codex default), the session reused an older connection, or another Codex fallback condition (such as Windows process containment). MemBaton works on both. If sharing is off, you may run `codex features enable mcp_connection_sharing` and start a new Codex session; for the other causes that may not change the version. MemBaton changes no Codex setting.";
+    let claude_old = "[warn] mcp: Claude Code's last observed MemBaton tool call used MCP 2025-06-18 (recorded 2026-12-10 UTC), a version Claude Code did not use with MemBaton in its checks; MemBaton works on both.";
     let r = lab.run();
     assert_eq!(lines(&r), [none("Claude Code"), none("Codex")], "{}", r.text());
     let at = r.lines.iter().position(|l| l.starts_with("[ok] database:")).unwrap();
@@ -586,6 +590,9 @@ fn the_mcp_lines_show_each_host_s_last_recorded_era() {
 /// wordings; the raw cause is never printed, and without such a line there is none.
 #[test]
 fn the_refused_version_lines_follow_each_host_s_era_line() {
+    // the date shown is the logged instant in the current zone (here a fixed +09:00 KST), the version in the cause stays as logged
+    let kst = kst();
+    let _zone = membaton::localtime::set_test_zone(kst.clone());
     let lab = Lab::good();
     let logs = lab.h.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
@@ -597,7 +604,7 @@ fn the_refused_version_lines_follow_each_host_s_era_line() {
     let lines = |r: &Report| r.lines.iter().filter(|l| l.contains("] mcp: ")).cloned().collect::<Vec<_>>();
     let list = membaton::mcp::supported().iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
     let (hour, day) = (3_600_000, 86_400_000);
-    let date = |ago: i64| membaton::inject::ymd(now - ago);
+    let date = |ago: i64| kst.date(now - ago);
     let none = |name: &str| format!("[ok] mcp: {name}: no MemBaton tool call observed yet");
     // none: an empty log, and a line older than 7 days
     assert_eq!(lines(&lab.run()), [none("Claude Code"), none("Codex")]);
@@ -783,6 +790,7 @@ mod decisions_line {
 /// ends after 24 hours.
 #[test]
 fn the_clock_line_tells_forward_from_backward_and_the_hold_follows_acceptance() {
+    let _zone = common::utc_labels();
     use membaton::policy;
     const H: i64 = 3_600_000;
     const D: i64 = 24 * H;
@@ -831,22 +839,24 @@ fn the_clock_line_tells_forward_from_backward_and_the_hold_follows_acceptance() 
 /// settings error itself is reported by the settings line.
 #[test]
 fn the_calls_line_names_an_off_and_an_invalid_daily_limit() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     let write = |v: serde_json::Value| std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": v}}).to_string()).unwrap();
     drop(membaton::db::open(&lab.h.path().join("membaton.db")).unwrap());
     write(json!("off"));
     let r = lab.run();
-    assert!(has(&r, "[ok] summarizer calls:", "0 today, no daily limit (UTC day)"), "{}", r.text());
+    assert!(has(&r, "[ok] summarizer calls:", "0 today, no daily limit (active daily window "), "{}", r.text());
     assert_eq!(r.errors, 0, "{}", r.text());
     write(json!("off ")); // not the exact string
     let r = lab.run();
-    assert!(has(&r, "[ok] summarizer calls:", "summarizer.daily_calls` is invalid, so automatic calls are stopped"), "{}", r.text());
+    assert!(has(&r, "[ok] summarizer calls:", "summarizer.daily_calls` is invalid, so automatic calls are stopped (active daily window "), "{}", r.text());
     assert!(has(&r, "[error] settings:", "summarizer.daily_calls"), "{}", r.text());
 }
 
-/// 0017 spec 8: the summarizer calls line counts the UTC days of the last 7 on which the calls reached the cap.
+/// 0017 spec 8 and U139: the summarizer calls line counts the last 7 calendar dates (UTC here) on which the calls reached the cap.
 #[test]
 fn the_calls_line_counts_the_days_the_cap_was_reached() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 2}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
@@ -856,7 +866,8 @@ fn the_calls_line_counts_the_days_the_cap_was_reached() {
         conn.execute("INSERT INTO summary_log(at_ms, backend, outcome, latency_ms) VALUES (?1, 'codex', 'written', ?2)", rusqlite::params![at, latency]).unwrap();
     };
     let r = lab.run();
-    assert!(has(&r, "[ok] summarizer calls:", "0 today of 2 (UTC day); cap reached on 0 of the last 7 UTC days"), "{}", r.text());
+    assert!(has(&r, "[ok] summarizer calls:", "0 today of 2 (active daily window "), "{}", r.text());
+    assert!(has(&r, "[ok] summarizer calls:", ", cap reached on 0 of the last 7 calendar dates (UTC)"), "{}", r.text());
     // today, 6 days ago and 7 days ago at the cap; 2 days ago one call and one that reached no backend
     for n in [0, 6, 7] {
         call(day(n), Some(5));
@@ -868,7 +879,8 @@ fn the_calls_line_counts_the_days_the_cap_was_reached() {
     call(day(-1), Some(5));
     call(day(-1) + 1, Some(5));
     let r = lab.run();
-    assert!(has(&r, "[ok] summarizer calls:", "2 today of 2 (UTC day); cap reached on 2 of the last 7 UTC days"), "{}", r.text());
+    assert!(has(&r, "[ok] summarizer calls:", ", cap reached on 2 of the last 7 calendar dates (UTC)"), "{}", r.text());
+    assert!(has(&r, "[ok] summarizer calls:", "2 today of 2 (active daily window "), "{}", r.text());
 }
 
 #[test]
@@ -1072,6 +1084,7 @@ fn the_wal_counts_with_the_database_and_an_unmeasurable_file_is_unknown() {
 /// 0018 spec 7: reached calls and known tokens by backend, today and over the last 7 UTC days, with unknown tokens counted apart.
 #[test]
 fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let now = membaton::auth::now_ms();
@@ -1089,7 +1102,7 @@ fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens(
     let r = lab.run();
     let line = r.lines.iter().find(|l| l.starts_with("[ok] summarizer usage:")).unwrap_or_else(|| panic!("{}", r.text()));
     assert!(line.contains("today: claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 3 calls, 120 input and 10 output tokens known, 2 with unknown tokens."), "{line}");
-    assert!(line.contains("Last 7 UTC days: claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");
+    assert!(line.contains("Last 7 calendar dates (UTC): claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");
 }
 
 /// 0018 spec 7: pending and delayed counts, the oldest wait, the next eligible time, held input, missing sources, open circuits and
@@ -1337,6 +1350,7 @@ mod standing_lines {
 /// Codex diagnostic database and sandbox logs of MemBaton's own Codex home only, and changes nothing.
 #[test]
 fn backups_and_own_codex_logs_are_reported_without_changing_a_file() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     let home = lab.h.path().to_path_buf();
     let old = 1_700_000_000_000_i64;
@@ -1450,6 +1464,7 @@ fn an_incomplete_measurement_and_an_unavailable_backup_folder_are_warnings() {
 /// The same suffix rule as the cleanup: the last name `reserve` can write counts, the first impossible one does not.
 #[test]
 fn doctor_counts_only_collision_suffixes_that_reserve_can_write() {
+    let _zone = common::utc_labels();
     let lab = Lab::good();
     let ms = 1_700_000_000_000_i64;
     for (name, body) in [(format!("membaton.db.v7-{ms}-2147483647.bak"), "123"), (format!("membaton.db.v7-{ms}-2147483648.bak"), "impossible"), (format!("membaton.db.v7-{ms}-4294967295.bak"), "impossible")] {
@@ -1457,4 +1472,205 @@ fn doctor_counts_only_collision_suffixes_that_reserve_can_write() {
     }
     let r = lab.run();
     assert!(has(&r, "[warn] backups:", "1 migration backups, 3 bytes, the oldest from 2023-11-14 22:13 UTC;"), "{}", r.text());
+}
+
+/// 0017 P8d1: with a finite checkpoint limit, live checkpoints above it (kept because they hold unfinished work) are counted, not cut.
+#[test]
+fn live_checkpoints_over_a_finite_limit_are_reported_and_change_nothing() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"checkpoints_per_worktree": 2}}).to_string()).unwrap();
+    let db_path = lab.h.path().join("membaton.db");
+    let conn = membaton::db::open(&db_path).unwrap();
+    let live = membaton::auth::now_ms() + 86_400_000;
+    for (i, wt) in ["w1", "w1", "w2", "w2"].into_iter().enumerate() {
+        memory_row(&conn, i as i64 + 1, "checkpoint", ("p", Some(wt)), ("agent", "active"), live);
+    }
+    let r = lab.run();
+    assert!(!r.text().contains("[warn] checkpoint limit:"), "at the limit: {}", r.text());
+    memory_row(&conn, 5, "checkpoint", ("p", Some("w1")), ("agent", "active"), 253_402_300_799_999);
+    drop(conn);
+    let r = lab.run();
+    assert!(has(&r, "[warn] checkpoint limit:", "3 live checkpoints in") && has(&r, "[warn] checkpoint limit:", "limits.checkpoints_per_worktree"), "{}", r.text());
+    assert_eq!(membaton::db::open(&db_path).unwrap().query_row::<i64, _, _>("SELECT count(*) FROM memory WHERE state = 'active'", [], |x| x.get(0)).unwrap(), 5, "nothing is deleted");
+    assert_eq!(r.errors, 0, "{}", r.text());
+}
+
+// ---- 0017 P8e: one zone snapshot for the whole report, the calendar dates and the active window ----
+
+const H: i64 = 3_600_000;
+const D: i64 = 24 * H;
+
+/// +09:00 with the Korea label, as a fixed synthetic zone (no PC setting involved).
+fn kst() -> membaton::localtime::Zone {
+    membaton::localtime::Zone::synthetic("kst", true, |_| Some(9 * H))
+}
+
+fn calls_line(r: &Report) -> String {
+    r.lines.iter().find(|l| l.starts_with("[ok] summarizer calls:")).cloned().unwrap_or_else(|| panic!("{}", r.text()))
+}
+
+fn put_call(conn: &rusqlite::Connection, at: i64, backend: &str) {
+    conn.execute("INSERT INTO summary_log(at_ms, backend, outcome, latency_ms) VALUES (?1, ?2, 'written', 5)", rusqlite::params![at, backend]).unwrap();
+}
+
+/// A lab with the daily limit 2 and its database.
+fn capped() -> (Lab, rusqlite::Connection) {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 2}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    (lab, conn)
+}
+
+#[test]
+fn in_korea_the_report_counts_local_dates_and_shows_the_offset_with_the_label() {
+    let zone = kst();
+    let _zone = membaton::localtime::set_test_zone(zone.clone());
+    let (lab, conn) = capped();
+    let now = membaton::auth::now_ms();
+    let today = (now + 9 * H).div_euclid(D) * D - 9 * H; // local midnight
+    // the active window is seeded first: calls of this local date are legacy usage of the active UTC day in a store without a window at
+    // some hours, which adopts that day (the other test below), so the fixture must not depend on the hour it runs at
+    let seeded = membaton::localtime::window(&conn, &zone, now, true).unwrap();
+    assert_eq!((seeded.start, seeded.end), (today, today + D));
+    let stored = || conn.query_row("SELECT v FROM meta WHERE k='day_window'", [], |r| r.get::<_, String>(0)).unwrap();
+    let before = stored();
+    // two calls today (at its first millisecond and the next), one in the last millisecond of the date before
+    put_call(&conn, today, "codex");
+    put_call(&conn, today + 1, "codex");
+    put_call(&conn, today - 1, "claude");
+    let r = lab.run();
+    let line = calls_line(&r);
+    assert!(line.starts_with(&format!("[ok] summarizer calls: 2 today of 2 (active daily window {} to {})", zone.at(today), zone.at(today + D))), "{line}");
+    assert!(line.contains("+09:00 KST to ") && line.ends_with(", cap reached on 1 of the last 7 calendar dates (+09:00 KST)"), "{line}");
+    let usage = r.lines.iter().find(|l| l.starts_with("[ok] summarizer usage:")).unwrap();
+    assert!(usage.contains("today: codex 2 calls,") && usage.contains("Last 7 calendar dates (+09:00 KST): claude 1 calls,") && usage.contains("codex 2 calls"), "{usage}");
+    assert_eq!(stored(), before, "reading the report leaves the active window as it was");
+}
+
+/// A store without a window stays without one after the report: it is read without writing, whatever the hour.
+#[test]
+fn the_report_of_a_store_without_a_window_writes_none() {
+    let _zone = membaton::localtime::set_test_zone(kst());
+    let (lab, conn) = capped();
+    let r = lab.run();
+    assert!(calls_line(&r).contains("0 today of 2 (active daily window "), "{}", r.text());
+    assert_eq!(conn.query_row("SELECT count(*) FROM meta WHERE k='day_window'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "doctor writes nothing");
+}
+
+#[test]
+fn with_the_zone_unavailable_the_report_says_utc_for_the_same_calls() {
+    let _zone = membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable);
+    let (lab, conn) = capped();
+    let now = membaton::auth::now_ms();
+    let today = now.div_euclid(D) * D;
+    membaton::localtime::window(&conn, &membaton::localtime::Zone::Unavailable, now, true).unwrap();
+    put_call(&conn, today, "codex");
+    put_call(&conn, today + 1, "codex");
+    put_call(&conn, today - 1, "claude");
+    let line = calls_line(&lab.run());
+    let utc = membaton::localtime::Zone::Unavailable;
+    assert!(line.starts_with(&format!("[ok] summarizer calls: 2 today of 2 (active daily window {} to {})", utc.at(today), utc.at(today + D))), "{line}");
+    assert!(line.ends_with(", cap reached on 1 of the last 7 calendar dates (UTC)") && line.contains(" UTC to "), "{line}");
+}
+
+#[test]
+fn a_zone_move_names_the_active_window_apart_from_the_calendar_date() {
+    let (lab, conn) = capped();
+    let now = membaton::auth::now_ms();
+    // the window was placed in Korea; the PC then moved to -08:00, whose midnight is later: the window stays over more than one date
+    let seoul = membaton::localtime::window(&conn, &kst(), now, true).unwrap();
+    let la = membaton::localtime::Zone::synthetic("la", false, |_| Some(-8 * H));
+    let _zone = membaton::localtime::set_test_zone(la.clone());
+    put_call(&conn, seoul.start + 1, "codex");
+    let line = calls_line(&lab.run());
+    let moved = membaton::localtime::window(&conn, &la, now, false).unwrap();
+    assert!(moved.end > seoul.end, "the reset moved to the first midnight of the new zone");
+    assert!(line.contains(&format!("1 in the active daily window of 2 (active daily window {} to {})", la.at(moved.start), la.at(moved.end))), "{line}");
+    assert!(line.contains(&format!(", the calendar date {} (-08:00) holds ", la.date(now))), "{line}");
+    assert!(!line.contains(" today of "), "the active count is not called today's: {line}");
+}
+
+#[test]
+fn a_series_the_zone_cannot_place_in_full_is_unknown_not_shorter() {
+    let now = membaton::auth::now_ms();
+    // the zone answers only near the present, so the earlier boundaries cannot be placed
+    let partial = membaton::localtime::Zone::synthetic("partial", false, move |t| (t >= now - 3 * D).then_some(9 * H));
+    let _zone = membaton::localtime::set_test_zone(partial);
+    let (lab, conn) = capped();
+    put_call(&conn, now, "codex");
+    let r = lab.run();
+    let line = calls_line(&r);
+    assert!(line.contains(", cap reached on unknown of the last 7 calendar dates (") && line.contains("1 today of 2"), "{line}");
+    assert!(r.lines.iter().any(|l| l.starts_with("[ok] summarizer usage: unknown")), "{}", r.text());
+}
+
+#[test]
+fn the_refused_version_line_shows_the_logged_instant_in_the_zone_and_keeps_the_logged_revision() {
+    // 16:00 UTC is 01:00 the next date at +09:00, so the zone's date differs from the logged UTC date
+    let now = membaton::auth::now_ms();
+    let at = (now - 16 * H).div_euclid(D) * D + 16 * H;
+    let utc_date = membaton::inject::ymd(at);
+    for (zone, shown) in [(kst(), kst().date(at)), (membaton::localtime::Zone::Unavailable, format!("{utc_date} UTC"))] {
+        let _zone = membaton::localtime::set_test_zone(zone);
+        let lab = Lab::good();
+        let logs = lab.h.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("hook.log"), membaton::hooklog::line(at, "claude", "mcp-refused", "2025-11-25")).unwrap();
+        let r = lab.run();
+        let list = membaton::mcp::supported().iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
+        let want = format!("[warn] mcp: Claude Code asked for MCP 2025-11-25 on {shown}, a version this MemBaton does not serve (it serves {list}).");
+        assert!(r.lines.contains(&want), "{want}\n{}", r.text());
+    }
+    assert_ne!(kst().date(at), utc_date, "the two dates differ for this instant");
+}
+
+#[test]
+fn a_window_before_the_clock_or_an_unreadable_one_is_told_apart_with_the_usage_known_or_unknown() {
+    let _zone = membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable);
+    let utc = membaton::localtime::Zone::Unavailable;
+    let now = membaton::auth::now_ms();
+    // the clock is before the start of the stored window: the usage of that window is known
+    let (lab, conn) = capped();
+    let start = now.div_euclid(D) * D + D;
+    let stored = json!({"id": start.div_euclid(D), "start": start, "end": start + D, "zone": "!utc"}).to_string();
+    conn.execute("INSERT INTO meta(k, v) VALUES ('day_window', ?1)", [&stored]).unwrap();
+    put_call(&conn, start + 1, "codex");
+    let line = calls_line(&lab.run());
+    assert!(line.starts_with(&format!("[ok] summarizer calls: 1 in the active daily window of 2 (active daily window {} to {}, the clock is before its start so automatic calls under a daily limit wait)", utc.at(start), utc.at(start + D))), "{line}");
+    assert!(line.contains(", the calendar date "), "{line}");
+    // an unreadable record: the usage is unknown, no count is claimed
+    let (lab, conn) = capped();
+    conn.execute("INSERT INTO meta(k, v) VALUES ('day_window', 'garbage')", []).unwrap();
+    put_call(&conn, now, "codex");
+    let line = calls_line(&lab.run());
+    assert!(line.starts_with("[ok] summarizer calls: unknown today of 2 (the active daily window cannot be read so automatic calls under a daily limit wait)"), "{line}");
+}
+
+/// U140: a refusal line whose timestamp is impossible is skipped, never shown under another date. The invalid stamps sort after the 7-day
+/// threshold as text, so the line is chosen as the newest one and its stamp is what the doctor then checks. The version in the cause is a
+/// protocol revision and is not read as a date.
+#[test]
+fn a_refusal_line_with_an_impossible_timestamp_is_skipped_and_a_valid_one_shows_its_date_in_the_zone() {
+    let zone = kst();
+    let _zone = membaton::localtime::set_test_zone(zone.clone());
+    let lab = Lab::good();
+    let logs = lab.h.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let now = membaton::auth::now_ms();
+    let threshold = membaton::hooklog::line(now - 7 * D, "", "", "");
+    let month = &threshold[..7];
+    let today = membaton::inject::ymd(now);
+    let refused = |l: &Report| l.lines.iter().any(|x| x.starts_with("[warn] mcp: Codex asked for"));
+    for bad in [format!("{month}-32T00:00:00Z"), format!("{today}T23:59:60Z"), format!("{month}-99T00:00:00Z")] {
+        assert!(bad.as_str() >= threshold.as_str(), "{bad} reaches the validation as a recent line");
+        std::fs::write(logs.join("hook.log"), format!("{bad} codex mcp-refused 2025-11-25\n")).unwrap();
+        let r = lab.run();
+        assert!(!refused(&r), "{bad}\n{}", r.text());
+        assert!(r.lines.iter().any(|l| l.starts_with("[ok] mcp: Codex: no MemBaton tool call observed yet")), "{}", r.text());
+    }
+    // a valid stamp of the same shape shows the date of that instant in the zone
+    let at = (now - 16 * H).div_euclid(D) * D + 16 * H;
+    std::fs::write(logs.join("hook.log"), membaton::hooklog::line(at, "codex", "mcp-refused", "2025-11-25")).unwrap();
+    let r = lab.run();
+    assert!(refused(&r) && r.text().contains(&format!("asked for MCP 2025-11-25 on {}", zone.date(at))), "{}", r.text());
 }

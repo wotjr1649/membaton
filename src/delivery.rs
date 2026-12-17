@@ -55,6 +55,8 @@ pub struct Entry<'a> {
     pub seqs: Option<(i64, i64)>,
     /// The checkpoint the block carried whole (0011 spec 2); None for any other block.
     pub memory_id: Option<i64>,
+    /// The task a `source = 'task'` block served (0017 P8d2); None for any other block.
+    pub task: Option<i64>,
 }
 
 /// One `pending` row for the data block that opens `text`, inside the transaction that serves it. Its `rowid` is its
@@ -62,8 +64,8 @@ pub struct Entry<'a> {
 pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Record, w: i64) -> rusqlite::Result<()> {
     let Some(nonce) = nonce_of(text) else { return Ok(()) };
     conn.execute(
-        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, memory_id, rowid)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, memory_id, task_id, rowid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             ses.host.as_str(),
             ses.session_id,
@@ -78,6 +80,7 @@ pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Reco
             e.seqs.map(|s| s.0),
             e.seqs.map(|s| s.1),
             e.memory_id,
+            e.task,
             crate::policy::next_seq(conn)?
         ],
     )?;
@@ -117,15 +120,16 @@ pub struct Missed {
     pub source: Option<String>,
     pub from_seq: Option<i64>,
     pub upto_seq: Option<i64>,
+    pub task_id: Option<i64>,
 }
 
 /// The session's `missed` rows, oldest first.
 pub fn missed(conn: &Connection, ses: &Session) -> rusqlite::Result<Vec<Missed>> {
     let mut st = conn.prepare(
-        "SELECT nonce, kind, source, from_seq, upto_seq FROM delivery WHERE host=?1 AND session_id=?2 AND state='missed' ORDER BY served_ms, rowid",
+        "SELECT nonce, kind, source, from_seq, upto_seq, task_id FROM delivery WHERE host=?1 AND session_id=?2 AND state='missed' ORDER BY served_ms, rowid",
     )?;
     st.query_map(params![ses.host.as_str(), ses.session_id], |r| {
-        Ok(Missed { nonce: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, from_seq: r.get(3)?, upto_seq: r.get(4)? })
+        Ok(Missed { nonce: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, from_seq: r.get(3)?, upto_seq: r.get(4)?, task_id: r.get(5)? })
     })?
     .collect()
 }
@@ -228,15 +232,24 @@ fn check(core: &Core, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<()> {
     }
     let states: Vec<&str> = rows
         .iter()
-        .map(|(h, _, nonce, attempt, path, offset)| match path {
-            None => "unverifiable",
-            Some(p) => match found(Host::parse(h).unwrap_or(Host::Claude), Path::new(p), (*offset).max(0) as u64, nonce) {
-                // a missing or unreadable file: doctor counts these apart (a path is stored)
-                Err(_) => "unverifiable",
-                Ok(true) => "delivered",
-                Ok(false) if *attempt >= 2 => "lost",
-                Ok(false) => "missed",
-            },
+        .map(|(h, sid, nonce, attempt, path, offset)| {
+            // U120: a session switched off has its rows withdrawn and its transcript is never read for them; a session whose marker
+            // cannot be looked at (or a failed lookup) keeps its row pending, unread, for a later check
+            match crate::exclusion::attribute(core, Host::parse(h).unwrap_or(Host::Claude), sid) {
+                Ok(crate::exclusion::State::Off) => return "withdrawn",
+                Ok(crate::exclusion::State::Unsure) | Err(_) => return "pending",
+                Ok(crate::exclusion::State::Normal) => {}
+            }
+            match path {
+                None => "unverifiable",
+                Some(p) => match found(Host::parse(h).unwrap_or(Host::Claude), Path::new(p), (*offset).max(0) as u64, nonce) {
+                    // a missing or unreadable file: doctor counts these apart (a path is stored)
+                    Err(_) => "unverifiable",
+                    Ok(true) => "delivered",
+                    Ok(false) if *attempt >= 2 => "lost",
+                    Ok(false) => "missed",
+                },
+            }
         })
         .collect();
     let mut conn = core.conn();

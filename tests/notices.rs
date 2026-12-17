@@ -13,6 +13,7 @@ use membaton::policy;
 use membaton::scope::{self, Host};
 use membaton::settings::Settings;
 use membaton::inject;
+use membaton::localtime::Zone;
 use membaton::notice;
 use rusqlite::{Connection, ToSql, params};
 use serde_json::Value;
@@ -173,6 +174,7 @@ const W0: i64 = 1_800_000_000_000 - 1_800_000_000_000 % policy::DAY + 12 * polic
 /// ack after the hook wrote its output counts it as seen.
 #[test]
 fn a_session_start_notice_names_an_expiring_decision_and_its_ack_marks_the_day_seen() {
+    let _zone = common::utc_labels();
     let r = Rig::new();
     r.start(Host::Codex, "first", W0);
     let p = r.project(Host::Codex, "first");
@@ -188,12 +190,12 @@ fn a_session_start_notice_names_an_expiring_decision_and_its_ack_marks_the_day_s
     assert!(r.start(Host::Codex, "fourth", W0 + 4 * policy::HOUR).notice.is_none(), "seen today");
 }
 
-/// Red 2 (schema): a fresh database is schema 8 with every table of 0017 spec 5.3.
+/// Red 2 (schema): a fresh database is schema 9 with every table of 0017 spec 5.3.
 #[test]
 fn a_fresh_database_is_schema_8_with_the_standing_and_notice_tables() {
     let dir = TempDir::new("ntc-db");
     let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("8"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("9"));
     for t in ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"] {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
@@ -212,7 +214,7 @@ fn a_schema_7_database_migrates_to_8_after_one_backup() {
         insert_decision(&c, "p", 1, "t", "kept title", "kept body", 100);
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("8"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("9"));
     let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
     assert_eq!(title, "kept title");
     let backups = std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak")).count();
@@ -306,6 +308,7 @@ fn counts_are_exact_beyond_a_thousand_with_titles_for_three_only() {
 
 #[test]
 fn a_handoff_notice_is_the_newest_handoff_of_the_sessions_own_worktree() {
+    let _zone = common::utc_labels();
     let r = Rig::new();
     r.start(Host::Codex, "s0", W0);
     let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
@@ -369,6 +372,7 @@ fn two_worktrees_of_a_project_each_get_their_handoff_notice_on_one_day() {
 
 #[test]
 fn a_notice_is_once_per_host_and_project_and_utc_day() {
+    let _zone = common::utc_labels();
     let r = Rig::new();
     r.start(Host::Codex, "s0", W0);
     let p = r.project(Host::Codex, "s0");
@@ -393,6 +397,7 @@ fn a_notice_is_once_per_host_and_project_and_utc_day() {
 
 #[test]
 fn receipts_acked_in_reverse_order_or_twice_never_move_a_mark_back() {
+    let _zone = common::utc_labels();
     let r = Rig::new();
     r.start(Host::Codex, "s0", W0);
     let p = r.project(Host::Codex, "s0");
@@ -684,7 +689,7 @@ fn only_the_notices_that_fit_are_issued_and_an_omitted_one_carries_no_receipt() 
     r.event(&p, W0);
     r.event(&p, W0);
     let ses = r.session(Host::Codex, "s0");
-    let parts = notice::owed(&r.core.conn(), &ses, &Settings::default(), W0, false).unwrap();
+    let parts = notice::owed(&r.core.conn(), &ses, &Settings::default(), &Zone::Unavailable, W0, W0, false).unwrap();
     assert_eq!(parts.iter().map(|p| p.kind).collect::<Vec<_>>(), ["expiry", "handoff", "standing"]);
     let full_len = parts.iter().map(|p| p.full.chars().count() + 1).sum::<usize>();
     let before = r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen");
@@ -692,7 +697,7 @@ fn only_the_notices_that_fit_are_issued_and_an_omitted_one_carries_no_receipt() 
     for budget in (0..=full_len + 3).step_by(2) {
         r.core.conn().execute("DELETE FROM notice_issued", []).unwrap();
         let fits = |t: &str| t.chars().count() <= budget;
-        let got = notice::issue(&r.core, &ses, W0, &fits).unwrap();
+        let got = notice::issue(&r.core, &ses, &Zone::Unavailable, W0, &fits).unwrap();
         let (kinds, text) = model(&parts, &fits);
         assert_eq!(got.as_ref().map(|g| g.text.as_str()).unwrap_or(""), text, "budget {budget}");
         let issued = r.rows("SELECT kind FROM notice_issued ORDER BY id");
@@ -898,7 +903,7 @@ fn the_hooks_reads_stay_flat_with_unrelated_projects_and_worktrees() {
     };
     let read = |d: &Db, ses: &scope::Session| -> (u64, usize) {
         let steps = Steps::on(&d.conn);
-        let parts = notice::owed(&d.conn, ses, &Settings::default(), T0, false).unwrap();
+        let parts = notice::owed(&d.conn, ses, &Settings::default(), &Zone::Unavailable, T0, T0, false).unwrap();
         (steps.read(), parts.len())
     };
     let (quiet, noisy) = (build(false), build(true));
@@ -1524,4 +1529,43 @@ fn an_ack_the_daemon_applied_but_whose_answer_was_lost_is_settled_and_not_shown_
     assert_eq!(r.mark(), (event, 0, 0), "applied at the daemon all the same");
     let (c, _) = r.hook("C");
     assert!(!r.shows(&c), "{c}");
+}
+
+#[test]
+fn a_closed_output_pipe_leaves_the_notice_owed_until_a_successful_write() {
+    let r = AckRig::new();
+    r.fault.mode(PASS);
+    let mut cmd = common::m2c::membaton(r.env.dir.path());
+    cmd.args(["hook", "codex", "session-start"]);
+    let input = serde_json::json!({"session_id":"B", "cwd":r.repo.to_string_lossy(), "source":"startup"});
+    common::m2c::closed_stdout(cmd, input.to_string().as_bytes());
+    assert_eq!(r.fault.acks(), (0, 0), "a failed output must not acknowledge a notice");
+    assert!(r.log().contains("cannot write standard output"));
+    assert!(!r.log().contains("Standing ack rule"));
+    assert_eq!(r.counts().0, 1, "one unacknowledged notice");
+    assert_eq!(r.mark(), (0, 0, 0));
+    let (out, _) = r.hook("C");
+    assert!(r.shows(&out));
+    assert_eq!(r.fault.acks(), (1, 1));
+    assert!(!r.shows(&r.hook("D").0));
+}
+
+/// The daily identity of the notices is the wall clock's window like every other daily path, never the policy clock's high water:
+/// a memory operation two minutes across midnight, then the PC clock adjusted back three minutes, is still inside the first window.
+#[test]
+fn the_daily_identity_follows_the_wall_clock_not_a_high_water_mark_across_midnight() {
+    let _zone = membaton::localtime::set_test_zone(Zone::Unavailable);
+    let r = Rig::new();
+    let day = W0.div_euclid(policy::DAY);
+    let midnight = (day + 1) * policy::DAY;
+    r.start(Host::Codex, "s0", W0);
+    let id = |r: &Rig| -> i64 { serde_json::from_str::<serde_json::Value>(&db::meta_get(&r.core.conn(), "day_window").unwrap().unwrap()).unwrap()["id"].as_i64().unwrap() };
+    assert_eq!(id(&r), day);
+    // the policy clock saw two minutes past midnight, the wall clock is back at three minutes before it
+    assert_eq!(policy::clock(&r.core.conn(), midnight + 2 * 60_000).unwrap().now, midnight + 2 * 60_000);
+    r.start(Host::Codex, "s1", midnight - 3 * 60_000);
+    assert_eq!(id(&r), day, "the window did not advance on the high water");
+    // the wall clock itself passing midnight does
+    r.start(Host::Codex, "s2", midnight + 3 * 60_000);
+    assert_eq!(id(&r), day + 1);
 }

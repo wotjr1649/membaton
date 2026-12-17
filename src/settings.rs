@@ -111,6 +111,8 @@ pub struct SummarizerSettings {
     pub cross_vendor: bool,
     /// `summarizer.<backend>.model` in `BACKENDS` order; None: that backend's default (`model()`).
     pub models: [Option<String>; 4],
+    /// `summarizer.codex.effort`, paired with the Codex model. Empty: a wrong value, which the Codex setup check refuses.
+    pub codex_effort: String,
     /// `summarizer.anthropic.effort` and `summarizer.openai.effort`: `low` or `none`.
     pub anthropic_effort: String,
     pub openai_effort: String,
@@ -143,6 +145,7 @@ impl Default for SummarizerSettings {
             backends: Ok(vec![]),
             cross_vendor: false,
             models: Default::default(),
+            codex_effort: "low".into(),
             anthropic_effort: "low".into(),
             openai_effort: "low".into(),
             idle_minutes: 5,
@@ -176,12 +179,24 @@ impl SummarizerSettings {
         }
     }
 
-    /// The API backends' `summarizer.<backend>.effort`; the plan backends always run at `low` (neither CLI offers less).
+    /// The API backends' and codex's `summarizer.<backend>.effort`; claude always runs at `low` (its CLI offers nothing less).
     pub fn effort(&self, backend: &str) -> &str {
         match backend {
+            "codex" => &self.codex_effort,
             "anthropic" => &self.anthropic_effort,
             "openai" => &self.openai_effort,
             _ => "low",
+        }
+    }
+
+    /// A wrong value of the Codex pair, or a parent that is no object, is neither its default nor guessed: the pair becomes empty,
+    /// which the Codex setup check refuses before any call (U163).
+    fn hide_codex_pair(&mut self, key: &str) {
+        if matches!(key, "summarizer" | "summarizer.codex" | "summarizer.codex.model") {
+            self.models[0] = Some(String::new());
+        }
+        if matches!(key, "summarizer" | "summarizer.codex" | "summarizer.codex.effort") {
+            self.codex_effort.clear();
         }
     }
 
@@ -297,6 +312,7 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.backends", Kind::Backends, false),
     ("summarizer.cross_vendor", Kind::Bool, false),
     ("summarizer.codex.model", Kind::Str, false),
+    ("summarizer.codex.effort", Kind::Str, false),
     ("summarizer.claude.model", Kind::Str, false),
     ("summarizer.anthropic.model", Kind::Str, false),
     ("summarizer.openai.model", Kind::Str, false),
@@ -460,6 +476,7 @@ impl Settings {
             "summarizer.backends" => self.summarizer.backends = backend_list(v),
             "summarizer.cross_vendor" => self.summarizer.cross_vendor = v.as_bool().unwrap_or(false),
             "summarizer.codex.model" => self.summarizer.models[0] = v.as_str().map(String::from),
+            "summarizer.codex.effort" => self.summarizer.codex_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.claude.model" => self.summarizer.models[1] = v.as_str().map(String::from),
             "summarizer.anthropic.model" => self.summarizer.models[2] = v.as_str().map(String::from),
             "summarizer.openai.model" => self.summarizer.models[3] = v.as_str().map(String::from),
@@ -649,6 +666,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                                 if matches!(kind, Kind::Cap { .. }) {
                                     l.settings.set_cap(&key, Cap::Invalid);
                                 }
+                                l.settings.summarizer.hide_codex_pair(&key);
                                 l.errors.push(format!("{key}: {e}"))
                             }
                         },
@@ -659,6 +677,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                                     l.settings.set_cap(k, Cap::Invalid);
                                 }
                             }
+                            l.settings.summarizer.hide_codex_pair(&key);
                             // and a `summarizer` that is no object hides the list: an explicit opt-out must not be guessed from it
                             if key == "summarizer" {
                                 l.settings.summarizer.backends = Err(LIST_PARENT);

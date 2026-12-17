@@ -2,8 +2,8 @@
 //! `prune` and `retention apply`, each a request to the running daemon's `/admin/memory/<op>`.
 
 use crate::setup::{self, Ui};
-use crate::summarizer::utc;
-use crate::{client, inject, policy};
+use crate::localtime::Zone;
+use crate::{client, policy};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -22,6 +22,15 @@ pub fn admin(port: u16, token: &str, version: &str, op: &str, body: &Value) -> R
         404 => Err(format!("the running daemon {version} has no memory commands; run `membaton daemon stop`, then try again")),
         s => Err(r.json()["error"].as_str().map_or_else(|| format!("the daemon answered HTTP {s}"), String::from)),
     }
+}
+
+/// `memory <host> exclude|normal|status` (U120): the default of new sessions of the host in this worktree. It never changes a session
+/// that exists, and an excluded session is never switched back on.
+pub fn session_default(call: Call, ui: &mut dyn Ui, cwd: &str, host: &str, action: &str) -> Result<bool, String> {
+    let v = call("session-default", json!({"cwd": cwd, "host": host, "action": action}))?;
+    let state = if v["default"] == "exclude" { "memory off" } else { "memory on" };
+    ui.say(&format!("New {host} sessions in this worktree start with {state}. Sessions that already exist are not changed; a session with memory off stays off."));
+    Ok(true)
 }
 
 /// The body naming a target by id or topic in the CLI's folder.
@@ -113,10 +122,16 @@ pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, S
     }
 }
 
+/// A checkpoint that holds the protected position of unfinished work: its stored expiry is the same end-of-year-9999 sentinel (0017 P8d1).
+fn is_held(v: &Value) -> bool {
+    v["kind"] == "checkpoint" && v["expires_ms"].as_i64() == Some(policy::HELD_EXPIRES)
+}
+
 fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
+    let zone = Zone::detect();
     for r in rows {
         // a standing row never expires: its stored end-of-year-9999 expiry is a sentinel, not a date
-        let ends = if r["standing"] == true { "standing".to_string() } else { format!("expires {}", inject::ymd(r["expires_ms"].as_i64().unwrap_or(0))) };
+        let ends = if r["standing"] == true { "standing".to_string() } else if is_held(r) { "kept while its work is open".to_string() } else { format!("expires {}", zone.date(r["expires_ms"].as_i64().unwrap_or(0))) };
         let mut line = format!("{} {} {} {} r{} {ends}", r["id"], s(r, "kind"), s(r, "state"), s(r, "trust"), r["revision"]);
         if r["flagged"] == true {
             line += " flagged to re-verify";
@@ -130,16 +145,16 @@ fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
             line += &r["forget_root_id"].as_i64().map_or(" evicted".into(), |x| format!(" root {x}"));
             line += &match (until, refused) {
                 (None, _) => " not restorable".into(),
-                (Some(u), false) => format!(" restorable until {} UTC", utc(u)),
-                (Some(u), true) => format!(" deleted from {} UTC; the restore command refuses a root with a standing decision", utc(u)),
+                (Some(u), false) => format!(" restorable until {}", zone.at(u)),
+                (Some(u), true) => format!(" deleted from {}; the restore command refuses a root with a standing decision", zone.at(u)),
             };
         }
         if r["retired"] == true {
             line += &match (until, refused, by_agent) {
                 (None, _, _) => " retired, not restorable".into(),
-                (Some(u), false, _) => format!(" retired, restorable until {} UTC", utc(u)),
-                (Some(u), true, true) => format!(" retired, deleted from {} UTC; the restore command refuses it, an agent restores it only with a verified rewrite", utc(u)),
-                (Some(u), true, false) => format!(" retired, deleted from {} UTC; the restore command refuses it", utc(u)),
+                (Some(u), false, _) => format!(" retired, restorable until {}", zone.at(u)),
+                (Some(u), true, true) => format!(" retired, deleted from {}; the restore command refuses it, an agent restores it only with a verified rewrite", zone.at(u)),
+                (Some(u), true, false) => format!(" retired, deleted from {}; the restore command refuses it", zone.at(u)),
             };
         }
         ui.say(&format!("{line} {}", s(r, "title")));
@@ -149,9 +164,10 @@ fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
 /// `membaton show <id>` (0009 spec section 8): the state line, the whole body, then evidence and source titles.
 pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, String> {
     let v = call("show", json!({"cwd": cwd, "id": id}))?;
+    let zone = Zone::detect();
     let topic = s(&v, "topic");
     let topic = if topic.is_empty() { "-" } else { topic };
-    let ends = if v["standing"] == true { "standing".to_string() } else { format!("expires {}", inject::ymd(v["expires_ms"].as_i64().unwrap_or(0))) };
+    let ends = if v["standing"] == true { "standing".to_string() } else if is_held(&v) { "kept while its work is open".to_string() } else { format!("expires {}", zone.date(v["expires_ms"].as_i64().unwrap_or(0))) };
     ui.say(&format!("{} {} {} {} r{} {ends} topic {topic}", v["id"], s(&v, "kind"), s(&v, "state"), s(&v, "trust"), v["revision"]));
     ui.say(s(&v, "text"));
     // Only the kind, the time, the count and (of a drift) the paths are read: any other field of a flag, such as a detail, is never printed
@@ -165,7 +181,7 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
             if count > 1 {
                 out += &format!(" x{count}");
             }
-            out += &format!(" since {}", inject::ymd(f["at_ms"].as_i64().unwrap_or(0)));
+            out += &format!(" since {}", zone.date(f["at_ms"].as_i64().unwrap_or(0)));
             if s(f, "kind") == "drift" {
                 let paths: Vec<&str> = f["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let more = f["paths_omitted"].as_i64().unwrap_or(0);
@@ -197,8 +213,8 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
 /// `membaton retire <id>` (0012 spec 4).
 pub fn retire(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, String> {
     let v = call("retire", json!({"cwd": cwd, "id": id}))?;
-    let until = utc(v["restore_until"].as_i64().unwrap_or(0));
-    ui.say(&format!("retired {id}; no other checkpoint changed; undo with `membaton restore {id}` until {until} UTC"));
+    let until = Zone::detect().at(v["restore_until"].as_i64().unwrap_or(0));
+    ui.say(&format!("retired {id}; no other checkpoint changed; undo with `membaton restore {id}` until {until}"));
     Ok(true)
 }
 
@@ -230,7 +246,7 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
         ui.say(&format!("cascade (superseded): {}", ids(&json!(a))));
     }
     if let Some(u) = v["restore_until"].as_i64() {
-        ui.say(&format!("restore with `membaton restore {root}` until {} UTC", utc(u)));
+        ui.say(&format!("restore with `membaton restore {root}` until {}", Zone::detect().at(u)));
     }
     if superseded.is_some() || !v["cascade"].as_array().is_none_or(Vec::is_empty) {
         ui.say(&format!("These later checkpoints may also hold later work. `membaton restore {root}` undoes the whole forget, the forgotten text included; to keep only the later work, ask an agent in that session for a new handoff; for a secret, use `forget --purge`."));
@@ -266,7 +282,7 @@ pub fn purge(call: Call, ui: &mut dyn Ui, body: Value, backups: &[String]) -> Re
     let named = if backups.is_empty() { String::new() } else { format!(": {}", backups.join(", ")) };
     ui.say(&format!("Values in host conversation records and in backups cannot be erased{named}"));
     if let Some(u) = plan["tombstone_until"].as_i64() {
-        ui.say(&format!("The topic key and event ids stay in tombstones until {} UTC to block re-writes", utc(u)));
+        ui.say(&format!("The topic key and event ids stay in tombstones until {} to block re-writes", Zone::detect().at(u)));
     }
     if !console {
         ui.say("No console to answer the question; nothing deleted.");
@@ -296,7 +312,7 @@ pub fn prune(call: Call, ui: &mut dyn Ui) -> Result<bool, String> {
         ui.say(stop);
         false
     } else if let Some(u) = v["held_until"].as_i64() {
-        ui.say(&format!("held until {} UTC after a clock jump; nothing deleted", utc(u)));
+        ui.say(&format!("held until {} after a clock jump; nothing deleted", Zone::detect().at(u)));
         true
     } else {
         ui.say(&format!("deleted {} rows", v["deleted"]));

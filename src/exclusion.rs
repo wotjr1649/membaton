@@ -1,0 +1,312 @@
+//! Session memory exclusion (0017 session-exclusion.md, U120): one place for the marker, the digest and the first-line command.
+//! A session switched off stays off for the rest of its host/session lifetime; nothing here turns it back on.
+
+use crate::core::Core;
+use crate::evidence::{self, Origin};
+use crate::scope::{self, Host};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::{Path, PathBuf};
+
+/// Domain separation: the digest of a session is never the digest of anything else MemBaton hashes.
+const DOMAIN: &str = "membaton-session-off-v1";
+/// The first physical line of a prompt that switches the session off, after trimming (0017 session-exclusion.md).
+pub const COMMANDS: [&str; 2] = ["이번에는 기억 없이", "memory off"];
+
+/// The user-only notice of the first confirmed switch.
+pub const ACK: &str = "MemBaton memory is off for the rest of this session: nothing is injected, read or written, and earlier work of this session that was not yet summarized is not saved. Start a new session to use memory again.";
+/// The user-only notice while the daemon has not confirmed the switch; no memory is injected meanwhile.
+pub const UNCONFIRMED: &str = "MemBaton could not confirm that memory is off for this session. It injects no memory and asks again at each hook. If this repeats, run `membaton daemon stop` and send the command again, or start a new session.";
+/// The fixed, content-free refusal of every memory tool of an excluded session.
+pub const DENIED: &str = "memory_off: MemBaton memory is off for this session; no memory tool is available in it.";
+
+/// The full SHA-256 of host and session id under this decision's domain.
+pub fn digest(host: Host, session_id: &str) -> String {
+    digest_of(host.as_str(), session_id)
+}
+
+fn digest_of(host: &str, session_id: &str) -> String {
+    scope::sha256_hex(format!("{DOMAIN}\0{host}\0{session_id}").as_bytes())
+}
+
+pub(crate) fn key(host: &str, session_id: &str) -> String {
+    format!("exclude_session_{}", digest_of(host, session_id))
+}
+
+/// The worktree default of a host for new sessions (CLI `memory <host> exclude|normal`).
+pub fn default_key(host: &str, worktree_id: &str) -> String {
+    format!("exclude_default_{host}_{worktree_id}")
+}
+
+/// Whether the first physical line of a prompt, trimmed (LF and CRLF alike), is exactly one of the commands.
+pub fn is_command(prompt: &str) -> bool {
+    let first = prompt.split('\n').next().unwrap_or("").trim();
+    COMMANDS.contains(&first)
+}
+
+/// The local, content-free marker the hook writes before it contacts the daemon: only the digest names it.
+pub fn marker_path(home: &Path, host: Host, session_id: &str) -> PathBuf {
+    marker_of(home, host.as_str(), session_id)
+}
+
+fn marker_of(home: &Path, host: &str, session_id: &str) -> PathBuf {
+    home.join("state").join(format!("session-off-{}", digest_of(host, session_id)))
+}
+
+/// The marker that records that the user was shown the acknowledgement.
+pub fn ack_path(home: &Path, host: Host, session_id: &str) -> PathBuf {
+    home.join("state").join(format!("session-off-{}.ack", digest(host, session_id)))
+}
+
+/// What the file system says about a marker: a lookup that fails for any reason but "not there" is `Unknown`, never `Absent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Local {
+    Absent,
+    Present,
+    Unknown,
+}
+
+/// A marker is a regular, empty file (what the hook writes). Anything else at its path (content, a folder, a link) is no marker and is
+/// never touched: the state is not known.
+pub fn local(path: &Path) -> Local {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.len() == 0 => Local::Present,
+        Ok(_) => Local::Unknown,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Local::Absent,
+        Err(_) => Local::Unknown,
+    }
+}
+
+/// The state of a session as the daemon finds it. `Unsure` (a marker that cannot be looked at) is treated as off by every gate, so
+/// nothing is dispatched, served or read, but it is never recorded: a mistaken switch cannot be undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Normal,
+    Off,
+    Unsure,
+}
+
+/// The daemon's own record (one primary-key lookup), else the marker the hook left on disk (one `stat`), which the daemon adopts at
+/// once and atomically: it records the exclusion and cancels the session's work, so a request that failed after the marker was
+/// written is honored by a running or restarted daemon before any next hook. Never a scan.
+pub fn state(conn: &Connection, home: &Path, host: &str, session_id: &str) -> rusqlite::Result<State> {
+    if is_marked(conn, host, session_id)? {
+        return Ok(State::Off);
+    }
+    match local(&marker_of(home, host, session_id)) {
+        Local::Absent => Ok(State::Normal),
+        Local::Unknown => Ok(State::Unsure),
+        Local::Present => {
+            // a savepoint works on a plain connection (it opens and commits its own transaction) and inside one: both statements or neither
+            conn.execute_batch("SAVEPOINT exclusion_adopt")?;
+            let done = mark(conn, host, session_id).and_then(|_| cancel(conn, host, session_id));
+            match done {
+                Ok(()) => conn.execute_batch("RELEASE exclusion_adopt")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK TO exclusion_adopt; RELEASE exclusion_adopt");
+                    return Err(e);
+                }
+            }
+            Ok(State::Off)
+        }
+    }
+}
+
+/// Whether every gate must hold back: off, or not sure.
+pub fn is_off(conn: &Connection, home: &Path, host: &str, session_id: &str) -> rusqlite::Result<bool> {
+    Ok(state(conn, home, host, session_id)? != State::Normal)
+}
+
+/// The daemon's own record alone (inside the serving transactions, after `is_off` has looked at the disk).
+pub fn is_marked(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT 1 FROM meta WHERE k=?1", [key(host, session_id)], |_| Ok(())).optional()?.is_some())
+}
+
+/// The meta key of a session first seen inside a conversation (its position never restarts before the end of its file): a digest
+/// under its own domain, so no raw session id is kept.
+pub fn mid_key(host: &str, session_id: &str) -> String {
+    format!("summary_mid_{}", scope::sha256_hex(format!("membaton-session-mid-v1\0{host}\0{session_id}").as_bytes()))
+}
+
+/// How the session was first seen inside a conversation: `Some("fork")` for a host-identified fork, `Some("mid")` for any other (resume,
+/// compaction, a late prompt), `None` for a conversation that began here (one primary-key lookup).
+pub fn mid_kind(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT v FROM meta WHERE k=?1", [mid_key(host, session_id)], |r| r.get(0)).optional()
+}
+
+/// Whether the session a copy names is switched off: the direct digest, else its local marker (one `stat`); the original is never queried
+/// otherwise, and nothing is adopted or recorded for it.
+fn original_state(conn: &Connection, home: &Path, host: &str, original: &str) -> rusqlite::Result<State> {
+    if is_marked(conn, host, original)? {
+        return Ok(State::Off);
+    }
+    Ok(match local(&marker_of(home, host, original)) {
+        Local::Present => State::Off,
+        Local::Absent => State::Normal,
+        Local::Unknown => State::Unsure,
+    })
+}
+
+/// What this process knows of a Codex session's first record: the file it read it from and, when it proved nothing yet, the length at which
+/// it was read. Never stored: a restart, another file at the path or a changed binding judges the header afresh.
+pub struct Seen {
+    path: String,
+    ident: (u32, u64),
+    len: u64,
+    resolved: bool,
+}
+
+/// The file a session's first header is read from: its stored path, or (nothing stored) the path its latest registration offered to the
+/// quote check before the file existed (U116, `cand` = that registration's `hook_seq`).
+pub(crate) struct Binding {
+    pub(crate) path: String,
+    pub(crate) cand: Option<i64>,
+}
+
+fn binding_of(core: &Core, conn: &Connection, host: &'static str, session_id: &str) -> rusqlite::Result<Option<Binding>> {
+    let row: Option<(Option<String>, i64)> = conn
+        .query_row("SELECT transcript_path, hook_seq FROM session WHERE host=?1 AND session_id=?2", params![host, session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(match row {
+        Some((Some(path), _)) => Some(Binding { path, cand: None }),
+        // as U116 allows a quote check to use it: this registration is the latest, offered exactly this path, and no other session offers or
+        // stores it; a path another session claims is never opened for this one
+        Some((None, seq)) => match core.summarizer.candidates.get(host, session_id, seq) {
+            Some(path) if core.summarizer.candidates.holds(host, session_id, seq, &path) && !evidence::path_taken(conn, host, session_id, &path)? => Some(Binding { path, cand: Some(seq) }),
+            _ => None,
+        },
+        None => None,
+    })
+}
+
+/// Whether the session still stands bound as the conclusion was read (path stored, or the same registration's offer unchanged), judged on
+/// `conn`: inside the write transaction that records the conclusion.
+pub(crate) fn binding_holds(core: &Core, conn: &Connection, host: &'static str, session_id: &str, b: &Binding) -> rusqlite::Result<bool> {
+    Ok(binding_of(core, conn, host, session_id)?.is_some_and(|n| n.path == b.path && n.cand == b.cand))
+}
+
+/// The session's state, judged before anything of it is served, read or sent (a hook, a pending run after a restart, a tool call): its
+/// marker first (adopted when only the disk has it, uncertain held back), and only for a Codex session still normal its own first header.
+/// U120: a copy of a session that is switched off (the direct digest or the original's marker, never anything else of the original) is
+/// switched off at once, and a copy of any session is a fork for good (no read of what it inherited, no quote of its file). The header of
+/// the stored, current path is one bounded read outside the lock, kept in this process only: read again after a restart, for another
+/// file at the path, or when a header that proved nothing could have grown; the binding is looked at again after the read.
+/// `Unsure`: the marker or the original's marker cannot be looked at, so nothing is served or sent now and nothing is recorded.
+pub fn attribute(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<State> {
+    let (h, home) = (host.as_str(), &core.summarizer.home);
+    let bound = {
+        let conn = core.conn();
+        match state(&conn, home, h, session_id)? {
+            State::Normal => {}
+            s => return Ok(s),
+        }
+        if host != Host::Codex {
+            return Ok(State::Normal);
+        }
+        binding_of(core, &conn, h, session_id)?
+    };
+    let memo = (h, session_id.to_string());
+    let heads = || core.summarizer.heads.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(bound) = bound else { return Ok(State::Normal) };
+    let path = bound.path.as_str();
+    let Some((ident, len)) = evidence::file_state(Path::new(path)) else {
+        heads().remove(&memo);
+        return Ok(State::Normal);
+    };
+    if heads().get(&memo).is_some_and(|s| s.path == path && s.ident == ident && (s.resolved || s.len == len)) {
+        return Ok(State::Normal);
+    }
+    core.summarizer.probe(&format!("header {session_id}"));
+    let (origin, read) = evidence::codex_origin(Path::new(path), session_id);
+    // the binding after the read: a path that moved, or a file that was not the one looked at, decides nothing
+    if read.is_some_and(|r| r != ident) || !binding_holds(core, &core.conn(), h, session_id, &bound)? {
+        return Ok(State::Normal);
+    }
+    let seen = |resolved| Seen { path: path.to_string(), ident, len, resolved };
+    match origin {
+        Origin::Unproven => {
+            heads().insert(memo, seen(false));
+            Ok(State::Normal)
+        }
+        Origin::Own => {
+            heads().insert(memo, seen(true));
+            Ok(State::Normal)
+        }
+        Origin::Copy(original) => {
+            let known = match original {
+                Some(o) => original_state(&core.conn(), home, h, &o)?,
+                None => State::Normal,
+            };
+            match known {
+                State::Unsure => {
+                    crate::summarizer::mark_copy(core, host, session_id, &bound)?;
+                    Ok(State::Unsure)
+                }
+                State::Off => Ok(if turn_off_bound(core, h, session_id, Some(&bound))? { State::Off } else { State::Normal }),
+                State::Normal => {
+                    crate::summarizer::mark_copy(core, host, session_id, &bound)?;
+                    heads().insert(memo, seen(true));
+                    Ok(State::Normal)
+                }
+            }
+        }
+    }
+}
+
+/// Whether a gate must hold back this session (off, or not sure).
+pub fn gate(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<bool> {
+    Ok(attribute(core, host, session_id)? != State::Normal)
+}
+
+/// Whether new sessions of `host` in this worktree start excluded.
+pub fn default_on(conn: &Connection, host: &str, worktree_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT 1 FROM meta WHERE k=?1", [default_key(host, worktree_id)], |_| Ok(())).optional()?.is_some())
+}
+
+/// Records the exclusion; true when it is new. The caller's transaction also cancels the session's work (`turn_off`).
+pub(crate) fn mark(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES (?1, '1')", params![key(host, session_id)])? == 1)
+}
+
+/// The durable switch, in one transaction (so serialized with every other storage operation): the marker, then the
+/// session's unsummarized work, outstanding retries, open-turn state, receipts and unsent delivery rows are cancelled. Memory
+/// already written stays. A call already dispatched cannot be recalled; its result is dropped by `finish`.
+pub fn turn_off(core: &Core, host: &'static str, session_id: &str) -> rusqlite::Result<()> {
+    turn_off_bound(core, host, session_id, None).map(drop)
+}
+
+/// `turn_off` for a conclusion drawn from the file of `bound` (a copy's first header): nothing is recorded, here under the write lock,
+/// unless the session still stands bound to it. False when it does not.
+fn turn_off_bound(core: &Core, host: &'static str, session_id: &str, bound: Option<&Binding>) -> rusqlite::Result<bool> {
+    {
+        let mut conn = core.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(b) = bound && !binding_holds(core, &tx, host, session_id, b)? {
+            return Ok(false);
+        }
+        mark(&tx, host, session_id)?;
+        cancel(&tx, host, session_id)?;
+        tx.commit()?;
+    }
+    core.summarizer.forget(host, session_id);
+    Ok(true)
+}
+
+/// Clears what the summarizer and the ledger hold for the session; the row itself stays (the Claude binding needs it).
+fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE session SET pending_ms=NULL, retry_ms=NULL, retry_reason=NULL, turn_open=0, handoff=0, fails=0,
+           summary_item=0, summary_record_sha=NULL, summary_more=0, block_len=NULL, block_parser=NULL,
+           fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
+           hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL, open_call_ms=NULL,
+           wait_id=NULL, wait_reason=NULL, wait_day=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL,
+           recheck_host=NULL, recheck_session=NULL, recheck_epoch=NULL
+         WHERE host=?1 AND session_id=?2",
+        params![host, session_id],
+    )?;
+    // a receiver's waiting look at this session's result is moot
+    tx.execute("UPDATE session SET recheck_host=NULL, recheck_session=NULL, recheck_epoch=NULL WHERE recheck_host=?1 AND recheck_session=?2", params![host, session_id])?;
+    tx.execute("DELETE FROM meta WHERE k=?1", [format!("summary_open_{host}_{session_id}")])?;
+    crate::taskctl::forget_requests(tx, host, session_id)?;
+    tx.execute("UPDATE delivery SET state='withdrawn' WHERE host=?1 AND session_id=?2 AND state IN ('pending', 'missed')", params![host, session_id])?;
+    Ok(())
+}

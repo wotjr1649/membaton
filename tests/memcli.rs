@@ -1,5 +1,7 @@
 //! The memory CLI's questions through setup's `Ui` test double, against a stand-in for the daemon's answers, and the
 //! 404 mapping on the client function against a stand-in server (never through `ensure`, U24).
+mod common;
+
 use membaton::memcli;
 use membaton::setup::Ui;
 use serde_json::{Value, json};
@@ -97,6 +99,7 @@ fn retention_apply_asks_its_own_question() {
 
 #[test]
 fn show_prints_the_state_line_the_text_evidence_and_sources() {
+    let _zone = common::utc_labels();
     let mut call = |op: &str, body: Value| {
         assert_eq!((op, body["id"].as_i64()), ("show", Some(7)));
         Ok(json!({"id": 7, "kind": "decision", "state": "forgotten", "trust": "user", "revision": 2, "expires_ms": 0, "topic": null,
@@ -104,7 +107,7 @@ fn show_prints_the_state_line_the_text_evidence_and_sources() {
     };
     let mut ui = Script::default();
     assert!(memcli::show(&mut call, &mut ui, "D:/p", 7).unwrap());
-    assert_eq!(ui.lines, ["7 decision forgotten user r2 expires 1970-01-01 topic -", "title\nbody", "Evidence: {\"k\":1}", "Sources:", "- src one"]);
+    assert_eq!(ui.lines, ["7 decision forgotten user r2 expires 1970-01-01 UTC topic -", "title\nbody", "Evidence: {\"k\":1}", "Sources:", "- src one"]);
 }
 
 #[test]
@@ -160,6 +163,7 @@ fn a_404_names_the_daemon_without_memory_commands() {
 
 #[test]
 fn retire_restore_and_list_print_their_lines() {
+    let _zone = common::utc_labels();
     let mut call = |op: &str, body: Value| {
         Ok(match op {
             "retire" => {
@@ -181,9 +185,9 @@ fn retire_restore_and_list_print_their_lines() {
     assert_eq!(ui.lines, [
         "retired 7; no other checkpoint changed; undo with `membaton restore 7` until 2027-01-15 08:00 UTC",
         "restored 7",
-        "7 checkpoint superseded agent r1 expires 1970-01-01 retired, restorable until 2027-01-15 08:00 UTC old",
-        "6 checkpoint superseded agent r1 expires 1970-01-01 retired, not restorable older",
-        "5 checkpoint superseded agent r1 expires 1970-01-01 replaced",
+        "7 checkpoint superseded agent r1 expires 1970-01-01 UTC retired, restorable until 2027-01-15 08:00 UTC old",
+        "6 checkpoint superseded agent r1 expires 1970-01-01 UTC retired, not restorable older",
+        "5 checkpoint superseded agent r1 expires 1970-01-01 UTC replaced",
     ]);
 }
 
@@ -330,6 +334,7 @@ fn a_first_error_is_plain_and_a_later_one_says_the_list_is_incomplete() {
 
 #[test]
 fn a_standing_row_prints_standing_never_its_sentinel_date_in_list_and_show() {
+    let _zone = common::utc_labels();
     let rows = json!({"rows": [
         {"id": 9, "kind": "decision", "state": "active", "trust": "agent", "revision": 2, "expires_ms": 253_402_300_799_999i64, "title": "rule", "standing": true, "flagged": true},
         {"id": 8, "kind": "decision", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 253_402_300_799_999i64, "title": "gone", "standing": true, "flagged": false, "retired": true, "restorable_until": 1_800_000_000_000i64},
@@ -342,7 +347,7 @@ fn a_standing_row_prints_standing_never_its_sentinel_date_in_list_and_show() {
         [
             "9 decision active agent r2 standing flagged to re-verify rule",
             "8 decision superseded agent r1 standing retired, restorable until 2027-01-15 08:00 UTC gone",
-            "7 decision active agent r1 expires 2027-01-15 plain"
+            "7 decision active agent r1 expires 2027-01-15 UTC plain"
         ]
     );
     assert!(!ui.lines.iter().any(|l| l.contains("9999")));
@@ -353,12 +358,13 @@ fn a_standing_row_prints_standing_never_its_sentinel_date_in_list_and_show() {
                             {"kind": "conflict", "at_ms": 1_800_000_000_000i64, "count": 1, "detail": "DIGEST-SECRET-0123", "paths": ["DIGEST-SECRET-PATH"]}], "sources": [], "sources_more": 0}))
     };
     memcli::show(&mut call, &mut ui, "D:/p", 9).unwrap();
-    assert_eq!(ui.lines, ["9 decision active agent r2 standing topic t", "T\nB", "Flags: drift x7 since 2027-01-15 (src/a.rs, src/b.rs; +5 more paths), conflict since 2027-01-15"]);
+    assert_eq!(ui.lines, ["9 decision active agent r2 standing topic t", "T\nB", "Flags: drift x7 since 2027-01-15 UTC (src/a.rs, src/b.rs; +5 more paths), conflict since 2027-01-15 UTC"]);
     assert!(!ui.lines.join("\n").contains("SECRET"));
 }
 
 #[test]
 fn a_forgotten_standing_root_and_a_retired_standing_head_never_promise_the_cli_restore() {
+    let _zone = common::utc_labels();
     let rows = json!({"rows": [
         {"id": 9, "kind": "decision", "state": "forgotten", "trust": "agent", "revision": 2, "expires_ms": 253_402_300_799_999i64, "title": "std", "standing": true, "flagged": false, "forget_root_id": 9, "restorable_until": 1_800_000_000_000i64, "cli_restore": false},
         {"id": 8, "kind": "checkpoint", "state": "forgotten", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "child", "forget_root_id": 9, "restorable_until": 1_800_000_000_000i64, "cli_restore": false},
@@ -372,10 +378,36 @@ fn a_forgotten_standing_root_and_a_retired_standing_head_never_promise_the_cli_r
         ui.lines,
         [
             "9 decision forgotten agent r2 standing root 9 deleted from 2027-01-15 08:00 UTC; the restore command refuses a root with a standing decision std".to_string(),
-            "8 checkpoint forgotten agent r1 expires 2027-01-15 root 9 deleted from 2027-01-15 08:00 UTC; the restore command refuses a root with a standing decision child".to_string(),
+            "8 checkpoint forgotten agent r1 expires 2027-01-15 UTC root 9 deleted from 2027-01-15 08:00 UTC; the restore command refuses a root with a standing decision child".to_string(),
             "7 decision superseded agent r3 standing retired, deleted from 2027-01-15 08:00 UTC; the restore command refuses it, an agent restores it only with a verified rewrite head".to_string(),
-            "6 decision forgotten agent r1 expires 2027-01-15 root 6 restorable until 2027-01-15 08:00 UTC plain".to_string(),
+            "6 decision forgotten agent r1 expires 2027-01-15 UTC root 6 restorable until 2027-01-15 08:00 UTC plain".to_string(),
             "5 decision forgotten agent r1 standing root 5 not restorable late".to_string(),
         ]
     );
+}
+
+#[test]
+fn a_protected_checkpoint_never_prints_its_sentinel_date_and_an_ordinary_one_keeps_its_real_date() {
+    let _zone = common::utc_labels();
+    let rows = json!({"rows": [
+        {"id": 9, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 253_402_300_799_999i64, "title": "open work"},
+        {"id": 8, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "finished or closed"},
+        {"id": 7, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "taken over", "retired": true, "restorable_until": 1_800_000_000_000i64}]});
+    let mut ui = Script::default();
+    let mut call = |_: &str, _: Value| Ok(rows.clone());
+    assert!(memcli::list(&mut call, &mut ui, "D:/p", true).unwrap());
+    assert_eq!(
+        ui.lines,
+        [
+            "9 checkpoint active agent r1 kept while its work is open open work",
+            "8 checkpoint active agent r1 expires 2027-01-15 UTC finished or closed",
+            "7 checkpoint superseded agent r1 expires 2027-01-15 UTC retired, restorable until 2027-01-15 08:00 UTC taken over"
+        ]
+    );
+    assert!(!ui.lines.iter().any(|l| l.contains("9999")));
+    let mut ui = Script::default();
+    let mut call = |_: &str, _: Value| Ok(json!({"id": 9, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 253_402_300_799_999i64, "topic": null, "text": "T\nB", "evidence": null, "sources": [], "sources_more": 0}));
+    memcli::show(&mut call, &mut ui, "D:/p", 9).unwrap();
+    assert!(ui.lines[0].starts_with("9 checkpoint active agent r1 kept while its work is open"), "{:?}", ui.lines);
+    assert!(!ui.lines.join("\n").contains("9999"));
 }

@@ -392,7 +392,7 @@ fn a_database_error_in_the_review_is_an_error_and_the_head_is_not_marked_checked
     let id = r.standing(&p, "paths", "Keep src/gone/missing.rs in step.", W0);
     r.core.conn().execute("DROP INDEX standing_order", []).unwrap();
     assert!(review::run(&r.core, W0).is_err(), "the failed read is not a checked head");
-    r.core.conn().execute("CREATE INDEX standing_order ON memory(project_id, standing, verified_ms, seq) WHERE kind='decision' AND state='active'", []).unwrap();
+    r.core.conn().execute("CREATE INDEX standing_order ON memory(project_id, verified_ms, seq) WHERE kind='decision' AND state='active' AND standing=1", []).unwrap();
     review::run(&r.core, W0).unwrap();
     assert_eq!(r.flags(id).len(), 1, "the same head is read again and checked once the database answers");
 }

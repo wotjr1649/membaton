@@ -8,7 +8,7 @@ use common::harness::*;
 use common::m2c::*;
 use common::*;
 use membaton::daemon::LockState;
-use membaton::{client, scope};
+use membaton::{client, hookcli, scope};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +38,26 @@ fn row(env: &Env, host: &str, sid: &str) -> (String, Option<i64>, Option<i64>, i
     env.db()
         .query_row("SELECT project_id, host_pid, host_ctime, cursor_seq FROM session WHERE host=?1 AND session_id=?2", [host, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
+}
+
+#[test]
+fn closed_prompt_output_preserves_the_cursor_and_redelivers_the_delta() {
+    let env = Env::start();
+    let (_t, r) = repo("hc-pipe");
+    let home = env.dir.path();
+    for sid in ["A", "B"] {
+        env.hook_ok("session-start", &hreq("codex", "session-start", sid, &r));
+    }
+    let cursor = row(&env, "codex", "B").3;
+    env.call_ok(Era::Init, "decision_upsert", json!({"topic_key":"pipe", "title":"Delta after closed pipe", "body":"b"}), None, Some("A"));
+    let data = input("B", &r);
+    closed_stdout(hook_cmd(home, "codex", "prompt"), &data);
+    assert_eq!(row(&env, "codex", "B").3, cursor);
+    assert!(read_log(home).contains("cannot write standard output"));
+    assert!(!read_log(home).contains("Delta after closed pipe"));
+    assert!(hook(home, "codex", "prompt", &data).stdout.contains("Delta after closed pipe"));
+    assert!(row(&env, "codex", "B").3 > cursor);
+    assert_eq!(hook(home, "codex", "prompt", &data).stdout, "");
 }
 
 #[test]
@@ -377,4 +397,61 @@ fn concurrent_prompt_hooks_on_a_cold_home_record_one_start_and_leave_one_daemon(
         assert!(std::time::Instant::now() < until, "daemons {others:?} still run beside the lock holder {pid}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+// ---- 0017 P8d2: what the hook sends of a control ----
+
+fn prompt_input(sid: &str, cwd: &Path, prompt: &str, ids: &[(&str, &str)], agent: Option<&str>) -> Vec<u8> {
+    let mut v = json!({"session_id": sid, "cwd": cwd.to_string_lossy(), "prompt": prompt});
+    for (k, id) in ids {
+        v[*k] = json!(id);
+    }
+    if let Some(a) = agent {
+        v["agent_id"] = json!(a);
+    }
+    v.to_string().into_bytes()
+}
+
+#[test]
+fn a_control_carries_a_digest_of_the_hosts_own_request_identity_and_nothing_else_does() {
+    let env = Env::start();
+    let (_t, r) = repo("hc-ctl");
+    let home = env.dir.path();
+    let digests = |env: &Env| -> Vec<String> {
+        let db = env.db();
+        let mut st = db.prepare("SELECT k FROM meta WHERE k LIKE 'ctlr\\_%' ESCAPE '\\' ORDER BY k").unwrap();
+        st.query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    // a Claude hook needs a Claude process above it, so its identity is read here as the hook reads it
+    let (c, x) = (hookcli::request_digest(scope::Host::Claude, &json!({"prompt_id": "id-1", "turn_id": "id-1"})), hookcli::request_digest(scope::Host::Codex, &json!({"prompt_id": "id-1", "turn_id": "id-1"})));
+    assert!(c.as_ref().is_some_and(|d| d.len() == 32 && d.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) && x.is_some() && c != x, "one host's id never stands for the other's: {c:?} {x:?}");
+    assert_eq!(hookcli::request_digest(scope::Host::Claude, &json!({"turn_id": "id-1"})), None, "the other host's field is no identity");
+    for bad in [json!(""), json!("a b"), json!("é"), json!("x".repeat(129)), json!(5), json!(null)] {
+        assert_eq!(hookcli::request_digest(scope::Host::Codex, &json!({"turn_id": bad})), None, "{bad}");
+    }
+    {
+        let (host, field, other) = ("codex", "turn_id", "prompt_id");
+        hook(home, host, "session-start", &input("S", &r));
+        // an ordinary prompt with an identity writes nothing; a control with the other host's field has no identity to send
+        let before = digests(&env);
+        hook(home, host, "prompt", &prompt_input("S", &r, "please fix the parser", &[(field, "id-1")], None));
+        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(other, "id-1")], None));
+        assert_eq!(digests(&env), before, "{host}: neither wrote a digest");
+        // a control with the host's own identity writes one digest, and the same identity again no second
+        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(field, "id-1")], None));
+        assert_eq!(digests(&env).len(), before.len() + 1, "{host}");
+        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(field, "id-1")], None));
+        assert_eq!(digests(&env).len(), before.len() + 1, "{host}: a repeat is the same request");
+        // a subagent's prompt is never a control
+        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(field, "id-2")], Some("agent-1")));
+        assert_eq!(digests(&env).len(), before.len() + 1, "{host}: a subagent");
+        // digests only, no raw identity
+        assert!(digests(&env).iter().all(|k| !k.contains("id-1") && k.len() == 5 + 64 + 32), "{host}: digests only");
+    }
+    assert_eq!(digests(&env).len(), 1, "one control, one digest");
+    // memory off first: the command carries no control, and a marked session's later control is none either
+    hook(home, "codex", "session-start", &input("M", &r));
+    hook(home, "codex", "prompt", &prompt_input("M", &r, "memory off", &[("turn_id", "id-3")], None));
+    hook(home, "codex", "prompt", &prompt_input("M", &r, "continue", &[("turn_id", "id-4")], None));
+    assert_eq!(digests(&env).len(), 1, "an excluded session sends and stores no control");
 }

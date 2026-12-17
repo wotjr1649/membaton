@@ -3,6 +3,7 @@
 
 use crate::client::{self, Probe};
 use crate::daemon::{self, LockState};
+use crate::localtime::Zone;
 use crate::release::{self, Release, Version};
 use crate::setup::{self, Ctx};
 use crate::summarizer::{backend, codex, detect};
@@ -64,8 +65,10 @@ pub fn doctor(c: &Ctx, env: &dyn Fn(&str) -> Option<String>) -> Report {
         Some(g) => r.ok("git", g.display().to_string()),
         None => r.warn("git", "not found (neither Git for Windows' registry entry nor git.path): Git scopes are unavailable"),
     }
-    database(c, s, &mut r);
-    backups(c, s, &mut r);
+    // one zone snapshot for every time this report shows
+    let zone = crate::localtime::Zone::detect();
+    database(c, s, &zone, &mut r);
+    backups(c, s, &zone, &mut r);
     summarizer(c, s, &mut r);
     log_items(c, &mut r);
     // where Path may lack the install folder, commands name the installed exe by its full path (spec 5)
@@ -429,7 +432,7 @@ fn hosts(c: &Ctx, env: &dyn Fn(&str) -> Option<String>, r: &mut Report) {
 /// 0017 spec 9: the migration backups beside the database (count, bytes, oldest), when the daemon deletes one, and the sizes of the
 /// Codex diagnostic database and sandbox logs in MemBaton's own Codex home, which Codex limits itself (never the user's Codex home).
 /// Read only; every folder is checked whole before it is listed, and what could not be read or verified is counted, never dropped.
-fn backups(c: &Ctx, s: &settings::Settings, r: &mut Report) {
+fn backups(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     let secs = s.retention_backup.as_secs();
     let age = [(86_400, 'd'), (3_600, 'h')].into_iter().find(|(u, _)| secs.is_multiple_of(*u)).map_or_else(|| format!("{secs}s"), |(u, l)| format!("{}{l}", secs / u));
     let when = format!(
@@ -450,7 +453,7 @@ fn backups(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         Err(p) => r.warn("backups", format!("not checked: {}; {when}", reason(p))),
         Ok(t) if t.count + t.unverified + t.unreadable == 0 => r.ok("backups", format!("no migration backups; {when}")),
         Ok(t) => {
-            let oldest = t.oldest_ms.map_or_else(String::new, |o| format!(", the oldest from {} UTC", crate::summarizer::utc(o)));
+            let oldest = t.oldest_ms.map_or_else(String::new, |o| format!(", the oldest from {}", zone.at(o)));
             let line = format!("{} migration backups, {} bytes{oldest}{}; {when}", t.count, t.bytes, partial(&t));
             r.warn("backups", line);
         }
@@ -473,17 +476,17 @@ fn backups(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     }
 }
 
-fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
+fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     let db = c.home.dir.join("membaton.db");
     if !db.is_file() {
         r.ok("database", "none yet");
-        return mcp_eras(c, None, r);
+        return mcp_eras(c, None, zone, r);
     }
     let conn = match rusqlite::Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(c) => c,
         Err(e) => {
             r.error("database", format!("cannot open read-only: {e}"));
-            return mcp_eras(c, None, r);
+            return mcp_eras(c, None, zone, r);
         }
     };
     match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
@@ -491,21 +494,21 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
         Ok(v) => r.error("database", format!("integrity_check: {v}")),
         Err(e) => r.error("database", format!("integrity_check failed: {e}")),
     }
-    mcp_eras(c, Some(&conn), r);
+    mcp_eras(c, Some(&conn), zone, r);
     let now = auth::now_ms();
     let num = |k: &str| meta(&conn, k).and_then(|v| v.parse::<i64>().ok());
     // 0017 D3: a pending jump is forward while the wall clock it saw last is ahead of the high-water mark
     if let Some(since) = num("jump_since_ms") {
-        let at = crate::summarizer::utc(since);
+        let at = zone.at(since);
         if num("jump_last_w_ms").zip(num("high_water_ms")).is_some_and(|(w, hw)| w > hw) {
-            r.warn("clock", format!("the clock jumped forward at {at} UTC; recall uses the wall clock; nothing is deleted until the jump is accepted (an hour of use or `membaton prune`) and for 24 hours after"));
+            r.warn("clock", format!("the clock jumped forward at {at}; recall uses the wall clock; nothing is deleted until the jump is accepted (an hour of use or `membaton prune`) and for 24 hours after"));
         } else {
-            r.warn("clock", format!("the clock went back at {at} UTC; times use the high-water mark until it catches up"));
+            r.warn("clock", format!("the clock went back at {at}; times use the high-water mark until it catches up"));
         }
     }
-    r.ok("last prune", num("last_prune_ms").map_or_else(|| "not yet".into(), |t| format!("{} UTC", crate::summarizer::utc(t))));
+    r.ok("last prune", num("last_prune_ms").map_or_else(|| "not yet".into(), |t| zone.at(t)));
     if let Some(until) = num("prune_hold_until_ms").filter(|&u| u > now) {
-        r.warn("prune", format!("held until {} UTC after a clock jump", crate::summarizer::utc(until)));
+        r.warn("prune", format!("held until {} after a clock jump", zone.at(until)));
     }
     if meta(&conn, "scrub_cleanup").is_some() {
         r.warn("database", "a removed event id may remain in the database files; run `membaton prune`");
@@ -516,39 +519,54 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
             r.error("summarizer", format!("{b} is stopped: {cause}; fix it, then run `membaton summarizer test --backend {b}`"));
         }
         if let Some(until) = num(&format!("summary_limit_until_{b}")).filter(|&u| u > now) {
-            r.warn("summarizer", format!("{b} reached its usage limit and is paused until {} UTC", crate::summarizer::utc(until)));
+            r.warn("summarizer", format!("{b} reached its usage limit and is paused until {}", zone.at(until)));
         }
     }
-    let day = now - now.rem_euclid(86_400_000);
-    // [day, next UTC midnight), as `calls_today` counts: a call dated after it (a clock that was set back) is neither today's nor one of the 7 days
-    let next = day + 86_400_000;
-    let calls: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [day, next], |row| row.get(0)).unwrap_or(0);
-    // 0017 spec 8: the UTC days of the last 7, today included, whose calls reached the cap
-    // P1 keeps the line as it was for a number; off and an invalid value get their own wording (the fuller report is P6)
+    // U139: the allowance in force (the window the cap and the notices use) and, apart from it, the seven calendar dates ending today in the
+    // current zone (UTC while it cannot be read). Both are read-only and count the raw UTC timestamps in half-open ranges.
+    let active = crate::localtime::window(&conn, zone, now, false).ok().filter(|w| !w.broken);
+    let days = zone.calendar_days(now, 7);
+    let basis = zone.label(now);
+    let between = |from: i64, to: i64| -> Option<i64> {
+        conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [from, to], |row| row.get(0)).ok()
+    };
+    let shown = |n: Option<i64>| n.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    let window = active.as_ref().map_or_else(
+        || "the active daily window cannot be read so automatic calls under a daily limit wait".to_string(),
+        |w| {
+            let state = if w.behind { ", the clock is before its start so automatic calls under a daily limit wait" } else if w.outside { ", the clock and the window cannot be matched so automatic calls under a daily limit wait" } else { "" };
+            format!("active daily window {} to {}{state}", zone.at(w.start), zone.at(w.end))
+        },
+    );
+    let used = active.as_ref().and_then(|w| w.calls(&conn).ok());
+    // the calendar date of today only when it is not the active window
+    let differs = match (&active, days.first()) {
+        (Some(w), Some(&(a, b))) if (w.start, w.end) != (a, b) => Some(format!("the calendar date {} ({basis}) holds {} calls", zone.date(now), shown(between(a, b)))),
+        _ => None,
+    };
+    // the active window's count is today's count only while it is today's calendar date (a zone move can stretch it over more)
+    let (what, differs_note) = match &differs {
+        Some(n) => ("in the active daily window", format!(", {n}")),
+        None => ("today", String::new()),
+    };
     let line = match s.summarizer.daily_calls {
         settings::Cap::Limit(cap) => {
-            let reached: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM (SELECT at_ms / 86400000 FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?3 GROUP BY 1 HAVING count(*) >= ?2)",
-                    [day - 6 * 86_400_000, i64::from(cap), next],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
-            let days = if cap > 0 { format!("; cap reached on {reached} of the last 7 UTC days") } else { String::new() };
-            format!("{calls} today of {cap} (UTC day){days}")
+            let reached = (!days.is_empty()).then(|| days.iter().map(|&(a, b)| between(a, b)).collect::<Option<Vec<_>>>()).flatten().map(|v| v.iter().filter(|&&n| n >= i64::from(cap)).count() as i64);
+            let tail = if cap > 0 { format!(", cap reached on {} of the last 7 calendar dates ({basis})", shown(reached)) } else { String::new() };
+            format!("{} {what} of {cap} ({window}){differs_note}{tail}", shown(used))
         }
-        settings::Cap::Off => format!("{calls} today, no daily limit (UTC day)"),
-        settings::Cap::Invalid => format!("{calls} today; `summarizer.daily_calls` is invalid, so automatic calls are stopped (UTC day)"),
+        settings::Cap::Off => format!("{} {what}, no daily limit ({window}){differs_note}", shown(used)),
+        settings::Cap::Invalid => format!("{} {what}, `summarizer.daily_calls` is invalid, so automatic calls are stopped ({window}){differs_note}", shown(used)),
     };
     r.ok("summarizer calls", line);
-    usage(&conn, day, next, r);
-    waits(&conn, s, now, r);
+    usage(&conn, &days, &basis, differs.is_some().then(|| zone.date(now)), r);
+    waits(&conn, s, now, zone, r);
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
         .query_row("SELECT at_ms, coalesce(backend,''), coalesce(outcome,'') FROM summary_log WHERE at_ms >= ?1 AND outcome IN ('failed','setup_error','limited') ORDER BY at_ms DESC LIMIT 1", [week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .ok();
     if let Some((at, b, o)) = last {
-        r.warn("summarizer", format!("last failure: {o} from {b} at {} UTC", crate::summarizer::utc(at)));
+        r.warn("summarizer", format!("last failure: {o} from {b} at {}", zone.at(at)));
     }
     let rejected: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE at_ms >= ?1 AND outcome='rejected'", [week], |row| row.get(0)).unwrap_or(0);
     if rejected > 0 {
@@ -558,18 +576,19 @@ fn database(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     if gone > 0 {
         r.warn("summarizer", format!("{gone} runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)"));
     }
-    delivery(&conn, now, r);
-    decisions(&conn, now, s, r);
-    standing(&conn, now, s, r);
-    handoffs(&conn, now, s, r);
+    delivery(&conn, now, zone, r);
+    decisions_at(&conn, now, s, zone, r);
+    standing_at(&conn, now, s, zone, r);
+    handoffs_at(&conn, now, s, zone, r);
     counts(&conn, now, s, r);
     size(&db, s.warn_database_bytes(), s.warn_database_mib, r);
 }
 
-/// Reached calls and the known tokens by backend, today and over the last 7 UTC days (`[day - 6 days, next)`, as the cap
-/// history counts them); a call whose input or output tokens are not known is counted apart, never as zero.
-fn usage(conn: &rusqlite::Connection, day: i64, next: i64, r: &mut Report) {
-    let by_backend = |from: i64| -> String {
+/// Reached calls and the known tokens by backend for the calendar date of today and for the seven calendar dates ending with it, in
+/// the current zone (`days`, newest first, as half-open UTC ranges); a call whose input or output tokens are not known is counted apart,
+/// never as zero.
+fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, date: Option<String>, r: &mut Report) {
+    let by_backend = |from: i64, to: i64| -> String {
         let rows: rusqlite::Result<Vec<String>> = conn
             .prepare(
                 "SELECT coalesce(backend, '?'), count(*), coalesce(sum(in_tokens), 0), coalesce(sum(out_tokens), 0),
@@ -577,7 +596,7 @@ fn usage(conn: &rusqlite::Connection, day: i64, next: i64, r: &mut Report) {
                  FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2 GROUP BY 1 ORDER BY 1",
             )
             .and_then(|mut st| {
-                st.query_map([from, next], |row| {
+                st.query_map([from, to], |row| {
                     let (b, n, i, o, u): (String, i64, i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
                     Ok(format!("{b} {n} calls, {i} input and {o} output tokens known, {u} with unknown tokens"))
                 })?
@@ -589,13 +608,18 @@ fn usage(conn: &rusqlite::Connection, day: i64, next: i64, r: &mut Report) {
             Err(_) => "unknown".into(),
         }
     };
-    r.ok("summarizer usage", format!("today: {}. Last 7 UTC days: {}", by_backend(day), by_backend(day - 6 * 86_400_000)));
+    let (Some(&(from, to)), Some(&(week, _))) = (days.first(), days.last()) else {
+        return r.ok("summarizer usage", "unknown (the current date cannot be placed)");
+    };
+    // "today" is the calendar date; when the active window is a different range the date is named
+    let label = date.map_or_else(|| "today".to_string(), |d| format!("calendar date {d}"));
+    r.ok("summarizer usage", format!("{label}: {}. Last 7 calendar dates ({basis}): {}", by_backend(from, to), by_backend(week, to)));
 }
 
 /// Pending and delayed work, the oldest wait, the next eligible time, held input, missing sources, open circuits and usage
 /// pauses (0018 spec 7): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
 /// times only, no transcript text, provider output or credential.
-fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, r: &mut Report) {
+fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Zone, r: &mut Report) {
     type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64, i64);
     let counts: rusqlite::Result<Counts> = conn.query_row(
         "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
@@ -627,7 +651,7 @@ fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, r: &mut 
     };
     keys.sort();
     let list = |prefix: &str| {
-        let v: Vec<String> = keys.iter().filter_map(|(k, u)| Some(format!("{} until {} UTC", k.strip_prefix(prefix)?, crate::summarizer::utc(*u)))).collect();
+        let v: Vec<String> = keys.iter().filter_map(|(k, u)| Some(format!("{} until {}", k.strip_prefix(prefix)?, zone.at(*u)))).collect();
         if v.is_empty() { "none".to_string() } else { v.join(", ") }
     };
     let wait = oldest.map_or_else(|| "none".to_string(), |t| format!("oldest {} min", (now - t).max(0) / 60_000));
@@ -639,7 +663,7 @@ fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, r: &mut 
     };
     let text = format!(
         "{pending} pending ({wait}), {delayed} delayed (next retry {}); held input: {policy} by a refused write, {input} refused by the backend; {gone} with a missing source; open circuits: {}; usage pauses: {}; daily setting: {daily}",
-        next.map_or_else(|| "none".to_string(), |t| format!("{} UTC", crate::summarizer::utc(t))),
+        next.map_or_else(|| "none".to_string(), |t| zone.at(t)),
         list("summary_breaker_"),
         list("summary_limit_until_"),
     );
@@ -695,6 +719,27 @@ fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut
         let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} {what} {name}")).collect();
         let more = if rows.len() > SHOWN { "; and more" } else { "" };
         r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
+    }
+    // 0017 P8d1: unfinished work is never evicted, so a worktree can hold more live checkpoints than a finite limit allows; counted, not cut
+    if let settings::Cap::Limit(max) = s.checkpoints_per_worktree {
+        match run(
+            "SELECT c.n, coalesce(sc.display_path, c.w) FROM
+               (SELECT worktree_id w, count(*) n FROM memory WHERE kind = 'checkpoint' AND state = 'active' AND expires_ms > ?1
+                GROUP BY project_id, worktree_id HAVING count(*) > ?2 ORDER BY n DESC, w LIMIT ?3) c
+             LEFT JOIN scope sc ON sc.id = c.w ORDER BY c.n DESC, c.w",
+            max,
+        ) {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(rows) => {
+                let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} live checkpoints in {name}")).collect();
+                let more = if rows.len() > SHOWN { "; and more" } else { "" };
+                r.warn(
+                    "checkpoint limit",
+                    format!("{}{more} are over `limits.checkpoints_per_worktree` ({max}): checkpoints of unfinished work are never evicted; nothing is deleted or stopped", named.join("; ")),
+                );
+            }
+            Err(_) => r.warn("checkpoint limit", format!("unknown: the live count cannot be read (limit {max}, `limits.checkpoints_per_worktree`)")),
+        }
     }
 }
 
@@ -764,6 +809,11 @@ fn named(total: i64, groups: &[Group], entry: &dyn Fn(i64, Option<&str>, i64) ->
 /// inclusive as injection labels them (0011 spec section 8), then those that expired within `retention.grace` (0017 spec 4): ids,
 /// dates and display paths, never a title or body.
 pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    decisions_at(conn, now, s, &Zone::detect(), r);
+}
+
+/// `decisions` with the zone snapshot of the whole report.
+fn decisions_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     let (soon, old, grace) = (crate::policy::ms(s.stale_promote_before_expiry), crate::policy::ms(s.stale_reverify_after), crate::policy::ms(s.retention_grace));
     if let Ok((total, groups)) = grouped(conn, crate::policy::EXPIRING_OR_OLD_DECISIONS, &[(":now", &now), (":soon", &soon), (":old", &old)])
         && total > 0
@@ -772,7 +822,7 @@ pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, 
             "decisions",
             format!(
                 "{total} near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. {}",
-                named(total, &groups, &|id, _, at| format!("{id} (expires {})", crate::inject::ymd(at)))
+                named(total, &groups, &|id, _, at| format!("{id} (expires {})", zone.date(at)))
             ),
         );
     }
@@ -783,7 +833,7 @@ pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, 
             "decisions",
             format!(
                 "{total} expired within the grace period (retention.grace); each can still be read until it is deleted, and writing its topic again starts a new chain. {}",
-                named(total, &groups, &|id, _, at| format!("{id} (expired {}, deleted from {})", crate::inject::ymd(at), crate::inject::ymd(at.saturating_add(grace))))
+                named(total, &groups, &|id, _, at| format!("{id} (expired {}, deleted from {})", zone.date(at), zone.date(at.saturating_add(grace))))
             ),
         );
     }
@@ -795,6 +845,11 @@ pub fn decisions(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, 
 /// only, the stored (redacted) path. A conflict's detail is a digest of the user's words and is never selected; no title, body or quote
 /// is either. Every query is one aggregate or a `LIMIT CAP` read, whatever the number of rows; a failed read prints nothing wrong.
 pub fn standing(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    standing_at(conn, now, s, &Zone::detect(), r);
+}
+
+/// `standing` with the zone snapshot of the whole report.
+fn standing_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     use settings::Cap;
     let (limit, window_limit) = (i64::from(s.standing_per_project), i64::from(s.standing_per_project_window));
     let cutoff = crate::policy::rate_now(conn, now).map(|n| n.saturating_sub(crate::policy::ms(s.standing_window)));
@@ -863,8 +918,8 @@ pub fn standing(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r
         let named: Vec<String> = examples
             .iter()
             .map(|(id, kind, at, path)| match path {
-                Some(p) => format!("{id} ({kind} since {}, {p})", crate::inject::ymd(*at)),
-                None => format!("{id} ({kind} since {})", crate::inject::ymd(*at)),
+                Some(p) => format!("{id} ({kind} since {}, {p})", zone.date(*at)),
+                None => format!("{id} ({kind} since {})", zone.date(*at)),
             })
             .collect();
         let more = if (named.len() as i64) < pairs { format!("; +{} more flags", pairs - named.len() as i64) } else { String::new() };
@@ -878,6 +933,11 @@ pub fn standing(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r
 /// The newest handoff of each worktree (the newest live checkpoint, or only without one the newest that expired within
 /// `retention.grace`) when it expires within `inject.stale.handoff_before_expiry` or has expired (0017 spec 4): ids, dates and paths.
 pub fn handoffs(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    handoffs_at(conn, now, s, &Zone::detect(), r);
+}
+
+/// `handoffs` with the zone snapshot of the whole report.
+fn handoffs_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     let (before, grace) = (crate::policy::ms(s.stale_handoff_before_expiry), crate::policy::ms(s.retention_grace));
     if let Ok((total, groups)) = grouped(conn, crate::policy::HANDOFFS, &[(":now", &now), (":before", &before), (":grace", &grace)])
         && total > 0
@@ -888,7 +948,7 @@ pub fn handoffs(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r
                 "{total} worktree(s) whose newest handoff expires within inject.stale.handoff_before_expiry or expired within the grace period (retention.grace); save a new one there. {}",
                 named(total, &groups, &|id, wt, at| {
                     let (verb, wt) = (if at > now { "expires" } else { "expired" }, wt.unwrap_or("?"));
-                    format!("{id} ({wt}, {verb} {})", crate::inject::ymd(at))
+                    format!("{id} ({wt}, {verb} {})", zone.date(at))
                 })
             ),
         );
@@ -896,7 +956,7 @@ pub fn handoffs(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r
 }
 
 /// The delivery ledger of the last 7 days (0004 section 3); nothing before the daemon migrated the database.
-fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
+fn delivery(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
     let week = now - crate::delivery::KEEP;
     let rows: rusqlite::Result<Vec<(String, bool, i64)>> = conn
         .prepare("SELECT state, transcript_path IS NOT NULL, count(*) FROM delivery WHERE served_ms >= ?1 GROUP BY 1, 2")
@@ -907,11 +967,11 @@ fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     let [d, m, l, u, p, a] = ["delivered", "missed", "lost", "unverifiable", "unchecked", "abandoned"].map(|s| count(&|x, _| x == s));
     let missing = count(&|x, path| x == "unverifiable" && path);
     let n = |cond: &str, at: i64| conn.query_row(&format!("SELECT count(*) FROM delivery WHERE served_ms >= ?1 AND {cond}"), [week, at], |row| row.get::<_, i64>(0));
-    r.ok("delivery", format!("{served} served, {d} delivered, {m} missed, {l} lost, {u} unverifiable ({missing} with a missing file), {p} unchecked, {a} abandoned"));
+    r.ok("delivery", format!("{served} served, {d} delivered, {m} missed, {l} lost, {u} unverifiable ({missing} with a missing file), {p} unchecked, {a} abandoned. A retry after partial output may repeat memory."));
     if l > 0
         && let Ok((host, at)) = conn.query_row("SELECT host, served_ms FROM delivery WHERE state='lost' ORDER BY served_ms DESC LIMIT 1", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
     {
-        r.warn("delivery", format!("{l} injection(s) did not reach their session after being sent again; the newest: {host} at {} UTC", crate::summarizer::utc(at)));
+        r.warn("delivery", format!("{l} injection(s) did not reach their session after being sent again; the newest: {host} at {}", zone.at(at)));
     }
     if missing > 0 {
         r.warn("delivery", format!("{missing} check(s) found the session's transcript file missing or unreadable"));
@@ -927,7 +987,7 @@ fn delivery(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
 
 /// One `mcp` line per host from `mcp_era_<host>` (0013 spec section 5), chosen by `has_initialize()` (10.1), each followed
 /// by the host's newest refused version, if any (10.3); a stored value or a refusal cause is never printed raw.
-fn mcp_eras(c: &Ctx, conn: Option<&rusqlite::Connection>, r: &mut Report) {
+fn mcp_eras(c: &Ctx, conn: Option<&rusqlite::Connection>, zone: &Zone, r: &mut Report) {
     let log = log_tail(c);
     let week_ago = crate::hooklog::line(auth::now_ms() - 7 * 86_400_000, "", "", "");
     let list = crate::mcp::supported().iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ");
@@ -937,7 +997,7 @@ fn mcp_eras(c: &Ctx, conn: Option<&rusqlite::Connection>, r: &mut Report) {
             .as_deref()
             .and_then(|v| v.split_once(' '))
             .filter(|(v, t)| crate::mcp::is_supported(v) && !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|(v, t)| Some((v, crate::inject::ymd(t.parse().ok()?))));
+            .and_then(|(v, t)| Some((v, zone.date(t.parse().ok()?))));
         match era {
             None => r.ok("mcp", format!("{name}: no MemBaton tool call observed yet")),
             Some((v, d)) if !crate::mcp::protocol_version(v).has_initialize() => {
@@ -953,7 +1013,8 @@ fn mcp_eras(c: &Ctx, conn: Option<&rusqlite::Connection>, r: &mut Report) {
         }
         let tag = format!(" {host} mcp-refused ");
         let Some(l) = log.lines().rev().find(|l| l.contains(&tag) && *l >= week_ago.as_str()) else { continue };
-        let Some(date) = l.get(..10).filter(|d| crate::mcp::refusal_cause(d) == *d) else { continue };
+        // the date shown is the logged instant (the line's UTC timestamp) in the current zone; the version in the cause is a protocol revision date, never converted
+        let Some(date) = l.get(..20).and_then(crate::localtime::log_instant).map(|t| zone.date(t)) else { continue };
         let cause = l.split_once(&tag).map_or("", |(_, c)| c.trim());
         let v = crate::mcp::refusal_cause(cause);
         let newest = crate::mcp::supported().last().map_or("", |s| s.as_str());

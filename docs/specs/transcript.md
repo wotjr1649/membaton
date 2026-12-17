@@ -53,6 +53,11 @@ Exclude only the following [rollout](https://github.com/openai/codex/blob/main/c
 | Object with only string `inherited_service_tier?` | `spawn_service_tier_override?` |
 | Object with only unsigned 64-bit integers `assistant_record_bytes?`, `user_record_bytes?` | `guardian_retention?` |
 
+Under [U213](decisions.md#u213), apply the same exact envelope and unique-key rules to these two records. Do not consume actual inter-agent messages under these rules.
+
+- `inter_agent_communication_metadata` has exactly one payload field, a boolean `trigger_turn`.
+- A completed `clock.sleep` extension uses the same completion payload as [web search](#web-search-extensions). Its item has exactly `type` equal to `Extension`, `kind` equal to `clock.sleep`, nonblank string `id` and unsigned 64-bit integer `durationMs`. Mixed kinds and fields remain unknown.
+
 ### Web search extensions
 
 Under [U115](decisions.md#u115), exclude a completed [web search](https://github.com/openai/codex/blob/main/codex-rs/ext/items/src/web_search.rs) only with the [Codex envelope](#codex-bookkeeping-records) above and these exact fields. Require unique structural fields at every checked level of this shape and in the Claude mode record, including discriminators. Leave the contents of opaque results unexamined. Never take text, file changes, decisions or quote evidence from either record.

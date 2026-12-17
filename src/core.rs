@@ -5,6 +5,7 @@
 // and 20 concurrent git runs passed the 2-second git limit and stored no HEAD), and hooks likewise (U25).
 
 use crate::delivery::{self, Record};
+use crate::exclusion;
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::daemon::{self, Home};
@@ -114,6 +115,12 @@ impl Core {
 
     fn hook_inner(&self, host: Host, r: &HookRequest, w: i64) -> Result<HookResponse, HookFail> {
         if r.event == "ack" {
+            // U120: an ack of a session switched off changes nothing
+            match exclusion::state(&self.conn(), &self.summarizer.home, host.as_str(), &r.session_id)? {
+                exclusion::State::Normal => {}
+                exclusion::State::Off => return Ok(HookResponse { excluded: true, ..Default::default() }),
+                exclusion::State::Unsure => return Ok(HookResponse::default()),
+            }
             // ack changes nothing but the cursor and the lost rows' `shown`
             if r.seq.is_none() && r.shown.is_empty() {
                 return Err(HookFail::Log("ack without seq".into()));
@@ -155,7 +162,15 @@ impl Core {
         })?;
         let log = reg.ignored_cwd.as_ref().map(|c| format!("cwd ignored (another project or no scope): {c}"));
         let ses = &reg.session;
+        // U120: an explicit request switches the session off durably before anything of it is served or summarized
+        if r.off {
+            exclusion::turn_off(self, host.as_str(), &r.session_id)?;
+        }
         summarizer::on_hook(self, ses, reg.new, r, w)?;
+        // U120: a Codex copy of a session that is switched off is excluded by its own first header before anything is served
+        if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+            return Ok(held);
+        }
         let mut notice = None;
         // section 3: scope and branch only; a new session reuses the branch read at registration
         let branch = || -> rusqlite::Result<GitState> {
@@ -172,42 +187,93 @@ impl Core {
         let (output, seq, lost) = match r.event.as_str() {
             "session-start" => {
                 let git = branch()?;
+                self.summarizer.probe("serve");
+                // the last look before notices are issued and memory is read: the marker may have come while git was read
+                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                    return Ok(held);
+                }
                 let cx = StartCtx { session: ses, git: &git, settings: &self.settings };
                 let mut lost = delivery::lost_unshown(&self.conn(), ses)?;
                 let lost_notice = (!lost.is_empty()).then(|| delivery::LOST_NOTICE.to_string());
                 // the wait notice is reserved before the data block is fitted: the output counts it. A session whose own notice
                 // covers a machine-wide wait leaves the host's global notice of it out, so the start shows it once.
                 let join = |parts: &[Option<&str>]| parts.iter().flatten().copied().collect::<Vec<_>>().join(" ");
-                let covers = summarizer::wait::covers(self, ses, w)?;
-                let global = summarizer::notices(self, host, w, covers)?;
-                let wait = summarizer::wait::issue(self, ses, w, &|t| {
+                // one zone snapshot for the whole start: every daily window and time shown below is judged in it
+                let zone = crate::localtime::Zone::detect();
+                let covers = summarizer::wait::covers(self, ses, &zone, w)?;
+                let global = summarizer::notices(self, host, &zone, w, covers)?;
+                let wait = summarizer::wait::issue(self, ses, &zone, w, &|t| {
                     inject::host_fits(host, &crate::hookcli::session_start_output(Some(&join(&[global.as_deref(), lost_notice.as_deref(), Some(t)])), ""))
                 })?;
                 // the eligibility notices come last and only take the room the others leave (0017 spec 8)
                 let wait_text = wait.as_ref().map(|x| x.text.as_str());
-                let eligible = crate::notice::issue(self, ses, w, &|t| {
+                let eligible = crate::notice::issue(self, ses, &zone, w, &|t| {
                     inject::host_fits(host, &crate::hookcli::session_start_output(Some(&join(&[global.as_deref(), lost_notice.as_deref(), wait_text, Some(t)])), ""))
                 })?;
                 let text = join(&[global.as_deref(), lost_notice.as_deref(), wait_text, eligible.as_ref().map(|x| x.text.as_str())]);
                 notice = (!text.is_empty()).then_some(text);
                 lost.extend(wait.map(|x| x.token));
                 lost.extend(eligible.into_iter().flat_map(|x| x.tokens));
+                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                    return Ok(held);
+                }
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, lost)
             }
             "prompt" => {
+                self.summarizer.probe("serve");
+                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                    return Ok(held);
+                }
                 // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
                 let git = delivery::needs_start(&self.conn(), ses)?.then(|| reg.start_git.clone().unwrap_or_else(GitState::unknown));
                 let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: rec };
                 // room for the lost-row notice too, which the answer may carry besides
-                let wait = summarizer::wait::issue(self, ses, w, &|t| inject::host_fits(host, &inject::prompt_output(Some(&format!("{} {t}", delivery::LOST_NOTICE)), "")))?;
-                let mut a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()))?;
+                let wait = summarizer::wait::issue(self, ses, &crate::localtime::Zone::detect(), w, &|t| inject::host_fits(host, &inject::prompt_output(Some(&format!("{} {t}", delivery::LOST_NOTICE)), "")))?;
+                if let Some(held) = self.held_back(host, &r.session_id, &log)? {
+                    return Ok(held);
+                }
+                // an explicit analysis reads the earlier conversation's verified range here, outside the connection; the transaction judges it again
+                let analysing = r.ctl.as_ref().filter(|c| !r.sub && c.action == crate::control::Action::Analyze);
+                let ev = analysing.and_then(|c| {
+                    let head = {
+                        let conn = self.conn();
+                        // a control that would not be applied, or a target that is nobody's earlier session, opens no file
+                        crate::taskctl::refused(&conn, ses, c, r.rid.as_deref(), false).ok()?.is_none().then_some(())?;
+                        crate::taskctl::analysis_of(&conn, ses, c.target.as_ref(), w).ok()?.ok()?.head
+                    };
+                    let now = policy::peek_now(&self.conn(), w).ok().flatten().unwrap_or(w);
+                    summarizer::excerpt::prepare(self, ses, head, now)
+                });
+                // the unlocked read is new time in which this session's own marker can appear: judged again before anything is served, whether
+                // the evidence was accepted or not
+                if analysing.is_some()
+                    && let Some(held) = self.held_back(host, &r.session_id, &log)?
+                {
+                    return Ok(held);
+                }
+                let ask = inject::Ask { ctl: r.ctl.as_ref(), rid: r.rid.as_deref(), sub: r.sub, ev: ev.as_ref(), home: analysing.map(|_| self.summarizer.home.as_path()) };
+                let mut a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()), &ask)?;
                 a.lost.extend(wait.map(|x| x.token));
                 (a.output, a.seq, a.lost)
             }
             // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards
             _ => (String::new(), None, Vec::new()),
         };
-        Ok(HookResponse { output, seq, log, notice, lost })
+        Ok(HookResponse { output, seq, log, notice, lost, excluded: false })
+    }
+
+    /// U120: the answer of a hook whose session is switched off or not sure (judged now, marker first), else none. Off: the switch is
+    /// durable (adopted from a marker only the disk has) and nothing is served, issued or recorded; the acknowledgement is the hook's.
+    fn held_back(&self, host: Host, session_id: &str, log: &Option<String>) -> rusqlite::Result<Option<HookResponse>> {
+        Ok(match exclusion::attribute(self, host, session_id)? {
+            exclusion::State::Normal => None,
+            // the marker cannot be looked at: nothing is served or summarized, and nothing is confirmed or recorded
+            exclusion::State::Unsure => Some(HookResponse { log: Some("memory off: the session's marker cannot be read; nothing is served".into()), ..Default::default() }),
+            exclusion::State::Off => {
+                self.summarizer.forget(host.as_str(), session_id);
+                Some(HookResponse { log: log.clone(), excluded: true, ..Default::default() })
+            }
+        })
     }
 
     /// One `metrics` row per MCP `tools/call` (0009 spec section 8): the session is None when the call was refused
@@ -253,9 +319,16 @@ impl Core {
 
     /// Binds an MCP call to one session (section 4). The error text begins `session_not_registered`.
     pub fn bind(&self, host_process: Option<&str>, meta_session_id: Option<&str>) -> Result<Session, String> {
-        let conn = self.conn();
-        match scope::bind(&conn, host_process, meta_session_id, &proc::is_alive) {
-            Ok(s) => Ok(s),
+        let bound = scope::bind(&self.conn(), host_process, meta_session_id, &proc::is_alive);
+        match bound {
+            // U120: the latest session of the process (or the named one) is the one judged, its marker first and a Codex copy's first
+            // header after it (outside the lock); an earlier binding is never used instead
+            Ok(s) => {
+                if exclusion::gate(self, s.host, &s.session_id).map_err(|e| format!("database error: {e}"))? {
+                    return Err(exclusion::DENIED.into());
+                }
+                Ok(s)
+            }
             Err(BindError::NoIdentity) => Err(
                 "session_not_registered: the call carries neither X-MemBaton-Host-Process nor _meta.sessionId, so it cannot be bound to a session".into(),
             ),
@@ -439,13 +512,13 @@ impl Core {
                 let o = policy::retention_apply(&mut self.conn(), s, w, expected.as_ref()).map_err(db)?;
                 return match o {
                     RetentionOutcome::ClockJump { until } => {
-                        Err(format!("the clock jumped; run `membaton prune` and try again after {} UTC", summarizer::utc(until)))
+                        Err(format!("the clock jumped; run `membaton prune` and try again after {}", crate::localtime::Zone::detect().at(until)))
                     }
                     RetentionOutcome::Changed => Err(CHANGED.into()),
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" => {}
+            "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         // a fresh lookup (spec 2.2)
@@ -461,6 +534,20 @@ impl Core {
         let title = |r: &Row| if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
         let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
         match op {
+            "session-default" => {
+                // U120: only the host's default for new sessions of this worktree; no session id or path is taken from the caller
+                let host = Host::parse(b["host"].as_str().unwrap_or("")).ok_or("host must be claude or codex")?;
+                let key = exclusion::default_key(host.as_str(), &sc.worktree_id);
+                let conn = self.conn();
+                match b["action"].as_str().unwrap_or("") {
+                    "exclude" => drop(conn.execute("INSERT OR IGNORE INTO meta(k, v) VALUES (?1, '1')", [&key]).map_err(db)?),
+                    "normal" => drop(conn.execute("DELETE FROM meta WHERE k=?1", [&key]).map_err(db)?),
+                    "status" => {}
+                    _ => return Err("action must be exclude, normal or status".into()),
+                }
+                let on = exclusion::default_on(&conn, host.as_str(), &sc.worktree_id).map_err(db)?;
+                Ok(json!({"host": host.as_str(), "default": if on { "exclude" } else { "normal" }}))
+            }
             "decision-add" => {
                 // the identified scope's worktree path, read without the connection held
                 let git = self.scoper.state(&sc.worktree_path);

@@ -8,11 +8,11 @@ use crate::redact::{self, Opts};
 use crate::sanitize;
 use crate::scope::{Host, sha256_hex};
 use crate::search::bigram;
-use crate::summarizer::transcript::{Line, WINDOW, parse_line};
+use crate::summarizer::transcript::{Line, WINDOW, parse_line, parse_line_within};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -183,35 +183,92 @@ fn block(s: &str) -> Block {
 /// Whether a host tag or the interruption notice appears only where blocks meet: the text of all blocks in order holds more of it
 /// than the blocks do one by one. A wrapper cut inside its tag names (or its nonce marker) over sibling blocks makes the whole input
 /// ambiguous, though no single block holds a whole tag name.
-fn split_across(blocks: &[String]) -> bool {
-    let joined = blocks.concat();
-    let in_blocks = |pat: &str| blocks.iter().map(|b| b.matches(pat).count()).sum::<usize>();
-    let cut_tag = HOST_TAGS.iter().any(|g| ["<", "</"].iter().any(|p| joined.matches(&format!("{p}{g}")).count() > in_blocks(&format!("{p}{g}"))));
-    cut_tag || (joined.trim_start().starts_with(INTERRUPTED) && !blocks.iter().any(|b| b.trim_start().starts_with(INTERRUPTED)))
+/// U138: with zero or one block there is no boundary, so nothing is counted; a pattern the joined text does not hold even once is not counted
+/// in the blocks either. None when `alive` says the time is up (looked at every `POLL` blocks and before each pattern's counts). `bytes` is
+/// the size of all blocks.
+fn split_across(blocks: &[String], bytes: usize, alive: &dyn Fn() -> bool) -> Option<bool> {
+    if blocks.len() <= 1 {
+        return Some(false);
+    }
+    let (mut joined, mut interrupted) = (String::with_capacity(bytes), false);
+    for (n, b) in blocks.iter().enumerate() {
+        if n % POLL == 0 && !alive() {
+            return None;
+        }
+        interrupted |= b.trim_start().starts_with(INTERRUPTED);
+        joined.push_str(b);
+    }
+    for g in HOST_TAGS {
+        for p in ["<", "</"] {
+            let pat = format!("{p}{g}");
+            if !alive() {
+                return None;
+            }
+            let whole = joined.matches(&pat).count();
+            if whole == 0 {
+                continue;
+            }
+            let mut in_blocks = 0;
+            for (n, b) in blocks.iter().enumerate() {
+                if n % POLL == 0 && !alive() {
+                    return None;
+                }
+                in_blocks += b.matches(&pat).count();
+            }
+            if whole > in_blocks {
+                return Some(true);
+            }
+        }
+    }
+    Some(joined.trim_start().starts_with(INTERRUPTED) && !interrupted)
 }
 
-fn input(offset: u64, interactive: bool, blocks: &[String]) -> Input {
-    let len = blocks.iter().map(|b| b.chars().count()).sum();
-    let kinds: Vec<Block> = blocks.iter().map(|b| block(b)).collect();
+/// How many blocks of a record are handled between two looks at the time.
+const POLL: usize = 64;
+
+/// The input of a record's text blocks (which it takes over); None when `alive` says the time is up (looked at before each block is read,
+/// throughout the cut-tag check and the spans).
+fn input(offset: u64, interactive: bool, blocks: Vec<String>, alive: &dyn Fn() -> bool) -> Option<Input> {
+    let (mut len, mut bytes, mut ambiguous) = (0, 0, false);
+    let mut kinds: Vec<Block> = Vec::with_capacity(blocks.len());
+    for b in &blocks {
+        if !alive() {
+            return None;
+        }
+        len += b.chars().count();
+        bytes += b.len();
+        let k = block(b);
+        ambiguous |= matches!(k, Block::Ambiguous);
+        kinds.push(k);
+    }
     let mut spans = Vec::new();
-    if !split_across(blocks) && !kinds.iter().any(|k| matches!(k, Block::Ambiguous)) {
+    if !alive() {
+        return None;
+    }
+    if !split_across(&blocks, bytes, alive)? && !ambiguous {
         for (bi, (text, k)) in blocks.iter().zip(&kinds).enumerate() {
+            if bi % POLL == 0 && !alive() {
+                return None;
+            }
             if let Block::Typed(r) = k {
                 spans.extend(r.iter().map(|&(start, end)| Span { offset, block: bi, start, end, text: text[start..end].to_string() }));
             }
         }
     }
-    Input { offset, len, interactive, blocks: blocks.to_vec(), spans }
+    Some(Input { offset, len, interactive, blocks, spans })
 }
 
 /// The text blocks of a Claude user message: a string, or an array of text blocks beside images and documents. Any other
 /// block, or a malformed one, makes the whole record no evidence.
-fn claude_blocks(content: &Value) -> Option<Vec<String>> {
+fn claude_blocks(content: &Value, alive: &dyn Fn() -> bool) -> Option<Vec<String>> {
     match content {
         Value::String(s) => Some(vec![s.clone()]),
         Value::Array(a) => {
             let mut out = Vec::new();
             for b in a {
+                if !alive() {
+                    return None;
+                }
                 match b["type"].as_str()? {
                     "text" => out.push(b["text"].as_str()?.to_string()),
                     // a confirmed exclusion holds no text: one that does is a changed shape
@@ -226,12 +283,15 @@ fn claude_blocks(content: &Value) -> Option<Vec<String>> {
 }
 
 /// The text entries of a Codex user message (a string, or elements of a known text or non-text type).
-fn codex_blocks(content: &Value) -> Option<Vec<String>> {
+fn codex_blocks(content: &Value, alive: &dyn Fn() -> bool) -> Option<Vec<String>> {
     match content {
         Value::String(s) => Some(vec![s.clone()]),
         Value::Array(a) => {
             let mut out = Vec::new();
             for e in a {
+                if !alive() {
+                    return None;
+                }
                 let o = e.as_object()?;
                 let t = o.get("type")?.as_str()?;
                 match (o.get("text"), TEXT_TYPES.contains(&t), NON_TEXT_TYPES.contains(&t)) {
@@ -256,7 +316,7 @@ fn flag(r: &Value, k: &str) -> Option<bool> {
 
 /// A Claude user record that is typed input of `session`; None for anything else (metadata, compact summaries, side chains,
 /// tool results, another session's copied history, a malformed record).
-fn claude_input(r: &Value, session: &str, offset: u64) -> Option<Input> {
+fn claude_input(r: &Value, session: &str, offset: u64, alive: &dyn Fn() -> bool) -> Option<Input> {
     let flags = ["isSidechain", "isMeta", "isCompactSummary", "isApiErrorMessage"].map(|k| flag(r, k));
     if flags.iter().any(|f| *f != Some(false)) || r["sessionId"].as_str() != Some(session) {
         return None;
@@ -264,8 +324,8 @@ fn claude_input(r: &Value, session: &str, offset: u64) -> Option<Input> {
     if r.get("toolUseResult").is_some_and(|t| !t.is_null()) || r["message"]["role"].as_str() != Some("user") {
         return None;
     }
-    let blocks = claude_blocks(&r["message"]["content"])?;
-    Some(input(offset, r["entrypoint"].as_str() == Some("cli"), &blocks))
+    let blocks = claude_blocks(&r["message"]["content"], alive)?;
+    input(offset, r["entrypoint"].as_str() == Some("cli"), blocks, alive)
 }
 
 fn origin(p: &Value) -> Option<&'static str> {
@@ -292,16 +352,28 @@ pub fn codex_head(first: Option<&[u8]>, session: &str) -> Head {
 /// byte) for the bound `session` (its conversation id: `payload.id` of `session_meta`, never the root's `session_id`). A line that is no JSON object, or a type the host does not write, counts as unknown;
 /// a record that is malformed or ambiguous provides no evidence but never hides its neighbors.
 pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Typed {
+    scan_within(host, session, head, text, base, &|| true).unwrap_or_default()
+}
+
+/// `scan` that stops, with None, as soon as `alive` says the time is up (looked at every few records).
+pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64, alive: &dyn Fn() -> bool) -> Option<Typed> {
     let mut out = Typed::default();
     // a window that starts inside the file cannot tell whose history it begins in: no Codex input counts until the session's own
     // record shows in the window (never copied history of another session across the window's edge)
     let (mut at, mut current, mut conflict) = (base, host == Host::Claude || base == 0, false);
-    for line in text.split_inclusive(|&b| b == b'\n') {
+    for (n, line) in text.split_inclusive(|&b| b == b'\n').enumerate() {
+        if n % 32 == 0 && !alive() {
+            return None;
+        }
         let offset = at;
         at += line.len() as u64;
-        let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line(s).ok()).filter(|l| l.value.is_object());
+        let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line_within(s, alive).ok()).filter(|l| l.value.is_object());
         let Some(Line { value: r, ambiguous, boundary }) = parsed else {
             out.unknown += 1;
+            // a record cut off by the time limit is no malformed one: the work ends here
+            if !alive() {
+                return None;
+            }
             continue;
         };
         // a line with a repeated key beside a new record's discriminator is ambiguous: no evidence, as a malformed one, and no neighbor
@@ -326,7 +398,7 @@ pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Ty
                     out.unknown += 1;
                 }
                 if t == "user" {
-                    out.inputs.extend(claude_input(&r, session, offset));
+                    out.inputs.extend(claude_input(&r, session, offset, alive));
                 }
             }
             Host::Codex => {
@@ -352,8 +424,8 @@ pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Ty
                         Some(Value::String(id)) => id == session,
                         Some(_) => false,
                     };
-                    if mine && let Some(blocks) = codex_blocks(&p["item"]["content"]) {
-                        out.inputs.push(input(offset, matches!(head, Head::Meta { origin: Some(_) }), &blocks));
+                    if mine && let Some(blocks) = codex_blocks(&p["item"]["content"], alive) {
+                        out.inputs.extend(input(offset, matches!(head, Head::Meta { origin: Some(_) }), blocks, alive));
                     }
                 }
             }
@@ -362,7 +434,8 @@ pub fn scan(host: Host, session: &str, head: Head, text: &[u8], base: u64) -> Ty
     if conflict {
         out.inputs.iter_mut().for_each(|i| i.interactive = false);
     }
-    out
+    // the last record may have been cut off by the time limit inside one of its blocks
+    alive().then_some(out)
 }
 
 /// The complete lines of the last `WINDOW` bytes of the file: the file offset of the first and the bytes, ending just after
@@ -397,6 +470,68 @@ pub fn head_of(host: Host, path: &Path, session: &str) -> Option<Head> {
             first_line(&mut f).ok().map(|l| codex_head(l.as_deref(), session))
         }
     }
+}
+
+/// What the first record of a Codex rollout proves about where its session came from (U120).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// No complete, unambiguous first `session_meta` of this very session (absent, partial, oversized, another session's, duplicated keys,
+    /// an unreadable or not plain file): nothing is proven, and nothing is assumed.
+    Unproven,
+    /// The session's own header names no other session.
+    Own,
+    /// The session's own header says it was copied: the original's id when it is a distinct, valid one (never kept by the caller).
+    Copy(Option<String>),
+}
+
+/// The longest first record read for attribution (bytes).
+const HEADER_MAX: u64 = 1 << 20;
+
+fn valid_parent(p: &str, session: &str) -> bool {
+    crate::scope::valid_session_id(p) && p != session
+}
+
+/// The origin a first line states for `session`.
+pub fn codex_origin_of(first: &[u8], session: &str) -> Origin {
+    let Some(Line { value: r, ambiguous: false, .. }) = std::str::from_utf8(first).ok().and_then(|l| parse_line(l).ok()) else { return Origin::Unproven };
+    if r["type"] != "session_meta" || !r["payload"].is_object() || r["payload"]["id"].as_str() != Some(session) {
+        return Origin::Unproven;
+    }
+    match &r["payload"]["forked_from_id"] {
+        Value::Null => Origin::Own,
+        Value::String(p) if valid_parent(p, session) => Origin::Copy(Some(p.clone())),
+        _ => Origin::Copy(None),
+    }
+}
+
+/// The identity (volume, file index) and length of the file at `path`, from a handle opened without following a link; nothing is read.
+pub fn file_state(path: &Path) -> Option<((u32, u64), u64)> {
+    let f = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    Some((identity(&f)?, f.metadata().ok()?.len()))
+}
+
+/// The origin the first record of the rollout at `path` states for `session`, with the identity of the file it was read from. One bounded
+/// read of the first line only, from a plain local file opened without following a link and judged by its handle, and still the file at
+/// that path afterwards (the guards of a candidate path); the database is not held. Nothing else of the file is read.
+pub fn codex_origin(path: &Path, session: &str) -> (Origin, Option<(u32, u64)>) {
+    let none = (Origin::Unproven, None);
+    let Some(spelled) = path.to_str() else { return none };
+    if !local_drive(spelled) || plain_ancestors(path).is_err() {
+        return none;
+    }
+    let Ok(mut f) = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) else { return none };
+    if plain_handle(&f, path).is_err() {
+        return none;
+    }
+    let before = f.metadata().map_or(0, |m| m.len());
+    let mut line = Vec::new();
+    if io::BufReader::new((&mut f).take(HEADER_MAX)).read_until(b'\n', &mut line).is_err() || line.pop() != Some(b'\n') {
+        return none;
+    }
+    if f.metadata().map_or(0, |m| m.len()) < before || !(plain_ancestors(path).is_ok() && plain_handle(&f, path).is_ok() && same_file(&f, path)) {
+        return none;
+    }
+    (codex_origin_of(&line, session), identity(&f))
 }
 
 /// The bound session a quote is checked against: the session row as the MCP call bound it (host, session, project, worktree and, for
@@ -552,6 +687,11 @@ impl Candidates {
         }
     }
 
+    /// Drops a session's offer (U120: a session switched off offers no path to any quote check).
+    pub fn forget(&self, host: &'static str, session: &str) {
+        self.map().remove(&(host, session.to_string()));
+    }
+
     /// The path registration `seq` offered, if it is still the latest recorded.
     pub fn get(&self, host: &'static str, session: &str, seq: i64) -> Option<String> {
         self.map().get(&(host, session.to_string())).filter(|(s, _)| *s == seq).and_then(|(_, p)| p.clone())
@@ -673,6 +813,97 @@ fn plain_handle(f: &std::fs::File, spelled: &Path) -> Result<(), &'static str> {
 pub fn same_file(f: &std::fs::File, path: &Path) -> bool {
     let Ok(g) = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) else { return false };
     matches!((identity(f), identity(&g)), (Some(a), Some(b)) if a == b)
+}
+
+/// The range `from..to` of a session's transcript read for an excerpt of an earlier conversation (0017 P8d3), with its head.
+pub struct Ranged {
+    pub body: Vec<u8>,
+    pub head: Head,
+}
+
+/// A plain local file with plain folders above it, opened without following a link and judged by its handle.
+fn open_plain(path: &Path) -> Option<std::fs::File> {
+    if !local_drive(path.to_str()?) || plain_ancestors(path).is_err() {
+        return None;
+    }
+    let f = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    plain_handle(&f, path).is_ok().then_some(f)
+}
+
+/// The head that proves the file is the session's own: Claude has none; a Codex rollout's first record, read within `HEADER_MAX` (never more of
+/// the file), must be the session's own interactive `session_meta` that names no other session.
+fn own_head(host: Host, f: &mut std::fs::File, session: &str) -> Option<Head> {
+    if host == Host::Claude {
+        return Some(Head::Missing);
+    }
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut line = Vec::new();
+    io::BufReader::new((&mut *f).take(HEADER_MAX)).read_until(b'\n', &mut line).ok()?;
+    if line.pop() != Some(b'\n') {
+        return None;
+    }
+    match (codex_origin_of(&line, session), codex_head(Some(&line), session)) {
+        (Origin::Own, h @ Head::Meta { origin: Some(_) }) => Some(h),
+        _ => None,
+    }
+}
+
+/// The head of the transcript at `path` as `own_head` proves it, for a write that wants to know the session's own file is there.
+pub fn head_at(host: Host, path: &Path, session: &str) -> Option<Head> {
+    own_head(host, &mut open_plain(path)?, session)
+}
+
+/// The bytes of `from..to` of `f`, which must start on a record boundary, end on one and match `sha`.
+fn range_bytes(f: &mut std::fs::File, (from, to): (u64, u64), sha: &[u8; 32]) -> Option<Vec<u8>> {
+    // one byte before the range proves it starts on a record boundary
+    let lead = u64::from(from > 0);
+    f.seek(SeekFrom::Start(from - lead)).ok()?;
+    let mut buf = vec![0u8; (to - from + lead) as usize];
+    f.read_exact(&mut buf).ok()?;
+    let body = buf.split_off(lead as usize);
+    ((lead == 0 || buf[0] == b'\n') && body.last() == Some(&b'\n') && crate::scope::sha256(&body) == *sha).then_some(body)
+}
+
+/// Reads the whole-record range `from..to` (at most one window) of the transcript at `path` for the bound `session`, with no database held.
+/// The file is a plain local one; a Codex rollout must open with its own, interactive, uncopied `session_meta`. `between` runs after the read
+/// and before the last look, which reads the head and the range once more on the same handle and wants the same bytes and the same head:
+/// a file rewritten in place under the same name, size and identity is caught there, and a plain append is not a change.
+pub fn read_range(host: Host, session: &str, path: &Path, (from, to): (u64, u64), sha: &[u8; 32], between: &dyn Fn(), alive: &dyn Fn() -> bool) -> Option<Ranged> {
+    if to <= from || to - from > WINDOW || !alive() {
+        return None;
+    }
+    let mut f = open_plain(path)?;
+    if f.metadata().ok()?.len() < to || !alive() {
+        return None;
+    }
+    let head = own_head(host, &mut f, session)?;
+    if !alive() {
+        return None;
+    }
+    let body = range_bytes(&mut f, (from, to), sha)?;
+    between();
+    // the time is looked at before each step that costs, and again before the result is used
+    if !(alive() && plain_ancestors(path).is_ok() && plain_handle(&f, path).is_ok() && same_file(&f, path) && f.metadata().ok()?.len() >= to) {
+        return None;
+    }
+    if own_head(host, &mut f, session)? != head || !alive() || range_bytes(&mut f, (from, to), sha)? != body {
+        return None;
+    }
+    alive().then_some(Ranged { body, head })
+}
+
+/// Whether a record that is no typed input (an assistant's) is the bound session's own, by the bindings a typed input stands on (P8d3):
+/// Claude's `sessionId` and no side chain or meta record; Codex's explicit `thread_id`, else `current` (the position is in the session's
+/// own section of the file).
+pub fn owns(host: Host, session: &str, r: &Value, current: bool) -> bool {
+    match host {
+        Host::Claude => ["isSidechain", "isMeta", "isCompactSummary", "isApiErrorMessage"].iter().all(|k| flag(r, k) == Some(false)) && r["sessionId"].as_str() == Some(session),
+        Host::Codex => match r["payload"].get("thread_id") {
+            None => current,
+            Some(Value::String(id)) => id == session,
+            Some(_) => false,
+        },
+    }
 }
 
 /// Checks `q` against the typed text of the transcript at `b.path`, with no database held. `max_input` is

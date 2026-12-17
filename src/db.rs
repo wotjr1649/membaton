@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "8";
+pub const SCHEMA_VERSION: &str = "9";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,55 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 8 to 9 (0017 task-continuity): tasks, and the storage the later steps of that change use, all in this one migration so
+/// version 9 means one layout. A fresh database runs it right after `MIGRATE_8`; a migrated one then protects its unfinished
+/// checkpoints (`policy::protect_legacy`), a fresh one has none. No existing column, id, receipt number or position is touched.
+///
+/// - `task`: a never-reused number (`AUTOINCREMENT`); `head_id` is the exact checkpoint that holds its
+///   protected position (no foreign key: a purged head leaves the number, which is how an older row is kept from taking its place; the
+///   row is deleted with its head) and the only place its project and worktree are read from (a task is only ever judged together with
+///   that head, which names it back through `memory.task_id`), `head_expires_ms` that head's own ordinary deadline while its stored expiry is the long sentinel of
+///   a standing decision, `closed_ms` an explicit closure, `name` an optional short label (the head's title is the default) and
+///   `group_id` a navigation link. The body of a checkpoint stays in `memory`, once.
+/// - `session`: `task_id` and `task_epoch` (the selection of a session and its switch counter), `recheck_*` (the one-use intent to
+///   look once more at a pending handoff of another session). Written by P8d2; P8d1 only reads the selection.
+/// - `memory.task_id`: the one task a checkpoint belongs to, set when it is written as that task's head and never changed; the history
+///   of a task is exactly its members (`memory_task`), never the `memory_source` links, which are dependencies of any kind. A row of no
+///   task (a completed record, a decision) has none; a deleted head leaves its older members a number no task answers to.
+/// - `delivery.task_id`: the task a served block belongs to (P8d2).
+/// - `memory_range`: the bounded location and integrity of the input range a checkpoint was written from, with a digest of the path
+///   binding (both the raw 32 bytes of a SHA-256, never a path or text; P8d3, P8d4).
+///
+/// Two earlier indexes are made again under the same names (P8d4): `memory_ckpt_worktree` holds the worktree's active checkpoints in two
+/// ordered groups, by the expression `expires_ms = <the literal of policy::HELD_EXPIRES>` (protected or not) and then `seq`, and also
+/// carries the deadline and the task of a row. The protected rows (the open tasks) are read and counted without touching an ordinary row,
+/// the newest rows of both groups are the merge of two ordered reads (`policy::HELD_SQL` is the very literal; a query names the expression
+/// exactly as it is written here), and `standing_order` holds only the standing decisions it is read for. `memory_delta` is made again
+/// the same way (U133): the active decisions by project and `seq`, with the host, session and expiry the prompt delta filters and counts
+/// on; the selected task's head is read by its key.
+const MIGRATE_9: &str = "
+CREATE TABLE task(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT,
+  created_ms INTEGER NOT NULL, closed_ms INTEGER, head_id INTEGER, head_expires_ms INTEGER, group_id INTEGER);
+CREATE INDEX task_head ON task(head_id) WHERE head_id IS NOT NULL;
+ALTER TABLE session ADD COLUMN task_id INTEGER;
+ALTER TABLE session ADD COLUMN task_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN recheck_host TEXT;
+ALTER TABLE session ADD COLUMN recheck_session TEXT;
+ALTER TABLE session ADD COLUMN recheck_epoch INTEGER;
+ALTER TABLE delivery ADD COLUMN task_id INTEGER;
+ALTER TABLE memory ADD COLUMN task_id INTEGER;
+CREATE INDEX memory_task ON memory(task_id, seq) WHERE task_id IS NOT NULL;
+DROP INDEX memory_ckpt_worktree;
+CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, (expires_ms = 253402300799999), seq, expires_ms, task_id) WHERE kind='checkpoint' AND state='active';
+DROP INDEX standing_order;
+CREATE INDEX standing_order ON memory(project_id, verified_ms, seq) WHERE kind='decision' AND state='active' AND standing=1;
+DROP INDEX memory_delta;
+CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, expires_ms) WHERE kind='decision' AND state='active';
+CREATE TABLE memory_range(memory_id INTEGER PRIMARY KEY REFERENCES memory(id) ON DELETE CASCADE,
+  from_offset INTEGER NOT NULL, to_offset INTEGER NOT NULL, range_sha BLOB NOT NULL, path_sha BLOB NOT NULL, parser INTEGER NOT NULL);
+UPDATE meta SET v='9' WHERE k='schema_version';
 ";
 
 /// Schema 7 to 8 (0017 spec 5.3): the standing and notice state, prepared for the steps that fill it. Every column is 0 or NULL for
@@ -306,8 +355,19 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     if has_meta(&conn)? {
         version_of(&conn)?;
+    } else if conn.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))? == 0 {
+        // Each table and index needs a root page. Choose smaller pages before WAL fixes the new file's layout.
+        conn.pragma_update(None, "page_size", 2048)?;
     }
-    conn.execute_batch(PRAGMAS)?;
+    // Simultaneous creators can both hold read locks when WAL needs an exclusive lock.
+    // SQLite may return BUSY immediately on that lock upgrade despite the busy timeout.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Err(e) = conn.execute_batch(PRAGMAS) {
+        if e.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy) || std::time::Instant::now() >= deadline {
+            return Err(e);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !has_meta(&tx)? {
         tx.execute_batch(SCHEMA)?;
@@ -317,6 +377,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         migrate_5(&tx)?;
         tx.execute_batch(MIGRATE_7)?;
         tx.execute_batch(MIGRATE_8)?;
+        tx.execute_batch(MIGRATE_9)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -338,7 +399,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -382,7 +443,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 8, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 9, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -464,6 +525,12 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("7") {
         tx.execute_batch(MIGRATE_8)?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("8") {
+        tx.execute_batch(MIGRATE_9)?;
+        // each unfinished, active and unexpired checkpoint of the store holds its own protected position (never regrouped)
+        crate::policy::protect_legacy(&tx, crate::policy::wall_ms())?;
         indexed = true;
     }
     tx.commit()?;
@@ -604,7 +671,7 @@ mod guard_tests {
     }
 
     /// Ordinary malformed values; none is path-like.
-    const BAD: [Option<&str>; 6] = [Some("9"), Some("08"), Some("7x"), Some(" 8"), Some(""), None];
+    const BAD: [Option<&str>; 6] = [Some("99"), Some("08"), Some("7x"), Some(" 8"), Some(""), None];
 
     fn set_version(path: &Path, v: Option<&str>) {
         let c = Connection::open(path).unwrap();
@@ -632,7 +699,7 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
@@ -659,7 +726,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

@@ -130,9 +130,12 @@ fn run_len(b: &[u8], from: usize, set: Charset) -> usize {
     b[from..].iter().take_while(|&&c| set(c)).count()
 }
 
-fn find_prefixes(s: &str, out: &mut Vec<Match>) {
+fn find_prefixes(s: &str, out: &mut Vec<Match>, alive: &dyn Fn() -> bool) -> bool {
     let b = s.as_bytes();
     for i in 0..b.len() {
+        if i % crate::sanitize::LOOK_EVERY == 0 && !alive() {
+            return false;
+        }
         if !boundary_before(b, i) {
             continue;
         }
@@ -147,6 +150,7 @@ fn find_prefixes(s: &str, out: &mut Vec<Match>) {
             }
         }
     }
+    true
 }
 
 // ---- JWT, PEM, connection strings ----
@@ -420,10 +424,14 @@ fn is_run_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'_' | b'=' | b'.' | b'-')
 }
 
-fn find_high_entropy(s: &str, out: &mut Vec<Match>) {
+fn find_high_entropy(s: &str, out: &mut Vec<Match>, alive: &dyn Fn() -> bool) -> bool {
     let b = s.as_bytes();
-    let mut i = 0;
+    let (mut i, mut steps) = (0, 0usize);
     while i < b.len() {
+        steps += 1;
+        if steps % 1024 == 0 && !alive() {
+            return false;
+        }
         if !is_run_byte(b[i]) {
             i += 1;
             continue;
@@ -444,6 +452,9 @@ fn find_high_entropy(s: &str, out: &mut Vec<Match>) {
         let (mut pieces, mut cur, mut no_uuid) = (Vec::new(), Vec::new(), Vec::new());
         let mut k = 0;
         while k < run.len() {
+            if k % crate::sanitize::LOOK_EVERY == 0 && !alive() {
+                return false;
+            }
             if is_uuid_at(run, k) {
                 pieces.push(std::mem::take(&mut cur));
                 k += 36;
@@ -472,28 +483,49 @@ fn find_high_entropy(s: &str, out: &mut Vec<Match>) {
             out.push(Match { start, end, rule: if piece_hit { "entropy" } else { "entropy-base64" } });
         }
     }
+    true
 }
 
 // ---- entry points ----
 
 /// Every match of every rule, in no particular order, possibly overlapping.
 pub fn find(s: &str, o: &Opts) -> Vec<Match> {
+    find_within(s, o, &|| true).unwrap_or_default()
+}
+
+/// `find` that gives up, with None, as soon as `alive` says the time is up: looked at between the rules and inside the two that walk
+/// every byte. The same rules in the same order, never a partial list.
+pub fn find_within(s: &str, o: &Opts, alive: &dyn Fn() -> bool) -> Option<Vec<Match>> {
     let mut m = Vec::new();
-    find_prefixes(s, &mut m);
-    find_jwt(s, &mut m);
-    find_pem(s, &mut m);
-    find_conn_strings(s, &mut m);
-    find_keyword_values(s, &mut m);
-    find_cookies(s, &mut m);
-    find_authorization(s, &mut m);
-    find_cli_flags(s, &mut m);
-    find_webhooks(s, &mut m);
+    if !find_prefixes(s, &mut m, alive) {
+        return None;
+    }
+    type Rule<'a> = &'a dyn Fn(&str, &mut Vec<Match>);
+    let rules: [Rule; 8] = [
+        &find_jwt,
+        &find_pem,
+        &find_conn_strings,
+        &find_keyword_values,
+        &find_cookies,
+        &find_authorization,
+        &find_cli_flags,
+        &find_webhooks,
+    ];
+    for rule in rules {
+        if !alive() {
+            return None;
+        }
+        rule(s, &mut m);
+    }
+    if !alive() {
+        return None;
+    }
     find_env_lines(s, &mut m);
     find_daemon_token(s, o.daemon_token, &mut m);
-    if o.entropy {
-        find_high_entropy(s, &mut m);
+    if o.entropy && !find_high_entropy(s, &mut m, alive) {
+        return None;
     }
-    m
+    alive().then_some(m)
 }
 
 fn apply(s: &str, mut m: Vec<Match>) -> String {
@@ -553,14 +585,30 @@ pub fn trace(s: &str, o: &Opts) -> Option<(String, Kept)> {
 /// (full-width bypass), the result is the redacted NFKC copy.
 /// Debug builds: `MEMBATON_TEST_NO_REDACT=1` turns redaction off.
 pub fn redact(s: &str, o: &Opts) -> String {
+    redact_within(s, o, &|| true).unwrap_or_default()
+}
+
+/// `redact` that gives up, with None, as soon as `alive` says the time is up (see `find_within`; the NFKC copy is walked with looks too):
+/// the same text as `redact` when it finishes, never a partly redacted one.
+pub fn redact_within(s: &str, o: &Opts, alive: &dyn Fn() -> bool) -> Option<String> {
     if cfg!(debug_assertions) && std::env::var("MEMBATON_TEST_NO_REDACT").as_deref() == Ok("1") {
-        return s.to_string();
+        return Some(s.to_string());
     }
-    let r = apply(s, find(s, o));
-    let n: String = r.nfkc().collect();
+    let r = apply(s, find_within(s, o, alive)?);
+    let mut n = String::with_capacity(r.len());
+    let cut = std::cell::Cell::new(false);
+    for (i, c) in crate::sanitize::watched(&r, alive, &cut).nfkc().enumerate() {
+        if i % crate::sanitize::LOOK_EVERY == 0 && !alive() {
+            return None;
+        }
+        n.push(c);
+    }
+    if cut.get() {
+        return None;
+    }
     if n == r {
-        return r;
+        return Some(r);
     }
-    let m = find(&n, o);
-    if m.is_empty() { r } else { apply(&n, m) }
+    let m = find_within(&n, o, alive)?;
+    Some(if m.is_empty() { r } else { apply(&n, m) })
 }

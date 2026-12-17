@@ -694,6 +694,113 @@ fn models_json_is_written_from_the_cache_and_rewritten_when_cache_model_or_execu
     rig.setup_error(codex::NO_MODEL, false);
 }
 
+/// `summarizer.codex.<key>` in settings.json set to `v` (null: the default), its time `n` hours ahead so the reload sees it.
+fn put_codex(rig: &Rig, key: &str, v: Value, n: u64) {
+    let p = rig.home.join("settings.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    j["summarizer"]["codex"][key] = v;
+    std::fs::write(&p, j.to_string()).unwrap();
+    set_mtime(&p, SystemTime::now() + Duration::from_secs(n * 3600));
+}
+
+/// The cache's `gpt-6-luna` entry advertising `levels` (null: no effort metadata, a legacy entry), its time `n` hours ahead.
+fn advertise(rig: &Rig, levels: Value, n: u64) {
+    let p = rig.user.join("models_cache.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    j["models"][1]["supported_reasoning_levels"] = levels;
+    std::fs::write(&p, j.to_string()).unwrap();
+    set_mtime(&p, SystemTime::now() + Duration::from_secs(n * 3600));
+}
+
+/// The `effort` of every `turn/start` the fake received, in order.
+fn efforts(rig: &Rig) -> Vec<Value> {
+    rig.received().into_iter().filter(|m| m["method"] == "turn/start").map(|m| m["params"]["effort"].clone()).collect()
+}
+
+#[test]
+fn the_codex_effort_pairs_with_the_model_and_only_an_advertised_pair_runs() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    let hours = std::cell::Cell::new(0u64);
+    let at = || {
+        hours.set(hours.get() + 1);
+        hours.get()
+    };
+    // a legacy entry (no effort metadata) runs the default low
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    assert_eq!(efforts(&rig), [json!("low")]);
+    let started = rig.starts().len();
+    // without metadata only low runs; a wrong value or model is refused too; each refusal is a setup error that never reached Codex
+    for (key, v, cause) in [
+        ("effort", json!("none"), codex::NO_EFFORT),
+        ("effort", json!("high"), codex::NO_EFFORT),
+        ("effort", json!(5), codex::NO_EFFORT),
+        ("effort", json!(""), codex::NO_EFFORT),
+        ("model", json!(5), codex::NO_MODEL),
+        ("model", json!("no-such-model"), codex::NO_MODEL),
+    ] {
+        put_codex(&rig, key, v.clone(), at());
+        rig.setup_error(cause, false);
+        put_codex(&rig, key, Value::Null, at());
+        assert!(rig.meta("summary_catalog_src").is_some_and(|s| s.contains("|gpt-6-luna|low|")), "{key}={v}: the catalog is untouched");
+    }
+    assert_eq!(rig.starts().len(), started, "no process was started for a refused pair");
+    // an advertised effort runs from the next call; the earlier one used its own pair
+    advertise(&rig, json!([{"effort": "low"}, {"effort": "none"}]), at());
+    put_codex(&rig, "effort", json!("none"), at());
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    assert_eq!(efforts(&rig), [json!("low"), json!("none")]);
+    assert!(rig.meta("summary_catalog_src").is_some_and(|s| s.contains("|gpt-6-luna|none|")));
+    put_codex(&rig, "effort", json!("high"), at());
+    rig.setup_error(codex::NO_EFFORT, false);
+    // the advertised list decides: low is not swapped in when only none is advertised
+    advertise(&rig, json!(["none"]), at());
+    put_codex(&rig, "effort", Value::Null, at());
+    rig.setup_error(codex::NO_EFFORT, false);
+    put_codex(&rig, "effort", json!("none"), at());
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    advertise(&rig, json!([]), at());
+    rig.setup_error(codex::NO_EFFORT, false);
+    // the pair belongs to one model: another model's entry has its own advertisement (here none)
+    put_codex(&rig, "model", json!("other-model"), at());
+    rig.setup_error(codex::NO_EFFORT, false);
+    put_codex(&rig, "effort", Value::Null, at());
+    assert!(rig.call(Duration::from_secs(30)).result.is_ok());
+    assert_eq!(efforts(&rig), [json!("low"), json!("none"), json!("none"), json!("low")]);
+    assert_eq!(rig.starts().len(), started + 3, "only the three valid calls started Codex");
+    // a call whose pair is not the one the catalog was checked for never starts
+    rig.core.summarizer.reload();
+    let s = rig.core.summarizer.settings();
+    let (schema, keys) = (summarizer::schema(), Keys::default());
+    let req = Request { instructions: &instr(), input: "INPUT", schema: &schema, model: "other-model", effort: "none", timeout: Duration::from_secs(30), keys: &keys };
+    assert_eq!(codex::prepare(&rig.core, &s).call(&req), Reply { result: Err(Failure::Setup(codex::PAIR)), reached: false });
+    assert_eq!(rig.starts().len(), started + 3);
+}
+
+#[test]
+fn a_refused_codex_pair_stops_before_any_call_keeps_the_input_and_a_valid_change_resumes_it() {
+    let rig = Rig::new(json!({}));
+    rig.record(&Login::Fallback(rig.user.clone()));
+    // none is not advertised by the legacy entry
+    put_codex(&rig, "effort", json!("none"), 1);
+    rig.pending("A", rig.t);
+    summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
+    assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(codex::NO_EFFORT));
+    assert!(rig.starts().is_empty(), "no Codex process, so no paid call");
+    let row = || -> (i64, Option<i64>, i64) {
+        rig.core.conn().query_row("SELECT summary_offset, pending_ms, fails FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    };
+    let (offset, pending, fails) = row();
+    assert_eq!((offset, pending.is_some(), fails), (0, true, 0), "the input stays pending and unconsumed");
+    // a valid pair, without a restart: the next check runs it
+    advertise(&rig, json!([{"effort": "none"}]), 2);
+    put_codex(&rig, "effort", json!("none"), 3);
+    summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
+    assert_eq!(efforts(&rig), [json!("none")]);
+    assert_eq!(rig.meta("summary_stop_cause_codex"), None);
+    assert_eq!(row().1, None, "the input was summarized");
+}
+
 #[test]
 fn a_file_change_item_is_an_input_fault_settled_by_the_sample() {
     let rig = Rig::new(json!({}));

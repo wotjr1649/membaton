@@ -2,7 +2,7 @@
 
 MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid. The memory is a small handoff buffer: it carries only the work state that the repository and git do not hold, such as uncommitted changes, failed attempts, running work and the next step. It grew out of a ChatGPT conversation and is a proof of concept.
 
-Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the checkpoint summarizer with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `prune` and `retention apply`. Not built yet: real-use measurement.
+Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the checkpoint summarizer with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `prune` and `retention apply`. Real-use measurement is pending.
 
 Install in PowerShell; it checks the download and, when something would change, asks first:
 
@@ -12,6 +12,66 @@ irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 |
 
 - [Contracts](docs/specs/): [overview](docs/specs/overview.md), [decisions](docs/specs/decisions.md) and one file per topic
 - [Change records](docs/changes/): one directory per change ID; each `status.md` says where it stands
+
+## Session memory in the development build
+
+To recall a specific name, ask for `getUser` or the full path `src/search/mod.rs`. If [exact recall](docs/changes/0017-memory-retention/retrieval.md#single-identifier-recall) returns nothing, try separate terms such as `get user` to include related names.
+
+To start without MemBaton, run `membaton memory codex exclude` in the worktree before opening a new Codex session. Use `claude` for Claude Code. Check the current default with `membaton memory codex status`. Run `membaton memory codex normal` to restore the default for new sessions. Existing sessions keep their own choice.
+
+To stop using MemBaton in the current session, put `memory off` or `이번에는 기억 없이` alone on the first line of a prompt. Wait for confirmation. Pending summaries for this session are cancelled. Use a new session to resume memory. Previously saved memories and the host's own records remain. MemBaton cannot recall context or requests already sent. See [exclusion and recovery](docs/changes/0017-memory-retention/session-exclusion.md) for the limits on late hooks and copies.
+
+### Picking up a task
+
+A new session shows project decisions and up to three open tasks in this worktree. Each entry has a task number and a short name, such as `T4 fix the parser`. The hook shows how many more tasks are available. It expands the handoff when you choose a task. Later updates follow the selected task.
+
+Put a command on the **first line** of the main user prompt. You can add instructions on later lines. A quoted example like `"continue" is a command` and a negated request like `이어서 작업하지 마` do nothing. Pasting a literal command as the first line has the same effect as typing it.
+
+| You write | What happens |
+| --- | --- |
+| `이어서`, `이어서 진행해줘`, `이어서 작업해줘`, `이전 기억을 읽고 진행해줘`, `이전 기억들을 읽고 진행`, `read previous memories and continue`, `continue`, `Continue the work from the previous session` | Resume the selected task or the only open one. When the choice is unclear, the hook asks once and shows up to five candidates. |
+| `이어서 T4`, `continue T4`, `continue "fix the parser"` | Select by number or exact name. Make a new request to see the saved state again. |
+| `새 작업`, `new task` | Start separate work. Earlier tasks remain open. |
+| `작업 목록`, `작업 목록 T4 이후`, `list tasks`, `list tasks after T4` | Show up to eight tasks, their related tasks and the remaining count. |
+| `작업 이력 T4`, `task timeline T4` | List dated entries for one open task, oldest first. |
+| `작업 이력 T4 57 이후`, `task timeline T4 after 57` | Continue the same task’s history after entry 57. |
+| `작업 이력 T4 #57`, `task timeline T4 #57` | Read the recorded attempts and results for checkpoint 57 if still available. |
+| `작업 이름 T4 "new name"`, `rename task T4 "new name"` | Change the task label. |
+| `작업 닫기 T4`, `close task T4` | Remove the task from the open list. Its handoff returns to ordinary retention. |
+| `작업 묶기 T4 T5`, `group tasks T4 T5` | Link two tasks for navigation. Each keeps its own sources and handoff. |
+| `작업 묶기 해제 T4`, `ungroup task T4` | Remove T4 from its group. |
+| `작업 분리 T4`, `split task T4` | Remove a grouped task from its group. For a standalone task you are working on, start separate work from here. |
+| `이전 세션을 분석해줘`, `analyze the previous session` | Read the earlier session’s saved state. Analysis leaves your task selection unchanged. |
+| `이전 세션을 분석해줘 T4`, `analyze previous session T4` | Analyze the earlier session for T4. You can also use an exact name in quotes. |
+| `이전 세션을 분석해줘, T4`, `analyze the previous session: "build"` | The same analysis, with its one target after exactly one comma or colon. Any other mark, a connector, a malformed or second target, or text after the target is not accepted, and nothing is analyzed instead. A resume takes no target this way. |
+
+Only the main user in a session with memory enabled can request an analysis. MemBaton looks for an eligible summary from a different session in this worktree. It explains when none is available. If a task is missing or its name is ambiguous, it reports that problem without selecting a substitute. Forgotten summaries stay hidden. Resume wording in the plural (`이전 기억들을 읽고 진행`) continues the same related task and never loads all tasks.
+
+For analysis only, MemBaton can quote short, sanitized excerpts from whole records in the earlier session’s transcript. It verifies their origin and contents again when you ask. It skips uncertain ranges after a file changes or restarts. If it cannot verify the conversation, you get the eligible saved summary with a brief explanation.
+
+A blank first line or a malformed target such as `T4 T5` makes the prompt an ordinary request. The analysis prompt and its answer stay out of automatic summaries. Send work you want remembered in a separate prompt.
+
+Changes require an explicit, unambiguous target. Use a task number for shortened, repeated or reused names. Hosts may omit request identifiers, and then the hook cannot tell a delayed repeat from a new request. Without an identifier, rename, close, split, group and ungroup accept task numbers only (both for grouping; the new label of a rename is not a target). A name there changes nothing and gets a short instruction to use the number. Selecting, listing and analyzing by name still work.
+
+When there is no finished handoff and exactly one source is pending, the hook reports that the summary is in progress. It checks once on the next ordinary prompt and uses the result only if it can verify that the work is still the same.
+
+The latest eligible unfinished handoff stays protected for each task. A verified successor moves the previous version to history. Closing a task releases its protection. If its ordinary lifetime has already elapsed, the usual grace period starts at closure. See [task continuity](docs/changes/0017-memory-retention/task-continuity.md).
+
+### Finding a specific memory
+
+Search for the identifier as it appears in your code. An exact `JobKey` can rank ahead of separate words such as `job key`. The selected task and its sources help rank matching records within the requested scope. A small set of Korean and English technology names and Korean endings also works at query time. The last result includes `"more": true` when additional eligible matches exist.
+
+Use the timeline to see how a task changed without switching tasks. It lists the current correction for a decision. Request a checkpoint by number to read up to five recorded attempts or results, each limited to 200 characters. If a decision it relied on was corrected or became unavailable, MemBaton can withhold these details from that entry and later entries that depend on it. A history request never opens a transcript. See [search and history](docs/changes/0017-memory-retention/retrieval.md).
+
+### Local time and daily limits
+
+The CLI, `membaton doctor` and user notices use the Windows time zone. Times in Korea show `+09:00 KST`. If the zone is unavailable, the display says UTC. Stored times, logs and API timestamps stay in UTC.
+
+If you set a positive `summarizer.daily_calls` limit, the limit normally resets at local midnight. A time-zone change can delay the next reset. Turning the clock back before the current period pauses capped automatic summaries until the clock catches up. Doctor shows the current allowance separately from usage over seven calendar dates in your current time zone. Changing zones can move earlier calls between dates. See [daily limits](docs/changes/0017-memory-retention/local-time.md).
+
+### Updating stored memories
+
+A storage upgrade makes one backup before migrating the existing database. Reopening the current format does not create another migration backup. A backup can contain memories you later delete. Use `membaton doctor` to check backup counts, age and disk use.
 
 ## Repository layout
 

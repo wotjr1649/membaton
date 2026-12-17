@@ -2,7 +2,7 @@
 //! `systemMessage`, about decisions and a handoff that are about to leave memory, and the notice state kept across sessions.
 //!
 //! Three kinds, each with a scope and a mark in `notice_seen` (schema 8): `expiry` (per host and project) and `handoff` (per host and
-//! worktree), whose mark is the UTC day shown, and `standing` (per host and project), whose mark is the last event number shown, with
+//! worktree), whose mark is the identity of the daily window shown in (`localtime`), and `standing` (per host and project), whose mark is the last event number shown, with
 //! the counts `held` and `held_upto` that pruned events were folded into. A notice is issued only when the answer has room for it,
 //! and only the hook's ack after it wrote its output (the `lost`/`shown` path, receipts `notice1:<id>`) moves a mark, so a lost
 //! output shows the notice again: duplicates are possible, losses are not. A receipt names only its `notice_issued` row, which holds the
@@ -12,8 +12,9 @@
 //! The standing text counts the events by kind (at most three titles, count-only once events were folded or too many) and is bounded; the
 //! events themselves are written by `policy` and by the tick's review (`review`).
 
-use crate::inject::{DECISION_TITLE_CHARS, cut, ymd};
-use crate::policy::{self, DAY, next_seq};
+use crate::inject::{DECISION_TITLE_CHARS, cut};
+use crate::localtime::{self, Zone};
+use crate::policy::{self, next_seq};
 use crate::scope::{Host, Session};
 use crate::settings::Settings;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -143,12 +144,14 @@ fn standing_clauses(conn: &Connection, project: &str, mark: i64) -> rusqlite::Re
 
 /// The notices this session is owed at `now`, in the order they are shown. `init` (inside the write transaction): a first start of
 /// the host in the project records its standing mark at the project's last event, so it is told no history.
-pub fn owed(conn: &Connection, ses: &Session, s: &Settings, now: i64, init: bool) -> rusqlite::Result<Vec<Part>> {
-    let (host, day) = (ses.host.as_str(), now.div_euclid(DAY));
+pub fn owed(conn: &Connection, ses: &Session, s: &Settings, zone: &Zone, w: i64, now: i64, init: bool) -> rusqlite::Result<Vec<Part>> {
+    // read without writing: `issue` commits the window before it asks. The daily identity follows the wall clock `w` like the other
+    // daily paths; `now` (the policy clock, which never goes back) only decides what has expired
+    let (host, day) = (ses.host.as_str(), localtime::window(conn, zone, w, false)?.id);
     let (soon, grace, before) = (policy::ms(s.stale_promote_before_expiry), policy::ms(s.retention_grace), policy::ms(s.stale_handoff_before_expiry));
     let mut parts = Vec::new();
 
-    // decisions about to expire or expired within the grace period, once per host, project and UTC day. At most `TITLES` titles
+    // decisions about to expire or expired within the grace period, once per host, project and daily window. At most `TITLES` titles
     // in all, the ones expiring soon first; every count is exact
     if seen(conn, host, &ses.project_id, "expiry")?.is_none_or(|(m, ..)| m < day) {
         let project = ses.project_id.as_str();
@@ -180,7 +183,7 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, now: i64, init: bool
         }
     }
 
-    // the worktree's newest handoff, once per host, worktree and UTC day
+    // the worktree's newest handoff, once per host, worktree and daily window
     if seen(conn, host, &ses.worktree_id, "handoff")?.is_none_or(|(m, ..)| m < day) {
         let (project, worktree) = (ses.project_id.as_str(), ses.worktree_id.as_str());
         let (n, rows) = picked(conn, policy::HANDOFFS_IN, &[(":now", &now), (":before", &before), (":grace", &grace), (":project", &project), (":worktree", &worktree)], 1)?;
@@ -190,8 +193,8 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, now: i64, init: bool
                 kind: "handoff",
                 scope: ses.worktree_id.clone(),
                 mark: day,
-                full: format!("MemBaton: this worktree's latest handoff \"{name}\" {what} on {} UTC. {tail}", ymd(*at)),
-                short: format!("MemBaton: this worktree's latest handoff {what} on {} UTC. {tail}", ymd(*at)),
+                full: format!("MemBaton: this worktree's latest handoff \"{name}\" {what} on {}. {tail}", zone.date(*at)),
+                short: format!("MemBaton: this worktree's latest handoff {what} on {}. {tail}", zone.date(*at)),
             });
         }
     }
@@ -233,11 +236,12 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, now: i64, init: bool
 /// `systemMessage` still fits the host with the given text added to the daemon's other notices, serialized and escaped as printed, so
 /// an omitted notice is never issued (and never counts as shown). All in full, else all in counts, else the ones that fit in
 /// counts, in order.
-pub fn issue(core: &crate::core::Core, ses: &Session, w: i64, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<Issued>> {
+pub fn issue(core: &crate::core::Core, ses: &Session, zone: &Zone, w: i64, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<Issued>> {
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = policy::clock(&tx, w)?.now;
-    let parts = owed(&tx, ses, &core.settings, now, true)?;
+    localtime::window(&tx, zone, w, true)?;
+    let parts = owed(&tx, ses, &core.settings, zone, w, now, true)?;
     let join = |texts: &[&str]| texts.join(" ");
     let (full, short): (Vec<&str>, Vec<&str>) = (parts.iter().map(|p| p.full.as_str()).collect(), parts.iter().map(|p| p.short.as_str()).collect());
     let chosen: Vec<(&Part, &str)> = if parts.is_empty() {

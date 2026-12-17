@@ -1247,7 +1247,7 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let open = t.elapsed();
     eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
     assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
-    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("8"));
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("9"));
 
     // exactly the direct sources remain
     let mut want = BTreeSet::new();
@@ -1568,7 +1568,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let c = l.core.conn();
         let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
         for (index, tail, extra) in [
-            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 ORDER BY m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
+            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
+            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
             ("memory_ckpt_branch", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4 ORDER BY m.seq DESC LIMIT 1", vec![&mine, &"main"]),
             ("memory_dec_trust", "m.kind = 'decision' AND m.trust = ?3 ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 15", vec![&"agent"]),
             ("memory_ckpt_session", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5 ORDER BY m.seq DESC LIMIT 8", vec![&mine, &"codex", &"fx"]),
@@ -1578,15 +1579,15 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
             let p = query_plan(&c, &format!("SELECT m.id FROM memory m INDEXED BY {index} WHERE {live} AND {tail}"), &args);
             assert!(p.contains(index) && !p.contains("TEMP B-TREE"), "{index}: {p}");
         }
-        // the prompt delta of a session far behind the range: the page walks seq, and the count reads index entries only
-        let cond = "m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)";
-        let (zero, top) = (0i64, i64::MAX);
-        let dargs: Vec<&dyn rusqlite::ToSql> = vec![&now, &project, &zero, &"codex", &"t00", &mine, &top];
-        let page = query_plan(&c, &format!("SELECT m.id FROM memory m INDEXED BY memory_delta WHERE {live} AND ({cond}) ORDER BY m.seq LIMIT 30"), &dargs);
-        assert!(page.contains("memory_delta") && !page.contains("TEMP B-TREE"), "delta page: {page}");
-        let sql = format!("SELECT count(*) FROM memory m INDEXED BY memory_delta WHERE {live} AND ({cond})");
+        // the prompt delta of a session far behind the range: the production page walks seq (the selected head by its key) and the production
+        // count reads index entries only
+        let (zero, top, head) = (0i64, i64::MAX, Some(1i64));
+        let dargs: Vec<&dyn rusqlite::ToSql> = vec![&now, &project, &zero, &"codex", &"t00", &head, &top, &mine];
+        let page = query_plan(&c, &membaton::inject::delta_page_sql(30), &dargs);
+        assert!(page.contains("memory_delta") && page.contains("INTEGER PRIMARY KEY") && !page.contains("TEMP B-TREE") && !page.contains("SCAN m"), "delta page: {page}");
+        let sql = membaton::inject::delta_count_sql();
         let cplan = query_plan(&c, &sql, &dargs);
-        assert!(cplan.contains("COVERING INDEX memory_delta"), "delta count: {cplan}");
+        assert!(cplan.contains("COVERING INDEX memory_delta") && !cplan.contains("SCAN m"), "delta count: {cplan}");
         let (steps, tq) = (Steps::on(&c), Instant::now());
         let n: i64 = c.query_row(&sql, dargs.as_slice(), |r| r.get(0)).unwrap();
         eprintln!("P5 capacity: delta count over the whole range {n} rows: {:?}, {} step units; plan: {cplan}", tq.elapsed(), steps.read());
@@ -1620,23 +1621,33 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         if units >= 3_000 {
             problems.push(format!("start took {units} step units: it walks indexes, not the project"));
         }
-        let scan = |sql: &str| -> Vec<i64> { c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
-        let base = format!("FROM memory NOT INDEXED WHERE project_id='{project}' AND state='active' AND expires_ms > {now}");
-        let latest = scan(&format!("SELECT id {base} AND kind='checkpoint' AND worktree_id='{mine}' ORDER BY seq DESC LIMIT 1"))[0];
-        let on_branch = scan(&format!("SELECT id {base} AND kind='checkpoint' AND worktree_id='{mine}' AND branch='{seeded}' ORDER BY seq DESC LIMIT 1"))[0];
-        assert_ne!(latest, on_branch, "the newest of the worktree is on another branch than the one asked");
-        assert_eq!(a.checkpoint_id, Some(on_branch), "the newest live checkpoint of the branch");
-        assert!(a.other_branch.as_deref().is_some_and(|t| t.starts_with("[other branch: b39]")), "{:?}", a.other_branch);
+        // no goal of any checkpoint and no other worktree's line is a start part: only the common decisions and the task index
+        assert!(a.checkpoint.is_none() && a.checkpoint_id.is_none() && a.heading.is_none(), "the start carries no body");
+        // the open work of this worktree: its three newest open tasks (the expired and superseded decoys are none), in head order, and the
+        // rest counted; read here by a plain scan of the rows and the task table, not through the index helper or the head condition under
+        // test: an active protected checkpoint of this project and worktree whose task is not closed and names it back (both ways)
+        let (reference, live_local): (Vec<String>, i64) = {
+            let open = format!(
+                "FROM memory m NOT INDEXED CROSS JOIN task t ON t.id = m.task_id AND t.head_id = m.id WHERE m.project_id = '{project}' AND m.worktree_id = '{mine}' \
+                 AND m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms = 253402300799999 AND t.closed_ms IS NULL"
+            );
+            let rows: Vec<(String, i64)> = c
+                .prepare(&format!("SELECT m.title, t.id {open} ORDER BY m.seq DESC LIMIT 3"))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["w0 09999 zqjjjj", "w0 09998 zqjjji", "w0 09997 zqjjjh"], "the newest open tasks of the fixture");
+            (rows.into_iter().map(|(title, task)| format!("- T{task} {title}")).collect(), c.query_row(&format!("SELECT count(*) {open}"), [], |r| r.get(0)).unwrap())
+        };
+        assert_eq!(live_local, 10_000, "the fixture's open local tasks, each with its own live checkpoint");
+        assert_eq!(reference.len(), 3);
+        assert!(reference.iter().all(|l| l.contains(" w0 ")), "the newest live rows are the local ones: {reference:?}");
+        assert_eq!(a.index, reference, "the three labels, their task numbers and their order");
+        assert_eq!(a.index_more, 9_997, "the other open tasks are counted, not listed");
         // 15 decisions in all (the 20 user ones first), the rest counted
         assert_eq!((a.cli.len(), a.agent.len(), a.omitted), (15, 0, 1_020 - 15));
-        let others: Vec<String> = c
-            .prepare(&format!("SELECT title, max(seq) AS s {base} AND kind='checkpoint' AND worktree_id <> '{mine}' GROUP BY worktree_id ORDER BY s DESC LIMIT 3"))
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .map(|t| format!("[other worktree] {}", t.unwrap()))
-            .collect();
-        assert_eq!(a.other_worktrees, others);
         // the retention plan and the doctor's list read no row into memory
         let before = policy::rows_built();
         let tq = Instant::now();
@@ -1919,7 +1930,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
             ("active head", "one_active_decision (project_id=? AND topic_key=?)", active_sql.as_str(), vec![&project_s, &t]),
             ("newest older row of a topic without an active head", "decision_history (project_id=? AND topic_key=?)", policy::TOPIC_NEWEST_SQL, vec![&project_s, &t]),
             ("retired head row by id", "INTEGER PRIMARY KEY", head_sql.as_str(), vec![&one]),
-            ("live standing count", "standing_order (project_id=? AND standing=?)", policy::STANDING_LIVE_SQL, vec![&project_s]),
+            ("live standing count", "standing_order (project_id=?)", policy::STANDING_LIVE_SQL, vec![&project_s]),
             ("rolling window count", "standing_rate (project_id=? AND kind=? AND at_ms>?)", "SELECT count(*) FROM standing_event WHERE project_id=?1 AND kind IN ('added', 'restored') AND at_ms > ?2", vec![&project_s, &zero]),
             ("votes of a head", "(memory_id=?)", "SELECT session_sha, first_ms, attest_sha FROM decision_attest WHERE memory_id=?1", vec![&one]),
             ("agent live count", "memory_dec_trust (project_id=? AND trust=?)", "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND trust='agent' AND state='active' AND expires_ms > ?2", vec![&project_s, &soon]),

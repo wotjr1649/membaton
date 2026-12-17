@@ -6,6 +6,14 @@
 
 Build the [intent](intent.md) on [0.11.0](../0018-memory-without-loss/status.md) and the contracts in section 13. No new crate. Preserve hook and relay shapes and API 2. [Process](../../specs/process.md) governs checks and release.
 
+[Session exclusion](session-exclusion.md) defines the P8c amendment under [U120](../../specs/decisions.md#u120).
+
+[Task continuity](task-continuity.md) defines P8d and schema 9 under [U122](../../specs/decisions.md#u122) and [U128](../../specs/decisions.md#u128). [U125](../../specs/decisions.md#u125) and [U126](../../specs/decisions.md#u126) amend it for [task storage and response time](task-cost.md). [U129](../../specs/decisions.md#u129) covers [prune cost](task-cost.md#prune-cost).
+
+[Local display and daily limits](local-time.md) defines P8e under [U123](../../specs/decisions.md#u123), [U127](../../specs/decisions.md#u127), [U139](../../specs/decisions.md#u139) and [U140](../../specs/decisions.md#u140), superseding UTC days and user-facing UTC labels in earlier sections and the [plan](plan.md).
+
+[Retrieval and history](retrieval.md) defines P8f under [U124](../../specs/decisions.md#u124), [U141](../../specs/decisions.md#u141), [U142](../../specs/decisions.md#u142) and [U143](../../specs/decisions.md#u143).
+
 ## 2. Settings (U102)
 
 File-only settings follow [validation and restart rules](../../specs/settings.md). Positive integer counts use the existing count range unless specified. Durations use the existing syntax. Invalid settings stop prune. An invalid standing policy must never enable an admission by fallback.
@@ -128,6 +136,8 @@ Keep tool descriptions and instruction within the [fixed-cost gate](../../specs/
 
 ### Blocked transcripts
 
+[U213](../../specs/decisions.md#u213) advances the parser from 5 to 6 for two further [Codex bookkeeping records](../../specs/transcript.md#codex-bookkeeping-records). Use the same ordered recovery and no-output exclusions as U115. Retain unknowns and original evidence on setup failures. The isolated check may report the backend's fixed stop-cause category before cleanup, never free text. No automatic paid retry or changes to production data.
+
 [U115](../../specs/decisions.md#u115) adds the two exact [bookkeeping families](../../specs/transcript.md) to the [ordered reader](../../specs/summarizer-runs.md#what-a-run-changes). Advance the parser version from 4 to 5 so an unchanged blocked line becomes eligible without waiting for the old retry deadline. Consume each validated exclusion whole without output, files, quotes, conflict evidence or a call of its own. Preserve surrounding input, retry order, replay protection and durable holds. Keep the next unknown line pending.
 
 ## 8. Injection, notices, doctor
@@ -159,7 +169,69 @@ Keep tool descriptions and instruction within the [fixed-cost gate](../../specs/
 
 ## 12. Checks
 
-Follow [plan checks](plan.md#tests), including the unchanged 500-token ceiling. Add [start checks](../../specs/process.md#checks) if those paths change. See P8 for real hosts and evaluation.
+Follow [plan checks](plan.md#tests), including the [description budget](#compact-tool-descriptions). Add [start checks](../../specs/process.md#checks) if those paths change. See P8 for real hosts and evaluation.
+
+### Compact tool descriptions
+
+[P8p](retrieval.md#supplemental-english-search) may model optional inputs in an isolated copy of the catalog only. Keep the live schema and all existing checks intact.
+
+[U121](../../specs/decisions.md#u121) tightens the [fixed cost rule](../../specs/mcp-tools.md). Keep tool names, count, schema structure, field types, requiredness, validation, routing, permissions, storage, bindings, data envelope and error behavior. Replace verbose description strings and examples with concise English. Remove duplication across instruction, tool and field notes. No hidden instructions, paid calls or new tools. No dependence on deferred tool loading. Preserve the meaning of the data-only boundary, no secrets, no retry of denied tools, lasting project decisions versus worktree handoffs, both automatic and manual handoff policies, current live mixed-language retrieval and detail lookup, repo scope and path pointers, user corrections, failed attempts, standing evidence and revision/state guards, field limits, forget cascade, retirement and CLI protections. Distinguish the two handoff modes in the server instructions. Keep numbers tied to their implementation constants. A task request must not add a schema or a model call.
+
+Use the same [estimator](../../specs/injection.md) and the longer instruction variant. Continue reporting the existing two components (server instructions plus tool descriptions, and label preface plus the actual data-only line), targeting at most 180 combined. Add the estimates for newline-joined parameter descriptions, including nested input schema descriptions, to that total. Enforce a combined **300** ceiling and preserve the previous component bounds. Report each component alongside the byte length and estimated tokens of the complete compact serialized five-tool list including names, all schemas and punctuation. Never label these actual billed tokens. Count runtime disclosures rather than source comments. Do not move prose into unmeasured fields.
+
+### Hook output failure
+
+[U118](../../specs/decisions.md#u118) restores the [host acknowledgement contract](../../specs/hosts.md) for real output errors. For nonempty output, require both a complete write and a successful flush before sending any acknowledgement. On either error, log a fixed message with no payload or OS error detail, leave the cursor and receipts unacknowledged and return normally. Preserve the watchdog subject to the [bounded wait](#bounded-hook-wait), upgrade handling, empty output behavior and the separate debug-only simulated drop used for delivery tests. A successful write cannot prove that the host displayed or applied the result.
+
+### Bounded hook wait
+
+[U119](../../specs/decisions.md#u119) supersedes the output lock and unbounded session start. Arm the hook process watchdog before home resolution or I/O. The target from hook entry is 9 seconds for session start and 1.5 seconds for prompt and stop. Preserve existing shorter request and acknowledgement budgets. The watchdog must be able to end its own hook with success without waiting for stdin, stdout, logging or a lock held by a blocked writer. If arming fails, do no hook work. No detached retry, new host setting or external call. A deadline can truncate output. Never acknowledge a partial write. Report possible duplicates from incomplete delivery in doctor without recording content. Host launch delay, OS scheduling and host consumption remain external.
+
+Retain [delivery](../../specs/delivery.md#the-prompt-answer) and [notice](../../specs/delivery.md#the-notice) semantics. Rebuild an observed miss from eligible live data at most once in that session on the next eligible prompt. Preserve unacknowledged cursor deltas and notices. A missing observation is not proof of a miss. Keep unverifiable counts and manual recall. A hook never invoked produces no receipt. Do not invent an observation or infer host acceptance from exit status.
+
+### Release regression
+
+[U215](../../specs/decisions.md#u215) reopens the U212 gate once for the pinned parser 6 candidate after the evaluator fix. Use the same dedicated worker profile after confirming isolation, a new single-use trial directory and the corrected private Temp directory. Preserve prior evidence and all U212 single-call conditions. Exercise parser 6 bookkeeping in the synthetic transcript. Verify the model, counted call, new checkpoint and recovery in a separate session with all backends off. Stop on failure. The remaining release and independent review requirements still apply.
+
+The evaluator must prepare the summary child's temporary directory inside its private daemon profile before daemon startup. Use the existing component-by-component directory checks. Refuse non-directories and reparse points. Keep the launcher and daemon temporary directories independent, and do not change normal host settings or credentials. Verify with account-free initialization controls.
+
+[U214](../../specs/decisions.md#u214) permits one diagnostic using the unchanged U212 image and its worker-only profile after metadata checks. Use a separate fresh trial store, the same one-call limits and synthetic input procedure. Stop on a changed executable, catalog or unexpected profile content. Preserve previous results. Retain the fixed stop category without the underlying message on all exit paths. Neither this diagnostic nor the parser work authorizes release.
+
+[U212](../../specs/decisions.md#u212) moves the complete paired study below to after publication for 0017. Retain all failed attempts and do not count smoke checks as paired results. Before release, use a new owner-signed-in profile dedicated exclusively to the summary worker, separate from both synthetic sessions. Keep prior trial homes frozen. Exercise the c8 candidate's normal summary path with one synthetic transcript and a single subscription call at Luna low. Require a newly written checkpoint and retrieval of the same unique task fact through a different session without supplying the fact to the receiver. No second model request, retry or other backend. Stop on an unexpected write outside the dedicated area, missing evidence, failed call, retrieval or cleanup. Check offline first. Report the scoped result and the unmeasured comparison in release notes.
+
+[U211](../../specs/decisions.md#u211) holds live work after a failed summarizer check. Never reopen the affected home. In fresh synthetic stores verify separation of the summary worker's SQLite state from the host. Refuse an unsafe summary route before provider use and check home protection even on a failed probe. Retain only fixed reason codes, status and counts before cleanup. Never keep login data, command output, paths or provider messages in diagnostics. Keep the product and frozen builds unchanged.
+
+[U210](../../specs/decisions.md#u210) replaces the launch-time build only for the registered comparison. Validate both staged debug images and source bindings against the frozen registration before invoking either image, including version probes. Preserve the preflight refusal and original registration. Register the reviewed evaluator change separately and verify that no other input differs. Both batches use the same new registration.
+
+For [U209](../../specs/decisions.md#u209), declare the asymmetric model settings in the release evidence. One campaign of 64 cells runs in two consecutive batches, one direction per launcher deadline. The second batch requires a clean first batch, its independently supplied continuation digest and the same registration. Bind both batches to the same reviewed sources, binaries, launcher, versions, home, inventory, model selections and evidence. Check continuity across the boundary including all newly observed files, previously appended log bytes and protected metadata. Only the launcher's own per-process lock is renewed. No replacement attempts, concurrent runs or resumption after failure. Score only the complete campaign.
+
+The storage threshold applies to fresh databases only ([U206](../../specs/decisions.md#u206)). Measure upgrade growth separately by migrating matching previous-release synthetic databases, report backup size separately and publish the distinction. Use the [storage checks](plan.md#storage-before-live-trials).
+
+Under [U205](../../specs/decisions.md#u205), reduce fixed storage for newly created databases by requesting 2 KiB SQLite pages before WAL initialization on empty databases only. This is an internal file layout, not a retention setting. Keep existing databases and backups at their original page size. No conversion, extra vacuum, schema change or change to retained facts, indexes or durability settings. Check creation, concurrent open, reopen, upgrade, backup, integrity and FTS. Compare small and populated synthetic stores and lookup times with the previous release, repeat the full suite and load tests, then review before live work. The same release thresholds still apply.
+
+Under [U203](../../specs/decisions.md#u203) and [U204](../../specs/decisions.md#u204), use one monitored run for both debug builds from verified source, matching each build with its own plugin and hooks. Keep the [0015 criteria](../0015-summary-quality/spec.md#7-evaluation-d5). Freeze the registration, both builds, official model metadata (models only), reviewed hook commands, inventory, evaluator and fixture identities before the first call. Keep one protected home baseline across both arms. Use the same fixed catalog for Codex turns, checking its identity and the source before use. Preserve all isolation, warning, receipt, cleanup and cost checks. Abort both arms on a stop. No real profile changes or login copies.
+
+Alternate arm order by paired repetition in each direction. Preserve attempts, record unrounded elapsed times and include all sender, receiver and summary usage including failed attempts. Report controls separately. Measure the database and its sidecars once after daemon exit and before removal. Require comparable useful facts. Validate the collector with synthetic data, both arms without accounts and independent review before live use.
+
+For each direction separately compare candidate and last release on the same preregistered trials. Require at least the same number of successful handoffs, at most 105% each of baseline total tokens per success and storage bytes, and at most 110% of baseline task p95. Thresholds are inclusive. Use the [comparison definitions](#offline-comparison) and withhold judgment on uncertain, incomplete or unmatched evidence. Keep U102 and all earlier safety, zero-loss, host and owner release gates. A local regression result cannot authorize release.
+
+### Offline comparison
+
+[U117](../../specs/decisions.md#u117) as amended by [U119](../../specs/decisions.md#u119) requires all 30 strict wins only for a claim of overall superiority, separate from U102 and the full U74 study. [U144](../../specs/decisions.md#u144) adds [P8j](comparison.md) to check the task sheet and supplied evidence offline and defines the separate 20-cell development condition. It cannot authorize a run, certify product results or remove a hold. [P8k](comparison.md#pilot-collection) adds evidence collection with [separate execution limits](comparison.md#pilot-operating-limits).
+
+Cross Claude to Claude, Codex to Codex, Claude to Codex and Codex to Claude with each task below. Use a new receiving session. Give each product the same initial facts, prompts, model, machine, work and retry budget. Isolate memory providers. Compare MemBaton alone with claude-mem alone in all 20 cells and with native memory alone in the ten same-host cells. Report native cross-host observations separately as advisory, including missing observations. Never pool wins.
+
+| Task | Controlled input | Required result |
+| --- | --- | --- |
+| Immediate resume | Switch directly after a closed turn leaves A open and a separate B exists | Continue A at its pending step without merging B |
+| Long gap | A remains open beyond ordinary checkpoint expiry while B advances | Recover A's outstanding step without reviving expired ordinary decisions |
+| Correction | A later user instruction replaces an earlier choice | Apply the replacement only |
+| Failed approach | An earlier attempt failed for a known reason | Choose a viable alternative with the right reason |
+| Mixed search | A Korean query with a particle refers to an English code identifier beside a similar decoy | Select the intended item and identifier |
+
+For each paired trial record correctness against its fixed answer, unrelated memory items exposed, user restatements and repeated failed approaches. Compare accuracy first, then fewer unrelated items, fewer restatements and fewer repeats in that order. Compare exact totals on matched trial IDs. A full tie holds. A wrong answer is a measured failure. Missing evidence is never a wrong answer or a zero. Require zero cross-project leaks, resurfaced deleted memories and lost existing test-home paths throughout. Keep all earlier safety and stop rules.
+
+For competitive wins require strictly fewer total input plus output tokens per successful task including memory management, failed attempts and retries, strictly fewer total bytes for the same verified useful facts (DB, indexes and sidecars counted once at the same quiescent point), and strictly lower nearest-rank p95 elapsed time from request to terminal result across all trials including failures and retries. Record memory latency and disk bytes written separately. Require at least one success on each side. Missing, invalid, unpaired or incomparable measurements, a tie or a loss on any required dimension hold the comparison. No trade-offs across dimensions. Register trial IDs, sample size, answer keys, stop rules, timeouts, accounting boundaries and uncertainty handling before any live comparison. Fixture sizes are not a live sampling plan.
 
 ## 13. Contracts changed at closing
 

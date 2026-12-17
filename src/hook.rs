@@ -41,6 +41,18 @@ pub struct HookRequest {
     /// process and clears a stored one (0004 section 5).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_host: bool,
+    /// The hook's marker or first-line command asks to switch this session's memory off (U120). Never prompt text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// prompt only: the typed task control of the prompt's first line (U122); never prompt text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctl: Option<crate::control::Control>,
+    /// The host's own identity of this prompt (`prompt_id` or `turn_id`), sent with a control only; never the prompt's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
+    /// prompt only: the prompt is a subagent's (an `agent_id` is present), never the main thread's next prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sub: bool,
 }
 
 /// What the hook process does with the answer.
@@ -58,4 +70,7 @@ pub struct HookResponse {
     /// The `lost` rows whose notice this answer carries; the hook sends them in its ack after writing its output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lost: Vec<String>,
+    /// The daemon durably holds this session's exclusion. Absent from an older daemon, which is never a confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
 }

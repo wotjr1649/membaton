@@ -435,6 +435,7 @@ mod tests {
             assert!(name_time(DB, &ok).is_some(), "{ok}");
         }
         assert_eq!(name_time(DB, &format!("{DB}.v7-{OLD}-3.bak")), Some(OLD));
+        assert_eq!(name_time(DB, &format!("{DB}.v8-{OLD}.bak")), Some(OLD), "schema 8 is below the current schema 9");
         for bad in [
             format!("{DB}.v7-{OLD}-0.bak"),
             format!("{DB}.v7-{OLD}-01.bak"),
@@ -448,7 +449,8 @@ mod tests {
             format!("{DB}.v7--{OLD}.bak"),
             format!("{DB}.v07-{OLD}.bak"),
             format!("{DB}.v0-{OLD}.bak"),
-            format!("{DB}.v8-{OLD}.bak"),
+            format!("{DB}.v9-{OLD}.bak"),
+            format!("{DB}.v10-{OLD}.bak"),
             format!("{DB}.v4294967296-{OLD}.bak"),
             format!("{DB}.v-{OLD}.bak"),
             format!("{DB}.v7-0.bak"),

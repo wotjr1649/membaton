@@ -871,3 +871,174 @@ fn p7ar_a_simple_exclusion_or_an_ambiguous_record_that_is_no_boundary_consumes_n
     assert_eq!((t.known, t.unknown, t.inputs.len()), (3, 1, 1));
     assert_eq!(t.inputs[0].offset, (lines[0].len() + 1) as u64);
 }
+
+// ---- 0017 P8d4: the verification's time limit inside the work of one record with many blocks ----
+
+/// A timer under the test's control: true for its first `limit` looks and false from then on; every look is counted.
+struct Timer {
+    looks: std::cell::Cell<usize>,
+    limit: usize,
+}
+
+impl Timer {
+    fn new(limit: usize) -> Timer {
+        Timer { looks: std::cell::Cell::new(0), limit }
+    }
+    fn alive(&self) -> bool {
+        let n = self.looks.get();
+        self.looks.set(n + 1);
+        n < self.limit
+    }
+}
+
+/// One user record of `host` with the text blocks `texts` (a text block each), and the head its scan needs.
+fn record_of(host: Host, texts: &[&str]) -> (String, Head) {
+    let blocks: Vec<Value> = texts.iter().map(|t| json!({"type": "text", "text": t})).collect();
+    match host {
+        Host::Claude => (claude("A", Value::Array(blocks)).to_string() + "\n", Head::Missing),
+        Host::Codex => (
+            json!({"type": "event_msg", "payload": {"type": "item_completed", "thread_id": "A", "item": {"type": "UserMessage", "content": blocks}}}).to_string() + "\n",
+            Head::Meta { origin: Some("codex-tui") },
+        ),
+    }
+}
+
+/// One user record with `blocks` blank text blocks, then `extra` (a block of its own, when given), then the typed sentence.
+fn many_blocks(host: Host, blocks: usize, extra: Option<&str>) -> (String, Head) {
+    let mut texts = vec![" "; blocks];
+    texts.extend(extra);
+    texts.push("MEASUREUSER review the renderer.");
+    record_of(host, &texts)
+}
+
+/// The looks of a timer that never ends at the whole scan of `data`, and at reading the record alone.
+fn looks_of_scan(host: Host, head: Head, data: &str) -> (usize, usize, evidence::Typed) {
+    let all = Timer::new(usize::MAX);
+    let typed = evidence::scan_within(host, "A", head, data.as_bytes(), 0, &|| all.alive()).expect("time never ends");
+    let read = Timer::new(usize::MAX);
+    membaton::summarizer::transcript::parse_line_within(data, &|| read.alive()).unwrap();
+    (all.looks.get(), read.looks.get(), typed)
+}
+
+#[test]
+fn the_time_limit_is_looked_at_throughout_the_evidence_of_a_record_with_many_blocks_on_both_hosts() {
+    let n = 12_000;
+    // a record whose pattern is absent from the joined text, and one whose joined text holds a pattern (a complete host record among the blocks)
+    for (what, extra) in [("no tag", None), ("a tag", Some("<system-reminder>a</system-reminder>"))] {
+        for host in [Host::Claude, Host::Codex] {
+            let (data, head) = many_blocks(host, n, extra);
+            let (total, read, typed) = looks_of_scan(host, head, &data);
+            // a record that finishes in time is the record the plain scan gives
+            let plain = scan(host, "A", head, data.as_bytes(), 0);
+            let shape = |t: &evidence::Typed| t.inputs.iter().map(|i| (i.offset, i.len, i.interactive, i.blocks.clone(), i.spans.iter().map(|s| (s.block, s.start, s.end, s.text.clone())).collect::<Vec<_>>())).collect::<Vec<_>>();
+            assert_eq!(shape(&typed), shape(&plain), "{host:?} {what}");
+            assert_eq!((typed.inputs.len(), typed.inputs[0].blocks.len(), typed.inputs[0].spans.len()), (1, n + 1 + usize::from(extra.is_some()), 1), "{host:?} {what}");
+            // the blocks are read and checked one by one (twice: the host's blocks, then the input's); what follows looks at the time as often as
+            // it has blocks to go through: the join, the spans and, for each pattern the joined text holds, the count in the blocks
+            let tail = total - read - 2 * n;
+            if extra.is_none() {
+                assert!((n / 64..=n / 32 + 64).contains(&tail), "{host:?} {what}: {tail} looks in the tail work of {n} blocks");
+            } else {
+                assert!(tail >= n / 32 + 2 * (n / 64), "{host:?} {what}: {tail} looks in the tail work of {n} blocks");
+            }
+            // the time ending at any look gives no input at all, and the work stops there
+            for limit in (0..total).step_by(total / 24 + 1).chain([total - 1]) {
+                let t = Timer::new(limit);
+                assert!(evidence::scan_within(host, "A", head, data.as_bytes(), 0, &|| t.alive()).is_none(), "{host:?} {what}: ended at look {limit}");
+                // a few closing looks at the ended time (the record's, the scan's) are no more work: nothing walks the blocks again
+                assert!(t.looks.get() <= limit + 3, "{host:?} {what}: {} looks after the time ended at look {limit}", t.looks.get() - limit);
+            }
+            let t = Timer::new(total);
+            assert!(evidence::scan_within(host, "A", head, data.as_bytes(), 0, &|| t.alive()).is_some(), "{host:?} {what}: the last look is in time");
+        }
+    }
+}
+
+#[test]
+fn the_classification_of_a_record_with_many_blocks_looks_at_the_time_and_gives_nothing_when_it_ends() {
+    use membaton::summarizer::transcript::{self, Class};
+    let n = 12_000;
+    for host in [Host::Claude, Host::Codex] {
+        let (data, _) = many_blocks(host, n, None);
+        let line = transcript::parse_line_within(&data, &|| true).unwrap();
+        let clean = |x: &str| x.to_owned();
+        let all = Timer::new(usize::MAX);
+        match transcript::classify_parsed(host, &line, &clean, &|| all.alive()) {
+            Class::Items(items) => assert!(items.len() == 1 && items[0].text.ends_with("MEASUREUSER review the renderer."), "{host:?}"),
+            _ => panic!("{host:?}: in time, the record is its items"),
+        }
+        // message validation and joining (which also counts the entries) each look at the time as often as the message has elements
+        let total = all.looks.get();
+        assert!(total >= n / 32, "{host:?}: {total} looks for {n} blocks");
+        for limit in (0..total).step_by(total / 24 + 1).chain([total - 1]) {
+            let t = Timer::new(limit);
+            assert!(matches!(transcript::classify_parsed(host, &line, &clean, &|| t.alive()), Class::Unknown("time")), "{host:?}: ended at look {limit}");
+        }
+    }
+}
+
+/// The check for a tag or an interruption notice that appears only where blocks meet, as it was before U138 skipped its needless counts: each
+/// pattern counted in the joined text and in every block.
+fn counted_everywhere(blocks: &[&str]) -> bool {
+    const TAGS: [&str; 13] = [
+        "system-reminder", "command-name", "command-message", "command-args", "local-command-stdout", "local-command-stderr", "local-command-caveat",
+        "bash-input", "bash-stdout", "bash-stderr", "task-notification", "user-prompt-submit-hook", "membaton-data",
+    ];
+    const INTERRUPTED: &str = "[Request interrupted by user";
+    let joined = blocks.concat();
+    let in_blocks = |pat: &str| blocks.iter().map(|b| b.matches(pat).count()).sum::<usize>();
+    let cut = TAGS.iter().any(|g| ["<", "</"].iter().any(|p| joined.matches(&format!("{p}{g}")).count() > in_blocks(&format!("{p}{g}"))));
+    cut || (joined.trim_start().starts_with(INTERRUPTED) && !blocks.iter().any(|b| b.trim_start().starts_with(INTERRUPTED)))
+}
+
+#[test]
+fn skipping_the_counts_of_zero_or_one_block_and_of_absent_patterns_changes_no_decision_on_either_host() {
+    // (text, whether the block holds typed text of its own): whole tags and injected blocks, tags cut at every kind of place, opening and
+    // closing prefixes, repeated patterns, an interruption notice whole and cut, blank and Korean text
+    let fragments: [(&str, bool); 15] = [
+        ("", false),
+        (" ", false),
+        ("typed words", true),
+        ("한글 입력", true),
+        ("<system-", true),
+        ("reminder>", true),
+        ("</", true),
+        ("system-reminder>", true),
+        ("<system-reminder>a</system-reminder>", false),
+        ("<command-", true),
+        ("name>", true),
+        ("[Request interrupted by user]", false),
+        ("[Request inter", true),
+        ("rupted by user]", true),
+        ("<membaton-data nonce=0123456789abcdef>x</membaton-data nonce=0123456789abcdef>", false),
+    ];
+    let k = fragments.len();
+    let mut cases = vec![vec![]];
+    for len in 1..=3 {
+        let mut next = Vec::new();
+        for prefix in cases.iter().filter(|c: &&Vec<usize>| c.len() == len - 1) {
+            for f in 0..k {
+                next.push([prefix.clone(), vec![f]].concat());
+            }
+        }
+        cases.extend(next);
+    }
+    let mut cut = 0;
+    for host in [Host::Claude, Host::Codex] {
+        for case in &cases {
+            let texts: Vec<&str> = case.iter().map(|&f| fragments[f].0).collect();
+            let (data, head) = record_of(host, &texts);
+            let typed = scan(host, "A", head, data.as_bytes(), 0);
+            assert_eq!(typed.inputs.len(), 1, "{host:?} {texts:?}");
+            let input = &typed.inputs[0];
+            assert_eq!(input.blocks, texts, "{host:?}");
+            // the typed text of the record is evidence unless a tag or the notice crosses a boundary (none of these blocks is a doubtful one)
+            let across = counted_everywhere(&texts);
+            let own: Vec<&str> = case.iter().filter(|&&f| fragments[f].1).map(|&f| fragments[f].0).collect();
+            let spans: Vec<&str> = input.spans.iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(spans, if across { vec![] } else { own }, "{host:?} {texts:?}");
+            cut += usize::from(across);
+        }
+    }
+    assert!(cut > 0 && cut < 2 * cases.len(), "both outcomes occur: {cut} of {}", 2 * cases.len());
+}

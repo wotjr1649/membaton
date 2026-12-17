@@ -4,7 +4,7 @@
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{SAMPLE, breaker_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop, utc};
+use super::{SAMPLE, breaker_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
@@ -262,7 +262,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         timeout: Duration::from_secs(u64::from(s.timeout_seconds)).min(left),
         keys: &keys,
     };
-    // the row carries the attempt's own start time: the daily count belongs to the UTC day the call was sent in
+    // the row carries the attempt's own start time: the daily count belongs to the window the call was sent in
     let (at, t) = (policy::wall_ms(), Instant::now());
     let r = match before {
         Err(c) => backend::Reply { result: Err(Failure::Setup(c)), reached: false },
@@ -288,9 +288,16 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
         Err(f) => ("failed", None, f.transient().map(|t| t.0.to_string())),
     };
     let w = policy::wall_ms();
+    let zone = crate::localtime::Zone::detect();
     {
         let mut conn = core.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+        // the first reached call of a store without a daily period (a clean install tested before any hook) starts the current one
+        // here, before its row, so the next read does not take this call for legacy UTC usage. Only a missing period, never a gate
+        // for the test and never a move of an existing one.
+        if latency.is_some() {
+            crate::localtime::start_missing(&tx, &zone, at).map_err(db)?;
+        }
         match (stop, &judged) {
             (Some(c), _) => set_stop(core, &tx, "-", b, c, w).map_err(db)?,
             (None, Ok(_)) => {
@@ -302,7 +309,7 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
             }
             (None, Err(Failure::Limit(reset))) => {
                 let until = set_pause(core, &tx, "-", b, *reset, &s, w).map_err(db)?;
-                error = Some(format!("the {b} usage limit was reached; {b} is used again after {} UTC", utc(until)));
+                error = Some(format!("the {b} usage limit was reached; {b} is used again after {}", zone.at(until)));
             }
             _ => {}
         }

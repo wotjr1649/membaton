@@ -60,8 +60,27 @@ pub const MEMORY_8: [&str; 4] = ["standing", "attest_sha", "standing_note", "dec
 pub const TABLES_8: [&str; 5] = ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"];
 pub const INDEXES_8: [&str; 4] = ["standing_rate", "standing_notice", "standing_order", "decision_history"];
 
+pub const SESSION_9: [&str; 5] = ["task_id", "task_epoch", "recheck_host", "recheck_session", "recheck_epoch"];
+
+/// Turns a fresh database back into schema 8 by dropping what schema 9 added, for migration fixtures.
+pub fn to_schema_8(conn: &Connection) {
+    // schema 8 had these two indexes as they were before schema 9 made them again: the migration must rebuild them, not skip them
+    conn.execute_batch(
+        "DROP INDEX memory_ckpt_worktree; CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, seq) WHERE kind='checkpoint' AND state='active';
+         DROP INDEX standing_order; CREATE INDEX standing_order ON memory(project_id, standing, verified_ms, seq) WHERE kind='decision' AND state='active';
+         DROP INDEX memory_delta; CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, kind, worktree_id, expires_ms) WHERE state='active';
+         DROP INDEX memory_task; ALTER TABLE memory DROP COLUMN task_id; DROP INDEX task_head; DROP TABLE memory_range; DROP TABLE task; ALTER TABLE delivery DROP COLUMN task_id;",
+    )
+    .unwrap();
+    for c in SESSION_9 {
+        conn.execute_batch(&format!("ALTER TABLE session DROP COLUMN {c};")).unwrap();
+    }
+    conn.execute_batch("UPDATE meta SET v='8' WHERE k='schema_version';").unwrap();
+}
+
 /// Turns a fresh database back into schema 7 by dropping what schema 8 added, for migration fixtures.
 pub fn to_schema_7(conn: &Connection) {
+    to_schema_8(conn);
     for i in INDEXES_8 {
         conn.execute_batch(&format!("DROP INDEX {i};")).unwrap();
     }
@@ -215,6 +234,17 @@ pub fn visible(conn: &Connection, id: i64, w: i64) -> bool {
     policy::get(conn, "p", id, w).unwrap().is_some()
 }
 
+/// Makes the checkpoint `head` the protected head of a new open task and the selection of session `sid` (0017 P8d2: the delta and the
+/// requested state carry only the selected task's head, so a test that reads a checkpoint through a prompt selects it). Returns the task.
+pub fn select_head(conn: &Connection, host: &str, sid: &str, head: i64) -> i64 {
+    let expires: i64 = conn.query_row("SELECT expires_ms FROM memory WHERE id = ?1", [head], |r| r.get(0)).unwrap();
+    conn.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", params![T0, head, expires]).unwrap();
+    let task = conn.last_insert_rowid();
+    conn.execute("UPDATE memory SET task_id = ?2, expires_ms = ?3 WHERE id = ?1", params![head, task, policy::HELD_EXPIRES]).unwrap();
+    conn.execute("UPDATE session SET task_id = ?3 WHERE host = ?1 AND session_id = ?2", params![host, sid, task]).unwrap();
+    task
+}
+
 /// git for an in-process core whose test does not exercise git's limit: the product's 2 s is for a hook on a quiet
 /// machine, and a test run beside other builds can take longer, which would read as "git did not answer".
 pub fn loaded_git(path: impl Into<PathBuf>) -> membaton::scope::Git {
@@ -245,4 +275,10 @@ pub fn commit(dir: &Path, name: &str) {
     std::fs::write(dir.join(name), name).unwrap();
     git(dir, &["add", name]);
     git(dir, &["commit", "-q", "-m", name]);
+}
+
+/// For a time-specific fixture of the earlier UTC assertions: the zone this thread detects is unreadable, so dates and times are
+/// UTC with their label and the daily accounting is UTC (explicit, not the PC's zone). Local-time tests use `tests/localtime.rs`.
+pub fn utc_labels() -> membaton::localtime::TestZone {
+    membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable)
 }

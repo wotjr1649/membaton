@@ -113,7 +113,15 @@ fn the_line_limit_and_every_fit_leave_exact_omitted_totals_and_each_title_once()
     assert!(agent.iter().all(|t| shown(&out, t) == 0), "the agent group has no room: {out}");
     // control: with a fresh session at every budget, shown lines plus the omitted count are the live total after fitting, a title shows at
     // most once, and the reduction takes agent lines, then CLI lines, then standing lines from each group's end
-    for max in [100_000u32, 400, 250, 180, 120, 80, 50, 30, 15, 1] {
+    // The smallest complete answer is the data block around the omission line alone: 38 + 1 characters of opening tag, the 64 of the
+    // intro line and its newline, the body "18 more decisions (use memory_recall)" of 37 and its newline, and 39 of closing tag = 180
+    // characters = ceil(180 * 2 / 7) = 52 tokens. From 52 up it fits and the omitted count is exact (at 52 there are no lines and all
+    // 18 are omitted); at 51 and below nothing at all is said, and nothing is recorded as delivered.
+    let floor = inject::est_tokens(&membaton::sanitize::data_block(&format!("{total} more decisions (use memory_recall)")));
+    assert_eq!(floor, 52, "the arithmetic above");
+    let mut budgets = vec![100_000u32, 400, 250, 180, 120, 80, 50, 30, 15, 1];
+    budgets.extend([floor as u32 - 1, floor as u32, floor as u32 + 1]);
+    for max in budgets {
         let mut d = db();
         walk(&d.conn, now);
         let ses = session(&d.conn, "a");
@@ -128,8 +136,17 @@ fn the_line_limit_and_every_fit_leave_exact_omitted_totals_and_each_title_once()
         }
         let s = Settings { session_start_decisions: 18, session_start_max_tokens: max, ..Settings::default() };
         let out = start(&mut d.conn, &ses, &s, now);
+        if (max as usize) < floor {
+            assert_eq!(out, "", "budget {max} is below the smallest complete answer");
+            let rows: i64 = d.conn.query_row("SELECT count(*) FROM delivery", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 0, "budget {max}: nothing said, nothing delivered");
+            continue;
+        }
         let lines = decision_lines(&out);
         assert_eq!(lines.len() as i64 + omitted_of(&out), total, "budget {max}: {out}");
+        if max as usize == floor {
+            assert_eq!((lines.len(), omitted_of(&out)), (0, total), "at the smallest complete answer only the count remains: {out}");
+        }
         for t in standing.iter().chain(&cli).chain(&agent) {
             assert!(shown(&out, t) <= 1, "{t} at most once at {max}: {out}");
         }

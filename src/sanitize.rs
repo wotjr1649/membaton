@@ -31,7 +31,38 @@ pub fn removed(c: char) -> bool {
 
 /// Removes the characters of section 8, then NFC-normalizes. `multiline` keeps LF only.
 pub fn sanitize(s: &str, multiline: bool) -> String {
-    s.chars().filter(|&c| !is_removed(c, multiline)).nfc().collect()
+    sanitize_within(s, multiline, &|| true).unwrap_or_default()
+}
+
+/// How many characters a long text passes between two looks at the time of a bounded caller.
+pub const LOOK_EVERY: usize = 16 * 1024;
+
+/// `sanitize` that gives up, with None, as soon as `alive` says the time is up (looked at every `LOOK_EVERY` characters): the same
+/// characters in the same order, never a partial result.
+pub fn sanitize_within(s: &str, multiline: bool, alive: &dyn Fn() -> bool) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let cut = std::cell::Cell::new(false);
+    // the time is looked at on the input as it is consumed (a long run of removed characters gives no output to look at) and on the output
+    for (i, c) in watched(s, alive, &cut).filter(|&c| !is_removed(c, multiline)).nfc().enumerate() {
+        if i % LOOK_EVERY == 0 && !alive() {
+            return None;
+        }
+        out.push(c);
+    }
+    (!cut.get() && alive()).then_some(out)
+}
+
+/// The characters of `s`, a look at `alive` every `LOOK_EVERY` of them; once the time is up the iterator ends and `cut` says so, so a
+/// caller never takes what it saw for the whole text.
+pub fn watched<'a>(s: &'a str, alive: &'a dyn Fn() -> bool, cut: &'a std::cell::Cell<bool>) -> impl Iterator<Item = char> + 'a {
+    let mut n = 0usize;
+    s.chars().take_while(move |_| {
+        n += 1;
+        if n.is_multiple_of(LOOK_EVERY) && !alive() {
+            cut.set(true);
+        }
+        !cut.get()
+    })
 }
 
 /// A field that is over its limit: the response says how much to cut.

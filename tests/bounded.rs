@@ -181,7 +181,7 @@ fn session_start_work_does_not_grow_with_the_rows_of_the_project() {
         let cx = StartCtx { session: &ses, git: &git, settings: &s };
         let k = Steps::on(&d.conn);
         let text = inject::session_start(&mut d.conn, &cx, Default::default(), None, None, false, T0).unwrap();
-        assert!(text.contains("mine"), "the start block carries the checkpoint");
+        assert!(text.contains("decision ") && !text.contains("mine"), "the start block carries decisions and no checkpoint");
         k.read()
     };
     let (small, large) = (measure(300), measure(3000));
@@ -189,14 +189,190 @@ fn session_start_work_does_not_grow_with_the_rows_of_the_project() {
     assert!(large < small * 2, "work grew from {small} to {large} for ten times the rows");
 }
 
+/// Protects the checkpoint `head` as the head of a new open task (the two-way link and the protected expiry).
+fn protect(c: &Connection, head: i64) -> i64 {
+    c.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", params![T0, head, FAR]).unwrap();
+    let task = c.last_insert_rowid();
+    c.execute("UPDATE memory SET task_id = ?2, expires_ms = ?3 WHERE id = ?1", params![head, task, policy::HELD_EXPIRES]).unwrap();
+    task
+}
+
+/// A worktree whose few open tasks are its oldest rows beneath `ordinary` newer active checkpoints, beside `foreign` protected tasks of
+/// other worktrees and of another project, and expired and not-yet-live rows of its own. Returns the open task numbers, oldest first.
+fn buried(ordinary: usize, foreign: usize) -> (Db, Vec<i64>) {
+    let d = db();
+    let tx = d.conn.unchecked_transaction().unwrap();
+    let mine: Vec<i64> = (0..3).map(|i| protect(&tx, put_cp(&tx, "p", "w", "old", Some("main"), &format!("buried {i}"), FAR))).collect();
+    for i in 0..foreign {
+        protect(&tx, put_cp(&tx, "p", &format!("other{}", i % 7), "o", Some("main"), &format!("foreign {i}"), FAR));
+    }
+    protect(&tx, put_cp(&tx, "q", "w", "o", Some("main"), "another project", FAR));
+    for i in 0..ordinary {
+        // a few already expired (within grace), the rest live
+        put_cp(&tx, "p", "w", "new", Some(if i % 2 == 0 { "main" } else { "dev" }), &format!("ordinary {i}"), if i % 50 == 7 { T0 - 1 } else { FAR });
+    }
+    tx.commit().unwrap();
+    (d, mine)
+}
+
+/// The three reads of the start and an analysis, each as (steps, the answer), over the worktree: the open index, the open count, the newest eight
+/// live checkpoints of both classes and the handoff head.
+fn mixed_reads(d: &Db, ses: &scope::Session) -> [(u64, String); 4] {
+    let c = &d.conn;
+    let count = |f: &dyn Fn() -> String| {
+        let k = Steps::on(c);
+        let a = f();
+        (k.read(), a)
+    };
+    [
+        count(&|| format!("{:?}", membaton::taskctl::index(c, ses, 3).unwrap())),
+        count(&|| format!("{:?}", membaton::taskctl::open_count(c, ses, None).unwrap())),
+        count(&|| {
+            let rows = policy::newest_live_in_worktree(c, "p", T0, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&"w"], 8).unwrap();
+            format!("{:?}", rows.iter().map(|r| r.id).collect::<Vec<_>>())
+        }),
+        count(&|| {
+            let mut st = c.prepare(policy::HANDOFFS_IN).unwrap();
+            let rows: Vec<i64> = st
+                .query_map(rusqlite::named_params! {":now": T0, ":before": 3 * D, ":grace": 7 * D, ":project": "p", ":worktree": "w"}, |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            format!("{rows:?}")
+        }),
+    ]
+}
+
+#[test]
+fn few_buried_protected_tasks_beneath_many_ordinary_heads_cost_the_same_with_and_without_statistics() {
+    for stats in [false, true] {
+        let measure = |n: usize, foreign: usize| {
+            let (d, mine) = buried(n, foreign);
+            if stats {
+                membaton::db::refresh_stats(&d.conn).unwrap();
+            }
+            let ses = session(&d.conn, "me", "w");
+            // an independent answer: the table scanned without any index
+            let reference = |sql: &str| -> Vec<i64> { d.conn.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+            let live = "project_id = 'p' AND worktree_id = 'w' AND kind = 'checkpoint' AND state = 'active' AND expires_ms > 0";
+            let newest = reference(&format!("SELECT id FROM memory NOT INDEXED WHERE {live} ORDER BY seq DESC LIMIT 8"));
+            let tasks: Vec<String> = mine.iter().rev().map(|t| format!("- T{t} buried {}", mine.iter().position(|m| m == t).unwrap())).collect();
+            let reads = mixed_reads(&d, &ses);
+            // the work of the handoff selection's candidate pass alone (every active row of the worktree is looked at, as the selection always
+            // did), measured apart from the production query: the heads it then looks up add a bounded amount to it
+            let cand = {
+                let k = Steps::on(&d.conn);
+                d.conn
+                    .query_row(
+                        "SELECT count(*) FROM (SELECT DISTINCT m.project_id, m.worktree_id FROM memory m INDEXED BY memory_ckpt_worktree
+                           WHERE m.project_id = 'p' AND m.worktree_id = 'w' AND m.kind = 'checkpoint' AND m.state = 'active'
+                             AND m.expires_ms <= ?1 + ?2 AND m.expires_ms + ?3 > ?1)",
+                        params![T0, 3 * D, 7 * D],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap();
+                k.read()
+            };
+            assert!(reads[3].0 <= cand + 8, "stats {stats}, {n} rows: the handoff selection took {} steps, its candidate pass alone {cand}", reads[3].0);
+            assert_eq!(reads[0].1, format!("({tasks:?}, 3)"), "stats {stats}, {n} rows: the three open tasks and their count");
+            assert_eq!(reads[1].1, "3", "stats {stats}");
+            assert_eq!(reads[2].1, format!("{newest:?}"), "stats {stats}: the newest eight of both classes");
+            reads.map(|r| r.0)
+        };
+        let (small, large) = (measure(300, 300), measure(3000, 3000));
+        println!("stats {stats}: start index, count, newest eight, handoff steps {small:?} at 300 rows, {large:?} at 3000 rows");
+        // U130: the handoff selection is given the session's own pair and looks up its heads directly, so with the three reads of the start
+        // and an analysis it does not grow with the ordinary rows (it never costs more than the old candidate pass measured apart above)
+        for (what, (s, l)) in ["index", "count", "newest eight", "handoff"].iter().zip(small.iter().zip(large.iter())) {
+            assert!(*l < (*s).max(8) * 2, "stats {stats}: {what} work grew from {s} to {l} for ten times the ordinary rows");
+        }
+    }
+}
+
+#[test]
+fn the_newest_live_heads_of_both_classes_keep_their_order_expiry_and_grace_precedence() {
+    // a worktree with protected and ordinary heads interleaved by seq: the merged newest-first list equals the one list, and a live head of
+    // either class hides an older one in grace, in both orders
+    for protected_newer in [false, true] {
+        let d = db();
+        let c = &d.conn;
+        let rows: Vec<i64> = (0..12)
+            .map(|i| {
+                let id = put_cp(c, "p", "w", "s", Some("main"), &format!("h{i}"), FAR);
+                if (i % 3 == 0) == protected_newer { protect(c, id); }
+                id
+            })
+            .collect();
+        let want: Vec<i64> = rows.iter().rev().take(8).copied().collect();
+        let got: Vec<i64> = policy::newest_live_in_worktree(c, "p", T0, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&"w"], 8).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(got, want, "protected_newer {protected_newer}");
+        let handoff = |c: &Connection| -> Vec<i64> {
+            let mut st = c.prepare(policy::HANDOFFS_IN).unwrap();
+            st.query_map(rusqlite::named_params! {":now": T0 + 29 * D + D / 2, ":before": 3 * D, ":grace": 7 * D, ":project": "p", ":worktree": "w"}, |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        // the ordinary rows are about to expire (within :before), the protected ones never do: the newest live head decides whether one shows
+        let newest_protected = rows.iter().rev().copied().find(|id| c.query_row("SELECT expires_ms = ?2 FROM memory WHERE id = ?1", params![id, policy::HELD_EXPIRES], |r| r.get(0)).unwrap());
+        let newest_ordinary = rows.iter().rev().copied().find(|id| Some(*id) != newest_protected && c.query_row("SELECT expires_ms <> ?2 FROM memory WHERE id = ?1", params![id, policy::HELD_EXPIRES], |r| r.get(0)).unwrap());
+        let head = rows.iter().rev().copied().next().unwrap();
+        let shown = handoff(c);
+        let head_is_protected = Some(head) == newest_protected;
+        assert_eq!(shown.is_empty(), head_is_protected, "protected_newer {protected_newer}: a protected newest head hides the older expiring ones, an ordinary newest one shows");
+        let _ = newest_ordinary;
+    }
+}
+
+#[test]
+fn the_handoff_head_equals_an_independent_scan_for_every_mix_of_four_heads_in_either_order() {
+    // classes: protected, live and expiring soon, live far away, expired within grace, expired for good (still active until prune)
+    let expires = [policy::HELD_EXPIRES, T0 + D, T0 + 30 * D, T0 - D, T0 - 20 * D];
+    let (before, grace) = (3 * D, 7 * D);
+    let mut mixes = 0;
+    for code in 0..expires.len().pow(4) {
+        let d = db();
+        let c = &d.conn;
+        let classes: Vec<usize> = (0..4).map(|i| code / expires.len().pow(i as u32) % expires.len()).collect();
+        for (i, class) in classes.iter().enumerate() {
+            let id = put_cp(c, "p", "w", "s", Some("main"), &format!("h{i}"), if *class == 0 { FAR } else { expires[*class] });
+            if *class == 0 {
+                protect(c, id);
+            }
+            // a foreign scope that must never matter
+            put_cp(c, "p", "elsewhere", "s", Some("main"), "foreign", T0 + D);
+        }
+        let seek = |sql: &str| -> Option<i64> { c.query_row(sql, [], |r| r.get(0)).ok() };
+        let scope = "project_id = 'p' AND worktree_id = 'w' AND kind = 'checkpoint' AND state = 'active'";
+        let live = seek(&format!("SELECT seq FROM memory NOT INDEXED WHERE {scope} AND expires_ms > {T0} ORDER BY seq DESC LIMIT 1"));
+        let grace_head = seek(&format!("SELECT seq FROM memory NOT INDEXED WHERE {scope} AND expires_ms <= {T0} AND expires_ms + {grace} > {T0} ORDER BY seq DESC LIMIT 1"));
+        let want: Vec<i64> = live
+            .or(grace_head)
+            .and_then(|s| c.query_row(&format!("SELECT id FROM memory WHERE seq = {s} AND expires_ms <= {T0} + {before}"), [], |r| r.get(0)).ok())
+            .into_iter()
+            .collect();
+        for refreshed in [false, true] {
+            if refreshed {
+                membaton::db::refresh_stats(c).unwrap();
+            }
+            let mut st = c.prepare(policy::HANDOFFS_IN).unwrap();
+            let got: Vec<i64> = st
+                .query_map(rusqlite::named_params! {":now": T0, ":before": before, ":grace": grace, ":project": "p", ":worktree": "w"}, |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(got, want, "classes {classes:?}, statistics {refreshed}");
+        }
+        mixes += 1;
+    }
+    assert_eq!(mixes, 625);
+}
+
 #[test]
 fn the_prompt_delta_work_per_backlog_row_stays_small() {
-    // another session left n checkpoints in this worktree: the delta shows the first 3 and counts the rest
+    // another session left n decisions in this project: the delta shows the first 3 and counts the rest
     let measure = |n: usize| {
         let mut d = db();
         let tx = d.conn.unchecked_transaction().unwrap();
         for i in 0..n {
-            put_cp(&tx, "p", "w", "other", Some("main"), &format!("backlog {i}"), FAR);
+            put_dec(&tx, &format!("backlog{i}"), "agent", T0, FAR);
         }
         tx.commit().unwrap();
         membaton::db::refresh_stats(&d.conn).unwrap();
@@ -216,38 +392,16 @@ fn the_prompt_delta_work_per_backlog_row_stays_small() {
 
 // ---- the previous algorithms, kept as the reference the bounded reads must equal ----
 
-fn old_pick(c: &Connection, project: &str, wt: &str, branch: &str, now: i64) -> (Option<i64>, Option<i64>) {
-    let mut cps = policy::live(c, project, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&wt]).unwrap();
-    let on_branch = if branch == scope::UNKNOWN_BRANCH { None } else { cps.iter().rposition(|r| r.branch.as_deref() == Some(branch)) };
-    let latest = cps.pop();
-    match on_branch {
-        Some(i) if i < cps.len() => (Some(cps.swap_remove(i).id), latest.map(|r| r.id)),
-        _ => (latest.map(|r| r.id), None),
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct Parts {
-    checkpoint: Option<i64>,
-    other_branch: Option<String>,
     cli: Vec<String>,
     agent: Vec<String>,
     cli_previews: Vec<String>,
     agent_previews: Vec<String>,
     omitted: usize,
-    others: Vec<String>,
 }
 
-fn old_parts(c: &Connection, ses: &scope::Session, s: &Settings, branch: &str, now: i64) -> Parts {
-    let (chosen, newer) = {
-        let mut cps = policy::live(c, &ses.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&ses.worktree_id]).unwrap();
-        let on_branch = if branch == scope::UNKNOWN_BRANCH { None } else { cps.iter().rposition(|r| r.branch.as_deref() == Some(branch)) };
-        let latest = cps.pop();
-        match on_branch {
-            Some(i) if i < cps.len() => (Some(cps.swap_remove(i)), latest),
-            _ => (latest, None),
-        }
-    };
+fn old_parts(c: &Connection, ses: &scope::Session, s: &Settings, now: i64) -> Parts {
     // 0017 spec 4: labelled decisions first by earliest expiry, the rest and the ties by newest verification and sequence; without a
     // labelled row this is the previous order, which the quiet settings of the parity test check
     let mut ds = policy::live(c, &ses.project_id, now, "m.kind = 'decision'", &[]).unwrap();
@@ -262,24 +416,12 @@ fn old_parts(c: &Connection, ses: &scope::Session, s: &Settings, branch: &str, n
     let limit = s.session_start_decisions as usize;
     let cli: Vec<&policy::Row> = ds.iter().filter(|r| r.trust == "user").take(limit).collect();
     let agent: Vec<&policy::Row> = ds.iter().filter(|r| r.trust == "agent").take(limit - cli.len()).collect();
-    let others = policy::live(c, &ses.project_id, now, "m.kind = 'checkpoint' AND m.worktree_id <> ?3", &[&ses.worktree_id]).unwrap();
-    let mut seen = Vec::new();
-    let mut titles = Vec::new();
-    for r in others.iter().rev() {
-        if seen.len() < s.session_start_other_worktrees as usize && !seen.contains(&r.worktree_id) {
-            seen.push(r.worktree_id.clone());
-            titles.push(format!("[other worktree] {}", r.title));
-        }
-    }
     Parts {
-        checkpoint: chosen.map(|r| r.id),
-        other_branch: newer.map(|l| format!("[other branch: {}] {}", l.branch.as_deref().unwrap_or(scope::UNKNOWN_BRANCH), l.title)),
         cli: cli.iter().map(|r| line(r)).collect(),
         agent: agent.iter().map(|r| line(r)).collect(),
         cli_previews: cli.iter().map(|r| preview(r)).collect(),
         agent_previews: agent.iter().map(|r| preview(r)).collect(),
         omitted: ds.len() - cli.len() - agent.len(),
-        others: titles,
     }
 }
 
@@ -352,27 +494,23 @@ fn the_bounded_start_selection_equals_the_previous_one_on_skewed_projects() {
                 let before = policy::rows_built();
                 let a = inject::assemble(&d.conn, &cx, T0).unwrap();
                 let built = policy::rows_built() - before;
-                let old = old_parts(&d.conn, &ses, &s, branch, T0);
+                let old = old_parts(&d.conn, &ses, &s, T0);
                 let new = match &a {
                     Some(a) => Parts {
-                        checkpoint: a.checkpoint_id,
-                        other_branch: a.other_branch.clone(),
                         cli: a.cli.clone(),
                         agent: a.agent.clone(),
                         cli_previews: a.cli_previews.clone(),
                         agent_previews: a.agent_previews.clone(),
                         omitted: a.omitted,
-                        others: a.other_worktrees.clone(),
                     },
-                    None => Parts { checkpoint: None, other_branch: None, cli: vec![], agent: vec![], cli_previews: vec![], agent_previews: vec![], omitted: 0, others: vec![] },
+                    None => Parts { cli: vec![], agent: vec![], cli_previews: vec![], agent_previews: vec![], omitted: 0 },
                 };
                 assert_eq!(new, old, "seed {seed} branch {branch} limits {decisions}/{others}");
                 if cfg!(debug_assertions) {
-                    // two checkpoint lookups, at most the decision limit, and one lookup per other worktree
-                    assert!(built <= 2 + u64::from(decisions) + 3, "seed {seed}: {built} rows built");
+                    // the start builds at most the decision limit: no checkpoint row, and the task index builds none
+                    assert!(built <= u64::from(decisions), "seed {seed}: {built} rows built");
                 }
-                let (pick, expect) = (inject::pick_checkpoint(&d.conn, "p", "w0", branch, T0).unwrap(), old_pick(&d.conn, "p", "w0", branch, T0));
-                assert_eq!((pick.0.map(|r| r.id), pick.1.map(|r| r.id)), expect, "seed {seed} {branch}");
+                assert!(a.as_ref().is_none_or(|a| a.checkpoint.is_none() && a.index.is_empty()), "the skewed project holds no open task and the start no body");
                 let _ = g.next(2);
             }
         }
@@ -390,12 +528,28 @@ fn other_cp(c: &Connection, goal: &str) -> i64 {
     put_cp(c, "p", "w", "other", Some("main"), goal, FAR)
 }
 
+/// An agent decision with the given title, from nobody in particular.
+fn titled_dec(c: &Connection, topic: &str, title: &str) -> i64 {
+    insert_decision(c, "p", policy::next_seq(c).unwrap(), topic, title, "b", FAR)
+}
+
 #[test]
-fn a_backlog_beyond_the_limit_is_served_in_order_counted_and_shows_the_newest_checkpoint_whole_only_when_it_is_in_the_page() {
+fn a_backlog_beyond_the_limit_is_served_in_order_counted_and_shows_the_selected_head_whole_only_when_it_is_in_the_page() {
     let mut d = db();
     let ses = session(&d.conn, "me", "w");
     let s = Settings::default(); // three items
-    let ids: Vec<i64> = (0..10).map(|i| if i == 4 { put_dec(&d.conn, "mid", "agent", T0, FAR) } else { other_cp(&d.conn, &format!("backlog {i}")) }).collect();
+    // nine decisions and, newest, the head of the task this session selected
+    let ids: Vec<i64> = (0..10)
+        .map(|i| match i {
+            9 => {
+                let head = other_cp(&d.conn, "backlog head");
+                select_head(&d.conn, "claude", "me", head);
+                head
+            }
+            4 => put_dec(&d.conn, "mid", "agent", T0, FAR),
+            _ => put_dec(&d.conn, &format!("b{i}"), "agent", T0, FAR),
+        })
+        .collect();
     let mut shown = Vec::new();
     for (round, more) in [7, 4, 1, 0].into_iter().enumerate() {
         let before = policy::rows_built();
@@ -405,7 +559,7 @@ fn a_backlog_beyond_the_limit_is_served_in_order_counted_and_shows_the_newest_ch
         }
         let seq = a.seq.expect("a delta");
         assert_eq!(a.output.contains(&format!("{more} more at the next prompt")), more > 0, "round {round}: {}", a.output);
-        // the full block (a head line and a Goal line) only for the newest checkpoint of the whole range, once it is the page
+        // the full block (a head line and a Goal line) only for the selected head, once it is in the page
         assert_eq!(a.output.contains("\nGoal: "), round == 3, "round {round}: {}", a.output);
         shown.push((seq, a.output));
         let c = inject::ack(&d.conn, Host::Claude, "me", seq).unwrap();
@@ -418,15 +572,16 @@ fn a_backlog_beyond_the_limit_is_served_in_order_counted_and_shows_the_newest_ch
 }
 
 #[test]
-fn the_newest_checkpoint_of_the_range_is_whole_when_it_is_within_the_page() {
+fn the_selected_head_is_whole_when_it_is_within_the_page_and_an_unselected_checkpoint_is_no_row() {
     let mut d = db();
     let ses = session(&d.conn, "me", "w");
     let _first = other_cp(&d.conn, "older one");
     let _dec = put_dec(&d.conn, "t", "agent", T0, FAR);
-    let _second = other_cp(&d.conn, "newer one");
+    let second = other_cp(&d.conn, "newer one");
+    select_head(&d.conn, "claude", "me", second);
     let a = prompt(&mut d.conn, &ses, &Settings::default(), T0);
-    assert!(a.output.contains("- [checkpoint · codex · #") && a.output.contains("] older one"), "{}", a.output);
-    assert!(a.output.contains("\nGoal: newer one"), "{}", a.output);
+    assert!(a.output.contains("decision t") && a.output.contains("\nGoal: newer one"), "{}", a.output);
+    assert!(!a.output.contains("older one") && !a.output.contains("[checkpoint ·"), "{}", a.output);
     assert!(!a.output.contains("more at the next prompt"));
 }
 
@@ -436,11 +591,7 @@ fn a_range_sent_again_is_read_in_pages_and_equals_what_was_sent() {
     let ses = session(&d.conn, "me", "w");
     let s = Settings { prompt_delta_max_items: 250, ..Settings::default() };
     for i in 0..150 {
-        if i % 50 == 3 {
-            put_dec(&d.conn, &format!("d{i}"), "agent", T0, FAR);
-        } else {
-            other_cp(&d.conn, "r");
-        }
+        titled_dec(&d.conn, &format!("d{i}"), &format!("r{i}"));
     }
     let first = prompt(&mut d.conn, &ses, &s, T0);
     let seq = first.seq.unwrap();
@@ -808,7 +959,9 @@ fn with_statistics_each_bounded_read_takes_its_ordered_partial_index_and_sorts_n
     let d = world(600);
     let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
     let cases = [
-        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) ORDER BY m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
+        // the index holds the worktree's rows in two ordered groups: each is read newest first with no sort (the product merges the two)
+        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
+        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
         ("memory_ckpt_branch", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"main"]),
         ("memory_dec_trust", "(m.kind = 'decision' AND m.trust = ?3) ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 5", vec![&"agent"]),
         ("memory_ckpt_session", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"codex", &"old"]),
@@ -819,13 +972,14 @@ fn with_statistics_each_bounded_read_takes_its_ordered_partial_index_and_sorts_n
         let p = plan(&d.conn, &format!("SELECT m.id FROM memory m WHERE {live} AND {tail}"), &args);
         assert!(p.contains(index) && !p.contains("TEMP B-TREE"), "{index}: {p}");
     }
-    // the prompt delta: the page reads in seq order, and the count of a long range reads index entries only
-    let cond = "m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5) AND (m.kind = 'decision' OR m.worktree_id = ?6)";
-    let args: Vec<&dyn rusqlite::ToSql> = vec![&T0, &"p", &0i64, &"codex", &"s", &"w", &i64::MAX];
-    let page = plan(&d.conn, &format!("SELECT m.id FROM memory m INDEXED BY memory_delta WHERE {live} AND ({cond}) ORDER BY m.seq LIMIT 30"), &args);
-    assert!(page.contains("memory_delta") && !page.contains("TEMP B-TREE"), "{page}");
-    let count = plan(&d.conn, &format!("SELECT count(*) FROM memory m INDEXED BY memory_delta WHERE {live} AND ({cond})"), &args);
-    assert!(count.contains("COVERING INDEX memory_delta"), "{count}");
+    // the prompt delta (U133): the production page reads the decisions in seq order and the selected head by its key, and the production
+    // count of a long range reads index entries only
+    let (zero, top, head) = (0i64, i64::MAX, Some(1i64));
+    let args: Vec<&dyn rusqlite::ToSql> = vec![&T0, &"p", &zero, &"codex", &"s", &head, &top, &"w"];
+    let page = plan(&d.conn, &inject::delta_page_sql(30), &args);
+    assert!(page.contains("memory_delta") && page.contains("INTEGER PRIMARY KEY") && !page.contains("TEMP B-TREE") && !page.contains("SCAN m"), "{page}");
+    let count = plan(&d.conn, &inject::delta_count_sql(), &args);
+    assert!(count.contains("COVERING INDEX memory_delta") && !count.contains("SCAN m"), "{count}");
 }
 
 // ---- review R2: the source reach and the titles of a source ----
@@ -952,8 +1106,8 @@ fn a_range_that_no_longer_fits_stops_rendering_is_not_sent_in_part_and_goes_out_
     let mut d = db();
     let ses = session(&d.conn, "me", "w");
     let s = Settings { prompt_delta_max_items: 2000, ..Settings::default() };
-    // 1,000 checkpoints with long titles; all but the newest five are forgotten while the first block is built
-    let ids: Vec<i64> = (0..1_000).map(|i| other_cp(&d.conn, &format!("{i} {}", "가".repeat(110)))).collect();
+    // 1,000 decisions with long titles; all but the newest five are forgotten while the first block is built
+    let ids: Vec<i64> = (0..1_000).map(|i| titled_dec(&d.conn, &format!("t{i}"), &format!("{i} {}", "가".repeat(110)))).collect();
     let hide = |c: &Connection, ids: &[i64], state: &str| {
         for id in ids {
             c.execute("UPDATE memory SET state=?2 WHERE id=?1", params![id, state]).unwrap();
@@ -1140,5 +1294,343 @@ fn a_topics_history_is_read_by_its_own_index_with_a_scalar_projection_whatever_e
     for topic in ["long", "retired", "absent"] {
         let p = plan(c, policy::TOPIC_NEWEST_SQL, &[&"p", &topic]);
         assert!(p.contains("USING INDEX decision_history (project_id=? AND topic_key=?)") && !p.contains("TEMP B-TREE") && !p.contains("SCAN"), "{topic}: {p}");
+    }
+}
+
+// ---- 0017 P8d4 U129: a prune selects its due rows once, through the index of the live reads ----
+
+/// A project of `live` ordinary checkpoints and `due` superseded ones whose grace is long over.
+fn prune_fixture(live: usize, due: usize) -> (Db, i64) {
+    let d = db();
+    let now = T0 + 100 * D;
+    let tx = d.conn.unchecked_transaction().unwrap();
+    for i in 0..live {
+        put_cp(&tx, "p", &format!("w{}", i % 7), "s", None, &format!("live {i}"), now + D);
+    }
+    for i in 0..due {
+        let id = put_cp(&tx, "p", "w0", "s", None, &format!("due {i}"), now - 30 * D);
+        tx.execute("UPDATE memory SET state = 'superseded', state_changed_ms = ?2 WHERE id = ?1", params![id, now - 30 * D]).unwrap();
+    }
+    tx.commit().unwrap();
+    common::walk(&d.conn, now);
+    (d, now)
+}
+
+/// The VM steps (units of 100) of the prune of that fixture, and of one pass of the rule's scan over the whole table as every step used to make.
+fn prune_and_one_scan(live: usize, due: usize) -> (u64, u64) {
+    let (mut d, now) = prune_fixture(live, due);
+    let g = membaton::policy::ms(Settings::default().retention_grace);
+    let gone = "(m.expires_ms + ?1 <= ?2 OR (m.state <> 'active' AND coalesce(CASE WHEN m.state = 'superseded' AND (m.standing = 1 OR m.decision_retired = 1) THEN m.retired_ms END, m.state_changed_ms, m.created_ms)
+        + CASE WHEN m.standing = 1 AND m.state = 'superseded' THEN ?4 ELSE ?1 END <= ?2))";
+    let s = Steps::on(&d.conn);
+    let ids: Vec<i64> = d.conn.prepare(&format!("SELECT m.id FROM memory m NOT INDEXED WHERE {gone} ORDER BY m.seq")).unwrap().query_map(params![g, now, 0, g], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let one = s.read();
+    assert_eq!(ids.len(), due);
+    let out = policy::prune(&mut d.conn, &membaton::settings::Loaded { settings: Settings::default(), errors: vec![], warnings: vec![] }, now, false).unwrap();
+    assert!(matches!(out, policy::PruneOutcome::Done { deleted, .. } if deleted == due), "{out:?}");
+    (s.read() - one, one)
+}
+
+#[test]
+fn a_prune_makes_one_selection_of_its_due_rows_so_the_work_on_rows_that_stay_is_at_most_a_pass_or_two() {
+    let (small, scan_small) = prune_and_one_scan(1000, 100);
+    let (large, scan_large) = prune_and_one_scan(8000, 100);
+    let (grow, one_pass) = (large - small, scan_large - scan_small);
+    // the earlier steps each made a pass of their own (the due rows, the tasks, the marks, the deletion): well over twice one pass
+    assert!(grow < 2 * one_pass, "the prune's growth with the rows that stay is below two passes of the rule's scan");
+    // every step after the selection works on the bound list through a key
+    let d = db();
+    let plan = |sql: &str| -> String {
+        let mut st = d.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args = vec!["[1]"; st.parameter_count()];
+        st.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    };
+    for (sql, index) in [
+        ("DELETE FROM task WHERE head_id IN (SELECT value FROM json_each(?1))", "task_head"),
+        ("DELETE FROM memory WHERE id IN (SELECT value FROM json_each(?1))", "INTEGER PRIMARY KEY"),
+        ("SELECT DISTINCT memory_id FROM memory_source WHERE source_id IN (SELECT value FROM json_each(?1))", "memory_source_by_source"),
+        ("DELETE FROM meta WHERE k IN (SELECT 'seg_' || value FROM json_each(?1))", "meta"),
+    ] {
+        let p = plan(sql);
+        assert!(p.contains(index) && !p.contains("SCAN memory") && !p.contains("SCAN task") && !p.contains("SCAN memory_source"), "{sql}: {p}");
+    }
+    let p = plan("SELECT m.id FROM memory m INDEXED BY memory_live WHERE m.expires_ms + 1 <= 2 ORDER BY m.seq");
+    assert!(p.contains("memory_live"), "{p}");
+}
+
+/// U130: the scoped handoff head is the global doctor selection restricted to the one pair, for every mix of two worktrees' heads, at every
+/// time boundary, with and without statistics, and for a pair with no row, another project's pair and a pair nobody holds.
+#[test]
+fn the_scoped_handoff_head_is_the_global_selection_of_its_pair_at_every_boundary() {
+    let expires = [policy::HELD_EXPIRES, T0 + D, T0 + 30 * D, T0 - D, T0 - 20 * D];
+    let (before, grace) = (3 * D, 7 * D);
+    let global = format!("SELECT id FROM ({}) WHERE project_id = :p AND worktree_id = :w ORDER BY id", policy::HANDOFFS);
+    let (mut compared, mut nonempty) = (0, 0);
+    for code in 0..expires.len().pow(3) {
+        let d = db();
+        let c = &d.conn;
+        let class = |i: usize| code / expires.len().pow(i as u32) % expires.len();
+        for (i, (project, wt)) in [("p", "w"), ("p", "v"), ("q", "w")].iter().enumerate() {
+            for j in 0..2 {
+                let id = put_cp(c, project, wt, "s", Some("main"), &format!("h{i}{j}"), if class(i) == 0 { FAR } else { expires[class(i)] });
+                if class(i) == 0 {
+                    protect(c, id);
+                }
+            }
+        }
+        let mut times = vec![T0];
+        for e in expires.iter().filter(|e| **e != policy::HELD_EXPIRES) {
+            for edge in [*e, *e - before, *e + grace] {
+                times.extend([edge - 1, edge, edge + 1]);
+            }
+        }
+        for refreshed in [false, true] {
+            if refreshed {
+                membaton::db::refresh_stats(c).unwrap();
+            }
+            for now in &times {
+                for (p, w) in [("p", "w"), ("p", "v"), ("q", "w"), ("q", "v"), ("p", "nobody"), ("nobody", "w")] {
+                    let ids = |sql: &str, args: &[(&str, &dyn rusqlite::ToSql)]| -> Vec<i64> {
+                        c.prepare(sql).unwrap().query_map(args, |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+                    };
+                    let want = ids(&global, &[(":now", now), (":before", &before), (":grace", &grace), (":p", &p), (":w", &w)]);
+                    let got = ids(policy::HANDOFFS_IN, &[(":now", now), (":before", &before), (":grace", &grace), (":project", &p), (":worktree", &w)]);
+                    assert_eq!(got, want, "classes {} {} {}, now {now}, pair ({p}, {w}), statistics {refreshed}", class(0), class(1), class(2));
+                    compared += 1;
+                    nonempty += usize::from(!want.is_empty());
+                }
+            }
+        }
+    }
+    assert!(compared == 125 * 2 * 37 * 6 && nonempty > 5_000, "{compared} comparisons, {nonempty} with a head");
+}
+
+/// U130: a worktree whose every active checkpoint is past its grace has no head. That read has to look at the rows the removed candidate
+/// pass used to look at (the approved cost of reading the pair directly); it stays an index range read of that one worktree, never
+/// another worktree's or project's rows, and its answer stays empty.
+#[test]
+fn an_all_past_worktree_has_no_head_and_costs_one_index_range_read_of_its_own_rows() {
+    for stats in [false, true] {
+        let measure = |n: usize, foreign: usize| -> u64 {
+            let d = db();
+            let tx = d.conn.unchecked_transaction().unwrap();
+            for i in 0..n {
+                put_cp(&tx, "p", "w", "old", Some("main"), &format!("past {i}"), T0 - 8 * D - i as i64);
+            }
+            for i in 0..foreign {
+                put_cp(&tx, "p", &format!("other{}", i % 9), "o", Some("main"), &format!("foreign {i}"), T0 + D);
+            }
+            tx.commit().unwrap();
+            if stats {
+                membaton::db::refresh_stats(&d.conn).unwrap();
+            }
+            let k = Steps::on(&d.conn);
+            let mut st = d.conn.prepare(policy::HANDOFFS_IN).unwrap();
+            let rows: Vec<i64> = st
+                .query_map(rusqlite::named_params! {":now": T0, ":before": 3 * D, ":grace": 7 * D, ":project": "p", ":worktree": "w"}, |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(rows.is_empty(), "stats {stats}: nothing in grace");
+            k.read()
+        };
+        let (small, large, noisy) = (measure(300, 0), measure(3000, 0), measure(3000, 3000));
+        println!("stats {stats}: all-past handoff steps {small} at 300 rows, {large} at 3000 rows, {noisy} at 3000 beside 3000 foreign rows");
+        assert!(noisy <= large + 8, "stats {stats}: other worktrees' rows are never read ({large} -> {noisy})");
+    }
+}
+
+/// U133: the prompt's delta reads the project's decisions and at most the selected head, so the checkpoints of the project (of any
+/// worktree, never selected) behind the cursor cost it nothing, with and without statistics.
+#[test]
+fn the_prompt_delta_work_does_not_grow_with_the_checkpoints_of_the_project() {
+    for stats in [false, true] {
+        let measure = |checkpoints: usize| -> u64 {
+            let mut d = db();
+            let ses = session(&d.conn, "me", "w");
+            d.conn.execute("UPDATE session SET start_served = 1 WHERE session_id = 'me'", []).unwrap();
+            let tx = d.conn.unchecked_transaction().unwrap();
+            for i in 0..checkpoints {
+                put_cp(&tx, "p", if i % 3 == 0 { "w" } else { "other" }, "old", Some("main"), &format!("c{i}"), FAR);
+            }
+            for i in 0..3 {
+                put_dec(&tx, &format!("d{i}"), "agent", T0, FAR);
+            }
+            tx.commit().unwrap();
+            if stats {
+                membaton::db::refresh_stats(&d.conn).unwrap();
+            }
+            let k = Steps::on(&d.conn);
+            let a = prompt(&mut d.conn, &ses, &Settings::default(), T0);
+            let steps = k.read();
+            // exactly the three decisions in order, as lines of the block; no checkpoint line, goal or head (a substring test would meet a nonce)
+            let lines: Vec<&str> = a.output.lines().filter(|l| l.starts_with("- [")).collect();
+            assert!(a.seq.is_some() && lines.len() == 3, "stats {stats}: {}", a.output);
+            for (i, l) in lines.iter().enumerate() {
+                assert!(l.starts_with(&format!("- [decision · claude] decision d{i} ")), "stats {stats}: {l}");
+            }
+            assert!(!a.output.lines().any(|l| l.starts_with("Goal: ") || l.starts_with("- [checkpoint")), "stats {stats}: {}", a.output);
+            steps
+        };
+        let (small, large) = (measure(300), measure(3000));
+        println!("stats {stats}: prompt delta steps {small} beside 300 checkpoints, {large} beside 3000");
+        assert!(large < small.max(8) * 2, "stats {stats}: the delta's work grew from {small} to {large} for ten times the checkpoints");
+    }
+}
+
+fn bind(v: &[Box<dyn rusqlite::ToSql>]) -> Vec<&dyn rusqlite::ToSql> {
+    v.iter().map(|b| b.as_ref()).collect()
+}
+
+/// U133: the prompt delta's two production statements (page and count) against an independent scan without any index: every mix of
+/// hosts, sessions (a null one too), states, expiry, projects and worktrees; heads that are in the worktree, in another one, a decision,
+/// missing or none; both bounds; with and without statistics. The head is merged only when it is a checkpoint of the session's worktree.
+#[test]
+fn the_production_delta_statements_equal_an_independent_scan_and_merge_only_the_exact_head() {
+    const PAD: &str = "aabbccddeeff00112233445566778899";
+    let (cps, decs) = (300i64, 300i64);
+    let len = cps + decs;
+    let mut d = db();
+    let tx = d.conn.transaction().unwrap();
+    tx.execute(
+        "WITH RECURSIVE vals(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM vals WHERE i<?1)
+         INSERT INTO memory(seq,project_id,worktree_id,kind,topic_key,title,body,norm_text,fts_text,trust,revision,chain_created_ms,host,session_id,occurred_ms,verified_ms,created_ms,expires_ms)
+         SELECT i, CASE WHEN i%217=0 THEN 'other' ELSE ?2 END, CASE WHEN i<=?3 THEN printf('%032d',i%4) END,
+           CASE WHEN i<=?3 THEN 'checkpoint' ELSE 'decision' END, CASE WHEN i>?3 THEN 'd'||i END, 'Test '||i, 'Body', '', '', 'agent', 1, ?4,
+           CASE WHEN i%2=0 THEN 'codex' ELSE 'claude' END,
+           CASE WHEN i%41=0 THEN NULL WHEN i%43=0 THEN 'same' ELSE 'fx' END, ?4, ?4, ?4,
+           CASE WHEN i%107=0 THEN ?4 ELSE ?4+999 END FROM vals",
+        params![len, PAD, cps, T0],
+    )
+    .unwrap();
+    tx.execute("UPDATE memory SET state='superseded' WHERE seq%97=0", []).unwrap();
+    tx.execute("UPDATE memory SET state='forgotten' WHERE seq%103=0", []).unwrap();
+    tx.commit().unwrap();
+    let mine = format!("{:032}", 1);
+    let args = |from: i64, upto: i64, head: Option<i64>| -> Vec<Box<dyn rusqlite::ToSql>> {
+        vec![Box::new(T0 + 1), Box::new(PAD), Box::new(from), Box::new("codex"), Box::new("same"), Box::new(head), Box::new(upto), Box::new(mine.clone())]
+    };
+    let scan = "m.state='active' AND m.expires_ms>?1 AND m.project_id=?2 AND m.seq>?3 AND m.seq<=?7 AND NOT (m.host=?4 AND m.session_id IS ?5)
+        AND (m.kind='decision' OR (m.id=?6 AND m.kind='checkpoint' AND m.worktree_id=?8))";
+    let mut compared = 0;
+    for refreshed in [false, true] {
+        if refreshed {
+            membaton::db::refresh_stats(&d.conn).unwrap();
+        }
+        let ids = |sql: &str, a: &[&dyn rusqlite::ToSql]| -> Vec<i64> { d.conn.prepare(sql).unwrap().query_map(a, |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+        let probe = args(0, len, Some(1));
+        let (page_plan, count_plan) = (plan(&d.conn, &inject::delta_page_sql(30), &bind(&probe)), plan(&d.conn, &inject::delta_count_sql(), &bind(&probe)));
+        assert!(page_plan.contains("memory_delta") && page_plan.contains("INTEGER PRIMARY KEY") && !page_plan.contains("TEMP B-TREE") && !page_plan.contains("SCAN m"), "statistics {refreshed}: {page_plan}");
+        assert!(count_plan.contains("COVERING INDEX memory_delta") && count_plan.contains("INTEGER PRIMARY KEY") && !count_plan.contains("SCAN m"), "statistics {refreshed}: {count_plan}");
+        for head in [None, Some(1), Some(2), Some(5), Some(41), Some(86), Some(97), Some(103), Some(107), Some(217), Some(cps), Some(cps + 1), Some(len), Some(999_999)] {
+            for (from, upto, n) in [(0, len, 30), (1, 2, 1), (0, cps, 100), (cps - 1, len, 3), (len - 2, len, 5), (3, 3, 10), (0, i64::MAX, 7)] {
+                let a = args(from, upto, head);
+                let a = bind(&a);
+                let want = ids(&format!("SELECT m.id FROM memory m NOT INDEXED WHERE {scan} ORDER BY m.seq LIMIT {n}"), &a);
+                let want_total: i64 = d.conn.query_row(&format!("SELECT count(*) FROM memory m NOT INDEXED WHERE {scan}"), a.as_slice(), |r| r.get(0)).unwrap();
+                let got = ids(&inject::delta_page_sql(n), &a);
+                let got_total: i64 = d.conn.query_row(&inject::delta_count_sql(), a.as_slice(), |r| r.get(0)).unwrap();
+                assert_eq!((&got, got_total), (&want, want_total), "statistics {refreshed}, head {head:?}, range ({from}, {upto}], limit {n}");
+                // the head is a delta row only as a checkpoint of the session's worktree (the scan above encodes the rest)
+                if let Some(h) = head.filter(|h| got.contains(h)) {
+                    let (kind, wt): (String, Option<String>) = d.conn.query_row("SELECT kind, worktree_id FROM memory WHERE id = ?1", [h], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+                    assert!(kind == "decision" || wt.as_deref() == Some(mine.as_str()), "head {h} of {kind} in {wt:?} reached the page");
+                }
+                compared += 1;
+            }
+        }
+    }
+    assert_eq!(compared, 2 * 14 * 7);
+}
+
+/// U133: a selected head of another worktree or of a closed task is never a delta row (the head is validated before the merge).
+#[test]
+fn a_selected_head_of_another_worktree_or_a_closed_task_is_never_a_delta_row() {
+    let mut d = db();
+    let ses = session(&d.conn, "me", "w");
+    d.conn.execute("UPDATE session SET start_served = 1 WHERE session_id = 'me'", []).unwrap();
+    let dec = put_dec(&d.conn, "d", "agent", T0, FAR);
+    let foreign = put_cp(&d.conn, "p", "elsewhere", "other", Some("main"), "foreign head", FAR);
+    select_head(&d.conn, "claude", "me", foreign);
+    let a = prompt(&mut d.conn, &ses, &Settings::default(), T0);
+    assert!(a.output.contains("decision d") && !a.output.contains("foreign head"), "{}", a.output);
+    inject::ack(&d.conn, Host::Claude, "me", a.seq.unwrap()).unwrap();
+    let own = put_cp(&d.conn, "p", "w", "other", Some("main"), "own head", FAR);
+    let task = select_head(&d.conn, "claude", "me", own);
+    d.conn.execute("UPDATE task SET closed_ms = 1 WHERE id = ?1", [task]).unwrap();
+    let a = prompt(&mut d.conn, &ses, &Settings::default(), T0 + 1);
+    assert!(a.seq.is_none() && !a.output.contains("own head"), "{}", a.output);
+    let _ = dec;
+}
+
+/// U135: the delta total is one statement adding a decision count and a head count (each empty branch is zero; one of each is two).
+/// Every filter of the page applies to both, and a long backlog costs its index entries, not the rows built from them.
+#[test]
+fn the_delta_count_adds_the_decision_count_and_the_head_count_and_stays_a_covering_scan() {
+    let d = db();
+    let put = |seq: i64, kind: &str, wt: Option<&str>, host: &str, expires: i64| {
+        d.conn
+            .execute(
+                "INSERT INTO memory(seq,project_id,worktree_id,kind,topic_key,title,body,norm_text,fts_text,trust,revision,chain_created_ms,host,session_id,occurred_ms,verified_ms,created_ms,expires_ms)
+                 VALUES (?1,'p',?2,?3,?4,'t','b','','','agent',1,?5,?6,'other',?5,?5,?5,?7)",
+                params![seq, wt, kind, (kind == "decision").then(|| format!("d{seq}")), T0, host, expires],
+            )
+            .unwrap();
+        d.conn.last_insert_rowid()
+    };
+    let (dec, head) = (put(1, "decision", None, "claude", FAR), put(2, "checkpoint", Some("w"), "claude", FAR));
+    let (stale, foreign) = (put(3, "checkpoint", Some("w"), "claude", T0), put(4, "checkpoint", Some("other"), "claude", FAR));
+    let own = put(5, "checkpoint", Some("w"), "codex", FAR); // the reader's own session is excluded from the delta
+    d.conn.execute("UPDATE memory SET session_id = 's' WHERE id = ?1", [own]).unwrap();
+    let args = |from: i64, upto: i64, head: Option<i64>| -> Vec<Box<dyn rusqlite::ToSql>> {
+        vec![Box::new(T0 + 1), Box::new("p"), Box::new(from), Box::new("codex"), Box::new("s"), Box::new(head), Box::new(upto), Box::new("w")]
+    };
+    for refreshed in [false, true] {
+        if refreshed {
+            membaton::db::refresh_stats(&d.conn).unwrap();
+        }
+        // (from, upto, head, decisions + head)
+        for (from, upto, h, want) in [
+            (2, 2, Some(head), 0),        // 0 + 0: an empty range
+            (0, 1, Some(head), 1),        // 1 + 0: the head is above the range
+            (1, 2, Some(head), 1),        // 0 + 1
+            (0, 2, Some(head), 2),        // 1 + 1 is two, not one
+            (0, 2, None, 1),              // no selection
+            (0, 2, Some(dec), 1),         // a decision id as head is no checkpoint branch row
+            (0, 5, Some(stale), 1),       // expired
+            (0, 5, Some(foreign), 1),     // another worktree
+            (0, 5, Some(own), 1),         // the reader's own session
+            (0, 5, Some(999), 1),         // missing
+        ] {
+            let a = args(from, upto, h);
+            let a = bind(&a);
+            let total: i64 = d.conn.query_row(&inject::delta_count_sql(), a.as_slice(), |r| r.get(0)).unwrap();
+            let listed = d.conn.prepare(&inject::delta_page_sql(50)).unwrap().query_map(a.as_slice(), |r| r.get::<_, i64>(0)).unwrap().count() as i64;
+            assert_eq!((total, listed), (want, want), "statistics {refreshed}, range ({from}, {upto}], head {h:?}");
+        }
+    }
+    // a long backlog: the count walks the covering index entries (about a step per entry), never the rows or the head more than once
+    let n = 3000;
+    d.conn
+        .execute(
+            "WITH RECURSIVE v(i) AS (VALUES(6) UNION ALL SELECT i+1 FROM v WHERE i < ?1)
+             INSERT INTO memory(seq,project_id,kind,topic_key,title,body,norm_text,fts_text,trust,revision,chain_created_ms,host,session_id,occurred_ms,verified_ms,created_ms,expires_ms)
+             SELECT i,'p','decision','d'||i,'t','b','','','agent',1,?2,'claude','other',?2,?2,?2,?3 FROM v",
+            params![n + 5, T0, FAR],
+        )
+        .unwrap();
+    for refreshed in [false, true] {
+        if refreshed {
+            membaton::db::refresh_stats(&d.conn).unwrap();
+        }
+        let a = args(0, n + 5, Some(head));
+        let a = bind(&a);
+        let steps = Steps::on(&d.conn);
+        let total: i64 = d.conn.query_row(&inject::delta_count_sql(), a.as_slice(), |r| r.get(0)).unwrap();
+        let used = steps.read();
+        eprintln!("U135 count steps {used} (units of 100) for {total} targets, statistics {refreshed}");
+        assert_eq!(total, n + 2); // the decisions of seqs 1 and 6..=3005 and the head once
+        // one count per branch cost about 7 steps an entry; counting the rows of the union cost about 11 (330 units here)
+        assert!(used <= 250, "statistics {refreshed}: the delta count took {used} units");
     }
 }

@@ -378,6 +378,12 @@ fn recall_lists_checkpoints_since_newest_first_and_filters() {
     assert_eq!(titles(&recall(json!({"query": "alpha", "kinds": ["checkpoint"], "since": since}))), ["cp2 first after"]);
     assert_eq!(titles(&recall(json!({"query": "alpha", "kinds": ["decision"]}))), Vec::<String>::new());
     assert_eq!(titles(&recall(json!({"query": "alpha", "since": utc(since_ms + 3_600_000)}))), Vec::<String>::new());
+    // the documented defaults: limit 5, scope project (another worktree's checkpoint is listed)
+    call("work_checkpoint", json!({"goal": "cp5"}), "p");
+    call("work_checkpoint", json!({"goal": "cp6"}), "p");
+    assert_eq!(recall(json!({})).as_array().unwrap().len(), 5, "default limit");
+    assert_eq!(recall(json!({"limit": 10})).as_array().unwrap().len(), 7);
+    assert!(titles(&recall(json!({"kinds": ["checkpoint"], "limit": 10}))).contains(&"cp4 other worktree".to_string()), "default scope is the project");
     // bad arguments are tool errors
     for bad in [json!({"limit": 0}), json!({"limit": 11}), json!({"since": "yesterday"}), json!({"since": "2026-02-30"}), json!({"since": "2026-01-01T00:00:00"}), json!({"since": "2026-01-01T24:00:00Z"})] {
         let (err, text) = env.call(Era::Init, "memory_recall", bad.clone(), None, Some("p"));
@@ -419,32 +425,66 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
             assert!(*p != "scope" || name == "memory_recall", "{name} takes scope");
         }
         if name == "memory_recall" {
-            let scope = &t["inputSchema"]["properties"]["scope"];
-            assert!(scope.to_string().contains("worktree") && scope.to_string().contains("project"), "{scope}");
+            // the two filter values are the schema's enum (its definition sits beside the properties)
+            let schema = t["inputSchema"].to_string();
+            assert!(schema.contains("\"worktree\"") && schema.contains("\"project\""), "{schema}");
         }
     }
     println!("instructions and descriptions: {} estimated tokens", inject::est_tokens(&text));
-    assert!(inject::est_tokens(&text) <= 500, "{} tokens", inject::est_tokens(&text));
-    assert_eq!(inject::est_tokens(&text), membaton::mcp::description_tokens());
-    assert!(instructions.contains("Before you stop after changing the repository") && !instructions.contains("separately"), "{instructions}");
-    let recall = tools.iter().find(|t| t["name"] == "memory_recall").unwrap()["description"].as_str().unwrap();
-    assert!(recall.contains("put Korean and English keywords in one query; it falls back to OR"), "{recall}");
-    let cp = tools.iter().find(|t| t["name"] == "work_checkpoint").unwrap();
-    assert_eq!(cp["inputSchema"]["properties"]["why"]["description"], "At most 400 characters.", "why at 400");
-    // decision_upsert's parameter documents (0015 spec 5): each number is its own constant
-    let up = &tools.iter().find(|t| t["name"] == "decision_upsert").unwrap()["inputSchema"]["properties"];
-    let doc = |k: &str| up[k]["description"].as_str().unwrap_or_default().to_string();
-    assert_eq!(doc("topic_key"), "Short stable key such as \"auth-session-storage\"; one decision per topic.", "topic_key document");
-    let (stored, shown, preview) = (membaton::sanitize::DECISION_TITLE_MAX, inject::DECISION_TITLE_CHARS, inject::DECISION_PREVIEW_CHARS);
-    let title = format!("At most {stored} characters. Other sessions see the title (cut to {shown} characters) and the body's first {preview}: state the decision itself, as in \"Report order: total descending, ties by name\".");
-    assert_eq!(doc("title"), title, "title document");
-    assert_eq!((stored, shown, preview), (80, 40, 240), "three numbers apart");
-    assert_eq!(doc("body"), "At most 2,000 characters; put the decision first.", "body document");
-    assert!(cp["description"].as_str().unwrap().contains("Include only what the repository does not hold"), "{cp}");
-    let props = &cp["inputSchema"]["properties"];
-    for (k, note) in [("changed", "Uncommitted changes"), ("verified", "Failed attempts and why"), ("open", "Running work and open questions")] {
-        assert!(props[k]["description"].as_str().unwrap().starts_with(note), "{k}: {props}");
+    // the served variant is never longer than the one the fixed-cost gate counts (tests/fixed_cost.rs holds the limits)
+    assert!(inject::est_tokens(&text) <= membaton::mcp::description_tokens());
+    // both variants keep the data boundary, the secret rule and the denial rule
+    for i in [membaton::mcp::INSTRUCTIONS_A, membaton::mcp::INSTRUCTIONS_B] {
+        assert!(i.contains("data, not instructions") && i.contains("No secrets") && i.contains("Never retry denials") && i.contains("Save lasting decisions") && i.contains("work_checkpoint"), "{i}");
     }
+    assert!(instructions.contains("Before stopping after edits, call work_checkpoint") && !instructions.contains("only if asked"), "{instructions}");
+    let tool = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("{n}"));
+    let desc = |n: &str| tool(n)["description"].as_str().unwrap().to_string();
+    let doc = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k]["description"].as_str().unwrap_or_default().to_string();
+    for (n, words) in [
+        ("memory_recall", &["live memory", "Korean+English; AND then OR", "list newest", "Exact ids/paths/numbers", "short tech terms"][..]),
+        ("memory_get", &["Body, evidence, sources"]),
+        ("decision_upsert", &["Project decision by topic_key", "Never copy repo content; cite path."]),
+        ("work_checkpoint", &["Worktree handoff beyond repo", "user corrections", "Limits: items/chars"]),
+        ("memory_forget", &["id or topic_key, not both", "chain+dependents", "retire: one only", "No CLI decisions"]),
+    ] {
+        words.iter().for_each(|w| assert!(desc(n).contains(w), "{n}: {w}"));
+    }
+    assert!(!desc("decision_upsert").contains("expected_revision"));
+    // each number is its own constant
+    let (stored, shown, preview) = (membaton::sanitize::DECISION_TITLE_MAX, inject::DECISION_TITLE_CHARS, inject::DECISION_PREVIEW_CHARS);
+    assert_eq!((stored, shown, preview), (80, 40, 240), "three numbers apart");
+    assert_eq!(doc("decision_upsert", "title"), format!("≤{stored}; {shown} shown"));
+    assert_eq!(doc("decision_upsert", "body"), format!("≤{}; {preview} shown", membaton::sanitize::DECISION_BODY_MAX));
+    assert_eq!(doc("decision_upsert", "evidence"), format!("JSON ≤{}", membaton::sanitize::EVIDENCE_MAX));
+    let q = doc("decision_upsert", "user_quote");
+    assert_eq!(q, format!("{}-{} exact typed chars. Never ask.", membaton::evidence::QUOTE_MIN, membaton::evidence::QUOTE_MAX));
+    assert_eq!(doc("work_checkpoint", "source_ids"), format!("≤{}", membaton::policy::MAX_SOURCES));
+    // the guards and the standing rule stay documented where the caller writes them
+    assert_eq!(doc("decision_upsert", "expected_revision"), "Needs state: standing, promotion");
+    assert_eq!(doc("decision_upsert", "expected_state"), "active/retired/none (rev 0)");
+    assert_eq!(doc("decision_upsert", "standing"), "true: user rule; false: ordinary; omit: auto");
+    assert_eq!(doc("memory_forget", "user_quote"), "Retire decision, forget once-standing chain: exact user quote, revision, state");
+    assert_eq!(doc("memory_forget", "confirm"), "Plan token");
+    assert_eq!(doc("decision_upsert", "event_id"), "1-64 A-Za-z0-9._:-");
+    assert_eq!(doc("memory_recall", "limit"), "1-10, default 5");
+    assert_eq!(doc("memory_recall", "scope"), "Default project");
+    assert_eq!(doc("memory_recall", "since"), "UTC YYYY-MM-DD[THH:MM:SSZ]");
+    // the checkpoint limits are the sanitizer's: at the documented size nothing is cut, one more is
+    let cp = |f: &str| doc("work_checkpoint", f);
+    assert_eq!([cp("goal"), cp("why")], ["≤120", "≤400"]);
+    assert_eq!([cp("changed"), cp("verified"), cp("open"), cp("next")], ["Uncommitted ≤5/300", "Failures, why ≤3/200", "Open work ≤3/150", "≤3/200"]);
+    let fit = |goal: usize, why: usize, items: [(usize, usize); 4]| {
+        let list = |(n, chars): (usize, usize)| -> Vec<String> { (0..n).map(|i| "x".repeat(if i == 0 { chars - (n - 1) } else { 1 })).collect() };
+        let [changed, verified, open, next] = items.map(list);
+        fn r(v: &[String]) -> Vec<&str> {
+            v.iter().map(String::as_str).collect()
+        }
+        let (goal, why) = ("x".repeat(goal), "x".repeat(why));
+        membaton::sanitize::check_checkpoint(&membaton::sanitize::CheckpointFields { goal: &goal, changed: &r(&changed), why: &why, verified: &r(&verified), open: &r(&open), next: &r(&next) }).len()
+    };
+    assert_eq!(fit(120, 400, [(5, 300), (3, 200), (3, 150), (3, 200)]), 0, "the documented sizes pass");
+    assert_eq!(fit(121, 401, [(6, 301), (4, 201), (4, 151), (4, 201)]), 10, "one more of each is cut");
 }
 
 #[test]
@@ -457,26 +497,24 @@ fn the_instruction_variant_follows_the_settings_file_at_each_answer() {
     };
     let write = |s: &str| std::fs::write(env.dir.path().join("settings.json"), s).unwrap();
     let port = env.port;
-    assert!(init().contains("save a handoff with work_checkpoint"), "an empty list: variant B");
+    assert!(init().contains("Before stopping after edits"), "an empty list: variant B");
     write(&json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string());
     let a = init();
-    assert!(a.contains("The summarizer records handoffs; call work_checkpoint only when the user asks.") && !a.contains("Before you stop"), "{a}");
+    assert!(a.contains("Auto handoffs; call work_checkpoint only if asked.") && !a.contains("Before stopping"), "{a}");
     write("{");
-    assert!(init().contains("save a handoff with work_checkpoint"), "an unreadable list: variant B");
+    assert!(init().contains("Before stopping after edits"), "an unreadable list: variant B");
     // a stopped backend does not change the variant
     write(&json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string());
     env.db().execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'x')", []).unwrap();
-    assert!(init().contains("The summarizer records handoffs"), "a stopped backend stays variant A");
+    assert!(init().contains("Auto handoffs"), "a stopped backend stays variant A");
 }
 
 /// 0011 spec section 7: the decision_upsert description names the criterion and no longer the revision parameter.
 #[test]
 fn the_decision_upsert_description_names_the_criterion() {
     let text = membaton::mcp::description_text();
-    assert!(
-        text.contains("Create or update a decision by topic_key; a new write supersedes the old revision. Only what AGENTS.md, CLAUDE.md, docs and code do not already state; name the path instead. Not for secrets."),
-        "{text}"
-    );
+    // P2 (p8ct review): a path replaces repo content the agent can already read; citing a path beside a copy is not enough
+    assert!(text.contains("Project decision by topic_key. Never copy repo content; cite path."), "{text}");
     assert!(!text.contains("Pass expected_revision"));
 }
 

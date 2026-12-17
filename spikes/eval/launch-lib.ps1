@@ -47,7 +47,10 @@ $FileVersion = { param($exe) ([Diagnostics.FileVersionInfo]::GetVersionInfo($exe
 function Test-EvalArgs($a) {
   $vals = @{ '--pairs' = '^(claude-codex|codex-claude)(,(claude-codex|codex-claude))?$'; '--conds' = '^(on|off|ideal|now)(,(on|off|ideal|now))*$'; '--reps' = '^[1-9][0-9]?$'
     '--claude-model' = '^[a-z0-9][a-z0-9.\-]{0,39}$'; '--claude-effort' = '^(low|medium|high|xhigh|max)$'; '--codex-model' = '^[A-Za-z0-9][A-Za-z0-9.\-]{0,39}$'
-    '--codex-effort' = '^(low|medium|high|xhigh|max)$'; '--codex-home' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$' }
+    '--codex-effort' = '^(low|medium|high|xhigh|max)$'; '--codex-home' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'
+    '--release-sha256' = '^[0-9a-f]{64}$'
+    '--continuation-sha256' = '^[0-9a-f]{64}$'
+    '--skills-inventory' = '^[A-Za-z]:\\[^"<>|*?]{1,240}$'; '--skills-inventory-sha256' = '^[0-9a-f]{64}$' }
   for ($i = 0; $i -lt $a.Count; $i++) {
     if ($a[$i] -ceq '--probe-home') { continue }
     if (-not $vals.ContainsKey($a[$i]) -or $i + 1 -ge $a.Count -or $a[$i + 1] -cnotmatch $vals[$a[$i]]) { return $false }

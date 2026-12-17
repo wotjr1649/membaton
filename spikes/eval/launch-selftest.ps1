@@ -165,11 +165,11 @@ print(g.stdout.strip(), flush=True)
   Check 'derived-paths-accept-plain' (Test-Derived $pp)
 
   # ---- options of run, and their transport ----
-  $good = @('--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '1', '--probe-home', '--codex-home', 'C:\x\codex-home')
+  $good = @('--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '1', '--probe-home', '--codex-home', 'C:\x\codex-home', '--skills-inventory', 'C:\x\inv\skills.json', '--skills-inventory-sha256', ('ab' * 32))
   Check 'options-accept-real-set' (Test-EvalArgs $good)
-  foreach ($b in @(@('--evil'), @('--pairs', 'x'), @('--pairs'), @('--reps', '0'), @('--claude-model', 'a;b'), @('-Check'), @('--codex-home', 'rel'), @('--conds', 'on,,off'))) { Check "options-refuse-$($b -join '_')" (-not (Test-EvalArgs $b)) }
+  foreach ($b in @(@('--evil'), @('--pairs', 'x'), @('--pairs'), @('--reps', '0'), @('--claude-model', 'a;b'), @('-Check'), @('--codex-home', 'rel'), @('--conds', 'on,,off'), @('--skills-inventory', 'rel\x.json'), @('--skills-inventory-sha256', ('AB' * 32)), @('--skills-inventory-sha256', 'ab'), @('--skills-inventory'))) { Check "options-refuse-$($b -join '_')" (-not (Test-EvalArgs $b)) }
   $p = ConvertFrom-Payload (ConvertTo-Payload $good)
-  Check 'payload-roundtrip-9-flat-strings' ($p.Count -eq 9 -and ($p | Where-Object { $_ -isnot [string] }).Count -eq 0 -and (($p -join '|') -ceq ($good -join '|')))
+  Check 'payload-roundtrip-13-flat-strings' ($p.Count -eq 13 -and ($p | Where-Object { $_ -isnot [string] }).Count -eq 0 -and (($p -join '|') -ceq ($good -join '|')))
   Check 'payload-roundtrip-empty' ($null -ne (ConvertFrom-Payload (ConvertTo-Payload @())) -and (ConvertFrom-Payload (ConvertTo-Payload @())).Count -eq 0)
   $enc = { param($j) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)) }
   Check 'payload-refuses-nested' ($null -eq (ConvertFrom-Payload (& $enc '[["--reps","1"]]')))
@@ -325,12 +325,12 @@ print(g.stdout.strip(), flush=True)
     $rep = if (Test-Path $d.Report) { Get-Content $d.Report -Raw | ConvertFrom-Json } else { $null }
     @{ Code = $code; Rep = $rep; Dir = $cdir; C = $c; Out = Join-Path $d.Runs '20261213-010203-claude-codex+codex-claude\claude-codex-1-main-1' }
   }
-  $opts9 = @('--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '2', '--probe-home', '--codex-home', (Join-Path $Base 'codex-home'))
+  $opts9 = @('--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '2', '--probe-home', '--codex-home', (Join-Path $Base 'codex-home'), '--skills-inventory', (Join-Path $Base 'inv\skills.json'), '--skills-inventory-sha256', ('cd' * 32))
   $ch = Invoke-Chain @{} $opts9
   $rep = $ch.Rep
   if ($ch.Code -ne 0 -or -not $rep) { "  chain code=$($ch.Code) report=$([bool]$rep) abort=$($rep.abort) first_ok=$($rep.first_ok)" }
   Check 'chain-python-ran-and-reported' ($ch.Code -eq 0 -and $null -ne $rep)
-  Check 'chain-run-options-arrive-intact' ($rep.opts[0] -eq 'claude-codex,codex-claude' -and $rep.opts[1] -eq 'on,off,ideal,now' -and $rep.opts[2] -eq 2 -and $rep.opts[3] -eq $true -and $rep.opts[9] -eq (Join-Path $Base 'codex-home') -and $rep.opts[8] -eq '2.1.251')
+  Check 'chain-run-options-arrive-intact' ($rep.opts[0] -eq 'claude-codex,codex-claude' -and $rep.opts[1] -eq 'on,off,ideal,now' -and $rep.opts[2] -eq 2 -and $rep.opts[3] -eq $true -and $rep.opts[9] -eq (Join-Path $Base 'codex-home') -and $rep.opts[8] -eq '2.1.251' -and $rep.opts[10] -eq (Join-Path $Base 'inv\skills.json') -and $rep.opts[11] -eq ('cd' * 32))
   Check 'chain-python-driver-has-no-login-or-alternates' ($rep.driver_has -eq $false)
   Check 'chain-no-role-environment-leaks-in-real-children' ($rep.roles_checked -ge 7 -and @($rep.roles_leaked).Count -eq 0)
   Check 'chain-two-claude-turns-through-protocol' ($rep.first_ok -eq $true -and $rep.second_sent -eq $true -and $rep.steps -ge 0)
@@ -381,8 +381,8 @@ print(g.stdout.strip(), flush=True)
   $e = Invoke-Entry @('run', '--bogus'); Check 'entry-refuses-unknown-option' ($e.Code -eq 2 -and $e.Out -like '*status=bad_args*')
   $e = Invoke-Entry @('bogus'); Check 'entry-refuses-unknown-command' ($e.Code -eq 2)
   # the real entry's argument binding with the full production option set: -Check stops after the option, executable and version-metadata checks
-  # (nothing is started), so any status except bad_args shows the ten words reached the validator whole; which of the other statuses depends on the installed file
-  $full = @('run', '--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '8', '--probe-home', '--codex-home', 'C:\test\dummy')
+  # (nothing is started), so any status except bad_args shows the fourteen words reached the validator whole; which of the other statuses depends on the installed file
+  $full = @('run', '--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '8', '--probe-home', '--codex-home', 'C:\test\dummy', '--skills-inventory', 'C:\test\inv.json', '--skills-inventory-sha256', ('ab' * 32))
   foreach ($variant in @((@('-Check') + $full), ($full + @('-Check')))) {
     $e = Invoke-Entry $variant
     Check "entry-binds-the-full-production-options-($($variant[0]))" ($e.Out -match '^mode=run status=(ok|launch_untrusted|version_unproven)$')

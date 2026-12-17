@@ -113,39 +113,198 @@ fn phrase(toks: &[String]) -> String {
     format!("\"{}\"", toks.join(" "))
 }
 
-/// One parenthesized group per query unit. Empty when nothing can be searched through FTS5.
-fn groups(query: &str) -> Vec<String> {
+/// The groups of one query word: one parenthesized group per Latin run and per Hangul run, empty when nothing can be searched.
+fn word_groups(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for word in query.split_whitespace().take(MAX_QUERY_WORDS) {
-        let mut latin: Vec<String> = Vec::new();
-        let flush = |latin: &mut Vec<String>, out: &mut Vec<String>| {
-            if !latin.is_empty() {
-                out.push(format!("({})", phrase(latin)));
-                latin.clear();
+    let mut latin: Vec<String> = Vec::new();
+    let flush = |latin: &mut Vec<String>, out: &mut Vec<String>| {
+        if !latin.is_empty() {
+            out.push(format!("({})", phrase(latin)));
+            latin.clear();
+        }
+    };
+    for seg in segments(word) {
+        match seg {
+            Seg::Word(w) => {
+                if w != SEP {
+                    latin.push(w); // a `zzsep` in a query is dropped
+                }
             }
-        };
-        for seg in segments(word) {
-            match seg {
-                Seg::Word(w) => {
-                    if w != SEP {
-                        latin.push(w); // a `zzsep` in a query is dropped
-                    }
+            Seg::Hangul { chars, attached } => {
+                flush(&mut latin, &mut out);
+                let mut forms = strip_forms(&chars, if attached { 0 } else { 2 });
+                if attached && forms.last().is_some_and(|f| f.is_empty()) {
+                    continue; // nothing remains: only the Latin part is searched
                 }
-                Seg::Hangul { chars, attached } => {
-                    flush(&mut latin, &mut out);
-                    let mut forms = strip_forms(&chars, if attached { 0 } else { 2 });
-                    if attached && forms.last().is_some_and(|f| f.is_empty()) {
-                        continue; // nothing remains: only the Latin part is searched
-                    }
-                    forms.retain(|f| !f.is_empty());
-                    let ph: Vec<String> = forms.iter().map(|f| phrase(&bigrams(f))).collect();
-                    out.push(format!("({})", ph.join(" OR ")));
-                }
+                forms.retain(|f| !f.is_empty());
+                let ph: Vec<String> = forms.iter().map(|f| phrase(&bigrams(f))).collect();
+                out.push(format!("({})", ph.join(" OR ")));
             }
         }
-        flush(&mut latin, &mut out);
+    }
+    flush(&mut latin, &mut out);
+    out
+}
+
+/// One parenthesized group per query unit. Empty when nothing can be searched through FTS5. A word that is one unit may also be searched
+/// by its `variants`, as alternatives of the same group.
+fn groups(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let words: Vec<&str> = query.split_whitespace().take(MAX_QUERY_WORDS).collect();
+    for word in &words {
+        let mut g = word_groups(word);
+        // a short derived ending is trusted only beside another query term (U173)
+        let alt = if g.len() == 1 { variants(word, &g, words.iter().any(|w| w != word && is_term(w))) } else { Vec::new() };
+        if alt.is_empty() {
+            out.append(&mut g);
+        } else {
+            g.extend(alt);
+            out.push(format!("({})", g.join(" OR ")));
+        }
     }
     out
+}
+
+/// Technology names as Korean and as English, and the Korean endings a verb word may carry. Both only widen a query word (never the index).
+const PAIRS: &[(&str, &str)] = &[("안드로이드", "Android"), ("앤트로픽", "Anthropic"), ("애플", "Apple"), ("아파치", "Apache"), ("애저", "Azure"), ("바벨", "Babel"), ("배시", "Bash"), ("브라우저", "Browser"), ("크롬", "Chrome"), ("클로드", "Claude"), ("클라우드", "Cloud"), ("코덱스", "Codex"), ("데비안", "Debian"), ("장고", "Django"), ("도커", "Docker"), ("이클립스", "Eclipse"), ("엘라스틱서치", "Elasticsearch"), ("파이어폭스", "Firefox"), ("깃", "Git"), ("깃허브", "GitHub"), ("깃랩", "GitLab"), ("구글", "Google"), ("그래들", "Gradle"), ("자바", "Java"), ("자바스크립트", "JavaScript"), ("젠킨스", "Jenkins"), ("코틀린", "Kotlin"), ("쿠버네티스", "Kubernetes"), ("리눅스", "Linux"), ("마이크로소프트", "Microsoft"), ("오픈에이아이", "OpenAI"), ("오라클", "Oracle"), ("파워셸", "PowerShell"), ("파이썬", "Python"), ("리액트", "React"), ("레디스", "Redis"), ("루비", "Ruby"), ("러스트", "Rust"), ("슬랙", "Slack"), ("스프링", "Spring"), ("스위프트", "Swift"), ("타입스크립트", "TypeScript"), ("우분투", "Ubuntu"), ("유닉스", "Unix"), ("윈도우", "Windows")];
+const ENDINGS: &[&str] = &["하였던", "하였을", "하였음", "하였다", "되었던", "되었을", "되었음", "되었다", "했었던", "하던", "했을", "했던", "했다", "했음", "하는", "하여", "해서", "하고", "한다", "하기", "하면", "하다", "되던", "되는", "되어", "돼서", "되고", "된다", "되기", "되면", "되다", "됐을", "됐던", "됐다", "됐음", "한", "할", "된", "될"];
+/// U173: more general Korean grammatical endings, kept apart from the 39 measured ones. No domain word, no one-syllable stem.
+const MORE_ENDINGS: &[&str] = &["하였습니다", "되었습니다", "했습니다", "합니다", "됩니다", "입니다", "했는지", "하는지", "되는지", "하려고", "하도록", "하면서", "되어야", "하게", "하지", "해야", "하며", "되며"];
+/// Another word a derived ending may lean on: two or more letters or digits, and not a bare particle (a symbol or a particle alone is no term).
+fn is_term(w: &str) -> bool {
+    let t = w.trim_matches(|c: char| !c.is_alphanumeric());
+    t.chars().filter(|c| c.is_alphanumeric()).count() >= 2 && !PARTICLES.contains(&t)
+}
+/// U173: derived noun endings (one syllable, so ambiguous): used only when the query has another term.
+const DERIVED: &[&str] = &["자", "일", "성", "화", "적", "별", "용", "량", "률", "중"];
+const MAX_VARIANTS: usize = 2;
+
+/// `form` without its longest ending that leaves two or more syllables (once, never repeated on the stem).
+fn stem_of(form: &[char], derived: bool) -> Option<String> {
+    let s: String = form.iter().collect();
+    let n = form.len();
+    ENDINGS
+        .iter()
+        .chain(MORE_ENDINGS)
+        .chain(DERIVED.iter().filter(|_| derived))
+        .filter(|e| s.ends_with(**e) && n >= e.chars().count() + 2)
+        .max_by_key(|e| e.chars().count())
+        .map(|e| s[..s.len() - e.len()].to_string())
+}
+
+/// The other spellings of one whole query word (`own` is its groups): the other-language name of a listed technology (and its split and
+/// lowercase English forms), or the word without its longest known ending when two or more syllables remain. Never part of a code
+/// identifier, path or number, never a one-syllable alias or stem, and at most `MAX_VARIANTS` groups different from the word's own.
+/// The ending is looked for on the word, then on its particle-stripped forms; `multi` lets the derived noun endings count.
+fn variants(word: &str, own: &[String], multi: bool) -> Vec<String> {
+    let raw: String = word.nfc().collect();
+    let cs: Vec<char> = raw.chars().collect();
+    let mut alt: Vec<String> = Vec::new();
+    let mut add = |x: &str| {
+        if alt.len() >= MAX_VARIANTS || x.chars().count() < 2 {
+            return;
+        }
+        let a = word_groups(x);
+        if a.len() == 1 && a.as_slice() != own && !alt.contains(&a[0]) {
+            alt.push(a[0].clone());
+        }
+    };
+    if cs.iter().copied().all(is_hangul) {
+        for f in strip_forms(&cs, 2) {
+            let form: String = f.into_iter().collect();
+            if form.chars().count() < 2 {
+                continue;
+            }
+            if let Some((_, eng)) = PAIRS.iter().find(|p| p.0 == form) {
+                add(eng);
+                add(&eng.to_ascii_lowercase());
+                break;
+            }
+        }
+        if let Some(stem) = strip_forms(&cs, 2).iter().find_map(|f| stem_of(f, multi)) {
+            add(&stem);
+        }
+    } else {
+        // Latin letters alone, or followed only by a Hangul particle (`Redis를`); a digit, a path mark or a camel boundary inside is no name
+        let cut = raw.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(raw.len());
+        let (latin, tail) = raw.split_at(cut);
+        let particle: Vec<char> = tail.chars().collect();
+        if !latin.is_empty() && (tail.is_empty() || (particle.iter().copied().all(is_hangul) && strip_forms(&particle, 0).last().is_some_and(|s| s.is_empty())))
+            && let Some((ko, eng)) = PAIRS.iter().find(|p| p.1.eq_ignore_ascii_case(latin))
+        {
+            add(ko);
+            add(&if latin == *eng { eng.to_ascii_lowercase() } else { eng.to_string() });
+        }
+    }
+    alt
+}
+
+/// The code identifiers of a query, lowercased: a word (its non-Hangul part, so a Korean particle is left off) that splits into several
+/// parts (CamelCase, snake_case, a path or dotted name) or mixes letters with digits. A plain word is not one.
+pub fn identifiers(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in query.split_whitespace().take(MAX_QUERY_WORDS) {
+        for piece in word.split(is_hangul) {
+            let piece = piece.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
+            let compound = segments(piece).len() > 1 || (piece.chars().any(|c| c.is_ascii_digit()) && piece.chars().any(char::is_alphabetic));
+            let id = normalize(piece);
+            if compound && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// U185: the lowercased identifier when the whole trimmed query is one clear code name or path: ASCII alphanumeric components (CamelCase, or joined by
+/// `_ - . / \\` with a letter somewhere), then at most a known particle sequence. A U143 technology name (it has query variants), a bare letter-digit
+/// label, a plain word, a number, a Hangul word, a sentence or several identifiers is not one.
+pub fn single_identifier(query: &str) -> Option<String> {
+    let q = query.trim();
+    let (id, tail) = q.split_at(q.find(is_hangul).unwrap_or(q.len()));
+    let tail: Vec<char> = tail.chars().collect();
+    let joined = id.contains(['_', '-', '.', '/', '\\']);
+    let parts_ok = id.split(['_', '-', '.', '/', '\\']).all(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_alphanumeric()));
+    let clear = parts_ok && id.chars().any(|c| c.is_ascii_alphabetic()) && (joined || segments(id).len() > 1);
+    (clear && tail.iter().copied().all(is_hangul) && strip_forms(&tail, 0).last().is_some_and(|s| s.is_empty()) && variants(q, &word_groups(q), false).is_empty())
+        .then(|| normalize(id))
+}
+
+fn is_id(c: Option<char>) -> bool {
+    c.is_some_and(|c| (c.is_alphanumeric() && !is_hangul(c)) || c == '_')
+}
+
+/// Whether an edge character continues the identifier: an identifier character, or a joiner (`.` `/` `\` `-`) with one behind it.
+fn continues(edge: Option<char>, beyond: Option<char>) -> bool {
+    is_id(edge) || (edge.is_some_and(|c| matches!(c, '.' | '/' | '\\' | '-')) && is_id(beyond))
+}
+
+/// The byte span of the first whole-token match of `id` (lowercase) in `text` (a row's `norm_text`): never inside a longer identifier, while a
+/// Hangul character beside it (a particle) does not make it longer.
+fn first_exact(text: &str, id: &str) -> Option<(usize, usize)> {
+    text.match_indices(id)
+        .find(|&(i, m)| {
+            let (before, after) = (&text[..i], &text[i + m.len()..]);
+            !continues(before.chars().next_back(), before.chars().rev().nth(1)) && !continues(after.chars().next(), after.chars().nth(1))
+        })
+        .map(|(i, m)| (i, i + m.len()))
+}
+
+/// How many of `ids` (joined by U+001F, each lowercased) `text` holds as a whole token (`first_exact`). `text` is a row's `norm_text`.
+pub fn exact_hits(text: &str, ids: &str) -> i64 {
+    ids.split('\u{1f}').filter(|id| !id.is_empty()).filter(|id| first_exact(text, id).is_some()).count() as i64
+}
+
+/// The char span `[start, end)` of the first whole-token match of `id` (a normalized single identifier) in the original `text`, for a preview
+/// (U186): the match `exact_hits` sees in `normalize(text)`, carried back to the original chars. `None` when there is none, or when the carry is
+/// not proven: the normalized original up to the start and to the end must equal the same prefixes of `normalize(text)` (a combining sequence or
+/// `İ` before the match breaks that), so the caller keeps its plain preview.
+pub fn first_whole(text: &str, id: &str) -> Option<(usize, usize)> {
+    let norm = normalize(text);
+    let (ns, ne) = first_exact(&norm, id).filter(|_| !id.is_empty())?;
+    let (s, e) = (norm[..ns].chars().count(), norm[..ne].chars().count());
+    let upto = |k: usize| text.char_indices().nth(k).map_or(text.len(), |(i, _)| i);
+    (normalize(&text[..upto(s)]) == norm[..ns] && normalize(&text[..upto(e)]) == norm[..ne]).then_some((s, e))
 }
 
 /// The query forms to try: FTS5 expression joined by AND, then by OR (only when it differs).
@@ -185,17 +344,107 @@ mod tests {
         assert_eq!(fts_query("인증을").unwrap().and, "(\"인증 증을\" OR \"인증\")");
         assert_eq!(fts_query("인증서버").unwrap().and, "(\"인증 증서 서버\")");
         let q = fts_query("Redis를 캐시").unwrap();
-        assert_eq!(q.and, "(\"redis\") AND (\"캐시\")");
-        assert_eq!(q.or.unwrap(), "(\"redis\") OR (\"캐시\")");
+        assert_eq!(q.and, "((\"redis\") OR (\"레디 디스\")) AND (\"캐시\")");
+        assert_eq!(q.or.unwrap(), "((\"redis\") OR (\"레디 디스\")) OR (\"캐시\")");
         assert_eq!(
             fts_query("인증에서는").unwrap().and,
             "(\"인증 증에 에서 서는\" OR \"인증 증에 에서\" OR \"인증\")"
         );
-        assert_eq!(fts_query("Redis에서는 캐시").unwrap().and, "(\"redis\") AND (\"캐시\")");
+        assert_eq!(fts_query("Redis에서는 캐시").unwrap().and, "((\"redis\") OR (\"레디 디스\")) AND (\"캐시\")");
         assert_eq!(fts_query("v2에서").unwrap().and, "(\"v2\")");
         // a 1-syllable remainder is not stripped
         assert_eq!(fts_query("결과").unwrap().and, "(\"결과\")");
         assert_eq!(fts_query("HTTPServer zzsep").unwrap().and, "(\"http server\")");
+    }
+
+    #[test]
+    fn identifiers_and_their_exact_whole_token_hits() {
+        assert_eq!(identifiers("getUser를 redis v2 src/search/mod.rs snake_case plain."), ["getuser", "v2", "src/search/mod.rs", "snake_case"]);
+        assert!(identifiers("인증을 redis end.").is_empty());
+        let ids = "getuser";
+        for (text, n) in [("see getuser here", 1), ("getuser를 호출", 1), ("a.getuser()", 0), ("(getuser)", 1), ("getusername", 0), ("my_getuser", 0), ("getuser.name", 0), ("x/getuser", 0), ("getuser,", 1)] {
+            assert_eq!(exact_hits(text, ids), n, "{text}");
+        }
+        assert_eq!(exact_hits("src/search/mod.rs today, mod.rs and mod.rs.bak", "src/search/mod.rs\u{1f}mod.rs"), 2);
+        assert_eq!(exact_hits("src/search/mod.rs.bak", "src/search/mod.rs"), 0);
+    }
+
+    #[test]
+    fn first_whole_is_the_first_exact_hit_in_chars_and_never_guesses() {
+        // the same boundaries as `exact_hits`: a longer name, a prefix, a member access and a cut token are not hits; a particle and case are
+        for (text, id, want) in [
+            ("see getUser here", "getuser", Some((4, 11))),
+            ("getUserName getUser", "getuser", Some((12, 19))),
+            ("my_getUser x.getUser getUser를 호출", "getuser", Some((21, 28))),
+            ("한글 getUser,", "getuser", Some((3, 10))),
+            ("src/a/mod.rs.bak src/a/mod.rs", "src/a/mod.rs", Some((17, 29))),
+            ("getUserX", "getuser", None),
+            ("", "getuser", None),
+            ("get", "getuser", None),
+            ("x", "", None),
+            // the carry back is not proven: a mark after the name composes with its last letter (no hit at all), a composed or expanded char before it
+            ("see getUsere\u{301} x", "getuser", None),
+            ("cafe\u{301} getUser", "getuser", None),
+            ("İ getUser", "getuser", None),
+            ("é getUser", "getuser", Some((2, 9))),
+        ] {
+            assert_eq!(first_whole(text, id), want, "{text}");
+        }
+        // positions count chars, not bytes
+        assert_eq!(first_whole("가나다 getUser", "getuser"), Some((4, 11)));
+        // every hit `exact_hits` counts is found
+        for text in ["a getuser b", "getuser", "(getuser)", "getuser를", "x/getuser", "getuser.name"] {
+            assert_eq!(first_whole(text, "getuser").is_some(), exact_hits(text, "getuser") > 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_single_identifier_is_one_clear_code_name_or_path() {
+        for (q, id) in [("getUser", "getuser"), (" getUser를 ", "getuser"), ("getUser에서는", "getuser"), ("HTTPServer", "httpserver"), ("snake_case", "snake_case"), ("get-user", "get-user"), ("src/search/mod.rs", "src/search/mod.rs"), ("src\\a\\b.rs", "src\\a\\b.rs"), ("mod.rs", "mod.rs"), ("v1.2", "v1.2"), ("getUser2", "getuser2")] {
+            assert_eq!(single_identifier(q).as_deref(), Some(id), "{q}");
+        }
+        for q in ["", "v2", "redis", "Redis", "HTTP", "2024", "1.2.3", "2024-12-17", "인증", "인증서버", "getUser.", "getUser,", ".getUser", "a..b", "a_", "get user", "getUser setUser", "getUser 인증", "getUser를 인증", "인증 getUser", "getUser를가나다", "getUser한글x", "한글getUser", "getUser한글x를", "GitHub", "GitHub를", "JavaScript", "TypeScript에서", "PowerShell", "OpenAI", "getÜser"] {
+            assert_eq!(single_identifier(q), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn variant_lists_are_the_measured_ones_and_widen_only_whole_words() {
+        assert_eq!((PAIRS.len(), ENDINGS.len()), (45, 39));
+        let and = |q: &str| fts_query(q).unwrap().and;
+        assert_eq!(and("깃허브"), "((\"깃허 허브\") OR (\"git hub\") OR (\"github\"))");
+        assert_eq!(and("github"), "((\"github\") OR (\"깃허 허브\") OR (\"git hub\"))");
+        assert_eq!(and("배포했다"), "((\"배포 포했 했다\") OR (\"배포\"))");
+        // a particle is removed first and the stripped form is looked up; the word's own forms stay first
+        assert_eq!(and("쿠버네티스를"), "((\"쿠버 버네 네티 티스 스를\" OR \"쿠버 버네 네티 티스\") OR (\"kubernetes\"))");
+        // no one-syllable alias or stem, no part of an identifier, a path or a number
+        assert_eq!(and("redis를"), "((\"redis\") OR (\"레디 디스\"))", "a Latin word with only a particle after it is a whole word");
+        for plain in ["Git", "함했다", "getGitHub", "src/github/mod.rs", "v2", "깃허브v2", "redis2"] {
+            assert!(!and(plain).contains(" OR "), "{plain}: {}", and(plain));
+        }
+        // the word cap counts words, not variants, and a one-character query is still the instr fallback
+        let many = vec!["깃허브"; 40].join(" ");
+        assert_eq!(fts_query(&many).unwrap().and.matches(" AND ").count(), MAX_QUERY_WORDS - 1);
+        assert!(fts_query("깃").is_none());
+    }
+
+    #[test]
+    fn derived_and_grammar_endings_widen_whole_hangul_words_once_and_a_derived_one_needs_another_term() {
+        assert_eq!((PAIRS.len(), ENDINGS.len(), MORE_ENDINGS.len(), DERIVED.len()), (45, 39, 18, 10));
+        let and = |q: &str| fts_query(q).unwrap().and;
+        assert_eq!(and("낙찰자 공고"), "((\"낙찰 찰자\") OR (\"낙찰\")) AND (\"공고\")");
+        assert_eq!(and("근무일 정책"), "((\"근무 무일\") OR (\"근무\")) AND (\"정책\")");
+        // a derived ending alone is ambiguous: only the literal word. The longer grammar endings need no second term
+        assert_eq!(and("낙찰자"), "(\"낙찰 찰자\")");
+        assert_eq!(and("배포했습니다"), "((\"배포 포했 했습 습니 니다\") OR (\"배포\"))");
+        // the particle-stripped form carries the ending too, and the literal forms stay first
+        assert_eq!(and("낙찰자가 공고"), "((\"낙찰 찰자 자가\" OR \"낙찰 찰자\") OR (\"낙찰\")) AND (\"공고\")");
+        // the ending is removed once: no second round on the stem, no one-syllable stem, nothing inside an identifier, a path or a number
+        for plain in ["학자 공고", "자일 공고", "함했습니다 공고", "getUser자 공고", "src/자일/mod.rs 공고", "v2일 공고", "낙찰자 낙찰자", "수신자 를", "수신자 ?", "수신자 에서", "수신자 를,"] {
+            assert!(!and(plain).contains(" OR "), "{plain}: {}", and(plain));
+        }
+        assert_eq!(and("사용자별 공고").matches(" OR ").count(), 1, "one variant, the stem once");
+        assert!(!and("공고 정책").contains(" OR "), "an unrelated word stays literal");
     }
 
     #[test]

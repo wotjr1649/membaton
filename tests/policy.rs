@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use membaton::policy::{self, ForgetOutcome, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetireOutcome, RetentionPlan, Shift, Target, Trust};
+use membaton::policy::{self, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetireOutcome, RetentionPlan, Shift, Target, Trust};
 use membaton::scope::GitState;
 use membaton::settings::{Cap, Loaded, Settings};
 use rusqlite::Connection;
@@ -806,29 +806,38 @@ fn a_summarizer_write_supersedes_exactly_the_rows_it_is_given_while_still_active
 }
 
 #[test]
-fn a_superseded_checkpoint_leaves_injection_and_delta() {
+fn a_superseded_checkpoint_is_not_served_as_a_selected_head_or_a_delta() {
     use membaton::inject::{self, StartCtx};
     use membaton::scope::Host;
     let mut d = db();
     let c = &mut d.conn;
-    // the older row is on branch feat, the newer on main: before 0009 a session on feat got the older one in full
     let old = sum_id(c, "s1", "w", "feat", "sum-old", &[], T0);
-    sum_id(c, "s1", "w", "main", "sum-new", &[old], T0 + 1);
-    c.execute(
-        "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq)
-         VALUES ('claude', 'viewer', 'w', 'p', 'x', 0, 0, 0, 0)",
-        [],
-    )
-    .unwrap();
+    let new = sum_id(c, "s1", "w", "main", "sum-new", &[old], T0 + 1);
+    for sid in ["viewer", "stale"] {
+        c.execute(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq)
+             VALUES ('claude', ?1, 'w', 'p', 'x', 0, 0, 0, 0)",
+            [sid],
+        )
+        .unwrap();
+    }
+    // a decision, so a successful start is told from an empty one
+    insert_decision(c, "p", policy::next_seq(c).unwrap(), "t", "a decision", "body", T0 + 30 * D);
     let ses = membaton::scope::load_session(c, Host::Claude, "viewer").unwrap().unwrap();
     let git = gs("feat", Some('a'));
     let text = inject::session_start(c, &StartCtx { session: &ses, git: &git, settings: &st() }, Default::default(), None, None, false, T0 + 2).unwrap();
-    assert!(text.contains("Goal: sum-new") && !text.contains("sum-old"), "{text}");
-    // the delta shows only live rows of other sessions: back at cursor 0, it names the live row and not the superseded one
+    assert!(text.contains("a decision") && !text.contains("Goal:") && !text.contains("sum-old") && !text.contains("sum-new"), "a start carries the decision and no checkpoint: {text}");
+    // the delta of a session that selected the live head carries it, and never the superseded one
+    select_head(c, "claude", "viewer", new);
     c.execute("UPDATE session SET cursor_seq=0 WHERE session_id='viewer'", []).unwrap();
     let ses = membaton::scope::load_session(c, Host::Claude, "viewer").unwrap().unwrap();
     let ans = inject::prompt_answer(c, &inject::PromptCtx { session: &ses, settings: &st(), git: None, record: Default::default() }, T0 + 3).unwrap();
     assert!(ans.output.contains("sum-new") && !ans.output.contains("sum-old"), "{}", ans.output);
+    // a session whose selection is the superseded row gets nothing of it
+    select_head(c, "claude", "stale", old);
+    let ses = membaton::scope::load_session(c, Host::Claude, "stale").unwrap().unwrap();
+    let ans = inject::prompt_answer(c, &inject::PromptCtx { session: &ses, settings: &st(), git: None, record: Default::default() }, T0 + 4).unwrap();
+    assert!(!ans.output.contains("sum-old"), "{}", ans.output);
 }
 
 #[test]
@@ -1642,4 +1651,1002 @@ fn a_purged_event_id_leaves_no_trace_in_the_database_files() {
     assert!(p.complete);
     assert_eq!(hits(dir.path(), "m.db", e), 0, "the purged id remains in .db or -wal");
     assert!(keys(&c).contains(&("event".into(), policy::event_key(e))));
+}
+
+// ---- 0017 P8d1: protection of unfinished work (task-continuity 1) ----
+
+/// A checkpoint of sess on branch through the agent path; open and next decide whether it is unfinished.
+#[allow(clippy::too_many_arguments)]
+fn ck(c: &mut Connection, sess: &str, branch: &str, goal: &str, open: &[&str], next: &[&str], s: &Settings, w: i64) -> i64 {
+    let g = gs(branch, Some('a'));
+    let input = policy::CheckpointInput { open, next, ..cp(goal, &[]) };
+    written(policy::write_checkpoint(c, &origin(Trust::Agent, sess, &g), &input, s, w).unwrap()).0
+}
+
+/// The summarizer's write: event id eid, direct sources, the rows it supersedes; unfinished through open.
+#[allow(clippy::too_many_arguments)]
+fn sum_open(c: &mut Connection, sess: &str, eid: &str, goal: &str, open: &[&str], sources: &[i64], supersede: &[i64], s: &Settings, w: i64) -> i64 {
+    let g = gs("main", Some('a'));
+    let input = policy::CheckpointInput { event_id: Some(eid), open, ..cp(goal, sources) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &origin(Trust::Agent, sess, &g), &input, s, w, supersede).unwrap();
+    tx.commit().unwrap();
+    written(out).0
+}
+
+#[test]
+fn only_an_unfinished_head_outlives_the_retention_and_the_grace() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    // (goal, open, next, protected): nonempty sanitized open work or a next action makes a checkpoint unfinished
+    let cases: [(&str, &[&str], &[&str], bool); 7] = [
+        ("open only", &["fix the parser"], &[], true),
+        ("next only", &[], &["run the suite"], true),
+        ("open and next", &["fix the parser"], &["run the suite"], true),
+        ("neither", &[], &[], false),
+        ("only text that sanitizing removes", &["\u{200b}"], &[], false),
+        ("only whitespace", &["   ", " "], &["\t"], false),
+        ("one empty item and one real item", &[" ", "step"], &[], true),
+    ];
+    let ids: Vec<i64> = cases.iter().enumerate().map(|(i, (goal, open, next, _))| ck(c, &format!("s{i}"), "main", goal, open, next, &s, T0)).collect();
+    walk(c, T0 + 31 * D); // past retention.checkpoint, inside the grace
+    for ((goal, .., protected), id) in cases.iter().zip(&ids) {
+        assert_eq!(visible(c, *id, T0 + 31 * D), *protected, "{goal}: readable after the retention");
+    }
+    // past retention and grace (37 days): the prune deletes exactly the rows without open work
+    assert_eq!(prune_at(c, T0 + 45 * D), 3);
+    for ((goal, .., protected), id) in cases.iter().zip(&ids) {
+        assert_eq!(exists(c, *id), *protected, "{goal}: kept by the prune");
+    }
+    // nothing about time ends the protection
+    assert_eq!(prune_at(c, T0 + 120 * D), 0);
+    for ((goal, .., protected), id) in cases.iter().zip(&ids) {
+        assert_eq!(visible(c, *id, T0 + 120 * D), *protected, "{goal}: still readable at 120 days");
+    }
+}
+
+#[test]
+fn a_protected_head_is_never_a_count_eviction_candidate_and_the_protections_form_a_union() {
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(2), ..st() };
+    let mut d = db();
+    let c = &mut d.conn;
+    let u1 = ck(c, "s1", "main", "first task", &["a"], &[], &s, T0);
+    let u2 = ck(c, "s2", "main", "second task", &[], &["b"], &s, T0);
+    let f1 = ck(c, "s3", "main", "chore one", &[], &[], &s, T0);
+    // two heads and the newest of the branch: three protected rows exceed the limit, nothing is evicted
+    assert_eq!([u1, u2, f1].map(|i| state(c, i)), ["active"; 3]);
+    let f2 = ck(c, "s4", "main", "chore two", &[], &[], &s, T0);
+    // the newest of the branch moved on: the oldest unprotected row goes, never a head
+    assert_eq!([u1, u2, f1, f2].map(|i| state(c, i)), ["active", "active", "forgotten", "active"]);
+    let u3 = ck(c, "s5", "main", "third task", &["c"], &[], &s, T0);
+    // u3 is a head and the newest of the branch: counted once, so the protected union is 3 and only f2 is over
+    assert_eq!([u1, u2, f2, u3].map(|i| state(c, i)), ["active", "active", "forgotten", "active"]);
+    // an independent save is never blocked by the protected rows
+    let f3 = ck(c, "s6", "other", "chore three", &[], &[], &s, T0);
+    assert_eq!(state(c, f3), "active");
+}
+
+#[test]
+fn two_sessions_with_the_same_title_are_independent_protected_tasks() {
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(1), ..st() };
+    let mut d = db();
+    let c = &mut d.conn;
+    let a = ck(c, "sA", "main", "same title", &["x"], &[], &s, T0);
+    let b = ck(c, "sB", "main", "same title", &["x"], &[], &s, T0);
+    assert_eq!([a, b].map(|i| state(c, i)), ["active", "active"]);
+    walk(c, T0 + 31 * D);
+    assert!(visible(c, a, T0 + 31 * D) && visible(c, b, T0 + 31 * D));
+}
+
+#[test]
+fn retention_apply_cannot_expire_a_protected_head() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let u = ck(c, "s1", "main", "open work", &["x"], &[], &st(), T0);
+    let f = ck(c, "s2", "main", "finished", &[], &[], &st(), T0);
+    let now = T0 + 10 * D;
+    walk(c, now);
+    let short = Settings { retention_checkpoint: std::time::Duration::from_secs(3600), ..st() };
+    let want = RetentionPlan { checkpoint: Shift { hidden: 1, ..Shift::default() }, ..RetentionPlan::default() };
+    assert_eq!(policy::retention_apply(c, &short, now, None).unwrap(), RetentionOutcome::Plan(want));
+    assert_eq!(policy::retention_apply(c, &short, now, Some(&want)).unwrap(), RetentionOutcome::Applied(want));
+    assert!(visible(c, u, now) && !visible(c, f, now));
+    // a policy recomputation never touched it: it is still readable when the shortened retention is long over
+    walk(c, T0 + 40 * D);
+    assert!(visible(c, u, T0 + 40 * D));
+}
+
+#[test]
+fn a_supersede_list_alone_never_ends_an_unfinished_head() {
+    // a completed (no open work, no next action) summary, and an unfinished one without the proof of a continuation
+    for (name, open) in [("completed", &[][..]), ("unfinished, no proof", &["step two"][..])] {
+        let mut d = db();
+        let c = &mut d.conn;
+        let s = st();
+        let a = ck(c, "s1", "main", "the task", &["step one"], &[], &s, T0);
+        let b = sum_open(c, "s1", "sum-b", "the task", open, &[a], &[a], &s, T0 + H);
+        assert_eq!([a, b].map(|i| state(c, i)), ["active", "active"], "{name}: the head stays active");
+        walk(c, T0 + 31 * D);
+        assert!(visible(c, a, T0 + 31 * D), "{name}: and protected");
+        assert_eq!(visible(c, b, T0 + 31 * D), !open.is_empty(), "{name}: the new record follows its own rule");
+    }
+}
+
+#[test]
+fn retiring_or_forgetting_a_protected_head_ends_its_protection_and_the_ordinary_grace_applies() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let u1 = ck(c, "s1", "main", "one", &["x"], &[], &s, T0);
+    let u2 = ck(c, "s2", "main", "two", &["x"], &[], &s, T0);
+    let u3 = ck(c, "s3", "main", "three", &["x"], &[], &s, T0);
+    let t1 = T0 + 5 * D;
+    walk(c, t1);
+    assert!(matches!(policy::retire(c, "p", u1, Trust::Agent, &s, t1).unwrap(), RetireOutcome::Retired { .. }));
+    assert!(matches!(forget(c, Target::Id(u2), Trust::User, t1), ForgetOutcome::Done { .. }));
+    assert!(!visible(c, u1, t1) && !visible(c, u2, t1) && visible(c, u3, t1));
+    assert_eq!(prune_at(c, t1 + 8 * D), 2, "both leave 7 days after their change");
+    walk(c, T0 + 31 * D);
+    assert!(visible(c, u3, T0 + 31 * D), "the unrelated head is still protected");
+}
+
+#[test]
+fn a_restored_head_is_protected_again_and_no_older_row_takes_its_place() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let older = ck(c, "s0", "main", "an older finished checkpoint", &[], &[], &s, T0);
+    let head = ck(c, "s1", "main", "the task", &["step one"], &[], &s, T0 + H);
+    let t1 = T0 + 5 * D;
+    walk(c, t1);
+    assert!(matches!(forget(c, Target::Id(head), Trust::User, t1), ForgetOutcome::Done { .. }));
+    walk(c, T0 + 6 * D);
+    assert_eq!(policy::restore(c, "p", head, &s, T0 + 6 * D).unwrap(), RestoreOutcome::Restored(vec![head]));
+    walk(c, T0 + 31 * D);
+    assert!(visible(c, head, T0 + 31 * D), "the exact last head is protected again");
+    assert!(!visible(c, older, T0 + 31 * D), "the older row follows its ordinary lifetime");
+}
+
+// ---- 0017 P8d1: the position of a task through its API ----
+
+/// A summary write with an explicit continuation (the summarizer's path), unfinished through open.
+#[allow(clippy::too_many_arguments)]
+fn sum_cont(c: &mut Connection, sess: &str, eid: &str, goal: &str, sources: &[i64], supersede: &[i64], cont: Option<policy::Cont>, s: &Settings, w: i64) -> Outcome {
+    let g = gs("main", Some('a'));
+    let input = policy::CheckpointInput { event_id: Some(eid), open: &["more"], ..cp(goal, sources) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_summary_in(&tx, &origin(Trust::Agent, sess, &g), &input, s, w, supersede, &[], cont).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+fn task_of(c: &Connection, head: i64) -> i64 {
+    c.query_row("SELECT id FROM task WHERE head_id = ?1", [head], |r| r.get(0)).unwrap()
+}
+
+fn expiry(c: &Connection, id: i64) -> i64 {
+    row(c, id).expires_ms
+}
+
+#[test]
+fn a_continuation_moves_the_position_and_the_membership_of_a_task_is_exactly_its_heads() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let other = agent_cp(c, "an unrelated finished input", &[], &s, T0);
+    let u1 = ck(c, "s1", "main", "the task", &["a"], &[], &s, T0 + H);
+    let task = task_of(c, u1);
+    let u2 = written(sum_cont(c, "s2", "sum-b", "the task", &[u1, other], &[], Some(policy::Cont { task, head: u1 }), &s, T0 + 2 * H)).0;
+    let u3 = written(sum_cont(c, "s2", "sum-c", "the task", &[u2, other], &[], Some(policy::Cont { task, head: u2 }), &s, T0 + 3 * H)).0;
+    assert_eq!([u1, u2, u3].map(|i| state(c, i)), ["superseded", "superseded", "active"]);
+    assert_eq!(expiry(c, u3), policy::HELD_EXPIRES);
+    assert_eq!(task_of(c, u3), task, "one task, its head moved");
+    let members: Vec<i64> = c.prepare("SELECT id FROM memory WHERE task_id = ?1 ORDER BY seq").unwrap().query_map([task], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(members, [u1, u2, u3], "the history of a task: its heads, not what they cite");
+    assert_eq!(c.query_row::<Option<i64>, _, _>("SELECT task_id FROM memory WHERE id = ?1", [other], |r| r.get(0)).unwrap(), None);
+    // the earlier heads wait out the ordinary grace from their own deadlines, the new head holds the position
+    assert_eq!([u1, u2].map(|i| expiry(c, i) < policy::HELD_EXPIRES), [true, true]);
+    assert_eq!(prune_at(c, T0 + 31 * D + 2 * H + 8 * D), 3, "u1, u2 and the finished input are deleted after their grace; the head stays");
+    assert!(exists(c, u3) && visible(c, u3, T0 + 100 * D));
+}
+
+#[test]
+fn a_write_names_its_predecessor_among_its_direct_sources_or_stands_alone() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let u1 = ck(c, "s1", "main", "the task", &["a"], &[], &s, T0);
+    let task = task_of(c, u1);
+    // a continuation whose sources do not contain the head: no provenance, no takeover
+    let u2 = written(sum_cont(c, "s2", "sum-b", "the task", &[], &[], Some(policy::Cont { task, head: u1 }), &s, T0 + H)).0;
+    assert_eq!([u1, u2].map(|i| state(c, i)), ["active", "active"]);
+    assert_ne!(task_of(c, u2), task);
+}
+
+#[test]
+fn a_stale_continuation_cannot_replace_an_advanced_head() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let u1 = ck(c, "s1", "main", "the task", &["a"], &[], &s, T0);
+    let task = task_of(c, u1);
+    let u2 = written(sum_cont(c, "s2", "sum-b", "the task", &[u1], &[], Some(policy::Cont { task, head: u1 }), &s, T0 + H)).0;
+    // a result that was assembled from u1 and commits later
+    let u3 = written(sum_cont(c, "s3", "sum-c", "the task", &[u1], &[u1], Some(policy::Cont { task, head: u1 }), &s, T0 + 2 * H)).0;
+    assert_eq!([u1, u2, u3].map(|i| state(c, i)), ["superseded", "active", "active"], "the newer head is untouched");
+    assert_eq!(c.query_row::<i64, _, _>("SELECT head_id FROM task WHERE id = ?1", [task], |r| r.get(0)).unwrap(), u2);
+    assert_eq!(expiry(c, u2), policy::HELD_EXPIRES);
+    // a continuation naming a head of another worktree or a closed task is refused the same way
+    assert_eq!(policy::close_task(c, "p", "w", task, T0 + 3 * H).unwrap(), policy::CloseOutcome::Closed);
+    let u4 = written(sum_cont(c, "s4", "sum-d", "the task", &[u2], &[], Some(policy::Cont { task, head: u2 }), &s, T0 + 4 * H)).0;
+    assert_eq!([u2, u4].map(|i| state(c, i)), ["active", "active"]);
+}
+
+#[test]
+fn an_invalid_limit_counts_only_the_rows_a_write_really_frees() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let u1 = ck(c, "s1", "main", "the task", &["a"], &[], &s, T0);
+    let task = task_of(c, u1);
+    let bad = Settings { checkpoints_per_worktree: Cap::Invalid, ..st() };
+    let limit_invalid = |o: &Outcome| matches!(o, Outcome::LimitInvalid(_));
+    // listing a held head in the supersede list frees nothing: it moves only through a continuation
+    assert!(limit_invalid(&sum_cont(c, "s2", "sum-b", "another", &[u1], &[u1], None, &bad, T0 + H)));
+    assert_eq!(state(c, u1), "active");
+    // a continuation frees the head it takes over, whether or not the list names it
+    let u2 = written(sum_cont(c, "s2", "sum-c", "the task", &[u1], &[], Some(policy::Cont { task, head: u1 }), &bad, T0 + 2 * H)).0;
+    assert_eq!([u1, u2].map(|i| state(c, i)), ["superseded", "active"]);
+    // an ordinary live row in the list still counts
+    let f = agent_cp(c, "chore", &[], &st(), T0 + 3 * H);
+    let g = gs("main", Some('a'));
+    let input = policy::CheckpointInput { event_id: Some("sum-d"), ..cp("finished", &[]) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_checkpoint_in(&tx, &origin(Trust::Agent, "s5", &g), &input, &bad, T0 + 4 * H, &[f]).unwrap();
+    tx.commit().unwrap();
+    written(out);
+    assert_eq!(state(c, f), "superseded");
+}
+
+#[test]
+fn closing_a_task_returns_its_head_to_its_own_deadline_never_a_renewed_lifetime() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let a = ck(c, "s1", "main", "closed in time", &["a"], &[], &s, T0);
+    let b = ck(c, "s2", "main", "closed late", &["b"], &[], &s, T0);
+    let keep = ck(c, "s3", "main", "stays open", &["c"], &[], &s, T0);
+    let (ta, tb, tk) = (task_of(c, a), task_of(c, b), task_of(c, keep));
+    assert_eq!(policy::close_task(c, "p", "w", ta, T0 + 10 * D).unwrap(), policy::CloseOutcome::Closed);
+    assert_eq!(expiry(c, a), T0 + 30 * D, "the deadline the checkpoint had when written");
+    assert_eq!(policy::close_task(c, "p", "w", ta, T0 + 11 * D).unwrap(), policy::CloseOutcome::AlreadyClosed);
+    assert_eq!(policy::close_task(c, "p", "other-worktree", tb, T0 + 11 * D).unwrap(), policy::CloseOutcome::NotFound, "another worktree's task");
+    assert_eq!(policy::close_task(c, "q", "w", tb, T0 + 11 * D).unwrap(), policy::CloseOutcome::NotFound, "another project's task");
+    assert_eq!(policy::close_task(c, "p", "w", 9999, T0 + 11 * D).unwrap(), policy::CloseOutcome::NotFound);
+    assert_eq!(expiry(c, b), policy::HELD_EXPIRES, "nothing else moved");
+    // closed after its own deadline: the ordinary grace runs from the closure, not a lifetime
+    let late = T0 + 50 * D;
+    assert_eq!(policy::close_task(c, "p", "w", tb, late).unwrap(), policy::CloseOutcome::Closed);
+    assert_eq!(expiry(c, b), late);
+    assert!(!visible(c, b, late + 1));
+    assert_eq!(prune_at(c, late + 6 * D), 1, "only a (expired long ago and past its grace)");
+    assert!(exists(c, b));
+    assert_eq!(prune_at(c, late + 8 * D), 1);
+    assert!(!exists(c, b));
+    assert_eq!(expiry(c, keep), policy::HELD_EXPIRES);
+    assert!(visible(c, keep, late + 100 * D));
+    assert!(c.query_row::<i64, _, _>("SELECT count(*) FROM task WHERE id IN (?1, ?2)", [tb, tk], |r| r.get(0)).unwrap() == 1, "a task goes with its deleted head, the open one stays");
+}
+
+#[test]
+fn a_restore_protects_again_only_the_exact_open_head_and_never_after_a_closure() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let u1 = ck(c, "s1", "main", "retired then restored", &["a"], &[], &s, T0);
+    let u2 = ck(c, "s2", "main", "closed then restored", &["b"], &[], &s, T0);
+    let t2 = task_of(c, u2);
+    assert!(matches!(policy::retire(c, "p", u1, Trust::User, &s, T0 + D).unwrap(), RetireOutcome::Retired { .. }));
+    assert_eq!(expiry(c, u1), T0 + 30 * D, "the position is given up with the own deadline");
+    assert!(matches!(policy::retire(c, "p", u2, Trust::User, &s, T0 + D).unwrap(), RetireOutcome::Retired { .. }));
+    assert_eq!(policy::close_task(c, "p", "w", t2, T0 + 2 * D).unwrap(), policy::CloseOutcome::Closed);
+    for id in [u1, u2] {
+        assert_eq!(policy::restore(c, "p", id, &s, T0 + 3 * D).unwrap(), RestoreOutcome::Unretired(id));
+    }
+    assert_eq!([u1, u2].map(|i| expiry(c, i)), [policy::HELD_EXPIRES, T0 + 30 * D], "the open head is held again, the closed task's head is ordinary");
+    assert!(visible(c, u1, T0 + 200 * D));
+    assert!(!visible(c, u2, T0 + 31 * D));
+}
+
+#[test]
+fn a_purged_head_leaves_no_task_and_its_number_is_never_reused() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let u1 = ck(c, "s1", "main", "the task", &["a"], &[], &s, T0);
+    let task = task_of(c, u1);
+    let u2 = written(sum_cont(c, "s2", "sum-b", "the task", &[u1], &[], Some(policy::Cont { task, head: u1 }), &s, T0 + H)).0;
+    assert!(policy::purge(c, "p", Target::Id(u2), &s, T0 + 2 * H).unwrap().is_some());
+    assert!(!exists(c, u2));
+    assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM task WHERE id = ?1", [task], |r| r.get(0)).unwrap(), 0);
+    assert_eq!(state(c, u1), "superseded", "no older record takes the place of the purged head");
+    assert!(!visible(c, u1, T0 + 31 * D));
+    let n = ck(c, "s3", "main", "new work", &["x"], &[], &s, T0 + 3 * H);
+    assert!(task_of(c, n) > task, "a number is never given out again");
+}
+
+#[test]
+fn many_open_tasks_make_no_operation_touch_more_than_its_own_rows() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let heads: Vec<i64> = (0..300).map(|i| ck(c, &format!("s{i}"), "main", &format!("task {i}"), &["x"], &[], &s, T0)).collect();
+    assert!(heads.iter().all(|h| expiry(c, *h) == policy::HELD_EXPIRES));
+    let t0 = task_of(c, heads[0]);
+    assert_eq!(policy::close_task(c, "p", "w", t0, T0 + D).unwrap(), policy::CloseOutcome::Closed);
+    assert_eq!(expiry(c, heads[0]), T0 + 30 * D);
+    let held: i64 = c.query_row("SELECT count(*) FROM memory WHERE expires_ms = ?1", [policy::HELD_EXPIRES], |r| r.get(0)).unwrap();
+    assert_eq!(held, 299, "closing one task touched one row");
+    assert!(matches!(policy::retire(c, "p", heads[1], Trust::User, &s, T0 + 2 * D).unwrap(), RetireOutcome::Retired { .. }));
+    assert_eq!(prune_at(c, T0 + 60 * D), 2, "the closed head and the retired head went; 298 open heads and their 298 tasks stay");
+    assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM task", [], |r| r.get(0)).unwrap(), 298);
+    assert_eq!(prune_at(c, T0 + 400 * D), 0);
+    assert!(heads[2..].iter().all(|h| visible(c, *h, T0 + 400 * D)));
+}
+
+/// 0017 P8d1 (extra): the protected head of a task whose ancestor is still forgotten when the head itself is restored.
+#[test]
+fn a_restored_protected_head_with_a_still_forgotten_ancestor_regains_neither_protection_nor_eligibility() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let s = st();
+    let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
+    let b = agent_cp(c, "b", &[a], &s, T0);
+    // C is an unfinished summary holding B alone, so A is two edges away; C holds the protected position of its task
+    let cc = sum_open(c, "s1", "sum-c", "c", &["more"], &[b], &[], &s, T0);
+    assert_eq!(expiry(c, cc), policy::HELD_EXPIRES);
+    let task = task_of(c, cc);
+    // actual operations: B's root goes first (C is forgotten with it), then A's, so restoring B's root leaves A forgotten
+    let ForgetOutcome::Done { root_id: rb, .. } = forget(c, Target::Id(b), Trust::User, T0 + H) else { panic!() };
+    assert_eq!((state(c, cc), expiry(c, cc)), ("forgotten".to_string(), T0 + 30 * D), "the forget gave the position up with its own deadline");
+    let ForgetOutcome::Done { root_id: ra, cascade, .. } = forget(c, Target::Id(a), Trust::User, T0 + H) else { panic!() };
+    assert!(cascade.is_empty(), "b and c were already forgotten");
+    assert_eq!(policy::restore(c, "p", rb, &s, T0 + 2 * H).unwrap(), RestoreOutcome::Restored(vec![b, cc]));
+    assert_eq!(state(c, cc), "active");
+    assert!(visible(c, cc, T0 + 2 * H), "recall shows it as it does today");
+    assert!(policy::eligible_source(c, "p", cc).unwrap().is_none(), "a forgotten ancestor two edges away blocks it");
+    assert_eq!(expiry(c, cc), T0 + 30 * D, "an ineligible head is not held again: its own deadline stands");
+    let refused = sum_from(c, "s2", "w", "main", "sum-g1", (&[cc], &[]), T0 + 2 * H);
+    assert!(matches!(&refused, Outcome::Rejected(m) if m.contains(&cc.to_string())), "{refused:?}");
+    // a re-read and a restart grant nothing
+    let held = |c: &Connection| c.query_row::<i64, _, _>("SELECT count(*) FROM memory WHERE expires_ms = ?1", [policy::HELD_EXPIRES], |r| r.get(0)).unwrap();
+    assert_eq!(held(c), 0);
+    let reopened = membaton::db::open(std::path::Path::new(c.path().unwrap())).unwrap();
+    assert_eq!((held(&reopened), expiry(&reopened, cc)), (0, T0 + 30 * D));
+    assert!(policy::eligible_source(&reopened, "p", cc).unwrap().is_none());
+    // the task still names it (the number and the exact head are not moved by a restore)
+    assert_eq!(c.query_row::<i64, _, _>("SELECT head_id FROM task WHERE id = ?1", [task], |r| r.get(0)).unwrap(), cc);
+    // the ancestor's return makes it a usable source again
+    assert!(matches!(policy::restore(c, "p", ra, &s, T0 + 3 * H).unwrap(), RestoreOutcome::Restored(_)));
+    assert!(policy::eligible_source(c, "p", cc).unwrap().is_some());
+    let accepted = sum_from(c, "s2", "w", "main", "sum-g2", (&[cc], &[]), T0 + 3 * H);
+    assert!(matches!(accepted, Outcome::Written { .. }), "{accepted:?}");
+}
+
+
+// ---- the mark of a result kept apart (0017 P8d2) leaves with exactly its row ----
+
+fn meta_keys(c: &Connection) -> Vec<String> {
+    let mut st = c.prepare("SELECT k FROM meta WHERE k LIKE 'seg%' OR k LIKE 'ctl%' OR k LIKE 'keep%' ORDER BY k").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// Keys that look like a mark but are not one of a deleted row's, and the marks of rows that stay: none may be touched.
+fn neighbours(c: &Connection, ids: &[i64], live: i64) -> Vec<String> {
+    let mut keys: Vec<String> = ["seg_notes", "seg_0", "seg_-5", "seg_ 7", "segx_7", "seg", "seg_", "keep_seg_7", "ctlx_seg_7"].iter().map(|s| s.to_string()).collect();
+    for id in ids {
+        keys.extend([format!("seg_{id}_notes"), format!("seg_{id}x"), format!("seg_0{id}"), format!("seg_+{id}")]);
+    }
+    keys.push(format!("seg_{}", live + 5000)); // a positive id of no row at all
+    for k in &keys {
+        c.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [k]).unwrap();
+    }
+    policy::segregate(c, live).unwrap();
+    keys.push(format!("seg_{live}"));
+    keys.sort();
+    keys
+}
+
+#[test]
+fn a_purge_removes_exactly_the_mark_of_each_row_it_deletes_and_no_other_key() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let (a, _) = written(agent_dec(c, "t1", "one", &g, T0));
+    let (live, _) = written(agent_dec(c, "t2", "two", &g, T0));
+    policy::segregate(c, a).unwrap();
+    let mut expect = neighbours(c, &[a], live);
+    policy::purge(c, "p", Target::Id(a), &st(), T0).unwrap().unwrap();
+    expect.retain(|k| *k != format!("seg_{a}"));
+    assert_eq!(meta_keys(c), { let mut e: Vec<String> = expect.iter().filter(|k| k.starts_with("seg") || k.starts_with("ctl") || k.starts_with("keep")).cloned().collect(); e.sort(); e });
+    assert!(!policy::is_segregated(c, a).unwrap() && policy::is_segregated(c, live).unwrap());
+}
+
+#[test]
+fn a_prune_removes_exactly_the_marks_of_the_rows_it_deletes_and_no_other_key() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let (a, _) = written(agent_dec(c, "t1", "one", &g, T0));
+    walk(c, T0 + 400 * D);
+    let (live, _) = written(agent_dec(c, "t2", "two", &g, T0 + 400 * D));
+    policy::segregate(c, a).unwrap();
+    let mut expect = neighbours(c, &[a], live);
+    assert_eq!(prune_at(c, T0 + 400 * D), 1, "only the old row goes");
+    expect.retain(|k| *k != format!("seg_{a}"));
+    let mut e: Vec<String> = expect.into_iter().filter(|k| k.starts_with("seg") || k.starts_with("ctl") || k.starts_with("keep")).collect();
+    e.sort();
+    assert_eq!(meta_keys(c), e);
+    assert!(!policy::is_segregated(c, a).unwrap() && policy::is_segregated(c, live).unwrap());
+}
+
+// ---- 0017 P8d4 H: a rewind that spares the ranges of rows that are not active leaves nothing servable that the broad one removes ----
+
+fn give_range(c: &Connection, id: i64) {
+    c.execute("INSERT INTO memory_range(memory_id, from_offset, to_offset, range_sha, path_sha, parser) VALUES (?1, 0, 10, zeroblob(32), zeroblob(32), 1)", [id]).unwrap();
+}
+
+fn ranged(c: &Connection, id: i64) -> bool {
+    c.query_row("SELECT count(*) FROM memory_range WHERE memory_id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap() == 1
+}
+
+/// What an excerpt needs of the stored side: a range and a witness (the rest stands on the file, which no row state can supply).
+fn servable(c: &Connection, id: i64, now: i64) -> bool {
+    ranged(c, id) && policy::excerpt_witness(c, "p", id, now).unwrap().is_some()
+}
+
+/// A checkpoint of the session (host, session id, worktree) written as the product writes it, with the range it gets at that moment.
+fn ranged_cp(c: &mut Connection, (host, ses, wt): (&str, &str, &str), goal: &str, replaces: &[i64], s: &Settings, w: i64) -> i64 {
+    let git = gs("main", Some('a'));
+    let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(ses), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
+    let tx = c.transaction().unwrap();
+    let id = written(policy::write_checkpoint_in(&tx, &o, &cp(goal, &[]), s, w, replaces).unwrap()).0;
+    tx.commit().unwrap();
+    give_range(c, id);
+    id
+}
+
+/// Rows of every class that can hold a range after a rewind, built only by the product's own operations (the range is added where the
+/// product adds it: on the row it has just written). Named by what they are: active, plain successor, limit eviction, forget and retire
+/// (both later restored), and the same session's row in another worktree plus the other session's and the other host's rows.
+struct World {
+    active: i64,
+    newest: i64,
+    successor: i64,
+    replaced: i64,
+    evicted: i64,
+    forgotten: i64,
+    retired: i64,
+    elsewhere: i64,
+    other_session: i64,
+    other_host: i64,
+}
+
+impl World {
+    fn all(&self) -> [i64; 10] {
+        [self.active, self.newest, self.successor, self.replaced, self.evicted, self.forgotten, self.retired, self.elsewhere, self.other_session, self.other_host]
+    }
+    /// The rows of the rewound session (host codex, session s1) in any state or worktree.
+    fn own(&self) -> [i64; 8] {
+        [self.active, self.newest, self.successor, self.replaced, self.evicted, self.forgotten, self.retired, self.elsewhere]
+    }
+}
+
+fn world(c: &mut Connection) -> World {
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(5), ..st() };
+    let evicted = ranged_cp(c, ("codex", "s1", "w"), "evicted", &[], &s, T0);
+    let replaced = ranged_cp(c, ("codex", "s1", "w"), "replaced", &[], &s, T0 + 1);
+    let active = ranged_cp(c, ("codex", "s1", "w"), "active", &[], &s, T0 + 2);
+    let forgotten = ranged_cp(c, ("codex", "s1", "w"), "forgotten", &[], &s, T0 + 3);
+    let retired = ranged_cp(c, ("codex", "s1", "w"), "retired", &[], &s, T0 + 4);
+    let successor = ranged_cp(c, ("codex", "s1", "w"), "successor", &[replaced], &s, T0 + 5);
+    let newest = ranged_cp(c, ("codex", "s1", "w"), "newest", &[], &s, T0 + 6);
+    let elsewhere = ranged_cp(c, ("codex", "s1", "w2"), "elsewhere", &[], &s, T0 + 6);
+    let other_session = ranged_cp(c, ("codex", "s2", "w3"), "other session", &[], &s, T0 + 7);
+    let other_host = ranged_cp(c, ("claude", "s1", "w4"), "other host", &[], &s, T0 + 8);
+    let w = World { active, newest, successor, replaced, evicted, forgotten, retired, elsewhere, other_session, other_host };
+    let st_of = |c: &Connection, id: i64| {
+        let r = row(c, id);
+        (r.state, r.forget_root_id)
+    };
+    assert_eq!(st_of(c, replaced).0, "superseded", "setup: a plain successor replaced it");
+    assert_eq!(st_of(c, evicted), ("forgotten".into(), None), "setup: the limit evicted the oldest active row");
+    // the product withdraws the range of a forget root and of a retirement; a plain replacement and a limit eviction keep it
+    assert!(matches!(forget(c, Target::Id(forgotten), Trust::Agent, T0 + 10), ForgetOutcome::Done { .. }));
+    assert!(matches!(policy::retire(c, "p", retired, Trust::Agent, &s, T0 + 11).unwrap(), RetireOutcome::Retired { .. }));
+    for (id, kept) in [(active, true), (newest, true), (successor, true), (replaced, true), (evicted, true), (forgotten, false), (retired, false), (elsewhere, true), (other_session, true), (other_host, true)] {
+        assert_eq!(ranged(c, id), kept, "setup: the range of row {id}");
+    }
+    w
+}
+
+/// The independent reference: the broad rewind as it was before (every range of any row of the host and session), with the same boundary.
+fn broad_rewind(c: &Connection, at: u64) {
+    c.execute("DELETE FROM memory_range WHERE EXISTS (SELECT 1 FROM memory m WHERE m.id = memory_range.memory_id AND m.host = 'codex' AND m.session_id = 's1')", []).unwrap();
+    c.execute("INSERT INTO meta(k, v) VALUES (?1, ?2)", rusqlite::params![membaton::summarizer::excerpt::rewind_key("codex", "s1"), at.to_string()]).unwrap();
+}
+
+/// The production rewind.
+fn real_rewind(c: &Connection, at: u64) {
+    membaton::summarizer::excerpt::note_rewind(c, "codex", "s1", at, false).unwrap();
+}
+
+#[test]
+fn a_rewind_that_removes_only_the_active_ranges_leaves_nothing_servable_that_the_broad_one_removes_through_every_supported_transition() {
+    let (mut broad, mut narrow) = (db(), db());
+    let (wb, wn) = (world(&mut broad.conn), world(&mut narrow.conn));
+    assert_eq!(wb.all(), wn.all(), "setup: the same rows in both");
+    let now = T0 + H;
+    let check = |label: &str, broad: &Connection, narrow: &Connection| {
+        for id in wb.all() {
+            // the claim: the same rows can be served, whatever physical metadata the narrower rewind leaves
+            assert_eq!(servable(broad, id, now), servable(narrow, id, now), "{label}: row {id} servable");
+            // a range only the narrower one keeps belongs to a row that is not active
+            if ranged(narrow, id) && !ranged(broad, id) {
+                assert_ne!(row(narrow, id).state, "active", "{label}: row {id} keeps a range while active");
+            }
+        }
+        if label != "before" {
+            // after the rewind nothing of the session is servable, whichever way a row came back
+            for id in wb.own() {
+                assert!(!servable(broad, id, now) && !servable(narrow, id, now), "{label}: row {id} of the rewound session is servable");
+            }
+        }
+    };
+    check("before", &broad.conn, &narrow.conn);
+    // the rewind itself
+    broad_rewind(&broad.conn, 5);
+    real_rewind(&narrow.conn, 5);
+    for c in [&broad.conn, &narrow.conn] {
+        assert_eq!(membaton::summarizer::excerpt::rewound(c, "codex", "s1").unwrap(), 5, "the same boundary");
+    }
+    check("rewound", &broad.conn, &narrow.conn);
+    // the physical residue, separate from what can be served: only the metadata of rows that are not active
+    let left: Vec<i64> = wn.all().into_iter().filter(|id| ranged(&narrow.conn, *id) && !ranged(&broad.conn, *id)).collect();
+    assert_eq!(left, [wn.replaced, wn.evicted], "only the plain successor's and the evicted row's ranges are left, neither of them active");
+    for id in [wb.active, wb.newest, wb.successor, wb.elsewhere] {
+        assert!(!ranged(&narrow.conn, id) && !ranged(&broad.conn, id), "every active range of the session goes, in every worktree");
+    }
+    for id in [wb.other_session, wb.other_host] {
+        assert!(ranged(&narrow.conn, id) && ranged(&broad.conn, id) && servable(&narrow.conn, id, now), "another session's and another host's rows are untouched");
+    }
+    // the control, on fresh copies of the same rows: only a database edit, which no supported operation makes, could serve the range the
+    // rewind left on an evicted row, and the broad rewind leaves nothing for the same edit to serve
+    let (mut cb, mut cn) = (db(), db());
+    let (xb, xn) = (world(&mut cb.conn), world(&mut cn.conn));
+    broad_rewind(&cb.conn, 5);
+    real_rewind(&cn.conn, 5);
+    for (c, x) in [(&cb.conn, xb.evicted), (&cn.conn, xn.evicted)] {
+        c.execute("UPDATE memory SET state = 'active' WHERE id = ?1", [x]).unwrap();
+    }
+    assert!(servable(&cn.conn, xn.evicted, now) && !servable(&cb.conn, xb.evicted, now), "the check is sensitive to exactly that edit");
+    // every supported route back to active, and the ones that must refuse, in both orders against the rewind
+    for (c1, c2) in [(&mut broad.conn, &mut narrow.conn)] {
+        for (label, op, want) in [
+            ("restore of the forget root", wb.forgotten, RestoreOutcome::Restored(vec![wb.forgotten])),
+            ("restore of the retirement", wb.retired, RestoreOutcome::Unretired(wb.retired)),
+        ] {
+            for c in [&mut *c1, &mut *c2] {
+                assert_eq!(policy::restore(c, "p", op, &st(), T0 + 20).unwrap(), want, "{label}");
+                assert_eq!(row(c, op).state, "active", "{label}");
+            }
+            check(label, c1, c2);
+        }
+        // a plain successor and an evicted row are no restore target: refused, unchanged, still unservable
+        for id in [wb.replaced, wb.evicted] {
+            for c in [&mut *c1, &mut *c2] {
+                let before = row(c, id).state;
+                assert_eq!(policy::restore(c, "p", id, &st(), T0 + 21).unwrap(), RestoreOutcome::NotFound, "row {id}: no route back to active");
+                assert_eq!(row(c, id).state, before);
+            }
+        }
+        check("refused restores", c1, c2);
+        // forgetting the replaced row and restoring it returns it to superseded, never to active; the evicted one is skipped by a forget
+        for c in [&mut *c1, &mut *c2] {
+            let ForgetOutcome::Done { root_id, .. } = forget(c, Target::Id(wb.replaced), Trust::User, T0 + 22) else { panic!("the user can forget a replaced row") };
+            assert!(!ranged(c, wb.replaced), "the forget withdraws the range of the replaced row");
+            assert_eq!(policy::restore(c, "p", root_id, &st(), T0 + 23).unwrap(), RestoreOutcome::Restored(vec![wb.replaced]));
+            assert_eq!(row(c, wb.replaced).state, "superseded");
+            forget(c, Target::Id(wb.evicted), Trust::User, T0 + 24);
+            assert_eq!(row(c, wb.evicted).state, "forgotten");
+            assert_eq!(row(c, wb.evicted).forget_root_id, None, "an eviction stays an eviction");
+            assert_eq!(policy::restore(c, "p", wb.evicted, &st(), T0 + 25).unwrap(), RestoreOutcome::NotFound);
+        }
+        check("forget and restore", c1, c2);
+        // an active row forgotten and restored has no range in either world, and positive work written after the rewind is served in both
+        for c in [&mut *c1, &mut *c2] {
+            let ForgetOutcome::Done { root_id, .. } = forget(c, Target::Id(wb.active), Trust::Agent, T0 + 26) else { panic!() };
+            assert_eq!(policy::restore(c, "p", root_id, &st(), T0 + 27).unwrap(), RestoreOutcome::Restored(vec![wb.active]));
+            assert!(!ranged(c, wb.active) && !servable(c, wb.active, now));
+            let fresh = ranged_cp(c, ("codex", "s1", "w"), "after the rewind", &[], &st(), T0 + 30);
+            assert!(servable(c, fresh, now), "new work after the rewind stays available");
+        }
+        check("after", c1, c2);
+        // purge removes what is left
+        for c in [&mut *c1, &mut *c2] {
+            policy::purge(c, "p", Target::Id(wb.replaced), &st(), T0 + 40).unwrap().unwrap();
+            assert!(!ranged(c, wb.replaced) && !exists(c, wb.replaced));
+        }
+    }
+}
+
+#[test]
+fn the_rewind_reads_the_active_session_index_and_probes_the_range_table_by_key() {
+    let d = db();
+    let plan: String = d
+        .conn
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM memory_range WHERE memory_id IN (SELECT id FROM memory INDEXED BY memory_ckpt_session WHERE kind = 'checkpoint' AND state = 'active' AND host = ?1 AND session_id = ?2)")
+        .unwrap()
+        .query_map(["codex", "s1"], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("memory_ckpt_session") && !plan.contains("SCAN memory_range"), "{plan}");
+}
+
+// ---- 0017 P8d4 U129: one selection of the due rows, reused by every step of a prune ----
+
+struct Raw {
+    state: &'static str,
+    expires: i64,
+    changed: Option<i64>,
+    standing: i64,
+    retired_decision: i64,
+    retired: Option<i64>,
+}
+
+const CREATED_AT: i64 = 0;
+
+/// Inserts one checkpoint row with exactly these lifecycle fields (the product writes them in many ways; the rule reads only these).
+fn raw_row(c: &Connection, now: i64, g: i64, r: &Raw) -> i64 {
+    let seq = policy::next_seq(c).unwrap();
+    c.execute(
+        "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms, host, session_id,
+           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, standing, decision_retired, retired_ms)
+         VALUES (?1, 'p', 'w', 'checkpoint', 'x', '{}', 'x', 'x', 'agent', ?2, 1, ?3, 'codex', 's1', ?3, ?3, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![seq, r.state, now - g + CREATED_AT, r.expires, r.changed, r.standing, r.retired_decision, r.retired],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+/// The rule, read independently of the SQL: a row is due when its expiry plus the grace has passed, or it left active and the wait from its
+/// retirement or state change (or creation) has passed.
+fn due(now: i64, g: i64, sg: i64, created: i64, r: &Raw) -> bool {
+    if r.expires + g <= now {
+        return true;
+    }
+    if r.state == "active" {
+        return false;
+    }
+    let from = if r.state == "superseded" && (r.standing == 1 || r.retired_decision == 1) { r.retired.or(r.changed).unwrap_or(created) } else { r.changed.unwrap_or(created) };
+    from + if r.standing == 1 && r.state == "superseded" { sg } else { g } <= now
+}
+
+/// Every combination of state, standing, explicit retirement, expiry and the three clocks, each at both sides of its boundary and missing,
+/// with sources between rows, tasks, and segment and restore marks. Returns (id, due by the independent reading) for every row.
+fn mixed_history(c: &mut Connection, now: i64, g: i64, sg: i64) -> Vec<(i64, bool)> {
+    let held = 253_402_300_799_999;
+    let near = [None, Some(now - g - 1), Some(now - g), Some(now - g + 1), Some(now - sg - 1), Some(now - sg), Some(now - sg + 1)];
+    let tx = c.transaction().unwrap();
+    let mut out = vec![];
+    for expires in [now - g - 1, now - g, now - g + 1, held] {
+        for state in ["active", "superseded", "forgotten"] {
+            for standing in [0, 1] {
+                for retired_decision in [0, 1] {
+                    for retired in near {
+                        for changed in near {
+                            let r = Raw { state, expires, changed, standing, retired_decision, retired };
+                            let id = raw_row(&tx, now, g, &r);
+                            out.push((id, due(now, g, sg, now - g + CREATED_AT, &r)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i, (id, _)) in out.iter().enumerate() {
+        if i % 7 == 0 && i >= 3 {
+            for (k, parent) in [out[i - 1].0, out[i - 3].0].into_iter().enumerate() {
+                tx.execute("INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, 'p')", rusqlite::params![id, parent, (k == 1).then_some("topic")]).unwrap();
+            }
+        }
+        if i % 11 == 0 {
+            tx.execute("INSERT INTO task(name, created_ms, head_id, head_expires_ms) VALUES ('t', 1, ?1, 1)", [id]).unwrap();
+        }
+        if i % 5 == 0 {
+            tx.execute("INSERT INTO meta(k, v) VALUES ('seg_' || ?1, '1'), ('rst_' || ?1, '1')", [id]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    out
+}
+
+/// The prune as it was before U129 (one scan of the table for each step), kept as the independent reference for the rows, links, tasks and marks.
+fn reference_prune(c: &mut Connection, now: i64, g: i64, sg: i64) {
+    let gone = "(m.expires_ms + ?1 <= ?2 OR (m.state <> 'active' AND
+        coalesce(CASE WHEN m.state = 'superseded' AND (m.standing = 1 OR m.decision_retired = 1) THEN m.retired_ms END, m.state_changed_ms, m.created_ms)
+        + CASE WHEN m.standing = 1 AND m.state = 'superseded' THEN ?4 ELSE ?1 END <= ?2))";
+    let gone_e = gone.replace("m.", "e.");
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let args = rusqlite::params![g, now, 0, sg];
+    let ids: Vec<i64> = tx.prepare(&format!("SELECT m.id FROM memory m NOT INDEXED WHERE {gone} ORDER BY m.seq")).unwrap().query_map(args, |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let mut link = tx
+        .prepare(&format!(
+            "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title)
+             SELECT c.memory_id, p.source_id, p.source_topic, p.source_title FROM memory_source c JOIN memory_source p ON p.memory_id = c.source_id
+             WHERE c.source_id = ?3 AND (p.source_topic IS NOT NULL OR EXISTS(SELECT 1 FROM memory e WHERE e.id = p.source_id AND NOT {gone_e}))
+             ON CONFLICT(memory_id, source_id) DO NOTHING"
+        ))
+        .unwrap();
+    for m in &ids {
+        link.execute(rusqlite::params![g, now, m, sg]).unwrap();
+    }
+    drop(link);
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let children: Vec<i64> = tx.prepare(&format!("SELECT DISTINCT memory_id FROM memory_source WHERE source_id IN ({list})")).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    for sql in [
+        format!("DELETE FROM task WHERE head_id IN (SELECT id FROM memory m WHERE {gone})"),
+        format!("DELETE FROM meta WHERE k IN (SELECT 'seg_' || id FROM memory m WHERE {gone})"),
+        format!("DELETE FROM meta WHERE k IN (SELECT 'rst_' || id FROM memory m WHERE {gone})"),
+        format!("DELETE FROM memory WHERE id IN (SELECT id FROM memory m WHERE {gone})"),
+    ] {
+        tx.execute(&sql, args).unwrap();
+    }
+    membaton::db::trim_missing_sources(&tx, Some(&children)).unwrap();
+    tx.commit().unwrap();
+}
+
+type Dump = (Vec<i64>, Vec<(i64, i64, Option<String>, String)>, Vec<(i64, Option<i64>)>, Vec<String>);
+
+fn dump(c: &Connection) -> Dump {
+    let q = |sql: &str| c.prepare(sql).unwrap();
+    let ids = q("SELECT id FROM memory ORDER BY id").query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let src = q("SELECT memory_id, source_id, source_topic, source_title FROM memory_source ORDER BY 1, 2").query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect();
+    let tasks = q("SELECT id, head_id FROM task ORDER BY id").query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+    let marks = q("SELECT k FROM meta WHERE k LIKE 'seg\\_%' ESCAPE '\\' OR k LIKE 'rst\\_%' ESCAPE '\\' ORDER BY k").query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    (ids, src, tasks, marks)
+}
+
+#[test]
+fn the_prune_takes_exactly_the_rows_the_rule_names_and_links_trims_and_marks_as_the_reference_does_at_every_boundary() {
+    let now = T0 + 100 * D;
+    let (g, sg) = (policy::ms(st().retention_grace), policy::ms(st().retention_standing_grace));
+    let (mut real, mut reference) = (db(), db());
+    let (a, b) = (mixed_history(&mut real.conn, now, g, sg), mixed_history(&mut reference.conn, now, g, sg));
+    assert_eq!(a, b, "setup: the same history twice");
+    let want: Vec<i64> = a.iter().filter(|(_, d)| *d).map(|(id, _)| *id).collect();
+    assert!(want.len() > 400 && want.len() < a.len() - 400, "setup: both sides of every boundary are present");
+    walk(&real.conn, now);
+    walk(&reference.conn, now);
+    let PruneOutcome::Done { deleted, .. } = policy::prune(&mut real.conn, &loaded(st()), now, false).unwrap() else { panic!() };
+    reference_prune(&mut reference.conn, now, g, sg);
+    assert_eq!(deleted, want.len(), "the count the independent reading gives");
+    let kept: Vec<i64> = a.iter().filter(|(_, d)| !*d).map(|(id, _)| *id).collect();
+    let (real_dump, ref_dump) = (dump(&real.conn), dump(&reference.conn));
+    assert_eq!(real_dump.0, kept, "exactly the rows the rule leaves");
+    assert_eq!(real_dump, ref_dump, "links, tasks and marks as the reference leaves them");
+    assert!(real_dump.1.iter().any(|s| s.2.is_none()) && !real_dump.2.is_empty() && !real_dump.3.is_empty(), "setup: links, tasks and marks survive for the rows kept");
+}
+
+#[test]
+fn a_prune_past_the_usual_parameter_count_relinks_deletes_and_leaves_the_rest_as_one_bound_list() {
+    let now = T0 + 100 * D;
+    let g = policy::ms(st().retention_grace);
+    let mut d = db();
+    let c = &mut d.conn;
+    let old = Raw { state: "superseded", expires: now - 2 * g, changed: Some(now - 2 * g), standing: 0, retired_decision: 0, retired: None };
+    let live = Raw { state: "active", expires: now + g, changed: None, standing: 0, retired_decision: 0, retired: None };
+    let (parent, middle, child);
+    {
+        parent = raw_row(c, now, g, &live);
+        middle = raw_row(c, now, g, &old);
+        child = raw_row(c, now, g, &live);
+        c.execute("INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, NULL, 'parent'), (?3, ?1, NULL, 'middle')", [middle, parent, child]).unwrap();
+    }
+    let tx = c.transaction().unwrap();
+    let many: Vec<i64> = (0..40_000).map(|_| raw_row(&tx, now, g, &old)).collect();
+    tx.commit().unwrap();
+    walk(c, now);
+    let PruneOutcome::Done { deleted, .. } = policy::prune(c, &loaded(st()), now, false).unwrap() else { panic!() };
+    assert_eq!(deleted, many.len() + 1, "every due row, however many");
+    assert!(exists(c, parent) && exists(c, child) && !exists(c, middle) && !exists(c, many[0]) && !exists(c, many[39_999]));
+    assert_eq!(sources(c, child), [(parent, "parent".to_string()), (middle, "middle".to_string())], "the middle row's parent reaches its child, and the child keeps its row naming the deleted one");
+    let left: i64 = c.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 2);
+}
+
+#[test]
+fn a_prune_that_fails_after_the_deletes_changes_nothing_and_a_later_prune_does_the_whole_work() {
+    let now = T0 + 100 * D;
+    let (g, sg) = (policy::ms(st().retention_grace), policy::ms(st().retention_standing_grace));
+    let (mut real, mut reference) = (db(), db());
+    mixed_history(&mut real.conn, now, g, sg);
+    mixed_history(&mut reference.conn, now, g, sg);
+    for c in [&real.conn, &reference.conn] {
+        c.execute("INSERT INTO tombstone(project_id, key_type, key, at_ms, until_ms) VALUES ('p', 'topic', 'k', 1, 2)", []).unwrap();
+        walk(c, now);
+    }
+    let before = dump(&real.conn);
+    // a real failure inside the transaction, after the rows, links, tasks and marks were already changed
+    real.conn.execute_batch("CREATE TEMP TRIGGER stop_prune BEFORE DELETE ON tombstone BEGIN SELECT RAISE(ABORT, 'stop'); END").unwrap();
+    assert!(policy::prune(&mut real.conn, &loaded(st()), now, false).is_err());
+    assert_eq!(dump(&real.conn), before, "rolled back whole: rows, links, tasks and marks");
+    real.conn.execute_batch("DROP TRIGGER stop_prune").unwrap();
+    assert!(matches!(policy::prune(&mut real.conn, &loaded(st()), now, false).unwrap(), PruneOutcome::Done { .. }));
+    reference_prune(&mut reference.conn, now, g, sg);
+    assert_eq!(dump(&real.conn), dump(&reference.conn), "the later prune does exactly the work the reference does");
+    let tombs: i64 = real.conn.query_row("SELECT count(*) FROM tombstone", [], |r| r.get(0)).unwrap();
+    assert_eq!(tombs, 0);
+}
+
+#[test]
+fn the_due_rows_are_relinked_in_ascending_seq_even_when_their_ids_run_the_other_way() {
+    let now = T0 + 100 * D;
+    let (g, sg) = (policy::ms(st().retention_grace), policy::ms(st().retention_standing_grace));
+    let build = |c: &Connection| -> (i64, i64, i64, i64) {
+        let old = Raw { state: "superseded", expires: now - 2 * g, changed: Some(now - 2 * g), standing: 0, retired_decision: 0, retired: None };
+        let live = Raw { state: "active", expires: now + g, changed: None, standing: 0, retired_decision: 0, retired: None };
+        // ids: child, newer due row, older due row, parent; seqs run the other way for the two due rows
+        let (child, newer, older, parent) = (raw_row(c, now, g, &live), raw_row(c, now, g, &old), raw_row(c, now, g, &old), raw_row(c, now, g, &live));
+        c.execute("UPDATE memory SET seq = seq + 100000 WHERE id = ?1", [newer]).unwrap();
+        let (sn, so): (i64, i64) = (c.query_row("SELECT seq FROM memory WHERE id = ?1", [newer], |r| r.get(0)).unwrap(), c.query_row("SELECT seq FROM memory WHERE id = ?1", [older], |r| r.get(0)).unwrap());
+        assert!(sn > so && newer < older, "setup: the id order and the seq order of the two due rows differ");
+        for (m, s, t) in [(child, newer, "newer"), (newer, older, "older"), (older, parent, "parent")] {
+            c.execute("INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, NULL, ?3)", rusqlite::params![m, s, t]).unwrap();
+        }
+        (child, newer, older, parent)
+    };
+    let (mut real, mut reference) = (db(), db());
+    let (child, newer, older, parent) = build(&real.conn);
+    assert_eq!((child, newer, older, parent), build(&reference.conn));
+    walk(&real.conn, now);
+    walk(&reference.conn, now);
+    assert!(matches!(policy::prune(&mut real.conn, &loaded(st()), now, false).unwrap(), PruneOutcome::Done { deleted: 2, .. }));
+    reference_prune(&mut reference.conn, now, g, sg);
+    assert_eq!(dump(&real.conn), dump(&reference.conn));
+    // the older due row first: its parent reaches the newer one, which then passes it on to the child (the other order would lose it)
+    let child_sources: Vec<i64> = dump(&real.conn).1.iter().filter(|s| s.0 == child).map(|s| s.1).collect();
+    assert_eq!(child_sources, [newer, parent], "the child keeps its row naming the deleted one and gains exactly the surviving ancestor");
+    assert!(!child_sources.contains(&older));
+}
+
+// ---- 0017 P8d4 U136: a new unfinished checkpoint is stored held from its first write ----
+
+/// Test-only observations on this connection: every checkpoint insert and every later write of a checkpoint's expiry, with the value written.
+fn observe_expiry(c: &Connection) {
+    c.execute_batch(
+        "CREATE TEMP TABLE obs(what TEXT, id INTEGER, expires INTEGER);
+         CREATE TEMP TRIGGER obs_insert AFTER INSERT ON main.memory WHEN NEW.kind = 'checkpoint' BEGIN INSERT INTO obs VALUES ('insert', NEW.id, NEW.expires_ms); END;
+         CREATE TEMP TRIGGER obs_expiry AFTER UPDATE OF expires_ms ON main.memory WHEN NEW.kind = 'checkpoint' BEGIN INSERT INTO obs VALUES ('expiry', NEW.id, NEW.expires_ms); END;",
+    )
+    .unwrap();
+}
+
+fn writes_of(c: &Connection, id: i64) -> Vec<(String, i64)> {
+    c.prepare("SELECT what, expires FROM obs WHERE id = ?1 ORDER BY rowid").unwrap().query_map([id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn count(c: &Connection, table: &str) -> i64 {
+    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+}
+
+/// (task, created_ms, head_expires_ms, closed) of the task whose head is `head`, and the task the row names back.
+fn task_at(c: &Connection, head: i64) -> (i64, i64, i64, Option<i64>, Option<i64>) {
+    c.query_row(
+        "SELECT t.id, t.created_ms, t.head_expires_ms, t.closed_ms, m.task_id FROM task t JOIN memory m ON m.id = t.head_id WHERE t.head_id = ?1",
+        [head],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .unwrap()
+}
+
+fn sequence(c: &Connection, table: &str) -> i64 {
+    c.query_row("SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = ?1), 0)", [table], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn a_new_unfinished_checkpoint_is_inserted_held_with_its_ordinary_deadline_in_the_task_and_never_given_a_second_expiry() {
+    let s = st();
+    let ordinary = |w: i64| w + s.retention_checkpoint.as_millis() as i64;
+    let mut d = db();
+    let c = &mut d.conn;
+    observe_expiry(c);
+    // a new task: the first write already holds the position; the task keeps the ordinary deadline; the row is linked without an expiry write
+    let w1 = T0 + H;
+    let new = ck(c, "s1", "main", "new task", &["a"], &[], &s, w1);
+    assert_eq!(writes_of(c, new), [("insert".to_string(), policy::HELD_EXPIRES)]);
+    let (task, created, deadline, closed, linked) = task_at(c, new);
+    assert_eq!((created, deadline, closed, linked), (w1, ordinary(w1), None, Some(task)));
+    assert_eq!(expiry(c, new), policy::HELD_EXPIRES);
+    // a next action alone is unfinished too; ordinary, empty and sanitized-empty work keep the ordinary expiry at once and take no task
+    let next = ck(c, "s2", "main", "next only", &[], &["run it"], &s, w1 + 1);
+    assert_eq!(writes_of(c, next), [("insert".to_string(), policy::HELD_EXPIRES)]);
+    for (i, (goal, open, nxt)) in [("ordinary", vec![], vec![]), ("blank", vec!["   "], vec!["\t"]), ("removed by sanitizing", vec!["\u{200b}"], vec![])].into_iter().enumerate() {
+        let w = w1 + 10 + i as i64;
+        let id = ck(c, &format!("f{i}"), "main", goal, &open, &nxt, &s, w);
+        assert_eq!(writes_of(c, id), [("insert".to_string(), ordinary(w))], "{goal}");
+        assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM task WHERE head_id = ?1", [id], |r| r.get(0)).unwrap(), 0, "{goal}");
+    }
+    // a rejected write and a replay leave no row, no task and no write behind
+    let (memories, tasks, seen) = (count(c, "memory"), count(c, "task"), count(c, "obs"));
+    let bad = policy::CheckpointInput { open: &["x"], ..cp("rejected", &[999_999]) };
+    assert!(matches!(policy::write_checkpoint(c, &origin(Trust::Agent, "s9", &gs("main", Some('a'))), &bad, &s, w1 + 100).unwrap(), Outcome::Rejected(_)));
+    assert_eq!((count(c, "memory"), count(c, "task"), count(c, "obs")), (memories, tasks, seen));
+    let first = sum_open(c, "s3", "evt-1", "replayed", &["x"], &[], &[], &s, w1 + 200);
+    let (memories, tasks, seen) = (count(c, "memory"), count(c, "task"), count(c, "obs"));
+    let again = sum_open(c, "s3", "evt-1", "replayed", &["x"], &[], &[], &s, w1 + 300);
+    assert_eq!(again, first);
+    assert_eq!((count(c, "memory"), count(c, "task"), count(c, "obs")), (memories, tasks, seen), "a replay writes nothing");
+    assert_eq!(writes_of(c, first), [("insert".to_string(), policy::HELD_EXPIRES)]);
+    // a proven continuation: the new head is inserted held, takes over the task (no new one) with its own ordinary deadline, and the
+    // predecessor gets its own deadline back with one write of its own
+    let (t0, before) = (task, count(c, "task"));
+    let w2 = w1 + 2 * H;
+    let next_head = written(sum_cont(c, "s4", "sum-b", "new task", &[new], &[], Some(policy::Cont { task: t0, head: new }), &s, w2)).0;
+    assert_eq!(writes_of(c, next_head), [("insert".to_string(), policy::HELD_EXPIRES)]);
+    assert_eq!(count(c, "task"), before);
+    assert_eq!(task_at(c, next_head), (t0, created, ordinary(w2), None, Some(t0)));
+    assert_eq!(writes_of(c, new), [("insert".to_string(), policy::HELD_EXPIRES), ("expiry".to_string(), ordinary(w1).max(w2))]);
+    assert_eq!((state(c, new), expiry(c, new)), ("superseded".to_string(), ordinary(w1)));
+}
+
+#[test]
+fn a_failure_while_linking_or_at_the_end_leaves_no_task_no_row_and_no_used_number() {
+    let s = st();
+    let mut d = db();
+    let c = &mut d.conn;
+    let g = gs("main", Some('a'));
+    let base = ck(c, "s0", "main", "committed head", &["a"], &[], &s, T0 + H);
+    let done = ck(c, "f0", "main", "finished work", &[], &[], &s, T0 + H);
+    let state_of = |c: &Connection| (count(c, "memory"), count(c, "task"), count(c, "memory_source"), sequence(c, "memory"), sequence(c, "task"));
+    let before = state_of(c);
+    let srcs = [done];
+    let input = || policy::CheckpointInput { open: &["more"], ..cp("failing write", &srcs) };
+    let w = T0 + 2 * H;
+    // each failing statement of the write, in turn: no partial source row, task or memory row survives, the sequences are not advanced
+    for (name, ddl) in [
+        ("the task insert", "CREATE TEMP TRIGGER stop BEFORE INSERT ON main.task BEGIN SELECT RAISE(ABORT, 'stop'); END"),
+        ("the link", "CREATE TEMP TRIGGER stop BEFORE UPDATE OF task_id ON main.memory BEGIN SELECT RAISE(ABORT, 'stop'); END"),
+    ] {
+        c.execute_batch(ddl).unwrap();
+        assert!(policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &g), &input(), &s, w).is_err(), "{name}");
+        c.execute_batch("DROP TRIGGER stop").unwrap();
+        assert_eq!(state_of(c), before, "{name}");
+    }
+    // a failure after the whole write, at the end of the transaction
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    assert!(matches!(policy::write_checkpoint_in(&tx, &origin(Trust::Agent, "s1", &g), &input(), &s, w, &[]).unwrap(), Outcome::Written { .. }));
+    drop(tx);
+    assert_eq!(state_of(c), before, "rolled back at the end");
+    // the same write then succeeds with the next numbers, and a committed removal never gives its number back
+    let (id, _) = written(policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &g), &input(), &s, w).unwrap());
+    assert_eq!((id, task_at(c, id).0), (before.3 + 1, before.4 + 1));
+    assert_eq!(prune_at(c, T0 + 45 * D), 1, "the finished checkpoint goes, the heads stay");
+    let (next, _) = written(policy::write_checkpoint(c, &origin(Trust::Agent, "s2", &g), &policy::CheckpointInput { open: &["again"], ..cp("after the removal", &[]) }, &s, T0 + 46 * D).unwrap());
+    assert_eq!((next > id, task_at(c, next).0 > task_at(c, id).0, exists(c, done), exists(c, base)), (true, true, false, true));
+    // a failure while a continuation moves the position leaves the old head holding it
+    let held = task_at(c, id).0;
+    c.execute_batch("CREATE TEMP TRIGGER stop BEFORE UPDATE OF head_id ON main.task BEGIN SELECT RAISE(ABORT, 'stop'); END").unwrap();
+    let again = (count(c, "memory"), count(c, "task"));
+    let cont = Some(policy::Cont { task: held, head: id });
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let srcs2 = [id];
+    let input2 = policy::CheckpointInput { open: &["more"], ..cp("failing write", &srcs2) };
+    assert!(policy::write_summary_in(&tx, &origin(Trust::Agent, "s3", &g), &input2, &s, T0 + 47 * D, &[], &[], cont).is_err());
+    drop(tx);
+    c.execute_batch("DROP TRIGGER stop").unwrap();
+    assert_eq!(((count(c, "memory"), count(c, "task")), expiry(c, id), state(c, id)), (again, policy::HELD_EXPIRES, "active".to_string()));
 }
