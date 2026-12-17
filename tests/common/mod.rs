@@ -11,8 +11,10 @@ impl TempDir {
     /// skipped, never reused (it would hand a test that run's repository and database).
     pub fn new(tag: &str) -> TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
+        // Windows may supply TEMP as an 8.3 alias. Evidence fixtures need the same name as the open handle.
+        let root = dunce::canonicalize(std::env::temp_dir()).expect("resolve the test temporary directory");
         loop {
-            let p = std::env::temp_dir().join(format!("membaton-test-{}-{}-{}", std::process::id(), tag, N.fetch_add(1, Ordering::SeqCst)));
+            let p = root.join(format!("membaton-test-{}-{}-{}", std::process::id(), tag, N.fetch_add(1, Ordering::SeqCst)));
             match std::fs::create_dir(&p) {
                 Ok(()) => return TempDir(p),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
