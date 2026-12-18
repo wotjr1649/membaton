@@ -5,4 +5,4 @@
 - Contract wordings settled at the close: a row stamped during a forward clock jump stays the newest work until later work passes it ([storage](../../specs/storage.md#lifetime-rules) item 7); an eligible-again session is silent in the wait notice (keeps an open episode of the same reason, starts none, ends one of another reason).
 - Not done: compressed catch-up, late marks, an old-backlog share, and any repair of rows written late before the fix (they keep the write time as their work time).
 - Operation: released as 0.14.0 ([U222](../../specs/decisions.md#u222)); after the installation the temporary `summarizer.daily_calls` 0 pause was removed.
-- Next: change 0021 ([U221](../../specs/decisions.md#u221)).
+- Next: change 0021, the parser fix for the Claude `api-request-blob` record, then the [U221](../../specs/decisions.md#u221) redesign as 0022 and 0023 ([U223](../../specs/decisions.md#u223)).
