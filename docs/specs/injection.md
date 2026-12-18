@@ -19,7 +19,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - The checkpoint's `title` is `goal`.
 - `verified` keeps its column, schema key and limit, and is printed under the label "Tried:": in the start block, in a delta's full checkpoint, in the summarizer's rendering of the previous checkpoint ([summarizer-runs.md](summarizer-runs.md)) and in `membaton show` ([cli.md](cli.md)). Rows written before 0.4.0 hold verified commands and show under the same label until they expire; there is no migration.
 - Basis: the per-field p50-p90 lengths of the 7,686 claude-mem summaries on this PC. Some fields are below p90, so some rejections are expected.
-- The summarizer ([summarizer-runs.md](summarizer-runs.md)) writes checkpoints with these fields and limits; it fits its own over-limit output as that file states.
+- The summarizer ([summarizer-runs.md](summarizer-runs.md)) writes checkpoints with these fields and limits; it fits its own over-limit output as that file states. One table of these limits (`sanitize`) serves the MCP rejection, that fitting and the limits sentence of the summarizer's [instruction](summarizer-runs.md#input).
 
 ## Injection contract
 
@@ -39,9 +39,9 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 | Order | Block | Default limit |
 | --- | --- | --- |
 | 1 | Preface: the data block's first line, and the sentence on the labels only when a rendered decision line carries one ([Labels](#labels)) | about 60 tokens |
-| 2 | Requested task state, only at a valid resume or selection ([delivery.md](delivery.md#the-prompt-answer)): a `Task T<n>` line, then that task's latest eligible checkpoint in full: head line `[host · date · branch@sha7]` (the date in UTC as `YYYY-MM-DD`, and `-` for a missing sha), then Goal, Changed, Why, Relies on, Tried, Open and Next | [Checkpoint contract](#checkpoint-contract) limit (1,370 characters) |
+| 2 | Requested task state, only at a valid resume or selection ([delivery.md](delivery.md#the-prompt-answer)): a `Task T<n>` line, then that task's latest eligible checkpoint in full: head line `[host · date · branch@sha7]` (the UTC date of the checkpoint's work time as `YYYY-MM-DD`, and `-` for a missing sha), then Goal, Changed, Why, Relies on, Tried, Open and Next | [Checkpoint contract](#checkpoint-contract) limit (1,370 characters) |
 | 3 | Decision list: "Standing decisions (quoted from the user)", then "Decisions entered through the CLI", then "Decisions written by agents". Each line is `- <title>[ labels] — <preview>`: the title cut to 40 characters (a longer title becomes its first 39 characters and "…"), its labels, then the preview: the stored body as the live read returns it, each line break as one space, cut to 240 characters (a longer body becomes its first 239 and "…"; build constant `DECISION_PREVIEW_CHARS`); an empty body has no " — " | `inject.session_start.decisions` (15 lines) is the limit, a total over all groups, standing first, then CLI |
-| 4 | `Open tasks (user picks):` and at most three lines `- T<n> <short name>` for this worktree's newest open tasks, then `N more open tasks ("list tasks" shows them)` | 3 tasks |
+| 4 | `Open tasks (user picks):` and at most three lines `- T<n> <short name>` for this worktree's newest open tasks (the newest head work first, [work order](storage.md#work-order)), then `N more open tasks ("list tasks" shows them)` | 3 tasks |
 | Total | | Actual budget (default 1,200 tokens) |
 
 - A start, a late start and the start after compaction carry no checkpoint body, no other worktree's or branch's goal and no cross-worktree preview: only the decisions and the compact task index ([U122](decisions.md#u122), [U125](decisions.md#u125)). `inject.session_start.other_worktrees` is accepted for compatibility and has no effect. An index entry that is dropped is an omission, never a selection, and the index has no whole delivery id. Examples such as `continue T4` belong to user guidance and the question asked when a choice is needed, not to the index.
