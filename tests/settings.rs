@@ -1090,7 +1090,7 @@ fn p3a_files_without_a_repeated_key_are_unchanged_by_the_resolution() {
 #[test]
 fn p4_the_stale_wait_limit_has_a_default_a_range_a_fallback_and_is_file_only() {
     let d = TempDir::new("set");
-    assert_eq!(load(d.path(), &no_env).settings.summarizer.skip_after, Duration::from_secs(24 * 3600));
+    assert_eq!(load(d.path(), &no_env).settings.summarizer.skip_after, Duration::from_secs(30 * 86_400));
     for (v, want) in [("1h", 3600), ("24h", 86_400), ("2d", 2 * 86_400), ("365d", 365 * 86_400), ("8760h", 8760 * 3600)] {
         put(&d, format!("{{\"summarizer\": {{\"skip_after\": \"{v}\"}}}}").as_bytes());
         let l = load(d.path(), &no_env);
@@ -1102,14 +1102,14 @@ fn p4_the_stale_wait_limit_has_a_default_a_range_a_fallback_and_is_file_only() {
         put(&d, format!("{{\"summarizer\": {{\"skip_after\": {v}}}}}").as_bytes());
         let l = load(d.path(), &no_env);
         assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with("summarizer.skip_after"), "{v}: {:?}", l.errors);
-        assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(24 * 3600), "{v}");
+        assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(30 * 86_400), "{v}");
     }
     // file only: the environment variable changes nothing
     std::fs::remove_file(settings_path(d.path())).unwrap();
     let env = |n: &str| (n == env_name("summarizer.skip_after")).then(|| "2h".to_string());
     let l = load(d.path(), &env);
     assert!(l.errors.is_empty());
-    assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(24 * 3600));
+    assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(30 * 86_400));
     // the writer validates like the loader
     set(d.path(), "summarizer.skip_after", "36h").unwrap();
     assert!(set(d.path(), "summarizer.skip_after", "0h").is_err() && set(d.path(), "summarizer.skip_after", "off").is_err());

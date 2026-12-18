@@ -21,7 +21,8 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// 5: Claude `repl-mode` and Codex web search extension records (U115).
 /// 6: Codex sleep completions and inter-agent communication metadata (U213).
 /// 7: Claude `derived-from`, `call-started` and `file-history-delta` records (U217, U218).
-pub const PARSER: i64 = 7;
+/// 8: Claude `api-request-blob` of any message shape, left out whole by its top-level shape (U223, U224).
+pub const PARSER: i64 = 8;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 pub const TEXT_MAX: usize = 2000;
@@ -470,8 +471,6 @@ enum FieldKind {
     Objs,
     /// `system` and `tools` arrays.
     Shape,
-    /// A request blob's message.
-    Msg,
     /// A string that is not blank.
     Name,
     /// A string equal to the literal.
@@ -515,7 +514,7 @@ enum FieldKind {
 const CLAUDE_META: &[(&str, &[(&str, FieldKind)])] = &[
     ("api-request-route", &[("provider", FieldKind::Str), ("credential", FieldKind::Str)]),
     ("api-request-shape", &[("shapeHash", FieldKind::Str), ("timestamp", FieldKind::Str), ("version", FieldKind::Str), ("shape", FieldKind::Shape)]),
-    ("api-request-blob", &[("hash", FieldKind::Str), ("message", FieldKind::Msg)]),
+    ("api-request-blob", &[("hash", FieldKind::Str), ("message", FieldKind::Obj)]),
     (
         "api-request",
         &[
@@ -595,7 +594,6 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Strs => all(Value::is_string),
         FieldKind::Objs => all(Value::is_object),
         FieldKind::Shape => ["system", "tools"].iter().all(|k| v[k].is_array()),
-        FieldKind::Msg => blob_message_ok(v),
         FieldKind::Name => nonblank(v),
         FieldKind::Lit(s) => v.as_str() == Some(s),
         FieldKind::StrOrNull => v.is_null() || v.is_string(),
@@ -623,7 +621,7 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
 
 /// The one parse of a line (U115, U217). Besides the value it learns, at the structural levels only (the line, its `payload`, the payload's
 /// `item` and the item's `action`, and on the line the elements of `sessions` and the object `backup`), whether a key repeats and whether a
-/// `type` of any occurrence names a new record (`repl-mode`, `derived-from`, `call-started` and `file-history-delta` on the line, `Extension`
+/// `type` of any occurrence names a new record (`repl-mode`, `derived-from`, `call-started`, `file-history-delta` and `api-request-blob` on the line, `Extension`
 /// on the item). The parsed map keeps only the last of a repeated key and cannot show either, and a repeat
 /// next to a new discriminator is ambiguous: the line is unknown, whichever spelling (an escape and its character are one key or
 /// value) or order the pair has. It also notes whether any `type` of the line itself says `session_meta`: an ambiguous line that may be
@@ -718,7 +716,7 @@ impl<'de> Visitor<'de> for Scan<'_> {
             };
             let v = a.next_value_seed(Scan { level: below, seen: self.seen, alive: self.alive, steps: self.steps })?;
             let (mut repeated, mut new, mut boundary) = self.seen.get();
-            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata" | "derived-from" | "call-started" | "file-history-delta")) | (2, Some("Extension")));
+            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata" | "derived-from" | "call-started" | "file-history-delta" | "api-request-blob")) | (2, Some("Extension")));
             boundary |= level == 0 && k == "type" && v.as_str() == Some("session_meta");
             repeated |= map.insert(k, v).is_some();
             self.seen.set((repeated, new, boundary));
@@ -795,34 +793,6 @@ fn bound_ok(r: &Value, session: &str, fields: &[(&str, FieldKind)]) -> Result<()
 pub fn lineage(r: &Value, session: &str) -> Option<Ids> {
     let fields = CLAUDE_BOUND.iter().find(|(n, _)| *n == "derived-from")?.1;
     (r["type"] == "derived-from" && bound_ok(r, session, fields).is_ok()).then(|| Ids(r["sessions"].as_array().into_iter().flatten().filter_map(|e| e["id"].as_str().map(String::from)).collect()))
-}
-
-/// A request blob's message: a system text, a user text or tool result, an assistant request with at least one tool use beside
-/// text and reasoning in any order, each with the ordinary block guards. Only validated, never read out: the replay stands
-/// for no message.
-fn blob_message_ok(m: &Value) -> bool {
-    let (Some(o), Some(role), Some(Value::Array(content))) = (m.as_object(), m["role"].as_str(), m.get("content")) else { return false };
-    let allowed: &[&str] = match role {
-        "system" => &["text"],
-        "user" => &["text", "tool_result"],
-        "assistant" => &["tool_use", "text", "thinking", "redacted_thinking"],
-        _ => return false,
-    };
-    let known = |b: &Value| b["type"].as_str().is_some_and(|t| allowed.contains(&t));
-    o.len() == 2 + usize::from(o.contains_key("output_config"))
-        && o.get("output_config").is_none_or(Value::is_object)
-        && content.iter().all(|b| known(b) && reasoning_ok(b) && block_ok(b, role == "user").is_ok())
-        && (role != "assistant" || content.iter().any(|b| b["type"] == "tool_use"))
-}
-
-/// A reasoning block of a request copy has exactly its fields (opaque: the values are never read); other blocks pass.
-fn reasoning_ok(b: &Value) -> bool {
-    let (o, nonempty) = (b.as_object(), |k: &str| b[k].as_str().is_some_and(|s| !s.is_empty()));
-    match b["type"].as_str() {
-        Some("thinking") => o.is_some_and(|o| o.len() == 3) && b["thinking"].is_string() && nonempty("signature"),
-        Some("redacted_thinking") => o.is_some_and(|o| o.len() == 2) && nonempty("data"),
-        _ => true,
-    }
 }
 
 /// Content that `text_of` reads: a string, or an array of objects; absent or null is empty.

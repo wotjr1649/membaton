@@ -8099,10 +8099,10 @@ fn bookkeeping_records_with_missing_extra_or_ill_typed_fields_or_a_bare_type_are
         let mut extra = b.clone();
         extra["unexpected"] = json!("x");
         assert!(is_unknown(Host::Claude, &extra), "{t} with an extra field");
-        // a metadata record that also carries a message envelope
+        // a metadata record that also carries a message envelope (the blob's own member is that envelope)
         let mut mixed = b.clone();
         mixed["message"] = json!({"role": "user", "content": "mixed"});
-        assert!(is_unknown(Host::Claude, &mixed), "{t} mixed with a message");
+        assert_eq!(is_unknown(Host::Claude, &mixed), t != "api-request-blob", "{t} mixed with a message");
         for bad in [json!(""), json!(7), Value::Null] {
             let mut c = b.clone();
             c["sessionId"] = bad;
@@ -8157,7 +8157,7 @@ fn bookkeeping_records_with_missing_extra_or_ill_typed_fields_or_a_bare_type_are
 }
 
 #[test]
-fn a_request_blob_checks_role_and_block_variants_without_extracting_anything() {
+fn a_request_blob_message_is_opaque_so_every_role_and_block_variant_is_left_out_unless_it_is_no_object() {
     for m in cm_messages() {
         assert_eq!(kind(Host::Claude, &cm_blob(m.clone())), transcript::Class::Left, "{m}");
     }
@@ -8191,11 +8191,12 @@ fn a_request_blob_checks_role_and_block_variants_without_extracting_anything() {
         bm("user", json!([json!({"type": "tool_result", "is_error": "yes", "content": "x"})])),
         bm("assistant", json!([json!({"type": "tool_use", "id": "t", "input": {}})])),
         bm("assistant", json!([json!({"type": "tool_use", "id": "t", "name": "n", "input": "text"})])),
-        json!("text"),
-        json!([]),
-        Value::Null,
     ];
+    // 0021 (U224): the message is checked as an object only, so the variants parser 7 refused are left out as well
     for m in bad {
+        assert_eq!(kind(Host::Claude, &cm_blob(m.clone())), transcript::Class::Left, "{m}");
+    }
+    for m in [json!("text"), json!([]), json!(7), Value::Null] {
         assert!(is_unknown(Host::Claude, &cm_blob(m.clone())), "{m}");
     }
     assert!(is_unknown(Host::Claude, &json!({"type": "api-request-blob", "sessionId": CSID, "hash": "h"})));
@@ -8314,10 +8315,10 @@ fn a_malformed_or_unsupported_neighbor_stops_at_its_exact_line_and_later_input_n
         set(cm_route(), "extra", json!(1)),
         set(cm_route(), "message", json!({"role": "user", "content": "mixed"})),
         set(cm_shape(), "shape", json!({"system": []})),
-        cm_blob(bm("assistant", json!([btext("x")]))),
-        cm_blob(bm("system", json!([buse()]))),
-        cm_blob(bm("user", json!([bres(false, json!([cref("")]))]))),
-        cm_blob(bm("user", json!([bres(false, json!([cref("n"), json!({"type": "new_block"})]))]))),
+        set(cm_blob(bm("user", json!([btext("x")]))), "extra", json!(1)),
+        p1_del(&cm_blob(bm("user", json!([btext("x")]))), "hash"),
+        cm_blob(json!("text")),
+        cm_blob(json!([bm("user", json!("x"))])),
         set(cm_request(false), "keep", json!(-1)),
         set(cm_cost(), "totalDuration", json!("3")),
         json!({"type": "api-request-future", "sessionId": CSID}),
@@ -8476,8 +8477,8 @@ fn mx_valid() -> Vec<Value> {
     ]
 }
 
-/// Messages that must stay unknown: no tool use, a malformed or unknown sibling beside a valid tool use, reasoning in the
-/// wrong place, other roles and message envelopes.
+/// Messages parser 7 refused: no tool use, a malformed or unknown sibling beside a valid tool use, reasoning in the wrong
+/// place, other roles and message envelopes. Parser 8 does not validate a message (U224), so each is left out now.
 fn mx_invalid() -> Vec<Value> {
     let mut v = vec![
         asst(vec![]),
@@ -8565,22 +8566,22 @@ fn a_mixed_assistant_request_copy_with_a_tool_use_and_supported_siblings_is_left
         assert_eq!(parse_of(m), transcript::Class::Left, "{m}");
         assert!(is_unknown(Host::Codex, &cm_blob(m.clone())), "a Codex transcript has no such record: {m}");
     }
-    // the replay stands for no message: neither the user nor the system role takes the assistant forms
+    // the message is opaque (U224): the other roles take the assistant forms as well
     for m in &valid {
         for role in ["user", "system"] {
             let mut other = m.clone();
             other["role"] = json!(role);
-            assert!(is_unknown(Host::Claude, &cm_blob(other.clone())), "{other}");
+            assert_eq!(kind(Host::Claude, &cm_blob(other.clone())), transcript::Class::Left, "{other}");
         }
     }
 }
 
 #[test]
-fn a_request_copy_with_no_tool_use_an_invalid_or_unknown_sibling_or_another_role_stays_unknown() {
+fn a_request_copy_with_no_tool_use_an_invalid_or_unknown_sibling_or_another_role_is_left_out_unvalidated() {
     let invalid = mx_invalid();
     assert!(invalid.len() >= 100, "{}", invalid.len());
     for m in &invalid {
-        assert!(is_unknown(Host::Claude, &cm_blob(m.clone())), "{m}");
+        assert_eq!(kind(Host::Claude, &cm_blob(m.clone())), transcript::Class::Left, "{m}");
     }
 }
 
@@ -8671,7 +8672,7 @@ fn mixed_request_copies_alone_cost_no_call_and_around_ordinary_input_stop_at_the
     assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
     assert_eq!(lab.col(Host::Claude, "M", "block_len"), None);
 
-    // ordinary records around copies, then a copy with an invalid sibling, then later input
+    // ordinary records around copies, then a copy without its hash, then later input
     let tp = lab.transcript("a");
     let valid: Vec<Value> = mx_valid().into_iter().map(cm_blob).collect();
     let mut head = vec![cu("alpha-keep-x")];
@@ -8681,7 +8682,7 @@ fn mixed_request_copies_alone_cost_no_call_and_around_ordinary_input_stop_at_the
     head.extend(valid.iter().skip(6).cloned());
     head.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
     head.push(cu("gamma-keep-x"));
-    let odd = cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block", "data": "PAYLOAD"}), mx_text()]));
+    let odd = p1_del(&cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block", "data": "PAYLOAD"}), mx_text()])), "hash");
     append(&tp, &head);
     append(&tp, &[odd, cu("late-x"), valid[0].clone()]);
     lab.pending(Host::Claude, "A", &tp, t);
@@ -8702,7 +8703,7 @@ fn mixed_request_copies_alone_cost_no_call_and_around_ordinary_input_stop_at_the
     assert!(!b.contains("alpha-keep-x") && !b.contains("src/synthetic.rs"), "no other session's input reaches this one: {b}");
     let stop_at = head.iter().map(rec_len).sum::<i64>();
     let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the first byte of the record with the invalid sibling");
+    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the first byte of the record without its hash");
     assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
     assert_eq!(lab.ses(Host::Claude, "B").offset, Some(len(&tq)));
     // the later records never pass it, before or after a restart
@@ -8715,30 +8716,36 @@ fn mixed_request_copies_alone_cost_no_call_and_around_ordinary_input_stop_at_the
 }
 
 #[test]
-fn near_miss_mixed_request_copies_stop_at_their_exact_line_and_later_input_never_passes_them() {
+fn near_miss_request_blobs_stop_at_their_exact_line_and_later_input_never_passes_them() {
     let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
+    // parser 8 does not validate the message (U224): the near misses are those of the record's own shape
+    let valid = || asst(vec![mx_think(), buse()]);
+    let set = |mut r: Value, k: &str, v: Value| {
+        r[k] = v;
+        r
+    };
     let bad = vec![
-        asst(vec![mx_think()]),
-        asst(vec![mx_text(), mx_redacted()]),
-        asst(vec![buse(), bthink("PAYLOAD", "")]),
-        asst(vec![bthink("PAYLOAD", "PAYLOAD-signature"), json!({"type": "thinking", "thinking": "PAYLOAD"}), buse()]),
-        asst(vec![buse(), json!({"type": "thinking", "thinking": "PAYLOAD", "signature": "PAYLOAD-signature", "extra": 1})]),
-        asst(vec![buse(), bredacted("")]),
-        asst(vec![bredacted("PAYLOAD"), buse(), json!({"type": "redacted_thinking", "data": 7})]),
-        asst(vec![mx_think(), buse(), json!({"type": "new_block"})]),
-        asst(vec![mx_think(), buse(), json!({"type": "text", "text": 1})]),
-        asst(vec![mx_think(), buse(), json!({"type": "tool_use", "id": "t", "input": {}})]),
-        asst(vec![mx_think(), buse(), cref("PAYLOAD-ref")]),
-        bm("user", json!([mx_text(), mx_think()])),
-        json!({"role": "assistant", "content": [mx_think(), buse()], "extra": 1}),
+        p1_del(&cm_blob(valid()), "hash"),
+        p1_del(&cm_blob(valid()), "sessionId"),
+        p1_del(&cm_blob(valid()), "message"),
+        set(cm_blob(valid()), "hash", json!(7)),
+        set(cm_blob(valid()), "sessionId", json!("")),
+        set(cm_blob(valid()), "sessionId", Value::Null),
+        set(cm_blob(valid()), "message", json!("PAYLOAD")),
+        set(cm_blob(valid()), "message", json!([valid()])),
+        set(cm_blob(valid()), "message", Value::Null),
+        set(cm_blob(valid()), "extra", json!(1)),
+        set(cm_blob(valid()), "type", json!("api-request-blobs")),
+        set(cm_blob(valid()), "isSidechain", json!(false)),
+        set(cm_blob(valid()), "parentUuid", json!("PAYLOAD")),
     ];
     let mut cases = vec![];
     for (n, m) in bad.iter().enumerate() {
         let tp = lab.transcript(&format!("s{n}"));
         let head = vec![cu(&format!("keep-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()])), cm_route(), cm_blob(asst(vec![buse(), mx_redacted()]))];
         append(&tp, &head);
-        append(&tp, &[cm_blob(m.clone()), cu(&format!("late-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()]))]);
+        append(&tp, &[m.clone(), cu(&format!("late-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()]))]);
         lab.pending(Host::Claude, &format!("S{n}"), &tp, t);
         cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
     }
@@ -8797,7 +8804,8 @@ fn a_stored_parser_two_block_at_a_mixed_request_copy_resumes_with_only_the_new_e
         cres(true, json!([btext("FAILURE-after-copies")])),
         cm_blob(asst(vec![mx_redacted(), mx_think(), buse()])),
     ];
-    let unknown = cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block"})]));
+    // a copy that lacks its hash is still unknown, whatever its message
+    let unknown = p1_del(&cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block"})])), "hash");
     append(&tp, std::slice::from_ref(&first));
     append(&tp, &rest);
     let stop_at = len(&tp);
@@ -8838,8 +8846,8 @@ fn the_parser_version_moves_past_four_for_the_codex_bookkeeping_correction() {
 }
 
 #[test]
-fn p7a_parser_seven_rechecks_parser_four_five_and_six_blocks() {
-    assert_eq!(transcript::PARSER, 7);
+fn p7a_parser_eight_rechecks_the_blocks_of_parsers_four_to_seven() {
+    assert_eq!(transcript::PARSER, 8);
 }
 
 
@@ -10820,7 +10828,7 @@ fn u213_a_pending_five_block_recovers_once_without_crossing_the_next_unknown() {
         assert!(inputs[0].contains("before-record") && inputs[0].contains("after-record"));
         assert!(!inputs[0].contains("clock.sleep") && !inputs[0].contains("trigger_turn") && !inputs[0].contains("not-yet"));
         assert_eq!(lab.ses(Host::Codex, "A").offset, Some(end));
-        assert_eq!(lab.col(Host::Codex, "A", "block_parser").as_deref(), Some("7"));
+        assert_eq!(lab.col(Host::Codex, "A", "block_parser"), Some(transcript::PARSER.to_string()));
         lab.check(t+7*MIN);
         assert_eq!(lab.fake.inputs().len(), 1);
     }
@@ -14565,7 +14573,7 @@ fn p1_a_session_blocked_at_parser_6_on_each_record_resumes_once_after_the_bump_a
         assert!(ins[0].contains("Assistant: after-r") && !ins[0].contains("before-r") && !ins[0].contains("late-r") && !ins[0].contains("PAYLOAD"), "{name}: {}", ins[0]);
         let s = lab.ses(Host::Claude, "A");
         assert_eq!(s.offset, Some(mid), "{name}: stops at the next unknown record");
-        assert_eq!(lab.col(Host::Claude, "A", "block_parser").as_deref(), Some("7"), "{name}");
+        assert_eq!(lab.col(Host::Claude, "A", "block_parser"), Some(transcript::PARSER.to_string()), "{name}");
         assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{name}");
         lab.check(t + 7 * MIN);
         assert_eq!(lab.fake.inputs().len(), 1, "{name}: the blocked record is not read into a second call");
@@ -14618,7 +14626,7 @@ fn p1_re_judging_leaves_an_excluded_session_unread_and_every_other_retry_reason_
 
 #[test]
 fn p1_a_range_stored_under_parser_6_still_serves_its_excerpt_and_an_earlier_or_later_parser_does_not() {
-    for (parser, served) in [(7, true), (6, true), (5, false), (8, false)] {
+    for (parser, served) in [(8, true), (7, true), (6, true), (5, false), (9, false)] {
         let records = [vec![p1_derived(P1S, &[("PAYLOAD-s1", "clear")])], first_piece(Host::Claude)].concat();
         let (lab, _ta, head) = analysed_from(Host::Claude, &records);
         lab.sql(&format!("UPDATE memory_range SET parser = {parser} WHERE memory_id = {head}"));
@@ -14704,7 +14712,7 @@ fn p1_an_unchanged_blocker_rechecked_at_parser_7_keeps_its_episode_and_acknowled
     lab.stop(Host::Claude, "B", &tb, t + 9 * MIN);
     lab.check(t + 16 * MIN);
     for s in ["A", "B"] {
-        assert_eq!(lab.col(Host::Claude, s, "block_parser").as_deref(), Some("7"), "{s}: read again at parser 7");
+        assert_eq!(lab.col(Host::Claude, s, "block_parser"), Some(transcript::PARSER.to_string()), "{s}: read again at the current parser");
     }
     assert_eq!(lab.fake.inputs().len(), 2, "nothing eligible precedes the blocked record");
     assert_eq!((episode(&lab, "A"), episode(&lab, "B")), before, "no progress: both episodes are as they were");
@@ -15075,7 +15083,7 @@ fn p2_a_parser_6_block_on_each_action_recovers_once_without_crossing_the_next_un
         assert!(inputs[0].contains("before-record") && inputs[0].contains("after-record"), "{}", inputs[0]);
         assert!(!inputs[0].contains("PAYLOAD") && !inputs[0].contains("not-yet"), "{}", inputs[0]);
         assert_eq!(lab.ses(Host::Codex, "A").offset, Some(end));
-        assert_eq!(lab.col(Host::Codex, "A", "block_parser").as_deref(), Some("7"));
+        assert_eq!(lab.col(Host::Codex, "A", "block_parser"), Some(transcript::PARSER.to_string()));
         lab.check(t + 7 * MIN);
         assert_eq!(lab.fake.inputs().len(), 1, "not read into a second call");
         assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
@@ -15192,7 +15200,8 @@ fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without
     assert!(ins.iter().all(|x| !x.contains("PAYLOAD") && !x.contains("before")), "{ins:?}");
     for i in 0..24 {
         let h = if i % 2 == 0 { Host::Claude } else { Host::Codex };
-        assert!(matches!(lab.col(h, &format!("S{i:03}"), "block_parser").as_deref(), None | Some("7")), "S{i:03}");
+        let parser = lab.col(h, &format!("S{i:03}"), "block_parser");
+        assert!(parser.is_none() || parser == Some(transcript::PARSER.to_string()), "S{i:03}");
         assert_eq!(lab.ses(h, &format!("S{i:03}")).pending, None, "S{i:03}");
     }
     assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
@@ -15696,7 +15705,8 @@ fn p4_session(lab: &Lab, host: Host, sid: &str, at: i64) -> PathBuf {
 }
 
 fn p4_lab(extra: Value) -> Lab {
-    let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
+    // the mechanics are tested at the 24-hour limit these tests were written for; the default itself is pinned by the rb_ test and settings.rs
+    let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"});
     for (k, v) in extra.as_object().unwrap() {
         s[k] = v.clone();
     }
@@ -15744,7 +15754,7 @@ fn p4_waits(lab: &Lab, host: Host, sid: &str, pending: Option<i64>, offset: i64)
 }
 
 #[test]
-fn p4_a_session_idle_past_the_default_24_hours_is_skipped_without_a_call_and_leaves_one_row_and_one_log_line() {
+fn p4_a_session_idle_past_the_limit_is_skipped_without_a_call_and_leaves_one_row_and_one_log_line() {
     let lab = p4_lab(json!({}));
     let t = lab.t;
     let tp = p4_session(&lab, Host::Codex, "A", t);
@@ -15939,7 +15949,7 @@ fn p4_a_pause_a_stopped_backend_and_a_list_error_keep_the_wait_and_resumption_sk
     assert!(p4_rows(&lab).is_empty());
     p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, 0);
     assert!(lab.ses(Host::Codex, "A").pending.is_some());
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"}));
     p4_check(&lab, t + 31 * H);
     assert_eq!(p4_rows(&lab).len(), 1);
     assert!(lab.fake.inputs().is_empty());
@@ -15950,7 +15960,7 @@ fn p4_a_pause_a_stopped_backend_and_a_list_error_keep_the_wait_and_resumption_sk
     p4_session(&lab, Host::Codex, "A", t);
     p4_check(&lab, t + 30 * H);
     assert!(p4_rows(&lab).is_empty() && lab.ses(Host::Codex, "A").pending.is_some());
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"}));
     p4_check(&lab, t + 31 * H);
     assert_eq!(p4_rows(&lab).len(), 1);
     // a stopped backend (a setup error stops it), lifted by a settings change
@@ -16914,4 +16924,319 @@ fn p8_a_stale_skip_of_a_missing_source_keeps_the_item_position_inside_a_record()
     assert!(lab.fake.inputs().is_empty());
     assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.col(Host::Codex, "A", "summary_item").as_deref()), (Some("0"), Some("2")), "position and item stay");
     assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None, "the wait ended");
+}
+
+
+// ---- 0021 P1 (U223, U224): Claude api-request-blob, parser 8, a 30-day stale wait ----
+// Synthetic, inert content only: every opaque value of a blob carries a MARK- word that must never reach a backend, a store, a log, a
+// notice or the doctor.
+
+const RB_MARKS: [&str; 5] = ["MARK-HASH", "MARK-SYS", "MARK-USER", "MARK-EFFORT", "MARK-OTHER-SESSION"];
+
+fn rb(message: Value) -> Value {
+    json!({"type": "api-request-blob", "sessionId": CSID, "hash": "MARK-HASH", "message": message})
+}
+
+fn rb_sys() -> Value {
+    rb(json!({"role": "system", "content": "MARK-SYS", "output_config": {"effort": "MARK-EFFORT"}}))
+}
+
+fn rb_usr() -> Value {
+    rb(json!({"role": "user", "content": "MARK-USER"}))
+}
+
+/// The record in every message shape parser 8 leaves out: both observed ones (a system text with `output_config`, a user text), an array
+/// content copy, other roles, extra and missing message members and another session's id.
+fn rb_normal() -> Vec<(&'static str, Value)> {
+    let mut other = rb_usr();
+    other["sessionId"] = json!("MARK-OTHER-SESSION");
+    let mut read = rb_usr();
+    read["sessionId"] = json!(P1S);
+    vec![
+        ("system with output_config", rb_sys()),
+        ("user string", rb_usr()),
+        ("array content", rb(bm("user", json!([btext("MARK-USER")])))),
+        ("assistant text only", rb(bm("assistant", json!([btext("MARK-USER")])))),
+        ("assistant string", rb(bm("assistant", json!("MARK-USER")))),
+        ("tool role", rb(bm("tool", json!("MARK-USER")))),
+        ("developer role", rb(bm("developer", json!([btext("MARK-SYS")])))),
+        ("extra members", rb(json!({"role": "user", "content": "MARK-USER", "extra": {"MARK-EFFORT": [1, null]}}))),
+        ("no role", rb(json!({"content": "MARK-USER"}))),
+        ("empty object", rb(json!({}))),
+        ("another session", other),
+        ("the session read", read),
+    ]
+}
+
+/// Raw lines that are left out: keys repeated only inside `message` are opaque.
+fn rb_raw_normal() -> Vec<String> {
+    vec![
+        r#"{"type":"api-request-blob","sessionId":"MARK-OTHER-SESSION","hash":"MARK-HASH","message":{"role":"user","role":"system","content":"MARK-USER","content":[]}}"#.into(),
+        r#"{"message":{"role":"user","content":"MARK-USER"},"hash":"MARK-HASH","sessionId":"A","type":"api-request-blob"}"#.into(),
+    ]
+}
+
+/// Every line that is unknown at its own place: a missing, empty or ill-typed member, an extra one, a variant of the type, a partial
+/// line and a key repeated at the line level in either order and spelling (also a repeated `type` naming another record).
+fn rb_rejected() -> Vec<(String, String)> {
+    let base = rb_usr();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |what: &str, v: Value| out.push((what.to_string(), v.to_string()));
+    add("no sessionId", p1_del(&base, "sessionId"));
+    for (what, v) in [("empty", json!("")), ("number", json!(7)), ("null", Value::Null), ("array", json!(["a"]))] {
+        add(&format!("sessionId {what}"), p1_put(&base, "sessionId", v));
+    }
+    add("no hash", p1_del(&base, "hash"));
+    for (what, v) in [("number", json!(7)), ("null", Value::Null), ("object", json!({}))] {
+        add(&format!("hash {what}"), p1_put(&base, "hash", v));
+    }
+    add("no message", p1_del(&base, "message"));
+    for (what, v) in [("string", json!("MARK-USER")), ("array", json!([])), ("array of objects", json!([{"role": "user"}])), ("null", Value::Null), ("number", json!(7))] {
+        add(&format!("message {what}"), p1_put(&base, "message", v));
+    }
+    add("an extra member", p1_put(&base, "extra", json!("MARK-EFFORT")));
+    add("a member of a metadata record", p1_put(&base, "requestDigest", json!("MARK-HASH")));
+    for t in ["api-request-blobs", "API-request-blob", "api-request-blob ", "api-request-blo", "api-request", "api_request_blob", "request-blob"] {
+        add(&format!("type {t:?}"), p1_put(&base, "type", json!(t)));
+    }
+    for (what, line) in p1_dup_lines(&rb_sys()).into_iter().enumerate() {
+        out.push((format!("repeated key {what}"), line));
+    }
+    let raw = base.to_string();
+    for (what, bad) in [
+        ("cut in the middle", raw[..raw.len() / 2].to_string()),
+        ("cut before the end", raw[..raw.len() - 1].to_string()),
+        ("trailing text", format!("{raw}x")),
+        ("a second object", format!("{raw} {{}}")),
+        ("a trailing comma", format!("{raw},")),
+    ] {
+        out.push((format!("partial line: {what}"), bad));
+    }
+    // a repeated type naming the user record, in either order and spelling, with the typed text in message
+    for bad in [
+        r#"{"type":"api-request-blob","type":"user","sessionId":"A","hash":"MARK-HASH","message":{"role":"user","content":"MARK-USER"}}"#,
+        r#"{"type":"user","sessionId":"A","hash":"MARK-HASH","message":{"role":"user","content":"MARK-USER"},"type":"api-request-blob"}"#,
+        r#"{"type":"api\u002drequest-blob","sessionId":"A","hash":"MARK-HASH","message":{"role":"user","content":"MARK-USER"},"\u0074ype":"user"}"#,
+        r#"{"type":"api-request-blob","sessionId":"A","hash":"MARK-HASH","hash":"MARK-HASH","message":{"role":"user","content":"MARK-USER"}}"#,
+    ] {
+        out.push(("a repeated type or key".to_string(), bad.to_string()));
+    }
+    out
+}
+
+#[test]
+fn rb_a_request_blob_is_left_out_whole_in_every_message_shape_and_unknown_to_codex() {
+    for (what, v) in rb_normal() {
+        for sid in [CSID, P1S] {
+            let c = p1_class(Host::Claude, sid, &v);
+            assert_eq!(c, transcript::Class::Left, "{what} read as {sid}");
+            assert!(!format!("{c:?}").contains("MARK"), "a debug print carries no value: {c:?}");
+        }
+        assert!(p1_unknown(Host::Codex, P1S, &v), "a Codex transcript has no such record: {what}");
+    }
+    for raw in rb_raw_normal() {
+        assert_eq!(p1_raw(Host::Claude, P1S, &raw), transcript::Class::Left, "{raw}");
+    }
+}
+
+#[test]
+fn rb_a_request_blob_with_a_wrong_shape_or_a_repeated_key_or_a_partial_line_is_unknown() {
+    let rejected = rb_rejected();
+    assert!(rejected.len() >= 80, "{}", rejected.len());
+    for (what, raw) in rejected {
+        assert!(p1_unknown_raw(Host::Claude, P1S, &raw), "{what}: {raw}");
+        assert!(p1_unknown_raw(Host::Claude, CSID, &raw), "{what}: {raw}");
+    }
+    // a record of another type with a blob's members, and a blob with another record's members, stay what they are
+    assert!(p1_unknown(Host::Claude, P1S, &p1_put(&cm_route(), "message", json!({"role": "user"}))));
+    assert!(p1_unknown(Host::Claude, P1S, &p1_put(&rb_usr(), "provider", json!("p"))));
+    // the ordinary line that only names the type keeps its class
+    assert!(matches!(kind(Host::Claude, &cu("api-request-blob")), transcript::Class::Items(_)));
+}
+
+#[test]
+fn rb_dialogue_around_request_blobs_is_summarized_exactly_once_and_no_blob_value_reaches_anything() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let normal: Vec<Value> = rb_normal().into_iter().map(|(_, v)| v).collect();
+    // two before the first text, two between, five in a row, every one of them in a row at the end
+    let mut recs = normal[..2].to_vec();
+    recs.push(cu("alpha-before"));
+    recs.extend(normal[2..4].iter().cloned());
+    recs.push(ca("beta-between"));
+    recs.extend(normal[..5].iter().cloned());
+    recs.push(cu("gamma-after"));
+    recs.extend(normal.iter().cloned());
+    append(&tp, &recs);
+    append_raw(&tp, &rb_raw_normal());
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
+    let order = ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"];
+    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
+    for m in ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"] {
+        assert_eq!(ins[0].matches(m).count(), 1, "{m} exactly once");
+    }
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes every record");
+    assert_eq!(lab.col(Host::Claude, "A", "block_len"), None);
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "never read again");
+    let notice = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 8 * MIN).output;
+    let mut rep = membaton::doctor::Report::default();
+    membaton::doctor::handoffs(&lab.core.conn(), t + 8 * MIN, &lab.core.settings, &mut rep);
+    let cells = every_cell(&lab);
+    for m in RB_MARKS {
+        assert!(lab.fake.inputs().iter().all(|i| !i.contains(m)), "{m}: not in the model input");
+        assert!(!notice.contains(m) && !rep.text().contains(m), "{m}: not in a notice or the doctor");
+        assert!(cells.iter().all(|c| !c.contains(m)) && !hook_log(&lab).contains(m), "{m}: not in a session column, a row or the hook log");
+        assert_eq!(p1_home_hits(&lab, m), 0, "{m}: not in any file of the home");
+    }
+}
+
+#[test]
+fn rb_a_rejected_request_blob_stops_the_run_at_its_own_line_with_the_earlier_input_processed_once() {
+    // one case of each kind of rejection: the full list is classified above
+    let wanted = [
+        "no sessionId", "sessionId empty", "sessionId number", "no hash", "hash number", "no message", "message string", "message array", "message null", "an extra member",
+        "type \"api-request-blobs\"", "repeated key 0", "repeated key 33", "partial line: cut in the middle", "partial line: trailing text", "a repeated type or key",
+    ];
+    let rejected = rb_rejected();
+    for what in wanted {
+        let (_, bad) = rejected.iter().find(|(w, _)| w == what).unwrap_or_else(|| panic!("{what} is a case"));
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let good = [cu("before-x"), rb_sys(), rb_usr()];
+        append(&tp, &good);
+        append_raw(&tp, std::slice::from_ref(bad));
+        append(&tp, &[cu("after-x"), rb_usr()]);
+        lab.pending(Host::Claude, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
+        assert!(ins[0].contains("User: before-x") && !ins[0].contains("after-x") && !ins[0].contains("MARK"), "{what}: {}", ins[0]);
+        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(good.iter().map(rec_len).sum::<i64>()), "{what}");
+        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
+        lab.check(t + 7 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{what}: the earlier input is not replayed");
+        for m in RB_MARKS {
+            assert!(every_cell(&lab).iter().all(|c| !c.contains(m)) && !hook_log(&lab).contains(m), "{what}: {m} in a row or the log");
+            assert_eq!(p1_home_hits(&lab, m), 0, "{what}: {m}");
+        }
+    }
+}
+
+/// The state parser 7 leaves for a record it did not know: the position at that record, the blocked length and digest, a far deadline.
+fn rb_blocked_at_parser_7(lab: &Lab, sid: &str, tp: &Path, offset: i64) {
+    let bytes = std::fs::read(tp).unwrap();
+    let line = bytes[offset as usize..].split(|b| *b == b'\n').next().unwrap();
+    let sha = membaton::scope::sha256_hex(line);
+    lab.sql(&format!(
+        "UPDATE session SET summary_offset={offset}, summary_item=0, retry_ms={}, retry_reason='format_unknown', block_len={}, block_parser=7, hold_record_sha='{sha}'
+           WHERE host='claude' AND session_id='{sid}'",
+        lab.t + 600 * MIN,
+        len(tp)
+    ));
+}
+
+#[test]
+fn rb_a_session_blocked_at_parser_7_by_a_string_content_blob_resumes_once_after_the_bump_and_a_restart() {
+    for (what, blob) in [("system with output_config", rb_sys()), ("user string", rb_usr())] {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let before = cu("before-r");
+        append(&tp, &[before.clone(), blob.clone(), rb_usr(), ca("after-r")]);
+        let mid: i64 = [&before, &blob, &rb_usr(), &ca("after-r")].iter().map(|r| rec_len(r)).sum();
+        append(&tp, &[p1_future(P1S), cu("late-r")]);
+        lab.pending(Host::Claude, "A", &tp, t);
+        rb_blocked_at_parser_7(&lab, "A", &tp, rec_len(&before));
+        let bytes = std::fs::read(&tp).unwrap();
+        lab.reopen();
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
+        assert!(ins[0].contains("Assistant: after-r") && !ins[0].contains("before-r") && !ins[0].contains("late-r") && !ins[0].contains("MARK"), "{what}: {}", ins[0]);
+        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(mid), "{what}: stops at the next unknown record");
+        assert_eq!(lab.col(Host::Claude, "A", "block_parser").as_deref(), Some("8"), "{what}");
+        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
+        lab.reopen();
+        lab.check(t + 7 * MIN);
+        lab.check(t + 8 * 60 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{what}: the blocked record is not read into a second call");
+        assert_eq!(std::fs::read(&tp).unwrap(), bytes, "{what}: the file bytes never changed");
+    }
+}
+
+#[test]
+fn rb_a_range_stored_under_parser_6_or_7_is_served_under_parser_8_and_an_earlier_or_later_one_is_not() {
+    for (parser, served) in [(8, true), (7, true), (6, true), (5, false), (9, false)] {
+        let records = [vec![rb_sys(), rb_usr()], first_piece(Host::Claude), vec![rb_usr()]].concat();
+        let (lab, _ta, head) = analysed_from(Host::Claude, &records);
+        assert_eq!(range_of(&lab, head).map(|r| r.4), Some(transcript::PARSER), "a new range is stored under the current parser");
+        lab.sql(&format!("UPDATE memory_range SET parser = {parser} WHERE memory_id = {head}"));
+        let out = analyze_from_b(&lab, Host::Claude);
+        assert_eq!(out.contains("ZXQ"), served, "parser {parser}: {out}");
+        assert!(!out.contains("MARK"), "{out}");
+    }
+}
+
+#[test]
+fn rb_a_parser_7_range_holding_a_blob_line_is_served_unless_its_line_is_ambiguous() {
+    // a hand-made row: the range of a real checkpoint, widened over one more line and stored under parser 6 or 7; parser 7 read the last
+    // "type" of a repeated pair, parser 8 finds the line ambiguous and the whole range gives nothing
+    let ambiguous = [
+        r#"{"type":"api-request-blob","type":"user","sessionId":"A","entrypoint":"cli","hash":"MARK-HASH","message":{"role":"user","content":"MARK-USER"}}"#,
+        r#"{"type":"user","sessionId":"A","entrypoint":"cli","hash":"MARK-HASH","message":{"role":"user","content":"MARK-USER"},"type":"api-request-blob"}"#,
+    ];
+    let mut cases = vec![(rb_usr().to_string(), true), (rb_sys().to_string(), true)];
+    cases.extend(ambiguous.iter().map(|l| (l.to_string(), false)));
+    for parser in [6, 7] {
+        for (line, served) in &cases {
+            let (lab, ta, head) = analysed(Host::Claude);
+            let (from, to, _, _, _) = range_of(&lab, head).unwrap();
+            append_raw(&ta, std::slice::from_ref(line));
+            let bytes = std::fs::read(&ta).unwrap();
+            let widened = &bytes[from as usize..];
+            assert!(widened.len() as i64 > to - from);
+            let sha = membaton::scope::sha256(widened).to_vec();
+            lab.core.conn().execute("UPDATE memory_range SET to_offset = ?1, range_sha = ?2, parser = ?3 WHERE memory_id = ?4", rusqlite::params![bytes.len() as i64, sha, parser, head]).unwrap();
+            let out = analyze_from_b(&lab, Host::Claude);
+            assert_eq!(out.contains("ZXQ"), *served, "parser {parser}: {line}: {out}");
+            assert!(!out.contains("MARK"), "{out}");
+            if !served {
+                assert!(out.contains(LIMITED), "the saved state and the one limitation: {out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rb_the_stale_wait_limit_is_30_days_by_default_and_a_set_value_still_rules() {
+    for (age, skipped) in [(30 * 24 * H - 1, false), (30 * 24 * H, true)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+        let t = lab.t;
+        let tp = p4_session(&lab, Host::Codex, "A", t);
+        p4_check(&lab, t + age);
+        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "age {age}");
+        assert_eq!(calls_of(&lab), if skipped { vec![] } else { vec!["A".to_string()] }, "age {age}");
+        if skipped {
+            p4_cleared(&lab, Host::Codex, "A", len(&tp));
+        }
+    }
+    // a value in the file stays in force: a session idle for two days is skipped under 24h and called under the default
+    for (extra, skipped) in [(json!({"skip_after": "24h"}), true), (json!({}), false)] {
+        let lab = Lab::new({
+            let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
+            for (k, v) in extra.as_object().unwrap() {
+                s[k] = v.clone();
+            }
+            s
+        });
+        let t = lab.t;
+        p4_session(&lab, Host::Codex, "A", t);
+        p4_check(&lab, t + 48 * H);
+        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "{extra}");
+    }
 }

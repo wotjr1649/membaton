@@ -1145,3 +1145,43 @@ fn words_carried_only_by_the_new_web_search_actions_are_no_quote_and_hide_no_typ
         assert_eq!(codex_check(&recs, words), "not_found", "{words}");
     }
 }
+
+
+// ---- 0021 P1: the Claude request blob (parser 8) ----
+// evidence.rs counts the type name only: a blob of any content is known bookkeeping and holds no evidence; a line with a repeated key beside
+// the blob's discriminator is ambiguous, so it provides no typed input and hides no neighbor.
+
+#[test]
+fn rb_a_request_blob_is_known_and_holds_no_evidence_and_an_ambiguous_one_gives_none_and_hides_no_neighbor() {
+    let (q, typed, other) = ("keep the report order stable", "Please keep the report order stable, always.", "Another typed line about something else entirely.");
+    let blob = |content: Value| json!({"type": "api-request-blob", "sessionId": "s1", "hash": "MARK-HASH", "message": {"role": "user", "content": content}});
+    // string content and array content: known, no input, whatever the message says
+    for content in [json!(typed), json!([{"type": "text", "text": typed}])] {
+        assert_eq!(claude_check(&[blob(content.clone()), blob(content.clone())], q), "not_found");
+        let recs = [blob(content.clone()), claude("s1", json!(other)), blob(content)];
+        let bytes: Vec<u8> = recs.iter().flat_map(|r| format!("{r}\n").into_bytes()).collect();
+        let s = scan(Host::Claude, "s1", Head::Missing, &bytes, 0);
+        assert_eq!((s.known, s.unknown, s.inputs.len()), (3, 0, 1));
+        assert_eq!(s.inputs[0].offset, format!("{}\n", recs[0]).len() as u64);
+        assert_eq!(claude_check(&recs, "Another typed line about something"), "strong");
+    }
+    let d = TempDir::new("ev");
+    let bad = [
+        format!(r#"{{"type":"api-request-blob","type":"user","sessionId":"s1","entrypoint":"cli","hash":"MARK-HASH","message":{{"role":"user","content":"{typed}"}}}}"#),
+        format!(r#"{{"type":"user","sessionId":"s1","entrypoint":"cli","hash":"MARK-HASH","message":{{"role":"user","content":"{typed}"}},"type":"api-request-blob"}}"#),
+        format!(r#"{{"\u0074ype":"api\u002drequest-blob","type":"user","sessionId":"s1","entrypoint":"cli","hash":"MARK-HASH","message":{{"role":"user","content":"{typed}"}}}}"#),
+        format!(r#"{{"type":"api-request-blob","sessionId":"s1","hash":"MARK-HASH","hash":"MARK-HASH","message":{{"role":"user","content":"{typed}"}}}}"#),
+    ];
+    let neighbor = claude("s1", json!(other)).to_string();
+    for (n, bad) in bad.iter().enumerate() {
+        let p = p7a_raw(d.path(), &format!("b{n}.jsonl"), &[neighbor.clone(), bad.clone(), neighbor.clone()]);
+        assert_eq!(check(Host::Claude, "s1", &p, q), "not_found", "{n}: the quote of an ambiguous record is not found");
+        assert_eq!(check(Host::Claude, "s1", &p, "Another typed line about something"), "strong", "{n}: its neighbors keep theirs");
+        let bytes = std::fs::read(&p).unwrap();
+        let s = scan(Host::Claude, "s1", Head::Missing, &bytes, 0);
+        assert_eq!((s.known, s.unknown, s.inputs.len()), (2, 1, 2), "{n}");
+        assert_eq!(s.inputs[1].offset, (neighbor.len() + 1 + bad.len() + 1) as u64, "{n}: the second neighbor keeps its own offset");
+        let p = p7a_raw(d.path(), &format!("a{n}.jsonl"), std::slice::from_ref(bad));
+        assert_eq!(check(Host::Claude, "s1", &p, q), "format_unknown", "{n}: alone it is no known record");
+    }
+}

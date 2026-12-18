@@ -93,7 +93,7 @@ pub struct Evidence {
 }
 
 /// The claim of `head` as the database says now: the stronger witness, the source session's own stored binding of the same project and
-/// worktree, a reference of this parser or of parser 6 (0019: parser 7 only consumes records parser 6 never did) whose path digest matches that binding, and a session that is neither switched off nor an
+/// worktree, a reference of this parser or, under parser 8, of parser 6 or 7 (0021: each of their lines gives under 8 the same items or none) whose path digest matches that binding, and a session that is neither switched off nor an
 /// inherited conversation.
 fn claim(conn: &Connection, project: &str, head: i64, now: i64) -> rusqlite::Result<Option<Claim>> {
     let Some(r) = policy::excerpt_witness(conn, project, head, now)? else { return Ok(None) };
@@ -118,9 +118,9 @@ fn claim(conn: &Connection, project: &str, head: i64, now: i64) -> rusqlite::Res
         })
         .optional()?;
     let Some((from, to, Some(sha), Some(path_sha), parser)) = range else { return Ok(None) };
-    // parser 6 ranges stay valid only for parser 7, which just consumes records parser 6 never did (0019); the next bump fails closed here
+    // ranges of parsers 6 and 7 stay valid only for parser 8, under which each of their lines gives the same items or none (0021); the next bump fails closed here
     // nothing of a rewound transcript's uncertain part (up to the furthest position ever consumed before a rewind) is read
-    let whole = from >= rewound(conn, &r.host, &session)? && to > from && ((to - from) as u64) <= transcript::WINDOW && (parser == transcript::PARSER || (transcript::PARSER == 7 && parser == 6));
+    let whole = from >= rewound(conn, &r.host, &session)? && to > from && ((to - from) as u64) <= transcript::WINDOW && (parser == transcript::PARSER || (transcript::PARSER == 8 && matches!(parser, 6 | 7)));
     let own = path_sha == scope::sha256(path.as_bytes()) && !matches!(exclusion::mid_kind(conn, &r.host, &session)?.as_deref(), Some("copy" | "fork"));
     if !whole || !own || exclusion::is_marked(conn, &r.host, &session)? {
         return Ok(None);

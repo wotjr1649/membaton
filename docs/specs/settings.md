@@ -63,7 +63,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `summarizer.stuck_retry_minutes` / `.limit_retry_minutes` | 360 / 60 | No |
 | `summarizer.open_turn_chars` / `.open_turn_interval_minutes` | 10000 / 10 | No |
 | `summarizer.open_turn_cap_percent` | 80 (1–100) | No |
-| `summarizer.skip_after` | `24h` ([stale wait](summarizer-runs.md#stale-wait); a duration, 1h to 365d, read live like the other `summarizer.*` keys; no `off`, 365d turns it off in practice) | No |
+| `summarizer.skip_after` | `30d` ([stale wait](summarizer-runs.md#stale-wait); a duration, 1h to 365d, read live like the other `summarizer.*` keys; no `off`, 365d turns it off in practice) | No |
 | `summarizer.timeout_seconds` | 120 (10-600) | No |
 | `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
 

@@ -167,7 +167,7 @@ impl Default for SummarizerSettings {
             open_turn_chars: 10_000,
             open_turn_interval_minutes: 10,
             open_turn_cap_percent: 80,
-            skip_after: Duration::from_secs(24 * 3600),
+            skip_after: Duration::from_secs(30 * 24 * 3600),
         }
     }
 }
