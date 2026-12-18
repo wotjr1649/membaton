@@ -1,6 +1,6 @@
 # Transcript records
 
-Classify a complete line before consuming it under the [position rules](summarizer-runs.md#what-a-run-changes). Require a JSON object with a string `type`. An unknown discriminator, invalid required field or malformed sibling blocks the whole record. Exclusions below add no text or file evidence. Never log or inject the contents of bookkeeping records. Record shapes describe the parser in [transcript.rs](../../src/summarizer/transcript.rs). Increase its version when adding a supported shape so unchanged blocked input becomes eligible at once, without waiting for its retry deadline. The parser version is 6 ([U115](decisions.md#u115) added the Claude mode and Codex web search records, [U213](decisions.md#u213) two further Codex records).
+Classify a complete line before consuming it under the [position rules](summarizer-runs.md#what-a-run-changes). Require a JSON object with a string `type`. An unknown discriminator, invalid required field or malformed sibling blocks the whole record. Exclusions below add no text or file evidence. Never log or inject the contents of bookkeeping records. Record shapes describe the parser in [transcript.rs](../../src/summarizer/transcript.rs). Increase its version when adding a supported shape so unchanged blocked input becomes eligible at once, without waiting for its retry deadline. The parser version is 7 ([U115](decisions.md#u115) added the Claude mode and Codex web search records, [U213](decisions.md#u213) two further Codex records, [U217](decisions.md#u217) and [U218](decisions.md#u218) three Claude records and two Codex web search actions).
 
 ## Ordinary messages
 
@@ -27,7 +27,7 @@ The evidence for a [standing-decision quote](storage.md#standing-decisions) and 
 | Claude | `user` records with string content or user text blocks, with validated flags and block shapes | `entrypoint` exactly `cli` on the matching record | Metadata, compact summaries, side chains, attachments, host envelopes (even incomplete), tool results, images, non-user messages and request copies. SDK and print runs are weak |
 | Codex | Completed `UserMessage` items of `event_msg` `item_completed`, typed text entries | First complete `session_meta` with a matching `payload.id` and `payload.originator` `codex-tui` or `Codex Desktop` | Preambles, `response_item`, compaction, `HookPrompt`, ordinary message echoes, other items and block types. `codex_exec` is weak |
 
-- Read complete UTF-8 lines through the last LF in the final 8 MiB, discarding a partial first line; check Codex's first line separately within the [read window](summarizer-runs.md#what-a-run-changes). A missing, conflicting or unknown origin is weak. A mismatched session id, copied history of another session, a file of a host-identified fork or a record with malformed siblings gives no evidence; unrecognized input is `format_unknown`.
+- Read complete UTF-8 lines through the last LF in the final 8 MiB, discarding a partial first line; check Codex's first line separately within the [read window](summarizer-runs.md#what-a-run-changes). A missing, conflicting or unknown origin is weak. A valid [`derived-from`](#claude-bookkeeping-records) of the session in the window is judged first under [Claude lineage](scope-session.md#claude-lineage). A mismatched session id, copied history of another session, a file of a host-identified fork or a record with malformed siblings gives no evidence; unrecognized input is `format_unknown`.
 - Typed spans are validated independently of summary rendering: pasted wrappers, host markers, injected memory and ambiguous or incomplete tags are excluded on both hosts, well-formed injected blocks are removed with the separated spans kept distinct, and all user text blocks of one input are counted together before any cutting.
 - A quote is sanitized, NFC-normalized, lowercased and whitespace-collapsed like the text it is matched against. It must be 8–300 Unicode scalars, unchanged by redaction, and a contiguous substring of one typed span, never across redaction, a removed span, a block boundary or a partial line. A strong match is preferred when several match.
 - Failures log only a fixed code: `unbound`, `no_transcript`, `unreadable`, `format_unknown`, `too_short`, `too_long`, `redacted`, `not_found`, `weak_source`. Doctor counts them; no quote, path, identifier or digest is logged.
@@ -51,6 +51,11 @@ These exclusions use exact outer fields. Require the named type, nonempty string
 | `repl-mode` | boolean `replMode` ([U115](decisions.md#u115)) |
 | `tools-used` | string array `tools` |
 | `cost-state` | object `modelUsage`, boolean `hasUnknownModelCost`, numbers `startTime`, `totalCostUSD`, `totalAPIDuration`, `totalAPIDurationWithoutRetries`, `totalDuration`, `totalLinesAdded`, `totalLinesRemoved` and `totalToolDuration` |
+| `derived-from` ([U218](decisions.md#u218)) | integer `v` equal to 1, `sessions` nonempty array, of any length, of objects with exactly `type` equal to `claude_code_session`, nonblank string `id` and `via` equal to `clear` or `compact` |
+| `call-started` ([U217](decisions.md#u217)) | `timestamp`, `toolUseId`, `name`, `promptUuid`, `lastRowUuid` and object `input` |
+| `file-history-delta` ([U217](decisions.md#u217)) | No `sessionId`, and one makes the record unknown. `messageId`, `snapshotMessageId`, `trackingPath`, `timestamp` and object `backup` with exactly string or null `backupFileName`, unsigned integer `version` and strings `backupTime` and `realParentDir` |
+
+For the three records above, `sessionId` of `derived-from` and `call-started` must equal the session being read (another session's copy is unknown), and a key repeated at the line, in a `sessions` element or in `backup` makes the record unknown, whatever the spelling or order. Each is consumed whole with no text, file, quote, call or output. Never read, log, render, store or hash `input`, `trackingPath` or `realParentDir`. The ids and `via` are never logged, rendered, injected or stored; the ids serve only the [lineage judgment](scope-session.md#claude-lineage), which compares each through its exclusion digest. A tool use is still judged only through its ordinary assistant `tool_use` and user `tool_result` blocks, whatever `toolUseId` or `name` a `call-started` carries. `file-history-snapshot` stays skipped by name in `CLAUDE_LEFT`.
 
 An assistant request copy must contain a valid `tool_use` block. [Alongside tool use](https://platform.claude.com/cookbook/extended-thinking-extended-thinking-with-tool-use), allow further tool uses, text and either form of reasoning in any order. Apply the ordinary assistant guards to tool use and text. A `thinking` block has exactly `type`, string `thinking` (possibly empty) and nonempty string `signature`. A `redacted_thinking` block has exactly `type` and nonempty string `data`. Treat both as opaque. Validate every sibling. An invalid or unknown block, or no tool use, makes the whole record unknown. These rules apply only inside the validated assistant request envelope.
 
@@ -78,7 +83,7 @@ Under [U213](decisions.md#u213), apply the same exact envelope and unique-key ru
 
 ### Web search extensions
 
-Under [U115](decisions.md#u115), exclude a completed [web search](https://github.com/openai/codex/blob/main/codex-rs/ext/items/src/web_search.rs) only with the [Codex envelope](#codex-bookkeeping-records) above and these exact fields. Require unique structural fields at every checked level of this shape and in the Claude mode record, including discriminators. Leave the contents of opaque results unexamined. Never take text, file changes, decisions or quote evidence from either record.
+Under [U115](decisions.md#u115) and [U217](decisions.md#u217), exclude a completed [web search](https://github.com/openai/codex/blob/main/codex-rs/ext/items/src/web_search.rs) only with the [Codex envelope](#codex-bookkeeping-records) above and these exact fields. Require unique structural fields at every checked level of this shape and in the Claude mode record, including discriminators. Leave the contents of opaque results unexamined. Never take text, file changes, decisions or quote evidence from either record.
 
 - Outer `type` is `event_msg`. The payload has `type` equal to `item_completed`, strings `thread_id` and `turn_id`, unsigned 64-bit integers `started_at_ms` and `completed_at_ms`, and object `item`.
 - The item has `type` equal to `Extension`, [`kind`](https://github.com/openai/codex/blob/main/codex-rs/ext/items/src/lib.rs) equal to `web.search`, a nonblank string `id`, string `query` (possibly empty), object `action` and an array `results` of opaque JSON values.
@@ -87,5 +92,8 @@ Under [U115](decisions.md#u115), exclude a completed [web search](https://github
 | Action type | Fields alongside `type` |
 | --- | --- |
 | `openPage` | string `url` |
-| `findInPage` | strings `url` and `pattern` |
+| `findInPage` | `url` a nonblank string or null, and nonblank string `pattern` |
 | `search` | `query` string or null and `queries` array of strings or null, with at least one nonblank query across the two fields |
+| `other` | none: the action carries only `type` |
+
+Null is allowed only where the table says so. No other optional action field of the host's source is added.
