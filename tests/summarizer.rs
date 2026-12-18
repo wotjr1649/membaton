@@ -1104,7 +1104,7 @@ fn an_active_event_conflict_is_a_policy_hold_that_no_restoration_append_restart_
 
 #[test]
 fn nested_tool_result_blocks_are_audited_and_an_unknown_one_stops_before_its_record() {
-    let kind = |h: Host, v: &Value| transcript::classify(h, v.to_string().as_bytes(), &ident);
+    let kind = |h: Host, v: &Value| transcript::classify(h, CSID, v.to_string().as_bytes(), &ident);
     let unknown = |h: Host, v: Value| assert!(matches!(kind(h, &v), transcript::Class::Unknown(_)), "{v}");
     let result = |is_error: bool, content: Value| json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": is_error, "content": content}]}});
     let mcp = |is_error: bool, content: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "McpToolCall", "server": "s", "tool": "t", "result": {"isError": is_error, "content": content}}}});
@@ -1570,7 +1570,7 @@ fn a_long_backlog_is_sent_in_ordered_pieces_with_every_marker_exactly_once() {
 /// 0018 P2: a changed nested shape is unknown, whatever its wrapper says; supported shapes stay eligible.
 #[test]
 fn changed_nested_shapes_are_unknown_and_supported_ones_stay_eligible() {
-    let kind = |h: Host, v: &Value| transcript::classify(h, v.to_string().as_bytes(), &ident);
+    let kind = |h: Host, v: &Value| transcript::classify(h, CSID, v.to_string().as_bytes(), &ident);
     let unknown = |h: Host, v: Value| assert!(matches!(kind(h, &v), transcript::Class::Unknown(_)), "{v}");
     let items = |h: Host, v: Value| match kind(h, &v) {
         transcript::Class::Items(i) => i,
@@ -1620,9 +1620,9 @@ fn changed_nested_shapes_are_unknown_and_supported_ones_stay_eligible() {
     unknown(Host::Claude, json!({"type": "user", "message": {"content": []}, "toolUseResult": {"structuredPatch": [], "filePath": 5}}));
     unknown(Host::Claude, json!({"type": "brand-new-type"}));
     // malformed text
-    assert!(matches!(transcript::classify(Host::Claude, b"{\"type\":\"user\"", &ident), transcript::Class::Unknown(_)));
-    assert!(matches!(transcript::classify(Host::Codex, &[b'{', 0xff, b'}'], &ident), transcript::Class::Unknown(_)));
-    assert!(matches!(transcript::classify(Host::Codex, b"[1]", &ident), transcript::Class::Unknown(_)));
+    assert!(matches!(transcript::classify(Host::Claude, CSID, b"{\"type\":\"user\"", &ident), transcript::Class::Unknown(_)));
+    assert!(matches!(transcript::classify(Host::Codex, CSID, &[b'{', 0xff, b'}'], &ident), transcript::Class::Unknown(_)));
+    assert!(matches!(transcript::classify(Host::Codex, CSID, b"[1]", &ident), transcript::Class::Unknown(_)));
     // a string toolUseResult (an error text) is not a file change
     assert!(matches!(kind(Host::Claude, &json!({"type": "user", "message": {"content": []}, "toolUseResult": "Error: x"})), transcript::Class::Items(_)));
 }
@@ -2423,7 +2423,7 @@ fn an_unfinished_last_line_with_an_unreadable_time_clears_pending_and_a_stop_dur
 
 fn parse(host: Host, recs: &[Value]) -> transcript::Part {
     let text: String = recs.iter().map(|r| format!("{r}\n")).collect();
-    transcript::parse(host, &text, &ident)
+    transcript::parse(host, CSID, &text, &ident)
 }
 
 #[test]
@@ -2639,7 +2639,7 @@ fn item_and_total_limits_with_their_markers() {
     assert_eq!(p.items[2], format!("Tool failed: {}[… 100 characters left out …]", "e".repeat(300)), "the first 300 characters");
     // a session part is packed into pieces of at most 24,000 characters, never cut in the middle
     let many: Vec<Value> = (0..20).map(|i| cu(&format!("{i:02}{}", "q".repeat(1990)))).collect();
-    let items: Vec<transcript::Item> = many.iter().filter_map(|r| match transcript::classify(Host::Claude, r.to_string().as_bytes(), &ident) { transcript::Class::Items(v) => v.into_iter().next(), _ => None }).collect();
+    let items: Vec<transcript::Item> = many.iter().filter_map(|r| match transcript::classify(Host::Claude, CSID, r.to_string().as_bytes(), &ident) { transcript::Class::Items(v) => v.into_iter().next(), _ => None }).collect();
     let mut pk = transcript::Packer::default();
     let fitted = items.iter().take_while(|i| pk.add(i)).count();
     assert_eq!((fitted, pk.n), (12, 12), "12 items of about 2,000 characters fit 24,000");
@@ -8011,7 +8011,7 @@ fn cm_all() -> Vec<Value> {
 }
 
 fn kind(h: Host, v: &Value) -> transcript::Class {
-    transcript::classify(h, v.to_string().as_bytes(), &ident)
+    transcript::classify(h, CSID, v.to_string().as_bytes(), &ident)
 }
 
 fn is_unknown(h: Host, v: &Value) -> bool {
@@ -8024,7 +8024,7 @@ fn packed(host: Host, recs: &[Value]) -> transcript::Part {
     for r in recs {
         match kind(host, r) {
             transcript::Class::Items(v) => v.iter().for_each(|i| assert!(pk.add(i), "{i:?}")),
-            transcript::Class::Left => {}
+            transcript::Class::Left | transcript::Class::Derived(_) => {}
             transcript::Class::Unknown(why) => panic!("unknown ({why}): {r}"),
         }
     }
@@ -8826,8 +8826,8 @@ fn the_parser_version_moves_past_four_for_the_codex_bookkeeping_correction() {
 }
 
 #[test]
-fn p7a_parser_six_rechecks_parser_four_and_five_blocks() {
-    assert_eq!(transcript::PARSER, 6);
+fn p7a_parser_seven_rechecks_parser_four_five_and_six_blocks() {
+    assert_eq!(transcript::PARSER, 7);
 }
 
 
@@ -9010,7 +9010,7 @@ fn codex_bookkeeping_records_of_every_observed_form_are_left_out_and_claude_does
     }
     // alone they leave no item, no file and no surface
     let text = all.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
-    let p = transcript::parse(Host::Codex, &text, &ident);
+    let p = transcript::parse(Host::Codex, CSID, &text, &ident);
     assert!(p.items.is_empty() && p.files.is_empty() && p.known, "{p:?}");
     assert_eq!(transcript::joined(&p), "");
     assert_eq!(packed(Host::Codex, &all), transcript::Part::default());
@@ -10808,7 +10808,7 @@ fn u213_a_pending_five_block_recovers_once_without_crossing_the_next_unknown() {
         assert!(inputs[0].contains("before-record") && inputs[0].contains("after-record"));
         assert!(!inputs[0].contains("clock.sleep") && !inputs[0].contains("trigger_turn") && !inputs[0].contains("not-yet"));
         assert_eq!(lab.ses(Host::Codex, "A").offset, Some(end));
-        assert_eq!(lab.col(Host::Codex, "A", "block_parser").as_deref(), Some("6"));
+        assert_eq!(lab.col(Host::Codex, "A", "block_parser").as_deref(), Some("7"));
         lab.check(t+7*MIN);
         assert_eq!(lab.fake.inputs().len(), 1);
     }
@@ -10914,7 +10914,7 @@ fn p7a_an_acknowledged_format_unknown_wait_survives_a_recheck_without_progress_a
 // ---- 0017 P7a: strict shapes of the two new records, ordinary lines unchanged, scheduler and stored state ----
 
 fn p7a_class(h: Host, raw: &str) -> transcript::Class {
-    transcript::classify(h, raw.as_bytes(), &ident)
+    transcript::classify(h, CSID, raw.as_bytes(), &ident)
 }
 
 fn p7a_is_left(h: Host, raw: &str) -> bool {
@@ -13361,7 +13361,7 @@ fn a_control_is_judged_on_the_prompt_as_typed_never_after_a_block_is_removed_and
     }
     // what an item keeps of a control is its action and its work bit: a name or a task operand is never copied into it
     let line = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "continue \"SECRETNAME\""}]}}}).to_string();
-    let class = transcript::classify(Host::Codex, line.as_bytes(), &|s| s.to_string());
+    let class = transcript::classify(Host::Codex, CSID, line.as_bytes(), &|s| s.to_string());
     let transcript::Class::Items(items) = class else { panic!("{class:?}") };
     assert_eq!(format!("{:?}", items[0].control), "Some(Kind { action: Resume, work: false })");
 }
@@ -14136,3 +14136,743 @@ fn kst_midnight_at_or_after(t: i64) -> Option<i64> {
     const H: i64 = 3_600_000;
     Some((t + 9 * H + policy::DAY - 1).div_euclid(policy::DAY) * policy::DAY - 9 * H)
 }
+
+
+// ---- 0019 P1 (U217, U218): Claude derived-from, call-started and file-history-delta; lineage exclusion; parser 7 ----
+// Synthetic, inert content only: every opaque value that must never reach a backend, a log or a store carries the word PAYLOAD.
+
+/// The session every unit record of this section belongs to.
+const P1S: &str = "A";
+const P1_UNKNOWN: &str = "api-request-future";
+
+fn p1_derived(sid: &str, sessions: &[(&str, &str)]) -> Value {
+    json!({"type": "derived-from", "sessionId": sid, "v": 1,
+        "sessions": sessions.iter().map(|(id, via)| json!({"type": "claude_code_session", "id": id, "via": via})).collect::<Vec<_>>()})
+}
+
+fn p1_call(sid: &str) -> Value {
+    json!({"type": "call-started", "sessionId": sid, "timestamp": CX_TS, "toolUseId": "PAYLOAD-tool-use", "name": "PAYLOAD-name",
+        "promptUuid": "PAYLOAD-prompt", "lastRowUuid": "PAYLOAD-row",
+        "input": {"command": "PAYLOAD-command", "PAYLOAD-key": ["PAYLOAD-value", 1, null, {"PAYLOAD-n": true}]}})
+}
+
+fn p1_delta(backup_name: Value) -> Value {
+    json!({"type": "file-history-delta", "messageId": "PAYLOAD-message", "snapshotMessageId": "PAYLOAD-snapshot", "trackingPath": "C:\\PAYLOAD\\tracked.txt",
+        "timestamp": CX_TS, "backup": {"backupFileName": backup_name, "version": 2, "backupTime": CX_TS, "realParentDir": "C:\\PAYLOAD\\dir"}})
+}
+
+fn p1_future(sid: &str) -> Value {
+    json!({"type": P1_UNKNOWN, "sessionId": sid})
+}
+
+fn p1_raw(h: Host, sid: &str, raw: &str) -> transcript::Class {
+    transcript::classify(h, sid, raw.as_bytes(), &ident)
+}
+
+fn p1_class(h: Host, sid: &str, v: &Value) -> transcript::Class {
+    p1_raw(h, sid, &v.to_string())
+}
+
+/// Consumed whole: a confirmed exclusion, or the lineage record (which the run judges before it passes it).
+fn p1_consumed(c: &transcript::Class) -> bool {
+    matches!(c, transcript::Class::Left) || format!("{c:?}").starts_with("Derived")
+}
+
+fn p1_unknown(h: Host, sid: &str, v: &Value) -> bool {
+    matches!(p1_class(h, sid, v), transcript::Class::Unknown(_))
+}
+
+fn p1_unknown_raw(h: Host, sid: &str, raw: &str) -> bool {
+    matches!(p1_raw(h, sid, raw), transcript::Class::Unknown(_))
+}
+
+/// The node at a dotted path; a number indexes an array.
+fn p1_node<'a>(mut n: &'a mut Value, path: &str) -> &'a mut Value {
+    for k in path.split('.').filter(|p| !p.is_empty()) {
+        n = match k.parse::<usize>() {
+            Ok(i) => &mut n[i],
+            Err(_) => &mut n[k],
+        };
+    }
+    n
+}
+
+fn p1_put(v: &Value, path: &str, to: Value) -> Value {
+    let mut out = v.clone();
+    let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
+    let node = p1_node(&mut out, parent);
+    match key.parse::<usize>() {
+        Ok(i) => node[i] = to,
+        Err(_) => node[key] = to,
+    }
+    out
+}
+
+fn p1_del(v: &Value, path: &str) -> Value {
+    let mut out = v.clone();
+    let (parent, key) = path.rsplit_once('.').unwrap_or(("", path));
+    p1_node(&mut out, parent).as_object_mut().unwrap().remove(key).unwrap_or_else(|| panic!("{path} is there"));
+    out
+}
+
+/// A key spelled with escapes only: the same key once parsed.
+fn p1_spelled(k: &str) -> String {
+    k.chars().map(|c| format!("\\u{:04x}", c as u32)).collect()
+}
+
+#[test]
+fn p1_each_record_in_its_observed_forms_is_consumed_whole_by_claude_and_unknown_to_codex() {
+    let one = [("PAYLOAD-s1", "clear")];
+    let two = [("PAYLOAD-s1", "clear"), ("PAYLOAD-s2", "compact")];
+    let five = [("PAYLOAD-a", "clear"), ("PAYLOAD-b", "compact"), ("PAYLOAD-c", "clear"), ("PAYLOAD-d", "compact"), ("PAYLOAD-e", "clear")];
+    let mut all = vec![p1_call(P1S), p1_delta(Value::Null), p1_delta(json!("PAYLOAD-backup"))];
+    all.extend([&one[..], &two[..], &five[..]].iter().map(|s| p1_derived(P1S, s)));
+    for v in &all {
+        let c = p1_class(Host::Claude, P1S, v);
+        assert!(p1_consumed(&c), "{v}");
+        assert!(!format!("{c:?}").contains("PAYLOAD"), "a debug print carries no value: {c:?}");
+        assert!(p1_unknown(Host::Codex, P1S, v), "a Codex transcript has no such record: {v}");
+    }
+    // the delta has no session of its own: it is consumed whatever session reads it
+    assert!(p1_consumed(&p1_class(Host::Claude, "another", &p1_delta(Value::Null))));
+    // the two session-bound records are another session's copy for any other reader
+    for v in [p1_call(P1S), p1_derived(P1S, &one)] {
+        assert!(p1_unknown(Host::Claude, "another", &v), "{v}");
+    }
+}
+
+#[test]
+fn p1_every_missing_extra_or_ill_typed_field_and_every_wrong_value_makes_a_record_unknown() {
+    let derived = p1_derived(P1S, &[("PAYLOAD-s1", "clear"), ("PAYLOAD-s2", "compact")]);
+    let (call, delta) = (p1_call(P1S), p1_delta(Value::Null));
+    let mut bad: Vec<(String, Value)> = Vec::new();
+    let mut table: Vec<(&Value, &str, Vec<Value>)> = vec![
+        (&derived, "sessionId", vec![json!("other"), json!(""), json!(" "), json!(7), json!(null), json!(["A"])]),
+        (&derived, "v", vec![json!(0), json!(2), json!(-1), json!(1.0), json!(1.5), json!("1"), json!(null), json!(true), cx_over()]),
+        (&derived, "sessions", vec![json!([]), json!(null), json!("PAYLOAD"), json!({}), json!([1]), json!([null]), json!([[]]), json!([{}]), json!({"PAYLOAD": 1})]),
+        (&derived, "sessions.0.type", vec![json!("claude_code_session2"), json!("session"), json!(""), json!(null), json!(1)]),
+        (&derived, "sessions.1.id", vec![json!(""), json!(" "), json!(5), json!(null), json!(["x"])]),
+        (&derived, "sessions.0.via", vec![json!("resume"), json!("Clear"), json!("COMPACT"), json!(""), json!(null), json!(1), json!(["clear"])]),
+        (&derived, "sessions.1.via", vec![json!("resume"), json!(null)]),
+        (&derived, "PAYLOAD-extra", vec![json!(1)]),
+        (&derived, "sessions.1.PAYLOAD-extra", vec![json!(1)]),
+        (&derived, "type", vec![json!("Derived-From"), json!("derived_from"), json!("derived-from "), json!("derivedfrom"), json!(null), json!(1)]),
+        (&call, "sessionId", vec![json!("other"), json!(""), json!(null), json!(7)]),
+        (&call, "input", vec![json!(null), json!([]), json!("PAYLOAD"), json!(1), json!(true)]),
+        (&call, "PAYLOAD-extra", vec![json!(1)]),
+        (&call, "type", vec![json!("Call-Started"), json!("call_started"), json!("call-started ")]),
+        (&delta, "backup", vec![json!(null), json!([]), json!("PAYLOAD"), json!(1)]),
+        (&delta, "backup.backupFileName", vec![json!(1), json!(true), json!({}), json!([])]),
+        (&delta, "backup.version", vec![json!(-1), json!(1.5), json!("1"), json!(null), cx_over()]),
+        (&delta, "backup.backupTime", vec![json!(1), json!(null), json!({})]),
+        (&delta, "backup.realParentDir", vec![json!(1), json!(null), json!({})]),
+        (&delta, "backup.PAYLOAD-extra", vec![json!(1)]),
+        (&delta, "sessionId", vec![json!("A"), json!(""), json!(null), json!(7)]),
+        (&delta, "PAYLOAD-extra", vec![json!(1)]),
+        (&delta, "type", vec![json!("File-History-Delta"), json!("file-history-deltas"), json!("file_history_delta")]),
+    ];
+    for key in ["timestamp", "toolUseId", "name", "promptUuid", "lastRowUuid"] {
+        table.push((&call, key, vec![json!(null), json!(1), json!(true), json!([]), json!({})]));
+    }
+    for key in ["messageId", "snapshotMessageId", "trackingPath", "timestamp"] {
+        table.push((&delta, key, vec![json!(null), json!(1), json!(true), json!([]), json!({})]));
+    }
+    for (base, path, values) in table {
+        for v in values {
+            bad.push((format!("{path} = {v}"), p1_put(base, path, v)));
+        }
+    }
+    for path in ["type", "sessionId", "v", "sessions", "sessions.0.type", "sessions.0.id", "sessions.1.via"] {
+        bad.push((format!("derived without {path}"), p1_del(&derived, path)));
+    }
+    for path in ["type", "sessionId", "timestamp", "toolUseId", "name", "promptUuid", "lastRowUuid", "input"] {
+        bad.push((format!("call without {path}"), p1_del(&call, path)));
+    }
+    for path in ["type", "messageId", "snapshotMessageId", "trackingPath", "timestamp", "backup", "backup.backupFileName", "backup.version", "backup.backupTime", "backup.realParentDir"] {
+        bad.push((format!("delta without {path}"), p1_del(&delta, path)));
+    }
+    assert!(bad.len() > 150, "{}", bad.len());
+    for (what, v) in &bad {
+        assert!(p1_unknown(Host::Claude, P1S, v), "{what}: {v}");
+    }
+}
+
+/// Each line of the record with one more member of an existing key: first or last, plain or spelled with escapes, null, the same
+/// value, another string and a different record type.
+fn p1_dup_lines(rec: &Value) -> Vec<String> {
+    let raw = rec.to_string();
+    let (head, tail) = (&raw[1..], &raw[..raw.len() - 1]);
+    let mut out = Vec::new();
+    for (k, v) in rec.as_object().unwrap() {
+        for key in [k.clone(), p1_spelled(k)] {
+            for val in ["null".to_string(), v.to_string(), "\"PAYLOAD-dup\"".to_string(), "\"user\"".to_string()] {
+                out.push(format!("{{\"{key}\":{val},{head}"));
+                out.push(format!("{tail},\"{key}\":{val}}}"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn p1_a_key_repeated_at_any_checked_level_makes_the_record_unknown_in_any_order_or_spelling() {
+    let one = [("PAYLOAD-s1", "clear")];
+    for rec in [p1_derived(P1S, &one), p1_call(P1S), p1_delta(Value::Null)] {
+        let lines = p1_dup_lines(&rec);
+        assert!(lines.len() >= 40);
+        for raw in lines {
+            assert!(p1_unknown_raw(Host::Claude, P1S, &raw), "{raw}");
+        }
+        let raw = rec.to_string();
+        for bad in [raw[..raw.len() - 1].to_string(), format!("{raw}x"), format!("{raw} {{}}"), format!("{raw},")] {
+            assert!(p1_unknown_raw(Host::Claude, P1S, &bad), "{bad}");
+        }
+    }
+    // a key repeated in a sessions element: any element, any of its three keys, either order, either spelling, also with the listed id
+    let el = |id: &str, extra: &str| format!("{{\"type\":\"claude_code_session\",\"id\":\"{id}\",\"via\":\"clear\"{extra}}}");
+    let line = |els: &[String]| format!("{{\"type\":\"derived-from\",\"sessionId\":\"A\",\"v\":1,\"sessions\":[{}]}}", els.join(","));
+    let plain = [el("PAYLOAD-a", ""), el("PAYLOAD-b", ""), el("PAYLOAD-c", "")];
+    assert!(p1_consumed(&p1_raw(Host::Claude, P1S, &line(&plain))), "the control line");
+    for pos in 0..3 {
+        for key in ["type", "id", "via"] {
+            for spelled in [key.to_string(), p1_spelled(key)] {
+                for val in ["PAYLOAD-dup", "PAYLOAD-excluded", "claude_code_session", "clear"] {
+                    let mut last = plain.clone();
+                    last[pos] = el(["PAYLOAD-a", "PAYLOAD-b", "PAYLOAD-c"][pos], &format!(",\"{spelled}\":\"{val}\""));
+                    let mut first = plain.clone();
+                    first[pos] = format!("{{\"{spelled}\":\"{val}\",{}", &plain[pos][1..]);
+                    for els in [last, first] {
+                        assert!(p1_unknown_raw(Host::Claude, P1S, &line(&els)), "{els:?}");
+                    }
+                }
+            }
+        }
+    }
+    // a member repeated in backup
+    let members = "\"backupFileName\":null,\"version\":2,\"backupTime\":\"PAYLOAD-t\",\"realParentDir\":\"PAYLOAD-d\"";
+    let delta = |m: &str| format!("{{\"type\":\"file-history-delta\",\"messageId\":\"m\",\"snapshotMessageId\":\"s\",\"trackingPath\":\"p\",\"timestamp\":\"t\",\"backup\":{{{m}}}}}");
+    assert!(p1_consumed(&p1_raw(Host::Claude, P1S, &delta(members))), "the control line");
+    for key in ["backupFileName", "version", "backupTime", "realParentDir"] {
+        for spelled in [key.to_string(), p1_spelled(key)] {
+            for val in ["null", "3", "\"PAYLOAD-dup\""] {
+                for m in [format!("\"{spelled}\":{val},{members}"), format!("{members},\"{spelled}\":{val}")] {
+                    assert!(p1_unknown_raw(Host::Claude, P1S, &delta(&m)), "{m}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn p1_ordinary_lines_that_only_mention_the_new_names_keep_their_class() {
+    let words = "derived-from call-started file-history-delta";
+    assert!(matches!(kind(Host::Claude, &cu(words)), transcript::Class::Items(_)));
+    assert!(matches!(kind(Host::Claude, &ctool("call-started", json!({"command": "x"}))), transcript::Class::Items(_)));
+    assert_eq!(kind(Host::Claude, &json!({"type": "file-history-snapshot", "messageId": "PAYLOAD", "snapshot": {"PAYLOAD": 1}})), transcript::Class::Left);
+    // a repeated key under a name only the new records read is no ambiguity of an ordinary record
+    let raw = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello-p1\"},\"backup\":{\"a\":1,\"a\":2},\"sessions\":[{\"id\":1,\"id\":2}]}";
+    assert!(matches!(p1_raw(Host::Claude, P1S, raw), transcript::Class::Items(_)));
+    // and no new record is allowed by name alone in the other host's file
+    assert!(p1_unknown(Host::Claude, P1S, &p7a_web(p7a_open())));
+}
+
+// ---- the run: positions, text exactly once ----
+
+fn p1_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            p1_files(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// How often the needle is in any file of the lab's home (database, logs, state).
+fn p1_home_hits(lab: &Lab, needle: &str) -> usize {
+    let mut files = Vec::new();
+    p1_files(&lab.home(), &mut files);
+    files.iter().filter_map(|f| std::fs::read(f).ok()).map(|b| b.windows(needle.len()).filter(|w| *w == needle.as_bytes()).count()).sum()
+}
+
+#[test]
+fn p1_text_before_between_and_after_the_records_is_summarized_exactly_once_and_the_position_passes_them() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let recs = [
+        p1_derived(P1S, &[("PAYLOAD-s1", "clear")]),
+        cu("alpha-before"),
+        p1_call(P1S),
+        ca("beta-between"),
+        p1_delta(Value::Null),
+        p1_delta(json!("PAYLOAD-backup")),
+        p1_derived(P1S, &[("PAYLOAD-s1", "compact"), ("PAYLOAD-s2", "clear")]),
+        cu("gamma-after"),
+        p1_call(P1S),
+    ];
+    append(&tp, &recs);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
+    let order = ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"];
+    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
+    assert!(!ins[0].contains("PAYLOAD") && !ins[0].contains("call-started") && !ins[0].contains("derived"), "{}", ins[0]);
+    let s = lab.ses(Host::Claude, "A");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes every record");
+    assert_eq!(lab.col(Host::Claude, "A", "block_len"), None);
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "never read again");
+    let r = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 8 * MIN);
+    assert!(!r.output.contains("PAYLOAD"), "{}", r.output);
+    assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "no value of an opaque field reached a store or a log");
+}
+
+#[test]
+fn p1_consecutive_records_in_either_order_and_at_the_edges_are_consumed_in_one_pass() {
+    for n in [2usize, 3, 10] {
+        for rev in [false, true] {
+            let lab = Lab::new(json!({"backends": ["anthropic"]}));
+            let (t, tp) = (lab.t, lab.transcript("a"));
+            let rec = |i: usize| match (if rev { n - 1 - i } else { i }) % 3 {
+                0 => p1_derived(P1S, &[("PAYLOAD-s", "clear")]),
+                1 => p1_call(P1S),
+                _ => p1_delta(Value::Null),
+            };
+            // one run of them before the first dialogue, one between two texts and one at the end of the file
+            let mut recs: Vec<Value> = (0..n).map(rec).collect();
+            recs.push(cu("mid-a"));
+            recs.extend((0..n).map(rec));
+            recs.push(ca("mid-b"));
+            recs.extend((0..n).map(rec));
+            append(&tp, &recs);
+            lab.pending(Host::Claude, "A", &tp, t);
+            lab.check(t + 6 * MIN);
+            let ins = lab.fake.inputs();
+            assert_eq!(ins.len(), 1, "n {n} rev {rev}: {ins:?}");
+            assert!(ins[0].contains("User: mid-a") && ins[0].contains("Assistant: mid-b") && !ins[0].contains("PAYLOAD"), "{}", ins[0]);
+            let s = lab.ses(Host::Claude, "A");
+            assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "n {n} rev {rev}");
+        }
+    }
+}
+
+#[test]
+fn p1_the_position_stops_at_the_next_unknown_record_after_the_new_ones() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let before = [cu("keep-1"), p1_derived(P1S, &[("PAYLOAD-s1", "clear")]), p1_call(P1S), p1_delta(Value::Null)];
+    append(&tp, &before);
+    append(&tp, &[p1_future(P1S), cu("late-1")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert!(ins[0].contains("User: keep-1") && !ins[0].contains("late-1"), "{}", ins[0]);
+    let stop: i64 = before.iter().map(rec_len).sum();
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop), "the stored position is the unknown record's offset");
+    assert_eq!(lab.col(Host::Claude, "A", "summary_item").as_deref(), Some("0"));
+    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "what precedes the unknown record is not replayed");
+}
+
+#[test]
+fn p1_a_rejected_record_stops_the_run_at_its_own_line_with_the_earlier_input_processed_once() {
+    let derived = p1_derived(P1S, &[("PAYLOAD-s1", "clear")]);
+    let cases = [
+        ("another session's copy", p1_derived("Z", &[("PAYLOAD-s1", "clear")])),
+        ("another session's call", p1_call("Z")),
+        ("no session id", p1_del(&p1_call(P1S), "sessionId")),
+        ("v 2", p1_put(&derived, "v", json!(2))),
+        ("via resume", p1_put(&derived, "sessions.0.via", json!("resume"))),
+        ("empty sessions", p1_put(&derived, "sessions", json!([]))),
+        ("a call with a number as its name", p1_put(&p1_call(P1S), "name", json!(1))),
+        ("a delta with a session id", p1_put(&p1_delta(Value::Null), "sessionId", json!("A"))),
+        ("a delta whose backup is no object", p1_put(&p1_delta(Value::Null), "backup", json!("PAYLOAD"))),
+        ("a Codex record", p7a_web(p7a_open())),
+    ];
+    for (what, bad) in cases {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let good = [cu("before-x"), p1_call(P1S)];
+        append(&tp, &good);
+        append(&tp, &[bad, cu("after-x")]);
+        lab.pending(Host::Claude, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
+        assert!(ins[0].contains("User: before-x") && !ins[0].contains("after-x") && !ins[0].contains("PAYLOAD"), "{what}: {}", ins[0]);
+        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(good.iter().map(rec_len).sum::<i64>()), "{what}");
+        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}: a rejected record leaves no value in a store or a log");
+    }
+}
+
+// ---- parser 7: sessions blocked at parser 6 ----
+
+/// The state parser 6 leaves for a record it did not know: the position at that record, the blocked length and digest, a far deadline.
+fn p1_blocked_at_parser_6(lab: &Lab, sid: &str, tp: &Path, offset: i64) {
+    let bytes = std::fs::read(tp).unwrap();
+    let line = bytes[offset as usize..].split(|b| *b == b'\n').next().unwrap();
+    let sha = membaton::scope::sha256_hex(line);
+    lab.sql(&format!(
+        "UPDATE session SET summary_offset={offset}, summary_item=0, retry_ms={}, retry_reason='format_unknown', block_len={}, block_parser=6, hold_record_sha='{sha}'
+           WHERE host='claude' AND session_id='{sid}'",
+        lab.t + 600 * MIN,
+        len(tp)
+    ));
+}
+
+#[test]
+fn p1_a_session_blocked_at_parser_6_on_each_record_resumes_once_after_the_bump_and_a_restart() {
+    for (name, rec) in [("derived-from", p1_derived(P1S, &[("PAYLOAD-s1", "clear")])), ("call-started", p1_call(P1S)), ("file-history-delta", p1_delta(Value::Null))] {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let before = cu("before-r");
+        append(&tp, &[before.clone(), rec.clone(), ca("after-r")]);
+        let mid: i64 = [&before, &rec, &ca("after-r")].iter().map(|r| rec_len(r)).sum();
+        append(&tp, &[p1_future(P1S), cu("late-r")]);
+        lab.pending(Host::Claude, "A", &tp, t);
+        p1_blocked_at_parser_6(&lab, "A", &tp, rec_len(&before));
+        lab.reopen();
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{name}: {ins:?}");
+        assert!(ins[0].contains("Assistant: after-r") && !ins[0].contains("before-r") && !ins[0].contains("late-r") && !ins[0].contains("PAYLOAD"), "{name}: {}", ins[0]);
+        let s = lab.ses(Host::Claude, "A");
+        assert_eq!(s.offset, Some(mid), "{name}: stops at the next unknown record");
+        assert_eq!(lab.col(Host::Claude, "A", "block_parser").as_deref(), Some("7"), "{name}");
+        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{name}");
+        lab.check(t + 7 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{name}: the blocked record is not read into a second call");
+    }
+}
+
+#[test]
+fn p1_re_judging_leaves_an_excluded_session_unread_and_every_other_retry_reason_as_it_was() {
+    // an excluded session: the parser change reads nothing of it
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("before-r"), p1_call(P1S), ca("after-r")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    p1_blocked_at_parser_6(&lab, "A", &tp, rec_len(&cu("before-r")));
+    membaton::exclusion::turn_off(&lab.core, "claude", "A").unwrap();
+    let reads = Arc::new(Mutex::new(0));
+    let r = reads.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "read" {
+            *r.lock().unwrap() += 1;
+        }
+    }));
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.fake.inputs().len(), *reads.lock().unwrap()), (0, 0), "an excluded session's transcript is never read by the re-judging");
+    drop(lab);
+    // a retry for another reason has no block and is not due early: the parser version changes nothing for it
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("before-r"), p1_call(P1S), ca("after-r")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='failed', block_len=NULL, block_parser=NULL WHERE session_id='A'", t + 600 * MIN));
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "the deadline still holds");
+    // a session first seen inside a conversation starts at the end of its file, records or not
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[cu("old-1"), p1_derived(P1S, &[("PAYLOAD-s1", "clear")]), cu("old-2")]);
+    let mut req = lab.req(Host::Claude, "session-start", "A", Some(&tp));
+    req.source = Some("resume".into());
+    lab.core.hook_at(Host::Claude, &req, t);
+    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp)), "a resumed session starts after what it already holds");
+    lab.hook(Host::Claude, "prompt", "A", Some(&tp), t);
+    append(&tp, &[p1_call(P1S), cu("new-1")]);
+    lab.stop(Host::Claude, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert!(ins[0].contains("User: new-1") && !ins[0].contains("old-"), "{}", ins[0]);
+}
+
+#[test]
+fn p1_a_range_stored_under_parser_6_still_serves_its_excerpt_and_an_earlier_or_later_parser_does_not() {
+    for (parser, served) in [(7, true), (6, true), (5, false), (8, false)] {
+        let records = [vec![p1_derived(P1S, &[("PAYLOAD-s1", "clear")])], first_piece(Host::Claude)].concat();
+        let (lab, _ta, head) = analysed_from(Host::Claude, &records);
+        lab.sql(&format!("UPDATE memory_range SET parser = {parser} WHERE memory_id = {head}"));
+        let out = analyze_from_b(&lab, Host::Claude);
+        assert_eq!(out.contains("ZXQ"), served, "parser {parser}: {out}");
+        assert!(!out.contains("PAYLOAD"), "{out}");
+    }
+}
+
+#[test]
+fn p1_the_excerpt_of_a_session_excluded_by_its_lineage_is_refused() {
+    for excluded in [false, true] {
+        let (lab, ta, _head) = analysed(Host::Claude);
+        let t = lab.t;
+        if excluded {
+            // the range was stored first; the transcript then names an excluded session as the one it continues
+            p1_exclude(&lab, "PAYLOAD-excluded", true);
+            append(&ta, &[p1_derived(P1S, &[("PAYLOAD-excluded", "clear")]), cu("PAYLOAD-later")]);
+            lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 20 * MIN);
+            lab.stop(Host::Claude, "A", &ta, t + 21 * MIN);
+            lab.check(t + 28 * MIN);
+            assert!(p1_off(&lab, "A"), "the check switched it off by lineage");
+        }
+        let out = analyze_from_b(&lab, Host::Claude);
+        assert_eq!(out.contains("ZXQ"), !excluded, "excluded {excluded}: {out}");
+        assert!(!out.contains("PAYLOAD"), "excluded {excluded}: {out}");
+        if excluded {
+            assert!(out.contains(LIMITED), "{out}");
+        }
+    }
+}
+
+#[test]
+fn p1_a_parser_6_range_holding_a_line_parser_7_finds_ambiguous_gives_no_excerpt() {
+    // a hand-made row: the range of a real checkpoint, widened over one more line and stored under parser 6; parser 6 read the first
+    // "type" of a repeated pair as the last, parser 7 finds the line ambiguous
+    let ambiguous = "{\"type\":\"call-started\",\"type\":\"user\",\"sessionId\":\"A\",\"message\":{\"role\":\"user\",\"content\":\"PAYLOAD-amb\"}}";
+    for (line, served) in [(format!("{}", p1_delta(Value::Null)), true), (ambiguous.to_string(), false)] {
+        let (lab, ta, head) = analysed(Host::Claude);
+        let (from, to, _, _, _) = range_of(&lab, head).unwrap();
+        append_raw(&ta, &[line]);
+        let bytes = std::fs::read(&ta).unwrap();
+        let widened = &bytes[from as usize..];
+        assert!(widened.len() as i64 > to - from);
+        let sha = membaton::scope::sha256(widened).to_vec();
+        lab.core.conn().execute("UPDATE memory_range SET to_offset = ?1, range_sha = ?2, parser = 6 WHERE memory_id = ?3", rusqlite::params![bytes.len() as i64, sha, head]).unwrap();
+        let out = analyze_from_b(&lab, Host::Claude);
+        assert_eq!(out.contains("ZXQ"), served, "{out}");
+        assert!(!out.contains("PAYLOAD"), "{out}");
+        if !served {
+            assert!(out.contains(LIMITED), "the saved state and the one limitation: {out}");
+        }
+    }
+}
+
+// ---- wait notices ----
+
+#[test]
+fn p1_an_unchanged_blocker_rechecked_at_parser_7_keeps_its_episode_and_acknowledgement_also_across_a_restart() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
+    for tp in [&ta, &tb] {
+        append(tp, &[cu("keep-x"), p1_future(CSID), cu("late-x")]);
+    }
+    lab.pending(Host::Claude, "A", &ta, t);
+    lab.pending(Host::Claude, "B", &tb, t);
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2);
+    let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 7 * MIN), lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 7 * MIN));
+    let (token_a, token_b) = (wait_token(&ra).expect("A is told"), wait_token(&rb).expect("B is told"));
+    ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&token_a), t + 8 * MIN);
+    let episode = |lab: &Lab, s: &str| ["summary_offset", "summary_item", "retry_reason", "wait_id", "wait_reason", "wait_ack_id", "wait_issued_day"].map(|c| lab.col(Host::Claude, s, c));
+    let before = (episode(&lab, "A"), episode(&lab, "B"));
+    // the state parser 6 left: the same blocked record at the same position, an unchanged file, a far deadline
+    lab.sql(&format!("UPDATE session SET block_parser=6, retry_ms={} WHERE session_id IN ('A', 'B')", t + 600 * MIN));
+    // an upgrade is a new daemon: what the old one remembered of its measurements is gone; the sessions are idle again, no turn open
+    lab.reopen();
+    lab.stop(Host::Claude, "A", &ta, t + 9 * MIN);
+    lab.stop(Host::Claude, "B", &tb, t + 9 * MIN);
+    lab.check(t + 16 * MIN);
+    for s in ["A", "B"] {
+        assert_eq!(lab.col(Host::Claude, s, "block_parser").as_deref(), Some("7"), "{s}: read again at parser 7");
+    }
+    assert_eq!(lab.fake.inputs().len(), 2, "nothing eligible precedes the blocked record");
+    assert_eq!((episode(&lab, "A"), episode(&lab, "B")), before, "no progress: both episodes are as they were");
+    for restart in [false, true] {
+        if restart {
+            lab.reopen();
+        }
+        let w = t + (20 + 5 * i64::from(restart)) * MIN;
+        let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), w), lab.hook(Host::Claude, "prompt", "B", Some(&tb), w));
+        assert_eq!(wait_token(&ra), None, "restart {restart}: an acknowledged wait is not repeated");
+        assert_eq!(wait_token(&rb), Some(token_b.clone()), "restart {restart}: an unacknowledged receipt keeps its identity");
+    }
+}
+
+#[test]
+fn p1_a_session_that_moves_on_to_a_new_blocker_is_told_once_and_one_that_reaches_the_end_is_not_told() {
+    for to_the_end in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &[cu("keep-y"), json!({"type": "api-request-old", "sessionId": P1S})]);
+        lab.pending(Host::Claude, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        let keep = rec_len(&cu("keep-y"));
+        let old = wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 7 * MIN)).expect("told of the old blocker");
+        ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&old), t + 8 * MIN);
+        // the blocked record is replaced by records parser 7 reads, then the end of the file or a new blocker
+        let f = std::fs::OpenOptions::new().write(true).open(&tp).unwrap();
+        f.set_len(keep as u64).unwrap();
+        drop(f);
+        let recs = [p1_derived(P1S, &[("PAYLOAD-s1", "clear")]), p1_call(P1S), cu("mid-y")];
+        append(&tp, &recs);
+        if !to_the_end {
+            append(&tp, &[json!({"type": "api-request-new", "sessionId": P1S}), cu("tail-y")]);
+        }
+        lab.sql(&format!("UPDATE session SET block_parser=6, retry_ms={} WHERE session_id='A'", t + 600 * MIN));
+        lab.stop(Host::Claude, "A", &tp, t + 9 * MIN);
+        lab.check(t + 16 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 2, "to_the_end {to_the_end}: the new input before the blocker or the end is summarized once");
+        assert!(lab.fake.inputs()[1].contains("User: mid-y") && !lab.fake.inputs()[1].contains("PAYLOAD"));
+        let r = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 17 * MIN);
+        if to_the_end {
+            assert_eq!((wait_token(&r), system_message(&r)), (None, None), "reaching the end ends the wait without a notice");
+            assert_eq!(lab.col(Host::Claude, "A", "wait_id"), None);
+            assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp)));
+        } else {
+            let fresh = wait_token(&r).expect("a new blocker is told once");
+            assert_ne!(fresh, old);
+            assert_eq!(lab.ses(Host::Claude, "A").offset, Some(keep + recs.iter().map(rec_len).sum::<i64>()), "stops at the new blocker");
+            let again = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 18 * MIN);
+            assert_eq!(wait_token(&again), Some(fresh.clone()), "the same receipt until it is acknowledged");
+            ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&fresh), t + 19 * MIN);
+            assert_eq!(wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 20 * MIN)), None, "and never again after it");
+        }
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
+    }
+}
+
+
+// ---- lineage (U218): a continuation of an excluded session is excluded ----
+
+/// Excludes session id as the daemon records it (digest) or as only the hook's marker on disk does.
+fn p1_exclude(lab: &Lab, id: &str, digest: bool) {
+    if digest {
+        membaton::exclusion::turn_off(&lab.core, "claude", id).unwrap();
+    } else {
+        let m = membaton::exclusion::marker_path(&lab.home(), Host::Claude, id);
+        std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+        std::fs::write(m, b"").unwrap();
+    }
+}
+
+fn p1_off(lab: &Lab, sid: &str) -> bool {
+    membaton::exclusion::is_marked(&lab.core.conn(), "claude", sid).unwrap()
+}
+
+fn p1_marker(lab: &Lab, id: &str) -> PathBuf {
+    membaton::exclusion::marker_path(&lab.home(), Host::Claude, id)
+}
+
+#[test]
+fn p1_a_listed_excluded_session_excludes_its_continuation_before_any_call_whatever_the_form_position_or_via() {
+    for digest in [true, false] {
+        for pos in 0..3 {
+            for via in ["clear", "compact"] {
+                let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+                let (t, tp) = (lab.t, lab.transcript("b"));
+                p1_exclude(&lab, "PAYLOAD-excluded", digest);
+                let mut ids = [("PAYLOAD-n0", via), ("PAYLOAD-n1", via), ("PAYLOAD-n2", via)];
+                ids[pos].0 = "PAYLOAD-excluded";
+                append(&tp, &[p1_derived("B", &ids), cu("PAYLOAD-work-a"), ca("PAYLOAD-work-b")]);
+                lab.pending(Host::Claude, "B", &tp, t);
+                lab.check(t + 6 * MIN);
+                let what = format!("digest {digest} position {pos} via {via}");
+                assert!(lab.fake.inputs().is_empty(), "{what}: no call from this session");
+                assert!(p1_off(&lab, "B"), "{what}: excluded at once");
+                let s = lab.ses(Host::Claude, "B");
+                assert_eq!((s.offset, s.pending, s.retry, s.turn_open), (Some(0), None, None, 0), "{what}: nothing read, nothing pending");
+                assert!(!p1_off(&lab, "PAYLOAD-excluded") || digest, "{what}: nothing is adopted or recorded for the listed session");
+                // for good: a restart, a later check and a later hook change nothing
+                lab.reopen();
+                lab.check(t + 12 * MIN);
+                let r = lab.hook(Host::Claude, "prompt", "B", Some(&tp), t + 13 * MIN);
+                assert!(lab.fake.inputs().is_empty() && p1_off(&lab, "B") && !r.output.contains("PAYLOAD"), "{what}: {}", r.output);
+                // the id never reached a store or a log; the exclusion marker is the only trace
+                assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn p1_an_unlisted_id_another_hosts_id_another_sessions_record_and_a_malformed_record_exclude_nothing() {
+    let derived = |sid: &str, ids: &[(&str, &str)]| p1_derived(sid, ids);
+    // (what, the record, whether it is consumed)
+    let cases = [
+        ("an unlisted id", derived("B", &[("PAYLOAD-n0", "clear"), ("PAYLOAD-n1", "compact")]), true),
+        ("another host's id", derived("B", &[("PAYLOAD-codex-only", "clear")]), true),
+        ("a record of another session", derived("Z", &[("PAYLOAD-excluded", "clear")]), false),
+        ("a malformed record", p1_put(&derived("B", &[("PAYLOAD-excluded", "clear")]), "v", json!(2)), false),
+        ("a user text that names it", cu("PAYLOAD-excluded"), true),
+    ];
+    for (what, rec, consumed) in cases {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        p1_exclude(&lab, "PAYLOAD-excluded", true);
+        membaton::exclusion::turn_off(&lab.core, "codex", "PAYLOAD-codex-only").unwrap();
+        append(&tp, &[rec, cu("work-n")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert!(!p1_off(&lab, "B"), "{what}");
+        let ins = lab.fake.inputs();
+        if consumed {
+            assert_eq!(ins.len(), 1, "{what}: {ins:?}");
+            assert!(ins[0].contains("work-n") && !ins[0].contains("PAYLOAD-n"), "{what}: {}", ins[0]);
+        } else {
+            assert!(ins.is_empty(), "{what}: the record blocks at its own line, with nothing before it");
+            assert_eq!(lab.col(Host::Claude, "B", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
+        }
+    }
+}
+
+#[test]
+fn p1_an_unreadable_marker_sends_nothing_leaves_the_record_unconsumed_and_is_judged_again() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    // a folder where the marker belongs cannot be looked at as a marker
+    std::fs::create_dir_all(p1_marker(&lab, "PAYLOAD-unsure")).unwrap();
+    append(&tp, &[p1_derived("B", &[("PAYLOAD-fine", "clear"), ("PAYLOAD-unsure", "clear")]), cu("work-u")]);
+    lab.pending(Host::Claude, "B", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "nothing is sent while the marker cannot be looked at");
+    assert!(!p1_off(&lab, "B"), "an uncertain marker is never recorded as an exclusion");
+    let s = lab.ses(Host::Claude, "B");
+    assert_eq!((s.offset, s.retry), (Some(0), None), "the record stays unconsumed: {s:?}");
+    lab.check(t + 7 * MIN);
+    assert!(lab.fake.inputs().is_empty() && !p1_off(&lab, "B"));
+    // the marker can be looked at again: judged again, and the work goes out once
+    std::fs::remove_dir(p1_marker(&lab, "PAYLOAD-unsure")).unwrap();
+    lab.check(t + 8 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert!(ins[0].contains("User: work-u") && !ins[0].contains("PAYLOAD"), "{}", ins[0]);
+    assert_eq!(lab.ses(Host::Claude, "B").offset, Some(len(&tp)));
+    // an excluded session in the list decides even beside an unreadable marker
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    std::fs::create_dir_all(p1_marker(&lab, "PAYLOAD-unsure")).unwrap();
+    p1_exclude(&lab, "PAYLOAD-excluded", false);
+    append(&tp, &[p1_derived("B", &[("PAYLOAD-unsure", "clear"), ("PAYLOAD-excluded", "compact")]), cu("work-u")]);
+    lab.pending(Host::Claude, "B", &tp, t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs().is_empty() && p1_off(&lab, "B"));
+}
+
+#[test]
+fn p1_a_very_long_sessions_list_is_judged_correctly() {
+    const N: usize = 3000;
+    let names: Vec<String> = (0..N).map(|i| format!("PAYLOAD-n{i}")).collect();
+    for last_is_excluded in [true, false] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        p1_exclude(&lab, "PAYLOAD-excluded", true);
+        let mut ids: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "clear")).collect();
+        if last_is_excluded {
+            ids[N - 1].0 = "PAYLOAD-excluded";
+        }
+        append(&tp, &[p1_derived("B", &ids), cu("work-long")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(p1_off(&lab, "B"), last_is_excluded);
+        assert_eq!(lab.fake.inputs().len(), usize::from(!last_is_excluded));
+    }
+}
+
+// ---- the lineage end to end through the quote check (tests/session_off.rs) and the reader (tests/evidence.rs) ----

@@ -5,8 +5,10 @@ mod common;
 
 use common::TempDir;
 use membaton::evidence::{self, Bound, Head, Proof, normalize, pieces, scan};
+use membaton::exclusion::State;
 use membaton::scope::Host;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::path::Path;
 
 const MAX: usize = 2000;
@@ -963,7 +965,7 @@ fn the_classification_of_a_record_with_many_blocks_looks_at_the_time_and_gives_n
         let line = transcript::parse_line_within(&data, &|| true).unwrap();
         let clean = |x: &str| x.to_owned();
         let all = Timer::new(usize::MAX);
-        match transcript::classify_parsed(host, &line, &clean, &|| all.alive()) {
+        match transcript::classify_parsed(host, "A", &line, &clean, &|| all.alive()) {
             Class::Items(items) => assert!(items.len() == 1 && items[0].text.ends_with("MEASUREUSER review the renderer."), "{host:?}"),
             _ => panic!("{host:?}: in time, the record is its items"),
         }
@@ -972,7 +974,7 @@ fn the_classification_of_a_record_with_many_blocks_looks_at_the_time_and_gives_n
         assert!(total >= n / 32, "{host:?}: {total} looks for {n} blocks");
         for limit in (0..total).step_by(total / 24 + 1).chain([total - 1]) {
             let t = Timer::new(limit);
-            assert!(matches!(transcript::classify_parsed(host, &line, &clean, &|| t.alive()), Class::Unknown("time")), "{host:?}: ended at look {limit}");
+            assert!(matches!(transcript::classify_parsed(host, "A", &line, &clean, &|| t.alive()), Class::Unknown("time")), "{host:?}: ended at look {limit}");
         }
     }
 }
@@ -1041,4 +1043,84 @@ fn skipping_the_counts_of_zero_or_one_block_and_of_absent_patterns_changes_no_de
         }
     }
     assert!(cut > 0 && cut < 2 * cases.len(), "both outcomes occur: {cut} of {}", 2 * cases.len());
+}
+
+
+// ---- 0019 P1 (U218): a lineage record in the window ----
+
+fn verify_judged(b: Bound, q: &str, judge: &dyn Fn(&[String]) -> State) -> Proof {
+    evidence::verify_judged(b, q, MAX, None, judge)
+}
+
+fn derived(sid: &str, ids: &[&str]) -> Value {
+    json!({"type": "derived-from", "sessionId": sid, "v": 1,
+        "sessions": ids.iter().map(|i| json!({"type": "claude_code_session", "id": i, "via": "clear"})).collect::<Vec<_>>()})
+}
+
+/// The verdict of a Claude window with the given raw lines, and every list of ids the judgment was asked about.
+fn judged(lines: &[String], state: State) -> (String, Vec<Vec<String>>) {
+    let d = TempDir::new("ev");
+    let p = d.path().join("t.jsonl");
+    std::fs::write(&p, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    let calls = RefCell::new(Vec::new());
+    let v = verify_judged(bound(Host::Claude, "s1", &p.to_string_lossy()), "keep the report order stable", &|ids| {
+        calls.borrow_mut().push(ids.to_vec());
+        state
+    });
+    (verdict(&v), calls.into_inner())
+}
+
+#[test]
+fn a_lineage_record_of_the_session_is_judged_and_an_excluded_or_unreadable_one_gives_no_evidence() {
+    let typed = claude("s1", json!("Please keep the report order stable, always.")).to_string();
+    let rec = |ids: &[&str]| derived("s1", ids).to_string();
+    let ids = vec![vec!["PAYLOAD-x1".to_string(), "PAYLOAD-x2".to_string()]];
+    assert_eq!(judged(&[rec(&["PAYLOAD-x1", "PAYLOAD-x2"]), typed.clone()], State::Normal), ("strong".into(), ids.clone()));
+    assert_eq!(judged(&[rec(&["PAYLOAD-x1", "PAYLOAD-x2"]), typed.clone()], State::Off), ("unbound".into(), ids.clone()));
+    assert_eq!(judged(&[rec(&["PAYLOAD-x1", "PAYLOAD-x2"]), typed.clone()], State::Unsure), ("unreadable".into(), ids));
+    // the record may come after the text, and every one in the window is judged in a single question, in file order
+    let two = vec![vec!["PAYLOAD-a".to_string(), "PAYLOAD-b".to_string(), "PAYLOAD-c".to_string()]];
+    assert_eq!(judged(&[rec(&["PAYLOAD-a"]), typed.clone(), rec(&["PAYLOAD-b", "PAYLOAD-c"])], State::Off), ("unbound".into(), two));
+}
+
+#[test]
+fn a_window_without_a_valid_lineage_record_of_the_session_behaves_as_before_and_asks_no_one() {
+    let typed = claude("s1", json!("Please keep the report order stable, always.")).to_string();
+    let good = derived("s1", &["PAYLOAD-x1"]);
+    let repeated = good.to_string().replacen("\"v\":1", "\"v\":1,\"v\":1", 1);
+    let cases = [
+        vec![],
+        vec![derived("other", &["PAYLOAD-x1"]).to_string()],
+        vec![good.to_string().replace("\"v\":1", "\"v\":2")],
+        vec![good.to_string().replace("\"via\":\"clear\"", "\"via\":\"resume\"")],
+        vec![repeated],
+        vec![good.to_string().replace("\"sessions\":[", "\"PAYLOAD\":1,\"sessions\":[")],
+    ];
+    for l in cases {
+        let mut all = l.clone();
+        all.push(typed.clone());
+        // whatever the state, nobody is asked, and the record of another shape or session hides no neighbor
+        for state in [State::Normal, State::Off, State::Unsure] {
+            assert_eq!(judged(&all, state), ("strong".into(), vec![]), "{l:?}");
+        }
+    }
+    // a Codex rollout has no such record: its text is read as it was
+    let d = TempDir::new("ev");
+    let p = lines(d.path(), "codex.jsonl", &[meta("s1", "codex-tui"), derived("s1", &["PAYLOAD-x1"]), codex(&["Please keep the report order stable, always."])]);
+    let seen = RefCell::new(0);
+    let v = verify_judged(bound(Host::Codex, "s1", &p), "keep the report order stable", &|_| {
+        *seen.borrow_mut() += 1;
+        State::Off
+    });
+    assert_eq!((verdict(&v), seen.into_inner()), ("strong".into(), 0));
+}
+
+#[test]
+fn the_plain_check_without_a_judgment_gives_no_evidence_when_the_window_holds_a_lineage_record() {
+    let d = TempDir::new("ev");
+    let typed = claude("s1", json!("Please keep the report order stable, always."));
+    let with = lines(d.path(), "with.jsonl", &[derived("s1", &["PAYLOAD-x1"]), typed.clone()]);
+    assert_eq!(check(Host::Claude, "s1", &with, "keep the report order stable"), "unreadable", "never evidence on an unjudged lineage");
+    let without = lines(d.path(), "without.jsonl", &[typed]);
+    assert_eq!(check(Host::Claude, "s1", &without, "keep the report order stable"), "strong");
 }

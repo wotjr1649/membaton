@@ -20,7 +20,8 @@ pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// 4: Codex world state, token usage and thread settings records.
 /// 5: Claude `repl-mode` and Codex web search extension records (U115).
 /// 6: Codex sleep completions and inter-agent communication metadata (U213).
-pub const PARSER: i64 = 6;
+/// 7: Claude `derived-from`, `call-started` and `file-history-delta` records (U217, U218).
+pub const PARSER: i64 = 7;
 /// A modified path longer than this keeps its first 60% and last 30%, so one item with its files always fits a piece.
 const PATH_MAX: usize = 200;
 pub const TEXT_MAX: usize = 2000;
@@ -134,6 +135,17 @@ pub struct Item {
     pub control: Option<crate::control::Kind>,
 }
 
+/// The ids a lineage record lists (U218): compared with exclusion markers only, never stored, logged or shown; a debug print holds
+/// their number alone.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Ids(pub Vec<String>);
+
+impl std::fmt::Debug for Ids {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ids({})", self.0.len())
+    }
+}
+
 /// What one complete transcript line is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Class {
@@ -141,6 +153,9 @@ pub enum Class {
     Items(Vec<Item>),
     /// A confirmed exclusion: bookkeeping, hook payloads, attachments, reasoning, side chains, duplicate representations.
     Left,
+    /// A whole Claude `derived-from` record of this session (U218): it holds no content, but the sessions it lists decide whether this one is
+    /// excluded, so the reader judges it before it passes the record.
+    Derived(Ids),
     /// Malformed JSON or UTF-8, an unknown record or content variant, or a missing or changed required field.
     Unknown(&'static str),
 }
@@ -240,6 +255,8 @@ struct Builder<'a> {
     clean: &'a dyn Fn(&str) -> String,
     /// The time limit of an excerpt verification (always true for a summary input): looked at before each text is cleaned.
     alive: &'a dyn Fn() -> bool,
+    /// The ids of a whole `derived-from` record of the session being read.
+    derived: Option<Vec<String>>,
 }
 
 impl Builder<'_> {
@@ -481,6 +498,14 @@ enum FieldKind {
     Tier,
     /// An object with only the optional unsigned counts `assistant_record_bytes` and `user_record_bytes`.
     Retention,
+    /// The integer 1.
+    One,
+    /// `clear` or `compact`.
+    Via,
+    /// A nonempty array of `CLAUDE_SESSION` objects.
+    Lineage,
+    /// The object of a file history delta (`CLAUDE_BACKUP`).
+    Backup,
 }
 
 /// Claude request and state records (0018 spec 3, Claude bookkeeping records): every field besides `type` and a nonempty
@@ -528,6 +553,34 @@ const CLAUDE_META: &[(&str, &[(&str, FieldKind)])] = &[
     ),
 ];
 
+/// Claude records of the session being read (U217): the exact fields besides `type` and a `sessionId` equal to that session. The ids of a
+/// `derived-from` record only decide exclusion (U218); `input` is checked as an object and never read.
+const CLAUDE_BOUND: &[(&str, Fields)] = &[
+    ("derived-from", &[("v", FieldKind::One), ("sessions", FieldKind::Lineage)]),
+    (
+        "call-started",
+        &[
+            ("timestamp", FieldKind::Str),
+            ("toolUseId", FieldKind::Str),
+            ("name", FieldKind::Str),
+            ("promptUuid", FieldKind::Str),
+            ("lastRowUuid", FieldKind::Str),
+            ("input", FieldKind::Obj),
+        ],
+    ),
+];
+/// An element of `sessions`.
+const CLAUDE_SESSION: Fields = &[("type", FieldKind::Lit("claude_code_session")), ("id", FieldKind::Name), ("via", FieldKind::Via)];
+/// The file backup bookkeeping of the host: no session id, so it is accepted by shape alone and consumed without output.
+const CLAUDE_DELTA: Fields = &[
+    ("messageId", FieldKind::Str),
+    ("snapshotMessageId", FieldKind::Str),
+    ("trackingPath", FieldKind::Str),
+    ("timestamp", FieldKind::Str),
+    ("backup", FieldKind::Backup),
+];
+const CLAUDE_BACKUP: Fields = &[("backupFileName", FieldKind::StrOrNull), ("version", FieldKind::Uint), ("backupTime", FieldKind::Str), ("realParentDir", FieldKind::Str)];
+
 fn kind_ok(k: FieldKind, v: &Value) -> bool {
     let all = |f: fn(&Value) -> bool| v.as_array().is_some_and(|a| a.iter().all(f));
     match k {
@@ -558,12 +611,17 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Policy => nonblank(v) || object_ok(v, &[("granular", FieldKind::Obj)]),
         FieldKind::Tier => object_ok(v, &[("inherited_service_tier?", FieldKind::Name)]),
         FieldKind::Retention => object_ok(v, &[("assistant_record_bytes?", FieldKind::Uint), ("user_record_bytes?", FieldKind::Uint)]),
+        FieldKind::One => v.as_i64() == Some(1),
+        FieldKind::Via => matches!(v.as_str(), Some("clear" | "compact")),
+        FieldKind::Lineage => v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|e| object_ok(e, CLAUDE_SESSION))),
+        FieldKind::Backup => object_ok(v, CLAUDE_BACKUP),
     }
 }
 
-/// The one parse of a line (U115). Besides the value it learns, at the structural levels only (the line, its `payload`, the payload's
-/// `item` and the item's `action`), whether a key repeats and whether a `type` of any occurrence names a new record (`repl-mode`
-/// on the line, `Extension` on the item). The parsed map keeps only the last of a repeated key and cannot show either, and a repeat
+/// The one parse of a line (U115, U217). Besides the value it learns, at the structural levels only (the line, its `payload`, the payload's
+/// `item` and the item's `action`, and on the line the elements of `sessions` and the object `backup`), whether a key repeats and whether a
+/// `type` of any occurrence names a new record (`repl-mode`, `derived-from`, `call-started` and `file-history-delta` on the line, `Extension`
+/// on the item). The parsed map keeps only the last of a repeated key and cannot show either, and a repeat
 /// next to a new discriminator is ambiguous: the line is unknown, whichever spelling (an escape and its character are one key or
 /// value) or order the pair has. It also notes whether any `type` of the line itself says `session_meta`: an ambiguous line that may be
 /// a Codex session boundary still has a say about ownership, copied history and origin (the evidence reader), though never about text.
@@ -624,7 +682,9 @@ impl<'de> Visitor<'de> for Scan<'_> {
         self.on_time::<A::Error>()?;
         // an element is read by this same visitor, one level (None) that learns nothing: as `Value` reads it, with a look at the time
         // every `POLL` elements and members of any depth (a large sub-document is no exception)
-        while let Some(x) = a.next_element_seed(Scan { level: None, seen: self.seen, alive: self.alive, steps: self.steps })? {
+        // the elements of `sessions` (level 4) are structural objects of their own (level 6)
+        let element = if self.level == Some(4) { Some(6) } else { None };
+        while let Some(x) = a.next_element_seed(Scan { level: element, seen: self.seen, alive: self.alive, steps: self.steps })? {
             self.on_time::<A::Error>()?;
             v.push(x);
         }
@@ -647,13 +707,15 @@ impl<'de> Visitor<'de> for Scan<'_> {
             self.on_time::<A::Error>()?;
             let below = match (level, k.as_str()) {
                 (0, "payload") => Some(1),
+                (0, "sessions") => Some(4),
+                (0, "backup") => Some(5),
                 (1, "item") => Some(2),
                 (2, "action") => Some(3),
                 _ => None,
             };
             let v = a.next_value_seed(Scan { level: below, seen: self.seen, alive: self.alive, steps: self.steps })?;
             let (mut repeated, mut new, mut boundary) = self.seen.get();
-            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata")) | (2, Some("Extension")));
+            new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata" | "derived-from" | "call-started" | "file-history-delta")) | (2, Some("Extension")));
             boundary |= level == 0 && k == "type" && v.as_str() == Some("session_meta");
             repeated |= map.insert(k, v).is_some();
             self.seen.set((repeated, new, boundary));
@@ -714,6 +776,22 @@ fn meta_ok(r: &Value, fields: &[(&str, FieldKind)]) -> Result<(), &'static str> 
     }
     // `type` and `sessionId` are counted; anything else must be named
     exact(o, fields, 2).then_some(()).ok_or("record")
+}
+
+/// `r` is a record of `session` with exactly `type`, `sessionId` and the fields.
+fn bound_ok(r: &Value, session: &str, fields: &[(&str, FieldKind)]) -> Result<(), &'static str> {
+    let o = r.as_object().ok_or("record")?;
+    if session.is_empty() || o.get("sessionId").and_then(Value::as_str) != Some(session) {
+        return Err("sessionId");
+    }
+    exact(o, fields, 2).then_some(()).ok_or("record")
+}
+
+/// The ids of a whole `derived-from` record of `session` (section 2 of the 0019 spec), else None: another session's record, another shape or
+/// another type proves nothing.
+pub fn lineage(r: &Value, session: &str) -> Option<Ids> {
+    let fields = CLAUDE_BOUND.iter().find(|(n, _)| *n == "derived-from")?.1;
+    (r["type"] == "derived-from" && bound_ok(r, session, fields).is_ok()).then(|| Ids(r["sessions"].as_array().into_iter().flatten().filter_map(|e| e["id"].as_str().map(String::from)).collect()))
 }
 
 /// A request blob's message: a system text, a user text or tool result, an assistant request with at least one tool use beside
@@ -781,10 +859,20 @@ fn block_ok(blk: &Value, user: bool) -> Result<(), &'static str> {
     }
 }
 
-fn claude_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
+fn claude_class(b: &mut Builder, r: &Value, session: &str) -> Result<bool, &'static str> {
     let t = r["type"].as_str().ok_or("type")?;
     if let Some((_, fields)) = CLAUDE_META.iter().find(|(n, _)| *n == t) {
         return meta_ok(r, fields).map(|()| false);
+    }
+    // U217: consumed whole, without output; the ids of a lineage record are kept for the judgment of the caller (U218)
+    if let Some((_, fields)) = CLAUDE_BOUND.iter().find(|(n, _)| *n == t) {
+        bound_ok(r, session, fields)?;
+        b.derived = lineage(r, session).map(|i| i.0);
+        return Ok(false);
+    }
+    if t == "file-history-delta" {
+        // no session id of its own: a `sessionId` is an extra field
+        return r.as_object().is_some_and(|o| exact(o, CLAUDE_DELTA, 1)).then_some(false).ok_or("record");
     }
     if !matches!(t, "user" | "assistant") {
         return CLAUDE_LEFT.contains(&t).then_some(false).ok_or("type");
@@ -1051,45 +1139,47 @@ fn codex_class(b: &mut Builder, r: &Value) -> Result<bool, &'static str> {
 
 /// Classifies one complete transcript line (without its LF). Eligible content comes out in order; a confirmed
 /// exclusion advances without a call; anything not understood, whatever its wrapper says, is `Unknown`.
-pub fn classify(host: Host, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
+///
+/// `session` is the session being read: its Claude records that name a session (U217) must name it.
+pub fn classify(host: Host, session: &str, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
     let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };
     let Ok(parsed) = parse_line(text) else { return Class::Unknown("json") };
-    classify_parsed(host, &parsed, clean, &|| true)
+    classify_parsed(host, session, &parsed, clean, &|| true)
 }
 
 /// `classify` of a line that is parsed already, with the same reading: a caller that needs the parsed record too interprets it once.
 /// `alive` is the time limit of an excerpt verification: a record being read when it passes is unknown (the caller looks at the time again).
-pub fn classify_parsed(host: Host, parsed: &Line, clean: &dyn Fn(&str) -> String, alive: &dyn Fn() -> bool) -> Class {
+pub fn classify_parsed(host: Host, session: &str, parsed: &Line, clean: &dyn Fn(&str) -> String, alive: &dyn Fn() -> bool) -> Class {
     let (r, ambiguous) = (&parsed.value, parsed.ambiguous);
     if !r.is_object() || ambiguous {
         return Class::Unknown("record");
     }
-    let mut b = Builder { items: vec![], files: vec![], clean, alive };
+    let mut b = Builder { items: vec![], files: vec![], clean, alive, derived: None };
     let eligible = match host {
-        Host::Claude => claude_class(&mut b, r),
+        Host::Claude => claude_class(&mut b, r, session),
         Host::Codex => codex_class(&mut b, r),
     };
     match eligible {
         _ if !alive() => Class::Unknown("time"),
         Err(why) => Class::Unknown(why),
-        Ok(false) => Class::Left,
+        Ok(false) => b.derived.take().map_or(Class::Left, |ids| Class::Derived(Ids(ids))),
         Ok(true) => Class::Items(b.done()),
     }
 }
 
 /// The session part of complete transcript lines in one piece; unknown records are skipped (`known` tells whether
 /// any record was understood). Tests and measurements; a run packs with `Packer` and stops at an unknown record.
-pub fn parse(host: Host, text: &str, clean: &dyn Fn(&str) -> String) -> Part {
+pub fn parse(host: Host, session: &str, text: &str, clean: &dyn Fn(&str) -> String) -> Part {
     let mut p = Packer::default();
     for line in text.lines() {
-        match classify(host, line.as_bytes(), clean) {
+        match classify(host, session, line.as_bytes(), clean) {
             Class::Items(v) => {
                 p.part.known = true;
                 for i in &v {
                     p.force(i);
                 }
             }
-            Class::Left => p.part.known = true,
+            Class::Left | Class::Derived(_) => p.part.known = true,
             Class::Unknown(_) => {}
         }
     }

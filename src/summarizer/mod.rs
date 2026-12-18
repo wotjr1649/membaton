@@ -1751,6 +1751,8 @@ fn due(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> Due {
         // a piece that stopped at its budget is full even when its last item left it just under the limit
         match assemble(core, p, false, None) {
             Read::Shrunk { .. } => return Due::Shrunk,
+            // not measured: nothing is remembered of it, the next look judges it again
+            Read::Held => return Due::No,
             Read::Piece(a) => a.n > 0 && (a.full || transcript::joined(&a.part).chars().count() >= least),
             _ => false,
         }
@@ -1808,7 +1810,7 @@ fn reaches(core: &Core, p: &Pending, least: usize, len: u64) -> Reach {
                 continue;
             }
             // a file that cannot be read now says nothing about its size: no measurement is kept, the next look reads it again
-            Read::Missing | Read::Unreadable(_) | Read::Db(_) => return Reach::Yield,
+            Read::Missing | Read::Unreadable(_) | Read::Db(_) | Read::Held => return Reach::Yield,
             Read::Nothing { .. } | Read::Skip { .. } => return Reach::No,
         };
         sum += a.total;
@@ -1881,6 +1883,8 @@ enum Read {
     Unreadable(std::io::ErrorKind),
     /// The session's own state could not be read: nothing is sent, consumed or lost.
     Db(rusqlite::Error),
+    /// The session was switched off by its lineage (U218), or a marker of a listed session cannot be looked at: nothing is sent or consumed.
+    Held,
     Nothing { tail: bool },
     Skip { end: u64, cut: bool },
     /// The file is shorter than the saved offset, as read now: its position has to restart at 0 (`reset_position`).
@@ -1933,7 +1937,7 @@ fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Re
         let line = &raw[..raw.len() - 1];
         if let Some((run, _)) = &mut unknown {
             // the unknown run goes on while records stay unknown; counted from the same position every time
-            if *run > transcript::UNKNOWN_FORMAT_BYTES || !matches!(transcript::classify(p.host, line, &clean), Class::Unknown(_)) {
+            if *run > transcript::UNKNOWN_FORMAT_BYTES || !matches!(transcript::classify(p.host, &p.session_id, line, &clean), Class::Unknown(_)) {
                 break;
             }
             *run += raw.len();
@@ -1949,7 +1953,7 @@ fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Re
             log(core, p.host.as_str(), "the record at the saved position changed; it restarts from its first item");
             from = 0;
         }
-        match transcript::classify(p.host, line, &clean) {
+        match transcript::classify(p.host, &p.session_id, line, &clean) {
             Class::Unknown(why) => {
                 (end, unknown, unknown_sha) = (Pos::at(rs), Some((raw.len(), why)), Some(sha));
                 q_end = flow.is_quiet();
@@ -1958,6 +1962,16 @@ fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Re
                 end = Pos::at(re);
                 q_end = flow.is_quiet();
             }
+            // U218: a continuation of an excluded session is excluded before this record is passed and before any call: the exclusion cancels
+            // this session's work and ends the read; a marker that cannot be looked at leaves the record unconsumed, to be judged again
+            Class::Derived(ids) => match exclusion::inherit(core, p.host, &p.session_id, &ids.0) {
+                Ok(exclusion::State::Normal) => {
+                    end = Pos::at(re);
+                    q_end = flow.is_quiet();
+                }
+                Ok(_) => return Read::Held,
+                Err(e) => return Read::Db(e),
+            },
             Class::Items(v) => {
                 // a user message of several text blocks is one prompt: only its first block can be a control or end a quiet stretch
                 let first_user = v.iter().position(|i| i.text.starts_with("User: "));
@@ -3010,6 +3024,8 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
             return finish(core, s, &first, p, Fin::new(None, None, Fails::Keep, vec![]).marked(Mark::Block { reason: "source_missing", len: -1, sha: None }), w);
         }
         Read::Db(e) => return Err(e),
+        // switched off by its lineage, or not sure: nothing changes here (a later pass judges it again)
+        Read::Held => return Ok(()),
         Read::Unreadable(k) => {
             log(core, host, &format!("cannot read the transcript ({k}); retried later"));
             let row = LogRow { outcome: "failed", in_chars: None, in_tokens: None, out_tokens: None, latency_ms: None, at_ms: None };

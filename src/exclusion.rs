@@ -139,11 +139,38 @@ fn original_state(conn: &Connection, home: &Path, host: &str, original: &str) ->
     if is_marked(conn, host, original)? {
         return Ok(State::Off);
     }
-    Ok(match local(&marker_of(home, host, original)) {
+    Ok(marker_state(home, host, original))
+}
+
+/// What the local marker of another session says (one `stat`): never adopted, never recorded.
+fn marker_state(home: &Path, host: &str, id: &str) -> State {
+    match local(&marker_of(home, host, id)) {
         Local::Present => State::Off,
         Local::Absent => State::Normal,
         Local::Unknown => State::Unsure,
-    })
+    }
+}
+
+/// U218: the judgment of a Claude session whose transcript holds a whole `derived-from` record that lists `ids`. A listed session that is switched
+/// off (its digest, else its local marker) switches this one off for good at once, whatever the `via`, and that is all that is recorded: the
+/// ids are compared with markers only, never stored, logged or queried elsewhere. `Unsure` when a marker cannot be looked at and none of the
+/// others is off: nothing is recorded. Each id costs one digest lookup under a short lock of its own and at most one `stat` outside it, so a very
+/// long list is bounded and the connection is never held across the file system.
+pub fn inherit(core: &Core, host: Host, session_id: &str, ids: &[String]) -> rusqlite::Result<State> {
+    let (h, home) = (host.as_str(), &core.summarizer.home);
+    let mut unsure = false;
+    for id in ids {
+        let known = is_marked(&core.conn(), h, id)?;
+        match if known { State::Off } else { marker_state(home, h, id) } {
+            State::Off => {
+                turn_off(core, h, session_id)?;
+                return Ok(State::Off);
+            }
+            State::Unsure => unsure = true,
+            State::Normal => {}
+        }
+    }
+    Ok(if unsure { State::Unsure } else { State::Normal })
 }
 
 /// What this process knows of a Codex session's first record: the file it read it from and, when it proved nothing yet, the length at which

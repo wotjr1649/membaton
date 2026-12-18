@@ -5,4 +5,5 @@
 - [U218](../../specs/decisions.md#u218): lineage inherits exclusion for Claude (amends [U120](../../specs/decisions.md#u120)); both structure-only checks of blocked lines are done and their verified shapes are in the spec.
 - First audit HOLD fixed: repeated keys in `sessions` elements and `backup`, lineage in the quote evidence reader, excerpt ranges of parser 6 stay valid, no frequency words. See `artifacts/0019/u15-audit.md`.
 - Evidence is private in `artifacts/0019/`. No release, installation or paid run is authorized.
-- Next: P1 by the implementer with failing regressions first, then independent review.
+- P1 (Claude records, lineage exclusion, parser 7): red then green, full tests, Clippy and load tests passed; independent review ACCEPT after one added test. See `artifacts/0019/p1-worker.md` and `p1-review.md`.
+- Next: P2 Codex web search actions. P1 and P2 ship together; no P1-only build runs on the owner database.

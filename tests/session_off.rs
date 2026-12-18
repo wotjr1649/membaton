@@ -1762,3 +1762,52 @@ fn a_header_completed_after_a_delivery_row_was_served_is_judged_before_the_ledge
     assert_eq!((rows("withdrawn"), rows("delivered") + rows("missed") + rows("lost") + rows("unverifiable")), (1, 0), "the row was settled by reading a file of an excluded copy");
     assert!(excluded(&lab, "DL"));
 }
+
+
+// ---- 0019 P1 (U218): a Claude continuation of an excluded session ----
+
+#[test]
+fn a_claude_continuation_of_an_excluded_session_gives_its_quote_no_evidence_and_is_switched_off() {
+    const SAID: &str = "sort the fictional weekly list alphabetically";
+    for unreadable in [false, true] {
+        let env = Env::start_with(json!({"summarizer": {"backends": []}}));
+        let (t, r) = repo("so0019");
+        let p = Proc::start();
+        let file = t.path().join("cont.jsonl");
+        let mut b = claude_start("cont", &r, &p);
+        b["source"] = json!("startup");
+        b["transcript_path"] = json!(file.to_string_lossy());
+        env.hook_ok("session-start", &b);
+        let lineage = json!({"type": "derived-from", "sessionId": "cont", "v": 1, "sessions": [{"type": "claude_code_session", "id": "PAYLOAD-orig", "via": "clear"}]});
+        let said = json!({"type": "user", "sessionId": "cont", "entrypoint": "cli", "message": {"role": "user", "content": SAID}});
+        std::fs::write(&file, format!("{lineage}\n{said}\n")).unwrap();
+        let marker = exclusion::marker_path(env.dir.path(), Host::Claude, "PAYLOAD-orig");
+        if unreadable {
+            std::fs::create_dir_all(&marker).unwrap();
+        } else {
+            put_marker(env.dir.path(), Host::Claude, "PAYLOAD-orig");
+        }
+        let args = |topic: &str| json!({"topic_key": topic, "title": "Fixture", "body": "Use alphabetical order.", "standing": true, "expected_revision": 0, "expected_state": "none", "user_quote": SAID, "event_id": format!("ev-{topic}")});
+        if unreadable {
+            let a = env.call_ok(Era::Init, "decision_upsert", args("t-1"), Some(&p.pair()), None);
+            assert_eq!((a["standing"].clone(), a["reason"].clone()), (json!(false), json!("unreadable")), "{a}");
+        } else {
+            // no evidence, and the session is off: the call's own write is refused with the fixed words
+            let text = denied(&env, "decision_upsert", args("t-1"), Some(&p.pair()), None);
+            assert!(text.contains(exclusion::DENIED), "{text}");
+        }
+        let key = format!("exclude_session_{}", exclusion::digest(Host::Claude, "cont"));
+        assert_eq!(count_where(&env, &format!("SELECT count(*) FROM meta WHERE k='{key}'")), i64::from(!unreadable), "unreadable {unreadable}: only a known exclusion is recorded");
+        assert_eq!(count_where(&env, "SELECT count(*) FROM memory WHERE standing=1"), 0);
+        if unreadable {
+            // the marker can be looked at again: the record is judged again and the session is normal
+            std::fs::remove_dir(&marker).unwrap();
+            let b = env.call_ok(Era::Init, "decision_upsert", args("t-2"), Some(&p.pair()), None);
+            assert_eq!(b["standing"], json!(true), "{b}");
+        } else {
+            let text = denied(&env, "decision_upsert", args("t-2"), Some(&p.pair()), None);
+            assert!(text.contains(exclusion::DENIED), "{text}");
+        }
+        assert_eq!(hits(env.dir.path(), "membaton.db", "PAYLOAD-orig"), 0, "the listed id is never stored");
+    }
+}

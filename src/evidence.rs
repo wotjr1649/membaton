@@ -8,7 +8,8 @@ use crate::redact::{self, Opts};
 use crate::sanitize;
 use crate::scope::{Host, sha256_hex};
 use crate::search::bigram;
-use crate::summarizer::transcript::{Line, WINDOW, parse_line, parse_line_within};
+use crate::exclusion::State;
+use crate::summarizer::transcript::{Ids, Line, WINDOW, lineage, parse_line, parse_line_within};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -38,10 +39,10 @@ const HOST_TAGS: [&str; 13] = [
     "bash-input", "bash-stdout", "bash-stderr", "task-notification", "user-prompt-submit-hook", "membaton-data",
 ];
 const INTERRUPTED: &str = "[Request interrupted by user";
-const CLAUDE_TYPES: [&str; 25] = [
+const CLAUDE_TYPES: [&str; 28] = [
     "user", "assistant", "system", "attachment", "progress", "summary", "file-history-snapshot", "queue-operation", "ai-title", "custom-title", "last-prompt",
     "permission-mode", "pr-link", "agent-name", "tag", "mode", "api-request-route", "api-request-shape", "api-request-blob", "api-request", "data-flow-records",
-    "atis-latch", "tools-used", "cost-state", "repl-mode",
+    "atis-latch", "tools-used", "cost-state", "repl-mode", "derived-from", "call-started", "file-history-delta",
 ];
 const CODEX_TYPES: [&str; 7] = ["event_msg", "response_item", "session_meta", "turn_context", "compacted", "world_state", "token_usage_record"];
 const TEXT_TYPES: [&str; 4] = ["text", "Text", "input_text", "output_text"];
@@ -91,6 +92,8 @@ pub struct Typed {
     pub inputs: Vec<Input>,
     pub known: usize,
     pub unknown: usize,
+    /// The sessions the window's whole `derived-from` records of this session list (U218), in file order: judged by the caller, never shown.
+    pub lineage: Ids,
 }
 
 /// What the first line of a Codex rollout says about the session.
@@ -399,6 +402,9 @@ pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64
                 }
                 if t == "user" {
                     out.inputs.extend(claude_input(&r, session, offset, alive));
+                }
+                if let Some(ids) = lineage(&r, session) {
+                    out.lineage.0.extend(ids.0);
                 }
             }
             Host::Codex => {
@@ -911,6 +917,14 @@ pub fn owns(host: Host, session: &str, r: &Value, current: bool) -> bool {
 /// (`b.cand`, U116) must also be a plain local file with only plain folders above it, a Codex one must open with its own session's
 /// metadata record, and the file read must still be the one at the path afterwards.
 pub fn verify(b: Bound, q: &str, max_input: usize, token: Option<&str>) -> Proof {
+    // no database here to judge a lineage record with: a window that holds one gives no evidence
+    verify_judged(b, q, max_input, token, &|_| State::Unsure)
+}
+
+/// `verify` where `judge` judges the sessions that the window's `derived-from` records of this session list (U218), called once with all of
+/// them, with no database held by this reader: an excluded one gives no evidence (`unbound`; the caller's judgment also switches the session
+/// off) and an unreadable marker gives none either (`unreadable`). A window without such a record never asks.
+pub fn verify_judged(b: Bound, q: &str, max_input: usize, token: Option<&str>, judge: &dyn Fn(&[String]) -> State) -> Proof {
     let nq = match quote(q, token) {
         Ok(n) => n,
         Err(c) => return Proof::Failed(c),
@@ -946,6 +960,13 @@ pub fn verify(b: Bound, q: &str, max_input: usize, token: Option<&str>) -> Proof
         return Proof::Failed("unbound");
     }
     let typed = scan(b.host, &b.session, head, &text, base);
+    if !typed.lineage.0.is_empty() {
+        match judge(&typed.lineage.0) {
+            State::Normal => {}
+            State::Off => return Proof::Failed("unbound"),
+            State::Unsure => return Proof::Failed("unreadable"),
+        }
+    }
     if typed.known == 0 && typed.unknown > 0 {
         return Proof::Failed("format_unknown");
     }
