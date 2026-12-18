@@ -15,11 +15,11 @@ irm https://github.com/wotjr1649/membaton/releases/latest/download/install.ps1 |
 
 ## Session memory in the development build
 
-To recall a specific name, ask for `getUser` or the full path `src/search/mod.rs`. If [exact recall](docs/changes/0017-memory-retention/retrieval.md#single-identifier-recall) returns nothing, try separate terms such as `get user` to include related names.
+To recall a specific name, ask for `getUser` or the full path `src/search/mod.rs`. If [exact recall](docs/specs/search.md) returns nothing, try separate terms such as `get user` to include related names.
 
 To start without MemBaton, run `membaton memory codex exclude` in the worktree before opening a new Codex session. Use `claude` for Claude Code. Check the current default with `membaton memory codex status`. Run `membaton memory codex normal` to restore the default for new sessions. Existing sessions keep their own choice.
 
-To stop using MemBaton in the current session, put `memory off` or `이번에는 기억 없이` alone on the first line of a prompt. Wait for confirmation. Pending summaries for this session are cancelled. Use a new session to resume memory. Previously saved memories and the host's own records remain. MemBaton cannot recall context or requests already sent. See [exclusion and recovery](docs/changes/0017-memory-retention/session-exclusion.md) for the limits on late hooks and copies.
+To stop using MemBaton in the current session, put `memory off` or `이번에는 기억 없이` alone on the first line of a prompt. Wait for confirmation. Pending summaries for this session are cancelled. Use a new session to resume memory. Previously saved memories and the host's own records remain. MemBaton cannot recall context or requests already sent. See [exclusion and recovery](docs/specs/scope-session.md#session-exclusion) for the limits on late hooks and copies.
 
 ### Picking up a task
 
@@ -55,19 +55,19 @@ Changes require an explicit, unambiguous target. Use a task number for shortened
 
 When there is no finished handoff and exactly one source is pending, the hook reports that the summary is in progress. It checks once on the next ordinary prompt and uses the result only if it can verify that the work is still the same.
 
-The latest eligible unfinished handoff stays protected for each task. A verified successor moves the previous version to history. Closing a task releases its protection. If its ordinary lifetime has already elapsed, the usual grace period starts at closure. See [task continuity](docs/changes/0017-memory-retention/task-continuity.md).
+The latest eligible unfinished handoff stays protected for each task. A verified successor moves the previous version to history. Closing a task releases its protection. If its ordinary lifetime has already elapsed, the usual grace period starts at closure. See [task continuity](docs/specs/storage.md#tasks).
 
 ### Finding a specific memory
 
 Search for the identifier as it appears in your code. An exact `JobKey` can rank ahead of separate words such as `job key`. The selected task and its sources help rank matching records within the requested scope. A small set of Korean and English technology names and Korean endings also works at query time. The last result includes `"more": true` when additional eligible matches exist.
 
-Use the timeline to see how a task changed without switching tasks. It lists the current correction for a decision. Request a checkpoint by number to read up to five recorded attempts or results, each limited to 200 characters. If a decision it relied on was corrected or became unavailable, MemBaton can withhold these details from that entry and later entries that depend on it. A history request never opens a transcript. See [search and history](docs/changes/0017-memory-retention/retrieval.md).
+Use the timeline to see how a task changed without switching tasks. It lists the current correction for a decision. Request a checkpoint by number to read up to five recorded attempts or results, each limited to 200 characters. If a decision it relied on was corrected or became unavailable, MemBaton can withhold these details from that entry and later entries that depend on it. A history request never opens a transcript. See [search and history](docs/specs/search.md#history-and-analysis).
 
 ### Local time and daily limits
 
 The CLI, `membaton doctor` and user notices use the Windows time zone. Times in Korea show `+09:00 KST`. If the zone is unavailable, the display says UTC. Stored times, logs and API timestamps stay in UTC.
 
-If you set a positive `summarizer.daily_calls` limit, the limit normally resets at local midnight. A time-zone change can delay the next reset. Turning the clock back before the current period pauses capped automatic summaries until the clock catches up. Doctor shows the current allowance separately from usage over seven calendar dates in your current time zone. Changing zones can move earlier calls between dates. See [daily limits](docs/changes/0017-memory-retention/local-time.md).
+If you set a positive `summarizer.daily_calls` limit, the limit normally resets at local midnight. A time-zone change can delay the next reset. Turning the clock back before the current period pauses capped automatic summaries until the clock catches up. Doctor shows the current allowance separately from usage over seven calendar dates in your current time zone. Changing zones can move earlier calls between dates. See [daily limits](docs/specs/cli.md#local-time).
 
 ### Updating stored memories
 

@@ -1,6 +1,6 @@
 # Transcript records
 
-Classify a complete line before consuming it under the [position rules](summarizer-runs.md#what-a-run-changes). Require a JSON object with a string `type`. An unknown discriminator, invalid required field or malformed sibling blocks the whole record. Exclusions below add no text or file evidence. Never log or inject the contents of bookkeeping records. Record shapes describe the parser in [transcript.rs](../../src/summarizer/transcript.rs). Increase its version when adding a supported shape so unchanged blocked input gets another chance.
+Classify a complete line before consuming it under the [position rules](summarizer-runs.md#what-a-run-changes). Require a JSON object with a string `type`. An unknown discriminator, invalid required field or malformed sibling blocks the whole record. Exclusions below add no text or file evidence. Never log or inject the contents of bookkeeping records. Record shapes describe the parser in [transcript.rs](../../src/summarizer/transcript.rs). Increase its version when adding a supported shape so unchanged blocked input becomes eligible at once, without waiting for its retry deadline. The parser version is 6 ([U115](decisions.md#u115) added the Claude mode and Codex web search records, [U213](decisions.md#u213) two further Codex records).
 
 ## Ordinary messages
 
@@ -17,6 +17,24 @@ Apply [harness filtering](summarizer-runs.md#harness-records) and [input limits]
 - Require an object payload for `event_msg`, `response_item`, `session_meta`, `turn_context` and `compacted`. Only `event_msg` with `payload.type` equal to `item_completed` contributes content. The other four wrappers, the known events in `CODEX_EVENTS` and completed items in `CODEX_ITEMS_LEFT` are exclusions.
 - Check `payload.item.type`. `UserMessage` and `AgentMessage` take a string or checked content array. `CommandExecution` takes `command` or `cmd` as a string or string array. If present and non-null, `exit_code` must be an integer and `status` and `aggregated_output` must be strings. Keep failure output for a nonzero exit or a failed status without a code.
 - `FileChange` takes `changes` as an object keyed by path or an array with a string `path` per entry. `McpToolCall` requires string `server` and `tool`. Check optional non-null arguments and result as objects, `isError` as a boolean if non-null and content as for tool results. Keep error text.
+
+## Typed user text
+
+The evidence for a [standing-decision quote](storage.md#standing-decisions) and for the conflicts a [summary](summarizer-runs.md#output) reports. It is never inferred from rendered summaries: the bound session's normalized transcript path is read outside the database connection, and host, session, project, binding and path are rechecked in the write transaction (a changed binding or failed read supplies no evidence).
+
+| Host | Typed user text | Strong evidence | Never |
+| --- | --- | --- | --- |
+| Claude | `user` records with string content or user text blocks, with validated flags and block shapes | `entrypoint` exactly `cli` on the matching record | Metadata, compact summaries, side chains, attachments, host envelopes (even incomplete), tool results, images, non-user messages and request copies. SDK and print runs are weak |
+| Codex | Completed `UserMessage` items of `event_msg` `item_completed`, typed text entries | First complete `session_meta` with a matching `payload.id` and `payload.originator` `codex-tui` or `Codex Desktop` | Preambles, `response_item`, compaction, `HookPrompt`, ordinary message echoes, other items and block types. `codex_exec` is weak |
+
+- Read complete UTF-8 lines through the last LF in the final 8 MiB, discarding a partial first line; check Codex's first line separately within the [read window](summarizer-runs.md#what-a-run-changes). A missing, conflicting or unknown origin is weak. A mismatched session id, copied history of another session, a file of a host-identified fork or a record with malformed siblings gives no evidence; unrecognized input is `format_unknown`.
+- Typed spans are validated independently of summary rendering: pasted wrappers, host markers, injected memory and ambiguous or incomplete tags are excluded on both hosts, well-formed injected blocks are removed with the separated spans kept distinct, and all user text blocks of one input are counted together before any cutting.
+- A quote is sanitized, NFC-normalized, lowercased and whitespace-collapsed like the text it is matched against. It must be 8–300 Unicode scalars, unchanged by redaction, and a contiguous substring of one typed span, never across redaction, a removed span, a block boundary or a partial line. A strong match is preferred when several match.
+- Failures log only a fixed code: `unbound`, `no_transcript`, `unreadable`, `format_unknown`, `too_short`, `too_long`, `redacted`, `not_found`, `weak_source`. Doctor counts them; no quote, path, identifier or digest is logged.
+
+### First-turn transcript candidate
+
+[U116](decisions.md#u116). A host can name its transcript before creating it. With no stored path, a registered session-start or prompt hook may nominate its own normalized absolute path when that file does not exist yet; malformed, inaccessible or conflicting paths are refused. The daemon keeps at most one in-memory candidate per live session, tied to that registration's hook sequence and binding. A newer registration supersedes it, even without a path; acknowledgements do not register; Stop, session deletion and restart end it. No directory is searched and no path is inferred from a tool argument, another session or a delivery. A quoted write uses the candidate only while the stored path stays absent and only if it is a local regular file with no link or reparse point in its ancestry, no other session stores or offers the same path, and ownership is positive (for Codex a matching first metadata record). One open file serves validation and reading, complete lines only, outside the database lock; ambiguous ownership, missing or partial input and an observed replacement give no evidence. The write transaction rechecks source, exact path and hook generation. A session first seen inside a conversation (resume, fork, compaction) never reads a candidate as its own first path. Nothing waits for a flush, persists the path or promotes retroactively.
 
 ## Claude bookkeeping records
 
