@@ -35,7 +35,7 @@ Follow [process](../../specs/process.md) and [decisions](../../specs/decisions.m
 
 ## P3 Order of runs
 
-`snapshot` in `src/summarizer/mod.rs`. Samples then handoffs unchanged; the other pending sessions by `stop_seq` descending; each session once per round (examined set); at each check the sessions not yet examined in this round, new arrivals included, re-ordered so a newer `stop_seq` and a new handoff go first; the 300 and 100 bounds, the hourly guard and the cap unchanged; the open-turn group unchanged.
+`next_key` in `src/summarizer/mod.rs`. Samples unchanged; handoffs and then the other pending sessions each by `stop_seq` descending (whole-change review finding 1); each session once per round (examined set); at each check the sessions not yet examined in this round, new arrivals included, re-ordered so a newer `stop_seq` and a new handoff go first; the 300 and 100 bounds, the hourly guard and the cap unchanged; the open-turn group unchanged.
 
 ## P4 Stale wait
 
@@ -68,7 +68,7 @@ The shared function in `src/summarizer/` used by `ready()`, `src/doctor.rs` `wai
 
 ## P8 Whole change
 
-Whole-change review. A synthetic backlog (hundreds of sessions in a few worktrees, mixed ages) drains under a small daily cap, recent first, sessions idle past the limit skipped without calls, no burst past the guards, rows ordered by work time in every reader; an arrival and a handoff during a capped drain run before the old tail and no session runs twice in a round.
+Whole-change review. A synthetic backlog (hundreds of sessions in a few worktrees, mixed ages) drains under a small daily cap, recent first, sessions idle past the limit skipped without calls, no burst past the guards, rows ordered by work time in every reader; an arrival and a handoff during a capped drain run before the old tail and no session runs twice in a round; the drain keeps the handoff marks the hooks set and still runs the newest Stop first; a load case with a few thousand pending sessions records one check's duration and the longest hook wait (private numbers).
 
 ## P9 Close
 
