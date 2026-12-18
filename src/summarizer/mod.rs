@@ -1394,12 +1394,14 @@ struct Pending {
     /// The task the session had selected and its switch epoch when the run read it (0017 P8d1): a write links to a task only while both
     /// are unchanged at its commit.
     task_sel: (Option<i64>, i64),
+    /// The time of the first Stop of the wait (the fallback work time); None for an open turn no Stop has reached.
+    pending_ms: Option<i64>,
 }
 
 const PENDING_COLUMNS: &str = "host, session_id, project_id, transcript_path, summary_offset, stop_seq, stop_worktree, stop_branch,
     stop_head, handoff, turn_open, last_seen_ms, started_ms, summary_item, summary_record_sha, summary_more, retry_ms,
     block_len, block_parser, fault_end_offset, fault_end_item, fault_prefix, fault_backend, fault_phase,
-    hold_reason, hold_record_sha, hold_settings_sha, worktree_id, pending_ms IS NULL, open_call_ms, hook_seq, task_id, task_epoch";
+    hold_reason, hold_record_sha, hold_settings_sha, worktree_id, pending_ms IS NULL, open_call_ms, hook_seq, task_id, task_epoch, pending_ms";
 
 fn pending_of(r: &rusqlite::Row) -> rusqlite::Result<Pending> {
     let fault_end: Option<i64> = r.get(19)?;
@@ -1430,6 +1432,7 @@ fn pending_of(r: &rusqlite::Row) -> rusqlite::Result<Pending> {
         open_call_ms: r.get(29)?,
         hook_seq: r.get(30)?,
         task_sel: (r.get(31)?, r.get(32)?),
+        pending_ms: r.get(33)?,
     })
 }
 
@@ -1864,6 +1867,9 @@ struct Assembly {
     quiet: bool,
     /// The exact bytes the piece was read from, only when they are whole records on both sides (start, end, digest): the reference of P8d3.
     range: Option<(u64, u64, [u8; 32])>,
+    /// The work time of the piece (0020 spec 1): the time of the last record that holds an eligible item of it, as an instant read from the
+    /// record's own top-level `timestamp` string; None when that record has no readable one. Never kept beyond the write's work time.
+    work: Option<i64>,
 }
 
 /// The mark of a read-only answer as it stands at `p`'s position: the position and a short digest of the transcript path, so a mark of
@@ -1918,6 +1924,8 @@ fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Re
     let mut pk = Packer::default();
     let (mut done, mut completed, mut pstart, mut reached) = (0, 0, None, false);
     let (mut pos, mut end, mut first, mut stopped, mut full) = (start, Pos::at(start), None, false, false);
+    // the extent of the last record (offsets) that holds an eligible item of the piece
+    let mut last_item: Option<(u64, u64)> = None;
     let mut unknown: Option<(usize, &'static str)> = None;
     let mut unknown_sha = None;
     // the User lines this piece sends, with their record's offset and input blocks (a counting pass sends nothing)
@@ -2000,6 +2008,7 @@ fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Re
                             break 'lines;
                         }
                     }
+                    last_item = Some((rs, re));
                     if count.is_none() && !it.typed.is_empty() {
                         added.push((rs, it.typed.clone(), it.text.clone()));
                     }
@@ -2021,12 +2030,33 @@ fn assemble(core: &Core, p: &Pending, bounded: bool, count: Option<usize>) -> Re
     let restart = if count.is_some() && !reached && cut && completed > 0 && unknown.is_none() { pstart } else { None };
     let total = done + if restart.is_some() { 0 } else { pk.chars() };
     let sent = sent_lines(core, p, start, &text, &added);
+    let work = last_item.filter(|_| count.is_none()).and_then(|(a, b)| record_time(&text[(a - start) as usize..(b - start) as usize - 1]));
     // P8d3: a range is referable only when it starts and ends on a record boundary, did not begin inside a read-only answer and holds no
     // task switch after work; any other piece (a record cut between its items, a counting pass) leaves no reference
     let range = (count.is_none() && pk.n > 0 && !quiet0 && !flow.mixed && p.item <= 0 && end.item == 0 && end.offset > start)
         .then(|| (start, end.offset, scope::sha256(&text[..(end.offset - start) as usize])))
         .filter(|(from, to, _)| excerpt::proves(core, p.host, &p.session_id, &p.path, *from, &text[..(*to - *from) as usize]));
-    Read::Piece(Box::new(Assembly { n: pk.n, part: pk.part, end, more: stopped || cut, full, total, restart, cut, tail, unknown, unknown_sha, len, first, sent, mixed: flow.mixed, quiet: q_end, range }))
+    Read::Piece(Box::new(Assembly { n: pk.n, part: pk.part, end, more: stopped || cut, full, total, restart, cut, tail, unknown, unknown_sha, len, first, sent, mixed: flow.mixed, quiet: q_end, range, work }))
+}
+
+/// The work time of a summarizer write (0020 spec 1): `w0` (the last record's time, else the fallback), never after `now` (the clock rule's
+/// `:now` at the write) and never before the larger of one hour before the session's start and the work time of the session's own newest
+/// live summary of this worktree, so one session's checkpoints stay in order. Bounds that cross give the upper one; a bound only moves it.
+fn work_time(tx: &Connection, p: &Pending, w0: i64, now: i64) -> rusqlite::Result<i64> {
+    let newest: Option<i64> = tx.query_row(
+        "SELECT max(occurred_ms) FROM memory WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint'
+           AND state='active' AND expires_ms > ?5 AND substr(event_id, 1, 4)='sum-'",
+        params![p.project_id, p.stop_worktree, p.host.as_str(), p.session_id, now],
+        |r| r.get(0),
+    )?;
+    Ok(w0.max(p.started_ms - policy::HOUR).max(newest.unwrap_or(i64::MIN)).min(now))
+}
+
+/// The instant of a record's own top-level `timestamp` string (RFC 3339), nowhere else; None for a record without one, or one that is not
+/// a time. Nothing of the record is kept.
+fn record_time(line: &[u8]) -> Option<i64> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    api::rfc3339(v.get("timestamp")?.as_str()?)
 }
 
 /// The typed evidence of one sent User line (0017 spec 7): the runs of its writer's own text that the line really carries, normalized for
@@ -2666,6 +2696,9 @@ struct Write {
     left_out: Option<(&'static str, i64)>,
     /// The answer's references after the checks that need no database; the commit checks the rest.
     refs: Refs,
+    /// The work time before its bounds (0020 spec 1): the piece's last record time, and the fallback (the first Stop of the wait, else the
+    /// start of the run) for a record without a readable one.
+    work: (Option<i64>, i64),
 }
 
 impl Fin {
@@ -2710,7 +2743,7 @@ fn violating(core: &Core, a: &Answer) -> Vec<&'static str> {
         v.iter().map(String::as_str).collect()
     }
     let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-    let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None };
+    let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None, work_ms: None };
     policy::checkpoint_stored_text(&c, Some(&core.token)).map_or(Vec::new(), |t| core.language.violating(&t))
 }
 
@@ -3278,7 +3311,7 @@ fn run(core: &Core, s: &SummarizerSettings, list: &[String], p: &Pending, now: &
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
                 let refs = refs_of(core, p, &answer, &listed, &a.sent);
-                let write = Write { answer, loss, event_id: eid.clone(), guards: guards.clone(), own: prev.own.clone(), s_seq: prev.s_seq, left_out, refs, sel_head, mixed, range: a.range, base: prev.base };
+                let write = Write { answer, loss, event_id: eid.clone(), guards: guards.clone(), own: prev.own.clone(), s_seq: prev.s_seq, left_out, refs, sel_head, mixed, range: a.range, base: prev.base, work: (a.work, p.pending_ms.unwrap_or(w)) };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, ..consumed(rows) }
             }
             // an unusable answer is handled as an input fault: never retried on its own, since that could repeat paid calls
@@ -3424,7 +3457,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 "UPDATE session SET retry_ms=?3, retry_reason='source_gone' WHERE host=?1 AND session_id=?2",
                 params![h, sid, w + retry_after(n + 1, s).min(60 * MINUTE)],
             )?;
-        } else if let Some(Write { answer: a, loss, event_id: eid, guards, own, s_seq, left_out, refs: links, sel_head, mixed, range, base }) = &f.write {
+        } else if let Some(Write { answer: a, loss, event_id: eid, guards, own, s_seq, left_out, refs: links, sel_head, mixed, range, base, work }) = &f.write {
             // a result of a range over a switch, or of a run whose selection is no longer the one it began with, is kept apart: a mark under
             // the exact memory id (below) says so, no later input takes it for work of the current selection, and no waiting handoff
             // look resolves to it. Its event id is the input's own, as ever
@@ -3444,7 +3477,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
                 v.iter().map(String::as_str).collect()
             }
             let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-            let c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &f.sources, event_id: Some(eid) };
+            let mut c = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &f.sources, event_id: Some(eid), work_ms: None };
             // S, each A, and every older own summary up to S's seq; with rule 2 or 3 nothing
             let mut supersede = own.clone();
             if let Some(sq) = s_seq {
@@ -3464,6 +3497,7 @@ fn finish(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, f: Fin, w: 
             }
             // the references, judged in this transaction: a listed decision that is still live and standing in this project, at most 5
             let now = policy::clock(&tx, w)?.now;
+            c.work_ms = Some(work_time(&tx, p, work.0.unwrap_or(work.1), now)?);
             let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(&tx, &p.project_id, now, &[id])?.is_empty()) };
             let mut decisions = Vec::new();
             // a reference the answer was accepted with that is no longer live here is a loss: the range does not stand on it any more

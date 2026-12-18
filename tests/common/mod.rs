@@ -64,8 +64,21 @@ pub const INDEXES_8: [&str; 4] = ["standing_rate", "standing_notice", "standing_
 
 pub const SESSION_9: [&str; 5] = ["task_id", "task_epoch", "recheck_host", "recheck_session", "recheck_epoch"];
 
+/// Turns a fresh database back into schema 9 by dropping what schema 10 added (0020 P1), for migration fixtures.
+pub fn to_schema_9(conn: &Connection) {
+    // schema 9 had the checkpoint index with `seq` where schema 10 puts `occurred_ms, seq`: the migration must rebuild it, not skip it
+    conn.execute_batch(
+        "DROP INDEX memory_ckpt_worktree;
+         CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, (expires_ms = 253402300799999), seq, expires_ms, task_id) WHERE kind='checkpoint' AND state='active';
+         ALTER TABLE summary_log DROP COLUMN prompt_sha; ALTER TABLE task DROP COLUMN touched_ms;
+         UPDATE meta SET v='9' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Turns a fresh database back into schema 8 by dropping what schema 9 added, for migration fixtures.
 pub fn to_schema_8(conn: &Connection) {
+    to_schema_9(conn);
     // schema 8 had these two indexes as they were before schema 9 made them again: the migration must rebuild them, not skip them
     conn.execute_batch(
         "DROP INDEX memory_ckpt_worktree; CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, seq) WHERE kind='checkpoint' AND state='active';
@@ -204,7 +217,7 @@ pub fn dec<'a>(topic: &'a str, title: &'a str) -> DecisionInput<'a> {
 }
 
 pub fn cp<'a>(goal: &'a str, sources: &'a [i64]) -> CheckpointInput<'a> {
-    CheckpointInput { goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: sources, event_id: None }
+    CheckpointInput { goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: sources, event_id: None, work_ms: None }
 }
 
 /// A one-step forget as before 0012: a plan (0012 spec 5) is confirmed at once with its token.

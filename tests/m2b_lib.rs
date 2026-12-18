@@ -89,7 +89,7 @@ fn the_daemon_token_is_redacted_from_stored_writes() {
         policy::write_checkpoint(
             &mut d.conn,
             &o,
-            &policy::CheckpointInput { goal: SECRET, changed: &[SECRET], why: SECRET, verified: &[SECRET], open: &[SECRET], next: &[SECRET], source_ids: &[], event_id: None },
+            &policy::CheckpointInput { goal: SECRET, changed: &[SECRET], why: SECRET, verified: &[SECRET], open: &[SECRET], next: &[SECRET], source_ids: &[], event_id: None, work_ms: None },
             &Default::default(),
             T0,
         )
@@ -126,7 +126,7 @@ fn reindex_rebuilds_norm_text_and_keeps_json_keys_out_of_fts_text() {
     let g = gs("main", Some('a'));
     let o = origin(Trust::Agent, "s", &g);
     let (did, _) = written(policy::write_decision(&mut d.conn, &o, &dec("dec", "Decision Title"), &Default::default(), T0).unwrap());
-    let cpi = policy::CheckpointInput { goal: "Checkpoint Goal", changed: &["Alpha Edit"], why: "Because", verified: &["cargo test passes"], open: &["Pending Item"], next: &["Following Step"], source_ids: &[], event_id: None };
+    let cpi = policy::CheckpointInput { goal: "Checkpoint Goal", changed: &["Alpha Edit"], why: "Because", verified: &["cargo test passes"], open: &["Pending Item"], next: &["Following Step"], source_ids: &[], event_id: None, work_ms: None };
     let (cid, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cpi, &Default::default(), T0).unwrap());
     let texts = |c: &rusqlite::Connection| -> Vec<(i64, String, String)> {
         let mut st = c.prepare("SELECT id, norm_text, fts_text FROM memory ORDER BY id").unwrap();

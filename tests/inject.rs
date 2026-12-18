@@ -167,7 +167,7 @@ fn start_with(fields: [Vec<String>; 6], decisions: &[(Trust, String, String)], s
     }
     let [goal, changed, why, verified, open, next] = &fields;
     let (ch, ve, op, ne) = (refs(changed), refs(verified), refs(open), refs(next));
-    let input = policy::CheckpointInput { goal: &goal[0], changed: &ch, why: &why[0], verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None };
+    let input = policy::CheckpointInput { goal: &goal[0], changed: &ch, why: &why[0], verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None, work_ms: None };
     write_cp(&mut d.conn, &Cp { wt: "w", sid: "x", git: g.clone() }, &input, s, T0);
     let ses = session(&d.conn, Host::Claude, "me", "w");
     start(&mut d.conn, &ses, &g, s, T0 + 100)
@@ -199,7 +199,7 @@ fn median_and_maximum_checkpoint_arithmetic() {
 fn a_selected_task_is_sent_in_full_whatever_branch_the_session_is_on() {
     let mut d = db();
     goal_cp(&mut d.conn, "w", "main", "older main goal", T0);
-    let full = policy::CheckpointInput { goal: "newer main goal", changed: &["changed item"], why: "the reason", verified: &["cargo test: ok"], open: &["open item"], next: &["next step"], source_ids: &[], event_id: None };
+    let full = policy::CheckpointInput { goal: "newer main goal", changed: &["changed item"], why: "the reason", verified: &["cargo test: ok"], open: &["open item"], next: &["next step"], source_ids: &[], event_id: None, work_ms: None };
     let newer = write_cp(&mut d.conn, &Cp { wt: "w", sid: "other", git: gs("main", Some('c')) }, &full, &Settings::default(), T0);
     let ses = session(&d.conn, Host::Codex, "me", "w");
     // the start carries no body at all, on any branch
@@ -217,7 +217,7 @@ fn a_selected_task_is_sent_in_full_whatever_branch_the_session_is_on() {
 #[test]
 fn the_start_names_no_branch_and_carries_no_checkpoint_of_any_branch() {
     let mut d = db();
-    let long = policy::CheckpointInput { goal: "feature goal", changed: &[], why: &"w".repeat(200), verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+    let long = policy::CheckpointInput { goal: "feature goal", changed: &[], why: &"w".repeat(200), verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
     write_cp(&mut d.conn, &Cp { wt: "w", sid: "other", git: gs("feat", Some('a')) }, &long, &Settings::default(), T0);
     goal_cp(&mut d.conn, "w", "main", "main goal", T0);
     let ses = session(&d.conn, Host::Codex, "me", "w");
@@ -227,7 +227,7 @@ fn the_start_names_no_branch_and_carries_no_checkpoint_of_any_branch() {
 }
 
 #[test]
-fn a_detached_head_shows_in_the_head_line_of_a_requested_state_and_an_analysis_takes_the_highest_seq_not_the_latest_time() {
+fn a_detached_head_shows_in_the_head_line_of_a_requested_state_and_an_analysis_takes_the_newest_work_not_the_last_write() {
     let mut d = db();
     let detached = gs("(detached@aaaaaaa)", Some('a'));
     let id = write_cp(&mut d.conn, &Cp { wt: "w", sid: "other", git: detached.clone() }, &cp("detached goal", &[]), &Settings::default(), T0);
@@ -235,7 +235,7 @@ fn a_detached_head_shows_in_the_head_line_of_a_requested_state_and_an_analysis_t
     select_head(&d.conn, "codex", "me", id);
     let text = ask(&mut d.conn, &ses, Some("continue"), T0 + 1000);
     assert!(text.contains("(detached@aaaaaaa)@aaaaaaa]") && text.contains("Goal: detached goal"), "{text}");
-    // an analysis of an earlier session: the newest by sequence, whatever time its row was stamped with
+    // an analysis of an earlier session: the newest work (0020 spec 2), not the row written last
     let mut d = db();
     let future = goal_cp(&mut d.conn, "w", "main", "stamped in the future", T0 + 30 * D);
     policy::clock(&d.conn, T0 + 60_000).unwrap();
@@ -243,7 +243,7 @@ fn a_detached_head_shows_in_the_head_line_of_a_requested_state_and_an_analysis_t
     assert!(row(&d.conn, future).occurred_ms > row(&d.conn, later).occurred_ms);
     let ses = session(&d.conn, Host::Codex, "me", "w");
     let text = ask(&mut d.conn, &ses, Some("analyze previous session"), T0 + 180_000);
-    assert!(text.contains("Goal: written later") && !text.contains("stamped in the future"), "{text}");
+    assert!(text.contains("Goal: stamped in the future") && !text.contains("written later"), "{text}");
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn the_label_sentence_needs_a_labelled_line_and_a_pre_0009_row_shows_under_tried
     let s = Settings::default();
     let a = gs("main", Some('a'));
     // a row as 0009 and earlier wrote it: verified holds a command with its result
-    let c = policy::CheckpointInput { goal: "g", changed: &[], why: "", verified: &["cargo test: passed"], open: &[], next: &[], source_ids: &[], event_id: None };
+    let c = policy::CheckpointInput { goal: "g", changed: &[], why: "", verified: &["cargo test: passed"], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
     let id = write_cp(&mut d.conn, &Cp { wt: "w", sid: "x", git: a.clone() }, &c, &s, T0);
     written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "x", &a), &dec("t", "an agent decision"), &s, T0).unwrap());
     let ses = session(&d.conn, Host::Claude, "me", "w");
@@ -967,4 +967,35 @@ fn relies_on_renders_in_a_requested_state_and_in_one_sent_again() {
     sc.d.conn.execute("UPDATE memory SET state = 'superseded', state_changed_ms = 1 WHERE title LIKE 'Standing rule number 0%'", []).unwrap();
     let a = ask(&mut sc.d.conn, &sc.ses, Some("continue"), T0 + 3000);
     assert!(a.contains(&format!("Relies on: {}", refs[1..].join("; "))) && !a.contains(&refs[0]), "{a}");
+}
+
+// ---- 0020 P1: the work time is what is shown, filtered and ranked ----
+
+#[test]
+fn the_head_line_the_timeline_since_and_the_ranked_order_use_the_work_time() {
+    use membaton::search::{self, Filter, Params};
+    let mut d = db();
+    let s = Settings::default();
+    // T0 is 2027-01-15. A: work three days earlier, written first and unfinished; B: work six days earlier, written later, the same text
+    let a_in = policy::CheckpointInput { work_ms: Some(T0 - 3 * D), open: &["more"], ..cp("shared gadget", &[]) };
+    let a = write_cp(&mut d.conn, &Cp { wt: "w", sid: "other", git: gs("main", Some('a')) }, &a_in, &s, T0);
+    let b_in = policy::CheckpointInput { work_ms: Some(T0 - 6 * D), open: &["more"], ..cp("shared gadget", &[]) };
+    let b = write_cp(&mut d.conn, &Cp { wt: "w", sid: "third", git: gs("main", Some('a')) }, &b_in, &s, T0 + H);
+    assert_eq!((row(&d.conn, a).occurred_ms, row(&d.conn, b).occurred_ms), (T0 - 3 * D, T0 - 6 * D));
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    let task = select_head(&d.conn, "codex", "me", a);
+    // the head line date is the work's day, not the write's
+    let text = ask(&mut d.conn, &ses, Some("continue"), T0 + 2 * H);
+    assert!(text.contains("[codex · 2027-01-12 · main@") && !text.contains("2027-01-15"), "{text}");
+    // the task timeline shows the work's day
+    let text = ask(&mut d.conn, &ses, Some(&format!("task timeline T{task}")), T0 + 2 * H);
+    assert!(text.contains(&format!("#{a} 2027-01-12 current")) && !text.contains("2027-01-15"), "{text}");
+    // `since` filters by the work time: B was written after the cut but its work is before it
+    let p = Params { project_id: "p", now_ms: T0 + 2 * H, limit: 10 };
+    let ids = |f: &Filter| search::list(&d.conn, &p, f).unwrap().into_iter().map(|h| h.id).collect::<Vec<_>>();
+    assert_eq!(ids(&Filter { since_ms: Some(T0 - 4 * D), ..Default::default() }), [a]);
+    assert_eq!(ids(&Filter { since_ms: Some(T0 - 7 * D), ..Default::default() }), [b, a], "list stays in write order");
+    // the ranked order of equal matches is newest work first, whatever was written last
+    let hits = search::search_with(&d.conn, "gadget", &p, &Filter::default()).unwrap();
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [a, b]);
 }

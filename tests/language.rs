@@ -80,7 +80,7 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
             }
             let (a, _) = summarizer::fit(&summarizer::parse_answer(&a.to_string()).unwrap());
             let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-            let cp = policy::CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None };
+            let cp = policy::CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None, work_ms: None };
             policy::checkpoint_stored_text(&cp, None).unwrap()
         };
         assert_eq!(l.violating(&text).first().copied(), c["expect"].as_str(), "{name}");

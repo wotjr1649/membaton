@@ -115,9 +115,9 @@ fn open_page(conn: &Connection, ses: &Session, before: Option<i64>, limit: i64) 
     st.query_map(params![ses.project_id, ses.worktree_id, before.unwrap_or(i64::MAX), limit], open_row)?.collect()
 }
 
-/// The newest open tasks by their heads, from the ordered index of protected rows.
+/// The newest open tasks by their heads' work (`occurred_ms`, then `seq`), from the ordered index of protected rows.
 fn open_newest(conn: &Connection, ses: &Session, limit: i64) -> rusqlite::Result<Vec<Open>> {
-    let mut st = conn.prepare_cached(&format!("SELECT {OPEN_SQL} {}", held(" ORDER BY m.seq DESC LIMIT ?3")))?;
+    let mut st = conn.prepare_cached(&format!("SELECT {OPEN_SQL} {}", held(" ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT ?3")))?;
     st.query_map(params![ses.project_id, ses.worktree_id, limit], open_row)?.collect()
 }
 
@@ -158,7 +158,7 @@ fn resolve(conn: &Connection, ses: &Session, t: &Target) -> rusqlite::Result<Fou
             // read once, in index order); only the ASK highest-numbered matches a question shows are kept
             let want = policy::norm_goal(name);
             let (mut hits, mut count): (Vec<Open>, usize) = (Vec::new(), 0);
-            let mut st = conn.prepare_cached(&format!("SELECT {OPEN_SQL} {}", held(" ORDER BY m.seq DESC")))?;
+            let mut st = conn.prepare_cached(&format!("SELECT {OPEN_SQL} {}", held("")))?;
             let mut rows = st.query(params![ses.project_id, ses.worktree_id])?;
             while let Some(r) = rows.next()? {
                 let o = open_row(r)?;

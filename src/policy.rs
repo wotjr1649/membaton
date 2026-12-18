@@ -312,16 +312,16 @@ pub fn live_by(conn: &Connection, via: &str, project: &str, now: i64, cond: &str
     rows_by(conn, via, &format!("m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND ({cond})"), &all, tail)
 }
 
-/// The newest `limit` live checkpoint rows of one worktree that satisfy `cond` (parameters from `?3`), newest `seq` first, from the one
+/// The newest `limit` live checkpoint rows of one worktree that satisfy `cond` (parameters from `?3`), newest work first (`occurred_ms`, then `seq`), from the one
 /// index of the worktree's active checkpoints: its two ordered groups (protected, then not) are each read newest first up to `limit` and
 /// merged here, so no ordinary row is sorted behind a protected one and no protected one behind many ordinary ones.
 pub fn newest_live_in_worktree(conn: &Connection, project: &str, now: i64, cond: &str, args: &[&dyn ToSql], limit: usize) -> rusqlite::Result<Vec<Row>> {
     let mut rows = Vec::new();
     for protected in [1, 0] {
         let part = format!("({cond}) AND (m.expires_ms = {HELD_SQL}) = {protected}");
-        rows.extend(live_by(conn, "INDEXED BY memory_ckpt_worktree", project, now, &part, args, &format!("ORDER BY m.seq DESC LIMIT {limit}"))?);
+        rows.extend(live_by(conn, "INDEXED BY memory_ckpt_worktree", project, now, &part, args, &format!("ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT {limit}"))?);
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.seq));
+    rows.sort_by_key(|r| std::cmp::Reverse((r.occurred_ms, r.seq)));
     rows.truncate(limit);
     Ok(rows)
 }
@@ -512,7 +512,7 @@ macro_rules! expired_decisions {
     };
 }
 
-/// Per worktree the newest live checkpoint by `seq`, or only if none is live the newest active one that expired within grace,
+/// Per worktree the newest live checkpoint in work order (`occurred_ms`, then `seq`: 0020 spec 2), or only if none is live the newest active one that expired within grace,
 /// kept when it expires within `:before` or has expired. The candidates are the worktrees with a row in that window (the scoped form: the one pair it is given); an ordered
 /// lookup in each of the index's two groups (protected `a`, not `b`, the literal of `HELD_SQL` written out) and one for the newest in grace
 /// (`g`, never protected) find the head, the newer of `a` and `b` when both exist, so a newer live handoff hides an older expiring one.
@@ -524,21 +524,25 @@ macro_rules! handoffs {
             "),
     head(a, b, g) AS (
       SELECT
-        (SELECT m.seq FROM memory m INDEXED BY memory_ckpt_worktree
+        (SELECT m.id FROM memory m INDEXED BY memory_ckpt_worktree
          WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active'
            AND (m.expires_ms = 253402300799999) = 1 AND m.expires_ms > :now
-         ORDER BY m.seq DESC LIMIT 1),
-        (SELECT m.seq FROM memory m INDEXED BY memory_ckpt_worktree
+         ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1),
+        (SELECT m.id FROM memory m INDEXED BY memory_ckpt_worktree
          WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active'
            AND (m.expires_ms = 253402300799999) = 0 AND m.expires_ms > :now
-         ORDER BY m.seq DESC LIMIT 1),
-        (SELECT m.seq FROM memory m INDEXED BY memory_ckpt_worktree
+         ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1),
+        (SELECT m.id FROM memory m INDEXED BY memory_ckpt_worktree
          WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active'
            AND (m.expires_ms = 253402300799999) = 0 AND m.expires_ms <= :now AND m.expires_ms + :grace > :now
-         ORDER BY m.seq DESC LIMIT 1)
+         ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1)
       FROM cand)
     SELECT m.id, m.project_id, m.worktree_id, m.expires_ms FROM head
-      JOIN memory m ON m.seq = CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN max(a, b) ELSE coalesce(a, b, g) END
+      LEFT JOIN memory ma ON ma.id = head.a
+      LEFT JOIN memory mb ON mb.id = head.b
+      JOIN memory m ON m.id = CASE WHEN ma.id IS NOT NULL AND mb.id IS NOT NULL
+                                   THEN (CASE WHEN (ma.occurred_ms, ma.seq) > (mb.occurred_ms, mb.seq) THEN ma.id ELSE mb.id END)
+                                   ELSE coalesce(ma.id, mb.id, head.g) END
       WHERE m.expires_ms <= :now + :before"
         )
     };
@@ -982,6 +986,8 @@ pub struct CheckpointInput<'a> {
     pub next: &'a [&'a str],
     pub source_ids: &'a [i64],
     pub event_id: Option<&'a str>,
+    /// The time the work happened (0020 spec 1), already bounded by the summarizer; `None` is `:now`. Only a summarizer write supplies it.
+    pub work_ms: Option<i64>,
 }
 
 /// A stored checkpoint: `title` is the goal, `body` holds the other fields as JSON.
@@ -1044,6 +1050,8 @@ struct NewRow<'a> {
     evidence: Option<&'a str>,
     revision: i64,
     chain_created_ms: i64,
+    /// The work time (`occurred_ms`); a row of no work time (a decision) has the write time.
+    occurred_ms: i64,
     verified_ms: i64,
     expires_ms: i64,
     event_id: Option<&'a str>,
@@ -1061,7 +1069,7 @@ fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Resul
         "INSERT INTO memory(seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust,
            revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence,
            occurred_ms, verified_ms, created_ms, expires_ms, standing, attest_sha, standing_note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, ?22, ?23, ?24, ?25)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?26, ?21, ?20, ?22, ?23, ?24, ?25)",
         params![
             seq,
             o.project_id,
@@ -1087,7 +1095,8 @@ fn insert(tx: &Transaction, o: &Origin, r: &NewRow, now: i64) -> rusqlite::Resul
             r.expires_ms,
             r.standing,
             r.attest,
-            r.note
+            r.note,
+            r.occurred_ms
         ],
     )?;
     Ok((tx.last_insert_rowid(), seq))
@@ -1658,6 +1667,7 @@ pub fn write_decision_as(conn: &mut Connection, o: &Origin, d: &DecisionInput, i
             evidence: evidence.as_deref(),
             revision,
             chain_created_ms: chain,
+            occurred_ms: n.now,
             verified_ms: verified,
             expires_ms: expires,
             event_id: d.event_id,
@@ -1753,6 +1763,8 @@ struct PreparedCheckpoint {
     body: String,
     payload: String,
     sources: Vec<i64>,
+    /// The work time the caller gave (never part of the payload hash or the event id).
+    work_ms: Option<i64>,
 }
 
 impl PreparedCheckpoint {
@@ -1804,7 +1816,7 @@ fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput, decisions: &[i64])
     }
     let body = cp.body(decisions);
     let payload = sha256_hex(json!(["checkpoint", cp.goal, body, sources]).to_string().as_bytes());
-    Ok(PreparedCheckpoint { cp, body, payload, sources })
+    Ok(PreparedCheckpoint { cp, body, payload, sources, work_ms: c.work_ms })
 }
 
 /// `supersede`: None for an agent write (sources must be live); Some for the summarizer's write, whose sources are checked by
@@ -1852,7 +1864,10 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
             return Ok(Outcome::LimitInvalid(limit_invalid("limits.checkpoints_per_worktree")));
         }
     }
-    let (deadline, unfinished) = (n.now + ms(s.retention_checkpoint), cp.unfinished());
+    // 0020 spec 1: the work time W (never after :now; `:now` for a write that gives none) stamps `occurred_ms` and `verified_ms`; the
+    // deadline counts from W and is never before the write, so a work older than the retention is written already past expiry
+    let work = p.work_ms.map_or(n.now, |x| x.min(n.now));
+    let (deadline, unfinished) = ((work + ms(s.retention_checkpoint)).max(n.now), cp.unfinished());
     let new = NewRow {
         kind: "checkpoint",
         worktree_id: Some(o.worktree_id),
@@ -1863,7 +1878,8 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
         evidence: None,
         revision: 1,
         chain_created_ms: n.now,
-        verified_ms: n.now,
+        occurred_ms: work,
+        verified_ms: work,
         // U136: unfinished work is inserted held; its ordinary deadline is kept once, in its task
         expires_ms: if unfinished { HELD_EXPIRES } else { deadline },
         event_id,

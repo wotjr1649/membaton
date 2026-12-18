@@ -608,6 +608,7 @@ impl Mcp {
                 next: &ne,
                 source_ids: &a.source_ids,
                 event_id: a.event_id.as_deref(),
+                work_ms: None,
             };
             outcome(policy::write_checkpoint(&mut conn, &origin(core, ses, &git), &c, &core.settings, policy::wall_ms()).map_err(db_err)?)
         })

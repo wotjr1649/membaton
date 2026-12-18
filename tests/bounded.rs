@@ -960,8 +960,8 @@ fn with_statistics_each_bounded_read_takes_its_ordered_partial_index_and_sorts_n
     let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
     let cases = [
         // the index holds the worktree's rows in two ordered groups: each is read newest first with no sort (the product merges the two)
-        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
-        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
+        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
+        ("memory_ckpt_worktree", "(m.kind = 'checkpoint' AND m.worktree_id = ?3) AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&"w" as &dyn rusqlite::ToSql]),
         ("memory_ckpt_branch", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"main"]),
         ("memory_dec_trust", "(m.kind = 'decision' AND m.trust = ?3) ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 5", vec![&"agent"]),
         ("memory_ckpt_session", "(m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5) ORDER BY m.seq DESC LIMIT 1", vec![&"w", &"codex", &"old"]),

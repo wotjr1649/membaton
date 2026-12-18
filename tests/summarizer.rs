@@ -11335,7 +11335,7 @@ fn p7a_a_parser_four_block_with_a_far_deadline_is_read_again_at_once_after_a_res
         }
         lab.reopen();
         let tag = format!("{host:?} migrate {migrate}");
-        assert_eq!(lab.meta("schema_version").as_deref(), Some("9"), "{tag}");
+        assert_eq!(lab.meta("schema_version").as_deref(), Some("10"), "{tag}");
         let baks: Vec<_> = std::fs::read_dir(lab.home()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bak")).collect();
         assert_eq!(baks.len(), usize::from(migrate), "{tag}: {baks:?}");
         let stored = ["summary_offset", "retry_ms", "retry_reason", "block_len", "block_parser", "hold_record_sha"].map(|c| lab.col(host, "A", c));
@@ -15222,5 +15222,250 @@ fn p3_a_kind_that_stays_unknown_is_reported_by_its_fixed_code_and_none_of_its_wo
         for o in lab.outcomes() {
             assert!(!o.contains(' ') && o.len() < 40, "{o}");
         }
+    }
+}
+
+// ---- 0020 P1: work time (spec 1) ----
+
+/// RFC 3339 with milliseconds, UTC.
+fn iso(ms: i64) -> String {
+    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000)
+}
+
+/// The record with a top-level `timestamp`.
+fn at(mut r: Value, ms: i64) -> Value {
+    r["timestamp"] = json!(iso(ms));
+    r
+}
+
+fn with_ts(mut r: Value, v: Value) -> Value {
+    r["timestamp"] = v;
+    r
+}
+
+/// (work time, verified, write time, expiry) of every checkpoint, oldest write first.
+fn times(lab: &Lab) -> Vec<(i64, i64, i64, i64)> {
+    lab.checkpoints().iter().map(|r| (r.occurred_ms, r.verified_ms, r.created_ms, r.expires_ms)).collect()
+}
+
+const RETAIN: i64 = 30 * 24 * 60 * MIN;
+
+/// The next call answers with finished work (nothing open, no next step), so the row keeps an ordinary deadline.
+fn finished(lab: &Lab) {
+    lab.fake.push(answer("finished work", &["a change"], "a reason", &["a check"], &[], &[]));
+}
+
+/// One Stop-driven run of `recs` (the session started and stopped at `t`, the run at `t + 6 min + 1 s`): the single checkpoint's times.
+fn one_run(lab: &Lab, host: Host, recs: &[Value]) -> (i64, i64, i64, i64) {
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    finished(lab);
+    append(&tp, recs);
+    set_mtime(&tp, t);
+    lab.pending(host, "A", &tp, t);
+    lab.check(t + 6 * MIN + 1000);
+    let v = times(lab);
+    assert_eq!(v.len(), 1, "one checkpoint: {:?}", lab.log());
+    v[0]
+}
+
+#[test]
+fn the_work_time_is_the_time_of_the_last_record_with_an_eligible_item_for_both_hosts() {
+    for host in [Host::Claude, Host::Codex] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let recs = match host {
+            Host::Claude => vec![at(cu("first ask"), t + MIN), at(ca("the answer"), t + 2 * MIN), at(cend(), t + 3 * MIN)],
+            Host::Codex => vec![at(xev("task_started"), t + 1000), at(xu("first ask"), t + MIN), at(xa("the answer"), t + 2 * MIN), at(xev("task_complete"), t + 3 * MIN)],
+        };
+        let w = t + 2 * MIN;
+        assert_eq!(one_run(&lab, host, &recs), (w, w, t + 6 * MIN + 1000, w + RETAIN), "{host:?}: a later record that holds no item does not move it");
+    }
+}
+
+#[test]
+fn a_missing_unreadable_or_misplaced_time_falls_back_to_the_first_stop_and_other_forms_are_read() {
+    type Make = Box<dyn Fn(i64) -> Value>;
+    type Case = (&'static str, Make, Box<dyn Fn(i64) -> i64>);
+    let cases: Vec<Case> = vec![
+        ("missing", Box::new(|_| xa("done")), Box::new(|t| t)),
+        ("not a time", Box::new(|_| with_ts(xa("done"), json!("membaton-marker-ts-7c1e"))), Box::new(|t| t)),
+        ("a number", Box::new(|t| with_ts(xa("done"), json!(t + 2 * MIN))), Box::new(|t| t)),
+        ("a date only", Box::new(|_| with_ts(xa("done"), json!("2026-12-18"))), Box::new(|t| t)),
+        ("a time of the epoch's past", Box::new(|_| with_ts(xa("done"), json!("1969-12-31T23:59:59Z"))), Box::new(|t| t)),
+        ("only nested", Box::new(|t| json!({"type": "event_msg", "payload": {"type": "item_completed", "timestamp": iso(t + 2 * MIN), "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "done"}], "phase": "final"}}})), Box::new(|t| t)),
+        ("an offset form", Box::new(|t| with_ts(xa("done"), json!(format!("{}+09:00", &iso(t + 2 * MIN + 9 * 60 * MIN)[..23])))), Box::new(|t| t + 2 * MIN)),
+        ("a negative offset", Box::new(|t| with_ts(xa("done"), json!(format!("{}-05:30", &iso(t + 2 * MIN - 330 * MIN)[..23])))), Box::new(|t| t + 2 * MIN)),
+        ("whole seconds", Box::new(|t| with_ts(xa("done"), json!(format!("{}Z", &iso(t + 2 * MIN)[..19])))), Box::new(|t| (t + 2 * MIN).div_euclid(1000) * 1000)),
+        ("a far future", Box::new(|_| with_ts(xa("done"), json!("9999-12-31T23:59:59Z"))), Box::new(|t| t + 6 * MIN + 1000)),
+        ("after the run", Box::new(|t| at(xa("done"), t + 3 * 24 * 60 * MIN)), Box::new(|t| t + 6 * MIN + 1000)),
+        ("before the session began", Box::new(|t| at(xa("done"), t - 5 * 60 * MIN)), Box::new(|t| t - 60 * MIN)),
+    ];
+    for (name, make, want) in cases {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let w = want(t);
+        let got = one_run(&lab, Host::Codex, &[xu("ask"), make(t)]);
+        assert_eq!(got, (w, w, t + 6 * MIN + 1000, (w + RETAIN).max(t + 6 * MIN + 1000)), "{name}");
+    }
+}
+
+#[test]
+fn each_split_piece_has_the_time_of_the_last_record_it_holds_and_a_piece_ending_inside_a_record_the_time_of_that_record() {
+    // records of their own: each piece ends at one of them
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let marks: Vec<String> = (0..16).map(|i| format!("mark{i:02}z")).collect();
+    let stamp = |i: usize| t + 10_000 * (i as i64 + 1);
+    append(&tp, &marks.iter().enumerate().map(|(i, m)| at(xu(&format!("{m} {}", "q".repeat(1900))), stamp(i))).collect::<Vec<_>>());
+    set_mtime(&tp, t);
+    lab.pending(Host::Codex, "A", &tp, t);
+    for n in 1..=6 {
+        lab.check(t + (5 + 6 * n) * MIN);
+        if lab.ses(Host::Codex, "A").pending.is_none() {
+            break;
+        }
+    }
+    let inputs = lab.fake.inputs();
+    let rows = times(&lab);
+    assert!(inputs.len() >= 2 && rows.len() == inputs.len(), "{} pieces, {} rows", inputs.len(), rows.len());
+    for (input, row) in inputs.iter().zip(&rows) {
+        let last = (0..16).rev().find(|i| input.contains(marks[*i].as_str())).unwrap();
+        assert_eq!((row.0, row.1), (stamp(last), stamp(last)), "the piece ending with {}", marks[last]);
+    }
+    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "later pieces, later work: {rows:?}");
+
+    // one record whose items do not fit one piece: both pieces end inside it and carry its time
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let blocks: Vec<Value> = (0..20).map(|i| json!({"type": "text", "text": format!("item{i:02}z {}", "q".repeat(1900))})).collect();
+    let big = at(json!({"type": "assistant", "message": {"role": "assistant", "content": blocks}}), t + MIN);
+    append(&tp, &[at(cu("start"), t + 10_000), big]);
+    set_mtime(&tp, t);
+    lab.pending(Host::Claude, "A", &tp, t);
+    for n in 1..=6 {
+        lab.check(t + (5 + 6 * n) * MIN);
+        if lab.ses(Host::Claude, "A").pending.is_none() {
+            break;
+        }
+    }
+    let rows = times(&lab);
+    assert!(rows.len() >= 2, "{rows:?}");
+    assert!(rows.iter().all(|r| (r.0, r.1) == (t + MIN, t + MIN)), "{rows:?}");
+}
+
+#[test]
+fn a_work_time_is_never_before_the_sessions_own_previous_summary_nor_after_the_clock() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[at(xu("ask"), t + MIN), at(xa("one"), t + 4 * MIN)]);
+    set_mtime(&tp, t);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN + 1000);
+    assert_eq!(times(&lab).len(), 1);
+    // the next piece's last record carries an earlier time: the sessions's own checkpoints stay in order
+    append(&tp, &[at(xu("more"), t + 3 * MIN), at(xa("two"), t + 2 * MIN)]);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 8 * MIN);
+    lab.stop(Host::Codex, "A", &tp, t + 8 * MIN);
+    set_mtime(&tp, t + 8 * MIN);
+    lab.check(t + 14 * MIN);
+    let rows = times(&lab);
+    assert_eq!(rows.len(), 2, "{:?}", lab.log());
+    assert_eq!((rows[1].0, rows[1].2), (t + 4 * MIN, t + 14 * MIN), "raised to the previous summary's work time");
+    // bounds that cross (an own checkpoint after the clock): the upper bound, the clock, wins
+    lab.sql(&format!("UPDATE memory SET occurred_ms = {} WHERE kind = 'checkpoint' AND state = 'active'", t + 24 * 60 * MIN));
+    append(&tp, &[at(xu("again"), t + 15 * MIN), at(xa("three"), t + 16 * MIN)]);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 17 * MIN);
+    lab.stop(Host::Codex, "A", &tp, t + 17 * MIN);
+    set_mtime(&tp, t + 17 * MIN);
+    lab.check(t + 24 * MIN);
+    let rows = times(&lab);
+    assert_eq!(rows.len(), 3, "{:?}", lab.log());
+    assert_eq!((rows[2].0, rows[2].2), (t + 24 * MIN, t + 24 * MIN));
+}
+
+#[test]
+fn the_clock_rule_bounds_the_work_time_not_the_wall_clock() {
+    // the guarded clock is ahead of the wall clock of the run (a small backward step): :now is the guard, and a record time up to it stands
+    for (stamp, want) in [(20 * MIN, 20 * MIN), (45 * MIN, 30 * MIN)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let (tp, recs) = (lab.transcript("a"), vec![xu("ask"), at(xa("done"), t + stamp)]);
+        finished(&lab);
+        append(&tp, &recs);
+        set_mtime(&tp, t);
+        lab.pending(Host::Codex, "A", &tp, t);
+        policy::clock(&lab.core.conn(), t + 30 * MIN).unwrap();
+        lab.check(t + 6 * MIN + 1000);
+        assert_eq!(times(&lab).len(), 1, "{:?}", lab.log());
+        let now = t + 30 * MIN;
+        assert_eq!(times(&lab)[0], (t + want, t + want, now, (t + want + RETAIN).max(now)), "a record at +{} min", stamp / MIN);
+    }
+}
+
+#[test]
+fn an_open_turn_run_takes_the_record_time_else_the_start_of_the_run() {
+    for stamped in [true, false] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let rec = |text: &str| if stamped { at(xu(text), t + 90_000) } else { xu(text) };
+        append(&tp, &[xu("start")]);
+        open_turn(&lab, Host::Codex, "A", &tp, t);
+        append(&tp, &(0..13).map(|i| rec(&format!("{} {i}", "q".repeat(1900)))).collect::<Vec<_>>());
+        lab.check(t + 2 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "an open-turn call");
+        let want = if stamped { t + 90_000 } else { t + 2 * MIN };
+        assert_eq!(times(&lab)[0].0, want, "stamped: {stamped}");
+        assert_eq!(times(&lab)[0].2, t + 2 * MIN);
+    }
+}
+
+#[test]
+fn a_time_that_cannot_be_read_never_reaches_the_input_a_log_or_the_store() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    const M1: &str = "membaton-marker-ts-7c1e";
+    const M2: &str = "membaton-marker-nested-3d9b";
+    let last = json!({"type": "event_msg", "timestamp": M1, "payload": {"type": "item_completed", "meta": M2, "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "done"}], "phase": "final"}}});
+    append(&tp, &[at(xu("ask"), t + MIN), last]);
+    set_mtime(&tp, t);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN + 1000);
+    assert_eq!(times(&lab).len(), 1, "{:?}", lab.log());
+    // the handoff notice another session of the worktree is shown, and the doctor's handoff and wait lines
+    let notice = lab.hook(Host::Codex, "session-start", "B", None, t + 7 * MIN).output;
+    let mut rep = membaton::doctor::Report::default();
+    membaton::doctor::handoffs(&lab.core.conn(), t + 7 * MIN, &lab.core.settings, &mut rep);
+    for m in [M1, M2] {
+        assert!(lab.fake.inputs().iter().all(|i| !i.contains(m)), "{m}: not in the model input");
+        assert_eq!(hits(&lab.home(), "", m), 0, "{m}: not in the store, its logs or backups");
+        assert!(!notice.contains(m) && !rep.text().contains(m), "{m}: not in a notice or the doctor");
+    }
+}
+
+#[test]
+fn a_forward_clock_jump_leaves_the_record_time_and_bounds_it_by_the_new_now() {
+    // the wall clock jumped three days forward before the run: :now is the wall clock, a record time up to it stands, one after it is :now
+    for (stamp, want) in [(2 * MIN, 2 * MIN), (2 * 24 * 60 * MIN, 2 * 24 * 60 * MIN), (5 * 24 * 60 * MIN, 3 * 24 * 60 * MIN)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        finished(&lab);
+        append(&tp, &[xu("ask"), at(xa("done"), t + stamp)]);
+        set_mtime(&tp, t);
+        lab.pending(Host::Codex, "A", &tp, t);
+        let w = t + 3 * 24 * 60 * MIN;
+        lab.check(w);
+        assert_eq!(times(&lab).len(), 1, "{:?}", lab.log());
+        assert_eq!(times(&lab)[0], (t + want, t + want, w, t + want + RETAIN), "a record at +{} min", stamp / MIN);
+        // the jump is pending: the guard stays behind, and the work time was bounded by the value the write used
+        assert!(lab.meta("jump_since_ms").is_some(), "the jump is pending");
     }
 }

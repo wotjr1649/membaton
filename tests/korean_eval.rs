@@ -39,7 +39,7 @@ fn store(c: &mut Connection, r: &Value, suffix: &str) -> Option<i64> {
     } else {
         let goal = format!("{}{suffix}", s("goal"));
         let (ch, ve, op, ne) = (strs(&r["changed"]), strs(&r["verified"]), strs(&r["open"]), strs(&r["next"]));
-        let cp = CheckpointInput { goal: &goal, changed: &ch, why: s("why"), verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None };
+        let cp = CheckpointInput { goal: &goal, changed: &ch, why: s("why"), verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None, work_ms: None };
         policy::write_checkpoint(c, &o, &cp, &settings(), T0).unwrap()
     };
     match out {

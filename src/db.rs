@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "9";
+pub const SCHEMA_VERSION: &str = "10";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,30 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 9 to 10 (0020 late summaries): the work time of a checkpoint (`memory.occurred_ms`) apart from its write time needs the bounded
+/// reads of the worktree's checkpoints in work order, so `memory_ckpt_worktree` is made again with `occurred_ms` before `seq` in each of its
+/// two groups (held and ordinary; the rows written before the change have equal write and work time, so their order is unchanged).
+/// `summary_log.prompt_sha` holds the digest of a call's prompt (NULL for a row of no call and for rows before the change) and
+/// `task.touched_ms` the time a user last touched an open task (NULL: never). The backfill counts what is known now as a touch: a name,
+/// a group, a served task block (`delivery.source = 'task'`) or a session whose selection is the task; a selection known only from
+/// deliveries older than their retention is not counted (the owner's ruling, U220). No row, id, receipt or position changes.
+const MIGRATE_10: &str = "
+DROP INDEX memory_ckpt_worktree;
+CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, (expires_ms = 253402300799999), occurred_ms, seq, expires_ms, task_id) WHERE kind='checkpoint' AND state='active';
+ALTER TABLE summary_log ADD COLUMN prompt_sha TEXT;
+ALTER TABLE task ADD COLUMN touched_ms INTEGER;
+UPDATE meta SET v='10' WHERE k='schema_version';
+";
+
+/// The backfill of `task.touched_ms` (`?1`: the oldest `served_ms` of a delivery still within its retention, the guarded clock minus
+/// `delivery::KEEP`): a delivery that prune has not deleted yet but is older than its retention is not a touch, as one already pruned is not.
+const BACKFILL_10: &str = "
+UPDATE task SET touched_ms = created_ms
+  WHERE name IS NOT NULL OR group_id IS NOT NULL
+     OR EXISTS (SELECT 1 FROM delivery d WHERE d.source = 'task' AND d.task_id = task.id AND d.served_ms >= ?1)
+     OR EXISTS (SELECT 1 FROM session s WHERE s.task_id = task.id);
 ";
 
 /// Schema 8 to 9 (0017 task-continuity): tasks, and the storage the later steps of that change use, all in this one migration so
@@ -378,6 +402,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_7)?;
         tx.execute_batch(MIGRATE_8)?;
         tx.execute_batch(MIGRATE_9)?;
+        tx.execute_batch(MIGRATE_10)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -399,7 +424,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -443,7 +468,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 9, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 10, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -531,6 +556,14 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         tx.execute_batch(MIGRATE_9)?;
         // each unfinished, active and unexpired checkpoint of the store holds its own protected position (never regrouped)
         crate::policy::protect_legacy(&tx, crate::policy::wall_ms())?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("9") {
+        tx.execute_batch(MIGRATE_10)?;
+        // the guarded clock when it is known (read only: the migration records no clock state), else the wall clock
+        let wall = crate::policy::wall_ms();
+        let now = crate::policy::peek_now(&tx, wall)?.unwrap_or(wall);
+        tx.execute(BACKFILL_10, [now - crate::delivery::KEEP])?;
         indexed = true;
     }
     tx.commit()?;

@@ -2650,3 +2650,134 @@ fn a_failure_while_linking_or_at_the_end_leaves_no_task_no_row_and_no_used_numbe
     c.execute_batch("DROP TRIGGER stop").unwrap();
     assert_eq!(((count(c, "memory"), count(c, "task")), expiry(c, id), state(c, id)), (again, policy::HELD_EXPIRES, "active".to_string()));
 }
+
+// ---- 0020 P1: work time (spec 1) ----
+
+/// The summarizer's write (an event id, `work` as it bounded the record time), finished or unfinished through `open`.
+#[allow(clippy::too_many_arguments)]
+fn sum_work(c: &mut Connection, sess: &str, eid: &str, goal: &str, open: bool, work: Option<i64>, s: &Settings, w: i64) -> Outcome {
+    let g = gs("main", Some('a'));
+    let input = policy::CheckpointInput { event_id: Some(eid), open: if open { &["more"] } else { &[] }, work_ms: work, ..cp(goal, &[]) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_summary_in(&tx, &origin(Trust::Agent, sess, &g), &input, s, w, &[], &[], None).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+#[test]
+fn a_summary_write_keeps_the_work_time_apart_from_the_write_time_and_expires_from_the_work() {
+    let mut d = db();
+    let s = st();
+    let id = written(sum_work(&mut d.conn, "s1", "sum-a", "finished work", false, Some(T0 - 2 * D), &s, T0)).0;
+    let r = row(&d.conn, id);
+    assert_eq!((r.occurred_ms, r.verified_ms), (T0 - 2 * D, T0 - 2 * D), "a checkpoint's verified time is its work time");
+    assert_eq!((r.created_ms, r.chain_created_ms), (T0, T0), "the write times stay write times");
+    assert_eq!(r.expires_ms, T0 - 2 * D + 30 * D, "retention counts from the work");
+    assert!(visible(&d.conn, id, T0));
+}
+
+#[test]
+fn a_summary_without_a_work_time_and_an_agent_checkpoint_have_the_write_time_as_work_time() {
+    let mut d = db();
+    let s = st();
+    let a = written(sum_work(&mut d.conn, "s1", "sum-a", "summary", false, None, &s, T0)).0;
+    let b = agent_cp(&mut d.conn, "agent goal", &[], &s, T0 + H);
+    for (id, t) in [(a, T0), (b, T0 + H)] {
+        let r = row(&d.conn, id);
+        assert_eq!((r.occurred_ms, r.verified_ms, r.created_ms, r.expires_ms), (t, t, t, t + 30 * D));
+    }
+}
+
+#[test]
+fn a_work_time_after_the_clock_counts_as_now_and_a_decision_is_unchanged() {
+    let mut d = db();
+    let s = st();
+    let id = written(sum_work(&mut d.conn, "s1", "sum-a", "future work", false, Some(T0 + 3 * D), &s, T0)).0;
+    let r = row(&d.conn, id);
+    assert_eq!((r.occurred_ms, r.verified_ms, r.created_ms, r.expires_ms), (T0, T0, T0, T0 + 30 * D), "never after the write");
+    let (dec_id, _) = written(agent_dec(&mut d.conn, "auth", "use tokens", &gs("main", Some('a')), T0 + H));
+    let r = row(&d.conn, dec_id);
+    assert_eq!((r.occurred_ms, r.verified_ms, r.created_ms), (T0 + H, T0 + H, T0 + H));
+}
+
+#[test]
+fn a_work_older_than_the_retention_is_written_already_past_expiry_hidden_and_pruned_after_the_grace() {
+    let mut d = db();
+    let s = st();
+    let id = written(sum_work(&mut d.conn, "s1", "sum-old", "old work", false, Some(T0 - 40 * D), &s, T0)).0;
+    let r = row(&d.conn, id);
+    assert_eq!((r.occurred_ms, r.created_ms, r.expires_ms), (T0 - 40 * D, T0, T0), "the deadline is no later than the write");
+    assert_eq!(r.state, "active");
+    assert!(!visible(&d.conn, id, T0), "hidden at once");
+    assert!(exists(&d.conn, id));
+    walk(&d.conn, T0 + 400 * D);
+    assert!(matches!(policy::prune(&mut d.conn, &loaded(st()), T0 + 400 * D, false).unwrap(), PruneOutcome::Done { deleted: 1, .. }));
+    assert!(!exists(&d.conn, id), "deleted by the prune after the grace");
+}
+
+#[test]
+fn a_held_checkpoint_keeps_the_protected_expiry_and_stores_the_work_based_deadline_in_its_task() {
+    let mut d = db();
+    let s = st();
+    let fresh = written(sum_work(&mut d.conn, "s1", "sum-a", "unfinished", true, Some(T0 - 2 * D), &s, T0)).0;
+    let r = row(&d.conn, fresh);
+    assert_eq!((r.expires_ms, r.occurred_ms, r.created_ms), (policy::HELD_EXPIRES, T0 - 2 * D, T0));
+    let deadline = |c: &Connection, id: i64| -> i64 { c.query_row("SELECT head_expires_ms FROM task WHERE head_id = ?1", [id], |r| r.get(0)).unwrap() };
+    assert_eq!(deadline(&d.conn, fresh), T0 + 28 * D);
+    let old = written(sum_work(&mut d.conn, "s2", "sum-b", "unfinished and old", true, Some(T0 - 40 * D), &s, T0)).0;
+    assert_eq!(row(&d.conn, old).expires_ms, policy::HELD_EXPIRES, "still protected");
+    assert_eq!(deadline(&d.conn, old), T0, "a passed work deadline is raised to the write");
+}
+
+#[test]
+fn the_event_id_and_the_replay_do_not_depend_on_the_work_time() {
+    let mut d = db();
+    let s = st();
+    let first = written(sum_work(&mut d.conn, "s1", "sum-r", "same input", false, Some(T0 - 2 * D), &s, T0)).0;
+    let again = sum_work(&mut d.conn, "s1", "sum-r", "same input", false, Some(T0 - D), &s, T0 + H);
+    assert!(matches!(again, Outcome::Written { id, replayed: true, .. } if id == first), "{again:?}");
+    assert_eq!(row(&d.conn, first).occurred_ms, T0 - 2 * D, "the stored row is as first written");
+    let n: i64 = d.conn.query_row("SELECT count(*) FROM memory WHERE kind = 'checkpoint'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn retention_apply_after_the_change_keeps_each_checkpoint_deadline_on_its_work_time() {
+    let mut d = db();
+    let s = st();
+    let id = written(sum_work(&mut d.conn, "s1", "sum-a", "finished work", false, Some(T0 - 2 * D), &s, T0)).0;
+    let mut shorter = st();
+    shorter.retention_checkpoint = std::time::Duration::from_secs(10 * 86_400);
+    let plan = match policy::retention_apply(&mut d.conn, &shorter, T0, None).unwrap() {
+        RetentionOutcome::Plan(p) => p,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(policy::retention_apply(&mut d.conn, &shorter, T0, Some(&plan)).unwrap(), RetentionOutcome::Applied(_)));
+    assert_eq!(row(&d.conn, id).expires_ms, T0 - 2 * D + 10 * D, "computed from occurred_ms");
+}
+
+/// The readers on the checkpoint index of a worktree answer in work order (the index's order, so their reads stay bounded): a row written
+/// later for earlier work does not outrank the newest work.
+#[test]
+fn the_worktree_readers_of_the_checkpoint_index_answer_in_work_order() {
+    let mut d = db();
+    let s = st();
+    // written first: the newest work; written later: older work (a drain of late summaries), finished and unfinished
+    let newest = written(sum_work(&mut d.conn, "s1", "sum-a", "newest work", false, Some(T0 - H), &s, T0)).0;
+    let late = written(sum_work(&mut d.conn, "s2", "sum-b", "late finished", false, Some(T0 - 5 * H), &s, T0 + H)).0;
+    let late_held = written(sum_work(&mut d.conn, "s3", "sum-c", "late unfinished", true, Some(T0 - 6 * H), &s, T0 + 2 * H)).0;
+    let rows = policy::newest_live_in_worktree(&d.conn, "p", T0 + 3 * H, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&"w"], 8).unwrap();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [newest, late, late_held], "newest work first, not newest write first");
+    let rows = policy::newest_live_in_worktree(&d.conn, "p", T0 + 3 * H, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&"w"], 1).unwrap();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [newest], "a bounded read keeps the newest work");
+    // the handoff head of the worktree: the newer work of its protected and ordinary rows, whichever was written last
+    let heads = |c: &Connection, now: i64| -> Vec<i64> {
+        let mut st = c.prepare(policy::HANDOFFS_IN).unwrap();
+        st.query_map(rusqlite::named_params! {":now": now, ":before": 40 * D, ":grace": 7 * D, ":project": "p", ":worktree": "w"}, |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(heads(&d.conn, T0 + 3 * H), [newest]);
+    // a protected row of newer work is the head and hides the older ordinary rows, even those written after it (it is no handoff)
+    written(sum_work(&mut d.conn, "s4", "sum-d", "newest unfinished", true, Some(T0), &s, T0 + 4 * H));
+    written(sum_work(&mut d.conn, "s5", "sum-e", "older and finished", false, Some(T0 - 2 * H), &s, T0 + 5 * H));
+    assert_eq!(heads(&d.conn, T0 + 6 * H), Vec::<i64>::new());
+}

@@ -561,6 +561,7 @@ fn show_prints_a_checkpoint_whole_with_evidence_and_sources() {
     let long = "x".repeat(250);
     let c = policy::CheckpointInput {
         goal: "the goal", changed: &[&long], why: "because", verified: &["a failed attempt"], open: &["running"], next: &["do this"], source_ids: &[dec], event_id: None,
+        work_ms: None,
     };
     let (id, _) = written(policy::write_checkpoint(&mut core.conn(), &o, &c, &Settings::default(), policy::wall_ms()).unwrap());
     core.conn().execute("UPDATE memory SET evidence='{\"k\": 1}' WHERE id=?1", [id]).unwrap();

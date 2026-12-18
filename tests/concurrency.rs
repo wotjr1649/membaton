@@ -562,7 +562,7 @@ impl L7 {
         l.seeds = (0..seed)
             .map(|i| {
                 let goal = format!("seed {}", word(i));
-                let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+                let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
                 match policy::write_checkpoint(&mut l.core.conn(), &o, &input, &l.s, now).unwrap() {
                     Outcome::Written { id, .. } => id,
                     o => panic!("{o:?}"),
@@ -619,7 +619,7 @@ impl L7 {
                     policy::write_decision(&mut core.conn(), &o, &d, &self.s, policy::wall_ms()).unwrap()
                 } else {
                     let goal = format!("goal {tag}");
-                    let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+                    let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
                     policy::write_checkpoint(&mut core.conn(), &o, &input, &self.s, policy::wall_ms()).unwrap()
                 };
                 let Outcome::Written { id, .. } = out else { panic!("{tag}: {out:?}") };
@@ -897,7 +897,7 @@ fn written_lineage(tag: &str) -> Fx {
         let (host, sid) = host_of(k);
         let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
         let goal = format!("{name} {k}");
-        let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: src, event_id: None };
+        let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: src, event_id: None, work_ms: None };
         written(policy::write_checkpoint(&mut c, &o, &input, &s, T0).unwrap()).0
     });
     let rows = count(&c, "SELECT count(*) FROM memory_source");
@@ -1247,7 +1247,7 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let open = t.elapsed();
     eprintln!("0012 P7 (d): the migrating open, backup included: {:.1} s", open.as_secs_f64());
     assert!(open <= Duration::from_secs(120), "the migrating open took {open:?}");
-    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("9"));
+    assert_eq!(membaton::db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("10"));
 
     // exactly the direct sources remain
     let mut want = BTreeSet::new();
@@ -1486,7 +1486,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
                 None => GitState::unknown(),
             };
             let o = Origin { project_id: project, worktree_id: wt, host: "codex", session_id: Some("fx"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
-            let input = CheckpointInput { goal, changed: &chr, why: &why, verified: &ver, open: &opr, next: &ner, source_ids: &[], event_id: None };
+            let input = CheckpointInput { goal, changed: &chr, why: &why, verified: &ver, open: &opr, next: &ner, source_ids: &[], event_id: None, work_ms: None };
             fixture_rows += 1;
             match policy::write_checkpoint_in(tx, &o, &input, &s, now, &[]).unwrap() {
                 Outcome::Written { id, .. } => id,
@@ -1568,8 +1568,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let c = l.core.conn();
         let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
         for (index, tail, extra) in [
-            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
-            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
+            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
+            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
             ("memory_ckpt_branch", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4 ORDER BY m.seq DESC LIMIT 1", vec![&mine, &"main"]),
             ("memory_dec_trust", "m.kind = 'decision' AND m.trust = ?3 ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 15", vec![&"agent"]),
             ("memory_ckpt_session", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5 ORDER BY m.seq DESC LIMIT 8", vec![&mine, &"codex", &"fx"]),
@@ -1632,7 +1632,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
                  AND m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms = 253402300799999 AND t.closed_ms IS NULL"
             );
             let rows: Vec<(String, i64)> = c
-                .prepare(&format!("SELECT m.title, t.id {open} ORDER BY m.seq DESC LIMIT 3"))
+                .prepare(&format!("SELECT m.title, t.id {open} ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 3"))
                 .unwrap()
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap()
@@ -1763,7 +1763,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
             let git = gs("main", Some('a'));
             for i in 0..30 {
                 let o = Origin { project_id: &project, worktree_id: &mine, host: "codex", session_id: Some("fx2"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
-                let input = CheckpointInput { goal: &format!("backlog {i}"), changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None };
+                let input = CheckpointInput { goal: &format!("backlog {i}"), changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
                 policy::write_checkpoint(&mut c, &o, &input, &s, policy::wall_ms()).unwrap();
             }
         }
