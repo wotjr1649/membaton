@@ -617,17 +617,19 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, date: Op
 }
 
 /// Pending and delayed work, the oldest wait, the next eligible time, held input, missing sources, open circuits and usage
-/// pauses (0018 spec 7): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
+/// pauses (0018 spec 7): one aggregate over the sessions, at most 201 blocked rows and one read of the backend keys, never a row per session. Counts and
 /// times only, no transcript text, provider output or credential.
 fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Zone, r: &mut Report) {
-    type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64, i64);
+    // blocked sessions (format or missing source) are judged one by one below: a changed parser or source makes one eligible again
+    type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64, i64, i64);
     let counts: rusqlite::Result<Counts> = conn.query_row(
-        "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
+        "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1 AND block_len IS NULL), 0),
+                min(CASE WHEN retry_ms > ?1 AND block_len IS NULL THEN retry_ms END),
                 coalesce(sum(hold_reason = 'policy'), 0), coalesce(sum(hold_reason IS NOT NULL AND hold_reason <> 'policy'), 0),
-                coalesce(sum(retry_reason IN ('source_gone', 'source_missing')), 0)
+                coalesce(sum(retry_reason IN ('source_gone', 'source_missing')), 0), coalesce(sum(retry_ms > ?1 AND block_len IS NOT NULL), 0)
          FROM session WHERE pending_ms IS NOT NULL OR retry_ms IS NOT NULL OR hold_reason IS NOT NULL",
         [now],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
     );
     let mut keys: Vec<(String, i64)> = Vec::new();
     let found: rusqlite::Result<()> = conn
@@ -645,10 +647,40 @@ fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Z
             }
             Ok(())
         });
+    // at most 200 transcripts are stat'ed (the earliest retries first); a block past that is delayed. A hold decides for itself
+    const STATS: usize = 200;
+    type Block = (i64, bool, Option<String>, i64, Option<i64>); // retry, held, path, length and parser at the block
+    let blocks: rusqlite::Result<Vec<Block>> = conn
+        .prepare(
+            "SELECT retry_ms, hold_reason IS NOT NULL, transcript_path, block_len, block_parser FROM session
+             WHERE retry_ms > ?1 AND block_len IS NOT NULL ORDER BY retry_ms, host, session_id LIMIT 201",
+        )
+        .and_then(|mut st| st.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect());
+    let skipped: rusqlite::Result<i64> = conn.query_row(
+        "SELECT count(*) FROM summary_log WHERE outcome = 'skipped_stale' AND at_ms > ?1",
+        [now - 7 * 86_400_000],
+        |row| row.get(0),
+    );
     // a read that failed is unknown: never zero pending, never "none"
-    let (Ok((pending, oldest, delayed, next, policy, input, gone)), Ok(())) = (counts, found) else {
+    let (Ok((pending, oldest, mut delayed, mut next, policy, input, gone, blocked)), Ok(()), Ok(blocks), Ok(skipped)) = (counts, found, blocks, skipped) else {
         return r.warn("summarizer waits", "unknown: the sessions or the backend state cannot be read");
     };
+    // the blocks past the cap are not read: they count as delayed, the earliest of them (the 201st row) gives the next retry
+    let judged = blocks.len().min(STATS);
+    delayed += blocked - judged as i64;
+    if let Some(&(retry, ..)) = blocks.get(STATS) {
+        next = Some(next.map_or(retry, |t| t.min(retry)));
+    }
+    let mut again = 0;
+    for (retry, held, path, len, parser) in blocks.into_iter().take(STATS) {
+        let eligible = !held && path.zip(parser).is_some_and(|(p, parser)| crate::summarizer::eligible_again(Path::new(&p), len, parser));
+        if eligible {
+            again += 1;
+        } else {
+            delayed += 1;
+            next = Some(next.map_or(retry, |t| t.min(retry)));
+        }
+    }
     keys.sort();
     let list = |prefix: &str| {
         let v: Vec<String> = keys.iter().filter_map(|(k, u)| Some(format!("{} until {}", k.strip_prefix(prefix)?, zone.at(*u)))).collect();
@@ -662,7 +694,7 @@ fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Z
         settings::Cap::Invalid => "invalid (automatic calls stopped)".to_string(),
     };
     let text = format!(
-        "{pending} pending ({wait}), {delayed} delayed (next retry {}); held input: {policy} by a refused write, {input} refused by the backend; {gone} with a missing source; open circuits: {}; usage pauses: {}; daily setting: {daily}",
+        "{pending} pending ({wait}), {delayed} delayed (next retry {}), {again} eligible again; held input: {policy} by a refused write, {input} refused by the backend; {gone} with a missing source; {skipped} stale waits skipped in the last 7 days; open circuits: {}; usage pauses: {}; daily setting: {daily}",
         next.map_or_else(|| "none".to_string(), |t| zone.at(t)),
         list("summary_breaker_"),
         list("summary_limit_until_"),

@@ -1141,6 +1141,131 @@ fn the_waits_line_counts_pending_delayed_held_missing_circuits_and_pauses() {
     assert!(l.contains("open circuits: codex until ") && !l.contains("claude until ") && l.contains("usage pauses: codex until "), "{l}");
 }
 
+/// 0020 spec 5: a blocked session that the parser upgrade or a changed source made eligible again is no delay and shows no retry time.
+#[test]
+fn the_waits_line_counts_eligible_again_sessions_apart_from_delayed_ones_and_their_retry_time() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 0}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let parser = membaton::summarizer::transcript::PARSER;
+    let dir = lab.h.path().join("PAYLOAD-transcripts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| {
+        let p = dir.join(format!("{name}.jsonl"));
+        std::fs::write(&p, "0123456789").unwrap();
+        p
+    };
+    let ses = |sid: &str, path: &Path, retry_min: i64, reason: &str, block: Option<(i64, i64)>| {
+        conn.execute(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, transcript_path, retry_ms, retry_reason, block_len, block_parser)
+             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![sid, now - 5 * 60_000, path.to_string_lossy(), now + retry_min * 60_000, reason, block.map(|b| b.0), block.map(|b| b.1)],
+        )
+        .unwrap();
+    };
+    let next = |l: &str| l.split("(next retry ").nth(1).and_then(|s| s.split(')').next()).unwrap_or_default().to_string();
+    let line = |lab: &Lab| lab.run().lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
+    // still blocked: the same length and the current parser; a missing source; an ordinary retry
+    ses("PAYLOAD-same", &file("same"), 60, "format_unknown", Some((10, parser)));
+    ses("PAYLOAD-gone", &dir.join("PAYLOAD-gone.jsonl"), 120, "source_missing", Some((10, parser)));
+    ses("PAYLOAD-transient", &file("transient"), 180, "transient", None);
+    let before = line(&lab);
+    assert!(before.contains(", 3 delayed (next retry ") && before.contains(", 0 eligible again;"), "{before}");
+    // eligible again: another parser version; another source length (both with an earlier retry time than every other delay)
+    ses("PAYLOAD-parser", &file("parser"), 10, "format_unknown", Some((10, parser - 1)));
+    ses("PAYLOAD-length", &file("length"), 20, "source_missing", Some((4, parser)));
+    let after = line(&lab);
+    assert!(after.contains(", 3 delayed (next retry ") && after.contains(", 2 eligible again;"), "{after}");
+    assert_eq!(next(&after), next(&before), "the retry time of an eligible session is not the next retry: {after}");
+    assert!(after.contains("summarizer waits: 5 pending ("), "{after}");
+    // a block that holds input is not read again by a change of the source: its hold decides
+    conn.execute("UPDATE session SET hold_reason='input' WHERE session_id='PAYLOAD-length'", []).unwrap();
+    assert!(line(&lab).contains(", 4 delayed (next retry ") && line(&lab).contains(", 1 eligible again;"), "{}", line(&lab));
+    // only counts and fixed words
+    assert!(!after.contains("PAYLOAD") && !after.contains(".jsonl"), "{after}");
+}
+
+/// 0020 spec 5: the doctor stats at most 200 transcripts, so blocks past that count as delayed.
+#[test]
+fn the_waits_line_judges_at_most_200_blocked_sessions_and_counts_the_rest_as_delayed() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let parser = membaton::summarizer::transcript::PARSER;
+    conn.execute_batch("BEGIN").unwrap();
+    for n in 0..201 {
+        conn.execute(
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, transcript_path, retry_ms, retry_reason, block_len, block_parser)
+             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, 'PAYLOAD-nowhere', ?3, 'format_unknown', 10, ?4)",
+            rusqlite::params![format!("S{n:03}"), now - 60_000, now + 3_600_000 + n * 60_000, parser - 1],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    let r = lab.run();
+    let l = r.lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
+    assert!(l.contains(", 1 delayed (next retry ") && l.contains(", 200 eligible again;"), "{l}");
+    // the only delay is the 201st block: its retry time is the next retry, as it is when the same session is an ordinary retry
+    let next = |l: &str| l.split("(next retry ").nth(1).and_then(|s| s.split(')').next()).unwrap_or_default().to_string();
+    assert_ne!(next(&l), "none");
+    conn.execute("UPDATE session SET block_len=NULL, block_parser=NULL, retry_reason='transient' WHERE session_id='S200'", []).unwrap();
+    let r2 = lab.run();
+    let l2 = r2.lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
+    assert!(l2.contains(", 1 delayed (next retry ") && l2.contains(", 200 eligible again;"), "{l2}");
+    assert_eq!(next(&l), next(&l2));
+}
+
+/// 0020 spec 4 (Doctor): skipped stale waits of the last 7 days, counted from the call ledger, in fixed words.
+#[test]
+fn the_waits_line_counts_the_stale_waits_skipped_in_the_last_7_days() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let day = 86_400_000;
+    let line = |lab: &Lab| lab.run().lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
+    assert!(line(&lab).contains("; 0 stale waits skipped in the last 7 days;"), "{}", line(&lab));
+    let row = |at: i64, outcome: &str| {
+        conn.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (?1, 'codex', 'PAYLOAD-sid', ?2)", rusqlite::params![at, outcome]).unwrap();
+    };
+    row(now - 1000, "skipped_stale");
+    row(now - 6 * day, "skipped_stale");
+    row(now - 8 * day, "skipped_stale"); // outside the 7 days
+    row(now - 1000, "written"); // another outcome
+    let l = line(&lab);
+    assert!(l.contains("; 2 stale waits skipped in the last 7 days;") && !l.contains("PAYLOAD"), "{l}");
+    // a read that fails is unknown, never a zero
+    conn.execute_batch("DROP TABLE summary_log").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer waits:", "unknown") && !r.text().contains("stale waits skipped"), "{}", r.text());
+}
+
+/// The doctor only reads: the sessions and the ledger stand as they were.
+#[test]
+fn the_waits_line_changes_no_session_row() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    conn.execute(
+        "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, retry_ms, retry_reason, block_len, block_parser, transcript_path)
+         VALUES ('codex', 'a', 'w', 'p', 'c', 0, 0, 0, 0, 1, ?1, 'format_unknown', 3, 1, 'PAYLOAD-nowhere')",
+        [now + 600_000],
+    )
+    .unwrap();
+    let dump = || -> String {
+        conn.prepare("SELECT json_array(retry_ms, retry_reason, block_len, block_parser, pending_ms, summary_offset, wait_id) FROM session UNION ALL SELECT CAST(count(*) AS TEXT) FROM summary_log")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let before = dump();
+    assert!(lab.run().lines.iter().any(|l| l.contains("summarizer waits:") && l.contains("1 eligible again;")));
+    assert_eq!(dump(), before);
+}
+
 /// 0018 spec 7 at the default thresholds (10,000 live checkpoints in a worktree, 1,000 live agent decisions in a project): just below,
 /// at and above, on rows of the real schema.
 #[test]

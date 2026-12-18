@@ -15,6 +15,7 @@ use crate::policy;
 use crate::scope::{Host, Session};
 use crate::settings::{Cap, SummarizerSettings};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::Path;
 
 /// The receipt namespace in the ledger's `lost`/`shown` list; split out before the ledger sees an ack.
 const PREFIX: &str = "wait1:";
@@ -38,10 +39,13 @@ struct Row {
     issued: Option<i64>,
     ack_id: Option<i64>,
     ack_day: Option<i64>,
+    /// Length and parser at the block and the source path of a blocked session (spec 5), judged only when its retry is ahead.
+    block: Option<(i64, i64, String)>,
 }
 
 const COLS: &str = "pending_ms IS NOT NULL OR hold_reason IS NOT NULL OR fault_end_offset IS NOT NULL OR summary_more <> 0 OR retry_ms IS NOT NULL,
-        hold_reason, retry_ms, retry_reason, wait_id, wait_reason, wait_issued_day, wait_ack_id, wait_ack_day";
+        hold_reason, retry_ms, retry_reason, wait_id, wait_reason, wait_issued_day, wait_ack_id, wait_ack_day,
+        block_len, block_parser, transcript_path";
 
 fn row_of(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -53,6 +57,10 @@ fn row_of(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Row> {
         issued: r.get(at + 6)?,
         ack_id: r.get(at + 7)?,
         ack_day: r.get(at + 8)?,
+        block: match (r.get::<_, Option<i64>>(at + 9)?, r.get::<_, Option<i64>>(at + 10)?, r.get::<_, Option<String>>(at + 11)?) {
+            (Some(len), Some(parser), Some(path)) => Some((len, parser, path)),
+            _ => None,
+        },
     })
 }
 
@@ -75,6 +83,8 @@ struct Why {
     daily: bool,
     covers: Covers,
     text: String,
+    /// Keeps an open episode of this reason and tells nothing (a blocked session that is eligible again, spec 5).
+    silent: bool,
 }
 
 /// The machine-wide gates, read once however many sessions are judged against them.
@@ -94,7 +104,7 @@ struct Machine {
 const DAILY: Covers = Covers { list: false, daily: true, backends: false };
 
 fn global(reason: &str, daily: bool, covers: Covers, text: String) -> Why {
-    Why { reason: reason.into(), daily, covers, text }
+    Why { reason: reason.into(), daily, covers, text, silent: false }
 }
 
 impl Machine {
@@ -155,7 +165,7 @@ fn judge(row: &Row, m: &Machine, w: i64) -> Option<Why> {
         return Some(s.clone());
     }
     if let Some(h) = &row.hold {
-        let own = |reason: &str, text: &str| Why { reason: reason.into(), daily: false, covers: Covers::default(), text: text.into() };
+        let own = |reason: &str, text: &str| Why { reason: reason.into(), daily: false, covers: Covers::default(), text: text.into(), silent: false };
         return Some(if h == "policy" {
             own("hold_policy", "MemBaton holds this session's summary input because a memory write from it was refused (a forgotten item or a conflicting event). It is summarized again only after that item is restored or the source record changes. Other sessions go on.")
         } else {
@@ -166,6 +176,11 @@ fn judge(row: &Row, m: &Machine, w: i64) -> Option<Why> {
         return Some(d.clone());
     }
     if let Some((until, reason)) = row.retry.as_ref().filter(|(u, _)| *u > w) {
+        // eligible again: the retry is no cause (a later cause, the backends, is judged instead); the stored reason only keeps an
+        // open episode, as a recheck without progress does not end it
+        if row.block.as_ref().is_some_and(|(len, parser, path)| super::eligible_again(Path::new(path), *len, *parser)) {
+            return m.backend.clone().or_else(|| Some(Why { reason: reason.clone(), daily: false, covers: Covers::default(), text: String::new(), silent: true }));
+        }
         let what = match reason.as_str() {
             "transient" => "a temporary backend failure",
             "hourly" => "this session's hourly call limit (`summarizer.session_calls_per_hour`)",
@@ -175,7 +190,7 @@ fn judge(row: &Row, m: &Machine, w: i64) -> Option<Why> {
             "cap_invalid" => "an invalid storage limit in `~/.membaton/settings.json`",
             _ => "a temporary wait",
         };
-        return Some(Why { reason: reason.clone(), daily: false, covers: Covers::default(), text: format!("MemBaton's summary of this session is delayed by {what}. Pending work is kept; the next attempt is after {}.", m.zone.at(*until)) });
+        return Some(Why { reason: reason.clone(), daily: false, covers: Covers::default(), text: format!("MemBaton's summary of this session is delayed by {what}. Pending work is kept; the next attempt is after {}.", m.zone.at(*until)), silent: false });
     }
     m.backend.clone()
 }
@@ -220,6 +235,14 @@ pub fn issue(core: &Core, ses: &Session, zone: &Zone, w: i64, fits: &dyn Fn(&str
         tx.commit()?;
         return Ok(None);
     };
+    if f.silent {
+        // no episode starts for it, and one of another reason ends
+        if row.id.is_some() && row.reason.as_deref() != Some(f.reason.as_str()) {
+            tx.execute(&format!("UPDATE session SET {END} WHERE host=?1 AND session_id=?2"), params![host, sid])?;
+        }
+        tx.commit()?;
+        return Ok(None);
+    }
     let day = machine.day.id;
     let id = match row.id {
         Some(id) if row.reason.as_deref() == Some(f.reason.as_str()) => id,

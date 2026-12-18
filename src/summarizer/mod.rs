@@ -1699,7 +1699,7 @@ fn stale_wait(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> rusql
     let n = if unchanged {
         tx.execute(
             &format!(
-                "UPDATE session SET pending_ms=NULL, handoff=0, fails=0, summary_offset=?7, {RESET}
+                "UPDATE session SET pending_ms=NULL, handoff=0, fails=0, summary_offset=max(?7, ?5), {RESET}
                  WHERE host=?1 AND session_id=?2 AND project_id=?3 AND transcript_path=?4 AND summary_offset=?5 AND summary_item=?6
                    AND hook_seq=?8 AND stop_seq=?9 AND turn_open=0 AND pending_ms IS NOT NULL"
             ),
@@ -1816,6 +1816,13 @@ enum Due {
     Open,
 }
 
+/// A blocked unknown format or missing source (`block_len` and `block_parser` set) whose retry is in the future is eligible again
+/// when the parser version differs or the source's length differs from the length at the block (0020 spec 5). An unreadable source
+/// proves nothing. The one statement of this rule: `ready`, doctor and the wait notice all call it.
+pub fn eligible_again(path: &Path, block_len: i64, block_parser: i64) -> bool {
+    block_parser != transcript::PARSER || std::fs::metadata(path).is_ok_and(|m| m.len() as i64 != block_len)
+}
+
 /// A hold has been released, or the retry time has come. A blocked unknown format or missing source is read again on a
 /// source change or a parser upgrade too. The retry time is the stored actual one: a clock that moved back only waits.
 fn ready(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
@@ -1826,8 +1833,7 @@ fn ready(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> bool {
         return true;
     }
     p.block.is_some_and(|(len, parser)| {
-        parser != transcript::PARSER
-            || std::fs::metadata(&p.path).is_ok_and(|m| m.len() as i64 != len)
+        eligible_again(Path::new(&p.path), len, parser)
             // the same length, another record at the blocked position
             || p.fault.record_sha.as_deref().is_some_and(|sha| transcript::record_at(Path::new(&p.path), p.offset).ok().flatten().is_some_and(|l| scope::sha256_hex(&l) != sha))
     })

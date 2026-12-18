@@ -1098,12 +1098,9 @@ fn p4_the_stale_wait_limit_has_a_default_a_range_a_fallback_and_is_file_only() {
         assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(want), "{v}");
     }
     // each wrong value: an error, and the key behaves as its default (no "off": 365 days turns it off in practice)
-    for v in ["\"0h\"", "\"366d\"", "\"8761h\"", "\"24\"", "\"24m\"", "\"off\"", "\"\"", "24", "true", "null_"] {
+    for v in ["\"0h\"", "\"366d\"", "\"8761h\"", "\"24\"", "\"24m\"", "\"off\"", "\"\"", "24", "true"] {
         put(&d, format!("{{\"summarizer\": {{\"skip_after\": {v}}}}}").as_bytes());
         let l = load(d.path(), &no_env);
-        if v == "null_" {
-            continue;
-        }
         assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with("summarizer.skip_after"), "{v}: {:?}", l.errors);
         assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(24 * 3600), "{v}");
     }

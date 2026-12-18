@@ -16425,3 +16425,140 @@ fn p4_each_of_the_hook_generation_the_stop_and_the_open_turn_alone_abandons_the_
         assert!(lab.fake.inputs().is_empty(), "{what}");
     }
 }
+
+
+// ---- 0020 P5: eligible again (spec 5), and the P4 leftovers ----
+
+#[test]
+fn p5_the_shared_predicate_is_a_changed_parser_or_a_changed_length_and_never_an_unreadable_source() {
+    let lab = p4_lab(json!({}));
+    let tp = lab.transcript("e");
+    append(&tp, &[xu("WORK-e")]);
+    let n = len(&tp);
+    let parser = transcript::PARSER;
+    assert!(!summarizer::eligible_again(&tp, n, parser), "the same length and parser: still blocked");
+    assert!(summarizer::eligible_again(&tp, n, parser - 1), "an older parser");
+    assert!(summarizer::eligible_again(&tp, n, parser + 1), "any other parser");
+    assert!(summarizer::eligible_again(&tp, n - 1, parser), "a shorter length at the block");
+    assert!(summarizer::eligible_again(&tp, n + 1, parser), "a longer length at the block");
+    let gone = tp.with_file_name("PAYLOAD-gone.jsonl");
+    assert!(!summarizer::eligible_again(&gone, n, parser), "an unreadable source proves nothing");
+    assert!(summarizer::eligible_again(&gone, n, parser - 1), "the parser needs no read");
+}
+
+#[test]
+fn p5_the_wait_notice_names_no_retry_cause_for_a_session_that_is_eligible_again() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let n = len(&tp);
+    let parser = transcript::PARSER;
+    let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
+    let notice = |block: &str, reason: &str| {
+        lab.sql("UPDATE session SET wait_id=NULL, wait_reason=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL");
+        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='{reason}', {block}", t + 40 * H));
+        summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| true).unwrap().map(|w| w.text)
+    };
+    for reason in ["format_unknown", "source_missing"] {
+        let still = notice(&format!("block_len={n}, block_parser={parser}"), reason).unwrap_or_else(|| panic!("{reason}: still blocked names a cause"));
+        assert!(still.contains("delayed by") && !still.contains("WORK"), "{still}");
+        assert_eq!(notice(&format!("block_len={n}, block_parser={}", parser - 1), reason), None, "{reason}: another parser");
+        assert_eq!(notice(&format!("block_len={}, block_parser={parser}", n + 5), reason), None, "{reason}: another length");
+    }
+    // an ordinary retry is still a retry cause, whatever the block columns say
+    let transient = notice("block_len=NULL, block_parser=NULL", "transient").expect("a transient retry is named");
+    assert!(transient.contains("temporary backend failure"), "{transient}");
+    // and an eligible session that waits for another cause still names that one
+    lab.sql(&format!("UPDATE session SET retry_reason='format_unknown', block_len={n}, block_parser={}", parser - 1));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
+    lab.check(t + 1500);
+    assert!(lab.fake.inputs().is_empty(), "the pause sends nothing");
+    let paused = summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 2000, &|_| true).unwrap().expect("the pause");
+    assert!(paused.text.contains("paused"), "{}", paused.text);
+}
+
+#[test]
+fn p5_a_blocked_session_runs_again_early_on_a_new_parser_or_a_new_length_and_not_before() {
+    for how in ["parser", "length", "none"] {
+        let lab = p4_lab(json!({}));
+        let t = lab.t;
+        let tp = p4_session(&lab, Host::Codex, "A", t);
+        let n = len(&tp);
+        let (blen, bparser) = match how {
+            "parser" => (n, transcript::PARSER - 1),
+            "length" => (n - 1, transcript::PARSER),
+            _ => (n, transcript::PARSER),
+        };
+        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='format_unknown', block_len={blen}, block_parser={bparser}", t + 100 * H));
+        lab.check(t + 10 * MIN);
+        assert_eq!(calls_of(&lab).len(), usize::from(how != "none"), "{how}");
+    }
+}
+
+#[test]
+fn p5_a_held_session_whose_file_shrank_keeps_its_position_when_the_wait_is_skipped() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let (end, pos) = (len(&tp), len(&tp) + 100);
+    lab.sql(&format!("UPDATE session SET summary_offset={pos}, hold_reason='policy', hold_record_sha='PAYLOAD-sha', hold_settings_sha='PAYLOAD-event'"));
+    p4_check(&lab, t + 30 * H);
+    assert_eq!(p4_rows(&lab).len(), 1, "the wait ends");
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(pos.to_string()), "the position never moves back to the end {end}");
+    for c in ["pending_ms", "hold_reason", "hold_record_sha", "hold_settings_sha"] {
+        assert_eq!(lab.col(Host::Codex, "A", c), None, "{c}");
+    }
+    assert!(lab.fake.inputs().is_empty());
+    // a file that is not shorter than the position still moves it to the end of the last complete line
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    p4_check(&lab, t + 30 * H);
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(len(&tp).to_string()));
+}
+
+#[test]
+fn p5_the_sweep_ends_a_wait_episode_after_a_stale_skip() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient', fails=2", t + 100 * H));
+    let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
+    assert!(summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| true).unwrap().is_some());
+    assert!(lab.col(Host::Codex, "A", "wait_id").is_some(), "the episode is open");
+    p4_check(&lab, t + 30 * H);
+    assert_eq!(p4_rows(&lab).len(), 1, "the wait was skipped");
+    // the pass sweeps before its runs, so the next sweep (the next tick's) ends the episode
+    summarizer::wait::sweep(&lab.core, &membaton::localtime::Zone::Unavailable, t + 30 * H + MIN).unwrap();
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None, "the sweep ended the episode");
+    assert_eq!(lab.col(Host::Codex, "A", "wait_reason"), None);
+}
+
+#[test]
+fn p5_a_session_that_becomes_eligible_again_tells_nothing_and_keeps_its_open_episode() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let n = len(&tp);
+    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='format_unknown', block_len={n}, block_parser={}", t + 40 * H, transcript::PARSER));
+    let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
+    let zone = membaton::localtime::Zone::Unavailable;
+    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 1000, &|_| true).unwrap().is_some(), "told while blocked");
+    let id = lab.col(Host::Codex, "A", "wait_id").expect("the episode is open");
+    // the source grows: eligible again, no retry cause and no new notice, and the sweep keeps the episode (no progress yet)
+    lab.sql(&format!("UPDATE session SET block_len={}", n - 1));
+    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 2000, &|_| true).unwrap().is_none());
+    summarizer::wait::sweep(&lab.core, &zone, t + 3000).unwrap();
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), Some(id.clone()));
+    // a session with no episode gets none for it
+    lab.sql("UPDATE session SET wait_id=NULL, wait_reason=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL");
+    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 4000, &|_| true).unwrap().is_none());
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
+    // another cause that follows is named, and it is a new episode
+    lab.sql(&format!("UPDATE session SET wait_id={id}, wait_reason='format_unknown'"));
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
+    lab.check(t + 5000);
+    let paused = summarizer::wait::issue(&lab.core, &ses, &zone, t + 6000, &|_| true).unwrap().expect("the pause is named");
+    assert!(paused.text.contains("paused"), "{}", paused.text);
+    assert_ne!(lab.col(Host::Codex, "A", "wait_id"), Some(id));
+}
