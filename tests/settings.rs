@@ -1116,3 +1116,33 @@ fn p4_the_stale_wait_limit_has_a_default_a_range_a_fallback_and_is_file_only() {
     assert_eq!(load(d.path(), &no_env).settings.summarizer.skip_after, Duration::from_secs(36 * 3600));
     assert!(keys().any(|k| k == "summarizer.skip_after"));
 }
+
+#[test]
+fn the_idle_task_setting_has_a_default_a_range_a_fallback_and_is_file_only() {
+    let d = TempDir::new("set");
+    assert_eq!(load(d.path(), &no_env).settings.retention_task_idle, Duration::from_secs(7 * 86_400));
+    for (v, want) in [("1h", 3600), ("7d", 7 * 86_400), ("36h", 36 * 3600), ("365d", 365 * 86_400), ("8760h", 8760 * 3600)] {
+        put(&d, format!("{{\"retention\": {{\"task_idle\": \"{v}\"}}}}").as_bytes());
+        let l = load(d.path(), &no_env);
+        assert!(l.errors.is_empty() && l.warnings.is_empty(), "{v}: {:?} {:?}", l.errors, l.warnings);
+        assert_eq!(l.settings.retention_task_idle, Duration::from_secs(want), "{v}");
+    }
+    // each wrong value: an error that stops prune, and the key behaves as its default (no "off": 365 days turns it off in practice)
+    for v in ["\"0h\"", "\"366d\"", "\"8761h\"", "\"7\"", "\"7m\"", "\"off\"", "\"\"", "7", "true"] {
+        put(&d, format!("{{\"retention\": {{\"task_idle\": {v}}}}}").as_bytes());
+        let l = load(d.path(), &no_env);
+        assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with("retention.task_idle"), "{v}: {:?}", l.errors);
+        assert_eq!(l.settings.retention_task_idle, Duration::from_secs(7 * 86_400), "{v}");
+    }
+    // file only: the environment variable changes nothing
+    std::fs::remove_file(settings_path(d.path())).unwrap();
+    let env = |n: &str| (n == env_name("retention.task_idle")).then(|| "2h".to_string());
+    let l = load(d.path(), &env);
+    assert!(l.errors.is_empty());
+    assert_eq!(l.settings.retention_task_idle, Duration::from_secs(7 * 86_400));
+    // the writer validates like the loader
+    set(d.path(), "retention.task_idle", "10d").unwrap();
+    assert!(set(d.path(), "retention.task_idle", "0h").is_err() && set(d.path(), "retention.task_idle", "off").is_err());
+    assert_eq!(load(d.path(), &no_env).settings.retention_task_idle, Duration::from_secs(10 * 86_400));
+    assert!(keys().any(|k| k == "retention.task_idle"));
+}

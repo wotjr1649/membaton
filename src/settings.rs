@@ -30,6 +30,8 @@ pub struct Settings {
     pub stale_handoff_before_expiry: Duration,
     pub retention_standing_grace: Duration,
     pub retention_backup: Duration,
+    /// 0020 spec 8, file only: an open task nobody touched is closed by the tick when its head has had no successor for this long.
+    pub retention_task_idle: Duration,
     /// Live standing decisions per project (at least 1; never unlimited) and per session (`Off` by default).
     pub standing_per_project: u32,
     pub standing_per_session: Cap,
@@ -241,6 +243,7 @@ impl Default for Settings {
             stale_handoff_before_expiry: days(7),
             retention_standing_grace: days(90),
             retention_backup: days(30),
+            retention_task_idle: days(7),
             standing_per_project: 30,
             standing_per_session: Cap::Off,
             standing_per_project_window: 30,
@@ -289,6 +292,7 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("retention.grace", Kind::Duration, false),
     ("retention.standing_grace", Kind::Duration, false),
     ("retention.backup", Kind::Duration, false),
+    ("retention.task_idle", Kind::Duration, false),
     ("inject.session_start.max_tokens", Kind::Count { min: 1 }, true),
     ("inject.session_start.decisions", Kind::Count { min: 0 }, true),
     ("inject.session_start.other_worktrees", Kind::Count { min: 0 }, true),
@@ -462,6 +466,7 @@ impl Settings {
             "inject.stale.handoff_before_expiry" => self.stale_handoff_before_expiry = dur(),
             "retention.standing_grace" => self.retention_standing_grace = dur(),
             "retention.backup" => self.retention_backup = dur(),
+            "retention.task_idle" => self.retention_task_idle = dur(),
             "limits.standing_per_project" => self.standing_per_project = num(),
             "limits.standing_per_session" => self.standing_per_session = cap(),
             "limits.standing_per_project_window" => self.standing_per_project_window = num(),

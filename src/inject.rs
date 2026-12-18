@@ -800,6 +800,10 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         }
         match block {
             Some((seq, (t, memory_id))) => {
+                // the selection is served: a user touch of the task, written past the point where `revert` could undo it (0020 spec 8)
+                if !sv.read_only {
+                    crate::taskctl::touch(&tx, sv.task, now)?;
+                }
                 let e = if sv.read_only { Entry { kind: "prompt", source: Some("analysis"), attempt: 1, due: true, seqs: None, memory_id: None, task: None } } else { Entry { kind: "prompt", source: Some("task"), attempt: 1, due: true, seqs: Some((seq, seq)), memory_id, task: Some(sv.task) } };
                 state = Some((t, e));
             }

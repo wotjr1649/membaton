@@ -370,7 +370,7 @@ impl Core {
         if !file.errors.is_empty() {
             return Some("settings error".into());
         }
-        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace, s.retention_standing_grace, s.retention_backup);
+        let r = |s: &Settings| (s.retention_checkpoint, s.retention_decision, s.retention_grace, s.retention_standing_grace, s.retention_backup, s.retention_task_idle);
         (r(&file.settings) != r(&self.settings)).then(|| "settings.json changed since the daemon started; run `membaton daemon stop`".into())
     }
 
@@ -412,6 +412,15 @@ impl Core {
             && let Err(e) = crate::review::run(self, w)
         {
             log(&format!("review: failed: database error: {e}"));
+        }
+        // idle open tasks (0020 spec 8) close only after a prune that ran, so its settings, hold and clock rules apply, and only while
+        // settings.json still holds the values this daemon started with; each page of 200 is its own short transaction
+        if matches!(prune, Some(PruneOutcome::Done { .. })) && self.settings_stop().is_none() {
+            match policy::close_idle_tasks(&mut self.conn(), &self.settings, w) {
+                Ok(0) => {}
+                Ok(n) => log(&format!("tasks: closed {n} idle")),
+                Err(e) => log(&format!("tasks: failed: database error: {e}")),
+            }
         }
         // old migration backups (0017 spec 9) go only after a prune that ran, so its settings, hold and clock rules apply, and only while
         // settings.json still holds the values this daemon started with; no database connection is held for the file work

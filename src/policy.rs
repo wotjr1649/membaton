@@ -2200,6 +2200,40 @@ pub fn close_task_in(tx: &Connection, project: &str, worktree: &str, task: i64, 
     Ok(out)
 }
 
+/// Tasks closed per transaction by `close_idle_tasks`.
+const IDLE_PAGE: usize = 200;
+
+/// 0020 spec 8: every open task nobody touched (`touched_ms` null) whose active held head has `occurred_ms + retention.task_idle <= now`
+/// is closed as an explicit closure is (its head returns to ordinary retention with its own deadline, raised to now when it has passed).
+/// Nothing is deleted or forgotten. Pages of 200 task ids, each its own short transaction, until none is left; returns how many closed.
+pub fn close_idle_tasks(conn: &mut Connection, s: &Settings, w: i64) -> rusqlite::Result<usize> {
+    let idle = ms(s.retention_task_idle);
+    let (mut closed, mut after) = (0, 0_i64);
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = clock(&tx, w)?.now;
+        let page: Vec<(i64, i64)> = tx
+            .prepare(&format!(
+                "SELECT t.id, m.id FROM task t JOIN memory m ON {TASK_HEAD_ON}
+                  WHERE t.closed_ms IS NULL AND t.touched_ms IS NULL AND t.id > ?1 AND m.state = 'active' AND m.expires_ms = {HELD_SQL}
+                    AND m.occurred_ms + ?2 <= ?3
+                  ORDER BY t.id LIMIT {IDLE_PAGE}"
+            ))?
+            .query_map(params![after, idle, now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (task, head) in &page {
+            tx.execute("UPDATE task SET closed_ms = ?2 WHERE id = ?1", params![task, now])?;
+            release(&tx, &[*head], now)?;
+        }
+        tx.commit()?;
+        closed += page.len();
+        match page.last() {
+            Some((t, _)) if page.len() == IDLE_PAGE => after = *t,
+            _ => return Ok(closed),
+        }
+    }
+}
+
 /// How many rows `protect_legacy` reads at once.
 const LEGACY_PAGE: i64 = 200;
 

@@ -242,6 +242,12 @@ fn select_forced(conn: &Connection, ses: &Session, to: i64) -> rusqlite::Result<
     Ok(())
 }
 
+/// A user touch of an open task (0020 spec 8): never cleared, so the tick never closes it for idleness.
+pub fn touch(conn: &Connection, task: i64, now: i64) -> rusqlite::Result<()> {
+    conn.execute("UPDATE task SET touched_ms = ?2 WHERE id = ?1", params![task, now])?;
+    Ok(())
+}
+
 /// A request whose state could not be sent is not accepted: the selection it made is put back (only while it still is that selection).
 pub fn revert(conn: &Connection, ses: &Session, before: (Option<i64>, i64), task: i64) -> rusqlite::Result<()> {
     conn.execute(
@@ -349,11 +355,11 @@ pub fn apply(conn: &Connection, ses: &Session, c: &Control, rid: Option<&str>, n
             if !clean {
                 return Ok(note(BAD_NAME));
             }
-            conn.execute("UPDATE task SET name = ?2 WHERE id = ?1", params![o.task, name])?;
+            conn.execute("UPDATE task SET name = ?2, touched_ms = ?3 WHERE id = ?1", params![o.task, name, now])?;
             Ok(note(format!("MemBaton: task T{} renamed.", o.task)))
         }),
         (Action::Close, Some(t), _) => close(conn, ses, t, now),
-        (Action::Group, Some(a), Some(b)) => group(conn, ses, a, b),
+        (Action::Group, Some(a), Some(b)) => group(conn, ses, a, b, now),
         (Action::Ungroup, Some(t), _) => with_task(conn, ses, t, |o| {
             conn.execute("UPDATE task SET group_id = NULL WHERE id = ?1", [o.task])?;
             Ok(note(format!("MemBaton: task T{} is no longer grouped.", o.task)))
@@ -620,7 +626,7 @@ fn close(conn: &Connection, ses: &Session, t: &Target, now: i64) -> rusqlite::Re
     })
 }
 
-fn group(conn: &Connection, ses: &Session, a: &Target, b: &Target) -> rusqlite::Result<Out> {
+fn group(conn: &Connection, ses: &Session, a: &Target, b: &Target, now: i64) -> rusqlite::Result<Out> {
     let (a, b) = match (one(conn, ses, a)?, one(conn, ses, b)?) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(out), _) | (_, Err(out)) => return Ok(out),
@@ -635,7 +641,7 @@ fn group(conn: &Connection, ses: &Session, a: &Target, b: &Target) -> rusqlite::
         // a number nothing else ever had: the one the store never reuses
         (None, None) => policy::next_seq(conn)?,
     };
-    conn.execute("UPDATE task SET group_id = ?3 WHERE id IN (?1, ?2)", params![a.task, b.task, g])?;
+    conn.execute("UPDATE task SET group_id = ?3, touched_ms = ?4 WHERE id IN (?1, ?2)", params![a.task, b.task, g, now])?;
     Ok(note(format!("MemBaton: T{} and T{} are grouped.", a.task, b.task)))
 }
 
