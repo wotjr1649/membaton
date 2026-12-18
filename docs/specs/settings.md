@@ -32,6 +32,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `retention.checkpoint` / `.decision` / `.grace` | `30d` / `90d` / `7d` | No |
 | `retention.standing_grace` | `90d` (a standing row leaving `active`, [storage.md](storage.md#standing-decisions)) | No |
 | `retention.backup` | `30d` (migration backups, [storage.md](storage.md#backups-and-logs)) | No |
+| `retention.task_idle` | `7d` (an open task nobody touched closes when its head has had no successor for this long, [0020](../changes/0020-late-summaries/spec.md#8-idle-tasks); 1h to 365d, no `off`, 365d turns it off in practice) | No |
 | `inject.session_start.max_tokens` | 1200 | Yes |
 | `inject.session_start.decisions` | 15 | Yes |
 | `inject.session_start.other_worktrees` | 3 (accepted for compatibility, no effect) | Yes |
@@ -62,6 +63,7 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `summarizer.stuck_retry_minutes` / `.limit_retry_minutes` | 360 / 60 | No |
 | `summarizer.open_turn_chars` / `.open_turn_interval_minutes` | 10000 / 10 | No |
 | `summarizer.open_turn_cap_percent` | 80 (1–100) | No |
+| `summarizer.skip_after` | `24h` (a duration, 1h to 365d; no `off`, 365d turns it off in practice) | No |
 | `summarizer.timeout_seconds` | 120 (10-600) | No |
 | `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
 
