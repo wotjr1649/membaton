@@ -1569,3 +1569,48 @@ fn the_daily_identity_follows_the_wall_clock_not_a_high_water_mark_across_midnig
     r.start(Host::Codex, "s2", midnight + 3 * 60_000);
     assert_eq!(id(&r), day + 1);
 }
+
+
+/// A finished summary of the worktree written now (at W0) for the work time `work`: the summarizer's path, so the row's expiry counts from its work.
+fn late_summary(r: &Rig, project: &str, worktree: &str, goal: &str, work: i64) -> i64 {
+    let mut c = r.core.conn();
+    let g = common::gs("main", Some('a'));
+    let eid = format!("sum-{goal}");
+    let input = policy::CheckpointInput { event_id: Some(&eid), work_ms: Some(work), ..common::cp(goal, &[]) };
+    let o = policy::Origin { project_id: project, worktree_id: worktree, host: "codex", session_id: Some("writer"), trust: policy::Trust::Agent, git: &g, daemon_token: None, language: None };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_summary_in(&tx, &o, &input, &Settings::default(), W0, &[], &[], None).unwrap();
+    tx.commit().unwrap();
+    common::written(out).0
+}
+
+fn doctor_handoffs(r: &Rig, now: i64) -> String {
+    let mut rep = membaton::doctor::Report::default();
+    membaton::doctor::handoffs(&r.core.conn(), now, &Settings::default(), &mut rep);
+    rep.lines.join("\n")
+}
+
+/// 0020 spec 2: the handoff notice and its doctor line judge the newest live checkpoint of the worktree by work, not by write.
+/// Twelve late summaries written after it, for older work, never take its place.
+#[test]
+fn work_order_the_handoff_notice_and_its_doctor_line_follow_the_newest_work_not_the_last_write() {
+    let _zone = common::utc_labels();
+    for newest_expires_soon in [true, false] {
+        let r = Rig::new();
+        r.start(Host::Codex, "s0", W0);
+        let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+        // a work time of 24 days ago expires in 6 days (inside the notice window, retention.checkpoint is 30 days); 5 days ago, in 25
+        let newest = late_summary(&r, &p, &wt, "newest-work", W0 - if newest_expires_soon { 24 * D } else { 5 * D });
+        let late: Vec<i64> = (1..=12).map(|i| late_summary(&r, &p, &wt, &format!("late-{i}"), W0 - 26 * D - i * H)).collect();
+        assert!(late.iter().all(|id| *id > newest));
+        let notice = r.start(Host::Codex, "s1", W0 + H).notice.unwrap_or_default();
+        let doctor = doctor_handoffs(&r, W0 + H);
+        if newest_expires_soon {
+            assert!(notice.contains("newest-work") && !notice.contains("late-"), "{notice}");
+            assert!(doctor.contains(&format!(" {newest} (")) && late.iter().all(|id| !doctor.contains(&format!(" {id} ("))), "{doctor}");
+        } else {
+            assert!(!notice.contains("late-") && !notice.contains("newest-work"), "hidden by the newer work: {notice}");
+            assert!(doctor.is_empty(), "{doctor}");
+        }
+    }
+}

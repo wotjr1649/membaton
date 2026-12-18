@@ -2781,3 +2781,113 @@ fn the_worktree_readers_of_the_checkpoint_index_answer_in_work_order() {
     written(sum_work(&mut d.conn, "s5", "sum-e", "older and finished", false, Some(T0 - 2 * H), &s, T0 + 5 * H));
     assert_eq!(heads(&d.conn, T0 + 6 * H), Vec::<i64>::new());
 }
+
+
+// ---- 0020 P2: the continuation guard and count eviction in work order (spec 2) ----
+
+/// An unfinished summary that names the head it continues, with its work time.
+#[allow(clippy::too_many_arguments)]
+fn sum_cont_work(c: &mut Connection, sess: &str, eid: &str, goal: &str, sources: &[i64], cont: Option<policy::Cont>, work: i64, s: &Settings, w: i64) -> Outcome {
+    let g = gs("main", Some('a'));
+    let input = policy::CheckpointInput { event_id: Some(eid), open: &["more"], work_ms: Some(work), ..cp(goal, sources) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_summary_in(&tx, &origin(Trust::Agent, sess, &g), &input, s, w, &[], &[], cont).unwrap();
+    tx.commit().unwrap();
+    out
+}
+
+fn head_of_task(c: &Connection, task: i64) -> (i64, i64) {
+    c.query_row("SELECT head_id, head_expires_ms FROM task WHERE id = ?1", [task], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+#[test]
+fn work_order_a_write_for_older_work_than_the_head_is_an_ordinary_row_and_the_head_stays() {
+    let mut d = db();
+    let s = st();
+    let head = written(sum_work(&mut d.conn, "s1", "sum-a", "the task", true, Some(T0), &s, T0)).0;
+    let task = task_of(&d.conn, head);
+    let (_, head_deadline) = head_of_task(&d.conn, task);
+    // a late summary of the same task: it names the head and is unfinished, but its work is before the head's
+    let late = written(sum_cont_work(&mut d.conn, "s2", "sum-b", "the task", &[head], Some(policy::Cont { task, head }), T0 - H, &s, T0 + H)).0;
+    let r = row(&d.conn, late);
+    assert_eq!((r.occurred_ms, r.created_ms), (T0 - H, T0 + H));
+    assert_eq!(r.expires_ms, T0 - H + 30 * D, "an ordinary row: not held, its deadline counts from its work");
+    let late_task: Option<i64> = d.conn.query_row("SELECT task_id FROM memory WHERE id = ?1", [late], |x| x.get(0)).unwrap();
+    assert_eq!(late_task, None, "no task");
+    assert_eq!(sources(&d.conn, late).iter().map(|x| x.0).collect::<Vec<_>>(), [head], "its source link is kept");
+    assert_eq!(head_of_task(&d.conn, task), (head, head_deadline), "the task still names its head, with its own deadline");
+    let h = row(&d.conn, head);
+    assert_eq!((h.state.as_str(), h.expires_ms), ("active", policy::HELD_EXPIRES), "the head is untouched");
+    let tasks: i64 = d.conn.query_row("SELECT count(*) FROM task", [], |x| x.get(0)).unwrap();
+    assert_eq!(tasks, 1);
+}
+
+#[test]
+fn work_order_a_write_for_work_equal_to_or_after_the_head_takes_the_position_over() {
+    let mut d = db();
+    let s = st();
+    let head = written(sum_work(&mut d.conn, "s1", "sum-a", "the task", true, Some(T0), &s, T0)).0;
+    let task = task_of(&d.conn, head);
+    // a late summary first leaves the position alone; the next write, for work not before the head's, takes it
+    written(sum_cont_work(&mut d.conn, "s2", "sum-b", "the task", &[head], Some(policy::Cont { task, head }), T0 - H, &s, T0 + H));
+    let equal = written(sum_cont_work(&mut d.conn, "s3", "sum-c", "the task", &[head], Some(policy::Cont { task, head }), T0, &s, T0 + 2 * H)).0;
+    assert_eq!(head_of_task(&d.conn, task).0, equal, "an equal work time continues");
+    assert_eq!((state(&d.conn, head).as_str(), row(&d.conn, equal).expires_ms), ("superseded", policy::HELD_EXPIRES));
+    let after = written(sum_cont_work(&mut d.conn, "s4", "sum-d", "the task", &[equal], Some(policy::Cont { task, head: equal }), T0 + H, &s, T0 + 3 * H)).0;
+    assert_eq!(head_of_task(&d.conn, task).0, after, "later work continues");
+    assert_eq!(task_of(&d.conn, after), task);
+}
+
+/// A finished summary of the branch `branch` for the work time `work`, written at `w`.
+#[allow(clippy::too_many_arguments)]
+fn sum_branch(c: &mut Connection, branch: &str, goal: &str, open: bool, work: i64, s: &Settings, w: i64) -> i64 {
+    let g = gs(branch, Some('a'));
+    let eid = format!("sum-{goal}");
+    let input = policy::CheckpointInput { event_id: Some(&eid), open: if open { &["more"] } else { &[] }, work_ms: Some(work), ..cp(goal, &[]) };
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    let out = policy::write_summary_in(&tx, &origin(Trust::Agent, "s1", &g), &input, s, w, &[], &[], None).unwrap();
+    tx.commit().unwrap();
+    written(out).0
+}
+
+fn live_cps(c: &Connection) -> Vec<i64> {
+    c.prepare("SELECT id FROM memory WHERE kind='checkpoint' AND state='active' ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn work_order_a_drain_of_late_rows_evicts_the_oldest_work_and_never_the_newest_work_or_the_new_row() {
+    let mut d = db();
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(3), ..st() };
+    let newest = sum_branch(&mut d.conn, "main", "newest", false, T0 + 5 * H, &s, T0 + 5 * H);
+    // twelve late rows, each written after the one before for older work (more than any read window)
+    let late: Vec<i64> = (1..=12).map(|i| sum_branch(&mut d.conn, "main", &format!("late-{i}"), false, T0 + 4 * H - i * 10 * 60_000, &s, T0 + 6 * H + i * 60_000)).collect();
+    // the newest work is the branch's protected head, the first late row has the newest work of the rest, the last one is the new row
+    assert_eq!(live_cps(&d.conn), [newest, late[0], late[11]]);
+    let r = row(&d.conn, late[1]);
+    assert_eq!((r.state.as_str(), r.forgotten_from.as_deref(), r.forget_root_id), ("forgotten", Some("active"), None), "a limit eviction is never restorable");
+}
+
+#[test]
+fn work_order_each_branch_keeps_its_newest_work_and_a_late_row_survives_its_own_write() {
+    let mut d = db();
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(1), ..st() };
+    let a1 = sum_branch(&mut d.conn, "a", "a-newest", false, T0 + 5 * H, &s, T0 + 5 * H);
+    let b1 = sum_branch(&mut d.conn, "b", "b-newest", false, T0 + 4 * H, &s, T0 + 5 * H + 60_000);
+    let a2 = sum_branch(&mut d.conn, "a", "a-late-1", false, T0 + H, &s, T0 + 6 * H);
+    assert_eq!(live_cps(&d.conn), [a1, b1, a2], "the late row is kept by its own write, above the limit by one branch");
+    let a3 = sum_branch(&mut d.conn, "a", "a-late-2", false, T0, &s, T0 + 6 * H + 60_000);
+    assert_eq!(live_cps(&d.conn), [a1, b1, a3], "the next write evicts the oldest work that is not a branch head");
+}
+
+#[test]
+fn work_order_a_held_head_is_never_evicted_however_old_its_work() {
+    let mut d = db();
+    let s = Settings { checkpoints_per_worktree: Cap::Limit(1), ..st() };
+    let held = sum_branch(&mut d.conn, "main", "held-old", true, T0 - 5 * H, &s, T0);
+    assert_eq!(row(&d.conn, held).expires_ms, policy::HELD_EXPIRES);
+    let f1 = sum_branch(&mut d.conn, "main", "f-newest", false, T0 + 5 * H, &s, T0 + 5 * H);
+    let f2 = sum_branch(&mut d.conn, "main", "f-late-1", false, T0 + H, &s, T0 + 6 * H);
+    assert_eq!(live_cps(&d.conn), [held, f1, f2]);
+    let f3 = sum_branch(&mut d.conn, "main", "f-late-2", false, T0, &s, T0 + 6 * H + 60_000);
+    assert_eq!(live_cps(&d.conn), [held, f1, f3]);
+}

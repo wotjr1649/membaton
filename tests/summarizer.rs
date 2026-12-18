@@ -15469,3 +15469,52 @@ fn a_forward_clock_jump_leaves_the_record_time_and_bounds_it_by_the_new_now() {
         assert!(lab.meta("jump_since_ms").is_some(), "the jump is pending");
     }
 }
+
+
+// ---- 0020 P2: the inherited inputs stay in write order (spec 2) ----
+
+/// Gives the rows the work times the other way round from their write order, as a history that predates the change can hold.
+fn reverse_work_times(lab: &Lab) {
+    lab.sql("UPDATE memory SET occurred_ms = 4000000000000 - seq WHERE kind = 'checkpoint'");
+}
+
+#[test]
+fn work_order_the_agent_rows_and_the_own_summary_of_a_run_follow_the_write_order_not_the_work_times() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let a: Vec<i64> = (1..=4).map(|i| agent_row(&lab, "A", &format!("Agent{i}"), &[])).collect();
+    reverse_work_times(&lab);
+    let tp = pend(&lab, "A", "work", t);
+    lab.check(t + 6 * MIN);
+    let input = &lab.fake.inputs()[0];
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Agent2{AGENT}Goal: Agent3{AGENT}Goal: Agent4\n\nSession transcript")), "{input}");
+    let s1 = newest(&lab);
+    assert_eq!(sources_of(&lab, s1), a[1..].to_vec());
+    assert_eq!(a.iter().map(|&i| state_of(&lab, i)).collect::<Vec<_>>(), ["active", "superseded", "superseded", "superseded"]);
+    // the own summary S is the one written last, whatever the work times say
+    reverse_work_times(&lab);
+    let input = next_turn(&lab, "A", &tp, "more", t + 7 * MIN);
+    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{AGENT}Goal: Agent1\n\nSession transcript")), "{input}");
+    let s2 = newest(&lab);
+    assert_eq!(sources_of(&lab, s2), [a[0], s1]);
+}
+
+#[test]
+fn work_order_a_received_handoff_is_the_newest_receipt_whatever_its_work_time() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = pend(&lab, "X", "one", t);
+    lab.check(t + 6 * MIN);
+    let s1 = newest(&lab);
+    let y = handoff_row(&lab, "Y", "YGoal");
+    let b = handoff_row(&lab, "Y", "BGoal");
+    served(&lab, "X", "ny", t, "delivered", Some(y));
+    let n = served(&lab, "X", "nb", t, "delivered", Some(b));
+    // Y holds the newest work and the lowest receipt; B the oldest work and the newest receipt
+    lab.sql(&format!("UPDATE memory SET occurred_ms = 4000000000000 WHERE id = {y}"));
+    lab.sql(&format!("UPDATE memory SET occurred_ms = 1000 WHERE id = {b}"));
+    let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
+    assert!(input.contains(&format!("{HANDOFF}Goal: BGoal\n")) && !input.contains("YGoal"), "{input}");
+    assert_eq!(recv(&lab, "X"), Some(n));
+    assert_eq!(sources_of(&lab, newest(&lab)), [s1, b]);
+}

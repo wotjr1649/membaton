@@ -1707,8 +1707,8 @@ pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, 
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, None, None)?;
-    if let Outcome::Written { replayed: false, .. } = out {
-        evict(&tx, o, s, clock(&tx, w)?.now)?;
+    if let Outcome::Written { id, replayed: false, .. } = out {
+        evict(&tx, o, s, clock(&tx, w)?.now, id)?;
     }
     tx.commit()?;
     Ok(out)
@@ -1751,8 +1751,8 @@ pub fn write_summary_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &S
             params![o.project_id, id, clock(tx, w)?.now],
         )?;
     }
-    if let Outcome::Written { replayed: false, .. } = out {
-        evict(tx, o, s, clock(tx, w)?.now)?;
+    if let Outcome::Written { id, replayed: false, .. } = out {
+        evict(tx, o, s, clock(tx, w)?.now, id)?;
     }
     Ok(out)
 }
@@ -1839,11 +1839,19 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
     }
     // An invalid checkpoint limit refuses a write that raises the worktree's live count (never evicts, never unlimited). A write
     // that supersedes a live checkpoint of this worktree in the same transaction is not an increase. Nothing is written yet.
+    // 0020 spec 1: the work time W (never after :now; :now for a write that gives none) stamps `occurred_ms` and `verified_ms`; the
+    // deadline counts from W and is never before the write, so a work older than the retention is written already past expiry
+    let work = p.work_ms.map_or(n.now, |x| x.min(n.now));
     // The position this write takes over: only an unfinished write, naming that head among its direct sources, and only while the head
-    // is still the head (checked here, in the transaction, against the exact row the run saw).
-    let cont = match cont {
-        Some(c) if cp.unfinished() && p.sources.contains(&c.head) && cont_valid(tx, o.project_id, o.worktree_id, &c)? => Some(c),
-        _ => None,
+    // is still the head (checked here, in the transaction, against the exact row the run saw). 0020 spec 2: and only when W is not before
+    // the head's work time; a write that proves it continues a head with newer work is an ordinary row (not held, no task) and the head stays.
+    let (cont, late) = match cont {
+        Some(c) if cp.unfinished() && p.sources.contains(&c.head) => match cont_head_work(tx, o.project_id, o.worktree_id, &c)? {
+            Some(head_work) if work >= head_work => (Some(c), false),
+            Some(_) => (None, true),
+            None => (None, false),
+        },
+        _ => (None, false),
     };
     if s.checkpoints_per_worktree == Cap::Invalid {
         // the live rows this transaction frees: the plain list without held heads (those move only through `cont`), and a taken-over head
@@ -1864,10 +1872,7 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
             return Ok(Outcome::LimitInvalid(limit_invalid("limits.checkpoints_per_worktree")));
         }
     }
-    // 0020 spec 1: the work time W (never after :now; `:now` for a write that gives none) stamps `occurred_ms` and `verified_ms`; the
-    // deadline counts from W and is never before the write, so a work older than the retention is written already past expiry
-    let work = p.work_ms.map_or(n.now, |x| x.min(n.now));
-    let (deadline, unfinished) = ((work + ms(s.retention_checkpoint)).max(n.now), cp.unfinished());
+    let (deadline, unfinished) = ((work + ms(s.retention_checkpoint)).max(n.now), cp.unfinished() && !late);
     let new = NewRow {
         kind: "checkpoint",
         worktree_id: Some(o.worktree_id),
@@ -1912,36 +1917,37 @@ fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_
     Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
 }
 
-/// Section 6 item 8: over the limit, the oldest (smallest seq) live checkpoints of the worktree
-/// become forgotten with `forget_root_id` NULL. The new checkpoint is never rejected.
-fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64) -> rusqlite::Result<()> {
+/// Section 6 item 8, in work order (0020 spec 2): over the limit, the live checkpoints of the worktree with the oldest work (least
+/// `occurred_ms`, then `seq`) become forgotten with `forget_root_id` NULL. The new checkpoint is never rejected, and `keep`, the row this
+/// write inserted, is not evicted by it.
+fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64, keep: i64) -> rusqlite::Result<()> {
     // off: no count eviction; invalid: none either, until the setting is fixed
     let Cap::Limit(limit) = s.checkpoints_per_worktree else { return Ok(()) };
-    // the live rows, grouped by branch (NULL and `(unknown)` are one group): each group's newest row (greatest seq) is protected
-    // (0018 spec 6), so the count may stay above the limit by the number of groups beyond it
+    // the live rows, grouped by branch (NULL and `(unknown)` are one group): each group's newest work (greatest `occurred_ms`, then `seq`) is
+    // protected (0018 spec 6, 0020 spec 2), so the count may stay above the limit by the number of groups beyond it
     let live = "project_id=?1 AND worktree_id=?2 AND kind='checkpoint' AND state='active' AND expires_ms > ?3";
     let group = format!("coalesce(branch, '{}')", crate::scope::UNKNOWN_BRANCH);
     let count: i64 = tx.query_row(&format!("SELECT count(*) FROM memory WHERE {live}"), params![o.project_id, o.worktree_id, now], |r| r.get(0))?;
-    // the protected rows are the union of each branch's newest row and the held heads of open tasks (0017 P8d1), a row in both counted
-    // once; they may exceed the limit and are never evicted (the doctor reports it)
-    let newest = format!("SELECT max(seq) FROM memory WHERE {live} GROUP BY {group}");
+    // the protected rows are the union of each branch's newest work, the held heads of open tasks (0017 P8d1) and the row this write
+    // inserted, a row in several counted once; they may exceed the limit and are never evicted (the doctor reports it)
+    let newest = format!("SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY {group} ORDER BY occurred_ms DESC, seq DESC) AS rn FROM memory WHERE {live}) WHERE rn = 1");
     let protected: i64 = tx.query_row(
-        &format!("SELECT count(*) FROM memory WHERE {live} AND (expires_ms = {HELD_SQL} OR seq IN ({newest}))"),
-        params![o.project_id, o.worktree_id, now],
+        &format!("SELECT count(*) FROM memory WHERE {live} AND (expires_ms = {HELD_SQL} OR id = ?4 OR id IN ({newest}))"),
+        params![o.project_id, o.worktree_id, now, keep],
         |r| r.get(0),
     )?;
     let over = count - i64::from(limit).max(protected);
     if over <= 0 {
         return Ok(());
     }
-    // the oldest unprotected rows, in this transaction: the selection and the marking cannot interleave with another write
+    // the unprotected rows with the oldest work, in this transaction: the selection and the marking cannot interleave with another write
     tx.execute(
         &format!(
             "UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?4
-             WHERE id IN (SELECT id FROM memory WHERE {live} AND expires_ms <> {HELD_SQL}
-               AND seq NOT IN ({newest}) ORDER BY seq LIMIT ?5)"
+             WHERE id IN (SELECT id FROM memory WHERE {live} AND expires_ms <> {HELD_SQL} AND id <> ?6
+               AND id NOT IN ({newest}) ORDER BY occurred_ms, seq LIMIT ?5)"
         ),
-        params![o.project_id, o.worktree_id, now, now, over],
+        params![o.project_id, o.worktree_id, now, now, over, keep],
     )?;
     Ok(())
 }
@@ -1978,7 +1984,7 @@ pub fn same_name(label: &str, want: &str) -> bool {
 }
 
 /// The head of an open task that a write proved it continues (its inputs and goal, or an explicit selection), as the summarizer
-/// judged it before the commit. It is judged again, inside the write's transaction, by `cont_valid`.
+/// judged it before the commit. It is judged again, inside the write's transaction, by `cont_head_work`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cont {
     pub task: i64,
@@ -2092,15 +2098,17 @@ fn hold(tx: &Connection, id: i64, now: i64) -> rusqlite::Result<i64> {
     Ok(task)
 }
 
-/// Whether `c` still names the head of an open task of this project and worktree, and that head is still the held active row.
-fn cont_valid(tx: &Connection, project: &str, worktree: &str, c: &Cont) -> rusqlite::Result<bool> {
+/// The work time (`occurred_ms`) of the head `c` names when it still is the head of an open task of this project and worktree and
+/// still the held active row; None when it is not (the write then starts its own task). A write continues it only for work not before this.
+fn cont_head_work(tx: &Connection, project: &str, worktree: &str, c: &Cont) -> rusqlite::Result<Option<i64>> {
     tx.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM task t JOIN memory m ON {TASK_HEAD_ON}
+        &format!("SELECT m.occurred_ms FROM task t JOIN memory m ON {TASK_HEAD_ON}
            WHERE t.id = ?1 AND t.head_id = ?2 AND t.closed_ms IS NULL
-             AND m.project_id = ?3 AND m.worktree_id = ?4 AND m.state = 'active' AND m.expires_ms = ?5)"),
+             AND m.project_id = ?3 AND m.worktree_id = ?4 AND m.state = 'active' AND m.expires_ms = ?5"),
         params![c.task, c.head, project, worktree, HELD_EXPIRES],
         |r| r.get(0),
     )
+    .optional()
 }
 
 /// The position moves from the head `c.head` to the new checkpoint `id` in one step: the old head becomes superseded (a direct source
