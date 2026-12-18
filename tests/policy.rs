@@ -2891,3 +2891,33 @@ fn work_order_a_held_head_is_never_evicted_however_old_its_work() {
     let f3 = sum_branch(&mut d.conn, "main", "f-late-2", false, T0, &s, T0 + 6 * H + 60_000);
     assert_eq!(live_cps(&d.conn), [held, f1, f3]);
 }
+
+
+/// 0020 P8 (owed from P2): under an invalid checkpoint limit a write that raises the worktree's live count is refused as a whole. A late
+/// write, for work older than the head it continues, is an ordinary row and frees nothing, so it counts as an increase; a write for work
+/// not before the head's takes the head over in the same transaction and replaces it, so it is no increase.
+#[test]
+fn work_order_a_late_write_under_an_invalid_checkpoint_limit_counts_as_an_increase_and_a_continuing_one_does_not() {
+    let mut d = db();
+    let s = st();
+    let head = written(sum_work(&mut d.conn, "s1", "sum-a", "the task", true, Some(T0), &s, T0)).0;
+    let task = task_of(&d.conn, head);
+    let bad = Settings { checkpoints_per_worktree: Cap::Invalid, ..st() };
+    let count = |c: &Connection| -> (i64, i64) { c.query_row("SELECT count(*), (SELECT count(*) FROM task) FROM memory", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+    let before = count(&d.conn);
+    // late: its work is before the head's, so it would be an ordinary row on top of the head
+    let o = sum_cont_work(&mut d.conn, "s2", "sum-b", "the task", &[head], Some(policy::Cont { task, head }), T0 - H, &bad, T0 + H);
+    assert!(matches!(&o, Outcome::LimitInvalid(m) if m.contains("limits.checkpoints_per_worktree")), "{o:?}");
+    assert_eq!(count(&d.conn), before, "nothing is stored: no row, no task");
+    assert_eq!(head_of_task(&d.conn, task).0, head);
+    assert_eq!(state(&d.conn, head), "active");
+    // the same write for work equal to the head's continues it: the head is freed in the same transaction
+    let cont = written(sum_cont_work(&mut d.conn, "s2", "sum-b", "the task", &[head], Some(policy::Cont { task, head }), T0, &bad, T0 + 2 * H)).0;
+    assert_eq!(head_of_task(&d.conn, task).0, cont);
+    assert_eq!(state(&d.conn, head), "superseded");
+    assert_eq!(live_cps(&d.conn), [cont], "the count did not rise");
+    // and a late one against the new head refuses again
+    let o = sum_cont_work(&mut d.conn, "s3", "sum-c", "the task", &[cont], Some(policy::Cont { task, head: cont }), T0 - H, &bad, T0 + 3 * H);
+    assert!(matches!(o, Outcome::LimitInvalid(_)), "{o:?}");
+    assert_eq!(live_cps(&d.conn), [cont]);
+}

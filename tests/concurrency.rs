@@ -2392,3 +2392,235 @@ fn p5_standing_reads_notices_and_review_at_warning_size_beside_hooks_ticks_and_c
     assert_eq!(n("SELECT count(*) FROM pragma_integrity_check WHERE integrity_check <> 'ok'"), 0);
     done("P5 standing load", t0);
 }
+
+
+// ---- 0020 P8: the idle-task closing beside a large task table (owed from P7) ----
+
+/// Rows of one kind for the idle-task walk: `n` open or closed tasks, each with its protected head. `occurred` is the head's work time.
+fn seed_tasks(c: &Connection, tag: &str, n: usize, occurred: i64, closed: Option<i64>, touched: Option<i64>) {
+    let tx = c.unchecked_transaction().unwrap();
+    {
+        let mut mem = tx
+            .prepare(
+                "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
+                   occurred_ms, verified_ms, created_ms, expires_ms)
+                 VALUES (?1, 'p', ?2, 'checkpoint', ?3, '{}', '', '', 'agent', 1, ?4, 'codex', 'writer', ?4, ?4, ?4, ?5)",
+            )
+            .unwrap();
+        let mut task = tx.prepare("INSERT INTO task(created_ms, head_id, head_expires_ms, closed_ms, touched_ms) VALUES (?1, ?2, ?3, ?4, ?5)").unwrap();
+        let mut link = tx.prepare("UPDATE memory SET task_id = ?2 WHERE id = ?1").unwrap();
+        for i in 0..n {
+            let seq = membaton::policy::next_seq(&tx).unwrap();
+            // a closed task's head is an ordinary row; an open one's head holds the protected position
+            let expires = if closed.is_some() { occurred + 30 * D } else { membaton::policy::HELD_EXPIRES };
+            mem.execute(params![seq, format!("w{}", i % 40), format!("{tag} {i}"), occurred, expires]).unwrap();
+            let head = tx.last_insert_rowid();
+            task.execute(params![occurred, head, occurred + 30 * D, closed, touched]).unwrap();
+            link.execute(params![head, tx.last_insert_rowid()]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+/// 0020 P8 (owed from P7): the closing of idle open tasks reads the task table in pages of 200 by id under the write lock, each page its own
+/// transaction. With a large table of closed, touched and young tasks and a thousand idle ones at the end of it (the worst order for the
+/// walk), a writer on another connection measures how long the lock is held: the longest wait to begin a write while the closing runs.
+#[test]
+#[ignore = "0020 P8 load run: cargo test --test concurrency idle_task_closing -- --ignored --nocapture"]
+fn idle_task_closing_walks_a_large_task_table_and_holds_the_write_lock_only_for_a_short_page() {
+    let _g = serial();
+    let t0 = Instant::now();
+    const NOW: i64 = T0 + 400 * D;
+    const CLOSED: usize = 40_000;
+    const TOUCHED: usize = 15_000;
+    const YOUNG: usize = 15_000;
+    const IDLE: usize = 1_000;
+    let dir = TempDir::new("idle-walk");
+    let path = dir.path().join("m.db");
+    let mut conn = membaton::db::open(&path).unwrap();
+    membaton::policy::clock(&conn, NOW).unwrap();
+    let seeded = Instant::now();
+    seed_tasks(&conn, "closed", CLOSED, NOW - 60 * D, Some(NOW - 50 * D), None);
+    seed_tasks(&conn, "touched", TOUCHED, NOW - 60 * D, None, Some(NOW - 55 * D));
+    seed_tasks(&conn, "young", YOUNG, NOW - D, None, None);
+    conn.execute_batch("ANALYZE").unwrap();
+    eprintln!("P8 idle walk: seeded {} tasks in {:?}", CLOSED + TOUCHED + YOUNG, seeded.elapsed());
+    let settings = membaton::settings::Settings::default();
+    // the writer on its own connection: the wait to begin a write transaction, every millisecond, while `f` runs
+    let probe = |f: &mut dyn FnMut()| -> Duration {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let writer = sc.spawn(|| {
+                let mut w = membaton::db::open(&path).unwrap();
+                let mut worst = Duration::ZERO;
+                while !stop.load(Ordering::SeqCst) {
+                    let t = Instant::now();
+                    let tx = w.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+                    tx.commit().unwrap();
+                    worst = worst.max(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                worst
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let _stop = SetOnDrop(&stop);
+            f();
+            drop(_stop);
+            writer.join().unwrap()
+        })
+    };
+    // nothing to close: one page that walks the whole table
+    let mut walks = Vec::new();
+    let mut worst = Duration::ZERO;
+    for _ in 0..3 {
+        let w = probe(&mut || {
+            let t = Instant::now();
+            assert_eq!(membaton::policy::close_idle_tasks(&mut conn, &settings, NOW).unwrap(), 0);
+            walks.push(t.elapsed());
+        });
+        worst = worst.max(w);
+    }
+    // a thousand idle tasks at the highest ids: the first page walks everything before them, the others resume from the cursor
+    seed_tasks(&conn, "idle", IDLE, NOW - 20 * D, None, None);
+    let mut closing = Duration::ZERO;
+    let wait = probe(&mut || {
+        let t = Instant::now();
+        assert_eq!(membaton::policy::close_idle_tasks(&mut conn, &settings, NOW).unwrap(), IDLE);
+        closing = t.elapsed();
+    });
+    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM task WHERE closed_ms = (SELECT max(closed_ms) FROM task) AND touched_ms IS NULL"), IDLE as i64);
+    assert_eq!(n("SELECT count(*) FROM task WHERE closed_ms IS NULL"), (TOUCHED + YOUNG) as i64, "the touched and the young stay open");
+    assert_eq!(n("SELECT count(*) FROM memory WHERE expires_ms = 253402300799999"), (TOUCHED + YOUNG) as i64, "only their heads keep the protected position");
+    let plan = {
+        let sql = format!(
+            "SELECT t.id, m.id FROM task t JOIN memory m ON {} WHERE t.closed_ms IS NULL AND t.touched_ms IS NULL AND t.id > 0 AND m.state = 'active' AND m.expires_ms = 253402300799999 AND m.occurred_ms + 1 <= 2 ORDER BY t.id LIMIT 200",
+            membaton::policy::TASK_HEAD_ON
+        );
+        query_plan(&conn, &sql, &[])
+    };
+    walks.sort();
+    eprintln!(
+        "P8 idle walk: {} tasks; one page over the whole table {:?} (best {:?}, worst {:?}); {IDLE} closed in {closing:?} over 5 pages; the longest wait of a writer: {worst:?} in the walks, {wait:?} in the closing; plan: {plan}",
+        CLOSED + TOUCHED + YOUNG + IDLE,
+        walks[1],
+        walks[0],
+        walks[2]
+    );
+    // material would be a lock held for a good part of a second; the walk is a primary-key range scan, so the partial index of the plan is not needed
+    assert!(worst.max(wait) < Duration::from_millis(500), "the write lock was held {:?}", worst.max(wait));
+    done("P8 idle walk", t0);
+}
+
+
+// ---- 0020 P8 whole-change review, finding 4: one check beside a few thousand pending sessions ----
+
+/// A few thousand pending sessions of one worktree, every one marked an owed handoff as the hooks leave them, most of them idle past the limit
+/// (skipped without a call), a tenth recent (called). Checks run until none is pending while prompt hooks of the same worktree come in
+/// (each marks every pending session of it): the duration of each check and the longest wait of a hook are the evidence, printed for the
+/// private log, never asserted tightly.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "0020 P8 load run, a few minutes in a debug build: cargo test --test concurrency p8_a_few_thousand -- --ignored --nocapture"]
+fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
+    use membaton::summarizer::{self, backend::fake::Fake};
+    let _g = serial();
+    let t0 = Instant::now();
+    const N: usize = 3000;
+    let home = TempDir::new("p8big");
+    let (_repo_dir, r) = repo("p8big");
+    let file = json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"}, "limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}});
+    std::fs::write(home.path().join("settings.json"), file.to_string()).unwrap();
+    let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
+    let fake = Fake::new([]);
+    core.summarizer.set_test_backend("anthropic", fake.clone());
+    let req = |ev: &str, sid: &str, tp: Option<&Path>| HookRequest {
+        host: "codex".into(),
+        event: ev.into(),
+        session_id: sid.into(),
+        cwd: r.to_string_lossy().into(),
+        transcript_path: tp.map(|p| p.to_string_lossy().into_owned()),
+        source: (ev == "session-start").then(|| "startup".into()),
+        ..HookRequest::default()
+    };
+    let now = policy::wall_ms();
+    // one real pending session, then its row and file cloned: every hook and git read of a real session is not repeated thousands of times
+    let template = home.path().join("t0.jsonl");
+    std::fs::write(&template, format!("{}\n", json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "work of the template"}]}}}))).unwrap();
+    for ev in ["session-start", "prompt", "stop"] {
+        core.hook_at(Host::Codex, &req(ev, "T0000", Some(&template)), now);
+    }
+    summarizer::stop_read(&core, Host::Codex, "T0000").unwrap();
+    let cols: Vec<String> = core.conn().prepare("PRAGMA table_info(session)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+    let select: Vec<String> = cols
+        .iter()
+        .map(|c| match c.as_str() {
+            "session_id" => "?1".into(),
+            "transcript_path" => "?2".into(),
+            "stop_seq" => "?3".into(),
+            "last_seen_ms" => "?4".into(),
+            "pending_ms" => "?5".into(),
+            "handoff" => "1".into(),
+            c => c.to_string(),
+        })
+        .collect();
+    let fresh_every = 10;
+    let mut fresh = 0;
+    {
+        let c = core.conn();
+        let tx = c.unchecked_transaction().unwrap();
+        let mut st = tx.prepare(&format!("INSERT INTO session({}) SELECT {} FROM session WHERE session_id = 'T0000'", cols.join(", "), select.join(", "))).unwrap();
+        for i in 1..N {
+            let (sid, tp) = (format!("T{i:04}"), home.path().join(format!("t{i}.jsonl")));
+            std::fs::copy(&template, &tp).unwrap();
+            let recent = i % fresh_every == 0;
+            let at = if recent { now - 20 * 60_000 } else { now - 40 * policy::DAY };
+            let age = std::time::SystemTime::now() - Duration::from_millis((now - at) as u64);
+            std::fs::File::options().write(true).open(&tp).unwrap().set_modified(age).unwrap();
+            st.execute(rusqlite::params![sid, tp.to_string_lossy(), i as i64 + 10, at, now - 30 * 60_000]).unwrap();
+            fresh += usize::from(recent);
+        }
+        drop(st);
+        tx.commit().unwrap();
+    }
+    let pending = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM session WHERE pending_ms IS NOT NULL", [], |r| r.get(0)).unwrap() };
+    assert_eq!(pending(&core.conn()), N as i64);
+    let stop = AtomicBool::new(false);
+    let slowest_hook = AtomicU64::new(0);
+    let mut checks: Vec<Duration> = Vec::new();
+    std::thread::scope(|sc| {
+        for c in 0..4 {
+            let (core, req, stop, slowest_hook) = (&core, &req, &stop, &slowest_hook);
+            sc.spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let t = Instant::now();
+                    core.hook_at(Host::Codex, &req("prompt", &format!("c{c}"), None), policy::wall_ms());
+                    slowest_hook.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+        let _stop = SetOnDrop(&stop);
+        for _ in 0..80 {
+            let t = Instant::now();
+            summarizer::check(&core, &policy::wall_ms);
+            checks.push(t.elapsed());
+            if pending(&core.conn()) == 0 {
+                break;
+            }
+        }
+    });
+    let n = |sql: &str| -> i64 { core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(n("SELECT count(*) FROM session WHERE pending_ms IS NOT NULL"), 0, "the backlog is drained");
+    // the template and the recent clones are called, the idle ones skipped
+    assert_eq!(fake.inputs().len(), fresh + 1);
+    assert_eq!(n("SELECT count(*) FROM summary_log WHERE outcome = 'skipped_stale'"), (N - 1 - fresh) as i64);
+    let ic: String = core.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+    assert_eq!(ic, "ok");
+    let (total, longest) = (checks.iter().sum::<Duration>(), checks.iter().max().copied().unwrap_or_default());
+    let hs = Duration::from_millis(slowest_hook.load(Ordering::SeqCst));
+    eprintln!("P8 big backlog: {N} pending sessions, {} calls, {} skipped, {} checks, total {total:?}, longest check {longest:?}, longest hook wait {hs:?}", fake.inputs().len(), N - 1 - fresh, checks.len());
+    assert!(longest < Duration::from_secs(120), "a check took {longest:?}");
+    assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
+    done("P8 big backlog", t0);
+}

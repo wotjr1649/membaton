@@ -365,3 +365,42 @@ fn a_skipped_or_held_prune_closes_nothing() {
     assert!(l.open(t), "held");
     assert_eq!(lines(&l.log(), "tick tasks"), 0);
 }
+
+/// 0020 P8 (owed from P7): the first tick after a restart (a second core on the same home) closes what is idle by the setting that daemon
+/// started with, closes nothing twice and keeps every touch; the closing keeps no state in memory.
+#[test]
+fn the_first_tick_after_a_restart_closes_by_the_new_daemons_setting_and_what_is_already_closed_stays() {
+    let Lab { core, dir } = lab_with(&json!({"retention": {"task_idle": "30d"}}).to_string());
+    let ids = {
+        let c = core.conn();
+        let a = task_at(&c, "w", "forty days", NOW - 40 * D, NOW + D, None).0;
+        let b = task_at(&c, "w", "nine days", NOW - 9 * D, NOW + D, None).0;
+        let e = task_at(&c, "w", "two days", NOW - 2 * D, NOW + D, None).0;
+        let f = task_at(&c, "w", "touched", NOW - 50 * D, NOW + D, Some(T0)).0;
+        [a, b, e, f]
+    };
+    let home = membaton::daemon::Home { dir: dir.path().to_path_buf(), test: true };
+    let state = |core: &Core| -> Vec<Option<i64>> {
+        let c = core.conn();
+        ids.iter().map(|t| c.query_row("SELECT closed_ms FROM task WHERE id = ?1", [t], |r| r.get(0)).unwrap()).collect()
+    };
+    // the first daemon: 30 days, so only the forty-day task closes
+    assert!(matches!(core.tick(&home, NOW).prune, Some(PruneOutcome::Done { .. })));
+    assert_eq!(state(&core), [Some(NOW), None, None, None]);
+    drop(core);
+    // the owner shortens the setting and the daemon restarts an hour later
+    std::fs::write(dir.path().join("settings.json"), json!({"retention": {"task_idle": "7d"}}).to_string()).unwrap();
+    let core = Core::open(dir.path(), TOKEN.into(), settings::load_from_env(dir.path()).settings, common::loaded_git("git"), dir.path().join("user")).unwrap();
+    assert_eq!(state(&core), [Some(NOW), None, None, None], "opening closes nothing");
+    assert!(matches!(core.tick(&home, NOW + H).prune, Some(PruneOutcome::Done { .. })));
+    assert_eq!(state(&core), [Some(NOW), Some(NOW + H), None, None], "the nine-day task closes, the closed one keeps its time, the young and the touched stay");
+    let log = std::fs::read_to_string(dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert_eq!(lines(&log, "tick tasks: closed 1"), 2, "one line per daemon, each counting its own closing: {log}");
+    // a third start with nothing new closes nothing and logs nothing
+    drop(core);
+    let core = Core::open(dir.path(), TOKEN.into(), settings::load_from_env(dir.path()).settings, common::loaded_git("git"), dir.path().join("user")).unwrap();
+    core.tick(&home, NOW + 2 * H);
+    assert_eq!(state(&core), [Some(NOW), Some(NOW + H), None, None]);
+    let log = std::fs::read_to_string(dir.path().join("logs").join("hook.log")).unwrap_or_default();
+    assert_eq!(lines(&log, "tick tasks"), 2, "{log}");
+}

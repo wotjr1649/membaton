@@ -1913,7 +1913,7 @@ fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
     lab.fake.push(Step::Unreached);
     lab.check(t + 6 * MIN);
     let log = lab.log();
-    assert_eq!(log.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("A", "failed", false), ("B", "written", true), ("C", "written", true)]);
+    assert_eq!(log.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("C", "failed", false), ("B", "written", true), ("A", "written", true)]);
     assert!(lab.ses(Host::Codex, "D").pending.is_some(), "D waits for the next UTC day");
     // From the last check, not t: a lab made minutes before 00:00 UTC has its first check on the next day.
     let next_day = ((t + 6 * MIN) / policy::DAY + 1) * policy::DAY + MIN;
@@ -10862,8 +10862,11 @@ fn p7a_codex_the_text_after_a_web_search_extension_is_summarized_and_the_positio
 /// recovery, progress or reason change). A recheck of the same still-unknown record at the same position is none of those.
 #[test]
 fn p7a_an_acknowledged_format_unknown_wait_survives_a_recheck_without_progress_and_a_restart_and_a_real_move_starts_a_new_one() {
+    // the wait id carries the day of the zone: a fixed zone and a start early in a UTC day, so no time of day moves a day boundary into the test
+    let _zone = common::utc_labels();
     let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
+    let t = (lab.t / policy::DAY + 1) * policy::DAY + MIN;
+    p4_clock(&lab, t);
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
     let unknown = json!({"type": "api-request-future", "sessionId": CSID});
     for tp in [&ta, &tb] {
@@ -14675,8 +14678,11 @@ fn p1_a_parser_6_range_holding_a_line_parser_7_finds_ambiguous_gives_no_excerpt(
 
 #[test]
 fn p1_an_unchanged_blocker_rechecked_at_parser_7_keeps_its_episode_and_acknowledgement_also_across_a_restart() {
+    // the wait id carries the day of the zone: a fixed zone and a start early in a UTC day, so no time of day moves a day boundary into the test
+    let _zone = common::utc_labels();
     let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
+    let t = (lab.t / policy::DAY + 1) * policy::DAY + MIN;
+    p4_clock(&lab, t);
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
     for tp in [&ta, &tb] {
         append(tp, &[cu("keep-x"), p1_future(CSID), cu("late-x")]);
@@ -15553,13 +15559,13 @@ fn p3_pending_sessions_run_most_recent_stop_first() {
 }
 
 #[test]
-fn p3_handoffs_stay_ahead_of_the_newest_stop_order_and_keep_their_own_order() {
+fn p3_handoffs_stay_ahead_of_the_other_sessions_and_run_newest_stop_first() {
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
     p3_sessions(&lab, 6);
     lab.sql("UPDATE session SET handoff=1 WHERE session_id IN ('R1', 'R3')");
     lab.check(lab.t + 10 * MIN);
-    // the handoffs as before (by `stop_seq`), then the other pending sessions by `stop_seq` descending
-    assert_eq!(calls_of(&lab), ["R1", "R3", "R5", "R4", "R2", "R0"]);
+    // the handoffs, then the other pending sessions, each by `stop_seq` descending (0020 whole-change review, finding 1)
+    assert_eq!(calls_of(&lab), ["R3", "R1", "R5", "R4", "R2", "R0"]);
 }
 
 #[test]
@@ -16633,4 +16639,279 @@ fn prompt_the_explicit_test_row_carries_the_digest_and_a_row_of_no_call_holds_nu
     p4_check(&lab, lab.t + 25 * H);
     assert_eq!(prompt_shas(&lab), [("skipped_stale".to_string(), None)]);
     assert!(lab.fake.inputs().is_empty());
+}
+
+
+// ---- 0020 P8: the whole-change backlog drain (plan P8) ----
+// Hundreds of synthetic sessions in three worktrees with mixed ages drain under a small daily cap; the words WORK- and DONE- are inert markers.
+
+const P8_N: usize = 210;
+const P8_CAP: usize = 12;
+const P8_SKIP: i64 = 72 * H;
+const P8_LIMIT: usize = 4;
+
+/// A pending Codex session of the worktree folder `cwd` whose last hook, transcript time, work and start are all at `ts`; its Stop is the newest so far.
+fn p8_session(lab: &Lab, sid: &str, cwd: &Path, ts: i64, w: i64) {
+    let tp = lab.transcript(sid);
+    append(&tp, &[at(xu(&format!("WORK-{sid}")), ts), at(xa(&format!("DONE-{sid}")), ts + 1000)]);
+    for ev in ["session-start", "prompt", "stop"] {
+        hook_in(lab, ev, sid, &tp, cwd, w);
+    }
+    summarizer::stop_read(&lab.core, Host::Codex, sid).unwrap();
+    lab.sql(&format!("UPDATE session SET handoff=0, started_ms={}, last_seen_ms={ts} WHERE session_id='{sid}'", ts - 1000));
+    set_mtime(&tp, ts);
+}
+
+/// The id of a worktree folder the daemon knows (the main one is the lab's own).
+fn p8_worktree_id(lab: &Lab, name: &str) -> String {
+    lab.core.conn().query_row("SELECT id FROM scope WHERE kind='worktree' AND display_path LIKE ?1", [format!("%{name}")], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones_skipped_without_calls_and_rows_in_work_order() {
+    let _zone = common::utc_labels();
+    let sum = json!({"backends": ["anthropic"], "daily_calls": P8_CAP, "session_calls_per_hour": 1, "skip_after": "72h"});
+    let mut lab = Lab::new(sum.clone());
+    // the checkpoint limit is read once, at the daemon's start: four per worktree, far below what a worktree is written
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": sum, "limits": {"checkpoints_per_worktree": P8_LIMIT}}).to_string()).unwrap();
+    lab.reopen();
+    let wts = [lab.repo.clone(), lab.dir.path().join("wt-a"), lab.dir.path().join("wt-b")];
+    git(&lab.repo, &["worktree", "add", "-q", wts[1].to_str().unwrap(), "-b", "wt-a"]);
+    git(&lab.repo, &["worktree", "add", "-q", wts[2].to_str().unwrap(), "-b", "wt-b"]);
+    for _ in 0..P8_N + 10 {
+        finished(&lab);
+    }
+    // the first day starts at the next UTC midnight, so no check of a day crosses one
+    let base = (lab.t / policy::DAY + 1) * policy::DAY + MIN;
+    p4_clock(&lab, base);
+    // session i: worktree i % 3, its Stop the i-th (a larger i is a newer Stop), its activity 0 to 99 hours (and some minutes) before the base
+    let age = |i: usize| (i as i64 * 7 % 100) * H + i as i64 * MIN;
+    let mut ts: Vec<i64> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..P8_N {
+        ts.push(base - age(i));
+        names.push(format!("D{i:03}"));
+        p8_session(&lab, &names[i], &wts[i % 3], ts[i], base);
+    }
+    // a new session in a worktree marks the others' handoffs owed: only the one a test names keeps it
+    lab.sql("UPDATE session SET handoff=0");
+    assert!(ts.iter().filter(|t| base - **t >= P8_SKIP).count() > P8_N / 5, "a good part of the backlog is old");
+    let mut pending: Vec<usize> = (0..P8_N).collect();
+    let (mut ran, mut skipped): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut checks: Vec<(usize, Duration)> = Vec::new();
+    for day in 0..12_i64 {
+        if pending.is_empty() {
+            break;
+        }
+        let arrive = base + day * policy::DAY;
+        let now = arrive + 6 * MIN;
+        if day == 1 {
+            // a handoff and a new arrival while the old tail waits: the handoff owed first, then the newest Stop, then the tail
+            p4_clock(&lab, arrive);
+            for (k, sid) in ["HND1", "NEW1"].into_iter().enumerate() {
+                let i = names.len();
+                names.push(sid.to_string());
+                ts.push(arrive);
+                p8_session(&lab, sid, &wts[k], arrive, arrive);
+                pending.push(i);
+            }
+            lab.sql("UPDATE session SET handoff=0");
+            lab.sql("UPDATE session SET handoff=1 WHERE session_id='HND1'");
+        }
+        // the model: owed handoffs by Stop, the others newest Stop first; each examined while the cap is not reached; one past the limit is skipped
+        let hand = |i: usize| names[i] == "HND1";
+        let mut order: Vec<usize> = pending.iter().copied().filter(|i| hand(*i)).collect();
+        order.extend(pending.iter().rev().copied().filter(|i| !hand(*i)));
+        let (mut today_ran, mut today_skipped) = (Vec::new(), Vec::new());
+        for &i in &order {
+            if today_ran.len() == P8_CAP {
+                break;
+            }
+            if now - ts[i] >= P8_SKIP { today_skipped.push(i) } else { today_ran.push(i) }
+        }
+        let (calls0, skips0) = (calls_of(&lab).len(), p4_rows(&lab).len());
+        for k in 0..3 {
+            let started = std::time::Instant::now();
+            p4_check(&lab, now + k * 20 * MIN);
+            checks.push((order.len(), started.elapsed()));
+            let calls = calls_of(&lab);
+            assert_eq!(calls[calls0..], today_ran.iter().map(|i| names[*i].clone()).collect::<Vec<_>>()[..], "day {day}, check {k}: the order and the cap");
+            let mut got: Vec<String> = p4_rows(&lab)[skips0..].iter().map(|r| r.0.clone()).collect();
+            let mut want: Vec<String> = today_skipped.iter().map(|i| names[*i].clone()).collect();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "day {day}, check {k}: the skipped");
+        }
+        pending.retain(|i| !today_ran.contains(i) && !today_skipped.contains(i));
+        ran.extend(today_ran);
+        skipped.extend(today_skipped);
+    }
+    assert!(pending.is_empty(), "the backlog is drained: {} left", pending.len());
+    // every session ended its wait exactly once: one call or one skip, never both, never twice
+    let calls = calls_of(&lab);
+    assert_eq!(calls.len(), ran.len());
+    assert_eq!(calls.iter().collect::<std::collections::HashSet<_>>().len(), calls.len(), "no session ran twice: {calls:?}");
+    assert_eq!(ran.len() + skipped.len(), names.len());
+    assert!(ran.iter().all(|i| !skipped.contains(i)));
+    assert!(!ran.is_empty() && !skipped.is_empty());
+    assert!(p4_rows(&lab).iter().all(|r| r.2.is_none()), "a skip has no latency");
+    // the calls carried their own work once, a skipped session's work never left
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), ran.len());
+    for (i, sid) in names.iter().enumerate() {
+        let sent = ins.iter().filter(|x| x.contains(&format!("WORK-{sid}"))).count();
+        assert_eq!(sent, usize::from(ran.contains(&i)), "{sid}");
+        let h = Host::Codex;
+        assert_eq!(lab.ses(h, sid).pending, None, "{sid}");
+        assert_eq!(lab.col(h, sid, "summary_offset"), Some(len(&lab.transcript(sid)).to_string()), "{sid}");
+    }
+    // rows: one per call, each stamped with the work time of its records, in its own worktree
+    let rows = lab.checkpoints();
+    assert_eq!(rows.len(), ran.len());
+    let ids = [lab.worktree_id(), p8_worktree_id(&lab, "wt-a"), p8_worktree_id(&lab, "wt-b")];
+    let mut model_live: Vec<(i64, i64, i64)> = Vec::new();
+    for wt in 0..3 {
+        let mut mine: Vec<&policy::Row> = rows.iter().filter(|r| r.worktree_id.as_deref() == Some(ids[wt].as_str())).collect();
+        mine.sort_by_key(|r| r.seq);
+        assert!(mine.len() > P8_LIMIT, "worktree {wt} was written beyond its limit: {} (all {}: {:?}, ids {ids:?}, states {:?})", mine.len(), rows.len(), rows.iter().map(|r| r.worktree_id.clone()).collect::<std::collections::BTreeSet<_>>(), rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>());
+        let mut live: Vec<&policy::Row> = Vec::new();
+        for r in &mine {
+            let i = names.iter().position(|n| Some(n.as_str()) == r.session_id.as_deref()).unwrap();
+            assert_eq!(r.occurred_ms, ts[i] + 1000, "{}: the work time is the time of its last record", names[i]);
+            assert_eq!(wts_index(&names[i], i), wt, "{}", names[i]);
+            // the limit in work order: the row this write inserted stays, the least work of the others goes
+            live.push(r);
+            if live.len() > P8_LIMIT {
+                let gone = (0..live.len() - 1).min_by_key(|k| (live[*k].occurred_ms, live[*k].seq)).unwrap();
+                live.remove(gone);
+            }
+        }
+        let mut want: Vec<i64> = live.iter().map(|r| r.id).collect();
+        let mut got: Vec<i64> = mine.iter().filter(|r| r.state == "active").map(|r| r.id).collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "worktree {wt}: eviction in work order");
+        model_live.extend(live.iter().map(|r| (wt as i64, r.occurred_ms, r.seq)));
+        // the newest-work reader names the greatest work of the worktree, whatever was written last
+        let newest = mine.iter().max_by_key(|r| (r.occurred_ms, r.seq)).unwrap();
+        let c = lab.core.conn();
+        let read = policy::newest_live_in_worktree(&c, &newest.project_id, base + 11 * policy::DAY, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&ids[wt]], 3).unwrap();
+        assert_eq!(read.first().map(|r| r.id), Some(newest.id), "worktree {wt}");
+        let mut top: Vec<(i64, i64)> = mine.iter().filter(|r| r.state == "active").map(|r| (r.occurred_ms, r.seq)).collect();
+        top.sort_by_key(|k| std::cmp::Reverse(*k));
+        assert_eq!(read.iter().map(|r| (r.occurred_ms, r.seq)).collect::<Vec<_>>(), top[..3], "worktree {wt}");
+    }
+    assert_eq!(rows.iter().filter(|r| r.state == "active").count(), model_live.len());
+    let total: Duration = checks.iter().map(|c| c.1).sum();
+    let slowest = checks.iter().max_by_key(|c| c.1).unwrap();
+    eprintln!(
+        "P8 drain: {} sessions, {} calls, {} skipped, {} checks, total {total:?}, slowest {:?} (a check that examined {} sessions)",
+        names.len(),
+        ran.len(),
+        skipped.len(),
+        checks.len(),
+        slowest.1,
+        slowest.0
+    );
+    assert!(slowest.1 < Duration::from_secs(60), "a check took {:?}", slowest.1);
+}
+
+/// The worktree index of a drain session: `i % 3` for the numbered ones, 0 and 1 for the handoff and the arrival of day one.
+fn wts_index(name: &str, i: usize) -> usize {
+    match name {
+        "HND1" => 0,
+        "NEW1" => 1,
+        _ => i % 3,
+    }
+}
+
+
+// ---- 0020 P8 whole-change review fixes ----
+
+/// Finding 1: the marks the hooks set are kept. A session of the worktree that prompts marks every other pending, closed-turn session of it
+/// as an owed handoff, so a backlog in a busy worktree is all in the handoff group; it still runs newest Stop first under the daily cap.
+#[test]
+fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_under_the_cap_and_each_session_once() {
+    let _zone = common::utc_labels();
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1, "skip_after": "365d"}));
+    let wts = [lab.repo.clone(), lab.dir.path().join("wt-a")];
+    git(&lab.repo, &["worktree", "add", "-q", wts[1].to_str().unwrap(), "-b", "wt-a"]);
+    for _ in 0..40 {
+        finished(&lab);
+    }
+    let base = (lab.t / policy::DAY + 1) * policy::DAY + MIN;
+    p4_clock(&lab, base);
+    const N: usize = 30;
+    for i in 0..N {
+        p8_session(&lab, &format!("M{i:02}"), &wts[i % 2], base - 10 * H + i as i64 * MIN, base);
+    }
+    // the owner is still working in both worktrees: a prompt of a live session marks the pending ones
+    for (k, wt) in wts.iter().enumerate() {
+        let tp = lab.transcript(&format!("live{k}"));
+        hook_in(&lab, "session-start", &format!("LIVE{k}"), &tp, wt, base);
+        hook_in(&lab, "prompt", &format!("LIVE{k}"), &tp, wt, base);
+    }
+    let marked: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE session_id LIKE 'M%' AND handoff = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(marked, N as i64, "the hooks marked every pending session as owed");
+    let want: Vec<String> = (0..N).rev().map(|i| format!("M{i:02}")).collect();
+    for day in 0..5_i64 {
+        let now = base + day * policy::DAY + 6 * MIN;
+        let before = calls_of(&lab).len();
+        for k in 0..2 {
+            p4_check(&lab, now + k * 20 * MIN);
+            assert_eq!(calls_of(&lab).len(), (before + 7).min(N), "day {day}: the cap");
+        }
+    }
+    assert_eq!(calls_of(&lab), want, "newest Stop first through the whole drain, each session once");
+}
+
+
+/// Finding 2: a line the ordinary rules classify as a lineage record is classified by the skip too, whatever its spelling: an escaped
+/// spelling of the key or of the value reaches the same decision a run would make.
+#[test]
+fn p8_an_escaped_spelling_of_a_lineage_record_in_the_skipped_range_excludes_this_one_as_a_run_would() {
+    let plain = p1_derived("B", &[("PAYLOAD-excluded", "clear")]).to_string();
+    let other = p1_derived("B", &[("PAYLOAD-n0", "clear")]).to_string();
+    let cases = [
+        ("an escaped key", plain.replace("derived-from", "derived\\u002dfrom"), true),
+        ("an escaped id", plain.replace("PAYLOAD-excluded", "PAYLOAD\\u002dexcluded"), true),
+        ("an escaped type name of the id's class", plain.replace("claude_code_session", "claude\\u005fcode_session"), true),
+        ("an escaped key naming nobody excluded", other.replace("derived-from", "derived\\u002dfrom"), false),
+        ("an escape in a user text", json!({"type": "user", "message": {"role": "user", "content": "PAYLOAD-excluded \\u002d derived"}}).to_string().replace("\\\\u", "\\u"), false),
+    ];
+    for (what, line, excluded) in cases {
+        let lab = p4_lab(json!({}));
+        p1_exclude(&lab, "PAYLOAD-excluded", true);
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        append(&tp, &[cu("WORK-a")]);
+        append_bytes(&tp, &format!("{line}\n"));
+        append(&tp, &[ca("WORK-b")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        set_mtime(&tp, t);
+        p4_check(&lab, t + 30 * H);
+        assert_eq!(p1_off(&lab, "B"), excluded, "{what}");
+        if excluded {
+            assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty(), "{what}");
+            assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"), "{what}: nothing moves");
+        } else {
+            assert_eq!(p4_rows(&lab).len(), 1, "{what}: {:?}", lab.log());
+            p4_cleared(&lab, Host::Claude, "B", len(&tp));
+        }
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
+    }
+}
+
+/// Finding 3: the skip of a session whose source is missing leaves the position where it is, so a position inside a record keeps its item.
+#[test]
+fn p8_a_stale_skip_of_a_missing_source_keeps_the_item_position_inside_a_record() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    lab.sql("UPDATE session SET summary_item = 2 WHERE session_id = 'A'");
+    std::fs::remove_file(&tp).unwrap();
+    p4_check(&lab, t + 30 * H);
+    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
+    assert!(lab.fake.inputs().is_empty());
+    assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.col(Host::Codex, "A", "summary_item").as_deref()), (Some("0"), Some("2")), "position and item stay");
+    assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None, "the wait ended");
 }

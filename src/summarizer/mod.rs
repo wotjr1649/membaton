@@ -1459,15 +1459,15 @@ fn pending_of(r: &rusqlite::Row) -> rusqlite::Result<Pending> {
     })
 }
 
-/// The first session, in the order of a round, that the round has not examined: a deferred fixed sample first, then handoffs (both by
-/// `stop_seq`), then the other pending sessions by `stop_seq` descending, so the most recent work runs first; then the open turns no
+/// The first session, in the order of a round, that the round has not examined: a deferred fixed sample first (oldest first), then
+/// handoffs, then the other pending sessions, both groups by `stop_seq` descending, so the most recent work runs first; then the open turns no
 /// Stop has reached, the one that called longest ago first. Only the name is taken; it is judged at its turn.
 fn next_key(core: &Core, seen: &HashSet<Key>) -> rusqlite::Result<Option<Key>> {
     let conn = core.conn();
     for q in [
         "SELECT host, session_id FROM session
          WHERE pending_ms IS NOT NULL AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL AND stop_worktree IS NOT NULL
-         ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, CASE WHEN fault_phase IS NOT NULL OR handoff != 0 THEN stop_seq ELSE -stop_seq END",
+         ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, CASE WHEN fault_phase IS NOT NULL THEN stop_seq ELSE -stop_seq END",
         "SELECT host, session_id FROM session
          WHERE pending_ms IS NULL AND turn_open=1 AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL
          ORDER BY fault_phase IS NOT NULL DESC, coalesce(open_call_ms, 0), hook_seq",
@@ -1685,7 +1685,9 @@ fn stale_wait(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> rusql
             Ok(Window::Lines { start, end, text, .. }) if start == c.next => {
                 let upto = c.end.min(end) - start;
                 for line in text[..upto as usize].split(|&b| b == b'\n') {
-                    if !line.windows(12).any(|x| x == b"derived-from") {
+                    // the literal key, or any backslash-u escape (a spelling the ordinary rules read as the same key or id), so the skip never
+                    // classifies less than a run would
+                    if !line.windows(12).any(|x| x == b"derived-from") && !line.windows(2).any(|x| x == b"\\u") {
                         continue;
                     }
                     // the ordinary rules: only a whole lineage record of this session proves anything
@@ -1709,10 +1711,13 @@ fn stale_wait(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> rusql
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // the file as judged, and the session as judged, are re-read inside the transaction that moves the position
     let unchanged = file_at(path).is_ok_and(|f| f == c.file) && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)?;
+    // the item stays unless the position moves (a missing source leaves it where it is, inside its record)
+    let rest = RESET.strip_prefix("summary_item=0, ").unwrap_or(RESET);
     let n = if unchanged {
         tx.execute(
             &format!(
-                "UPDATE session SET pending_ms=NULL, handoff=0, fails=0, summary_offset=max(?7, ?5), {RESET}
+                "UPDATE session SET pending_ms=NULL, handoff=0, fails=0, summary_offset=max(?7, ?5),
+                   summary_item=CASE WHEN ?7 > ?5 THEN 0 ELSE ?6 END, {rest}
                  WHERE host=?1 AND session_id=?2 AND project_id=?3 AND transcript_path=?4 AND summary_offset=?5 AND summary_item=?6
                    AND hook_seq=?8 AND stop_seq=?9 AND turn_open=0 AND pending_ms IS NOT NULL"
             ),
