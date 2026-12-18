@@ -16562,3 +16562,75 @@ fn p5_a_session_that_becomes_eligible_again_tells_nothing_and_keeps_its_open_epi
     assert!(paused.text.contains("paused"), "{}", paused.text);
     assert_ne!(lab.col(Host::Codex, "A", "wait_id"), Some(id));
 }
+
+// ---- 0020 P6: the digest of the prompt on every call row ----
+
+/// (outcome, prompt_sha) of every summary_log row, oldest first.
+fn prompt_shas(lab: &Lab) -> Vec<(String, Option<String>)> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT outcome, prompt_sha FROM summary_log ORDER BY rowid").unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+/// The digest, computed apart from the code under test: 16 hex characters of the instruction, a NUL and the compact schema.
+fn prompt_digest(instructions: &str) -> String {
+    scope::sha256_hex(format!("{instructions}\0{}", summarizer::schema()).as_bytes())[..16].to_string()
+}
+
+#[test]
+fn prompt_a_runs_row_carries_the_digest_of_the_instruction_the_backend_received() {
+    for (step, outcome) in [(good_answer(), "written"), (Step::Skip, "skip")] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        lab.fake.push(step);
+        pend(&lab, "A", "work", lab.t);
+        lab.check(lab.t + 6 * MIN);
+        let sent = lab.fake.instructions();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(prompt_shas(&lab), [(outcome.to_string(), Some(prompt_digest(&sent[0])))], "{outcome}");
+        assert_eq!(sent[0], summarizer::instructions(&lab.core.language));
+    }
+}
+
+#[test]
+fn prompt_both_rows_of_a_language_correction_carry_the_digest() {
+    for (second, rows) in [(good_answer(), ["language", "written"]), (Step::Skip, ["written", "language"])] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        lab.fake.push(jp_answer());
+        lab.fake.push(second);
+        pend(&lab, "A", "work", lab.t);
+        lab.check(lab.t + 6 * MIN);
+        let sent = lab.fake.instructions();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "the corrective call uses the same instruction");
+        let d = Some(prompt_digest(&sent[0]));
+        assert_eq!(prompt_shas(&lab), rows.map(|o| (o.to_string(), d.clone())));
+    }
+}
+
+#[test]
+fn prompt_the_failed_call_and_the_fixed_sample_after_an_input_fault_carry_the_digest() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    lab.fake.push(Step::InputFault);
+    lab.fake.push(fake::checkpoint("sample ok"));
+    pend(&lab, "A", "work", lab.t);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    let d = Some(prompt_digest(&lab.fake.instructions()[0]));
+    assert_eq!(prompt_shas(&lab), [("input_fault".to_string(), d.clone()), ("sample".to_string(), d)]);
+}
+
+#[test]
+fn prompt_the_explicit_test_row_carries_the_digest_and_a_row_of_no_call_holds_null() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    let d = prompt_digest(&lab.fake.instructions()[0]);
+    assert_eq!(prompt_shas(&lab), [("test".to_string(), Some(d))]);
+    assert_eq!(lab.fake.instructions()[0], summarizer::instructions(&lab.core.language));
+    // a stale wait is skipped without a call: its row names none
+    let lab = p4_lab(json!({}));
+    p4_session(&lab, Host::Codex, "A", lab.t);
+    p4_check(&lab, lab.t + 25 * H);
+    assert_eq!(prompt_shas(&lab), [("skipped_stale".to_string(), None)]);
+    assert!(lab.fake.inputs().is_empty());
+}

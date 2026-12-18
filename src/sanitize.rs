@@ -106,16 +106,54 @@ pub struct CheckpointFields<'a> {
     pub next: &'a [&'a str],
 }
 
+/// A checkpoint field's limit: `chars` characters, and for a list `items` of them, the characters counted over all items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub field: &'static str,
+    pub items: Option<usize>,
+    pub chars: usize,
+}
+
+const fn text(field: &'static str, chars: usize) -> Limit {
+    Limit { field, items: None, chars }
+}
+
+const fn list(field: &'static str, items: usize, chars: usize) -> Limit {
+    Limit { field, items: Some(items), chars }
+}
+
+pub const GOAL: Limit = text("goal", 120);
+pub const CHANGED: Limit = list("changed", 5, 300);
+pub const WHY: Limit = text("why", 400);
+pub const VERIFIED: Limit = list("verified", 3, 200);
+pub const OPEN: Limit = list("open", 3, 150);
+pub const NEXT: Limit = list("next", 3, 200);
+
+/// The one table of the checkpoint field limits ([injection](docs/specs/injection.md#checkpoint-contract)), in the order the summarizer's
+/// instruction tells them: MCP rejection (`check_checkpoint`), the summarizer's fitting and that sentence all read it.
+pub const CHECKPOINT_LIMITS: [Limit; 6] = [GOAL, CHANGED, WHY, VERIFIED, OPEN, NEXT];
+
+/// The instruction's sentence about the limits, built from the table.
+pub fn limits_sentence() -> String {
+    let each: Vec<String> = CHECKPOINT_LIMITS
+        .iter()
+        .map(|l| match l.items {
+            None => format!("{} {} characters", l.field, l.chars),
+            Some(n) => format!("{} up to {n} items, {} characters in all", l.field, l.chars),
+        })
+        .collect();
+    format!("Fill the fields within their limits: {}.", each.join("; "))
+}
+
 /// All excesses of a checkpoint. The 1,370-character total is the sum of the field limits,
 /// so it cannot be exceeded once every field is within its own limit.
 pub fn check_checkpoint(c: &CheckpointFields) -> Vec<Excess> {
     let mut out = Vec::new();
-    out.extend(check_len("goal", c.goal, 120).err());
-    out.extend(check_len("why", c.why, 400).err());
-    check_items("changed", c.changed, 5, 300, &mut out);
-    check_items("verified", c.verified, 3, 200, &mut out);
-    check_items("open", c.open, 3, 150, &mut out);
-    check_items("next", c.next, 3, 200, &mut out);
+    out.extend(check_len(GOAL.field, c.goal, GOAL.chars).err());
+    out.extend(check_len(WHY.field, c.why, WHY.chars).err());
+    for (l, items) in [(CHANGED, c.changed), (VERIFIED, c.verified), (OPEN, c.open), (NEXT, c.next)] {
+        check_items(l.field, items, l.items.unwrap_or(usize::MAX), l.chars, &mut out);
+    }
     out
 }
 

@@ -1,0 +1,13 @@
+Previous checkpoint:
+(none)
+
+Session transcript since then:
+User: Add a unit test for the date parser.
+Tool: Edit: src/date.rs
+Assistant: Added a leap-year test; cargo test passes.
+Tool: Bash: cargo test
+Modified files:
+- src/date.rs
+
+Standing decisions:
+#1 Test names: Name every test after the behavior it checks.

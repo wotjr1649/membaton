@@ -4,7 +4,7 @@
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
-use super::{SAMPLE, breaker_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, schema, set_pause, set_stop};
+use super::{SAMPLE, breaker_reset, instructions, backend_for, claude, clear_claude, end_pause, judge, lift_stop, meta_put, prompt_sha, schema, set_pause, set_stop};
 use crate::core::Core;
 use crate::daemon::Home;
 use crate::ensure::{self, Outcome};
@@ -318,8 +318,8 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
             set_stop(core, &tx, "-", b, c, w).map_err(db)?;
         }
         tx.execute(
-            "INSERT INTO summary_log(at_ms, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![at, b, s.model(b), outcome, SAMPLE.chars().count() as i64, a.and_then(|a| a.in_tokens), a.and_then(|a| a.out_tokens), latency],
+            "INSERT INTO summary_log(at_ms, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![at, b, s.model(b), outcome, SAMPLE.chars().count() as i64, a.and_then(|a| a.in_tokens), a.and_then(|a| a.out_tokens), latency, prompt_sha(&instructions, &schema)],
         )
         .map_err(db)?;
         tx.commit().map_err(db)?;

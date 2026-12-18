@@ -1,0 +1,78 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "changed": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "conflicts": {
+      "description": "At most 3: the id of a listed standing decision and the user's exact words that contradict or withdraw it; empty when none.",
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "quote": {
+            "description": "The user's exact typed words, 8 to 300 characters, copied from the transcript.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "quote"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "decisions": {
+      "description": "Ids of the listed standing decisions this work relied on, at most 5; empty when none.",
+      "items": {
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "goal": {
+      "type": "string"
+    },
+    "next": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "open": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "skip": {
+      "type": "boolean"
+    },
+    "verified": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "why": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "skip",
+    "goal",
+    "changed",
+    "why",
+    "verified",
+    "open",
+    "next",
+    "decisions",
+    "conflicts"
+  ],
+  "type": "object"
+}
