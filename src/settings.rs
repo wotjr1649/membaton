@@ -137,6 +137,8 @@ pub struct SummarizerSettings {
     pub open_turn_chars: u32,
     pub open_turn_interval_minutes: u32,
     pub open_turn_cap_percent: u32,
+    /// `summarizer.skip_after` (0020 spec 4), file only: a pending session whose latest activity is at least this old is skipped without a call.
+    pub skip_after: Duration,
 }
 
 impl Default for SummarizerSettings {
@@ -163,6 +165,7 @@ impl Default for SummarizerSettings {
             open_turn_chars: 10_000,
             open_turn_interval_minutes: 10,
             open_turn_cap_percent: 80,
+            skip_after: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -331,6 +334,7 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.open_turn_chars", Kind::Count { min: 1 }, false),
     ("summarizer.open_turn_interval_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.open_turn_cap_percent", Kind::Between { min: 1, max: 100 }, false),
+    ("summarizer.skip_after", Kind::Duration, false),
     ("summarizer.codex_path", Kind::Exe, false),
     ("summarizer.claude_path", Kind::Exe, false),
 ];
@@ -495,6 +499,7 @@ impl Settings {
             "summarizer.open_turn_chars" => self.summarizer.open_turn_chars = num(),
             "summarizer.open_turn_interval_minutes" => self.summarizer.open_turn_interval_minutes = num(),
             "summarizer.open_turn_cap_percent" => self.summarizer.open_turn_cap_percent = num(),
+            "summarizer.skip_after" => self.summarizer.skip_after = dur(),
             "summarizer.codex_path" => self.summarizer.codex_path = v.as_str().map(String::from),
             "summarizer.claude_path" => self.summarizer.claude_path = v.as_str().map(String::from),
             _ => {}

@@ -703,7 +703,8 @@ fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
 
 #[test]
 fn a_sample_respects_the_cap_and_a_deferred_one_runs_first_after_midnight() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    // the wait spans a day: far from the stale skip (0020), which this test is not about
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}));
     let t = next_day_at(&lab, NOON);
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -733,7 +734,8 @@ fn a_sample_respects_the_cap_and_a_deferred_one_runs_first_after_midnight() {
 /// is not sent, and the owed phase, the position and the fails stay until the limit is valid again.
 #[test]
 fn a_malformed_checkpoint_limit_keeps_a_deferred_sample_owed_without_a_call() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    // the wait spans a day: far from the stale skip (0020), which this test is not about
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}));
     let t = lab.t;
     let tp = lab.transcript("a");
     append(&tp, &[xu("work")]);
@@ -742,7 +744,7 @@ fn a_malformed_checkpoint_limit_keeps_a_deferred_sample_owed_without_a_call() {
     lab.check(t + 6 * MIN);
     assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
     let owed = (lab.ses(Host::Codex, "A").offset, lab.ses(Host::Codex, "A").fails);
-    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1}, "limits": {"checkpoints_per_worktree": "soon"}}).to_string()).unwrap();
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}, "limits": {"checkpoints_per_worktree": "soon"}}).to_string()).unwrap();
     lab.reopen();
     let day = t + 6 * MIN + policy::DAY;
     lab.check(day);
@@ -752,7 +754,7 @@ fn a_malformed_checkpoint_limit_keeps_a_deferred_sample_owed_without_a_call() {
     assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"), "the sample stays owed");
     assert_eq!((lab.ses(Host::Codex, "A").offset, lab.ses(Host::Codex, "A").fails), owed, "position and fails stay");
     // the limit valid again: the sample goes first
-    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1}}).to_string()).unwrap();
+    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}}).to_string()).unwrap();
     lab.reopen();
     lab.check(day + 80 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2);
@@ -15151,7 +15153,8 @@ fn p3_backlog(lab: &Lab, n: usize) {
 #[test]
 fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without_a_burst() {
     let _zone = common::utc_labels();
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1}));
+    // a backlog that takes days: the sessions are not stale for this test (the skip is judged in 0020 P8)
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1, "skip_after": "365d"}));
     let t = lab.t;
     p3_backlog(&lab, 24);
     lab.reopen();
@@ -15652,4 +15655,773 @@ fn p3_a_session_that_ran_in_the_round_and_stops_again_waits_for_the_next_round()
     assert_eq!(calls_of(&lab), ["R4", "R3", "R2", "R1", "R0"], "R4 does not run again in the round");
     lab.check(lab.t + 40 * MIN);
     assert_eq!(calls_of(&lab), ["R4", "R3", "R2", "R1", "R0", "R4"], "the next round starts with it");
+}
+
+
+// ---- 0020 P4: stale wait (spec 4) ----
+// Synthetic transcripts only; the words WORK-, NEWTURN- and PAYLOAD- are inert markers.
+
+const H: i64 = 60 * MIN;
+const P4_OLD: i64 = 30 * H;
+
+/// The wall clock reaches `w` in steps within a day, as the daemon's ticks make it, so the high-water mark follows (`policy::peek_now`).
+fn p4_clock(lab: &Lab, w: i64) {
+    let conn = lab.core.conn();
+    let mut hw: i64 = membaton::db::meta_get(&conn, "high_water_ms").unwrap().and_then(|v| v.parse().ok()).unwrap_or(w);
+    while hw < w {
+        hw = (hw + 12 * H).min(w);
+        policy::clock(&conn, hw).unwrap();
+    }
+}
+
+fn p4_check(lab: &Lab, w: i64) {
+    p4_clock(lab, w);
+    lab.check(w);
+}
+
+/// A pending session whose work, last hook and transcript time are all at `at`.
+fn p4_session(lab: &Lab, host: Host, sid: &str, at: i64) -> PathBuf {
+    let tp = lab.transcript(&format!("s-{sid}"));
+    append(&tp, &[if host == Host::Codex { xu(&format!("WORK-{sid}")) } else { cu(&format!("WORK-{sid}")) }]);
+    lab.pending(host, sid, &tp, at);
+    lab.sql("UPDATE session SET handoff=0");
+    set_mtime(&tp, at);
+    tp
+}
+
+fn p4_lab(extra: Value) -> Lab {
+    let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
+    for (k, v) in extra.as_object().unwrap() {
+        s[k] = v.clone();
+    }
+    Lab::new(s)
+}
+
+fn p4_rows(lab: &Lab) -> Vec<(String, String, Option<i64>)> {
+    lab.log().into_iter().filter(|r| r.1 == "skipped_stale").collect()
+}
+
+/// Every table but the session, `meta` and the call ledger, with its row count.
+fn p4_tables(lab: &Lab) -> Vec<(String, i64)> {
+    let c = lab.core.conn();
+    let names: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('session', 'meta', 'summary_log') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    names.into_iter().map(|n| { let k: i64 = c.query_row(&format!("SELECT count(*) FROM \"{n}\""), [], |r| r.get(0)).unwrap(); (n, k) }).collect()
+}
+
+const P4_NULL: [&str; 14] = [
+    "pending_ms", "retry_ms", "retry_reason", "block_len", "block_parser", "hold_reason", "hold_record_sha", "hold_settings_sha", "fault_end_offset", "fault_end_item",
+    "fault_prefix", "fault_backend", "fault_phase", "summary_record_sha",
+];
+
+/// The session ended its wait by the skip: position at the end of the file, every companion state cleared.
+fn p4_cleared(lab: &Lab, host: Host, sid: &str, end: i64) {
+    assert_eq!(lab.col(host, sid, "summary_offset"), Some(end.to_string()), "{sid}: the position moved to the end");
+    for c in P4_NULL {
+        assert_eq!(lab.col(host, sid, c), None, "{sid}: {c}");
+    }
+    for c in ["handoff", "fails", "summary_more", "summary_item"] {
+        assert_eq!(lab.col(host, sid, c).as_deref(), Some("0"), "{sid}: {c}");
+    }
+    assert!(lab.meta(&format!("summary_open_{}_{sid}", host.as_str())).is_none(), "{sid}: the open-input attribution");
+}
+
+/// The session stands exactly as it was: nothing moved, nothing cleared.
+fn p4_waits(lab: &Lab, host: Host, sid: &str, pending: Option<i64>, offset: i64) {
+    assert_eq!(lab.col(host, sid, "pending_ms"), pending.map(|p| p.to_string()), "{sid}: pending");
+    assert_eq!(lab.col(host, sid, "summary_offset"), Some(offset.to_string()), "{sid}: position");
+}
+
+#[test]
+fn p4_a_session_idle_past_the_default_24_hours_is_skipped_without_a_call_and_leaves_one_row_and_one_log_line() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let (tables, pending) = (p4_tables(&lab), lab.ses(Host::Codex, "A").pending);
+    assert!(pending.is_some());
+    p4_check(&lab, t + 25 * H);
+    assert!(lab.fake.inputs().is_empty(), "nothing is sent");
+    p4_cleared(&lab, Host::Codex, "A", len(&tp));
+    assert_eq!(lab.log(), [("A".to_string(), "skipped_stale".to_string(), None)], "one row, no latency");
+    let c = lab.core.conn();
+    let row: Vec<Option<String>> = c
+        .query_row("SELECT CAST(backend AS TEXT), CAST(model AS TEXT), CAST(in_chars AS TEXT), CAST(in_tokens AS TEXT), CAST(out_tokens AS TEXT) FROM summary_log", [], |r| (0..5).map(|i| r.get(i)).collect())
+        .unwrap();
+    drop(c);
+    assert_eq!(row, vec![None; 5], "no backend and no counts");
+    assert_eq!(p4_tables(&lab), tables, "no checkpoint, range, task, receipt, supersession or metrics row");
+    let log = hook_log(&lab);
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("stale")).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains("A") && !lines[0].contains("WORK") && !lines[0].contains(".jsonl"), "{}", lines[0]);
+    // nothing is called later either, and the skipped input never comes back
+    p4_check(&lab, t + 26 * H);
+    assert!(lab.fake.inputs().is_empty());
+    assert_eq!(p4_rows(&lab).len(), 1);
+}
+
+#[test]
+fn p4_the_limit_is_at_least_old_just_under_it_runs_and_at_it_skips() {
+    for (age, skipped) in [(24 * H - 1, false), (24 * H, true), (24 * H + 1, true)] {
+        let lab = p4_lab(json!({}));
+        let t = lab.t;
+        let tp = p4_session(&lab, Host::Codex, "A", t);
+        p4_check(&lab, t + age);
+        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "age {age}");
+        assert_eq!(calls_of(&lab), if skipped { vec![] } else { vec!["A".to_string()] }, "age {age}");
+        if skipped {
+            p4_cleared(&lab, Host::Codex, "A", len(&tp));
+        }
+    }
+}
+
+#[test]
+fn p4_the_latest_activity_counts_the_later_of_the_last_hook_and_the_transcript_modification() {
+    // (the last hook, the transcript's modification, skipped), both as offsets from the start
+    let cases = [(0, 0, true), (29 * H, 0, false), (0, 29 * H, false), (29 * H, 29 * H, false)];
+    for (seen, modified, skipped) in cases {
+        let lab = p4_lab(json!({"skip_after": "24h"}));
+        let t = lab.t;
+        let tp = p4_session(&lab, Host::Codex, "A", t);
+        lab.sql(&format!("UPDATE session SET last_seen_ms = {}", t + seen));
+        set_mtime(&tp, t + modified);
+        p4_check(&lab, t + P4_OLD);
+        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "hook {seen} file {modified}");
+        if !skipped {
+            assert_eq!(calls_of(&lab), ["A"], "a session active within the limit runs normally: hook {seen} file {modified}");
+        }
+    }
+}
+
+#[test]
+fn p4_a_session_active_within_the_limit_runs_normally_however_long_its_pending_work_has_waited() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    lab.sql(&format!("UPDATE session SET pending_ms = {}", t - 100 * 24 * H));
+    p4_check(&lab, t + H);
+    assert_eq!(calls_of(&lab), ["A"]);
+    assert!(p4_rows(&lab).is_empty());
+}
+
+#[test]
+fn p4_a_clock_before_the_latest_activity_is_never_stale() {
+    let lab = p4_lab(json!({"skip_after": "1h"}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    lab.sql(&format!("UPDATE session SET last_seen_ms = {}", t + 5 * H));
+    let at = len(&tp);
+    p4_check(&lab, t + 10 * MIN);
+    assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty());
+    p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, 0);
+    assert!(lab.ses(Host::Codex, "A").pending.is_some() && at > 0);
+}
+
+#[test]
+fn p4_open_turns_are_never_judged_with_or_without_a_stop() {
+    // a long idle time, so that no stand-in Stop closes the open turns within the test
+    let lab = p4_lab(json!({"skip_after": "1h", "idle_minutes": 1440}));
+    let t = lab.t;
+    // a Stop, then a new prompt: the turn is open again
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + MIN);
+    // an open turn no Stop has reached
+    let tb = lab.transcript("b");
+    append(&tb, &[xu("WORK-B")]);
+    lab.hook(Host::Codex, "session-start", "B", Some(&tb), t);
+    lab.hook(Host::Codex, "prompt", "B", Some(&tb), t);
+    lab.sql("UPDATE session SET handoff=0");
+    set_mtime(&tp, t);
+    set_mtime(&tb, t);
+    p4_check(&lab, t + P4_OLD);
+    assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
+    assert!(lab.ses(Host::Codex, "A").pending.is_some());
+    assert_eq!(lab.col(Host::Codex, "B", "summary_offset").as_deref(), Some("0"));
+}
+
+/// (name, the state's columns), a state the skip clears; `file` is the transcript's length
+fn p4_states(file: i64) -> Vec<(&'static str, String)> {
+    vec![
+        ("pending", String::new()),
+        ("retrying", "retry_ms = 4000000000000, retry_reason = 'transient', fails = 3".into()),
+        ("blocked format", format!("retry_ms = 4000000000000, retry_reason = 'format_unknown', block_len = {file}, block_parser = {}, hold_record_sha = 'PAYLOAD-sha'", transcript::PARSER)),
+        ("held by policy", "hold_reason = 'policy', hold_record_sha = 'PAYLOAD-sha', hold_settings_sha = 'PAYLOAD-event'".into()),
+        ("held by input", "hold_reason = 'input', hold_record_sha = 'PAYLOAD-sha', hold_settings_sha = 'PAYLOAD-digest', fault_backend = 'anthropic'".into()),
+        ("faulted range", "fault_end_offset = 1, fault_end_item = 0, fault_prefix = 2, fault_backend = 'anthropic', hold_record_sha = 'PAYLOAD-sha'".into()),
+        ("faulted sample", "fault_end_offset = 1, fault_end_item = 0, fault_prefix = 2, fault_backend = 'anthropic', fault_phase = 'sample'".into()),
+        ("split", "summary_more = 1, summary_item = 1, summary_record_sha = 'PAYLOAD-sha'".into()),
+        ("owed handoff", "handoff = 1".into()),
+    ]
+}
+
+#[test]
+fn p4_every_waiting_state_is_judged_the_same_way_just_under_and_over_the_limit() {
+    for name in p4_states(0).into_iter().map(|s| s.0) {
+        for over in [false, true] {
+            let lab = p4_lab(json!({}));
+            let t = lab.t;
+            let tp = p4_session(&lab, Host::Codex, "A", t);
+            let set = p4_states(len(&tp)).into_iter().find(|s| s.0 == name).unwrap().1;
+            if !set.is_empty() {
+                lab.sql(&format!("UPDATE session SET {set}"));
+            }
+            lab.sql("INSERT INTO meta(k, v) VALUES ('summary_open_codex_A', '{\"worktree\":\"w\",\"branch\":\"b\",\"head\":\"\"}')");
+            membaton::taskctl::set_flow_mark(&lab.core.conn(), "codex", "A", Some("0:0:PAYLOAD")).unwrap();
+            let tables = p4_tables(&lab);
+            p4_check(&lab, t + if over { 24 * H } else { 24 * H - 1 });
+            let what = format!("{name} over {over}");
+            if over {
+                assert!(lab.fake.inputs().is_empty(), "{what}");
+                p4_cleared(&lab, Host::Codex, "A", len(&tp));
+                assert_eq!(p4_rows(&lab).len(), 1, "{what}");
+                assert!(membaton::taskctl::flow_mark(&lab.core.conn(), "codex", "A").unwrap().is_none(), "{what}: the read-only-answer mark");
+                assert_eq!(p4_tables(&lab), tables, "{what}");
+            } else {
+                assert!(p4_rows(&lab).is_empty(), "{what}: just under the limit nothing is skipped");
+            }
+        }
+    }
+}
+
+#[test]
+fn p4_a_source_that_is_missing_or_holds_an_unknown_record_is_judged_like_any_other_wait() {
+    // the transcript gone: nothing to scan, the wait ends and the position stays
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    p4_check(&lab, t + 10 * MIN);
+    assert_eq!(calls_of(&lab), ["A"]);
+    append(&tp, &[xu("WORK-more")]);
+    lab.stop(Host::Codex, "A", &tp, t + 11 * MIN);
+    std::fs::remove_file(&tp).unwrap();
+    p4_check(&lab, t + 20 * MIN);
+    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("source_missing"));
+    p4_check(&lab, t + 40 * H);
+    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
+    for c in ["pending_ms", "retry_ms", "retry_reason", "block_len", "block_parser"] {
+        assert_eq!(lab.col(Host::Codex, "A", c), None, "{c}");
+    }
+    // an unknown record: blocked; later past the limit the wait ends beyond it
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = lab.transcript("u");
+    append(&tp, &[xu("WORK-u"), json!({"type": "PAYLOAD-future-kind"}), xu("WORK-after")]);
+    lab.pending(Host::Codex, "U", &tp, t);
+    lab.sql("UPDATE session SET handoff=0");
+    set_mtime(&tp, t);
+    p4_check(&lab, t + 10 * MIN);
+    assert_eq!(lab.col(Host::Codex, "U", "retry_reason").as_deref(), Some("format_unknown"));
+    let calls = calls_of(&lab).len();
+    p4_check(&lab, t + 40 * H);
+    assert_eq!(calls_of(&lab).len(), calls, "no further call");
+    assert_eq!(p4_rows(&lab).len(), 1);
+    p4_cleared(&lab, Host::Codex, "U", len(&tp));
+}
+
+#[test]
+fn p4_a_pause_a_stopped_backend_and_a_list_error_keep_the_wait_and_resumption_skips_it() {
+    // the daily cap reached (0 pauses every run)
+    let lab = p4_lab(json!({"daily_calls": 0}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    p4_check(&lab, t + 30 * H);
+    assert!(p4_rows(&lab).is_empty());
+    p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, 0);
+    assert!(lab.ses(Host::Codex, "A").pending.is_some());
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    p4_check(&lab, t + 31 * H);
+    assert_eq!(p4_rows(&lab).len(), 1);
+    assert!(lab.fake.inputs().is_empty());
+    p4_cleared(&lab, Host::Codex, "A", len(&tp));
+    // a list error
+    let lab = p4_lab(json!({"backends": ["PAYLOAD-nobody"]}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    p4_check(&lab, t + 30 * H);
+    assert!(p4_rows(&lab).is_empty() && lab.ses(Host::Codex, "A").pending.is_some());
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    p4_check(&lab, t + 31 * H);
+    assert_eq!(p4_rows(&lab).len(), 1);
+    // a stopped backend (a setup error stops it), lifted by a settings change
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "B", t);
+    // A is active within the limit and has the newer Stop: it runs first, and its setup error stops the backend before B is judged
+    let ta = p4_session(&lab, Host::Codex, "A", t + 20 * H);
+    lab.fake.push(Step::Setup("PAYLOAD-login rejected"));
+    p4_check(&lab, t + 30 * H);
+    assert!(lab.meta("summary_stop_cause_anthropic").is_some(), "{:?}", lab.log());
+    assert!(p4_rows(&lab).is_empty(), "B waits while the backend is stopped: {:?}", lab.log());
+    assert!(lab.ses(Host::Codex, "B").pending.is_some());
+    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
+    p4_check(&lab, t + 31 * H);
+    assert_eq!(p4_rows(&lab).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B"], "{:?}", lab.log());
+    assert!(len(&ta) > 0);
+}
+
+#[test]
+fn p4_a_check_examines_at_most_its_limit_and_the_setting_is_read_live() {
+    let lab = p4_lab(json!({"skip_after": "365d"}));
+    lab.core.summarizer.set_examine_limit(1);
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    p4_session(&lab, Host::Codex, "B", t + MIN);
+    // not due, so only the skip could act on them
+    lab.sql("UPDATE session SET retry_ms = 4000000000000, retry_reason = 'transient'");
+    p4_check(&lab, t + 40 * H);
+    assert!(p4_rows(&lab).is_empty(), "365 days is no limit in practice");
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "30h"}));
+    p4_check(&lab, t + 41 * H);
+    assert_eq!(p4_rows(&lab).len(), 1, "one examination a check: {:?}", lab.log());
+    p4_check(&lab, t + 42 * H);
+    assert_eq!(p4_rows(&lab).len(), 2);
+    assert!(lab.fake.inputs().is_empty());
+}
+
+#[test]
+fn p4_a_pause_by_the_clock_rule_judges_nothing_a_forward_jump_a_pending_jump_and_a_missing_high_water_mark() {
+    // no high-water mark: no judgment, the session runs as before
+    let lab = p4_lab(json!({"skip_after": "2h"}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    lab.sql("DELETE FROM meta WHERE k = 'high_water_ms'");
+    assert_eq!(policy::peek_now(&lab.core.conn(), t + 5 * H).unwrap(), None);
+    lab.check(t + 5 * H);
+    assert!(p4_rows(&lab).is_empty());
+    assert_eq!(calls_of(&lab), ["A"]);
+    // a forward jump of days: the wall clock is far from the mark, nothing is judged and the old session runs
+    let lab = p4_lab(json!({"skip_after": "24h"}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    p4_session(&lab, Host::Codex, "B", t);
+    lab.check(t + 3 * 24 * H);
+    assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
+    assert_eq!(calls_of(&lab).len(), 2);
+    // the jump is pending now: still no judgment, whatever the age
+    p4_session(&lab, Host::Codex, "C", t + 3 * 24 * H - 2 * H);
+    lab.sql("UPDATE session SET last_seen_ms = 1 WHERE session_id = 'C'");
+    set_mtime(&lab.transcript("s-C"), 1);
+    assert_eq!(policy::peek_now(&lab.core.conn(), t + 3 * 24 * H + MIN).unwrap(), None, "the jump is pending");
+    lab.check(t + 3 * 24 * H + MIN);
+    assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
+    // accepted later, the clock is the new one and an old session is judged by it
+    lab.core.conn().execute("DELETE FROM summary_log", []).unwrap();
+    policy::accept_jump(&lab.core.conn(), t + 3 * 24 * H + 2 * MIN).unwrap();
+    let td = p4_session(&lab, Host::Codex, "D", t + 3 * 24 * H + 3 * MIN);
+    p4_session(&lab, Host::Codex, "E", t + 3 * 24 * H + 3 * MIN);
+    lab.sql("UPDATE session SET last_seen_ms = 1 WHERE session_id = 'E'");
+    set_mtime(&lab.transcript("s-E"), 1);
+    lab.check(t + 3 * 24 * H + 4 * MIN);
+    let skipped: Vec<String> = p4_rows(&lab).into_iter().map(|r| r.0).collect();
+    assert_eq!(skipped, ["E"], "a recently active session is never skipped; the old one is: {:?}", lab.log());
+    assert!(len(&td) > 0);
+}
+
+#[test]
+fn p4_the_value_judged_with_is_the_one_peek_now_gives_the_later_of_the_mark_and_the_wall_clock() {
+    // the mark ahead of the wall clock: age is judged at the mark
+    let lab = p4_lab(json!({"skip_after": "2h"}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    p4_clock(&lab, t + 3 * H);
+    lab.check(t + H);
+    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
+    assert!(lab.fake.inputs().is_empty());
+    // the wall clock ahead of the mark: judged at the wall clock
+    let lab = p4_lab(json!({"skip_after": "2h"}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    lab.check(t + 3 * H);
+    assert_eq!(p4_rows(&lab).len(), 1);
+}
+
+#[test]
+fn p4_an_owed_handoff_is_skipped_like_any_other_and_the_new_session_receives_none() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let ta = p4_session(&lab, Host::Codex, "A", t);
+    let tb = lab.transcript("b");
+    append(&tb, &[cu("WORK-B")]);
+    let w = t + 30 * H;
+    p4_clock(&lab, w);
+    lab.hook(Host::Claude, "session-start", "B", Some(&tb), w);
+    lab.hook(Host::Claude, "prompt", "B", Some(&tb), w + 1000);
+    assert_eq!(lab.ses(Host::Codex, "A").handoff, 1, "B's start owes A's handoff");
+    lab.check(w + 2000);
+    assert!(lab.fake.inputs().is_empty());
+    p4_cleared(&lab, Host::Codex, "A", len(&ta));
+    assert!(lab.checkpoints().is_empty());
+    let r = lab.hook(Host::Claude, "prompt", "B", Some(&tb), w + 2 * MIN);
+    assert!(!r.output.contains("WORK-A") && !r.output.contains("Goal:"), "{}", r.output);
+}
+
+#[test]
+fn p4_a_policy_hold_is_consumed_unsent_and_restoring_the_event_later_brings_nothing_back() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let (tp, cp) = policy_held(&lab);
+    set_mtime(&tp, t);
+    lab.sql(&format!("UPDATE session SET last_seen_ms = {}", t + 13 * MIN));
+    p4_check(&lab, t + 40 * H);
+    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
+    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(len(&tp).to_string()));
+    policy::restore(&mut lab.core.conn(), &project_of(&lab), cp, &lab.core.settings, t + 41 * H).unwrap();
+    p4_check(&lab, t + 42 * H);
+    assert_eq!(lab.fake.inputs().len(), 1, "no call for the skipped input: it is gone for good");
+    assert_eq!(p4_rows(&lab).len(), 1);
+}
+
+#[test]
+fn p4_an_excluded_session_is_never_examined_past_the_gate_and_gets_no_log_line() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    p4_session(&lab, Host::Codex, "A", t);
+    let before = lab.ses(Host::Codex, "A");
+    membaton::exclusion::turn_off(&lab.core, "codex", "A").unwrap();
+    lab.sql("UPDATE session SET pending_ms = 1 WHERE session_id = 'A'");
+    p4_check(&lab, t + 30 * H);
+    assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty());
+    assert!(!hook_log(&lab).contains("stale"), "{}", hook_log(&lab));
+    assert_eq!(lab.ses(Host::Codex, "A").offset, before.offset);
+    // a Codex copy of an excluded session is judged by the gate before the skip
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    membaton::exclusion::turn_off(&lab.core, "codex", "PAYLOAD-original").unwrap();
+    let tp = lab.transcript("c");
+    append(&tp, &[json!({"type": "session_meta", "payload": {"id": "C", "originator": "codex-tui", "forked_from_id": "PAYLOAD-original"}}), xu("WORK-copy")]);
+    lab.pending(Host::Codex, "C", &tp, t);
+    set_mtime(&tp, t);
+    p4_check(&lab, t + 30 * H);
+    assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty(), "{:?}", lab.log());
+    assert!(membaton::exclusion::is_marked(&lab.core.conn(), "codex", "C").unwrap());
+    assert!(!hook_log(&lab).contains("stale"));
+}
+
+// ---- lineage in the skipped range ----
+
+/// A stale Claude session B whose transcript holds `recs` (work records around them), the listed session excluded.
+fn p4_claude(lab: &Lab, recs: &[Value]) -> PathBuf {
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    append(&tp, recs);
+    lab.pending(Host::Claude, "B", &tp, t);
+    set_mtime(&tp, t);
+    tp
+}
+
+#[test]
+fn p4_a_listed_excluded_session_in_the_skipped_range_excludes_this_one_whatever_the_position_or_via_and_moves_nothing() {
+    for digest in [true, false] {
+        for pos in 0..3 {
+            for via in ["clear", "compact"] {
+                let lab = p4_lab(json!({}));
+                p1_exclude(&lab, "PAYLOAD-excluded", digest);
+                let mut ids = [("PAYLOAD-n0", via), ("PAYLOAD-n1", via), ("PAYLOAD-n2", via)];
+                ids[pos].0 = "PAYLOAD-excluded";
+                let recs = [vec![cu("WORK-first")], if pos == 0 { vec![p1_derived("B", &ids)] } else { vec![] }, vec![cu("WORK-middle")], if pos == 1 { vec![p1_derived("B", &ids)] } else { vec![] }, vec![ca("WORK-last")], if pos == 2 { vec![p1_derived("B", &ids)] } else { vec![] }].concat();
+                p4_claude(&lab, &recs);
+                let what = format!("digest {digest} position {pos} via {via}");
+                p4_check(&lab, lab.t + 30 * H);
+                assert!(p1_off(&lab, "B"), "{what}: excluded");
+                assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty(), "{what}");
+                assert!(!hook_log(&lab).contains("stale"), "{what}");
+                assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"), "{what}: nothing moves");
+                assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn p4_a_record_that_lists_nobody_excluded_or_has_another_shape_proves_nothing_and_the_skip_passes_it() {
+    let derived = |sid: &str, ids: &[(&str, &str)]| p1_derived(sid, ids);
+    let cases = [
+        ("an unlisted id", derived("B", &[("PAYLOAD-n0", "clear")])),
+        ("a record of another session", derived("Z", &[("PAYLOAD-excluded", "clear")])),
+        ("a malformed record", p1_put(&derived("B", &[("PAYLOAD-excluded", "clear")]), "v", json!(2))),
+        ("a user text that names it", cu("PAYLOAD-excluded derived-from")),
+    ];
+    for (what, rec) in cases {
+        let lab = p4_lab(json!({}));
+        p1_exclude(&lab, "PAYLOAD-excluded", true);
+        let tp = p4_claude(&lab, &[cu("WORK-a"), rec, ca("WORK-b")]);
+        p4_check(&lab, lab.t + 30 * H);
+        assert!(!p1_off(&lab, "B"), "{what}");
+        assert_eq!(p4_rows(&lab).len(), 1, "{what}: {:?}", lab.log());
+        p4_cleared(&lab, Host::Claude, "B", len(&tp));
+        assert!(lab.fake.inputs().is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn p4_a_marker_that_cannot_be_looked_at_moves_nothing_and_the_session_is_judged_again() {
+    let lab = p4_lab(json!({}));
+    let marker = p1_marker(&lab, "PAYLOAD-unreadable");
+    // a folder at the marker's path: not a marker, not known
+    std::fs::create_dir_all(&marker).unwrap();
+    let tp = p4_claude(&lab, &[cu("WORK-a"), p1_derived("B", &[("PAYLOAD-unreadable", "clear")]), ca("WORK-b")]);
+    p4_check(&lab, lab.t + 30 * H);
+    assert!(p4_rows(&lab).is_empty() && !p1_off(&lab, "B") && lab.fake.inputs().is_empty());
+    assert!(lab.ses(Host::Claude, "B").pending.is_some());
+    assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"));
+    // looked at again at the next look, now known to be no marker
+    std::fs::remove_dir(&marker).unwrap();
+    p4_check(&lab, lab.t + 31 * H);
+    assert_eq!(p4_rows(&lab).len(), 1);
+    p4_cleared(&lab, Host::Claude, "B", len(&tp));
+}
+
+/// `n` megabytes of filler records, then the given ones.
+fn p4_filler(tp: &Path, mb: usize, then: &[Value]) {
+    let line = cu(&"x".repeat(1_000_000));
+    for _ in 0..mb {
+        append(tp, std::slice::from_ref(&line));
+    }
+    append(tp, then);
+}
+
+#[test]
+fn p4_a_record_past_a_window_and_past_one_look_excludes_the_session_and_the_scan_resumes_across_looks() {
+    // past the first window, inside one look
+    let lab = p4_lab(json!({}));
+    p1_exclude(&lab, "PAYLOAD-excluded", true);
+    let tp = lab.transcript("b");
+    p4_filler(&tp, 9, &[p1_derived("B", &[("PAYLOAD-excluded", "clear")])]);
+    lab.pending(Host::Claude, "B", &tp, lab.t);
+    set_mtime(&tp, lab.t);
+    p4_check(&lab, lab.t + 30 * H);
+    assert!(p1_off(&lab, "B") && p4_rows(&lab).is_empty());
+    // past the four windows of one look: the next look goes on, from where this one stopped
+    let lab = p4_lab(json!({}));
+    p1_exclude(&lab, "PAYLOAD-excluded", true);
+    let tp = lab.transcript("b");
+    p4_filler(&tp, 36, &[p1_derived("B", &[("PAYLOAD-excluded", "clear")])]);
+    lab.pending(Host::Claude, "B", &tp, lab.t);
+    set_mtime(&tp, lab.t);
+    let windows = Arc::new(Mutex::new(0usize));
+    let w2 = windows.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "skip-window" {
+            *w2.lock().unwrap() += 1;
+        }
+    }));
+    p4_check(&lab, lab.t + 30 * H);
+    assert_eq!(*windows.lock().unwrap(), 4, "the windows of one look");
+    assert!(!p1_off(&lab, "B") && p4_rows(&lab).is_empty());
+    assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"), "nothing moves between looks");
+    p4_check(&lab, lab.t + 31 * H);
+    assert_eq!(*windows.lock().unwrap(), 4 + 1, "the rest of the file: one more window");
+    assert!(p1_off(&lab, "B") && p4_rows(&lab).is_empty());
+}
+
+#[test]
+fn p4_a_restart_forgets_the_scan_and_it_begins_again_from_the_position() {
+    let mut lab = p4_lab(json!({}));
+    let tp = lab.transcript("b");
+    p4_filler(&tp, 36, &[cu("WORK-end")]);
+    lab.pending(Host::Claude, "B", &tp, lab.t);
+    set_mtime(&tp, lab.t);
+    let windows = Arc::new(Mutex::new(0usize));
+    let probe = |windows: &Arc<Mutex<usize>>| {
+        let w2 = windows.clone();
+        let p: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |what| {
+            if what == "skip-window" {
+                *w2.lock().unwrap() += 1;
+            }
+        });
+        p
+    };
+    lab.core.summarizer.set_test_probe(probe(&windows));
+    p4_check(&lab, lab.t + 30 * H);
+    assert_eq!(*windows.lock().unwrap(), 4);
+    lab.reopen();
+    lab.core.summarizer.set_test_probe(probe(&windows));
+    p4_check(&lab, lab.t + 31 * H);
+    assert_eq!(*windows.lock().unwrap(), 4 + 4, "from the start again: a fresh look of four windows, not the one window left");
+    assert!(p4_rows(&lab).is_empty());
+    p4_check(&lab, lab.t + 32 * H);
+    assert_eq!(*windows.lock().unwrap(), 4 + 4 + 1, "the last window of the scan");
+    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
+}
+
+// ---- races: the end is fixed at the judgment ----
+
+/// A change the test makes while the scan of the skipped range reads its first window.
+fn p4_during(lab: &Lab, f: impl Fn(&Core) + Send + Sync + 'static) {
+    let core = Arc::downgrade(&lab.core);
+    let fired = Arc::new(Mutex::new(false));
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "skip-window" && !std::mem::replace(&mut *fired.lock().unwrap(), true) {
+            f(&core.upgrade().unwrap());
+        }
+    }));
+}
+
+/// The skip is abandoned: nothing moved past the old end, the old work still waits, and once the session is judged again (it is active
+/// now) the new turn is summarized, exactly once, with the old work.
+fn p4_abandoned(lab: &Lab, host: Host, tp: &Path, end: i64, w: i64) {
+    assert!(p4_rows(lab).is_empty(), "{:?}", lab.log());
+    assert!(lab.ses(host, "A").pending.is_some(), "the wait stays");
+    assert!(lab.col(host, "A", "summary_offset").unwrap().parse::<i64>().unwrap() <= end, "never past the end of the judgment");
+    assert_eq!(lab.col(host, "A", "summary_offset").as_deref(), Some("0"));
+    assert!(lab.fake.inputs().is_empty());
+    // judged again: active now, so it runs normally
+    p4_check(lab, w + 10 * MIN);
+    p4_check(lab, w + 20 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert!(ins[0].contains("NEWTURN") && ins[0].contains("WORK-A"), "the new turn and the old work: {}", ins[0]);
+    assert_eq!(ins[0].matches("NEWTURN").count(), 1);
+    assert!(p4_rows(lab).is_empty());
+    assert_eq!(lab.col(host, "A", "summary_offset"), Some(len(tp).to_string()));
+}
+
+#[test]
+fn p4_a_prompt_hook_during_the_scan_abandons_the_skip_and_the_new_turn_is_never_consumed() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let end = len(&tp);
+    let w = t + 30 * H;
+    p4_clock(&lab, w);
+    let (req, tp2) = (lab.req(Host::Codex, "prompt", "A", Some(&tp)), tp.clone());
+    p4_during(&lab, move |core| {
+        append(&tp2, &[xu("NEWTURN-prompt")]);
+        set_mtime(&tp2, w);
+        core.hook_at(Host::Codex, &req, w);
+    });
+    lab.check(w);
+    lab.hook(Host::Codex, "stop", "A", Some(&tp), w + MIN);
+    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    lab.sql("UPDATE session SET handoff=0");
+    // the hook came while the turn was open: the skip is gone and the position stands
+    assert!(p4_rows(&lab).is_empty());
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
+    p4_abandoned_after_stop(&lab, Host::Codex, &tp, end, w);
+}
+
+/// `p4_abandoned` for a case whose Stop already came.
+fn p4_abandoned_after_stop(lab: &Lab, host: Host, tp: &Path, end: i64, w: i64) {
+    assert!(lab.ses(host, "A").pending.is_some());
+    assert!(lab.col(host, "A", "summary_offset").unwrap().parse::<i64>().unwrap() <= end);
+    p4_check(lab, w + 10 * MIN);
+    p4_check(lab, w + 20 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert!(ins[0].contains("NEWTURN") && ins[0].contains("WORK-A"), "{}", ins[0]);
+    assert_eq!(ins[0].matches("NEWTURN").count(), 1);
+    assert!(p4_rows(lab).is_empty());
+    assert_eq!(lab.col(host, "A", "summary_offset"), Some(len(tp).to_string()));
+}
+
+#[test]
+fn p4_a_stop_during_the_scan_abandons_the_skip() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let end = len(&tp);
+    let w = t + 30 * H;
+    p4_clock(&lab, w);
+    let (req, tp2) = (lab.req(Host::Codex, "stop", "A", Some(&tp)), tp.clone());
+    p4_during(&lab, move |core| {
+        append(&tp2, &[xu("NEWTURN-stop")]);
+        set_mtime(&tp2, w);
+        core.hook_at(Host::Codex, &req, w);
+        summarizer::stop_read(core, Host::Codex, "A").unwrap();
+    });
+    lab.check(w);
+    assert!(p4_rows(&lab).is_empty() && lab.ses(Host::Codex, "A").pending.is_some());
+    p4_abandoned_after_stop(&lab, Host::Codex, &tp, end, w);
+}
+
+#[test]
+fn p4_an_append_without_a_hook_during_the_scan_abandons_the_skip_and_is_summarized() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let end = len(&tp);
+    let w = t + 30 * H;
+    p4_clock(&lab, w);
+    let tp2 = tp.clone();
+    p4_during(&lab, move |_| {
+        append(&tp2, &[xu("NEWTURN-append")]);
+        set_mtime(&tp2, w);
+    });
+    lab.check(w);
+    p4_abandoned(&lab, Host::Codex, &tp, end, w);
+}
+
+#[test]
+fn p4_an_unfinished_last_line_and_a_position_at_the_end_are_skipped_to_the_last_complete_line() {
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    let end = len(&tp);
+    append_bytes(&tp, "{\"type\": \"event_msg\", \"payload\": {\"type\": \"item_comp");
+    set_mtime(&tp, t);
+    p4_check(&lab, t + 30 * H);
+    assert_eq!(p4_rows(&lab).len(), 1);
+    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(end.to_string()), "the unfinished line stays");
+    assert!(len(&tp) > end);
+    // a position already at the end of the file
+    let lab = p4_lab(json!({}));
+    let t = lab.t;
+    let tp = p4_session(&lab, Host::Codex, "A", t);
+    lab.sql(&format!("UPDATE session SET summary_offset = {}", len(&tp)));
+    p4_check(&lab, t + 30 * H);
+    assert_eq!(p4_rows(&lab).len(), 1);
+    p4_cleared(&lab, Host::Codex, "A", len(&tp));
+}
+
+#[test]
+fn p4_a_rewrite_or_a_replaced_file_during_the_scan_abandons_the_skip() {
+    for how in 0..2 {
+        let lab = p4_lab(json!({}));
+        let t = lab.t;
+        let tp = p4_session(&lab, Host::Codex, "A", t);
+        let end = len(&tp);
+        let w = t + 30 * H;
+        p4_clock(&lab, w);
+        let tp2 = tp.clone();
+        p4_during(&lab, move |_| {
+            if how == 0 {
+                // cut short
+                std::fs::write(&tp2, "").unwrap();
+            } else {
+                // another file at the path, longer
+                std::fs::remove_file(&tp2).unwrap();
+                append(&tp2, &[xu("WORK-replaced"), xu("WORK-replaced-more")]);
+            }
+            set_mtime(&tp2, w);
+        });
+        lab.check(w);
+        assert!(p4_rows(&lab).is_empty(), "case {how}: {:?}", lab.log());
+        assert!(lab.col(Host::Codex, "A", "summary_offset").unwrap().parse::<i64>().unwrap() <= end, "case {how}");
+        assert!(lab.ses(Host::Codex, "A").pending.is_some(), "case {how}");
+    }
+}
+
+#[test]
+fn p4_each_of_the_hook_generation_the_stop_and_the_open_turn_alone_abandons_the_skip_at_the_commit() {
+    // no append: the file is as judged, so only the session row's own guards can stop the update
+    for (what, set) in [("hook generation", "hook_seq = hook_seq + 1"), ("stop", "stop_seq = stop_seq + 1"), ("open turn", "turn_open = 1")] {
+        let lab = p4_lab(json!({}));
+        let t = lab.t;
+        p4_session(&lab, Host::Codex, "A", t);
+        p4_clock(&lab, t + 30 * H);
+        let set = set.to_string();
+        p4_during(&lab, move |core| {
+            core.conn().execute(&format!("UPDATE session SET {set} WHERE session_id = 'A'"), []).unwrap();
+        });
+        lab.check(t + 30 * H);
+        assert!(p4_rows(&lab).is_empty(), "{what}: {:?}", lab.log());
+        assert!(lab.ses(Host::Codex, "A").pending.is_some(), "{what}");
+        assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"), "{what}");
+        assert!(lab.fake.inputs().is_empty(), "{what}");
+    }
 }

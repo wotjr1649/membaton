@@ -76,6 +76,7 @@ pub fn example() -> serde_json::Value {
             "open_turn_chars": 10000,
             "open_turn_interval_minutes": 10,
             "open_turn_cap_percent": 80,
+            "skip_after": "24h",
             "codex_path": null,
             "claude_path": null
         }

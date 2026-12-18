@@ -378,6 +378,8 @@ pub struct State {
     pub(crate) candidates: Arc<crate::evidence::Candidates>,
     /// The sessions examined in the round under way (spec 3): each is looked at once per round.
     round: Mutex<HashSet<Key>>,
+    /// The scan of a stale wait's skipped range between looks (0020 spec 4), per session. Memory only: a restart scans again.
+    stale: Mutex<HashMap<Key, StaleScan>>,
     /// Sessions with a run in progress: no prune takes their rows.
     running: Mutex<Vec<Key>>,
     #[cfg(debug_assertions)]
@@ -410,6 +412,7 @@ impl State {
             heads: Mutex::default(),
             candidates: Arc::default(),
             round: Mutex::default(),
+            stale: Mutex::default(),
             running: Mutex::default(),
             #[cfg(debug_assertions)]
             pass_limit: std::sync::atomic::AtomicUsize::new(RUNS_PER_CHECK),
@@ -433,6 +436,7 @@ impl State {
         self.measured.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.counting.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
+        self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
     }
 
     /// A session switched off (U120): its size measurements and quote offer go.
@@ -441,6 +445,7 @@ impl State {
         self.measured.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.counting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        self.stale.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.candidates.forget(host, session);
     }
 
@@ -1491,7 +1496,14 @@ fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut HashSet<Key
             continue;
         }
         // a shorter source restarts its position first, whatever else decides whether the session is called now
-        if !rebase_seen(core, &mut p)? || !ready(core, s, &p, w) {
+        if !rebase_seen(core, &mut p)? {
+            continue;
+        }
+        // a closed turn whose latest activity is at least `skip_after` old is not called (spec 4): judged here, where a run could start
+        if !p.speculative && !p.turn_open && !matches!(stale_wait(core, s, &p, w)?, Stale::No) {
+            continue;
+        }
+        if !ready(core, s, &p, w) {
             continue;
         }
         match due(core, s, &p, w) {
@@ -1571,6 +1583,146 @@ fn reset_position(core: &Core, p: &Pending, clear_hold: bool) -> rusqlite::Resul
     core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     core.summarizer.counting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
     Ok(Some(start))
+}
+
+/// What the scan of a stale wait remembers between looks: the session as judged, the fixed end of the skip and where the next look goes on.
+#[derive(Debug, Clone)]
+struct StaleScan {
+    hook_seq: i64,
+    stop_seq: i64,
+    /// The position the skip starts from (offset, item).
+    from: (u64, i64),
+    /// The end E of the skip, fixed at the judgment: the end of the last complete line then. The scan covers [from, E) and nothing moves past E.
+    end: u64,
+    /// The file as judged: identity, length and modification time; None: missing.
+    file: Option<FileAt>,
+    next: u64,
+}
+
+type FileAt = (Option<(u32, u64)>, u64, Option<i64>);
+
+/// The file at `path` as the judgment of a stale wait pins it; None for a missing one. Any other error says nothing.
+fn file_at(path: &Path) -> std::io::Result<Option<FileAt>> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some((evidence::file_state(path).map(|s| s.0), m.len(), mtime_ms(path)))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the judgment of a stale wait decided at this look.
+enum Stale {
+    /// Not stale, or not judged: the session goes on by the usual rules.
+    No,
+    /// Stale, but the skip is not done at this look (a scan under way, a lineage exclusion, a change, a database that said no).
+    Wait,
+    /// The wait ended without a call.
+    Skipped,
+}
+
+/// A pending, closed-turn session whose latest activity (the later of its last hook and its transcript's modification) is at least
+/// `summarizer.skip_after` old is skipped (0020 spec 4): nothing is sent, the position moves to the end E of the last complete line as it
+/// was at the judgment, and the state of the wait is cleared. The skipped range [position, E) is first read for lineage, in the usual windows
+/// (at most `WINDOWS_PER_LOOK` a look, resuming at the next look): a `derived-from` record that lists an excluded session excludes this
+/// one and nothing moves; a marker that cannot be looked at moves nothing either. The guarded update applies only while the hook
+/// generation, the Stop, the closed turn and the file are as judged, so a resumed session's new turn is never consumed. Judged only with the
+/// value of `policy::peek_now`.
+fn stale_wait(core: &Core, s: &SummarizerSettings, p: &Pending, w: i64) -> rusqlite::Result<Stale> {
+    let (h, sid) = (p.host.as_str(), p.session_id.as_str());
+    let key: Key = (h, sid.to_string());
+    let scans = || core.summarizer.stale.lock().unwrap_or_else(|e| e.into_inner());
+    let path = Path::new(&p.path);
+    let Some(now) = policy::peek_now(&core.conn(), w)? else {
+        scans().remove(&key);
+        return Ok(Stale::No);
+    };
+    let limit = i64::try_from(s.skip_after.as_millis()).unwrap_or(i64::MAX);
+    if now - p.last_seen_ms.max(mtime_ms(path).unwrap_or(0)) < limit {
+        scans().remove(&key);
+        return Ok(Stale::No);
+    }
+    // stale from here: whatever does not end in the skip leaves the session as it is
+    let abandon = || -> rusqlite::Result<Stale> {
+        scans().remove(&key);
+        Ok(Stale::Wait)
+    };
+    let Ok(file) = file_at(path) else { return abandon() };
+    let kept = scans().get(&key).filter(|c| c.hook_seq == p.hook_seq && c.stop_seq == p.stop_seq && c.from == (p.offset, p.item) && c.file == file).cloned();
+    let mut c = match kept {
+        Some(c) => c,
+        None => {
+            // judged anew: E is the end of the last complete line now (a missing source has nothing to scan, its position stays)
+            let end = match (&file, transcript::last_lf_end(path)) {
+                (None, _) => p.offset,
+                (Some(_), Ok(e)) => e,
+                (Some(_), Err(_)) => return abandon(),
+            };
+            StaleScan { hook_seq: p.hook_seq, stop_seq: p.stop_seq, from: (p.offset, p.item), end, file, next: p.offset.min(end) }
+        }
+    };
+    let mut windows = 0;
+    while c.next < c.end {
+        if windows == WINDOWS_PER_LOOK || core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            scans().insert(key.clone(), c);
+            return Ok(Stale::Wait);
+        }
+        windows += 1;
+        core.summarizer.probe("skip-window");
+        match transcript::read_window(path, c.next) {
+            Ok(Window::Lines { start, end, text, .. }) if start == c.next => {
+                let upto = c.end.min(end) - start;
+                for line in text[..upto as usize].split(|&b| b == b'\n') {
+                    if !line.windows(12).any(|x| x == b"derived-from") {
+                        continue;
+                    }
+                    // the ordinary rules: only a whole lineage record of this session proves anything
+                    if let Class::Derived(ids) = transcript::classify(p.host, sid, line, &|t: &str| t.to_string()) {
+                        match exclusion::inherit(core, p.host, sid, &ids.0)? {
+                            exclusion::State::Normal => {}
+                            // excluded (nothing moves) or a marker that cannot be looked at (judged again at the next look)
+                            _ => return abandon(),
+                        }
+                    }
+                }
+                c.next = start + upto;
+            }
+            // an over-long line is left out, as a run does
+            Ok(Window::Skip { end, rebased: false, .. }) => c.next = end.min(c.end),
+            // shorter than the position, or no complete line where the judgment saw one: the file changed
+            _ => return abandon(),
+        }
+    }
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // the file as judged, and the session as judged, are re-read inside the transaction that moves the position
+    let unchanged = file_at(path).is_ok_and(|f| f == c.file) && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)?;
+    let n = if unchanged {
+        tx.execute(
+            &format!(
+                "UPDATE session SET pending_ms=NULL, handoff=0, fails=0, summary_offset=?7, {RESET}
+                 WHERE host=?1 AND session_id=?2 AND project_id=?3 AND transcript_path=?4 AND summary_offset=?5 AND summary_item=?6
+                   AND hook_seq=?8 AND stop_seq=?9 AND turn_open=0 AND pending_ms IS NOT NULL"
+            ),
+            params![h, sid, p.project_id, p.path, p.offset as i64, p.item, c.end as i64, c.hook_seq, c.stop_seq],
+        )?
+    } else {
+        0
+    };
+    if n == 1 {
+        tx.execute("DELETE FROM meta WHERE k=?1", [open_key(h, sid)])?;
+        crate::taskctl::set_flow_mark(&tx, h, sid, None)?;
+        tx.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (?1, ?2, ?3, 'skipped_stale')", params![w, h, sid])?;
+    }
+    tx.commit()?;
+    drop(conn);
+    scans().remove(&key);
+    if n == 0 {
+        return Ok(Stale::Wait);
+    }
+    core.summarizer.measured.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    core.summarizer.counting.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    log(core, h, &format!("stale wait skipped: session {sid}"));
+    Ok(Stale::Skipped)
 }
 
 /// The meta key of a session first seen inside a conversation: its position never restarts before the end of its file.
