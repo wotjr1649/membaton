@@ -6,4 +6,5 @@
 - First audit HOLD fixed: repeated keys in `sessions` elements and `backup`, lineage in the quote evidence reader, excerpt ranges of parser 6 stay valid, no frequency words. See `artifacts/0019/u15-audit.md`.
 - Evidence is private in `artifacts/0019/`. No release, installation or paid run is authorized.
 - P1 (Claude records, lineage exclusion, parser 7): red then green, full tests, Clippy and load tests passed; independent review ACCEPT after one added test. See `artifacts/0019/p1-worker.md` and `p1-review.md`.
-- Next: P2 Codex web search actions. P1 and P2 ship together; no P1-only build runs on the owner database.
+- P2 (Codex `other` and `findInPage` with a null `url`): red then green, full tests, Clippy and load tests passed; independent review ACCEPT. See `p2-worker.md` and `p2-review.md`.
+- Next: P3 backlog drain check and whole-change review. P1 and P2 ship together.

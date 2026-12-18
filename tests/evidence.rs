@@ -1124,3 +1124,24 @@ fn the_plain_check_without_a_judgment_gives_no_evidence_when_the_window_holds_a_
     let without = lines(d.path(), "without.jsonl", &[typed]);
     assert_eq!(check(Host::Claude, "s1", &without, "keep the report order stable"), "strong");
 }
+
+
+// ---- 0019 P2: words carried only by the new web search actions are no evidence ----
+
+#[test]
+fn words_carried_only_by_the_new_web_search_actions_are_no_quote_and_hide_no_typed_text() {
+    let search = |action: Value, query: &str| {
+        json!({"timestamp": "2000-01-01T00:00:00.000Z", "type": "event_msg", "payload": {"type": "item_completed", "thread_id": "th", "turn_id": "tu", "started_at_ms": 1, "completed_at_ms": 2,
+            "item": {"type": "Extension", "kind": "web.search", "id": "ws", "query": query, "action": action, "results": [{"PAYLOAD": "the secret result words"}]}}})
+    };
+    let recs = [
+        meta("s1", "codex-tui"),
+        search(json!({"type": "other"}), ""),
+        codex(&["Please keep the report order stable, always."]),
+        search(json!({"type": "findInPage", "url": null, "pattern": "unique pattern words here"}), "unique query words here"),
+    ];
+    assert_eq!(codex_check(&recs, "keep the report order stable"), "strong");
+    for words in ["unique pattern words here", "unique query words here", "the secret result words"] {
+        assert_eq!(codex_check(&recs, words), "not_found", "{words}");
+    }
+}

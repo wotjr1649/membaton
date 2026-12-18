@@ -506,6 +506,8 @@ enum FieldKind {
     Lineage,
     /// The object of a file history delta (`CLAUDE_BACKUP`).
     Backup,
+    /// A nonblank string, or null.
+    NameOrNull,
 }
 
 /// Claude request and state records (0018 spec 3, Claude bookkeeping records): every field besides `type` and a nonempty
@@ -615,6 +617,7 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
         FieldKind::Via => matches!(v.as_str(), Some("clear" | "compact")),
         FieldKind::Lineage => v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|e| object_ok(e, CLAUDE_SESSION))),
         FieldKind::Backup => object_ok(v, CLAUDE_BACKUP),
+        FieldKind::NameOrNull => v.is_null() || nonblank(v),
     }
 }
 
@@ -1047,12 +1050,13 @@ const CODEX_WEB_ITEM: &[(&str, FieldKind)] = &[
     ("results", FieldKind::Arr),
 ];
 
-/// The three actions of a web search, each with exactly its fields; any other action is unknown.
+/// The four actions of a web search (0019 spec 6), each with exactly its fields; any other action is unknown.
 fn web_action_ok(a: &Value) -> bool {
     let kind = FieldKind::Name;
     match a["type"].as_str() {
         Some("openPage") => object_ok(a, &[("type", FieldKind::Lit("openPage")), ("url", kind)]),
-        Some("findInPage") => object_ok(a, &[("type", FieldKind::Lit("findInPage")), ("url", kind), ("pattern", kind)]),
+        Some("findInPage") => object_ok(a, &[("type", FieldKind::Lit("findInPage")), ("url", FieldKind::NameOrNull), ("pattern", kind)]),
+        Some("other") => object_ok(a, &[("type", FieldKind::Lit("other"))]),
         Some("search") => {
             object_ok(a, &[("type", FieldKind::Lit("search")), ("query", FieldKind::StrOrNull), ("queries", FieldKind::StrsOrNull)])
                 && (nonblank(&a["query"]) || a["queries"].as_array().is_some_and(|q| q.iter().any(nonblank)))

@@ -11027,7 +11027,8 @@ fn p7a_a_web_search_extension_needs_every_exact_field_at_every_level() {
         for k in action.as_object().unwrap().keys() {
             let path = format!("payload.item.action.{k}");
             assert!(is_unknown(Host::Codex, &cx_del(&base, &path)), "{path} removed");
-            if !(search && k != "type") {
+            // a search holds nulls by design, and a findInPage url may be null (0019)
+            if !(search && k != "type") && !(action["type"] == "findInPage" && k == "url") {
                 assert!(is_unknown(Host::Codex, &cx_put(&base, &path, Value::Null)), "{path} null");
             }
         }
@@ -11057,9 +11058,14 @@ fn p7a_a_web_search_extension_needs_every_exact_field_at_every_level() {
         cx_check(&base, "payload.item.action.type", &[], &[json!("click"), json!("openpage"), json!("OpenPage"), json!("search_"), json!(""), json!(1), json!(null), json!("findinpage")]);
     }
     for (a, keys) in [(p7a_open(), ["url"].as_slice()), (p7a_find(), ["url", "pattern"].as_slice())] {
-        let base = p7a_web(a);
+        let base = p7a_web(a.clone());
         for k in keys {
-            cx_check(&base, &format!("payload.item.action.{k}"), &[json!("x"), json!("https://x/y")], &[json!(""), json!(" "), json!(1), json!(null), json!([]), json!({})]);
+            // only a findInPage url may be null (0019)
+            let null_ok = a["type"] == "findInPage" && *k == "url";
+            let mut bad = vec![json!(""), json!(" "), json!(1), json!([]), json!({})];
+            let mut ok = vec![json!("x"), json!("https://x/y")];
+            if null_ok { ok.push(json!(null)) } else { bad.push(json!(null)) }
+            cx_check(&base, &format!("payload.item.action.{k}"), &ok, &bad);
         }
     }
     // mixed siblings: an action with another action's field
@@ -14876,3 +14882,225 @@ fn p1_a_very_long_sessions_list_is_judged_correctly() {
 }
 
 // ---- the lineage end to end through the quote check (tests/session_off.rs) and the reader (tests/evidence.rs) ----
+
+
+// ---- 0019 P2 (U217): Codex web search actions: "other" with no field and findInPage with a null url ----
+// Synthetic, inert content only: every value that must never reach a backend, a log or a store carries the word PAYLOAD.
+
+fn p2_other() -> Value {
+    json!({"type": "other"})
+}
+fn p2_find_null() -> Value {
+    json!({"type": "findInPage", "url": null, "pattern": "PAYLOAD-pattern"})
+}
+/// The observed forms: the item's query is blank for "other"; results hold opaque elements, with and without optional members.
+fn p2_web(action: Value) -> Value {
+    let w = p7a_web(action.clone());
+    let w = if action["type"] == "other" { cx_put(&w, "payload.item.query", json!("")) } else { w };
+    cx_put(&w, "payload.item.results", json!([{"title": "PAYLOAD-t", "url": "https://PAYLOAD.invalid/a", "snippet": "PAYLOAD-s"}, {"PAYLOAD-only": null}, "PAYLOAD-x", [], 3]))
+}
+fn p2_forms() -> [Value; 2] {
+    [p2_web(p2_other()), p2_web(p2_find_null())]
+}
+
+#[test]
+fn p2_the_two_observed_actions_are_confirmed_exclusions_only_for_codex() {
+    for v in p2_forms() {
+        assert_eq!(kind(Host::Codex, &v), transcript::Class::Left, "{v}");
+        assert!(is_unknown(Host::Claude, &v), "a Claude transcript has no such record: {v}");
+    }
+    // the item's own query may hold anything a string can, with either action; the results stay opaque
+    for action in [p2_other(), p2_find_null()] {
+        for q in [json!(""), json!(" "), json!("PAYLOAD-q")] {
+            for results in [json!([]), json!([{"a": 1, "a": 2}]), json!([null, [], {"PAYLOAD": {"x": [1, 2]}}])] {
+                let v = cx_put(&cx_put(&p7a_web(action.clone()), "payload.item.query", q.clone()), "payload.item.results", results);
+                assert_eq!(kind(Host::Codex, &v), transcript::Class::Left, "{v}");
+            }
+        }
+    }
+    // the findInPage that was accepted before is unchanged
+    assert_eq!(kind(Host::Codex, &p7a_web(p7a_find())), transcript::Class::Left);
+}
+
+#[test]
+fn p2_nothing_wider_than_the_two_observed_actions_is_accepted() {
+    let other = p7a_web(p2_other());
+    let find = p7a_web(p2_find_null());
+    let open = p7a_web(p7a_open());
+    let a = |_: &Value, k: &str| format!("payload.item.action.{k}");
+    let mut bad: Vec<(String, Value)> = Vec::new();
+    // "other" carries only its type: any extra member, whatever it holds, makes it unknown
+    for k in ["query", "queries", "url", "pattern", "PAYLOAD-extra", "kind", "id"] {
+        for v in [json!(null), json!(""), json!("PAYLOAD"), json!(1), json!([]), json!({})] {
+            bad.push((format!("other + {k} = {v}"), cx_put(&other, &a(&other, k), v)));
+        }
+    }
+    for v in ["Other", "OTHER", "other ", "oth3r", "others", "", " other"] {
+        bad.push((format!("type {v:?}"), cx_put(&other, &a(&other, "type"), json!(v))));
+    }
+    bad.push(("other without type".into(), cx_del(&other, &a(&other, "type"))));
+    // findInPage: the url is a nonblank string or null, the pattern a nonblank string, nothing else
+    for v in [json!(""), json!(" "), json!(1), json!(true), json!([]), json!({}), json!(["u"])] {
+        bad.push((format!("find url {v}"), cx_put(&find, &a(&find, "url"), v)));
+    }
+    bad.push(("find without url".into(), cx_del(&find, &a(&find, "url"))));
+    for v in [json!(null), json!(""), json!(" "), json!(1), json!(true), json!([]), json!({})] {
+        bad.push((format!("find pattern {v}"), cx_put(&find, &a(&find, "pattern"), v)));
+    }
+    bad.push(("find without pattern".into(), cx_del(&find, &a(&find, "pattern"))));
+    for k in ["query", "queries", "PAYLOAD-extra", "text"] {
+        bad.push((format!("find + {k}"), cx_put(&find, &a(&find, k), json!("PAYLOAD"))));
+    }
+    // openPage keeps a nonblank url: null is no form of it
+    for v in [json!(null), json!(""), json!(" "), json!(1)] {
+        bad.push((format!("open url {v}"), cx_put(&open, &a(&open, "url"), v)));
+    }
+    // other action types and the other action's fields on a new one
+    for v in ["click", "find", "findinpage", "open_page", "navigate", "unknown"] {
+        bad.push((format!("action {v}"), cx_put(&other, "payload.item.action", json!({"type": v}))));
+        bad.push((format!("action {v} with url"), cx_put(&other, "payload.item.action", json!({"type": v, "url": "PAYLOAD"}))));
+    }
+    // the envelope and the item are as strict as before
+    for base in [&other, &find] {
+        for (path, v) in [("payload.item.PAYLOAD-extra", json!(1)), ("payload.PAYLOAD-extra", json!(1)), ("PAYLOAD-extra", json!(1)), ("payload.item.kind", json!("web.fetch")), ("payload.item.query", json!(null)), ("payload.item.results", json!({}))] {
+            bad.push((format!("{path} = {v}"), cx_put(base, path, v)));
+        }
+        for path in ["payload.item.query", "payload.item.results", "payload.item.action", "payload.item.id"] {
+            bad.push((format!("without {path}"), cx_del(base, path)));
+        }
+    }
+    assert!(bad.len() > 100, "{}", bad.len());
+    for (what, v) in &bad {
+        assert!(is_unknown(Host::Codex, v), "{what}: {v}");
+    }
+    // a Claude record of the same words, and an ordinary item with the same words
+    assert!(matches!(kind(Host::Codex, &xu("other findInPage url null PAYLOAD")), transcript::Class::Items(_)));
+    assert!(matches!(kind(Host::Codex, &xa("{\"type\":\"other\"}")), transcript::Class::Items(_)));
+}
+
+#[test]
+fn p2_a_key_repeated_at_any_level_of_the_new_actions_is_unknown_in_any_order_or_spelling() {
+    for action in [p2_other(), p2_find_null()] {
+        let base = p2_web(action.clone());
+        assert!(p7a_is_left(Host::Codex, &base.to_string()));
+        let all = p7a_repeats(&base);
+        assert_eq!(all.len(), 8 * (4 + 6 + 6 + action.as_object().unwrap().len()), "{action}");
+        for raw in &all {
+            assert!(p7a_is_unknown(Host::Codex, raw), "{raw}");
+            assert!(p7a_is_unknown(Host::Claude, raw), "{raw}");
+        }
+    }
+}
+
+#[test]
+fn p2_the_text_around_the_new_actions_is_summarized_exactly_once_and_nothing_opaque_leaks() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    let [other, find] = p2_forms();
+    append(&tp, &[other.clone(), xu("alpha-before"), find.clone(), xa("beta-between"), other.clone(), find.clone(), xu("gamma-after"), find]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.check(t + 6 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 1, "{ins:?}");
+    assert_eq!(cx_session(&ins[0]).lines().collect::<Vec<_>>(), ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"], "{}", ins[0]);
+    assert!(!ins[0].contains("PAYLOAD") && !ins[0].contains("findInPage"), "{}", ins[0]);
+    let s = lab.ses(Host::Codex, "A");
+    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None));
+    assert_eq!(lab.col(Host::Codex, "A", "block_len"), None);
+    lab.check(t + 7 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1, "never read again");
+    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 8 * MIN);
+    assert!(!r.output.contains("PAYLOAD"), "{}", r.output);
+    assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "no value of an opaque field reached a store or a log");
+}
+
+#[test]
+fn p2_a_rejected_action_stops_the_run_at_its_own_line_with_the_earlier_input_processed_once() {
+    let bads = [
+        ("other with a query", cx_put(&p2_web(p2_other()), "payload.item.action.query", json!("PAYLOAD-q"))),
+        ("findInPage with a blank url", cx_put(&p2_web(p2_find_null()), "payload.item.action.url", json!(""))),
+        ("an unknown action", cx_put(&p2_web(p2_other()), "payload.item.action", json!({"type": "click"}))),
+    ];
+    for (what, bad) in bads {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let good = [xu("before-x"), p2_web(p2_other()), p2_web(p2_find_null())];
+        append(&tp, &good);
+        append(&tp, &[bad, xu("after-x")]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
+        assert!(ins[0].contains("User: before-x") && !ins[0].contains("after-x") && !ins[0].contains("PAYLOAD"), "{what}: {}", ins[0]);
+        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(good.iter().map(rec_len).sum::<i64>()), "{what}");
+        assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
+    }
+}
+
+#[test]
+fn p2_a_parser_6_block_on_each_action_recovers_once_without_crossing_the_next_unknown_line() {
+    for first in p2_forms() {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let hash = membaton::scope::sha256_hex(first.to_string().as_bytes());
+        let [other, find] = p2_forms();
+        append(&tp, &[first, xu("before-record"), other, find, xa("after-record")]);
+        let end = len(&tp);
+        append(&tp, &[cx_put(&u213_sleep(), "payload.item.kind", json!("other")), xu("not-yet")]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        lab.sql(&format!("UPDATE session SET retry_ms={},retry_reason='format_unknown',block_parser=6,block_len={},hold_record_sha='{hash}' WHERE session_id='A'", t + 600 * MIN, len(&tp)));
+        lab.reopen();
+        lab.check(t + 6 * MIN);
+        let inputs = lab.fake.inputs();
+        assert_eq!(inputs.len(), 1, "{inputs:?}");
+        assert!(inputs[0].contains("before-record") && inputs[0].contains("after-record"), "{}", inputs[0]);
+        assert!(!inputs[0].contains("PAYLOAD") && !inputs[0].contains("not-yet"), "{}", inputs[0]);
+        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(end));
+        assert_eq!(lab.col(Host::Codex, "A", "block_parser").as_deref(), Some("7"));
+        lab.check(t + 7 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "not read into a second call");
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
+    }
+}
+
+#[test]
+fn p2_a_codex_session_that_moves_on_to_a_new_blocker_is_told_once_and_one_that_reaches_the_end_is_not_told() {
+    for to_the_end in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let old_blocker = cx_put(&u213_sleep(), "payload.item.kind", json!("old"));
+        append(&tp, &[xu("keep-y"), old_blocker]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        let keep = rec_len(&xu("keep-y"));
+        let old = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 7 * MIN)).expect("told of the old blocker");
+        ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&old), t + 8 * MIN);
+        let f = std::fs::OpenOptions::new().write(true).open(&tp).unwrap();
+        f.set_len(keep as u64).unwrap();
+        drop(f);
+        let [other, find] = p2_forms();
+        let recs = [other, find, xu("mid-y")];
+        append(&tp, &recs);
+        if !to_the_end {
+            append(&tp, &[cx_put(&u213_sleep(), "payload.item.kind", json!("new")), xu("tail-y")]);
+        }
+        lab.sql(&format!("UPDATE session SET block_parser=6, retry_ms={} WHERE session_id='A'", t + 600 * MIN));
+        lab.stop(Host::Codex, "A", &tp, t + 9 * MIN);
+        lab.check(t + 16 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 2, "to_the_end {to_the_end}");
+        assert!(lab.fake.inputs()[1].contains("User: mid-y") && !lab.fake.inputs()[1].contains("PAYLOAD"));
+        let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 17 * MIN);
+        if to_the_end {
+            assert_eq!((wait_token(&r), system_message(&r)), (None, None), "reaching the end ends the wait without a notice");
+            assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
+        } else {
+            let fresh = wait_token(&r).expect("a new blocker is told once");
+            assert_ne!(fresh, old);
+            assert_eq!(lab.ses(Host::Codex, "A").offset, Some(keep + recs.iter().map(rec_len).sum::<i64>()));
+            ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&fresh), t + 19 * MIN);
+            assert_eq!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 20 * MIN)), None);
+        }
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
+    }
+}
