@@ -15104,3 +15104,123 @@ fn p2_a_codex_session_that_moves_on_to_a_new_blocker_is_told_once_and_one_that_r
         assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
     }
 }
+
+
+// ---- 0019 P3: the backlog after the bump, and unknown kinds reported by a fixed code ----
+
+/// Blocks a session at parser 6 on the record at byte offset (what the owner's database holds for it before the upgrade).
+fn p3_block(lab: &Lab, host: Host, sid: &str, tp: &Path, offset: i64) {
+    let bytes = std::fs::read(tp).unwrap();
+    let line = bytes[offset as usize..].split(|b| *b == b'\n').next().unwrap();
+    let sha = membaton::scope::sha256_hex(line);
+    lab.sql(&format!(
+        "UPDATE session SET summary_offset={offset}, summary_item=0, retry_ms={}, retry_reason='format_unknown', block_len={}, block_parser=6, hold_record_sha='{sha}'
+           WHERE host='{}' AND session_id='{sid}'",
+        lab.t + 600 * MIN,
+        len(tp),
+        host.as_str()
+    ));
+}
+
+/// n sessions of both hosts, each blocked at parser 6 on one of the new records with its own text after it.
+fn p3_backlog(lab: &Lab, n: usize) {
+    for i in 0..n {
+        let (host, sid, tp) = (if i % 2 == 0 { Host::Claude } else { Host::Codex }, format!("S{i:03}"), lab.transcript(&format!("s{i}")));
+        let (before, rec, after) = if host == Host::Claude {
+            let rec = [p1_derived(&sid, &[("PAYLOAD-s1", "clear")]), p1_call(&sid), p1_delta(Value::Null)][i / 2 % 3].clone();
+            (cu("before"), rec, ca(&format!("after-{sid}")))
+        } else {
+            (xu("before"), p2_forms()[i / 2 % 2].clone(), xa(&format!("after-{sid}")))
+        };
+        append(&tp, &[before.clone(), rec, after]);
+        lab.pending(host, &sid, &tp, lab.t + i as i64);
+        p3_block(lab, host, &sid, &tp, rec_len(&before));
+    }
+}
+
+#[test]
+fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without_a_burst() {
+    let _zone = common::utc_labels();
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1}));
+    let t = lab.t;
+    p3_backlog(&lab, 24);
+    lab.reopen();
+    let mut day = (t + 6 * MIN) / policy::DAY;
+    let mut now = t + 6 * MIN;
+    let mut total = 0;
+    while total < 24 {
+        // several checks on the same day: the cap holds, whatever the number of checks and the minutes between them
+        for k in 0..4 {
+            lab.check(now + k * 20 * MIN);
+            let calls = calls_of(&lab);
+            let want = (total + 7).min(24);
+            assert_eq!(calls.len(), want, "day {day}, check {k}: {calls:?}");
+        }
+        total = calls_of(&lab).len();
+        day += 1;
+        now = day * policy::DAY + MIN;
+    }
+    let calls = calls_of(&lab);
+    let each: std::collections::HashSet<&String> = calls.iter().collect();
+    assert_eq!((calls.len(), each.len()), (24, 24), "every session exactly once: {calls:?}");
+    // each call carried that session's text after the record, once, and nothing of the opaque values
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), 24);
+    for i in 0..24 {
+        let want = format!("after-S{i:03}");
+        assert_eq!(ins.iter().filter(|x| x.contains(&want)).count(), 1, "{want}");
+    }
+    assert!(ins.iter().all(|x| !x.contains("PAYLOAD") && !x.contains("before")), "{ins:?}");
+    for i in 0..24 {
+        let h = if i % 2 == 0 { Host::Claude } else { Host::Codex };
+        assert!(matches!(lab.col(h, &format!("S{i:03}"), "block_parser").as_deref(), None | Some("7")), "S{i:03}");
+        assert_eq!(lab.ses(h, &format!("S{i:03}")).pending, None, "S{i:03}");
+    }
+    assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
+}
+
+#[test]
+fn p3_a_backlog_beyond_the_run_bound_is_served_in_rounds_and_each_session_is_called_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1}));
+    let t = lab.t;
+    p3_backlog(&lab, 130);
+    lab.core.summarizer.reload();
+    lab.check(t + 6 * MIN);
+    let first = calls_of(&lab).len();
+    assert!(first <= 100, "one check runs at most the bound: {first}");
+    lab.check(t + 7 * MIN);
+    lab.check(t + 8 * MIN);
+    let calls = calls_of(&lab);
+    let each: std::collections::HashSet<&String> = calls.iter().collect();
+    assert_eq!((calls.len(), each.len()), (130, 130), "{}", calls.len());
+    lab.check(t + 30 * MIN);
+    assert_eq!(calls_of(&lab).len(), 130, "nothing is read again");
+}
+
+#[test]
+fn p3_a_kind_that_stays_unknown_is_reported_by_its_fixed_code_and_none_of_its_words_leave_the_input() {
+    for host in [Host::Claude, Host::Codex] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let unknown = if host == Host::Claude {
+            json!({"type": "PAYLOAD-kind", "sessionId": "A", "PAYLOAD-field": "PAYLOAD-value"})
+        } else {
+            cx_put(&u213_sleep(), "payload.item.kind", json!("PAYLOAD-kind"))
+        };
+        let (user, said) = if host == Host::Claude { (cu("known-1"), ca("known-2")) } else { (xu("known-1"), xa("known-2")) };
+        append(&tp, &[user, unknown, said]);
+        lab.pending(host, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{host:?}: {ins:?}");
+        assert!(ins[0].contains("known-1") && !ins[0].contains("known-2") && !ins[0].contains("PAYLOAD"), "{host:?}: {}", ins[0]);
+        assert_eq!(lab.col(host, "A", "retry_reason").as_deref(), Some("format_unknown"), "{host:?}");
+        let r = lab.hook(host, "prompt", "A", Some(&tp), t + 7 * MIN);
+        assert!(!r.output.contains("PAYLOAD"), "{host:?}: {}", r.output);
+        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{host:?}: no word of the unknown record reached a store or a log");
+        // the only outcomes and reasons recorded are fixed words
+        for o in lab.outcomes() {
+            assert!(!o.contains(' ') && o.len() < 40, "{o}");
+        }
+    }
+}

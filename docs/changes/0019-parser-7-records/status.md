@@ -7,4 +7,5 @@
 - Evidence is private in `artifacts/0019/`. No release, installation or paid run is authorized.
 - P1 (Claude records, lineage exclusion, parser 7): red then green, full tests, Clippy and load tests passed; independent review ACCEPT after one added test. See `artifacts/0019/p1-worker.md` and `p1-review.md`.
 - P2 (Codex `other` and `findInPage` with a null `url`): red then green, full tests, Clippy and load tests passed; independent review ACCEPT. See `p2-worker.md` and `p2-review.md`.
-- Next: P3 backlog drain check and whole-change review. P1 and P2 ship together.
+- P3: synthetic backlog drains under the existing daily cap, hourly guard and run bound; remaining unknown kinds report a fixed code only. Full tests, Clippy and load tests passed. Whole-change review ACCEPT. See `p3-worker.md` and `whole-review.md`.
+- Next: P4 contracts, then the release question. Follow-up outside 0019: `due()` should not memoize database, missing or unreadable reads.
