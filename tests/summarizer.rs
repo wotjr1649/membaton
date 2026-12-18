@@ -612,7 +612,7 @@ fn a_missing_key_is_a_setup_error_that_never_reached_a_backend() {
 }
 
 #[test]
-fn backlogged_sessions_run_one_at_a_time_in_stop_seq_order() {
+fn backlogged_sessions_run_one_at_a_time_most_recent_stop_first() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
@@ -630,7 +630,8 @@ fn backlogged_sessions_run_one_at_a_time_in_stop_seq_order() {
     lab.check(t + 10 * MIN);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 2);
-    assert!(inputs[0].contains("session B work") && inputs[1].contains("session A work"));
+    // 0020 P3: the later Stop (A's) runs first
+    assert!(inputs[0].contains("session A work") && inputs[1].contains("session B work"));
 }
 
 #[test]
@@ -6740,8 +6741,10 @@ fn open_turn_candidates_without_a_usable_transcript_or_backend_cost_nothing_and_
     }
 }
 
+/// 0020 P3 (spec 3): the sessions not yet examined in the round are ordered afresh at each check, so a new handoff and newer work
+/// go ahead of the old tail; a session runs once per round; the next round starts again with the handoffs, then the newest.
 #[test]
-fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_waits_for_the_next_round() {
+fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_and_newer_work_go_ahead_of_the_old_tail() {
     let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
     lab.core.summarizer.set_pass_limit(2);
     let t = lab.t;
@@ -6753,19 +6756,26 @@ fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_waits_for_the_next_ro
     for i in 0..6 {
         add(&format!("S{i}"), t + i);
     }
+    lab.sql("UPDATE session SET handoff=0");
     lab.check(t + 10 * MIN);
-    // a handoff that arrives while the round is under way
+    assert_eq!(calls_of(&lab), ["S5", "S4"], "the most recent work first");
+    // a handoff that arrives while the round is under way, and newer work after it
     add("N", t + 11 * MIN);
     // the others' handoff marks (set by N's own hooks) are cleared: only N has one
     lab.sql("UPDATE session SET handoff=0");
     lab.sql("UPDATE session SET handoff=1 WHERE session_id='N'");
     lab.check(t + 20 * MIN);
+    assert_eq!(calls_of(&lab), ["S5", "S4", "N", "S3"], "the late handoff goes ahead of the old tail");
+    add("M", t + 21 * MIN);
+    lab.sql("UPDATE session SET handoff=0");
     lab.check(t + 30 * MIN);
-    assert_eq!(calls_of(&lab), ["S0", "S1", "S2", "S3", "S4", "S5"], "one piece each, in order, the late handoff not ahead of them");
-    // the next round starts with the handoff, then the stop order again
+    assert_eq!(calls_of(&lab), ["S5", "S4", "N", "S3", "M", "S2"], "newer work goes ahead of the old tail");
     lab.check(t + 40 * MIN);
     lab.check(t + 50 * MIN);
-    assert_eq!(calls_of(&lab)[6..10], ["N", "S0", "S1", "S2"], "{:?}", calls_of(&lab));
+    let calls = calls_of(&lab);
+    assert_eq!(calls[..9], ["S5", "S4", "N", "S3", "M", "S2", "S1", "S0", "M"], "{calls:?}");
+    // the round ended when nothing unexamined was left: each of the eight ran once in it, the next round starts with the newest
+    assert_eq!(calls[..8].iter().collect::<std::collections::HashSet<_>>().len(), 8, "{calls:?}");
 }
 
 #[test]
@@ -15517,4 +15527,129 @@ fn work_order_a_received_handoff_is_the_newest_receipt_whatever_its_work_time() 
     assert!(input.contains(&format!("{HANDOFF}Goal: BGoal\n")) && !input.contains("YGoal"), "{input}");
     assert_eq!(recv(&lab, "X"), Some(n));
     assert_eq!(sources_of(&lab, newest(&lab)), [s1, b]);
+}
+
+// ---- 0020 P3: order of runs (spec 3) ----
+
+/// `n` pending sessions R0.. whose Stops are in that order (a newer `stop_seq` for a higher number), no handoff marks.
+fn p3_sessions(lab: &Lab, n: usize) {
+    for i in 0..n {
+        let tp = lab.transcript(&format!("r{i}"));
+        append(&tp, &[xu(&format!("work-{i}"))]);
+        lab.pending(Host::Codex, &format!("R{i}"), &tp, lab.t + i as i64);
+    }
+    lab.sql("UPDATE session SET handoff=0");
+}
+
+#[test]
+fn p3_pending_sessions_run_most_recent_stop_first() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    p3_sessions(&lab, 6);
+    lab.check(lab.t + 10 * MIN);
+    assert_eq!(calls_of(&lab), ["R5", "R4", "R3", "R2", "R1", "R0"]);
+}
+
+#[test]
+fn p3_handoffs_stay_ahead_of_the_newest_stop_order_and_keep_their_own_order() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    p3_sessions(&lab, 6);
+    lab.sql("UPDATE session SET handoff=1 WHERE session_id IN ('R1', 'R3')");
+    lab.check(lab.t + 10 * MIN);
+    // the handoffs as before (by `stop_seq`), then the other pending sessions by `stop_seq` descending
+    assert_eq!(calls_of(&lab), ["R1", "R3", "R5", "R4", "R2", "R0"]);
+}
+
+#[test]
+fn p3_a_new_arrival_inside_a_capped_round_goes_ahead_of_the_old_tail_and_no_session_runs_twice_in_a_round() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    lab.core.summarizer.set_pass_limit(2);
+    p3_sessions(&lab, 5);
+    lab.check(lab.t + 10 * MIN);
+    assert_eq!(calls_of(&lab), ["R4", "R3"]);
+    // newer work arrives while R2, R1 and R0 wait
+    let tp = lab.transcript("n");
+    append(&tp, &[xu("work-new")]);
+    lab.pending(Host::Codex, "NEW", &tp, lab.t + 11 * MIN);
+    lab.sql("UPDATE session SET handoff=0");
+    lab.check(lab.t + 20 * MIN);
+    assert_eq!(calls_of(&lab), ["R4", "R3", "NEW", "R2"]);
+    lab.check(lab.t + 30 * MIN);
+    assert_eq!(calls_of(&lab), ["R4", "R3", "NEW", "R2", "R1", "R0"]);
+}
+
+#[test]
+fn p3_the_examined_sessions_of_a_round_are_not_examined_again_until_the_round_ends() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    lab.core.summarizer.set_examine_limit(2);
+    p3_sessions(&lab, 5);
+    // a session that is not due is examined once in the round (a retry in the future)
+    lab.sql("UPDATE session SET retry_ms = 4000000000000 WHERE session_id IN ('R4', 'R3')");
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s2 = seen.clone();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "examine" {
+            s2.lock().unwrap().push(String::new());
+        }
+    }));
+    let mut per_check = Vec::new();
+    for n in 1..=3 {
+        seen.lock().unwrap().clear();
+        lab.check(lab.t + (n + 10) * MIN);
+        per_check.push((seen.lock().unwrap().len(), calls_of(&lab)));
+    }
+    assert_eq!(
+        per_check,
+        [(2, vec![]), (2, vec!["R2".to_string(), "R1".to_string()]), (1, vec!["R2".to_string(), "R1".to_string(), "R0".to_string()])],
+        "two looks a check, the not due ones once"
+    );
+}
+
+#[test]
+fn p3_a_round_ends_when_nothing_unexamined_is_left_so_a_session_that_ran_is_not_starved_by_arrivals() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let t = lab.t;
+    let tx = lab.transcript("x");
+    append(&tx, &[xu("work-x")]);
+    lab.pending(Host::Codex, "X", &tx, t);
+    lab.check(t + 10 * MIN);
+    assert_eq!(calls_of(&lab), ["X"]);
+    // the round drained; X stops again and Y arrives before the next check
+    append(&tx, &[xu("more-x")]);
+    lab.stop(Host::Codex, "X", &tx, t + 11 * MIN);
+    let ty = lab.transcript("y");
+    append(&ty, &[xu("work-y")]);
+    lab.pending(Host::Codex, "Y", &ty, t + 12 * MIN);
+    lab.sql("UPDATE session SET handoff=0");
+    lab.check(t + 20 * MIN);
+    assert_eq!(calls_of(&lab), ["X", "Y", "X"], "both run in the new round, the newer Stop first");
+    // an arrival before every check never keeps X out
+    for k in 0..3 {
+        append(&tx, &[xu(&format!("again-x-{k}"))]);
+        lab.stop(Host::Codex, "X", &tx, t + (30 + 10 * k) * MIN);
+        let tz = lab.transcript(&format!("z{k}"));
+        append(&tz, &[xu("work-z")]);
+        lab.pending(Host::Codex, &format!("Z{k}"), &tz, t + (31 + 10 * k) * MIN);
+        lab.sql("UPDATE session SET handoff=0");
+        let before = calls_of(&lab).len();
+        lab.check(t + (38 + 10 * k) * MIN);
+        assert_eq!(calls_of(&lab)[before..], [format!("Z{k}"), "X".to_string()], "round {k}");
+    }
+}
+
+#[test]
+fn p3_a_session_that_ran_in_the_round_and_stops_again_waits_for_the_next_round() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    lab.core.summarizer.set_pass_limit(2);
+    p3_sessions(&lab, 5);
+    lab.check(lab.t + 10 * MIN);
+    assert_eq!(calls_of(&lab), ["R4", "R3"]);
+    // R4 has new work with the newest Stop while R2, R1 and R0 are unexamined
+    let tp = lab.transcript("r4");
+    append(&tp, &[xu("more-4")]);
+    lab.stop(Host::Codex, "R4", &tp, lab.t + 11 * MIN);
+    lab.check(lab.t + 20 * MIN);
+    lab.check(lab.t + 30 * MIN);
+    assert_eq!(calls_of(&lab), ["R4", "R3", "R2", "R1", "R0"], "R4 does not run again in the round");
+    lab.check(lab.t + 40 * MIN);
+    assert_eq!(calls_of(&lab), ["R4", "R3", "R2", "R1", "R0", "R4"], "the next round starts with it");
 }

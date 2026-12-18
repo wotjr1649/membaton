@@ -29,7 +29,7 @@ use backend::{Backend, Failure, Reply, Request};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -376,9 +376,8 @@ pub struct State {
     /// U116: per session, the hook sequence of its latest registration and the one path that hook named while its file did not
     /// exist. Memory only: a restart ends it; one entry per session row, dropped with the row at the tick.
     pub(crate) candidates: Arc<crate::evidence::Candidates>,
-    /// The round in progress (0018 spec 4): the sessions that have not had their turn, in order. A round ends the check that
-    /// empties it; later arrivals wait for the next one, and a round the run bound cut off continues at the next check.
-    round: Mutex<VecDeque<Key>>,
+    /// The sessions examined in the round under way (spec 3): each is looked at once per round.
+    round: Mutex<HashSet<Key>>,
     /// Sessions with a run in progress: no prune takes their rows.
     running: Mutex<Vec<Key>>,
     #[cfg(debug_assertions)]
@@ -1076,20 +1075,26 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
         // the list error stops all runs; Stop still sets pending
         Err(_) => return Ok(()),
     };
-    // a round ends the check that empties it; a round the run bound cut off continues at the next check (0018 spec 4)
+    // a round ends when it has examined every pending session; a round the run bound cut off continues at the next check
     let mut round = std::mem::take(&mut *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()));
     let r = serve(core, &s, list, now, &mut round);
+    // the round ends when no pending session is left that it has not examined, whatever ended the check (spec 3)
+    if next_key(core, &round).is_ok_and(|k| k.is_none()) {
+        round.clear();
+    }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
     r
 }
 
-/// The runs of one check, one piece per session: handoffs first, then by `stop_seq`, then the open turns without a Stop. A new
-/// round takes its sessions when none is left over, so later arrivals never preempt the rest of a round.
-fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() -> i64, round: &mut VecDeque<Key>) -> rusqlite::Result<()> {
+/// The runs of one check, one piece per session: owed samples and handoffs first, then the most recent Stop first, then the open
+/// turns without a Stop. The order is that of the sessions the round has not examined yet, taken afresh at each look, so a new
+/// handoff or newer work goes ahead of the old tail (spec 3).
+fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() -> i64, round: &mut HashSet<Key>) -> rusqlite::Result<()> {
     // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
     let mut delivered = now();
-    if round.is_empty() {
-        *round = snapshot(core)?;
+    // the round ends when no session is left that it has not examined; the next check then starts a new one
+    if next_key(core, round)?.is_none() {
+        round.clear();
     }
     let mut looks = core.summarizer.examine_limit();
     for _ in 0..core.summarizer.pass_limit() {
@@ -1436,37 +1441,41 @@ fn pending_of(r: &rusqlite::Row) -> rusqlite::Result<Pending> {
     })
 }
 
-/// The sessions of a new round, in order: a deferred fixed sample first, then handoffs, then by `stop_seq`; then the open turns
-/// no Stop has reached, the one that called longest ago first. Only the names are taken; each is judged at its turn.
-fn snapshot(core: &Core) -> rusqlite::Result<VecDeque<Key>> {
+/// The first session, in the order of a round, that the round has not examined: a deferred fixed sample first, then handoffs (both by
+/// `stop_seq`), then the other pending sessions by `stop_seq` descending, so the most recent work runs first; then the open turns no
+/// Stop has reached, the one that called longest ago first. Only the name is taken; it is judged at its turn.
+fn next_key(core: &Core, seen: &HashSet<Key>) -> rusqlite::Result<Option<Key>> {
     let conn = core.conn();
-    let mut out = VecDeque::new();
     for q in [
         "SELECT host, session_id FROM session
          WHERE pending_ms IS NOT NULL AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL AND stop_worktree IS NOT NULL
-         ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, stop_seq",
+         ORDER BY fault_phase IS NOT NULL DESC, handoff DESC, CASE WHEN fault_phase IS NOT NULL OR handoff != 0 THEN stop_seq ELSE -stop_seq END",
         "SELECT host, session_id FROM session
          WHERE pending_ms IS NULL AND turn_open=1 AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL
          ORDER BY fault_phase IS NOT NULL DESC, coalesce(open_call_ms, 0), hook_seq",
     ] {
         let mut st = conn.prepare(q)?;
-        for k in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (h, sid) = k?;
-            out.push_back((Host::parse(&h).unwrap_or(Host::Claude).as_str(), sid));
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let key: Key = (Host::parse(&r.get::<_, String>(0)?).unwrap_or(Host::Claude).as_str(), r.get(1)?);
+            if !seen.contains(&key) {
+                return Ok(Some(key));
+            }
         }
     }
-    Ok(out)
+    Ok(None)
 }
 
-/// The next session of the round that is due, with its turn taken: each one looked at leaves the round, due or not. The check
-/// looks at `looks` candidates in all; it ends, the rest of the round kept, when they are used up, when the daemon stops or when a
+/// The next session of the round that is due, with its turn taken: each one looked at is marked examined for the round, due or not. The
+/// check looks at `looks` candidates in all; it ends, the examined set kept, when they are used up, when the daemon stops or when a
 /// `summarizer test` waits, which is read between candidates.
-fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut VecDeque<Key>, looks: &mut usize) -> rusqlite::Result<Option<Pending>> {
-    while *looks > 0 && !round.is_empty() {
+fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut HashSet<Key>, looks: &mut usize) -> rusqlite::Result<Option<Pending>> {
+    while *looks > 0 {
         if core.summarizer.stopping() || core.summarizer.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return Ok(None);
         }
-        let Some((host, sid)) = round.pop_front() else { break };
+        let Some((host, sid)) = next_key(core, round)? else { break };
+        round.insert((host, sid.clone()));
         *looks -= 1;
         core.summarizer.probe("examine");
         // U120: the marker, then a Codex copy's own first header, before any row or file of the session is looked at
