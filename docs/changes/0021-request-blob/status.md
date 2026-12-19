@@ -1,9 +1,7 @@
 # 0021 Request blob: Status
 
-- State: open (P2, release). Opened 2026-12-19 under [U223](../../specs/decisions.md#u223) and [U224](../../specs/decisions.md#u224). Scope: [intent](intent.md), [spec](spec.md), [plan](plan.md).
-- Plan review before the spec: REVISE, one owner ruling (sessionId not compared, U224) and corrections applied in the spec.
-- Operation: the owner's local settings hold `summarizer.skip_after` 30d since 2026-12-19 so blocked sessions are not skipped; remove it after the 0.14.1 installation.
-- Release: 0.14.1 approved by the owner on condition of the whole-change review ACCEPT and passing checks.
-- P0: independent [U15](../../specs/decisions.md#u15) spec audit PASS after one HOLD (hashing boundary stated).
-- P1: red then green; `cargo test` and Clippy clean; whole-change review ACCEPT (`artifacts/0021/whole-review.md`).
-- Next: P2, release 0.14.1, update, doctor, remove the temporary local key.
+- State: closed on 2026-12-19 after [0.14.1](https://github.com/wotjr1649/membaton/releases/tag/v0.14.1) and installed verification. Opened under [U223](../../specs/decisions.md#u223) and [U224](../../specs/decisions.md#u224); scope: [intent](intent.md), [spec](spec.md), [plan](plan.md).
+- P0: plan review REVISE (one owner ruling, sessionId not compared); independent [U15](../../specs/decisions.md#u15) spec audit PASS after one HOLD (hashing boundary).
+- P1: red then green; full tests and Clippy clean; whole-change review ACCEPT. Contracts updated in [transcript](../../specs/transcript.md#claude-bookkeeping-records), [storage](../../specs/storage.md), [summarizer runs](../../specs/summarizer-runs.md#stale-wait) and [settings](../../specs/settings.md).
+- Release: version commit `4c6dedf`, release manifests `dabfaba`; CI build, attestation and installer checks passed; both catalogs updated. Pre-update backup passed its integrity check; update and doctor passed; the blocked Claude sessions drained with no further stale skip. The temporary local `skip_after` was removed after the update. A time-of-day-dependent backlog test failed once near the day boundary and passed on rerun; it moves to 0023 ([U225](../../specs/decisions.md#u225)).
+- Next: change 0022, the input redesign ([U221](../../specs/decisions.md#u221), [U223](../../specs/decisions.md#u223)), when the owner opens it; then 0023 with the items of [U224](../../specs/decisions.md#u224) and [U225](../../specs/decisions.md#u225).
