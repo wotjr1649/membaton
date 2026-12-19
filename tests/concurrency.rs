@@ -1308,6 +1308,32 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
 
 // ---- 0018 P4: the scheduler's rounds and the session prune beside hook clients ----
 
+/// The hooks of one digest turn of a Codex session (0022): its prompt and, when `stop`, the Stop that closes it with an answer, the identity being the
+/// synthetic turn id `id`. Call `summarizer::turn::attribute` once the Stops are in, so the closed rows carry their attribution and are eligible.
+fn turn_hooks(core: &Core, repo: &Path, sid: &str, tp: &Path, id: &str, stop: bool, w: i64) {
+    let rid = membaton::hookcli::request_digest(Host::Codex, &json!({"turn_id": id}));
+    let req = |ev: &str| HookRequest {
+        host: "codex".into(),
+        event: ev.into(),
+        session_id: sid.into(),
+        cwd: repo.to_string_lossy().into(),
+        transcript_path: Some(tp.to_string_lossy().into_owned()),
+        source: (ev == "session-start").then(|| "startup".into()),
+        rid: rid.clone(),
+        ..HookRequest::default()
+    };
+    let mut prompt = req("prompt");
+    prompt.prompt = Some(format!("synthetic prompt of {sid}").into());
+    prompt.ctl = membaton::control::parse(&format!("synthetic prompt of {sid}"));
+    core.hook_at(Host::Codex, &req("session-start"), w);
+    core.hook_at(Host::Codex, &prompt, w);
+    if stop {
+        let mut stop = req("stop");
+        stop.answer = Some(format!("synthetic answer of {sid}").into());
+        core.hook_at(Host::Codex, &stop, w);
+    }
+}
+
 /// 300 pending, 100 open-turn and 150 long-idle sessions, 6 hook clients and a pruner at once: every pending session gets its
 /// piece within a few checks (the round carries past the 100-run bound), the open turns below the size are left alone, the
 /// idle sessions go and nothing with summary work does, and no hook waits unreasonably.
@@ -1320,9 +1346,11 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
     let t0 = Instant::now();
     let home = TempDir::new("p4l");
     let (_repo_dir, r) = repo("p4l");
-    let mut s = Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() };
-    s.summarizer.backends = Ok(vec!["anthropic".into()]);
-    let core = Arc::new(Core::open(home.path(), "t".repeat(64), s, common::loaded_git("git"), home.path().join("user")).unwrap());
+    // the list sits in the file as well, so no reload of the settings turns the fake backend off
+    let mut file_json = limits();
+    file_json["summarizer"] = json!({"backends": ["anthropic"]});
+    std::fs::write(home.path().join("settings.json"), file_json.to_string()).unwrap();
+    let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
     let fake = Fake::new([]);
     core.summarizer.set_test_backend("anthropic", fake.clone());
     let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
@@ -1344,18 +1372,16 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
     let w = policy::wall_ms();
     let old = 40 * policy::DAY;
     const PENDING: usize = 300;
+    // closed, attributed turns: eligible work that the Stop's handoff marks due
     for n in 0..PENDING {
         let (sid, tp) = (format!("P{n:03}"), file(&format!("P{n:03}")));
-        for ev in ["session-start", "prompt", "stop"] {
-            core.hook_at(Host::Codex, &req(ev, &sid, Some(&tp)), w);
-        }
-        summarizer::stop_read(&core, Host::Codex, &sid).unwrap();
+        turn_hooks(&core, &r, &sid, &tp, &format!("turn-P{n:03}"), true, w);
     }
+    summarizer::turn::attribute(&core).unwrap();
+    // open turns: no Stop, never called
     for n in 0..100 {
         let (sid, tp) = (format!("O{n:03}"), file(&format!("O{n:03}")));
-        for ev in ["session-start", "prompt"] {
-            core.hook_at(Host::Codex, &req(ev, &sid, Some(&tp)), w);
-        }
+        turn_hooks(&core, &r, &sid, &tp, &format!("turn-O{n:03}"), false, w);
     }
     for n in 0..150 {
         let (sid, tp) = (format!("I{n:03}"), file(&format!("I{n:03}")));
@@ -1396,6 +1422,9 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
     assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'P%'"), PENDING as i64, "no pending session is pruned");
     assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'O%'"), 100);
     assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'P%' AND pending_ms IS NOT NULL"), 0, "every pending session had its turn");
+    assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'P%'"), 0, "their closed turns are consumed");
+    assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'O%' AND closed_ms IS NULL"), 100, "the open turns are left alone");
+    assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'O%' AND closed_ms IS NOT NULL"), 0);
     assert_eq!(fake.inputs().len(), PENDING, "one call each");
     let ic: String = core.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(ic, "ok");
@@ -2515,8 +2544,8 @@ fn idle_task_closing_walks_a_large_task_table_and_holds_the_write_lock_only_for_
 
 // ---- 0020 P8 whole-change review, finding 4: one check beside a few thousand pending sessions ----
 
-/// A few thousand pending sessions of one worktree, every one marked an owed handoff as the hooks leave them, most of them idle past the limit
-/// (skipped without a call), a tenth recent (called). Checks run until none is pending while prompt hooks of the same worktree come in
+/// A few thousand pending sessions of one worktree, each with one closed, attributed turn and an owed handoff as the hooks leave them: most of them
+/// closed past the startup retention (dropped without a call, one `dropped_old` row each), a tenth recent (called). Checks run until none is pending while prompt hooks of the same worktree come in
 /// (each marks every pending session of it): the duration of each check and the longest wait of a hook are the evidence, printed for the
 /// private log, never asserted tightly.
 #[cfg(debug_assertions)]
@@ -2529,7 +2558,7 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     const N: usize = 3000;
     let home = TempDir::new("p8big");
     let (_repo_dir, r) = repo("p8big");
-    let file = json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"}, "limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}});
+    let file = json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}, "limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}});
     std::fs::write(home.path().join("settings.json"), file.to_string()).unwrap();
     let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
     let fake = Fake::new([]);
@@ -2547,10 +2576,8 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     // one real pending session, then its row and file cloned: every hook and git read of a real session is not repeated thousands of times
     let template = home.path().join("t0.jsonl");
     std::fs::write(&template, format!("{}\n", json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "work of the template"}]}}}))).unwrap();
-    for ev in ["session-start", "prompt", "stop"] {
-        core.hook_at(Host::Codex, &req(ev, "T0000", Some(&template)), now);
-    }
-    summarizer::stop_read(&core, Host::Codex, "T0000").unwrap();
+    turn_hooks(&core, &r, "T0000", &template, "turn-T0000", true, now);
+    summarizer::turn::attribute(&core).unwrap();
     let cols: Vec<String> = core.conn().prepare("PRAGMA table_info(session)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
     let select: Vec<String> = cols
         .iter()
@@ -2564,12 +2591,24 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
             c => c.to_string(),
         })
         .collect();
+    // the template's closed, attributed turn is copied for each clone with its own session key and close time (identity, text and attribution as they are)
+    let tcols: Vec<String> = core.conn().prepare("PRAGMA table_info(turn)").unwrap().query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect();
+    let tselect: Vec<String> = tcols
+        .iter()
+        .map(|c| match c.as_str() {
+            "session_id" => "?1".into(),
+            "captured_ms" => "?2".into(),
+            "closed_ms" => "?2 + 1000".into(),
+            c => c.to_string(),
+        })
+        .collect();
     let fresh_every = 10;
     let mut fresh = 0;
     {
         let c = core.conn();
         let tx = c.unchecked_transaction().unwrap();
         let mut st = tx.prepare(&format!("INSERT INTO session({}) SELECT {} FROM session WHERE session_id = 'T0000'", cols.join(", "), select.join(", "))).unwrap();
+        let mut tt = tx.prepare(&format!("INSERT INTO turn({}) SELECT {} FROM turn WHERE session_id = 'T0000'", tcols.join(", "), tselect.join(", "))).unwrap();
         for i in 1..N {
             let (sid, tp) = (format!("T{i:04}"), home.path().join(format!("t{i}.jsonl")));
             std::fs::copy(&template, &tp).unwrap();
@@ -2578,13 +2617,18 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
             let age = std::time::SystemTime::now() - Duration::from_millis((now - at) as u64);
             std::fs::File::options().write(true).open(&tp).unwrap().set_modified(age).unwrap();
             st.execute(rusqlite::params![sid, tp.to_string_lossy(), i as i64 + 10, at, now - 30 * 60_000]).unwrap();
+            // an old turn closed 40 days ago (past the 30 days of the daemon's startup retention), a recent one 20 minutes ago
+            tt.execute(rusqlite::params![sid, at - 1000]).unwrap();
             fresh += usize::from(recent);
         }
-        drop(st);
+        drop((st, tt));
         tx.commit().unwrap();
     }
     let pending = |c: &Connection| -> i64 { c.query_row("SELECT count(*) FROM session WHERE pending_ms IS NOT NULL", [], |r| r.get(0)).unwrap() };
     assert_eq!(pending(&core.conn()), N as i64);
+    assert_eq!(core.conn().query_row("SELECT count(*) FROM turn WHERE closed_ms IS NOT NULL AND stop_worktree IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), N as i64, "every session holds one closed, attributed turn");
+    // a valid high-water mark, so the age of the old turns can be judged
+    policy::clock(&core.conn(), now).unwrap();
     let stop = AtomicBool::new(false);
     let slowest_hook = AtomicU64::new(0);
     let mut checks: Vec<Duration> = Vec::new();
@@ -2612,14 +2656,20 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     });
     let n = |sql: &str| -> i64 { core.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(n("SELECT count(*) FROM session WHERE pending_ms IS NOT NULL"), 0, "the backlog is drained");
-    // the template and the recent clones are called, the idle ones skipped
+    // the template and the recent clones are called; the old turns are dropped for age, one row for each session, without a call
+    let old = (N - 1 - fresh) as i64;
     assert_eq!(fake.inputs().len(), fresh + 1);
-    assert_eq!(n("SELECT count(*) FROM summary_log WHERE outcome = 'skipped_stale'"), (N - 1 - fresh) as i64);
+    assert_eq!(n("SELECT count(*) FROM summary_log WHERE outcome = 'dropped_old'"), old, "one dropped_old row for each old session");
+    assert_eq!(n("SELECT count(*) FROM summary_log WHERE outcome = 'dropped_old' AND dropped_turns = 1"), old);
+    assert_eq!(n("SELECT sum(dropped_turns) FROM summary_log WHERE outcome = 'dropped_old'"), old, "the old turns, exactly");
+    // the hook clients' own sessions (c0 to c3) close a turn with each prompt and never get a Stop, so they are never due; the backlog is the T sessions
+    assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'T%'"), 0, "no turn of the backlog is left unreconciled");
+    assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'T%' AND (pending_ms IS NOT NULL OR handoff <> 0)"), 0);
     let ic: String = core.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
     assert_eq!(ic, "ok");
     let (total, longest) = (checks.iter().sum::<Duration>(), checks.iter().max().copied().unwrap_or_default());
     let hs = Duration::from_millis(slowest_hook.load(Ordering::SeqCst));
-    eprintln!("P8 big backlog: {N} pending sessions, {} calls, {} skipped, {} checks, total {total:?}, longest check {longest:?}, longest hook wait {hs:?}", fake.inputs().len(), N - 1 - fresh, checks.len());
+    eprintln!("P8 big backlog: {N} pending sessions, {} calls, {} dropped, {} checks, total {total:?}, longest check {longest:?}, longest hook wait {hs:?}", fake.inputs().len(), N - 1 - fresh, checks.len());
     assert!(longest < Duration::from_secs(120), "a check took {longest:?}");
     assert!(hs < Duration::from_secs(30), "a hook waited {hs:?}");
     done("P8 big backlog", t0);

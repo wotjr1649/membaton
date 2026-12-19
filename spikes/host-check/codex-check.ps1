@@ -28,6 +28,7 @@ foreach ($bad in @([IO.Path]::GetFullPath($env:TEMP).TrimEnd('\'), $repo)) {
 }
 $here = $PSScriptRoot
 $out = Join-Path $env:LOCALAPPDATA ('membaton-test\codex-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+if ($Set -eq 'c8' -and (Test-Path -LiteralPath $out)) { throw 'c8 requires a new run folder' }
 $spaced = Join-Path $out 'space and 한글'
 New-Item -ItemType Directory -Force (Join-Path $out 'work\sub'), $spaced | Out-Null
 Copy-Item (Join-Path $here 'probe.py'), (Join-Path $here 'spawn_probe.py'), (Join-Path $here 'heartbeat.py'), (Join-Path $here 'server.py') $spaced
@@ -60,6 +61,7 @@ function Run-Codex($tag, [string[]]$cfg, $prompt) {
   & codex @a $prompt > (Join-Path $out "$tag.jsonl") 2> (Join-Path $out "$tag.err")
   $r = [pscustomobject]@{ tag = $tag; exit = $LASTEXITCODE; seconds = [int]((Get-Date) - $t0).TotalSeconds; tEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000 }
   Write-Host "$tag done: exit=$($r.exit), $($r.seconds)s"
+  if ($Set -eq 'c8' -and $r.exit) { throw "$tag failed" }
   $r
 }
 function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Test-Path $f) -and ([double](Get-Content $f) -gt $tEnd + 3)) }
@@ -168,6 +170,11 @@ try {
     # notice (U56), the injection still comes and the call works. config.toml in the test home must be absent; it ends so.
     $cfgFile = Join-Path $CodexHome 'config.toml'
     if (Test-Path -LiteralPath $cfgFile) { throw "config.toml already exists in the test home: $cfgFile" }
+    $cache = Join-Path $CodexHome 'plugins\cache\mbtest'
+    if ((Test-Path -LiteralPath $cache) -or (LoadedHooks).foreign.Count) { throw 'c8 requires a clean test plugin and hook configuration' }
+    foreach ($dir in $CodexHome, (Join-Path $CodexHome 'plugins'), (Split-Path -Parent $cache)) {
+      if ((Test-Path -LiteralPath $dir) -and (Get-Item -Force -LiteralPath $dir).LinkType) { throw 'c8 requires an unlinked plugin cache path' }
+    }
     & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
     if ($LASTEXITCODE) { throw 'cargo build failed' }
     $mb = Join-Path $repo 'target\debug\membaton.exe'
@@ -176,15 +183,15 @@ try {
     # unquoted in the relay line: a host may pass quotes inside cmd's /c argument as \"
     if ($mbHome -match '\s') { throw "the test home path must have no space: $mbHome" }
     New-Item -ItemType Directory -Force $mbHome | Out-Null
-    (@{ daemon = @{ port = $mbPort } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+    (@{ daemon = @{ port = $mbPort }; summarizer = @{ backends = @('anthropic'); daily_calls = 0 } } | ConvertTo-Json -Depth 4 -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
     $la = Join-Path $out 'la space 한글'
     New-Item -ItemType Directory -Force (Join-Path $la 'membaton\bin') | Out-Null
     Copy-Item -LiteralPath $mb (Join-Path $la 'membaton\bin\membaton.exe')
     $mkt = Join-Path $out 'market'
     $plug = Join-Path $mkt 'plugins\membaton'
     New-Item -ItemType Directory -Force (Join-Path $mkt '.agents\plugins') | Out-Null
-    Copy-Item -Recurse -LiteralPath (Join-Path $repo 'plugin\codex') $plug
-    Remove-Item -Recurse -LiteralPath (Join-Path $plug 'hooks')
+    New-Item -ItemType Directory -Force $plug | Out-Null
+    Get-ChildItem -Force -LiteralPath (Join-Path $repo 'plugin\codex') | Where-Object Name -NE 'hooks' | Copy-Item -Recurse -Destination $plug
     $entry = Get-Content -Raw -LiteralPath (Join-Path $plug '.mcp.json') | ConvertFrom-Json -AsHashtable
     $entry.mcpServers.membaton.args[3] += " --home $mbHome"
     $entry | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $plug '.mcp.json')
@@ -200,26 +207,34 @@ try {
     $env:MEMBATON_TEST_HOME = $mbHome
     try {
       & codex plugin marketplace add $mkt 2>&1 | Out-File -Encoding utf8 (Join-Path $out 'c8-install.txt')
+      if ($LASTEXITCODE) { throw 'codex marketplace add failed' }
       & codex plugin add membaton@mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
       if ($LASTEXITCODE) { throw 'codex plugin add failed; see c8-install.txt' }
       $savedLa = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $la
       try {
         $runs += Run-Codex 'c8-write' $hooks "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE."
-        $runs += Run-Codex 'c8-read' $hooks 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
+        $readPrompt = 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
+        $runs += Run-Codex 'c8-read' $hooks $readPrompt
         $pport = FreePort
         $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
         Start-Sleep 1
         $env:HTTP_PROXY = "http://127.0.0.1:$pport"
         $runs += Run-Codex 'c8-proxy' $hooks 'Harness test. 1) Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE. 2) Call the membaton memory_recall tool once with query codeword and print its exact result or exact error. Reply DONE.'
+        & $py -I (Join-Path $here 'c8_turns.py') codex $readPrompt
+        if ($LASTEXITCODE) { throw 'c8 turn check failed' }
       } finally { $env:LOCALAPPDATA = $savedLa }
     } finally {
       Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
       & codex plugin remove membaton@mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
       & codex plugin marketplace remove mbtest 2>&1 | Out-File -Append -Encoding utf8 (Join-Path $out 'c8-install.txt')
       if (Test-Path -LiteralPath $cfgFile) { Remove-Item -LiteralPath $cfgFile }
-      Remove-Item -Recurse -Force -LiteralPath (Join-Path $CodexHome 'plugins\cache\mbtest') -ErrorAction SilentlyContinue
       & $mb daemon stop | Out-Host
       Remove-Item Env:MEMBATON_TEST_HOME
+      if (Test-Path -LiteralPath $cache) {
+        $resolved = (Resolve-Path -LiteralPath $cache).ProviderPath
+        if ($resolved -ne $cache -or (Get-Item -Force -LiteralPath $cache).LinkType) { throw 'unexpected c8 cache location' }
+        Remove-Item -Recurse -Force -LiteralPath $resolved
+      }
     }
   }
   if ($Set -eq 'h11') {

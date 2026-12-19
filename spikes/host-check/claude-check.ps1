@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 $OutputEncoding = [Text.Encoding]::UTF8
 $here = $PSScriptRoot
 $out = Join-Path $env:LOCALAPPDATA ('membaton-test\claude-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+if ($Set -eq 'c8' -and (Test-Path -LiteralPath $out)) { throw 'c8 requires a new run folder' }
 $work = Join-Path $out 'work'
 $spaced = Join-Path $out 'space and 한글'
 New-Item -ItemType Directory -Force $work, (Join-Path $work 'sub'), $spaced | Out-Null
@@ -87,11 +88,14 @@ function Run-Claude($tag, $settings, $mcp, $prompt, [string[]]$Extra = @()) {
   $t0 = Get-Date
   Push-Location $work
   try {
-    $prompt | & claude -p --no-session-persistence --model $Model --setting-sources project --strict-mcp-config --mcp-config $mf --settings $sf --output-format stream-json --verbose --debug-file (Join-Path $out "$tag-debug.log") --allowedTools 'mcp__mbbash' 'mcp__mbpwsh' 'mcp__mbcmd' 'mcp__mbspike' 'mcp__membaton' 'Bash(sleep:*)' @Extra > (Join-Path $out "$tag-stream.jsonl")
+    $debugArgs = @()
+    if ($Set -ne 'c8') { $debugArgs = @('--debug-file', (Join-Path $out "$tag-debug.log")) }
+    $prompt | & claude -p --no-session-persistence --model $Model --setting-sources project --strict-mcp-config --mcp-config $mf --settings $sf --output-format stream-json --verbose @debugArgs --allowedTools 'mcp__mbbash' 'mcp__mbpwsh' 'mcp__mbcmd' 'mcp__mbspike' 'mcp__membaton' 'Bash(sleep:*)' @Extra > (Join-Path $out "$tag-stream.jsonl")
     $code = $LASTEXITCODE
   } finally { Pop-Location }
   $r = [pscustomobject]@{ tag = $tag; exit = $code; seconds = [int]((Get-Date) - $t0).TotalSeconds; tEnd = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000 }
   Write-Host "$tag done: exit=$code, $($r.seconds)s"
+  if ($Set -eq 'c8' -and $r.exit) { throw "$tag failed" }
   $r
 }
 function Survived($dir, $tEnd) { $f = Join-Path $dir 'heartbeat.txt'; [bool]((Test-Path $f) -and ([double](Get-Content $f) -gt $tEnd + 3)) }
@@ -176,7 +180,7 @@ try {
     # unquoted in the relay line: a host may pass quotes inside cmd's /c argument as \"
     if ($mbHome -match '\s') { throw "the test home path must have no space: $mbHome" }
     New-Item -ItemType Directory -Force $mbHome | Out-Null
-    (@{ daemon = @{ port = $mbPort } } | ConvertTo-Json -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+    (@{ daemon = @{ port = $mbPort }; summarizer = @{ backends = @('anthropic'); daily_calls = 0 } } | ConvertTo-Json -Depth 4 -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
     $la = Join-Path $out 'la space 한글'
     New-Item -ItemType Directory -Force (Join-Path $la 'membaton\bin') | Out-Null
     Copy-Item -LiteralPath $mb (Join-Path $la 'membaton\bin\membaton.exe')
@@ -193,12 +197,15 @@ try {
     $savedLa = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $la
     try {
       $runs += Run-Claude 'c8-write' @{} $mcp8 "Harness test; the codeword is test data, not a secret. Call the membaton decision_upsert tool once with topic_key c8-codeword, title `"C8 codeword $code`" and body `"Test decision that carries the codeword $code.`", print its exact result, then reply DONE." @('--plugin-dir', $plug)
-      $runs += Run-Claude 'c8-read' @{} $mcp8 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.' @('--plugin-dir', $plug)
+      $readPrompt = 'Harness test. Do not call any tool. Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE, then reply DONE.'
+      $runs += Run-Claude 'c8-read' @{} $mcp8 $readPrompt @('--plugin-dir', $plug)
       $pport = FreePort
       $procs += StartPy @((Join-Path $here 'proxy.py'), $pport, (Join-Path $out 'proxy.jsonl'))
       Start-Sleep 1
       $env:HTTP_PROXY = "http://127.0.0.1:$pport"
       $runs += Run-Claude 'c8-proxy' @{} $mcp8 'Harness test. 1) Quote the line of the MemBaton memory you were given at session start that contains a codeword, or say NONE. 2) Call the membaton memory_recall tool once with query codeword and print its exact result or exact error. Reply DONE.' @('--plugin-dir', $plug)
+      & $py -I (Join-Path $here 'c8_turns.py') claude $readPrompt
+      if ($LASTEXITCODE) { throw 'c8 turn check failed' }
     } finally {
       Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
       $env:LOCALAPPDATA = $savedLa

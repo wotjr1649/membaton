@@ -153,6 +153,10 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
         Some(u) => group.into_iter().filter(|r| r.unit == Some(u)).collect(),
         None => group,
     };
+    // known expired input is not sent, whatever keeps it from being deleted yet (a physical deletion hold): no progress until the drop removes it
+    if turn::expired_known(core, &core.conn(), w, snap.iter().map(|r| r.closed_ms))? {
+        return Ok(None);
+    }
     // the idle and handoff triggers stay; the size trigger is gone
     let idle = w - p.last_seen_ms.max(mtime_ms(Path::new(&p.path)).unwrap_or(0)) >= i64::from(s.idle_minutes) * MINUTE;
     if !(p.handoff || (!open && idle)) {
@@ -303,7 +307,7 @@ fn store_labels(tx: &Connection, host: Host, sid: &str, noted: &Noted) -> rusqli
 fn announce(core: &Core, host: Host, sid: &str, noted: &Noted, fresh: Vec<String>) {
     core.summarizer.labels.lock().unwrap_or_else(|e| e.into_inner()).extend(noted.new.iter().map(|l| (host.as_str(), sid.to_string(), l.clone())));
     for l in fresh {
-        log(core, host.as_str(), &format!("format_unknown: a transcript record of kind {l} was consumed"));
+        log(core, host.as_str(), &format!("{CONSUMED_UNKNOWN}{l} was consumed"));
     }
 }
 
@@ -961,8 +965,15 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         let after = std::cell::Cell::new(None);
         let unwritten = std::cell::RefCell::new(Vec::<i64>::new());
         let seen = std::cell::RefCell::new(Vec::<Seen>::new());
-        let call = |input: &str| {
+        // the last gate before the provider (the first call, a fallback, a correction): the age of the group at the very time this attempt is stamped,
+        // the startup retention and the clock rule's value; none is sent for a group known to be past the interval, and nothing is charged. No
+        // connection is held into the call
+        let call = |input: &str| -> rusqlite::Result<Option<_>> {
+            core.summarizer.probe("attempt");
             let at = now();
+            if turn::expired_known(core, &core.conn(), at, c.rows.iter().map(|r| r.closed_ms))? {
+                return Ok(None);
+            }
             let (r, latency, a) = attempt(core, s, b, &*backend, host, input, &keys);
             if a.is_some() {
                 after.set(a);
@@ -971,9 +982,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 unwritten.borrow_mut().push(at);
             }
             seen.borrow_mut().extend(saw(&r));
-            (r, latency, at)
+            Ok(Some((r, latency, at)))
         };
-        let (reply, latency, at1) = call(&input);
+        let Some((reply, latency, at1)) = call(&input)? else { return Ok(()) };
         if core.summarizer.stopping() {
             return Ok(());
         }
@@ -1010,25 +1021,33 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                     }
                 {
                     let again = format!("{input}\n\n{}", core.language.note(script));
-                    let (r2, l2, at2) = call(&again);
-                    let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
-                    match judge(&r2) {
-                        Ok(a2) if !a2.skip => {
-                            (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, a2);
-                        }
-                        Ok(_) | Err(Failure::Unusable | Failure::InputFault) => rows.push(row2("language")),
-                        Err(Failure::Setup(c)) => {
-                            rows.push(row2("setup_error"));
-                            stop = Some(c);
-                        }
-                        Err(Failure::Limit(r)) => {
-                            rows.push(row2("limited"));
-                            limit = Some(r);
-                        }
-                        Err(f) => {
-                            failed(f.transient().map_or("", |t| t.0));
-                            corr_hint = f.transient().and_then(|t| t.1);
-                            rows.push(row2("failed"));
+                    // a correction for a group that expired meanwhile, or whose last gate could not be read, is not made: the reached first reply is
+                    // recorded once and nothing of it is applied
+                    let second = call(&again).unwrap_or_else(|_| {
+                        log(core, host, RECHECK_FAILED);
+                        None
+                    });
+                    void |= second.is_none();
+                    if let Some((r2, l2, at2)) = second {
+                        let row2 = |outcome| LogRow::of(core, outcome, Some(&again), &r2, l2).at(at2);
+                        match judge(&r2) {
+                            Ok(a2) if !a2.skip => {
+                                (rows, fin_row, applied) = (vec![row("language"), row2("written")], 1, a2);
+                            }
+                            Ok(_) | Err(Failure::Unusable | Failure::InputFault) => rows.push(row2("language")),
+                            Err(Failure::Setup(c)) => {
+                                rows.push(row2("setup_error"));
+                                stop = Some(c);
+                            }
+                            Err(Failure::Limit(r)) => {
+                                rows.push(row2("limited"));
+                                limit = Some(r);
+                            }
+                            Err(f) => {
+                                failed(f.transient().map_or("", |t| t.0));
+                                corr_hint = f.transient().and_then(|t| t.1);
+                                rows.push(row2("failed"));
+                            }
                         }
                     }
                 }
@@ -1153,6 +1172,7 @@ fn consume(core: &Core, tx: &Connection, c: &Call) -> rusqlite::Result<()> {
 pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: Fin, w: i64) -> rusqlite::Result<()> {
     let p = &c.p;
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
+    core.summarizer.probe("apply");
     let held = exclusion::gate(core, p.host, sid)?;
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1167,7 +1187,18 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         !off && !rebased && !legacy && path_now.as_deref() == (!p.path.is_empty()).then_some(p.path.as_str()) && *project_now == p.project_id && *worktree_now == p.worktree
     });
     let cur = match cur {
-        Some(x) if !f.void && snapshot_ok(&tx, h, sid, &c.rows)? => Some(x),
+        // the age at the apply too: the outcome's own time and the high-water mark this transaction sees; a read that fails here cannot discard the
+        // accounting of a reached call: nothing is applied (the safe side) and a fixed line says so
+        Some(x)
+            if !f.void
+                && snapshot_ok(&tx, h, sid, &c.rows)?
+                && !turn::expired_known(core, &tx, w, c.rows.iter().map(|r| r.closed_ms)).unwrap_or_else(|_| {
+                    log(core, h, RECHECK_FAILED);
+                    true
+                }) =>
+        {
+            Some(x)
+        }
         _ => None,
     };
     if cur.is_none() {

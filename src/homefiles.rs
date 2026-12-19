@@ -73,10 +73,7 @@ pub fn example() -> serde_json::Value {
             "breaker_later_minutes": 60,
             "stuck_retry_minutes": 360,
             "limit_retry_minutes": 60,
-            "open_turn_chars": 10000,
-            "open_turn_interval_minutes": 10,
             "open_turn_cap_percent": 80,
-            "skip_after": "30d",
             "codex_path": null,
             "claude_path": null
         }

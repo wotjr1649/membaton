@@ -153,7 +153,7 @@ fn test_one(
         return fail(out, OLDER_DAEMON.into());
     }
     let auth = format!("Bearer {}", ready.token);
-    // a run in flight (with its input-fault sample) finishes first, then the test takes up to the time limit
+    // a run in flight finishes first, then the test takes up to the time limit
     let wait = Duration::from_secs(3 * u64::from(s.timeout_seconds) + 30);
     body["wait_ms"] = json!(wait.as_millis() as u64);
     let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
@@ -277,8 +277,8 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     }
     let a = r.result.as_ref().ok();
     let judged = judge(&r);
-    // spec: the fixed sample with an input fault or an unusable answer is a setup error for a run's sample; the test
-    // sends the same sample, so it gets the same setup error
+    // the fixed sample refused as input, or an answer that does not fit the schema, is a setup error of the test (a run treats both as a
+    // malformed answer of its turns instead)
     let (outcome, stop, mut error) = match &judged {
         Ok(_) => ("test", None, None),
         Err(Failure::InputFault) => ("setup_error", Some(backend::sample_refused(b)), None),

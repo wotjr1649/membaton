@@ -450,6 +450,11 @@ impl Core {
                 Ok(_) => {}
             }
         }
+        // turns older than the retention the daemon started with go whatever else this tick did or skipped, a call in flight included (0022
+        // spec section 5): the drop judges the clock itself and holds no lock of the scheduler
+        if let Err(e) = summarizer::turn::drop_old(self, w) {
+            log(&format!("turns: retention drop failed: database error: {e}"));
+        }
         let swept = match daemon::hold(&upgrade::lock_path(home)) {
             Ok(Some(_held)) => {
                 upgrade::sweep(home);
@@ -466,7 +471,7 @@ impl Core {
         Tick { prune, swept }
     }
 
-    /// 0016 P0 row 7: the size trigger's measurements and the git read slots keep live sessions' entries only (their
+    /// 0016 P0 row 7: the label, head and lineage-scan entries and the git read slots keep live sessions' entries only (their
     /// worktrees' for the slots); a database error leaves both as they are, for the next tick.
     fn keep_live(&self, w: i64) {
         // the registration counter first: a hook that registers after the snapshot below has a higher `hook_seq`, so its candidate offer stays

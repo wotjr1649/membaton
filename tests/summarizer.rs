@@ -1344,7 +1344,7 @@ fn the_hot_reload_reads_the_last_spelling_of_a_key_in_file_order() {
 fn the_new_policy_keys_reload_with_the_summarizer_settings() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let s = lab.core.summarizer.settings();
-    assert_eq!((s.session_calls_per_hour, s.breaker_failures, s.open_turn_chars), (20, 3, 10_000));
+    assert_eq!((s.session_calls_per_hour, s.breaker_failures, s.open_turn_cap_percent), (20, 3, 80));
     lab.set(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "breaker_second_minutes": 30, "open_turn_cap_percent": 50}));
     lab.core.summarizer.reload();
     let s = lab.core.summarizer.settings();
@@ -2827,7 +2827,7 @@ fn stop_limit_and_vendor_notices_and_the_vendor_episode() {
     lab.check(t + 6 * MIN);
     assert_eq!((lab.meta("summary_vendor_since"), lab.meta("summary_vendor_backend").as_deref(), open()), (Some((t + 6 * MIN).to_string()), Some("codex"), true));
     let stop = "MemBaton's summarizer backend claude is stopped: x. Run `membaton summarizer test --backend claude`. Summaries continue with codex.";
-    let vendor = "MemBaton's summarizer sent transcript excerpts to OpenAI through codex, because the Anthropic backends listed before it were stopped or paused.";
+    let vendor = "MemBaton's summarizer sent turn digests to OpenAI through codex, because the Anthropic backends listed before it were stopped or paused.";
     assert_eq!(start(Host::Codex, "a", t + 7 * MIN), Some(format!("{stop} {vendor}")));
     assert_eq!(start(Host::Codex, "b", t + 7 * MIN), None);
     assert_eq!(start(Host::Claude, "c", t + 7 * MIN), Some(format!("{stop} {vendor}")), "per host");
@@ -5587,20 +5587,20 @@ fn open_turn_work_a_session_end_and_a_wait_that_comes_back_without_a_hook_in_bet
     lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 100);
     assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None);
     assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 200)).is_none(), "nothing is waiting yet");
-    lab.sql("UPDATE session SET summary_more=1 WHERE session_id='A'");
-    let first = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 300)).expect("remaining work of an open turn");
+    lab.sql(&format!("UPDATE session SET pending_ms={t} WHERE session_id='A'"));
+    let first = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 300)).expect("pending work of an open turn");
     ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&first), t + 400);
     // the wait ends and returns before any hook: the scheduler's sweep ends the episode in between
-    lab.sql("UPDATE session SET summary_more=0 WHERE session_id='A'");
+    lab.sql("UPDATE session SET pending_ms=NULL WHERE session_id='A'");
     lab.check(t + 500);
     assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
-    lab.sql("UPDATE session SET summary_more=1 WHERE session_id='A'");
+    lab.sql(&format!("UPDATE session SET pending_ms={t} WHERE session_id='A'"));
     let again = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 600)).expect("a new episode is told anew");
     assert_ne!(again, first);
     // a retry of an open turn is told with its time (the pause is lifted for it)
     lab.set(json!({"backends": ["openai"]}));
     lab.core.summarizer.reload();
-    lab.sql(&format!("UPDATE session SET summary_more=0, retry_ms={}, retry_reason='transient' WHERE session_id='A'", t + 3_600_000));
+    lab.sql(&format!("UPDATE session SET pending_ms=NULL, retry_ms={}, retry_reason='transient' WHERE session_id='A'", t + 3_600_000));
     let m = system_message(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 700)).expect("the retry is a wait");
     assert!(m.contains(&summarizer::utc(t + 3_600_000)), "{m}");
     // every backend unavailable: the real cause and the reset time, not a pointer to a command
@@ -5625,15 +5625,17 @@ fn each_wait_reason_has_its_own_episode_and_a_session_never_borrows_another_sess
     let prompt = |host: Host, sid: &str, tp: &Path, w: i64| lab.hook(host, "prompt", sid, Some(tp), w);
     // pending and nothing wrong: no notice
     assert!(prompt(Host::Codex, "A", &a, t + 1000).lost.is_empty());
-    // held input, both reasons: two episodes, each told once
+    // a hold of another form than the policy hold (one left by an older version) is no cause; the policy hold names its turns and what ends it
     lab.sql("UPDATE session SET hold_reason='input' WHERE host='codex' AND session_id='A'");
     let h1 = prompt(Host::Codex, "A", &a, t + 2000);
-    assert!(system_message(&h1).is_some_and(|m| m.contains("refused it as input") && !m.contains("work")), "{h1:?}");
-    let t1 = wait_token(&h1).unwrap();
+    assert!(h1.lost.is_empty() && system_message(&h1).is_none(), "{h1:?}");
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
     lab.sql("UPDATE session SET hold_reason='policy' WHERE host='codex' AND session_id='A'");
     let h2 = prompt(Host::Codex, "A", &a, t + 3000);
-    assert!(system_message(&h2).is_some_and(|m| m.contains("was refused (a forgotten item or a conflicting event)")), "{h2:?}");
-    assert_ne!(wait_token(&h2).unwrap(), t1, "a new reason is a new episode");
+    assert!(
+        system_message(&h2).is_some_and(|m| m.contains("whose memory write was refused (a forgotten item or a conflicting event)") && m.contains("Restoring that event or removing those turns ends the hold") && !m.contains("backend refused")),
+        "{h2:?}"
+    );
     // B is untouched by A's hold, and the same receipt on another session or host acknowledges nothing
     lab.sql("UPDATE session SET hold_reason='policy' WHERE host='codex' AND session_id='B'");
     let b1 = prompt(Host::Codex, "B", &b, t + 4000);
@@ -10806,16 +10808,12 @@ fn p4_session(lab: &Lab, host: Host, sid: &str, at: i64) -> PathBuf {
 }
 
 fn p4_lab(extra: Value) -> Lab {
-    // the mechanics are tested at the 24-hour limit these tests were written for; the default itself is pinned by the rb_ test and settings.rs
-    let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"});
+    // 0022 removed the stale wait limit; these tests keep the rules that survive it (activity, open turns, exclusion, lineage)
+    let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
     for (k, v) in extra.as_object().unwrap() {
         s[k] = v.clone();
     }
     Lab::new(s)
-}
-
-fn p4_rows(lab: &Lab) -> Vec<(String, String, Option<i64>)> {
-    lab.log().into_iter().filter(|r| r.1 == "skipped_stale").collect()
 }
 
 /// The session stands exactly as it was: nothing moved, nothing cleared.
@@ -10832,18 +10830,18 @@ fn p4_a_session_active_within_the_limit_runs_normally_however_long_its_pending_w
     lab.sql(&format!("UPDATE session SET pending_ms = {}", t - 100 * 24 * H));
     p4_check(&lab, t + H);
     assert_eq!(calls_of(&lab), ["A"]);
-    assert!(p4_rows(&lab).is_empty());
+    assert_eq!(lab.log().into_iter().map(|r| r.1).collect::<Vec<_>>(), ["written"], "one call, and no other run row");
 }
 
 #[test]
 fn p4_a_clock_before_the_latest_activity_is_never_stale() {
-    let lab = p4_lab(json!({"skip_after": "1h"}));
+    let lab = p4_lab(json!({}));
     let t = lab.t;
     let tp = p4_session(&lab, Host::Codex, "A", t);
     lab.sql(&format!("UPDATE session SET last_seen_ms = {}", t + 5 * H));
     let at = len(&tp);
     p4_check(&lab, t + 10 * MIN);
-    assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty());
+    assert!(lab.log().is_empty() && lab.fake.inputs().is_empty());
     p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, 0);
     assert!(lab.ses(Host::Codex, "A").pending.is_some() && at > 0);
 }
@@ -10851,7 +10849,7 @@ fn p4_a_clock_before_the_latest_activity_is_never_stale() {
 #[test]
 fn p4_open_turns_are_never_judged_with_or_without_a_stop() {
     // a long idle time, so that no stand-in Stop closes the open turns within the test
-    let lab = p4_lab(json!({"skip_after": "1h", "idle_minutes": 1440}));
+    let lab = p4_lab(json!({"idle_minutes": 1440}));
     let t = lab.t;
     // a Stop, then a new prompt: the turn is open again
     let tp = p4_session(&lab, Host::Codex, "A", t);
@@ -10865,7 +10863,7 @@ fn p4_open_turns_are_never_judged_with_or_without_a_stop() {
     set_mtime(&tp, t);
     set_mtime(&tb, t);
     p4_check(&lab, t + P4_OLD);
-    assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
+    assert!(lab.log().is_empty(), "{:?}", lab.log());
     assert!(lab.ses(Host::Codex, "A").pending.is_some());
     assert_eq!(lab.col(Host::Codex, "B", "summary_offset").as_deref(), Some("0"));
 }
@@ -10879,7 +10877,7 @@ fn p4_an_excluded_session_is_never_examined_past_the_gate_and_gets_no_log_line()
     membaton::exclusion::turn_off(&lab.core, "codex", "A").unwrap();
     lab.sql("UPDATE session SET pending_ms = 1 WHERE session_id = 'A'");
     p4_check(&lab, t + 30 * H);
-    assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty());
+    assert!(lab.log().is_empty() && lab.fake.inputs().is_empty());
     assert!(!hook_log(&lab).contains("stale"), "{}", hook_log(&lab));
     assert_eq!(lab.ses(Host::Codex, "A").offset, before.offset);
     // a Codex copy of an excluded session is judged by the gate before the skip
@@ -10891,7 +10889,7 @@ fn p4_an_excluded_session_is_never_examined_past_the_gate_and_gets_no_log_line()
     lab.pending(Host::Codex, "C", &tp, t);
     set_mtime(&tp, t);
     p4_check(&lab, t + 30 * H);
-    assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty(), "{:?}", lab.log());
+    assert!(lab.log().is_empty() && lab.fake.inputs().is_empty(), "{:?}", lab.log());
     assert!(membaton::exclusion::is_marked(&lab.core.conn(), "codex", "C").unwrap());
     assert!(!hook_log(&lab).contains("stale"));
 }
@@ -10921,7 +10919,7 @@ fn p4_a_listed_excluded_session_in_the_skipped_range_excludes_this_one_whatever_
                 let what = format!("digest {digest} position {pos} via {via}");
                 p4_check(&lab, lab.t + 30 * H);
                 assert!(p1_off(&lab, "B"), "{what}: excluded");
-                assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty(), "{what}");
+                assert!(lab.log().is_empty() && lab.fake.inputs().is_empty(), "{what}");
                 assert!(!hook_log(&lab).contains("stale"), "{what}");
                 assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"), "{what}: nothing moves");
                 assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
@@ -10949,7 +10947,7 @@ fn p4_a_record_past_a_window_and_past_one_look_excludes_the_session_and_the_scan
     lab.pending(Host::Claude, "B", &tp, lab.t);
     set_mtime(&tp, lab.t);
     p4_check(&lab, lab.t + 30 * H);
-    assert!(p1_off(&lab, "B") && p4_rows(&lab).is_empty());
+    assert!(p1_off(&lab, "B") && lab.log().is_empty());
     // past the four windows of one look: the next look goes on, from where this one stopped
     let lab = p4_lab(json!({}));
     p1_exclude(&lab, "PAYLOAD-excluded", true);
@@ -10966,11 +10964,11 @@ fn p4_a_record_past_a_window_and_past_one_look_excludes_the_session_and_the_scan
     }));
     p4_check(&lab, lab.t + 30 * H);
     assert_eq!(*windows.lock().unwrap(), 4, "the windows of one look");
-    assert!(!p1_off(&lab, "B") && p4_rows(&lab).is_empty());
+    assert!(!p1_off(&lab, "B") && lab.log().is_empty());
     assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"), "nothing moves between looks");
     p4_check(&lab, lab.t + 31 * H);
     assert_eq!(*windows.lock().unwrap(), 4 + 1, "the rest of the file: one more window");
-    assert!(p1_off(&lab, "B") && p4_rows(&lab).is_empty());
+    assert!(p1_off(&lab, "B") && lab.log().is_empty());
 }
 
 // ---- races: the end is fixed at the judgment ----
@@ -10987,83 +10985,60 @@ fn p4_during(lab: &Lab, f: impl Fn(&Core) + Send + Sync + 'static) {
 }
 
 
-// ---- 0020 P5: eligible again (spec 5), and the P4 leftovers ----
+// ---- 0022 P3: the retry notice after the stale wait and the eligible-again rules went (replaces 0020 P5's three tests) ----
 
 #[test]
-fn p5_the_shared_predicate_is_a_changed_parser_or_a_changed_length_and_never_an_unreadable_source() {
-    let lab = p4_lab(json!({}));
-    let tp = lab.transcript("e");
-    append(&tp, &[xu("WORK-e")]);
-    let n = len(&tp);
-    let parser = transcript::PARSER;
-    assert!(!summarizer::eligible_again(&tp, n, parser), "the same length and parser: still blocked");
-    assert!(summarizer::eligible_again(&tp, n, parser - 1), "an older parser");
-    assert!(summarizer::eligible_again(&tp, n, parser + 1), "any other parser");
-    assert!(summarizer::eligible_again(&tp, n - 1, parser), "a shorter length at the block");
-    assert!(summarizer::eligible_again(&tp, n + 1, parser), "a longer length at the block");
-    let gone = tp.with_file_name("PAYLOAD-gone.jsonl");
-    assert!(!summarizer::eligible_again(&gone, n, parser), "an unreadable source proves nothing");
-    assert!(summarizer::eligible_again(&gone, n, parser - 1), "the parser needs no read");
-}
-
-#[test]
-fn p5_the_wait_notice_names_no_retry_cause_for_a_session_that_is_eligible_again() {
+fn p5_a_retry_notice_names_its_own_cause_and_a_removed_checkpoint_never_a_transcript_source() {
     let lab = p4_lab(json!({}));
     let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let n = len(&tp);
-    let parser = transcript::PARSER;
+    p4_session(&lab, Host::Codex, "A", t);
     let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
-    let notice = |block: &str, reason: &str| {
+    let notice = |extra: &str, reason: &str| {
         lab.sql("UPDATE session SET wait_id=NULL, wait_reason=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL");
-        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='{reason}', {block}", t + 40 * H));
+        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='{reason}'{extra}", t + 40 * H));
         summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| true).unwrap().map(|w| w.text)
     };
-    for reason in ["format_unknown", "source_missing"] {
-        let still = notice(&format!("block_len={n}, block_parser={parser}"), reason).unwrap_or_else(|| panic!("{reason}: still blocked names a cause"));
-        assert!(still.contains("delayed by") && !still.contains("WORK"), "{still}");
-        assert_eq!(notice(&format!("block_len={n}, block_parser={}", parser - 1), reason), None, "{reason}: another parser");
-        assert_eq!(notice(&format!("block_len={}, block_parser={parser}", n + 5), reason), None, "{reason}: another length");
-    }
-    // an ordinary retry is still a retry cause, whatever the block columns say
-    let transient = notice("block_len=NULL, block_parser=NULL", "transient").expect("a transient retry is named");
+    let gone = notice("", "source_gone").expect("a delay");
+    assert!(gone.contains("delayed by a checkpoint it builds on being removed") && !gone.contains("transcript") && !gone.contains("source"), "{gone}");
+    // an ordinary retry is named; the block columns of an older version and the reasons it stored change nothing: the same delay as any other
+    let transient = notice(", block_len=3, block_parser=1", "transient").expect("a transient retry is named");
     assert!(transient.contains("temporary backend failure"), "{transient}");
-    // and an eligible session that waits for another cause still names that one
-    lab.sql(&format!("UPDATE session SET retry_reason='format_unknown', block_len={n}, block_parser={}", parser - 1));
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
-    lab.check(t + 1500);
-    assert!(lab.fake.inputs().is_empty(), "the pause sends nothing");
-    let paused = summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 2000, &|_| true).unwrap().expect("the pause");
-    assert!(paused.text.contains("paused"), "{}", paused.text);
+    for old in ["format_unknown", "source_missing"] {
+        let m = notice(&format!(", block_len={}, block_parser={}", 3, transcript::PARSER), old).unwrap_or_else(|| panic!("{old}: a retry ahead is a delay"));
+        assert!(m.contains("delayed by a temporary wait") && !m.contains("transcript") && !m.contains("recognize"), "{old}: {m}");
+    }
+    // a retry in the past is no wait: nothing is told, the open episode ends, and the pending work itself stays
+    assert!(lab.col(Host::Codex, "A", "wait_id").is_some(), "an episode is open from the last notice");
+    lab.sql(&format!("UPDATE session SET retry_ms={}", t - 1000));
+    let none = summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| true).unwrap();
+    assert!(none.is_none(), "{:?}", none.map(|w| w.text));
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None, "the episode ended");
+    assert!(lab.col(Host::Codex, "A", "pending_ms").is_some(), "the pending work stays");
 }
 
 #[test]
-fn p5_a_session_that_becomes_eligible_again_tells_nothing_and_keeps_its_open_episode() {
+fn p5_a_later_cause_is_named_as_a_new_episode_and_a_wait_that_ended_is_swept() {
     let lab = p4_lab(json!({}));
     let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let n = len(&tp);
-    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='format_unknown', block_len={n}, block_parser={}", t + 40 * H, transcript::PARSER));
+    p4_session(&lab, Host::Codex, "A", t);
+    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='source_gone'", t + 40 * H));
     let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
     let zone = membaton::localtime::Zone::Unavailable;
-    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 1000, &|_| true).unwrap().is_some(), "told while blocked");
+    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 1000, &|_| true).unwrap().is_some(), "told");
     let id = lab.col(Host::Codex, "A", "wait_id").expect("the episode is open");
-    // the source grows: eligible again, no retry cause and no new notice, and the sweep keeps the episode (no progress yet)
-    lab.sql(&format!("UPDATE session SET block_len={}", n - 1));
-    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 2000, &|_| true).unwrap().is_none());
+    // the same wait keeps its episode through the sweep
     summarizer::wait::sweep(&lab.core, &zone, t + 3000).unwrap();
     assert_eq!(lab.col(Host::Codex, "A", "wait_id"), Some(id.clone()));
-    // a session with no episode gets none for it
-    lab.sql("UPDATE session SET wait_id=NULL, wait_reason=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL");
-    assert!(summarizer::wait::issue(&lab.core, &ses, &zone, t + 4000, &|_| true).unwrap().is_none());
-    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
-    // another cause that follows is named, and it is a new episode
-    lab.sql(&format!("UPDATE session SET wait_id={id}, wait_reason='format_unknown'"));
+    // another cause that follows (the pause, which comes before a retry) is named, and it is a new episode
     lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
     lab.check(t + 5000);
     let paused = summarizer::wait::issue(&lab.core, &ses, &zone, t + 6000, &|_| true).unwrap().expect("the pause is named");
     assert!(paused.text.contains("paused"), "{}", paused.text);
     assert_ne!(lab.col(Host::Codex, "A", "wait_id"), Some(id));
+    // the wait is over (its work is gone): the sweep ends the episode
+    lab.sql("UPDATE session SET pending_ms=NULL, retry_ms=NULL, retry_reason=NULL");
+    summarizer::wait::sweep(&lab.core, &zone, t + 7000).unwrap();
+    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
 }
 
 // ---- 0020 P6: the digest of the prompt on every call row ----

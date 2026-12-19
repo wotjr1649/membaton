@@ -134,13 +134,8 @@ pub struct SummarizerSettings {
     /// The retry delay from the eighth failure, and the wait for a usage limit that gave no reset time.
     pub stuck_retry_minutes: u32,
     pub limit_retry_minutes: u32,
-    /// The open-turn size trigger, the least gap between two open-turn calls and the share of a finite daily cap after
-    /// which they stop (1 to 100).
-    pub open_turn_chars: u32,
-    pub open_turn_interval_minutes: u32,
+    /// `summarizer.open_turn_cap_percent` (1 to 100): accepted and inert under U226 (no open turn is ever called); 0023 removes it with the daily limit.
     pub open_turn_cap_percent: u32,
-    /// `summarizer.skip_after` (0020 spec 4), file only: a pending session whose latest activity is at least this old is skipped without a call.
-    pub skip_after: Duration,
 }
 
 impl Default for SummarizerSettings {
@@ -164,10 +159,7 @@ impl Default for SummarizerSettings {
             breaker_later_minutes: 60,
             stuck_retry_minutes: 360,
             limit_retry_minutes: 60,
-            open_turn_chars: 10_000,
-            open_turn_interval_minutes: 10,
             open_turn_cap_percent: 80,
-            skip_after: Duration::from_secs(30 * 24 * 3600),
         }
     }
 }
@@ -335,10 +327,7 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.breaker_later_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.stuck_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.limit_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
-    ("summarizer.open_turn_chars", Kind::Count { min: 1 }, false),
-    ("summarizer.open_turn_interval_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.open_turn_cap_percent", Kind::Between { min: 1, max: 100 }, false),
-    ("summarizer.skip_after", Kind::Duration, false),
     ("summarizer.codex_path", Kind::Exe, false),
     ("summarizer.claude_path", Kind::Exe, false),
 ];
@@ -501,10 +490,7 @@ impl Settings {
             "summarizer.breaker_later_minutes" => self.summarizer.breaker_later_minutes = num(),
             "summarizer.stuck_retry_minutes" => self.summarizer.stuck_retry_minutes = num(),
             "summarizer.limit_retry_minutes" => self.summarizer.limit_retry_minutes = num(),
-            "summarizer.open_turn_chars" => self.summarizer.open_turn_chars = num(),
-            "summarizer.open_turn_interval_minutes" => self.summarizer.open_turn_interval_minutes = num(),
             "summarizer.open_turn_cap_percent" => self.summarizer.open_turn_cap_percent = num(),
-            "summarizer.skip_after" => self.summarizer.skip_after = dur(),
             "summarizer.codex_path" => self.summarizer.codex_path = v.as_str().map(String::from),
             "summarizer.claude_path" => self.summarizer.claude_path = v.as_str().map(String::from),
             _ => {}

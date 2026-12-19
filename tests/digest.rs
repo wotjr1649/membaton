@@ -1214,6 +1214,8 @@ fn a_repeated_or_missing_discriminator_on_the_scan_path_is_unknown_even_when_the
     let lines = format_unknown_lines(&lab);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("ambiguous") && !lines[0].contains("SESSION-PRIVATE-77") && !lines[0].contains("PAYLOAD"), "{}", lines[0]);
+    // the producer's own entry is the one doctor counts (the shared discriminator)
+    assert!(lines.iter().all(|l| membaton::summarizer::consumed_unknown_entry(l)), "{lines:?}");
 
     // a known item form that gives its discriminator twice is unknown too
     let tpu = lab.transcript("u");

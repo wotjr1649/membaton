@@ -146,7 +146,7 @@ pub const SESSION_9: [&str; 5] = ["task_id", "task_epoch", "recheck_host", "rech
 
 /// Turns a fresh database back into schema 10 by dropping what schema 11 added (0022 P1), for migration fixtures.
 pub fn to_schema_10(conn: &Connection) {
-    conn.execute_batch("DROP TABLE turn_mark; DROP TABLE turn; ALTER TABLE session DROP COLUMN legacy; ALTER TABLE session DROP COLUMN turn_gen; UPDATE meta SET v='10' WHERE k='schema_version';").unwrap();
+    conn.execute_batch("DROP TABLE turn_mark; DROP TABLE turn; ALTER TABLE session DROP COLUMN legacy; ALTER TABLE session DROP COLUMN turn_gen; ALTER TABLE summary_log DROP COLUMN dropped_turns; UPDATE meta SET v='10' WHERE k='schema_version';").unwrap();
 }
 
 /// Turns a fresh database back into schema 9 by dropping what schema 10 added (0020 P1), for migration fixtures.

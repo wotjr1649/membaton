@@ -47,7 +47,7 @@ Put a command on the **first line** of the main user prompt. You can add instruc
 
 Only the main user in a session with memory enabled can request an analysis. MemBaton looks for an eligible summary from a different session in this worktree. It explains when none is available. If a task is missing or its name is ambiguous, it reports that problem without selecting a substitute. Forgotten summaries stay hidden. Resume wording in the plural (`이전 기억들을 읽고 진행`) continues the same related task and never loads all tasks.
 
-For analysis only, MemBaton can quote short, sanitized excerpts from whole records in the earlier session’s transcript. It verifies their origin and contents again when you ask. It skips uncertain ranges after a file changes or restarts. If it cannot verify the conversation, you get the eligible saved summary with a brief explanation.
+New automatic checkpoints use redacted prompt and final-answer digests. Analysis shows the saved summary. For older checkpoints with a stored source range, MemBaton can also show short, sanitized excerpts after it verifies their origin and contents. If verification fails, you get the eligible saved summary with a brief explanation.
 
 A blank first line or a malformed target such as `T4 T5` makes the prompt an ordinary request. The analysis prompt and its answer stay out of automatic summaries. Send work you want remembered in a separate prompt.
 
@@ -63,6 +63,10 @@ Search for the identifier as it appears in your code. An exact `JobKey` can rank
 
 Use the timeline to see how a task changed without switching tasks. It lists the current correction for a decision. Request a checkpoint by number to read up to five recorded attempts or results, each limited to 200 characters. If a decision it relied on was corrected or became unavailable, MemBaton can withhold these details from that entry and later entries that depend on it. A history request never opens a transcript. See [search and history](docs/specs/search.md#history-and-analysis).
 
+### Automatic summaries
+
+When you [configure a summarizer](docs/specs/summarizer-backends.md), MemBaton temporarily stores [filtered prompts and final answers](docs/specs/summarizer-runs.md#capture) in its local database. It sends them to the configured backend with git facts and relevant memory. Redaction can miss sensitive text. Closed turns wait for idle time or a handoff and are removed after consumption or when older than `retention.checkpoint`. A missing answer leaves the prompt alone. A malformed response is retried once on the same turns, then skipped and counted by `membaton doctor`.
+
 ### Local time and daily limits
 
 The CLI, `membaton doctor` and user notices use the Windows time zone. Times in Korea show `+09:00 KST`. If the zone is unavailable, the display says UTC. Stored times, logs and API timestamps stay in UTC.
@@ -70,6 +74,8 @@ The CLI, `membaton doctor` and user notices use the Windows time zone. Times in 
 If you set a positive `summarizer.daily_calls` limit, the limit normally resets at local midnight. A time-zone change can delay the next reset. Turning the clock back before the current period pauses capped automatic summaries until the clock catches up. Doctor shows the current allowance separately from usage over seven calendar dates in your current time zone. Changing zones can move earlier calls between dates. See [daily limits](docs/specs/cli.md#local-time).
 
 ### Updating stored memories
+
+Before upgrading to schema 11, let pending summaries drain as far as possible and check the pending count with `membaton doctor`. Work pending from the earlier format is consumed without a summary on its first examination. An older executable cannot open schema 11. Restoring the backup is manual and loses changes made since that backup.
 
 A storage upgrade makes one backup before migrating the existing database. Reopening the current format does not create another migration backup. A backup can contain memories you later delete. Use `membaton doctor` to check backup counts, age and disk use.
 

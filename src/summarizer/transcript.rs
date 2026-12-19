@@ -10,10 +10,8 @@ use std::path::Path;
 
 /// A run reads at most this much from `summary_offset`.
 pub const WINDOW: u64 = 8 * 1024 * 1024;
-/// The session part's limit, and the size trigger.
+/// The session part's limit.
 pub const SESSION_PART_MAX: usize = 24_000;
-/// A run of unknown records longer than this many bytes also logs `format_unknown`.
-pub const UNKNOWN_FORMAT_BYTES: usize = 64 * 1024;
 /// The parser's version: a blocked unknown format or missing source is read again after it changes (0018 spec 3).
 /// 2: Claude request and state records, and tool references in Claude tool results.
 /// 3: mixed assistant request copies (tool uses beside text and reasoning).

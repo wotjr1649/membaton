@@ -61,10 +61,10 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `summarizer.breaker_failures` | 3 | No |
 | `summarizer.breaker_first_minutes` / `.breaker_second_minutes` / `.breaker_later_minutes` | 5 / 15 / 60 | No |
 | `summarizer.stuck_retry_minutes` / `.limit_retry_minutes` | 360 / 60 | No |
-| `summarizer.open_turn_chars` / `.open_turn_interval_minutes` | 10000 / 10 | No |
-| `summarizer.open_turn_cap_percent` | 80 (1–100) | No |
-| `summarizer.skip_after` | `30d` ([stale wait](summarizer-runs.md#stale-wait); a duration, 1h to 365d, read live like the other `summarizer.*` keys; no `off`, 365d turns it off in practice) | No |
+| `summarizer.open_turn_cap_percent` | 80 (1–100, inert under [U226](decisions.md#u226)) | No |
 | `summarizer.timeout_seconds` | 120 (10-600) | No |
 | `summarizer.codex_path` / `.claude_path` | none (`summarizer test` fills them) | No |
+
+The removed keys `summarizer.skip_after`, `summarizer.open_turn_chars` and `summarizer.open_turn_interval_minutes` produce only the unknown-key warning. See [turn retention](summarizer-runs.md#turn-retention) for the startup value used to age turns.
 
 [Summarizer backends](summarizer-backends.md) defines the ordered list, cross-vendor consent, models, effort, executable paths and timeouts. [Summarizer runs](summarizer-runs.md) defines scheduling, retries and limits. [Doctor](distribution.md#doctor) uses the warning thresholds without changing stored data.

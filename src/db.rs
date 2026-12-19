@@ -109,6 +109,8 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
 /// - `session.turn_gen`: the `hook_seq` of the hook that opened the session's newest turn row. It outlives the row (consumed or dropped), so a prompt
 ///   older than it opens nothing, checked and set in the capture transaction.
 /// - `turn_mark`: the content-free identity mark of a consumed or dropped turn, until its expiry.
+/// - `summary_log.dropped_turns`: the number of turns a `dropped_old` row (the retention drop of one session at one look) removed; NULL on every
+///   other row, existing ones included.
 /// - `session.legacy`: the work captured before the digest, to be consumed without a call at the first look. It is set on every session with
 ///   a stored transcript path (the end of its source is not known inside a migration) and on every session with any other legacy state
 ///   active: a position (a NULL one included), a split, a record digest, a retry, a fault, a hold, a block or pending work.
@@ -130,6 +132,7 @@ CREATE TABLE turn_mark(host TEXT NOT NULL, session_id TEXT NOT NULL, rid TEXT NO
   FOREIGN KEY(host, session_id) REFERENCES session(host, session_id) ON DELETE CASCADE);
 ALTER TABLE session ADD COLUMN turn_gen INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE session ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE summary_log ADD COLUMN dropped_turns INTEGER;
 UPDATE session SET legacy = 1
   WHERE transcript_path IS NOT NULL OR summary_offset IS NULL OR summary_offset > 0 OR summary_item > 0 OR summary_more = 1
      OR summary_record_sha IS NOT NULL OR retry_ms IS NOT NULL OR retry_reason IS NOT NULL OR fault_end_offset IS NOT NULL

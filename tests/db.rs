@@ -212,7 +212,7 @@ fn schema_1_migrates_after_one_backup_keeping_sessions_and_memory() {
     assert_eq!(rows, [("a".into(), Some(10), None, 3, 4, 5, 0, 0, 1), ("b".into(), None, None, 8, 0, 9, 0, 0, 1)], "rows kept, summary_offset NULL, start served");
     let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
     assert_eq!(title, "kept title");
-    assert!(columns(&c, "summary_log").iter().map(|c| c.0.as_str()).eq(["at_ms", "host", "session_id", "backend", "model", "outcome", "in_chars", "in_tokens", "out_tokens", "latency_ms", "prompt_sha"]));
+    assert!(columns(&c, "summary_log").iter().map(|c| c.0.as_str()).eq(["at_ms", "host", "session_id", "backend", "model", "outcome", "in_chars", "in_tokens", "out_tokens", "latency_ms", "prompt_sha", "dropped_turns"]));
     // a row inserted after the migration gets summary_offset 0
     c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','new','w','p','x',0,0,0,0)", []).unwrap();
     let off: Option<i64> = c.query_row("SELECT summary_offset FROM session WHERE session_id='new'", [], |r| r.get(0)).unwrap();
@@ -1043,8 +1043,8 @@ fn a_fresh_database_has_the_schema_7_columns_and_indexes() {
     assert_eq!(tail, SESSION_7_SHAPE, "the new columns, after recv_rowid, in order");
     assert_eq!(SESSION_7.to_vec(), SESSION_7_SHAPE.iter().map(|c| c.0).collect::<Vec<_>>());
     assert_eq!(cols[cols.len() - SESSION_7.len() - 1].0, "recv_rowid");
-    // the other tables are untouched by schema 7 (schema 10's `prompt_sha` comes last)
-    assert_eq!(columns(&c, "summary_log").len(), 11);
+    // the other tables are untouched by schema 7 (schema 10's `prompt_sha` and schema 11's `dropped_turns` come last)
+    assert_eq!(columns(&c, "summary_log").len(), 12);
     assert_eq!(columns(&c, "delivery").last().map(|c| c.0.as_str()), Some("task_id"), "schema 9's column follows memory_id");
     assert_eq!(columns(&c, "delivery").iter().rev().nth(1).map(|c| c.0.as_str()), Some("memory_id"));
     let idx: BTreeSet<String> = index_sql(&c).into_iter().map(|i| i.0).collect();
@@ -1850,8 +1850,10 @@ fn a_fresh_database_has_the_schema_10_columns_and_the_checkpoint_index_in_work_o
     let c = db::open(&dir.path().join("m.db")).unwrap();
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("11"));
     let names = |t: &str| columns(&c, t).into_iter().map(|c| c.0).collect::<Vec<_>>();
-    assert_eq!(names("summary_log").last().map(String::as_str), Some("prompt_sha"), "the digest of a call's prompt");
-    assert_eq!(columns(&c, "summary_log").last().map(|c| c.1.as_str()), Some("TEXT"));
+    // schema 10's `prompt_sha` is followed by schema 11's `dropped_turns`
+    let log = names("summary_log");
+    assert_eq!(log[log.len() - 2], "prompt_sha", "the digest of a call's prompt");
+    assert_eq!(columns(&c, "summary_log")[log.len() - 2].1, "TEXT");
     assert_eq!(names("task").last().map(String::as_str), Some("touched_ms"));
     assert_eq!(columns(&c, "task").last().map(|c| (c.1.as_str(), c.3.clone())), Some(("INTEGER", None)), "nullable, no default");
     let idx = index_sql(&c);
@@ -2135,4 +2137,57 @@ fn many_openers_of_a_schema_10_database_migrate_to_11_once() {
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("11"));
     assert_eq!(strings(&c, "SELECT json_array(session_id, summary_offset, legacy) FROM session"), [r#"["a",5,1]"#]);
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup: a loser removes the backup it made");
+}
+
+// ---- 0022 P3: summary_log.dropped_turns (schema 11, unreleased) ----
+
+#[test]
+fn a_fresh_schema_11_summary_log_ends_with_the_nullable_dropped_turns_integer() {
+    let dir = TempDir::new("fresh-dropped");
+    let c = db::open(&dir.path().join("m.db")).unwrap();
+    let log = columns(&c, "summary_log");
+    let last = log.last().expect("columns");
+    assert_eq!((last.0.as_str(), last.1.as_str(), last.2, last.3.clone()), ("dropped_turns", "INTEGER", 0, None), "one nullable INTEGER without a default, after prompt_sha: {log:?}");
+    assert_eq!(log[log.len() - 2].0, "prompt_sha");
+    c.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (1, 'codex', 's', 'skipped_legacy')", []).unwrap();
+    assert_eq!(count(&c, "SELECT count(*) FROM summary_log WHERE dropped_turns IS NULL"), 1, "an unrelated row leaves it NULL");
+}
+
+#[test]
+fn schema_10_migrates_to_11_adding_dropped_turns_with_every_existing_row_null_and_unchanged() {
+    let dir = TempDir::new("migrate-dropped");
+    let p = dir.path().join("m.db");
+    {
+        let c = at_schema(&p, 10);
+        assert!(!names(&c, "summary_log").iter().any(|n| n == "dropped_turns"), "the fixture is schema 10");
+        c.execute_batch(
+            "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha) VALUES (10,'claude','a','codex','m','written',5,6,7,8,'abcd');
+             INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (11,'codex','b','skipped_stale');",
+        )
+        .unwrap();
+    }
+    let c = db::open(&p).unwrap();
+    let log = names(&c, "summary_log");
+    assert_eq!(log.last().map(String::as_str), Some("dropped_turns"), "{log:?}");
+    assert_eq!(count(&c, "SELECT count(*) FROM summary_log WHERE dropped_turns IS NULL"), 2, "no existing row gets a value");
+    assert_eq!(
+        strings(&c, "SELECT json_array(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha) FROM summary_log ORDER BY at_ms"),
+        [r#"[10,"claude","a","codex","m","written",5,6,7,8,"abcd"]"#, r#"[11,"codex","b",null,null,"skipped_stale",null,null,null,null,null]"#]
+    );
+    // the same store migrated and written again keeps the column's meaning
+    c.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome, dropped_turns) VALUES (12, 'codex', 'b', 'dropped_old', 3)", []).unwrap();
+    assert_eq!(count(&c, "SELECT sum(dropped_turns) FROM summary_log"), 3);
+}
+
+#[test]
+fn a_schema_11_migration_that_fails_leaves_no_dropped_turns_column_behind() {
+    let dir = TempDir::new("fail-dropped");
+    let p = dir.path().join("m.db");
+    {
+        let c = at_schema(&p, 10);
+        c.execute_batch("ALTER TABLE session ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0;").unwrap();
+    }
+    assert!(db::open(&p).is_err());
+    let c = Connection::open(&p).unwrap();
+    assert!(!names(&c, "summary_log").iter().any(|n| n == "dropped_turns"), "rolled back with the rest of the migration");
 }

@@ -116,7 +116,7 @@ Put an entry in conflicts (at most 3) only when words the user typed in a User: 
 <limits> \
 Answer with skip: true when nothing of this kind exists.";
 
-/// The fixed sample of `summarizer test`, also sent once after an input fault.
+/// The fixed sample of `summarizer test`; a run sends none (an answer it cannot use is a malformed answer, retried once on its turns).
 pub const SAMPLE: &str = "Previous checkpoint:\n(none)\n\nSession turns since then:\nUser: Add a unit test for the date parser.\nAssistant: Added a leap-year test; cargo test passes.\n\nStanding decisions:\n#1 Test names: Name every test after the behavior it checks.";
 
 /// The output schema (section 16 "Output"), passed to backends as a JSON Schema.
@@ -391,7 +391,7 @@ pub struct State {
     pub(crate) candidates: Arc<crate::evidence::Candidates>,
     /// The sessions examined in the round under way (spec 3): each is looked at once per round.
     round: Mutex<HashSet<Key>>,
-    /// The scan of a stale wait's skipped range between looks (0020 spec 4), per session. Memory only: a restart scans again.
+    /// The lineage scan of a session's transcript between looks (0020 spec 4, kept by 0022), per session. Memory only: a restart scans again.
     stale: Mutex<HashMap<Key, StaleScan>>,
     /// Sessions with a run in progress: no prune takes their rows.
     running: Mutex<Vec<Key>>,
@@ -443,14 +443,14 @@ impl State {
         }
     }
 
-    /// Keeps the size trigger's measurements of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
+    /// Keeps the label, head and lineage-scan entries of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
     pub(crate) fn keep_measured(&self, keep: impl Fn(&str, &str) -> bool) {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
     }
 
-    /// A session switched off (U120): its size measurements and quote offer go.
+    /// A session switched off (U120): its label, head and scan entries and quote offer go.
     pub(crate) fn forget(&self, host: &'static str, session: &str) {
         let key = (host, session.to_string());
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| (*h, s) != (key.0, &key.1));
@@ -626,7 +626,7 @@ impl State {
     }
 }
 
-/// Backend `name` for one call and its sample; None for an unknown name. `codex` and `claude` are prepared here,
+/// Backend `name` for one call; None for an unknown name. `codex` and `claude` are prepared here,
 /// before each call.
 fn backend_for(core: &Core, s: &SummarizerSettings, name: &str) -> Option<Arc<dyn Backend>> {
     let b = prepare(core, s, name);
@@ -648,6 +648,16 @@ fn prepare(core: &Core, s: &SummarizerSettings, name: &str) -> Option<Arc<dyn Ba
         "claude" => Some(claude::prepare(core, s)),
         name => api::Api::parse(name).map(api::backend),
     }
+}
+
+/// The start of the log entry of a consumed unknown record (`digest::announce`, one per session and label), under the summarizer event; doctor counts
+/// these and nothing else that contains the word (a strict evidence failure `quote format_unknown`, the wait line of the writer before 0022).
+pub const CONSUMED_UNKNOWN: &str = "format_unknown: a transcript record of kind ";
+
+/// Whether a `hook.log` line (`<time> <host> <event> <cause>`) is such an entry.
+pub fn consumed_unknown_entry(line: &str) -> bool {
+    let mut fields = line.splitn(4, ' ').skip(2);
+    fields.next() == Some("summarizer") && fields.next().is_some_and(|cause| cause.starts_with(CONSUMED_UNKNOWN))
 }
 
 fn log(core: &Core, host: &str, cause: &str) {
@@ -784,7 +794,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
                 tx.execute(&format!("UPDATE session SET summary_offset=coalesce(?3, summary_offset), {RESET_ALL} WHERE host=?1 AND session_id=?2 AND legacy=0"), params![key.0, key.1, end])?;
                 tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
             } else {
-                // a session without a transcript (Codex --ephemeral) is never pending
+                // the pending mark needs a stored transcript path; a session without one (Codex --ephemeral) is due from its closed turns, not from this mark
                 tx.execute(
                     "UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2 AND transcript_path IS NOT NULL",
                     params![key.0, key.1, w],
@@ -1010,7 +1020,7 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
         && db::meta_get(&tx, &key("vendor"))?.as_deref() != Some(since.as_str())
     {
         let (to, from) = if vendor(&c) == "OpenAI" { ("OpenAI", "Anthropic") } else { ("Anthropic", "OpenAI") };
-        out.push(format!("MemBaton's summarizer sent transcript excerpts to {to} through {c}, because the {from} backends listed before it were stopped or paused."));
+        out.push(format!("MemBaton's summarizer sent turn digests to {to} through {c}, because the {from} backends listed before it were stopped or paused."));
         meta_put(&tx, &key("vendor"), &since)?;
     }
     // once per host after each deletion of a separate Claude login: `clear_claude` clears these marks
@@ -1105,7 +1115,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     r
 }
 
-/// The runs of one check, one piece per session: owed samples and handoffs first, then the most recent Stop first, then the open
+/// The runs of one check, one piece per session: handoffs first, then the most recent Stop first, then the open
 /// turns without a Stop. The order is that of the sessions the round has not examined yet, taken afresh at each look, so a new
 /// handoff or newer work goes ahead of the old tail (spec 3).
 fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() -> i64, round: &mut HashSet<Key>) -> rusqlite::Result<()> {
@@ -1128,12 +1138,22 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
             return Ok(());
         }
         let w = now();
+        // turns older than the retention go before any guard or call is judged, so a pause, a cap, a wait or an open circuit keeps none of them
+        // beyond it (0022 spec section 5). A drop that could not be judged (no safe clock, a deletion hold) leaves the calls as they are; one that
+        // failed leaves expired input that must not reach a provider, so no call is made until it succeeds (the flagged work of before 0022 is no call)
+        let kept = match turn::drop_old(core, w) {
+            Ok(_) => true,
+            Err(e) => {
+                log(core, "-", &format!("retention drop failed: database error: {e}"));
+                false
+            }
+        };
         if w - delivered >= CHECK_EVERY.as_millis() as i64 {
             crate::delivery::scheduler(core, w)?;
             delivered = w;
         }
         // a call needs an available backend under the cap; the flagged work of before 0022 does not (it is no call)
-        let calls = calls_open(core, s, list, w)?;
+        let calls = kept && calls_open(core, s, list, w)?;
         let Some(work) = digest::next_due(core, s, w, round, &mut looks, calls)? else { return Ok(()) };
         let key: Key = match &work {
             digest::Work::Legacy(host, sid) => (host.as_str(), sid.clone()),
@@ -1556,13 +1576,6 @@ fn open_attribution(core: &Core, host: &str, sid: &str) -> rusqlite::Result<Opti
         conn.execute("DELETE FROM meta WHERE k=?1", [key])?;
     }
     Ok(found)
-}
-
-/// A blocked unknown format or missing source (`block_len` and `block_parser` set) whose retry is in the future is eligible again
-/// when the parser version differs or the source's length differs from the length at the block (0020 spec 5). An unreadable source
-/// proves nothing. The one statement of this rule: `ready`, doctor and the wait notice all call it.
-pub fn eligible_again(path: &Path, block_len: i64, block_parser: i64) -> bool {
-    block_parser != transcript::PARSER || std::fs::metadata(path).is_ok_and(|m| m.len() as i64 != block_len)
 }
 
 /// The work time of a summarizer write (0020 spec 1): `w0` (the last record's time, else the fallback), never after `now` (the clock rule's
@@ -2259,7 +2272,7 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, unwritten:
         return Ok(Gate::No);
     }
     let conn = core.conn();
-    // U120: every attempt (the first call, a fallback, a correction, a sample) is judged again under the connection
+    // U120: every attempt (the first call, a fallback, a correction) is judged again under the connection
     if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? || !available(&conn, b, w)? {
         return Ok(Gate::No);
     }

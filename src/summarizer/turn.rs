@@ -159,6 +159,135 @@ pub(crate) fn dissolve(conn: &Connection, host: &str, session_id: &str, turn: i6
     Ok(())
 }
 
+/// Rows read at a time by [`drop_old`]; its memory is bounded by this, not by the number of old turns.
+pub const DROP_PAGE: usize = 256;
+
+/// The retention drop (spec section 5, [U226]): every closed turn whose close time is strictly older than `retention.checkpoint` as the daemon
+/// started with it goes, its identity kept as a content-free mark, whatever the guards, the pause or the circuit say; an open turn never goes.
+/// The age is judged on `policy::peek_now` alone, so a clock jump is never started, extended or accepted, and nothing goes while that
+/// clock has no safe value or the physical deletion hold after an accepted jump runs. The expired marks go first, then the rows, each with its mark,
+/// its retry unit's dissolution and, per session, the release of a policy hold whose rows are all gone, the end of the pending state
+/// that no closed row holds any more and one `dropped_old` row of the log, all in one transaction. A session under exclusion is left to the
+/// exclusion's own deletion, and the opt-out (`summarizer.backends` = `[]`) to its own clearing. Returns the turns removed.
+///
+/// Called at every scheduler look and by the daemon's tick, which also runs while a call is out: no lock of the scheduler is held, and a
+/// snapshot that lost a row is a stale call at its outcome. Only fixed columns are read, never the digest text.
+pub fn drop_old(core: &Core, w: i64) -> rusqlite::Result<usize> {
+    if opted_out(core) {
+        return Ok(0);
+    }
+    let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
+    let mut conn = core.conn();
+    // the clock and the hold are read first, and a look with nothing to do takes no write lock
+    let Some(now) = clock_for_drop(&conn, w)? else { return Ok(0) };
+    let cutoff = now - keep;
+    let due: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn WHERE closed_ms IS NOT NULL AND closed_ms < ?1) OR EXISTS(SELECT 1 FROM turn_mark WHERE expires_ms <= ?2)",
+        params![cutoff, now],
+        |r| r.get(0),
+    )?;
+    if !due {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // judged again under the write lock
+    let Some(now) = clock_for_drop(&tx, w)? else { return Ok(0) };
+    let cutoff = now - keep;
+    tx.execute("DELETE FROM turn_mark WHERE expires_ms <= ?1", [now])?;
+    // pages of fixed size by the stable key (host, session, turn), read before anything is changed, so memory does not grow with the number of old rows and
+    // no read is open while its table is written; a row an exclusion keeps stays behind the cursor and is not read again. A session is contiguous in
+    // that order, so its count, hold, pending state and log row are settled once, where the next session begins (its rows may span pages).
+    type Old = (String, String, i64, Option<String>, i64, Option<i64>);
+    let mut after: (String, String, i64) = (String::new(), String::new(), i64::MIN);
+    // the session being dropped from: its keys, whether an exclusion keeps it, and the turns removed so far
+    let mut at: Option<(String, String, bool, i64)> = None;
+    let mut total = 0;
+    loop {
+        let page: Vec<Old> = {
+            let mut st = tx.prepare(
+                "SELECT host, session_id, turn, rid, closed_ms, retry_unit FROM turn
+                  WHERE (host, session_id, turn) > (?1, ?2, ?3) AND closed_ms IS NOT NULL AND closed_ms < ?4 ORDER BY host, session_id, turn LIMIT ?5",
+            )?;
+            st.query_map(params![after.0, after.1, after.2, cutoff, DROP_PAGE as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let Some((h, s, t, ..)) = page.last() else { break };
+        after = (h.clone(), s.clone(), *t);
+        for (host, sid, turn, rid, closed, unit) in page {
+            if at.as_ref().is_none_or(|a| a.0 != host || a.1 != sid) {
+                settle(&tx, at.take(), w)?;
+                let off = exclusion::is_off(&tx, &core.summarizer.home, &host, &sid)?;
+                at = Some((host.clone(), sid.clone(), off, 0));
+            }
+            let Some(cur) = at.as_mut().filter(|a| !a.2) else { continue };
+            // the rest of a unit that loses a row counts from zero again, before the row goes
+            if unit.is_some() {
+                dissolve(&tx, &host, &sid, turn)?;
+            }
+            let gone = tx.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn])?;
+            if let (1, Some(rid)) = (gone, rid) {
+                tx.execute("INSERT OR REPLACE INTO turn_mark(host, session_id, rid, expires_ms) VALUES (?1, ?2, ?3, ?4)", params![host, sid, rid, closed + keep])?;
+            }
+            cur.3 += gone as i64;
+            total += gone;
+        }
+    }
+    settle(&tx, at, w)?;
+    tx.commit()?;
+    Ok(total)
+}
+
+/// Ends the drop from one session: a policy hold whose rows are all gone ends, the pending state of work that no closed row holds any more goes (a
+/// legacy session's own state is its completion's), and one `dropped_old` row of the log says how many turns went.
+fn settle(tx: &Connection, at: Option<(String, String, bool, i64)>, w: i64) -> rusqlite::Result<()> {
+    let Some((host, sid, false, n @ 1..)) = at else { return Ok(()) };
+    release_hold(tx, &host, &sid)?;
+    // the wait of that work ends with it, in the same cleanup, so a later Stop of a surviving open turn starts a fresh episode
+    tx.execute(
+        &format!(
+            "UPDATE session SET pending_ms=NULL, handoff=0, retry_ms=NULL, retry_reason=NULL, {}
+              WHERE host=?1 AND session_id=?2 AND legacy=0 AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL)",
+            super::wait::END
+        ),
+        params![host, sid],
+    )?;
+    tx.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome, dropped_turns) VALUES (?1, ?2, ?3, 'dropped_old', ?4)", params![w, host, sid, n])?;
+    Ok(())
+}
+
+/// Whether a group holds a turn known to be past the interval: a safe clock value exists (`policy::peek_now`) and a close time is strictly older than
+/// it by the startup retention (equal is still eligible). The age alone decides: a physical deletion hold defers the deletion (storage item 7), never
+/// this protection, and a hold that ends meanwhile does not authorize sending the group either. No safe value means an unknown age and does not hold
+/// the call back. The caller passes the connection it holds, so no lock is taken here.
+pub(super) fn expired_known(core: &Core, conn: &Connection, w: i64, closed: impl IntoIterator<Item = i64>) -> rusqlite::Result<bool> {
+    let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
+    let Some(now) = policy::peek_now(conn, w)? else { return Ok(false) };
+    Ok(closed.into_iter().any(|c| c < now - keep))
+}
+
+/// The `:now` the drop is judged on, or None while no safe value exists or the physical deletion hold after an accepted jump runs.
+fn clock_for_drop(conn: &Connection, w: i64) -> rusqlite::Result<Option<i64>> {
+    let Some(now) = policy::peek_now(conn, w)? else { return Ok(None) };
+    let hold = crate::db::meta_get(conn, "prune_hold_until_ms")?.and_then(|v| v.parse::<i64>().ok());
+    Ok(hold.is_none_or(|h| now >= h).then_some(now))
+}
+
+/// A policy hold names its rows by (turn, capture time): it ends when none of them is left, and stands while one is.
+fn release_hold(tx: &Connection, host: &str, sid: &str) -> rusqlite::Result<()> {
+    let hold: Option<(Option<String>, Option<String>)> = tx
+        .query_row("SELECT hold_reason, hold_record_sha FROM session WHERE host=?1 AND session_id=?2", params![host, sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((Some(reason), Some(sha))) = hold else { return Ok(()) };
+    let Some(rows) = (reason == "policy").then(|| serde_json::from_str::<Vec<(i64, i64)>>(&sha).ok()).flatten().filter(|r| !r.is_empty()) else { return Ok(()) };
+    for (turn, at) in rows {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3 AND captured_ms=?4)", params![host, sid, turn, at], |r| r.get::<_, bool>(0))? {
+            return Ok(());
+        }
+    }
+    tx.execute(&format!("UPDATE session SET {} WHERE host=?1 AND session_id=?2 AND hold_reason='policy'", super::RESET_HOLD), params![host, sid])?;
+    Ok(())
+}
+
 /// Every turn and mark of every session: the opt-out, at each check.
 pub(crate) fn forget_all(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("DELETE FROM turn; DELETE FROM turn_mark;")

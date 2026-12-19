@@ -1105,10 +1105,10 @@ fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens(
     assert!(line.contains("Last 7 calendar dates (UTC): claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");
 }
 
-/// 0018 spec 7: pending and delayed counts, the oldest wait, the next eligible time, held input, missing sources, open circuits and
-/// usage pauses; never text.
+/// 0018 spec 7 as 0022 amends it: pending and delayed counts, the oldest wait, the next retry, policy holds, a retry that waits on a removed
+/// checkpoint, open circuits and usage pauses; never text, and no wording of a stale wait, a refused input, a blocked source or "eligible again".
 #[test]
-fn the_waits_line_counts_pending_delayed_held_missing_circuits_and_pauses() {
+fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circuits_and_pauses() {
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 0}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
@@ -1137,121 +1137,30 @@ fn the_waits_line_counts_pending_delayed_held_missing_circuits_and_pauses() {
     .unwrap();
     let l = line(&lab);
     assert!(l.starts_with("[warn] summarizer waits: 5 pending (oldest 12"), "{l}");
-    assert!(l.contains(", 2 delayed (next retry ") && l.contains("held input: 1 by a refused write, 1 refused by the backend; 1 with a missing source;"), "{l}");
+    assert!(l.contains(", 2 delayed (next retry ") && l.contains("; policy holds: 1; 1 retrying after a removed checkpoint;"), "{l}");
     assert!(l.contains("open circuits: codex until ") && !l.contains("claude until ") && l.contains("usage pauses: codex until "), "{l}");
+    for gone in ["held input", "refused", "missing source", "eligible again", "stale"] {
+        assert!(!l.contains(gone), "{gone}: {l}");
+    }
 }
 
-/// 0020 spec 5: a blocked session that the parser upgrade or a changed source made eligible again is no delay and shows no retry time.
+/// 0022 spec section 6: a session that an older version blocked (block columns) is an ordinary delay now; no source is statted and no
+/// wording of "eligible again" remains. The doctor only reads.
 #[test]
-fn the_waits_line_counts_eligible_again_sessions_apart_from_delayed_ones_and_their_retry_time() {
+fn the_waits_line_counts_every_future_retry_as_delayed_whatever_the_block_columns_and_reads_no_source() {
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 0}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let now = membaton::auth::now_ms();
     let parser = membaton::summarizer::transcript::PARSER;
-    let dir = lab.h.path().join("PAYLOAD-transcripts");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = |name: &str| {
-        let p = dir.join(format!("{name}.jsonl"));
-        std::fs::write(&p, "0123456789").unwrap();
-        p
-    };
-    let ses = |sid: &str, path: &Path, retry_min: i64, reason: &str, block: Option<(i64, i64)>| {
-        conn.execute(
-            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, transcript_path, retry_ms, retry_reason, block_len, block_parser)
-             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![sid, now - 5 * 60_000, path.to_string_lossy(), now + retry_min * 60_000, reason, block.map(|b| b.0), block.map(|b| b.1)],
-        )
-        .unwrap();
-    };
-    let next = |l: &str| l.split("(next retry ").nth(1).and_then(|s| s.split(')').next()).unwrap_or_default().to_string();
-    let line = |lab: &Lab| lab.run().lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
-    // still blocked: the same length and the current parser; a missing source; an ordinary retry
-    ses("PAYLOAD-same", &file("same"), 60, "format_unknown", Some((10, parser)));
-    ses("PAYLOAD-gone", &dir.join("PAYLOAD-gone.jsonl"), 120, "source_missing", Some((10, parser)));
-    ses("PAYLOAD-transient", &file("transient"), 180, "transient", None);
-    let before = line(&lab);
-    assert!(before.contains(", 3 delayed (next retry ") && before.contains(", 0 eligible again;"), "{before}");
-    // eligible again: another parser version; another source length (both with an earlier retry time than every other delay)
-    ses("PAYLOAD-parser", &file("parser"), 10, "format_unknown", Some((10, parser - 1)));
-    ses("PAYLOAD-length", &file("length"), 20, "source_missing", Some((4, parser)));
-    let after = line(&lab);
-    assert!(after.contains(", 3 delayed (next retry ") && after.contains(", 2 eligible again;"), "{after}");
-    assert_eq!(next(&after), next(&before), "the retry time of an eligible session is not the next retry: {after}");
-    assert!(after.contains("summarizer waits: 5 pending ("), "{after}");
-    // a block that holds input is not read again by a change of the source: its hold decides
-    conn.execute("UPDATE session SET hold_reason='input' WHERE session_id='PAYLOAD-length'", []).unwrap();
-    assert!(line(&lab).contains(", 4 delayed (next retry ") && line(&lab).contains(", 1 eligible again;"), "{}", line(&lab));
-    // only counts and fixed words
-    assert!(!after.contains("PAYLOAD") && !after.contains(".jsonl"), "{after}");
-}
-
-/// 0020 spec 5: the doctor stats at most 200 transcripts, so blocks past that count as delayed.
-#[test]
-fn the_waits_line_judges_at_most_200_blocked_sessions_and_counts_the_rest_as_delayed() {
-    let lab = Lab::good();
-    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
-    let now = membaton::auth::now_ms();
-    let parser = membaton::summarizer::transcript::PARSER;
-    conn.execute_batch("BEGIN").unwrap();
     for n in 0..201 {
         conn.execute(
             "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, transcript_path, retry_ms, retry_reason, block_len, block_parser)
-             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, 'PAYLOAD-nowhere', ?3, 'format_unknown', 10, ?4)",
+             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, 'PAYLOAD-nowhere.jsonl', ?3, 'format_unknown', 10, ?4)",
             rusqlite::params![format!("S{n:03}"), now - 60_000, now + 3_600_000 + n * 60_000, parser - 1],
         )
         .unwrap();
     }
-    conn.execute_batch("COMMIT").unwrap();
-    let r = lab.run();
-    let l = r.lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
-    assert!(l.contains(", 1 delayed (next retry ") && l.contains(", 200 eligible again;"), "{l}");
-    // the only delay is the 201st block: its retry time is the next retry, as it is when the same session is an ordinary retry
-    let next = |l: &str| l.split("(next retry ").nth(1).and_then(|s| s.split(')').next()).unwrap_or_default().to_string();
-    assert_ne!(next(&l), "none");
-    conn.execute("UPDATE session SET block_len=NULL, block_parser=NULL, retry_reason='transient' WHERE session_id='S200'", []).unwrap();
-    let r2 = lab.run();
-    let l2 = r2.lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
-    assert!(l2.contains(", 1 delayed (next retry ") && l2.contains(", 200 eligible again;"), "{l2}");
-    assert_eq!(next(&l), next(&l2));
-}
-
-/// 0020 spec 4 (Doctor): skipped stale waits of the last 7 days, counted from the call ledger, in fixed words.
-#[test]
-fn the_waits_line_counts_the_stale_waits_skipped_in_the_last_7_days() {
-    let lab = Lab::good();
-    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
-    let now = membaton::auth::now_ms();
-    let day = 86_400_000;
-    let line = |lab: &Lab| lab.run().lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
-    assert!(line(&lab).contains("; 0 stale waits skipped in the last 7 days;"), "{}", line(&lab));
-    let row = |at: i64, outcome: &str| {
-        conn.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (?1, 'codex', 'PAYLOAD-sid', ?2)", rusqlite::params![at, outcome]).unwrap();
-    };
-    row(now - 1000, "skipped_stale");
-    row(now - 6 * day, "skipped_stale");
-    row(now - 8 * day, "skipped_stale"); // outside the 7 days
-    row(now - 1000, "written"); // another outcome
-    let l = line(&lab);
-    assert!(l.contains("; 2 stale waits skipped in the last 7 days;") && !l.contains("PAYLOAD"), "{l}");
-    // a read that fails is unknown, never a zero
-    conn.execute_batch("DROP TABLE summary_log").unwrap();
-    let r = lab.run();
-    assert!(has(&r, "[warn] summarizer waits:", "unknown") && !r.text().contains("stale waits skipped"), "{}", r.text());
-}
-
-/// The doctor only reads: the sessions and the ledger stand as they were.
-#[test]
-fn the_waits_line_changes_no_session_row() {
-    let lab = Lab::good();
-    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
-    let now = membaton::auth::now_ms();
-    conn.execute(
-        "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, retry_ms, retry_reason, block_len, block_parser, transcript_path)
-         VALUES ('codex', 'a', 'w', 'p', 'c', 0, 0, 0, 0, 1, ?1, 'format_unknown', 3, 1, 'PAYLOAD-nowhere')",
-        [now + 600_000],
-    )
-    .unwrap();
     let dump = || -> String {
         conn.prepare("SELECT json_array(retry_ms, retry_reason, block_len, block_parser, pending_ms, summary_offset, wait_id) FROM session UNION ALL SELECT CAST(count(*) AS TEXT) FROM summary_log")
             .unwrap()
@@ -1262,8 +1171,109 @@ fn the_waits_line_changes_no_session_row() {
             .join("|")
     };
     let before = dump();
-    assert!(lab.run().lines.iter().any(|l| l.contains("summarizer waits:") && l.contains("1 eligible again;")));
-    assert_eq!(dump(), before);
+    let l = lab.run().lines.iter().find(|l| l.contains("summarizer waits:")).cloned().unwrap_or_default();
+    assert!(l.contains("201 pending (") && l.contains(", 201 delayed (next retry "), "{l}");
+    for gone in ["eligible again", "missing source", "held input", "PAYLOAD", ".jsonl"] {
+        assert!(!l.contains(gone), "{gone}: {l}");
+    }
+    assert_eq!(dump(), before, "doctor only reads");
+}
+
+/// 0022 spec section 6 (Doctor): the turns dropped for age and the malformed skips of the last 7 days, from the ledger, in fixed words; a failed
+/// read is unknown, never a zero.
+#[test]
+fn the_turn_line_sums_dropped_turns_and_counts_malformed_skips_of_the_last_7_days_and_unknown_on_a_failed_read() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let day = 86_400_000;
+    let line = |lab: &Lab| lab.run().lines.iter().find(|l| l.contains("summarizer turns:")).cloned().unwrap_or_default();
+    assert_eq!(line(&lab), "[ok] summarizer turns: In the last 7 days, 0 turns expired and 0 summaries were skipped after repeated input or response errors.", "{}", line(&lab));
+    let row = |at: i64, outcome: &str, dropped: Option<i64>| {
+        conn.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome, dropped_turns) VALUES (?1, 'codex', 'PAYLOAD-sid', ?2, ?3)", rusqlite::params![at, outcome, dropped]).unwrap();
+    };
+    row(now - 1000, "dropped_old", Some(5)); // one row counts its turns, not itself
+    row(now - 6 * day, "dropped_old", Some(2));
+    row(now - 8 * day, "dropped_old", Some(100)); // outside the 7 days
+    row(now - 1000, "dropped_old", None); // a row without a count adds nothing
+    row(now - 1000, "skipped_malformed", None);
+    row(now - 2000, "skipped_malformed", None);
+    row(now - 9 * day, "skipped_malformed", None);
+    row(now - 1000, "written", None);
+    let l = line(&lab);
+    assert_eq!(l, "[ok] summarizer turns: In the last 7 days, 7 turns expired and 2 summaries were skipped after repeated input or response errors.", "{l}");
+    assert!(!l.contains("PAYLOAD"));
+    conn.execute_batch("DROP TABLE summary_log").unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer turns:", "unknown") && !r.text().contains("0 turns expired"), "{}", r.text());
+}
+
+/// The turn line reads right for one of each.
+#[test]
+fn the_turn_line_uses_the_singular_for_one_turn_and_one_summary() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    conn.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome, dropped_turns) VALUES (?1, 'codex', 's', 'dropped_old', 1), (?1, 'codex', 's', 'skipped_malformed', NULL)", [now - 1000]).unwrap();
+    let l = lab.run().lines.iter().find(|l| l.contains("summarizer turns:")).cloned().unwrap_or_default();
+    assert_eq!(l, "[ok] summarizer turns: In the last 7 days, 1 turn expired and 1 summary was skipped after repeated input or response errors.", "{l}");
+}
+
+/// A hook.log of the given lines (private synthetic values only), written as the real writers do (\`hooklog::line\`).
+fn log_with(lab: &Lab, lines: &[(&str, &str, &str)]) {
+    let logs = lab.h.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let now = membaton::auth::now_ms();
+    let text: String = lines.iter().enumerate().map(|(i, (host, what, cause))| membaton::hooklog::line(now - 10_000 + i as i64, host, what, cause)).collect();
+    std::fs::write(logs.join("hook.log"), text).unwrap();
+}
+
+/// What the digest path writes for a consumed unknown record (\`digest::announce\`): the summarizer event with the label, once per session and label.
+const CONSUMED: &str = "format_unknown: a transcript record of kind PRIVATE-label-1 was consumed";
+
+/// 0022 spec section 6 (Doctor): an unknown record is a consumed record that did not stop summarization, never a stopped run.
+#[test]
+fn a_consumed_unknown_record_entry_of_the_digest_path_is_reported_as_consumed_not_a_stopped_run() {
+    let lab = Lab::good();
+    log_with(&lab, &[("codex", "summarizer", CONSUMED)]);
+    let r = lab.run();
+    let l = r.lines.iter().find(|l| l.contains("format_unknown")).cloned().unwrap_or_default();
+    assert!(l.starts_with("[warn] summarizer:") && l.contains("The parser consumed unknown records without stopping summaries. Recent format_unknown entries (one per session and label) = 1."), "{l}");
+    assert!(!l.contains("no known record") && !l.contains("run(s)") && !l.contains("stopped run") && !l.contains("PRIVATE"), "{l}");
+}
+
+/// The lines that merely contain the word are not consumed records: a strict evidence failure (\`quote format_unknown\`, still a quote failure), the
+/// wait line of the writer before 0022 (nothing was consumed then) and an unrelated summarizer line.
+#[test]
+fn quote_failures_pre_upgrade_waits_and_unrelated_lines_are_not_consumed_records() {
+    let lab = Lab::good();
+    log_with(&lab, &[
+        ("claude", "quote", "format_unknown"),
+        ("codex", "summarizer", "format_unknown: more than 64 KiB of unknown records wait"),
+        ("codex", "summarizer", "check failed: database error: PRIVATE-detail"),
+        ("codex", "hook", "format_unknown"),
+    ]);
+    let r = lab.run();
+    assert!(!r.text().contains("consumed unknown records") && !r.text().contains("Recent format_unknown entries"), "{}", r.text());
+    assert!(has(&r, "[warn] standing decisions:", "quote checks failed in the recent log: format_unknown 1"), "the quote failure still counts: {}", r.text());
+    assert!(!r.text().contains("PRIVATE"), "{}", r.text());
+}
+
+/// A mixed tail counts only the digest path's own entries, each label's entry once per session, and shows no label.
+#[test]
+fn a_mixed_log_tail_counts_only_the_digest_events_and_leaks_no_label() {
+    let lab = Lab::good();
+    log_with(&lab, &[
+        ("codex", "summarizer", CONSUMED),
+        ("claude", "quote", "format_unknown"),
+        ("claude", "summarizer", "format_unknown: a transcript record of kind PRIVATE-label-2 was consumed"),
+        ("codex", "summarizer", "format_unknown: more than 64 KiB of unknown records wait"),
+        ("codex", "summarizer", "something else"),
+    ]);
+    let r = lab.run();
+    assert!(has(&r, "[warn] summarizer:", "Recent format_unknown entries (one per session and label) = 2."), "{}", r.text());
+    assert!(has(&r, "[warn] standing decisions:", "format_unknown 1"), "{}", r.text());
+    assert!(!r.text().contains("PRIVATE"), "{}", r.text());
 }
 
 /// 0018 spec 7 at the default thresholds (10,000 live checkpoints in a worktree, 1,000 live agent decisions in a project): just below,

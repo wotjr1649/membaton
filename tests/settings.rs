@@ -601,22 +601,22 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
     assert_eq!((s.session_calls_per_hour, s.breaker_failures), (20, 3));
     assert_eq!((s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes), (5, 15, 60));
     assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (360, 60));
-    assert_eq!((s.open_turn_chars, s.open_turn_interval_minutes, s.open_turn_cap_percent), (10_000, 10, 80));
+    assert_eq!(s.open_turn_cap_percent, 80);
     assert_eq!((z.warn_checkpoints_per_worktree, z.warn_decisions_per_project, z.warn_database_mib), (10_000, 1000, 512));
     assert_eq!(z.warn_database_bytes(), 512 * 1024 * 1024);
     put(&d, br#"{"summarizer": {"session_calls_per_hour": 1, "breaker_failures": 9, "breaker_first_minutes": 1, "breaker_second_minutes": 1, "breaker_later_minutes": 525600,
-        "stuck_retry_minutes": 2, "limit_retry_minutes": 3, "open_turn_chars": 4294967295, "open_turn_interval_minutes": 4, "open_turn_cap_percent": 100},
+        "stuck_retry_minutes": 2, "limit_retry_minutes": 3, "open_turn_cap_percent": 100},
         "limits": {"warn_checkpoints_per_worktree": 5, "warn_decisions_per_project": 6, "warn_database_mib": 4294967295}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?} {:?}", l.errors, l.warnings);
     let (s, z) = (&l.settings.summarizer, &l.settings);
     assert_eq!((s.session_calls_per_hour, s.breaker_failures, s.stuck_retry_minutes, s.limit_retry_minutes), (1, 9, 2, 3));
     assert_eq!((s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes), (1, 1, 525_600), "equal steps are allowed");
-    assert_eq!((s.open_turn_chars, s.open_turn_interval_minutes, s.open_turn_cap_percent), (u32::MAX, 4, 100));
+    assert_eq!(s.open_turn_cap_percent, 100);
     assert_eq!((z.warn_checkpoints_per_worktree, z.warn_decisions_per_project, z.warn_database_mib), (5, 6, u32::MAX));
     assert_eq!(z.warn_database_bytes(), u64::from(u32::MAX) * 1024 * 1024, "widened before the multiplication");
     // each wrong value: an error that stops prune, and the key behaves as its default
-    let keys: [(&str, &[&str]); 13] = [
+    let keys: [(&str, &[&str]); 11] = [
         ("summarizer.session_calls_per_hour", &["0", "-1", "\"20\"", "1.5", "4294967296", "\"off\""]),
         ("summarizer.breaker_failures", &["0", "\"3\""]),
         ("summarizer.breaker_first_minutes", &["0", "525601", "\"5m\""]),
@@ -624,8 +624,6 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
         ("summarizer.breaker_later_minutes", &["0", "525601", "-60"]),
         ("summarizer.stuck_retry_minutes", &["0", "525601", "1e2"]),
         ("summarizer.limit_retry_minutes", &["0", "525601", "[]"]),
-        ("summarizer.open_turn_chars", &["0", "4294967296", "\"10000\""]),
-        ("summarizer.open_turn_interval_minutes", &["0", "525601", "\"10\""]),
         ("summarizer.open_turn_cap_percent", &["0", "101", "80.5", "\"80%\""]),
         ("limits.warn_checkpoints_per_worktree", &["0", "4294967296", "\"off\""]),
         ("limits.warn_decisions_per_project", &["0", "-5", "\"off\""]),
@@ -654,7 +652,7 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
     // file only: their environment variables change nothing
     std::fs::remove_file(settings_path(d.path())).unwrap();
     let all = ["summarizer.session_calls_per_hour", "summarizer.breaker_failures", "summarizer.breaker_first_minutes", "summarizer.breaker_second_minutes", "summarizer.breaker_later_minutes",
-        "summarizer.stuck_retry_minutes", "summarizer.limit_retry_minutes", "summarizer.open_turn_chars", "summarizer.open_turn_interval_minutes", "summarizer.open_turn_cap_percent",
+        "summarizer.stuck_retry_minutes", "summarizer.limit_retry_minutes", "summarizer.open_turn_cap_percent",
         "limits.warn_checkpoints_per_worktree", "limits.warn_decisions_per_project", "limits.warn_database_mib", "summarizer.daily_calls", "limits.decisions_per_project", "limits.checkpoints_per_worktree"];
     let env = |n: &str| all.iter().any(|k| env_name(k) == n).then(|| "9".to_string());
     let l = load(d.path(), &env);
@@ -1088,36 +1086,6 @@ fn p3a_files_without_a_repeated_key_are_unchanged_by_the_resolution() {
 
 
 #[test]
-fn p4_the_stale_wait_limit_has_a_default_a_range_a_fallback_and_is_file_only() {
-    let d = TempDir::new("set");
-    assert_eq!(load(d.path(), &no_env).settings.summarizer.skip_after, Duration::from_secs(30 * 86_400));
-    for (v, want) in [("1h", 3600), ("24h", 86_400), ("2d", 2 * 86_400), ("365d", 365 * 86_400), ("8760h", 8760 * 3600)] {
-        put(&d, format!("{{\"summarizer\": {{\"skip_after\": \"{v}\"}}}}").as_bytes());
-        let l = load(d.path(), &no_env);
-        assert!(l.errors.is_empty() && l.warnings.is_empty(), "{v}: {:?} {:?}", l.errors, l.warnings);
-        assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(want), "{v}");
-    }
-    // each wrong value: an error, and the key behaves as its default (no "off": 365 days turns it off in practice)
-    for v in ["\"0h\"", "\"366d\"", "\"8761h\"", "\"24\"", "\"24m\"", "\"off\"", "\"\"", "24", "true"] {
-        put(&d, format!("{{\"summarizer\": {{\"skip_after\": {v}}}}}").as_bytes());
-        let l = load(d.path(), &no_env);
-        assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with("summarizer.skip_after"), "{v}: {:?}", l.errors);
-        assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(30 * 86_400), "{v}");
-    }
-    // file only: the environment variable changes nothing
-    std::fs::remove_file(settings_path(d.path())).unwrap();
-    let env = |n: &str| (n == env_name("summarizer.skip_after")).then(|| "2h".to_string());
-    let l = load(d.path(), &env);
-    assert!(l.errors.is_empty());
-    assert_eq!(l.settings.summarizer.skip_after, Duration::from_secs(30 * 86_400));
-    // the writer validates like the loader
-    set(d.path(), "summarizer.skip_after", "36h").unwrap();
-    assert!(set(d.path(), "summarizer.skip_after", "0h").is_err() && set(d.path(), "summarizer.skip_after", "off").is_err());
-    assert_eq!(load(d.path(), &no_env).settings.summarizer.skip_after, Duration::from_secs(36 * 3600));
-    assert!(keys().any(|k| k == "summarizer.skip_after"));
-}
-
-#[test]
 fn the_idle_task_setting_has_a_default_a_range_a_fallback_and_is_file_only() {
     let d = TempDir::new("set");
     assert_eq!(load(d.path(), &no_env).settings.retention_task_idle, Duration::from_secs(7 * 86_400));
@@ -1145,4 +1113,40 @@ fn the_idle_task_setting_has_a_default_a_range_a_fallback_and_is_file_only() {
     assert!(set(d.path(), "retention.task_idle", "0h").is_err() && set(d.path(), "retention.task_idle", "off").is_err());
     assert_eq!(load(d.path(), &no_env).settings.retention_task_idle, Duration::from_secs(10 * 86_400));
     assert!(keys().any(|k| k == "retention.task_idle"));
+}
+
+// ---- 0022 P3 (spec section 6, U226): the stale wait and the open-turn size trigger are gone ----
+
+const REMOVED_KEYS: [&str; 3] = ["summarizer.skip_after", "summarizer.open_turn_chars", "summarizer.open_turn_interval_minutes"];
+
+#[test]
+fn a_removed_key_gives_only_the_unknown_key_warning_in_either_spelling_with_any_value_and_the_valid_rest_is_kept() {
+    let d = TempDir::new("set");
+    for key in REMOVED_KEYS {
+        let leaf = key.strip_prefix("summarizer.").unwrap();
+        for v in ["\"1h\"", "\"30d\"", "\"0h\"", "\"off\"", "0", "10000", "4294967296", "-1", "true", "null", "[]", "\"bogus\""] {
+            for body in [
+                format!(r#"{{"summarizer": {{"{leaf}": {v}, "idle_minutes": 7}}, "retention": {{"checkpoint": "10d"}}}}"#),
+                format!(r#"{{"summarizer.{leaf}": {v}, "summarizer.idle_minutes": 7, "retention.checkpoint": "10d"}}"#),
+            ] {
+                put(&d, body.as_bytes());
+                let l = load(d.path(), &no_env);
+                assert!(l.errors.is_empty() && l.prune_allowed(), "{body}: {:?}", l.errors);
+                assert_eq!(l.warnings, [format!("unknown key {key}")], "{body}");
+                assert_eq!((l.settings.summarizer.idle_minutes, l.settings.retention_checkpoint), (7, Duration::from_secs(10 * 86_400)), "{body}: the valid settings stay");
+            }
+        }
+    }
+    // no loader, writer, key list or generated example knows them any more; the inert percent is still a key
+    let example = serde_json::to_string(&membaton::homefiles::example()).unwrap();
+    for key in REMOVED_KEYS {
+        assert!(!keys().any(|k| k == key), "{key}");
+        assert!(set(d.path(), key, "36h").is_err() && set(d.path(), key, "5").is_err(), "{key}: the writer refuses it");
+        assert!(!example.contains(key.strip_prefix("summarizer.").unwrap()), "{key}: not in the generated example");
+    }
+    assert!(keys().any(|k| k == "summarizer.open_turn_cap_percent") && example.contains("open_turn_cap_percent"));
+    put(&d, br#"{"summarizer": {"open_turn_cap_percent": 55}}"#);
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.warnings.is_empty(), "{:?} {:?}", l.errors, l.warnings);
+    assert_eq!(l.settings.summarizer.open_turn_cap_percent, 55);
 }
