@@ -404,6 +404,7 @@ fn cu(text: &str) -> Value {
 }
 
 struct Lab {
+    bridge: Bridge,
     core: Arc<Core>,
     fake: Arc<Stub>,
     repo: PathBuf,
@@ -425,7 +426,7 @@ impl Lab {
         for b in settings::BACKENDS {
             core.summarizer.set_test_backend(b, fake.clone());
         }
-        Lab { core, fake, repo, t, dir }
+        Lab { core, fake, repo, t, dir, bridge: Bridge::default() }
     }
 
     fn tp(&self, name: &str) -> PathBuf {
@@ -446,7 +447,20 @@ impl Lab {
     }
 
     fn hook(&self, host: Host, ev: &str, sid: &str, tp: Option<&Path>, w: i64) -> HookResponse {
-        self.core.hook_at(host, &self.req(host, ev, sid, tp), w)
+        let mut r = self.req(host, ev, sid, tp);
+        // the turn digest (0022): what the transcript holds is the prompt and the answer of the turn
+        let stored = self.core.conn().query_row("SELECT summary_offset FROM session WHERE host=?1 AND session_id=?2", [host.as_str(), sid], |x| x.get::<_, Option<i64>>(0)).ok().flatten();
+        // a session first seen inside a conversation starts after its history: the position the daemon stores with the first path
+        let mid = exclusion::mid_kind(&self.core.conn(), host.as_str(), sid).unwrap().is_some();
+        let len = tp.map_or(0, |p| std::fs::metadata(p).map_or(0, |m| m.len() as i64));
+        // a shorter file restarts at its end for a session first seen inside a conversation, else at 0
+        let floor = if mid { stored.filter(|s| *s <= len).unwrap_or(len) } else { 0 };
+        self.bridge.fill(host, &mut r, floor.max(0) as u64);
+        let out = self.core.hook_at(host, &r, w);
+        if ev == "stop" {
+            summarizer::turn::attribute(&self.core).unwrap();
+        }
+        out
     }
 
     fn switch_off(&self, host: Host, sid: &str, tp: &Path, w: i64) -> HookResponse {
@@ -1519,18 +1533,12 @@ fn a_marker_that_appears_while_a_start_waits_serves_nothing_and_leaves_no_trace(
 }
 
 #[test]
-fn a_deferred_sample_never_restores_a_retry_to_a_session_switched_off_while_it_waited() {
+fn a_deferral_never_restores_a_retry_to_a_session_switched_off_while_it_waited() {
     let lab = Lab::new();
     let (t, a) = (lab.t, lab.tp("a"));
     append(&a, &[cu("WORKA pending")]);
     lab.pending(Host::Claude, "A", &a, t);
-    let end = std::fs::metadata(&a).unwrap().len() as i64;
-    let sha = membaton::scope::sha256_hex(&membaton::summarizer::transcript::record_at(&a, 0).unwrap().unwrap());
-    // an owed sample, and an open circuit that makes the run wait right before it
-    lab.core.conn().execute(
-        "UPDATE session SET fault_end_offset=?1, fault_end_item=1, fault_prefix=1, fault_backend='anthropic', fault_phase='sample', hold_record_sha=?2 WHERE session_id='A'",
-        rusqlite::params![end, sha],
-    ).unwrap();
+    // an open circuit makes the run wait right before its call
     let until = t + 20 * MIN;
     lab.core.conn().execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_breaker_anthropic', ?1)", [json!({"streak": 1, "stage": 1, "until": until, "reason": "transient"}).to_string()]).unwrap();
     let core = lab.core.clone();
@@ -1547,7 +1555,7 @@ fn a_deferred_sample_never_restores_a_retry_to_a_session_switched_off_while_it_w
         }
     }));
     lab.check(t + 8 * MIN);
-    assert!(*fired.lock().unwrap() >= 1, "the run reached the wait before a deferred sample: {:?}", seen.lock().unwrap());
+    assert!(*fired.lock().unwrap() >= 1, "the run reached the wait before its call: {:?}", seen.lock().unwrap());
     let retry: Option<i64> = lab.core.conn().query_row("SELECT retry_ms FROM session WHERE session_id='A'", [], |r| r.get(0)).unwrap();
     assert_eq!(retry, None, "no retry was restored for a session that is off");
     lab.check(t + 30 * MIN);
@@ -1572,6 +1580,7 @@ fn a_resumed_session_with_an_empty_file_moves_past_the_copied_history_once_and_k
     // its copied header and the inherited history arrive
     append(&tp, &[header("EM", Some("ORIGINAL-EM")), xu("INHERITEDWORK a"), xu("INHERITEDWORK b")]);
     let inherited_end = std::fs::metadata(&tp).unwrap().len() as i64;
+    lab.bridge.start_at(Host::Codex, "EM", inherited_end as u64);
     lab.hook(Host::Codex, "prompt", "EM", Some(&tp), t + 1);
     assert_eq!(lab.ses(Host::Codex, "EM").3, Some(inherited_end), "the position moved past what it inherited although the flag was already set");
     assert_eq!(exclusion::mid_kind(&lab.core.conn(), "codex", "EM").unwrap().as_deref(), Some("copy"));

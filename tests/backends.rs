@@ -174,9 +174,20 @@ impl Rig {
         let rec = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": format!("work of {sid}")}]}}});
         std::fs::write(&tp, format!("{rec}\n")).unwrap();
         for ev in ["session-start", "prompt", "stop"] {
-            let r = self.core.hook_at(Host::Codex, &self.req(ev, sid, &tp), w);
+            let mut req = self.req(ev, sid, &tp);
+            // the turn digest (0022): one closed turn with its prompt and answer
+            if ev != "session-start" {
+                req.rid = turn_rid(Host::Codex, &format!("turn-{sid}"));
+            }
+            match ev {
+                "prompt" => req.prompt = Some(format!("work of {sid}").into()),
+                "stop" => req.answer = Some(format!("done {sid}").into()),
+                _ => {}
+            }
+            let r = self.core.hook_at(Host::Codex, &req, w);
             assert!(r.log.is_none(), "{r:?}");
         }
+        summarizer::turn::attribute(&self.core).unwrap();
         summarizer::stop_read(&self.core, Host::Codex, sid).unwrap();
         tp
     }
@@ -200,11 +211,15 @@ impl Rig {
         self.core.conn().query_row("SELECT hold_reason FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
     }
 
-    /// (summary_offset, pending, fails) of a session.
+    /// (turn rows left, pending, fails) of a session: a row stays until its call's outcome consumes it (0022).
     fn ses(&self, sid: &str) -> (i64, bool, i64) {
         self.core
             .conn()
-            .query_row("SELECT summary_offset, pending_ms IS NOT NULL, fails FROM session WHERE session_id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_row(
+                "SELECT (SELECT count(*) FROM turn WHERE session_id=?1), pending_ms IS NOT NULL, fails FROM session WHERE session_id=?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap()
     }
 
@@ -337,37 +352,36 @@ fn claude_failures_through_the_scheduler() {
     rig.check(t + 6 * MIN);
     assert_eq!(rig.outcomes(), ["limited"]);
     assert_eq!(rig.meta("summary_limit_until_claude"), Some((t + 66 * MIN).to_string()));
-    assert_eq!(rig.ses("A"), (0, true, 0));
+    assert_eq!(rig.ses("A"), (1, true, 0));
     rig.check(t + 30 * MIN);
     assert_eq!(rig.launches().len(), 1);
-    // 400 whose sample gets 429: the usage-limit row
+    // a 400 is a malformed answer (0022): no sample and no hold; the snapshot becomes a retry unit, and the second one consumes it
     unpause();
-    rig.script(json!([{"result": claude_err(json!(400), "x", "success")}, {"result": claude_err(json!(429), "x", "success")}]));
+    rig.script(json!({"result": claude_err(json!(400), "x", "success")}));
     rig.check(t + 31 * MIN);
-    assert_eq!(rig.outcomes()[1..], ["limited", "sample"]);
-    assert_eq!(rig.ses("A"), (0, true, 0));
-    assert_eq!(rig.meta("summary_limit_until_claude"), Some((t + 91 * MIN).to_string()));
-    unpause();
-    rig.script(json!({}));
-    rig.check(t + 92 * MIN);
-    // the owed sample goes first and succeeds: the smallest piece is held, nothing is consumed (0018 U106)
-    assert_eq!(rig.outcomes()[3..], ["sample"]);
-    assert_eq!((rig.ses("A"), rig.hold("A").as_deref()), ((0, true, 0), Some("input")), "A's owed sample ran once the pause was over");
+    assert_eq!(rig.outcomes()[1..], ["malformed"]);
+    assert_eq!((rig.ses("A"), rig.hold("A").as_deref()), ((1, true, 0), None));
+    rig.script(json!({"result": claude_err(json!(400), "x", "success")}));
+    rig.check(t + 40 * MIN);
+    assert_eq!(rig.outcomes()[1..], ["malformed", "skipped_malformed"]);
+    assert_eq!(rig.ses("A"), (0, false, 0), "the unit is consumed; no checkpoint");
     assert!(ta.exists());
-    // the input-fault path, the sample succeeding: 400, the retries subtype, a missing and a schema-invalid structured_output
+    // the malformed path: 400, the retries subtype, a missing and a schema-invalid structured_output
     let bad_schema = json!({"type": "result", "is_error": false, "structured_output": {"skip": false}});
     let missing = json!({"type": "result", "is_error": false});
     let retries = claude_err(Value::Null, "x", "error_max_structured_output_retries");
     for (n, first) in [claude_err(json!(400), "x", "success"), retries, missing, bad_schema].into_iter().enumerate() {
         unpause();
-        rig.script(json!([{"result": first}, {}]));
+        rig.script(json!({"result": first}));
         let sid = format!("R{n}");
         let w = t + (100 + 10 * n as i64) * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!(rig.outcomes()[rig.outcomes().len() - 2..], ["input_fault", "sample"], "case {n}");
-        assert_eq!((rig.ses(&sid), rig.hold(&sid).as_deref()), ((0, true, 0), Some("input")), "case {n}");
+        assert_eq!(rig.outcomes().last().map(String::as_str), Some("malformed"), "case {n}");
+        assert_eq!((rig.ses(&sid), rig.hold(&sid).as_deref()), ((1, true, 0), None), "case {n}");
         assert!(tp.exists());
+        // the unit would be called again by the next case's check: end it here
+        rig.core.conn().execute("DELETE FROM turn WHERE session_id=?1", [&sid]).unwrap();
     }
     // another status, and output that is not one JSON object, are transient
     for (n, script) in [json!({"result": claude_err(json!(529), "x", "success")}), json!({"print": "Error: something"})].into_iter().enumerate() {
@@ -678,18 +692,20 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     let rig = Rig::api(Api::Anthropic, &stub);
     let t = rig.t;
     let n = || stub.got().len();
-    // a 400 for one session's input fails only that session: the sample succeeds, so the failed piece (the smallest) holds just
-    // this session and its position does not move (0018 U106)
+    // a 400 for one session's input is a malformed answer (0022): one call, no sample and no hold; its snapshot becomes a retry unit
     stub.reply(400, json!({"type": "error", "error": {"type": "invalid_request_error"}}));
-    stub.reply(200, anthropic_ok(ANSWER));
     let ta = rig.pending("A", t);
     rig.check(t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["input_fault", "sample"]);
-    assert_eq!((rig.ses("A"), rig.hold("A").as_deref()), ((0, true, 0), Some("input")));
+    assert_eq!(rig.outcomes(), ["malformed"]);
+    assert_eq!((rig.ses("A"), rig.hold("A").as_deref(), n()), ((1, true, 0), None, 1));
     assert!(ta.exists());
-    assert!(String::from_utf8_lossy(&stub.got()[1].body).contains("Add a unit test for the date parser"), "the second request is the fixed sample");
     assert_eq!(rig.meta("summary_stop_cause_anthropic"), None);
-    // unusable answers: the input once and the sample at most once
+    // the second one consumes the unit with the fixed outcome and writes nothing
+    stub.reply(400, json!({"type": "error", "error": {"type": "invalid_request_error"}}));
+    rig.check(t + 20 * MIN);
+    assert_eq!(rig.outcomes(), ["malformed", "skipped_malformed"]);
+    assert_eq!((rig.ses("A"), n()), ((0, false, 0), 2));
+    // unusable answers count the same way: the input once, then once more on the same turns, never a sample
     let mut cut = anthropic_ok(ANSWER);
     cut["stop_reason"] = json!("max_tokens");
     let mut refusal = anthropic_ok(ANSWER);
@@ -698,35 +714,29 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     for (k, bad) in cases.into_iter().enumerate() {
         let before = n();
         stub.reply(200, bad);
-        stub.reply(200, anthropic_ok(ANSWER));
         let sid = format!("U{k}");
-        let w = t + (10 + 10 * k as i64) * MIN;
+        let w = t + (30 + 30 * k as i64) * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!((n() - before, rig.ses(&sid), rig.hold(&sid).as_deref()), (2, (0, true, 0), Some("input")), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause_anthropic"));
+        assert_eq!((n() - before, rig.ses(&sid), rig.hold(&sid).as_deref()), (1, (1, true, 0), None), "case {k}: {:?} {:?}", rig.outcomes(), rig.meta("summary_stop_cause_anthropic"));
         assert!(tp.exists());
+        rig.core.conn().execute("DELETE FROM turn WHERE session_id=?1", [&sid]).unwrap();
     }
     // a 500 is retried
     stub.reply(500, json!({}));
-    rig.pending("T0", t + 60 * MIN);
-    rig.check(t + 66 * MIN);
+    rig.pending("T0", t + 160 * MIN);
+    rig.check(t + 166 * MIN);
     assert_eq!((rig.outcomes().last().map(String::as_str), rig.ses("T0").2), (Some("failed"), 1));
     rig.core.conn().execute("UPDATE session SET pending_ms=NULL WHERE session_id='T0'", []).unwrap();
     // a rate limit that is no spend limit pauses the backend for `limit_retry_minutes`: fails unchanged, no further call
     stub.reply(429, json!({"error": {"type": "rate_limit_error"}}));
-    rig.pending("T1", t + 70 * MIN);
-    rig.check(t + 76 * MIN);
+    rig.pending("T1", t + 170 * MIN);
+    rig.check(t + 176 * MIN);
     assert_eq!((rig.outcomes().last().map(String::as_str), rig.ses("T1").2), (Some("limited"), 0));
-    assert_eq!(rig.meta("summary_limit_until_anthropic"), Some((t + 136 * MIN).to_string()));
+    assert_eq!(rig.meta("summary_limit_until_anthropic"), Some((t + 236 * MIN).to_string()));
     rig.core.conn().execute("DELETE FROM meta WHERE k='summary_limit_until_anthropic'", []).unwrap();
     rig.core.conn().execute("UPDATE session SET pending_ms=NULL WHERE session_id='T1'", []).unwrap();
-    // a 400 the sample also gets stops runs, with the anthropic hint
-    stub.reply(400, json!({}));
-    stub.reply(400, json!({}));
-    rig.pending("S", t + 80 * MIN);
-    rig.check(t + 86 * MIN);
-    assert_eq!(rig.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
-    // openai: incomplete and a refusal item take the input-fault path; a 400 the sample also gets has the plain cause
+    // openai: incomplete and a refusal item are malformed answers too
     let stub = Stub::start();
     let rig = Rig::api(Api::OpenAi, &stub);
     let mut incomplete = openai_ok(ANSWER);
@@ -734,20 +744,15 @@ fn api_input_faults_and_unusable_answers_through_the_scheduler() {
     let refusal = json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}]});
     for (k, bad) in [incomplete, refusal].into_iter().enumerate() {
         stub.reply(200, bad);
-        stub.reply(200, openai_ok(ANSWER));
         let sid = format!("O{k}");
         let w = t + 10 * k as i64 * MIN;
         let tp = rig.pending(&sid, w);
         rig.check(w + 6 * MIN);
-        assert_eq!((rig.ses(&sid), rig.hold(&sid).as_deref()), ((0, true, 0), Some("input")), "case {k}");
+        assert_eq!((rig.ses(&sid), rig.hold(&sid).as_deref()), ((1, true, 0), None), "case {k}");
         assert!(tp.exists());
+        rig.core.conn().execute("DELETE FROM turn WHERE session_id=?1", [&sid]).unwrap();
     }
-    assert_eq!(rig.outcomes(), ["input_fault", "sample", "input_fault", "sample"]);
-    stub.reply(400, json!({}));
-    stub.reply(400, json!({}));
-    rig.pending("S", t + 30 * MIN);
-    rig.check(t + 36 * MIN);
-    assert_eq!(rig.meta("summary_stop_cause_openai").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    assert_eq!(rig.outcomes(), ["malformed", "malformed"]);
 }
 
 #[test]

@@ -201,9 +201,20 @@ impl Rig {
         let rec = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": format!("work of {sid}")}]}}});
         writeln!(f, "{rec}").unwrap();
         for ev in ["session-start", "prompt", "stop"] {
-            let r = self.core.hook_at(Host::Codex, &self.req(ev, sid, &tp), w);
+            let mut req = self.req(ev, sid, &tp);
+            // the turn digest (0022): one closed turn with its prompt and answer
+            if ev != "session-start" {
+                req.rid = turn_rid(Host::Codex, &format!("turn-{sid}"));
+            }
+            match ev {
+                "prompt" => req.prompt = Some(format!("work of {sid}").into()),
+                "stop" => req.answer = Some(format!("done {sid}").into()),
+                _ => {}
+            }
+            let r = self.core.hook_at(Host::Codex, &req, w);
             assert!(r.log.is_none(), "{r:?}");
         }
+        summarizer::turn::attribute(&self.core).unwrap();
         summarizer::stop_read(&self.core, Host::Codex, sid).unwrap();
         tp
     }
@@ -788,10 +799,13 @@ fn a_refused_codex_pair_stops_before_any_call_keeps_the_input_and_a_valid_change
     assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(codex::NO_EFFORT));
     assert!(rig.starts().is_empty(), "no Codex process, so no paid call");
     let row = || -> (i64, Option<i64>, i64) {
-        rig.core.conn().query_row("SELECT summary_offset, pending_ms, fails FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+        rig.core
+            .conn()
+            .query_row("SELECT (SELECT count(*) FROM turn WHERE session_id='A'), pending_ms, fails FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
     };
-    let (offset, pending, fails) = row();
-    assert_eq!((offset, pending.is_some(), fails), (0, true, 0), "the input stays pending and unconsumed");
+    let (rows, pending, fails) = row();
+    assert_eq!((rows, pending.is_some(), fails), (1, true, 0), "the input stays pending and unconsumed");
     // a valid pair, without a restart: the next check runs it
     advertise(&rig, json!([{"effort": "none"}]), 2);
     put_codex(&rig, "effort", json!("none"), 3);
@@ -802,26 +816,30 @@ fn a_refused_codex_pair_stops_before_any_call_keeps_the_input_and_a_valid_change
 }
 
 #[test]
-fn a_file_change_item_is_an_input_fault_settled_by_the_sample() {
+fn a_file_change_item_is_a_malformed_answer_retried_once_on_the_same_turns_and_then_skipped() {
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
     let change = json!({"before": [{"method": "item/started", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "fileChange", "id": "f1", "changes": []}}}]});
-    // this input only: the sample succeeds, so the failed piece (the smallest) holds just this session, unconsumed
-    rig.script(json!([change, {}]));
+    // this input only: no sample and no hold (0022); the snapshot becomes a retry unit and stays
+    rig.script(change.clone());
     let tp = rig.pending("A", rig.t);
     summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["input_fault", "sample"]);
-    let (offset, pending): (i64, Option<i64>) =
-        rig.core.conn().query_row("SELECT summary_offset, pending_ms FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!((offset, pending.is_some(), rig.hold("A").as_deref()), (0, true, Some("input")));
+    assert_eq!(rig.outcomes(), ["malformed"]);
+    let state = || -> (i64, bool) {
+        rig.core
+            .conn()
+            .query_row("SELECT (SELECT count(*) FROM turn WHERE session_id='A'), pending_ms IS NOT NULL FROM session WHERE session_id='A'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    };
+    assert_eq!((state(), rig.hold("A").as_deref()), ((1, true), None));
     assert!(tp.exists());
     assert_eq!(rig.meta("summary_stop_cause_codex"), None);
-    // the sample gets the same item: a setup error that stops runs
+    // the same item again: the unit is consumed with the fixed outcome, and nothing stops the backend
     rig.script(change);
-    rig.pending("B", rig.t + 7 * MIN);
-    summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
-    assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
-    assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    summarizer::check(&rig.core, &|| rig.t + 20 * MIN);
+    assert_eq!(rig.outcomes(), ["malformed", "skipped_malformed"]);
+    assert_eq!(state(), (0, false));
+    assert_eq!(rig.meta("summary_stop_cause_codex"), None);
 }
 
 // ---- membaton summarizer test ----
@@ -1045,21 +1063,20 @@ fn a_codex_usage_limit_pauses_runs_with_its_bounds_and_a_summarizer_test_meeting
 }
 
 #[test]
-fn a_codex_answer_that_does_not_fit_the_schema_takes_the_input_fault_path() {
+fn a_codex_answer_that_does_not_fit_the_schema_is_a_malformed_answer() {
     let rig = Rig::new(json!({}));
     rig.record(&Login::Fallback(rig.user.clone()));
-    // the input's answer does not fit; the sample's does: only this input is held, unconsumed
-    rig.script(json!([{"answer": "{\"skip\": false}"}, {}]));
+    // the answer does not fit: the first one only marks the retry unit; no sample, no hold
+    rig.script(json!({"answer": "{\"skip\": false}"}));
     rig.pending("A", rig.t);
     summarizer::check(&rig.core, &|| rig.t + 6 * MIN);
-    assert_eq!(rig.outcomes(), ["input_fault", "sample"]);
-    assert_eq!(rig.hold("A").as_deref(), Some("input"));
-    // the sample's does not fit either: a setup error with its own cause
+    assert_eq!(rig.outcomes(), ["malformed"]);
+    assert_eq!(rig.hold("A"), None);
+    // not JSON at all: the second one on the same turns consumes them
     rig.script(json!({"answer": "not json"}));
-    rig.pending("B", rig.t + 7 * MIN);
-    summarizer::check(&rig.core, &|| rig.t + 13 * MIN);
-    assert_eq!(rig.outcomes()[2..], ["setup_error", "sample"]);
-    assert_eq!(rig.meta("summary_stop_cause_codex").as_deref(), Some(backend::SAMPLE_UNUSABLE));
+    summarizer::check(&rig.core, &|| rig.t + 20 * MIN);
+    assert_eq!(rig.outcomes(), ["malformed", "skipped_malformed"]);
+    assert_eq!(rig.meta("summary_stop_cause_codex"), None);
 }
 
 /// 0011 spec section 9: both fallback messages say that the user's home AGENTS.md loads; the link message does not.

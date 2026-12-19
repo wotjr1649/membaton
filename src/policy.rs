@@ -2770,11 +2770,19 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
 
 /// A session row the summarizer's state keeps (0018 spec 4): input or a retry waits, a hold or fault is recorded, or the unknown
 /// format of its transcript is waiting, or an open turn's first piece was read under a worktree (`summary_open_*`, written in the
-/// transaction that starts the run, so a prune cannot take a row between the daemon's read and that start). No prune takes it,
-/// however long ago its last hook was.
-const UNSENT: &str = "pending_ms IS NULL AND summary_more = 0 AND retry_ms IS NULL AND hold_reason IS NULL AND fault_end_offset IS NULL
+/// transaction that starts the run, so a prune cannot take a row between the daemon's read and that start), or a turn row or a live identity
+/// mark of the session (live at the clock the caller names) exists, or the flag of the pending state of before 0022 is still set (D3 or an
+/// exclusion ends it). No prune takes it, however long ago its last hook was.
+fn unsent(now: &str) -> String {
+    format!(
+        "pending_ms IS NULL AND summary_more = 0 AND retry_ms IS NULL AND hold_reason IS NULL AND fault_end_offset IS NULL
     AND fault_phase IS NULL AND block_len IS NULL
-    AND NOT EXISTS (SELECT 1 FROM meta WHERE meta.k = 'summary_open_' || session.host || '_' || session.session_id)";
+    AND NOT EXISTS (SELECT 1 FROM turn t WHERE t.host = session.host AND t.session_id = session.session_id)
+    AND NOT EXISTS (SELECT 1 FROM turn_mark m WHERE m.host = session.host AND m.session_id = session.session_id AND m.expires_ms > {now})
+    AND legacy = 0
+    AND NOT EXISTS (SELECT 1 FROM meta WHERE meta.k = 'summary_open_' || session.host || '_' || session.session_id)"
+    )
+}
 
 /// A session a prune may take: its host, session id, `hook_seq` and `summary_offset` when the daemon read its process and file state
 /// (outside the write lock).
@@ -2783,8 +2791,8 @@ pub type Idle = (String, String, i64, Option<i64>);
 /// The sessions the 30-day prune could take, as far as the database tells: old enough and holding no unsent state. The daemon
 /// reads process and file state of these outside the write lock and hands back the ones that are neither live nor running.
 pub fn stale_sessions(conn: &Connection, w: i64) -> rusqlite::Result<Vec<Idle>> {
-    let mut st = conn.prepare(&format!("SELECT host, session_id, hook_seq, summary_offset FROM session WHERE last_seen_ms < ?1 AND {UNSENT}"))?;
-    st.query_map([w - AUX_RETENTION], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
+    let mut st = conn.prepare(&format!("SELECT host, session_id, hook_seq, summary_offset FROM session WHERE last_seen_ms < ?1 AND {}", unsent("?2")))?;
+    st.query_map(params![w - AUX_RETENTION, w], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect()
 }
 
 /// `prune` with the sessions the daemon found idle: `Some` names the only session rows the prune may delete, each still the
@@ -2845,15 +2853,16 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
         None => {
             // the rows about to go, so that what is kept for each by exact key goes with it (U120)
             let rows: Vec<(String, String)> = {
-                let mut st = tx.prepare(&format!("SELECT host, session_id FROM session WHERE last_seen_ms < ?1 AND {UNSENT}"))?;
-                st.query_map([old], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+                let mut st = tx.prepare(&format!("SELECT host, session_id FROM session WHERE last_seen_ms < ?1 AND {}", unsent("?2")))?;
+                st.query_map(params![old, n.now], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
             };
-            let n = tx.execute(&format!("DELETE FROM session WHERE last_seen_ms < ?1 AND {UNSENT}"), [old])?;
+            let n = tx.execute(&format!("DELETE FROM session WHERE last_seen_ms < ?1 AND {}", unsent("?2")), params![old, n.now])?;
             for (h, s) in rows {
                 tx.execute("DELETE FROM meta WHERE k=?1 AND NOT EXISTS (SELECT 1 FROM session WHERE host=?2 AND session_id=?3)", params![crate::exclusion::mid_key(&h, &s), h, s])?;
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE host=?1 AND session_id=?2)", params![h, s], |r| r.get(0))? {
                     crate::taskctl::forget_requests(&tx, &h, &s)?;
                     crate::summarizer::excerpt::forget_rewind(&tx, &h, &s)?;
+                    crate::summarizer::forget_labels(&tx, &h, &s)?;
                 }
             }
             n
@@ -2862,13 +2871,14 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
             let mut gone = 0;
             for (h, s, seq, offset) in list {
                 let n = tx.execute(
-                    &format!("DELETE FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?3 AND summary_offset IS ?4 AND last_seen_ms < ?5 AND (turn_open=0 OR host_pid IS NOT NULL) AND {UNSENT}"),
-                    params![h, s, seq, offset, old],
+                    &format!("DELETE FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?3 AND summary_offset IS ?4 AND last_seen_ms < ?5 AND (turn_open=0 OR host_pid IS NOT NULL) AND {}", unsent("?6")),
+                    params![h, s, seq, offset, old, n.now],
                 )?;
                 if n > 0 {
                     tx.execute("DELETE FROM meta WHERE k=?1", [crate::exclusion::mid_key(h, s)])?;
                     crate::taskctl::forget_requests(&tx, h, s)?;
                     crate::summarizer::excerpt::forget_rewind(&tx, h, s)?;
+                    crate::summarizer::forget_labels(&tx, h, s)?;
                 }
                 gone += n;
             }

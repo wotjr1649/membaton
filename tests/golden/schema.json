@@ -16,7 +16,7 @@
             "type": "integer"
           },
           "quote": {
-            "description": "The user's exact typed words, 8 to 300 characters, copied from the transcript.",
+            "description": "The user's exact typed words, 8 to 300 characters, copied from one User: prompt sent in this call.",
             "type": "string"
           }
         },

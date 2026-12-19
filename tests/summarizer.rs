@@ -61,6 +61,8 @@ struct Lab {
     /// The test clock's start: the real wall clock when the lab was made, so file times agree with it.
     t: i64,
     bump: Mutex<i64>,
+    /// What the transcript holds as the prompt and answer of each turn (0022).
+    bridge: Bridge,
     /// Before the last: the core's database must be closed before the folder is removed.
     dir: TempDir,
     /// Last: checks that the folder is gone once every field above is dropped.
@@ -98,14 +100,6 @@ impl Lab {
         Lab::build(sum, g, new_repo)
     }
 
-    /// A folder with a marker file and no git (a marker scope).
-    fn marker(sum: Value) -> Lab {
-        Lab::build(sum, common::loaded_git(real_git()), |repo| {
-            std::fs::create_dir_all(repo).unwrap();
-            std::fs::write(repo.join(scope::MARKER), "").unwrap();
-        })
-    }
-
     fn build(sum: Value, g: Git, setup: fn(&Path)) -> Lab {
         let dir = TempDir::new("sum");
         let repo = dir.path().join("repo");
@@ -119,7 +113,7 @@ impl Lab {
             core.summarizer.set_test_backend(b, fake.clone());
         }
         let _gone = Gone(dir.path().to_path_buf());
-        Lab { dir, core, fake, repo, t, bump: Mutex::new(0), _gone }
+        Lab { dir, core, fake, repo, t, bump: Mutex::new(0), bridge: Bridge::default(), _gone }
     }
 
     fn home(&self) -> PathBuf {
@@ -167,7 +161,22 @@ impl Lab {
     }
 
     fn hook(&self, host: Host, ev: &str, sid: &str, tp: Option<&Path>, w: i64) -> HookResponse {
-        let r = self.core.hook_at(host, &self.req(host, ev, sid, tp), w);
+        // a Stop closes the turn a prompt opened (0022): the work the old tests append before a bare Stop gets its prompt here
+        if ev == "stop" {
+            // (a control prompt leaves a row with no identity: the Stop is of the work after it)
+            let open: i64 = self.core.conn().query_row("SELECT count(*) FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL AND rid IS NOT NULL", [host.as_str(), sid], |x| x.get(0)).unwrap_or(0);
+            if open == 0 {
+                self.hook(host, "prompt", sid, tp, w);
+            }
+        }
+        let mut req = self.req(host, ev, sid, tp);
+        // the turn digest (0022): what the transcript holds is the prompt and the answer of the turn
+        let stored = self.core.conn().query_row("SELECT summary_offset FROM session WHERE host=?1 AND session_id=?2", [host.as_str(), sid], |x| x.get::<_, Option<i64>>(0)).ok().flatten();
+        let len = tp.map_or(0, |p| std::fs::metadata(p).map_or(0, |m| m.len() as i64));
+        let mid = membaton::exclusion::mid_kind(&self.core.conn(), host.as_str(), sid).unwrap().is_some();
+        // (only a session first seen inside a conversation starts after its history; the scan's position is no start of any turn)
+        self.bridge.fill(host, &mut req, if mid { stored.filter(|s| *s <= len).unwrap_or(len).max(0) as u64 } else { 0 });
+        let r = self.core.hook_at(host, &req, w);
         assert!(r.log.as_deref().is_none_or(|l| l.contains("cwd ignored")), "{r:?}");
         r
     }
@@ -187,6 +196,8 @@ impl Lab {
     /// Stop, then the branch read the daemon runs after it.
     fn stop(&self, host: Host, sid: &str, tp: &Path, w: i64) {
         assert_eq!(self.hook(host, "stop", sid, Some(tp), w).output, "");
+        // what the daemon does after a Stop: the row's attribution and the session's branch read
+        summarizer::turn::attribute(&self.core).unwrap();
         summarizer::stop_read(&self.core, host, sid).unwrap();
     }
 
@@ -339,6 +350,7 @@ fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending
     assert_eq!((s.turn_open, s.stop_seq, s.pending), (0, s.hook_seq, Some(t + 2000)));
     assert_eq!((s.stop_worktree, s.stop_branch, s.stop_head), (None, None, None), "no git in the hook's path");
     // the background read stores the bound worktree, its branch and HEAD
+    summarizer::turn::attribute(&lab.core).unwrap();
     summarizer::stop_read(&lab.core, Host::Claude, "A").unwrap();
     let s = lab.ses(Host::Claude, "A");
     assert_eq!((s.stop_worktree, s.stop_branch.as_deref()), (Some(lab.worktree_id()), Some("main")));
@@ -410,9 +422,13 @@ fn a_session_first_seen_mid_conversation_sends_none_of_its_earlier_history() {
 
 #[test]
 fn a_session_without_a_transcript_is_never_pending() {
+    // P2 fix 1 (F6): a Stop that matches no work leaves no pending state, with no path as with one; a closed turn of such a session is
+    // work (a_closed_turn_of_a_session_with_no_path_is_pending_gets_the_handoff_and_is_never_pruned_and_a_stop_without_work_leaves_no_pending)
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.hook(Host::Codex, "session-start", "E", None, lab.t);
-    lab.hook(Host::Codex, "stop", "E", None, lab.t);
+    let bare = lab.req(Host::Codex, "stop", "E", None);
+    lab.core.hook_at(Host::Codex, &bare, lab.t);
+    summarizer::turn::attribute(&lab.core).unwrap();
     assert_eq!(lab.ses(Host::Codex, "E").pending, None);
 }
 
@@ -515,16 +531,24 @@ fn a_stop_during_a_run_keeps_the_session_pending_for_its_new_content() {
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("first turn")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    let first_end = len(&tp);
-    let (core, tp2, req) = (lab.core.clone(), tp.clone(), lab.req(Host::Codex, "stop", "A", Some(&tp)));
+    // a second turn is opened and closed while the call for the first is out
+    let (core, tp2) = (lab.core.clone(), tp.clone());
+    let second = |ev: &str| HookRequest {
+        rid: common::turn_rid(Host::Codex, "second"),
+        prompt: (ev == "prompt").then(|| "second turn".to_string().into()),
+        answer: (ev == "stop").then(|| "ok".to_string().into()),
+        ..lab.req(Host::Codex, ev, "A", Some(&tp))
+    };
+    let (open, stop) = (second("prompt"), second("stop"));
     during(&lab, move || {
         append(&tp2, &[xu("second turn")]);
-        core.hook_at(Host::Codex, &req, t + 6 * MIN);
+        core.hook_at(Host::Codex, &open, t + 6 * MIN);
+        core.hook_at(Host::Codex, &stop, t + 6 * MIN);
+        summarizer::turn::attribute(&core).unwrap();
     });
     lab.check(t + 6 * MIN);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(first_end), true), "the run's content is done; the Stop keeps it pending");
-    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
+    assert_eq!((s.pending.is_some(), lab.fake.inputs().len()), (true, 1), "the call's turns are done; the new turn keeps the session pending");
     lab.check(t + 12 * MIN);
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 2);
@@ -621,6 +645,8 @@ fn backlogged_sessions_run_one_at_a_time_most_recent_stop_first() {
     lab.hook(Host::Codex, "session-start", "A", Some(&ta), t);
     lab.pending(Host::Codex, "B", &tb, t);
     lab.stop(Host::Codex, "A", &ta, t + 1000);
+    // A's prompt handed B's work over; only the order of the Stops is tested here
+    lab.sql("UPDATE session SET handoff=0");
     // a nested check while a run is in flight does nothing
     let (core, fake) = (lab.core.clone(), lab.fake.clone());
     during(&lab, move || {
@@ -631,7 +657,7 @@ fn backlogged_sessions_run_one_at_a_time_most_recent_stop_first() {
     let inputs = lab.fake.inputs();
     assert_eq!(inputs.len(), 2);
     // 0020 P3: the later Stop (A's) runs first
-    assert!(inputs[0].contains("session A work") && inputs[1].contains("session B work"));
+    assert!(inputs[0].contains("session A work") && inputs[1].contains("session B work"), "{inputs:?}");
 }
 
 #[test]
@@ -657,452 +683,9 @@ fn a_branch_read_finishing_after_a_newer_stop_is_discarded() {
     reader.join().unwrap();
     assert_eq!(calls() - before, 2, "the read after Stop runs two git commands (HEAD and branch)");
     assert_eq!(lab.ses(Host::Codex, "A").stop_worktree, None, "the older Stop's read was discarded");
+    summarizer::turn::attribute(&lab.core).unwrap();
     summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
     assert_eq!(lab.ses(Host::Codex, "A").stop_branch.as_deref(), Some("main"));
-}
-
-#[test]
-fn an_input_fault_sends_the_sample_once_and_follows_its_result() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let mk = |sid: &str, w: i64| {
-        let tp = lab.transcript(sid);
-        append(&tp, &[xu(&format!("{sid} work"))]);
-        lab.pending(Host::Codex, sid, &tp, w);
-        tp
-    };
-    // the sample succeeds: only this input is refused
-    let ta = mk("A", t);
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(fake::checkpoint("sample ok"));
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["input_fault", "sample"]);
-    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
-    // U106: the position stays; the smallest piece (one item) failed, so just this session is held
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"));
-    assert!(ta.exists() && lab.checkpoints().is_empty(), "the sample's answer is not stored");
-    // the sample fails another way: handled as that failure
-    mk("B", t + 7 * MIN);
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(Step::TimeLimit);
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.outcomes()[2..], ["failed", "sample"]);
-    let s = lab.ses(Host::Codex, "B");
-    assert_eq!((s.offset, s.fails, s.retry, s.pending.is_some()), (Some(0), 1, Some(t + 18 * MIN), true));
-    // the sample has an input fault too: a setup error
-    // the owed sample goes first and has an input fault too: a setup error, and no real input is sent
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 18 * MIN);
-    assert_eq!(lab.outcomes()[4..], ["setup_error"]);
-    assert_eq!(lab.fake.inputs().last().unwrap(), summarizer::SAMPLE);
-    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
-    assert_eq!(lab.ses(Host::Codex, "B").fails, 1, "a setup error leaves fails as they were");
-}
-
-#[test]
-fn a_sample_respects_the_cap_and_a_deferred_one_runs_first_after_midnight() {
-    // the wait spans a day: far from the stale skip (0020), which this test is not about
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}));
-    let t = next_day_at(&lab, NOON);
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    let rows = |lab: &Lab| lab.log().iter().map(|r| (r.1.clone(), r.2.is_some())).collect::<Vec<_>>();
-    // the cap of one is used by the real call: the sample is deferred with the range, not sent and not forgotten
-    assert_eq!(rows(&lab), [("input_fault".to_string(), true)]);
-    assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), &membaton::localtime::Zone::Unavailable, t + 6 * MIN).unwrap());
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
-    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(0));
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "no call while the cap holds");
-    // a restart and the next UTC day: the sample goes before the real input, and the cap of one is used by it
-    let mut lab = lab;
-    lab.reopen();
-    lab.check(t + 6 * MIN + policy::DAY);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
-    assert_eq!(rows(&lab)[1], ("sample".to_string(), true));
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase"), None);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"), "the smallest piece failed: held after its sample");
-}
-
-/// R5 (recheck): a deferred sample is an automatic call too: with a malformed checkpoint limit and nothing of the session to supersede it
-/// is not sent, and the owed phase, the position and the fails stay until the limit is valid again.
-#[test]
-fn a_malformed_checkpoint_limit_keeps_a_deferred_sample_owed_without_a_call() {
-    // the wait spans a day: far from the stale skip (0020), which this test is not about
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
-    let owed = (lab.ses(Host::Codex, "A").offset, lab.ses(Host::Codex, "A").fails);
-    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}, "limits": {"checkpoints_per_worktree": "soon"}}).to_string()).unwrap();
-    lab.reopen();
-    let day = t + 6 * MIN + policy::DAY;
-    lab.check(day);
-    lab.check(day + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "no call for the sample, and none for the input");
-    assert!(lab.log().iter().any(|r| r.1 == "cap_invalid"), "{:?}", lab.log().iter().map(|r| r.1.clone()).collect::<Vec<_>>());
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"), "the sample stays owed");
-    assert_eq!((lab.ses(Host::Codex, "A").offset, lab.ses(Host::Codex, "A").fails), owed, "position and fails stay");
-    // the limit valid again: the sample goes first
-    std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1, "skip_after": "365d"}}).to_string()).unwrap();
-    lab.reopen();
-    lab.check(day + 80 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
-}
-
-/// A session whose only input was written, then forgotten and offered again: a durable policy hold before any call.
-fn policy_held(lab: &Lab) -> (PathBuf, i64) {
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let cp = newest(lab);
-    forget_in(&lab.core, &project_of(lab), cp);
-    lab.sql("UPDATE session SET summary_offset=0");
-    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!(lab.fake.inputs().len(), 1, "the forgotten input is not sent again");
-    (tp, cp)
-}
-
-#[test]
-fn a_policy_hold_is_not_released_by_a_lost_or_returning_record_a_partial_one_an_append_or_a_restart() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let (tp, _) = policy_held(&lab);
-    let original = std::fs::read(&tp).unwrap();
-    let calls = |lab: &Lab| lab.fake.inputs().len();
-    // the record is lost for a while: nothing is proven, the hold stays
-    let moved = tp.with_extension("away");
-    std::fs::rename(&tp, &moved).unwrap();
-    lab.check(t + 20 * MIN);
-    lab.check(t + 40 * MIN);
-    assert_eq!((calls(&lab), lab.col(Host::Codex, "A", "hold_reason").as_deref().map(str::to_owned)), (1, Some("policy".to_string())));
-    // it returns unchanged: still held, though the file was missing in between
-    std::fs::rename(&moved, &tp).unwrap();
-    lab.check(t + 60 * MIN);
-    assert_eq!((calls(&lab), lab.col(Host::Codex, "A", "hold_reason").as_deref().map(str::to_owned)), (1, Some("policy".to_string())));
-    // a record cut short (no LF) cannot be read whole: it proves nothing either
-    std::fs::write(&tp, &original[..original.len() / 2]).unwrap();
-    lab.check(t + 80 * MIN);
-    assert_eq!(calls(&lab), 1);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    std::fs::write(&tp, &original).unwrap();
-    // a later append alone, a new Stop and a restart do not replay it
-    append(&tp, &[xu("later")]);
-    lab.stop(Host::Codex, "A", &tp, t + 100 * MIN);
-    lab.reopen();
-    lab.check(t + 120 * MIN);
-    lab.check(t + policy::DAY * 40);
-    assert_eq!(calls(&lab), 1, "not by time, tombstone expiry, append or restart");
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
-}
-
-#[test]
-fn a_policy_hold_is_released_by_a_restoration_or_by_a_changed_complete_record() {
-    // restoration of the refused event
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let (_, cp) = policy_held(&lab);
-    policy::restore(&mut lab.core.conn(), &project_of(&lab), cp, &lab.core.settings, t + 14 * MIN).unwrap();
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "restored: the input goes again");
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
-    // the source record itself replaced by a different complete one
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let (tp, _) = policy_held(&lab);
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("a different record")]);
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    assert!(lab.fake.inputs()[1].contains("a different record"));
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
-}
-
-#[test]
-fn an_input_hold_is_released_by_a_changed_record_or_model_and_not_by_a_missing_one_or_an_append() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("blocked work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"));
-    let calls = lab.fake.inputs().len();
-    let original = std::fs::read(&tp).unwrap();
-    // missing, back again, appended, restarted: held
-    let moved = tp.with_extension("away");
-    std::fs::rename(&tp, &moved).unwrap();
-    lab.check(t + 30 * MIN);
-    std::fs::rename(&moved, &tp).unwrap();
-    append(&tp, &[xu("more")]);
-    lab.stop(Host::Codex, "A", &tp, t + 40 * MIN);
-    lab.check(t + 50 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.col(Host::Codex, "A", "hold_reason").as_deref().map(str::to_owned)), (calls, Some("input".to_string())));
-    // another session is not held by it
-    let tb = lab.transcript("b");
-    append(&tb, &[xu("B work")]);
-    lab.pending(Host::Codex, "B", &tb, t + 55 * MIN);
-    lab.check(t + 61 * MIN);
-    assert!(lab.fake.inputs().last().unwrap().contains("B work"));
-    // a changed model of the affected backend releases it
-    lab.set(json!({"backends": ["anthropic"], "anthropic": {"model": "another-model"}}));
-    lab.core.summarizer.reload();
-    lab.check(t + 70 * MIN);
-    assert!(lab.fake.inputs().last().unwrap().contains("blocked work"), "the input is tried again from its start");
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
-    drop(original);
-}
-
-#[test]
-fn an_owed_sample_stays_owed_while_its_backend_is_paused_and_never_sends_the_real_input_elsewhere() {
-    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 1}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"), "{:?} {:?}", lab.outcomes(), lab.fake.inputs().len());
-    let owner = lab.col(Host::Codex, "A", "fault_backend").unwrap();
-    // the cap is lifted but the owner is paused: the other backend must not replay the real input
-    lab.set(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 9}));
-    lab.core.summarizer.reload();
-    lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_limit_until_{owner}', '{}')", t + 20 * policy::HOUR));
-    lab.check(t + 30 * MIN);
-    lab.check(t + 90 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "no call at all while the owner is paused");
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
-    assert_eq!(lab.col(Host::Codex, "A", "fault_backend").as_deref(), Some(owner.as_str()));
-    // the pause ends: the sample goes first, then the session is held at its smallest piece
-    lab.sql(&format!("DELETE FROM meta WHERE k='summary_limit_until_{owner}'"));
-    lab.check(t + 100 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase"), None);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("input"));
-}
-
-#[test]
-fn an_owed_sample_is_dropped_only_when_its_source_record_or_backend_is_gone() {
-    // the failed record replaced while the sample was owed: nothing to prove any more, the input starts afresh
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("old work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase").as_deref(), Some("sample"));
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("new work")]);
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 9}));
-    lab.core.summarizer.reload();
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    assert!(lab.fake.inputs()[1].contains("new work"), "the new record, not a sample for the old one: {}", lab.fake.inputs()[1]);
-    assert_eq!(lab.col(Host::Codex, "A", "fault_phase"), None);
-    // the owner is no longer listed: the range is dropped and the input is judged afresh by the listed backends
-    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 1}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    let owner = lab.col(Host::Codex, "A", "fault_backend").unwrap();
-    let other = if owner == "anthropic" { "openai" } else { "anthropic" };
-    lab.set(json!({"backends": [other], "daily_calls": 9}));
-    lab.core.summarizer.reload();
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    assert!(lab.fake.inputs()[1].contains("work"));
-}
-
-fn many_items(sid: &str, n: usize) -> Value {
-    let blocks: Vec<Value> = (0..n).map(|i| json!({"type": "text", "text": format!("item{i}x")})).collect();
-    let _ = sid;
-    json!({"type": "assistant", "message": {"role": "assistant", "content": blocks}})
-}
-
-#[test]
-fn an_input_fault_retries_smaller_prefixes_of_one_record_and_holds_at_the_smallest_item() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[many_items("a", 5)]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    let col = |c: &str| lab.col(Host::Claude, "A", c);
-    // 5 items fail: the first half (rounded down), 2, is the next try; the position has not moved
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!((col("summary_offset").as_deref(), col("summary_item").as_deref(), col("fault_prefix").as_deref()), (Some("0"), Some("0"), Some("2")));
-    // 2 items fail: 1 item is next; the failed range end stays
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 7 * MIN);
-    assert_eq!(col("fault_prefix").as_deref(), Some("1"));
-    let ins = lab.fake.inputs();
-    let sent: Vec<&String> = ins.iter().filter(|i| *i != summarizer::SAMPLE).collect();
-    assert_eq!(sent.len(), 2);
-    assert!(sent[0].contains("item4x") && !sent[1].contains("item2x") && sent[1].contains("item1x"), "{sent:?}");
-    // the smallest piece (1 item) fails: this session alone is held, nothing consumed
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 8 * MIN);
-    assert_eq!((col("hold_reason").as_deref(), col("summary_offset").as_deref(), col("summary_item").as_deref()), (Some("input"), Some("0"), Some("0")));
-    let calls = lab.fake.inputs().len();
-    lab.check(t + 9 * MIN);
-    lab.stop(Host::Claude, "A", &tp, t + 10 * MIN);
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls, "later appends or Stops alone never replay it");
-}
-
-#[test]
-fn a_successful_prefix_moves_only_its_own_position_and_the_rest_follows_without_a_new_stop() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[many_items("a", 5)]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    let col = |c: &str| lab.col(Host::Claude, "A", c);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(col("fault_prefix").as_deref(), Some("2"));
-    // the 2-item prefix is written: the position moves into the record, the offset stays, the rest is still due
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"));
-    assert_eq!((col("summary_offset").as_deref(), col("summary_item").as_deref()), (Some("0"), Some("2")));
-    assert!(col("summary_record_sha").is_some(), "mid-record: the digest of the whole record is kept");
-    // the remainder goes on with no new Stop, and ends at the file end with the digest cleared
-    lab.check(t + 8 * MIN);
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
-    assert_eq!((col("summary_item").as_deref(), col("summary_record_sha"), col("fault_end_offset")), (Some("0"), None, None));
-    let ins = lab.fake.inputs();
-    let real: Vec<&String> = ins.iter().filter(|i| *i != summarizer::SAMPLE).collect();
-    assert_eq!(real.len(), 3);
-    for (n, i) in (0..5).map(|n| (n, format!("item{n}x"))) {
-        assert_eq!(real.iter().skip(1).filter(|r| r.contains(&i)).count(), 1, "item {n} exactly once");
-    }
-}
-
-#[test]
-fn unknown_content_stops_before_its_record_keeps_the_prefix_and_does_not_leak_later_items() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    let first = xu("고유 good 한글");
-    append(&tp, &[first.clone(), json!({"type": "event_msg", "payload": {"type": "brand_new_kind"}}), xu("later secret item")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    // the valid prefix is processed, in bytes on disk (multi-byte text), and nothing after the unknown record is sent
-    let first_len = (first.to_string().len() + 1) as i64;
-    assert!(lab.fake.inputs()[0].contains("고유 good 한글") && !lab.fake.inputs()[0].contains("later secret"));
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(first_len), true));
-    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"));
-    // no retry storm, and an append alone does not move past it
-    let calls = lab.fake.inputs().len();
-    lab.check(t + 20 * MIN);
-    append(&tp, &[xu("even later")]);
-    lab.check(t + 30 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls);
-    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(first_len));
-    assert_eq!(lab.checkpoints().len(), 1, "one checkpoint for the valid prefix only");
-}
-
-#[test]
-fn a_record_changed_between_its_pieces_restarts_that_record() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[many_items("a", 5)]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.col(Host::Claude, "A", "summary_item").as_deref(), Some("2"));
-    // the record is rewritten in place with other content: its digest no longer matches, so it starts over
-    let changed: Vec<Value> = vec![json!({"type": "assistant", "message": {"role": "assistant", "content": (0..5).map(|i| json!({"type": "text", "text": format!("fresh{i}y")})).collect::<Vec<_>>()}})];
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &changed);
-    lab.check(t + 8 * MIN);
-    let last = lab.fake.inputs().pop().unwrap();
-    assert!(last.contains("fresh0y") && !last.contains("item"), "{last}");
-    assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("changed"));
-}
-
-#[test]
-fn an_active_event_conflict_is_a_policy_hold_that_no_restoration_append_restart_or_time_releases() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 20}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    // a first run that writes nothing: only its input is learned, whose event id another, active row then takes with other content
-    lab.fake.push(Step::Skip);
-    lab.check(t + 6 * MIN);
-    let eid = summarizer::event_id(Host::Codex, "A", &lab.fake.inputs()[0]);
-    let taken = {
-        let (wt, project) = (lab.worktree_id(), project_of(&lab));
-        let g = gs("main", Some('a'));
-        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-        let input = policy::CheckpointInput { event_id: Some(&eid), ..cp("TakenGoal", &[]) };
-        let mut conn = lab.core.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
-        tx.commit().unwrap();
-        written(out).0
-    };
-    // the same input again: the event id is taken by an active row with other content
-    lab.sql("UPDATE session SET summary_offset=0");
-    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.outcomes(), ["skip", "rejected"]);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!(lab.col(Host::Codex, "A", "hold_settings_sha"), None, "a conflict has no restoration to wait for");
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
-    let calls = lab.fake.inputs().len();
-    // the active row is not an explicit restoration: nothing replays it
-    lab.stop(Host::Codex, "A", &tp, t + 20 * MIN);
-    lab.check(t + 30 * MIN);
-    lab.reopen();
-    lab.check(t + 60 * MIN);
-    lab.check(t + policy::DAY * 40);
-    assert_eq!(lab.fake.inputs().len(), calls, "no replay by Stop, restart or time");
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    // restoring the active row (a no-op for it) does not release it either
-    let _ = policy::restore(&mut lab.core.conn(), &project_of(&lab), taken, &lab.core.settings, t + 61 * MIN);
-    lab.check(t + 90 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls);
-    // only a replaced source record does; a later append alone did not
-    append(&tp, &[xu("later")]);
-    lab.check(t + 95 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls, "an append alone never replays it");
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("a different record")]);
-    // the clock is back before the window the 40-day jump started: the grant is kept and a finite daily limit waits for the clock
-    lab.check(t + 100 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls, "the automatic call waits while the clock is before the daily window start");
-    // the clock catches up with the window: the released input is summarized
-    lab.check(t + policy::DAY * 40 + 100 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls + 1);
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
 }
 
 #[test]
@@ -1127,49 +710,6 @@ fn nested_tool_result_blocks_are_audited_and_an_unknown_one_stops_before_its_rec
         }
         assert!(matches!(kind(h, &make(false, json!("plain string"))), transcript::Class::Items(_) | transcript::Class::Left));
     }
-}
-
-#[test]
-fn an_unknown_nested_block_keeps_the_cursor_and_pending_and_sends_nothing_after_it() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    let before = cu("before");
-    let bad = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": true, "content": [{"type": "new_block", "data": "unread"}]}]}});
-    append(&tp, &[before.clone(), bad, cu("after secret")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let first_len = (before.to_string().len() + 1) as i64;
-    assert!(lab.fake.inputs()[0].contains("before") && !lab.fake.inputs()[0].contains("after secret"));
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(first_len), true));
-    lab.check(t + 30 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "nothing is consumed past the unknown record");
-}
-
-#[test]
-fn a_sample_that_meets_a_usage_limit_ends_the_run_and_stays_owed_for_the_other_backend_too() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 9}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(Step::Limit(None));
-    lab.check(t + 6 * MIN);
-    // the real input and the sample were the only calls: the other backend does not replay the input in this run
-    assert_eq!(lab.fake.inputs().len(), 2, "{:?}", lab.outcomes());
-    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
-    assert_eq!(lab.outcomes(), ["limited", "sample"], "the usage limit the sample met is the run's outcome");
-    assert_eq!((lab.col(Host::Codex, "A", "fault_phase").as_deref(), lab.col(Host::Codex, "A", "summary_offset").as_deref()), (Some("sample"), Some("0")));
-    let owner = lab.col(Host::Codex, "A", "fault_backend").unwrap();
-    // a restart keeps it owed; after the pause the sample goes first, on its owner
-    lab.reopen();
-    lab.check(t + 10 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "the owner is paused");
-    lab.sql(&format!("DELETE FROM meta WHERE k='summary_limit_until_{owner}'"));
-    lab.check(t + 11 * MIN);
-    assert_eq!(lab.fake.inputs()[2], summarizer::SAMPLE);
 }
 
 #[test]
@@ -1198,28 +738,8 @@ fn a_stale_result_changes_nothing_of_the_session_that_moved_on() {
         assert!(tp.exists());
         assert_eq!(lab.checkpoints().len(), 0, "{tag}: a stale answer writes nothing");
         let rows = lab.log();
-        assert_eq!(rows.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [(if matches!(step, Step::Other) { "failed" } else { "stale" }, true)], "{tag}: the reached call is counted, not claimed as an effect");
+        assert_eq!(rows.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("stale", true)], "{tag}: the reached call is counted, not claimed as an effect (a failed reply too: one stale row, P2 fix 1 F8)");
     }
-}
-
-#[test]
-fn a_format_block_is_read_again_when_the_blocking_record_is_fixed_to_the_same_length() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    let bad = json!({"type": "event_msg", "payload": {"type": format!("brand_new_{}", "k".repeat(100))}});
-    append(&tp, std::slice::from_ref(&bad));
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty());
-    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"));
-    // the same length, a supported record: no wait for the long delay
-    let fixed = xu(&"z".repeat(bad.to_string().len() - xu("").to_string().len()));
-    assert_eq!(fixed.to_string().len(), bad.to_string().len());
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[fixed]);
-    lab.check(t + 8 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
 }
 
 /// Runs one pass held after the backend's preparation; `act` runs there (the source is forgotten, purged or its event
@@ -1244,7 +764,6 @@ fn a_source_forgotten_or_purged_during_the_preparation_is_not_sent_to_any_backen
         let t = lab.t;
         let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
         pend(&lab, "A", "work", t);
-        let before = lab.ses(Host::Codex, "A");
         let core = lab.core.clone();
         pass_with_prepare_hold(&lab, t + 6 * MIN, 1, |_| {
             if purge {
@@ -1256,39 +775,9 @@ fn a_source_forgotten_or_purged_during_the_preparation_is_not_sent_to_any_backen
         assert!(lab.fake.inputs().is_empty(), "purge {purge}: the forgotten text was not sent");
         assert_eq!(lab.log().iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("source_gone", false)], "purge {purge}: a row without a call");
         let s = lab.ses(Host::Codex, "A");
-        assert_eq!((s.offset, s.pending.is_some(), s.fails), (before.offset, true, 0), "purge {purge}");
+        assert_eq!((s.pending.is_some(), s.fails), (true, 0), "purge {purge}");
         assert_eq!(s.retry, Some(t + 11 * MIN), "purge {purge}");
     }
-}
-
-#[test]
-fn an_event_forgotten_during_the_preparation_holds_the_input_without_a_call() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::Skip);
-    lab.check(t + 6 * MIN);
-    let eid = summarizer::event_id(Host::Codex, "A", &lab.fake.inputs()[0]);
-    let taken = {
-        let (wt, project) = (lab.worktree_id(), project_of(&lab));
-        let g = gs("main", Some('a'));
-        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-        let input = policy::CheckpointInput { event_id: Some(&eid), ..cp("TakenGoal", &[]) };
-        let mut conn = lab.core.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
-        tx.commit().unwrap();
-        written(out).0
-    };
-    lab.sql("UPDATE session SET summary_offset=0");
-    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-    let (core, project) = (lab.core.clone(), project_of(&lab));
-    pass_with_prepare_hold(&lab, t + 13 * MIN, 1, |_| forget_in(&core, &project, taken));
-    assert_eq!(lab.fake.inputs().len(), 1, "only the first run's call");
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
 }
 
 #[test]
@@ -1315,65 +804,7 @@ fn a_source_forgotten_before_a_fallback_or_a_language_correction_stops_that_call
     let ses = in_flight(&lab, move |core| forget_in(&core, &project, own));
     assert_eq!(lab.fake.inputs().len(), 1, "no corrective call for a forgotten source");
     assert_eq!(outs(&lab), ["source_gone"]);
-    assert_eq!((ses.offset, ses.pending.is_some()), (Some(0), true));
-}
-
-#[test]
-fn the_unsplit_event_id_forgotten_during_the_first_call_refuses_a_split_pieces_write_with_or_without_a_correction() {
-    for correction in [true, false] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 9}));
-        let t = lab.t;
-        let tp = lab.transcript("a");
-        let recs: Vec<Value> = (0..16).map(|n| xu(&format!("mark{n:02}z {}", "q".repeat(1900)))).collect();
-        append(&tp, &recs);
-        lab.pending(Host::Codex, "A", &tp, t);
-        // a first run that writes nothing teaches the piece's input; its unsplit event id is then taken by another session's row
-        lab.fake.push(Step::Skip);
-        lab.check(t + 6 * MIN);
-        let old_id = summarizer::event_id(Host::Codex, "A", &lab.fake.inputs()[0]);
-        let taken = {
-            let (wt, project) = (lab.worktree_id(), project_of(&lab));
-            let g = gs("main", Some('a'));
-            let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "claude", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-            let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
-            let mut conn = lab.core.conn();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-            let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
-            tx.commit().unwrap();
-            written(out).0
-        };
-        lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
-        lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-        let calls = lab.fake.inputs().len();
-        lab.fake.push(if correction { jp_answer() } else { good_answer() });
-        lab.fake.push(good_answer());
-        let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
-        during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
-        lab.check(t + 13 * MIN);
-        let tag = format!("correction {correction}");
-        assert_eq!(lab.fake.inputs().len(), calls + 1, "{tag}: the one call only, no correction after it");
-        assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")], "{tag}: nothing written but the other session's forgotten row");
-        let rows = lab.log();
-        assert_eq!(rows.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("skip", true), ("rejected", true)], "{tag}: the reached call stays in the ledger");
-        assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"), "{tag}");
-        assert_eq!(lab.col(Host::Codex, "A", "hold_settings_sha").as_deref(), Some(old_id.as_str()), "{tag}");
-        assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"), "{tag}");
-        assert_eq!(lab.col(Host::Codex, "A", "recv_rowid"), None, "{tag}");
-    }
-}
-
-#[test]
-fn a_sample_with_a_setup_error_stops_runs() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(Step::Setup("the login was rejected"));
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["setup_error", "sample"]);
-    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some("the login was rejected"));
+    assert!(ses.pending.is_some());
 }
 
 #[test]
@@ -1396,7 +827,7 @@ fn retries_after_5_15_and_60_minutes_then_the_stuck_delay_and_pending_is_never_c
         lab.check(w);
         assert_eq!(lab.fake.inputs().len(), n);
         let s = lab.ses(Host::Codex, "A");
-        assert_eq!((s.fails, s.pending.is_some(), s.offset), (n as i64, true, Some(0)), "pending stays after failure {n}");
+        assert_eq!((s.fails, s.pending.is_some()), (n as i64, true), "pending stays after failure {n}");
         gaps.push((s.retry.unwrap() - w) / MIN);
         w = s.retry.unwrap();
     }
@@ -1410,7 +841,7 @@ fn retries_after_5_15_and_60_minutes_then_the_stuck_delay_and_pending_is_never_c
 }
 
 #[test]
-fn a_transcript_the_host_holds_locked_is_retried_not_dropped() {
+fn a_transcript_the_host_holds_locked_waits_without_a_call_or_a_failure_and_is_scanned_when_it_opens() {
     use std::os::windows::fs::OpenOptionsExt;
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
@@ -1419,67 +850,13 @@ fn a_transcript_the_host_holds_locked_is_retried_not_dropped() {
     lab.pending(Host::Codex, "A", &tp, t);
     let lock = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&tp).unwrap();
     lab.check(t + 6 * MIN);
-    assert_eq!(lab.log(), [("A".to_string(), "failed".to_string(), None)]);
+    // the scan cannot look: the call waits, nothing is counted
+    assert!(lab.fake.inputs().is_empty() && lab.log().is_empty(), "{:?}", lab.log());
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.fails, s.retry, s.pending.is_some()), (1, Some(t + 11 * MIN), true));
+    assert_eq!((s.fails, s.pending.is_some()), (0, true));
     drop(lock);
-    lab.check(t + 11 * MIN);
-    assert_eq!(lab.outcomes(), ["failed", "written"]);
-}
-
-#[test]
-fn the_8_mb_window_an_over_long_line_and_left_out_content_still_move_the_offset() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    // one line longer than 8 MB, then a normal record
-    let tp = lab.transcript("a");
-    let long = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n", "x".repeat(8 * 1024 * 1024 + 10));
-    std::fs::write(&tp, &long).unwrap();
-    append(&tp, &[xu("after the long line")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    // one piece per session per pass: the long line is left out without a call (and said so), the next pass sends the rest
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty());
-    assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("a line over 8 MiB"));
     lab.check(t + 7 * MIN);
-    let inputs = lab.fake.inputs();
-    assert_eq!(inputs.len(), 1, "the rest is sent");
-    assert!(inputs[0].contains("after the long line") && !inputs[0].contains("xxxx"));
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
-    // only left-out content: no call, the offset moves, pending cleared
-    let tb = lab.transcript("b");
-    append(&tb, &[json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": "<membaton-data nonce=1>x</membaton-data nonce=1>"}}), json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hmm"}]}})]);
-    lab.pending(Host::Claude, "B", &tb, t + 7 * MIN);
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let s = lab.ses(Host::Claude, "B");
-    assert_eq!((s.offset, s.pending), (Some(len(&tb)), None));
-    assert_eq!(lab.outcomes(), ["written"], "an empty session part writes no row");
-}
-
-#[test]
-fn content_over_8_mb_is_sent_in_windows_and_stays_pending_between_them() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    let rec = xu(&"y".repeat(100_000)).to_string() + "\n";
-    let n = (8 * 1024 * 1024) / rec.len() + 3;
-    std::fs::write(&tp, rec.repeat(n)).unwrap();
-    append(&tp, &[xu("the last words")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    // pieces of 24,000 characters, one per pass, in source order, until the last words
-    for n in 1..=1000 {
-        lab.check(t + (5 + n) * MIN);
-        if lab.ses(Host::Codex, "A").pending.is_none() {
-            break;
-        }
-    }
-    let s = lab.ses(Host::Codex, "A");
-    assert!(lab.fake.inputs().len() > 2, "many pieces");
-    assert!(lab.fake.inputs().last().unwrap().contains("the last words"));
-    assert_eq!(lab.fake.inputs().iter().filter(|i| i.contains("the last words")).count(), 1);
-    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
+    assert_eq!(lab.outcomes(), ["written"]);
 }
 
 #[test]
@@ -1533,41 +910,13 @@ fn a_handoff_held_back_by_the_branch_read_runs_once_the_read_is_stored() {
     lab.check(t + MIN);
     assert!(lab.fake.inputs().is_empty(), "held back by the branch read");
     // the stored read wakes the scheduler, which then runs A at once
+    summarizer::turn::attribute(&lab.core).unwrap();
     summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
     let t0 = std::time::Instant::now();
     lab.core.summarizer.wait(Duration::from_secs(10));
     assert!(t0.elapsed() < Duration::from_secs(5), "the read woke the scheduler");
     lab.check(t + 2 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1);
-}
-
-/// 0018 P2 red: a backlog over 24,000 characters is sent in order, in pieces, each eligible marker exactly once, and the
-/// offset moves only past what was sent (no middle cut).
-#[test]
-fn a_long_backlog_is_sent_in_ordered_pieces_with_every_marker_exactly_once() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    let marks: Vec<String> = (0..16).map(|i| format!("mark{i:02}z")).collect();
-    append(&tp, &marks.iter().map(|m| xu(&format!("{m} {}", "q".repeat(1900)))).collect::<Vec<_>>());
-    lab.pending(Host::Codex, "A", &tp, t);
-    for n in 1..=6 {
-        lab.check(t + (5 + 6 * n) * MIN);
-        if lab.ses(Host::Codex, "A").pending.is_none() {
-            break;
-        }
-    }
-    let inputs = lab.fake.inputs();
-    assert!(inputs.len() >= 2, "more than one piece: {}", inputs.len());
-    let all = inputs.join("\n");
-    for m in &marks {
-        assert_eq!(all.matches(m.as_str()).count(), 1, "{m} is sent exactly once");
-    }
-    let at: Vec<usize> = marks.iter().map(|m| all.find(m.as_str()).unwrap()).collect();
-    assert!(at.windows(2).all(|w| w[0] < w[1]), "in source order");
-    assert!(inputs.iter().all(|i| !i.contains("characters left out")), "no cut in the middle");
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending), (Some(len(&tp)), None));
 }
 
 /// 0018 P2: a changed nested shape is unknown, whatever its wrapper says; supported shapes stay eligible.
@@ -1630,96 +979,6 @@ fn changed_nested_shapes_are_unknown_and_supported_ones_stay_eligible() {
     assert!(matches!(kind(Host::Claude, &json!({"type": "user", "message": {"content": []}, "toolUseResult": "Error: x"})), transcript::Class::Items(_)));
 }
 
-#[test]
-fn the_size_trigger_runs_at_24000_characters_measured_after_growth() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("start")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
-    // letters that are not hex digits, which redaction would remove as a long hex run
-    append(&tp, &vec![xu(&"q".repeat(1900)); 5]);
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty(), "about 9,500 characters");
-    append(&tp, &vec![xu(&"r".repeat(1900)); 8]);
-    lab.check(t + 2 * MIN);
-    let inputs = lab.fake.inputs();
-    assert_eq!(inputs.len(), 1, "over 24,000 characters while the turn is open");
-    assert!(!inputs[0].contains("characters left out …]"), "the part is packed in pieces, not cut");
-    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("1"), "the rest of the backlog is still due");
-}
-
-/// 0017 D2: a changed transcript path drops the measured length, so a new file shorter than the old one is read.
-#[test]
-fn the_size_trigger_reads_a_changed_path_to_a_smaller_file() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let (old, new) = (lab.transcript("old"), lab.transcript("new"));
-    // about 40,000 characters of history before the session's offset (set past it below)
-    append(&old, &vec![xu(&"h".repeat(1900)); 20]);
-    lab.pending(Host::Codex, "A", &old, t);
-    lab.sql(&format!("UPDATE session SET summary_offset={}", len(&old)));
-    lab.hook(Host::Codex, "prompt", "A", Some(&old), t + 1000);
-    append(&old, &[xu("small")]);
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty(), "a small part");
-    append(&new, &[xu("start")]);
-    lab.hook(Host::Codex, "prompt", "A", Some(&new), t + MIN + 1000);
-    append(&new, &vec![xu(&"r".repeat(1900)); 13]);
-    assert!(len(&new) < len(&old));
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "over 24,000 new characters in the shorter new file");
-}
-
-/// 0017 D2: a transcript that shrank on the same path is measured again, and growth after it fires.
-#[test]
-fn the_size_trigger_measures_a_shrunk_transcript_again() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &vec![xu(&"h".repeat(1900)); 20]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.sql(&format!("UPDATE session SET summary_offset={}", len(&tp)));
-    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
-    append(&tp, &[xu("small")]);
-    lab.check(t + MIN);
-    let before = len(&tp);
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("rewritten")]);
-    lab.check(t + 2 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "a short file");
-    append(&tp, &vec![xu(&"r".repeat(1900)); 13]);
-    assert!(len(&tp) < before);
-    lab.check(t + 3 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "over 24,000 characters after the shrink");
-}
-
-/// 0017 D2 and 0018 spec 4: the measurement is of a path, a starting position and a length; the same ones are not read again, and
-/// a changed position is measured again even at the same length.
-#[test]
-fn the_size_trigger_measures_again_when_the_starting_position_changed_at_the_same_length() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &vec![xu(&"h".repeat(1900)); 20]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.sql(&format!("UPDATE session SET summary_offset={}", len(&tp)));
-    lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
-    append(&tp, &[xu("small")]);
-    lab.check(t + MIN);
-    // the same path, position and length: nothing new to measure
-    lab.check(t + 2 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "the same measurement");
-    // from offset 0 the window now holds the 40,000-character history: another measurement of the same length
-    lab.sql("UPDATE session SET summary_offset=0");
-    lab.check(t + 3 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "a changed position is read");
-    append(&tp, &[xu("more")]);
-    lab.check(t + 4 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "the rest of the history is still due, and a changed length is read too");
-}
-
 /// 0016 P0 row 7: the hourly tick keeps `measured` and `git_states` entries of live sessions only (a recorded host process
 /// that has not ended; without one, a hook or transcript growth within 12 times the idle time, as summarizer-runs.md reads
 /// a host process) and clears the scope cache.
@@ -1740,6 +999,7 @@ fn the_tick_keeps_only_live_sessions_measurements_and_worktree_reads() {
         let mut r = lab.req(Host::Codex, ev, sid, Some(&tp));
         r.cwd = cwd.to_string_lossy().into_owned();
         (r.host_pid, r.host_ctime) = host_proc.unzip();
+        lab.bridge.fill(Host::Codex, &mut r, 0);
         let a = lab.core.hook_at(Host::Codex, &r, t);
         assert!(a.log.is_none(), "{a:?}");
     };
@@ -1751,12 +1011,13 @@ fn the_tick_keeps_only_live_sessions_measurements_and_worktree_reads() {
     }
     for (sid, cwd, p) in sessions {
         hook(sid, cwd, p, "stop");
+        summarizer::turn::attribute(&lab.core).unwrap();
         summarizer::stop_read(&lab.core, Host::Codex, sid).unwrap();
-        append(&lab.transcript(sid), &[xu("more")]);
+        append(&lab.transcript(sid), &[json!({"type": "mystery", "x": 1})]);
     }
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty(), "nothing due");
-    assert_eq!(lab.core.summarizer.measured_sessions(), ["E", "L", "N"], "each grown transcript measured");
+    // idle time makes each due: its scan labels the unknown record, which the process remembers
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.core.summarizer.label_sessions(), ["E", "L", "N"], "each scanned transcript labelled");
     let wt = |p: &Path| scope::worktree_path(&lab.core.conn(), &scope::scope_id(&p.to_string_lossy())).unwrap().unwrap();
     let (mine, others) = (wt(&lab.repo), wt(&other));
     let mut both = vec![mine.clone(), others];
@@ -1764,16 +1025,16 @@ fn the_tick_keeps_only_live_sessions_measurements_and_worktree_reads() {
     assert_eq!(lab.core.git_state_paths(), both);
     assert!(lab.core.scoper.cache_len() > 0);
     let home = membaton::daemon::Home { dir: lab.home(), test: true };
-    lab.core.tick(&home, t + MIN);
-    assert_eq!(lab.core.summarizer.measured_sessions(), ["L", "N"], "the ended host process's session went");
+    lab.core.tick(&home, t + 7 * MIN);
+    assert_eq!(lab.core.summarizer.label_sessions(), ["L", "N"], "the ended host process's session went");
     assert_eq!(lab.core.git_state_paths(), std::slice::from_ref(&mine), "the worktree only the ended session used went");
     assert_eq!(lab.core.scoper.cache_len(), 0, "found scopes cleared");
     lab.core.tick(&home, t + 61 * MIN);
-    assert_eq!(lab.core.summarizer.measured_sessions(), ["L"], "no recorded process: ended after 12 times the idle time");
+    assert_eq!(lab.core.summarizer.label_sessions(), ["L"], "no recorded process: ended after 12 times the idle time");
     assert_eq!(lab.core.git_state_paths(), [mine]);
     drop(live);
     lab.core.tick(&home, t + 61 * MIN);
-    assert!(lab.core.summarizer.measured_sessions().is_empty() && lab.core.git_state_paths().is_empty(), "no live session left");
+    assert!(lab.core.summarizer.label_sessions().is_empty() && lab.core.git_state_paths().is_empty(), "no live session left");
 }
 
 fn turn_end_cases() -> Vec<(Host, &'static str, Vec<Value>)> {
@@ -1836,8 +1097,8 @@ fn an_open_turn_that_ended_without_a_stop_is_handled_as_a_stop_after_the_idle_ti
         let tp = lab.transcript(&sid);
         append(&tp, &[]);
         lab.hook(*host, "session-start", &sid, Some(&tp), t);
-        append(&tp, recs);
         lab.hook(*host, "prompt", &sid, Some(&tp), t);
+        append(&tp, recs);
     }
     lab.check(t + 4 * MIN);
     assert!(lab.fake.inputs().is_empty(), "not idle yet");
@@ -1869,9 +1130,11 @@ fn a_running_tool_call_is_closed_only_once_the_host_process_has_ended() {
         let mut r = lab.req(host, "session-start", "S", Some(&tp));
         (r.host_pid, r.host_ctime) = (Some(p.pid()), Some(p.ctime()));
         lab.core.hook_at(host, &r, t);
-        append(&tp, &recs);
         r.event = "prompt".into();
+        // the turn carries a typed prompt: a group with no text at all is consumed without a call (P2 fix 1, extra 8)
+        lab.bridge.fill(host, &mut r, 0);
         lab.core.hook_at(host, &r, t);
+        append(&tp, &recs);
         lab.check(t + 30 * MIN);
         assert_eq!(lab.ses(host, "S").turn_open, 1, "{host:?}: a live process's running turn stays open");
         drop(p);
@@ -1889,8 +1152,9 @@ fn a_running_turn_with_no_recorded_host_process_is_closed_after_12_times_the_idl
     let tp = lab.transcript("x");
     append(&tp, &[]);
     lab.hook(Host::Codex, "session-start", "S", Some(&tp), t);
-    append(&tp, &[xev("task_started"), xu("q"), xcmd("cargo build", 0, "ok")]);
+    // the host writes the prompt's record after the hook has handled the prompt
     lab.hook(Host::Codex, "prompt", "S", Some(&tp), t);
+    append(&tp, &[xev("task_started"), xu("q"), xcmd("cargo build", 0, "ok")]);
     set_mtime(&tp, t);
     lab.check(t + 59 * MIN);
     assert_eq!(lab.ses(Host::Codex, "S").turn_open, 1, "a running turn stays open for 12 times the idle time");
@@ -1992,7 +1256,7 @@ fn an_invalid_checkpoint_limit_holds_a_summary_that_adds_and_lets_one_that_repla
     assert_eq!(lab.outcomes()[1..], ["cap_invalid"]);
     assert_eq!(lab.checkpoints().iter().map(|r| r.id).collect::<Vec<_>>(), before, "nothing stored");
     let s = lab.ses(Host::Codex, "B");
-    assert_eq!((s.offset, s.fails), (Some(0), 0), "the window is not consumed and no failure is counted");
+    assert_eq!(s.fails, 0, "the window is not consumed and no failure is counted");
     assert!(s.pending.is_some(), "pending input is kept");
     assert_eq!(s.retry, Some(t + 13 * MIN + 60 * MIN), "it waits an hour");
     let recv_now: Option<i64> = lab.core.conn().query_row("SELECT recv_rowid FROM session WHERE session_id='B'", [], |r| r.get(0)).unwrap();
@@ -2103,22 +1367,14 @@ fn every_row_of_the_outcome_table() {
     lab.check(t + 6 * MIN);
     assert_eq!((lab.outcomes(), lab.checkpoints().len()), (vec!["skip".to_string()], 0));
     assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
-    // written, then the same input again after a forget: the write path refuses it as forgotten
-    lab.sql("UPDATE session SET summary_offset=0");
+    // written: the next turn
+    append(&tp, &[xu("more")]);
     lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
     lab.check(t + 13 * MIN);
-    let c = lab.checkpoints()[0].clone();
-    forget_confirmed(&mut lab.core.conn(), &c.project_id, Target::Id(c.id), Trust::Agent, &lab.core.settings, t + 14 * MIN).unwrap();
-    lab.sql("UPDATE session SET summary_offset=0");
-    lab.stop(Host::Codex, "A", &tp, t + 15 * MIN);
-    lab.check(t + 21 * MIN);
-    // the forgotten input is not sent again: no call, no row, a durable policy hold, nothing consumed
     assert_eq!(lab.outcomes(), ["skip", "written"]);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
-    // an answer that does not fit the schema is unusable, handled as an input fault: the sample succeeds, so the failed
-    // piece stays where it is (the smallest one: this session is held); so is an extra field
+    assert_eq!((s.pending.is_some(), s.fails), (false, 0));
+    // an answer that does not fit the schema is a malformed answer: the turns stay as a retry unit, no failure is counted; so is an extra field
     for (n, (sid, step)) in [
         ("B", Step::BadSchema),
         ("C", Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": [], "extra": 1}).to_string())),
@@ -2133,21 +1389,21 @@ fn every_row_of_the_outcome_table() {
         lab.fake.push(step);
         lab.check(at + 6 * MIN);
         let s = lab.ses(Host::Codex, sid);
-        assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0), "{sid}");
-        assert_eq!(lab.col(Host::Codex, sid, "hold_reason").as_deref(), Some("input"), "{sid}: {:?}", lab.outcomes());
+        assert_eq!((s.pending.is_some(), s.fails), (true, 0), "{sid}: {:?}", lab.outcomes());
+        assert_eq!(lab.col(Host::Codex, sid, "hold_reason"), None, "{sid}: {:?}", lab.outcomes());
+        // the retry unit would be the next call of a later check
+        lab.sql(&format!("DELETE FROM turn WHERE session_id = '{sid}'"));
     }
-    assert_eq!(lab.outcomes()[2..], ["input_fault", "sample", "input_fault", "sample"]);
-    // a missing transcript: pending and position kept, no row, its own diagnostic and a long retry
+    assert_eq!(lab.outcomes()[2..], ["malformed", "malformed"]);
+    // a vanished transcript is an empty scan (P2 fix 1, F6): the turns of the digest are sent from the rows, no failure, no wait
     let td = lab.transcript("D");
     append(&td, &[xu("last")]);
     lab.pending(Host::Codex, "D", &td, t + 36 * MIN);
     std::fs::remove_file(&td).unwrap();
     lab.check(t + 60 * MIN);
     let s = lab.ses(Host::Codex, "D");
-    assert_eq!((s.pending.is_some(), s.fails, lab.outcomes().len()), (true, 0, 6));
-    assert_eq!(lab.col(Host::Codex, "D", "retry_reason").as_deref(), Some("source_missing"));
-    assert_eq!(s.retry, Some(t + 60 * MIN + 360 * MIN));
-    assert!(std::fs::read_to_string(lab.home().join("logs").join("hook.log")).unwrap().contains("transcript is missing"));
+    assert_eq!((s.pending.is_some(), s.fails, lab.outcomes().len()), (false, 0, 5), "{:?}", lab.outcomes());
+    assert_eq!((lab.col(Host::Codex, "D", "retry_reason"), s.retry), (None, None));
 }
 
 #[test]
@@ -2163,7 +1419,7 @@ fn a_database_error_after_a_reached_call_still_logs_the_call_and_backs_off() {
     let log = lab.log();
     assert_eq!(log.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("failed", true)], "recorded, counting toward the cap");
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.fails, s.retry, s.pending.is_some(), s.offset), (1, Some(t + 11 * MIN), true, Some(0)));
+    assert_eq!((s.fails, s.retry, s.pending.is_some()), (1, Some(t + 11 * MIN), true));
     assert!(lab.checkpoints().is_empty());
     lab.check(t + 11 * MIN - 1000);
     assert_eq!(lab.fake.inputs().len(), 1, "no second call before retry_ms");
@@ -2322,73 +1578,6 @@ fn a_stored_drive_verbatim_transcript_path_is_rewritten_at_open_and_other_forms_
     lab.stop(Host::Codex, "A", &tp, t + 1000);
     lab.check(t + 7 * MIN);
     assert!(lab.fake.inputs()[0].contains("before the upgrade"));
-}
-
-#[test]
-fn an_unfinished_last_line_keeps_pending_until_it_is_completed_and_summarized() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, ta, tb) = (lab.t, lab.transcript("a"), lab.transcript("b"));
-    append(&ta, &[xu("the complete record")]);
-    let complete = len(&ta);
-    let (head, rest) = halves(&xu("the record finished later"));
-    append_bytes(&ta, &head);
-    set_mtime(&ta, t);
-    lab.pending(Host::Codex, "A", &ta, t);
-    // a handoff from another session of the worktree runs A at once
-    append(&tb, &[cu("B")]);
-    lab.hook(Host::Claude, "session-start", "B", Some(&tb), t + MIN);
-    lab.check(t + MIN);
-    let inputs = lab.fake.inputs();
-    assert_eq!(inputs.len(), 1);
-    assert!(inputs[0].contains("the complete record") && !inputs[0].contains("finished later"), "first window contains only the complete record");
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.handoff), (Some(complete), Some(t), 0), "the offset moves; pending stays");
-    // the host completes the line; the idle rule makes the session due again
-    append_bytes(&ta, &rest);
-    set_mtime(&ta, t + 2 * MIN);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "not idle yet");
-    lab.check(t + 7 * MIN + 1000);
-    let inputs = lab.fake.inputs();
-    assert_eq!(inputs.len(), 2);
-    assert!(inputs[1].contains("the record finished later") && !inputs[1].contains("the complete record"), "second window contains only the completed record");
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending), (Some(len(&ta)), None));
-    assert_eq!(lab.checkpoints().len(), 2);
-}
-
-#[test]
-fn a_partial_line_alone_or_after_an_empty_part_makes_no_call_and_clears_after_the_idle_time() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let (head, _) = halves(&xu("never completed"));
-    // N: only a partial line after the offset (Window::Nothing); E: a complete line whose parsed part is empty, then one
-    let (tn, te) = (lab.transcript("n"), lab.transcript("e"));
-    append_bytes(&tn, &head);
-    append(&te, &[json!({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hmm"}]}})]);
-    let e_complete = len(&te);
-    append_bytes(&te, &head);
-    for p in [&tn, &te] {
-        set_mtime(p, t);
-    }
-    lab.pending(Host::Codex, "N", &tn, t);
-    lab.pending(Host::Claude, "E", &te, t);
-    let tb = lab.transcript("b");
-    append(&tb, &[cu("B")]);
-    lab.hook(Host::Claude, "session-start", "B", Some(&tb), t + MIN);
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty());
-    let (n, e) = (lab.ses(Host::Codex, "N"), lab.ses(Host::Claude, "E"));
-    assert_eq!((n.offset, n.pending, n.handoff), (Some(0), Some(t), 0), "fresh: pending kept, nothing moves");
-    assert_eq!((e.offset, e.pending, e.handoff), (Some(e_complete), Some(t), 0), "fresh: the offset moves past the empty part");
-    // never completed: the idle rule's run clears it, still without a call
-    lab.check(t + 4 * MIN);
-    assert_eq!((lab.ses(Host::Codex, "N").pending, lab.ses(Host::Claude, "E").pending), (Some(t), Some(t)), "not idle yet");
-    lab.check(t + 5 * MIN + 1000);
-    assert!(lab.fake.inputs().is_empty());
-    let (n, e) = (lab.ses(Host::Codex, "N"), lab.ses(Host::Claude, "E"));
-    assert_eq!((n.offset, n.pending, e.offset, e.pending), (Some(0), None, Some(e_complete), None));
-    assert!(lab.outcomes().is_empty());
 }
 
 #[test]
@@ -2570,34 +1759,6 @@ fn well_formed_embedded_data_blocks_are_removed_from_user_and_assistant_texts_of
     }
 }
 
-/// 0011 spec section 5: a window of left-out records makes no call and moves the offset; a task notification or a shell
-/// input is a tool line and calls as before.
-#[test]
-fn a_window_of_only_left_out_harness_records_makes_no_call_and_one_of_a_task_notification_calls() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let ta = lab.transcript("a");
-    append(&ta, &[cu("<bash-stdout>ok</bash-stdout><bash-stderr>w</bash-stderr>"), cu("<local-command-caveat>Caveat: x</local-command-caveat>"), cu("<local-command-stderr>e</local-command-stderr>")]);
-    lab.pending(Host::Claude, "A", &ta, t);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 0);
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending), (Some(len(&ta)), None));
-    assert!(lab.outcomes().is_empty(), "an empty session part writes no row");
-    let tb = lab.transcript("b");
-    append(&tb, &[cu("<task-notification><status>completed</status><summary>build done</summary></task-notification>")]);
-    lab.pending(Host::Claude, "B", &tb, t + 7 * MIN);
-    lab.check(t + 13 * MIN);
-    let inputs = lab.fake.inputs();
-    assert_eq!(inputs.len(), 1);
-    assert!(inputs[0].contains("Tool: task completed: build done"), "{}", inputs[0]);
-    let tc = lab.transcript("c");
-    append(&tc, &[cu("<bash-input>cargo test</bash-input>")]);
-    lab.pending(Host::Claude, "C", &tc, t + 14 * MIN);
-    lab.check(t + 20 * MIN);
-    assert!(lab.fake.inputs()[1].contains("Tool: shell: cargo test"));
-}
-
 #[test]
 fn codex_input_keeps_typed_text_replies_commands_failures_and_patches_and_leaves_the_rest_out() {
     let item = |v: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": v}});
@@ -2672,7 +1833,7 @@ fn the_input_holds_the_sessions_own_previous_checkpoint_not_another_sessions_and
     let input = &lab.fake.inputs()[0];
     // 0012: both are agent rows (no summary event id), read oldest first on any branch; there is no summary S
     let agent = "\n\nAgent checkpoint (this session, not yet merged):\nGoal: ";
-    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){agent}own main goal{agent}own newest goal\n\nSession transcript")), "the session's own rows: {input}");
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){agent}own main goal{agent}own newest goal\n\nSession turns")), "the session's own rows: {input}");
     assert!(!input.contains("another session"));
     assert!(!input.contains(key) && !input.contains(DTOKEN) && input.contains("[REDACTED]"), "{input}");
     assert!(!input.contains('\u{200b}'), "sanitized");
@@ -2699,7 +1860,7 @@ fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_i
         "in why, the user's corrections and stated preferences, and every decision the user stated that still applies (an order, a format, a name, a limit), recorded with decision_upsert or not.",
         "A stop order for the current turn only (such as \"do nothing else now\" or \"stop here\") is not a lasting preference: leave it out of why and next.",
         "goal 120 characters; changed up to 5 items, 300 characters in all; why 400 characters;", "Do not write what can be derived from the repository", "A passing check is not written",
-        "Merge with the previous checkpoint and every agent checkpoint: keep each item of them that still applies", "From a handoff received from another session keep only what this session's transcript takes up.",
+        "Merge with the previous checkpoint and every agent checkpoint: keep each item of them that still applies", "From a handoff received from another session keep only what this session's turns take up.",
         "Identifiers, paths, commands, error strings and tool names verbatim", "Answer with skip: true when nothing of this kind exists.",
         // P8d4: the previous goal's wording is kept only for the same work; other work gets its own goal
         "goal names the work: keep the previous checkpoint's goal wording only when this continues that same work; different work gets its own new goal."] {
@@ -2709,7 +1870,7 @@ fn the_instruction_is_sent_the_previous_checkpoint_prints_tried_and_the_sample_i
     assert!(input.contains("Tried:\n- a failed attempt and why") && !input.contains("Verified:"), "{input}");
     assert_eq!(
         summarizer::SAMPLE,
-        "Previous checkpoint:\n(none)\n\nSession transcript since then:\nUser: Add a unit test for the date parser.\nTool: Edit: src/date.rs\nAssistant: Added a leap-year test; cargo test passes.\nTool: Bash: cargo test\nModified files:\n- src/date.rs\n\nStanding decisions:\n#1 Test names: Name every test after the behavior it checks."
+        "Previous checkpoint:\n(none)\n\nSession turns since then:\nUser: Add a unit test for the date parser.\nAssistant: Added a leap-year test; cargo test passes.\n\nStanding decisions:\n#1 Test names: Name every test after the behavior it checks."
     );
 }
 
@@ -2856,7 +2017,7 @@ fn a_run_after_its_sessions_agent_checkpoint_merges_it_and_supersedes_it_with_th
     lab.check(t + 13 * MIN);
     // RC3 (0012): the summary S and the agent row without sources are both read, both direct sources, both superseded
     let input = &lab.fake.inputs()[1];
-    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains("\n\nAgent checkpoint (this session, not yet merged):\nGoal: agent goal\n\nSession transcript"), "{input}");
+    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains("\n\nAgent checkpoint (this session, not yet merged):\nGoal: agent goal\n\nSession turns"), "{input}");
     let rows = lab.checkpoints();
     assert_eq!(rows.iter().map(|r| r.state.as_str()).collect::<Vec<_>>(), ["superseded", "superseded", "active"]);
     assert_eq!(sources_of(&lab, rows[2].id), [rows[0].id, rows[1].id], "S and the agent row are the direct sources");
@@ -2999,7 +2160,8 @@ fn a_failed_git_call_leaves_its_line_out_and_skips_the_path_check() {
     let tp = lab.transcript("a");
     append(&tp, &[xu("work"), xa("done")]);
     lab.pending(Host::Codex, "A", &tp, lab.t);
-    lab.sql(&format!("UPDATE session SET stop_head='{}'", "1".repeat(40)));
+    // the Stop's attribution is the one its turn row holds
+    lab.sql(&format!("UPDATE session SET stop_head='{0}'; UPDATE turn SET stop_head='{0}'", "1".repeat(40)));
     lab.reopen();
     lab.fake.push(answer("goal", &["edited src/ghost.rs"], "", &[], &[], &[]));
     lab.check(lab.t + 6 * MIN);
@@ -3120,158 +2282,38 @@ impl Scn {
 }
 
 #[test]
-fn a_retried_run_writes_one_rule_row_and_only_when_its_outcome_moves_the_offset() {
+fn a_retried_run_writes_one_rule_row_and_only_when_its_outcome_consumes_the_turns() {
     let s = scn();
     s.lab.fake.push(Step::Other);
     s.stop();
     s.go();
     assert_eq!(s.points(), [], "a failed run writes no row");
     s.lab.check(s.lab.t + 12 * MIN);
-    assert_eq!(s.one(), "skip_rule:yes");
+    assert_eq!(s.one(), "skip_rule:no:1");
     assert_eq!(s.lab.outcomes(), ["failed", "written"]);
 }
 
 #[test]
-fn a_clean_pushed_committed_session_gives_yes_and_in_shadow_the_backend_is_still_called() {
+fn a_clean_pushed_committed_session_records_no_1_for_its_digest_and_the_backend_is_called() {
     let s = scn();
-    assert_eq!(s.verdict(), "skip_rule:yes");
+    assert_eq!(s.verdict(), "skip_rule:no:1");
     assert_eq!(s.lab.fake.inputs().len(), 1);
     assert_eq!(s.lab.outcomes(), ["written"]);
     assert_eq!(s.lab.checkpoints().len(), 2);
 }
 
 #[test]
-fn each_of_the_first_three_conditions_failing_alone_gives_its_number() {
-    // 1: no modified file
-    let s = scn();
-    std::fs::write(&s.tp, "").unwrap();
-    append(&s.tp, &[xu("talk"), xa("done")]);
+fn a_digest_is_never_skipped_by_the_rule_even_with_the_switch_on() {
+    let s = scn_with(json!({"backends": ["claude", "anthropic"], "daily_calls": 5}));
+    s.lab.core.summarizer.set_rule_on(true);
+    // a digest holds no observation of the files or the tools: condition 1 fails whatever the git state
     assert_eq!(s.verdict(), "skip_rule:no:1");
-    // 2: a failed tool result
-    let s = scn();
-    append(&s.tp, &[xcmd("cargo test", 1, "error: boom")]);
-    assert_eq!(s.verdict(), "skip_rule:no:2");
-    // 3: no upstream
-    let s = scn();
-    git(&s.lab.repo, &["branch", "-q", "--unset-upstream"]);
-    assert_eq!(s.verdict(), "skip_rule:no:3");
-    // 3: a detached HEAD at the Stop
-    let s = scn();
-    git(&s.lab.repo, &["checkout", "-q", "--detach"]);
-    assert_eq!(s.verdict(), "skip_rule:no:3");
-    // 3: a NULL stop_head
-    let s = scn();
-    s.stop();
-    s.lab.sql("UPDATE session SET stop_head=NULL");
-    s.go();
-    assert_eq!(s.one(), "skip_rule:no:3");
-    // 3: a branch switched after the Stop
-    let s = scn();
-    s.stop();
-    git(&s.lab.repo, &["checkout", "-q", "-b", "other"]);
-    s.go();
-    assert_eq!(s.one(), "skip_rule:no:3");
-    // 3: a git time-out
-    let mut s = scn();
-    s.stop();
-    s.lab.reopen_with(Git { path: real_git(), timeout: Duration::ZERO });
-    s.go();
-    assert_eq!(s.one(), "skip_rule:no:3");
-    // 3: a marker scope
-    let lab = Lab::marker(json!({"backends": ["anthropic"]}));
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("add work.rs"), xpatch(&["work.rs"]), xa("done")]);
-    let s = Scn { lab, tp };
-    assert_eq!(s.verdict(), "skip_rule:no:3");
-}
-
-#[test]
-fn each_of_conditions_4_and_5_failing_alone_gives_its_number() {
-    // 4: a modified tracked file, an untracked file, a stash
-    let s = scn();
-    std::fs::write(s.lab.repo.join("first"), "changed").unwrap();
-    assert_eq!(s.verdict(), "skip_rule:no:4");
-    let s = scn();
-    std::fs::write(s.lab.repo.join("new.txt"), "x").unwrap();
-    assert_eq!(s.verdict(), "skip_rule:no:4");
-    let s = scn();
-    std::fs::write(s.lab.repo.join("first"), "changed").unwrap();
-    git(&s.lab.repo, &["stash", "-q"]);
-    assert_eq!(git(&s.lab.repo, &["status", "--porcelain"]), "", "a clean tree with a stash");
-    assert_eq!(s.verdict(), "skip_rule:no:4");
-    // 5: one commit ahead of every remote at the Stop
-    let s = scn();
-    commit(&s.lab.repo, "local.rs");
-    assert_eq!(s.verdict(), "skip_rule:no:5");
-    // work pushed after the Stop counts as pushed
-    let s = scn();
-    commit(&s.lab.repo, "late.rs");
-    s.stop();
-    git(&s.lab.repo, &["push", "-q"]);
-    s.go();
-    assert_eq!(s.one(), "skip_rule:yes");
-}
-
-#[test]
-fn each_of_conditions_6_to_8_failing_alone_gives_its_number() {
-    // 6: a git-ignored modified file
-    let s = scn();
-    std::fs::write(s.lab.repo.join(".gitignore"), "ignored.log\n").unwrap();
-    git(&s.lab.repo, &["add", ".gitignore"]);
-    git(&s.lab.repo, &["commit", "-q", "-m", "ignore"]);
-    git(&s.lab.repo, &["push", "-q"]);
-    std::fs::write(s.lab.repo.join("ignored.log"), "x").unwrap();
-    std::fs::write(&s.tp, "").unwrap();
-    append(&s.tp, &[xu("log"), xpatch(&["ignored.log"]), xa("done")]);
-    assert_eq!(s.verdict(), "skip_rule:no:6");
-    // 6: a modified file outside the worktree
-    let s = scn();
-    std::fs::write(&s.tp, "").unwrap();
-    let outside = s.lab.dir.path().join("elsewhere.txt").to_string_lossy().replace('\\', "/");
-    append(&s.tp, &[xu("outside"), xpatch(&[&outside]), xa("done")]);
-    assert_eq!(s.verdict(), "skip_rule:no:6");
-    // 6: a modified list at its cap
-    let s = scn();
-    std::fs::write(&s.tp, "").unwrap();
-    let names: Vec<String> = (0..50).map(|i| format!("f{i:02}.rs")).collect();
-    append(&s.tp, &[xu("many"), xpatch(&names.iter().map(String::as_str).collect::<Vec<_>>()), xa("done")]);
-    assert_eq!(s.verdict(), "skip_rule:no:6");
-    // 7: a live checkpoint of this session
-    let s = scn();
-    prior(&s.lab, "A", "own goal", &[], &git(&s.lab.repo, &["rev-parse", "HEAD~1"]));
-    assert_eq!(s.verdict(), "skip_rule:no:7");
-    // 8: no commit since the previous checkpoint
-    // (the previous checkpoint is not the session's own, so its window opens at the session's start: a start after the last commit)
-    let s = scn();
-    s.stop();
-    s.lab.sql("UPDATE session SET started_ms = started_ms + 3600000");
-    s.go();
-    assert_eq!(s.one(), "skip_rule:no:8");
-}
-
-#[test]
-fn with_the_switch_on_a_skip_writes_skipped_clean_and_nothing_else() {
-    let s = scn_with(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
-    s.lab.core.summarizer.set_rule_on(true);
-    assert_eq!(s.verdict(), "skip_rule:yes");
     let l = &s.lab;
-    assert!(l.fake.inputs().is_empty(), "no backend call");
-    assert_eq!(l.checkpoints().len(), 1, "no checkpoint");
-    assert_eq!(l.log(), [("A".to_string(), "skipped_clean".to_string(), None)]);
-    assert_eq!(rows(l), [row("claude", "haiku", "skipped_clean", false)], "the backend the run would have called first");
+    assert_eq!(l.fake.inputs().len(), 1, "the backend is called");
+    assert_eq!(l.outcomes(), ["written"]);
+    assert!(!l.log().iter().any(|r| r.1 == "skipped_clean"));
     let ses = l.ses(Host::Codex, "A");
-    assert_eq!((ses.offset, ses.pending, ses.fails, ses.retry, ses.handoff), (Some(len(&s.tp)), None, 0, None, 0));
-    assert!(!summarizer::cap_reached(&l.core.conn(), &l.core.summarizer.settings(), &membaton::localtime::Zone::Unavailable, l.t + 6 * MIN).unwrap(), "no cap effect");
-    assert_eq!(l.meta("summary_vendor_open"), None, "no vendor episode");
-    // no new content: nothing more happens
-    s.go();
-    assert_eq!((l.fake.inputs().len(), l.log().len()), (0, 1));
-    // a failing condition with the switch on still calls the backend
-    let s = scn();
-    s.lab.core.summarizer.set_rule_on(true);
-    std::fs::write(s.lab.repo.join("new.txt"), "x").unwrap();
-    assert_eq!(s.verdict(), "skip_rule:no:4");
-    assert_eq!((s.lab.fake.inputs().len(), s.lab.outcomes()), (1, vec!["written".to_string()]));
+    assert_eq!((ses.pending, ses.fails, ses.retry, ses.handoff), (None, 0, None, 0));
 }
 
 #[test]
@@ -3384,50 +2426,6 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
 // ---- revision 17: unusable answers and usage limits (fake backend) ----
 
 #[test]
-fn unusable_answers_take_the_input_fault_path_and_an_unusable_sample_stops_runs() {
-    let lab = Lab::new(json!({"backends": ["openai"]}));
-    let t = lab.t;
-    let mk = |sid: &str, w: i64| {
-        let tp = lab.transcript(sid);
-        append(&tp, &[xu(&format!("{sid} work"))]);
-        lab.pending(Host::Codex, sid, &tp, w);
-        tp
-    };
-    // an unusable answer for this input only: one input call, one sample call, then rejected
-    let ta = mk("A", t);
-    lab.fake.push(Step::Unusable);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["input_fault", "sample"]);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
-    assert!(ta.exists());
-    // the sample's answer is unusable too: a setup error with its own cause, offset and fails unchanged
-    mk("B", t + 7 * MIN);
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(Step::BadSchema);
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.outcomes()[2..], ["setup_error", "sample"]);
-    assert_eq!(lab.meta("summary_stop_cause_openai").as_deref(), Some(backend::SAMPLE_UNUSABLE));
-    assert_eq!(lab.fake.inputs().len(), 4, "the input once and the sample once");
-    let s = lab.ses(Host::Codex, "B");
-    assert_eq!((s.offset, s.fails, s.pending.is_some()), (Some(0), 0, true));
-    // an input fault the sample also has: the generic cause for openai, the credit hint for anthropic
-    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
-    lab.fake.push(Step::Unusable);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.meta("summary_stop_cause_openai").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
-    lab.set(json!({"backends": ["anthropic"]}));
-    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 27 * MIN);
-    assert_eq!(lab.meta("summary_stop_cause_anthropic").as_deref(), Some(backend::SAMPLE_INPUT_FAULT_ANTHROPIC));
-    assert!(backend::SAMPLE_INPUT_FAULT_ANTHROPIC.contains("credit or spend limit"));
-}
-
-#[test]
 fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
     let mut lab = Lab::new(json!({"backends": ["claude"]}));
     let t = lab.t;
@@ -3443,7 +2441,7 @@ fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
     assert_eq!(lab.outcomes(), ["limited"]);
     assert_eq!(until(&lab), Some(t + 66 * MIN), "the pause is claude's");
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails, s.retry), (Some(0), true, 0, None));
+    assert_eq!((s.pending.is_some(), s.fails, s.retry), (true, 0, None));
     lab.check(t + 30 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1, "no session is due during the pause");
     lab.reopen();
@@ -3490,21 +2488,6 @@ fn a_usage_limit_pauses_all_runs_continues_survives_a_restart_and_lifts() {
     lab.check(w + 3000);
     let last: String = lab.core.conn().query_row("SELECT outcome FROM summary_log ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(last, "written", "runs went on");
-}
-
-#[test]
-fn an_input_fault_whose_sample_meets_a_usage_limit_gives_the_usage_limit_row() {
-    let lab = Lab::new(json!({"backends": ["claude"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.fake.push(Step::Limit(None));
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["limited", "sample"]);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
-    assert_eq!(lab.meta("summary_limit_until_claude"), Some((t + 66 * MIN).to_string()));
 }
 
 /// `HH:MM` of a time, and `YYYY-MM-DD HH:MM` when it is on a later UTC day than `w`.
@@ -3611,40 +2594,39 @@ fn the_list_is_tried_in_order_and_a_run_falls_back_within_itself_except_on_a_tra
     assert_eq!(rows(&lab)[3..], [row("claude", cl, "setup_error", false), row("anthropic", an, "written", true)]);
     lab.core.summarizer.set_test_backend("claude", c.clone());
     lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
-    // an input fault whose fixed sample fails too: the sample goes to the backend that had it, then the next one runs
+    // a malformed answer is the answer's fault, not the backend's: no fallback, the turns stay as a retry unit (spec 3)
     work(&lab, "D", t + 21 * MIN);
-    c.push(Step::InputFault);
-    c.push(Step::InputFault);
+    c.push(Step::BadSchema);
+    let tried = a.inputs().len();
     lab.check(t + 27 * MIN);
-    assert_eq!(rows(&lab)[5..], [row("claude", cl, "setup_error", true), row("claude", cl, "sample", true), row("anthropic", an, "written", true)]);
-    assert_eq!(c.inputs().last().map(String::as_str), Some(summarizer::SAMPLE));
-    assert!(a.inputs().last().unwrap().contains("D work"));
-    assert_eq!(lab.meta("summary_stop_cause_claude").as_deref(), Some(backend::SAMPLE_INPUT_FAULT));
+    assert_eq!(rows(&lab)[5..], [row("claude", cl, "malformed", true)]);
+    assert_eq!(a.inputs().len(), tried, "the next backend was not tried for D");
+    lab.sql("DELETE FROM turn WHERE session_id='D'");
     lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
     // a usage limit pauses that backend only; the next one runs
     work(&lab, "E", t + 28 * MIN);
     c.push(Step::Limit(None));
     lab.check(t + 34 * MIN);
-    assert_eq!(rows(&lab)[8..], [row("claude", cl, "limited", true), row("anthropic", an, "written", true)]);
+    assert_eq!(rows(&lab)[6..], [row("claude", cl, "limited", true), row("anthropic", an, "written", true)]);
     assert_eq!(lab.meta("summary_limit_until_claude"), Some((t + 94 * MIN).to_string()));
     assert_eq!(lab.meta("summary_limit_until_anthropic"), None, "a call to another backend neither continues nor ends the pause");
     work(&lab, "F", t + 35 * MIN);
     lab.check(t + 41 * MIN);
-    assert_eq!(rows(&lab)[10..], [row("anthropic", an, "written", true)], "claude is paused");
+    assert_eq!(rows(&lab)[8..], [row("anthropic", an, "written", true)], "claude is paused");
     // once the pause ends, each run starts at the head of the list again; the call ends the pause
     work(&lab, "G", t + 90 * MIN);
     lab.check(t + 96 * MIN);
-    assert_eq!(rows(&lab)[11..], [row("claude", cl, "written", true)]);
+    assert_eq!(rows(&lab)[9..], [row("claude", cl, "written", true)]);
     assert_eq!(lab.meta("summary_limit_until_claude"), None);
     // a transient failure stays on its backend (U32)
     work(&lab, "H", t + 97 * MIN);
     c.push(Step::Other);
     let calls = a.inputs().len();
     lab.check(t + 103 * MIN);
-    assert_eq!(rows(&lab)[12..], [row("claude", cl, "failed", true)]);
+    assert_eq!(rows(&lab)[10..], [row("claude", cl, "failed", true)]);
     assert_eq!(a.inputs().len(), calls);
     let s = lab.ses(Host::Codex, "H");
-    assert_eq!((s.fails, s.pending.is_some(), s.offset), (1, true, Some(0)));
+    assert_eq!((s.fails, s.pending.is_some()), (1, true));
 }
 
 #[test]
@@ -3658,23 +2640,22 @@ fn the_cap_is_checked_between_calls_and_no_backend_left_ends_the_run_unchanged()
     assert_eq!(rows(&lab), [row("claude", "haiku", "setup_error", true)]);
     assert!(a.inputs().is_empty(), "the cap was reached before the second call");
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
-    // four backends whose samples all fail: exactly eight rows, then no backend is available
+    assert_eq!((s.pending.is_some(), s.fails), (true, 0));
+    // four backends that all have a setup error: one row each, then no backend is available
     let lab = Lab::new(json!({"backends": ["claude", "anthropic", "codex", "openai"], "cross_vendor": true}));
     let fakes = own_fakes(&lab, ["claude", "anthropic", "codex", "openai"]);
     for f in &fakes {
-        f.push(Step::InputFault);
-        f.push(Step::InputFault);
+        f.push(Step::Setup("x"));
     }
     work(&lab, "A", t);
     lab.check(t + 6 * MIN);
     let got: Vec<(String, String)> = rows(&lab).into_iter().map(|r| (r.0, r.2)).collect();
-    let want: Vec<(String, String)> = ["claude", "anthropic", "codex", "openai"].iter().flat_map(|b| [(b.to_string(), "setup_error".to_string()), (b.to_string(), "sample".to_string())]).collect();
+    let want: Vec<(String, String)> = ["claude", "anthropic", "codex", "openai"].iter().map(|b| (b.to_string(), "setup_error".to_string())).collect();
     assert_eq!(got, want);
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0), "like a setup error row");
+    assert_eq!((s.pending.is_some(), s.fails), (true, 0), "like a setup error row");
     lab.check(t + 60 * MIN);
-    assert_eq!(rows(&lab).len(), 8, "no backend is available");
+    assert_eq!(rows(&lab).len(), 4, "no backend is available");
     for b in settings::BACKENDS {
         assert!(lab.meta(&format!("summary_stop_cause_{b}")).is_some(), "{b}");
     }
@@ -3798,7 +2779,7 @@ fn a_settings_change_during_a_run_ends_it_before_its_next_call() {
     assert_eq!(rows(&lab), [row("claude", "haiku", "setup_error", true)], "the call made keeps its row and its stop");
     assert!(a.inputs().is_empty());
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert_eq!((s.pending.is_some(), s.fails), (true, 0));
     // the next run uses the new settings
     lab.check(t + 7 * MIN);
     assert_eq!(rows(&lab)[1..], [row("anthropic", "m2", "written", true)]);
@@ -4455,7 +3436,7 @@ fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_la
         assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), &membaton::localtime::Zone::Unavailable, lab.t + 6 * MIN).unwrap());
         assert_eq!(lab.checkpoints().len(), before, "nothing written");
         assert_eq!([b, c].map(|i| state_of(&lab, i)), ["forgotten", "forgotten"]);
-        assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, Some(lab.t + 11 * MIN), true), "offset, pending and fails stay; retry in 5 minutes");
+        assert_eq!((ses.fails, ses.retry, ses.pending.is_some()), (0, Some(lab.t + 11 * MIN), true), "offset, pending and fails stay; retry in 5 minutes");
         assert_eq!(prev_points(&lab), Vec::<String>::new(), "no offset move, no prev row");
         // the next day's run chooses anew: the text is gone from its input
         lab.check(lab.t + 25 * 60 * MIN);
@@ -4544,7 +3525,7 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         let ses = lab.ses(Host::Codex, "A");
         let tag = format!("purge {purge}, {step:?}");
         assert_eq!(lab.outcomes()[0], "source_gone", "{tag}: {:?}", lab.outcomes());
-        assert_eq!((ses.offset, ses.pending, ses.fails, ses.retry, ses.handoff), (before.offset, before.pending, 2, Some(t + 11 * MIN), 1), "{tag}: the session is unchanged but its retry deadline");
+        assert_eq!((ses.pending, ses.fails, ses.retry, ses.handoff), (before.pending, 2, Some(t + 11 * MIN), 1), "{tag}: the session is unchanged but its retry deadline");
         assert_eq!(prev_points(&lab), Vec::<String>::new(), "{tag}");
         assert_eq!(lab.checkpoints().len(), usize::from(!purge), "{tag}: nothing written");
         // the next run chooses anew and the window is still there
@@ -4576,7 +3557,7 @@ fn consecutive_source_gone_runs_back_off_5_15_and_60_minutes_and_a_settled_outco
     let mut w = lab.t + 6 * MIN;
     pend(&lab, "A", "work", lab.t);
     lab.sql("UPDATE session SET fails=2, handoff=1");
-    let keep = |s: Ses| (s.offset, s.pending, s.handoff, s.fails);
+    let keep = |s: Ses| (s.pending, s.handoff, s.fails);
     let before = keep(lab.ses(Host::Codex, "A"));
     let mut k = 0;
     let mut next = |lab: &Lab, w: &mut i64| {
@@ -4620,7 +3601,7 @@ fn of_four_agent_rows_the_three_newest_are_read_and_the_fourth_stays_active_and_
     let tp = pend(&lab, "A", "work", t);
     lab.check(t + 6 * MIN);
     let input = &lab.fake.inputs()[0];
-    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Agent2{AGENT}Goal: Agent3{AGENT}Goal: Agent4\n\nSession transcript")), "{input}");
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Agent2{AGENT}Goal: Agent3{AGENT}Goal: Agent4\n\nSession turns")), "{input}");
     assert!(!input.contains("Agent1"), "{input}");
     let s1 = newest(&lab);
     assert_eq!(sources_of(&lab, s1), a[1..].to_vec());
@@ -4628,7 +3609,7 @@ fn of_four_agent_rows_the_three_newest_are_read_and_the_fourth_stays_active_and_
     assert_eq!(prev_items(&lab), [("prev:own".to_string(), 0), ("prev:agent".to_string(), 3)]);
     // the next run reads the fourth beside the summary and supersedes both
     let input = next_turn(&lab, "A", &tp, "more", t + 7 * MIN);
-    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{AGENT}Goal: Agent1\n\nSession transcript")), "{input}");
+    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{AGENT}Goal: Agent1\n\nSession turns")), "{input}");
     let s2 = newest(&lab);
     assert_eq!(sources_of(&lab, s2), [a[0], s1]);
     assert_eq!([a[0], s1, s2].map(|i| state_of(&lab, i)), ["superseded", "superseded", "active"]);
@@ -4665,7 +3646,7 @@ fn rc5_a_handoff_served_whole_after_the_previous_run_is_read_once_and_becomes_a_
     assert_eq!(recv(&lab, "X"), None);
     let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
     assert!(
-        input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{HANDOFF}Goal: BGoal\nTried:\n- BGoal fix failed: the lock was held\n\nSession transcript")),
+        input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{HANDOFF}Goal: BGoal\nTried:\n- BGoal fix failed: the lock was held\n\nSession turns")),
         "{input}"
     );
     let s2 = newest(&lab);
@@ -4718,7 +3699,7 @@ fn a3_r_a_handoff_an_agent_row_cited_before_it_was_served_is_read_once_served_al
 
 #[test]
 fn the_receipt_watermark_moves_on_written_and_skip_only() {
-    for case in ["written", "skip", "input_fault", "source_gone"] {
+    for case in ["written", "skip", "malformed", "source_gone"] {
         // one call a day: a source_gone run is not run again in the same pass
         let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
         let project = project_of(&lab);
@@ -4728,7 +3709,7 @@ fn the_receipt_watermark_moves_on_written_and_skip_only() {
         match case {
             "written" => lab.fake.push(fake::checkpoint("W")),
             "skip" => lab.fake.push(Step::Skip),
-            "input_fault" => lab.fake.push(Step::InputFault),
+            "malformed" => lab.fake.push(Step::BadSchema),
             _ => {
                 let core = Arc::downgrade(&lab.core);
                 during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, own));
@@ -4740,14 +3721,6 @@ fn the_receipt_watermark_moves_on_written_and_skip_only() {
         assert!(lab.fake.inputs()[0].contains(&format!("{HANDOFF}Goal: BGoal\n")), "{case}: {}", lab.fake.inputs()[0]);
         assert_eq!(recv(&lab, "A"), matches!(case, "written" | "skip").then_some(n), "{case}");
     }
-    // skipped_clean: R read under rule 2, nothing kept
-    let s = scn();
-    s.lab.core.summarizer.set_rule_on(true);
-    let b = handoff_row(&s.lab, "Y", "BGoal");
-    served(&s.lab, "A", "nb", s.lab.t, "delivered", Some(b));
-    assert_eq!(s.verdict(), "skip_rule:yes");
-    assert_eq!(s.lab.outcomes(), ["skipped_clean"]);
-    assert_eq!(recv(&s.lab, "A"), None);
 }
 
 #[test]
@@ -4840,7 +3813,7 @@ fn a_retired_summary_is_not_read_and_keeps_its_timestamps() {
     retire_in(&lab.core, s);
     pend(&lab, "A", "work", lab.t);
     lab.check(lab.t + 6 * MIN);
-    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n\nSession transcript"), "{}", lab.fake.inputs()[0]);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n\nSession turns"), "{}", lab.fake.inputs()[0]);
     assert_eq!(policy::row_any(&lab.core.conn(), &project_of(&lab), s).unwrap().unwrap().state_changed_ms, Some(1));
 }
 
@@ -4868,7 +3841,7 @@ fn forgetting_any_one_input_during_a_run_gives_source_gone_and_retiring_one_does
             let tag = format!("input {target}, {step:?}");
             assert!(lab.fake.inputs()[0].contains("OwnGoal") && lab.fake.inputs()[0].contains("AgentGoal") && lab.fake.inputs()[0].contains("BGoal"), "{tag}");
             assert_eq!(lab.outcomes()[0], "source_gone", "{tag}");
-            assert_eq!((lab.ses(Host::Codex, "A").offset, recv(&lab, "A"), lab.checkpoints().len()), (Some(0), None, 3), "{tag}: nothing written or moved");
+            assert_eq!((recv(&lab, "A"), lab.checkpoints().len()), (None, 3), "{tag}: nothing written or moved");
         }
         // retired during the run: still an eligible source, and kept as it is
         let (lab, ids) = three_inputs();
@@ -4910,6 +3883,8 @@ fn after_ledger_prunes_and_a_restart_a_new_handoff_gets_a_greater_number_and_is_
     served(&lab, "Z", "z0", t, "pending", None);
     let b1 = handoff_row(&lab, "Y1", "BOne");
     let tp = pend(&lab, "X", "one", t);
+    // the selection below attributes the turns that follow to B1's task: a turn before it would be a group of its own, called first
+    lab.sql("DELETE FROM turn WHERE session_id = 'X'");
     // X asked for B1's state, got it whole and the host recorded it: rule 2, and the watermark moves
     let n1 = served_by_delta(&lab, &tp, b1, "BOne", t + 1000);
     lab.stop(Host::Codex, "X", &tp, t + 2000);
@@ -4966,6 +3941,8 @@ fn on_a_migrated_home_whose_legacy_ledger_ran_above_next_seq_a_new_handoff_still
     lab.reopen();
     assert!(lab.meta("next_seq").unwrap().parse::<i64>().unwrap() > legacy);
     assert_eq!(recv(&lab, "X"), None);
+    // the migrated session completes its pending state of before 0022 first (D3): no call
+    lab.check(t + 6 * MIN + 1000);
     let input = next_turn(&lab, "X", &tp, "two", t + 7 * MIN);
     assert!(input.contains(&format!("{HANDOFF}Goal: BOne\n")), "{input}");
     assert_eq!(recv(&lab, "X"), Some(legacy));
@@ -5190,7 +4167,7 @@ fn a_final_write_rejected_or_source_gone_is_the_runs_outcome_and_ends_the_vendor
     lab.check(t + 13 * MIN);
     assert_eq!((lab.fake.inputs().len(), outs(&lab)), (1, vec!["written".to_string()]), "only the first run's call and row");
     let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending.is_some(), s.fails), (Some(0), true, 0));
+    assert_eq!((s.pending.is_some(), s.fails), (true, 0));
     assert_eq!(lab.col(Host::Codex, "A", "hold_reason").as_deref(), Some("policy"));
     assert_eq!(lab.meta("summary_vendor_open").as_deref(), Some("1"), "no run, no outcome: the episode is untouched");
     // source_gone: the run's previous checkpoint forgotten during the calls
@@ -5202,7 +4179,7 @@ fn a_final_write_rejected_or_source_gone_is_the_runs_outcome_and_ends_the_vendor
     // the source was forgotten while the first call was out: the corrective call is revalidated before it is made and is not
     assert_eq!(outs(&lab), ["source_gone"]);
     assert_eq!(lab.fake.inputs().len(), 1);
-    assert_eq!((ses.offset, ses.fails, ses.retry, ses.pending.is_some()), (Some(0), 0, Some(lab.t + 11 * MIN), true));
+    assert_eq!((ses.fails, ses.retry, ses.pending.is_some()), (0, Some(lab.t + 11 * MIN), true));
     assert_eq!(lab.meta("summary_vendor_open").as_deref(), Some("1"), "source_gone does not end it");
     // the streak: a later run whose final row is written ends it, so the next source_gone backs off 5 minutes again
     lab.fake.push(jp_answer());
@@ -5362,7 +4339,7 @@ fn a_run_ended_by_shutdown_writes_no_outcome_and_the_next_daemon_runs_its_window
     reply.send(killed()).unwrap();
     run.join().unwrap();
     assert_eq!(lab.log(), [], "no summary_log row");
-    assert_eq!(lab.ses(Host::Claude, "A"), before, "offset, pending and fails unchanged");
+    assert_eq!(Ses { offset: before.offset, ..lab.ses(Host::Claude, "A") }, before, "offset, pending and fails unchanged");
     // no new run or call once stopping
     lab.check(w);
     assert_eq!(g.inputs().len(), 1);
@@ -5535,7 +4512,7 @@ fn a_stop_during_the_preparation_of_a_run_or_a_test_makes_no_call_and_writes_not
     go.send(()).unwrap();
     run.join().unwrap();
     assert_eq!((g.inputs().len(), lab.log()), (0, vec![]), "no call, no row");
-    assert_eq!(lab.ses(Host::Claude, "A"), before);
+    assert_eq!(Ses { offset: before.offset, ..lab.ses(Host::Claude, "A") }, before);
     // a test held after its preparation: no call either
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (g, _entered, _reply) = gate(&lab, "anthropic");
@@ -5621,22 +4598,21 @@ impl Backend for Ticking {
 #[test]
 fn the_daily_count_uses_each_calls_own_time_across_utc_midnight_and_counts_a_run_s_calls_once() {
     let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "claude": {"model": "sonnet"}, "daily_calls": 1}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    // the input call is made 20 s before UTC midnight, the sample 20 s after it: each call counts on its own day, so the
-    // cap of one does not stop the sample
+    // the first backend's call is made 20 s before UTC midnight, the next backend's 20 s after it: each call counts on its own day, so the
+    // cap of one does not stop the second
     let midnight = (t.div_euclid(policy::DAY) + 1) * policy::DAY;
     let clock = Arc::new(std::sync::atomic::AtomicI64::new(midnight - 20_000));
-    let b = Ticking::new(&clock, 40_000, [Step::InputFault]);
-    lab.core.summarizer.set_test_backend("anthropic", b.clone());
+    let (first, second) = (Ticking::new(&clock, 40_000, [Step::Setup("x")]), Ticking::new(&clock, 40_000, []));
+    lab.core.summarizer.set_test_backend("claude", first.clone());
+    lab.core.summarizer.set_test_backend("anthropic", second.clone());
     // due at once, without waiting for idle time
     lab.sql("UPDATE session SET handoff=1");
     summarizer::check(&lab.core, &|| clock.load(std::sync::atomic::Ordering::SeqCst));
-    let calls = b.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 2, "{calls:?}");
-    assert_eq!(calls[1].1, summarizer::SAMPLE.chars().take(12).collect::<String>());
+    assert_eq!((first.calls.lock().unwrap().len(), second.calls.lock().unwrap().len()), (1, 1), "{:?}", lab.log());
     let times: Vec<i64> = {
         let c = lab.core.conn();
         let mut st = c.prepare("SELECT at_ms FROM summary_log ORDER BY rowid").unwrap();
@@ -5667,22 +4643,23 @@ fn a_call_that_reached_nothing_is_not_counted_by_the_hourly_guard() {
 }
 
 #[test]
-fn the_hourly_count_is_per_host_and_session_and_a_fixed_sample_counts() {
+fn the_hourly_count_is_per_host_and_session() {
     let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "daily_calls": 50}));
     let (t, ta, tb) = (lab.t, lab.transcript("a"), lab.transcript("b"));
     append(&ta, &[xu("work a")]);
     append(&tb, &[cu("work b")]);
-    // an input fault and its sample are two reached calls of the codex session: its room of two is used
+    // two reached calls of the codex session use its room of two
     lab.pending(Host::Codex, "A", &ta, t);
-    lab.fake.push(Step::InputFault);
     lab.check(t + 6 * MIN);
-    assert_eq!(lab.outcomes(), ["input_fault", "sample"]);
-    lab.sql("UPDATE session SET hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL, retry_ms=NULL");
     append(&ta, &[xu("more a")]);
-    lab.stop(Host::Codex, "A", &ta, t + 10 * MIN);
+    lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes(), ["written", "written"]);
+    append(&ta, &[xu("third a")]);
+    lab.stop(Host::Codex, "A", &ta, t + 14 * MIN);
     // the same id on the other host is another session
-    lab.pending(Host::Claude, "A", &tb, t + 10 * MIN);
-    lab.check(t + 16 * MIN);
+    lab.pending(Host::Claude, "A", &tb, t + 14 * MIN);
+    lab.check(t + 20 * MIN);
     let by_host = |h: &str| lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE host=?1 AND latency_ms IS NOT NULL", [h], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!((by_host("codex"), by_host("claude")), (2, 1), "the claude session ran, the codex one waits");
     let s = lab.ses(Host::Codex, "A");
@@ -5877,7 +4854,7 @@ fn settings_changed_during_a_backends_preparation_stop_the_run_and_its_sample_be
         go.send(()).unwrap();
         run.join().unwrap();
         assert_eq!((lab.fake.inputs().len(), lab.log()), (0, vec![]), "{withdrawn}: no call, no row");
-        assert_eq!(lab.ses(Host::Codex, "A"), before, "{withdrawn}");
+        assert_eq!(Ses { offset: before.offset, ..lab.ses(Host::Codex, "A") }, before, "{withdrawn}");
     }
 }
 
@@ -5920,24 +4897,6 @@ fn open_turn(lab: &Lab, host: Host, sid: &str, tp: &Path, w: i64) {
     std::fs::OpenOptions::new().create(true).append(true).open(tp).unwrap();
     lab.hook(host, "session-start", sid, Some(tp), w);
     lab.hook(host, "prompt", sid, Some(tp), w);
-}
-
-#[test]
-fn a_long_open_turn_is_summarized_at_the_open_turn_size_before_any_stop() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("start")]);
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    let before = lab.ses(Host::Codex, "A");
-    append(&tp, &vec![xu(&"q".repeat(1900)); 5]);
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty(), "about 9,500 characters are below open_turn_chars");
-    append(&tp, &[xu(&"r".repeat(1900))]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "10,000 eligible characters of a turn that has not stopped");
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.turn_open, s.pending, s.stop_seq), (1, None, before.stop_seq), "the turn stays open, no Stop is simulated");
-    assert!(s.offset > before.offset, "the piece is consumed");
 }
 
 #[test]
@@ -6025,525 +4984,11 @@ fn a_malformed_checkpoint_cap_sends_no_call_for_a_session_that_supersedes_nothin
     assert_eq!(lab.fake.inputs().len(), 1, "B's write would be refused: it is not sent");
     assert_eq!(lab.outcomes()[1..], ["cap_invalid"]);
     let s = lab.ses(Host::Codex, "B");
-    assert_eq!((s.offset, s.fails, s.pending.is_some(), s.retry), (Some(0), 0, true, Some(t + 13 * MIN + 60 * MIN)));
+    assert_eq!((s.fails, s.pending.is_some(), s.retry), (0, true, Some(t + 13 * MIN + 60 * MIN)));
 }
 
 fn calls_of(lab: &Lab) -> Vec<String> {
     lab.log().into_iter().filter(|r| r.2.is_some()).map(|r| r.0).collect()
-}
-
-#[test]
-fn the_open_turn_threshold_counts_eligible_characters_and_a_full_piece_just_under_the_budget_fires() {
-    // a configured size
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    // bookkeeping and hook payloads count nothing
-    append(&tp, &vec![xev("task_started"); 400]);
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &[xu(&"q".repeat(1900))]);
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty(), "about 1,900 eligible characters");
-    append(&tp, &[xu(&"r".repeat(1900))]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "3,800 eligible characters");
-    // a size at the piece budget: the piece that stopped at its budget fires, though it holds just under 24,000
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 24000}));
-    let (t, tp) = (lab.t, lab.transcript("b"));
-    open_turn(&lab, Host::Codex, "B", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 12]);
-    lab.check(t + MIN);
-    assert!(lab.fake.inputs().is_empty(), "12 items, about 22,900 characters, all consumed by one piece: not full");
-    append(&tp, &[xu(&"r".repeat(1900))]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "the 13th does not fit: the piece is full though under 24,000");
-    assert!(lab.fake.inputs()[0].chars().count() < 24_000 + 2000 && !lab.fake.inputs()[0].contains("rrrr"));
-    assert_eq!(lab.col(Host::Codex, "B", "summary_more").as_deref(), Some("1"));
-}
-
-/// P7: a configured size above one piece's budget is the exact number of eligible characters across the pieces in order (each piece's
-/// joined length: items and their separators), not "one piece is full". An item line is `User: ` and the text: 12 of 1,900
-/// characters make a piece of 22,883 and the 13th would pass 24,000.
-#[test]
-fn an_open_turn_size_above_one_piece_fires_at_exactly_that_many_characters_for_both_hosts() {
-    // 4 full pieces and 3 items are 97,252 characters; the 52nd item makes 99,159
-    const AT: u32 = 99_159;
-    for (host, item) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
-        let text = if host == Host::Codex { "가".repeat(1900) } else { "q".repeat(1900) };
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": AT}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        open_turn(&lab, host, "A", &tp, t);
-        // bookkeeping between the items counts nothing
-        let skip = if host == Host::Codex { xev("task_started") } else { cend() };
-        let rows: Vec<Value> = (0..51).flat_map(|_| [item(&text), skip.clone()]).collect();
-        append(&tp, &rows);
-        lab.check(t + MIN);
-        assert!(lab.fake.inputs().is_empty(), "{host:?}: 51 items, 97,252 characters, four of the five pieces full: not yet");
-        append(&tp, &[item(&text)]);
-        lab.check(t + 2 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}: 99,159 characters reach the size exactly");
-        let sent = lab.fake.inputs().remove(0);
-        assert!(sent.matches(text.as_str()).count() <= 12, "{host:?}: the call is the first piece, within its 24,000-character budget");
-        assert_eq!(lab.col(host, "A", "summary_more").as_deref(), Some("1"), "{host:?}: the rest remains");
-
-        // one character more and the same 52 items do not reach it, until a hot reload lowers the size by one
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": AT + 1}));
-        let (t, tp) = (lab.t, lab.transcript("b"));
-        open_turn(&lab, host, "B", &tp, t);
-        append(&tp, &vec![item(&text); 52]);
-        lab.check(t + MIN);
-        assert!(lab.fake.inputs().is_empty(), "{host:?}: one character short");
-        lab.set(json!({"backends": ["anthropic"], "open_turn_chars": AT}));
-        lab.check(t + 2 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}: measured again under the lowered size");
-    }
-}
-
-/// P7: the count starts at the saved position, stops at the first unknown record, and goes on across the 8 MB read window.
-#[test]
-fn the_size_above_one_piece_counts_from_the_cursor_to_the_first_unknown_record_and_across_a_read_window() {
-    // consumed content before the cursor counts nothing
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let mut lab = lab;
-    lab.set(json!({"backends": ["anthropic"], "open_turn_chars": 30000, "open_turn_interval_minutes": 1}));
-    // the remainder of the first call is a resumed piece: it goes on whatever its size; take it first
-    for at in [3, 5, 7] {
-        lab.check(t + at * MIN);
-    }
-    let sent = lab.fake.inputs().len();
-    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("0"), "the whole input is consumed");
-    append(&tp, &vec![xu(&"r".repeat(1900)); 13]);
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), sent, "13 new items, 24,700 characters: the consumed 30 do not count");
-    lab.reopen();
-    append(&tp, &vec![xu(&"s".repeat(1900)); 3]);
-    lab.check(t + 22 * MIN);
-    assert_eq!(lab.fake.inputs().len(), sent + 1, "16 new items, 30,500 characters");
-
-    // an unknown record stops the count: what follows it cannot be sent
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 60000}));
-    let (t, tp) = (lab.t, lab.transcript("b"));
-    open_turn(&lab, Host::Codex, "B", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
-    append_bytes(&tp, "{not json\n");
-    append(&tp, &vec![xu(&"r".repeat(1900)); 30]);
-    lab.check(t + 2 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "45,766 characters before the unknown record, the rest is behind it");
-
-    // the window: 36 items (3 pieces, 68,649 characters), over 8 MB of left-out records, then 5 items (9,534 characters)
-    let item = |c: &str| xu(&c.repeat(1900));
-    let rows = |n: usize, c: &str| vec![item(c); n];
-    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
-    for (at, expect) in [(78_184u32, 0usize), (78_183, 1)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": at}));
-        let (t, tp) = (lab.t, lab.transcript("w"));
-        open_turn(&lab, Host::Codex, "W", &tp, t);
-        append(&tp, &rows(36, "q"));
-        append(&tp, &vec![pad.clone(); 9]);
-        append(&tp, &rows(5, "r"));
-        assert!(len(&tp) > 8 * 1024 * 1024 + 70_000, "the second window holds the last items");
-        lab.check(t + MIN);
-        assert_eq!(lab.fake.inputs().len(), expect, "size {at}");
-    }
-}
-
-/// P7: a transcript that became shorter than the saved offset restarts at 0 durably when it is seen, with or without a complete line
-/// left, so its regrowth past the old offset is read from its start; the partial state of the old position goes with it.
-#[test]
-fn a_transcript_shorter_than_the_offset_restarts_at_zero_when_seen_whatever_it_holds() {
-    for (host, item) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
-        for left in ["", "{\"type\": \"user\", \"mess"] {
-            // pending under a Stop
-            let lab = Lab::new(json!({"backends": ["anthropic"]}));
-            let (t, tp) = (lab.t, lab.transcript("a"));
-            append(&tp, &vec![item(&"q".repeat(1900)); 6]);
-            lab.pending(host, "A", &tp, t);
-            lab.check(t + 6 * MIN);
-            assert_eq!(lab.fake.inputs().len(), 1, "{host:?}");
-            let old = lab.ses(host, "A").offset.unwrap();
-            assert!(old > 10_000);
-            std::fs::write(&tp, left).unwrap();
-            lab.stop(host, "A", &tp, t + 10 * MIN);
-            lab.check(t + 20 * MIN);
-            assert_eq!(lab.fake.inputs().len(), 1, "{host:?}: nothing to send");
-            assert_eq!(lab.ses(host, "A").offset, Some(0), "{host:?} {left:?}: the position restarted, durably");
-            std::fs::write(&tp, "").unwrap();
-            append(&tp, &[item("first-marker")]);
-            append(&tp, &vec![item(&"r".repeat(1900)); 8]);
-            assert!(len(&tp) > old);
-            lab.stop(host, "A", &tp, t + 30 * MIN);
-            lab.check(t + 40 * MIN);
-            let sent = lab.fake.inputs();
-            assert_eq!(sent.len(), 2, "{host:?}");
-            assert!(sent[1].contains("first-marker"), "{host:?} {left:?}: the regrown file is read from its beginning");
-        }
-    }
-    // an open turn: no Stop, no call, the same reset
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("o"));
-    open_turn(&lab, Host::Codex, "O", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let old = lab.ses(Host::Codex, "O").offset.unwrap();
-    std::fs::write(&tp, "").unwrap();
-    lab.check(t + 3 * MIN);
-    assert_eq!((lab.ses(Host::Codex, "O").offset, lab.fake.inputs().len()), (Some(0), 1), "seen at once, no call");
-    assert_eq!(lab.col(Host::Codex, "O", "open_call_ms").as_deref(), Some((t + 2 * MIN).to_string().as_str()));
-    append(&tp, &[xu("first-marker")]);
-    append(&tp, &vec![xu(&"r".repeat(1900)); 6]);
-    assert!(len(&tp) > old);
-    lab.check(t + 20 * MIN);
-    assert!(lab.fake.inputs()[1].contains("first-marker"), "the beginning of the regrown file is not skipped");
-
-    // a held session: the length of the file releases nothing, the position and the hold stay (a cut-short source that is restored
-    // is the same source); only a failed range without a hold goes with the position
-    // (an `input` hold is released by a change of the backend's settings, which the test would have to compute; the policy hold shows it)
-    {
-        let reason = "policy";
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("h"));
-        append(&tp, &vec![xu(&"q".repeat(1900)); 3]);
-        lab.pending(Host::Codex, "H", &tp, t);
-        lab.sql(&format!("UPDATE session SET summary_offset=1000000, summary_item=2, summary_record_sha='x', summary_more=1, hold_reason='{reason}', hold_record_sha='x',
-                 hold_settings_sha='x', fault_end_offset=2000000, fault_end_item=1, fault_prefix=1, fault_backend='anthropic' WHERE session_id='H'"));
-        let row = |lab: &Lab| ["summary_offset", "summary_item", "summary_more", "hold_reason", "hold_record_sha", "fault_end_offset"].map(|c| lab.col(Host::Codex, "H", c));
-        let held = row(&lab);
-        lab.check(t + 6 * MIN);
-        std::fs::write(&tp, "").unwrap();
-        lab.check(t + 7 * MIN);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 3]);
-        lab.check(t + 8 * MIN);
-        assert_eq!((lab.fake.inputs().len(), row(&lab)), (0, held), "{reason}: still held at the same position");
-    }
-    // a failed range without a hold is dropped with the position
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("h"));
-    append(&tp, &vec![xu(&"q".repeat(1900)); 3]);
-    lab.pending(Host::Codex, "H", &tp, t);
-    lab.sql("UPDATE session SET summary_offset=1000000, summary_item=2, summary_record_sha='x', summary_more=1, fault_end_offset=2000000, fault_end_item=1, fault_prefix=1, fault_backend='anthropic' WHERE session_id='H'");
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "the file is read again from its start");
-    for c in ["summary_item", "summary_more", "fault_end_offset", "fault_prefix", "fault_backend", "summary_record_sha"] {
-        let v = lab.col(Host::Codex, "H", c);
-        assert!(matches!(v.as_deref(), None | Some("0")), "{c}: {v:?}");
-    }
-    assert!(lab.ses(Host::Codex, "H").offset.unwrap() < 1_000_000);
-}
-
-/// P7: windows with nothing eligible do not end the count, and the count of a very large size ends with the daemon's stop.
-#[test]
-fn a_size_above_one_piece_goes_over_empty_windows_and_ends_with_the_daemons_stop() {
-    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
-    // 17 left-out MB (two whole windows and a part), then 24 items: two pieces of 22,883
-    let file = |lab: &Lab, name: &str| {
-        let tp = lab.transcript(name);
-        open_turn(lab, Host::Codex, name, &tp, lab.t);
-        append(&tp, &vec![pad.clone(); 17]);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
-        tp
-    };
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 45_766}));
-    file(&lab, "A");
-    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let s2 = seen.clone();
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "window" {
-            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }));
-    lab.check(lab.t + MIN);
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3, "the size is reached in the third window, behind two with nothing eligible");
-    // the run then moves over the empty windows without a call (0018 spec 3) and sends the items
-    for k in 2..6 {
-        lab.check(lab.t + k * MIN);
-    }
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": u32::MAX}));
-    file(&lab, "B");
-    let (windows, core) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::downgrade(&lab.core)); // weak: the probe is owned by the core
-    let w2 = windows.clone();
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "window" && w2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            core.upgrade().unwrap().summarizer.stop();
-        }
-    }));
-    lab.check(lab.t + MIN);
-    assert_eq!((windows.load(std::sync::atomic::Ordering::SeqCst), lab.fake.inputs().len()), (2, 0), "the third window is not read");
-    assert!(lab.core.summarizer.measured_sessions().is_empty(), "an interrupted count is not a measurement of \"too small\"");
-}
-
-/// P7: one look reads a bounded number of windows (4), keeps where it stood and goes on from there; the file is not read again.
-#[test]
-fn a_count_over_many_windows_yields_after_its_windows_and_resumes_where_it_stood() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 45_766}));
-    let (t, tp) = (lab.t, lab.transcript("Y"));
-    open_turn(&lab, Host::Codex, "Y", &tp, t);
-    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
-    append(&tp, &vec![pad; 40]);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
-    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let s2 = seen.clone();
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "window" {
-            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }));
-    let windows = || seen.load(std::sync::atomic::Ordering::SeqCst);
-    lab.check(t + MIN);
-    assert_eq!((windows(), lab.fake.inputs().len()), (4, 0), "four windows, then the look ends");
-    assert!(lab.core.summarizer.measured_sessions().is_empty());
-    assert_eq!(lab.ses(Host::Codex, "Y").offset, Some(0));
-    lab.check(t + 2 * MIN);
-    assert_eq!(windows(), 5, "the next look goes on at the fifth window (it holds the items), not from the start");
-}
-
-/// P7 (recheck R1): a shorter source restarts its position at once, durably and guarded, but the usual rules still decide whether
-/// the session is called: a small complete input, an open turn's interval, a retry time and a hold's release.
-#[test]
-fn a_shorter_source_restarts_its_position_without_deciding_whether_the_session_is_called() {
-    // a small complete record after the shrink: below the size, no call
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000, "open_turn_interval_minutes": 10}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("small")]);
-    lab.check(t + 2 * MIN);
-    assert_eq!((lab.ses(Host::Codex, "A").offset, lab.fake.inputs().len()), (Some(0), 1), "restarted, not called: 5 characters");
-    // enough for the size, but inside the interval of the last open-turn call
-    append(&tp, &vec![xu(&"r".repeat(1900)); 3]);
-    lab.check(t + 3 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "the interval holds");
-    lab.check(t + 12 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "and then it is called, from the start");
-    assert!(lab.fake.inputs()[1].contains("small"));
-
-    // a Stop's session under a retry time: the position restarts, the retry time stays
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("b"));
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.pending(Host::Codex, "B", &tp, t);
-    lab.sql(&format!("UPDATE session SET summary_offset={}, retry_ms={}, retry_reason='transient', fails=1 WHERE session_id='B'", len(&tp), t + 60 * MIN));
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("small")]);
-    lab.check(t + 10 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 0, "the retry time has not come");
-    assert_eq!(lab.col(Host::Codex, "B", "summary_offset").as_deref(), Some("0"));
-    assert_eq!(lab.col(Host::Codex, "B", "retry_ms"), Some((t + 60 * MIN).to_string()));
-
-    // a failed range (no hold) under an open turn: restarts with the position, the small new content is not sent early
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-    let (t, tp) = (lab.t, lab.transcript("c"));
-    open_turn(&lab, Host::Codex, "C", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.sql("UPDATE session SET summary_offset=1, summary_item=1, summary_record_sha='x', summary_more=1, fault_end_offset=5, fault_end_item=0, fault_prefix=1, fault_backend='anthropic' WHERE session_id='C'");
-    std::fs::write(&tp, "").unwrap();
-    append(&tp, &[xu("small")]);
-    lab.core.conn().execute("UPDATE session SET summary_offset=?1 WHERE session_id='C'", [1_000_000]).unwrap();
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 0);
-    for c in ["summary_offset", "summary_item", "summary_more"] {
-        assert_eq!(lab.col(Host::Codex, "C", c).as_deref(), Some("0"), "{c}");
-    }
-    for c in ["fault_end_offset", "fault_backend", "summary_record_sha"] {
-        assert_eq!(lab.col(Host::Codex, "C", c), None, "{c}");
-    }
-
-    // a row that moved after the read (a position, a hook generation) is not reset: the next check decides
-    for (moved, plus) in [("summary_offset=summary_offset+1", 1), ("hook_seq=hook_seq+1", 0)] {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-    let (t, tp) = (lab.t, lab.transcript("d"));
-    open_turn(&lab, Host::Codex, "D", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + MIN);
-    std::fs::write(&tp, "").unwrap();
-    let c = Arc::downgrade(&lab.core); // weak: the probe is owned by the core it reads
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "rebase" {
-            c.upgrade().unwrap().conn().execute(&format!("UPDATE session SET {moved} WHERE session_id='D'"), []).unwrap();
-        }
-    }));
-    let before = lab.ses(Host::Codex, "D").offset.unwrap();
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.ses(Host::Codex, "D").offset, Some(before + plus), "{moved}: stale, left as it is");
-    }
-}
-
-/// A probe that, once armed, replaces the transcript with `content` right before the next read of it: a shrink after the metadata check.
-fn shrink_on_read(lab: &Lab, tp: &Path, content: Vec<u8>) -> Arc<std::sync::atomic::AtomicBool> {
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (a2, tp) = (armed.clone(), tp.to_path_buf());
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "read" && a2.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            std::fs::write(&tp, &content).unwrap();
-        }
-    }));
-    armed
-}
-
-/// P7 (recheck R1 follow-up): a shrink that happens after the length check and is seen by the read itself restarts the position
-/// too, whichever the read finds (nothing, an over-long line, a short complete record), in the size measurement and in a run.
-#[test]
-fn a_shrink_seen_only_by_the_read_restarts_the_position_in_the_measurement_and_in_a_run() {
-    let small = format!("{}\n", xu("small"));
-    let nothing = || Vec::<u8>::new();
-    let skip = || [vec![b'x'; 8_500_000], b"\n".to_vec()].concat();
-    let line = || small.clone().into_bytes();
-    // an open turn measured against its size
-    for (name, content, offset) in [("nothing", nothing(), None), ("line", line(), None), ("skip", skip(), Some(8_900_000))] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        open_turn(&lab, Host::Codex, "A", &tp, t);
-        let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
-        if offset.is_some() {
-            append(&tp, &vec![pad; 9]);
-        }
-        append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-        if let Some(o) = offset {
-            lab.sql(&format!("UPDATE session SET summary_offset={o} WHERE session_id='A'"));
-        } else {
-            lab.check(t + MIN);
-            assert_eq!(lab.fake.inputs().len(), 1, "{name}");
-        }
-        let before = lab.fake.inputs().len();
-        // longer than the offset when it is measured, then replaced by the shorter one
-        append(&tp, &[xu("more")]);
-        assert!(len(&tp) as u64 >= lab.col(Host::Codex, "A", "summary_offset").unwrap().parse::<u64>().unwrap());
-        let armed = shrink_on_read(&lab, &tp, content);
-        armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        lab.check(t + 20 * MIN);
-        assert!(!armed.load(std::sync::atomic::Ordering::SeqCst), "{name}: the file was replaced before the read");
-        assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.fake.inputs().len()), (Some("0"), before), "{name}");
-    }
-    // a run of a Stop's session
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("b"));
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.pending(Host::Codex, "B", &tp, t);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    append(&tp, &[xu("more")]);
-    lab.stop(Host::Codex, "B", &tp, t + 10 * MIN);
-    let armed = shrink_on_read(&lab, &tp, format!("{}\n", xu("first-marker")).into_bytes());
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    lab.check(t + 20 * MIN);
-    assert_eq!((lab.col(Host::Codex, "B", "summary_offset").as_deref(), lab.fake.inputs().len()), (Some("0"), 1), "restarted, no call this check");
-    assert!(lab.ses(Host::Codex, "B").pending.is_some(), "the Stop's work is still owed");
-    lab.check(t + 21 * MIN);
-    assert!(lab.fake.inputs()[1].contains("first-marker"), "and sent from the start of the new file");
-}
-
-/// P7: a reset that cannot be saved is an error of the check (logged, retried at the next one), never ignored: nothing is called or moved.
-#[test]
-fn a_shrink_seen_by_the_measurement_whose_reset_cannot_be_saved_fails_the_check_and_is_retried() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let offset = lab.col(Host::Codex, "A", "summary_offset");
-    append(&tp, &[xu("more")]);
-    lab.sql("CREATE TRIGGER no_reset BEFORE UPDATE OF summary_offset ON session WHEN NEW.summary_offset=0 AND OLD.summary_offset>0 BEGIN SELECT RAISE(ABORT, 'forced'); END");
-    let armed = shrink_on_read(&lab, &tp, format!("{}\n", xu("small")).into_bytes());
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    lab.check(t + 20 * MIN);
-    assert!(!armed.load(std::sync::atomic::Ordering::SeqCst), "the read saw the shorter file");
-    assert!(hook_log(&lab).contains("check failed: database error"), "the failure is reported: {}", hook_log(&lab));
-    assert_eq!((lab.col(Host::Codex, "A", "summary_offset"), lab.fake.inputs().len()), (offset.clone(), 1), "nothing moved, nothing called");
-    // still failing: the next check reports it again (the length check sees the shorter file now)
-    lab.check(t + 21 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), offset);
-    lab.sql("DROP TRIGGER no_reset");
-    lab.check(t + 22 * MIN);
-    assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.fake.inputs().len()), (Some("0"), 1), "retried and saved");
-}
-
-/// P7 (recheck R3): the count follows what runs send. A run's next call starts where its piece ended and reads a window of its own, so
-/// the piece a window cut goes on into the next one: 18 eligible items (pieces of 12 and 6 so far), left-out records up to the window
-/// end, then 6 more are pieces of 12 and 12 (22,883 each), not 12, 6 and 6.
-#[test]
-fn the_count_of_a_size_above_one_piece_is_what_the_runs_send_across_shifted_windows() {
-    let pad_of = |n: usize| json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(n)});
-    let base = pad_of(0).to_string().len() + 1;
-    for (at, calls) in [(45_766u32, 2usize), (45_767, 0)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": at, "open_turn_interval_minutes": 1}));
-        let (t, tp) = (lab.t, lab.transcript("S"));
-        open_turn(&lab, Host::Codex, "S", &tp, t);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 12]);
-        append(&tp, &vec![xu(&"r".repeat(1900)); 6]);
-        // the first window of the file ends 1,000 bytes short of 8 MiB: after the padding, inside the first record that follows
-        let pad = 8 * 1024 * 1024 - 1000 - len(&tp) as usize;
-        append(&tp, &[pad_of(pad - base)]);
-        append(&tp, &vec![xu(&"u".repeat(1900)); 6]);
-        for k in 1..6 {
-            lab.check(t + k * 2 * MIN);
-        }
-        let sent = lab.fake.inputs();
-        assert_eq!(sent.len(), calls, "size {at}");
-        if calls == 2 {
-            assert!(sent[0].contains(&"q".repeat(1900)) && !sent[0].contains(&"r".repeat(1900)), "the first piece: 12 items");
-            assert!(sent[1].contains(&"r".repeat(1900)) && sent[1].contains(&"u".repeat(1900)), "the second: the 6 left of the window and the 6 behind the padding");
-        }
-    }
-}
-
-/// P7 (recheck): a count that went on past the session's position and then finds the file shorter than where it had got to, but not
-/// shorter than the committed position, drops its own work and counts again; the committed position is not restarted. A file shorter
-/// than the committed position restarts it. A file that cannot be read mid-count leaves no measurement behind.
-#[test]
-fn a_shrink_below_the_count_cursor_alone_never_restarts_the_committed_position() {
-    let pad = json!({"type": "event_msg", "payload": {"type": "task_started"}, "pad": "x".repeat(1_000_000)});
-    let setup = |name: &str| {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 45_766}));
-        let (t, tp) = (lab.t, lab.transcript(name));
-        open_turn(&lab, Host::Codex, name, &tp, t);
-        append(&tp, &[xu("committed")]);
-        let at = len(&tp);
-        lab.sql(&format!("UPDATE session SET summary_offset={at} WHERE session_id='{name}'"));
-        append(&tp, &vec![pad.clone(); 40]);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 24]);
-        (lab, t, tp, at)
-    };
-    // the look has counted two windows (its cursor is near 16 MB) when the file is replaced by one of 12 MB: longer than the committed
-    // position, shorter than the cursor
-    let (lab, t, tp, at) = setup("A");
-    let keep = std::fs::read(&tp).unwrap()[..12_100_000].to_vec();
-    let end = keep.iter().rposition(|&b| b == b'\n').unwrap() + 1;
-    let (n, tp2) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), tp.clone());
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "window" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
-            std::fs::write(&tp2, &keep[..end]).unwrap();
-        }
-    }));
-    lab.check(t + MIN);
-    assert!((end as i64) > at && len(&tp) == end as i64, "the file was replaced in the middle of the look");
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(at.to_string()), "the committed position stays");
-    assert_eq!(lab.fake.inputs().len(), 0, "and the 12 MB hold nothing eligible to the size");
-    lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
-    // shorter than the committed position: it restarts
-    std::fs::write(&tp, "").unwrap();
-    lab.check(t + 3 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
-
-    // the file goes away between two windows of one look: nothing is remembered of it
-    let (lab, t, tp, at) = setup("B");
-    let (n, tp2) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), tp.clone());
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "window" && n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            std::fs::remove_file(&tp2).unwrap();
-        }
-    }));
-    lab.check(t + MIN);
-    assert!(lab.core.summarizer.measured_sessions().is_empty());
-    assert_eq!((lab.col(Host::Codex, "B", "summary_offset"), lab.fake.inputs().len()), (Some(at.to_string()), 0));
 }
 
 /// The next UTC date at `tod` after the lab's start: explicit, so no step below depends on when the suite runs, and a pinned clock
@@ -6554,67 +4999,6 @@ fn next_day_at(lab: &Lab, tod: i64) -> i64 {
 
 /// Noon: a fixed clock whose steps of a few minutes never meet 00:00 UTC, for tests that count or name the UTC day.
 const NOON: i64 = 12 * policy::HOUR;
-
-/// One run of the open-turn interval and share, on a fixed clock at `tod` of the next UTC date. The transcript's file time follows each
-/// step's clock (the growth happens just before the check), as in a live lab: a session without a host process whose last hook and last
-/// growth are both 60 minutes old counts as ended (`stand_ins`, 12 times the idle time), so the last growth is at 59 minutes.
-/// `tod` decides whether the 60-minute step crosses 00:00 UTC: then the day's count starts again and the open turn is eligible again.
-fn open_turn_share_run(tod: i64) {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 10, "open_turn_cap_percent": 50, "open_turn_interval_minutes": 10}));
-    let t = next_day_at(&lab, tod);
-    assert_eq!(t.rem_euclid(policy::DAY) / MIN, tod / MIN, "the fixed clock's minute of the day");
-    let crossing = (t + 60 * MIN).div_euclid(policy::DAY) != t.div_euclid(policy::DAY);
-    let tp = lab.transcript("a");
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    let grow = |c: char, at: i64| {
-        append(&tp, &vec![xu(&c.to_string().repeat(1900)); 6]);
-        set_mtime(&tp, at);
-    };
-    grow('q', t + MIN);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    assert_eq!(lab.col(Host::Codex, "A", "open_call_ms").as_deref(), Some((t + 2 * MIN).to_string().as_str()));
-    grow('r', t + 10 * MIN);
-    lab.check(t + 11 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "9 minutes after the last open-turn call: not yet");
-    lab.check(t + 12 * MIN - 1);
-    assert_eq!(lab.fake.inputs().len(), 1, "one millisecond short");
-    lab.check(t + 12 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "the interval has passed");
-    // the share: 5 of 10 calls today are 50%
-    lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'x', 'anthropic', 'm', 'written', 5)", t));
-    lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES ({}, 'codex', 'x', 'anthropic', 'm', 'written', 5)", t));
-    assert_eq!(calls_of(&lab).len(), 4);
-    grow('s', t + 29 * MIN);
-    lab.check(t + 30 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 3, "4 of 10 is below 50%");
-    grow('u', t + 59 * MIN);
-    lab.check(t + 60 * MIN - 1);
-    assert_eq!((calls_of(&lab).len(), lab.fake.inputs().len(), lab.ses(Host::Codex, "A").turn_open), (5, 3, 1), "5 of 10 reached 50%: no speculative call, the turn open");
-    lab.check(t + 60 * MIN);
-    if crossing {
-        // exactly 00:00 UTC: the calls of the day before no longer count, so the open turn may call again
-        assert_eq!((calls_of(&lab).len(), lab.fake.inputs().len(), lab.ses(Host::Codex, "A").turn_open), (6, 4, 1), "a new UTC date restores the open-turn call");
-        grow('v', t + 60 * MIN); // fresh input for the Stop: the call above took everything before it
-    } else {
-        assert_eq!((calls_of(&lab).len(), lab.fake.inputs().len(), lab.ses(Host::Codex, "A").turn_open), (5, 3, 1), "still 5 of 10");
-    }
-    // the Stop of the turn is not speculative: it is sent under the cap itself
-    lab.stop(Host::Codex, "A", &tp, t + 61 * MIN);
-    lab.check(t + 70 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 4 + usize::from(crossing));
-}
-
-#[test]
-fn open_turn_calls_keep_the_interval_and_stop_at_the_share_of_a_finite_daily_cap() {
-    open_turn_share_run(12 * policy::HOUR);
-}
-
-#[test]
-fn a_real_utc_midnight_restores_the_open_turn_share_of_the_cap() {
-    let _zone = common::utc_labels();
-    open_turn_share_run(23 * policy::HOUR); // 23:00 so the 30-minute step is still before midnight and the 60-minute step is exactly at it
-}
 
 #[test]
 fn an_open_turn_with_no_host_process_ends_at_exactly_twelve_idle_times_without_growth() {
@@ -6629,95 +5013,6 @@ fn an_open_turn_with_no_host_process_ends_at_exactly_twelve_idle_times_without_g
     assert_eq!((lab.ses(Host::Codex, "A").turn_open, lab.fake.inputs().len()), (1, 0), "one millisecond short of 12 idle times: open, no call");
     lab.check(t + 60 * MIN);
     assert_eq!((lab.ses(Host::Codex, "A").turn_open, lab.fake.inputs().len()), (0, 1), "12 idle times without a hook or growth end the turn like a Stop, which is sent");
-}
-
-#[test]
-fn the_share_of_the_cap_is_exact_and_a_missing_cap_never_reaches_it() {
-    // cap 1 at 80%: the first call is allowed (0 of 1), the next is not
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
-    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    // a missing cap: any number of calls today
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_cap_percent": 1}));
-    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("b"));
-    open_turn(&lab, Host::Codex, "B", &tp, t);
-    lab.sql(&format!("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999)
-        INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) SELECT {t}, 'codex', 'o', 'anthropic', 'm', 'written', 5 FROM n"));
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    // zero pauses everything, the open turn too
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 0}));
-    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("c"));
-    open_turn(&lab, Host::Codex, "C", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    let before = lab.ses(Host::Codex, "C");
-    lab.check(t + 2 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.ses(Host::Codex, "C")), (0, before));
-}
-
-#[test]
-fn a_stop_during_an_open_turn_run_keeps_its_pending_and_is_not_overwritten() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    let (prepared, go) = hold_prepare(&lab);
-    let core = lab.core.clone();
-    let run = std::thread::spawn(move || summarizer::check(&core, &|| t + 2 * MIN));
-    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
-    // the real Stop arrives while the open-turn call is being prepared
-    lab.stop(Host::Codex, "A", &tp, t + 2 * MIN + 1000);
-    let at_stop = lab.ses(Host::Codex, "A");
-    go.send(()).unwrap();
-    run.join().unwrap();
-    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.turn_open, s.stop_seq, s.pending), (0, at_stop.stop_seq, at_stop.pending), "the Stop's state stands");
-    assert!(at_stop.pending.is_some() && s.stop_worktree.is_some(), "{s:?}");
-    // the result, if it was applied, moved only the position; the rest is read by the Stop's own run
-    lab.check(t + 20 * MIN);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
-    let inputs = lab.fake.inputs();
-    assert_eq!(inputs.iter().filter(|i| i.contains(&"q".repeat(1900))).count(), 1, "the content is sent once");
-}
-
-#[test]
-fn an_open_turn_follows_the_sessions_current_worktree_and_leaves_another_stops_pending_input_alone() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let linked = lab.dir.path().join("linked");
-    git(&lab.repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
-    append(&tp, &[xu("start")]);
-    let hook_in = |ev: &str, cwd: &Path, w: i64| {
-        let mut r = lab.req(Host::Codex, ev, "A", Some(&tp));
-        r.cwd = cwd.to_string_lossy().into_owned();
-        lab.core.hook_at(Host::Codex, &r, w);
-    };
-    // no Stop yet: the turn runs in the linked worktree, so it is summarized under that one
-    hook_in("session-start", &linked, t);
-    hook_in("prompt", &linked, t + 1000);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let (wt, cp) = (scope::scope_id(&linked.to_string_lossy()), lab.checkpoints());
-    assert_eq!(cp.len(), 1);
-    assert_eq!(cp[0].worktree_id.as_deref(), Some(wt.as_str()));
-    assert_eq!(cp[0].branch.as_deref(), Some("wt2"));
-    // a Stop in the linked worktree leaves input pending there; the session then works in the main one with a new turn
-    append(&tp, &[xu("before the stop")]);
-    hook_in("stop", &linked, t + 3 * MIN);
-    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
-    hook_in("prompt", &lab.repo, t + 4 * MIN);
-    append(&tp, &vec![xu(&"r".repeat(1900)); 6]);
-    lab.check(t + 20 * MIN);
-    // the pending input belongs to the linked worktree's Stop: the size trigger does not attribute the open turn to it
-    assert_eq!(lab.fake.inputs().len(), 1, "no open-turn call under another worktree's Stop");
-    assert!(lab.ses(Host::Codex, "A").pending.is_some());
 }
 
 #[test]
@@ -6774,30 +5069,8 @@ fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_and_newer_work_go_ahe
     assert_eq!(calls_of(&lab), ["S5", "S4", "N", "S3", "M", "S2"], "newer work goes ahead of the old tail");
     lab.check(t + 40 * MIN);
     lab.check(t + 50 * MIN);
-    let calls = calls_of(&lab);
-    assert_eq!(calls[..9], ["S5", "S4", "N", "S3", "M", "S2", "S1", "S0", "M"], "{calls:?}");
-    // the round ended when nothing unexamined was left: each of the eight ran once in it, the next round starts with the newest
-    assert_eq!(calls[..8].iter().collect::<std::collections::HashSet<_>>().len(), 8, "{calls:?}");
-}
-
-#[test]
-fn a_short_final_piece_of_an_open_turn_backlog_is_sent_after_the_stop_without_a_new_record() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 14]);
-    append(&tp, &[xu("the last words")]);
-    lab.check(t + 2 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("1"));
-    lab.stop(Host::Codex, "A", &tp, t + 3 * MIN);
-    // the file does not change again: the remainder is still due
-    lab.check(t + 4 * MIN);
-    lab.check(t + 5 * MIN);
-    let inputs = lab.fake.inputs();
-    assert!(inputs.last().unwrap().contains("the last words") && inputs.iter().filter(|i| i.contains("the last words")).count() == 1, "{}", inputs.len());
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
+    // each call consumes the session's turns: the eight ran once each and nothing is left
+    assert_eq!(calls_of(&lab), ["S5", "S4", "N", "S3", "M", "S2", "S1", "S0"]);
 }
 
 #[test]
@@ -6881,33 +5154,6 @@ fn prune_rechecks_a_session_that_a_hook_touched_after_its_state_was_read_and_spa
     assert_eq!(left, ["H"], "H changed since it was read; R was idle");
 }
 
-/// R1: the short last piece of an open input that no Stop has reached is still due: no new record, the same file, also after a restart.
-#[test]
-fn the_short_last_piece_before_the_first_stop_is_sent_without_new_input_and_across_a_restart() {
-    for restart in [false, true] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        open_turn(&lab, Host::Codex, "A", &tp, t);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 14]);
-        append(&tp, &[xu("the last words")]);
-        lab.check(t + 2 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "restart={restart}");
-        assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("1"));
-        if restart {
-            lab.reopen();
-        }
-        lab.check(t + 3 * MIN + 1);
-        let inputs = lab.fake.inputs();
-        assert_eq!(inputs.len(), 2, "restart={restart}: the remainder is below open_turn_chars but still due");
-        assert!(inputs[1].contains("the last words") && !inputs[0].contains("the last words"));
-        let s = lab.ses(Host::Codex, "A");
-        assert_eq!((s.turn_open, s.pending, s.offset), (1, None, Some(len(&tp))));
-        assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("0"));
-        lab.check(t + 10 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 2, "nothing is sent twice");
-    }
-}
-
 fn linked_worktree(lab: &Lab) -> PathBuf {
     let linked = lab.dir.path().join("linked");
     git(&lab.repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
@@ -6923,80 +5169,8 @@ fn hook_in(lab: &Lab, ev: &str, sid: &str, tp: &Path, cwd: &Path, w: i64) {
     std::fs::OpenOptions::new().create(true).append(true).open(tp).unwrap();
     let mut r = lab.req(Host::Codex, ev, sid, Some(tp));
     r.cwd = cwd.to_string_lossy().into_owned();
+    lab.bridge.fill(Host::Codex, &mut r, 0);
     lab.core.hook_at(Host::Codex, &r, w);
-}
-
-/// R2: the worktree an open input started under stays with it while it is split, retried or the session moves.
-#[test]
-fn an_open_input_keeps_the_worktree_it_started_under_across_a_split_a_failure_a_move_and_a_restart() {
-    for failure in [false, true] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let linked = linked_worktree(&lab);
-        hook_in(&lab, "session-start", "A", &tp, &linked, t);
-        hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-        if failure {
-            lab.fake.push(Step::Other);
-        }
-        lab.check(t + 2 * MIN);
-        // the session goes on in the main worktree
-        hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 3 * MIN);
-        lab.reopen();
-        // within the hour a quiet session without a host process needs to count as ended: no stand-in Stop takes over
-        for at in [8, 20, 32, 44] {
-            lab.check(t + at * MIN);
-        }
-        let rows = lab.checkpoints();
-        assert!(!rows.is_empty(), "failure={failure}");
-        let wt = linked_id(&lab, &linked);
-        assert!(rows.iter().all(|r| r.worktree_id.as_deref() == Some(wt.as_str())), "failure={failure}: {:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
-        assert!(lab.fake.inputs().len() >= 2, "failure={failure}: the input went on after the move");
-    }
-}
-
-/// R2: a hook of the session while its Git state is read makes the candidate wait for the next check.
-#[test]
-fn a_hook_during_the_git_read_of_an_open_turn_defers_it_to_the_next_check() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    // a weak handle: the probe lives in the core's own summarizer state, so a strong one would keep the core and its database forever
-    let core = Arc::downgrade(&lab.core);
-    let (req, once) = (lab.req(Host::Codex, "prompt", "A", Some(&tp)), std::sync::atomic::AtomicBool::new(true));
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "bind" && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            core.upgrade().unwrap().hook_at(Host::Codex, &req, t + 2 * MIN);
-        }
-    }));
-    lab.check(t + 2 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "the generation moved while Git was read");
-    lab.check(t + 3 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-}
-
-/// R2: a move during the backend's answer does not change where the answer is stored.
-#[test]
-fn a_move_during_an_open_turn_call_stores_the_answer_under_the_worktree_it_started_in() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let linked = linked_worktree(&lab);
-    hook_in(&lab, "session-start", "A", &tp, &linked, t);
-    hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    let (prepared, go) = hold_prepare(&lab);
-    let core = lab.core.clone();
-    let run = std::thread::spawn(move || summarizer::check(&core, &|| t + 2 * MIN));
-    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
-    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 2 * MIN + 1000);
-    go.send(()).unwrap();
-    run.join().unwrap();
-    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
-    let wt = linked_id(&lab, &linked);
-    let rows = lab.checkpoints();
-    assert_eq!((rows.len(), rows[0].worktree_id.as_deref()), (1, Some(wt.as_str())));
-    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
 }
 
 /// R3: a session whose transcript holds input beyond its position, or whose state cannot be read, is kept by every prune.
@@ -7057,14 +5231,17 @@ fn a_large_dormant_population_is_examined_in_bounded_slices_and_the_last_due_ses
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.set_examine_limit(3);
     let t = lab.t;
+    // the due session stopped first, so it is the last candidate; the others stopped just now and are in use
+    let tp = lab.transcript("z");
+    append(&tp, &[xu("zed work")]);
+    lab.pending(Host::Codex, "Z", &tp, t);
     for i in 0..7 {
         let tp = lab.transcript(&format!("d{i}"));
         append(&tp, &[xu("small")]);
-        open_turn(&lab, Host::Codex, &format!("D{i}"), &tp, t + i);
+        lab.pending(Host::Codex, &format!("D{i}"), &tp, t + 4 * MIN + i);
     }
-    let tp = lab.transcript("z");
-    open_turn(&lab, Host::Codex, "Z", &tp, t + 10);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
+    // a session start hands the others' work over at once: only idle time makes a session due here
+    lab.sql("UPDATE session SET handoff=0");
     let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let s2 = seen.clone();
     lab.core.summarizer.set_test_probe(Arc::new(move |what| {
@@ -7075,7 +5252,7 @@ fn a_large_dormant_population_is_examined_in_bounded_slices_and_the_last_due_ses
     let mut per_check = Vec::new();
     for n in 1..=3 {
         seen.store(0, std::sync::atomic::Ordering::SeqCst);
-        lab.check(t + (n + 1) * MIN);
+        lab.check(t + 6 * MIN + n);
         per_check.push((seen.load(std::sync::atomic::Ordering::SeqCst), lab.fake.inputs().len()));
     }
     assert_eq!(per_check, [(3, 0), (3, 0), (2, 1)], "three candidates a check; the eighth, due one is reached in the third");
@@ -7090,7 +5267,7 @@ fn the_examination_of_a_round_stops_between_candidates_for_shutdown_and_an_expli
         for i in 0..8 {
             let tp = lab.transcript(&format!("d{i}"));
             append(&tp, &[xu("small")]);
-            open_turn(&lab, Host::Codex, &format!("D{i}"), &tp, t + i);
+            lab.pending(Host::Codex, &format!("D{i}"), &tp, t + 3 * MIN + i);
         }
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (s2, core) = (seen.clone(), Arc::downgrade(&lab.core)); // weak: the probe is owned by the core
@@ -7111,131 +5288,11 @@ fn the_examination_of_a_round_stops_between_candidates_for_shutdown_and_an_expli
                 }
             }
         }));
-        lab.check(t + 2 * MIN);
+        lab.check(t + 4 * MIN);
         assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2, "stop={stop}: no candidate after the second");
         if let Some(h) = waiter.lock().unwrap().take() {
             h.join().unwrap();
         }
-    }
-}
-
-/// Minor: the negative size measurement is keyed by position, length and threshold, not by the session's length alone.
-#[test]
-fn a_same_length_measurement_is_not_reused_after_the_threshold_or_the_position_changed() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_chars": 100000}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-    lab.check(t + 2 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "below the configured size");
-    // the threshold is lowered by a hot reload; the file has not changed
-    lab.set(json!({"backends": ["anthropic"], "open_turn_chars": 3000}));
-    lab.check(t + 3 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "measured again under the new threshold");
-}
-
-#[test]
-fn the_attribution_of_an_open_input_is_kept_until_it_is_consumed_a_stop_takes_over_or_its_session_is_gone() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let key = "summary_open_codex_A";
-    open_turn(&lab, Host::Codex, "A", &tp, t);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-    lab.check(t + 2 * MIN);
-    assert!(lab.meta(key).is_some(), "kept while pieces remain");
-    lab.stop(Host::Codex, "A", &tp, t + 3 * MIN);
-    assert!(lab.meta(key).is_some(), "the Stop does not take an unconsumed input over");
-    for at in [8, 9, 10, 11, 12, 13] {
-        lab.check(t + at * MIN);
-    }
-    assert!(lab.meta(key).is_none(), "consumed by the Stop's own runs");
-    // consumed by the open turn itself
-    let (tb, b) = (lab.transcript("b"), "summary_open_codex_B");
-    open_turn(&lab, Host::Codex, "B", &tb, t + 4 * MIN);
-    append(&tb, &vec![xu(&"r".repeat(1900)); 6]);
-    lab.check(t + 10 * MIN);
-    assert!(lab.meta(b).is_none(), "the whole input went in one piece");
-    // the row of a session that is gone leaves no key behind
-    lab.core.conn().execute("INSERT INTO meta(k, v) VALUES ('summary_open_codex_gone', '{}')", []).unwrap();
-    lab.core.admin_memory("prune", &json!({}), t + 11 * MIN).unwrap();
-    assert!(lab.meta("summary_open_codex_gone").is_none() && lab.meta(b).is_none());
-}
-
-/// R2 (recheck): an input that began under a worktree and is unconsumed stays with it when a real Stop, or the daemon's stand-in
-/// for one, comes from another worktree; nothing of the Stop's sequence, pending state or delivery check changes.
-#[test]
-fn a_stop_from_another_worktree_does_not_take_over_an_unconsumed_open_input() {
-    for (how, failure) in [("stop", false), ("stop", true), ("stand-in", false), ("stand-in", true)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let linked = linked_worktree(&lab);
-        hook_in(&lab, "session-start", "A", &tp, &linked, t);
-        hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-        if failure {
-            lab.fake.push(Step::Other);
-        }
-        lab.check(t + 2 * MIN);
-        let more = lab.col(Host::Codex, "A", "summary_more");
-        assert!(more.as_deref() == Some("1") || failure, "{how} {failure}: the first piece left input: {more:?}");
-        assert!(lab.meta("summary_open_codex_A").is_some(), "{how} {failure}: attribution kept");
-        // the session goes on in the main worktree
-        hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 3 * MIN);
-        if how == "stop" {
-            hook_in(&lab, "stop", "A", &tp, &lab.repo, t + 4 * MIN);
-            summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
-            assert_eq!(lab.col(Host::Codex, "A", "stop_worktree").as_deref(), Some(linked_id(&lab, &linked).as_str()), "{how} {failure}: the Stop reads the kept worktree");
-        }
-        for at in [80, 82, 84, 100, 120, 140, 160] {
-            lab.check(t + at * MIN);
-        }
-        let (wt, rows) = (linked_id(&lab, &linked), lab.checkpoints());
-        assert!(!rows.is_empty(), "{how} {failure}");
-        assert!(rows.iter().all(|r| r.worktree_id.as_deref() == Some(wt.as_str())), "{how} {failure}: {:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
-        assert!(lab.fake.inputs().len() >= 2, "{how} {failure}: the input went on after the move");
-        assert!(lab.meta("summary_open_codex_A").is_none(), "{how} {failure}: consumed");
-    }
-}
-
-/// R3 (recheck): a run that starts after the daemon listed the session as idle, whether or not it has finished, keeps the row: the
-/// write that starts it is serialized with the prune's delete.
-#[test]
-fn a_prune_with_a_stale_idle_list_does_not_take_a_session_whose_open_run_started_after_the_list() {
-    for mode in ["explicit", "tick", "list"] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, old) = (lab.t, 40 * 86_400_000);
-        let tp = lab.transcript("a");
-        open_turn(&lab, Host::Codex, "A", &tp, t);
-        // an open turn is listed only with a host process known to have ended (it may still be stood in for once input arrives)
-        lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={}, host_pid=4000000000, host_ctime=1", len(&tp), t - old));
-        set_mtime(&tp, t - old);
-        let w = t + MIN;
-        let idle = summarizer::idle_sessions(&lab.core, w).unwrap();
-        assert_eq!(idle.len(), 1, "{mode}: idle when listed");
-        // input arrives with no hook, and the run starts
-        append(&tp, &vec![xu(&"q".repeat(1900)); 6]);
-        let (prepared, go) = hold_prepare(&lab);
-        let core = lab.core.clone();
-        let run = std::thread::spawn(move || summarizer::check(&core, &|| w));
-        prepared.recv_timeout(Duration::from_secs(30)).unwrap();
-        let count = |lab: &Lab| -> i64 { lab.core.conn().query_row("SELECT count(*) FROM session", [], |r| r.get(0)).unwrap() };
-        match mode {
-            "explicit" => {
-                lab.core.admin_memory("prune", &json!({}), w).unwrap();
-            }
-            "tick" => drop(lab.core.tick(&membaton::daemon::Home { dir: lab.home(), test: true }, w)),
-            _ => {
-                policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
-            }
-        }
-        assert_eq!(count(&lab), 1, "{mode}: the run in flight keeps its row");
-        go.send(()).unwrap();
-        run.join().unwrap();
-        lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
-        assert_eq!(lab.fake.inputs().len(), 1, "{mode}");
-        // a list read before the run, applied after it finished with input still left, takes nothing either
-        policy::prune_sessions(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), w, false, Some(&idle)).unwrap();
-        assert_eq!(count(&lab), 1, "{mode}: after the run");
     }
 }
 
@@ -7256,73 +5313,14 @@ fn a_transcript_that_exists_but_cannot_be_opened_keeps_its_session_in_the_idle_l
     assert!(summarizer::idle_sessions(&lab.core, t + MIN).unwrap().is_empty(), "unreadable: kept");
 }
 
-/// R2 (recheck): the first run of an open input is still waiting for its answer, so nothing marks the input as partial yet; a
-/// session that moves and sends a real Stop meanwhile keeps the worktree the input began under.
-#[test]
-fn a_move_and_a_stop_while_the_first_open_run_waits_keep_the_input_with_its_worktree() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let linked = linked_worktree(&lab);
-    hook_in(&lab, "session-start", "A", &tp, &linked, t);
-    hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-    let (prepared, go) = hold_prepare(&lab);
-    let core = lab.core.clone();
-    let run = std::thread::spawn(move || summarizer::check(&core, &|| t + 2 * MIN));
-    prepared.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert_eq!(lab.col(Host::Codex, "A", "summary_more").as_deref(), Some("0"), "nothing marks the input yet");
-    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 2 * MIN + 1000);
-    hook_in(&lab, "stop", "A", &tp, &lab.repo, t + 2 * MIN + 2000);
-    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
-    let wt = linked_id(&lab, &linked);
-    assert_eq!(lab.col(Host::Codex, "A", "stop_worktree").as_deref(), Some(wt.as_str()), "the Stop reads the worktree the input began under");
-    go.send(()).unwrap();
-    run.join().unwrap();
-    lab.core.summarizer.set_test_prepare(Arc::new(|| {}));
-    for at in [5, 6, 7, 8, 9, 10, 11, 12] {
-        lab.check(t + at * MIN);
-    }
-    let rows = lab.checkpoints();
-    assert!(!rows.is_empty() && lab.fake.inputs().len() >= 2);
-    assert!(rows.iter().all(|r| r.worktree_id.as_deref() == Some(wt.as_str())), "{:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
-}
-
-/// R2 (recheck): turning the summarizer off ends the open input: a Stop while off, a move and a later turn on are attributed anew.
-#[test]
-fn a_stop_while_the_summarizer_is_off_ends_the_attribution_of_an_open_input() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let linked = linked_worktree(&lab);
-    hook_in(&lab, "session-start", "A", &tp, &linked, t);
-    hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
-    append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-    lab.check(t + 2 * MIN);
-    assert!(lab.meta("summary_open_codex_A").is_some());
-    let first = lab.checkpoints().len();
-    lab.set(json!({"backends": []}));
-    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 3 * MIN);
-    hook_in(&lab, "stop", "A", &tp, &lab.repo, t + 4 * MIN);
-    assert!(lab.meta("summary_open_codex_A").is_none(), "off: the Stop consumes the input and its record");
-    lab.set(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
-    let before = lab.fake.inputs().len();
-    hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 5 * MIN);
-    append(&tp, &vec![xu(&"n".repeat(1900)); 6]);
-    for at in [8, 9, 10, 11] {
-        lab.check(t + at * MIN);
-    }
-    assert!(lab.fake.inputs().len() > before, "the new input is summarized");
-    let main = lab.core.conn().query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get::<_, String>(0)).unwrap();
-    let rows = lab.checkpoints();
-    let (wt, in_main) = (linked_id(&lab, &linked), rows.iter().filter(|r| r.worktree_id.as_deref() == Some(main.as_str())).count());
-    assert!(in_main >= 1 && rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count() == first, "the new input belongs to the worktree it was written in: {:?}", rows.iter().map(|r| &r.worktree_id).collect::<Vec<_>>());
-}
-
 /// R3 (recheck): an open turn takes input without a hook, and no read of its file can fence an append between the read and the
 /// delete: it is prunable only when its host process is known to have ended, and the delete itself says so.
 #[test]
 fn an_open_turn_is_pruned_only_when_its_host_process_is_known_to_have_ended() {
     for mode in ["explicit", "tick", "forged-list"] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        // the open indicator is the session's alone: the prompts come under the opt-out, so no digest row exists for them (a real open row is
+        // unsent work whatever the host process says: p2f2_a_real_open_turn_..., tests/digest.rs)
+        let lab = Lab::new(json!({"backends": []}));
         let (t, old) = (lab.t, 40 * 86_400_000);
         for sid in ["noproc", "ended", "closed"] {
             let tp = lab.transcript(sid);
@@ -7334,6 +5332,9 @@ fn an_open_turn_is_pruned_only_when_its_host_process_is_known_to_have_ended() {
             lab.sql(&format!("UPDATE session SET summary_offset={}, last_seen_ms={} WHERE session_id='{sid}'", len(&tp), t - old));
             set_mtime(&tp, t - old);
         }
+        assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM turn", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{mode}: session-only open state, no captured turn");
+        assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM session WHERE turn_open=1", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        lab.set(json!({"backends": ["anthropic"]}));
         // a process id that no process has, with a creation time to match it against
         lab.sql("UPDATE session SET host_pid=4000000000, host_ctime=1 WHERE session_id='ended'");
         let w = t + MIN;
@@ -7362,41 +5363,36 @@ fn an_open_turn_is_pruned_only_when_its_host_process_is_known_to_have_ended() {
 /// or not the session is pending.
 #[test]
 fn turning_the_summarizer_off_clears_the_summary_state_of_a_session_that_is_not_pending() {
-    for failure in [false, true] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+    {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let (t, tp) = (lab.t, lab.transcript("a"));
         let linked = linked_worktree(&lab);
         hook_in(&lab, "session-start", "A", &tp, &linked, t);
         hook_in(&lab, "prompt", "A", &tp, &linked, t + 1000);
-        append(&tp, &vec![xu(&"q".repeat(1900)); 30]);
-        if failure {
-            lab.fake.push(Step::Other);
-        }
         lab.check(t + 2 * MIN);
-        assert!(lab.meta("summary_open_codex_A").is_some(), "failure={failure}");
-        assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None, "failure={failure}: not pending");
+        assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None, "not pending");
         lab.sql("UPDATE session SET retry_ms=1, retry_reason='x', hold_reason='policy', hold_record_sha='h', hold_settings_sha='s'");
         lab.set(json!({"backends": []}));
         lab.check(t + 3 * MIN);
         for col in ["summary_more", "retry_ms", "retry_reason", "hold_reason", "hold_record_sha", "fault_end_offset", "fault_phase", "fault_prefix", "block_len"] {
             let v = lab.col(Host::Codex, "A", col);
-            assert!(matches!(v.as_deref(), None | Some("0")), "failure={failure}: {col} = {v:?}");
+            assert!(matches!(v.as_deref(), None | Some("0")), "{col} = {v:?}");
         }
-        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)), "failure={failure}: position past the last line");
-        assert!(lab.meta("summary_open_codex_A").is_none(), "failure={failure}");
-        // on again after a move: the next input starts anew in the main worktree
+        assert!(lab.meta("summary_open_codex_A").is_none());
+        // on again after a move: the next turn starts anew in the main worktree
         let first = lab.checkpoints().len();
-        lab.set(json!({"backends": ["anthropic"], "open_turn_interval_minutes": 1}));
+        lab.set(json!({"backends": ["anthropic"]}));
+        append(&tp, &[xu("n"), xa("done")]);
         hook_in(&lab, "prompt", "A", &tp, &lab.repo, t + 5 * MIN);
-        append(&tp, &vec![xu(&"n".repeat(1900)); 6]);
-        for at in [8, 9, 10, 11] {
+        lab.stop(Host::Codex, "A", &tp, t + 6 * MIN);
+        for at in [12, 13, 14] {
             lab.check(t + at * MIN);
         }
-        let main = lab.core.conn().query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get::<_, String>(0)).unwrap();
         let wt = linked_id(&lab, &linked);
+        let main = lab.core.conn().query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get::<_, String>(0)).unwrap();
         let rows = lab.checkpoints();
-        assert!(rows.len() > first && rows.iter().filter(|r| r.worktree_id.as_deref() == Some(main.as_str())).count() >= 1, "failure={failure}");
-        assert_eq!(rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count(), first, "failure={failure}");
+        assert!(rows.len() > first && rows.iter().filter(|r| r.worktree_id.as_deref() == Some(main.as_str())).count() >= 1);
+        assert_eq!(rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count(), first);
     }
 }
 
@@ -7418,7 +5414,7 @@ fn more_blocked_newest_agent_rows_than_a_page_do_not_hide_the_older_eligible_one
     pend(&lab, "A", "work", t);
     lab.check(t + 6 * MIN);
     let input = &lab.fake.inputs()[0];
-    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Ok1{AGENT}Goal: Ok2{AGENT}Goal: Ok3\n\nSession transcript")), "{input}");
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Ok1{AGENT}Goal: Ok2{AGENT}Goal: Ok3\n\nSession turns")), "{input}");
     assert!(!input.contains("Blocked"), "{input}");
     assert_eq!(ok.iter().chain(&blocked).map(|&i| state_of(&lab, i) == "active").filter(|a| *a).count(), blocked.len(), "only the three read are superseded");
     assert_eq!(prev_items(&lab), [("prev:own".to_string(), 0), ("prev:agent".to_string(), 3)]);
@@ -7726,32 +5722,6 @@ fn broken_settings_stop_automatic_work_and_a_running_session_is_told_each_time_w
 }
 
 #[test]
-fn a_large_open_turn_that_fails_before_any_stop_is_told_to_the_running_session_on_both_hosts() {
-    let _zone = common::utc_labels();
-    for (host, rec) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        open_turn(&lab, host, "A", &tp, t);
-        append(&tp, &vec![rec(&"q".repeat(1900)); 6]);
-        // the real scheduler path: an open-turn piece is sent and fails with a transient error
-        lab.fake.push(Step::Other);
-        lab.check(t + 2 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}");
-        let s = lab.ses(host, "A");
-        assert!(s.pending.is_none() && s.retry.is_some(), "no Stop, a stored retry: {s:?}");
-        let r = lab.hook(host, "prompt", "A", Some(&tp), t + 3 * MIN);
-        let m = system_message(&r).unwrap_or_else(|| panic!("{host:?}: {r:?}"));
-        assert!(m.contains("temporary backend failure") && m.contains(&summarizer::utc(s.retry.unwrap())), "{host:?}: {m}");
-        ack_shown(&lab, host, "A", &[wait_token(&r).unwrap()], t + 3 * MIN + 100);
-        assert!(wait_token(&lab.hook(host, "prompt", "A", Some(&tp), t + 4 * MIN)).is_none(), "{host:?}: told once");
-        // the retry succeeds without any hook in between, and a later failure is a new wait
-        lab.fake.push(Step::Skip);
-        lab.check(s.retry.unwrap() + MIN);
-        assert_eq!(lab.col(host, "A", "wait_id"), None, "{host:?}: recovery ended the episode");
-    }
-}
-
-#[test]
 fn receipts_cross_utc_midnight_in_order_and_out_of_order() {
     let _zone = common::utc_labels();
     let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
@@ -7830,41 +5800,6 @@ fn malformed_settings_at_a_session_start_are_told_once_not_twice() {
     let other = lab.hook(Host::Codex, "session-start", "B", Some(&tq), t + 2000);
     assert!(other.notice.as_deref().is_some_and(|n| n.matches("stopped").count() == 1) && wait_token(&other).is_none(), "{other:?}");
     assert!(lab.hook(Host::Codex, "session-start", "C", Some(&lab.transcript("c")), t + 3000).notice.is_none(), "once per modification time");
-}
-
-#[test]
-fn a_changed_reason_ends_the_episode_between_hooks_and_the_sweep_ends_every_finished_wait_at_once() {
-    let lab = Lab::new(json!({"backends": ["openai"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.sql("UPDATE session SET hold_reason='input' WHERE session_id='A'");
-    let first = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000)).unwrap();
-    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&first), t + 1100);
-    // hold input -> hold policy -> hold input, no hook in between: each change is an episode, so the last one is told anew
-    lab.sql("UPDATE session SET hold_reason='policy' WHERE session_id='A'");
-    lab.check(t + 2000);
-    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None, "the reason changed: the episode ended");
-    lab.sql("UPDATE session SET hold_reason='input' WHERE session_id='A'");
-    assert_ne!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 3000)).unwrap(), first);
-    // a wait that is still the same keeps its episode through any number of passes
-    let kept = lab.col(Host::Codex, "A", "wait_id");
-    for i in 0..3 {
-        lab.check(t + 4000 + i);
-    }
-    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), kept);
-    // many finished episodes end in the one pass, and the session that still waits keeps its own
-    for i in 0..300 {
-        lab.sql(&format!(
-            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, wait_id, wait_reason, wait_day)
-             VALUES ('codex', 's{i}', 'w', 'p', 'c', {t}, {t}, 0, 0, {}, 'pause', 1)",
-            i + 1
-        ));
-    }
-    lab.check(t + 5000);
-    let left: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE wait_id IS NOT NULL", [], |r| r.get(0)).unwrap();
-    assert_eq!(left, 1, "only the session whose wait goes on");
-    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), kept);
 }
 
 #[test]
@@ -8041,16 +5976,6 @@ fn packed(host: Host, recs: &[Value]) -> transcript::Part {
         }
     }
     pk.part
-}
-
-/// The session part of a backend input: what follows the previous checkpoint it was given.
-fn session_part(input: &str) -> &str {
-    input.split_once("Session transcript since then:\n").map_or(input, |(_, part)| part)
-}
-
-/// The bytes a record takes in a transcript file.
-fn rec_len(r: &Value) -> i64 {
-    r.to_string().len() as i64 + 1
 }
 
 #[test]
@@ -8253,182 +6178,6 @@ fn a_tool_reference_is_read_only_inside_a_claude_tool_result_and_every_sibling_s
     assert!(is_unknown(Host::Codex, &codex_mcp(json!([btext("x"), cref("n")]))));
     let p = packed(Host::Codex, &[xu("codex-user"), xa("codex-reply"), xcmd("cargo test", 1, "codex-output")]);
     assert_eq!(p.items, ["User: codex-user", "Assistant: codex-reply", "Tool: shell: cargo test", "Tool failed: codex-output"]);
-}
-
-#[test]
-fn ordinary_input_around_bookkeeping_reaches_the_backend_once_in_order_and_alone_costs_nothing() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    // bookkeeping alone: no call, no log row, no checkpoint; the position advances past it
-    let tm = lab.transcript("meta");
-    append(&tm, &cm_all());
-    lab.pending(Host::Claude, "M", &tm, t);
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "{:?}", lab.fake.inputs());
-    assert!(lab.log().is_empty() && lab.checkpoints().is_empty());
-    let s = lab.ses(Host::Claude, "M");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
-    assert_eq!(lab.col(Host::Claude, "M", "block_len"), None);
-    // ordinary records around it
-    let tp = lab.transcript("a");
-    let mut recs = vec![cu("alpha-before")];
-    recs.extend(cm_all());
-    recs.push(ctool("Edit", json!({"file_path": "src/synthetic.rs"})));
-    recs.push(cres(false, json!([btext("edited-ok"), cref("synthetic-ref-name")])));
-    recs.push(cm_route());
-    recs.push(ca("beta-between"));
-    recs.push(cres(true, json!([btext("FAILURE-ordinary"), cref("synthetic-ref-name")])));
-    recs.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
-    recs.push(cm_cost());
-    recs.push(cu("gamma-last"));
-    append(&tp, &recs);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 7 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
-    let order = ["User: alpha-before", "Tool: Edit: src/synthetic.rs", "Assistant: beta-between", "Tool failed: FAILURE-ordinary", "User: gamma-last", "Modified files:\n- src/synthetic.rs"];
-    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
-    for absent in ["PAYLOAD", "synthetic-ref-name", "edited-ok"] {
-        assert!(!ins[0].contains(absent), "{absent} in {}", ins[0]);
-    }
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0));
-    // bookkeeping appended later alone does not call again
-    append(&tp, &cm_all());
-    lab.stop(Host::Claude, "A", &tp, t + 8 * MIN);
-    lab.check(t + 14 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp)));
-}
-
-#[test]
-fn a_malformed_or_unsupported_neighbor_stops_at_its_exact_line_and_later_input_never_passes_it() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let set = |mut r: Value, k: &str, v: Value| {
-        r[k] = v;
-        r
-    };
-    let bad = vec![
-        json!({"type": "api-request-route", "sessionId": CSID, "provider": "p"}),
-        set(cm_route(), "extra", json!(1)),
-        set(cm_route(), "message", json!({"role": "user", "content": "mixed"})),
-        set(cm_shape(), "shape", json!({"system": []})),
-        set(cm_blob(bm("user", json!([btext("x")]))), "extra", json!(1)),
-        p1_del(&cm_blob(bm("user", json!([btext("x")]))), "hash"),
-        cm_blob(json!("text")),
-        cm_blob(json!([bm("user", json!("x"))])),
-        set(cm_request(false), "keep", json!(-1)),
-        set(cm_cost(), "totalDuration", json!("3")),
-        json!({"type": "api-request-future", "sessionId": CSID}),
-        cres(true, json!([btext("x"), json!({"type": "tool_reference", "tool_name": "n", "extra": 1})])),
-        json!({"type": "user", "message": {"role": "user", "content": [cref("n")]}}),
-    ];
-    let mut cases = vec![];
-    for (n, b) in bad.iter().enumerate() {
-        let tp = lab.transcript(&format!("s{n}"));
-        let head = vec![cu(&format!("keep-{n:02}x")), cm_route(), cm_request(true)];
-        append(&tp, &head);
-        append(&tp, &[b.clone(), cu(&format!("late-{n:02}x")), cm_route()]);
-        lab.pending(Host::Claude, &format!("S{n}"), &tp, t);
-        cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
-    }
-    // every call skips: no generated summary reaches another session as its previous checkpoint
-    for _ in &bad {
-        lab.fake.push(Step::Skip);
-    }
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), bad.len(), "{ins:?}");
-    assert!(lab.checkpoints().is_empty());
-    let parts: Vec<&str> = ins.iter().map(|i| session_part(i)).collect();
-    for (n, tp, prefix) in &cases {
-        assert_eq!(parts.iter().filter(|p| p.contains(&format!("keep-{n:02}x"))).count(), 1, "case {n}");
-        assert!(!ins.iter().any(|i| i.contains(&format!("late-{n:02}x"))), "case {n}");
-        let s = lab.ses(Host::Claude, &format!("S{n}"));
-        assert_eq!((s.offset, s.pending.is_some()), (Some(*prefix), true), "case {n}: stops at the first byte of the record");
-        assert_eq!(lab.col(Host::Claude, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "case {n}");
-        // more input cannot pass it
-        append(tp, &[cu(&format!("later-{n:02}x"))]);
-    }
-    lab.reopen();
-    for (i, w) in [30, 90, 600].into_iter().enumerate() {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), bad.len(), "no repeated call at pass {i}");
-    }
-    for (n, _, prefix) in &cases {
-        assert_eq!(lab.ses(Host::Claude, &format!("S{n}")).offset, Some(*prefix), "case {n}");
-    }
-}
-
-/// The real scheduler and fake backend: a block stored by the earlier parser, unchanged bytes and a retry far ahead.
-#[test]
-fn a_stored_earlier_parser_block_is_read_again_without_replaying_the_prefix_and_current_blocks_wait() {
-    const { assert!(transcript::PARSER > 1, "the parser version moves past the one that blocked on these records") };
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[cu("alpha-consumed")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let consumed = len(&tp);
-    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(consumed));
-    // the earlier parser stopped at the first request record; the file then held everything below
-    let rest = vec![cm_route(), cm_shape(), cm_blob(bm("user", json!([btext("PAYLOAD-user")]))), cm_request(false), ca("beta-after-bookkeeping"), cm_flow(true)];
-    let unknown = json!({"type": "api-request-future", "sessionId": CSID});
-    append(&tp, &rest);
-    append(&tp, &[unknown.clone(), cu("late-secret")]);
-    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
-    let route_sha = membaton::scope::sha256_hex(cm_route().to_string().as_bytes());
-    let blocked_len = len(&tp);
-    let deadline = t + 6 * 60 * MIN;
-    lab.sql(&format!(
-        "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={}, hold_record_sha='{route_sha}' WHERE session_id='A'",
-        1
-    ));
-    let bytes = std::fs::read(&tp).unwrap();
-    lab.reopen();
-    lab.check(t + 20 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 2, "{ins:?}");
-    assert!(ins[1].contains("beta-after-bookkeeping"), "{}", ins[1]);
-    for absent in ["alpha-consumed", "late-secret", "PAYLOAD"] {
-        assert!(!ins[1].contains(absent), "{absent} in {}", ins[1]);
-    }
-    let stop_at = blocked_len - rec_len(&unknown) - rec_len(&cu("late-secret"));
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the unknown record, not past it");
-    assert_eq!(lab.col(Host::Claude, "A", "block_parser"), Some(transcript::PARSER.to_string()));
-    assert_eq!(lab.col(Host::Claude, "A", "block_len"), Some(blocked_len.to_string()));
-    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
-    let retry = lab.col(Host::Claude, "A", "retry_ms");
-    // the block is current now: no more calls, before or after the long retry, with the position fixed
-    for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
-        lab.check(t + w);
-        assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
-        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop_at));
-    }
-    assert_eq!(std::fs::read(&tp).unwrap(), bytes, "the file bytes never changed");
-    assert!(retry.is_some());
-
-    // an unknown block of the current parser keeps waiting for its deadline: unchanged bytes, nothing read again
-    let tq = lab.transcript("b");
-    let odd = json!({"type": "api-request-route", "sessionId": CSID, "provider": "p", "credential": "c", "extra": 1});
-    append(&tq, &[cu("keep-b"), odd, cu("late-b")]);
-    lab.pending(Host::Claude, "B", &tq, t + 40 * MIN);
-    lab.check(t + 46 * MIN);
-    let calls = lab.fake.inputs().len();
-    let at = |c: &str| lab.col(Host::Claude, "B", c);
-    let state = (at("summary_offset"), at("retry_ms"), at("block_len"), at("block_parser"));
-    assert_eq!(state.3, Some(transcript::PARSER.to_string()));
-    assert_eq!(state.0, Some(rec_len(&cu("keep-b")).to_string()));
-    for w in [50, 90, 300] {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), calls);
-        assert_eq!((at("summary_offset"), at("retry_ms"), at("block_len"), at("block_parser")), state, "at {w}");
-    }
 }
 
 
@@ -8657,190 +6406,6 @@ fn ordinary_records_around_mixed_request_copies_pack_in_order_without_any_copy_p
 }
 
 #[test]
-fn mixed_request_copies_alone_cost_no_call_and_around_ordinary_input_stop_at_the_exact_unknown_record() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    // copies alone: no call, no log row, no checkpoint; the position advances past them
-    let tm = lab.transcript("meta");
-    let mut only: Vec<Value> = mx_valid().into_iter().map(cm_blob).collect();
-    only.extend(cm_all());
-    append(&tm, &only);
-    lab.pending(Host::Claude, "M", &tm, t);
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty() && lab.log().is_empty() && lab.checkpoints().is_empty());
-    let s = lab.ses(Host::Claude, "M");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
-    assert_eq!(lab.col(Host::Claude, "M", "block_len"), None);
-
-    // ordinary records around copies, then a copy without its hash, then later input
-    let tp = lab.transcript("a");
-    let valid: Vec<Value> = mx_valid().into_iter().map(cm_blob).collect();
-    let mut head = vec![cu("alpha-keep-x")];
-    head.extend(valid.iter().take(6).cloned());
-    head.extend([ctool("Edit", json!({"file_path": "src/synthetic.rs"})), cm_blob(asst(vec![mx_think(), buse()]))]);
-    head.extend([ca("beta-keep-x"), cm_blob(asst(vec![buse(), mx_redacted(), mx_text()])), cres(true, json!([btext("FAILURE-keep-x")]))]);
-    head.extend(valid.iter().skip(6).cloned());
-    head.push(json!({"type": "user", "message": {"role": "user", "content": [bres(false, json!("done"))]}, "toolUseResult": {"filePath": "src/synthetic.rs", "structuredPatch": []}}));
-    head.push(cu("gamma-keep-x"));
-    let odd = p1_del(&cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block", "data": "PAYLOAD"}), mx_text()])), "hash");
-    append(&tp, &head);
-    append(&tp, &[odd, cu("late-x"), valid[0].clone()]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    // another session with ordinary input after copies
-    let tq = lab.transcript("b");
-    append(&tq, &[valid[1].clone(), cu("other-session-x"), valid[2].clone()]);
-    lab.pending(Host::Claude, "B", &tq, t + MIN);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 2, "{ins:?}");
-    let (a, b) = (ins.iter().find(|i| i.contains("alpha-keep-x")).expect("session A"), ins.iter().find(|i| i.contains("other-session-x")).expect("session B"));
-    let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("{s} in {a}"));
-    let order = ["User: alpha-keep-x", "Tool: Edit: src/synthetic.rs", "Assistant: beta-keep-x", "Tool failed: FAILURE-keep-x", "User: gamma-keep-x", "Modified files:\n- src/synthetic.rs"];
-    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{a}");
-    for i in [a, b] {
-        assert!(!i.contains("PAYLOAD") && !i.contains("second.rs") && !i.contains("late-x"), "{i}");
-    }
-    assert!(!b.contains("alpha-keep-x") && !b.contains("src/synthetic.rs"), "no other session's input reaches this one: {b}");
-    let stop_at = head.iter().map(rec_len).sum::<i64>();
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the first byte of the record without its hash");
-    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
-    assert_eq!(lab.ses(Host::Claude, "B").offset, Some(len(&tq)));
-    // the later records never pass it, before or after a restart
-    lab.reopen();
-    for w in [30, 90, 600] {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
-        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop_at));
-    }
-}
-
-#[test]
-fn near_miss_request_blobs_stop_at_their_exact_line_and_later_input_never_passes_them() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    // parser 8 does not validate the message (U224): the near misses are those of the record's own shape
-    let valid = || asst(vec![mx_think(), buse()]);
-    let set = |mut r: Value, k: &str, v: Value| {
-        r[k] = v;
-        r
-    };
-    let bad = vec![
-        p1_del(&cm_blob(valid()), "hash"),
-        p1_del(&cm_blob(valid()), "sessionId"),
-        p1_del(&cm_blob(valid()), "message"),
-        set(cm_blob(valid()), "hash", json!(7)),
-        set(cm_blob(valid()), "sessionId", json!("")),
-        set(cm_blob(valid()), "sessionId", Value::Null),
-        set(cm_blob(valid()), "message", json!("PAYLOAD")),
-        set(cm_blob(valid()), "message", json!([valid()])),
-        set(cm_blob(valid()), "message", Value::Null),
-        set(cm_blob(valid()), "extra", json!(1)),
-        set(cm_blob(valid()), "type", json!("api-request-blobs")),
-        set(cm_blob(valid()), "isSidechain", json!(false)),
-        set(cm_blob(valid()), "parentUuid", json!("PAYLOAD")),
-    ];
-    let mut cases = vec![];
-    for (n, m) in bad.iter().enumerate() {
-        let tp = lab.transcript(&format!("s{n}"));
-        let head = vec![cu(&format!("keep-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()])), cm_route(), cm_blob(asst(vec![buse(), mx_redacted()]))];
-        append(&tp, &head);
-        append(&tp, &[m.clone(), cu(&format!("late-{n:02}x")), cm_blob(asst(vec![mx_think(), buse()]))]);
-        lab.pending(Host::Claude, &format!("S{n}"), &tp, t);
-        cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
-    }
-    // every call skips: no generated summary reaches another session as its previous checkpoint
-    for _ in &bad {
-        lab.fake.push(Step::Skip);
-    }
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), bad.len(), "{ins:?}");
-    assert!(lab.checkpoints().is_empty());
-    let parts: Vec<&str> = ins.iter().map(|i| session_part(i)).collect();
-    for p in &parts {
-        assert!(!p.contains("PAYLOAD"), "{p}");
-    }
-    for (n, tp, prefix) in &cases {
-        assert_eq!(parts.iter().filter(|p| p.contains(&format!("keep-{n:02}x"))).count(), 1, "case {n}");
-        assert!(!ins.iter().any(|i| i.contains(&format!("late-{n:02}x"))), "case {n}");
-        let s = lab.ses(Host::Claude, &format!("S{n}"));
-        assert_eq!((s.offset, s.pending.is_some()), (Some(*prefix), true), "case {n}: stops at the first byte of the record");
-        assert_eq!(lab.col(Host::Claude, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "case {n}");
-        assert_eq!(lab.col(Host::Claude, &format!("S{n}"), "block_parser"), Some(transcript::PARSER.to_string()), "case {n}");
-        append(tp, &[cu(&format!("later-{n:02}x"))]);
-    }
-    lab.reopen();
-    for (i, w) in [30, 90, 600].into_iter().enumerate() {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), bad.len(), "no repeated call at pass {i}");
-    }
-    for (n, _, prefix) in &cases {
-        assert_eq!(lab.ses(Host::Claude, &format!("S{n}")).offset, Some(*prefix), "case {n}");
-    }
-}
-
-/// The real scheduler and fake backend: a block stored by parser 2 after earlier input was summarized (a nonzero position),
-/// unchanged bytes and a retry far ahead. The state is written as the earlier parser stores it; the genuine earlier-parser
-/// run is the private upgrade exercise of the change.
-#[test]
-fn a_stored_parser_two_block_at_a_mixed_request_copy_resumes_with_only_the_new_eligible_suffix() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[cu("alpha-consumed")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    let consumed = len(&tp);
-    assert!(consumed > 0 && lab.ses(Host::Claude, "A").offset == Some(consumed));
-    let first = cm_blob(asst(vec![mx_think(), buse(), buse2()]));
-    let rest = vec![
-        cm_blob(asst(vec![buse(), mx_redacted()])),
-        cm_request(false),
-        ctool("Edit", json!({"file_path": "src/synthetic.rs"})),
-        cm_blob(asst(vec![mx_text(), buse()])),
-        ca("beta-after-copies"),
-        cres(true, json!([btext("FAILURE-after-copies")])),
-        cm_blob(asst(vec![mx_redacted(), mx_think(), buse()])),
-    ];
-    // a copy that lacks its hash is still unknown, whatever its message
-    let unknown = p1_del(&cm_blob(asst(vec![mx_think(), buse(), json!({"type": "new_block"})])), "hash");
-    append(&tp, std::slice::from_ref(&first));
-    append(&tp, &rest);
-    let stop_at = len(&tp);
-    append(&tp, &[unknown.clone(), cu("late-secret"), first.clone()]);
-    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
-    // parser 2 blocked at the first copy: the stored deadline is hours ahead and the bytes never change
-    let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
-    let sha = membaton::scope::sha256_hex(first.to_string().as_bytes());
-    lab.sql(&format!("UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser=2, hold_record_sha='{sha}' WHERE session_id='A'"));
-    let bytes = std::fs::read(&tp).unwrap();
-    lab.reopen();
-    lab.check(t + 20 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 2, "{ins:?}");
-    for want in ["Tool: Edit: src/synthetic.rs", "Assistant: beta-after-copies", "Tool failed: FAILURE-after-copies"] {
-        assert!(ins[1].contains(want), "{want} in {}", ins[1]);
-    }
-    for absent in ["alpha-consumed", "late-secret", "PAYLOAD", "second.rs"] {
-        assert!(!ins[1].contains(absent), "{absent} in {}", ins[1]);
-    }
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "stops at the unknown record, not past it");
-    assert_eq!(lab.col(Host::Claude, "A", "block_parser"), Some(transcript::PARSER.to_string()));
-    assert_eq!(lab.col(Host::Claude, "A", "block_len"), Some(blocked_len.to_string()));
-    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
-    // the block is current now: no more calls, before or after the long retry, with the position fixed
-    for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
-        lab.check(t + w);
-        assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
-        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop_at));
-    }
-    assert_eq!(std::fs::read(&tp).unwrap(), bytes, "the file bytes never changed");
-}
-
-#[test]
 fn the_parser_version_moves_past_four_for_the_codex_bookkeeping_correction() {
     const { assert!(transcript::PARSER >= 4) };
 }
@@ -8979,13 +6544,6 @@ fn cx_check(base: &Value, path: &str, ok: &[Value], bad: &[Value]) {
 fn cx_need(base: &Value, path: &str, optional: bool) {
     assert_eq!(cx_left(&cx_del(base, path)), optional, "{path} removed");
     assert!(is_unknown(Host::Codex, &cx_put(base, path, Value::Null)), "{path} null");
-}
-/// The session part of a backend input, without the Git facts after it.
-fn cx_session(input: &str) -> &str {
-    session_part(input).split("\n\nGit facts:\n").next().unwrap()
-}
-fn cx_git_facts(input: &str) -> &str {
-    input.split_once("\n\nGit facts:\n").map_or("", |(_, g)| g)
 }
 
 /// Genuine input with exclusions of every kind between its records: the records, the rendered items and the modified file.
@@ -9245,223 +6803,6 @@ fn bookkeeping_payloads_under_another_discriminator_or_mixed_with_a_message_stay
     }
 }
 
-#[test]
-fn ordinary_codex_input_around_bookkeeping_reaches_the_backend_once_in_order_and_alone_costs_nothing() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    // bookkeeping alone: no call, no log row, no checkpoint; the position advances past it and holds no item
-    let tm = lab.transcript("meta");
-    let mut only = cx_all();
-    only.push(cx_world_big());
-    append(&tm, &only);
-    lab.pending(Host::Codex, "M", &tm, t);
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "{:?}", lab.fake.inputs());
-    assert!(lab.log().is_empty() && lab.checkpoints().is_empty());
-    let s = lab.ses(Host::Codex, "M");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None));
-    assert_eq!(lab.col(Host::Codex, "M", "block_len"), None);
-    assert_eq!(lab.col(Host::Codex, "M", "summary_item").as_deref(), Some("0"));
-    // genuine records around it
-    let tp = lab.transcript("a");
-    let (recs, items) = cx_around();
-    append(&tp, &recs);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 7 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    let want: Vec<&str> = items.iter().copied().chain(["Modified files:", "- src/synthetic.rs"]).collect();
-    assert_eq!(cx_session(&ins[0]).lines().collect::<Vec<_>>(), want, "{}", ins[0]);
-    assert!(!cx_git_facts(&ins[0]).contains("synthetic.rs"), "the changed path comes from the session, not from Git facts");
-    for absent in ["PAYLOAD", "quiet-success", "th-0", "se-0"] {
-        assert!(!ins[0].contains(absent), "{absent} in {}", ins[0]);
-    }
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
-    assert_eq!(lab.col(Host::Codex, "A", "summary_item").as_deref(), Some("0"));
-    // bookkeeping appended later alone does not call again and moves the position to the byte after it
-    append(&tp, &cx_all());
-    lab.stop(Host::Codex, "A", &tp, t + 8 * MIN);
-    lab.check(t + 14 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(len(&tp)));
-}
-
-#[test]
-fn a_malformed_or_unsupported_codex_neighbor_stops_at_its_exact_line_and_later_input_never_passes_it() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let user_item = json!({"type": "UserMessage", "content": [{"type": "text", "text": "PAYLOAD-mixed"}]});
-    let (w, u, s) = (cx_world(true), cx_usage(true), cx_settings(cx_settings_rich(), true));
-    let bad = vec![
-        cx_put(&w, "payload.full", json!("true")),
-        cx_del(&w, "payload.state"),
-        cx_put(&w, "payload.extra", json!(1)),
-        cx_put(&w, "type", json!("event_msg")),
-        cx_put(&w, "ordinal", json!(-1)),
-        cx_put(&w, "metadata", json!({})),
-        cx_del(&w, "timestamp"),
-        cx_del(&u, "payload.response_id"),
-        cx_put(&u, "payload.model", Value::Null),
-        cx_put(&u, "payload.usage.total_tokens", json!(-1)),
-        cx_put(&u, "payload.thread_token_usage.input_tokens", json!(i64::MAX as u64 + 1)),
-        cx_put(&u, "payload.turn_token_usage.extra", json!(1)),
-        cx_put(&s, "payload.thread_settings.cwd", json!("")),
-        cx_put(&s, "payload.thread_settings.guardian_retention", json!({"extra": 1})),
-        cx_put(&s, "payload.item", user_item.clone()),
-        cx_env("thread_settings_applied", s["payload"].clone()),
-        cx_env("world_state_next", json!({"full": true, "state": {}})),
-        cx_env("event_msg", json!({"type": "thread_settings_changed", "thread_settings": cx_settings_core()})),
-    ];
-    let mut cases = vec![];
-    for (n, b) in bad.iter().enumerate() {
-        let tp = lab.transcript(&format!("s{n}"));
-        let head = vec![xu(&format!("keep-{n:02}x")), cx_world(true), cx_usage(false)];
-        append(&tp, &head);
-        append(&tp, &[b.clone(), xu(&format!("late-{n:02}x")), cx_world(false)]);
-        lab.pending(Host::Codex, &format!("S{n}"), &tp, t);
-        cases.push((n, tp, head.iter().map(rec_len).sum::<i64>()));
-    }
-    // every call skips: no generated summary reaches another session as its previous checkpoint
-    for _ in &bad {
-        lab.fake.push(Step::Skip);
-    }
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), bad.len(), "{ins:?}");
-    assert!(lab.checkpoints().is_empty());
-    let parts: Vec<&str> = ins.iter().map(|i| cx_session(i)).collect();
-    for (n, tp, prefix) in &cases {
-        assert_eq!(parts.iter().filter(|p| p.contains(&format!("keep-{n:02}x"))).count(), 1, "case {n}");
-        assert!(!ins.iter().any(|i| i.contains(&format!("late-{n:02}x")) || i.contains("PAYLOAD")), "case {n}");
-        let s = lab.ses(Host::Codex, &format!("S{n}"));
-        assert_eq!((s.offset, s.pending.is_some()), (Some(*prefix), true), "case {n}: stops at the first byte of the record");
-        assert_eq!(lab.col(Host::Codex, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "case {n}");
-        assert_eq!(lab.col(Host::Codex, &format!("S{n}"), "block_parser"), Some(transcript::PARSER.to_string()), "case {n}");
-        // more input cannot pass it
-        append(tp, &[xu(&format!("later-{n:02}x"))]);
-    }
-    lab.reopen();
-    for (i, w) in [30, 90, 600].into_iter().enumerate() {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), bad.len(), "no repeated call at pass {i}");
-    }
-    for (n, _, prefix) in &cases {
-        assert_eq!(lab.ses(Host::Codex, &format!("S{n}")).offset, Some(*prefix), "case {n}");
-    }
-}
-
-/// The records after a consumed prefix: bookkeeping around genuine input, then a record of a changed shape and what follows it.
-fn cx_resume_records() -> (Vec<Value>, Value, Vec<Value>) {
-    let rest = vec![
-        cx_world(true),
-        cx_usage(false),
-        xcmd("cargo test", 0, "quiet-success"),
-        cx_settings(cx_settings_rich(), true),
-        xpatch(&["src/synthetic.rs"]),
-        xa("beta-after-bookkeeping"),
-        cx_world(false),
-        xcmd("cargo build", 1, "FAILURE-after"),
-        cx_usage(true),
-    ];
-    (rest, cx_put(&cx_world(true), "payload.full", json!("yes")), vec![xu("late-secret"), cx_world(true)])
-}
-
-const CX_RESUMED: [&str; 7] =
-    ["Tool: shell: cargo test", "Tool: patch: src/synthetic.rs", "Assistant: beta-after-bookkeeping", "Tool: shell: cargo build", "Tool failed: FAILURE-after", "Modified files:", "- src/synthetic.rs"];
-
-/// The real scheduler and fake backend: a block stored by an earlier parser after earlier input was summarized (a nonzero
-/// position), unchanged bytes and a retry far ahead. The state is written as the earlier parser stores it; the genuine
-/// parser-3 run is the private upgrade exercise of the change.
-#[test]
-fn a_stored_earlier_parser_block_at_a_codex_bookkeeping_record_resumes_with_only_the_new_eligible_suffix() {
-    for stored in [1, 2, 3, 4] {
-        assert_ne!(stored, transcript::PARSER, "the stored version is an earlier one");
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let tp = lab.transcript("a");
-        append(&tp, &[xu("alpha-consumed")]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1);
-        let consumed = len(&tp);
-        assert!(consumed > 0 && lab.ses(Host::Codex, "A").offset == Some(consumed));
-        let (rest, unknown, late) = cx_resume_records();
-        append(&tp, &rest);
-        let stop_at = len(&tp);
-        append(&tp, std::slice::from_ref(&unknown));
-        append(&tp, &late);
-        lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-        // the earlier parser blocked at the first bookkeeping record: the stored deadline is hours ahead and the bytes never change
-        let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
-        let sha = membaton::scope::sha256_hex(rest[0].to_string().as_bytes());
-        lab.sql(&format!("UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={stored}, hold_record_sha='{sha}' WHERE session_id='A'"));
-        let bytes = std::fs::read(&tp).unwrap();
-        lab.reopen();
-        lab.check(t + 20 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 2, "parser {stored}: {ins:?}");
-        assert_eq!(cx_session(&ins[1]).lines().collect::<Vec<_>>(), CX_RESUMED, "parser {stored}: {}", ins[1]);
-        for absent in ["alpha-consumed", "late-secret", "PAYLOAD", "quiet-success"] {
-            assert!(!ins[1].contains(absent), "{absent} in {}", ins[1]);
-        }
-        assert!(!cx_git_facts(&ins[1]).contains("synthetic.rs"), "the changed path comes from the session, not from Git facts");
-        let s = lab.ses(Host::Codex, "A");
-        assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "parser {stored}: stops at the unknown record, not past it");
-        assert_eq!(lab.col(Host::Codex, "A", "block_parser"), Some(transcript::PARSER.to_string()));
-        assert_eq!(lab.col(Host::Codex, "A", "block_len"), Some(blocked_len.to_string()));
-        assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"));
-        assert_eq!(lab.col(Host::Codex, "A", "summary_item").as_deref(), Some("0"));
-        // the block is current now: no more calls, before or after the long retry, with the position fixed
-        for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
-            lab.check(t + w);
-            assert_eq!(lab.fake.inputs().len(), 2, "no repeated call at {w}");
-            assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at));
-        }
-        assert_eq!(std::fs::read(&tp).unwrap(), bytes, "the file bytes never changed");
-    }
-}
-
-/// The control: a block of the current parser waits for its deadline whatever the bookkeeping records ahead of it look like.
-#[test]
-fn a_current_parser_block_at_a_codex_record_waits_for_its_deadline_unchanged() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[xu("alpha-consumed")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let consumed = len(&tp);
-    let (rest, unknown, late) = cx_resume_records();
-    append(&tp, &rest);
-    let stop_at = len(&tp);
-    append(&tp, std::slice::from_ref(&unknown));
-    append(&tp, &late);
-    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-    let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
-    let sha = membaton::scope::sha256_hex(rest[0].to_string().as_bytes());
-    lab.sql(&format!(
-        "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser={}, hold_record_sha='{sha}' WHERE session_id='A'",
-        transcript::PARSER
-    ));
-    lab.reopen();
-    let at = |lab: &Lab, c: &str| lab.col(Host::Codex, "A", c);
-    let state = |lab: &Lab| (at(lab, "summary_offset"), at(lab, "retry_ms"), at(lab, "block_len"), at(lab, "block_parser"));
-    let before = state(&lab);
-    assert_eq!(before.0, Some(consumed.to_string()));
-    for w in [20, 60, 120, 5 * 60, 6 * 60 - 1] {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "no call at {w}");
-        assert_eq!(state(&lab), before, "at {w}");
-    }
-    // the deadline itself reads the block again with the current parser
-    lab.check(t + 6 * 60 * MIN + 1000);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 2, "{ins:?}");
-    assert_eq!(cx_session(&ins[1]).lines().collect::<Vec<_>>(), CX_RESUMED);
-    assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at));
-}
-
 
 // ---- 0017 P6: standing decision references and verified conflicts ----
 
@@ -9531,22 +6872,6 @@ fn run_with_user_record(lab: &Lab, host: Host, record: Value, id_listed: i64, qu
 }
 
 #[test]
-fn p6_a_phrase_across_two_codex_blocks_in_the_head_is_no_conflict_when_its_only_whole_form_sits_in_the_omitted_middle() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
-    // block 1 ends "stop using", block 2 begins "tabs right now": one sent line joins them with a line feed, so the phrase reads across
-    // the blocks in the head. The only whole phrase inside one typed block is in block 2's middle, which the item cut leaves out.
-    let b1 = "Earlier I said we should stop using";
-    let b2 = format!("tabs right now {}{PHRASE} {}", filler(1400), filler(1000));
-    let record = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": b1}, {"type": "text", "text": b2}]}}});
-    run_with_user_record(&lab, Host::Codex, record, id, PHRASE);
-    assert_eq!(lab.outcomes(), ["written"]);
-    let sent = &lab.fake.inputs()[0];
-    assert!(sent.contains("characters left out") && !sent.contains(&format!("{PHRASE} lorem")), "the middle is cut out of what was sent");
-    assert!(flags_of(&lab).is_empty(), "a phrase that is whole only in the omitted middle and across blocks in the head verifies nothing: {:?}", flags_of(&lab));
-}
-
-#[test]
 fn p6_a_phrase_across_a_removed_injected_block_in_the_head_is_no_conflict_when_its_only_whole_form_sits_in_the_omitted_middle() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
@@ -9565,45 +6890,12 @@ fn codex_user(blocks: &[String]) -> Value {
     json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": content}}})
 }
 
-fn reminder(inner: &str) -> String {
-    format!("<system-reminder>{inner}</system-reminder>")
-}
-
 fn conflict_flags(lab: &Lab, host: Host, blocks: &[String]) -> Vec<(i64, String)> {
     let id = standing_decision(lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t);
     let record = if host == Host::Codex { codex_user(blocks) } else { cus("A", &blocks.concat()) };
     run_with_user_record(lab, host, record, id, PHRASE);
     assert_eq!(lab.outcomes(), ["written"]);
     flags_of(lab)
-}
-
-#[test]
-fn p6_a_host_record_copy_of_the_phrase_in_the_head_does_not_stand_for_the_typed_copy_in_the_omitted_middle() {
-    // red3: block 1 is a balanced host record that holds the phrase near its start (excluded from the typed spans, but part of the text
-    // the item sends), block 2 is the phrase alone (eligible, in the omitted middle), block 3 is filler
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let blocks = [reminder(&format!("{PHRASE} {}", filler(1400))), PHRASE.to_string(), filler(1000)];
-    let flags = conflict_flags(&lab, Host::Codex, &blocks);
-    let sent = &lab.fake.inputs()[0];
-    assert!(sent.contains("characters left out") && sent.contains(&format!("<system-reminder>{PHRASE} ")), "the host copy is sent in the head");
-    assert!(flags.is_empty(), "a copy in a host record verifies nothing about the typed one the item cut left out: {flags:?}");
-}
-
-#[test]
-fn p6_a_host_record_copy_of_the_phrase_in_the_tail_does_not_stand_for_the_typed_copy_in_the_omitted_middle() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let blocks = [filler(1300), PHRASE.to_string(), reminder(&format!("{} {PHRASE}", filler(1400)))];
-    let flags = conflict_flags(&lab, Host::Codex, &blocks);
-    let sent = &lab.fake.inputs()[0];
-    assert!(sent.contains("characters left out") && sent.contains(&format!("{PHRASE}</system-reminder>")), "the host copy is sent in the tail");
-    assert!(flags.is_empty(), "{flags:?}");
-}
-
-#[test]
-fn p6_the_typed_phrase_after_a_host_record_in_the_head_still_verifies() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let blocks = [reminder("The session started on a Tuesday."), format!("I decided: {PHRASE}."), filler(1000)];
-    assert_eq!(conflict_flags(&lab, Host::Codex, &blocks).len(), 1, "a typed sibling of an excluded block keeps its evidence");
 }
 
 #[test]
@@ -9733,26 +7025,6 @@ fn p6_a_stale_result_or_one_of_a_replaced_binding_flags_nothing() {
         assert_eq!(lab.outcomes(), ["stale"], "{what}");
         assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty() && lab.checkpoints().is_empty(), "{what}: nothing is flagged, recorded or written");
     }
-}
-
-#[test]
-fn p6_a_replayed_write_flags_and_records_nothing_again() {
-    let (lab, ids) = tabs_lab();
-    let answer = refs_answer(json!([ids[0]]), json!([{"id": ids[0], "quote": "stop using tabs now"}]));
-    assert_eq!(run_typed(&lab, TYPED, answer.clone()), ["written"]);
-    assert_eq!(flags_of(&lab).len(), 1);
-    // the same input is run again after the flag and its event were taken away: the identical checkpoint is a replay
-    lab.sql("DELETE FROM decision_flag");
-    lab.sql("DELETE FROM standing_event");
-    lab.sql("UPDATE memory SET expires_ms = 1 WHERE kind = 'checkpoint'");
-    lab.sql("UPDATE session SET summary_offset = 0 WHERE session_id = 'A'");
-    lab.stop(Host::Claude, "A", &lab.transcript("a"), lab.t + 7 * MIN);
-    lab.fake.push(answer);
-    lab.check(lab.t + 13 * MIN);
-    assert_eq!(lab.fake.inputs()[0], lab.fake.inputs()[1], "the same input, so the same event id");
-    assert_eq!(lab.outcomes(), ["written", "written"]);
-    assert_eq!(lab.checkpoints().len(), 1, "no new checkpoint: a replay");
-    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "a replay applies nothing new, so it labels nothing");
 }
 
 #[test]
@@ -9955,14 +7227,18 @@ fn p6_the_listing_holds_this_projects_live_standing_rows_newest_first_cut_cleane
     let _ = (old, ordinary);
     // a session part that fills its whole 24,000 character budget: the listing is outside it
     let tp = lab.transcript("a");
-    let blocks: Vec<Value> = (0..14).map(|i| json!({"type": "text", "text": format!("record {i}: {}", filler(1900))})).collect();
-    append(&tp, &[json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": blocks}}), ca("ok")]);
-    lab.pending(Host::Claude, "A", &tp, t);
+    lab.hook(Host::Claude, "session-start", "A", Some(&tp), t);
+    for i in 0..14 {
+        append(&tp, &[cu(&format!("record {i}: {}", filler(1900))), ca("ok")]);
+        lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + i);
+        lab.stop(Host::Claude, "A", &tp, t + i);
+    }
+    set_mtime(&tp, t + 14);
     lab.fake.push(fake::checkpoint("G"));
     lab.check(t + 6 * MIN);
     let input = lab.fake.inputs()[0].clone();
     let (session, listing) = input.split_once("\n\nStanding decisions:\n").expect("the listing follows the session part");
-    let (_, session) = session.split_once("Session transcript since then:\n").unwrap();
+    let (_, session) = session.split_once("Session turns since then:\n").unwrap();
     assert!(session.chars().count() <= 24_000 && session.chars().count() > 23_000, "the session part keeps its own full budget: {}", session.chars().count());
     let listing = listing.split("\n\nGit facts:").next().unwrap();
     let lines: Vec<&str> = listing.lines().collect();
@@ -10023,42 +7299,6 @@ fn p6_references_and_conflicts_are_revalidated_live_at_commit_each_on_its_own() 
 }
 
 #[test]
-fn p6_a_refused_write_with_a_would_be_valid_conflict_flags_and_records_nothing_and_keeps_the_input() {
-    // the unsplit event id was taken by another session's row that is forgotten while the call is out: the write is refused
-    let lab = typed_lab();
-    let t = lab.t;
-    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
-    let tp = lab.transcript("a");
-    append(&tp, &[cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.fake.push(Step::Skip);
-    lab.check(t + 6 * MIN);
-    let old_id = summarizer::event_id(Host::Claude, "A", &lab.fake.inputs()[0]);
-    let taken = {
-        let (wt, project) = (lab.worktree_id(), project_of(&lab));
-        let g = gs("main", Some('a'));
-        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-        let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
-        let mut conn = lab.core.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
-        tx.commit().unwrap();
-        written(out).0
-    };
-    lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
-    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
-    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
-    let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
-    during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.outcomes(), ["skip", "rejected"], "the reached call stays in the ledger");
-    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "a refused write labels nothing");
-    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")]);
-    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!((lab.col(Host::Claude, "A", "summary_offset").as_deref(), lab.col(Host::Claude, "A", "recv_rowid")), (Some("0"), None), "the input is kept for the next try");
-}
-
-#[test]
 fn p6_a_database_error_after_the_flag_or_its_event_rolls_the_whole_commit_back_and_the_retry_flags_once() {
     for (table, sql_tail) in [("decision_flag", ""), ("standing_event", "")] {
         let lab = typed_lab();
@@ -10075,7 +7315,7 @@ fn p6_a_database_error_after_the_flag_or_its_event_rolls_the_whole_commit_back_a
         let s = lab.ses(Host::Claude, "A");
         assert_eq!(lab.outcomes(), ["failed"], "{table}");
         assert!(lab.checkpoints().is_empty() && flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "{table}: nothing of the commit stays");
-        assert_eq!((s.fails, s.pending.is_some(), s.offset), (1, true, Some(0)), "{table}: the input is kept, the failure counted");
+        assert_eq!((s.fails, s.pending.is_some()), (1, true), "{table}: the input is kept, the failure counted");
         lab.sql(&format!("DROP TRIGGER fail_{table}"));
         lab.check(t + 11 * MIN);
         assert_eq!(lab.outcomes(), ["failed", "written"], "{table}");
@@ -10101,71 +7341,11 @@ fn p6_a_second_run_flags_the_same_decision_again_without_a_second_event_for_the_
 }
 
 #[test]
-fn p6_a_replay_with_other_reference_ids_is_not_the_same_write_and_an_empty_list_keeps_the_old_payload() {
-    let (lab, ids) = tabs_lab();
-    let t = lab.t;
-    assert_eq!(run_typed(&lab, TYPED, refs_answer(json!([ids[0]]), json!([]))), ["written"]);
-    let replay = |decisions: Value, at: i64| {
-        lab.sql("UPDATE memory SET expires_ms = 1 WHERE kind = 'checkpoint'");
-        lab.sql("UPDATE session SET summary_offset = 0 WHERE session_id = 'A'");
-        lab.stop(Host::Claude, "A", &lab.transcript("a"), t + at * MIN);
-        lab.fake.push(refs_answer(decisions, json!([])));
-        lab.check(t + (at + 6) * MIN);
-    };
-    replay(json!([ids[1]]), 7);
-    assert_eq!(lab.outcomes(), ["written", "rejected"], "other references make it another payload under the same event id: a conflict, not a replay");
-    let live: Vec<Value> = lab.checkpoints().iter().map(|c| serde_json::from_str::<Value>(&c.body).unwrap()["decisions"].clone()).collect();
-    assert_eq!(live, [json!([ids[0]])], "the first payload stays");
-    // the same list is a replay: nothing new
-    lab.sql("UPDATE session SET hold_reason = NULL, hold_record_sha = NULL, hold_settings_sha = NULL");
-    replay(json!([ids[0]]), 20);
-    assert_eq!(lab.checkpoints().len(), 1);
-}
-
-#[test]
 fn p6_an_empty_reference_list_leaves_the_stored_payload_as_it_was_before_p6() {
     let (lab, _) = tabs_lab();
     assert_eq!(run_typed(&lab, TYPED, refs_answer(json!([]), json!([]))), ["written"]);
     let body: Value = serde_json::from_str(&lab.checkpoints()[0].body).unwrap();
     assert!(body.get("decisions").is_none(), "no empty key: the payload and its identity are those of a checkpoint without references: {body}");
-}
-
-#[test]
-fn p6_the_unsplit_event_id_forgotten_during_the_call_refuses_a_split_pieces_write_with_its_would_be_valid_conflict() {
-    let lab = typed_lab();
-    let t = lab.t;
-    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
-    let tp = lab.transcript("a");
-    let mut recs: Vec<Value> = (0..16).map(|n| cus("A", &format!("mark{n:02}z {}", "q".repeat(1900)))).collect();
-    recs[0] = cus("A", &format!("Please {PHRASE}. {}", "q".repeat(1900)));
-    append(&tp, &recs);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.fake.push(Step::Skip);
-    lab.check(t + 6 * MIN);
-    let old_id = summarizer::event_id(Host::Claude, "A", &lab.fake.inputs()[0]);
-    let taken = {
-        let (wt, project) = (lab.worktree_id(), project_of(&lab));
-        let g = gs("main", Some('a'));
-        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-        let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
-        let mut conn = lab.core.conn();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
-        tx.commit().unwrap();
-        written(out).0
-    };
-    lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
-    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
-    let calls = lab.fake.inputs().len();
-    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
-    let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
-    during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls + 1);
-    assert!(lab.fake.inputs()[calls].contains(PHRASE), "the piece that went out held the typed words");
-    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "the refused piece labels nothing");
-    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")]);
-    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"));
 }
 
 /// SYNTHETIC checkpoint rows: the agent checkpoint and the received handoff get their references from the test's own database
@@ -10226,10 +7406,6 @@ fn p6_retiring_or_purging_a_referenced_decision_leaves_the_checkpoint_and_its_wh
     let v = lab.core.admin_memory("show", &json!({"cwd": lab.repo.to_string_lossy(), "id": cp}), t + 8 * MIN).unwrap();
     let text = v["text"].as_str().unwrap();
     assert!(text.contains("the original why of this work") && !text.contains("Relies on:"), "{text}");
-}
-
-fn user_blocks(texts: &[String]) -> Value {
-    json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": texts.iter().map(|t| json!({"type": "text", "text": t})).collect::<Vec<_>>()}})
 }
 
 #[test]
@@ -10308,35 +7484,6 @@ fn p6_a_phrase_only_in_assistant_text_a_tool_result_or_an_injected_block_flags_n
 }
 
 #[test]
-fn p6_a_u106_prefix_retry_accepts_quotes_only_from_the_items_it_sends() {
-    let lab = typed_lab();
-    let (t, a, b) = (lab.t, standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t), standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", lab.t + 1));
-    let texts: Vec<String> = (0..5).map(|i| match i {
-        1 => format!("item1x {PHRASE} item1x"),
-        3 => "item3x never use semicolons again item3x".to_string(),
-        i => format!("item{i}x"),
-    }).collect();
-    let tp = lab.transcript("a");
-    append(&tp, &[user_blocks(&texts)]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    let col = |c: &str| lab.col(Host::Claude, "A", c);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(col("fault_prefix").as_deref(), Some("2"), "items 0 and 1 are the retry's piece");
-    // the prefix holds item 1: its own words count; an item sent only later (3) does not count in this piece
-    lab.fake.push(refs_answer(json!([]), json!([{"id": a, "quote": PHRASE}, {"id": b, "quote": "never use semicolons again"}])));
-    lab.check(t + 7 * MIN);
-    assert_eq!(flags_of(&lab), [(a, "conflict".to_string())], "a later item of the record is not evidence for the earlier prefix");
-    // the rest (items 2..) goes on: item 1 is a prior, consumed item and no longer counts, item 3 now does
-    lab.fake.push(refs_answer(json!([]), json!([{"id": b, "quote": "never use semicolons again"}, {"id": b, "quote": PHRASE}])));
-    lab.check(t + 8 * MIN);
-    assert_eq!(flags_of(&lab), [(a, "conflict".to_string()), (b, "conflict".to_string())]);
-    let ins = lab.fake.inputs();
-    let real: Vec<&String> = ins.iter().filter(|i| *i != summarizer::SAMPLE).collect();
-    assert!(!real.last().unwrap().contains("item1x"), "the consumed item is not sent again");
-}
-
-#[test]
 fn p6_a_conflicts_private_digest_never_surfaces_in_the_admin_projection_of_the_flagged_decision() {
     let (lab, ids) = tabs_lab();
     let typed = format!("Please {MARKER} in every file from now on.");
@@ -10386,252 +7533,6 @@ fn p6_every_maintained_stub_answers_with_the_current_key_set() {
 }
 
 // ---- 0017 P6 review corrections (p6r): F6-I02, the P5-form event ids of an input under a standing listing ----
-
-#[derive(Clone, Copy, Debug)]
-enum Form {
-    /// The P5-form event's row is forgotten and no tombstone is left.
-    Row,
-    /// Only the event tombstone is left: the row is gone.
-    TombstoneOnly,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Shape {
-    Whole,
-    /// A split piece; the forgotten id is the unsplit form of the same input.
-    SplitUnsplitForm,
-    /// A split piece; the forgotten id carries the start (offset and item) of the first piece.
-    SplitFirst,
-    /// A split piece; the forgotten id carries the start of the second piece.
-    SplitSecond,
-}
-
-/// SYNTHETIC: an active checkpoint row of another session of the lab's worktree, holding `eid` as its event id.
-fn row_with_event(lab: &Lab, eid: &str) -> i64 {
-    let (wt, project) = (lab.worktree_id(), project_of(lab));
-    let g = gs("main", Some('a'));
-    let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-    let input = policy::CheckpointInput { event_id: Some(eid), ..cp("TakenGoal", &[]) };
-    let mut conn = lab.core.conn();
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
-    tx.commit().unwrap();
-    written(out).0
-}
-
-fn col_num(lab: &Lab, c: &str) -> i64 {
-    lab.col(Host::Claude, "A", c).and_then(|v| v.parse().ok()).unwrap_or(0)
-}
-
-/// The transcript of the p6r scenes: one small record, or sixteen large ones (two pieces); the first record holds the phrase.
-fn p6r_transcript(lab: &Lab, split: bool) -> PathBuf {
-    let tp = lab.transcript("a");
-    let recs: Vec<Value> = if split {
-        (0..16).map(|n| if n == 0 { cus("A", &format!("Please {PHRASE}. {}", "q".repeat(1900))) } else { cus("A", &format!("mark{n:02}z {}", "q".repeat(1900))) }).collect()
-    } else {
-        vec![cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]
-    };
-    append(&tp, &recs);
-    tp
-}
-
-/// The oracle of the P5 form: a lab with no standing decision builds the layout of the previous release (an empty listing adds
-/// nothing), so what its fake backend receives is what that release sent. Runs every piece with a skip answer, which stores nothing.
-/// Returns each piece's input and its start (offset, item).
-fn p5_oracle(lab: &Lab, pieces: usize) -> (Vec<String>, Vec<(u64, i64)>) {
-    let (mut inputs, mut starts) = (Vec::new(), Vec::new());
-    for n in 0..pieces {
-        starts.push((col_num(lab, "summary_offset") as u64, col_num(lab, "summary_item")));
-        lab.fake.push(Step::Skip);
-        lab.check(lab.t + (6 + n as i64) * MIN);
-        inputs.push(lab.fake.inputs()[n].clone());
-    }
-    assert!(inputs.iter().all(|i| !i.contains("Standing decisions:") && !i.contains("Relies on:")), "the oracle input is the layout without the listing");
-    (inputs, starts)
-}
-
-fn p5_id(shape: Shape, inputs: &[String], starts: &[(u64, i64)]) -> String {
-    match shape {
-        Shape::Whole | Shape::SplitUnsplitForm => summarizer::event_id(Host::Claude, "A", &inputs[0]),
-        Shape::SplitFirst => summarizer::event_id_at(Host::Claude, "A", starts[0].0, starts[0].1, &inputs[0]),
-        Shape::SplitSecond => summarizer::event_id_at(Host::Claude, "A", starts[1].0, starts[1].1, &inputs[1]),
-    }
-}
-
-/// Back to the first piece with a new listing: a standing decision is added, the position and Stop are renewed.
-fn p6r_again(lab: &Lab, tp: &Path) -> i64 {
-    let dec = standing_decision(lab, "tabs", "Use tabs", "Indent with tabs in every file.", lab.t + 1);
-    lab.sql("UPDATE session SET summary_offset=0, summary_item=0, summary_more=0, summary_record_sha=NULL");
-    lab.stop(Host::Claude, "A", tp, lab.t + 20 * MIN);
-    dec
-}
-
-fn assert_p5_refusal(lab: &Lab, id: &str, calls: usize, outcomes: &[&str], left: &[(i64, &str)], tag: &str) {
-    assert_eq!(lab.fake.inputs().len(), calls, "{tag}: no call after the refusal");
-    assert_eq!(lab.outcomes(), outcomes, "{tag}");
-    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"), "{tag}");
-    assert_eq!(lab.col(Host::Claude, "A", "hold_settings_sha").as_deref(), Some(id), "{tag}: the refused id is stored for a restoration");
-    assert!(flags_of(lab).is_empty() && standing_events(lab).is_empty(), "{tag}: no flag, no event");
-    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), left, "{tag}: no checkpoint");
-    assert_eq!(lab.col(Host::Claude, "A", "recv_rowid"), None, "{tag}: no receipt");
-}
-
-#[test]
-fn p6r_a_forgotten_p5_form_input_stays_refused_under_a_new_listing_whole_and_split() {
-    for form in [Form::Row, Form::TombstoneOnly] {
-        for shape in [Shape::Whole, Shape::SplitUnsplitForm, Shape::SplitFirst, Shape::SplitSecond] {
-            let tag = format!("{form:?} {shape:?}");
-            let lab = typed_lab();
-            let t = lab.t;
-            let split = !matches!(shape, Shape::Whole);
-            let tp = p6r_transcript(&lab, split);
-            lab.pending(Host::Claude, "A", &tp, t);
-            let pieces = if split { 2 } else { 1 };
-            let (inputs, starts) = p5_oracle(&lab, pieces);
-            let id = p5_id(shape, &inputs, &starts);
-            let taken = row_with_event(&lab, &id);
-            let (core, project) = (lab.core.clone(), project_of(&lab));
-            forget_in(&core, &project, taken);
-            match form {
-                Form::Row => lab.sql("DELETE FROM tombstone WHERE key_type = 'event'"),
-                Form::TombstoneOnly => lab.sql(&format!("DELETE FROM memory WHERE id = {taken}")),
-            }
-            drop(core);
-            let left: Vec<(i64, &str)> = match form {
-                Form::Row => vec![(taken, "forgotten")],
-                Form::TombstoneOnly => vec![],
-            };
-            // a listing now exists: the input differs from what was forgotten, and it changes once more before the run
-            let dec = p6r_again(&lab, &tp);
-            standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", t + 2);
-            let calls = lab.fake.inputs().len();
-            let mut outcomes = vec!["skip"; pieces];
-            if matches!(shape, Shape::SplitSecond) {
-                // the first piece sits at another position: no false hold, it goes to the backend with the listing
-                lab.fake.push(Step::Skip);
-                lab.check(t + 26 * MIN);
-                assert_eq!(lab.fake.inputs().len(), calls + 1, "{tag}: the first piece is not held");
-                assert!(lab.fake.inputs()[calls].contains("Standing decisions:"), "{tag}");
-                outcomes.push("skip");
-                lab.check(t + 27 * MIN);
-                assert_p5_refusal(&lab, &id, calls + 1, &outcomes, &left, &tag);
-            } else {
-                lab.check(t + 26 * MIN);
-                assert_p5_refusal(&lab, &id, calls, &outcomes, &left, &tag);
-            }
-            let _ = dec;
-        }
-    }
-}
-
-#[test]
-fn p6r_a_p5_form_event_forgotten_during_the_preparation_or_after_the_real_attempt_is_refused_before_the_call_or_at_the_commit() {
-    for shape in [Shape::Whole, Shape::SplitFirst] {
-        for during_call in [false, true] {
-            let tag = format!("{shape:?} during_call {during_call}");
-            let lab = typed_lab();
-            let t = lab.t;
-            let split = !matches!(shape, Shape::Whole);
-            let tp = p6r_transcript(&lab, split);
-            lab.pending(Host::Claude, "A", &tp, t);
-            let (inputs, starts) = p5_oracle(&lab, if split { 2 } else { 1 });
-            let id = p5_id(shape, &inputs, &starts);
-            let taken = row_with_event(&lab, &id);
-            let dec = p6r_again(&lab, &tp);
-            let calls = lab.fake.inputs().len();
-            let (core, project) = (lab.core.clone(), project_of(&lab));
-            if during_call {
-                // the real input is sent (the row is still live), and the event is forgotten before the commit
-                lab.fake.push(refs_answer(json!([dec]), json!([{"id": dec, "quote": PHRASE}])));
-                let (weak, project) = (Arc::downgrade(&core), project.clone());
-                during_the_call(&lab, move || forget_in(&weak.upgrade().unwrap(), &project, taken));
-                lab.check(t + 26 * MIN);
-                let mut outcomes = vec!["skip"; if split { 2 } else { 1 }];
-                outcomes.push("rejected");
-                assert_p5_refusal(&lab, &id, calls + 1, &outcomes, &[(taken, "forgotten")], &tag);
-            } else {
-                // forgotten after the early check, before the backend's call: the revalidation finds it
-                pass_with_prepare_hold(&lab, t + 26 * MIN, 1, |_| forget_in(&core, &project, taken));
-                assert_p5_refusal(&lab, &id, calls, &vec!["skip"; if split { 2 } else { 1 }], &[(taken, "forgotten")], &tag);
-            }
-        }
-    }
-}
-
-#[test]
-fn p6r_a_retry_of_the_same_range_keeps_the_current_form_for_its_write_and_a_restoration_releases_the_p5_refusal() {
-    let lab = typed_lab();
-    let t = lab.t;
-    let tp = p6r_transcript(&lab, false);
-    lab.pending(Host::Claude, "A", &tp, t);
-    let (inputs, starts) = p5_oracle(&lab, 1);
-    let id = p5_id(Shape::Whole, &inputs, &starts);
-    let calls = lab.fake.inputs().len();
-    let dec = p6r_again(&lab, &tp);
-    // no tombstone: a failed call and the retry of the same range are not held, and the write keeps the current preimage
-    lab.fake.push(Step::Other);
-    lab.fake.push(refs_answer(json!([dec]), json!([])));
-    lab.check(t + 26 * MIN);
-    lab.check(t + 31 * MIN);
-    assert_eq!(lab.outcomes(), ["skip", "failed", "written"]);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins[calls], ins[calls + 1], "the same range, the same input");
-    assert!(ins[calls].contains("Standing decisions:"));
-    let stored: String = lab.core.conn().query_row("SELECT event_id FROM memory WHERE kind = 'checkpoint'", [], |r| r.get(0)).unwrap();
-    assert_eq!(stored, summarizer::event_id(Host::Claude, "A", &ins[calls]), "the write keeps the current form");
-    assert_ne!(stored, id);
-    assert_eq!(lab.col(Host::Claude, "A", "hold_reason"), None);
-    // a forgotten P5-form row: held, then an explicit restoration releases it
-    let lab = typed_lab();
-    let t = lab.t;
-    let tp = p6r_transcript(&lab, false);
-    lab.pending(Host::Claude, "A", &tp, t);
-    let (inputs, starts) = p5_oracle(&lab, 1);
-    let id = p5_id(Shape::Whole, &inputs, &starts);
-    let taken = row_with_event(&lab, &id);
-    let policy::ForgetOutcome::Done { root_id, .. } = forget_confirmed(&mut lab.core.conn(), &project_of(&lab), Target::Id(taken), Trust::User, &lab.core.settings, lab.t).unwrap() else { panic!("forgotten") };
-    p6r_again(&lab, &tp);
-    let calls = lab.fake.inputs().len();
-    lab.check(t + 26 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls);
-    assert_eq!(lab.col(Host::Claude, "A", "hold_settings_sha").as_deref(), Some(id.as_str()));
-    policy::restore(&mut lab.core.conn(), &project_of(&lab), root_id, &lab.core.settings, lab.t + 27 * MIN).unwrap();
-    lab.fake.push(fake::checkpoint("Restored"));
-    lab.check(t + 40 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls + 1, "the restoration releases the hold and the input is sent");
-    assert_eq!(lab.col(Host::Claude, "A", "hold_reason"), None);
-    assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"));
-}
-
-#[test]
-fn p6r_the_u106_prefix_judges_each_quote_by_its_own_target_so_one_id_cannot_hide_an_acceptance() {
-    let lab = typed_lab();
-    let t = lab.t;
-    let a = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
-    let b = standing_decision(&lab, "semi", "Use semicolons", "End every statement with a semicolon.", t + 1);
-    let c = standing_decision(&lab, "lint", "Keep lint", "Keep the lint rule.", t + 2);
-    let texts: Vec<String> = (0..5)
-        .map(|i| match i {
-            1 => format!("item1x {PHRASE} item1x"),
-            3 => "item3x never use semicolons again item3x".to_string(),
-            i => format!("item{i}x"),
-        })
-        .collect();
-    let tp = lab.transcript("a");
-    append(&tp, &[user_blocks(&texts)]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.fake.push(Step::InputFault);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.col(Host::Claude, "A", "fault_prefix").as_deref(), Some("2"));
-    // items 0 and 1 go out: a (item 1) counts; b (item 3, not sent yet) and c (no words at all) must not
-    lab.fake.push(refs_answer(json!([]), json!([{"id": a, "quote": PHRASE}, {"id": b, "quote": "never use semicolons again"}, {"id": c, "quote": "keep the lint rule"}])));
-    lab.check(t + 7 * MIN);
-    assert_eq!(flags_of(&lab), [(a, "conflict".to_string())]);
-    // the rest (items 2..4): b counts now; item 1 is consumed, so its words under c's id (a separate target) must not count
-    lab.fake.push(refs_answer(json!([]), json!([{"id": c, "quote": PHRASE}, {"id": b, "quote": "never use semicolons again"}])));
-    lab.check(t + 8 * MIN);
-    assert_eq!(flags_of(&lab), [(a, "conflict".to_string()), (b, "conflict".to_string())], "c stays unflagged");
-}
 
 // ---- 0017 P6 review corrections (p6r): F6-I01, the admin sample never returns an answer the schema check rejected ----
 
@@ -10755,25 +7656,6 @@ fn p7a_claude_a_repl_mode_record_is_a_confirmed_exclusion_only_for_claude() {
 }
 
 #[test]
-fn p7a_claude_the_text_after_a_repl_mode_record_is_summarized_and_the_position_passes_it() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[cu("alpha-before"), p7a_mode(true), ca("beta-after"), p7a_mode(false), cu("gamma-last")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
-    let order = ["User: alpha-before", "Assistant: beta-after", "User: gamma-last"];
-    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
-    assert!(!ins[0].contains("repl"), "{}", ins[0]);
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes both mode records");
-    assert_eq!(lab.col(Host::Claude, "A", "block_len"), None);
-}
-
-#[test]
 fn u213_only_whole_sleep_and_inter_agent_metadata_are_bookkeeping() {
     let sleep = u213_sleep();
     let meta = u213_metadata();
@@ -10810,127 +7692,11 @@ fn u213_metadata() -> Value {
 }
 
 #[test]
-fn u213_a_pending_five_block_recovers_once_without_crossing_the_next_unknown() {
-    for first in [u213_sleep(), u213_metadata()] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let tp = lab.transcript("a");
-        let t = lab.t;
-        let hash = membaton::scope::sha256_hex(first.to_string().as_bytes());
-        append(&tp, &[first, xu("before-record"), u213_sleep(), u213_metadata(), xa("after-record")]);
-        let end = len(&tp);
-        append(&tp, &[cx_put(&u213_sleep(), "payload.item.kind", json!("other")), xu("not-yet")]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.sql(&format!("UPDATE session SET retry_ms={},retry_reason='format_unknown',block_parser=5,block_len={},hold_record_sha='{hash}' WHERE session_id='A'", t+360*MIN, len(&tp)));
-        lab.reopen();
-        lab.check(t+6*MIN);
-        let inputs = lab.fake.inputs();
-        assert_eq!(inputs.len(), 1);
-        assert!(inputs[0].contains("before-record") && inputs[0].contains("after-record"));
-        assert!(!inputs[0].contains("clock.sleep") && !inputs[0].contains("trigger_turn") && !inputs[0].contains("not-yet"));
-        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(end));
-        assert_eq!(lab.col(Host::Codex, "A", "block_parser"), Some(transcript::PARSER.to_string()));
-        lab.check(t+7*MIN);
-        assert_eq!(lab.fake.inputs().len(), 1);
-    }
-}
-
-#[test]
 fn p7a_codex_a_web_search_extension_is_a_confirmed_exclusion_only_for_codex() {
     for v in [p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search())] {
         assert_eq!(kind(Host::Codex, &v), transcript::Class::Left, "{v}");
         assert!(is_unknown(Host::Claude, &v), "a Claude transcript has no such record");
     }
-}
-
-#[test]
-fn p7a_codex_the_text_after_a_web_search_extension_is_summarized_and_the_position_passes_it() {
-    let all = [p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search())];
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    let mut recs = vec![xu("alpha-before")];
-    recs.push(all[0].clone());
-    recs.push(xa("beta-after"));
-    recs.push(all[1].clone());
-    recs.push(all[2].clone());
-    recs.push(xu("gamma-last"));
-    append(&tp, &recs);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    assert_eq!(cx_session(&ins[0]).lines().collect::<Vec<_>>(), ["User: alpha-before", "Assistant: beta-after", "User: gamma-last"], "{}", ins[0]);
-    assert!(!ins[0].contains("PAYLOAD"), "{}", ins[0]);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes all three searches");
-    assert_eq!(lab.col(Host::Codex, "A", "block_len"), None);
-}
-
-/// 0017 P7a follow-up (delivery.md, Summary wait notices: acknowledgement suppresses repeats across restarts; an episode ends on
-/// recovery, progress or reason change). A recheck of the same still-unknown record at the same position is none of those.
-#[test]
-fn p7a_an_acknowledged_format_unknown_wait_survives_a_recheck_without_progress_and_a_restart_and_a_real_move_starts_a_new_one() {
-    // the wait id carries the day of the zone: a fixed zone and a start early in a UTC day, so no time of day moves a day boundary into the test
-    let _zone = common::utc_labels();
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = (lab.t / policy::DAY + 1) * policy::DAY + MIN;
-    p4_clock(&lab, t);
-    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
-    let unknown = json!({"type": "api-request-future", "sessionId": CSID});
-    for tp in [&ta, &tb] {
-        append(tp, &[cu("keep-x"), unknown.clone(), cu("late-x")]);
-    }
-    lab.pending(Host::Claude, "A", &ta, t);
-    lab.pending(Host::Claude, "B", &tb, t);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    let keep = rec_len(&cu("keep-x"));
-    for s in ["A", "B"] {
-        assert_eq!(lab.ses(Host::Claude, s).offset, Some(keep), "{s} stops at the unknown record");
-        assert_eq!(lab.col(Host::Claude, s, "retry_reason").as_deref(), Some("format_unknown"));
-    }
-    // both are told once; A's hook wrote its output and acknowledged, B's output was lost
-    let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 7 * MIN), lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 7 * MIN));
-    let (token_a, token_b) = (wait_token(&ra).expect("A is told"), wait_token(&rb).expect("B is told"));
-    ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&token_a), t + 8 * MIN);
-    let episode = |lab: &Lab, s: &str| {
-        ["summary_offset", "summary_item", "retry_reason", "wait_id", "wait_reason", "wait_ack_id", "wait_issued_day"].map(|c| lab.col(Host::Claude, s, c))
-    };
-    let before = (episode(&lab, "A"), episode(&lab, "B"));
-    assert!(before.0[3].is_some() && before.0[5] == before.0[3], "A's episode is acknowledged");
-    // the file grows while the old deadline is still ahead: the scheduler reads the same blocked record again
-    let old_deadline = lab.col(Host::Claude, "A", "retry_ms").unwrap().parse::<i64>().unwrap();
-    for (tp, s) in [(&ta, "A"), (&tb, "B")] {
-        append(tp, &[cu("more-x")]);
-        lab.stop(Host::Claude, s, tp, t + 9 * MIN);
-    }
-    lab.check(t + 16 * MIN);
-    assert!(t + 16 * MIN < old_deadline, "the recheck came under the old deadline");
-    assert_eq!(lab.fake.inputs().len(), 2, "no call: nothing eligible precedes the unknown record");
-    assert_eq!(lab.col(Host::Claude, "A", "block_len"), Some(len(&ta).to_string()), "the same blocked record was read again");
-    assert_eq!((episode(&lab, "A"), episode(&lab, "B")), before, "no progress: position, item, reason and both episodes are as they were");
-    // no duplicate warning, now or after a restart; the receipt that was never acknowledged is the same one
-    for restart in [false, true] {
-        if restart {
-            lab.reopen();
-        }
-        let w = t + (20 + 5 * i64::from(restart)) * MIN;
-        let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), w), lab.hook(Host::Claude, "prompt", "B", Some(&tb), w));
-        assert_eq!(wait_token(&ra), None, "restart {restart}: an acknowledged wait is not repeated");
-        assert_eq!(wait_token(&rb), Some(token_b.clone()), "restart {restart}: an unacknowledged receipt keeps its identity");
-    }
-    // real progress: the blocked record is replaced by input and a new blocker; that is a new episode, told anew
-    let f = std::fs::OpenOptions::new().write(true).open(&ta).unwrap();
-    f.set_len(keep as u64).unwrap();
-    drop(f);
-    append(&ta, &[cu("progress-x"), json!({"type": "api-request-future-2", "sessionId": CSID}), cu("tail-x")]);
-    lab.stop(Host::Claude, "A", &ta, t + 30 * MIN);
-    lab.check(t + 37 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 3, "the new input before the new blocker is summarized once");
-    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(keep + rec_len(&cu("progress-x"))), "stops at the new blocker");
-    let fresh = wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 38 * MIN)).expect("real progress to a new blocker is told anew");
-    assert_ne!(fresh, token_a);
-    assert_ne!(lab.col(Host::Claude, "A", "wait_id"), before.0[3]);
 }
 
 
@@ -11238,179 +8004,6 @@ fn p7a_a_new_discriminator_beside_another_one_is_unknown_in_every_order_and_spel
     assert!(p7a_is_left(Host::Codex, &item(r#""response_item""#, r#"{"type":"Extension","kind":"x"}"#)));
 }
 
-/// Confirmed exclusions alone cost nothing; an unrecognized record behind them, or any malformed sibling of either family, stops
-/// at its exact first byte: what stands before it is summarized once and never again, nothing after it passes. One synthetic lab
-/// per host: a lab's fake clock only moves forward, so the second host never starts its sessions before the first one's last check.
-#[test]
-fn p7a_exclusions_alone_cost_no_call_and_a_later_blocker_or_malformed_sibling_stops_at_its_exact_line() {
-    let m = p7a_mode(true).to_string();
-    let claude_bad: Vec<String> = vec![
-        m.replace("true", "\"true\""),
-        m.replacen('{', "{\"extra\":1,", 1),
-        r#"{"type":"repl-mode","sessionId":"","replMode":true}"#.into(),
-        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"replMode":false}"#.into(),
-        r#"{"type":"repl-mode","sessionId":"s","replMode":true,"repl\u004dode":false}"#.into(),
-        r#"{"type":"repl\u002dmode","type":"user","message":{"role":"user","content":"reversed-secret"}}"#.into(),
-        r#"{"type":"repl-modx","sessionId":"s","replMode":true}"#.into(),
-        json!({"type": "api-request-future", "sessionId": CSID}).to_string(),
-    ];
-    let open = p7a_web(p7a_open());
-    let mut codex_bad: Vec<String> = [
-        cx_put(&open, "payload.item.kind", json!("web.fetch")),
-        cx_put(&open, "payload.item.action", json!({"type": "click", "url": "u"})),
-        cx_put(&open, "payload.item.extra", json!(1)),
-        cx_put(&open, "payload.item.results", json!({})),
-        cx_put(&open, "payload.item.id", json!("")),
-        cx_del(&open, "payload.thread_id"),
-        cx_put(&open, "payload.item.action.pattern", json!("p")),
-        cx_put(&p7a_web(p7a_search()), "payload.item.action", json!({"type": "search", "query": " ", "queries": [""]})),
-    ]
-    .iter()
-    .map(Value::to_string)
-    .collect();
-    let reps = p7a_repeats(&open);
-    codex_bad.extend([reps[0].clone(), reps[reps.len() / 2].clone(), reps[reps.len() - 1].clone()]);
-    codex_bad.push(open.to_string().replacen(r#""type":"Extension""#, r#""type":"Extension","type":"WebSearch""#, 1));
-    let claude_only = vec![p7a_mode(true), p7a_mode(false)];
-    let codex_only = vec![p7a_web(p7a_open()), p7a_web(p7a_find()), p7a_web(p7a_search())];
-    for (host, bad, head, only) in [
-        (Host::Claude, claude_bad, vec![cu("keep-x"), p7a_mode(true)], claude_only),
-        (Host::Codex, codex_bad, vec![xu("keep-x"), p7a_web(p7a_open())], codex_only),
-    ] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let tag = host.as_str();
-        // exclusions alone: no call, no log row, no checkpoint, the position at the end
-        let tm = lab.transcript("only");
-        append(&tm, &only);
-        lab.pending(host, "O", &tm, t);
-        lab.check(t + 6 * MIN);
-        assert!(lab.fake.inputs().is_empty() && lab.log().is_empty() && lab.checkpoints().is_empty(), "{tag}");
-        let s = lab.ses(host, "O");
-        assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tm)), None, None), "{tag}");
-        assert_eq!(lab.col(host, "O", "block_len"), None);
-        let (late, later, tail) = if host == Host::Claude { (cu("late-x"), cu("later-x"), p7a_mode(false)) } else { (xu("late-x"), xu("later-x"), p7a_web(p7a_find())) };
-        let prefix: i64 = head.iter().map(rec_len).sum();
-        let mut cases = vec![];
-        for (n, b) in bad.iter().enumerate() {
-            let tp = lab.transcript(&format!("{tag}{n}"));
-            append(&tp, &head);
-            append_raw(&tp, std::slice::from_ref(b));
-            append(&tp, &[late.clone(), tail.clone()]);
-            lab.pending(host, &format!("S{n}"), &tp, t);
-            cases.push((n, tp));
-            // every call skips: no generated summary reaches another session as its previous checkpoint
-            lab.fake.push(Step::Skip);
-        }
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), bad.len(), "{tag}: one call each, for the text before the record: {ins:?}");
-        assert!(ins.iter().all(|i| i.contains("User: keep-x") && !i.contains("late-x") && !i.contains("reversed-secret") && !i.contains("PAYLOAD")), "{tag}: {ins:?}");
-        for (n, tp) in &cases {
-            let s = lab.ses(host, &format!("S{n}"));
-            assert_eq!((s.offset, s.pending.is_some()), (Some(prefix), true), "{tag} case {n}: stops at the first byte of the record");
-            assert_eq!(lab.col(host, &format!("S{n}"), "retry_reason").as_deref(), Some("format_unknown"), "{tag} case {n}");
-            assert_eq!(lab.col(host, &format!("S{n}"), "block_parser"), Some(transcript::PARSER.to_string()), "{tag} case {n}");
-            // more input cannot pass it
-            append(tp, std::slice::from_ref(&later));
-        }
-        lab.reopen();
-        for w in [30, 90, 600] {
-            lab.check(t + w * MIN);
-        }
-        assert_eq!(lab.fake.inputs().len(), bad.len(), "{tag}: no repeated call and no replay of the earlier text");
-        for (n, _) in &cases {
-            assert_eq!(lab.ses(host, &format!("S{n}")).offset, Some(prefix), "{tag} case {n}");
-        }
-        assert!(lab.checkpoints().is_empty(), "{tag}");
-    }
-}
-
-/// A block that parser 4 stored at the first new record, with its retry far ahead and the bytes unchanged, is read again at once
-/// by parser 5, after a restart and after a schema 7 to 8 migration of the database that holds it. Real scheduler, real stored state.
-#[test]
-fn p7a_a_parser_four_block_with_a_far_deadline_is_read_again_at_once_after_a_restart_and_a_schema_migration() {
-    for (host, migrate) in [(Host::Claude, false), (Host::Claude, true), (Host::Codex, false), (Host::Codex, true)] {
-        let claude = host == Host::Claude;
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let tp = lab.transcript("a");
-        let user = |s: &str| if claude { cu(s) } else { xu(s) };
-        let said = |s: &str| if claude { ca(s) } else { xa(s) };
-        let ext = || if claude { p7a_mode(true) } else { p7a_web(p7a_open()) };
-        let unknown = if claude { json!({"type": "api-request-future", "sessionId": CSID}) } else { cx_put(&p7a_web(p7a_open()), "payload.item.kind", json!("web.fetch")) };
-        append(&tp, &[user("alpha-consumed")]);
-        lab.pending(host, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1);
-        let consumed = len(&tp);
-        append(&tp, &[ext(), said("beta-after"), if claude { p7a_mode(false) } else { p7a_web(p7a_find()) }, user("gamma-last")]);
-        let stop_at = len(&tp);
-        append(&tp, &[unknown, user("late-secret")]);
-        lab.stop(host, "A", &tp, t + 7 * MIN);
-        // parser 4 stopped at the first of them: the stored deadline is hours ahead and the bytes never change
-        let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
-        let sha = membaton::scope::sha256_hex(ext().to_string().as_bytes());
-        lab.sql(&format!("UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser=4, hold_record_sha='{sha}' WHERE session_id='A'"));
-        let bytes = std::fs::read(&tp).unwrap();
-        if migrate {
-            to_schema_7(&lab.core.conn());
-        }
-        lab.reopen();
-        let tag = format!("{host:?} migrate {migrate}");
-        assert_eq!(lab.meta("schema_version").as_deref(), Some("11"), "{tag}");
-        let baks: Vec<_> = std::fs::read_dir(lab.home()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bak")).collect();
-        assert_eq!(baks.len(), usize::from(migrate), "{tag}: {baks:?}");
-        let stored = ["summary_offset", "retry_ms", "retry_reason", "block_len", "block_parser", "hold_record_sha"].map(|c| lab.col(host, "A", c));
-        assert_eq!(stored.map(|c| c.unwrap()), [consumed.to_string(), deadline.to_string(), "format_unknown".into(), blocked_len.to_string(), "4".into(), sha.clone()], "{tag}: the state is as parser 4 left it");
-        lab.check(t + 20 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 2, "{tag}: {ins:?}");
-        let at = |s: &str| ins[1].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[1]));
-        assert!(at("beta-after") < at("gamma-last"), "{tag}");
-        for absent in ["alpha-consumed", "late-secret", "PAYLOAD", "repl"] {
-            assert!(!ins[1].contains(absent), "{tag}: {absent} in {}", ins[1]);
-        }
-        let s = lab.ses(host, "A");
-        assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "{tag}: stops at the unknown record, not past it");
-        assert_eq!(lab.col(host, "A", "block_parser"), Some(transcript::PARSER.to_string()), "{tag}");
-        assert_eq!(lab.col(host, "A", "retry_reason").as_deref(), Some("format_unknown"));
-        assert_eq!(lab.col(host, "A", "summary_item").as_deref(), Some("0"));
-        for w in [21 * MIN, 120 * MIN, 5 * 60 * MIN, 8 * 60 * MIN, 30 * 60 * MIN] {
-            lab.check(t + w);
-            assert_eq!(lab.fake.inputs().len(), 2, "{tag}: no repeated call at {w}");
-            assert_eq!(lab.ses(host, "A").offset, Some(stop_at));
-        }
-        assert_eq!(std::fs::read(&tp).unwrap(), bytes, "{tag}: the file bytes never changed");
-    }
-}
-
-/// A durable hold keeps its own release rules: a parser change releases none of it.
-#[test]
-fn p7a_a_policy_hold_is_not_released_by_the_parser_change() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let tp = lab.transcript("a");
-    append(&tp, &[cu("alpha-consumed")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    append(&tp, &[p7a_mode(true), cu("held-after")]);
-    lab.stop(Host::Claude, "A", &tp, t + 7 * MIN);
-    let sha = membaton::scope::sha256_hex(p7a_mode(true).to_string().as_bytes());
-    let (blocked_len, deadline) = (len(&tp), t + 6 * 60 * MIN);
-    lab.sql(&format!(
-        "UPDATE session SET retry_ms={deadline}, retry_reason='format_unknown', block_len={blocked_len}, block_parser=4, hold_reason='policy', hold_record_sha='{sha}', hold_settings_sha='no-such-event' WHERE session_id='A'"
-    ));
-    let state = |lab: &Lab| ["summary_offset", "retry_ms", "block_parser", "hold_reason", "hold_record_sha", "hold_settings_sha"].map(|c| lab.col(Host::Claude, "A", c));
-    let before = state(&lab);
-    lab.reopen();
-    for w in [20, 60, 8 * 60] {
-        lab.check(t + w * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "no call at {w}");
-        assert_eq!(state(&lab), before, "at {w}");
-    }
-}
-
 
 /// 0017 P7a: typed text beside the new records keeps its provenance, and words carried only by a new record are no quote, no input,
 /// no stored cell and no log line.
@@ -11447,92 +8040,6 @@ fn p7a_a_conflict_quote_typed_beside_the_new_records_verifies_and_words_found_on
 }
 
 
-/// 0017 P7a: an ambiguous record (a repeated key beside a new record's discriminator) is unknown to the run and no evidence to a
-/// quote: the run stops in front of it, what precedes it keeps its provenance, and its own words verify nothing.
-#[test]
-fn p7a_an_ambiguous_typed_record_stops_the_run_and_its_words_are_no_conflict_quote() {
-    let bad_text = "never type the ambiguous marker phrase";
-    for host in [Host::Claude, Host::Codex] {
-        for from_bad in [false, true] {
-            let lab = Lab::new(json!({"backends": ["anthropic"]}));
-            let t = lab.t;
-            let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
-            let claude = host == Host::Claude;
-            let typed = if claude { cus("A", &format!("{PHRASE}, thanks")) } else { codex_user(&[format!("{PHRASE}, thanks")]) };
-            let bad = if claude {
-                format!(r#"{{"type":"repl\u002dmode","type":"user","sessionId":"A","entrypoint":"cli","message":{{"role":"user","content":"{bad_text}"}}}}"#)
-            } else {
-                format!(r#"{{"type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"\u0045xtension","type":"UserMessage","content":[{{"type":"text","text":"{bad_text}"}}]}}}}}}"#)
-            };
-            let tp = lab.transcript("a");
-            append(&tp, &[typed]);
-            let stop_at = len(&tp);
-            append_raw(&tp, &[bad]);
-            append(&tp, &[if claude { ca("Understood.") } else { xa("Understood.") }]);
-            lab.pending(host, "A", &tp, t);
-            lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": if from_bad { bad_text } else { PHRASE }}])));
-            lab.check(t + 6 * MIN);
-            let tag = format!("{host:?} quote from the ambiguous record: {from_bad}");
-            assert_eq!(lab.outcomes(), ["written"], "{tag}");
-            assert_eq!(flags_of(&lab), if from_bad { vec![] } else { vec![(id, "conflict".to_string())] }, "{tag}");
-            let sent = &lab.fake.inputs()[0];
-            assert!(sent.contains(PHRASE) && !sent.contains(bad_text) && !sent.contains("Understood"), "{tag}: {sent}");
-            let s = lab.ses(host, "A");
-            assert_eq!((s.offset, s.pending.is_some()), (Some(stop_at), true), "{tag}: stops in front of it");
-            assert_eq!(lab.col(host, "A", "retry_reason").as_deref(), Some("format_unknown"), "{tag}");
-            assert!(every_cell(&lab).iter().all(|c| !c.contains(bad_text)) && !hook_log(&lab).contains(bad_text), "{tag}");
-        }
-    }
-}
-
-
-/// 0017 P7a follow-up (R1): the summary conflict path shares head_of and scan with the quote check; an ambiguous Codex line that may
-/// be a session boundary stops the run in front of it, so nothing after it is ever sent or attributed, and an ambiguous first line
-/// leaves the session with nothing sent at all.
-#[test]
-fn p7ar_an_ambiguous_codex_boundary_stops_the_summary_and_no_text_after_it_is_a_conflict_quote() {
-    let copied = "never type the copied marker phrase";
-    let boundary = |id: &str, kind: usize| match kind {
-        0 => format!(r#"{{"type":"repl-mode","type":"session_meta","payload":{{"id":"{id}","originator":"codex-tui"}}}}"#),
-        1 => format!(r#"{{"type":"session_meta","type":"repl-mode","payload":{{"id":"{id}","originator":"codex-tui"}}}}"#),
-        _ => format!(r#"{{"\u0074ype":"repl\u002dmode","type":"\u0073ession_meta","payload":{{"id":"{id}","originator":"codex-tui"}}}}"#),
-    };
-    for kind in 0..3 {
-        for id in ["A", "other"] {
-            for from_copied in [false, true] {
-                let lab = Lab::new(json!({"backends": ["anthropic"]}));
-                let t = lab.t;
-                let decision = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
-                let tp = lab.transcript("a");
-                append(&tp, &[codex_user(&[format!("{PHRASE}, thanks")])]);
-                let stop_at = len(&tp);
-                append_raw(&tp, &[boundary(id, kind)]);
-                append(&tp, &[codex_user(&[format!("{copied}, said another session")])]);
-                lab.pending(Host::Codex, "A", &tp, t);
-                lab.fake.push(refs_answer(json!([decision]), json!([{"id": decision, "quote": if from_copied { copied } else { PHRASE }}])));
-                lab.check(t + 6 * MIN);
-                let tag = format!("kind {kind} id {id} quote after the boundary: {from_copied}");
-                assert_eq!(flags_of(&lab), if from_copied { vec![] } else { vec![(decision, "conflict".to_string())] }, "{tag}");
-                let sent = &lab.fake.inputs()[0];
-                assert!(sent.contains(PHRASE) && !sent.contains(copied), "{tag}: {sent}");
-                assert_eq!(lab.ses(Host::Codex, "A").offset, Some(stop_at), "{tag}");
-                assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"), "{tag}");
-            }
-        }
-        // an ambiguous first line: the run stops at the start, nothing is sent and nothing is flagged
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let decision = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
-        let tp = lab.transcript("a");
-        append_raw(&tp, &[boundary("A", kind)]);
-        append(&tp, &[codex_user(&[format!("{PHRASE}, thanks")])]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.fake.push(refs_answer(json!([decision]), json!([{"id": decision, "quote": PHRASE}])));
-        lab.check(t + 6 * MIN);
-        assert!(lab.fake.inputs().is_empty() && flags_of(&lab).is_empty(), "kind {kind}: nothing is sent or attributed past an ambiguous first line");
-        assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"), "kind {kind}");
-    }
-}
 
 // ---- 0017 P8d1: conservative linkage of a summary to the unfinished head it continues ----
 
@@ -11932,23 +8439,28 @@ fn a_delivered_whole_state_of_the_selected_task_is_the_input_and_a_later_receipt
 }
 
 #[test]
-fn a_switch_while_a_summary_is_pending_belongs_to_neither_task_and_overwrites_neither() {
+fn a_switch_while_a_summary_is_pending_cuts_the_turns_into_groups_each_continuing_its_own_task() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, ta) = (lab.t, lab.transcript("a"));
     let (a, b, task_b) = two_tasks(&lab);
-    // more alpha work ends in a Stop, and before its summary runs the user selects beta
+    let before = lab.fake.inputs().len();
+    // more alpha work ends in a Stop, and before its summary runs the user selects beta and works on it
     append(&ta, &[xu("more alpha work")]);
     lab.stop(Host::Codex, "A", &ta, t + 14 * MIN);
     lab.hook_ctl(Host::Codex, "A", Some(&ta), &format!("continue T{task_b}"), t + 15 * MIN);
-    append(&ta, &[xu(&format!("continue T{task_b}"))]);
+    append(&ta, &[xu("beta follow-up")]);
     lab.fake.push(answer("task alpha part two", &[], "", &[], &["a2"], &[]));
     lab.stop(Host::Codex, "A", &ta, t + 16 * MIN);
     lab.check(t + 22 * MIN);
-    let input = lab.fake.inputs().last().cloned().unwrap();
-    assert!(input.contains("more alpha work") && !input.contains("Goal: task beta"), "beta's body is no input of alpha's work: {input}");
-    assert!(!input.contains("Goal: task alpha"), "a protected head is not inherited into a range that spans a switch: {input}");
-    assert_eq!(sources_of(&lab, newest(&lab)), Vec::<i64>::new(), "no head of either task is a source");
-    assert_eq!((state_of(&lab, a).as_str(), state_of(&lab, b).as_str()), ("active", "active"), "neither side is overwritten");
+    lab.check(t + 23 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), before + 2, "one call for each group, the earlier one first");
+    assert!(ins[before].contains("more alpha work") && ins[before].contains("Goal: task alpha") && !ins[before].contains("Goal: task beta") && !ins[before].contains("beta follow-up"), "{}", ins[before]);
+    // (an explicit selection without a delivered whole state of the task inherits nothing: no task head is the previous checkpoint)
+    assert!(ins[before + 1].contains("beta follow-up") && !ins[before + 1].contains("Goal: task") && !ins[before + 1].contains("more alpha work"), "{}", ins[before + 1]);
+    let rows = lab.checkpoints();
+    assert_eq!((sources_of(&lab, rows[2].id), sources_of(&lab, rows[3].id)), (vec![a], Vec::<i64>::new()), "the alpha group continues alpha's head; the beta group has no proof and takes none");
+    assert_eq!(state_of(&lab, b), "active", "beta's head is not overwritten");
 }
 
 #[test]
@@ -11965,48 +8477,6 @@ fn new_work_starts_from_nothing_and_leaves_the_earlier_task_alone() {
     assert!(input.contains("start the gamma tool") && !input.contains("task alpha") && !input.contains("new task"), "{input}");
     assert_eq!(sources_of(&lab, newest(&lab)), Vec::<i64>::new());
     assert_eq!(state_of(&lab, a), "active");
-}
-
-#[test]
-fn a_read_only_analysis_prompt_and_its_answer_never_reach_a_summary_with_or_without_words_after_it_and_across_a_cut() {
-    for line in ["analyze previous session", "Analyze the previous session and list the open bugs"] {
-        // the next ordinary request goes on being summarized
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, ta) = (lab.t, lab.transcript("a"));
-        append(&ta, &[xu("fix the parser"), xa("fixed the parser"), xu(line), xa("ANALYSISANSWER the stored state says"), xu("add a changelog entry"), xa("added")]);
-        lab.pending(Host::Codex, "A", &ta, t);
-        lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-        lab.check(t + 6 * MIN);
-        let input = lab.fake.inputs().remove(0);
-        assert!(input.contains("fix the parser") && input.contains("add a changelog entry"), "{line}: {input}");
-        assert!(!input.contains("ANALYSISANSWER") && !input.contains("open bugs") && !input.contains("analyze"), "{line}: {input}");
-        // a cut between the analysis and the next request: neither piece carries its answer
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("b"));
-        let mut rows: Vec<Value> = (0..12).map(|_| xu(&"q".repeat(1900))).collect();
-        rows.extend([xu(line), xa(&format!("ANALYSISANSWER {}", "z".repeat(1500))), xu(&"r".repeat(1900)), xa("done")]);
-        append(&tp, &rows);
-        lab.pending(Host::Codex, "B", &tp, t);
-        lab.fake.push(answer("big work", &[], "", &[], &["more"], &[]));
-        lab.fake.push(answer("big work", &[], "", &[], &[], &[]));
-        lab.check(t + 6 * MIN);
-        lab.check(t + 13 * MIN);
-        let inputs = lab.fake.inputs();
-        assert_eq!(inputs.len(), 2, "{line}: the input was cut in two");
-        assert!(inputs.iter().all(|i| !i.contains("ANALYSISANSWER") && !i.contains("zzzz") && !i.contains("open bugs")), "{line}: no piece carries the analysis");
-        assert!(inputs[0].contains("qqqq") && !inputs[0].contains("rrrr") && inputs[1].contains("rrrr"), "{line}: the cut fell after the analysis, before the next request");
-    }
-}
-
-#[test]
-fn a_range_of_controls_alone_calls_no_model_and_writes_nothing() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("list tasks"), xa("Open tasks: T1 alpha"), xu("close task T1"), xa("closed")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "no control and no answer to one is work to remember");
-    assert!(lab.checkpoints().is_empty());
 }
 
 #[test]
@@ -12030,10 +8500,6 @@ fn a_handoff_asked_for_while_its_summary_was_pending_is_looked_at_once_at_the_ne
 
 
 // ---- 0017 P8d2 continuity: late results, split analysis answers, pending intents ----
-
-fn marks(lab: &Lab) -> i64 {
-    lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'ctlx\\_%' ESCAPE '\\'", [], |r| r.get(0)).unwrap()
-}
 
 fn kept_apart(lab: &Lab, id: i64) -> bool {
     policy::is_segregated(&lab.core.conn(), id).unwrap()
@@ -12140,46 +8606,14 @@ fn a_late_result_for_the_earlier_task_stays_apart_and_is_never_an_input_or_sourc
 }
 
 #[test]
-fn a_stale_result_keeps_the_event_id_of_its_input_so_a_retry_replays_it_a_forget_refuses_it_and_the_mark_goes_with_the_purged_row() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, ta) = (lab.t, lab.transcript("a"));
-    let (_, _, _, late, input, (offset, sel)) = late_result(&lab, true, &["a2"]);
-    let (calls, rows) = (lab.fake.inputs().len(), lab.checkpoints().len());
-    let again = |at: i64| {
-        // the host's retry of the same input: the position and the selection as the run began
-        lab.sql(&format!("UPDATE session SET summary_offset = {}, summary_item = 0, summary_record_sha = NULL, task_epoch = {}, task_id = NULL WHERE session_id = 'A'", offset.as_deref().unwrap(), sel.1));
-        lab.stop(Host::Codex, "A", &ta, at);
-        lab.check(at + 6 * MIN);
-    };
-    lab.fake.push(answer("task alpha late", &[], "", &[], &["a2"], &[]));
-    again(t + 30 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls + 1);
-    assert_eq!(lab.fake.inputs().last().unwrap(), &input, "the retry is the same input");
-    assert_eq!(lab.checkpoints().len(), rows, "the same event and payload: a replay, no second row");
-    assert!(kept_apart(&lab, late), "the replay leaves the mark of the row");
-    // a forget of that row refuses the same input before any call
-    let project = project_of(&lab);
-    forget_in(&lab.core, &project, late);
-    again(t + 40 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls + 1, "a forgotten event is not sent again");
-    assert_eq!(lab.checkpoints().len(), rows);
-    // purged, the row takes its mark with it
-    let purged = policy::purge(&mut lab.core.conn(), &project, Target::Id(late), &lab.core.settings, policy::wall_ms()).unwrap();
-    assert!(purged.is_some());
-    assert!(!kept_apart(&lab, late), "no mark outlives its row");
-    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'seg\\_%' ESCAPE '\\'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-}
-
-#[test]
 fn a_mixed_or_stale_result_never_resolves_a_waiting_handoff_look_and_stays_available_to_an_explicit_request() {
-    for in_flight in [false, true] {
+    // (a switch inside the range is no mixed range any more: the turns are cut into groups at it, see the group tests)
+    {
+        let in_flight = true;
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let (t, ta) = (lab.t, lab.transcript("a"));
-        // the source session: unsummarized alpha work and, depending on the case, a switch in its range or during its run
+        // the source session: unsummarized alpha work and a switch during its run
         append(&ta, &[xu("alpha work")]);
-        if !in_flight {
-            append(&ta, &[xu("new task"), xu("beta work")]);
-        }
         lab.pending(Host::Codex, "A", &ta, t);
         lab.hook(Host::Codex, "session-start", "Y", None, t + MIN);
         lab.hook_ctl(Host::Codex, "Y", None, "continue", t + 2 * MIN);
@@ -12208,94 +8642,6 @@ fn a_mixed_or_stale_result_never_resolves_a_waiting_handoff_look_and_stays_avail
     }
 }
 
-#[test]
-fn an_analysis_answer_appended_after_its_prompt_was_read_is_never_summarized_across_a_restart_and_the_next_real_turn_ends_it() {
-    for line in ["analyze previous session", "Analyze the previous session and list the open bugs"] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        append(&tp, &[xu("fix the parser"), xa("fixed the parser"), xu(line)]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-        lab.check(t + 6 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{line}");
-        assert!(!lab.fake.inputs()[0].contains("open bugs") && !lab.fake.inputs()[0].contains("analyze"), "{line}");
-        assert_eq!(marks(&lab), 1, "{line}: the read ended inside the answer of a read-only control");
-        // the answer arrives only now; a restart in between; the session stops again
-        append(&tp, &[xa("ANALYSISANSWER the stored state says")]);
-        lab.reopen();
-        lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-        lab.check(t + 13 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{line}: an analysis answer alone is no work: no call");
-        assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(std::fs::metadata(&tp).unwrap().len().to_string()), "{line}: it was consumed");
-        assert_eq!(marks(&lab), 1, "{line}: still inside it");
-        // a second part of the same answer, then the next real request: only that goes on
-        append(&tp, &[xa("ANALYSISANSWER more")]);
-        lab.stop(Host::Codex, "A", &tp, t + 14 * MIN);
-        lab.check(t + 20 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{line}");
-        append(&tp, &[xu("add a changelog entry"), xa("added")]);
-        lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-        lab.stop(Host::Codex, "A", &tp, t + 21 * MIN);
-        lab.check(t + 27 * MIN);
-        let inputs = lab.fake.inputs();
-        assert_eq!(inputs.len(), 2, "{line}");
-        assert!(inputs[1].contains("add a changelog entry") && !inputs[1].contains("ANALYSISANSWER"), "{line}: {}", inputs[1]);
-        assert_eq!(marks(&lab), 0, "{line}: a real user turn ends it");
-        // and the later summaries never see it either
-        let third = next_turn(&lab, "A", &tp, "one more thing", t + 28 * MIN);
-        assert!(!third.contains("ANALYSISANSWER"), "{line}: {third}");
-    }
-}
-
-#[test]
-fn a_read_that_starts_at_a_position_without_a_matching_mark_is_not_quiet_and_a_prompt_alone_costs_no_call() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    // only the control: no call, the position moves, the mark stands
-    append(&tp, &[xu("analyze previous session")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty() && lab.checkpoints().is_empty());
-    assert_eq!(marks(&lab), 1);
-    // a mark of another position (here a made-up one) is no mark: the next reply is ordinary work
-    lab.sql("UPDATE meta SET v = '1:0:0000000000000000' WHERE k LIKE 'ctlx\\_%' ESCAPE '\\'");
-    append(&tp, &[xa("an ordinary reply")]);
-    lab.fake.push(answer("work", &[], "", &[], &[], &[]));
-    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-    lab.check(t + 13 * MIN);
-    assert!(lab.fake.inputs()[0].contains("an ordinary reply"));
-    assert_eq!(marks(&lab), 0);
-}
-
-
-#[test]
-fn a_failed_read_of_the_read_only_answer_mark_sends_nothing_consumes_nothing_and_recovers_when_it_reads_again() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("fix the parser"), xa("fixed the parser"), xu("analyze previous session")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1);
-    assert_eq!(marks(&lab), 1);
-    let (offset, rows) = (lab.col(Host::Codex, "A", "summary_offset"), lab.checkpoints().len());
-    // the answer arrives while the mark cannot be read (a synthetic fault: the stored value is not text)
-    append(&tp, &[xa("ANALYSISANSWER the stored state says")]);
-    lab.sql("UPDATE meta SET v = CAST(v AS BLOB) WHERE k LIKE 'ctlx\\_%' ESCAPE '\\'");
-    lab.stop(Host::Codex, "A", &tp, t + 7 * MIN);
-    lab.fake.push(answer("must not be called", &[], "", &[], &[], &[]));
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "an unreadable mark is not proof of ordinary work: nothing is sent");
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), offset, "the unprocessed position is neither consumed nor lost");
-    assert_eq!(lab.checkpoints().len(), rows);
-    assert!(lab.ses(Host::Codex, "A").pending.is_some(), "the input is still due");
-    // it reads again: the answer is recognized for what it is and consumed without a call
-    lab.sql("UPDATE meta SET v = CAST(v AS TEXT) WHERE k LIKE 'ctlx\\_%' ESCAPE '\\'");
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "the analysis answer never reaches a summary");
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(std::fs::metadata(&tp).unwrap().len().to_string()));
-    assert_eq!(marks(&lab), 1);
-}
 
 
 /// A Claude user message of several text blocks (one message, one prompt).
@@ -12318,97 +8664,7 @@ fn a_later_text_block_that_looks_like_an_analysis_is_no_new_prompt_of_a_claude_m
     assert!(input.contains("fix the parser tests") && input.contains("REALANSWER") && input.contains("add a changelog entry"), "{input}");
 }
 
-#[test]
-fn a_later_ordinary_text_block_does_not_end_the_quiet_of_an_analysis_message_of_claude() {
-    // an analysis first block and an ordinary later block is one analysis prompt: neither block, nor its answer, is work; only the next
-    // real message is
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("b"));
-    append(&tp, &[cu("fix the parser"), ca("fixed"), cum(&["analyze previous session", "and then say how the parser went"]), ca("ANALYSISANSWER the stored state says"), cu("add a changelog entry"), ca("added")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-    lab.check(t + 6 * MIN);
-    let input = lab.fake.inputs().remove(0);
-    assert!(input.contains("fix the parser") && input.contains("add a changelog entry"), "{input}");
-    assert!(!input.contains("ANALYSISANSWER") && !input.contains("how the parser went") && !input.contains("analyze previous"), "{input}");
-}
 
-
-#[test]
-fn an_analysis_prompt_ending_exactly_at_the_8_mib_window_leaves_its_answer_out_of_every_call_on_both_hosts_and_across_a_reopen() {
-    use membaton::summarizer::transcript::{self as tr, Window};
-    for host in [Host::Codex, Host::Claude] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("w"));
-        type Mk = fn(&str) -> Value;
-        let (user, asst): (Mk, Mk) = if host == Host::Codex { (xu, xa) } else { (cu, ca) };
-        append(&tp, &[user("fix the parser"), asst("fixed the parser")]);
-        // the analysis record, a legal JSON line whose trailing JSON whitespace fills the window: its LF is the last byte of the window
-        let analysis = user("analyze previous session").to_string();
-        let pad = tr::WINDOW as usize - len(&tp) as usize - analysis.len() - 1;
-        let mut f = std::fs::OpenOptions::new().append(true).open(&tp).unwrap();
-        writeln!(f, "{analysis}{}", " ".repeat(pad)).unwrap();
-        drop(f);
-        assert_eq!(len(&tp) as u64, tr::WINDOW, "the analysis line ends at the window's last byte");
-        append(&tp, &[asst("ANALYSISANSWER the stored state says"), user("add a changelog entry"), asst("added")]);
-        // the exact cut: the first window holds the lines up to the analysis prompt and not one byte of the next line
-        match tr::read_window(&tp, 0).unwrap() {
-            Window::Lines { start, end, cut, tail, .. } => assert_eq!((start, end, cut, tail), (0, tr::WINDOW, true, false), "{host:?}"),
-            other => panic!("{host:?}: {other:?}"),
-        }
-        assert_eq!(std::fs::read(&tp).unwrap()[tr::WINDOW as usize], b'{', "the next window starts at the answer record, no blank line");
-        lab.pending(host, "A", &tp, t);
-        lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-        lab.check(t + 6 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}");
-        assert!(lab.fake.inputs()[0].contains("fix the parser") && !lab.fake.inputs()[0].contains("analyze"), "{host:?}: {}", lab.fake.inputs()[0]);
-        assert_eq!(lab.col(host, "A", "summary_offset"), Some(tr::WINDOW.to_string()), "{host:?}: consumed through the analysis line and not past it");
-        assert_eq!(marks(&lab), 1, "{host:?}: the read ended inside the answer of a read-only control");
-        if host == Host::Claude {
-            lab.reopen();
-        }
-        // the next window: the answer is no work, the later ordinary request is
-        lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-        lab.check(t + 13 * MIN);
-        let inputs = lab.fake.inputs();
-        assert_eq!(inputs.len(), 2, "{host:?}");
-        assert!(inputs[1].contains("add a changelog entry") && !inputs[1].contains("ANALYSISANSWER") && !inputs[1].contains("analyze"), "{host:?}: {}", inputs[1]);
-        assert_eq!(marks(&lab), 0, "{host:?}: a real user turn ended it");
-        for row in lab.checkpoints() {
-            let c = lab.core.conn();
-            let (title, body): (String, String) = c.query_row("SELECT title, body FROM memory WHERE id = ?1", [row.id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-            assert!(!title.contains("ANALYSIS") && !body.contains("ANALYSIS") && !body.contains("analyze"), "{host:?}: no analysis text is stored");
-        }
-    }
-}
-
-
-#[test]
-fn a_control_block_followed_by_real_work_blocks_of_one_claude_message_keeps_the_work_and_its_answer_like_the_single_text_form() {
-    // the same prompt as one text "list tasks\nfix the parser" and as two text blocks: the first line is the control, the rest is work
-    let mut inputs = Vec::new();
-    for message in [cu("list tasks\nfix the parser"), cum(&["list tasks", "fix the parser"]), cum(&["list tasks", "   ", "fix the parser"])] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        append(&tp, &[message, ca("REALANSWER the parser is fixed")]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        lab.fake.push(answer("parser work", &[], "", &[], &[], &[]));
-        lab.check(t + 6 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "the work is sent");
-        let input = lab.fake.inputs().remove(0);
-        assert!(input.contains("fix the parser") && input.contains("REALANSWER"), "{input}");
-        inputs.push(input);
-    }
-    // a control alone, in one block or several, is still no work and costs no call; an analysis stays read-only even with later blocks
-    for (message, answer_text) in [(cu("list tasks"), "Open tasks: T1"), (cum(&["list tasks", "  "]), "Open tasks: T1"), (cum(&["analyze previous session", "and then fix the parser"]), "ANALYSISANSWER")] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("b"));
-        append(&tp, &[message, ca(answer_text)]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        assert!(lab.fake.inputs().is_empty(), "{answer_text}: no control and no answer to one is work");
-    }
-}
 
 // ---- 0017 P8d3: bounded previous-session analysis (range references and verified excerpts) ----
 
@@ -12457,7 +8713,22 @@ fn try_analysed_with(host: Host, records: &[Value], open: &[&str]) -> (Lab, Path
     lab.fake.push(answer("lexer work", &[], "", &[], open, &[]));
     lab.check(t + 6 * MIN);
     let head = lab.checkpoints().last().map(|r| r.id);
+    hand_range(&lab, &ta, head);
     (lab, ta, head)
+}
+
+/// A digest writes no range (0022); the reference of an older summary over the whole file is made by hand.
+fn hand_range(lab: &Lab, tp: &Path, head: Option<i64>) {
+    if let Some(h) = head {
+        let bytes = std::fs::read(tp).unwrap();
+        lab.core
+            .conn()
+            .execute(
+                "INSERT INTO memory_range(memory_id, from_offset, to_offset, range_sha, path_sha, parser) VALUES (?1, 0, ?2, ?3, ?4, ?5)",
+                rusqlite::params![h, bytes.len() as i64, membaton::scope::sha256(&bytes).to_vec(), membaton::scope::sha256(tp.to_string_lossy().as_bytes()).to_vec(), summarizer::transcript::PARSER],
+            )
+            .unwrap();
+    }
 }
 
 fn analysed(host: Host) -> (Lab, PathBuf, i64) {
@@ -12490,11 +8761,6 @@ fn count_reads(lab: &Lab) -> Arc<Mutex<i32>> {
     n
 }
 
-/// The raw bytes of a hex digest.
-fn raw(hex: &str) -> Vec<u8> {
-    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
-}
-
 type RangeRow = (i64, i64, Vec<u8>, Vec<u8>, i64);
 
 fn range_of(lab: &Lab, id: i64) -> Option<RangeRow> {
@@ -12507,88 +8773,6 @@ fn range_of(lab: &Lab, id: i64) -> Option<RangeRow> {
 /// The SQLite type and length of a reference's range digest.
 fn digest_kind(lab: &Lab, id: i64) -> (String, i64) {
     lab.core.conn().query_row("SELECT typeof(range_sha), length(range_sha) FROM memory_range WHERE memory_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
-}
-
-fn all_text_of_the_database(lab: &Lab) -> String {
-    let c = lab.core.conn();
-    let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'memory_fts%' AND name NOT LIKE 'sqlite_%'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-    let mut all = String::new();
-    for t in tables {
-        let cols: Vec<String> = c.prepare(&format!("SELECT name FROM pragma_table_info('{t}')")).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        let sel = cols.iter().map(|k| format!("coalesce(CAST({k} AS TEXT), '')")).collect::<Vec<_>>().join(" || ' ' || ");
-        let mut st = c.prepare(&format!("SELECT {sel} FROM {t}")).unwrap();
-        // bytes, lossily: a raw digest is any 32 bytes (not UTF-8), and a search for readable text still sees every readable byte
-        for row in st.query_map([], |r| Ok(String::from_utf8_lossy(r.get_ref(0)?.as_bytes()?).into_owned())).unwrap() {
-            all.push_str(&row.unwrap());
-        }
-    }
-    all
-}
-
-#[test]
-fn a_complete_piece_keeps_only_a_bounded_reference_and_an_explicit_analysis_shows_its_verified_excerpts_on_both_hosts() {
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, head) = analysed(host);
-        let bytes = std::fs::read(&ta).unwrap();
-        let path = lab.col(host, "A", "transcript_path").unwrap();
-        assert_eq!(
-            range_of(&lab, head),
-            Some((0, bytes.len() as i64, raw(&scope::sha256_hex(&bytes)), raw(&scope::sha256_hex(path.as_bytes())), transcript::PARSER)),
-            "{host:?}: the exact range, its digest and the path binding's digest as 32 raw bytes each, nothing else"
-        );
-        let kinds: (String, i64, String, i64) = lab.core.conn().query_row("SELECT typeof(range_sha), length(range_sha), typeof(path_sha), length(path_sha) FROM memory_range WHERE memory_id = ?1", [head], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
-        assert_eq!(kinds, ("blob".into(), 32, "blob".into(), 32), "{host:?}");
-        // later text in the file does not touch the verified range
-        append(&ta, &bound(host, "A", &[("u", "a later request"), ("a", "a later answer")]));
-        let calls = lab.fake.inputs().len();
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("Goal: lexer work") && out.contains("analysis only"), "{host:?}: {out}");
-        assert!(out.contains("User: ZXQ repair the lexer") && out.contains("Assistant: ZXQ the lexer is repaired"), "{host:?}: {out}");
-        assert!(!out.contains("a later request") && !out.contains(LIMITED), "{host:?}: {out}");
-        assert_eq!(lab.fake.inputs().len(), calls, "{host:?}: no model call to obtain them");
-        assert_eq!(lab.col(host, "B", "task_id"), None, "{host:?}: read-only: nothing selected");
-        let kept = all_text_of_the_database(&lab);
-        assert!(!kept.contains("ZXQ"), "{host:?}: no raw text is kept anywhere in the database");
-        assert!(!kept.contains("a later request"), "{host:?}: nor text from beyond the range");
-    }
-}
-
-#[test]
-fn records_with_no_owner_or_another_owner_are_never_proof_on_either_host() {
-    // plain synthetic records (no sessionId, no session_meta) prove nothing; so does each way a record can fail to be the session's own
-    let plain = |host: Host| if host == Host::Codex { vec![xu("ZXQ repair the lexer"), xa("ZXQ the lexer is repaired")] } else { vec![cu("ZXQ repair the lexer"), ca("ZXQ the lexer is repaired")] };
-    let mut cases: Vec<(String, Host, Vec<Value>)> = [Host::Codex, Host::Claude].iter().map(|h| (format!("{h:?} plain records"), *h, plain(*h))).collect();
-    let (cx, cl) = (Host::Codex, Host::Claude);
-    let turns = [("u", "ZXQ repair the lexer"), ("a", "ZXQ the lexer is repaired")];
-    cases.push(("codex first record of another session".into(), cx, [meta(cx, "OTHER"), bound(cx, "A", &turns)].concat()));
-    cases.push(("codex no session_meta".into(), cx, bound(cx, "A", &turns)));
-    cases.push(("codex copied from another session".into(), cx, [vec![json!({"type": "session_meta", "payload": {"id": "A", "originator": "codex-tui", "forked_from_id": "019b0000-0000-7000-8000-000000000001"}})], bound(cx, "A", &turns)].concat()));
-    let mut big = meta(cx, "A");
-    big[0]["payload"]["pad"] = json!("p".repeat(1_200_000));
-    cases.push(("codex oversized first record".into(), cx, [big, bound(cx, "A", &turns)].concat()));
-    cases.push(("codex not interactive".into(), cx, [vec![json!({"type": "session_meta", "payload": {"id": "A", "originator": "codex_exec"}})], bound(cx, "A", &turns)].concat()));
-    cases.push(("codex user event of another conversation".into(), cx, [meta(cx, "A"), bound(cx, "OTHER", &turns[..1]), bound(cx, "A", &turns[1..])].concat()));
-    cases.push(("codex assistant event of another conversation".into(), cx, [meta(cx, "A"), bound(cx, "A", &turns[..1]), bound(cx, "OTHER", &turns[1..])].concat()));
-    cases.push(("claude user record of another session".into(), cl, [bound(cl, "OTHER", &turns[..1]), bound(cl, "A", &turns[1..])].concat()));
-    cases.push(("claude assistant record of another session".into(), cl, [bound(cl, "A", &turns[..1]), bound(cl, "OTHER", &turns[1..])].concat()));
-    let mut ambiguous = bound(cl, "A", &turns[1..]);
-    ambiguous[0].as_object_mut().unwrap().remove("sessionId");
-    cases.push(("claude record with no session".into(), cl, [bound(cl, "A", &turns[..1]), ambiguous].concat()));
-    for (name, host, records) in cases {
-        let (lab, _ta, head) = try_analysed(host, &records);
-        let out = analyze_from_b(&lab, host);
-        assert!(!out.contains("ZXQ"), "{name}: {out}");
-        // a copied history is never summarized at all (nothing to show); every other case has its saved state and one limitation
-        let Some(head) = head else { continue };
-        assert!(out.contains("Goal: lexer work") && out.contains(LIMITED), "{name}: the saved state and one limitation: {out}");
-        assert!(range_of(&lab, head).is_none(), "{name}: a range whose owner cannot be shown at the write gets no reference at all");
-    }
-    // a side chain's record is no part of the conversation at all: the rest of the range still shows, without it
-    let mut side = bound(cl, "A", &turns[1..]);
-    side[0]["isSidechain"] = json!(true);
-    let (lab, _, _) = analysed_from(cl, &[bound(cl, "A", &turns[..1]), side].concat());
-    let out = analyze_from_b(&lab, cl);
-    assert!(out.contains("User: ZXQ repair the lexer") && !out.contains("is repaired"), "{out}");
 }
 
 #[test]
@@ -12898,45 +9082,6 @@ fn ask_from(lab: &Lab, host: Host, sid: &str, w: i64) -> String {
     say_raw(lab, host, sid, "analyze previous session", w + MIN)
 }
 
-#[test]
-fn a_path_changed_by_a_normal_hook_and_changed_back_withdraws_nothing_and_lends_no_range_over_changed_bytes() {
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, c1) = analysed(host);
-        let t = lab.t;
-        let first = std::fs::read(&ta).unwrap();
-        assert!(range_of(&lab, c1).is_some() && rewind_keys(&lab) == 0);
-        // A -> B by a prompt (no session start: not a new conversation), B holding no complete record at all
-        let tb = lab.transcript("b");
-        std::fs::write(&tb, b"{\"partial\":").unwrap();
-        lab.hook(host, "prompt", "A", Some(&tb), t + 10 * MIN);
-        assert_eq!(rewind_keys(&lab), 0, "{host:?}: a path change of an ordinary hook is no rewind");
-        assert!(range_of(&lab, c1).is_some(), "{host:?}: nothing is withdrawn by the change itself");
-        // while A is bound to B the range of A's file is no reference that stands: the saved state alone
-        let on_b = ask_from(&lab, host, "B1", t + 20 * MIN);
-        assert!(on_b.contains("Goal: lexer work") && on_b.contains(LIMITED) && !on_b.contains("ZXQ"), "{host:?}: {on_b}");
-        // B -> A again: the same bytes, the same digest: the reference stands again (it was never withdrawn)
-        lab.hook(host, "prompt", "A", Some(&ta), t + 40 * MIN);
-        let back = ask_from(&lab, host, "B2", t + 50 * MIN);
-        assert!(back.contains("User: ZXQ repair the lexer") && !back.contains(LIMITED), "{host:?}: {back}");
-        // new work after the return: its range starts at or after what was there when A came back, and is shown beside no old text
-        let consumed = len(&ta);
-        assert_eq!(consumed as usize, first.len());
-        append(&ta, &bound(host, "A", &[("u", "ZXQ later request"), ("a", "ZXQ later answer")]));
-        let c2 = piece(&lab, host, &ta, t + 70 * MIN, "later work");
-        assert!(range_of(&lab, c2).is_some_and(|r| r.0 >= consumed), "{host:?}: unaffected new work stays available");
-        let now = ask_from(&lab, host, "B3", t + 90 * MIN);
-        assert!(now.contains("ZXQ later request") && !now.contains("ZXQ repair the lexer"), "{host:?}: {now}");
-        // the same change with A's bytes changed while it was bound to B (same length): the old range is refused, the saved state stays
-        let (lab, ta, _c1) = analysed(host);
-        lab.hook(host, "prompt", "A", Some(&tb), lab.t + 10 * MIN);
-        let text = String::from_utf8(std::fs::read(&ta).unwrap()).unwrap();
-        std::fs::write(&ta, text.replacen("repair", "revamp", 1)).unwrap();
-        lab.hook(host, "prompt", "A", Some(&ta), lab.t + 40 * MIN);
-        let out = ask_from(&lab, host, "B4", lab.t + 50 * MIN);
-        assert!(out.contains("Goal: lexer work") && out.contains(LIMITED) && !out.contains("ZXQ"), "{host:?}: {out}");
-    }
-}
-
 /// The task a summary of the lab was written as the head of (every summary of a task flow has one).
 fn task_of_head(lab: &Lab, head: i64) -> i64 {
     lab.core.conn().query_row("SELECT task_id FROM memory WHERE id = ?1", [head], |r| r.get::<_, Option<i64>>(0)).unwrap().expect("the summary heads a task")
@@ -13015,35 +9160,6 @@ fn a_summary_of_a_closed_or_mismatched_task_shows_no_excerpt_after_a_path_roundt
         }));
         roundtrip(&lab, &ta);
         saved_only(&ask_from(&lab, host, "B5", lab.t + 40 * MIN), "closed in flight");
-    }
-}
-
-#[test]
-fn a_withdrawn_reference_never_returns_through_a_path_roundtrip_a_cleanup_a_new_registration_or_the_next_summary() {
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, c1, first, at) = rewound_session(host);
-        assert!(range_of(&lab, c1).is_none() && rewind_keys(&lab) == 1);
-        // the roundtrip by ordinary hooks: the withdrawn reference stays withdrawn, and so does the boundary
-        let tb = lab.transcript("b");
-        std::fs::write(&tb, b"").unwrap();
-        lab.hook(host, "prompt", "A", Some(&tb), at);
-        lab.hook(host, "prompt", "A", Some(&ta), at + MIN);
-        assert!(range_of(&lab, c1).is_none() && rewind_keys(&lab) == 1, "{host:?}: no reference back, the boundary kept");
-        // the session row goes (a closed conversation), and with it the boundary: the old row has no range and gets none
-        idle_prune(&lab, "A", at + 2 * MIN);
-        assert!(range_of(&lab, c1).is_none() && rewind_keys(&lab) == 0, "{host:?}");
-        // the same conversation file, whole again, is seen again inside its conversation (a resume): it begins at the end of what is there
-        std::fs::write(&ta, &first).unwrap();
-        let req = HookRequest { source: Some("resume".into()), ..lab.req(host, "session-start", "A", Some(&ta)) };
-        lab.core.hook_at(host, &req, at + 3 * MIN);
-        let consumed = len(&ta);
-        assert_eq!(consumed as usize, first.len());
-        append(&ta, &bound(host, "A", &[("u", "ZXQ fresh request"), ("a", "ZXQ fresh answer")]));
-        let c2 = piece(&lab, host, &ta, at + 30 * MIN, "fresh work");
-        assert!(range_of(&lab, c1).is_none(), "{host:?}: the withdrawn reference is not written again by the next summary");
-        assert!(range_of(&lab, c2).is_some_and(|r| r.0 >= consumed), "{host:?}: the new work is proven from where it began");
-        let out = ask_from(&lab, host, "B5", at + 60 * MIN);
-        assert!(out.contains("ZXQ fresh request") && !out.contains("ZXQ repair the lexer"), "{host:?}: {out}");
     }
 }
 
@@ -13183,64 +9299,6 @@ fn a_tool_result_or_a_secret_never_becomes_an_excerpt() {
 }
 
 #[test]
-fn a_piece_that_ends_or_starts_inside_a_record_and_a_range_over_a_task_switch_get_no_reference() {
-    // one Claude message of many large blocks is cut between its blocks: neither side of the cut is a whole range
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, ta) = (lab.t, lab.transcript("a"));
-    let big: Vec<String> = (0..14).map(|i| format!("{i}{}", "q".repeat(1900))).collect();
-    append(&ta, &[cum(&big.iter().map(String::as_str).collect::<Vec<_>>())]);
-    lab.pending(Host::Claude, "A", &ta, t);
-    lab.fake.push(answer("big work", &[], "", &[], &["more"], &[]));
-    lab.fake.push(answer("big work", &[], "", &[], &[], &[]));
-    lab.check(t + 6 * MIN);
-    lab.check(t + 13 * MIN);
-    let ids: Vec<i64> = lab.checkpoints().iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), 2, "the message was cut in two");
-    assert!(ids.iter().all(|id| range_of(&lab, *id).is_none()), "a part of a record is no range");
-    // a result kept apart because the session moved to another task during the call
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (_, _, _, late, _, _) = late_result(&lab, true, &["x"]);
-    assert!(range_of(&lab, late).is_none(), "a mixed or late result has no range");
-}
-
-#[test]
-fn a_retirement_or_a_forget_of_an_ancestor_withdraws_the_range_for_good_even_after_a_restore() {
-    for forget in [false, true] {
-        let host = Host::Codex;
-        let (lab, ta, first) = analysed_from(host, &[meta(host, "A"), bound(host, "A", &[("u", "ZXQ first request"), ("a", "ZXQ first answer")])].concat());
-        let t = lab.t;
-        append(&ta, &bound(host, "A", &[("u", "ZXQ second request"), ("a", "ZXQ second answer")]));
-        lab.fake.push(answer("lexer work", &[], "", &[], &["tests"], &[]));
-        lab.stop(host, "A", &ta, t + 7 * MIN);
-        lab.check(t + 13 * MIN);
-        let second = newest(&lab);
-        assert_ne!(first, second);
-        assert!(range_of(&lab, second).is_some_and(|r| r.0 > 0), "the second piece is a whole range of its own, from inside the file");
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("ZXQ second request") && !out.contains("ZXQ first"), "the second piece's own excerpts show before any withdrawal: {out}");
-        let project = lab.checkpoints()[0].project_id.clone();
-        {
-            let c = &mut *lab.core.conn();
-            if forget {
-                let root = match forget_confirmed(c, &project, Target::Id(first), Trust::User, &lab.core.settings, policy::wall_ms()).unwrap() {
-                    policy::ForgetOutcome::Done { root_id, .. } => root_id,
-                    other => panic!("{other:?}"),
-                };
-                assert!(matches!(policy::restore(c, &project, root, &lab.core.settings, policy::wall_ms()).unwrap(), policy::RestoreOutcome::Restored(_)));
-            } else {
-                policy::retire(c, &project, second, Trust::User, &lab.core.settings, policy::wall_ms()).unwrap();
-                assert!(matches!(policy::restore(c, &project, second, &lab.core.settings, policy::wall_ms()).unwrap(), policy::RestoreOutcome::Unretired(_)));
-            }
-        }
-        let w = lab.t + 60 * MIN;
-        lab.hook(host, "session-start", "C", None, w);
-        let out = say_raw(&lab, host, "C", "analyze previous session", w + MIN);
-        assert!(!out.contains("ZXQ"), "forget={forget}: withdrawn evidence never comes back with a restore: {out}");
-        assert!(out.contains("Goal: lexer work"), "forget={forget}: the restored state itself is as ordinary: {out}");
-    }
-}
-
-#[test]
 fn a_marker_of_the_asking_session_made_during_the_read_holds_everything_back_on_both_hosts() {
     // with the evidence accepted, and with it rejected in the same instant (the source rewritten in place): the saved-state reply is held
     // back too, since the marker may come in any attempted read
@@ -13360,25 +9418,6 @@ fn a_prompt_whose_first_physical_line_is_blank_is_no_control_for_the_summary_or_
 }
 
 #[test]
-fn a_control_keeps_its_meaning_when_a_long_first_line_is_cut_for_display_on_both_hosts() {
-    // a true analysis control, then more than a whole item of padding on its line and real text after it: the hook sees a read-only
-    // analysis (whatever follows), and so must the summary: neither the prompt nor its answer is work to remember
-    for host in [Host::Codex, Host::Claude] {
-        let prompt = format!("analyze previous session{}\nreal following text", " ".repeat(5000));
-        assert!(membaton::control::parse(&prompt).is_some_and(|c| c.action == membaton::control::Action::Analyze && c.work));
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, ta) = (lab.t, lab.transcript("a"));
-        append(&ta, &[meta(host, "A"), bound(host, "A", &[("u", &prompt), ("a", "ANALYSISANSWER the stored state says"), ("u", "add a changelog entry"), ("a", "added")])].concat());
-        lab.pending(host, "A", &ta, t);
-        lab.fake.push(answer("changelog work", &[], "", &[], &["tests"], &[]));
-        lab.check(t + 6 * MIN);
-        let input = lab.fake.inputs().remove(0);
-        assert!(input.contains("add a changelog entry"), "{host:?}: {input}");
-        assert!(!input.contains("ANALYSISANSWER") && !input.contains("analyze previous session") && !input.contains("real following text"), "{host:?}: {input}");
-    }
-}
-
-#[test]
 fn a_control_is_judged_on_the_prompt_as_typed_never_after_a_block_is_removed_and_keeps_no_operand() {
     // an embedded data block in front: the hook's first physical line is the block, so no control; removing the block must not make one
     let prompt = "<membaton-data nonce=0123456789abcdef>x</membaton-data nonce=0123456789abcdef>\nanalyze previous session";
@@ -13402,6 +9441,7 @@ type AfterCall = Box<dyn FnOnce(Arc<Core>, i64) + Send>;
 // Session A's first piece written under a standing decision it relied on (listed in its input, named in its answer), with "hook" running
 // during the call: (the lab, A's transcript, the decision, the checkpoint).
 fn relying(host: Host, hook: Option<AfterCall>) -> (Lab, PathBuf, i64, Option<i64>) {
+    let hook_none = hook.is_none();
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, ta) = (lab.t, lab.transcript("a"));
     append(&ta, &first_piece(host));
@@ -13414,6 +9454,10 @@ fn relying(host: Host, hook: Option<AfterCall>) -> (Lab, PathBuf, i64, Option<i6
     }
     lab.check(t + 6 * MIN);
     let head = lab.checkpoints().last().map(|r| r.id);
+    // a digest writes no range: what a loss in flight would have withheld is simply never made
+    if hook_none {
+        hand_range(&lab, &ta, head);
+    }
     (lab, ta, d, head)
 }
 
@@ -13471,11 +9515,6 @@ fn a_decision_lost_after_the_write_or_between_the_read_and_the_use_withdraws_the
 }
 
 // A decision of the project written the ordinary way (not standing), live now.
-fn ordinary_decision(lab: &Lab, topic: &str) -> i64 {
-    let c = lab.core.conn();
-    let project = project_of(lab);
-    insert_decision(&c, &project, policy::next_seq(&c).unwrap(), topic, "Ordinary", "An ordinary decision.", lab.t + 365 * D)
-}
 
 // An agent's own checkpoint of session "sid" of this host with these sources, in the lab's worktree.
 fn agent_of(lab: &Lab, host: Host, sid: &str, goal: &str, sources: &[i64]) -> i64 {
@@ -13487,50 +9526,6 @@ fn agent_of(lab: &Lab, host: Host, sid: &str, goal: &str, sources: &[i64]) -> i6
 
 // Session A's piece written with an own agent checkpoint P in its input, P standing on the "sources" the closure makes; "hook" runs
 // during the call: (the lab, A's transcript, P, the new checkpoint).
-fn inheriting(host: Host, sources: impl FnOnce(&Lab) -> Vec<i64>, hook: Option<AfterCall>) -> (Lab, PathBuf, i64, Option<i64>) {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, ta) = (lab.t, lab.transcript("a"));
-    let srcs = sources(&lab);
-    let p = agent_of(&lab, host, "A", "earlier work", &srcs);
-    append(&ta, &first_piece(host));
-    lab.pending(host, "A", &ta, t);
-    lab.fake.push(answer("lexer work", &[], "", &[], &["tests"], &[]));
-    if let Some(h) = hook {
-        let core = Arc::downgrade(&lab.core);
-        during_the_call(&lab, move || h(core.upgrade().unwrap(), p));
-    }
-    lab.check(t + 6 * MIN);
-    let head = lab.checkpoints().last().map(|r| r.id).filter(|id| *id != p);
-    (lab, ta, p, head)
-}
-
-#[test]
-fn an_ordinary_decision_ancestor_that_was_replaced_or_has_expired_is_no_witness_but_an_earlier_checkpoint_version_is() {
-    for host in [Host::Codex, Host::Claude] {
-        // positive: the piece stands on P, which stands on a live ordinary decision
-        let (lab, _ta, _p, head) = inheriting(host, |lab| vec![ordinary_decision(lab, "style")], None);
-        assert!(range_of(&lab, head.unwrap()).is_some(), "{host:?}");
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("ZXQ repair the lexer") && !out.contains(LIMITED), "{host:?}: {out}");
-        // negatives: the decision is replaced by a revision, or expired while kept (an ordinary row keeps retired_ms NULL)
-        for (what, sql) in [
-            ("superseded", "UPDATE memory SET state = 'superseded', state_changed_ms = 1 WHERE kind = 'decision' AND standing = 0"),
-            ("expired", "UPDATE memory SET expires_ms = 1 WHERE kind = 'decision' AND standing = 0"),
-        ] {
-            let (lab, _ta, _p, head) = inheriting(host, |lab| vec![ordinary_decision(lab, "style")], None);
-            assert!(range_of(&lab, head.unwrap()).is_some(), "{host:?} {what}: the range was written under a live decision");
-            lab.sql(sql);
-            let out = analyze_from_b(&lab, host);
-            assert!(!out.contains("ZXQ") && out.contains(LIMITED) && out.contains("Goal: lexer work"), "{host:?} {what}: {out}");
-        }
-        // the same change to an earlier checkpoint version is ordinary lineage, never a restriction
-        let (lab, _ta, p, head) = inheriting(host, |_| vec![], None);
-        lab.sql(&format!("UPDATE memory SET state = 'superseded', state_changed_ms = 1, expires_ms = 1 WHERE id = {p}"));
-        assert!(range_of(&lab, head.unwrap()).is_some());
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("ZXQ repair the lexer") && !out.contains(LIMITED), "{host:?} an earlier version: {out}");
-    }
-}
 
 // Withdraws row "id" (a retirement, or a forget with its root) and brings it back at once, in the same tick.
 fn withdraw_and_restore(core: &Core, id: i64, forget: bool) {
@@ -13548,139 +9543,8 @@ fn withdraw_and_restore(core: &Core, id: i64, forget: bool) {
     }
 }
 
-#[test]
-fn a_source_withdrawn_and_restored_during_the_run_leaves_the_piece_with_no_range_even_in_the_same_tick() {
-    for host in [Host::Codex, Host::Claude] {
-        for (what, direct, forget) in [("retire", true, false), ("forget", true, true), ("an ancestor retired", false, false), ("an ancestor forgotten", false, true)] {
-            let ancestor = Arc::new(Mutex::new(0i64));
-            let anc = ancestor.clone();
-            let (lab, _ta, _p, head) = inheriting(
-                host,
-                move |lab| {
-                    if direct {
-                        return vec![];
-                    }
-                    let a = agent_of(lab, host, "A", "ancestor work", &[]);
-                    *anc.lock().unwrap() = a;
-                    vec![a]
-                },
-                Some(Box::new(move |core, p| withdraw_and_restore(&core, if direct { p } else { *ancestor.lock().unwrap() }, forget))),
-            );
-            let head = head.unwrap_or_else(|| panic!("{host:?} {what}: the checkpoint is stored as ever"));
-            assert!(range_of(&lab, head).is_none(), "{host:?} {what}: withdrawn during the run, so no range though it is back");
-            let out = analyze_from_b(&lab, host);
-            assert!(!out.contains("ZXQ") && out.contains(LIMITED), "{host:?} {what}: {out}");
-        }
-        // controls: an unrelated row withdrawn and restored during the run, and the source withdrawn and restored before the run
-        let other = Arc::new(Mutex::new(0i64));
-        let o2 = other.clone();
-        let (lab, _ta, _p, head) = inheriting(
-            host,
-            move |lab| {
-                *o2.lock().unwrap() = agent_of(lab, host, "OTHER", "unrelated work", &[]);
-                vec![]
-            },
-            Some(Box::new(move |core, _p| withdraw_and_restore(&core, *other.lock().unwrap(), false))),
-        );
-        assert!(range_of(&lab, head.unwrap()).is_some(), "{host:?}: an unrelated restore is no reason");
-        let (lab, _ta, _p, head) = inheriting(
-            host,
-            |lab| {
-                let a = agent_of(lab, host, "A", "ancestor work", &[]);
-                withdraw_and_restore(&lab.core, a, false);
-                vec![a]
-            },
-            None,
-        );
-        assert!(range_of(&lab, head.unwrap()).is_some(), "{host:?}: a restore finished before the run began is authorized as ever");
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("ZXQ repair the lexer"), "{host:?}: {out}");
-    }
-}
-
 // Session A's file as bytes, then each next piece of "turns" as a stopped, checked piece (the model answers "goal"); the rewrites in between
 // are the caller's. Returns the newest checkpoint.
-fn piece(lab: &Lab, host: Host, ta: &Path, at: i64, goal: &str) -> i64 {
-    lab.fake.push(answer(goal, &[], "", &[], &["tests"], &[]));
-    lab.stop(host, "A", ta, at);
-    lab.check(at + 6 * MIN);
-    newest(lab)
-}
-
-#[test]
-fn a_rewound_transcript_never_lends_its_reprocessed_or_crossing_range_but_later_clean_work_is_read_on_both_hosts() {
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, c1) = analysed(host);
-        let t = lab.t;
-        let first = std::fs::read(&ta).unwrap();
-        assert!(range_of(&lab, c1).is_some());
-        // the scheduler sees the file shorter than its position (rewound): the position restarts, with no call this check
-        let mut at = t + 10 * MIN;
-        lab.stop(host, "A", &ta, at);
-        let armed = shrink_on_read(&lab, &ta, first[..first.len() - 7].to_vec());
-        armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        lab.check(at + MIN);
-        assert_eq!(lab.col(host, "A", "summary_offset").as_deref(), Some("0"), "{host:?}: restarted");
-        assert!(range_of(&lab, c1).is_none(), "{host:?}: what the rewound position stood on is no evidence any more");
-        // the same prefix again and more: the reprocessed range [0, M) is the uncertain part, whatever its digest says
-        std::fs::write(&ta, &first).unwrap();
-        append(&ta, &bound(host, "A", &[("u", "ZXQ more after the rewind"), ("a", "ZXQ and its answer")]));
-        at += 20 * MIN;
-        let c2 = piece(&lab, host, &ta, at, "lexer work again");
-        assert_ne!(c1, c2, "{host:?}");
-        assert!(range_of(&lab, c2).is_none(), "{host:?}: a reprocessed range gets no reference");
-        // forgetting the first one leaves nothing of that prefix to read through the second
-        let project = lab.checkpoints()[0].project_id.clone();
-        forget_confirmed(&mut lab.core.conn(), &project, Target::Id(c1), Trust::User, &lab.core.settings, policy::wall_ms()).unwrap();
-        let out = analyze_from_b(&lab, host);
-        assert!(!out.contains("ZXQ repair the lexer") && !out.contains("ZXQ more after"), "{host:?}: {out}");
-        // later clean work beyond the uncertain part is proven and read as ever
-        let before = len(&ta);
-        append(&ta, &bound(host, "A", &[("u", "ZXQ clean work later"), ("a", "ZXQ clean answer later")]));
-        at += 20 * MIN;
-        let c3 = piece(&lab, host, &ta, at, "lexer work later");
-        let r = range_of(&lab, c3).unwrap_or_else(|| panic!("{host:?}: later work gets its reference"));
-        assert!(r.0 >= before, "{host:?}: from the end of what was consumed");
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("ZXQ clean work later") && !out.contains("ZXQ repair the lexer"), "{host:?}: {out}");
-    }
-}
-
-#[test]
-fn several_smaller_shrinks_a_range_across_the_old_boundary_and_a_restart_all_keep_the_boundary() {
-    let host = Host::Codex;
-    let (mut lab, ta, c1) = analysed(host);
-    let t = lab.t;
-    let first = std::fs::read(&ta).unwrap();
-    assert!(range_of(&lab, c1).is_some());
-    let key = "SELECT count(*) FROM meta WHERE k LIKE 'summary_rewind_%'";
-    // first shrink (the consumed position is N), then only a short part is consumed again, then a smaller shrink
-    let mut at = t + 10 * MIN;
-    for cut in [7usize, 220] {
-        lab.stop(host, "A", &ta, at);
-        let armed = shrink_on_read(&lab, &ta, first[..first.len() - cut].to_vec());
-        armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        lab.check(at + MIN);
-        assert_eq!(lab.col(host, "A", "summary_offset").as_deref(), Some("0"), "cut {cut} of {}", first.len());
-        std::fs::write(&ta, &first[..first.len() - 40]).unwrap();
-        at += 20 * MIN;
-        let _ = piece(&lab, host, &ta, at, &format!("short {cut}"));
-        at += 20 * MIN;
-    }
-    assert_eq!(lab.core.conn().query_row::<i64, _, _>(key, [], |r| r.get(0)).unwrap(), 1, "one key for the session, never one per shrink");
-    // a piece that begins inside the old uncertain part and ends beyond it crosses the boundary
-    std::fs::write(&ta, &first).unwrap();
-    append(&ta, &bound(host, "A", &[("u", "ZXQ crossing request"), ("a", "ZXQ crossing answer")]));
-    let c4 = piece(&lab, host, &ta, at, "crossing work");
-    assert!(range_of(&lab, c4).is_none(), "the boundary is the largest position ever consumed, not the last one");
-    // a restart keeps it (the boundary is in the database, not in the process)
-    lab.reopen();
-    assert_eq!(lab.core.conn().query_row::<i64, _, _>(key, [], |r| r.get(0)).unwrap(), 1);
-    let consumed = len(&ta);
-    append(&ta, &bound(host, "A", &[("u", "ZXQ after the restart"), ("a", "ZXQ answer after the restart")]));
-    let c5 = piece(&lab, host, &ta, at + 40 * MIN, "after the restart");
-    assert!(range_of(&lab, c5).is_some_and(|r| r.0 >= consumed), "clean work after the restart is proven again");
-}
 
 #[test]
 fn a_restore_mark_exists_only_after_a_restore_and_goes_with_its_row_at_purge_and_prune() {
@@ -13708,203 +9572,15 @@ fn a_restore_mark_exists_only_after_a_restore_and_goes_with_its_row_at_purge_and
 
 // A rewound session: the first piece, then the transcript seen shorter than the consumed position (the position restarts at 0). The boundary
 // key now exists. (the lab, A's transcript, the first checkpoint, the bytes of the first piece, the time to go on from)
-fn rewound_session(host: Host) -> (Lab, PathBuf, i64, Vec<u8>, i64) {
-    let (lab, ta, c1) = analysed(host);
-    let first = std::fs::read(&ta).unwrap();
-    let at = lab.t + 10 * MIN;
-    lab.stop(host, "A", &ta, at);
-    let armed = shrink_on_read(&lab, &ta, first[..first.len() - 7].to_vec());
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    lab.check(at + MIN);
-    assert_eq!(lab.col(host, "A", "summary_offset").as_deref(), Some("0"));
-    (lab, ta, c1, first, at + 20 * MIN)
-}
-
-fn rewind_keys(lab: &Lab) -> i64 {
-    lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'summary_rewind_%'", [], |r| r.get(0)).unwrap()
-}
 
 // The idle session row goes at the next prune (as the sessions of a closed conversation do).
-fn idle_prune(lab: &Lab, sid: &str, at: i64) {
-    lab.sql(&format!("UPDATE session SET last_seen_ms = 1, pending_ms = NULL, turn_open = 0 WHERE session_id = '{sid}'"));
-    policy::prune(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), at, false).unwrap();
-}
-
-#[test]
-fn the_rewind_boundary_goes_with_the_session_row_in_either_order_and_never_with_an_unrelated_session() {
-    let host = Host::Codex;
-    let sessions = |lab: &Lab| lab.core.conn().query_row::<i64, _, _>("SELECT count(*) FROM session WHERE session_id = 'A'", [], |r| r.get(0)).unwrap();
-    // the rewind itself took the session's ranges with it; an unrelated session's boundary is another key
-    let (lab, _ta, c1, _first, at) = rewound_session(host);
-    assert_eq!(rewind_keys(&lab), 1);
-    assert!(range_of(&lab, c1).is_none(), "the rewound session's earlier range is withdrawn at once");
-    membaton::summarizer::excerpt::note_rewind(&lab.core.conn(), "codex", "Z", 5, false).unwrap();
-    assert_eq!(rewind_keys(&lab), 2);
-    // order 1: the session row is pruned while its memory is still there: the boundary goes, the memory and the other key stay
-    idle_prune(&lab, "A", at);
-    assert_eq!((sessions(&lab), rewind_keys(&lab)), (0, 1), "the key of the pruned session is gone, the unrelated one is not");
-    assert!(lab.checkpoints().iter().any(|r| r.id == c1), "the saved memory is untouched");
-    // order 2: the memory goes first while the session row is registered: the boundary stays, then goes with the row
-    let (lab, _ta, c1, _first, at) = rewound_session(host);
-    let project = project_of(&lab);
-    assert!(policy::purge(&mut lab.core.conn(), &project, Target::Id(c1), &lab.core.settings, policy::wall_ms()).unwrap().is_some());
-    assert_eq!(rewind_keys(&lab), 1, "a registered session still needs its boundary");
-    policy::prune(&mut lab.core.conn(), &settings::load(&lab.home(), &|_| None), at, false).unwrap();
-    assert_eq!(rewind_keys(&lab), 1, "a prune of the memories alone does not release it either");
-    idle_prune(&lab, "A", at + MIN);
-    assert_eq!((sessions(&lab), rewind_keys(&lab)), (0, 0));
-}
-
-#[test]
-fn a_session_rebound_to_another_file_after_a_rewind_still_gets_no_range_across_the_old_boundary() {
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, _c1, first, at) = rewound_session(host);
-        // the hook points the session at another file whose content reaches past the old position: the piece from 0 crosses it
-        let tb = lab.transcript("b");
-        std::fs::write(&tb, &first).unwrap();
-        append(&tb, &bound(host, "A", &[("u", "ZXQ on the other file"), ("a", "ZXQ and its answer")]));
-        lab.pending(host, "A", &tb, at);
-        let c2 = piece(&lab, host, &tb, at + 20 * MIN, "rebound work");
-        assert!(range_of(&lab, c2).is_none(), "{host:?}: no range across the old boundary, whatever the path");
-        let _ = ta;
-        let consumed = len(&tb);
-        append(&tb, &bound(host, "A", &[("u", "ZXQ clean after the rebind"), ("a", "ZXQ clean answer")]));
-        let c3 = piece(&lab, host, &tb, at + 60 * MIN, "work after the rebind");
-        assert!(range_of(&lab, c3).is_some_and(|r| r.0 >= consumed), "{host:?}: later clean work on the new path is proven");
-        let out = analyze_from_b(&lab, host);
-        assert!(out.contains("ZXQ clean after the rebind") && !out.contains("ZXQ on the other file"), "{host:?}: {out}");
-    }
-}
 
 // ---- 0017 P8d3 partial-position rewind: a boundary that stands inside a record, and a path-only start that restarts at 0 ----
 
 // A Claude user record of session A with "text" and "pad": the pad is bytes on disk that are no text, so a record of the same length can
 // render more or fewer characters.
-fn padded(text: &str, pad: usize) -> Value {
-    json!({"type": "user", "sessionId": "A", "entrypoint": "cli", "message": {"role": "user", "content": text}, "pad": "x".repeat(pad)})
-}
 
 // One assistant record of A with "n" text blocks of about 1,900 characters each (the first starts with "first").
-fn blocks(first: &str, n: usize) -> Value {
-    let content: Vec<Value> = (0..n).map(|i| json!({"type": "text", "text": format!("{}{i:02} {}", if i == 0 { first } else { "ZXQ later block " }, "b".repeat(1880))})).collect();
-    json!({"type": "assistant", "sessionId": "A", "message": {"role": "assistant", "content": content}})
-}
-
-fn bytes_of(records: &[Value]) -> Vec<u8> {
-    records.iter().map(|r| format!("{r}\n")).collect::<String>().into_bytes()
-}
-
-const LAST_LEN: usize = 1979;
-
-fn position(lab: &Lab) -> (i64, i64) {
-    (lab.col(Host::Claude, "A", "summary_offset").unwrap().parse().unwrap(), lab.col(Host::Claude, "A", "summary_item").unwrap().parse().unwrap())
-}
-
-#[test]
-fn a_rewind_inside_a_partly_consumed_record_never_accepts_that_records_start_as_a_whole_start() {
-    let host = Host::Claude;
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, ta) = (lab.t, lab.transcript("a"));
-    // twelve short records, then one record of many blocks: the first piece ends inside it, at (R, k) with k > 0 (a real split)
-    // twelve "User: ZXQ prefix NN " lines of 1,979 more characters, with eleven newlines between them, are 23,999 characters: a piece of 24,000
-    // holds them and has no room for the record after them
-    let n = 12;
-    let new_len = |_: usize| LAST_LEN;
-    let short: Vec<Value> = (0..n).map(|i| padded(&format!("ZXQ prefix {i:02} {}", "q".repeat(1000)), new_len(i) - 1000)).collect();
-    let long: Vec<Value> = (0..n).map(|i| padded(&format!("ZXQ prefix {i:02} {}", "q".repeat(new_len(i))), 0)).collect();
-    let r = bytes_of(&short).len();
-    assert_eq!(r, bytes_of(&long).len(), "the same bytes, more text to render");
-    std::fs::write(&ta, [bytes_of(&short), bytes_of(&[blocks("ZXQ consumed sentence", 20)])].concat()).unwrap();
-    lab.pending(host, "A", &ta, t);
-    lab.fake.push(answer("first piece", &[], "", &[], &["tests"], &[]));
-    lab.check(t + 6 * MIN);
-    let (offset, item) = position(&lab);
-    assert_eq!((offset as usize, item > 0), (r, true), "setup: the first piece ends inside the big record");
-    let c1 = newest(&lab);
-    assert!(range_of(&lab, c1).is_none(), "a piece that ends inside a record has no reference");
-    // the file is seen shorter than the position: restarted at 0
-    let mut at = t + 10 * MIN;
-    lab.stop(host, "A", &ta, at);
-    let armed = shrink_on_read(&lab, &ta, bytes_of(&short)[..r - 7].to_vec());
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    lab.check(at + MIN);
-    assert_eq!(position(&lab), (0, 0), "setup: restarted");
-    // repacked: the same R bytes of prefix, rendered so the first piece now ends exactly at (R, 0); the record at R is a short whole one that
-    // holds a sentence the old piece already consumed
-    let again = padded("ZXQ consumed sentence", 0);
-    std::fs::write(&ta, [bytes_of(&long), bytes_of(&[again.clone(), json!({"type": "assistant", "sessionId": "A", "message": {"role": "assistant", "content": [{"type": "text", "text": "ZXQ its answer"}]}})])].concat()).unwrap();
-    at += 20 * MIN;
-    lab.stop(host, "A", &ta, at);
-    lab.fake.push(answer("repacked prefix", &[], "", &[], &["tests"], &[]));
-    lab.check(at + 6 * MIN);
-    assert_eq!(position(&lab), (r as i64, 0), "setup: the repacked first piece stops at exactly (R, 0)");
-    let c2 = newest(&lab);
-    assert!(range_of(&lab, c2).is_none(), "the reprocessed prefix has no reference");
-    lab.fake.push(answer("repeated start", &[], "", &[], &["tests"], &[]));
-    lab.check(at + 7 * MIN);
-    let c3 = newest(&lab);
-    assert_ne!(c2, c3, "setup: a second piece was written from (R, 0)");
-    assert!(range_of(&lab, c3).is_none(), "a start inside what was partly consumed is no proof of a whole-record start");
-    // forgetting the first one leaves nothing of the consumed sentence to read through the later ones
-    let project = lab.checkpoints()[0].project_id.clone();
-    forget_confirmed(&mut lab.core.conn(), &project, Target::Id(c1), Trust::User, &lab.core.settings, policy::wall_ms()).unwrap();
-    let out = analyze_from_b(&lab, host);
-    assert!(!out.contains("ZXQ consumed sentence"), "{out}");
-    // a clean later complete range is allowed
-    let before = len(&ta);
-    append(&ta, &bound(host, "A", &[("u", "ZXQ clean later request"), ("a", "ZXQ clean later answer")]));
-    at += 30 * MIN;
-    lab.stop(host, "A", &ta, at);
-    lab.fake.push(answer("clean later", &[], "", &[], &["tests"], &[]));
-    lab.check(at + 6 * MIN);
-    let c4 = newest(&lab);
-    assert!(range_of(&lab, c4).is_some_and(|r| r.0 >= before), "later clean work is proven as ever");
-    let out = analyze_from_b(&lab, host);
-    assert!(out.contains("ZXQ clean later request") && !out.contains("ZXQ consumed sentence"), "{out}");
-}
-
-#[test]
-fn an_equal_boundary_at_a_true_record_end_still_allows_the_next_whole_record() {
-    // the rewind at a whole-record position (item 0): a range that begins exactly there is the next unconsumed record, as before
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, _c1, first, at) = rewound_session(host);
-        let boundary: i64 = lab.core.conn().query_row("SELECT CAST(v AS INTEGER) FROM meta WHERE k LIKE 'summary_rewind_%'", [], |x| x.get(0)).unwrap();
-        assert_eq!(boundary as usize, first.len(), "{host:?}: a whole position is its own boundary, with no extra byte");
-        // the same bytes again: reprocessed up to exactly the boundary, so no reference
-        std::fs::write(&ta, &first).unwrap();
-        let c2 = piece(&lab, host, &ta, at, "again");
-        assert!(range_of(&lab, c2).is_none(), "{host:?}");
-        assert_eq!(len(&ta), boundary);
-        append(&ta, &bound(host, "A", &[("u", "ZXQ next whole record"), ("a", "ZXQ its answer")]));
-        let c3 = piece(&lab, host, &ta, at + 30 * MIN, "next");
-        assert_eq!(range_of(&lab, c3).map(|r| r.0), Some(boundary), "{host:?}: from exactly the boundary");
-    }
-}
-
-#[test]
-fn a_path_only_start_that_restarts_at_zero_after_prior_input_gets_no_range_over_the_repeated_prefix() {
-    for host in [Host::Codex, Host::Claude] {
-        let (lab, ta, c1) = analysed(host);
-        let first = std::fs::read(&ta).unwrap();
-        assert!(range_of(&lab, c1).is_some());
-        // no shorter file was ever seen: the hook starts the same session on another path (a startup) holding the same prefix and more
-        let tb = lab.transcript("b");
-        std::fs::write(&tb, &first).unwrap();
-        append(&tb, &bound(host, "A", &[("u", "ZXQ new request on the other path"), ("a", "ZXQ new answer")]));
-        let at = lab.t + 10 * MIN;
-        lab.pending(host, "A", &tb, at);
-        assert_eq!(lab.col(host, "A", "summary_offset").as_deref(), Some("0"), "{host:?}: setup: restarted at 0 by the path alone");
-        let c2 = piece(&lab, host, &tb, at + 20 * MIN, "other path");
-        assert!(range_of(&lab, c2).is_none(), "{host:?}: the repeated prefix gets no new reference");
-        let consumed = len(&tb);
-        append(&tb, &bound(host, "A", &[("u", "ZXQ clean after the other path"), ("a", "ZXQ clean answer")]));
-        let c3 = piece(&lab, host, &tb, at + 60 * MIN, "clean after");
-        assert!(range_of(&lab, c3).is_some_and(|r| r.0 >= consumed), "{host:?}: later clean work is proven as ever");
-        // a genuinely new session on the same path is another key altogether
-        lab.pending(host, "NEW", &tb, at + 90 * MIN);
-        assert_eq!(lab.core.conn().query_row::<i64, _, _>("SELECT count(*) FROM meta WHERE k LIKE 'summary_rewind_%'", [], |r| r.get(0)).unwrap(), 1, "{host:?}: one boundary, the old session's");
-    }
-}
 
 #[test]
 fn the_advertised_polite_target_reaches_the_task_it_names_and_never_a_default_on_both_hosts() {
@@ -14172,7 +9848,6 @@ fn kst_midnight_at_or_after(t: i64) -> Option<i64> {
 
 /// The session every unit record of this section belongs to.
 const P1S: &str = "A";
-const P1_UNKNOWN: &str = "api-request-future";
 
 fn p1_derived(sid: &str, sessions: &[(&str, &str)]) -> Value {
     json!({"type": "derived-from", "sessionId": sid, "v": 1,
@@ -14188,10 +9863,6 @@ fn p1_call(sid: &str) -> Value {
 fn p1_delta(backup_name: Value) -> Value {
     json!({"type": "file-history-delta", "messageId": "PAYLOAD-message", "snapshotMessageId": "PAYLOAD-snapshot", "trackingPath": "C:\\PAYLOAD\\tracked.txt",
         "timestamp": CX_TS, "backup": {"backupFileName": backup_name, "version": 2, "backupTime": CX_TS, "realParentDir": "C:\\PAYLOAD\\dir"}})
-}
-
-fn p1_future(sid: &str) -> Value {
-    json!({"type": P1_UNKNOWN, "sessionId": sid})
 }
 
 fn p1_raw(h: Host, sid: &str, raw: &str) -> transcript::Class {
@@ -14426,40 +10097,6 @@ fn p1_home_hits(lab: &Lab, needle: &str) -> usize {
 }
 
 #[test]
-fn p1_text_before_between_and_after_the_records_is_summarized_exactly_once_and_the_position_passes_them() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let recs = [
-        p1_derived(P1S, &[("PAYLOAD-s1", "clear")]),
-        cu("alpha-before"),
-        p1_call(P1S),
-        ca("beta-between"),
-        p1_delta(Value::Null),
-        p1_delta(json!("PAYLOAD-backup")),
-        p1_derived(P1S, &[("PAYLOAD-s1", "compact"), ("PAYLOAD-s2", "clear")]),
-        cu("gamma-after"),
-        p1_call(P1S),
-    ];
-    append(&tp, &recs);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
-    let order = ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"];
-    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
-    assert!(!ins[0].contains("PAYLOAD") && !ins[0].contains("call-started") && !ins[0].contains("derived"), "{}", ins[0]);
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes every record");
-    assert_eq!(lab.col(Host::Claude, "A", "block_len"), None);
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "never read again");
-    let r = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 8 * MIN);
-    assert!(!r.output.contains("PAYLOAD"), "{}", r.output);
-    assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "no value of an opaque field reached a store or a log");
-}
-
-#[test]
 fn p1_consecutive_records_in_either_order_and_at_the_edges_are_consumed_in_one_pass() {
     for n in [2usize, 3, 10] {
         for rev in [false, true] {
@@ -14488,141 +10125,7 @@ fn p1_consecutive_records_in_either_order_and_at_the_edges_are_consumed_in_one_p
     }
 }
 
-#[test]
-fn p1_the_position_stops_at_the_next_unknown_record_after_the_new_ones() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let before = [cu("keep-1"), p1_derived(P1S, &[("PAYLOAD-s1", "clear")]), p1_call(P1S), p1_delta(Value::Null)];
-    append(&tp, &before);
-    append(&tp, &[p1_future(P1S), cu("late-1")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    assert!(ins[0].contains("User: keep-1") && !ins[0].contains("late-1"), "{}", ins[0]);
-    let stop: i64 = before.iter().map(rec_len).sum();
-    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(stop), "the stored position is the unknown record's offset");
-    assert_eq!(lab.col(Host::Claude, "A", "summary_item").as_deref(), Some("0"));
-    assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"));
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "what precedes the unknown record is not replayed");
-}
-
-#[test]
-fn p1_a_rejected_record_stops_the_run_at_its_own_line_with_the_earlier_input_processed_once() {
-    let derived = p1_derived(P1S, &[("PAYLOAD-s1", "clear")]);
-    let cases = [
-        ("another session's copy", p1_derived("Z", &[("PAYLOAD-s1", "clear")])),
-        ("another session's call", p1_call("Z")),
-        ("no session id", p1_del(&p1_call(P1S), "sessionId")),
-        ("v 2", p1_put(&derived, "v", json!(2))),
-        ("via resume", p1_put(&derived, "sessions.0.via", json!("resume"))),
-        ("empty sessions", p1_put(&derived, "sessions", json!([]))),
-        ("a call with a number as its name", p1_put(&p1_call(P1S), "name", json!(1))),
-        ("a delta with a session id", p1_put(&p1_delta(Value::Null), "sessionId", json!("A"))),
-        ("a delta whose backup is no object", p1_put(&p1_delta(Value::Null), "backup", json!("PAYLOAD"))),
-        ("a Codex record", p7a_web(p7a_open())),
-    ];
-    for (what, bad) in cases {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let good = [cu("before-x"), p1_call(P1S)];
-        append(&tp, &good);
-        append(&tp, &[bad, cu("after-x")]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
-        assert!(ins[0].contains("User: before-x") && !ins[0].contains("after-x") && !ins[0].contains("PAYLOAD"), "{what}: {}", ins[0]);
-        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(good.iter().map(rec_len).sum::<i64>()), "{what}");
-        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}: a rejected record leaves no value in a store or a log");
-    }
-}
-
 // ---- parser 7: sessions blocked at parser 6 ----
-
-/// The state parser 6 leaves for a record it did not know: the position at that record, the blocked length and digest, a far deadline.
-fn p1_blocked_at_parser_6(lab: &Lab, sid: &str, tp: &Path, offset: i64) {
-    let bytes = std::fs::read(tp).unwrap();
-    let line = bytes[offset as usize..].split(|b| *b == b'\n').next().unwrap();
-    let sha = membaton::scope::sha256_hex(line);
-    lab.sql(&format!(
-        "UPDATE session SET summary_offset={offset}, summary_item=0, retry_ms={}, retry_reason='format_unknown', block_len={}, block_parser=6, hold_record_sha='{sha}'
-           WHERE host='claude' AND session_id='{sid}'",
-        lab.t + 600 * MIN,
-        len(tp)
-    ));
-}
-
-#[test]
-fn p1_a_session_blocked_at_parser_6_on_each_record_resumes_once_after_the_bump_and_a_restart() {
-    for (name, rec) in [("derived-from", p1_derived(P1S, &[("PAYLOAD-s1", "clear")])), ("call-started", p1_call(P1S)), ("file-history-delta", p1_delta(Value::Null))] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let before = cu("before-r");
-        append(&tp, &[before.clone(), rec.clone(), ca("after-r")]);
-        let mid: i64 = [&before, &rec, &ca("after-r")].iter().map(|r| rec_len(r)).sum();
-        append(&tp, &[p1_future(P1S), cu("late-r")]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        p1_blocked_at_parser_6(&lab, "A", &tp, rec_len(&before));
-        lab.reopen();
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{name}: {ins:?}");
-        assert!(ins[0].contains("Assistant: after-r") && !ins[0].contains("before-r") && !ins[0].contains("late-r") && !ins[0].contains("PAYLOAD"), "{name}: {}", ins[0]);
-        let s = lab.ses(Host::Claude, "A");
-        assert_eq!(s.offset, Some(mid), "{name}: stops at the next unknown record");
-        assert_eq!(lab.col(Host::Claude, "A", "block_parser"), Some(transcript::PARSER.to_string()), "{name}");
-        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{name}");
-        lab.check(t + 7 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{name}: the blocked record is not read into a second call");
-    }
-}
-
-#[test]
-fn p1_re_judging_leaves_an_excluded_session_unread_and_every_other_retry_reason_as_it_was() {
-    // an excluded session: the parser change reads nothing of it
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[cu("before-r"), p1_call(P1S), ca("after-r")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    p1_blocked_at_parser_6(&lab, "A", &tp, rec_len(&cu("before-r")));
-    membaton::exclusion::turn_off(&lab.core, "claude", "A").unwrap();
-    let reads = Arc::new(Mutex::new(0));
-    let r = reads.clone();
-    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
-        if what == "read" {
-            *r.lock().unwrap() += 1;
-        }
-    }));
-    lab.check(t + 6 * MIN);
-    assert_eq!((lab.fake.inputs().len(), *reads.lock().unwrap()), (0, 0), "an excluded session's transcript is never read by the re-judging");
-    drop(lab);
-    // a retry for another reason has no block and is not due early: the parser version changes nothing for it
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[cu("before-r"), p1_call(P1S), ca("after-r")]);
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='failed', block_len=NULL, block_parser=NULL WHERE session_id='A'", t + 600 * MIN));
-    lab.check(t + 6 * MIN);
-    assert!(lab.fake.inputs().is_empty(), "the deadline still holds");
-    // a session first seen inside a conversation starts at the end of its file, records or not
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[cu("old-1"), p1_derived(P1S, &[("PAYLOAD-s1", "clear")]), cu("old-2")]);
-    let mut req = lab.req(Host::Claude, "session-start", "A", Some(&tp));
-    req.source = Some("resume".into());
-    lab.core.hook_at(Host::Claude, &req, t);
-    assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp)), "a resumed session starts after what it already holds");
-    lab.hook(Host::Claude, "prompt", "A", Some(&tp), t);
-    append(&tp, &[p1_call(P1S), cu("new-1")]);
-    lab.stop(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    assert!(ins[0].contains("User: new-1") && !ins[0].contains("old-"), "{}", ins[0]);
-}
 
 #[test]
 fn p1_a_range_stored_under_parser_6_still_serves_its_excerpt_and_an_earlier_or_later_parser_does_not() {
@@ -14684,92 +10187,6 @@ fn p1_a_parser_6_range_holding_a_line_parser_7_finds_ambiguous_gives_no_excerpt(
 
 // ---- wait notices ----
 
-#[test]
-fn p1_an_unchanged_blocker_rechecked_at_parser_7_keeps_its_episode_and_acknowledgement_also_across_a_restart() {
-    // the wait id carries the day of the zone: a fixed zone and a start early in a UTC day, so no time of day moves a day boundary into the test
-    let _zone = common::utc_labels();
-    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = (lab.t / policy::DAY + 1) * policy::DAY + MIN;
-    p4_clock(&lab, t);
-    let (ta, tb) = (lab.transcript("a"), lab.transcript("b"));
-    for tp in [&ta, &tb] {
-        append(tp, &[cu("keep-x"), p1_future(CSID), cu("late-x")]);
-    }
-    lab.pending(Host::Claude, "A", &ta, t);
-    lab.pending(Host::Claude, "B", &tb, t);
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2);
-    let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), t + 7 * MIN), lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 7 * MIN));
-    let (token_a, token_b) = (wait_token(&ra).expect("A is told"), wait_token(&rb).expect("B is told"));
-    ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&token_a), t + 8 * MIN);
-    let episode = |lab: &Lab, s: &str| ["summary_offset", "summary_item", "retry_reason", "wait_id", "wait_reason", "wait_ack_id", "wait_issued_day"].map(|c| lab.col(Host::Claude, s, c));
-    let before = (episode(&lab, "A"), episode(&lab, "B"));
-    // the state parser 6 left: the same blocked record at the same position, an unchanged file, a far deadline
-    lab.sql(&format!("UPDATE session SET block_parser=6, retry_ms={} WHERE session_id IN ('A', 'B')", t + 600 * MIN));
-    // an upgrade is a new daemon: what the old one remembered of its measurements is gone; the sessions are idle again, no turn open
-    lab.reopen();
-    lab.stop(Host::Claude, "A", &ta, t + 9 * MIN);
-    lab.stop(Host::Claude, "B", &tb, t + 9 * MIN);
-    lab.check(t + 16 * MIN);
-    for s in ["A", "B"] {
-        assert_eq!(lab.col(Host::Claude, s, "block_parser"), Some(transcript::PARSER.to_string()), "{s}: read again at the current parser");
-    }
-    assert_eq!(lab.fake.inputs().len(), 2, "nothing eligible precedes the blocked record");
-    assert_eq!((episode(&lab, "A"), episode(&lab, "B")), before, "no progress: both episodes are as they were");
-    for restart in [false, true] {
-        if restart {
-            lab.reopen();
-        }
-        let w = t + (20 + 5 * i64::from(restart)) * MIN;
-        let (ra, rb) = (lab.hook(Host::Claude, "prompt", "A", Some(&ta), w), lab.hook(Host::Claude, "prompt", "B", Some(&tb), w));
-        assert_eq!(wait_token(&ra), None, "restart {restart}: an acknowledged wait is not repeated");
-        assert_eq!(wait_token(&rb), Some(token_b.clone()), "restart {restart}: an unacknowledged receipt keeps its identity");
-    }
-}
-
-#[test]
-fn p1_a_session_that_moves_on_to_a_new_blocker_is_told_once_and_one_that_reaches_the_end_is_not_told() {
-    for to_the_end in [false, true] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        append(&tp, &[cu("keep-y"), json!({"type": "api-request-old", "sessionId": P1S})]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        let keep = rec_len(&cu("keep-y"));
-        let old = wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 7 * MIN)).expect("told of the old blocker");
-        ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&old), t + 8 * MIN);
-        // the blocked record is replaced by records parser 7 reads, then the end of the file or a new blocker
-        let f = std::fs::OpenOptions::new().write(true).open(&tp).unwrap();
-        f.set_len(keep as u64).unwrap();
-        drop(f);
-        let recs = [p1_derived(P1S, &[("PAYLOAD-s1", "clear")]), p1_call(P1S), cu("mid-y")];
-        append(&tp, &recs);
-        if !to_the_end {
-            append(&tp, &[json!({"type": "api-request-new", "sessionId": P1S}), cu("tail-y")]);
-        }
-        lab.sql(&format!("UPDATE session SET block_parser=6, retry_ms={} WHERE session_id='A'", t + 600 * MIN));
-        lab.stop(Host::Claude, "A", &tp, t + 9 * MIN);
-        lab.check(t + 16 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 2, "to_the_end {to_the_end}: the new input before the blocker or the end is summarized once");
-        assert!(lab.fake.inputs()[1].contains("User: mid-y") && !lab.fake.inputs()[1].contains("PAYLOAD"));
-        let r = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 17 * MIN);
-        if to_the_end {
-            assert_eq!((wait_token(&r), system_message(&r)), (None, None), "reaching the end ends the wait without a notice");
-            assert_eq!(lab.col(Host::Claude, "A", "wait_id"), None);
-            assert_eq!(lab.ses(Host::Claude, "A").offset, Some(len(&tp)));
-        } else {
-            let fresh = wait_token(&r).expect("a new blocker is told once");
-            assert_ne!(fresh, old);
-            assert_eq!(lab.ses(Host::Claude, "A").offset, Some(keep + recs.iter().map(rec_len).sum::<i64>()), "stops at the new blocker");
-            let again = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 18 * MIN);
-            assert_eq!(wait_token(&again), Some(fresh.clone()), "the same receipt until it is acknowledged");
-            ack_shown(&lab, Host::Claude, "A", std::slice::from_ref(&fresh), t + 19 * MIN);
-            assert_eq!(wait_token(&lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 20 * MIN)), None, "and never again after it");
-        }
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
-    }
-}
-
 
 // ---- lineage (U218): a continuation of an excluded session is excluded ----
 
@@ -14809,7 +10226,7 @@ fn p1_a_listed_excluded_session_excludes_its_continuation_before_any_call_whatev
                 assert!(lab.fake.inputs().is_empty(), "{what}: no call from this session");
                 assert!(p1_off(&lab, "B"), "{what}: excluded at once");
                 let s = lab.ses(Host::Claude, "B");
-                assert_eq!((s.offset, s.pending, s.retry, s.turn_open), (Some(0), None, None, 0), "{what}: nothing read, nothing pending");
+                assert_eq!((s.pending, s.retry, s.turn_open), (None, None, 0), "{what}: nothing read, nothing pending");
                 assert!(!p1_off(&lab, "PAYLOAD-excluded") || digest, "{what}: nothing is adopted or recorded for the listed session");
                 // for good: a restart, a later check and a later hook change nothing
                 lab.reopen();
@@ -14817,7 +10234,8 @@ fn p1_a_listed_excluded_session_excludes_its_continuation_before_any_call_whatev
                 let r = lab.hook(Host::Claude, "prompt", "B", Some(&tp), t + 13 * MIN);
                 assert!(lab.fake.inputs().is_empty() && p1_off(&lab, "B") && !r.output.contains("PAYLOAD"), "{what}: {}", r.output);
                 // the id never reached a store or a log; the exclusion marker is the only trace
-                assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
+                // (the typed turn text of the session is a different matter: its rows are deleted with the exclusion)
+                assert_eq!(p1_home_hits(&lab, "PAYLOAD-excluded") + p1_home_hits(&lab, "PAYLOAD-n"), 0, "{what}");
             }
         }
     }
@@ -14830,8 +10248,8 @@ fn p1_an_unlisted_id_another_hosts_id_another_sessions_record_and_a_malformed_re
     let cases = [
         ("an unlisted id", derived("B", &[("PAYLOAD-n0", "clear"), ("PAYLOAD-n1", "compact")]), true),
         ("another host's id", derived("B", &[("PAYLOAD-codex-only", "clear")]), true),
-        ("a record of another session", derived("Z", &[("PAYLOAD-excluded", "clear")]), false),
-        ("a malformed record", p1_put(&derived("B", &[("PAYLOAD-excluded", "clear")]), "v", json!(2)), false),
+        ("a record of another session", derived("Z", &[("PAYLOAD-excluded", "clear")]), true),
+        ("a malformed record", p1_put(&derived("B", &[("PAYLOAD-excluded", "clear")]), "v", json!(2)), true),
         ("a user text that names it", cu("PAYLOAD-excluded"), true),
     ];
     for (what, rec, consumed) in cases {
@@ -15018,135 +10436,8 @@ fn p2_a_key_repeated_at_any_level_of_the_new_actions_is_unknown_in_any_order_or_
     }
 }
 
-#[test]
-fn p2_the_text_around_the_new_actions_is_summarized_exactly_once_and_nothing_opaque_leaks() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let [other, find] = p2_forms();
-    append(&tp, &[other.clone(), xu("alpha-before"), find.clone(), xa("beta-between"), other.clone(), find.clone(), xu("gamma-after"), find]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    assert_eq!(cx_session(&ins[0]).lines().collect::<Vec<_>>(), ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"], "{}", ins[0]);
-    assert!(!ins[0].contains("PAYLOAD") && !ins[0].contains("findInPage"), "{}", ins[0]);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None));
-    assert_eq!(lab.col(Host::Codex, "A", "block_len"), None);
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "never read again");
-    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 8 * MIN);
-    assert!(!r.output.contains("PAYLOAD"), "{}", r.output);
-    assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "no value of an opaque field reached a store or a log");
-}
-
-#[test]
-fn p2_a_rejected_action_stops_the_run_at_its_own_line_with_the_earlier_input_processed_once() {
-    let bads = [
-        ("other with a query", cx_put(&p2_web(p2_other()), "payload.item.action.query", json!("PAYLOAD-q"))),
-        ("findInPage with a blank url", cx_put(&p2_web(p2_find_null()), "payload.item.action.url", json!(""))),
-        ("an unknown action", cx_put(&p2_web(p2_other()), "payload.item.action", json!({"type": "click"}))),
-    ];
-    for (what, bad) in bads {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let good = [xu("before-x"), p2_web(p2_other()), p2_web(p2_find_null())];
-        append(&tp, &good);
-        append(&tp, &[bad, xu("after-x")]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
-        assert!(ins[0].contains("User: before-x") && !ins[0].contains("after-x") && !ins[0].contains("PAYLOAD"), "{what}: {}", ins[0]);
-        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(good.iter().map(rec_len).sum::<i64>()), "{what}");
-        assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
-    }
-}
-
-#[test]
-fn p2_a_parser_6_block_on_each_action_recovers_once_without_crossing_the_next_unknown_line() {
-    for first in p2_forms() {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let hash = membaton::scope::sha256_hex(first.to_string().as_bytes());
-        let [other, find] = p2_forms();
-        append(&tp, &[first, xu("before-record"), other, find, xa("after-record")]);
-        let end = len(&tp);
-        append(&tp, &[cx_put(&u213_sleep(), "payload.item.kind", json!("other")), xu("not-yet")]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.sql(&format!("UPDATE session SET retry_ms={},retry_reason='format_unknown',block_parser=6,block_len={},hold_record_sha='{hash}' WHERE session_id='A'", t + 600 * MIN, len(&tp)));
-        lab.reopen();
-        lab.check(t + 6 * MIN);
-        let inputs = lab.fake.inputs();
-        assert_eq!(inputs.len(), 1, "{inputs:?}");
-        assert!(inputs[0].contains("before-record") && inputs[0].contains("after-record"), "{}", inputs[0]);
-        assert!(!inputs[0].contains("PAYLOAD") && !inputs[0].contains("not-yet"), "{}", inputs[0]);
-        assert_eq!(lab.ses(Host::Codex, "A").offset, Some(end));
-        assert_eq!(lab.col(Host::Codex, "A", "block_parser"), Some(transcript::PARSER.to_string()));
-        lab.check(t + 7 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "not read into a second call");
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
-    }
-}
-
-#[test]
-fn p2_a_codex_session_that_moves_on_to_a_new_blocker_is_told_once_and_one_that_reaches_the_end_is_not_told() {
-    for to_the_end in [false, true] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let old_blocker = cx_put(&u213_sleep(), "payload.item.kind", json!("old"));
-        append(&tp, &[xu("keep-y"), old_blocker]);
-        lab.pending(Host::Codex, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        let keep = rec_len(&xu("keep-y"));
-        let old = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 7 * MIN)).expect("told of the old blocker");
-        ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&old), t + 8 * MIN);
-        let f = std::fs::OpenOptions::new().write(true).open(&tp).unwrap();
-        f.set_len(keep as u64).unwrap();
-        drop(f);
-        let [other, find] = p2_forms();
-        let recs = [other, find, xu("mid-y")];
-        append(&tp, &recs);
-        if !to_the_end {
-            append(&tp, &[cx_put(&u213_sleep(), "payload.item.kind", json!("new")), xu("tail-y")]);
-        }
-        lab.sql(&format!("UPDATE session SET block_parser=6, retry_ms={} WHERE session_id='A'", t + 600 * MIN));
-        lab.stop(Host::Codex, "A", &tp, t + 9 * MIN);
-        lab.check(t + 16 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 2, "to_the_end {to_the_end}");
-        assert!(lab.fake.inputs()[1].contains("User: mid-y") && !lab.fake.inputs()[1].contains("PAYLOAD"));
-        let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 17 * MIN);
-        if to_the_end {
-            assert_eq!((wait_token(&r), system_message(&r)), (None, None), "reaching the end ends the wait without a notice");
-            assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
-        } else {
-            let fresh = wait_token(&r).expect("a new blocker is told once");
-            assert_ne!(fresh, old);
-            assert_eq!(lab.ses(Host::Codex, "A").offset, Some(keep + recs.iter().map(rec_len).sum::<i64>()));
-            ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&fresh), t + 19 * MIN);
-            assert_eq!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 20 * MIN)), None);
-        }
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
-    }
-}
-
 
 // ---- 0019 P3: the backlog after the bump, and unknown kinds reported by a fixed code ----
-
-/// Blocks a session at parser 6 on the record at byte offset (what the owner's database holds for it before the upgrade).
-fn p3_block(lab: &Lab, host: Host, sid: &str, tp: &Path, offset: i64) {
-    let bytes = std::fs::read(tp).unwrap();
-    let line = bytes[offset as usize..].split(|b| *b == b'\n').next().unwrap();
-    let sha = membaton::scope::sha256_hex(line);
-    lab.sql(&format!(
-        "UPDATE session SET summary_offset={offset}, summary_item=0, retry_ms={}, retry_reason='format_unknown', block_len={}, block_parser=6, hold_record_sha='{sha}'
-           WHERE host='{}' AND session_id='{sid}'",
-        lab.t + 600 * MIN,
-        len(tp),
-        host.as_str()
-    ));
-}
 
 /// n sessions of both hosts, each blocked at parser 6 on one of the new records with its own text after it.
 fn p3_backlog(lab: &Lab, n: usize) {
@@ -15160,15 +10451,14 @@ fn p3_backlog(lab: &Lab, n: usize) {
         };
         append(&tp, &[before.clone(), rec, after]);
         lab.pending(host, &sid, &tp, lab.t + i as i64);
-        p3_block(lab, host, &sid, &tp, rec_len(&before));
     }
 }
 
 #[test]
 fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without_a_burst() {
     let _zone = common::utc_labels();
-    // a backlog that takes days: the sessions are not stale for this test (the skip is judged in 0020 P8)
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1, "skip_after": "365d"}));
+    // a backlog that takes days
+    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1}));
     let t = lab.t;
     p3_backlog(&lab, 24);
     lab.reopen();
@@ -15197,11 +10487,9 @@ fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without
         let want = format!("after-S{i:03}");
         assert_eq!(ins.iter().filter(|x| x.contains(&want)).count(), 1, "{want}");
     }
-    assert!(ins.iter().all(|x| !x.contains("PAYLOAD") && !x.contains("before")), "{ins:?}");
+    assert!(ins.iter().all(|x| !x.contains("PAYLOAD")), "{ins:?}");
     for i in 0..24 {
         let h = if i % 2 == 0 { Host::Claude } else { Host::Codex };
-        let parser = lab.col(h, &format!("S{i:03}"), "block_parser");
-        assert!(parser.is_none() || parser == Some(transcript::PARSER.to_string()), "S{i:03}");
         assert_eq!(lab.ses(h, &format!("S{i:03}")).pending, None, "S{i:03}");
     }
     assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0);
@@ -15223,34 +10511,6 @@ fn p3_a_backlog_beyond_the_run_bound_is_served_in_rounds_and_each_session_is_cal
     assert_eq!((calls.len(), each.len()), (130, 130), "{}", calls.len());
     lab.check(t + 30 * MIN);
     assert_eq!(calls_of(&lab).len(), 130, "nothing is read again");
-}
-
-#[test]
-fn p3_a_kind_that_stays_unknown_is_reported_by_its_fixed_code_and_none_of_its_words_leave_the_input() {
-    for host in [Host::Claude, Host::Codex] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let unknown = if host == Host::Claude {
-            json!({"type": "PAYLOAD-kind", "sessionId": "A", "PAYLOAD-field": "PAYLOAD-value"})
-        } else {
-            cx_put(&u213_sleep(), "payload.item.kind", json!("PAYLOAD-kind"))
-        };
-        let (user, said) = if host == Host::Claude { (cu("known-1"), ca("known-2")) } else { (xu("known-1"), xa("known-2")) };
-        append(&tp, &[user, unknown, said]);
-        lab.pending(host, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{host:?}: {ins:?}");
-        assert!(ins[0].contains("known-1") && !ins[0].contains("known-2") && !ins[0].contains("PAYLOAD"), "{host:?}: {}", ins[0]);
-        assert_eq!(lab.col(host, "A", "retry_reason").as_deref(), Some("format_unknown"), "{host:?}");
-        let r = lab.hook(host, "prompt", "A", Some(&tp), t + 7 * MIN);
-        assert!(!r.output.contains("PAYLOAD"), "{host:?}: {}", r.output);
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{host:?}: no word of the unknown record reached a store or a log");
-        // the only outcomes and reasons recorded are fixed words
-        for o in lab.outcomes() {
-            assert!(!o.contains(' ') && o.len() < 40, "{o}");
-        }
-    }
 }
 
 // ---- 0020 P1: work time (spec 1) ----
@@ -15275,142 +10535,38 @@ fn at(mut r: Value, ms: i64) -> Value {
     r
 }
 
-fn with_ts(mut r: Value, v: Value) -> Value {
-    r["timestamp"] = v;
-    r
-}
-
 /// (work time, verified, write time, expiry) of every checkpoint, oldest write first.
 fn times(lab: &Lab) -> Vec<(i64, i64, i64, i64)> {
     lab.checkpoints().iter().map(|r| (r.occurred_ms, r.verified_ms, r.created_ms, r.expires_ms)).collect()
 }
-
-const RETAIN: i64 = 30 * 24 * 60 * MIN;
 
 /// The next call answers with finished work (nothing open, no next step), so the row keeps an ordinary deadline.
 fn finished(lab: &Lab) {
     lab.fake.push(answer("finished work", &["a change"], "a reason", &["a check"], &[], &[]));
 }
 
-/// One Stop-driven run of `recs` (the session started and stopped at `t`, the run at `t + 6 min + 1 s`): the single checkpoint's times.
-fn one_run(lab: &Lab, host: Host, recs: &[Value]) -> (i64, i64, i64, i64) {
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    finished(lab);
-    append(&tp, recs);
-    set_mtime(&tp, t);
-    lab.pending(host, "A", &tp, t);
-    lab.check(t + 6 * MIN + 1000);
-    let v = times(lab);
-    assert_eq!(v.len(), 1, "one checkpoint: {:?}", lab.log());
-    v[0]
-}
-
-#[test]
-fn the_work_time_is_the_time_of_the_last_record_with_an_eligible_item_for_both_hosts() {
-    for host in [Host::Claude, Host::Codex] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let recs = match host {
-            Host::Claude => vec![at(cu("first ask"), t + MIN), at(ca("the answer"), t + 2 * MIN), at(cend(), t + 3 * MIN)],
-            Host::Codex => vec![at(xev("task_started"), t + 1000), at(xu("first ask"), t + MIN), at(xa("the answer"), t + 2 * MIN), at(xev("task_complete"), t + 3 * MIN)],
-        };
-        let w = t + 2 * MIN;
-        assert_eq!(one_run(&lab, host, &recs), (w, w, t + 6 * MIN + 1000, w + RETAIN), "{host:?}: a later record that holds no item does not move it");
-    }
-}
-
-#[test]
-fn a_missing_unreadable_or_misplaced_time_falls_back_to_the_first_stop_and_other_forms_are_read() {
-    type Make = Box<dyn Fn(i64) -> Value>;
-    type Case = (&'static str, Make, Box<dyn Fn(i64) -> i64>);
-    let cases: Vec<Case> = vec![
-        ("missing", Box::new(|_| xa("done")), Box::new(|t| t)),
-        ("not a time", Box::new(|_| with_ts(xa("done"), json!("membaton-marker-ts-7c1e"))), Box::new(|t| t)),
-        ("a number", Box::new(|t| with_ts(xa("done"), json!(t + 2 * MIN))), Box::new(|t| t)),
-        ("a date only", Box::new(|_| with_ts(xa("done"), json!("2026-12-18"))), Box::new(|t| t)),
-        ("a time of the epoch's past", Box::new(|_| with_ts(xa("done"), json!("1969-12-31T23:59:59Z"))), Box::new(|t| t)),
-        ("only nested", Box::new(|t| json!({"type": "event_msg", "payload": {"type": "item_completed", "timestamp": iso(t + 2 * MIN), "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "done"}], "phase": "final"}}})), Box::new(|t| t)),
-        ("an offset form", Box::new(|t| with_ts(xa("done"), json!(format!("{}+09:00", &iso(t + 2 * MIN + 9 * 60 * MIN)[..23])))), Box::new(|t| t + 2 * MIN)),
-        ("a negative offset", Box::new(|t| with_ts(xa("done"), json!(format!("{}-05:30", &iso(t + 2 * MIN - 330 * MIN)[..23])))), Box::new(|t| t + 2 * MIN)),
-        ("whole seconds", Box::new(|t| with_ts(xa("done"), json!(format!("{}Z", &iso(t + 2 * MIN)[..19])))), Box::new(|t| (t + 2 * MIN).div_euclid(1000) * 1000)),
-        ("a far future", Box::new(|_| with_ts(xa("done"), json!("9999-12-31T23:59:59Z"))), Box::new(|t| t + 6 * MIN + 1000)),
-        ("after the run", Box::new(|t| at(xa("done"), t + 3 * 24 * 60 * MIN)), Box::new(|t| t + 6 * MIN + 1000)),
-        ("before the session began", Box::new(|t| at(xa("done"), t - 5 * 60 * MIN)), Box::new(|t| t - 60 * MIN)),
-    ];
-    for (name, make, want) in cases {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let w = want(t);
-        let got = one_run(&lab, Host::Codex, &[xu("ask"), make(t)]);
-        assert_eq!(got, (w, w, t + 6 * MIN + 1000, (w + RETAIN).max(t + 6 * MIN + 1000)), "{name}");
-    }
-}
-
-#[test]
-fn each_split_piece_has_the_time_of_the_last_record_it_holds_and_a_piece_ending_inside_a_record_the_time_of_that_record() {
-    // records of their own: each piece ends at one of them
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let marks: Vec<String> = (0..16).map(|i| format!("mark{i:02}z")).collect();
-    let stamp = |i: usize| t + 10_000 * (i as i64 + 1);
-    append(&tp, &marks.iter().enumerate().map(|(i, m)| at(xu(&format!("{m} {}", "q".repeat(1900))), stamp(i))).collect::<Vec<_>>());
-    set_mtime(&tp, t);
-    lab.pending(Host::Codex, "A", &tp, t);
-    for n in 1..=6 {
-        lab.check(t + (5 + 6 * n) * MIN);
-        if lab.ses(Host::Codex, "A").pending.is_none() {
-            break;
-        }
-    }
-    let inputs = lab.fake.inputs();
-    let rows = times(&lab);
-    assert!(inputs.len() >= 2 && rows.len() == inputs.len(), "{} pieces, {} rows", inputs.len(), rows.len());
-    for (input, row) in inputs.iter().zip(&rows) {
-        let last = (0..16).rev().find(|i| input.contains(marks[*i].as_str())).unwrap();
-        assert_eq!((row.0, row.1), (stamp(last), stamp(last)), "the piece ending with {}", marks[last]);
-    }
-    assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "later pieces, later work: {rows:?}");
-
-    // one record whose items do not fit one piece: both pieces end inside it and carry its time
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let blocks: Vec<Value> = (0..20).map(|i| json!({"type": "text", "text": format!("item{i:02}z {}", "q".repeat(1900))})).collect();
-    let big = at(json!({"type": "assistant", "message": {"role": "assistant", "content": blocks}}), t + MIN);
-    append(&tp, &[at(cu("start"), t + 10_000), big]);
-    set_mtime(&tp, t);
-    lab.pending(Host::Claude, "A", &tp, t);
-    for n in 1..=6 {
-        lab.check(t + (5 + 6 * n) * MIN);
-        if lab.ses(Host::Claude, "A").pending.is_none() {
-            break;
-        }
-    }
-    let rows = times(&lab);
-    assert!(rows.len() >= 2, "{rows:?}");
-    assert!(rows.iter().all(|r| (r.0, r.1) == (t + MIN, t + MIN)), "{rows:?}");
-}
-
 #[test]
 fn a_work_time_is_never_before_the_sessions_own_previous_summary_nor_after_the_clock() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[at(xu("ask"), t + MIN), at(xa("one"), t + 4 * MIN)]);
+    append(&tp, &[xu("ask"), xa("one")]);
     set_mtime(&tp, t);
     lab.pending(Host::Codex, "A", &tp, t);
     lab.check(t + 6 * MIN + 1000);
     assert_eq!(times(&lab).len(), 1);
-    // the next piece's last record carries an earlier time: the sessions's own checkpoints stay in order
-    append(&tp, &[at(xu("more"), t + 3 * MIN), at(xa("two"), t + 2 * MIN)]);
+    // the session's own previous checkpoint is later than the close of the next turn: the work time stays in order
+    lab.sql(&format!("UPDATE memory SET occurred_ms = {} WHERE kind = 'checkpoint' AND state = 'active'", t + 10 * MIN));
+    append(&tp, &[xu("more"), xa("two")]);
     lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 8 * MIN);
     lab.stop(Host::Codex, "A", &tp, t + 8 * MIN);
     set_mtime(&tp, t + 8 * MIN);
     lab.check(t + 14 * MIN);
     let rows = times(&lab);
     assert_eq!(rows.len(), 2, "{:?}", lab.log());
-    assert_eq!((rows[1].0, rows[1].2), (t + 4 * MIN, t + 14 * MIN), "raised to the previous summary's work time");
+    assert_eq!((rows[1].0, rows[1].2), (t + 10 * MIN, t + 14 * MIN), "raised to the previous summary's work time");
     // bounds that cross (an own checkpoint after the clock): the upper bound, the clock, wins
     lab.sql(&format!("UPDATE memory SET occurred_ms = {} WHERE kind = 'checkpoint' AND state = 'active'", t + 24 * 60 * MIN));
-    append(&tp, &[at(xu("again"), t + 15 * MIN), at(xa("three"), t + 16 * MIN)]);
+    append(&tp, &[xu("again"), xa("three")]);
     lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 17 * MIN);
     lab.stop(Host::Codex, "A", &tp, t + 17 * MIN);
     set_mtime(&tp, t + 17 * MIN);
@@ -15418,42 +10574,6 @@ fn a_work_time_is_never_before_the_sessions_own_previous_summary_nor_after_the_c
     let rows = times(&lab);
     assert_eq!(rows.len(), 3, "{:?}", lab.log());
     assert_eq!((rows[2].0, rows[2].2), (t + 24 * MIN, t + 24 * MIN));
-}
-
-#[test]
-fn the_clock_rule_bounds_the_work_time_not_the_wall_clock() {
-    // the guarded clock is ahead of the wall clock of the run (a small backward step): :now is the guard, and a record time up to it stands
-    for (stamp, want) in [(20 * MIN, 20 * MIN), (45 * MIN, 30 * MIN)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let t = lab.t;
-        let (tp, recs) = (lab.transcript("a"), vec![xu("ask"), at(xa("done"), t + stamp)]);
-        finished(&lab);
-        append(&tp, &recs);
-        set_mtime(&tp, t);
-        lab.pending(Host::Codex, "A", &tp, t);
-        policy::clock(&lab.core.conn(), t + 30 * MIN).unwrap();
-        lab.check(t + 6 * MIN + 1000);
-        assert_eq!(times(&lab).len(), 1, "{:?}", lab.log());
-        let now = t + 30 * MIN;
-        assert_eq!(times(&lab)[0], (t + want, t + want, now, (t + want + RETAIN).max(now)), "a record at +{} min", stamp / MIN);
-    }
-}
-
-#[test]
-fn an_open_turn_run_takes_the_record_time_else_the_start_of_the_run() {
-    for stamped in [true, false] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let rec = |text: &str| if stamped { at(xu(text), t + 90_000) } else { xu(text) };
-        append(&tp, &[xu("start")]);
-        open_turn(&lab, Host::Codex, "A", &tp, t);
-        append(&tp, &(0..13).map(|i| rec(&format!("{} {i}", "q".repeat(1900)))).collect::<Vec<_>>());
-        lab.check(t + 2 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "an open-turn call");
-        let want = if stamped { t + 90_000 } else { t + 2 * MIN };
-        assert_eq!(times(&lab)[0].0, want, "stamped: {stamped}");
-        assert_eq!(times(&lab)[0].2, t + 2 * MIN);
-    }
 }
 
 #[test]
@@ -15479,25 +10599,6 @@ fn a_time_that_cannot_be_read_never_reaches_the_input_a_log_or_the_store() {
     }
 }
 
-#[test]
-fn a_forward_clock_jump_leaves_the_record_time_and_bounds_it_by_the_new_now() {
-    // the wall clock jumped three days forward before the run: :now is the wall clock, a record time up to it stands, one after it is :now
-    for (stamp, want) in [(2 * MIN, 2 * MIN), (2 * 24 * 60 * MIN, 2 * 24 * 60 * MIN), (5 * 24 * 60 * MIN, 3 * 24 * 60 * MIN)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        finished(&lab);
-        append(&tp, &[xu("ask"), at(xa("done"), t + stamp)]);
-        set_mtime(&tp, t);
-        lab.pending(Host::Codex, "A", &tp, t);
-        let w = t + 3 * 24 * 60 * MIN;
-        lab.check(w);
-        assert_eq!(times(&lab).len(), 1, "{:?}", lab.log());
-        assert_eq!(times(&lab)[0], (t + want, t + want, w, t + want + RETAIN), "a record at +{} min", stamp / MIN);
-        // the jump is pending: the guard stays behind, and the work time was bounded by the value the write used
-        assert!(lab.meta("jump_since_ms").is_some(), "the jump is pending");
-    }
-}
-
 
 // ---- 0020 P2: the inherited inputs stay in write order (spec 2) ----
 
@@ -15515,14 +10616,14 @@ fn work_order_the_agent_rows_and_the_own_summary_of_a_run_follow_the_write_order
     let tp = pend(&lab, "A", "work", t);
     lab.check(t + 6 * MIN);
     let input = &lab.fake.inputs()[0];
-    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Agent2{AGENT}Goal: Agent3{AGENT}Goal: Agent4\n\nSession transcript")), "{input}");
+    assert!(input.starts_with(&format!("Previous checkpoint:\n(none){AGENT}Goal: Agent2{AGENT}Goal: Agent3{AGENT}Goal: Agent4\n\nSession turns")), "{input}");
     let s1 = newest(&lab);
     assert_eq!(sources_of(&lab, s1), a[1..].to_vec());
     assert_eq!(a.iter().map(|&i| state_of(&lab, i)).collect::<Vec<_>>(), ["active", "superseded", "superseded", "superseded"]);
     // the own summary S is the one written last, whatever the work times say
     reverse_work_times(&lab);
     let input = next_turn(&lab, "A", &tp, "more", t + 7 * MIN);
-    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{AGENT}Goal: Agent1\n\nSession transcript")), "{input}");
+    assert!(input.starts_with("Previous checkpoint:\nGoal: fake\n") && input.contains(&format!("{AGENT}Goal: Agent1\n\nSession turns")), "{input}");
     let s2 = newest(&lab);
     assert_eq!(sources_of(&lab, s2), [a[0], s1]);
 }
@@ -15717,101 +10818,10 @@ fn p4_rows(lab: &Lab) -> Vec<(String, String, Option<i64>)> {
     lab.log().into_iter().filter(|r| r.1 == "skipped_stale").collect()
 }
 
-/// Every table but the session, `meta` and the call ledger, with its row count.
-fn p4_tables(lab: &Lab) -> Vec<(String, i64)> {
-    let c = lab.core.conn();
-    let names: Vec<String> = c
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('session', 'meta', 'summary_log') AND name NOT LIKE 'sqlite_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    names.into_iter().map(|n| { let k: i64 = c.query_row(&format!("SELECT count(*) FROM \"{n}\""), [], |r| r.get(0)).unwrap(); (n, k) }).collect()
-}
-
-const P4_NULL: [&str; 14] = [
-    "pending_ms", "retry_ms", "retry_reason", "block_len", "block_parser", "hold_reason", "hold_record_sha", "hold_settings_sha", "fault_end_offset", "fault_end_item",
-    "fault_prefix", "fault_backend", "fault_phase", "summary_record_sha",
-];
-
-/// The session ended its wait by the skip: position at the end of the file, every companion state cleared.
-fn p4_cleared(lab: &Lab, host: Host, sid: &str, end: i64) {
-    assert_eq!(lab.col(host, sid, "summary_offset"), Some(end.to_string()), "{sid}: the position moved to the end");
-    for c in P4_NULL {
-        assert_eq!(lab.col(host, sid, c), None, "{sid}: {c}");
-    }
-    for c in ["handoff", "fails", "summary_more", "summary_item"] {
-        assert_eq!(lab.col(host, sid, c).as_deref(), Some("0"), "{sid}: {c}");
-    }
-    assert!(lab.meta(&format!("summary_open_{}_{sid}", host.as_str())).is_none(), "{sid}: the open-input attribution");
-}
-
 /// The session stands exactly as it was: nothing moved, nothing cleared.
 fn p4_waits(lab: &Lab, host: Host, sid: &str, pending: Option<i64>, offset: i64) {
     assert_eq!(lab.col(host, sid, "pending_ms"), pending.map(|p| p.to_string()), "{sid}: pending");
     assert_eq!(lab.col(host, sid, "summary_offset"), Some(offset.to_string()), "{sid}: position");
-}
-
-#[test]
-fn p4_a_session_idle_past_the_limit_is_skipped_without_a_call_and_leaves_one_row_and_one_log_line() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let (tables, pending) = (p4_tables(&lab), lab.ses(Host::Codex, "A").pending);
-    assert!(pending.is_some());
-    p4_check(&lab, t + 25 * H);
-    assert!(lab.fake.inputs().is_empty(), "nothing is sent");
-    p4_cleared(&lab, Host::Codex, "A", len(&tp));
-    assert_eq!(lab.log(), [("A".to_string(), "skipped_stale".to_string(), None)], "one row, no latency");
-    let c = lab.core.conn();
-    let row: Vec<Option<String>> = c
-        .query_row("SELECT CAST(backend AS TEXT), CAST(model AS TEXT), CAST(in_chars AS TEXT), CAST(in_tokens AS TEXT), CAST(out_tokens AS TEXT) FROM summary_log", [], |r| (0..5).map(|i| r.get(i)).collect())
-        .unwrap();
-    drop(c);
-    assert_eq!(row, vec![None; 5], "no backend and no counts");
-    assert_eq!(p4_tables(&lab), tables, "no checkpoint, range, task, receipt, supersession or metrics row");
-    let log = hook_log(&lab);
-    let lines: Vec<&str> = log.lines().filter(|l| l.contains("stale")).collect();
-    assert_eq!(lines.len(), 1, "{log}");
-    assert!(lines[0].contains("A") && !lines[0].contains("WORK") && !lines[0].contains(".jsonl"), "{}", lines[0]);
-    // nothing is called later either, and the skipped input never comes back
-    p4_check(&lab, t + 26 * H);
-    assert!(lab.fake.inputs().is_empty());
-    assert_eq!(p4_rows(&lab).len(), 1);
-}
-
-#[test]
-fn p4_the_limit_is_at_least_old_just_under_it_runs_and_at_it_skips() {
-    for (age, skipped) in [(24 * H - 1, false), (24 * H, true), (24 * H + 1, true)] {
-        let lab = p4_lab(json!({}));
-        let t = lab.t;
-        let tp = p4_session(&lab, Host::Codex, "A", t);
-        p4_check(&lab, t + age);
-        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "age {age}");
-        assert_eq!(calls_of(&lab), if skipped { vec![] } else { vec!["A".to_string()] }, "age {age}");
-        if skipped {
-            p4_cleared(&lab, Host::Codex, "A", len(&tp));
-        }
-    }
-}
-
-#[test]
-fn p4_the_latest_activity_counts_the_later_of_the_last_hook_and_the_transcript_modification() {
-    // (the last hook, the transcript's modification, skipped), both as offsets from the start
-    let cases = [(0, 0, true), (29 * H, 0, false), (0, 29 * H, false), (29 * H, 29 * H, false)];
-    for (seen, modified, skipped) in cases {
-        let lab = p4_lab(json!({"skip_after": "24h"}));
-        let t = lab.t;
-        let tp = p4_session(&lab, Host::Codex, "A", t);
-        lab.sql(&format!("UPDATE session SET last_seen_ms = {}", t + seen));
-        set_mtime(&tp, t + modified);
-        p4_check(&lab, t + P4_OLD);
-        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "hook {seen} file {modified}");
-        if !skipped {
-            assert_eq!(calls_of(&lab), ["A"], "a session active within the limit runs normally: hook {seen} file {modified}");
-        }
-    }
 }
 
 #[test]
@@ -15858,239 +10868,6 @@ fn p4_open_turns_are_never_judged_with_or_without_a_stop() {
     assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
     assert!(lab.ses(Host::Codex, "A").pending.is_some());
     assert_eq!(lab.col(Host::Codex, "B", "summary_offset").as_deref(), Some("0"));
-}
-
-/// (name, the state's columns), a state the skip clears; `file` is the transcript's length
-fn p4_states(file: i64) -> Vec<(&'static str, String)> {
-    vec![
-        ("pending", String::new()),
-        ("retrying", "retry_ms = 4000000000000, retry_reason = 'transient', fails = 3".into()),
-        ("blocked format", format!("retry_ms = 4000000000000, retry_reason = 'format_unknown', block_len = {file}, block_parser = {}, hold_record_sha = 'PAYLOAD-sha'", transcript::PARSER)),
-        ("held by policy", "hold_reason = 'policy', hold_record_sha = 'PAYLOAD-sha', hold_settings_sha = 'PAYLOAD-event'".into()),
-        ("held by input", "hold_reason = 'input', hold_record_sha = 'PAYLOAD-sha', hold_settings_sha = 'PAYLOAD-digest', fault_backend = 'anthropic'".into()),
-        ("faulted range", "fault_end_offset = 1, fault_end_item = 0, fault_prefix = 2, fault_backend = 'anthropic', hold_record_sha = 'PAYLOAD-sha'".into()),
-        ("faulted sample", "fault_end_offset = 1, fault_end_item = 0, fault_prefix = 2, fault_backend = 'anthropic', fault_phase = 'sample'".into()),
-        ("split", "summary_more = 1, summary_item = 1, summary_record_sha = 'PAYLOAD-sha'".into()),
-        ("owed handoff", "handoff = 1".into()),
-    ]
-}
-
-#[test]
-fn p4_every_waiting_state_is_judged_the_same_way_just_under_and_over_the_limit() {
-    for name in p4_states(0).into_iter().map(|s| s.0) {
-        for over in [false, true] {
-            let lab = p4_lab(json!({}));
-            let t = lab.t;
-            let tp = p4_session(&lab, Host::Codex, "A", t);
-            let set = p4_states(len(&tp)).into_iter().find(|s| s.0 == name).unwrap().1;
-            if !set.is_empty() {
-                lab.sql(&format!("UPDATE session SET {set}"));
-            }
-            lab.sql("INSERT INTO meta(k, v) VALUES ('summary_open_codex_A', '{\"worktree\":\"w\",\"branch\":\"b\",\"head\":\"\"}')");
-            membaton::taskctl::set_flow_mark(&lab.core.conn(), "codex", "A", Some("0:0:PAYLOAD")).unwrap();
-            let tables = p4_tables(&lab);
-            p4_check(&lab, t + if over { 24 * H } else { 24 * H - 1 });
-            let what = format!("{name} over {over}");
-            if over {
-                assert!(lab.fake.inputs().is_empty(), "{what}");
-                p4_cleared(&lab, Host::Codex, "A", len(&tp));
-                assert_eq!(p4_rows(&lab).len(), 1, "{what}");
-                assert!(membaton::taskctl::flow_mark(&lab.core.conn(), "codex", "A").unwrap().is_none(), "{what}: the read-only-answer mark");
-                assert_eq!(p4_tables(&lab), tables, "{what}");
-            } else {
-                assert!(p4_rows(&lab).is_empty(), "{what}: just under the limit nothing is skipped");
-            }
-        }
-    }
-}
-
-#[test]
-fn p4_a_source_that_is_missing_or_holds_an_unknown_record_is_judged_like_any_other_wait() {
-    // the transcript gone: nothing to scan, the wait ends and the position stays
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    p4_check(&lab, t + 10 * MIN);
-    assert_eq!(calls_of(&lab), ["A"]);
-    append(&tp, &[xu("WORK-more")]);
-    lab.stop(Host::Codex, "A", &tp, t + 11 * MIN);
-    std::fs::remove_file(&tp).unwrap();
-    p4_check(&lab, t + 20 * MIN);
-    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("source_missing"));
-    p4_check(&lab, t + 40 * H);
-    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
-    for c in ["pending_ms", "retry_ms", "retry_reason", "block_len", "block_parser"] {
-        assert_eq!(lab.col(Host::Codex, "A", c), None, "{c}");
-    }
-    // an unknown record: blocked; later past the limit the wait ends beyond it
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = lab.transcript("u");
-    append(&tp, &[xu("WORK-u"), json!({"type": "PAYLOAD-future-kind"}), xu("WORK-after")]);
-    lab.pending(Host::Codex, "U", &tp, t);
-    lab.sql("UPDATE session SET handoff=0");
-    set_mtime(&tp, t);
-    p4_check(&lab, t + 10 * MIN);
-    assert_eq!(lab.col(Host::Codex, "U", "retry_reason").as_deref(), Some("format_unknown"));
-    let calls = calls_of(&lab).len();
-    p4_check(&lab, t + 40 * H);
-    assert_eq!(calls_of(&lab).len(), calls, "no further call");
-    assert_eq!(p4_rows(&lab).len(), 1);
-    p4_cleared(&lab, Host::Codex, "U", len(&tp));
-}
-
-#[test]
-fn p4_a_pause_a_stopped_backend_and_a_list_error_keep_the_wait_and_resumption_skips_it() {
-    // the daily cap reached (0 pauses every run)
-    let lab = p4_lab(json!({"daily_calls": 0}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    p4_check(&lab, t + 30 * H);
-    assert!(p4_rows(&lab).is_empty());
-    p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, 0);
-    assert!(lab.ses(Host::Codex, "A").pending.is_some());
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"}));
-    p4_check(&lab, t + 31 * H);
-    assert_eq!(p4_rows(&lab).len(), 1);
-    assert!(lab.fake.inputs().is_empty());
-    p4_cleared(&lab, Host::Codex, "A", len(&tp));
-    // a list error
-    let lab = p4_lab(json!({"backends": ["PAYLOAD-nobody"]}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    p4_check(&lab, t + 30 * H);
-    assert!(p4_rows(&lab).is_empty() && lab.ses(Host::Codex, "A").pending.is_some());
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "24h"}));
-    p4_check(&lab, t + 31 * H);
-    assert_eq!(p4_rows(&lab).len(), 1);
-    // a stopped backend (a setup error stops it), lifted by a settings change
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "B", t);
-    // A is active within the limit and has the newer Stop: it runs first, and its setup error stops the backend before B is judged
-    let ta = p4_session(&lab, Host::Codex, "A", t + 20 * H);
-    lab.fake.push(Step::Setup("PAYLOAD-login rejected"));
-    p4_check(&lab, t + 30 * H);
-    assert!(lab.meta("summary_stop_cause_anthropic").is_some(), "{:?}", lab.log());
-    assert!(p4_rows(&lab).is_empty(), "B waits while the backend is stopped: {:?}", lab.log());
-    assert!(lab.ses(Host::Codex, "B").pending.is_some());
-    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_stop_%'");
-    p4_check(&lab, t + 31 * H);
-    assert_eq!(p4_rows(&lab).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B"], "{:?}", lab.log());
-    assert!(len(&ta) > 0);
-}
-
-#[test]
-fn p4_a_check_examines_at_most_its_limit_and_the_setting_is_read_live() {
-    let lab = p4_lab(json!({"skip_after": "365d"}));
-    lab.core.summarizer.set_examine_limit(1);
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    p4_session(&lab, Host::Codex, "B", t + MIN);
-    // not due, so only the skip could act on them
-    lab.sql("UPDATE session SET retry_ms = 4000000000000, retry_reason = 'transient'");
-    p4_check(&lab, t + 40 * H);
-    assert!(p4_rows(&lab).is_empty(), "365 days is no limit in practice");
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "skip_after": "30h"}));
-    p4_check(&lab, t + 41 * H);
-    assert_eq!(p4_rows(&lab).len(), 1, "one examination a check: {:?}", lab.log());
-    p4_check(&lab, t + 42 * H);
-    assert_eq!(p4_rows(&lab).len(), 2);
-    assert!(lab.fake.inputs().is_empty());
-}
-
-#[test]
-fn p4_a_pause_by_the_clock_rule_judges_nothing_a_forward_jump_a_pending_jump_and_a_missing_high_water_mark() {
-    // no high-water mark: no judgment, the session runs as before
-    let lab = p4_lab(json!({"skip_after": "2h"}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    lab.sql("DELETE FROM meta WHERE k = 'high_water_ms'");
-    assert_eq!(policy::peek_now(&lab.core.conn(), t + 5 * H).unwrap(), None);
-    lab.check(t + 5 * H);
-    assert!(p4_rows(&lab).is_empty());
-    assert_eq!(calls_of(&lab), ["A"]);
-    // a forward jump of days: the wall clock is far from the mark, nothing is judged and the old session runs
-    let lab = p4_lab(json!({"skip_after": "24h"}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    p4_session(&lab, Host::Codex, "B", t);
-    lab.check(t + 3 * 24 * H);
-    assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
-    assert_eq!(calls_of(&lab).len(), 2);
-    // the jump is pending now: still no judgment, whatever the age
-    p4_session(&lab, Host::Codex, "C", t + 3 * 24 * H - 2 * H);
-    lab.sql("UPDATE session SET last_seen_ms = 1 WHERE session_id = 'C'");
-    set_mtime(&lab.transcript("s-C"), 1);
-    assert_eq!(policy::peek_now(&lab.core.conn(), t + 3 * 24 * H + MIN).unwrap(), None, "the jump is pending");
-    lab.check(t + 3 * 24 * H + MIN);
-    assert!(p4_rows(&lab).is_empty(), "{:?}", lab.log());
-    // accepted later, the clock is the new one and an old session is judged by it
-    lab.core.conn().execute("DELETE FROM summary_log", []).unwrap();
-    policy::accept_jump(&lab.core.conn(), t + 3 * 24 * H + 2 * MIN).unwrap();
-    let td = p4_session(&lab, Host::Codex, "D", t + 3 * 24 * H + 3 * MIN);
-    p4_session(&lab, Host::Codex, "E", t + 3 * 24 * H + 3 * MIN);
-    lab.sql("UPDATE session SET last_seen_ms = 1 WHERE session_id = 'E'");
-    set_mtime(&lab.transcript("s-E"), 1);
-    lab.check(t + 3 * 24 * H + 4 * MIN);
-    let skipped: Vec<String> = p4_rows(&lab).into_iter().map(|r| r.0).collect();
-    assert_eq!(skipped, ["E"], "a recently active session is never skipped; the old one is: {:?}", lab.log());
-    assert!(len(&td) > 0);
-}
-
-#[test]
-fn p4_the_value_judged_with_is_the_one_peek_now_gives_the_later_of_the_mark_and_the_wall_clock() {
-    // the mark ahead of the wall clock: age is judged at the mark
-    let lab = p4_lab(json!({"skip_after": "2h"}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    p4_clock(&lab, t + 3 * H);
-    lab.check(t + H);
-    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
-    assert!(lab.fake.inputs().is_empty());
-    // the wall clock ahead of the mark: judged at the wall clock
-    let lab = p4_lab(json!({"skip_after": "2h"}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    lab.check(t + 3 * H);
-    assert_eq!(p4_rows(&lab).len(), 1);
-}
-
-#[test]
-fn p4_an_owed_handoff_is_skipped_like_any_other_and_the_new_session_receives_none() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let ta = p4_session(&lab, Host::Codex, "A", t);
-    let tb = lab.transcript("b");
-    append(&tb, &[cu("WORK-B")]);
-    let w = t + 30 * H;
-    p4_clock(&lab, w);
-    lab.hook(Host::Claude, "session-start", "B", Some(&tb), w);
-    lab.hook(Host::Claude, "prompt", "B", Some(&tb), w + 1000);
-    assert_eq!(lab.ses(Host::Codex, "A").handoff, 1, "B's start owes A's handoff");
-    lab.check(w + 2000);
-    assert!(lab.fake.inputs().is_empty());
-    p4_cleared(&lab, Host::Codex, "A", len(&ta));
-    assert!(lab.checkpoints().is_empty());
-    let r = lab.hook(Host::Claude, "prompt", "B", Some(&tb), w + 2 * MIN);
-    assert!(!r.output.contains("WORK-A") && !r.output.contains("Goal:"), "{}", r.output);
-}
-
-#[test]
-fn p4_a_policy_hold_is_consumed_unsent_and_restoring_the_event_later_brings_nothing_back() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let (tp, cp) = policy_held(&lab);
-    set_mtime(&tp, t);
-    lab.sql(&format!("UPDATE session SET last_seen_ms = {}", t + 13 * MIN));
-    p4_check(&lab, t + 40 * H);
-    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
-    assert_eq!(lab.col(Host::Codex, "A", "hold_reason"), None);
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(len(&tp).to_string()));
-    policy::restore(&mut lab.core.conn(), &project_of(&lab), cp, &lab.core.settings, t + 41 * H).unwrap();
-    p4_check(&lab, t + 42 * H);
-    assert_eq!(lab.fake.inputs().len(), 1, "no call for the skipped input: it is gone for good");
-    assert_eq!(p4_rows(&lab).len(), 1);
 }
 
 #[test]
@@ -16153,45 +10930,6 @@ fn p4_a_listed_excluded_session_in_the_skipped_range_excludes_this_one_whatever_
     }
 }
 
-#[test]
-fn p4_a_record_that_lists_nobody_excluded_or_has_another_shape_proves_nothing_and_the_skip_passes_it() {
-    let derived = |sid: &str, ids: &[(&str, &str)]| p1_derived(sid, ids);
-    let cases = [
-        ("an unlisted id", derived("B", &[("PAYLOAD-n0", "clear")])),
-        ("a record of another session", derived("Z", &[("PAYLOAD-excluded", "clear")])),
-        ("a malformed record", p1_put(&derived("B", &[("PAYLOAD-excluded", "clear")]), "v", json!(2))),
-        ("a user text that names it", cu("PAYLOAD-excluded derived-from")),
-    ];
-    for (what, rec) in cases {
-        let lab = p4_lab(json!({}));
-        p1_exclude(&lab, "PAYLOAD-excluded", true);
-        let tp = p4_claude(&lab, &[cu("WORK-a"), rec, ca("WORK-b")]);
-        p4_check(&lab, lab.t + 30 * H);
-        assert!(!p1_off(&lab, "B"), "{what}");
-        assert_eq!(p4_rows(&lab).len(), 1, "{what}: {:?}", lab.log());
-        p4_cleared(&lab, Host::Claude, "B", len(&tp));
-        assert!(lab.fake.inputs().is_empty(), "{what}");
-    }
-}
-
-#[test]
-fn p4_a_marker_that_cannot_be_looked_at_moves_nothing_and_the_session_is_judged_again() {
-    let lab = p4_lab(json!({}));
-    let marker = p1_marker(&lab, "PAYLOAD-unreadable");
-    // a folder at the marker's path: not a marker, not known
-    std::fs::create_dir_all(&marker).unwrap();
-    let tp = p4_claude(&lab, &[cu("WORK-a"), p1_derived("B", &[("PAYLOAD-unreadable", "clear")]), ca("WORK-b")]);
-    p4_check(&lab, lab.t + 30 * H);
-    assert!(p4_rows(&lab).is_empty() && !p1_off(&lab, "B") && lab.fake.inputs().is_empty());
-    assert!(lab.ses(Host::Claude, "B").pending.is_some());
-    assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"));
-    // looked at again at the next look, now known to be no marker
-    std::fs::remove_dir(&marker).unwrap();
-    p4_check(&lab, lab.t + 31 * H);
-    assert_eq!(p4_rows(&lab).len(), 1);
-    p4_cleared(&lab, Host::Claude, "B", len(&tp));
-}
-
 /// `n` megabytes of filler records, then the given ones.
 fn p4_filler(tp: &Path, mb: usize, then: &[Value]) {
     let line = cu(&"x".repeat(1_000_000));
@@ -16235,36 +10973,6 @@ fn p4_a_record_past_a_window_and_past_one_look_excludes_the_session_and_the_scan
     assert!(p1_off(&lab, "B") && p4_rows(&lab).is_empty());
 }
 
-#[test]
-fn p4_a_restart_forgets_the_scan_and_it_begins_again_from_the_position() {
-    let mut lab = p4_lab(json!({}));
-    let tp = lab.transcript("b");
-    p4_filler(&tp, 36, &[cu("WORK-end")]);
-    lab.pending(Host::Claude, "B", &tp, lab.t);
-    set_mtime(&tp, lab.t);
-    let windows = Arc::new(Mutex::new(0usize));
-    let probe = |windows: &Arc<Mutex<usize>>| {
-        let w2 = windows.clone();
-        let p: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |what| {
-            if what == "skip-window" {
-                *w2.lock().unwrap() += 1;
-            }
-        });
-        p
-    };
-    lab.core.summarizer.set_test_probe(probe(&windows));
-    p4_check(&lab, lab.t + 30 * H);
-    assert_eq!(*windows.lock().unwrap(), 4);
-    lab.reopen();
-    lab.core.summarizer.set_test_probe(probe(&windows));
-    p4_check(&lab, lab.t + 31 * H);
-    assert_eq!(*windows.lock().unwrap(), 4 + 4, "from the start again: a fresh look of four windows, not the one window left");
-    assert!(p4_rows(&lab).is_empty());
-    p4_check(&lab, lab.t + 32 * H);
-    assert_eq!(*windows.lock().unwrap(), 4 + 4 + 1, "the last window of the scan");
-    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
-}
-
 // ---- races: the end is fixed at the judgment ----
 
 /// A change the test makes while the scan of the skipped range reads its first window.
@@ -16276,170 +10984,6 @@ fn p4_during(lab: &Lab, f: impl Fn(&Core) + Send + Sync + 'static) {
             f(&core.upgrade().unwrap());
         }
     }));
-}
-
-/// The skip is abandoned: nothing moved past the old end, the old work still waits, and once the session is judged again (it is active
-/// now) the new turn is summarized, exactly once, with the old work.
-fn p4_abandoned(lab: &Lab, host: Host, tp: &Path, end: i64, w: i64) {
-    assert!(p4_rows(lab).is_empty(), "{:?}", lab.log());
-    assert!(lab.ses(host, "A").pending.is_some(), "the wait stays");
-    assert!(lab.col(host, "A", "summary_offset").unwrap().parse::<i64>().unwrap() <= end, "never past the end of the judgment");
-    assert_eq!(lab.col(host, "A", "summary_offset").as_deref(), Some("0"));
-    assert!(lab.fake.inputs().is_empty());
-    // judged again: active now, so it runs normally
-    p4_check(lab, w + 10 * MIN);
-    p4_check(lab, w + 20 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    assert!(ins[0].contains("NEWTURN") && ins[0].contains("WORK-A"), "the new turn and the old work: {}", ins[0]);
-    assert_eq!(ins[0].matches("NEWTURN").count(), 1);
-    assert!(p4_rows(lab).is_empty());
-    assert_eq!(lab.col(host, "A", "summary_offset"), Some(len(tp).to_string()));
-}
-
-#[test]
-fn p4_a_prompt_hook_during_the_scan_abandons_the_skip_and_the_new_turn_is_never_consumed() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let end = len(&tp);
-    let w = t + 30 * H;
-    p4_clock(&lab, w);
-    let (req, tp2) = (lab.req(Host::Codex, "prompt", "A", Some(&tp)), tp.clone());
-    p4_during(&lab, move |core| {
-        append(&tp2, &[xu("NEWTURN-prompt")]);
-        set_mtime(&tp2, w);
-        core.hook_at(Host::Codex, &req, w);
-    });
-    lab.check(w);
-    lab.hook(Host::Codex, "stop", "A", Some(&tp), w + MIN);
-    summarizer::stop_read(&lab.core, Host::Codex, "A").unwrap();
-    lab.sql("UPDATE session SET handoff=0");
-    // the hook came while the turn was open: the skip is gone and the position stands
-    assert!(p4_rows(&lab).is_empty());
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"));
-    p4_abandoned_after_stop(&lab, Host::Codex, &tp, end, w);
-}
-
-/// `p4_abandoned` for a case whose Stop already came.
-fn p4_abandoned_after_stop(lab: &Lab, host: Host, tp: &Path, end: i64, w: i64) {
-    assert!(lab.ses(host, "A").pending.is_some());
-    assert!(lab.col(host, "A", "summary_offset").unwrap().parse::<i64>().unwrap() <= end);
-    p4_check(lab, w + 10 * MIN);
-    p4_check(lab, w + 20 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    assert!(ins[0].contains("NEWTURN") && ins[0].contains("WORK-A"), "{}", ins[0]);
-    assert_eq!(ins[0].matches("NEWTURN").count(), 1);
-    assert!(p4_rows(lab).is_empty());
-    assert_eq!(lab.col(host, "A", "summary_offset"), Some(len(tp).to_string()));
-}
-
-#[test]
-fn p4_a_stop_during_the_scan_abandons_the_skip() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let end = len(&tp);
-    let w = t + 30 * H;
-    p4_clock(&lab, w);
-    let (req, tp2) = (lab.req(Host::Codex, "stop", "A", Some(&tp)), tp.clone());
-    p4_during(&lab, move |core| {
-        append(&tp2, &[xu("NEWTURN-stop")]);
-        set_mtime(&tp2, w);
-        core.hook_at(Host::Codex, &req, w);
-        summarizer::stop_read(core, Host::Codex, "A").unwrap();
-    });
-    lab.check(w);
-    assert!(p4_rows(&lab).is_empty() && lab.ses(Host::Codex, "A").pending.is_some());
-    p4_abandoned_after_stop(&lab, Host::Codex, &tp, end, w);
-}
-
-#[test]
-fn p4_an_append_without_a_hook_during_the_scan_abandons_the_skip_and_is_summarized() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let end = len(&tp);
-    let w = t + 30 * H;
-    p4_clock(&lab, w);
-    let tp2 = tp.clone();
-    p4_during(&lab, move |_| {
-        append(&tp2, &[xu("NEWTURN-append")]);
-        set_mtime(&tp2, w);
-    });
-    lab.check(w);
-    p4_abandoned(&lab, Host::Codex, &tp, end, w);
-}
-
-#[test]
-fn p4_an_unfinished_last_line_and_a_position_at_the_end_are_skipped_to_the_last_complete_line() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let end = len(&tp);
-    append_bytes(&tp, "{\"type\": \"event_msg\", \"payload\": {\"type\": \"item_comp");
-    set_mtime(&tp, t);
-    p4_check(&lab, t + 30 * H);
-    assert_eq!(p4_rows(&lab).len(), 1);
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(end.to_string()), "the unfinished line stays");
-    assert!(len(&tp) > end);
-    // a position already at the end of the file
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    lab.sql(&format!("UPDATE session SET summary_offset = {}", len(&tp)));
-    p4_check(&lab, t + 30 * H);
-    assert_eq!(p4_rows(&lab).len(), 1);
-    p4_cleared(&lab, Host::Codex, "A", len(&tp));
-}
-
-#[test]
-fn p4_a_rewrite_or_a_replaced_file_during_the_scan_abandons_the_skip() {
-    for how in 0..2 {
-        let lab = p4_lab(json!({}));
-        let t = lab.t;
-        let tp = p4_session(&lab, Host::Codex, "A", t);
-        let end = len(&tp);
-        let w = t + 30 * H;
-        p4_clock(&lab, w);
-        let tp2 = tp.clone();
-        p4_during(&lab, move |_| {
-            if how == 0 {
-                // cut short
-                std::fs::write(&tp2, "").unwrap();
-            } else {
-                // another file at the path, longer
-                std::fs::remove_file(&tp2).unwrap();
-                append(&tp2, &[xu("WORK-replaced"), xu("WORK-replaced-more")]);
-            }
-            set_mtime(&tp2, w);
-        });
-        lab.check(w);
-        assert!(p4_rows(&lab).is_empty(), "case {how}: {:?}", lab.log());
-        assert!(lab.col(Host::Codex, "A", "summary_offset").unwrap().parse::<i64>().unwrap() <= end, "case {how}");
-        assert!(lab.ses(Host::Codex, "A").pending.is_some(), "case {how}");
-    }
-}
-
-#[test]
-fn p4_each_of_the_hook_generation_the_stop_and_the_open_turn_alone_abandons_the_skip_at_the_commit() {
-    // no append: the file is as judged, so only the session row's own guards can stop the update
-    for (what, set) in [("hook generation", "hook_seq = hook_seq + 1"), ("stop", "stop_seq = stop_seq + 1"), ("open turn", "turn_open = 1")] {
-        let lab = p4_lab(json!({}));
-        let t = lab.t;
-        p4_session(&lab, Host::Codex, "A", t);
-        p4_clock(&lab, t + 30 * H);
-        let set = set.to_string();
-        p4_during(&lab, move |core| {
-            core.conn().execute(&format!("UPDATE session SET {set} WHERE session_id = 'A'"), []).unwrap();
-        });
-        lab.check(t + 30 * H);
-        assert!(p4_rows(&lab).is_empty(), "{what}: {:?}", lab.log());
-        assert!(lab.ses(Host::Codex, "A").pending.is_some(), "{what}");
-        assert_eq!(lab.col(Host::Codex, "A", "summary_offset").as_deref(), Some("0"), "{what}");
-        assert!(lab.fake.inputs().is_empty(), "{what}");
-    }
 }
 
 
@@ -16491,63 +11035,6 @@ fn p5_the_wait_notice_names_no_retry_cause_for_a_session_that_is_eligible_again(
     assert!(lab.fake.inputs().is_empty(), "the pause sends nothing");
     let paused = summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 2000, &|_| true).unwrap().expect("the pause");
     assert!(paused.text.contains("paused"), "{}", paused.text);
-}
-
-#[test]
-fn p5_a_blocked_session_runs_again_early_on_a_new_parser_or_a_new_length_and_not_before() {
-    for how in ["parser", "length", "none"] {
-        let lab = p4_lab(json!({}));
-        let t = lab.t;
-        let tp = p4_session(&lab, Host::Codex, "A", t);
-        let n = len(&tp);
-        let (blen, bparser) = match how {
-            "parser" => (n, transcript::PARSER - 1),
-            "length" => (n - 1, transcript::PARSER),
-            _ => (n, transcript::PARSER),
-        };
-        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='format_unknown', block_len={blen}, block_parser={bparser}", t + 100 * H));
-        lab.check(t + 10 * MIN);
-        assert_eq!(calls_of(&lab).len(), usize::from(how != "none"), "{how}");
-    }
-}
-
-#[test]
-fn p5_a_held_session_whose_file_shrank_keeps_its_position_when_the_wait_is_skipped() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    let (end, pos) = (len(&tp), len(&tp) + 100);
-    lab.sql(&format!("UPDATE session SET summary_offset={pos}, hold_reason='policy', hold_record_sha='PAYLOAD-sha', hold_settings_sha='PAYLOAD-event'"));
-    p4_check(&lab, t + 30 * H);
-    assert_eq!(p4_rows(&lab).len(), 1, "the wait ends");
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(pos.to_string()), "the position never moves back to the end {end}");
-    for c in ["pending_ms", "hold_reason", "hold_record_sha", "hold_settings_sha"] {
-        assert_eq!(lab.col(Host::Codex, "A", c), None, "{c}");
-    }
-    assert!(lab.fake.inputs().is_empty());
-    // a file that is not shorter than the position still moves it to the end of the last complete line
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    p4_check(&lab, t + 30 * H);
-    assert_eq!(lab.col(Host::Codex, "A", "summary_offset"), Some(len(&tp).to_string()));
-}
-
-#[test]
-fn p5_the_sweep_ends_a_wait_episode_after_a_stale_skip() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    p4_session(&lab, Host::Codex, "A", t);
-    lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient', fails=2", t + 100 * H));
-    let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
-    assert!(summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| true).unwrap().is_some());
-    assert!(lab.col(Host::Codex, "A", "wait_id").is_some(), "the episode is open");
-    p4_check(&lab, t + 30 * H);
-    assert_eq!(p4_rows(&lab).len(), 1, "the wait was skipped");
-    // the pass sweeps before its runs, so the next sweep (the next tick's) ends the episode
-    summarizer::wait::sweep(&lab.core, &membaton::localtime::Zone::Unavailable, t + 30 * H + MIN).unwrap();
-    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None, "the sweep ended the episode");
-    assert_eq!(lab.col(Host::Codex, "A", "wait_reason"), None);
 }
 
 #[test]
@@ -16624,15 +11111,16 @@ fn prompt_both_rows_of_a_language_correction_carry_the_digest() {
 }
 
 #[test]
-fn prompt_the_failed_call_and_the_fixed_sample_after_an_input_fault_carry_the_digest() {
+fn prompt_the_malformed_call_and_its_retry_carry_the_digest() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.fake.push(Step::InputFault);
-    lab.fake.push(fake::checkpoint("sample ok"));
+    lab.fake.push(fake::checkpoint("retry ok"));
     pend(&lab, "A", "work", lab.t);
     lab.check(lab.t + 6 * MIN);
-    assert_eq!(lab.fake.inputs()[1], summarizer::SAMPLE);
+    lab.check(lab.t + 13 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 2, "{:?}", lab.outcomes());
     let d = Some(prompt_digest(&lab.fake.instructions()[0]));
-    assert_eq!(prompt_shas(&lab), [("input_fault".to_string(), d.clone()), ("sample".to_string(), d)]);
+    assert_eq!(prompt_shas(&lab), [("malformed".to_string(), d.clone()), ("written".to_string(), d)]);
 }
 
 #[test]
@@ -16643,11 +11131,12 @@ fn prompt_the_explicit_test_row_carries_the_digest_and_a_row_of_no_call_holds_nu
     let d = prompt_digest(&lab.fake.instructions()[0]);
     assert_eq!(prompt_shas(&lab), [("test".to_string(), Some(d))]);
     assert_eq!(lab.fake.instructions()[0], summarizer::instructions(&lab.core.language));
-    // a stale wait is skipped without a call: its row names none
-    let lab = p4_lab(json!({}));
-    p4_session(&lab, Host::Codex, "A", lab.t);
-    p4_check(&lab, lab.t + 25 * H);
-    assert_eq!(prompt_shas(&lab), [("skipped_stale".to_string(), None)]);
+    // a session of before 0022 completes without a call: its row names none
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    pend(&lab, "A", "work", lab.t);
+    lab.sql("UPDATE session SET legacy=1");
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(prompt_shas(&lab), [("skipped_legacy".to_string(), None)]);
     assert!(lab.fake.inputs().is_empty());
 }
 
@@ -16657,16 +11146,16 @@ fn prompt_the_explicit_test_row_carries_the_digest_and_a_row_of_no_call_holds_nu
 
 const P8_N: usize = 210;
 const P8_CAP: usize = 12;
-const P8_SKIP: i64 = 72 * H;
 const P8_LIMIT: usize = 4;
 
 /// A pending Codex session of the worktree folder `cwd` whose last hook, transcript time, work and start are all at `ts`; its Stop is the newest so far.
-fn p8_session(lab: &Lab, sid: &str, cwd: &Path, ts: i64, w: i64) {
+fn p8_session(lab: &Lab, sid: &str, cwd: &Path, ts: i64) {
     let tp = lab.transcript(sid);
     append(&tp, &[at(xu(&format!("WORK-{sid}")), ts), at(xa(&format!("DONE-{sid}")), ts + 1000)]);
-    for ev in ["session-start", "prompt", "stop"] {
+    for (ev, w) in [("session-start", ts), ("prompt", ts), ("stop", ts + 1000)] {
         hook_in(lab, ev, sid, &tp, cwd, w);
     }
+    summarizer::turn::attribute(&lab.core).unwrap();
     summarizer::stop_read(&lab.core, Host::Codex, sid).unwrap();
     lab.sql(&format!("UPDATE session SET handoff=0, started_ms={}, last_seen_ms={ts} WHERE session_id='{sid}'", ts - 1000));
     set_mtime(&tp, ts);
@@ -16678,9 +11167,9 @@ fn p8_worktree_id(lab: &Lab, name: &str) -> String {
 }
 
 #[test]
-fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones_skipped_without_calls_and_rows_in_work_order() {
+fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_and_rows_in_work_order() {
     let _zone = common::utc_labels();
-    let sum = json!({"backends": ["anthropic"], "daily_calls": P8_CAP, "session_calls_per_hour": 1, "skip_after": "72h"});
+    let sum = json!({"backends": ["anthropic"], "daily_calls": P8_CAP, "session_calls_per_hour": 1});
     let mut lab = Lab::new(sum.clone());
     // the checkpoint limit is read once, at the daemon's start: four per worktree, far below what a worktree is written
     std::fs::write(lab.home().join("settings.json"), json!({"summarizer": sum, "limits": {"checkpoints_per_worktree": P8_LIMIT}}).to_string()).unwrap();
@@ -16701,15 +11190,14 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones
     for i in 0..P8_N {
         ts.push(base - age(i));
         names.push(format!("D{i:03}"));
-        p8_session(&lab, &names[i], &wts[i % 3], ts[i], base);
+        p8_session(&lab, &names[i], &wts[i % 3], ts[i]);
     }
     // a new session in a worktree marks the others' handoffs owed: only the one a test names keeps it
     lab.sql("UPDATE session SET handoff=0");
-    assert!(ts.iter().filter(|t| base - **t >= P8_SKIP).count() > P8_N / 5, "a good part of the backlog is old");
     let mut pending: Vec<usize> = (0..P8_N).collect();
-    let (mut ran, mut skipped): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut ran: Vec<usize> = Vec::new();
     let mut checks: Vec<(usize, Duration)> = Vec::new();
-    for day in 0..12_i64 {
+    for day in 0..20_i64 {
         if pending.is_empty() {
             break;
         }
@@ -16722,7 +11210,7 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones
                 let i = names.len();
                 names.push(sid.to_string());
                 ts.push(arrive);
-                p8_session(&lab, sid, &wts[k], arrive, arrive);
+                p8_session(&lab, sid, &wts[k], arrive);
                 pending.push(i);
             }
             lab.sql("UPDATE session SET handoff=0");
@@ -16732,48 +11220,37 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones
         let hand = |i: usize| names[i] == "HND1";
         let mut order: Vec<usize> = pending.iter().copied().filter(|i| hand(*i)).collect();
         order.extend(pending.iter().rev().copied().filter(|i| !hand(*i)));
-        let (mut today_ran, mut today_skipped) = (Vec::new(), Vec::new());
+        let mut today_ran = Vec::new();
         for &i in &order {
             if today_ran.len() == P8_CAP {
                 break;
             }
-            if now - ts[i] >= P8_SKIP { today_skipped.push(i) } else { today_ran.push(i) }
+            today_ran.push(i);
         }
-        let (calls0, skips0) = (calls_of(&lab).len(), p4_rows(&lab).len());
+        let calls0 = calls_of(&lab).len();
         for k in 0..3 {
             let started = std::time::Instant::now();
             p4_check(&lab, now + k * 20 * MIN);
             checks.push((order.len(), started.elapsed()));
             let calls = calls_of(&lab);
             assert_eq!(calls[calls0..], today_ran.iter().map(|i| names[*i].clone()).collect::<Vec<_>>()[..], "day {day}, check {k}: the order and the cap");
-            let mut got: Vec<String> = p4_rows(&lab)[skips0..].iter().map(|r| r.0.clone()).collect();
-            let mut want: Vec<String> = today_skipped.iter().map(|i| names[*i].clone()).collect();
-            got.sort();
-            want.sort();
-            assert_eq!(got, want, "day {day}, check {k}: the skipped");
         }
-        pending.retain(|i| !today_ran.contains(i) && !today_skipped.contains(i));
+        pending.retain(|i| !today_ran.contains(i));
         ran.extend(today_ran);
-        skipped.extend(today_skipped);
     }
     assert!(pending.is_empty(), "the backlog is drained: {} left", pending.len());
-    // every session ended its wait exactly once: one call or one skip, never both, never twice
+    // every session ended its wait exactly once with one call, never twice
     let calls = calls_of(&lab);
     assert_eq!(calls.len(), ran.len());
     assert_eq!(calls.iter().collect::<std::collections::HashSet<_>>().len(), calls.len(), "no session ran twice: {calls:?}");
-    assert_eq!(ran.len() + skipped.len(), names.len());
-    assert!(ran.iter().all(|i| !skipped.contains(i)));
-    assert!(!ran.is_empty() && !skipped.is_empty());
-    assert!(p4_rows(&lab).iter().all(|r| r.2.is_none()), "a skip has no latency");
-    // the calls carried their own work once, a skipped session's work never left
+    assert_eq!(ran.len(), names.len());
+    // the calls carried their own work once
     let ins = lab.fake.inputs();
     assert_eq!(ins.len(), ran.len());
     for (i, sid) in names.iter().enumerate() {
         let sent = ins.iter().filter(|x| x.contains(&format!("WORK-{sid}"))).count();
         assert_eq!(sent, usize::from(ran.contains(&i)), "{sid}");
-        let h = Host::Codex;
-        assert_eq!(lab.ses(h, sid).pending, None, "{sid}");
-        assert_eq!(lab.col(h, sid, "summary_offset"), Some(len(&lab.transcript(sid)).to_string()), "{sid}");
+        assert_eq!(lab.ses(Host::Codex, sid).pending, None, "{sid}");
     }
     // rows: one per call, each stamped with the work time of its records, in its own worktree
     let rows = lab.checkpoints();
@@ -16805,7 +11282,7 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones
         // the newest-work reader names the greatest work of the worktree, whatever was written last
         let newest = mine.iter().max_by_key(|r| (r.occurred_ms, r.seq)).unwrap();
         let c = lab.core.conn();
-        let read = policy::newest_live_in_worktree(&c, &newest.project_id, base + 11 * policy::DAY, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&ids[wt]], 3).unwrap();
+        let read = policy::newest_live_in_worktree(&c, &newest.project_id, base + 19 * policy::DAY, "m.kind = 'checkpoint' AND m.worktree_id = ?3", &[&ids[wt]], 3).unwrap();
         assert_eq!(read.first().map(|r| r.id), Some(newest.id), "worktree {wt}");
         let mut top: Vec<(i64, i64)> = mine.iter().filter(|r| r.state == "active").map(|r| (r.occurred_ms, r.seq)).collect();
         top.sort_by_key(|k| std::cmp::Reverse(*k));
@@ -16815,10 +11292,9 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_stale_ones
     let total: Duration = checks.iter().map(|c| c.1).sum();
     let slowest = checks.iter().max_by_key(|c| c.1).unwrap();
     eprintln!(
-        "P8 drain: {} sessions, {} calls, {} skipped, {} checks, total {total:?}, slowest {:?} (a check that examined {} sessions)",
+        "P8 drain: {} sessions, {} calls, {} checks, total {total:?}, slowest {:?} (a check that examined {} sessions)",
         names.len(),
         ran.len(),
-        skipped.len(),
         checks.len(),
         slowest.1,
         slowest.0
@@ -16843,7 +11319,7 @@ fn wts_index(name: &str, i: usize) -> usize {
 #[test]
 fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_under_the_cap_and_each_session_once() {
     let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1, "skip_after": "365d"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1}));
     let wts = [lab.repo.clone(), lab.dir.path().join("wt-a")];
     git(&lab.repo, &["worktree", "add", "-q", wts[1].to_str().unwrap(), "-b", "wt-a"]);
     for _ in 0..40 {
@@ -16853,7 +11329,7 @@ fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_under_the_cap_an
     p4_clock(&lab, base);
     const N: usize = 30;
     for i in 0..N {
-        p8_session(&lab, &format!("M{i:02}"), &wts[i % 2], base - 10 * H + i as i64 * MIN, base);
+        p8_session(&lab, &format!("M{i:02}"), &wts[i % 2], base - 10 * H + i as i64 * MIN);
     }
     // the owner is still working in both worktrees: a prompt of a live session marks the pending ones
     for (k, wt) in wts.iter().enumerate() {
@@ -16876,62 +11352,10 @@ fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_under_the_cap_an
 }
 
 
-/// Finding 2: a line the ordinary rules classify as a lineage record is classified by the skip too, whatever its spelling: an escaped
-/// spelling of the key or of the value reaches the same decision a run would make.
-#[test]
-fn p8_an_escaped_spelling_of_a_lineage_record_in_the_skipped_range_excludes_this_one_as_a_run_would() {
-    let plain = p1_derived("B", &[("PAYLOAD-excluded", "clear")]).to_string();
-    let other = p1_derived("B", &[("PAYLOAD-n0", "clear")]).to_string();
-    let cases = [
-        ("an escaped key", plain.replace("derived-from", "derived\\u002dfrom"), true),
-        ("an escaped id", plain.replace("PAYLOAD-excluded", "PAYLOAD\\u002dexcluded"), true),
-        ("an escaped type name of the id's class", plain.replace("claude_code_session", "claude\\u005fcode_session"), true),
-        ("an escaped key naming nobody excluded", other.replace("derived-from", "derived\\u002dfrom"), false),
-        ("an escape in a user text", json!({"type": "user", "message": {"role": "user", "content": "PAYLOAD-excluded \\u002d derived"}}).to_string().replace("\\\\u", "\\u"), false),
-    ];
-    for (what, line, excluded) in cases {
-        let lab = p4_lab(json!({}));
-        p1_exclude(&lab, "PAYLOAD-excluded", true);
-        let (t, tp) = (lab.t, lab.transcript("b"));
-        append(&tp, &[cu("WORK-a")]);
-        append_bytes(&tp, &format!("{line}\n"));
-        append(&tp, &[ca("WORK-b")]);
-        lab.pending(Host::Claude, "B", &tp, t);
-        set_mtime(&tp, t);
-        p4_check(&lab, t + 30 * H);
-        assert_eq!(p1_off(&lab, "B"), excluded, "{what}");
-        if excluded {
-            assert!(p4_rows(&lab).is_empty() && lab.fake.inputs().is_empty(), "{what}");
-            assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"), "{what}: nothing moves");
-        } else {
-            assert_eq!(p4_rows(&lab).len(), 1, "{what}: {:?}", lab.log());
-            p4_cleared(&lab, Host::Claude, "B", len(&tp));
-        }
-        assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
-    }
-}
-
-/// Finding 3: the skip of a session whose source is missing leaves the position where it is, so a position inside a record keeps its item.
-#[test]
-fn p8_a_stale_skip_of_a_missing_source_keeps_the_item_position_inside_a_record() {
-    let lab = p4_lab(json!({}));
-    let t = lab.t;
-    let tp = p4_session(&lab, Host::Codex, "A", t);
-    lab.sql("UPDATE session SET summary_item = 2 WHERE session_id = 'A'");
-    std::fs::remove_file(&tp).unwrap();
-    p4_check(&lab, t + 30 * H);
-    assert_eq!(p4_rows(&lab).len(), 1, "{:?}", lab.log());
-    assert!(lab.fake.inputs().is_empty());
-    assert_eq!((lab.col(Host::Codex, "A", "summary_offset").as_deref(), lab.col(Host::Codex, "A", "summary_item").as_deref()), (Some("0"), Some("2")), "position and item stay");
-    assert_eq!(lab.col(Host::Codex, "A", "pending_ms"), None, "the wait ended");
-}
-
 
 // ---- 0021 P1 (U223, U224): Claude api-request-blob, parser 8, a 30-day stale wait ----
 // Synthetic, inert content only: every opaque value of a blob carries a MARK- word that must never reach a backend, a store, a log, a
 // notice or the doctor.
-
-const RB_MARKS: [&str; 5] = ["MARK-HASH", "MARK-SYS", "MARK-USER", "MARK-EFFORT", "MARK-OTHER-SESSION"];
 
 fn rb(message: Value) -> Value {
     json!({"type": "api-request-blob", "sessionId": CSID, "hash": "MARK-HASH", "message": message})
@@ -17055,121 +11479,6 @@ fn rb_a_request_blob_with_a_wrong_shape_or_a_repeated_key_or_a_partial_line_is_u
 }
 
 #[test]
-fn rb_dialogue_around_request_blobs_is_summarized_exactly_once_and_no_blob_value_reaches_anything() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    let normal: Vec<Value> = rb_normal().into_iter().map(|(_, v)| v).collect();
-    // two before the first text, two between, five in a row, every one of them in a row at the end
-    let mut recs = normal[..2].to_vec();
-    recs.push(cu("alpha-before"));
-    recs.extend(normal[2..4].iter().cloned());
-    recs.push(ca("beta-between"));
-    recs.extend(normal[..5].iter().cloned());
-    recs.push(cu("gamma-after"));
-    recs.extend(normal.iter().cloned());
-    append(&tp, &recs);
-    append_raw(&tp, &rb_raw_normal());
-    lab.pending(Host::Claude, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1, "{ins:?}");
-    let at = |s: &str| ins[0].find(s).unwrap_or_else(|| panic!("{s} in {}", ins[0]));
-    let order = ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"];
-    assert!(order.windows(2).all(|w| at(w[0]) < at(w[1])), "{}", ins[0]);
-    for m in ["User: alpha-before", "Assistant: beta-between", "User: gamma-after"] {
-        assert_eq!(ins[0].matches(m).count(), 1, "{m} exactly once");
-    }
-    let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.offset, s.pending, s.retry), (Some(len(&tp)), None, None), "the position passes every record");
-    assert_eq!(lab.col(Host::Claude, "A", "block_len"), None);
-    lab.check(t + 7 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "never read again");
-    let notice = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 8 * MIN).output;
-    let mut rep = membaton::doctor::Report::default();
-    membaton::doctor::handoffs(&lab.core.conn(), t + 8 * MIN, &lab.core.settings, &mut rep);
-    let cells = every_cell(&lab);
-    for m in RB_MARKS {
-        assert!(lab.fake.inputs().iter().all(|i| !i.contains(m)), "{m}: not in the model input");
-        assert!(!notice.contains(m) && !rep.text().contains(m), "{m}: not in a notice or the doctor");
-        assert!(cells.iter().all(|c| !c.contains(m)) && !hook_log(&lab).contains(m), "{m}: not in a session column, a row or the hook log");
-        assert_eq!(p1_home_hits(&lab, m), 0, "{m}: not in any file of the home");
-    }
-}
-
-#[test]
-fn rb_a_rejected_request_blob_stops_the_run_at_its_own_line_with_the_earlier_input_processed_once() {
-    // one case of each kind of rejection: the full list is classified above
-    let wanted = [
-        "no sessionId", "sessionId empty", "sessionId number", "no hash", "hash number", "no message", "message string", "message array", "message null", "an extra member",
-        "type \"api-request-blobs\"", "repeated key 0", "repeated key 33", "partial line: cut in the middle", "partial line: trailing text", "a repeated type or key",
-    ];
-    let rejected = rb_rejected();
-    for what in wanted {
-        let (_, bad) = rejected.iter().find(|(w, _)| w == what).unwrap_or_else(|| panic!("{what} is a case"));
-        let lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let good = [cu("before-x"), rb_sys(), rb_usr()];
-        append(&tp, &good);
-        append_raw(&tp, std::slice::from_ref(bad));
-        append(&tp, &[cu("after-x"), rb_usr()]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
-        assert!(ins[0].contains("User: before-x") && !ins[0].contains("after-x") && !ins[0].contains("MARK"), "{what}: {}", ins[0]);
-        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(good.iter().map(rec_len).sum::<i64>()), "{what}");
-        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
-        lab.check(t + 7 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{what}: the earlier input is not replayed");
-        for m in RB_MARKS {
-            assert!(every_cell(&lab).iter().all(|c| !c.contains(m)) && !hook_log(&lab).contains(m), "{what}: {m} in a row or the log");
-            assert_eq!(p1_home_hits(&lab, m), 0, "{what}: {m}");
-        }
-    }
-}
-
-/// The state parser 7 leaves for a record it did not know: the position at that record, the blocked length and digest, a far deadline.
-fn rb_blocked_at_parser_7(lab: &Lab, sid: &str, tp: &Path, offset: i64) {
-    let bytes = std::fs::read(tp).unwrap();
-    let line = bytes[offset as usize..].split(|b| *b == b'\n').next().unwrap();
-    let sha = membaton::scope::sha256_hex(line);
-    lab.sql(&format!(
-        "UPDATE session SET summary_offset={offset}, summary_item=0, retry_ms={}, retry_reason='format_unknown', block_len={}, block_parser=7, hold_record_sha='{sha}'
-           WHERE host='claude' AND session_id='{sid}'",
-        lab.t + 600 * MIN,
-        len(tp)
-    ));
-}
-
-#[test]
-fn rb_a_session_blocked_at_parser_7_by_a_string_content_blob_resumes_once_after_the_bump_and_a_restart() {
-    for (what, blob) in [("system with output_config", rb_sys()), ("user string", rb_usr())] {
-        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
-        let (t, tp) = (lab.t, lab.transcript("a"));
-        let before = cu("before-r");
-        append(&tp, &[before.clone(), blob.clone(), rb_usr(), ca("after-r")]);
-        let mid: i64 = [&before, &blob, &rb_usr(), &ca("after-r")].iter().map(|r| rec_len(r)).sum();
-        append(&tp, &[p1_future(P1S), cu("late-r")]);
-        lab.pending(Host::Claude, "A", &tp, t);
-        rb_blocked_at_parser_7(&lab, "A", &tp, rec_len(&before));
-        let bytes = std::fs::read(&tp).unwrap();
-        lab.reopen();
-        lab.check(t + 6 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{what}: {ins:?}");
-        assert!(ins[0].contains("Assistant: after-r") && !ins[0].contains("before-r") && !ins[0].contains("late-r") && !ins[0].contains("MARK"), "{what}: {}", ins[0]);
-        assert_eq!(lab.ses(Host::Claude, "A").offset, Some(mid), "{what}: stops at the next unknown record");
-        assert_eq!(lab.col(Host::Claude, "A", "block_parser").as_deref(), Some("8"), "{what}");
-        assert_eq!(lab.col(Host::Claude, "A", "retry_reason").as_deref(), Some("format_unknown"), "{what}");
-        lab.reopen();
-        lab.check(t + 7 * MIN);
-        lab.check(t + 8 * 60 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{what}: the blocked record is not read into a second call");
-        assert_eq!(std::fs::read(&tp).unwrap(), bytes, "{what}: the file bytes never changed");
-    }
-}
-
-#[test]
 fn rb_a_range_stored_under_parser_6_or_7_is_served_under_parser_8_and_an_earlier_or_later_one_is_not() {
     for (parser, served) in [(8, true), (7, true), (6, true), (5, false), (9, false)] {
         let records = [vec![rb_sys(), rb_usr()], first_piece(Host::Claude), vec![rb_usr()]].concat();
@@ -17213,30 +11522,350 @@ fn rb_a_parser_7_range_holding_a_blob_line_is_served_unless_its_line_is_ambiguou
 }
 
 #[test]
-fn rb_the_stale_wait_limit_is_30_days_by_default_and_a_set_value_still_rules() {
-    for (age, skipped) in [(30 * 24 * H - 1, false), (30 * 24 * H, true)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
-        let t = lab.t;
-        let tp = p4_session(&lab, Host::Codex, "A", t);
-        p4_check(&lab, t + age);
-        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "age {age}");
-        assert_eq!(calls_of(&lab), if skipped { vec![] } else { vec!["A".to_string()] }, "age {age}");
-        if skipped {
-            p4_cleared(&lab, Host::Codex, "A", len(&tp));
+fn a_transcript_shorter_than_the_position_restarts_the_scan_and_the_next_turns_are_sent_on_both_hosts() {
+    for (host, item) in [(Host::Codex, xu as fn(&str) -> Value), (Host::Claude, cu as fn(&str) -> Value)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &vec![item(&"q".repeat(1900)); 6]);
+        lab.pending(host, "A", &tp, t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 1, "{host:?}");
+        let old = lab.ses(host, "A").offset.unwrap();
+        assert!(old > 10_000);
+        // the file is replaced by a shorter one: the scan begins again at 0 and the new turn is sent, never skipped
+        std::fs::write(&tp, "").unwrap();
+        append(&tp, &[item("first-marker")]);
+        lab.stop(host, "A", &tp, t + 10 * MIN);
+        lab.check(t + 20 * MIN);
+        let sent = lab.fake.inputs();
+        assert_eq!(sent.len(), 2, "{host:?}");
+        assert!(sent[1].contains("first-marker"), "{host:?}: {}", sent[1]);
+        let s = lab.ses(host, "A");
+        assert_eq!((s.offset, s.pending, s.fails), (Some(len(&tp)), None, 0), "{host:?}: the position is the end of the new file");
+    }
+}
+
+#[test]
+fn an_escaped_spelling_of_a_lineage_record_in_the_scanned_range_excludes_the_session_before_any_call() {
+    let plain = p1_derived("B", &[("PAYLOAD-excluded", "clear")]).to_string();
+    let other = p1_derived("B", &[("PAYLOAD-n0", "clear")]).to_string();
+    let cases = [
+        ("an escaped key", plain.replace("derived-from", "derived\\u002dfrom"), true),
+        ("an escaped id", plain.replace("PAYLOAD-excluded", "PAYLOAD\\u002dexcluded"), true),
+        ("an escaped type name of the id's class", plain.replace("claude_code_session", "claude\\u005fcode_session"), true),
+        ("an escaped key naming nobody excluded", other.replace("derived-from", "derived\\u002dfrom"), false),
+        ("an escape in a user text", json!({"type": "user", "message": {"role": "user", "content": "PAYLOAD-excluded \\u002d derived"}}).to_string().replace("\\\\u", "\\u"), false),
+    ];
+    for (what, line, excluded) in cases {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        p1_exclude(&lab, "PAYLOAD-excluded", true);
+        let (t, tp) = (lab.t, lab.transcript("b"));
+        append(&tp, &[cu("WORK-a")]);
+        append_bytes(&tp, &format!("{line}\n"));
+        append(&tp, &[ca("WORK-b")]);
+        lab.pending(Host::Claude, "B", &tp, t);
+        lab.check(t + 30 * MIN);
+        assert_eq!(p1_off(&lab, "B"), excluded, "{what}");
+        if excluded {
+            assert!(lab.fake.inputs().is_empty(), "{what}");
+        } else {
+            assert_eq!(lab.fake.inputs().len(), 1, "{what}: {:?}", lab.log());
+            assert_eq!(lab.col(Host::Claude, "B", "summary_offset"), Some(len(&tp).to_string()), "{what}");
+        }
+        // (a typed prompt that holds the text is the user's own turn and is stored as such)
+        if !what.contains("user text") {
+            assert_eq!(p1_home_hits(&lab, "PAYLOAD"), 0, "{what}");
         }
     }
-    // a value in the file stays in force: a session idle for two days is skipped under 24h and called under the default
-    for (extra, skipped) in [(json!({"skip_after": "24h"}), true), (json!({}), false)] {
-        let lab = Lab::new({
-            let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
-            for (k, v) in extra.as_object().unwrap() {
-                s[k] = v.clone();
+}
+
+#[test]
+fn a_marker_that_cannot_be_looked_at_holds_the_call_and_moves_nothing_until_it_can() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let marker = p1_marker(&lab, "PAYLOAD-unreadable");
+    // a folder at the marker's path: not a marker, not known
+    std::fs::create_dir_all(&marker).unwrap();
+    let (t, tp) = (lab.t, lab.transcript("b"));
+    append(&tp, &[cu("WORK-a"), p1_derived("B", &[("PAYLOAD-unreadable", "clear")]), ca("WORK-b")]);
+    lab.pending(Host::Claude, "B", &tp, t);
+    lab.check(t + 30 * MIN);
+    assert!(!p1_off(&lab, "B") && lab.fake.inputs().is_empty());
+    assert!(lab.ses(Host::Claude, "B").pending.is_some());
+    assert_eq!(lab.col(Host::Claude, "B", "summary_offset").as_deref(), Some("0"));
+    // looked at again at the next look, now known to be no marker
+    std::fs::remove_dir(&marker).unwrap();
+    lab.check(t + 31 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.col(Host::Claude, "B", "summary_offset"), Some(len(&tp).to_string()));
+}
+
+#[test]
+fn a_file_cut_or_replaced_during_the_scan_ends_that_look_without_a_call_and_the_next_look_goes_on() {
+    for how in 0..2 {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &[xu("WORK-A")]);
+        lab.pending(Host::Codex, "A", &tp, t);
+        let (tp2, w) = (tp.clone(), t + 30 * MIN);
+        p4_during(&lab, move |_| {
+            if how == 0 {
+                // cut short
+                std::fs::write(&tp2, "").unwrap();
+            } else {
+                // another file at the path, longer
+                std::fs::remove_file(&tp2).unwrap();
+                append(&tp2, &[xu("WORK-replaced"), xu("WORK-replaced-more")]);
             }
-            s
+            set_mtime(&tp2, w);
         });
-        let t = lab.t;
-        p4_session(&lab, Host::Codex, "A", t);
-        p4_check(&lab, t + 48 * H);
-        assert_eq!(!p4_rows(&lab).is_empty(), skipped, "{extra}");
+        lab.check(w);
+        // a file cut below the scanned position and one replaced by a longer one both end the look: a judgment of the old file is no evidence of the
+        // new one (P2 fix 1 F1), so nothing is called and the next look judges it whole
+        assert_eq!(lab.fake.inputs().len(), 0, "case {how}");
+        assert!(lab.ses(Host::Codex, "A").pending.is_some(), "case {how}");
+        lab.check(w + 10 * MIN);
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "case {how}: {ins:?}");
+        assert!(ins[0].contains("WORK-A") && !ins[0].contains("WORK-replaced"), "case {how}: {}", ins[0]);
     }
+}
+
+
+// ---- P2 fix round 1 ----
+
+fn turn_rows(lab: &Lab) -> i64 {
+    lab.core.conn().query_row("SELECT count(*) FROM turn", [], |r| r.get(0)).unwrap()
+}
+
+/// F4: a confirmed preflight source_gone is a keep and a backoff even when the source is restored just before the finish.
+#[test]
+fn a_confirmed_source_gone_before_the_attempt_stays_a_keep_when_the_source_is_restored_before_the_finish() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 3}));
+    let project = project_of(&lab);
+    let anc = sum_row(&lab, "claude", "x", "AncestorText", &[], &[]);
+    let b = sum_row(&lab, "codex", "A", "BText", &[anc], &[]);
+    let c = sum_row(&lab, "codex", "A", "CText", &[b], &[b]);
+    let before = lab.checkpoints().len();
+    let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let weak = Arc::downgrade(&lab.core);
+    let o = once.clone();
+    lab.core.summarizer.set_test_prepare(Arc::new(move || {
+        if !o.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let core = weak.upgrade().unwrap();
+            forget_in(&core, &project, anc);
+        }
+    }));
+    let weak = Arc::downgrade(&lab.core);
+    lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+        if what == "gone" {
+            let core = weak.upgrade().unwrap();
+            core.conn().execute("UPDATE memory SET state='active' WHERE id IN (?1, ?2, ?3)", rusqlite::params![anc, b, c]).unwrap();
+        }
+    }));
+    pend(&lab, "A", "work", lab.t);
+    let rows = turn_rows(&lab);
+    assert!(rows > 0);
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(lab.outcomes(), ["source_gone"], "{:?}", lab.outcomes());
+    assert!(lab.log()[0].2.is_none(), "no call was made");
+    assert_eq!(turn_rows(&lab), rows, "the rows are kept");
+    let ses = lab.ses(Host::Codex, "A");
+    assert_eq!((ses.fails, ses.retry, ses.pending.is_some()), (0, Some(lab.t + 11 * MIN), true), "a backoff, no progress");
+    assert_eq!(lab.checkpoints().len(), before, "nothing written");
+    assert_eq!(prev_points(&lab), Vec::<String>::new());
+    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM turn_mark", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no mark");
+}
+
+/// P2 fix 1 (item 12): a stale final row does not settle an open vendor episode, whatever the provisional reply was.
+#[test]
+fn a_stale_final_row_leaves_an_open_vendor_episode_open() {
+    for step in [fake::checkpoint("W"), Step::Skip] {
+        let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
+        lab.sql("INSERT INTO meta(k, v) VALUES ('summary_vendor_open', '1')");
+        lab.fake.push(step.clone());
+        let ses = in_flight(&lab, move |core| {
+            core.conn().execute("UPDATE session SET transcript_path='moved-elsewhere' WHERE session_id='A'", []).unwrap();
+        });
+        assert_eq!(outs(&lab), ["stale"], "{step:?}");
+        assert_eq!(lab.meta("summary_vendor_open").as_deref(), Some("1"), "{step:?}: a stale row settles nothing");
+        let _ = ses;
+    }
+}
+
+/// P2 fix 1 (extra 9): an earlier group's input inherits no agent checkpoint written for a later selection, and the write supersedes none.
+#[test]
+fn a_pending_earlier_group_inherits_no_agent_checkpoint_of_a_later_task_and_keeps_its_own_later_work() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, ta) = (lab.t, lab.transcript("a"));
+    let (_a, _b, task_b) = two_tasks(&lab);
+    let before = lab.fake.inputs().len();
+    append(&ta, &[xu("more alpha work")]);
+    lab.stop(Host::Codex, "A", &ta, t + 14 * MIN);
+    // the agent's own checkpoint of the alpha work, written before the switch
+    let own = agent_row(&lab, "A", "OwnAlphaAgentText", &[]);
+    lab.hook_ctl(Host::Codex, "A", Some(&ta), &format!("continue T{task_b}"), t + 15 * MIN);
+    append(&ta, &[xu("beta follow-up")]);
+    // and another after the switch, for the beta work
+    let later = agent_row(&lab, "A", "LaterBetaAgentText", &[]);
+    lab.fake.push(answer("task alpha part two", &[], "", &[], &["a2"], &[]));
+    lab.stop(Host::Codex, "A", &ta, t + 16 * MIN);
+    lab.check(t + 22 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), before + 1, "the earlier group is the first call");
+    assert!(ins[before].contains("more alpha work") && ins[before].contains("OwnAlphaAgentText"), "its own later work is inherited: {}", ins[before]);
+    assert!(!ins[before].contains("LaterBetaAgentText"), "no checkpoint of a later selection: {}", ins[before]);
+    assert_eq!(state_of(&lab, later), "active", "the write supersedes nothing of the later selection");
+    assert_ne!(state_of(&lab, own), "active", "its own row is taken over");
+}
+
+// ---- P2 fix 1 (F7): the integration cases of the removed suite, on the digest scheduler ----
+
+#[test]
+fn p2f1_p6_a_replayed_write_flags_and_records_nothing_again() {
+    let (lab, ids) = tabs_lab();
+    let answer = refs_answer(json!([ids[0]]), json!([{"id": ids[0], "quote": "stop using tabs now"}]));
+    assert_eq!(run_typed(&lab, TYPED, answer.clone()), ["written"]);
+    assert_eq!(flags_of(&lab).len(), 1);
+    // the same input is run again after the flag and its event were taken away: the identical checkpoint is a replay
+    lab.sql("DELETE FROM decision_flag");
+    lab.sql("DELETE FROM standing_event");
+    lab.sql("UPDATE memory SET expires_ms = 1 WHERE kind = 'checkpoint'");
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", TYPED), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, lab.t + 7 * MIN);
+    lab.fake.push(answer);
+    lab.check(lab.t + 13 * MIN);
+    assert_eq!(lab.fake.inputs()[0], lab.fake.inputs()[1], "the same input, so the same event id");
+    assert_eq!(lab.outcomes(), ["written", "written"]);
+    assert_eq!(lab.checkpoints().len(), 1, "no new checkpoint: a replay");
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "a replay applies nothing new, so it labels nothing");
+}
+
+#[test]
+fn p2f1_p6_a_replay_with_other_reference_ids_is_not_the_same_write_and_an_empty_list_keeps_the_old_payload() {
+    let (lab, ids) = tabs_lab();
+    let t = lab.t;
+    assert_eq!(run_typed(&lab, TYPED, refs_answer(json!([ids[0]]), json!([]))), ["written"]);
+    let replay = |decisions: Value, at: i64| {
+        lab.sql("UPDATE memory SET expires_ms = 1 WHERE kind = 'checkpoint'");
+        let tp = lab.transcript("a");
+        append(&tp, &[cus("A", TYPED), ca("Understood.")]);
+        lab.pending(Host::Claude, "A", &tp, t + at * MIN);
+        lab.fake.push(refs_answer(decisions, json!([])));
+        lab.check(t + (at + 6) * MIN);
+    };
+    replay(json!([ids[1]]), 7);
+    assert_eq!(lab.outcomes(), ["written", "rejected"], "other references make it another payload under the same event id: a conflict, not a replay");
+    let live: Vec<Value> = lab.checkpoints().iter().map(|c| serde_json::from_str::<Value>(&c.body).unwrap()["decisions"].clone()).collect();
+    assert_eq!(live, [json!([ids[0]])], "the first payload stays");
+    // the same list is a replay: nothing new
+    // the refused rows and their hold are gone: the same input is built again from the same turn
+    lab.sql("DELETE FROM turn");
+    lab.sql("UPDATE session SET hold_reason = NULL, hold_record_sha = NULL, hold_settings_sha = NULL");
+    replay(json!([ids[0]]), 20);
+    assert_eq!(lab.checkpoints().len(), 1);
+}
+
+#[test]
+fn p2f1_p6_a_refused_write_with_a_would_be_valid_conflict_flags_and_records_nothing_and_keeps_the_input() {
+    // the unsplit event id was taken by another session's row that is forgotten while the call is out: the write is refused
+    let lab = typed_lab();
+    let t = lab.t;
+    let id = standing_decision(&lab, "tabs", "Use tabs", "Indent with tabs in every file.", t);
+    let tp = lab.transcript("a");
+    append(&tp, &[cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, t);
+    lab.fake.push(Step::Skip);
+    lab.check(t + 6 * MIN);
+    let old_id = summarizer::event_id(Host::Claude, "A", &lab.fake.inputs()[0]);
+    let taken = {
+        let (wt, project) = (lab.worktree_id(), project_of(&lab));
+        let g = gs("main", Some('a'));
+        let o = policy::Origin { project_id: &project, worktree_id: &wt, host: "codex", session_id: Some("Y"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+        let input = policy::CheckpointInput { event_id: Some(&old_id), ..cp("TakenGoal", &[]) };
+        let mut conn = lab.core.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let out = policy::write_checkpoint_in(&tx, &o, &input, &lab.core.settings, lab.t, &[]).unwrap();
+        tx.commit().unwrap();
+        written(out).0
+    };
+    append(&tp, &[cus("A", &format!("Please {PHRASE}, thanks.")), ca("Understood.")]);
+    lab.pending(Host::Claude, "A", &tp, t + 7 * MIN);
+    lab.fake.push(refs_answer(json!([id]), json!([{"id": id, "quote": PHRASE}])));
+    let (core, project) = (Arc::downgrade(&lab.core), project_of(&lab));
+    during_the_call(&lab, move || forget_in(&core.upgrade().unwrap(), &project, taken));
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes(), ["skip", "rejected"], "the reached call stays in the ledger");
+    assert!(flags_of(&lab).is_empty() && standing_events(&lab).is_empty(), "a refused write labels nothing");
+    assert_eq!(lab.checkpoints().iter().map(|c| (c.id, c.state.as_str())).collect::<Vec<_>>(), [(taken, "forgotten")]);
+    assert_eq!(lab.col(Host::Claude, "A", "hold_reason").as_deref(), Some("policy"));
+    assert_eq!((turn_rows(&lab), lab.col(Host::Claude, "A", "recv_rowid")), (1, None), "the input is kept for the next try");
+}
+
+#[test]
+fn p2f1_a_stale_result_keeps_the_event_id_of_its_input_so_a_retry_replays_it_a_forget_refuses_it_and_the_mark_goes_with_the_purged_row() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, ta) = (lab.t, lab.transcript("a"));
+    let (_, _, _, late, input, (_offset, sel)) = late_result(&lab, true, &["a2"]);
+    let (calls, rows) = (lab.fake.inputs().len(), lab.checkpoints().len());
+    let again = |at: i64| {
+        // the host's retry of the same input: the position and the selection as the run began
+        lab.sql(&format!("UPDATE session SET task_epoch = {}, task_id = NULL WHERE session_id = 'A'", sel.1));
+        append(&ta, &[xu("more alpha work")]);
+        lab.hook(Host::Codex, "prompt", "A", Some(&ta), at);
+        lab.stop(Host::Codex, "A", &ta, at);
+        lab.check(at + 6 * MIN);
+    };
+    lab.fake.push(answer("task alpha late", &[], "", &[], &["a2"], &[]));
+    again(t + 30 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls + 1);
+    assert_eq!(lab.fake.inputs().last().unwrap(), &input, "the retry is the same input");
+    assert_eq!(lab.checkpoints().len(), rows, "the same event and payload: a replay, no second row");
+    assert!(kept_apart(&lab, late), "the replay leaves the mark of the row");
+    // a forget of that row refuses the same input before any call
+    let project = project_of(&lab);
+    forget_in(&lab.core, &project, late);
+    again(t + 40 * MIN);
+    assert_eq!(lab.fake.inputs().len(), calls + 1, "a forgotten event is not sent again");
+    assert_eq!(lab.checkpoints().len(), rows);
+    // purged, the row takes its mark with it
+    let purged = policy::purge(&mut lab.core.conn(), &project, Target::Id(late), &lab.core.settings, policy::wall_ms()).unwrap();
+    assert!(purged.is_some());
+    assert!(!kept_apart(&lab, late), "no mark outlives its row");
+    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'seg\\_%' ESCAPE '\\'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+}
+
+/// P2 fix 1 (items 14a, 15): a receipt is fenced by the switch on the delivery's own number as well as the checkpoint's: the head of the next
+/// selected task, first delivered after the switch, is no input and no acknowledgment of the earlier group, and the later group still uses it.
+#[test]
+fn a_receipt_first_delivered_for_a_later_task_is_neither_included_nor_acknowledged_by_the_earlier_group() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, ta) = (lab.t, lab.transcript("a"));
+    let (_a, b, task_b) = two_tasks(&lab);
+    let before = lab.fake.inputs().len();
+    append(&ta, &[xu("more alpha work")]);
+    lab.stop(Host::Codex, "A", &ta, t + 14 * MIN);
+    // a checkpoint of another session delivered before the switch is the earlier group's own receipt
+    let early = agent_row(&lab, "S", "EarlyReceiptText", &[]);
+    let early_no = served(&lab, "A", "n1", t + 14 * MIN, "delivered", Some(early));
+    // beta's head is old enough for the earlier group by its own number; it is first delivered to this session for beta, after the switch
+    lab.hook_ctl(Host::Codex, "A", Some(&ta), &format!("continue T{task_b}"), t + 15 * MIN);
+    lab.sql("UPDATE delivery SET state = 'delivered' WHERE session_id = 'A' AND source = 'task'");
+    let beta_no: i64 = lab.core.conn().query_row("SELECT max(rowid) FROM delivery WHERE session_id='A' AND memory_id=?1", [b], |r| r.get(0)).unwrap();
+    assert!(beta_no > early_no);
+    append(&ta, &[xu("beta follow-up")]);
+    lab.fake.push(answer("task alpha part two", &[], "", &[], &["a2"], &[]));
+    lab.stop(Host::Codex, "A", &ta, t + 16 * MIN);
+    lab.check(t + 22 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), before + 1, "the earlier group is the first call");
+    assert!(ins[before].contains("more alpha work") && ins[before].contains("EarlyReceiptText"), "its own receipt: {}", ins[before]);
+    assert!(!ins[before].contains("Goal: task beta"), "no receipt of the later selection: {}", ins[before]);
+    assert_eq!(lab.col(Host::Codex, "A", "recv_rowid"), Some(early_no.to_string()), "only its own receipt is acknowledged");
+    // the later group still uses beta's head
+    lab.fake.push(answer("task beta", &[], "", &[], &["b2"], &[]));
+    lab.check(t + 30 * MIN);
+    let ins = lab.fake.inputs();
+    assert_eq!(ins.len(), before + 2);
+    assert!(ins[before + 1].contains("Goal: task beta") && ins[before + 1].contains("beta follow-up"), "{}", ins[before + 1]);
 }

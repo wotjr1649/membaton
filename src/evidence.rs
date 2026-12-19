@@ -337,7 +337,7 @@ fn origin(p: &Value) -> Option<&'static str> {
 
 /// The head of a Codex rollout from its first complete line.
 pub fn codex_head(first: Option<&[u8]>, session: &str) -> Head {
-    let Some(Line { value: r, ambiguous, boundary }) = first.and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| parse_line(l).ok()) else { return Head::Missing };
+    let Some(Line { value: r, ambiguous, boundary, .. }) = first.and_then(|l| std::str::from_utf8(l).ok()).and_then(|l| parse_line(l).ok()) else { return Head::Missing };
     if ambiguous {
         // an unreadable line gives no own head, and one that may be a session_meta must not turn a foreign file into a verifiable one
         return if boundary { Head::Foreign } else { Head::Missing };
@@ -371,7 +371,7 @@ pub fn scan_within(host: Host, session: &str, head: Head, text: &[u8], base: u64
         let offset = at;
         at += line.len() as u64;
         let parsed = std::str::from_utf8(line).ok().and_then(|s| parse_line_within(s, alive).ok()).filter(|l| l.value.is_object());
-        let Some(Line { value: r, ambiguous, boundary }) = parsed else {
+        let Some(Line { value: r, ambiguous, boundary, .. }) = parsed else {
             out.unknown += 1;
             // a record cut off by the time limit is no malformed one: the work ends here
             if !alive() {

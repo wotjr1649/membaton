@@ -157,15 +157,22 @@ fn marker_state(home: &Path, host: &str, id: &str) -> State {
 /// others is off: nothing is recorded. Each id costs one digest lookup under a short lock of its own and at most one `stat` outside it, so a very
 /// long list is bounded and the connection is never held across the file system.
 pub fn inherit(core: &Core, host: Host, session_id: &str, ids: &[String]) -> rusqlite::Result<State> {
+    let state = inherit_state(core, host, ids)?;
+    if state == State::Off {
+        turn_off(core, host.as_str(), session_id)?;
+    }
+    Ok(state)
+}
+
+/// What `inherit` concludes from the ids, recording nothing: a caller that read them from a file it may have to abandon records the exclusion
+/// itself, over the binding it judged (`turn_off_if`).
+pub fn inherit_state(core: &Core, host: Host, ids: &[String]) -> rusqlite::Result<State> {
     let (h, home) = (host.as_str(), &core.summarizer.home);
     let mut unsure = false;
     for id in ids {
         let known = is_marked(&core.conn(), h, id)?;
         match if known { State::Off } else { marker_state(home, h, id) } {
-            State::Off => {
-                turn_off(core, h, session_id)?;
-                return Ok(State::Off);
-            }
+            State::Off => return Ok(State::Off),
             State::Unsure => unsure = true,
             State::Normal => {}
         }
@@ -315,10 +322,16 @@ pub fn turn_off(core: &Core, host: &'static str, session_id: &str) -> rusqlite::
 /// `turn_off` for a conclusion drawn from the file of `bound` (a copy's first header): nothing is recorded, here under the write lock,
 /// unless the session still stands bound to it. False when it does not.
 fn turn_off_bound(core: &Core, host: &'static str, session_id: &str, bound: Option<&Binding>) -> rusqlite::Result<bool> {
+    turn_off_if(core, host, session_id, &|tx| bound.map_or(Ok(true), |b| binding_holds(core, tx, host, session_id, b)))
+}
+
+/// `turn_off` for a conclusion drawn from something that can have changed since it was read: nothing is recorded, here under the write lock,
+/// unless `holds` says, on the transaction, that it still stands. False when it does not.
+pub(crate) fn turn_off_if(core: &Core, host: &'static str, session_id: &str, holds: &dyn Fn(&Connection) -> rusqlite::Result<bool>) -> rusqlite::Result<bool> {
     {
         let mut conn = core.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(b) = bound && !binding_holds(core, &tx, host, session_id, b)? {
+        if !holds(&tx)? {
             return Ok(false);
         }
         mark(&tx, host, session_id)?;
@@ -332,7 +345,7 @@ fn turn_off_bound(core: &Core, host: &'static str, session_id: &str, bound: Opti
 /// Clears what the summarizer and the ledger hold for the session; the row itself stays (the Claude binding needs it).
 fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE session SET pending_ms=NULL, retry_ms=NULL, retry_reason=NULL, turn_open=0, handoff=0, fails=0,
+        "UPDATE session SET legacy=0, pending_ms=NULL, retry_ms=NULL, retry_reason=NULL, turn_open=0, handoff=0, fails=0,
            summary_item=0, summary_record_sha=NULL, summary_more=0, block_len=NULL, block_parser=NULL,
            fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
            hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL, open_call_ms=NULL,

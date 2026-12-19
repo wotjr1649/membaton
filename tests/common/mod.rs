@@ -33,6 +33,86 @@ impl Drop for TempDir {
     }
 }
 
+/// The request digest of a synthetic turn identity (0022): what the hook process sends for the host's `prompt_id` or `turn_id`.
+pub fn turn_rid(host: membaton::scope::Host, id: &str) -> Option<String> {
+    let v = if host == membaton::scope::Host::Claude { serde_json::json!({"prompt_id": id}) } else { serde_json::json!({"turn_id": id}) };
+    membaton::hookcli::request_digest(host, &v)
+}
+
+/// The prompt and answer a hook process would have sent for the turns written to a synthetic transcript (0022): what the old tests put in the
+/// transcript is what the digest rows hold. The typed text of the user records since the last Stop becomes the prompt, that of the assistant
+/// records the answer; other records say nothing. State per session: where the last turn ended and the identity counter.
+#[derive(Default)]
+pub struct Bridge {
+    state: std::sync::Mutex<std::collections::HashMap<(String, String), (u64, u64)>>,
+}
+
+fn texts_of(content: &serde_json::Value) -> Vec<String> {
+    // text the host injected (a system reminder) is not what the user typed: the hook never carries it
+    let typed = |s: &str| !s.trim_start().starts_with("<system-reminder>");
+    match content {
+        serde_json::Value::String(s) => vec![s.clone()].into_iter().filter(|s| typed(s)).collect(),
+        serde_json::Value::Array(a) => a.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str()).filter(|s| typed(s)).map(String::from)).collect(),
+        _ => vec![],
+    }
+}
+
+/// (user text, assistant text, end of the last complete line) of the records from `from`.
+pub fn typed_since(tp: &Path, from: u64) -> (String, String, u64) {
+    let bytes = std::fs::read(tp).unwrap_or_default();
+    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i as u64 + 1);
+    // a file shorter than the saved start was replaced: its records begin again
+    let from = if from > bytes.len() as u64 { 0 } else { from };
+    if from >= end {
+        return (String::new(), String::new(), end.max(from));
+    }
+    let (mut user, mut asst) = (Vec::new(), Vec::new());
+    for line in bytes[from as usize..end as usize].split(|&b| b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+        match v["type"].as_str() {
+            Some("user") => user.extend(texts_of(&v["message"]["content"])),
+            Some("assistant") => asst.extend(texts_of(&v["message"]["content"])),
+            Some("event_msg") => match v["payload"]["item"]["type"].as_str() {
+                Some("UserMessage") => user.extend(texts_of(&v["payload"]["item"]["content"])),
+                Some("AgentMessage") => asst.extend(texts_of(&v["payload"]["item"]["content"])),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (user.join("\n"), asst.join("\n"), end)
+}
+
+impl Bridge {
+    /// The turns of this session begin at `at`: what lies before it is history the session did not write.
+    pub fn start_at(&self, host: membaton::scope::Host, session_id: &str, at: u64) {
+        self.state.lock().unwrap().entry((host.as_str().to_string(), session_id.to_string())).or_default().0 = at;
+    }
+
+    /// Gives a prompt or Stop request the identity, text and answer of the turn its transcript holds. A request that carries its own is left as it is.
+    /// `floor`: the session's saved position, before which the transcript is history the session did not write (a copy or a fork).
+    pub fn fill(&self, host: membaton::scope::Host, r: &mut membaton::hook::HookRequest, floor: u64) {
+        if r.rid.is_some() || r.ctl.is_some() || !matches!(r.event.as_str(), "prompt" | "stop") {
+            return;
+        }
+        let key = (r.host.clone(), r.session_id.clone());
+        let tp = r.transcript_path.as_deref().map(Path::new);
+        let mut st = self.state.lock().unwrap();
+        let (from, n) = st.get(&key).copied().unwrap_or((0, 0));
+        let from = from.max(floor);
+        let (user, asst, end) = tp.map_or((String::new(), String::new(), from), |p| typed_since(p, from));
+        if r.event == "prompt" {
+            r.rid = turn_rid(host, &format!("bridge-{}-{}", r.session_id, n + 1));
+            r.prompt = Some(if user.is_empty() { "work".to_string() } else { user }.into());
+            st.insert(key, (from, n + 1));
+        } else {
+            r.rid = turn_rid(host, &format!("bridge-{}-{}", r.session_id, n));
+            r.answer = Some(if asst.is_empty() { "done".to_string() } else { asst }.into());
+            st.insert(key, (end, n));
+        }
+    }
+}
+
 /// Inserts an active decision (already sanitized and redacted text) with `seq` taken from the caller.
 pub fn insert_decision(conn: &Connection, project: &str, seq: i64, topic: &str, title: &str, body: &str, expires_ms: i64) -> i64 {
     let (norm, fts) = membaton::search::index_row(title, body);

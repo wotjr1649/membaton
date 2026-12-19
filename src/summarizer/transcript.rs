@@ -637,7 +637,7 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
 /// object members, so a record of very many of them stops with an error, as any malformed line does, when the time is up.
 struct Scan<'a> {
     level: Option<u8>,
-    seen: &'a std::cell::Cell<(bool, bool, bool)>,
+    seen: &'a std::cell::Cell<(bool, bool, bool, bool)>,
     alive: &'a dyn Fn() -> bool,
     steps: &'a std::cell::Cell<u32>,
 }
@@ -720,11 +720,15 @@ impl<'de> Visitor<'de> for Scan<'_> {
                 _ => None,
             };
             let v = a.next_value_seed(Scan { level: below, seen: self.seen, alive: self.alive, steps: self.steps })?;
-            let (mut repeated, mut new, mut boundary) = self.seen.get();
+            let (mut repeated, mut new, mut boundary, mut type_twice) = self.seen.get();
             new |= k == "type" && matches!((level, v.as_str()), (0, Some("repl-mode" | "inter_agent_communication_metadata" | "derived-from" | "call-started" | "file-history-delta" | "api-request-blob")) | (2, Some("Extension")));
             boundary |= level == 0 && k == "type" && v.as_str() == Some("session_meta");
-            repeated |= map.insert(k, v).is_some();
-            self.seen.set((repeated, new, boundary));
+            // a discriminator given twice (the line's own, or its payload's)
+            let discriminator = k == "type" && level <= 1;
+            let again = map.insert(k, v).is_some();
+            repeated |= again;
+            type_twice |= again && discriminator;
+            self.seen.set((repeated, new, boundary, type_twice));
         }
         Ok(Value::Object(map))
     }
@@ -736,6 +740,8 @@ pub struct Line {
     pub value: Value,
     pub ambiguous: bool,
     pub boundary: bool,
+    /// A `type` of the line or of its payload that is given twice (the label of an unknown record is then `ambiguous`).
+    pub type_twice: bool,
 }
 
 pub fn parse_line(text: &str) -> serde_json::Result<Line> {
@@ -744,13 +750,13 @@ pub fn parse_line(text: &str) -> serde_json::Result<Line> {
 
 /// `parse_line` that fails, as for a malformed line, when `alive` says the time is up (looked at while the record is read).
 pub fn parse_line_within(text: &str, alive: &dyn Fn() -> bool) -> serde_json::Result<Line> {
-    let seen = std::cell::Cell::new((false, false, false));
+    let seen = std::cell::Cell::new((false, false, false, false));
     let steps = std::cell::Cell::new(0);
     let mut d = serde_json::Deserializer::from_str(text);
     let v = Scan { level: Some(0), seen: &seen, alive, steps: &steps }.deserialize(&mut d)?;
     d.end()?;
-    let (repeated, new, boundary) = seen.get();
-    Ok(Line { value: v, ambiguous: repeated && new, boundary })
+    let (repeated, new, boundary, type_twice) = seen.get();
+    Ok(Line { value: v, ambiguous: repeated && new, boundary, type_twice })
 }
 
 fn nonblank(v: &Value) -> bool {
@@ -1144,6 +1150,45 @@ pub fn classify_parsed(host: Host, session: &str, parsed: &Line, clean: &dyn Fn(
         Ok(false) => b.derived.take().map_or(Class::Left, |ids| Class::Derived(Ids(ids))),
         Ok(true) => Class::Items(b.done()),
     }
+}
+
+/// `classify` for the lineage-only scan, which honors the discriminators: a line that gives its `type` (or its payload's) twice is unknown
+/// whatever else it says, and a Codex `event_msg` or `response_item` whose payload names no `type` or a non-string one is unknown. Forms
+/// that carry no payload discriminator (a header, a context record) stay known. The strict readers of an MCP read or an older excerpt
+/// are the ones above and are not changed.
+pub fn scan_class(host: Host, session: &str, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
+    let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };
+    let Ok(parsed) = parse_line(text) else { return Class::Unknown("json") };
+    if parsed.type_twice {
+        return Class::Unknown("record");
+    }
+    if host == Host::Codex
+        && let Some(payload) = parsed.value.get("payload").and_then(Value::as_object)
+        && !payload.get("type").map_or(!matches!(parsed.value.get("type").and_then(Value::as_str), Some("event_msg" | "response_item")), Value::is_string)
+    {
+        return Class::Unknown("payload");
+    }
+    classify_parsed(host, session, &parsed, clean, &|| true)
+}
+
+/// The label an unknown record is reported by (0022 spec section 4), in this order: a line that is not one complete JSON object, or whose
+/// discriminator (`type`, and for Codex also its payload's `type`) is missing or not a string, is `malformed`; one that gives a discriminator
+/// twice, or is ambiguous, is `ambiguous`; else the discriminator (Codex: `type:payload type`) when it is 1 to 64 characters of
+/// `[A-Za-z0-9_.:-]` that `unchanged` (the redaction, daemon token included) leaves as it is; else `unnamed`. Never a payload, a path or an id.
+pub fn label(host: Host, line: &[u8], unchanged: &dyn Fn(&str) -> bool) -> String {
+    let Some(p) = std::str::from_utf8(line).ok().and_then(|t| parse_line(t).ok()).filter(|p| p.value.is_object()) else { return "malformed".into() };
+    if p.ambiguous || p.type_twice {
+        return "ambiguous".into();
+    }
+    let Some(kind) = p.value.get("type").and_then(Value::as_str) else { return "malformed".into() };
+    let name = match (host, p.value.get("payload").and_then(Value::as_object).and_then(|o| o.get("type"))) {
+        (Host::Codex, Some(Value::String(inner))) => format!("{kind}:{inner}"),
+        // a Codex record names its payload's type too: without a string one, or without a payload, it is malformed
+        (Host::Codex, _) => return "malformed".into(),
+        _ => kind.to_string(),
+    };
+    let plain = (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b));
+    if plain && unchanged(&name) { name } else { "unnamed".into() }
 }
 
 /// The session part of complete transcript lines in one piece; unknown records are skipped (`known` tells whether

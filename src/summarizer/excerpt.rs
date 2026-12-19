@@ -216,12 +216,6 @@ fn live(core: &Core, deadline: &Deadline) -> bool {
     deadline.alive()
 }
 
-/// Whether a piece about to be written is a range whose records are all shown to be the session's own (the same proof and the same reading
-/// as an excerpt): a range that cannot be proven at the write gets no reference, so none is left that could later look usable.
-pub(super) fn proves(core: &Core, host: Host, session: &str, path: &str, from: u64, body: &[u8]) -> bool {
-    evidence::head_at(host, Path::new(path), session).is_some_and(|head| lines(core, host, session, from, body, head, &|| true).is_some())
-}
-
 /// The excerpt lines of the records in `body`, which begins at file offset `from`: None when any record they stand on is not the
 /// session's own, or nothing is left to show.
 fn lines(core: &Core, host: Host, session: &str, from: u64, body: &[u8], head: evidence::Head, alive: &dyn Fn() -> bool) -> Option<Vec<String>> {

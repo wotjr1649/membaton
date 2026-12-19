@@ -144,6 +144,18 @@ pub fn digest(core: &Core, raw: &str) -> Digest {
 pub(crate) fn forget(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2", params![host, session_id])?;
     conn.execute("DELETE FROM turn_mark WHERE host=?1 AND session_id=?2", params![host, session_id])?;
+    super::forget_labels(conn, host, session_id)?;
+    Ok(())
+}
+
+/// Ends the retry unit that holds a turn (spec section 3): every row of the unit counts from zero again. A unit made invalid by a version
+/// change, a drop or an exclusion is dissolved this way; a drop of retention (section 5) calls it for each row it deletes.
+pub(crate) fn dissolve(conn: &Connection, host: &str, session_id: &str, turn: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE turn SET malformed=0, retry_unit=NULL WHERE host=?1 AND session_id=?2 AND retry_unit IS NOT NULL
+           AND retry_unit=(SELECT retry_unit FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3)",
+        params![host, session_id, turn],
+    )?;
     Ok(())
 }
 
@@ -236,12 +248,23 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (O
     tx.commit()
 }
 
+/// A Stop that matches no work, by an identity no row has or by none, leaves no pending state behind it (the hook that carried it set one before
+/// this capture) while the session holds no turn.
+fn orphan_stop(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2 AND legacy=0 AND pending_ms IS NOT NULL AND turn_open=0
+           AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2)",
+        params![host, sid],
+    )?;
+    Ok(())
+}
+
 /// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies only to the row of its
 /// identity, closes it if it is open (once) and, for a Stop that carries an answer, sets the answer. Without an identity, or matching no row, it
 /// does nothing; it never creates a row.
 pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
-    let Some(rid) = r.rid.as_deref() else { return Ok(()) };
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
+    let Some(rid) = r.rid.as_deref() else { return orphan_stop(&core.conn(), host, sid) };
     if opted_out(core) {
         return forget(&core.conn(), host, sid);
     }
@@ -257,7 +280,10 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     let row: Option<Row> = tx
         .query_row("SELECT turn, closed_ms, quiet, answer, answer_spans FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))
         .optional()?;
-    let Some((turn, closed, quiet, had, had_spans)) = row else { return Ok(()) };
+    let Some((turn, closed, quiet, had, had_spans)) = row else {
+        orphan_stop(&tx, host, sid)?;
+        return tx.commit();
+    };
     let closing = closed.is_none();
     // a digest that differs in its text or in its preserved spans replaces both
     let setting = answer.as_ref().filter(|a| !quiet && (a.text != had || a.spans != had_spans));
@@ -266,8 +292,14 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     }
     if closing {
         tx.execute("UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, w, ses.hook_seq, end])?;
+        // a closed turn is unsent work whatever the session stores for a path
+        tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
     }
     if let Some(a) = setting {
+        // a changed answer is a changed input: the unit of an earlier malformed answer that held this row ends, its rows count from zero again
+        if !closing {
+            dissolve(&tx, host, sid, turn)?;
+        }
         tx.execute("UPDATE turn SET answer=?4, answer_spans=?5, version=version+?6 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, a.text, a.spans, i64::from(!closing)])?;
     }
     tx.commit()
