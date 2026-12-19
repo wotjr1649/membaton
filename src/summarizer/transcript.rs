@@ -369,6 +369,11 @@ fn field(s: &str, tag: &str) -> Option<String> {
     Some(rest[..rest.find(&format!("</{tag}>"))?].to_string())
 }
 
+/// Whether a user text is one of the host's own records (or a tool line built from one), not a prompt the user typed (0022).
+pub fn is_host_record(s: &str) -> bool {
+    !matches!(host_record(s), Rec::Typed)
+}
+
 /// A host record only when it is a complete envelope; a bare or truncated tag is typed text.
 fn host_record(s: &str) -> Rec {
     let t = s.trim();

@@ -675,6 +675,9 @@ pub struct Answer {
     pub seq: Option<i64>,
     /// The `lost` rows the notice reports; the hook's ack marks them shown.
     pub lost: Vec<String>,
+    /// The task and epoch the session's selection holds as this hook's transaction commits (a selection that was not applied or was put back
+    /// leaves the earlier values); None when the hook was served nothing, so it committed no selection.
+    pub chosen: Option<(Option<i64>, i64)>,
 }
 
 /// What a prompt answer needs besides the database.
@@ -976,8 +979,9 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         parts.push(d.text);
     }
     let output = prompt_output(notice, &parts.join("\n"));
+    let chosen = tx.query_row("SELECT task_id, task_epoch FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     tx.commit()?;
-    Ok(Answer { output, seq, lost })
+    Ok(Answer { output, seq, lost, chosen: Some(chosen) })
 }
 
 /// The requested state of a task: its head in the checkpoint format under a `Task T<n>` line, fitted to what the answer has left. The text,

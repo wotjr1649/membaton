@@ -5,7 +5,7 @@ use crate::client;
 use crate::daemon::{self, Home};
 use crate::ensure::{self, Outcome};
 use crate::exclusion;
-use crate::hook::{HookRequest, HookResponse, MAX_BODY};
+use crate::hook::{ENV_FIELD_MAX, HookRequest, HookResponse, HookText, MAX_BODY};
 use crate::scope::Host;
 use crate::{auth, hooklog, inject, proc, upgrade};
 use serde_json::{Value, json};
@@ -181,6 +181,11 @@ pub fn run(host: Host, event: &str) {
     if command && !marked {
         log("memory off: the local marker could not be written; the daemon is asked all the same");
     }
+    let off = command || marked;
+    // 0022: a main session's prompt and closing event carry the host's identity of the turn, the prompt its raw text and a Stop its final answer
+    // (never StopFailure's error string or an interrupt); nothing of a subagent, and nothing of a session that is switched off or marked
+    let main = !subagent && !off;
+    let text = |key: &str| input[key].as_str().map(HookText::from);
     let mut req = HookRequest {
         host: host.as_str().into(),
         event: event.into(),
@@ -188,20 +193,24 @@ pub fn run(host: Host, event: &str) {
         cwd: cwd.into(),
         source: input["source"].as_str().map(String::from),
         transcript_path: input["transcript_path"].as_str().filter(|p| !p.is_empty()).map(String::from),
-        off: command || marked,
+        off,
         // U122: the typed task control of a main prompt's first line, only where no exclusion applies; never the prompt itself
         ctl: if event == "prompt" && !subagent && !command && !marked { input["prompt"].as_str().and_then(crate::control::parse) } else { None },
-        rid: request_digest(host, &input),
+        rid: if main && event != "session-start" { request_digest(host, &input) } else { None },
+        prompt: if main && event == "prompt" { text("prompt") } else { None },
+        answer: if main && event == "stop" && input["hook_event_name"].as_str() == Some("Stop") { text("last_assistant_message") } else { None },
         sub: event == "prompt" && subagent,
         ..Default::default()
     };
-    // the identity travels only with a control
-    if req.ctl.is_none() {
-        req.rid = None;
-    }
     let asked = req.off;
     let host_process = if host == Host::Claude {
         req.claude_project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|v| !v.is_empty());
+        // an environment field is bounded as it is written into the request (an escaped control character takes six bytes), so the daemon's
+        // body limit holds for every accepted input
+        if req.claude_project_dir.as_ref().is_some_and(|v| serde_json::to_string(v).map_or(true, |j| j.len() > ENV_FIELD_MAX + 2)) {
+            req.claude_project_dir = None;
+            log("CLAUDE_PROJECT_DIR is over 32 KiB; left out");
+        }
         let found = claude_host(&proc::ancestors_until(proc::MAX_WALK, &|a| !is_hook_shell(&a.image))).cloned();
         if found.is_none() {
             log("no Claude host process within the ancestor walk");
@@ -315,7 +324,7 @@ pub fn run(host: Host, event: &str) {
         && let Some((port, token)) = conn
         && (seq.is_some() || !lost.is_empty())
     {
-        let ack = HookRequest { event: "ack".into(), seq, shown: lost, source: None, ..req };
+        let ack = HookRequest { event: "ack".into(), seq, shown: lost, source: None, rid: None, prompt: None, answer: None, ..req };
         let r = post(port, &token, "ack", &ack, Instant::now() + ACK_LIMIT);
         if let Err(e) = r {
             log(&format!("ack failed: {}", e.cause));

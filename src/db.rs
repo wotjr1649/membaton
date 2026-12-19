@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "10";
+pub const SCHEMA_VERSION: &str = "11";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,47 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 10 to 11 (0022 turn digest): the per-turn digest and the flag of the work that was pending before it.
+///
+/// - `turn`: one row per main prompt, keyed (host, session, turn) with the number from `meta.next_seq`. `rid` is the digest of the host's
+///   own turn identity (never the id); `prompt` and `answer` are redacted, cut text (or NULL) with the boundaries of their preserved spans as
+///   JSON byte ranges (`prompt_spans`, `answer_spans`); `quiet` marks a control or analysis turn, whose answer is not kept. `closed_ms` is set
+///   once and `version` changes with every change of the digest. `task_id` and `task_epoch` are the selection this hook committed and
+///   `worktree_id` the worktree bound at the prompt. `close_gen` and `close_end` (the transcript end then) belong to the first close;
+///   `stop_worktree`, `stop_branch` and `stop_head` are the attribution read for that close (NULL until read), and `anchor` the transcript
+///   byte from which the structure-only turn-end check looks (0 for a file the host had not created yet) on `anchor_path`, the transcript it
+///   was taken on. `malformed` and `retry_unit` are the malformed-answer retry state the next step uses.
+/// - `session.turn_gen`: the `hook_seq` of the hook that opened the session's newest turn row. It outlives the row (consumed or dropped), so a prompt
+///   older than it opens nothing, checked and set in the capture transaction.
+/// - `turn_mark`: the content-free identity mark of a consumed or dropped turn, until its expiry.
+/// - `session.legacy`: the work captured before the digest, to be consumed without a call at the first look. It is set on every session with
+///   a stored transcript path (the end of its source is not known inside a migration) and on every session with any other legacy state
+///   active: a position (a NULL one included), a split, a record digest, a retry, a fault, a hold, a block or pending work.
+///   No existing row, id, receipt or position is changed.
+const MIGRATE_11: &str = "
+CREATE TABLE turn(host TEXT NOT NULL, session_id TEXT NOT NULL, turn INTEGER NOT NULL,
+  rid TEXT,
+  prompt TEXT, prompt_spans TEXT, answer TEXT, answer_spans TEXT, quiet INTEGER NOT NULL DEFAULT 0,
+  captured_ms INTEGER NOT NULL, closed_ms INTEGER, version INTEGER NOT NULL DEFAULT 0,
+  task_id INTEGER, task_epoch INTEGER NOT NULL DEFAULT 0, worktree_id TEXT NOT NULL,
+  close_gen INTEGER, close_end INTEGER, stop_worktree TEXT, stop_branch TEXT, stop_head TEXT, anchor INTEGER, anchor_path TEXT,
+  malformed INTEGER NOT NULL DEFAULT 0, retry_unit INTEGER,
+  PRIMARY KEY(host, session_id, turn),
+  FOREIGN KEY(host, session_id) REFERENCES session(host, session_id) ON DELETE CASCADE);
+CREATE INDEX turn_newest ON turn(host, session_id, turn DESC) WHERE closed_ms IS NOT NULL;
+CREATE INDEX turn_unattributed ON turn(host, session_id) WHERE closed_ms IS NOT NULL AND stop_worktree IS NULL;
+CREATE TABLE turn_mark(host TEXT NOT NULL, session_id TEXT NOT NULL, rid TEXT NOT NULL, expires_ms INTEGER NOT NULL,
+  PRIMARY KEY(host, session_id, rid),
+  FOREIGN KEY(host, session_id) REFERENCES session(host, session_id) ON DELETE CASCADE);
+ALTER TABLE session ADD COLUMN turn_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0;
+UPDATE session SET legacy = 1
+  WHERE transcript_path IS NOT NULL OR summary_offset IS NULL OR summary_offset > 0 OR summary_item > 0 OR summary_more = 1
+     OR summary_record_sha IS NOT NULL OR retry_ms IS NOT NULL OR retry_reason IS NOT NULL OR fault_end_offset IS NOT NULL
+     OR fault_phase IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL OR pending_ms IS NOT NULL;
+UPDATE meta SET v='11' WHERE k='schema_version';
 ";
 
 /// Schema 9 to 10 (0020 late summaries): the work time of a checkpoint (`memory.occurred_ms`) apart from its write time needs the bounded
@@ -403,6 +444,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_8)?;
         tx.execute_batch(MIGRATE_9)?;
         tx.execute_batch(MIGRATE_10)?;
+        tx.execute_batch(MIGRATE_11)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -424,7 +466,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -468,7 +510,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 10, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 11, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -564,6 +606,10 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         let wall = crate::policy::wall_ms();
         let now = crate::policy::peek_now(&tx, wall)?.unwrap_or(wall);
         tx.execute(BACKFILL_10, [now - crate::delivery::KEEP])?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("10") {
+        tx.execute_batch(MIGRATE_11)?;
         indexed = true;
     }
     tx.commit()?;

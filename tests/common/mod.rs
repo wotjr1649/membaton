@@ -64,8 +64,14 @@ pub const INDEXES_8: [&str; 4] = ["standing_rate", "standing_notice", "standing_
 
 pub const SESSION_9: [&str; 5] = ["task_id", "task_epoch", "recheck_host", "recheck_session", "recheck_epoch"];
 
+/// Turns a fresh database back into schema 10 by dropping what schema 11 added (0022 P1), for migration fixtures.
+pub fn to_schema_10(conn: &Connection) {
+    conn.execute_batch("DROP TABLE turn_mark; DROP TABLE turn; ALTER TABLE session DROP COLUMN legacy; ALTER TABLE session DROP COLUMN turn_gen; UPDATE meta SET v='10' WHERE k='schema_version';").unwrap();
+}
+
 /// Turns a fresh database back into schema 9 by dropping what schema 10 added (0020 P1), for migration fixtures.
 pub fn to_schema_9(conn: &Connection) {
+    to_schema_10(conn);
     // schema 9 had the checkpoint index with `seq` where schema 10 puts `occurred_ms, seq`: the migration must rebuild it, not skip it
     conn.execute_batch(
         "DROP INDEX memory_ckpt_worktree;

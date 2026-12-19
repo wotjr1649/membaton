@@ -185,6 +185,16 @@ pub fn parse(prompt: &str) -> Option<Control> {
     Some(c)
 }
 
+/// The prompt without its first line when that line is a control by itself: what follows is the work the control comes with. A control that
+/// shares its line with trailing work has no boundary to cut at (the line is both), and a prompt with no control is returned whole.
+pub fn without_control(prompt: &str) -> &str {
+    let mut lines = prompt.splitn(2, '\n');
+    match scan(lines.next().unwrap_or("").trim()) {
+        Some((_, true)) => lines.next().unwrap_or(""),
+        _ => prompt,
+    }
+}
+
 /// Whether the whole prompt is nothing but one control line: a control on its first physical line, no trailing work and no later text.
 pub fn is_pure(prompt: &str) -> bool {
     parse(prompt).is_some_and(|c| !c.work)

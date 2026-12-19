@@ -12,6 +12,7 @@ pub mod excerpt;
 mod provenance;
 pub mod setup;
 pub mod transcript;
+pub mod turn;
 pub mod wait;
 
 use crate::core::Core;
@@ -899,7 +900,8 @@ pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
             log(core, host.as_str(), &format!("branch read at start failed: database error: {e}"));
         }
     }
-    Ok(())
+    // the closed turns that have no attribution yet (0022)
+    turn::attribute(core)
 }
 
 // ---- notices ----
@@ -1260,6 +1262,12 @@ pub fn idle_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<policy::Idle>>
 /// with no recorded host process (Codex's shared app-server) counts as ended after 12 times the idle time (0004
 /// section 5). The delivery check follows 2 s later.
 fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()> {
+    // the open turn rows (0022) are closed by their own check, whatever the session's state says; a close that no hook followed is read for its
+    // branch and HEAD here, and the scheduler looks again with it
+    if turn::stand_ins(core, s, w)? > 0 {
+        turn::attribute(core)?;
+        core.summarizer.wake();
+    }
     type Open = (String, String, String, i64, i64, Option<i64>, Option<i64>);
     let rows: Vec<Open> = {
         let conn = core.conn();
@@ -1340,9 +1348,9 @@ fn clear_for_none(core: &Core) -> rusqlite::Result<()> {
             params![h, sid, end],
         )?;
     }
-    // no backend, no open input: the attribution records go with the rest
+    // no backend, no open input: the attribution records go with the rest, and so do the turns (0022)
     core.conn().execute("DELETE FROM meta WHERE k LIKE 'summary_open_%'", [])?;
-    Ok(())
+    turn::forget_all(&core.conn())
 }
 
 /// A transcript position: the byte offset of a record, the next item of it and, mid-record, that record's digest.

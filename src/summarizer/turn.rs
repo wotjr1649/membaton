@@ -1,0 +1,402 @@
+//! The turn digest (0022 spec sections 1 and 2): one row per main prompt, built from hook fields, redacted before it is stored, held
+//! only until it is summarized. This file captures and maintains the rows; the summarizer does not read them yet.
+// reading: no text of a prompt or an answer is ever logged, returned in an error or shown by a Debug impl here; the log lines are fixed.
+
+use super::{mtime_ms, transcript};
+use crate::control::Flow;
+use crate::core::Core;
+use crate::exclusion;
+use crate::hook::HookRequest;
+use crate::redact::{self, Opts};
+use crate::scope::{Host, Session};
+use crate::settings::SummarizerSettings;
+use crate::{policy, proc, sanitize};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashMap;
+use std::path::Path;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, char::canonical_combining_class, is_nfc_quick};
+
+const MINUTE: i64 = 60_000;
+
+/// One field as it is stored: its text (None when nothing is left of it) and the byte ranges of its preserved spans, as JSON. A removed
+/// block, a redaction and the cut marker are seams: no span crosses one, and none holds a marker's own text.
+#[derive(Default, PartialEq, Eq)]
+pub struct Digest {
+    pub text: Option<String>,
+    pub spans: Option<String>,
+}
+
+impl std::fmt::Debug for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = self.text.as_ref().map(|t| format!("<{} bytes withheld>", t.len()));
+        f.debug_struct("Digest").field("text", &text).field("spans", &self.spans).finish()
+    }
+}
+
+type Spans = Vec<(usize, usize)>;
+
+/// The parts of `spans` inside `[lo, hi)`, moved to start at `to`.
+fn clip(spans: &[(usize, usize)], lo: usize, hi: usize, to: usize) -> Spans {
+    spans.iter().filter(|&&(a, b)| a.max(lo) < b.min(hi)).map(|&(a, b)| (a.max(lo) - lo + to, b.min(hi) - lo + to)).collect()
+}
+
+/// The preserved spans of a text after a redaction: each kept part of the redaction's input (output offset, input offset, length) crossed with
+/// the spans of the input, so what a marker replaced belongs to no span.
+fn through(spans: &[(usize, usize)], parts: &redact::Kept) -> Spans {
+    let mut out = Vec::new();
+    for &(o, i, n) in parts {
+        let from = spans.partition_point(|s| s.1 <= i);
+        for &(a, b) in spans[from..].iter().take_while(|s| s.0 < i + n) {
+            let (x, y) = (a.max(i), b.min(i + n));
+            if x < y {
+                out.push((o + (x - i), o + (y - i)));
+            }
+        }
+    }
+    out
+}
+
+/// A character that composes with none before it: a text can be split in front of it without the split changing under NFC.
+fn stable(c: char) -> bool {
+    canonical_combining_class(c) == 0 && is_nfc_quick(std::iter::once(c)) == IsNormalized::Yes
+}
+
+/// The pieces joined at `seams` under the NFC of the whole (each piece was normalized alone): what composes across a seam is rewritten, and
+/// the rewritten run, between the stable characters around the seam, belongs to no span.
+fn compose(text: String, spans: Spans, seams: &[usize]) -> (String, Spans) {
+    if text.nfc().eq(text.chars()) {
+        return (text, spans);
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &s in seams {
+        let a = text[..s].char_indices().rev().find(|&(_, c)| stable(c)).map_or(0, |(i, _)| i);
+        let b = text[s..].char_indices().find(|&(_, c)| stable(c)).map_or(text.len(), |(i, _)| s + i);
+        if text[a..b].nfc().eq(text[a..b].chars()) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(r) if a < r.1 => r.1 = r.1.max(b),
+            _ => runs.push((a, b)),
+        }
+    }
+    let (mut out, mut kept, mut at) = (String::new(), Spans::new(), 0);
+    for (a, b) in runs {
+        kept.extend(clip(&spans, at, a, out.len()));
+        out.push_str(&text[at..a]);
+        out.extend(text[a..b].nfc());
+        at = b;
+    }
+    kept.extend(clip(&spans, at, text.len(), out.len()));
+    out.push_str(&text[at..]);
+    (out, kept)
+}
+
+/// The text of one hook field as it is stored (spec section 1), in this order: the embedded data blocks go, then the sanitization of
+/// [injection] and the redaction of [network-auth] with the daemon token, then the trim and the cut (first 60% and last 30% around the
+/// existing marker, at most 2,000 scalar values). The sanitization is applied to each piece between blocks and the NFC to the whole, so a
+/// removed block never joins two characters of the text into one preserved span.
+pub fn digest(core: &Core, raw: &str) -> Digest {
+    let (mut text, mut spans, mut seams) = (String::new(), Spans::new(), Vec::new());
+    for (a, b) in transcript::block_free(raw) {
+        let piece = sanitize::sanitize(&raw[a..b], true);
+        if !piece.is_empty() {
+            if !text.is_empty() {
+                seams.push(text.len());
+            }
+            spans.push((text.len(), text.len() + piece.len()));
+            text.push_str(&piece);
+        }
+    }
+    let (text, spans) = compose(text, spans, &seams);
+    let opts = Opts { entropy: true, daemon_token: Some(&core.token) };
+    // a result that is no rewriting of the text (the NFKC copy matched) has no provenance: it keeps no span
+    let (text, spans) = match redact::trace(&text, &opts) {
+        Some((out, parts)) => {
+            let spans = through(&spans, &parts);
+            (out, spans)
+        }
+        None => (redact::redact(&text, &opts), Spans::new()),
+    };
+    let trimmed = text.trim();
+    let lo = text.len() - text.trim_start().len();
+    let spans = clip(&spans, lo, lo + trimmed.len(), 0);
+    let n = trimmed.chars().count();
+    let (text, spans) = if n > transcript::TEXT_MAX {
+        let parts = transcript::limit_parts(n, transcript::TEXT_MAX);
+        let at: Vec<usize> = trimmed.char_indices().map(|(i, _)| i).chain([trimmed.len()]).collect();
+        let (head, tail) = (at[parts[0].end], at[parts[1].start]);
+        let cut = transcript::limit_item(trimmed, transcript::TEXT_MAX);
+        let marker = cut.len() - head - (trimmed.len() - tail);
+        let mut kept = clip(&spans, 0, head, 0);
+        kept.extend(clip(&spans, tail, trimmed.len(), head + marker));
+        (cut, kept)
+    } else {
+        (trimmed.to_string(), spans)
+    };
+    if text.is_empty() {
+        return Digest::default();
+    }
+    let spans = serde_json::to_string(&spans).ok();
+    Digest { text: Some(text), spans }
+}
+
+/// Forgets a session's turns and identity marks (an exclusion that became final, the opt-out of an empty summarizer list).
+pub(crate) fn forget(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2", params![host, session_id])?;
+    conn.execute("DELETE FROM turn_mark WHERE host=?1 AND session_id=?2", params![host, session_id])?;
+    Ok(())
+}
+
+/// Every turn and mark of every session: the opt-out, at each check.
+pub(crate) fn forget_all(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("DELETE FROM turn; DELETE FROM turn_mark;")
+}
+
+/// The session's transcript (the hook's own path, else the stored one) and the end of its last complete line, when it can be read. A file the
+/// host has not created yet ends at 0: all it will hold is newer than this hook, and the position holds for that path alone.
+fn transcript_end(core: &Core, ses: &Session, r: &HookRequest) -> Option<(String, i64)> {
+    let given = r.transcript_path.as_deref().and_then(transcript::path_form).map(String::from);
+    let path = given.or_else(|| {
+        core.conn().query_row("SELECT transcript_path FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |x| x.get::<_, Option<String>>(0)).ok().flatten()
+    })?;
+    match transcript::last_lf_end(Path::new(&path)) {
+        Ok(e) => Some((path, e as i64)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((path, 0)),
+        Err(_) => None,
+    }
+}
+
+/// While `summarizer.backends` is `[]` (no summarizer) nothing is captured and the session's turns go.
+fn opted_out(core: &Core) -> bool {
+    core.summarizer.reload();
+    core.summarizer.settings().backends.is_ok_and(|l| l.is_empty())
+}
+
+/// A main prompt (spec sections 1 and 2): closes the turn that is still open as a stand-in, then opens its own row. The caller has judged the
+/// exclusion gate and the copy judgment, and ran the prompt's selection, whose committed task and epoch (`chosen`) the row takes with the
+/// worktree and hook generation this hook was registered with; the exclusion is judged again under the write lock. A prompt older than the
+/// newest row of its session (its hook registered before that row's) opens nothing and closes nothing.
+pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (Option<i64>, i64)) -> rusqlite::Result<()> {
+    if r.sub || r.off {
+        return Ok(());
+    }
+    let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
+    if opted_out(core) {
+        return forget(&core.conn(), host, sid);
+    }
+    // the whole raw prompt goes through the control and the flow first: an analysis, or a control with no work, keeps neither its prompt
+    // nor its answer; a harness record is no typed prompt
+    let raw = r.prompt.as_ref().map(|t| t.0.as_str());
+    let kept = raw.is_some_and(|p| Flow::default().keep(&format!("User: {p}")));
+    let d = match raw {
+        // the control line of a prompt that carries work is no part of what is kept: its removal is the start of the text
+        Some(p) if kept && !transcript::is_host_record(p) => digest(core, crate::control::without_control(p)),
+        _ => Digest::default(),
+    };
+    let quiet = raw.is_some() && !kept;
+    let (path, end) = transcript_end(core, ses, r).unzip();
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {
+        return Ok(());
+    }
+    // the same identity again (the host's retry, a turn already consumed) is the same turn
+    if let Some(rid) = r.rid.as_deref()
+        && (tx.query_row("SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |_| Ok(())).optional()?.is_some()
+            || tx.query_row("SELECT 1 FROM turn_mark WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |_| Ok(())).optional()?.is_some())
+    {
+        return Ok(());
+    }
+    // a prompt whose hook registered before the hook that opened the session's newest row was overtaken: it neither opens a row out of order nor
+    // closes the newer one, and the barrier outlives that row (consumed or dropped)
+    if tx.query_row("SELECT turn_gen >= ?3 FROM session WHERE host=?1 AND session_id=?2", params![host, sid, ses.hook_seq], |x| x.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    tx.execute("UPDATE session SET turn_gen=?3 WHERE host=?1 AND session_id=?2", params![host, sid, ses.hook_seq])?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![host, sid], |x| x.get::<_, bool>(0))? {
+        let cg = policy::next_seq(&tx)?;
+        tx.execute(
+            "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL",
+            params![host, sid, w, cg, end],
+        )?;
+    }
+    // the anchor of the turn-end check: the earlier of the transcript's end when the previous turn closed and when this prompt was handled
+    let before: Option<i64> = tx
+        .query_row("SELECT close_end FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 1", params![host, sid], |x| x.get(0))
+        .optional()?
+        .flatten();
+    let anchor = end.map(|e| before.map_or(e, |b| b.min(e)));
+    let (task, epoch) = chosen;
+    let turn = policy::next_seq(&tx)?;
+    tx.execute(
+        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, task_id, task_epoch, worktree_id, anchor, anchor_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![host, sid, turn, r.rid, d.text, d.spans, quiet, w, task, epoch, ses.worktree_id, anchor, anchor.and(path)],
+    )?;
+    tx.commit()
+}
+
+/// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies only to the row of its
+/// identity, closes it if it is open (once) and, for a Stop that carries an answer, sets the answer. Without an identity, or matching no row, it
+/// does nothing; it never creates a row.
+pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
+    let Some(rid) = r.rid.as_deref() else { return Ok(()) };
+    let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
+    if opted_out(core) {
+        return forget(&core.conn(), host, sid);
+    }
+    // an absent or null answer changes nothing; a string that is empty once digested replaces the answer with none
+    let answer = r.answer.as_ref().map(|t| digest(core, &t.0));
+    let end = transcript_end(core, ses, r).map(|e| e.1);
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if exclusion::is_off(&tx, &core.summarizer.home, host, sid)? {
+        return Ok(());
+    }
+    type Row = (i64, Option<i64>, bool, Option<String>, Option<String>);
+    let row: Option<Row> = tx
+        .query_row("SELECT turn, closed_ms, quiet, answer, answer_spans FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))
+        .optional()?;
+    let Some((turn, closed, quiet, had, had_spans)) = row else { return Ok(()) };
+    let closing = closed.is_none();
+    // a digest that differs in its text or in its preserved spans replaces both
+    let setting = answer.as_ref().filter(|a| !quiet && (a.text != had || a.spans != had_spans));
+    if !closing && setting.is_none() {
+        return Ok(());
+    }
+    if closing {
+        tx.execute("UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, w, ses.hook_seq, end])?;
+    }
+    if let Some(a) = setting {
+        tx.execute("UPDATE turn SET answer=?4, answer_spans=?5, version=version+?6 WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn, a.text, a.spans, i64::from(!closing)])?;
+    }
+    tx.commit()
+}
+
+/// The branch and HEAD read for each closed turn that has none (spec section 2, Stop attribution): the worktree bound at its prompt, read
+/// without the connection held and stored only while the row and its close generation are as they were read; a failed read stores the
+/// unknown branch and no HEAD. A turn is read once, whatever closed after it; a later answer replacing its own keeps the first attribution.
+pub fn attribute(core: &Core) -> rusqlite::Result<()> {
+    type Todo = (String, String, i64, String, Option<i64>);
+    let rows: Vec<Todo> = {
+        let conn = core.conn();
+        let mut st = conn.prepare("SELECT host, session_id, turn, worktree_id, close_gen FROM turn WHERE closed_ms IS NOT NULL AND stop_worktree IS NULL ORDER BY turn")?;
+        st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))?.collect::<Result<_, _>>()?
+    };
+    // one read per worktree in a pass
+    let mut read = HashMap::new();
+    for (host, sid, turn, worktree, cg) in rows {
+        if exclusion::is_off(&core.conn(), &core.summarizer.home, &host, &sid)? {
+            continue;
+        }
+        let g = match read.get(&worktree) {
+            Some(g) => g,
+            None => read.entry(worktree.clone()).or_insert(core.worktree_git(&worktree)?),
+        };
+        let head = g.head_sha.clone().filter(|h| !h.is_empty());
+        core.conn().execute(
+            "UPDATE turn SET stop_worktree=?4, stop_branch=?5, stop_head=?6
+              WHERE host=?1 AND session_id=?2 AND turn=?3 AND close_gen IS ?7 AND closed_ms IS NOT NULL AND stop_worktree IS NULL
+                AND NOT EXISTS (SELECT 1 FROM meta WHERE k=?8)",
+            params![host, sid, turn, worktree, g.branch, head, cg, exclusion::key(&host, &sid)],
+        )?;
+    }
+    Ok(())
+}
+
+/// The transcript path a session that has stored none is judged and checked on: the one its newest open turn was taken on, while the session is
+/// still bound to the row's worktree. It is none, so nothing reads the file, when ownership is unclear: any row of another session (open or
+/// closed, whatever is retained) was taken on the same path, or another session stores it. It is only the fallback of `exclusion::binding_of`
+/// when no offer of a hook is alive; the stand-in check reads exactly the binding the exclusion judgment returns (`exclusion::judge`) and the
+/// close asks `exclusion::binding_holds` again in its own transaction.
+pub(crate) fn null_source(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<Option<String>> {
+    let path: Option<String> = conn
+        .query_row(
+            "SELECT t.anchor_path FROM turn t JOIN session s ON s.host = t.host AND s.session_id = t.session_id
+              WHERE t.host=?1 AND t.session_id=?2 AND t.closed_ms IS NULL AND t.anchor_path IS NOT NULL AND s.worktree_id = t.worktree_id
+              ORDER BY t.turn DESC LIMIT 1",
+            params![host, session_id],
+            |x| x.get(0),
+        )
+        .optional()?;
+    let Some(path) = path else { return Ok(None) };
+    let rival = conn.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE anchor_path=?3 AND NOT (host=?1 AND session_id=?2))", params![host, session_id, path], |x| x.get::<_, bool>(0))?;
+    Ok((!rival && !crate::evidence::path_taken(conn, host, session_id, &path)?).then_some(path))
+}
+
+/// The stand-in close of an open row (spec section 2): the structure-only turn-end check of the transcript, from the row's anchor, once the
+/// session has been idle for `summarizer.idle_minutes` and the host process has ended or the transcript's last turn record ends a turn. It
+/// applies only while the row, its hook generation, the path and the file are as they were scanned, and only to the path its anchor was taken on.
+/// A session that has stored no path yet (the host created the file after the hook) is judged by that path, while the session is still bound to
+/// the row's worktree; the anchor is never moved. A turn closed this way has no answer. The number of turns closed.
+pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<usize> {
+    type Open = (String, String, i64, i64, String, Option<String>, String, i64, i64, i64, Option<i64>, Option<i64>);
+    let rows: Vec<Open> = {
+        let conn = core.conn();
+        let mut st = conn.prepare(
+            "SELECT t.host, t.session_id, t.turn, t.captured_ms, t.anchor_path, s.transcript_path, t.worktree_id, t.anchor, s.hook_seq, s.last_seen_ms, s.host_pid, s.host_ctime
+               FROM turn t JOIN session s ON s.host = t.host AND s.session_id = t.session_id
+              WHERE t.closed_ms IS NULL AND t.anchor IS NOT NULL AND t.anchor_path IS NOT NULL
+                AND (s.transcript_path = t.anchor_path OR (s.transcript_path IS NULL AND s.worktree_id = t.worktree_id))",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)))?.collect::<Result<_, _>>()?
+    };
+    let mut closed = 0;
+    for (h, sid, turn, captured, path, stored, worktree, anchor, hook_seq, last_seen, pid, ctime) in rows {
+        let host = Host::parse(&h).unwrap_or(Host::Claude);
+        // judged before the file is looked at: a marker only the disk has is adopted here, and its session is not read. A session with no stored
+        // path is read only on the binding the judgment itself stood on, and only when that is the row's own path: no binding, no read
+        let bound = if stored.is_none() {
+            match exclusion::judge(core, host, &sid)? {
+                (exclusion::State::Normal, Some(b)) if b.path == path => Some(b),
+                _ => continue,
+            }
+        } else {
+            if exclusion::gate(core, host, &sid)? {
+                continue;
+            }
+            None
+        };
+        let p = Path::new(&path);
+        let Ok(meta) = std::fs::metadata(p) else { continue };
+        let active = last_seen.max(mtime_ms(p).unwrap_or(0));
+        let (idle, idle_time) = (w - active, i64::from(s.idle_minutes) * MINUTE);
+        if meta.len() <= anchor as u64 || idle < idle_time {
+            continue;
+        }
+        let ended = match pid.zip(ctime) {
+            Some((pid, ct)) => proc::has_ended(pid, ct),
+            None => idle >= 12 * idle_time,
+        };
+        core.summarizer.probe(&format!("turn {sid}"));
+        if !ended && !transcript::ends_turn(p, host, anchor as u64).unwrap_or(false) {
+            continue;
+        }
+        let end = transcript::last_lf_end(p).ok().map(|e| e as i64);
+        let scanned = (meta.len(), meta.modified().ok());
+        let mut conn = core.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid)? || bound.as_ref().is_some_and(|b| !exclusion::binding_holds(core, &tx, host.as_str(), &sid, b).unwrap_or(false)) {
+            continue;
+        }
+        let cg = policy::next_seq(&tx)?;
+        // the file as scanned: a host that wrote since has not been looked at
+        let same = std::fs::metadata(p).is_ok_and(|m| (m.len(), m.modified().ok()) == scanned);
+        let n = if same {
+            tx.execute(
+                "UPDATE turn SET closed_ms=?4, close_gen=?5, close_end=?6, version=version+1
+                  WHERE host=?1 AND session_id=?2 AND turn=?3 AND closed_ms IS NULL
+                    AND EXISTS (SELECT 1 FROM session WHERE host=?1 AND session_id=?2 AND hook_seq=?7 AND transcript_path IS ?8
+                                AND (transcript_path IS NOT NULL OR worktree_id=?9))",
+                params![h, sid, turn, active.clamp(captured, w.max(captured)), cg, end, hook_seq, stored, worktree],
+            )?
+        } else {
+            0
+        };
+        if n > 0 {
+            tx.commit()?;
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}

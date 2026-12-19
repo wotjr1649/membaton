@@ -183,7 +183,8 @@ pub struct Seen {
 }
 
 /// The file a session's first header is read from: its stored path, or (nothing stored) the path its latest registration offered to the
-/// quote check before the file existed (U116, `cand` = that registration's `hook_seq`).
+/// quote check before the file existed (U116, `cand` = that registration's `hook_seq`), or else the path its open turn row was taken on.
+#[derive(Clone)]
 pub(crate) struct Binding {
     pub(crate) path: String,
     pub(crate) cand: Option<i64>,
@@ -199,7 +200,9 @@ fn binding_of(core: &Core, conn: &Connection, host: &'static str, session_id: &s
         // stores it; a path another session claims is never opened for this one
         Some((None, seq)) => match core.summarizer.candidates.get(host, session_id, seq) {
             Some(path) if core.summarizer.candidates.holds(host, session_id, seq, &path) && !evidence::path_taken(conn, host, session_id, &path)? => Some(Binding { path, cand: Some(seq) }),
-            _ => None,
+            Some(_) => None,
+            // no offer (a restart forgot it): the one source the stand-in check reads too (0022), when it accepts one
+            None => crate::summarizer::turn::null_source(conn, host, session_id)?.map(|path| Binding { path, cand: Some(seq) }),
         },
         None => None,
     })
@@ -219,44 +222,52 @@ pub(crate) fn binding_holds(core: &Core, conn: &Connection, host: &'static str, 
 /// file at the path, or when a header that proved nothing could have grown; the binding is looked at again after the read.
 /// `Unsure`: the marker or the original's marker cannot be looked at, so nothing is served or sent now and nothing is recorded.
 pub fn attribute(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<State> {
+    Ok(judge(core, host, session_id)?.0)
+}
+
+/// `attribute`, and the binding it judged on (the path, and the registration it stood under): none when the session has no stored path and no
+/// source for one, or when the binding did not hold after the file was read. A caller that goes on to read the same file of a session with no
+/// stored path (the stand-in check of a turn, 0022) reads exactly this one, and asks `binding_holds` again where it writes.
+pub(crate) fn judge(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<(State, Option<Binding>)> {
     let (h, home) = (host.as_str(), &core.summarizer.home);
     let bound = {
         let conn = core.conn();
         match state(&conn, home, h, session_id)? {
             State::Normal => {}
-            s => return Ok(s),
-        }
-        if host != Host::Codex {
-            return Ok(State::Normal);
+            s => return Ok((s, None)),
         }
         binding_of(core, &conn, h, session_id)?
     };
+    if host != Host::Codex {
+        return Ok((State::Normal, bound));
+    }
     let memo = (h, session_id.to_string());
     let heads = || core.summarizer.heads.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(bound) = bound else { return Ok(State::Normal) };
+    let Some(bound) = bound else { return Ok((State::Normal, None)) };
+    let normal = |b: &Binding| Ok((State::Normal, Some(b.clone())));
     let path = bound.path.as_str();
     let Some((ident, len)) = evidence::file_state(Path::new(path)) else {
         heads().remove(&memo);
-        return Ok(State::Normal);
+        return normal(&bound);
     };
     if heads().get(&memo).is_some_and(|s| s.path == path && s.ident == ident && (s.resolved || s.len == len)) {
-        return Ok(State::Normal);
+        return normal(&bound);
     }
     core.summarizer.probe(&format!("header {session_id}"));
     let (origin, read) = evidence::codex_origin(Path::new(path), session_id);
     // the binding after the read: a path that moved, or a file that was not the one looked at, decides nothing
     if read.is_some_and(|r| r != ident) || !binding_holds(core, &core.conn(), h, session_id, &bound)? {
-        return Ok(State::Normal);
+        return Ok((State::Normal, None));
     }
     let seen = |resolved| Seen { path: path.to_string(), ident, len, resolved };
     match origin {
         Origin::Unproven => {
             heads().insert(memo, seen(false));
-            Ok(State::Normal)
+            normal(&bound)
         }
         Origin::Own => {
             heads().insert(memo, seen(true));
-            Ok(State::Normal)
+            normal(&bound)
         }
         Origin::Copy(original) => {
             let known = match original {
@@ -266,13 +277,13 @@ pub fn attribute(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<
             match known {
                 State::Unsure => {
                     crate::summarizer::mark_copy(core, host, session_id, &bound)?;
-                    Ok(State::Unsure)
+                    Ok((State::Unsure, None))
                 }
-                State::Off => Ok(if turn_off_bound(core, h, session_id, Some(&bound))? { State::Off } else { State::Normal }),
+                State::Off => Ok(if turn_off_bound(core, h, session_id, Some(&bound))? { (State::Off, None) } else { (State::Normal, None) }),
                 State::Normal => {
                     crate::summarizer::mark_copy(core, host, session_id, &bound)?;
                     heads().insert(memo, seen(true));
-                    Ok(State::Normal)
+                    normal(&bound)
                 }
             }
         }
@@ -333,6 +344,8 @@ fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()>
     // a receiver's waiting look at this session's result is moot
     tx.execute("UPDATE session SET recheck_host=NULL, recheck_session=NULL, recheck_epoch=NULL WHERE recheck_host=?1 AND recheck_session=?2", params![host, session_id])?;
     tx.execute("DELETE FROM meta WHERE k=?1", [format!("summary_open_{host}_{session_id}")])?;
+    // the digest of its turns (0022) goes with the rest, in this transaction
+    crate::summarizer::turn::forget(tx, host, session_id)?;
     crate::taskctl::forget_requests(tx, host, session_id)?;
     tx.execute("UPDATE delivery SET state='withdrawn' WHERE host=?1 AND session_id=?2 AND state IN ('pending', 'missed')", params![host, session_id])?;
     Ok(())

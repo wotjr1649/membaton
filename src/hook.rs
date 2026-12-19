@@ -2,8 +2,38 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The daemon answers 413 for a request body over this size (1 MB).
+/// The hook process reads at most this much standard input (1 MB) and the daemon answers 413 for any other body over it.
 pub const MAX_BODY: usize = 1024 * 1024;
+
+/// The daemon's body limit for `/hook/<event>`: the standard-input limit plus the room for what the request adds to it (its own
+/// field names, the digest, the control and the environment's project path, each bounded), so every accepted input reaches the daemon whole.
+pub const HOOK_BODY_MAX: usize = MAX_BODY + 128 * 1024;
+
+/// The longest environment field a hook sends (bytes).
+pub const ENV_FIELD_MAX: usize = 32 * 1024;
+
+/// Text the host gave a hook (a prompt, a final answer): carried as a plain string, but shown by no `Debug` output.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HookText(pub String);
+
+impl std::fmt::Debug for HookText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HookText(<{} bytes withheld>)", self.0.len())
+    }
+}
+
+impl From<&str> for HookText {
+    fn from(s: &str) -> HookText {
+        HookText(s.to_string())
+    }
+}
+
+impl From<String> for HookText {
+    fn from(s: String) -> HookText {
+        HookText(s)
+    }
+}
 
 /// The route events: `/hook/<event>`.
 pub const EVENTS: [&str; 4] = ["session-start", "prompt", "stop", "ack"];
@@ -47,9 +77,15 @@ pub struct HookRequest {
     /// prompt only: the typed task control of the prompt's first line (U122); never prompt text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctl: Option<crate::control::Control>,
-    /// The host's own identity of this prompt (`prompt_id` or `turn_id`), sent with a control only; never the prompt's text.
+    /// The digest of the host's own identity of a main prompt and of its closing event (`prompt_id` or `turn_id`); never the id itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
+    /// prompt only, main session only: the raw text of the prompt, which the daemon cuts, filters and redacts before anything is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<HookText>,
+    /// stop only, main session only, Stop alone (never StopFailure or Interrupt): the host's final answer when it is a string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<HookText>,
     /// prompt only: the prompt is a subagent's (an `agent_id` is present), never the main thread's next prompt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sub: bool,

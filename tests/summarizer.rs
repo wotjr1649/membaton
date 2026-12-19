@@ -11358,7 +11358,7 @@ fn p7a_a_parser_four_block_with_a_far_deadline_is_read_again_at_once_after_a_res
         }
         lab.reopen();
         let tag = format!("{host:?} migrate {migrate}");
-        assert_eq!(lab.meta("schema_version").as_deref(), Some("10"), "{tag}");
+        assert_eq!(lab.meta("schema_version").as_deref(), Some("11"), "{tag}");
         let baks: Vec<_> = std::fs::read_dir(lab.home()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".bak")).collect();
         assert_eq!(baks.len(), usize::from(migrate), "{tag}: {baks:?}");
         let stored = ["summary_offset", "retry_ms", "retry_reason", "block_len", "block_parser", "hold_record_sha"].map(|c| lab.col(host, "A", c));

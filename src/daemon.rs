@@ -469,16 +469,20 @@ async fn serve(listener: std::net::TcpListener, token: String, port: u16, core: 
     let mcp_core = core.clone();
     let mcp = StreamableHttpService::new(move || Ok(Mcp::new(mcp_core.clone())), Arc::new(LocalSessionManager::default()), config);
     let app = Arc::new(App { token, port, elevated, home: dir, test, stop: tokio::sync::Notify::new(), core });
-    let router = axum::Router::new()
-        .route("/health", get(health))
-        .route("/admin/shutdown", post(shutdown))
+    // a hook request carries the host's prompt or answer and what the hook process adds to it: its own limit (0022)
+    let hooks = axum::Router::new()
         .route("/hook/session-start", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "session-start", b)))
         .route("/hook/prompt", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "prompt", b)))
         .route("/hook/stop", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "stop", b)))
         .route("/hook/ack", post(|s: State<Arc<App>>, b: Bytes| hook(s.0, "ack", b)))
+        .layer(DefaultBodyLimit::max(hook::HOOK_BODY_MAX));
+    let router = axum::Router::new()
+        .route("/health", get(health))
+        .route("/admin/shutdown", post(shutdown))
         .route("/admin/summarizer/test", post(summarizer_test))
         .route("/admin/memory/{op}", post(admin_memory))
         .layer(DefaultBodyLimit::max(hook::MAX_BODY))
+        .merge(hooks)
         .route_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app.clone());
@@ -567,6 +571,15 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         let resp = core.hook(host, &req);
         // the scheduler checks after every hook; after a Stop the branch is read off the hook's path
         core.summarizer.wake();
+        // the branch and HEAD of each turn this hook closed, read off the hook's path (0022)
+        if matches!(event, "prompt" | "stop") {
+            let c = core.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = summarizer::turn::attribute(&c) {
+                    crate::hooklog::append(&c.summarizer.home, host.as_str(), "summarizer", &format!("branch read for a turn failed: database error: {e}"));
+                }
+            });
+        }
         if event == "stop" {
             let (at, sid) = (crate::policy::wall_ms(), req.session_id);
             let (c, s) = (core.clone(), sid.clone());

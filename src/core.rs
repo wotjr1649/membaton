@@ -252,14 +252,32 @@ impl Core {
                     return Ok(held);
                 }
                 let ask = inject::Ask { ctl: r.ctl.as_ref(), rid: r.rid.as_deref(), sub: r.sub, ev: ev.as_ref(), home: analysing.map(|_| self.summarizer.home.as_path()) };
-                let mut a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()), &ask)?;
+                let a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()), &ask);
+                // the turn digest (0022), after the selection this hook committed, and judged again for the exclusion gate: a failure never costs the answer
+                self.summarizer.probe("capture");
+                if let Ok(inject::Answer { chosen: Some(chosen), .. }) = &a
+                    && self.held_back(host, &r.session_id, &log)?.is_none()
+                {
+                    self.capture(host, "prompt", summarizer::turn::on_prompt(self, ses, r, w, *chosen));
+                }
+                let mut a = a?;
                 a.lost.extend(wait.map(|x| x.token));
                 (a.output, a.seq, a.lost)
             }
             // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards
-            _ => (String::new(), None, Vec::new()),
+            _ => {
+                self.capture(host, "stop", summarizer::turn::on_stop(self, ses, r, w));
+                (String::new(), None, Vec::new())
+            }
         };
         Ok(HookResponse { output, seq, log, notice, lost, excluded: false })
+    }
+
+    /// A failed capture of a turn (0022) is logged, with no text, and changes nothing else about the hook.
+    fn capture(&self, host: Host, event: &str, done: rusqlite::Result<()>) {
+        if let Err(e) = done {
+            hooklog::append(&self.summarizer.home, host.as_str(), event, &format!("turn not captured: database error: {e}"));
+        }
     }
 
     /// U120: the answer of a hook whose session is switched off or not sure (judged now, marker first), else none. Off: the switch is

@@ -88,9 +88,10 @@ fn authentication_status_codes_and_validation() {
             assert_eq!(env.raw("POST", &p, &hs, body.as_bytes()).status, 401, "{route} {name}");
         }
     }
-    // 413: over 1 MB (the cwd carries the excess); under the limit it is parsed (and answered 200)
+    // 413: over the hook body limit, which is the 1 MB input plus room for what the hook process adds (0022; the cwd carries the excess);
+    // under the limit it is parsed (and answered 200)
     let mut big = good.clone();
-    big["cwd"] = json!("x".repeat(1024 * 1024));
+    big["cwd"] = json!("x".repeat(membaton::hook::HOOK_BODY_MAX));
     let s = env.raw("POST", "/hook/session-start", &[("Authorization", &master)], big.to_string().as_bytes()).status;
     assert_eq!(s, 413);
     let mut near = good.clone();
