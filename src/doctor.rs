@@ -620,7 +620,7 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, date: Op
 /// Pending and delayed work, the oldest wait, the next retry, policy holds, retries that wait on a removed checkpoint, open circuits and usage
 /// pauses (0018 spec 7, as 0022 amends it): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
 /// times only, no transcript text, provider output or credential.
-fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Zone, r: &mut Report) {
+pub fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Zone, r: &mut Report) {
     type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64);
     let counts: rusqlite::Result<Counts> = conn.query_row(
         "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),

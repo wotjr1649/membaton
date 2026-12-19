@@ -344,10 +344,13 @@ fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending
     lab.hook(Host::Claude, "prompt", "A", Some(lab.dir.path()), t + 1000);
     assert_eq!(lab.ses(Host::Claude, "A").path.as_deref(), Some(&*tp.to_string_lossy()));
     assert_eq!(lab.ses(Host::Claude, "A").turn_open, 1, "a prompt opens the turn");
+    // the bridge gives each of the two prompts its own typed text: the second really closes the first at t + 1000, which is pending work whose
+    // age the session keeps, while the second turn stays open
+    assert_eq!(lab.ses(Host::Claude, "A").pending, Some(t + 1000), "the older turn closed by the second prompt is pending");
     // Stop (also Claude's StopFailure and Codex's Interrupt, which run the same hook) closes it
     lab.hook(Host::Claude, "stop", "A", Some(&tp), t + 2000);
     let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.turn_open, s.stop_seq, s.pending), (0, s.hook_seq, Some(t + 2000)));
+    assert_eq!((s.turn_open, s.stop_seq, s.pending), (0, s.hook_seq, Some(t + 1000)), "the Stop keeps the older pending age");
     assert_eq!((s.stop_worktree, s.stop_branch, s.stop_head), (None, None, None), "no git in the hook's path");
     // the background read stores the bound worktree, its branch and HEAD
     summarizer::turn::attribute(&lab.core).unwrap();
@@ -358,7 +361,15 @@ fn hooks_store_the_transcript_path_open_and_close_the_turn_and_stop_sets_pending
     // a later Stop keeps the first pending time and clears the read again
     lab.hook(Host::Claude, "stop", "A", Some(&tp), t + 3000);
     let s = lab.ses(Host::Claude, "A");
-    assert_eq!((s.pending, s.stop_branch, s.stop_seq), (Some(t + 2000), None, s.hook_seq));
+    assert_eq!((s.pending, s.stop_branch, s.stop_seq), (Some(t + 1000), None, s.hook_seq));
+    // control: one prompt and its Stop, with no older turn, is pending from the Stop
+    let tb = lab.transcript("b");
+    append(&tb, &[cu("single")]);
+    lab.hook(Host::Claude, "session-start", "B", Some(&tb), t);
+    lab.hook(Host::Claude, "prompt", "B", Some(&tb), t + 1000);
+    assert_eq!(lab.ses(Host::Claude, "B").pending, None, "a single open turn is not pending");
+    lab.hook(Host::Claude, "stop", "B", Some(&tb), t + 2000);
+    assert_eq!(lab.ses(Host::Claude, "B").pending, Some(t + 2000));
     // a different path on a prompt starts after the file's last complete line
     lab.sql("UPDATE session SET summary_offset=7");
     let tp2 = lab.transcript("a2");

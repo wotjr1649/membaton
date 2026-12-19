@@ -2572,6 +2572,8 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
         source: (ev == "session-start").then(|| "startup".into()),
         ..HookRequest::default()
     };
+    // a hook client's active prompt is the host's redelivery of one turn: a stable synthetic identity per client, so each stays inside one open turn
+    let client_prompt = |c: usize| HookRequest { rid: membaton::hookcli::request_digest(Host::Codex, &json!({"turn_id": format!("turn-client-{c}")})), ..req("prompt", &format!("c{c}"), None) };
     let now = policy::wall_ms();
     // one real pending session, then its row and file cloned: every hook and git read of a real session is not repeated thousands of times
     let template = home.path().join("t0.jsonl");
@@ -2634,11 +2636,11 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     let mut checks: Vec<Duration> = Vec::new();
     std::thread::scope(|sc| {
         for c in 0..4 {
-            let (core, req, stop, slowest_hook) = (&core, &req, &stop, &slowest_hook);
+            let (core, client_prompt, stop, slowest_hook) = (&core, &client_prompt, &stop, &slowest_hook);
             sc.spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     let t = Instant::now();
-                    core.hook_at(Host::Codex, &req("prompt", &format!("c{c}"), None), policy::wall_ms());
+                    core.hook_at(Host::Codex, &client_prompt(c), policy::wall_ms());
                     slowest_hook.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -2662,7 +2664,9 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     assert_eq!(n("SELECT count(*) FROM summary_log WHERE outcome = 'dropped_old'"), old, "one dropped_old row for each old session");
     assert_eq!(n("SELECT count(*) FROM summary_log WHERE outcome = 'dropped_old' AND dropped_turns = 1"), old);
     assert_eq!(n("SELECT sum(dropped_turns) FROM summary_log WHERE outcome = 'dropped_old'"), old, "the old turns, exactly");
-    // the hook clients' own sessions (c0 to c3) close a turn with each prompt and never get a Stop, so they are never due; the backlog is the T sessions
+    // the hook clients' own sessions (c0 to c3) redeliver one open turn each and never get a Stop: no closed work, so never pending or due; the backlog is the T sessions
+    assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'c%' AND closed_ms IS NULL"), 4, "each client holds its one open turn");
+    assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'c%' AND closed_ms IS NOT NULL"), 0, "and no closed predecessor");
     assert_eq!(n("SELECT count(*) FROM turn WHERE session_id LIKE 'T%'"), 0, "no turn of the backlog is left unreconciled");
     assert_eq!(n("SELECT count(*) FROM session WHERE session_id LIKE 'T%' AND (pending_ms IS NOT NULL OR handoff <> 0)"), 0);
     let ic: String = core.conn().query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();

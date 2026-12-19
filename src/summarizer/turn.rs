@@ -360,6 +360,8 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (O
             "UPDATE turn SET closed_ms=max(?3, captured_ms), close_gen=?4, close_end=?5, version=version+1 WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL",
             params![host, sid, w, cg, end],
         )?;
+        // the older turn is unsent work now; the session stays open for the new prompt (no Stop is made for it)
+        tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![host, sid, w])?;
     }
     // the anchor of the turn-end check: the earlier of the transcript's end when the previous turn closed and when this prompt was handled
     let before: Option<i64> = tx
@@ -489,8 +491,11 @@ pub(crate) fn null_source(conn: &Connection, host: &str, session_id: &str) -> ru
 /// session has been idle for `summarizer.idle_minutes` and the host process has ended or the transcript's last turn record ends a turn. It
 /// applies only while the row, its hook generation, the path and the file are as they were scanned, and only to the path its anchor was taken on.
 /// A session that has stored no path yet (the host created the file after the hook) is judged by that path, while the session is still bound to
-/// the row's worktree; the anchor is never moved. A turn closed this way has no answer. The number of turns closed.
-pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<usize> {
+/// the row's worktree; the anchor is never moved. A turn closed this way has no answer. The close is the session's Stop too, whatever path the
+/// session stores: in the same transaction its closed work is pending and, while the session still shows an open turn, that turn is ended with
+/// the close's own sequence as `stop_seq`. Each session closed, with whether it was given that Stop; the caller reads its branch and checks its
+/// deliveries outside the connection.
+pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<Vec<(Host, String, bool)>> {
     type Open = (String, String, i64, i64, String, Option<String>, String, i64, i64, i64, Option<i64>, Option<i64>);
     let rows: Vec<Open> = {
         let conn = core.conn();
@@ -502,7 +507,7 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
         )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?)))?.collect::<Result<_, _>>()?
     };
-    let mut closed = 0;
+    let mut closed = Vec::new();
     for (h, sid, turn, captured, path, stored, worktree, anchor, hook_seq, last_seen, pid, ctime) in rows {
         let host = Host::parse(&h).unwrap_or(Host::Claude);
         // judged before the file is looked at: a marker only the disk has is adopted here, and its session is not read. A session with no stored
@@ -555,8 +560,14 @@ pub fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Resul
             0
         };
         if n > 0 {
+            // the close is a Stop for the session (its hook generation is the one scanned, so no newer prompt or Stop is overwritten here)
+            tx.execute("UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2", params![h, sid, w])?;
+            let stop = tx.execute(
+                "UPDATE session SET turn_open=0, stop_seq=?3, stop_worktree=NULL, stop_branch=NULL, stop_head=NULL WHERE host=?1 AND session_id=?2 AND turn_open=1",
+                params![h, sid, cg],
+            )?;
             tx.commit()?;
-            closed += 1;
+            closed.push((host, sid, stop > 0));
         }
     }
     Ok(closed)

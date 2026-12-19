@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use membaton::core::Core;
-use membaton::hook::HookRequest;
+use membaton::hook::{HookRequest, HookResponse};
 use membaton::scope::{Git, Host};
 use membaton::summarizer::backend::fake::{self, Fake, Step};
 use membaton::summarizer::backend::{Backend, Reply, Request};
@@ -3087,4 +3087,446 @@ fn p2f5_a_rebase_between_the_source_check_and_the_rewind_write_moves_nothing_of_
     assert_eq!(lab.fake.inputs().len(), 1, "the look of the former binding is not dispatched");
     assert!(!p2f2_excluded(&lab), "the old look does not take the new binding back over history from before its start");
     assert_eq!(lab.col("A", "summary_offset"), Some(kept), "the new binding's own position is not rewound by the old look");
+}
+
+
+// ---- P4 fix 1: the idle close of a row in a session with no stored path ----
+
+fn ca(text: &str) -> Value {
+    json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+}
+
+fn cend() -> Value {
+    json!({"type": "system", "subtype": "turn_duration", "durationMs": 1200})
+}
+
+const P4_NONCE: &str = "0123456789abcdef";
+
+/// A session whose prompt hook named a file the host had not written yet (no path is ever stored), then the host wrote the turn's records,
+/// with a delivered start block among them, and no hook followed.
+fn p4f1_late(lab: &Lab, sid: &str, w: i64) -> PathBuf {
+    let p = lab.dir.path().join(format!("late-{sid}.jsonl"));
+    lab.start(Host::Claude, sid, &p, w);
+    lab.prompt(Host::Claude, sid, &p, "p1", "MARK-P1", w + 1000);
+    assert!(!p.exists() && lab.col(sid, "transcript_path").is_none(), "the file is late and no path is stored");
+    let block = format!("<membaton-data nonce={P4_NONCE}>MARK-INJECTED</membaton-data nonce={P4_NONCE}>");
+    let injected = json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [block]}});
+    append(&p, &[injected, cu("MARK-P1"), ca("MARK-A1"), cend()]);
+    p
+}
+
+/// A hook of the session that names no transcript path, so no path is stored by it either.
+fn p4f1_hook(lab: &Lab, ev: &str, sid: &str, id: Option<&str>, w: i64) -> HookResponse {
+    let mut r = lab.req(Host::Claude, ev, sid, &lab.dir.path().join("none.jsonl"));
+    r.transcript_path = None;
+    r.rid = id.and_then(|i| rid(Host::Claude, i));
+    if ev == "session-start" {
+        r.source = Some("resume".into());
+    }
+    lab.core.hook_at(Host::Claude, &r, w)
+}
+
+fn p4f1_state(lab: &Lab, sid: &str) -> Vec<Option<String>> {
+    ["turn_open", "stop_seq", "pending_ms", "handoff", "transcript_path", "summary_offset", "stop_worktree", "stop_branch", "stop_head"].iter().map(|c| lab.col(sid, c)).collect()
+}
+
+type Closed = (Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>);
+
+fn p4f1_row(lab: &Lab, sid: &str) -> Closed {
+    lab.core
+        .conn()
+        .query_row("SELECT closed_ms, close_gen, stop_worktree, stop_branch, stop_head FROM turn WHERE session_id=?1 ORDER BY turn LIMIT 1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+}
+
+/// The doctor's line of pending work, from the real aggregate.
+fn p4f1_doctor(lab: &Lab, now: i64) -> String {
+    let mut r = membaton::doctor::Report::default();
+    let s = settings::load(&lab.home(), &|_| None).settings;
+    membaton::doctor::waits(&lab.core.conn(), &s, now, &membaton::localtime::Zone::Unavailable, &mut r);
+    r.lines.into_iter().find(|l| l.contains("summarizer waits:")).unwrap_or_default()
+}
+
+fn p4f1_token(r: &HookResponse) -> Option<String> {
+    r.lost.iter().find(|t| t.starts_with("wait1:")).cloned()
+}
+
+#[test]
+fn an_idle_close_of_a_row_in_a_session_with_no_stored_path_updates_its_pending_and_stop_state_like_a_stop() {
+    for older in [false, true] {
+        let mut lab = Lab::new(json!({"daily_calls": 0}));
+        let (t, w) = (lab.t, lab.t + 7 * MIN);
+        let tag = format!("older pending {older}");
+        let p = p4f1_late(&lab, "A", t);
+        if older {
+            lab.sql(&format!("UPDATE session SET pending_ms={} WHERE session_id='A'", t + 500));
+        }
+        // a start block served to the session, due now: the check after the stand-in Stop is what reads it
+        lab.core
+            .conn()
+            .execute(
+                "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, transcript_path, from_offset) VALUES ('claude', 'A', ?1, 'prompt', 1, ?2, ?3, ?4, 0)",
+                rusqlite::params![P4_NONCE, t + 2000, w - 1000, p.to_string_lossy()],
+            )
+            .unwrap();
+        let offset = lab.col("A", "summary_offset");
+        assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref()), (Some("1"), Some("0")), "{tag}");
+        lab.check(w);
+        let (closed, cg, wt, branch, head) = p4f1_row(&lab, "A");
+        let cg = cg.unwrap_or_else(|| panic!("{tag}: the row is closed"));
+        assert!(closed.is_some() && branch.as_deref() == Some("main") && wt.is_some() && head.is_some(), "{tag}: closed and attributed");
+        assert_eq!(lab.n("SELECT count(*) FROM turn WHERE session_id='A' AND closed_ms IS NOT NULL"), 1, "{tag}");
+        // what the session says of its closed work, each reported on its own
+        let mut fails: Vec<String> = Vec::new();
+        let mut soft = |ok: bool, what: String| {
+            if !ok {
+                fails.push(what);
+            }
+        };
+        let want = [Some("0".into()), Some(cg.to_string()), Some(if older { t + 500 } else { w }.to_string()), Some("0".into()), None, offset.clone(), wt.clone(), branch.clone(), head.clone()];
+        let got = p4f1_state(&lab, "A");
+        soft(got == want, format!("session state (turn_open, stop_seq, pending_ms, handoff, path, offset, stop worktree, branch, head) {got:?}, want {want:?}"));
+        soft(!exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "excluded".into());
+        let state: String = lab.core.conn().query_row("SELECT state FROM delivery", [], |r| r.get(0)).unwrap();
+        soft(state == "delivered", format!("the delivery follow-up did not read the record: {state}"));
+        soft(lab.fake.inputs().is_empty() && lab.outcomes().is_empty(), "a call was made while paused".into());
+        let line = p4f1_doctor(&lab, w);
+        soft(line.contains(&format!("1 pending (oldest {} min)", if older { 6 } else { 0 })), format!("doctor: {line}"));
+        // another session of the worktree starts: the waiting session gets the handoff
+        let tb = lab.transcript("b");
+        lab.start(Host::Claude, "B", &tb, w + MIN);
+        soft(lab.col("A", "handoff").as_deref() == Some("1"), format!("no handoff for the waiting session: {:?}", lab.col("A", "handoff")));
+        // its own next hook is told why its work waits, with a receipt that stays until acknowledged
+        let told = p4f1_hook(&lab, "session-start", "A", None, w + 2 * MIN);
+        let token = p4f1_token(&told);
+        soft(token.is_some() && told.notice.as_deref().is_some_and(|n| n.contains("paused")), format!("no wait notice or receipt: {told:?}"));
+        assert!(fails.is_empty(), "{tag}: {fails:#?}");
+        let token = token.unwrap();
+        // repeated looks, and a restart between them, advance nothing twice and lose nothing
+        let settled = p4f1_state(&lab, "A");
+        lab.check(w + 3 * MIN);
+        lab.reopen();
+        lab.check(w + 4 * MIN);
+        assert_eq!(p4f1_state(&lab, "A"), settled, "{tag}");
+        assert_eq!((lab.rows("A"), p4f1_row(&lab, "A").1), (1, Some(cg)), "{tag}");
+        assert_eq!(p4f1_token(&p4f1_hook(&lab, "session-start", "A", None, w + 5 * MIN)).as_deref(), Some(token.as_str()), "{tag}: unacknowledged, it is told again");
+        assert!(p4f1_doctor(&lab, w + 5 * MIN).contains("1 pending ("), "{tag}");
+        let mut ack = lab.req(Host::Claude, "ack", "A", &p);
+        (ack.transcript_path, ack.shown) = (None, vec![token]);
+        lab.core.hook_at(Host::Claude, &ack, w + 6 * MIN);
+        assert!(p4f1_token(&p4f1_hook(&lab, "session-start", "A", None, w + 7 * MIN)).is_none(), "{tag}: acknowledged");
+        // the row's own late Stop (the host's, with its answer): the answer is set, the close and the pending age stay
+        let pending = lab.col("A", "pending_ms");
+        p4f1_hook(&lab, "stop", "A", Some("p1"), w + 8 * MIN);
+        let mut late = lab.req(Host::Claude, "stop", "A", &p);
+        (late.transcript_path, late.rid, late.answer) = (None, rid(Host::Claude, "p1"), Some("MARK-LATE".into()));
+        lab.core.hook_at(Host::Claude, &late, w + 9 * MIN);
+        let n = lab.core.conn().query_row("SELECT answer, closed_ms, close_gen FROM turn WHERE session_id='A'", [], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?))).unwrap();
+        assert_eq!(n, (Some("MARK-LATE".into()), closed, Some(cg)), "{tag}");
+        assert_eq!((lab.col("A", "pending_ms"), lab.col("A", "turn_open").as_deref()), (pending, Some("0")), "{tag}");
+        // unpaused, an ordinary look consumes the row once
+        p2f4_configure(&lab, json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+        lab.check(w + 20 * MIN);
+        lab.check(w + 21 * MIN);
+        assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A"), lab.checkpoints()), (1, vec!["written".to_string()], 0, 1), "{tag}");
+        assert_eq!(lab.col("A", "pending_ms"), None, "{tag}: the work is done");
+    }
+}
+
+
+/// The state a racing writer left, seen after the idle check ran its close against it.
+fn p4f1_raced(lab: &Lab, w: i64, f: impl Fn(&Arc<Core>, &Path) + Send + Sync + 'static) -> PathBuf {
+    let p = p4f1_late(lab, "A", lab.t);
+    let (weak, q) = (Arc::downgrade(&lab.core), p.clone());
+    p2f2_at(lab, "turn A", move || f(&weak.upgrade().unwrap(), &q));
+    lab.check(w);
+    p
+}
+
+fn p4f1_req(repo: &Path, ev: &str, id: &str) -> HookRequest {
+    let mut r = HookRequest { host: "claude".into(), event: ev.into(), session_id: "A".into(), cwd: repo.to_string_lossy().into_owned(), claude_project_dir: Some(repo.to_string_lossy().into_owned()), ..Default::default() };
+    r.rid = rid(Host::Claude, id);
+    r
+}
+
+#[test]
+fn a_newer_prompt_or_a_real_stop_racing_the_idle_close_keeps_what_it_wrote_and_the_stand_in_adds_no_stop() {
+    // a newer prompt between the scan and the close: the row was closed by that prompt, whose turn stays open and is no Stop
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let (w, repo) = (lab.t + 7 * MIN, lab.repo.clone());
+    let r = repo.clone();
+    p4f1_raced(&lab, w, move |core, _| {
+        let mut p = p4f1_req(&r, "prompt", "p2");
+        p.prompt = Some("MARK-P2".into());
+        core.hook_at(Host::Claude, &p, w - 1000);
+    });
+    let rows = lab.core.conn().prepare("SELECT closed_ms, close_gen FROM turn WHERE session_id='A' ORDER BY turn").unwrap().query_map([], |x| Ok((x.get::<_, Option<i64>>(0)?, x.get::<_, Option<i64>>(1)?))).unwrap().map(Result::unwrap).collect::<Vec<_>>();
+    assert!(rows.len() == 2 && rows[0].0 == Some(w - 1000) && rows[1] == (None, None), "{rows:?}");
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref()), (Some("1"), Some("0")), "the newer turn is open and no Stop was made up for it");
+    let tb = lab.transcript("b");
+    lab.start(Host::Claude, "B", &tb, w + MIN);
+    assert_eq!(lab.col("A", "handoff").as_deref(), Some("0"), "an open turn is not handoff-ready");
+
+    // a real Stop between the scan and the close keeps its own sequence, pending age and answer
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let (w, repo) = (lab.t + 7 * MIN, lab.repo.clone());
+    p4f1_raced(&lab, w, move |core, _| {
+        let mut s = p4f1_req(&repo, "stop", "p1");
+        s.answer = Some("MARK-REAL".into());
+        core.hook_at(Host::Claude, &s, w - 1000);
+    });
+    let seq = lab.n("SELECT hook_seq FROM session WHERE session_id='A'");
+    let (answer, closed, cg) = lab.core.conn().query_row("SELECT answer, closed_ms, close_gen FROM turn WHERE session_id='A'", [], |x| Ok((x.get::<_, Option<String>>(0)?, x.get::<_, Option<i64>>(1)?, x.get::<_, Option<i64>>(2)?))).unwrap();
+    assert_eq!((answer.as_deref(), closed, cg), (Some("MARK-REAL"), Some(w - 1000), Some(seq)), "the real Stop closed it");
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq"), lab.col("A", "pending_ms")), (Some("0"), Some(seq.to_string()), Some((w - 1000).to_string())));
+}
+
+#[test]
+fn an_exclusion_that_became_final_between_the_scan_and_the_idle_close_closes_nothing_and_leaves_no_pending() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let w = lab.t + 7 * MIN;
+    p4f1_raced(&lab, w, |core, _| exclusion::turn_off(core, "claude", "A").unwrap());
+    assert_eq!((lab.rows("A"), lab.col("A", "pending_ms"), lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref()), (0, None, Some("0"), Some("0")));
+
+}
+
+#[test]
+fn a_source_another_session_contests_is_neither_closed_nor_given_a_stop_until_the_offer_ends() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let (t, w) = (lab.t, lab.t + 7 * MIN);
+    let p = p4f1_late(&lab, "A", t);
+    let early = p.with_file_name("early.jsonl");
+    std::fs::rename(&p, &early).unwrap();
+    lab.start(Host::Claude, "R", &p, t + 1500);
+    std::fs::rename(&early, &p).unwrap();
+    let before = p4f1_state(&lab, "A");
+    lab.check(w);
+    assert_eq!((p4f1_state(&lab, "A"), p4f1_row(&lab, "A").0), (before.clone(), None), "contested: no close, no Stop");
+    p4f1_hook(&lab, "stop", "R", None, t + 2000);
+    lab.check(w);
+    assert!(p4f1_row(&lab, "A").0.is_some(), "the offer ended: the row is closed");
+    assert!(lab.col("A", "pending_ms").is_some() && lab.col("A", "turn_open").as_deref() == Some("0"), "and the session is coordinated");
+
+}
+
+#[test]
+fn a_failure_of_the_sessions_write_at_the_idle_close_undoes_the_rows_close_with_it_and_the_next_look_closes_both() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let w = lab.t + 7 * MIN;
+    p4f1_late(&lab, "A", lab.t);
+    lab.sql("CREATE TRIGGER p4_fault BEFORE UPDATE OF turn_open ON session BEGIN SELECT RAISE(ABORT, 'p4 fault'); END");
+    let before = (p4f1_state(&lab, "A"), p4f1_row(&lab, "A"));
+    lab.check(w);
+    assert_eq!((p4f1_state(&lab, "A"), p4f1_row(&lab, "A")), before, "rolled back whole: the row is still open");
+    lab.sql("DROP TRIGGER p4_fault");
+    lab.check(w + MIN);
+    assert!(p4f1_row(&lab, "A").0.is_some(), "the next look closes the row");
+    assert!(lab.col("A", "turn_open").as_deref() == Some("0") && lab.col("A", "pending_ms").is_some(), "and the session");
+}
+
+#[test]
+fn a_prompt_that_closes_its_older_turn_leaves_that_work_pending_while_the_new_turn_stays_open() {
+    for stored in [true, false] {
+        let lab = Lab::new(json!({"daily_calls": 0}));
+        let (t, tag) = (lab.t, format!("stored path {stored}"));
+        let tp = lab.transcript("a");
+        lab.start(Host::Claude, "A", &tp, t);
+        if stored {
+            lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-P1", t + 1000);
+            lab.prompt(Host::Claude, "A", &tp, "p2", "MARK-P2", t + 3000);
+        } else {
+            lab.sql("UPDATE session SET transcript_path=NULL, summary_offset=NULL");
+            p4f1_prompt(&lab, "p1", "MARK-P1", t + 1000);
+            p4f1_prompt(&lab, "p2", "MARK-P2", t + 3000);
+        }
+        let rows = lab.core.conn().prepare("SELECT closed_ms, close_gen FROM turn WHERE session_id='A' ORDER BY turn").unwrap().query_map([], |x| Ok((x.get::<_, Option<i64>>(0)?, x.get::<_, Option<i64>>(1)?))).unwrap().map(Result::unwrap).collect::<Vec<_>>();
+        assert!(rows.len() == 2 && rows[0].0 == Some(t + 3000) && rows[0].1.is_some() && rows[1] == (None, None), "{tag}: {rows:?}");
+        assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref()), (Some("1"), Some("0")), "{tag}: the new turn is open, no Stop made up");
+        assert_eq!(lab.col("A", "pending_ms"), Some((t + 3000).to_string()), "{tag}: the older turn is pending work");
+        assert!(p4f1_doctor(&lab, t + 4000).contains("1 pending ("), "{tag}");
+        let tb = lab.transcript("b");
+        lab.start(Host::Claude, "B", &tb, t + 5000);
+        assert_eq!(lab.col("A", "handoff").as_deref(), Some("0"), "{tag}: not handoff-ready while its newer turn is open");
+    }
+}
+
+fn p4f1_prompt(lab: &Lab, id: &str, text: &str, w: i64) {
+    let mut r = lab.req(Host::Claude, "prompt", "A", &lab.dir.path().join("none.jsonl"));
+    r.transcript_path = None;
+    r.rid = rid(Host::Claude, id);
+    r.ctl = membaton::control::parse(text);
+    r.prompt = Some(text.into());
+    lab.core.hook_at(Host::Claude, &r, w);
+}
+
+
+/// A session with a stored path whose open row the row check leaves alone (the file has not grown past the row's anchor) while the older
+/// cursor of the session sees the end of a turn.
+fn p4f1_stored(lab: &Lab) -> PathBuf {
+    let tp = lab.transcript("a");
+    append(&tp, &[cu("OLD"), cend()]);
+    lab.start(Host::Claude, "A", &tp, lab.t);
+    lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-P1", lab.t + 1000);
+    assert_eq!((lab.rows("A"), lab.col("A", "summary_offset").as_deref()), (1, Some("0")));
+    tp
+}
+
+#[test]
+fn the_session_only_fallback_closes_no_session_with_a_real_open_turn_and_still_closes_one_with_no_turn_row() {
+    // the row check refused (nothing written after its anchor): the older cursor alone does not stamp a Stop for the open turn
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    p4f1_stored(&lab);
+    lab.check(lab.t + 7 * MIN);
+    assert_eq!((p4f1_row(&lab, "A").0, lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (None, Some("1"), Some("0"), None));
+    // no turn row at all (the old state): the fallback is as it was
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    p4f1_stored(&lab);
+    lab.sql("DELETE FROM turn");
+    lab.check(lab.t + 7 * MIN);
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some(), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), true, true));
+}
+
+#[test]
+fn a_prompt_racing_the_session_only_fallback_at_its_probe_is_not_closed_by_it() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let w = lab.t + 7 * MIN;
+    p4f1_stored(&lab);
+    lab.sql("DELETE FROM turn");
+    let (weak, repo) = (Arc::downgrade(&lab.core), lab.repo.clone());
+    p2f2_at(&lab, "transcript A", move || {
+        let mut p = p4f1_req(&repo, "prompt", "p2");
+        p.prompt = Some("MARK-P2".into());
+        weak.upgrade().unwrap().hook_at(Host::Claude, &p, w - 1000);
+    });
+    lab.check(w);
+    assert_eq!(lab.rows("A"), 1, "the newer prompt opened its row");
+    assert_eq!((p4f1_row(&lab, "A").0, lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref()), (None, Some("1"), Some("0")), "its turn is open and no Stop was stamped for it");
+}
+
+
+#[test]
+fn a_prompt_registered_but_not_yet_captured_when_the_session_only_fallback_writes_is_not_closed_by_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let w = lab.t + 7 * MIN;
+    p4f1_stored(&lab);
+    lab.sql("DELETE FROM turn");
+    let (weak, repo) = (Arc::downgrade(&lab.core), lab.repo.clone());
+    let ((parked_tx, parked_rx), (go_tx, go_rx)) = (channel::<()>(), channel::<()>());
+    let (parked_tx, parked_rx): (Mutex<Sender<()>>, Mutex<Receiver<()>>) = (Mutex::new(parked_tx), Mutex::new(parked_rx));
+    let go_rx = Mutex::new(go_rx);
+    let hook: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let (slot, once) = (hook.clone(), AtomicBool::new(false));
+    let wait = std::time::Duration::from_secs(20);
+    // the fallback has read the session and is about to write; a new main prompt registers (its hook generation, an open turn) and stops
+    // before its capture, so the session has no row yet
+    lab.core.summarizer.set_test_probe(Arc::new(move |at: &str| {
+        if at == "transcript A" && !once.swap(true, SeqCst) {
+            let core = weak.upgrade().unwrap();
+            let mut p = p4f1_req(&repo, "prompt", "p2");
+            p.prompt = Some("MARK-P2".into());
+            let h = std::thread::Builder::new().name("p4-hook".into()).spawn(move || drop(core.hook_at(Host::Claude, &p, w - 1000))).unwrap();
+            *slot.lock().unwrap() = Some(h);
+            parked_rx.lock().unwrap().recv_timeout(wait).expect("the prompt reached its capture probe");
+        } else if at == "capture" && std::thread::current().name() == Some("p4-hook") {
+            parked_tx.lock().unwrap().send(()).unwrap();
+            go_rx.lock().unwrap().recv_timeout(wait).expect("released");
+        }
+    }));
+    lab.check(w);
+    assert!(hook.lock().unwrap().is_some(), "the race was reached");
+    go_tx.send(()).unwrap();
+    hook.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(lab.rows("A"), 1, "the new prompt finished its capture");
+    assert_eq!((p4f1_row(&lab, "A").0, lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (None, Some("1"), Some("0"), None), "its turn is open, and the stale look left no Stop or pending work");
+}
+
+#[test]
+fn a_file_that_changed_after_the_session_only_fallback_read_it_grants_no_stale_close_and_the_next_look_closes_the_ended_turn() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let w = lab.t + 7 * MIN;
+    let tp = p4f1_stored(&lab);
+    lab.sql("DELETE FROM turn");
+    // a record of the next turn arrives between the look's read and its write, with no hook
+    let q = tp.clone();
+    p2f2_at(&lab, "transcript A", move || append(&q, &[cu("MARK-NEXT")]));
+    lab.check(w);
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (Some("1"), Some("0"), None), "the turn the file now shows open is not closed");
+    append(&tp, &[ca("MARK-A"), cend()]);
+    lab.check(w + MIN);
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some()), (Some("0"), true), "the next look closes it once it ended");
+}
+
+
+#[test]
+fn a_record_written_after_the_session_only_fallback_judged_the_end_grants_no_stale_close_and_the_next_look_closes_it() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let (t, w) = (lab.t, lab.t + 7 * MIN);
+    let tp = p4f1_stored(&lab);
+    lab.sql("DELETE FROM turn");
+    let block = format!("<membaton-data nonce={P4_NONCE}>MARK-INJECTED</membaton-data nonce={P4_NONCE}>");
+    append(&tp, &[json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [block]}}), cend()]);
+    // a start block served to the session, due at the second look: only a Stop of the session makes the check that reads it
+    lab.core
+        .conn()
+        .execute(
+            "INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, due_ms, transcript_path, from_offset) VALUES ('claude', 'A', ?1, 'prompt', 1, ?2, ?3, ?4, 0)",
+            rusqlite::params![P4_NONCE, t + 2000, w + MIN - 1000, tp.to_string_lossy()],
+        )
+        .unwrap();
+    let delivery = |lab: &Lab| lab.core.conn().query_row("SELECT state FROM delivery", [], |r| r.get::<_, String>(0)).unwrap();
+    // a record of the next turn is written after the end marker was judged and before the write, with no hook
+    let q = tp.clone();
+    p2f2_at(&lab, "judged A", move || append(&q, &[cu("MARK-NEXT")]));
+    lab.check(w);
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (Some("1"), Some("0"), None), "no Stop and no pending work from the stale end marker");
+    assert_eq!(delivery(&lab), "pending", "and no delivery follow-up");
+    // the turn then really ends: the next look closes it
+    append(&tp, &[ca("MARK-A"), cend()]);
+    lab.check(w + MIN);
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some(), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), true, true), "the next look closes it");
+    assert_eq!(delivery(&lab), "delivered", "with its delivery follow-up");
+}
+
+#[test]
+fn a_source_that_cannot_be_read_again_when_the_session_only_fallback_writes_cannot_certify_the_old_end() {
+    let lab = Lab::new(json!({"daily_calls": 0}));
+    let w = lab.t + 7 * MIN;
+    let tp = p4f1_stored(&lab);
+    lab.sql("DELETE FROM turn");
+    let q = tp.clone();
+    p2f2_at(&lab, "judged A", move || std::fs::remove_file(&q).unwrap());
+    lab.check(w);
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (Some("1"), Some("0"), None));
+}
+
+fn codex_header(sid: &str) -> Value {
+    json!({"type": "session_meta", "payload": {"id": sid, "originator": "codex-tui"}})
+}
+
+#[test]
+fn a_codex_late_file_idle_close_in_a_paused_session_updates_pending_and_stop_without_adopting_the_path() {
+    let mut lab = Lab::new(json!({"daily_calls": 0}));
+    let (t, w, host) = (lab.t, lab.t + 7 * MIN, Host::Codex);
+    let p = lab.dir.path().join("late-codex.jsonl");
+    lab.start(host, "A", &p, t);
+    lab.prompt(host, "A", &p, "p1", "MARK-P1", t + 1000);
+    assert!(!p.exists() && lab.col("A", "transcript_path").is_none());
+    append(&p, &[codex_header("A"), json!({"type": "event_msg", "payload": {"type": "task_complete"}})]);
+    let offset = lab.col("A", "summary_offset");
+    lab.check(w);
+    let (closed, cg, wt, branch, head) = p4f1_row(&lab, "A");
+    let cg = cg.unwrap_or_else(|| panic!("the row is closed"));
+    assert!(closed.is_some() && branch.as_deref() == Some("main") && wt.is_some() && head.is_some());
+    let want = vec![Some("0".to_string()), Some(cg.to_string()), Some(w.to_string()), Some("0".into()), None, offset, wt, branch, head];
+    assert_eq!(p4f1_state(&lab, "A"), want, "pending, the Stop and its attribution, and no path adopted");
+    assert!(p4f1_doctor(&lab, w).contains("1 pending (oldest 0 min)"));
+    let tb = lab.transcript("b");
+    lab.start(host, "B", &tb, w + MIN);
+    assert_eq!(lab.col("A", "handoff").as_deref(), Some("1"), "the waiting session gets the handoff");
+    let settled = p4f1_state(&lab, "A");
+    lab.reopen();
+    lab.check(w + 2 * MIN);
+    assert_eq!(p4f1_state(&lab, "A").iter().enumerate().filter(|(i, _)| *i != 3).map(|(_, v)| v.clone()).collect::<Vec<_>>(), settled.iter().enumerate().filter(|(i, _)| *i != 3).map(|(_, v)| v.clone()).collect::<Vec<_>>(), "a restart and a look change nothing");
 }

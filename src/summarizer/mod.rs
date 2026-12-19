@@ -1294,21 +1294,29 @@ pub fn idle_sessions(core: &Core, w: i64) -> rusqlite::Result<Vec<policy::Idle>>
 fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()> {
     // the open turn rows (0022) are closed by their own check, whatever the session's state says; a close that no hook followed is read for its
     // branch and HEAD here, and the scheduler looks again with it
-    if turn::stand_ins(core, s, w)? > 0 {
+    let mut stood = Vec::new();
+    let closed = turn::stand_ins(core, s, w)?;
+    if !closed.is_empty() {
         turn::attribute(core)?;
         core.summarizer.wake();
     }
-    type Open = (String, String, String, i64, i64, Option<i64>, Option<i64>);
+    // a close that ended the session's open turn is its Stop: the branch read and the delivery check follow as for the stand-in below
+    for (host, sid, stopped) in closed {
+        if stopped {
+            stop_read(core, host, &sid)?;
+            stood.push((host, sid));
+        }
+    }
+    type Open = (String, String, String, i64, i64, Option<i64>, Option<i64>, i64);
     let rows: Vec<Open> = {
         let conn = core.conn();
         let mut st = conn.prepare(
-            "SELECT host, session_id, transcript_path, summary_offset, last_seen_ms, host_pid, host_ctime FROM session
+            "SELECT host, session_id, transcript_path, summary_offset, last_seen_ms, host_pid, host_ctime, hook_seq FROM session
              WHERE turn_open=1 AND transcript_path IS NOT NULL AND summary_offset IS NOT NULL",
         )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<Result<_, _>>()?
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?.collect::<Result<_, _>>()?
     };
-    let mut stood = Vec::new();
-    for (h, sid, path, offset, last_seen, pid, ctime) in rows {
+    for (h, sid, path, offset, last_seen, pid, ctime, hook_seq) in rows {
         let host = Host::parse(&h).unwrap_or(Host::Claude);
         // U120: judged before the file is looked at (a marker only the disk has is adopted here, and its session is not read)
         if exclusion::gate(core, host, &sid)? {
@@ -1316,6 +1324,9 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
         }
         let p = Path::new(&path);
         let Ok(meta) = std::fs::metadata(p) else { continue };
+        // the file as the idle and end judgments below read it: the write only certifies that end while the file is still exactly this
+        let file_state = |m: &std::fs::Metadata| m.modified().ok().map(|t| (m.len(), t));
+        let scanned = file_state(&meta);
         let (idle, idle_time) = (w - last_seen.max(mtime_ms(p).unwrap_or(0)), i64::from(s.idle_minutes) * MINUTE);
         if meta.len() <= offset as u64 || idle < idle_time {
             continue;
@@ -1328,20 +1339,29 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
         if !ended && !transcript::ends_turn(p, host, offset as u64).unwrap_or(false) {
             continue;
         }
+        core.summarizer.probe(&format!("judged {sid}"));
         {
             let mut conn = core.conn();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid)? {
+            // a file that changed or cannot be read again no longer shows the end that was judged: the next look judges it afresh
+            if exclusion::is_off(&tx, &core.summarizer.home, &h, &sid)? || scanned.is_none() || std::fs::metadata(p).ok().as_ref().and_then(file_state) != scanned {
                 continue;
             }
             let seq = policy::next_seq(&tx)?;
-            tx.execute(
+            // a session with an open turn row is ended by that row's own guarded close (above) and by nothing older: this cursor-only fallback is
+            // for the session with no open row, and only while the session is as it was read (hook generation, path, cursor), so a prompt that
+            // registered after the read and has not been captured yet is never closed by it
+            let n = tx.execute(
                 "UPDATE session SET turn_open=0, stop_seq=?3, pending_ms=coalesce(pending_ms, ?4),
                    stop_worktree=NULL, stop_branch=NULL, stop_head=NULL
-                 WHERE host=?1 AND session_id=?2 AND turn_open=1",
-                params![h, sid, seq, w],
+                 WHERE host=?1 AND session_id=?2 AND turn_open=1 AND hook_seq=?5 AND transcript_path=?6 AND summary_offset=?7
+                   AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)",
+                params![h, sid, seq, w, hook_seq, path, offset],
             )?;
             tx.commit()?;
+            if n == 0 {
+                continue;
+            }
         }
         stop_read(core, host, &sid)?;
         stood.push((host, sid));
