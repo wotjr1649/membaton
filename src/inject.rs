@@ -893,12 +893,14 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     // selects and opens nothing, so there is nothing to put back when it does not fit, only the budget to record
     if state.is_none() && task.finished {
         let block = match crate::taskctl::finished_now(&tx, ses, now)? {
-            Some(r) => finished_block(&tx, &r, now, &|t| host_fits(ses.host, &prompt_output((!first.is_empty()).then_some(first.as_str()), t)), &fresh)?,
-            None => None,
+            Some(r) => finished_block(&tx, ses, &r, now, &|t| host_fits(ses.host, &prompt_output((!first.is_empty()).then_some(first.as_str()), t)), &fresh)?,
+            None => Fin::Gone,
         };
         match block {
-            Some((t, memory_id)) => state = Some((t, Entry { kind: "prompt", source: Some("finished"), attempt: 1, due: true, seqs: None, memory_id: Some(memory_id), task: None })),
-            None => cause = Some("budget"),
+            Fin::Block(t, memory_id) => state = Some((t, Entry { kind: "prompt", source: Some("finished"), attempt: 1, due: true, seqs: None, memory_id: Some(memory_id), task: None })),
+            Fin::NoRoom => cause = Some("budget"),
+            // no longer the worktree's eligible finished work: nothing is sent and the control's own code stands
+            Fin::Gone => {}
         }
     }
     let reverted = swapped.is_some();
@@ -985,12 +987,13 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                         delivery::set_state(&tx, ses, &m.nonce, "withdrawn")?;
                         continue;
                     }
-                    match finished_block(&tx, &r, now, &|t| fits(&parts, t), &fresh)? {
-                        Some((t, id)) => Some((t, Some(id))),
-                        None => {
+                    match finished_block(&tx, ses, &r, now, &|t| fits(&parts, t), &fresh)? {
+                        Fin::Block(t, id) => Some((t, Some(id))),
+                        Fin::NoRoom => {
                             cause = Some("budget");
                             continue;
                         }
+                        Fin::Gone => None,
                     }
                 }
                 _ => None,
@@ -1134,10 +1137,29 @@ fn task_block(conn: &Connection, task: i64, r: &Row, now: i64, excerpts: &mut Ve
 /// The line above the finished checkpoint a continue with no open task carries (0026 item 11, U232).
 pub const FINISHED_LINE: &str = "Last finished work in this worktree (no open task):";
 
+/// What the finished block of a row came to.
+enum Fin {
+    /// The text and the id of the checkpoint it carries whole.
+    Block(String, i64),
+    /// It does not fit whole.
+    NoRoom,
+    /// The row is no longer the worktree's newest eligible finished work.
+    Gone,
+}
+
 /// The worktree's finished checkpoint as its own block: the requested-state form under [`FINISHED_LINE`], carried whole or not at all, so the
-/// text and the id come back only when no cap cut a stored field.
-fn finished_block(conn: &Connection, r: &Row, now: i64, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Option<(String, i64)>> {
-    Ok(requested_block(conn, Some(FINISHED_LINE.to_string()), r, now, &mut Vec::new(), fits, fresh)?.and_then(|(t, id)| id.map(|id| (t, id))))
+/// text and the id come back only when no cap cut a stored field. Rendering reads the freshness count, which looks at the sources' own markers
+/// and records an exclusion it finds, so the row is judged again afterwards: a block of a row that has just stopped being eligible is not sent.
+fn finished_block(conn: &Connection, ses: &Session, r: &Row, now: i64, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Fin> {
+    let rendered = requested_block(conn, Some(FINISHED_LINE.to_string()), r, now, &mut Vec::new(), fits, fresh)?;
+    // eligibility first, whatever the fit: a row that stopped being eligible is gone (no budget failure, a missed receipt of it is withdrawn)
+    if !crate::taskctl::finished_now(conn, ses, now)?.is_some_and(|n| n.id == r.id) {
+        return Ok(Fin::Gone);
+    }
+    Ok(match rendered {
+        Some((text, Some(id))) => Fin::Block(text, id),
+        _ => Fin::NoRoom,
+    })
 }
 
 fn requested_block(conn: &Connection, heading: Option<String>, r: &Row, now: i64, excerpts: &mut Vec<String>, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Option<(String, Option<i64>)>> {

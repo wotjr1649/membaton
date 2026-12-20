@@ -112,6 +112,14 @@ impl Fx {
         inject::prompt_answer_with(&mut self.d.conn, &cx, NOW, None, &Ask { ctl: ctl.as_ref(), rid: None, sub: false, ..Default::default() }).unwrap().output
     }
 
+    /// `said` with a daemon notice of `wait` that takes the host's room (the budget is short for any block beside it).
+    fn said_with_notice(&mut self, ses: &Session, line: &str, wait: &str) -> String {
+        let git = gs("main", Some('a'));
+        let cx = PromptCtx { session: ses, settings: &self.s, git: Some(&git), record: Record { recent: Some(&self.ev), ..Default::default() } };
+        let ctl = control::parse(line);
+        inject::prompt_answer_with(&mut self.d.conn, &cx, NOW, Some(wait), &Ask { ctl: ctl.as_ref(), rid: None, sub: false, ..Default::default() }).unwrap().output
+    }
+
     fn points(&self, sid: &str) -> Vec<(String, i64, i64)> {
         let mut st = self.d.conn.prepare("SELECT point, items, chars FROM metrics WHERE session_id = ?1 ORDER BY rowid").unwrap();
         st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
@@ -1500,4 +1508,159 @@ mod sched {
         assert_eq!(cur(&lab), Some(1_000_000));
         assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM turn WHERE session_id = 'A'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
+}
+
+// ---- final review fix round 1 ----
+
+#[test]
+fn the_receiving_sessions_own_unjudged_or_over_bound_turns_write_no_withheld_row_but_keep_the_lower_bound() {
+    // 21 judged own turns: the read bound is reached by the receiving session's own source alone
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    for i in 0..21 {
+        fx.turn(Host::Claude, "me", "w", (i + 1) * MIN);
+    }
+    fx.task("w", 3 * H);
+    let r = fx.read(&me);
+    assert!(r.lower() && r.bound && !r.bound_other, "the freshness count keeps its lower bound, the start has nothing withheld");
+    fx.start(&me);
+    assert!(fx.withheld("me").is_empty(), "{:?}", fx.points("me"));
+    let m = head(&mut fx, &me);
+    assert_eq!(marks(&m).as_deref(), Some("9+"), "{m}");
+    // own turns unjudged after a restart
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.turn(Host::Claude, "me", "w", 5 * MIN);
+    fx.task("w", 2 * H);
+    fx.ev.forget("claude", "me");
+    let r = fx.read(&me);
+    assert!(r.lower() && r.unjudged && !r.unjudged_other);
+    fx.start(&me);
+    assert!(fx.withheld("me").is_empty(), "{:?}", fx.points("me"));
+    // another session withheld beside them keeps the rows: unjudged first, else the bound
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    for i in 0..21 {
+        fx.turn(Host::Claude, "me", "w", (i + 1) * MIN);
+    }
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    fx.turn(Host::Claude, "other", "w", 5 * MIN);
+    fx.task("w", 3 * H);
+    fx.ev.forget("claude", "other");
+    fx.start(&me);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"]);
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.task("w", 3 * H);
+    for i in 0..21 {
+        fx.session(Host::Claude, &format!("s{i:02}"), "w", NOW - (i + 1) * MIN, true);
+        fx.turn(Host::Claude, &format!("s{i:02}"), "w", (i + 1) * MIN);
+    }
+    fx.start(&me);
+    assert_eq!(fx.withheld("me"), ["recent_withheld:bound"]);
+}
+
+/// The ledger rows of the finished work a session was served: (state, memory_id), oldest first.
+fn finished_ledger(fx: &Fx, sid: &str) -> Vec<(String, Option<i64>)> {
+    let mut st = fx.d.conn.prepare("SELECT state, memory_id FROM delivery WHERE session_id = ?1 AND source = 'finished' ORDER BY rowid").unwrap();
+    st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn none_codes(fx: &Fx, sid: &str) -> Vec<String> {
+    fx.points(sid).into_iter().map(|p| p.0).filter(|p| p.starts_with("inject_none:")).collect()
+}
+
+/// A worktree with two finished checkpoints, the newer written by session "writer" (which has an unfolded closed turn the freshness read looks
+/// at) and the older by "ok"; no task. Returns (older, newer).
+fn two_finished(fx: &mut Fx) -> (i64, i64) {
+    fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
+    fx.turn(Host::Claude, "writer", "w", 5 * MIN);
+    let (old, new) = (fx.checkpoint("w", 3 * H, true), fx.checkpoint("w", 2 * H, true));
+    fx.d.conn.execute("UPDATE memory SET expires_ms = ?2 WHERE id IN (?1, ?3)", params![old, NOW + 30 * D, new]).unwrap();
+    fx.d.conn.execute("UPDATE memory SET session_id = 'ok' WHERE id = ?1", [old]).unwrap();
+    (old, new)
+}
+
+#[test]
+fn a_source_marker_adopted_while_the_freshness_is_read_keeps_the_chosen_finished_row_from_being_carried() {
+    // a continue: the newest finished row is written by a session whose local marker the daemon has not recorded; the freshness read adopts it
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    let (old, _) = two_finished(&mut fx);
+    marker(&fx, "writer", false);
+    let out = fx.said(&me, "continue");
+    assert!(out.contains("no open task") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
+    assert!(finished_ledger(&fx, "me").is_empty(), "no row for a block that was not sent");
+    assert_eq!(none_codes(&fx, "me"), ["inject_none:finished_only"], "not a budget failure and no other row substituted");
+    assert!(membaton::exclusion::is_marked(&fx.d.conn, "claude", "writer").unwrap(), "the marker was adopted");
+    // the next fresh request reads the settled state: the older eligible row is carried
+    let out = fx.said(&me, "continue");
+    assert!(out.contains(inject::FINISHED_LINE) && out.contains("Goal:"), "{out}");
+    assert_eq!(finished_ledger(&fx, "me"), [("pending".to_string(), Some(old))]);
+    // a missed block sent again: the same adoption withdraws it
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    let (_, new) = two_finished(&mut fx);
+    assert!(fx.said(&me, "continue").contains(inject::FINISHED_LINE));
+    assert_eq!(finished_ledger(&fx, "me"), [("pending".to_string(), Some(new))]);
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    marker(&fx, "writer", false);
+    let out = fx.said(&me, "an ordinary prompt");
+    assert!(!out.contains(inject::FINISHED_LINE) && !out.contains("Goal:"), "{out}");
+    assert_eq!(finished_ledger(&fx, "me"), [("withdrawn".to_string(), Some(new))]);
+    // the one look of a pending recheck: the named result is excluded by the adoption, nothing else is substituted
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.session(Host::Claude, "src", "w", NOW - 10 * MIN, true);
+    fx.turn(Host::Claude, "src", "w", 5 * MIN);
+    fx.d.conn.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 7 WHERE session_id = 'src'", []).unwrap();
+    let old = fx.checkpoint("w", 3 * H, true);
+    fx.d.conn.execute("UPDATE memory SET expires_ms = ?2, session_id = 'ok' WHERE id = ?1", params![old, NOW + 30 * D]).unwrap();
+    assert!(fx.said(&me, "continue").contains("still being written"));
+    let arrived = fx.checkpoint("w", 2 * H, true);
+    fx.d.conn.execute("UPDATE memory SET expires_ms = ?2, session_id = 'src' WHERE id = ?1", params![arrived, NOW + 30 * D]).unwrap();
+    fx.d.conn.execute("UPDATE session SET pending_ms = NULL WHERE session_id = 'src'", []).unwrap();
+    membaton::taskctl::resolve_intents(&fx.d.conn, "claude", "src", 7, arrived).unwrap();
+    marker(&fx, "src", false);
+    let out = fx.said(&me, "an ordinary prompt");
+    assert!(!out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
+    assert!(finished_ledger(&fx, "me").is_empty());
+}
+
+#[test]
+fn a_row_that_stopped_being_eligible_is_gone_whatever_the_fit_and_one_that_is_eligible_but_does_not_fit_is_budget() {
+    // the freshness read adopts the writer's marker while the budget is also short: no budget code, nothing sent, a missed receipt withdrawn at once
+    let big = "n".repeat(8_900);
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    let (old, new) = two_finished(&mut fx);
+    marker(&fx, "writer", false);
+    let out = fx.said_with_notice(&me, "continue", &big);
+    assert!(out.contains("no open task") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
+    assert_eq!(none_codes(&fx, "me"), ["inject_none:finished_only"], "gone, not a budget failure");
+    assert!(finished_ledger(&fx, "me").is_empty());
+    // the same short budget with a row that stays eligible is budget (and the older one is still the newest now: a clean state)
+    let out = fx.said_with_notice(&me, "continue", &big);
+    assert!(!out.contains("Goal:"), "{out}");
+    assert_eq!(none_codes(&fx, "me"), ["inject_none:finished_only", "inject_none:budget"]);
+    let _ = (old, new);
+    // a missed block sent again under a short budget: invalid by the adoption, so withdrawn at once and not left missed
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    let (_, new) = two_finished(&mut fx);
+    assert!(fx.said(&me, "continue").contains(inject::FINISHED_LINE));
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    marker(&fx, "writer", false);
+    let out = fx.said_with_notice(&me, "an ordinary prompt", &big);
+    assert!(!out.contains("Goal:"), "{out}");
+    assert_eq!(finished_ledger(&fx, "me"), [("withdrawn".to_string(), Some(new))]);
+    // and a still valid missed block that does not fit waits (it is not withdrawn)
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    let (_, new) = two_finished(&mut fx);
+    assert!(fx.said(&me, "continue").contains(inject::FINISHED_LINE));
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    let out = fx.said_with_notice(&me, "an ordinary prompt", &big);
+    assert!(!out.contains("Goal:"), "{out}");
+    assert_eq!(finished_ledger(&fx, "me"), [("missed".to_string(), Some(new))]);
 }

@@ -167,6 +167,10 @@ pub struct Read {
     pub bound: bool,
     /// A source or a turn that could otherwise count was withheld for want of a current judgment.
     pub unjudged: bool,
+    /// `bound` and `unjudged` as far as they concern another session than the receiving one: the freshness count is a lower bound for either, but a
+    /// start that withheld only the receiving session's own turns (never shown) withheld no section (`withheld_code`).
+    pub bound_other: bool,
+    pub unjudged_other: bool,
 }
 
 impl Read {
@@ -180,12 +184,13 @@ impl Read {
         self.bound || self.unjudged
     }
 
-    /// The point of the `recent_withheld` row this read calls for, first applicable: an unjudged source, else a bound.
+    /// The point of the `recent_withheld` row this read calls for, first applicable: an unjudged source, else a bound; only another session's
+    /// turns count (the receiving session's own are never in the section).
     pub fn withheld_code(&self) -> Option<&'static str> {
-        if self.unjudged {
+        if self.unjudged_other {
             Some(WITHHELD_CODES[0])
         } else {
-            self.bound.then_some(WITHHELD_CODES[1])
+            self.bound_other.then_some(WITHHELD_CODES[1])
         }
     }
 }
@@ -201,6 +206,7 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
         .collect::<Result<_, _>>()?;
     if sources.len() > CANDIDATE_SOURCES {
         out.bound = true;
+        out.bound_other = true;
         sources.truncate(CANDIDATE_SOURCES);
     }
     for (host, sid) in sources {
@@ -222,11 +228,13 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             exclusion::State::Off => continue,
             exclusion::State::Unsure => {
                 out.unjudged = true;
+                out.unjudged_other |= !own;
                 continue;
             }
         }
         let Some((from, end)) = path.as_deref().filter(|_| !legacy).map(|p| ev.current_range(conn, &host, &sid, p)).transpose()?.flatten() else {
             out.unjudged = true;
+            out.unjudged_other |= !own;
             continue;
         };
         type Row = (i64, i64, String, bool, bool, Option<i64>, Option<i64>, i64, i64);
@@ -237,7 +245,9 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
         // exactly the bound is no loss: one more index probe below the oldest row read says whether a 21st turn exists
         if rows.len() >= TURNS_PER_SOURCE {
             let oldest = rows.last().map_or(0, |r| r.0);
-            out.bound |= conn.prepare_cached(SQL_MORE)?.query_row(params![host, sid, oldest], |_| Ok(())).optional()?.is_some();
+            let more = conn.prepare_cached(SQL_MORE)?.query_row(params![host, sid, oldest], |_| Ok(())).optional()?.is_some();
+            out.bound |= more;
+            out.bound_other |= more && !own;
         }
         for (turn, closed_ms, worktree, quiet, malformed, task, close_end, version, text) in rows {
             if worktree != ses.worktree_id || quiet || malformed || text == 0 || closed_ms < now - keep {
@@ -247,6 +257,7 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             let covered = close_end.filter(|c| *c >= 0).is_some_and(|c| from <= c as u64 && c as u64 <= end && cursor.is_some_and(|k| c <= k));
             if !covered {
                 out.unjudged = true;
+                out.unjudged_other |= !own;
                 continue;
             }
             out.turns.push(Eligible { host: host.clone(), session_id: sid.clone(), turn, closed_ms, task, version, own });

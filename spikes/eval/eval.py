@@ -1241,9 +1241,10 @@ def dbname(n):
 def home_snap(home, hashed=None):
     """Metadata of every entry of the Codex home, from lstat (no link followed): path -> (kind, size, mtime_ns, id, sha256 or None).
     The digest (streamed, whatever the size) is taken of the regular files named by `hashed` (True: all; a set of paths; none by default), never
-    of a credential-named entry; a file that cannot be read raises OSError, it is never "no digest". The session index, the trust file (judged by its digest) and the sessions tree's folders and rollouts are left out
+    of a credential-named entry, and only when the walk found no flag (a link, a special file or a state name anywhere): the caller refuses a flagged home, so no
+    content of it is read; a file that cannot be read raises OSError, it is never "no digest". The session index, the trust file (judged by its digest) and the sessions tree's folders and rollouts are left out
     (any other file below sessions/ is an entry); flags tell a reparse point, a hard link or a sqlite name anywhere."""
-    home, snap, flags = Path(home), {}, set()
+    home, snap, flags, todo = Path(home), {}, set(), []
 
     def fail(e):
         raise e
@@ -1258,8 +1259,14 @@ def home_snap(home, hashed=None):
                 flags.add("state")
             rollout = kind == "f" and n.startswith("rollout-") and n.endswith(".jsonl")
             if not (rel in ("sessions", "session_index.jsonl", "config.toml") or (rel.startswith("sessions/") and (kind != "f" or rollout))):
-                dig = _sha_file(p) if kind == "f" and not credential(rel) and not credential_like(rel) and (hashed is True or (hashed and rel in hashed)) else None
-                snap[rel] = (kind, st.st_size if kind == "f" else 0, st.st_mtime_ns if kind == "f" else 0, st.st_ino, dig)
+                if kind == "f" and not credential(rel) and not credential_like(rel) and (hashed is True or (hashed and rel in hashed)):
+                    todo.append((rel, p))
+                snap[rel] = (kind, st.st_size if kind == "f" else 0, st.st_mtime_ns if kind == "f" else 0, st.st_ino, None)
+    # no content is read before the whole home is judged: a home that holds a link, a special file or a state database is refused by its
+    # caller, so none of its files (a hard-linked one above all) is streamed
+    if not flags:
+        for rel, p in todo:
+            snap[rel] = snap[rel][:4] + (_sha_file(p),)
     return snap, flags
 
 
@@ -1411,7 +1418,8 @@ def exe_copy(home, k, v, exe):
         return False
     want = _exe_state(exe)
     try:
-        return want is not None and v[1] == want[0] and _sha_file(Path(home) / k) == want[1]
+        # a link is refused by its own metadata, never by its content: a hard-linked or reparse candidate is not opened
+        return want is not None and v[1] == want[0] and regular(Path(home) / k, links=1) and _sha_file(Path(home) / k) == want[1]
     except OSError:
         return False
 
@@ -1506,6 +1514,9 @@ def home_writes(home, base, manifest=None, seen=None, pair=None, codex_exe=None,
         same = valid and (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()) == trust0
     except OSError:
         return ["home_unsafe"]
+    if "unsafe" in flags or "state" in flags:
+        # refused before any verdict: no candidate's content (an executable copy above all) is read in a home that holds a link or a state file
+        return (["home_unsafe"] if "unsafe" in flags else []) + ["home_write"] + (["home_trust_invalid"] if not valid else [] if same else ["home_trust_changed"])
     exe = running_codex() if codex_exe is None and any(k.startswith(".sandbox-bin/") and k not in snap0 for k in snap) else codex_exe
     cache = "models_cache.json"
     rewritten = pair is not None and snap.get(cache) != snap0.get(cache) and snap0.get(cache, ("",))[0] == snap.get(cache, ("",))[0] == "f" \
@@ -3411,6 +3422,51 @@ def guard_checks(check, tmp, planted):
         check("home fix 3: the hash of a credential-worded name is never called, while an allowed file is still streamed",
               (outcome["token.txt"][:2], outcome["author-notes.txt"][:2], outcome["credentials/a.txt"][:2], [n for n in opened if n in ("token.txt", "author-notes.txt", "a.txt")], read_ok),
               (("isolation", None), ("isolation", None), ("isolation", None), [], True))
+        # a home that holds a hard link is refused before any content is read: no file of it is streamed, at the baseline, in the snapshot and in a later check
+        real_sha, opened = g["_sha_file"], []
+        g["_sha_file"] = lambda path: (opened.append(Path(path).name), real_sha(path))[1]
+        try:
+            hh = mkhome(tmp / f"h-hl-{secrets.token_hex(3)}")
+            put("data/linked.txt", b"plain text")(hh)
+            put("data/other.txt", b"plain text")(hh)
+            os.link(hh / "data" / "linked.txt", tmp / f"hl-{secrets.token_hex(3)}")
+            try:
+                home_base(hh, man)
+                got_base = "accepted"
+            except EvalAbort as e:
+                got_base = e.reason
+            snap_hl, flags_hl = home_snap(hh, True)
+            opened_base = list(opened)
+            hh = mkhome(tmp / f"h-hl-{secrets.token_hex(3)}")
+            put("data/linked.txt", b"plain text")(hh)
+            put("data/other.txt", b"plain text")(hh)
+            b_hl = home_base(hh, man)
+            opened.clear()
+            os.link(hh / "data" / "linked.txt", tmp / f"hl-{secrets.token_hex(3)}")
+            later = home_writes(hh, b_hl, man, codex_exe=fake_exe)
+            opened_later = list(opened)
+        finally:
+            g["_sha_file"] = real_sha
+        check("home fix 4: a hard-linked file is never hashed, nor is any file of a flagged home, at baseline, in the snapshot or in a later check",
+              (got_base, "unsafe" in flags_hl, opened_base, snap_hl["data/linked.txt"][4], later, opened_later),
+              ("isolation", True, [], None, ["home_unsafe", "home_write"], []))
+        # the re-check of a home with a hard-linked executable-copy candidate: refused, and the candidate's digest is never taken (not by the
+        # re-check, and not by the copy test itself)
+        real_sha, opened = g["_sha_file"], []
+        g["_sha_file"] = lambda path: (opened.append(Path(path).name), real_sha(path))[1]
+        try:
+            hh = mkhome(tmp / f"h-hx-{secrets.token_hex(3)}")
+            b_hx = home_base(hh, man)
+            (hh / ".sandbox-bin").mkdir()
+            os.link(fake_exe, hh / ".sandbox-bin" / "runner.exe")
+            opened.clear()
+            later_hx = home_writes(hh, b_hx, man, codex_exe=fake_exe)
+            direct = exe_copy(hh, ".sandbox-bin/runner.exe", ("f", fake_exe.stat().st_size, 0, 0, None), fake_exe)
+            opened_hx = [n for n in opened if n == "runner.exe"]
+        finally:
+            g["_sha_file"] = real_sha
+        check("home fix 4: a hard-linked executable-copy candidate is refused and its digest is never taken",
+              (later_hx, direct, opened_hx), (["home_unsafe", "home_write"], False, []))
 
         # ---- the per-turn model and effort record ----
         M, E = SUMMARY_MODEL, "low"
