@@ -74,6 +74,18 @@ fn start(c: &mut Connection, host: Host, sid: &str) -> String {
     inject::session_start(c, &StartCtx { session: &ses, git: &gs("main", Some('a')), settings: &Settings::default() }, Default::default(), None, None, false, T0 + D).unwrap()
 }
 
+/// What a continue with no open task found: "carried" when it carried the worktree's finished work (the block, and so no code), else the one
+/// code it wrote.
+fn found(c: &Connection, sid: &str, out: &str) -> String {
+    let written = codes(c, sid);
+    if out.contains(inject::FINISHED_LINE) {
+        assert!(written.is_empty(), "{written:?}");
+        return "carried".into();
+    }
+    assert_eq!(written.len(), 1, "{out}");
+    written[0].clone()
+}
+
 /// The outcome codes of a session, oldest first.
 fn codes(c: &Connection, sid: &str) -> Vec<String> {
     let mut st = c.prepare("SELECT point FROM metrics WHERE session_id = ?1 AND point LIKE 'inject_none:%' ORDER BY rowid").unwrap();
@@ -149,10 +161,11 @@ fn a_requested_task_with_no_eligible_checkpoint_is_no_checkpoint_and_an_unchosen
 fn a_continue_with_no_open_task_is_told_from_the_worktrees_newest_eligible_checkpoint() {
     for (name, setup, want) in [
         ("nothing at all", 0, "no_task"),
-        ("finished", 1, "finished_only"),
+        ("finished", 1, "carried"),
+        ("finished but expired", 6, "finished_only"),
         ("unfinished with no task, a late ordinary row", 2, "no_task"),
         ("unfinished whose task was closed", 3, "closed_only"),
-        ("a finished one newer than an unfinished one", 4, "finished_only"),
+        ("a finished one newer than an unfinished one", 4, "carried"),
         ("an unfinished one newer than a finished one", 5, "no_task"),
     ] {
         let mut d = db();
@@ -173,6 +186,7 @@ fn a_continue_with_no_open_task_is_told_from_the_worktrees_newest_eligible_check
                 insert_checkpoint(c, "w", "a", "old", (&[], &[]), T0, T0 + 30 * D);
                 insert_checkpoint(c, "w", "a", "new", (&[], &["n"]), T0 + H, T0 + 30 * D);
             }
+            6 => drop(insert_checkpoint(c, "w", "a", "g", (&[], &[]), T0, T0 + H)),
             _ => {}
         }
         // another worktree's rows never count, and a worktree that has only them has no checkpoint of its own
@@ -180,7 +194,7 @@ fn a_continue_with_no_open_task_is_told_from_the_worktrees_newest_eligible_check
         session(c, Host::Claude, "me", "w");
         let out = said(c, "me", Some(CONTINUE));
         assert!(out.contains("no open task in this worktree to continue"), "{name}: {out}");
-        assert_eq!(codes(c, "me"), [want], "{name}");
+        assert_eq!(found(c, "me", &out), want, "{name}");
     }
 }
 
@@ -193,13 +207,13 @@ fn a_worktree_whose_newest_checkpoint_belongs_to_an_excluded_session_or_is_kept_
     let key = format!("exclude_session_{}", membaton::exclusion::digest(Host::Claude, "gone"));
     c.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [key]).unwrap();
     session(c, Host::Claude, "me", "w");
-    said(c, "me", Some(CONTINUE));
-    assert_eq!(codes(c, "me"), ["finished_only"], "the excluded session's row is not eligible");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(found(c, "me", &out) == "carried" && out.contains("Goal: older finished"), "the excluded session's row is read past: {out}");
     c.execute("DELETE FROM meta WHERE k LIKE 'exclude_session_%'", []).unwrap();
     c.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{newer}")]).unwrap();
     session(c, Host::Claude, "me2", "w");
-    said(c, "me2", Some(CONTINUE));
-    assert_eq!(codes(c, "me2"), ["finished_only"], "a result kept apart is not eligible");
+    let out = said(c, "me2", Some(CONTINUE));
+    assert!(found(c, "me2", &out) == "carried" && out.contains("Goal: older finished"), "a result kept apart is read past: {out}");
 }
 
 #[test]
@@ -300,7 +314,7 @@ fn miss_scenario(c: &Connection, a_decision: bool) {
 const B_PROMPT: &str = "Continue the work from the previous session and finish it. Run the tests when you are done. Do not commit.";
 
 #[test]
-fn replay_of_the_zero_injection_misses_a_finished_checkpoint_with_no_task_is_never_injected_by_the_contract() {
+fn replay_of_the_zero_injection_misses_a_finished_checkpoint_with_no_task_is_carried_by_a_continue_since_u232() {
     for host in [Host::Claude, Host::Codex] {
         let mut d = db();
         let c = &mut d.conn;
@@ -308,19 +322,28 @@ fn replay_of_the_zero_injection_misses_a_finished_checkpoint_with_no_task_is_nev
         session(c, host, "b", "w");
         // B's session start: nothing to say (no decision, no open task), so the hook prints nothing
         assert_eq!(start(c, host, "b"), "", "{host:?}");
-        // B's first prompt is a clear previous-session request: the control continues, and there is no open task to continue
+        // B's first prompt is a clear previous-session request: the control continues; no task is open, the notice says so and the finished
+        // checkpoint of the worktree is carried as a block of its own (it was the 0025 miss: nothing reached B)
         let out = say(c, host, "b", Say { line: Some(B_PROMPT), rid: None, wait: None }, &Settings::default()).output;
-        assert!(out.contains("no open task in this worktree to continue") && !out.contains("additionalContext\":\""), "{host:?}: {out}");
-        assert!(!out.contains("Goal:") && !out.contains("membaton-data"), "{host:?}: no checkpoint and no data block: {out}");
-        assert_eq!(codes(c, "b"), ["finished_only"], "{host:?}");
-        // the receipt ledger holds nothing: nothing was served as a block
-        let blocks: i64 = c.query_row("SELECT count(*) FROM delivery WHERE session_id = 'b' AND state <> 'withdrawn' AND from_seq IS NOT NULL", [], |r| r.get(0)).unwrap();
-        assert_eq!(blocks, 0, "{host:?}");
+        assert!(out.contains("no open task in this worktree to continue"), "{host:?}: the notice is kept: {out}");
+        assert!(out.contains(inject::FINISHED_LINE) && out.contains("Goal: the work") && out.contains("membaton-data"), "{host:?}: {out}");
+        assert!(codes(c, "b").is_empty(), "{host:?}: carried, so no code");
+        assert_eq!(selected(c, "b"), None, "{host:?}: nothing was selected");
+        // one whole delivery of that checkpoint, no task
+        let rows: Vec<(Option<String>, Option<i64>, Option<i64>)> = c
+            .prepare("SELECT source, memory_id, task_id FROM delivery WHERE session_id = 'b' AND kind = 'prompt'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let id: i64 = c.query_row("SELECT id FROM memory WHERE kind = 'checkpoint'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, [(Some("finished".into()), Some(id), None)], "{host:?}");
     }
 }
 
 #[test]
-fn replay_of_the_start_that_still_got_characters_the_session_decision_is_injected_and_the_finished_checkpoint_is_not() {
+fn replay_of_the_start_that_still_got_characters_the_session_decision_is_injected_and_the_finished_checkpoint_only_by_the_continue() {
     let mut d = db();
     let c = &mut d.conn;
     miss_scenario(c, true);
@@ -328,8 +351,8 @@ fn replay_of_the_start_that_still_got_characters_the_session_decision_is_injecte
     let text = start(c, Host::Claude, "b");
     assert!(text.contains("the order decision") && !text.contains("Goal:") && !text.contains("the work"), "{text}");
     let out = say(c, Host::Claude, "b", Say { line: Some(B_PROMPT), rid: None, wait: None }, &Settings::default()).output;
-    assert!(!out.contains("Goal:"), "{out}");
-    assert_eq!(codes(c, "b"), ["finished_only"]);
+    assert!(out.contains(inject::FINISHED_LINE) && out.contains("Goal: the work"), "the continue carries it, the start did not: {out}");
+    assert!(codes(c, "b").is_empty());
 }
 
 #[test]
@@ -416,7 +439,7 @@ fn a_resend_that_does_not_fit_is_budget_once_and_its_receipt_waits() {
 
 #[test]
 fn ineligible_newer_candidates_never_hide_the_newest_eligible_checkpoint() {
-    for (excluded, tail, want) in [(4usize, "finished", "finished_only"), (5, "closed", "closed_only"), (20, "finished", "finished_only"), (20, "unfinished", "no_task")] {
+    for (excluded, tail, want) in [(4usize, "finished", "carried"), (5, "closed", "closed_only"), (20, "finished", "carried"), (20, "unfinished", "no_task")] {
         let mut d = db();
         let c = &mut d.conn;
         let at = |i: usize| T0 + 24 * H + i as i64 * H;
@@ -434,15 +457,15 @@ fn ineligible_newer_candidates_never_hide_the_newest_eligible_checkpoint() {
             insert_checkpoint(c, "w", "gone", "excluded", (&["o"], &["n"]), at(i), T0 + 30 * D);
         }
         session(c, Host::Claude, "me", "w");
-        said(c, "me", Some(CONTINUE));
-        assert_eq!(codes(c, "me"), [want], "{excluded} excluded before a {tail} one");
+        let out = said(c, "me", Some(CONTINUE));
+        assert_eq!(found(c, "me", &out), want, "{excluded} excluded before a {tail} one");
     }
 }
 
 #[test]
 fn the_two_groups_are_merged_by_work_order_when_reading_past_ineligible_rows() {
     // a row of the protected group (a head no task names) beside ordinary rows: the newest of both groups decides
-    for (held_at, ordinary_at, want) in [(T0 + 10 * H, T0 + 5 * H, "no_task"), (T0 + 5 * H, T0 + 10 * H, "finished_only")] {
+    for (held_at, ordinary_at, want) in [(T0 + 10 * H, T0 + 5 * H, "no_task"), (T0 + 5 * H, T0 + 10 * H, "carried")] {
         let mut d = db();
         let c = &mut d.conn;
         exclude(c, Host::Claude, "gone");
@@ -453,8 +476,8 @@ fn the_two_groups_are_merged_by_work_order_when_reading_past_ineligible_rows() {
         insert_checkpoint(c, "w", "ok", "held", (&["o"], &["n"]), held_at, policy::HELD_EXPIRES);
         insert_checkpoint(c, "w", "ok", "ordinary", (&[], &[]), ordinary_at, T0 + 30 * D);
         session(c, Host::Claude, "me", "w");
-        said(c, "me", Some(CONTINUE));
-        assert_eq!(codes(c, "me"), [want]);
+        let out = said(c, "me", Some(CONTINUE));
+        assert_eq!(found(c, "me", &out), want);
     }
 }
 
@@ -477,7 +500,7 @@ fn forgotten_root(c: &Connection, wt: &str) -> i64 {
 
 #[test]
 fn forgotten_ancestor_candidates_over_several_pages_are_read_past_without_reading_their_bodies() {
-    for (older, want) in [("finished", "finished_only"), ("unfinished", "no_task"), ("none", "no_task")] {
+    for (older, want) in [("finished", "carried"), ("unfinished", "no_task"), ("none", "no_task")] {
         let mut d = db();
         let c = &mut d.conn;
         let root = forgotten_root(c, "w");
@@ -491,8 +514,8 @@ fn forgotten_ancestor_candidates_over_several_pages_are_read_past_without_readin
             forgotten_ancestor_candidate(c, "w", root, T0 + 24 * H + i * H, i % 2 == 0);
         }
         session(c, Host::Claude, "me", "w");
-        said(c, "me", Some(CONTINUE));
-        assert_eq!(codes(c, "me"), [want], "{older}");
+        let out = said(c, "me", Some(CONTINUE));
+        assert_eq!(found(c, "me", &out), want, "{older}");
     }
 }
 
@@ -641,4 +664,382 @@ fn a_new_delta_that_sends_a_decision_prefix_and_drops_the_selected_head_keeps_it
     let out = say(c, Host::Claude, "me", Say { line: Some("continue T99"), rid: Some(&fresh_rid()), wait: None }, &wide);
     assert!(out.output.contains("the goal"));
     assert_eq!(codes(c, "me"), Vec::<String>::new());
+}
+
+// ---- 0026 P3b: the finished handoff on continue (spec item 11, U232) ----
+
+/// The ledger rows of the finished work a session was served: (attempt, state, memory_id), oldest first.
+fn finished_rows(c: &Connection, sid: &str) -> Vec<(i64, String, Option<i64>)> {
+    let mut st = c.prepare("SELECT attempt, state, memory_id FROM delivery WHERE session_id = ?1 AND source = 'finished' ORDER BY rowid").unwrap();
+    st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn count(c: &Connection, table: &str) -> i64 {
+    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+}
+
+fn selection_of(c: &Connection, sid: &str) -> (Option<i64>, i64) {
+    c.query_row("SELECT task_id, task_epoch FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+fn data_blocks(out: &str) -> usize {
+    out.matches("<membaton-data nonce=").count()
+}
+
+#[test]
+fn a_continue_with_no_open_task_carries_the_finished_work_whole_and_selects_and_opens_nothing_on_both_hosts() {
+    for host in [Host::Claude, Host::Codex] {
+        let mut d = db();
+        let c = &mut d.conn;
+        let id = ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+        session(c, host, "me", "w");
+        let (tasks, rows, before) = (count(c, "task"), count(c, "memory"), selection_of(c, "me"));
+        let out = say(c, host, "me", Say { line: Some(CONTINUE), rid: Some(&fresh_rid()), wait: None }, &Settings::default()).output;
+        // the notice that no task is open stays; the block is its own, headed by the fixed line, in the requested-state form
+        assert!(out.contains("no open task in this worktree to continue"), "{host:?}: {out}");
+        assert_eq!(data_blocks(&out), 1, "{host:?}: {out}");
+        let (head, goal) = (out.find(inject::FINISHED_LINE).unwrap_or(usize::MAX), out.find("Goal: the finished goal").unwrap_or(usize::MAX));
+        assert!(head < goal, "{host:?}: the fixed line, then the checkpoint: {out}");
+        assert!(out.contains("[claude · ") && out.contains("Changed:") && out.contains("Why: w"), "{host:?}: head line and fields: {out}");
+        assert!(!out.contains("Task T") && !out.contains("Open:") && !out.contains("Next:"), "{host:?}: no task heading, and a finished one has no open or next: {out}");
+        // nothing selected or opened, continuity as it was, no code, one whole delivery of that row
+        assert_eq!((count(c, "task"), count(c, "memory"), selection_of(c, "me")), (tasks, rows, before), "{host:?}");
+        assert!(codes(c, "me").is_empty(), "{host:?}");
+        assert_eq!(finished_rows(c, "me"), [(1, "pending".to_string(), Some(id))], "{host:?}");
+        let (kind, task_id, seqs): (String, Option<i64>, Option<i64>) =
+            c.query_row("SELECT kind, task_id, from_seq FROM delivery WHERE source = 'finished'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((kind.as_str(), task_id, seqs), ("prompt", None, None), "{host:?}");
+        // an ordinary prompt after it carries nothing new: the checkpoint is no delta item and no selection exists
+        let next = say(c, host, "me", Say { line: None, rid: None, wait: None }, &Settings::default()).output;
+        assert!(!next.contains("Goal:"), "{host:?}: {next}");
+    }
+}
+
+#[test]
+fn a_finished_checkpoint_older_than_an_unfinished_one_with_a_closed_task_or_a_target_given_or_a_start_is_unchanged() {
+    // the newest is unfinished with a closed task: closed_only, and the older finished one is not carried
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "a", "older finished", (&[], &[]));
+    let (t, _) = task(c, "w", "a", "closed later");
+    c.execute("UPDATE memory SET occurred_ms = ?1 WHERE kind = 'checkpoint' AND title = 'closed later'", [T0 + H]).unwrap();
+    session(c, Host::Claude, "closer", "w");
+    said(c, "closer", Some(&format!("close task T{t}")));
+    session(c, Host::Claude, "me", "w");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(!out.contains(inject::FINISHED_LINE) && !out.contains("Goal:"), "{out}");
+    assert_eq!(codes(c, "me"), ["closed_only"]);
+    // a target given: the finished newest is not what was asked for
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "a", "finished newest", (&[], &[]));
+    session(c, Host::Claude, "me", "w");
+    for line in ["continue T7", "continue \"no such task\""] {
+        let out = said(c, "me", Some(line));
+        assert!(out.contains("no open task with that number or name") && !out.contains(inject::FINISHED_LINE), "{line}: {out}");
+    }
+    assert_eq!(codes(c, "me"), ["no_checkpoint", "no_checkpoint"]);
+    assert!(finished_rows(c, "me").is_empty());
+    // a start carries no checkpoint body whatever the worktree holds
+    session(c, Host::Codex, "fresh", "w");
+    let text = start(c, Host::Codex, "fresh");
+    assert!(!text.contains("Goal:") && !text.contains(inject::FINISHED_LINE), "{text}");
+    assert!(finished_rows(c, "fresh").is_empty());
+}
+
+#[test]
+fn a_finished_block_that_does_not_fit_is_budget_with_the_notice_kept_and_is_never_cut() {
+    for (host, size) in [(Host::Claude, 8_900), (Host::Codex, 7_500)] {
+        let mut d = db();
+        let c = &mut d.conn;
+        ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+        session(c, host, "me", "w");
+        let big = "n".repeat(size);
+        let out = say(c, host, "me", Say { line: Some(CONTINUE), rid: None, wait: Some(&big) }, &Settings::default()).output;
+        assert!(out.contains("no open task in this worktree to continue"), "{host:?}: the notice is kept");
+        assert!(!out.contains("Goal:") && !out.contains(inject::FINISHED_LINE) && !out.contains("membaton-data"), "{host:?}: no part of the block");
+        assert_eq!(codes(c, "me"), ["budget"], "{host:?}");
+        assert!(finished_rows(c, "me").is_empty() && selected(c, "me").is_none(), "{host:?}: nothing recorded as delivered");
+    }
+    // a checkpoint that would fit only with a cap is not sent at all: the reduction of a requested task state would cut its why, tried and
+    // changed fields, this block is whole or nothing
+    let mut d = db();
+    let c = &mut d.conn;
+    let body = serde_json::json!({"changed": vec!["c".repeat(60); 5], "why": "w".repeat(400), "verified": vec!["v".repeat(66); 3], "open": [], "next": []}).to_string();
+    let id = ordinary(c, "w", "a", "g", (&[], &[]));
+    c.execute("UPDATE memory SET body = ?2 WHERE id = ?1", params![id, body]).unwrap();
+    session(c, Host::Codex, "me", "w");
+    let near = "n".repeat(6_500);
+    let out = say(c, Host::Codex, "me", Say { line: Some(CONTINUE), rid: None, wait: Some(&near) }, &Settings::default()).output;
+    assert!(!out.contains(inject::FINISHED_LINE), "a block that would need a cut is not sent at all: {out}");
+    assert_eq!(codes(c, "me"), ["budget"]);
+}
+
+#[test]
+fn the_finished_block_is_sent_again_only_while_it_is_still_the_newest_finished_work_and_no_task_is_open() {
+    let again = |c: &mut Connection| {
+        c.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished' AND state = 'pending'", []).unwrap();
+        said(c, "me", None)
+    };
+    // still the newest with no open task: it is rendered again from live memory, attempt 2
+    let mut d = db();
+    let c = &mut d.conn;
+    let id = ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+    session(c, Host::Claude, "me", "w");
+    assert!(said(c, "me", Some(CONTINUE)).contains("Goal: the finished goal"));
+    let out = again(c);
+    assert!(out.contains(inject::FINISHED_LINE) && out.contains("Goal: the finished goal"), "{out}");
+    assert_eq!(finished_rows(c, "me"), [(1, "resent".to_string(), Some(id)), (2, "pending".to_string(), Some(id))]);
+    assert!(codes(c, "me").is_empty());
+    // forgotten meanwhile: nothing live is left, so it is withdrawn, not sent
+    c.execute("UPDATE memory SET state = 'forgotten' WHERE id = ?1", [id]).unwrap();
+    let out = again(c);
+    assert!(!out.contains("Goal:"), "{out}");
+    assert_eq!(finished_rows(c, "me").last().unwrap().1, "withdrawn");
+    // after a new checkpoint (finished or not) it is no longer the newest finished work; after an opened task it is not alone either
+    for (name, newer, open_task) in [("a newer finished checkpoint", Some((&[][..], &[][..])), false), ("a newer unfinished checkpoint", Some((&["o"][..], &[][..])), false), ("an opened task", None, true)] {
+        let mut d = db();
+        let c = &mut d.conn;
+        let id = ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+        session(c, Host::Claude, "me", "w");
+        said(c, "me", Some(CONTINUE));
+        c.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+        if let Some(work) = newer {
+            insert_checkpoint(c, "w", "b", "newer", work, T0 + H, T0 + 30 * D);
+        }
+        if open_task {
+            task(c, "w", "b", "opened later");
+        }
+        let out = said(c, "me", None);
+        assert!(!out.contains(inject::FINISHED_LINE) && !out.contains("Goal: the finished goal"), "{name}: {out}");
+        assert_eq!(finished_rows(c, "me"), [(1, "withdrawn".to_string(), Some(id))], "{name}");
+    }
+    // a miss with the same checkpoint and a fresh continue: one block, the old row withdrawn, the new one pending
+    let mut d = db();
+    let c = &mut d.conn;
+    let id = ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+    session(c, Host::Claude, "me", "w");
+    said(c, "me", Some(CONTINUE));
+    c.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    let out = say(c, Host::Claude, "me", Say { line: Some(CONTINUE), rid: Some(&fresh_rid()), wait: None }, &Settings::default()).output;
+    assert_eq!(data_blocks(&out), 1, "{out}");
+    assert_eq!(finished_rows(c, "me"), [(1, "withdrawn".to_string(), Some(id)), (1, "pending".to_string(), Some(id))]);
+    // a resend that does not fit waits as it is, and is budget
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+    session(c, Host::Claude, "me", "w");
+    said(c, "me", Some(CONTINUE));
+    c.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    let big = "n".repeat(8_900);
+    say(c, Host::Claude, "me", Say { line: None, rid: None, wait: Some(&big) }, &Settings::default());
+    assert_eq!(finished_rows(c, "me"), [(1, "missed".to_string(), finished_rows(c, "me")[0].2)], "the receipt keeps waiting");
+}
+
+#[test]
+fn a_fresh_continue_carries_the_finished_work_again_and_a_repeated_request_id_does_not() {
+    let mut d = db();
+    let c = &mut d.conn;
+    let id = ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+    session(c, Host::Claude, "me", "w");
+    let (first, second) = (fresh_rid(), fresh_rid());
+    let ask = |c: &mut Connection, r: &str| say(c, Host::Claude, "me", Say { line: Some(CONTINUE), rid: Some(r), wait: None }, &Settings::default()).output;
+    assert!(ask(c, &first).contains("Goal: the finished goal"));
+    assert!(ask(c, &second).contains("Goal: the finished goal"), "a fresh request serves its block again");
+    assert_eq!(finished_rows(c, "me"), [(1, "pending".to_string(), Some(id)), (1, "pending".to_string(), Some(id))]);
+    let before = (count(c, "delivery"), points(c, "me"));
+    let repeated = ask(c, &first);
+    assert!(!repeated.contains("Goal:"), "{repeated}");
+    assert_eq!((count(c, "delivery"), points(c, "me")), before, "a request the host repeats is not due and writes nothing");
+}
+
+#[test]
+fn a_pending_summary_answers_first_and_its_finished_result_is_carried_at_the_one_look() {
+    // an older finished checkpoint is there, but a summary is being written: the pending answer comes first, nothing is carried
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "old", "older finished work", (&[], &[]));
+    session(c, Host::Claude, "src", "w");
+    c.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 7 WHERE session_id = 'src'", []).unwrap();
+    session(c, Host::Claude, "me", "w");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(out.contains("still being written") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
+    assert_eq!(codes(c, "me"), ["finished_only"], "the code of the pending answer is read from the worktree as before");
+    // the summary arrives finished, and its commit names it: the one look at the next prompt carries it
+    let head = ordinary(c, "w", "src", "the arriving finished work", (&[], &[]));
+    c.execute("UPDATE memory SET occurred_ms = ?2 WHERE id = ?1", params![head, T0 + H]).unwrap();
+    c.execute("UPDATE session SET pending_ms = NULL WHERE session_id = 'src'", []).unwrap();
+    taskctl::resolve_intents(c, "claude", "src", 7, head).unwrap();
+    let out = said(c, "me", None);
+    assert!(out.contains("pending summary arrived finished") && out.contains(inject::FINISHED_LINE) && out.contains("Goal: the arriving finished work"), "{out}");
+    assert_eq!(codes(c, "me"), ["finished_only"], "only the first request wrote one; the look carried");
+    assert_eq!(finished_rows(c, "me"), [(1, "pending".to_string(), Some(head))]);
+    assert_eq!(selected(c, "me"), None);
+    // one use
+    let again = said(c, "me", None);
+    assert!(!again.contains("Goal:"), "{again}");
+    // several pending summaries: the several-pending answer, nothing carried
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "old", "older finished work", (&[], &[]));
+    for sid in ["a", "b"] {
+        session(c, Host::Claude, sid, "w");
+        c.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 1 WHERE session_id = ?1", [sid]).unwrap();
+    }
+    session(c, Host::Claude, "me", "w");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(out.contains("more than one summary") && !out.contains("Goal:"), "{out}");
+    // a pending source that is itself switched off does not hold the answer back
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "old", "older finished work", (&[], &[]));
+    session(c, Host::Claude, "gone", "w");
+    c.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 1 WHERE session_id = 'gone'", []).unwrap();
+    exclude(c, Host::Claude, "gone");
+    session(c, Host::Claude, "me", "w");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(out.contains(inject::FINISHED_LINE), "{out}");
+}
+
+#[test]
+fn an_expired_or_forgotten_or_excluded_newest_row_is_never_carried_and_an_older_live_row_is_read_to_only_past_the_last_two() {
+    // the newest is expired: not carried, and the older live one is not reached past it
+    let mut d = db();
+    let c = &mut d.conn;
+    insert_checkpoint(c, "w", "a", "older live", (&[], &[]), T0 - H, T0 + 30 * D);
+    insert_checkpoint(c, "w", "a", "newer expired", (&[], &[]), T0, T0 + H);
+    session(c, Host::Claude, "me", "w");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(!out.contains("Goal:"), "{out}");
+    assert_eq!(codes(c, "me"), ["finished_only"]);
+    // forgotten, or written by an excluded session: read past to the older eligible one
+    let mut d = db();
+    let c = &mut d.conn;
+    insert_checkpoint(c, "w", "a", "older live", (&[], &[]), T0 - H, T0 + 30 * D);
+    let newest = insert_checkpoint(c, "w", "b", "forgotten newest", (&[], &[]), T0, T0 + 30 * D);
+    c.execute("UPDATE memory SET state = 'forgotten' WHERE id = ?1", [newest]).unwrap();
+    insert_checkpoint(c, "w", "gone", "excluded newest", (&[], &[]), T0 + 1, T0 + 30 * D);
+    exclude(c, Host::Claude, "gone");
+    session(c, Host::Claude, "me", "w");
+    let out = said(c, "me", Some(CONTINUE));
+    assert!(out.contains("Goal: older live") && !out.contains("forgotten newest") && !out.contains("excluded newest"), "{out}");
+    assert!(codes(c, "me").is_empty());
+}
+
+#[test]
+fn a_session_that_is_switched_off_or_has_metrics_off_gets_no_finished_block_or_row() {
+    let mut d = db();
+    let c = &mut d.conn;
+    ordinary(c, "w", "a", "the finished goal", (&[], &[]));
+    session(c, Host::Claude, "gone", "w");
+    exclude(c, Host::Claude, "gone");
+    assert_eq!(said(c, "gone", Some(CONTINUE)), "");
+    assert!(finished_rows(c, "gone").is_empty() && points(c, "gone").is_empty());
+    session(c, Host::Claude, "quiet", "w");
+    let off = Settings { metrics_enabled: false, ..Default::default() };
+    let out = say(c, Host::Claude, "quiet", Say { line: Some(CONTINUE), rid: None, wait: None }, &off).output;
+    assert!(out.contains("Goal: the finished goal"), "{out}");
+    assert!(points(c, "quiet").is_empty());
+}
+
+// ---- 0026 P3b fix round 1 ----
+
+/// A session that was served the worktree's finished work whose block was then missed, and a source whose summary is pending: the pending
+/// answer has precedence over the resend.
+fn missed_finished_then_pending(c: &mut Connection, pending: &[&str]) -> i64 {
+    let id = ordinary(c, "w", "old", "older finished work", (&[], &[]));
+    session(c, Host::Claude, "me", "w");
+    say(c, Host::Claude, "me", Say { line: Some(CONTINUE), rid: Some(&fresh_rid()), wait: None }, &Settings::default());
+    c.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    for sid in pending {
+        session(c, Host::Claude, sid, "w");
+        c.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 7 WHERE session_id = ?1", [sid]).unwrap();
+    }
+    id
+}
+
+#[test]
+fn a_pending_summary_answer_has_precedence_over_a_missed_finished_block_which_waits_and_is_not_withdrawn() {
+    // one pending summary: the pending answer, the intent armed, the code as before, nothing carried and the row still waiting
+    let mut d = db();
+    let c = &mut d.conn;
+    let old = missed_finished_then_pending(c, &["src"]);
+    let out = say(c, Host::Claude, "me", Say { line: Some(CONTINUE), rid: Some(&fresh_rid()), wait: None }, &Settings::default()).output;
+    assert!(out.contains("still being written") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
+    assert_eq!(codes(c, "me"), ["finished_only"], "the pending answer's own code, not hidden by a resend");
+    assert_eq!(finished_rows(c, "me"), [(1, "missed".to_string(), Some(old))]);
+    assert_eq!(intent(c, "me"), (Some("src".into()), Some(7)));
+    // the summary arrives finished: the one look carries the new result and the older missed row is withdrawn beside it
+    let head = ordinary(c, "w", "src", "the arriving finished work", (&[], &[]));
+    c.execute("UPDATE memory SET occurred_ms = ?2 WHERE id = ?1", params![head, T0 + H]).unwrap();
+    c.execute("UPDATE session SET pending_ms = NULL WHERE session_id = 'src'", []).unwrap();
+    taskctl::resolve_intents(c, "claude", "src", 7, head).unwrap();
+    let out = said(c, "me", None);
+    assert!(out.contains("Goal: the arriving finished work") && data_blocks(&out) == 1, "{out}");
+    assert_eq!(finished_rows(c, "me"), [(1, "withdrawn".to_string(), Some(old)), (1, "pending".to_string(), Some(head))]);
+    // several pending summaries
+    let mut d = db();
+    let c = &mut d.conn;
+    let old = missed_finished_then_pending(c, &["a", "b"]);
+    let out = say(c, Host::Claude, "me", Say { line: Some(CONTINUE), rid: Some(&fresh_rid()), wait: None }, &Settings::default()).output;
+    assert!(out.contains("more than one summary") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
+    assert_eq!(codes(c, "me"), ["finished_only"]);
+    assert_eq!(finished_rows(c, "me"), [(1, "missed".to_string(), Some(old))]);
+    assert_eq!(intent(c, "me"), (None, None));
+    // the pending answer is over: the still valid row is sent again at the next ordinary prompt
+    c.execute("UPDATE session SET pending_ms = NULL WHERE session_id IN ('a', 'b')", []).unwrap();
+    let out = said(c, "me", None);
+    assert!(out.contains("Goal: older finished work"), "{out}");
+    assert_eq!(finished_rows(c, "me"), [(1, "resent".to_string(), Some(old)), (2, "pending".to_string(), Some(old))]);
+    // the one look at an armed intent that found nothing also leaves a missed row waiting for one more prompt
+    let mut d = db();
+    let c = &mut d.conn;
+    let old = missed_finished_then_pending(c, &["src"]);
+    say(c, Host::Claude, "me", Say { line: Some(CONTINUE), rid: Some(&fresh_rid()), wait: None }, &Settings::default());
+    c.execute("UPDATE session SET pending_ms = NULL WHERE session_id = 'src'", []).unwrap();
+    let out = said(c, "me", None);
+    assert!(!out.contains("Goal:"), "the look found no named result: {out}");
+    assert_eq!(finished_rows(c, "me"), [(1, "missed".to_string(), Some(old))]);
+    let out = said(c, "me", None);
+    assert!(out.contains("Goal: older finished work"), "{out}");
+}
+
+fn intent(c: &Connection, sid: &str) -> (Option<String>, Option<i64>) {
+    c.query_row("SELECT recheck_session, recheck_epoch FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+#[test]
+fn the_look_carries_only_the_exact_result_its_commit_named_and_substitutes_no_other_finished_work() {
+    // (arrival, what happens to it before the look): none of them carries the older finished row
+    for (arrival, fate) in [("unfinished", "forget"), ("finished", "forget"), ("finished", "purge"), ("unfinished", "purge")] {
+        let mut d = db();
+        let c = &mut d.conn;
+        ordinary(c, "w", "old", "older finished work", (&[], &[]));
+        session(c, Host::Claude, "src", "w");
+        c.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 7 WHERE session_id = 'src'", []).unwrap();
+        session(c, Host::Claude, "me", "w");
+        let out = said(c, "me", Some(CONTINUE));
+        assert!(out.contains("still being written"), "{out}");
+        let head = if arrival == "finished" {
+            let h = ordinary(c, "w", "src", "the arriving work", (&[], &[]));
+            c.execute("UPDATE memory SET occurred_ms = ?2 WHERE id = ?1", params![h, T0 + H]).unwrap();
+            h
+        } else {
+            task(c, "w", "src", "the arriving work").1
+        };
+        c.execute("UPDATE session SET pending_ms = NULL WHERE session_id = 'src'", []).unwrap();
+        taskctl::resolve_intents(c, "claude", "src", 7, head).unwrap();
+        assert_eq!(intent(c, "me"), (Some("src".into()), Some(-head)), "{arrival}/{fate}");
+        if fate == "forget" {
+            c.execute("UPDATE memory SET state = 'forgotten' WHERE id = ?1", [head]).unwrap();
+        } else {
+            c.execute("UPDATE task SET head_id = NULL WHERE head_id = ?1", [head]).unwrap();
+            c.execute("DELETE FROM memory WHERE id = ?1", [head]).unwrap();
+        }
+        let out = said(c, "me", None);
+        assert!(!out.contains("Goal:") && !out.contains(inject::FINISHED_LINE) && !out.contains("arrived finished"), "{arrival}/{fate}: {out}");
+        assert_eq!(intent(c, "me"), (None, None), "{arrival}/{fate}: consumed once");
+        assert_eq!(codes(c, "me"), ["finished_only", "finished_only"], "{arrival}/{fate}: the look's own code");
+        assert!(finished_rows(c, "me").is_empty(), "{arrival}/{fate}");
+    }
 }

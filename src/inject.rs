@@ -889,6 +889,18 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             }
         }
     }
+    // a continue with no open task carries the worktree's finished work as a block of its own, whole or not at all (0026 item 11, U232): it
+    // selects and opens nothing, so there is nothing to put back when it does not fit, only the budget to record
+    if state.is_none() && task.finished {
+        let block = match crate::taskctl::finished_now(&tx, ses, now)? {
+            Some(r) => finished_block(&tx, &r, now, &|t| host_fits(ses.host, &prompt_output((!first.is_empty()).then_some(first.as_str()), t)), &fresh)?,
+            None => None,
+        };
+        match block {
+            Some((t, memory_id)) => state = Some((t, Entry { kind: "prompt", source: Some("finished"), attempt: 1, due: true, seqs: None, memory_id: Some(memory_id), task: None })),
+            None => cause = Some("budget"),
+        }
+    }
     let reverted = swapped.is_some();
     let mut joined = swapped.or(unavailable).unwrap_or(first);
     // the answer to the control goes beside the state when it fits there; when it cannot, the status says that and does not claim it
@@ -903,10 +915,12 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let mut parts: Vec<String> = Vec::new();
     let mut served_task = false;
     let placed = state.as_ref().is_some_and(|(_, e)| e.source == Some("task")).then(|| task.serve.map(|s| s.head)).flatten();
+    // the finished checkpoint this answer placed: a block of it that was missed is not sent again beside it
+    let placed_finished = state.as_ref().filter(|(_, e)| e.source == Some("finished")).and_then(|(_, e)| e.memory_id);
     if let Some((t, e)) = state {
         delivery::insert(&tx, ses, &t, &e, cx.record, w)?;
         served_task = e.source == Some("task");
-        carried = served_task;
+        carried = served_task || e.source == Some("finished");
         parts.push(t);
     }
     // the parts so far, `t`, and the answer to the control still to be placed (its room is kept until it is)
@@ -960,6 +974,26 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             ("start", _) => match cx.git {
                 Some(git) => start_part(&parts, git, m.source.as_deref() != Some("compact"))?.0.map(|(_, t)| (t, None)),
                 None => continue,
+            },
+            // the finished work of a continue is sent again while it still is the worktree's newest eligible finished checkpoint and no task is
+            // open, judged here; when it is but does not fit this answer it waits, and any other state of the world withdraws it
+            // a pending-summary answer has precedence: the row waits (it is still valid, so it is not withdrawn) and nothing is sent beside it
+            ("prompt", _) if m.source.as_deref() == Some("finished") && task.pending => continue,
+            ("prompt", _) if m.source.as_deref() == Some("finished") => match (m.memory_id, crate::taskctl::finished_now(&tx, ses, now)?) {
+                (Some(id), Some(r)) if r.id == id => {
+                    if placed_finished == Some(id) {
+                        delivery::set_state(&tx, ses, &m.nonce, "withdrawn")?;
+                        continue;
+                    }
+                    match finished_block(&tx, &r, now, &|t| fits(&parts, t), &fresh)? {
+                        Some((t, id)) => Some((t, Some(id))),
+                        None => {
+                            cause = Some("budget");
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
             },
             // a requested state is sent again while it still is the exact head of the still selected open task, judged here; when it
             // is but does not fit this answer it waits for the next prompt, and only a task that is no longer so is withdrawn
@@ -1046,7 +1080,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 parts.push(t);
             }
             Some(_) => {
-                if m.source.as_deref() == Some("task") {
+                if matches!(m.source.as_deref(), Some("task" | "finished")) {
                     cause = Some("budget");
                 }
             }
@@ -1094,8 +1128,21 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
 /// The requested state of a task: its head in the checkpoint format under a `Task T<n>` line, fitted to what the answer has left. The text,
 /// the checkpoint id it carries whole (None when a cap cut it); None when it does not fit at all.
 fn task_block(conn: &Connection, task: i64, r: &Row, now: i64, excerpts: &mut Vec<String>, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Option<(String, Option<i64>)>> {
+    requested_block(conn, (task > 0).then(|| format!("Task T{task}")), r, now, excerpts, fits, fresh)
+}
+
+/// The line above the finished checkpoint a continue with no open task carries (0026 item 11, U232).
+pub const FINISHED_LINE: &str = "Last finished work in this worktree (no open task):";
+
+/// The worktree's finished checkpoint as its own block: the requested-state form under [`FINISHED_LINE`], carried whole or not at all, so the
+/// text and the id come back only when no cap cut a stored field.
+fn finished_block(conn: &Connection, r: &Row, now: i64, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Option<(String, i64)>> {
+    Ok(requested_block(conn, Some(FINISHED_LINE.to_string()), r, now, &mut Vec::new(), fits, fresh)?.and_then(|(t, id)| id.map(|id| (t, id))))
+}
+
+fn requested_block(conn: &Connection, heading: Option<String>, r: &Row, now: i64, excerpts: &mut Vec<String>, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Option<(String, Option<i64>)>> {
     let mut a = Assembly {
-        heading: (task > 0).then(|| format!("Task T{task}")),
+        heading,
         excerpts: std::mem::take(excerpts),
         checkpoint: Some((crate::recent::marked(head_line(r), fresh.mark(conn, r.occurred_ms, now)?), Checkpoint::from_row(r))),
         checkpoint_id: Some(r.id),

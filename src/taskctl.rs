@@ -15,6 +15,8 @@ pub const AMBIGUOUS: &str = "MemBaton: that name matches more than one open task
 pub const NO_ROOM: &str = "MemBaton: the task state does not fit this message; nothing was selected. Ask again.";
 pub const BAD_CONTROL: &str = "MemBaton: that task command is not complete; nothing changed.";
 pub const NOTHING_OPEN: &str = "MemBaton: there is no open task in this worktree to continue.";
+/// The recheck found the pending summary finished and no task open (it is carried as the worktree's finished work).
+pub const FINISHED_ARRIVED: &str = "MemBaton: the pending summary arrived finished; there is no open task in this worktree.";
 pub const PENDING: &str = "MemBaton: no finished handoff is available yet; one summary is still being written. It is checked once at your next message.";
 pub const SEVERAL_PENDING: &str = "MemBaton: no finished handoff is available yet and more than one summary is pending; nothing was selected.";
 pub const NEW_WORK: &str = "MemBaton: new work. No earlier task is carried into it.";
@@ -65,6 +67,12 @@ pub struct Out {
     /// Why the control itself left no checkpoint to serve, when the control knows (the closed codes of `inject::NONE_CODES`); the serving
     /// answer adds the budget and eligibility results it alone sees.
     pub code: Option<&'static str>,
+    /// A continue with no open task found the worktree's newest eligible checkpoint finished and live and carries it as its own block (0026 item
+    /// 11, U232): selects nothing and opens nothing. The serving answer reads it again and falls back to `code` when it cannot be placed whole.
+    pub finished: bool,
+    /// A pending-summary answer (or the one look at one) is this answer: it has precedence, so a finished block missed earlier waits for a later
+    /// prompt and nothing of it is sent beside it (0026 item 11).
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -511,7 +519,12 @@ fn pending_sources(conn: &Connection, ses: &Session) -> rusqlite::Result<Vec<(St
 fn pending(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Out> {
     let found = pending_sources(conn, ses)?;
     let [(host, source, generation)] = found.as_slice() else {
-        return Ok(none(if found.is_empty() { NOTHING_OPEN } else { SEVERAL_PENDING }, worktree_code(conn, ses, now)?));
+        // a pending summary's answer comes first; with none, the newest finished work of the worktree is carried (the code stands if it cannot be)
+        if found.is_empty() && finished_head(conn, ses, now)?.is_some() {
+            return Ok(Out { notice: Some(NOTHING_OPEN.into()), code: Some("finished_only"), finished: true, ..Out::default() });
+        }
+        let out = none(if found.is_empty() { NOTHING_OPEN } else { SEVERAL_PENDING }, worktree_code(conn, ses, now)?);
+        return Ok(Out { pending: !found.is_empty(), ..out });
     };
     // the same source again is the same intent (resolved or not): a repeated control adds no attempt and consumes none
     let armed: (Option<String>, Option<String>, Option<i64>) = conn.query_row(
@@ -523,7 +536,7 @@ fn pending(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Out> 
     if !same {
         conn.execute("UPDATE session SET recheck_host = ?3, recheck_session = ?4, recheck_epoch = ?5 WHERE host = ?1 AND session_id = ?2", params![ses.host.as_str(), ses.session_id, host, source, generation])?;
     }
-    Ok(none(PENDING, worktree_code(conn, ses, now)?))
+    Ok(Out { pending: true, ..none(PENDING, worktree_code(conn, ses, now)?) })
 }
 
 /// The summary commit of `host`/`session` for its pending generation `generation` (its Stop) wrote the checkpoint `head`: an intent armed
@@ -531,13 +544,23 @@ fn pending(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Out> 
 /// otherwise (finished work, another generation, a session that moved on, a result kept apart). Inside the write's own transaction.
 pub fn resolve_intents(conn: &Connection, host: &str, session: &str, generation: i64, head: i64) -> rusqlite::Result<()> {
     // a result kept apart (a mixed range, a run of another selection) is never the handoff of a single task: the intent is dropped
-    let still: bool = !policy::is_segregated(conn, head)?
+    let apart = policy::is_segregated(conn, head)?;
+    let same: bool = !apart
         && conn.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2 AND max(ifnull(stop_seq, 0), 1) = ?3 AND turn_open = 0)
-               AND EXISTS(SELECT 1 FROM task t JOIN memory m ON {} WHERE m.id = ?4 AND t.closed_ms IS NULL)", policy::TASK_HEAD_ON),
-            params![host, session, generation, head],
+            "SELECT EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2 AND max(ifnull(stop_seq, 0), 1) = ?3 AND turn_open = 0)",
+            params![host, session, generation],
             |r| r.get(0),
         )?;
+    let open: bool = same
+        && conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM task t JOIN memory m ON {} WHERE m.id = ?1 AND t.closed_ms IS NULL)", policy::TASK_HEAD_ON), [head], |r| r.get(0))?;
+    // finished work belongs to no task: the intent stays for its one look, which carries it as the worktree's finished work (0026 item 11)
+    let finished = same
+        && !open
+        && conn
+            .query_row("SELECT body FROM memory WHERE id = ?1 AND kind = 'checkpoint' AND state = 'active'", [head], |r| r.get::<_, String>(0))
+            .optional()?
+            .is_some_and(|b| !policy::Checkpoint::from_parts("", &b).unfinished());
+    let still = open || finished;
     if still {
         conn.execute("UPDATE session SET recheck_epoch = -?4 WHERE recheck_host = ?1 AND recheck_session = ?2 AND recheck_epoch = ?3", params![host, session, generation, head])?;
     } else {
@@ -556,14 +579,24 @@ pub fn recheck_prompt(conn: &Connection, ses: &Session, now: i64) -> rusqlite::R
     let (Some(h), Some(s), Some(epoch)) = intent else { return Ok(Out::default()) };
     conn.execute(&format!("UPDATE session SET {CLEAR_INTENT} WHERE host = ?1 AND session_id = ?2"), params![ses.host.as_str(), ses.session_id])?;
     // a positive value is a generation no commit named: nothing proves a result
-    if epoch < 0
-        && let Some(out) = recheck(conn, ses, &h, &s, -epoch)?
-    {
-        return Ok(Out { due: true, ..out });
+    if epoch < 0 {
+        if let Some(out) = recheck(conn, ses, &h, &s, -epoch)? {
+            return Ok(Out { due: true, ..out });
+        }
+        // the exact result its commit named is finished work (the commit kept the intent), still written by that source, and with no task open
+        // it is the worktree's newest live finished checkpoint: carried by the rule of a continue. Any other state of it (gone, unfinished,
+        // not newest) consumes the look with its code and substitutes nothing.
+        if selection(conn, ses)?.0.is_none()
+            && !crate::exclusion::is_marked(conn, &h, &s)?
+            && finished_now(conn, ses, now)?.is_some_and(|r| r.id == -epoch && r.host == h && r.session_id.as_deref() == Some(s.as_str()))
+        {
+            return Ok(Out { due: true, notice: Some(FINISHED_ARRIVED.into()), code: Some("finished_only"), finished: true, ..Out::default() });
+        }
     }
-    // the one look is a due point: it found nothing to serve, and the code is read from the worktree as it stands
+    // the one look is a due point: it found nothing to serve, and the code is read from the worktree as it stands; a finished block missed
+    // earlier waits one more prompt
     let code = if open_count(conn, ses, None)? > 0 { "no_selection" } else { worktree_code(conn, ses, now)? };
-    Ok(Out { due: true, code: Some(code), ..Out::default() })
+    Ok(Out { due: true, code: Some(code), pending: true, ..Out::default() })
 }
 
 /// The worktree's newest eligible checkpoint, as metadata: what `worktree_code` walks to, and what a recent turn is compared with.
@@ -635,6 +668,27 @@ pub fn worktree_code(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Re
         None => false,
     };
     Ok(if closed { "closed_only" } else { "no_task" })
+}
+
+/// The worktree's newest eligible checkpoint when it is finished (empty `open` and `next`) and live (not past its deadline): the id a continue
+/// with no open task carries. An expired one is left to `worktree_code` (`finished_only`).
+pub fn finished_head(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Option<i64>> {
+    let Some(Newest { id, expires_ms, .. }) = newest_eligible(conn, ses)? else { return Ok(None) };
+    if expires_ms <= now {
+        return Ok(None);
+    }
+    let body: String = conn.query_row("SELECT body FROM memory WHERE id = ?1", [id], |r| r.get(0))?;
+    Ok((!policy::Checkpoint::from_parts("", &body).unfinished()).then_some(id))
+}
+
+/// The finished checkpoint a block of it may carry now, judged again where it is served or sent again: no open task, and the worktree's
+/// newest eligible checkpoint is this live finished one.
+pub fn finished_now(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Option<Row>> {
+    if open_count(conn, ses, None)? > 0 {
+        return Ok(None);
+    }
+    let Some(id) = finished_head(conn, ses, now)? else { return Ok(None) };
+    Ok(policy::eligible_source(conn, &ses.project_id, id)?.filter(|r| r.kind == "checkpoint" && r.worktree_id.as_deref() == Some(ses.worktree_id.as_str()) && r.state == "active"))
 }
 
 /// The delta head of the selected task a prompt's delta may carry: not yet served to this session as a requested state (that block is the

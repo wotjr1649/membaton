@@ -3238,6 +3238,36 @@ fn the_previous_checkpoint_is_the_sessions_own_before_the_one_it_received_before
     assert_eq!(prev_points(&lab), ["prev:none", "prev:own", "prev:received_new", "prev:received"]);
 }
 
+/// 0026 P3b (U232): the finished work a continue carried is a whole delivery of its checkpoint (`source` `finished`, a prompt row), so the
+/// summarizer's previous-checkpoint choice takes it up like any handoff received, once it is delivered.
+#[test]
+fn the_finished_work_a_continue_carried_is_a_received_handoff_once_delivered() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let finished = sum_row(&lab, "claude", "other", "FinishedGoal", &[], &[]);
+    let n = {
+        let c = lab.core.conn();
+        let n = policy::next_seq(&c).unwrap();
+        c.execute(
+            "INSERT INTO delivery(rowid, host, session_id, nonce, kind, source, attempt, served_ms, state, memory_id) VALUES (?1, 'codex', 'B', 'f1', 'prompt', 'finished', 1, ?2, 'pending', ?3)",
+            rusqlite::params![n, t, finished],
+        )
+        .unwrap();
+        n
+    };
+    // not delivered yet (or never): nothing was received
+    pend(&lab, "B", "b work", t);
+    lab.check(t + 6 * MIN);
+    assert!(lab.fake.inputs()[0].starts_with("Previous checkpoint:\n(none)\n"), "{}", lab.fake.inputs()[0]);
+    lab.sql(&format!("UPDATE delivery SET state = 'delivered' WHERE rowid = {n}"));
+    pend(&lab, "C", "c work", t + 7 * MIN);
+    lab.sql(&format!("UPDATE delivery SET session_id = 'C' WHERE rowid = {n}"));
+    lab.check(t + 13 * MIN);
+    let input = &lab.fake.inputs()[1];
+    assert!(input.starts_with("Previous checkpoint:\nGoal: FinishedGoal"), "{input}");
+    assert_eq!(prev_points(&lab).last().map(String::as_str), Some("prev:received"));
+}
+
 #[test]
 fn a_received_row_counts_only_when_delivered_whole_of_this_worktree_and_eligible_and_the_newest_wins() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
@@ -11705,7 +11735,7 @@ fn replay_a_records(host: Host) -> Vec<Value> {
 }
 
 #[test]
-fn synthetic_one_turn_replay_a_finished_answer_reaches_no_task_and_the_next_host_is_told_so() {
+fn synthetic_one_turn_replay_a_finished_answer_reaches_no_task_and_the_next_host_is_told_so_and_gets_it_as_finished_work() {
     for (a_host, b_host) in [(Host::Claude, Host::Codex), (Host::Codex, Host::Claude)] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let (t, tp) = (lab.t, lab.transcript("a"));
@@ -11721,17 +11751,18 @@ fn synthetic_one_turn_replay_a_finished_answer_reaches_no_task_and_the_next_host
         let row = &lab.checkpoints()[0];
         let task: Option<i64> = lab.core.conn().query_row("SELECT task_id FROM memory WHERE id = ?1", [row.id], |r| r.get(0)).unwrap();
         assert_eq!((task, policy::Checkpoint::from_row(row).unfinished()), (None, false), "{a_host:?}: a finished checkpoint belongs to no task");
-        // B starts in the same worktree: a start that has nothing to say prints nothing, and the continue request finds no open task
+        // B starts in the same worktree: a start that has nothing to say prints nothing, and the continue request finds no open task: it says
+        // so and (U232) carries the finished checkpoint as its own block
         assert_eq!(lab.hook(b_host, "session-start", "B", None, t + 7 * MIN).output, "", "{a_host:?}");
         let ctl = membaton::control::parse("Continue the work from the previous session and finish it.");
         let out = lab.core.hook_at(b_host, &HookRequest { ctl, ..lab.req(b_host, "prompt", "B", None) }, t + 8 * MIN).output;
-        assert!(out.contains(membaton::taskctl::NOTHING_OPEN) && !out.contains("Goal:") && !out.contains("membaton-data"), "{a_host:?}: {out}");
+        assert!(out.contains(membaton::taskctl::NOTHING_OPEN) && out.contains(membaton::inject::FINISHED_LINE) && out.contains("Goal: the export"), "{a_host:?}: {out}");
         let points: Vec<String> = {
             let c = lab.core.conn();
             let mut st = c.prepare("SELECT point FROM metrics WHERE session_id = 'B' AND point LIKE 'inject_none:%'").unwrap();
             st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
-        assert_eq!(points, ["inject_none:finished_only"], "{a_host:?}");
+        assert!(points.is_empty(), "{a_host:?}: carried, so no code: {points:?}");
     }
 }
 
@@ -11803,7 +11834,7 @@ fn inject_none_points(lab: &Lab, sid: &str) -> Vec<String> {
 }
 
 #[test]
-fn three_turn_hook_shape_main_ordering_summary_first_then_the_next_host_starts() {
+fn three_turn_hook_shape_main_ordering_summary_first_then_the_next_host_starts_and_continues_into_it() {
     for (a_host, b_host) in [(Host::Claude, Host::Codex), (Host::Codex, Host::Claude)] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
@@ -11822,8 +11853,8 @@ fn three_turn_hook_shape_main_ordering_summary_first_then_the_next_host_starts()
         assert_eq!(lab.hook(b_host, "session-start", "B", None, t + 9 * MIN).output, "", "{a_host:?}");
         let ctl = membaton::control::parse("Continue the work from the previous session and finish it.");
         let out = lab.core.hook_at(b_host, &HookRequest { ctl, ..lab.req(b_host, "prompt", "B", None) }, t + 10 * MIN).output;
-        assert!(out.contains(membaton::taskctl::NOTHING_OPEN) && !out.contains("Goal:") && !out.contains("membaton-data"), "{a_host:?}: {out}");
-        assert_eq!(inject_none_points(&lab, "B"), ["inject_none:finished_only"], "{a_host:?}");
+        assert!(out.contains(membaton::taskctl::NOTHING_OPEN) && out.contains(membaton::inject::FINISHED_LINE) && out.contains("Goal: the export"), "{a_host:?}: {out}");
+        assert!(inject_none_points(&lab, "B").is_empty(), "{a_host:?}: carried, so no code");
     }
 }
 
@@ -11843,9 +11874,9 @@ fn three_turn_hook_shape_now_ordering_the_next_host_asks_before_the_summary_exis
         lab.check(t + 8 * MIN);
         assert_eq!(lab.outcomes(), ["written"], "{a_host:?}");
         let second = lab.hook(b_host, "prompt", "B", None, t + 9 * MIN).output;
-        assert!(!second.contains("Goal:") && !second.contains("membaton-data"), "{a_host:?}: {second}");
-        // the request itself found nothing (no checkpoint existed: no_task); the finished summary dropped the armed look at its commit, so the
-        // ordinary second prompt is not due and writes nothing: one code for the one request
+        // (U232) the commit named finished work, which keeps the armed look: the one look carries it as the worktree's finished work
+        assert!(second.contains(membaton::taskctl::FINISHED_ARRIVED) && second.contains(membaton::inject::FINISHED_LINE) && second.contains("Goal: the export"), "{a_host:?}: {second}");
+        // the request itself found nothing (no checkpoint existed: no_task); the look carried, so it writes none
         assert_eq!(inject_none_points(&lab, "B"), ["inject_none:no_task"], "{a_host:?}");
     }
 }

@@ -81,7 +81,7 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 
 ### Freshness of an injected checkpoint
 
-When a checkpoint body is rendered into a requested task state, a block sent again or a delta, its head line ends, inside the brackets, with "· N newer turns not yet summarized" when N is more than 0: N counts the eligible turns above (the receiving session's own included, no window) of the checkpoint's worktree that closed after the checkpoint's work time. The count reads no prompt or answer text and follows the same read bounds; when a bound was reached or a source was withheld it is a lower bound shown as "N+", and beyond 9 it shows "9+". It is live at every render, so a delta sent again may show a newer count, and it counts in the host budget; it adds no call. `memory_get`, `membaton show` and the summarizer's previous checkpoint do not carry it. No mark, or N = 0, does not vouch for the checkpoint's accuracy.
+When a checkpoint body is rendered into a requested task state, the finished block of a continue, a block sent again or a delta, its head line ends, inside the brackets, with "· N newer turns not yet summarized" when N is more than 0: N counts the eligible turns above (the receiving session's own included, no window) of the checkpoint's worktree that closed after the checkpoint's work time. The count reads no prompt or answer text and follows the same read bounds; when a bound was reached or a source was withheld it is a lower bound shown as "N+", and beyond 9 it shows "9+". It is live at every render, so a delta sent again may show a newer count, and it counts in the host budget; it adds no call. `memory_get`, `membaton show` and the summarizer's previous checkpoint do not carry it. No mark, or N = 0, does not vouch for the checkpoint's accuracy.
 
 ### Labels
 
@@ -95,22 +95,30 @@ When a checkpoint body is rendered into a requested task state, a block sent aga
 
 [U231](decisions.md#u231). A checkpoint is **due** at a valid resume or task selection, a "continue" (the first-line controls of [hosts.md](hosts.md#first-line-controls) that continue or select) and the one look of a pending-handoff recheck ([delivery.md](delivery.md#the-prompt-answer)). Not due: a request id the host repeats (a retransmission of a request already answered and counted), an ordinary or late start (it carries no checkpoint body by design), a prompt with no such request, a list, analysis, close, group, rename or new-work control, a control that is neither applied nor answered because a later one came first, and an excluded session ([scope-session.md](scope-session.md)), which records nothing.
 
-- A due injection that carried no checkpoint writes one `metrics` row with the point `inject_none:<code>`, 0 items and 0 characters, beside its usual row or alone when it had none. A checkpoint is carried by a requested task block, a task block sent again or a delta that renders it whole.
+- A due injection that carried no checkpoint writes one `metrics` row with the point `inject_none:<code>`, 0 items and 0 characters, beside its usual row or alone when it had none. A checkpoint is carried by a requested task block, a task block sent again, a delta that renders it whole or the [finished block of a continue](#finished-work-on-continue) (sent again or not).
 - The code is the result the selection and fitting path itself found as it happened, taken before any rollback of the selection (a request that did not fit is put back), never recomputed from the final rows. First applicable wins:
 
 | Code | State |
 | --- | --- |
-| `budget` | A checkpoint was selected but did not fit the host budget |
+| `budget` | A checkpoint was selected, or finished work was to be carried by a continue, but it did not fit the host budget |
 | `no_checkpoint` | The selected or requested task has no eligible checkpoint, or no open task answers the number or name |
 | `no_selection` | The worktree has open tasks and none was selected or chosen (a question was asked, or a name matched several) |
-| `finished_only` | No open task, and the worktree's newest eligible checkpoint is finished (empty `open` and `next`) |
+| `finished_only` | No open task, and the worktree's newest eligible checkpoint is finished (empty `open` and `next`) and was not carried: it has expired, or a pending summary's answer came first ([Finished work on continue](#finished-work-on-continue)) |
 | `closed_only` | No open task, and the newest eligible checkpoint is unfinished but its task is closed or its row has expired |
 | `no_task` | No open task, and the worktree has no eligible checkpoint or its newest eligible checkpoint is unfinished with no task (a late ordinary row) |
 
 - The worktree's newest eligible checkpoint is the first of its active checkpoints in [work order](storage.md#work-order) that is not kept apart, was not written by an excluded session and has no forgotten ancestor; its two groups in the worktree's checkpoint index (protected, then not) are walked newest first by keyset pages of a few rows and merged in work order past ineligible rows ([U104](decisions.md#u104)), judged from metadata only (the session's exclusion and the forgotten-ancestor existence query), so an ineligible row never hides an older eligible one; the body of the one chosen row is read once.
 - A request id the host repeats is a retransmission of a request already answered and counted: it is **not due**, writes no code row whatever its first answer found, and applies nothing again. A resend of the selected head, or of a delta whose full range holds the currently selected head, counts as carrying it when it is placed and as `budget` when it did not fit; a resent delta that holds no selected checkpoint (only decisions, or a checkpoint no longer selected) is not a checkpoint's fitting. A new delta is `budget` only when the page it read and fitted held the selected head.
 - Every due outcome without a checkpoint reaches exactly one code. The list is closed, carries no text, adds no column or table, and follows `metrics.enabled` and the metrics pruning ([storage.md](storage.md)). [Doctor](distribution.md#doctor) counts the codes per host.
-- A finished checkpoint belongs to no task ([storage.md](storage.md#tasks)): a start carries none and "continue" finds none, which `finished_only` records.
+- A finished checkpoint belongs to no task ([storage.md](storage.md#tasks)): a start carries none; a "continue" with no open task carries the live one as [finished work](#finished-work-on-continue), and `finished_only` records the case where it is not.
+
+### Finished work on continue
+
+[U232](decisions.md#u232), amending [U122](decisions.md#u122) and [U125](decisions.md#u125) for this case only.
+
+- **When.** A continue request without a target ([first-line controls](hosts.md#first-line-controls)) finds no open task in the worktree, no pending summary of it answers first, and the worktree's newest eligible checkpoint (the reader of the codes above) is finished (empty `open` and `next`) and live (not expired; an expired one stays `finished_only`). At the one look of a pending-handoff recheck, an arriving summary that is finished, with no task open, is carried by the same rule; a pending summary's own answer and its recheck come first, and several pending summaries carry nothing. A continue with a target, the `closed_only` and `no_task` states, starts and a repeated request id are unchanged.
+- **The answer.** The user notice that no task is open stays. The data block is its own, whole or not at all (never cut): the line "Last finished work in this worktree (no open task):", then the checkpoint in the requested-state form (head line with the [freshness mark](#freshness-of-an-injected-checkpoint), Goal, Changed, Why, Relies on, Tried, Open, Next), within the checkpoint limit and the host budget. It is fitted before any other part of the answer, as a requested state is; when it does not fit whole, nothing of it is sent and the code is `budget`. A carried block writes no `inject_none` row.
+- **Effects.** It selects nothing, opens or reopens no task and leaves task continuity unchanged. Its ledger row has `source` `finished` and the checkpoint's id as a whole delivery ([delivery.md](delivery.md#the-ledger)); it is sent again, and withdrawn, by the rule there. A fresh continue request of the same session carries it again.
 
 ### Common
 
