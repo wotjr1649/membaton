@@ -772,7 +772,7 @@ class Rep:
             time.sleep(15)
             self.guard_summary()
             q = dbq(db, sids)
-            if q["done"] and not q["pending"]:  # written, or a terminal answer such as skip
+            if summary_final(q):  # a consuming outcome and nothing pending
                 break
         q = dbq(db, sids)
         q["waited_s"] = round(time.time() - t0)
@@ -1408,12 +1408,17 @@ class SummaryNotFinal(EvalAbort):
         super().__init__("backend", detail)
 
 
-# Outcomes the product's summarizer logs without a fault (summarizer/mod.rs, setup.rs): the seed check 'test', the sample call, a written or skipped
-# summary, the language rule's corrective round, a rejected or superseded one, a vanished source. Every other word is a fault; of those the
-# product names setup_error, limited, failed, input_fault and cap_invalid, and only those words are ever kept (an unknown one is stored as "unknown").
-SUMMARY_OK = ("test", "sample", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone")
+# Every outcome the product logs in summary_log (summarizer/digest.rs, setup.rs, turn.rs; selfcheck scans them): without a fault, the seed check 'test';
+# a written or skipped summary; the language rule's corrective round; a rejected, superseded or vanished one; a malformed answer, which the product retries once on
+# the same turns ('malformed') and then skips ('skipped_malformed'); a legacy session's work consumed without a call ('skipped_legacy'); the retention drop of old
+# turns ('dropped_old'). Every other word is a fault; the product names setup_error, limited, failed and cap_invalid, and only those words are ever kept (an
+# unknown one is stored as "unknown").
+SUMMARY_OK = ("test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone", "malformed", "skipped_malformed", "skipped_legacy", "dropped_old")
+# The outcomes after which a group's turns are consumed (its pending work cleared). Not 'malformed' (retried), 'skipped_legacy' (no new turn's summary),
+# 'rejected' (Take::Hold) or 'source_gone' (Take::Keep): those consume nothing, and pending can clear later by the retention drop alone.
+SUMMARY_DONE = ("written", "skip", "skipped_clean", "skipped_malformed")
 SUMMARY_POLL = 5  # seconds between looks at the summary log during a host turn
-SUMMARY_FAULT_WORDS = ("setup_error", "limited", "failed", "input_fault", "cap_invalid")
+SUMMARY_FAULT_WORDS = ("setup_error", "limited", "failed", "cap_invalid")
 
 
 def worker_link_supported(mbhome):
@@ -2103,25 +2108,44 @@ def guard_checks(check, tmp, planted):
         check("Codex: a failing command inside a finished turn is valid", rec("codex", {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1}}, {"type": "turn.completed"}), False)
 
         # ---- the summary log, in the product's real shape ----
-        src = "".join((REPO / "src" / "summarizer" / f).read_text(encoding="utf-8") for f in ("mod.rs", "setup.rs"))
-        words = set(re.findall(r'(?:row2?\(|LogRow::of\(|outcome: |outcome = |\()"([a-z_]+)"', src)) & set(re.findall(r'"([a-z_]+)"', src))
-        known = set(SUMMARY_OK) | set(SUMMARY_FAULT_WORDS)
-        product = {"test", "sample", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone", "setup_error", "limited", "failed", "input_fault", "cap_invalid"}
-        check("every outcome word the product logs is classified", sorted((product & words) - known), [])
-        check("the classification names only words the product logs", sorted(known - words), [])
+        SUMMARY_LOG_SQL = ("CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT, model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, "
+                           "out_tokens INTEGER, latency_ms INTEGER, dropped_turns INTEGER, prompt_sha TEXT);")  # src/db.rs: the table, then dropped_turns and prompt_sha
+        # every source that writes a summary_log row (a LogRow or an INSERT into it, SQL string literals included), and every outcome word they write
+        sources = {f.name: f.read_text(encoding="utf-8") for f in sorted((REPO / "src").rglob("*.rs"))}
+        sources = {n: t for n, t in sources.items() if re.search(r"INSERT INTO summary_log|\bLogRow\b", t)}
+        check("the source files that log a summary outcome", sorted(sources), ["digest.rs", "mod.rs", "setup.rs", "turn.rs"])
+        words = set()
+        for t in sources.values():
+            for pat in (r'(?:\brow2?|LogRow::none)\("([a-z_]+)"', r'\boutcome(?:: | = )"([a-z_]+)"', r'\("([a-z_]+)", (?:None|Some)\b',
+                        r"INSERT INTO summary_log\([^)]*\)\s*VALUES\s*\([^)]*'([a-z_]+)'"):
+                words |= set(re.findall(pat, t))
+        product = {"test", "written", "skip", "skipped_clean", "language", "rejected", "stale", "source_gone", "malformed", "skipped_malformed", "skipped_legacy",
+                   "dropped_old", "cap_invalid", "setup_error", "limited", "failed"}
+        done_words = {"written", "skip", "skipped_clean", "skipped_malformed"}  # the outcomes that consume a group (rejected is held, source_gone kept: Take::Hold, Take::Keep)
+        check("the outcome words the product logs", sorted(words), sorted(product))
+        check("the classification is exactly the product's words", sorted(set(SUMMARY_OK) | set(SUMMARY_FAULT_WORDS)), sorted(product))
+        check("no word is both fine and a fault", sorted(set(SUMMARY_OK) & set(SUMMARY_FAULT_WORDS)), [])
+        check("the completion list is exactly the consuming outcomes", sorted(SUMMARY_DONE), sorted(done_words))
+        db_rs = (REPO / "src" / "db.rs").read_text(encoding="utf-8")
+        check("the synthetic schema's columns are in the product's schema",
+              [x in db_rs for x in ("pending_ms INTEGER", "ADD COLUMN dropped_turns", "ADD COLUMN prompt_sha", "model TEXT, outcome TEXT")] + ["DROP COLUMN pending_ms" in db_rs],
+              [True, True, True, True, False])
 
         def sdb(rep, outcomes):
             rep.mbhome.mkdir(parents=True, exist_ok=True)
             c = sqlite3.connect(rep.mbhome / "membaton.db")
-            c.execute("CREATE TABLE summary_log(at_ms INTEGER NOT NULL, host TEXT, session_id TEXT, backend TEXT, model TEXT, outcome TEXT, in_chars INTEGER, in_tokens INTEGER, out_tokens INTEGER, latency_ms INTEGER)")
+            c.execute(SUMMARY_LOG_SQL)
             for i, o in enumerate(outcomes):
                 sid = None if o == "test" else "S1"
-                c.execute("INSERT INTO summary_log VALUES (?,?,?,?,?,?,?,?,?,?)", (i, None if o == "test" else "claude", sid, "codex", "m", o, 10, 5, 5, 100))
+                c.execute("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (i, None if o == "test" else "claude", sid, "codex", "m", o, 10, 5, 5, 100))
             c.commit()
             c.close()
-        for outcomes, want in ((["test"], None), (["test", "written", "skip", "language", "sample", "skipped_clean", "rejected", "stale", "source_gone"], None),
+        for outcomes, want in ((["test"], None), (["test", *sorted(set(SUMMARY_OK) - {"test"})], None), (["test", "malformed"], None), (["test", "malformed", "skipped_malformed"], None),
+                               (["test", "skipped_legacy"], None), (["test", "dropped_old"], None),
                                (["test", "failed"], ["failed"]), (["test", "written", "limited"], ["limited"]), (["test", "setup_error"], ["setup_error"]),
-                               (["test", "input_fault"], ["input_fault"]), (["test", "<b>hostile detail</b>"], ["unknown"])):
+                               (["test", "cap_invalid"], ["cap_invalid"]),
+                               (["test", "input_fault"], ["unknown"]), (["test", "sample"], ["unknown"]), (["test", "<b>hostile detail</b>"], ["unknown"])):
             rep = mk("sum-" + secrets.token_hex(3))
             sdb(rep, outcomes)
             stopped = []
@@ -2132,6 +2156,59 @@ def guard_checks(check, tmp, planted):
             except EvalAbort as e:
                 got = (rep.out.get("summary_faults"), len(stopped)) if e.reason == "backend" else e.reason
             check(f"summary log {outcomes[1:] or outcomes}: the good test row passes, a later fault stops the run", got, (None, 0) if want is None else (want, 1))
+
+        # ---- when a group's summary is final: the product's current schema and outcomes, read by the same query as a live run ----
+        def fdb(name, rows, pending):
+            d = tmp / name
+            d.mkdir()
+            c = sqlite3.connect(d / "membaton.db")
+            c.executescript(SUMMARY_LOG_SQL + """CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL, pending_ms INTEGER, PRIMARY KEY(host, session_id));
+                CREATE TABLE memory(id INTEGER PRIMARY KEY, seq INTEGER, kind TEXT, topic_key TEXT, state TEXT, trust TEXT, host TEXT, title TEXT, body TEXT);""")
+            c.executemany("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES (?, 'claude', 'A1', 'codex', 'm', ?, 100)", list(enumerate(rows)))
+            c.execute("INSERT INTO session(host, session_id, pending_ms) VALUES ('claude', 'A1', ?)", (1 if pending else None,))
+            c.commit()
+            c.close()
+            return d
+        final = lambda rows, pending: summary_final(dbq(fdb("f-" + secrets.token_hex(3), rows, pending) / "membaton.db", {"A1"}))
+        check("malformed, retried and still pending, is not final", final(["malformed"], True), False)
+        check("malformed then skipped_malformed, nothing pending, is final", final(["malformed", "skipped_malformed"], False), True)
+        check("malformed then skipped_malformed that leaves pending work is not final", final(["malformed", "skipped_malformed"], True), False)
+        check("a written result that leaves pending work is not final", final(["written"], True), False)
+        check("skipped_legacy alone never marks a new turn done", final(["skipped_legacy"], False), False)
+        check("rejected alone (held, nothing consumed) is not final", final(["rejected"], False), False)
+        check("source_gone alone (kept, nothing consumed) is not final", final(["source_gone"], False), False)
+        check("rejected then the retention drop clearing pending is not final", final(["rejected", "dropped_old"], False), False)
+        check("source_gone then the retention drop clearing pending is not final", final(["source_gone", "dropped_old"], False), False)
+        check("skipped_legacy and a retried malformed answer is not final", final(["skipped_legacy", "malformed"], True), False)
+        check("each outcome alone, nothing pending: only a consuming one is final", sorted(o for o in product if final([o], False)), sorted(done_words))
+        # both waits on that data: a retried malformed answer that never finishes fails at the 900 s limit before anything is observed or hidden; a finished one goes on
+        saved_time = g["time"]
+
+        class Clock2:
+            t = 0.0
+            time = staticmethod(lambda: Clock2.t)
+            sleep = staticmethod(lambda s: setattr(Clock2, "t", Clock2.t + s))
+            strftime = staticmethod(saved_time.strftime)  # log() stamps its lines
+        try:
+            g["time"] = Clock2
+            unfinished = "failed after 900 s; nothing observed or hidden"
+            for rows, pending, want in ((["malformed"], True, unfinished), (["rejected", "dropped_old"], False, unfinished), (["source_gone", "dropped_old"], False, unfinished),
+                                        (["malformed", "skipped_malformed"], False, "went on; ['observe', 'hide']")):
+                for path in ("main", "now"):
+                    d = fdb("w-" + secrets.token_hex(3), rows, pending)
+                    st = type("Stub2", (), {"mbhome": d, "a_host": "claude", "claude_sids": {"A1"}, "codex_threads": set(), "out": {}, "ev": d, "secret": "unused-secret", "calls": [],
+                                            "guard_summary": lambda self: None, "observe_checkpoint": lambda self: self.calls.append("observe"),
+                                            "hide": lambda self, keep=None: self.calls.append("hide") or []})()
+                    Clock2.t = 0.0
+                    try:
+                        (Rep.wait_summary(st) if path == "main" else Rep.finish_now_summary(st, d / "membaton.db", {"A1"}, {"B1"}, {}))
+                        got = "went on"
+                    except SummaryNotFinal:
+                        got = f"failed after {Clock2.t:.0f} s" if Clock2.t >= 900 else "failed early"
+                    got = f"{got}; {st.calls or 'nothing observed or hidden'}"
+                    check(f"{path} wait on {rows}, pending {pending}", got, want)
+        finally:
+            g["time"] = saved_time
 
         # ---- seed: a setup fault ends before the paid summarizer check ----
         g["bootstrap_token"] = lambda home: None
@@ -3131,7 +3208,7 @@ def dbq(db, sids):
     pend = rows(f"SELECT session_id FROM session WHERE pending_ms IS NOT NULL AND session_id IN ({marks})", tuple(sids))
     mem = rows("SELECT id, kind, topic_key, state, trust, host, title, body FROM memory ORDER BY seq")
     c.close()
-    done = sum(r["outcome"] in ("written", "skip", "skipped_clean", "rejected", "source_gone") for r in sl)
+    done = sum(r["outcome"] in SUMMARY_DONE for r in sl)
     return {"written": sum(r["outcome"] == "written" for r in sl), "done": done, "pending": len(pend), "summary_log": sl, "memory": mem}
 
 

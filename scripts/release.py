@@ -6,10 +6,10 @@ python -I scripts/release.py --check
     daemon API); scripts/installer.ps1 holds __VERSION__ and __SHA256__ exactly once each.
 python -I scripts/release.py X.Y.Z
     On commit A (main, clean, the version set), after the release workflow made the draft v<X.Y.Z>: downloads
-    the draft's membaton.exe, membaton.exe.sha256 and install.ps1 into a new empty folder (never runs them), checks
+    the draft's membaton.exe, membaton.exe.sha256 and install.ps1 into a temporary folder (never runs them), checks
     the hash, that install.ps1 is the template with exactly the version and that hash filled in, and the build
-    attestation (signer workflow, main and commit A), then commits B on A changing only both
-    release.json, and prints the user's next steps.
+    attestation (signer workflow, main and commit A), removes the folder when it ends (also on failure), then
+    commits B on A changing only both release.json, and prints the user's next steps.
 """
 
 import hashlib
@@ -157,17 +157,18 @@ def release(version):
     a = run("git", "rev-parse", "HEAD").strip()
 
     draft = find_draft(version)
-    folder = Path(tempfile.mkdtemp(prefix="membaton-release-"))
-    for name in ("membaton.exe", "membaton.exe.sha256", "install.ps1"):
-        download(draft, name, folder / name)
-    exe, line = folder / "membaton.exe", (folder / "membaton.exe.sha256").read_bytes()
-    digest = hashlib.sha256(exe.read_bytes()).hexdigest()
-    if line != (digest + "\n").encode():
-        sys.exit("membaton.exe.sha256 is not the exe's SHA-256 as 64 lowercase hex and a newline")
-    errors = installer_errors((folder / "install.ps1").read_bytes(), (ROOT / INSTALLER).read_bytes(), version, digest)
-    if errors:
-        sys.exit("\n".join(errors))
-    run("gh", "attestation", "verify", str(exe), "-R", REPO, "--signer-workflow", WORKFLOW, "--source-ref", SOURCE_REF, "--source-digest", a)
+    with tempfile.TemporaryDirectory(prefix="membaton-release-") as tmp:
+        folder = Path(tmp)
+        for name in ("membaton.exe", "membaton.exe.sha256", "install.ps1"):
+            download(draft, name, folder / name)
+        exe, line = folder / "membaton.exe", (folder / "membaton.exe.sha256").read_bytes()
+        digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+        if line != (digest + "\n").encode():
+            sys.exit("membaton.exe.sha256 is not the exe's SHA-256 as 64 lowercase hex and a newline")
+        errors = installer_errors((folder / "install.ps1").read_bytes(), (ROOT / INSTALLER).read_bytes(), version, digest)
+        if errors:
+            sys.exit("\n".join(errors))
+        run("gh", "attestation", "verify", str(exe), "-R", REPO, "--signer-workflow", WORKFLOW, "--source-ref", SOURCE_REF, "--source-digest", a)
 
     data = (json.dumps({"version": version, "api": daemon_api(), "url": url(version), "sha256": digest}, indent=2) + "\n").encode()
     if release_errors(data, version, daemon_api()):
@@ -181,7 +182,7 @@ def release(version):
     b = run("git", "rev-parse", "HEAD").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", b):
         sys.exit(f"commit B {b} is not 40 lowercase hex; the catalogs cannot name it")
-    print(f"Commit B {b} on A {a}; {folder} holds the checked files. Nothing was pushed. Your next steps:")
+    print(f"Commit B {b} on A {a}; the downloaded files were checked and removed. Nothing was pushed. Your next steps:")
     print("  git push origin main")
     print(f"  gh api -X PATCH repos/{REPO}/releases/{draft['id']} -f tag_name=v{version} -f target_commitish={b} -F draft=false")
     for plugin, catalog in (("plugin/claude", ".claude-plugin/marketplace.json"), ("plugin/codex", ".agents/plugins/marketplace.json")):

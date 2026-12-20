@@ -1,6 +1,6 @@
 # 0016 Process and resource ownership: Status
 
-- State: paused on 2026-12-12 (0017 opened by U99); its carried measurements are still read when due, and it closes after them.
+- State: closed on 2026-12-20 under [U229](../../specs/decisions.md#u229) (paused on 2026-12-12 by 0017's opening, U99).
 - Scope: [intent.md](intent.md), [spec.md](spec.md), [plan.md](plan.md); P0 rulings [U97](../../specs/decisions.md#u97) (D1 U93's items plus P0 rows 1 to 11; D2 an unanswering old daemon with the installed image is ended; D3 proxy variables to summarizer children only; D4 no handoff evaluation); build defects [U98](../../specs/decisions.md#u98) (rows 20, 21).
 - Spec audit: PASS (audit 6 of 6, 2026-12-11; reports private in `artifacts/0016/`).
 - Built P1 (runner with suspended start into a job; git cap and incomplete facts; breakaway script identities) and P2 (backends on the runner, the daemon's job, spawn errors, proxy): each to Codex ACCEPT after CHANGES; tests, clippy, breakaway, Codex c8 and load tests pass. The fixture-git flake was a leaked test folder reused under a recycled pid; tests that do not test git's limit give it 20 s.
@@ -10,5 +10,6 @@
 - P8 whole-change review: CHANGES, then three re-reviews to ACCEPT. Fixed: handles kept to the end check in handoff and rollback; every test cleanup ends only a pinned pid and creation time; sleeps and retries capped by their deadlines; a failed download is removed; no git while the database connection is held; relay D1 (a request answered with nothing for its id gets -32005) and D2 (HTTP writes share the exchange deadline); load-sensitive tests ordered by barriers (Codex root-cause analyses in private artifacts). Tests 801 pass, clippy clean, load tests 10, breakaway 39 of 39, Codex c8 pass.
 - Claude c8 (herdr pane, 2026-12-12) passes: read and proxy quote the codeword; no extra hooks started. Released as 0.10.0 (2026-12-12): built from 4f47f93 after a test-only fix for wall-clock UTC day boundaries (the first build failed at 23:59 UTC); tag v0.10.0 on 307a1c1; both catalogs at v0.10.0.
 - Update and doctor read at 0.10.0 (2026-12-12): every row ok; the old exe is listed as in use by the running sessions' relays, removed after they end.
-- P9: contracts moved into docs/specs (spec 13), Codex review ACCEPT after one round. Carried measurement 3 read on 2026-12-12: pass.
-- Carried measurement 4 completed at [0012 P10](../0012-lineage/status.md). Next action: measurements 1 (`audit.yml`, 2026-12-14) and 2 (on or after 2026-12-17), then close 0016 and update U93.
+- P9: contracts moved into docs/specs (spec 13), Codex review ACCEPT after one round. Carried measurement 3 read on 2026-12-12: pass; measurement 4 completed at [0012 P10](../0012-lineage/status.md).
+- Measurement 1 (the first scheduled `audit.yml` run) completed without a finding.
+- Measurement 2 ([spec](spec.md) section 10, item 2) could not be verified for the full week: delivery retention had removed its first days before it was read. The part still held met the criterion, and the owner closed 0016 on that part as an exception ([U229](../../specs/decisions.md#u229)); the counts, dates and query stay in private evidence.

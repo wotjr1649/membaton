@@ -428,6 +428,9 @@ print("ok")
     .unwrap();
     let o = Command::new("python").args(["-I", "-B"]).arg(&prog).arg(repo().join("scripts/release.py")).arg(repo().join("scripts/installer.ps1")).arg(asset).arg(VERSION).arg(sha).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "ok", "{}", String::from_utf8_lossy(&o.stderr));
+    // the offline lifetime check of release()'s download folder (0025)
+    let o = Command::new("python").args(["-I", "-B"]).arg(repo().join("scripts/test_release.py")).output().unwrap();
+    assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
 #[test]
