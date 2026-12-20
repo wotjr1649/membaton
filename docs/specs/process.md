@@ -38,6 +38,8 @@ cargo test
 cargo clippy --all-targets
 ```
 
+Debug and test builds carry line tables only (`[profile.dev] debug = "line-tables-only"` in `Cargo.toml`, [U228](decisions.md#u228)): panics and backtraces keep file and line, and a debugger shows no local variables; set `CARGO_PROFILE_DEV_DEBUG=full` for a session that needs them. Release builds are unchanged.
+
 Healthy output: every `test result: ok.` line shows `0 failed` (the `#[ignore]`d load and breakaway tests are listed as ignored); clippy ends with `Finished` and prints no warning or error lines.
 
 Tests and spikes use `MEMBATON_TEST_HOME` (debug builds only, [settings](settings.md)) and give their daemon its own free `daemon.port`, because the real daemon holds its configured port. Test and spike `codex exec` runs pass `-c features.hooks=false`; checks that need hooks set `CODEX_HOME` to a test-only home outside the repository ([U13](decisions.md#u13)).
