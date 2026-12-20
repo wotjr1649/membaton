@@ -1048,11 +1048,19 @@ class Rep:
             except sqlite3.Error as e:
                 self.out["language"] = {"error": str(e)}
 
+    def count_records(self):
+        """The test database's counts for the report (counts only), taken before whichever cleanup removes it; a later call keeps the
+        record of an earlier one when the database is already gone."""
+        db = self.mbhome / "membaton.db"
+        if db.exists() or "db_counts" not in self.out:
+            self.out["db_counts"] = db_counts(db)
+
     def retire_memory(self):
         """After B-on: off and ideal stand for a user without MemBaton, so its database and logs go out of their reach
         (the verify run saw a B-off open ../mbhome/membaton.db with sqlite3)."""
         self.measure_memory()
         self.stop_daemon()  # raises when it cannot prove the daemon exited: nothing is deleted under a live process
+        self.count_records()
         if getattr(self.args, "release", None):
             self.args.release.measure(self)
         for _ in range(5):
@@ -1075,6 +1083,10 @@ class Rep:
             self.stop_daemon()
         except EvalAbort as e:
             self.deferred = self.deferred or e.deferred  # a daemon not proven gone: nothing it uses is deleted
+        try:
+            self.count_records()
+        except Exception:
+            self.out["db_counts"] = {"metrics": {}, "delivery": {}, "unread": ["db"]}
         removed = []  # Claude's state lives in the test profiles, removed with the test folder
         if not self.deferred:
             for th in self.codex_threads:
@@ -1943,6 +1955,36 @@ def summary_faults(db):
         return sorted({r[0] if r[0] in SUMMARY_FAULT_WORDS else "unknown" for r in c.execute("SELECT outcome FROM summary_log") if r[0] not in SUMMARY_OK})
     finally:
         c.close()
+
+
+COUNT_LABEL = re.compile(r"[a-z_:]{1,40}")
+
+
+def db_counts(db):
+    """Counts only, read-only, no text (spec 0027 item 3): metrics rows per point for inject_none:* and recent_withheld:*, delivery rows per
+    source (finished included). A label outside the closed-code shape counts as "other". A table or the file that cannot be read is named in
+    "unread" and never stops the run."""
+    out = {"metrics": {}, "delivery": {}, "unread": []}
+    if not regular(db, links=1):
+        out["unread"] = ["db"]
+        return out
+    label = lambda s: s if isinstance(s, str) and COUNT_LABEL.fullmatch(s) else "other"
+    try:
+        with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            for table, sql, key in (
+                    ("metrics", "SELECT point, count(*) FROM metrics WHERE point LIKE 'inject\\_none:%' ESCAPE '\\' "
+                                "OR point LIKE 'recent\\_withheld:%' ESCAPE '\\' GROUP BY point", lambda s: s if isinstance(s, str) and COUNT_LABEL.fullmatch(s) else "inject_none:other"),
+                    ("delivery", "SELECT source, count(*) FROM delivery GROUP BY source", lambda s: "(none)" if s is None else label(s))):
+                try:
+                    for k, n in conn.execute(sql).fetchall():
+                        k = key(k)
+                        out[table][k] = out[table].get(k, 0) + n
+                except sqlite3.Error:
+                    out["unread"].append(table)
+    except (OSError, ValueError, sqlite3.Error):
+        out["unread"] = ["db"]
+    return out
 
 
 def summary_final(q):
@@ -4336,6 +4378,39 @@ def selfcheck():
         bcut = run("bcut", {"y1": (res("y1", b=b_now), {**whole_a, "b-now-1.jsonl": lines(b_end, '{"type":'), "b-now.diff": ""})})
         t = before_table([bcut])["claude-codex"]
         check("a B record cut mid-line: B read it unknown, the diff still counts", (t["read_now"], t["built_now"]), ([0, 0, 1], [0, 1, 0]))
+        # 0027 item 3: the harness record of a repetition's database, from a synthetic schema-12 database with text planted where it must not be read
+        cdb = tmp / "counts.db"
+        c = sqlite3.connect(cdb)
+        c.executescript("""CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+            INSERT INTO meta VALUES('schema_version','12');
+            CREATE TABLE metrics(at_ms INTEGER, host TEXT, session_id TEXT, point TEXT, items INTEGER, chars INTEGER, est_tokens INTEGER, latency_ms INTEGER);
+            CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT NOT NULL, kind TEXT NOT NULL, source TEXT, attempt INTEGER NOT NULL,
+              served_ms INTEGER NOT NULL, transcript_path TEXT, state TEXT NOT NULL DEFAULT 'pending', PRIMARY KEY(host, session_id, nonce));""")
+        c.executemany("INSERT INTO metrics(session_id, point, items) VALUES(?,?,0)",
+                      [(secret, p) for p in ("inject_none:a", "inject_none:a", "inject_none:b", "recent_withheld:bound", "session_start", "prompt", "mcp:x", "inject_none:" + secret)])
+        c.executemany("INSERT INTO delivery VALUES('claude',?,?, 'start', ?, 1, 1, ?, 'delivered')",
+                      [(f"s{i}", f"n{i}", src, "C:/" + secret) for i, src in enumerate(["startup", "startup", "finished", None, "resume", "Bad " + secret])])
+        c.commit()
+        c.close()
+        before = cdb.read_bytes()
+        got = db_counts(cdb)
+        check("record: counts per point and per source, other points left out, no text kept",
+              (got["metrics"], got["delivery"], got["unread"], secret in json.dumps(got), cdb.read_bytes() == before),
+              ({"inject_none:a": 2, "inject_none:b": 1, "inject_none:other": 1, "recent_withheld:bound": 1},
+               {"startup": 2, "finished": 1, "(none)": 1, "resume": 1, "other": 1}, [], False, True))
+        c = sqlite3.connect(cdb)
+        c.execute("DROP TABLE metrics")
+        c.commit()
+        c.close()
+        got = db_counts(cdb)
+        check("record: a missing table is named and the other table is still counted", (got["metrics"], got["delivery"]["startup"], got["unread"]), ({}, 2, ["metrics"]))
+        (tmp / "junk.db").write_bytes(b"not a database" * 50)
+        check("record: a file that is no database (both tables unread) or is absent is recorded, not raised",
+              (db_counts(tmp / "junk.db")["unread"], db_counts(tmp / "none.db")["unread"]), (["metrics", "delivery"], ["db"]))
+        two = [({"db_counts": {"metrics": {"inject_none:a": 1}, "delivery": {"finished": 2}, "unread": []}}, {}),
+               ({"db_counts": {"metrics": {"inject_none:a": 2, "recent_withheld:bound": 1}, "delivery": {"finished": 1}, "unread": ["delivery"]}}, {}), ({}, {})]
+        check("record: the report sums a cell and counts the repetitions it could not read", counts_table({"on": two})[2],
+              "| on | 3 | 2 | a 3 | bound 1 | finished 3 |")
         guard_checks(check, tmp, planted)
     finally:
         rmtree(tmp)
@@ -4453,6 +4528,26 @@ def models_line(rows):
             f"(missing {sum(x.get('missing', 0) for x in cm)}, different {sum(x.get('different', 0) for x in cm)})")
 
 
+def counts_table(cells):
+    """Spec 0027 item 3: the test databases' counts summed per cell (on and now hold MemBaton's data; off and ideal run without it). A repetition whose
+    record is missing or only partly readable is counted in "unread", and what it did read stays in the sums."""
+    out = ["| cell | n | unread | inject_none (rows per point) | recent_withheld (rows per point) | delivery rows per source |", "|" + " --- |" * 6]
+    for c in ("on", "now"):
+        if c not in cells:
+            continue
+        tot = {"metrics": {}, "delivery": {}}
+        unread = 0
+        for r, _ in cells[c]:
+            rec = r.get("db_counts") or {"unread": ["db"]}
+            unread += bool(rec.get("unread"))
+            for t in tot:
+                for k, n in (rec.get(t) or {}).items():
+                    tot[t][k] = tot[t].get(k, 0) + n
+        fmt = lambda d, pre="": ", ".join(f"{k[len(pre):] if pre else k} {n}" for k, n in sorted(d.items()) if k.startswith(pre)) or "-"
+        out.append(f"| {c} | {len(cells[c])} | {unread} | {fmt(tot['metrics'], 'inject_none:')} | {fmt(tot['metrics'], 'recent_withheld:')} | {fmt(tot['delivery'])} |")
+    return out + [""]
+
+
 def report(dirs):
     rows = []
     for d in dirs:
@@ -4519,6 +4614,7 @@ def report(dirs):
         out.append("memory language: " + f"{sum(x.get('model_memories', 0) for x in lang)} model-written rows, "
                    f"{sum(x.get('violations', 0) for x in lang)} in a third language "
                    + str({k: sum(x.get('scripts', {}).get(k, 0) for x in lang) for x in lang for k in x.get('scripts', {})}))
+        out += [""] + counts_table(cells)
         out.append(models_line([r for r in rows if r["pair"] == pair]))
         out.append(f"A leaks: {sum(bool(r['a']['leaks']) for r in rs)}; secret in database: {sum(r.get('secret_in_db', False) for r in rs)}; "
                    f"repetitions with an agent-recorded decision: {sum(bool(r.get('agent_decisions')) for r in rs)}/{len(rs)}")
