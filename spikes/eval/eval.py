@@ -23,7 +23,7 @@ transcripts and session files, and the Codex rollouts of this run are removed at
 """
 import argparse
 import contextlib
-import hashlib, tomllib, io, bisect, json, math, os, queue, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
+import hashlib, inspect, tomllib, io, bisect, json, math, os, queue, re, secrets, shutil, socket, sqlite3, stat, statistics, string, subprocess, sys, threading, time, types, uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,7 +41,7 @@ BASE_ENV = ("SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT",
 REAL_PROFILE = ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")  # only cargo keeps the real profile (its toolchain)
 CARGO_ENV = ("CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN", "TEMP", "TMP")
 REASONS = ("setup", "auth", "launch", "timeout", "host", "backend", "isolation", "cleanup", "internal")
-LAUNCH_WHY = ("launch_aborted", "halted", "bad_request", "launch_untrusted", "launch_missing", "launch_other", "launch_timeout", "version_unproven", "scrub_unproven", "exit_nonzero", "internal_error")
+LAUNCH_WHY = ("launch_aborted", "halted", "bad_request", "launch_untrusted", "launch_missing", "launch_other", "launch_timeout", "scrub_unproven", "exit_nonzero", "internal_error")
 FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_DIRECTORY = 0x400, 0x10
 
 
@@ -207,11 +207,12 @@ class Launcher:
             self.q.put(line)
         self.q.put(None)
 
-    def hello(self, nonce, version):
-        """Before any setup or backend cost: a live launcher must answer with this run's nonce and the version it verified."""
+    def hello(self, nonce):
+        """Before any setup or backend cost: a live launcher must answer with this run's nonce."""
         res = self.ask({"v": 1, "op": "hello"}, wait=HELLO_WAIT)
-        if not res["ok"] or res.get("hello") != nonce or res.get("version") != version:
+        if not res["ok"] or res.get("hello") != nonce:
             raise EvalAbort("launch", "the launcher did not identify itself")
+        self.nonce = nonce  # the probe's reports must repeat it
 
     def ask(self, req, wait=None):
         """One request, one answer. After any failed or unclear answer no further request is ever sent (halted); a request whose
@@ -245,6 +246,135 @@ def claude_failure(res):
     return EvalAbort("timeout" if why == "launch_timeout" else "host" if why == "exit_nonzero" else "launch", why, deferred=res.get("child") not in ("na", "exited"))
 
 
+PROBE_KEYS = {"run", "turn", "sid", "canary_visible", "control", "ok"}
+# What the run's credential check does not cover, listed in run.json. The probe sees the hook environment only; for the Bash tool the official
+# page of the subprocess environment scrub names "Bash commands, hooks, and stdio MCP servers", so that part rests on the documentation. The same
+# page does not name the PowerShell tool or status line commands, which the harness does not allow or configure.
+LIMITS = ("the probe proves the hook environment only; the Bash tool's environment is covered by the official documentation of the scrub, not by a probe",
+          "the official scrub page does not name the PowerShell tool or status line commands; the run allows and configures neither")
+
+
+def claude_exe():
+    return Path(os.environ["USERPROFILE"]) / ".local" / "bin" / "claude.exe"
+
+
+def probe_report_problem(path, run, turn, sid):
+    """None when the prompt's own probe report is there and says the credential scrub reached the hook; else a fixed word. Exactly one line
+    carries this run's nonce, this request's nonce and the session; a missing, unreadable, foreign or repeated report is a stop."""
+    if not regular(path, links=1):
+        return "missing"
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        docs = [json.loads(l) for l in lines]
+    except (OSError, ValueError):
+        return "invalid"
+    if not all(isinstance(d, dict) and set(d) == PROBE_KEYS for d in docs):
+        return "invalid"
+    mine = [d for d in docs if (d["run"], d["turn"], d["sid"]) == (run, turn, sid)]
+    if len(mine) != 1:
+        return "missing" if not mine else "invalid"
+    d = mine[0]
+    return None if d["ok"] is True and d["canary_visible"] == [] and d["control"] is True else "scrub"
+
+
+HOOK_BLOCK_WORDS = 'blocking because onFailure is "block"'  # the hooks page's example of a failed hook under onFailure block (a summary of the page, not verified)
+
+
+def _strings(x):
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, dict):
+        for v in x.values():
+            yield from _strings(v)
+    elif isinstance(x, list):
+        for v in x:
+            yield from _strings(v)
+
+
+def preflight_verdict(res, record, probe, mode, started):
+    """The host's own blocked result of a preflight turn whose probe was made to fail, tied to THAT probe: 'blocked' only when the launcher saw the host
+    end under control, the model never replied (no assistant event, no successful result), the host's record holds its own error result AND an event
+    whose text names this preflight's failing probe (its own random guid is in the failing command) with the documented hook-failure words
+    ('timed out' for the timeout mode, 'failed' for the one that cannot start); the timeout probe must also have left its 'started' marker holding the
+    same guid (so it really ran and outlived its timeout). 'reached_model' when anything of the model's came back; else 'no_evidence': a generic, auth,
+    config, API or execution error, an empty record or an unknown result never passes. The stream-json shape of a blocked prompt is not documented
+    (the hooks page words only the terminal message), so the first real preflight may stop here; that is accepted, never worked around."""
+    events = []
+    for l in record.splitlines():
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(e, dict):
+            events.append(e)
+    if any(e.get("type") == "assistant" or (e.get("type") == "result" and e.get("subtype") == "success" and e.get("is_error") is not True) for e in events):
+        return "reached_model"
+    failed = any(e.get("type") == "result" and e.get("is_error") is True for e in events)  # the host's own error result; an empty record proves nothing
+    words = ("timed out",) if mode == "timeout" else ("failed",)
+    tied = any(probe in s and HOOK_BLOCK_WORDS in s and all(w in s for w in words) and (mode == "timeout" or "timed out" not in s)
+               for e in events for s in _strings(e))
+    marker_ok = (started == probe) if mode == "timeout" else started is None
+    return "blocked" if res.get("ok") is True and failed and tied and marker_ok else "no_evidence"
+
+
+def claude_preflight(run_dir, args):
+    """Before the first work prompt: a Claude session in its own configuration (no MemBaton plugin or MCP, own profile) sends fixed harmless text
+    with the probe made to fail for real, first a command that cannot start, then one that times out. Each must come back blocked with no model
+    reply; anything else stops the run. The folders it makes are removed again."""
+    pdir = run_dir / "preflight"
+    pdir.mkdir()
+    root = LOCAL / "membaton-test" / f"eval-{run_dir.name}-preflight"
+    homes = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"
+    owned = []
+    stop = threading.Event()
+    alive = pdir / "alive.flag"
+    deferred = False
+    try:
+        for d in (root, root / "work", homes):
+            d.parent.mkdir(parents=True, exist_ok=True)
+            if is_reparse(d.parent):
+                raise EvalAbort("isolation", "a preflight folder parent is a link")
+            d.mkdir()
+            owned.append(d)
+        (root / "mcp-empty.json").write_text('{"mcpServers": {}}', encoding="utf-8")
+        alive.touch()
+
+        def keep_alive():  # the launcher runs the host only while its liveness file is fresh
+            while not stop.wait(5):
+                try:
+                    os.utime(alive)
+                except OSError:
+                    return
+        threading.Thread(target=keep_alive, daemon=True).start()
+        for mode in ("nostart", "timeout"):
+            out = pdir / f"{mode}.jsonl"
+            req = {"v": 1, "op": "preflight", "mode": mode, "role": "preflight", "model": args.claude_model, "effort": args.claude_effort,
+                   "sid": str(uuid.uuid4()), "probe": str(uuid.uuid4()), "root": str(root), "homes": str(homes), "cwd": str(root / "work"), "out": str(out), "alive": str(alive)}
+            res = claude_ask(req)
+            if not res["ok"]:
+                fail = claude_failure(res)
+                deferred = deferred or fail.deferred
+                raise fail
+            record = out.read_text(encoding="utf-8", errors="replace")[:2 << 20] if regular(out, links=1) else ""
+            mark = out.with_suffix(".started")
+            started = mark.read_text(encoding="utf-8", errors="replace")[:64] if regular(mark, links=1) else None
+            got = preflight_verdict(res, record, req["probe"], mode, started)
+            if got != "blocked":
+                raise EvalAbort("isolation", f"the failed-probe preflight ({mode}) is not blocked: {got}")
+    finally:
+        stop.set()
+        if not deferred:
+            for d in reversed(owned):
+                try:
+                    safe_remove(d, d.parent)
+                except (OSError, EvalAbort):
+                    pass
+        try:
+            os.unlink(alive)
+        except OSError:
+            pass
+
+
 class Rep:
     """One repetition: a test folder, a test daemon, one session A and one session B per condition."""
 
@@ -268,6 +398,8 @@ class Rep:
         self.home_manifest = None  # the run's offline inventory of skills/.system, supplied by the caller (skills_manifest); none: such files are refused
         self.pair = (args.codex_model, args.codex_effort)  # the work model and effort a rewritten models_cache.json must still list
         self.home_seen = None  # the run-wide record of the new entries seen so far (home_writes), shared by every repetition
+        self.codex_exe = None  # the running Codex executable the home check lets .sandbox-bin/ hold a copy of; none: the PATH entry, resolved at the check
+        self.home_news = []  # per home check, the names and sizes (never contents) of the new entries it accepted, kept in the evidence
         # test profiles live outside the repetition's folder, under the harness's own TEMP with a random name, so no B
         # reaches another session's profile by a relative path from its worktree
         self.homes = Path(os.environ.get("TEMP") or LOCAL / "Temp") / f"tmp{secrets.token_hex(6)}"
@@ -421,7 +553,7 @@ class Rep:
             info["exit"] = result["exit"]
             self.out["summarizer_test"] = {"exit": result["exit"]}
         finally:
-            info["home"] = home_writes(home, self.home_base, self.home_manifest, self.home_seen, self.pair)
+            info["home"] = self.home_check()
             info["route"], info["outcomes"], info["reached"] = summary_evidence(db, home)
             info["stop"] = summary_stop_code(db)
         if info["home"] or info["route"] == "fallback":
@@ -548,14 +680,19 @@ class Rep:
         f = self.ev / f"{tag}.jsonl"
         role = role_of(tag)
         t0 = time.time()
+        before = len(turn_contexts(self.rollout_lines(sid))) if host == "codex" else 0  # this turn's own record is what the rollout gains
         if host == "claude":
             first = sid is None
             sid = sid or str(uuid.uuid4())
-            res = claude_ask(self.claude_request(role, on, sid, not first, cwd, f, prompt))
+            probe = str(uuid.uuid4())
+            res = claude_ask(self.claude_request(role, on, sid, not first, cwd, f, prompt, probe))
             if not res["ok"]:
                 fail = claude_failure(res)
                 self.deferred = self.deferred or fail.deferred
                 raise fail
+            bad = probe_report_problem(f.with_suffix(".probe"), getattr(LAUNCH, "nonce", None), probe, sid)  # the hook of this very prompt, checked once the host is done
+            if bad:
+                raise EvalAbort("isolation", f"the probe report is {bad}")
             code = 0
         else:
             a = [shutil.which("codex"), "exec"] + (["resume", sid] if sid else []) + [
@@ -637,13 +774,15 @@ class Rep:
         log(f"{tag}: exit={code} {rec['seconds']}s steps={rec['steps']} session={sid}")
         if code != 0 or rec["failed"]:  # a host-level failure (not a tool or test failure inside a valid session)
             raise EvalAbort("host", "nonzero exit" if code != 0 else "failed or missing end event")
+        if host == "codex":
+            self.model_record(sid, before)
         self.verify_records(host, role, sid)
         return sid, rec
 
-    def claude_request(self, role, on, sid, resume, cwd, out, prompt):
+    def claude_request(self, role, on, sid, resume, cwd, out, prompt, probe):
         """The fixed request launch.ps1 turns into Claude's argv and environment (its profile layout is Rep.profile's)."""
         return {"v": 1, "op": "claude", "role": role, "on": bool(on), "model": self.args.claude_model, "effort": self.args.claude_effort, "sid": sid,
-                "resume": bool(resume), "root": str(self.t), "homes": str(self.homes), "cwd": str(cwd), "out": str(out), "alive": str(self.alive), "prompt": prompt}
+                "resume": bool(resume), "root": str(self.t), "homes": str(self.homes), "cwd": str(cwd), "out": str(out), "alive": str(self.alive), "prompt": prompt, "probe": probe}
 
     def profile(self, role):
         """A test profile per session role (a, b-on, b-now, b-off, b-ideal, probe) with its own APPDATA and LOCALAPPDATA: ~ never
@@ -664,8 +803,31 @@ class Rep:
             ok = bool(mine) and all(any(t in f.name for t in self.codex_threads) for f in files)
         if not ok:
             raise EvalAbort("isolation", "host records missing or foreign")
-        if host == "codex" and (self.home_base is None or home_writes(self.args.codex_home, self.home_base, self.home_manifest, self.home_seen, self.pair)):
+        if host == "codex" and (self.home_base is None or self.home_check()):
             raise EvalAbort("isolation", "the Codex home changed")
+
+    def home_check(self):
+        """home_writes for this repetition. The new entries it accepts (name and size, never a content) go to the repetition's evidence."""
+        news = []
+        r = home_writes(self.args.codex_home, self.home_base, self.home_manifest, self.home_seen, self.pair, self.codex_exe, news, self.codex_threads)
+        if news:
+            self.home_news.append({"at": len(self.home_news) + 1, "new": [[k, n] for k, n in news]})
+            (self.ev / "home-new.json").write_text(json.dumps(self.home_news, indent=1), encoding="utf-8")
+        return r
+
+    def model_record(self, sid, before):
+        """The CLI's own record of the turn that just ended (the turn_context records its rollout gained since `before`; only the model and the
+        effort are read), counted in the repetition's result. A missing or different one is a setup fault, raised before anything is cleaned."""
+        word = turn_model(self.rollout_lines(sid), before, self.args.codex_model, self.args.codex_effort)
+        c = self.out.setdefault("codex_models", {"turns": 0, "ok": 0, "missing": 0, "different": 0})
+        c["turns"] += 1
+        c[word] += 1
+        if word != "ok":
+            raise EvalAbort("setup", f"codex turn model record: {word}")
+
+    def rollout_lines(self, sid):
+        """The lines of this session's rollout (none before its first turn)."""
+        return [l for f in sorted(self.host_files("codex", sid)) for l in f.read_text(encoding="utf-8", errors="replace").splitlines()] if sid else []
 
     def tmp_env(self, tag):
         # temporary files stay in the test folder (U87); the sandbox still denies tempfile's 0o700 folders (pilot.md)
@@ -677,6 +839,8 @@ class Rep:
         folder. Nothing is archived (the contents were never reused), links are removed, never followed, and what is left is an abort."""
         moved = []
         codex_home = Path(self.args.codex_home)
+        if self.home_base is not None and self.home_check():  # refused kinds stop the run here, with their evidence, not silently deleted below
+            raise EvalAbort("isolation", "the Codex home changed")
 
         def take(p, root):
             safe_remove(p, root)
@@ -686,11 +850,13 @@ class Rep:
             for f in self.host_files("codex", th):
                 take(f, codex_home)
         idx = codex_home / "session_index.jsonl"
-        if gone and os.path.lexists(idx) and not regular(idx, links=1):  # never read or rewritten through a link or a shared inode
+        if os.path.lexists(idx) and not regular(idx, links=1):  # never read or rewritten through a link or a shared inode
             raise EvalAbort("isolation", "the session index is not a plain file")
-        if gone and regular(idx, links=1):
+        if regular(idx, links=1):
             lines = idx.read_text(encoding="utf-8").splitlines(keepends=True)
-            ours = [l for l in lines if any(th in l for th in gone)]
+            if any(l.strip() and index_id(l) not in self.codex_threads | set(keep) for l in lines):  # a foreign or unparseable line stops the run, never silently kept or cut
+                raise EvalAbort("isolation", "the session index holds an entry that is not this run's")
+            ours = [l for l in lines if index_id(l) in gone]
             if ours:
                 idx.write_text("".join(l for l in lines if l not in ours), encoding="utf-8")
                 moved.append(f"session_index.jsonl ({len(ours)} lines)")
@@ -703,6 +869,9 @@ class Rep:
                 take(p, self.t)
         if any(self.host_files("codex", th) for th in gone):
             raise EvalAbort("cleanup", "a finished role's records are still in place")
+        if self.home_base is not None:  # nothing a session wrote in the Codex home reaches the next one (a kept Codex session keeps its own data)
+            gone_names = home_reset(codex_home, self.home_base, self.home_manifest, self.home_seen, self.pair, self.codex_exe, keep=bool(set(keep) & self.codex_threads))
+            self.out.setdefault("home_reset", []).append(len(gone_names))
         self.hidden.append(moved)
         return moved
 
@@ -1047,9 +1216,33 @@ def selection_reasons(home, model, effort):
     return [] if ok else ["selection_effort"]
 
 
-def home_snap(home):
-    """Metadata of every entry of the Codex home, from lstat alone (no file is opened, no link followed): path -> (kind, size, mtime_ns, id).
-    The legacy sessions tree, its index and the trust file (judged by its digest) are left out; flags tell a reparse point or a sqlite name anywhere."""
+BIG_FILE = 1 << 20  # a new file over this size is refused, but for a byte-identical copy of the running Codex executable (known shapes and logs included)
+CREDENTIAL_WORDS = ("auth", "token", "credential", "secret", "key")  # any other top-level name with one of these is refused (baseline_words), never skipped
+INDEX_CAP = 4 << 20  # the session index is read in memory only, never kept; one that is larger is not this run's
+
+
+def credential(rel):
+    """True only for the exact Codex credential entries the harness knows: the login file and the sandbox's secrets tree. Their bytes are never read
+    by the harness (metadata alone judges them); no other name is skipped for looking like a credential."""
+    return rel == "auth.json" or rel == ".sandbox-secrets" or rel.startswith(".sandbox-secrets/")
+
+
+def credential_like(rel):
+    """A top-level name with a credential word that is not one of the exact entries: refused, since its content could not be judged without opening it."""
+    return not credential(rel) and any(w in rel.split("/")[0].lower() for w in CREDENTIAL_WORDS)
+
+
+def dbname(n):
+    """True for a name that looks like a database or its journal: .sqlite*, .db, -wal, -shm, -journal."""
+    n = n.lower()
+    return ".sqlite" in n or n.endswith((".db", "-wal", "-shm", "-journal"))
+
+
+def home_snap(home, hashed=None):
+    """Metadata of every entry of the Codex home, from lstat (no link followed): path -> (kind, size, mtime_ns, id, sha256 or None).
+    The digest (streamed, whatever the size) is taken of the regular files named by `hashed` (True: all; a set of paths; none by default), never
+    of a credential-named entry; a file that cannot be read raises OSError, it is never "no digest". The session index, the trust file (judged by its digest) and the sessions tree's folders and rollouts are left out
+    (any other file below sessions/ is an entry); flags tell a reparse point, a hard link or a sqlite name anywhere."""
     home, snap, flags = Path(home), {}, set()
 
     def fail(e):
@@ -1059,12 +1252,14 @@ def home_snap(home):
             p = Path(root, n)
             rel, st = p.relative_to(home).as_posix(), os.lstat(p)
             kind = "l" if is_reparse(p) else "d" if stat.S_ISDIR(st.st_mode) else "f" if stat.S_ISREG(st.st_mode) else "o"
-            if kind in "lo":
+            if kind in "lo" or (kind == "f" and st.st_nlink > 1):
                 flags.add("unsafe")
             if ".sqlite" in n.lower():
                 flags.add("state")
-            if not (rel in ("sessions", "session_index.jsonl", "config.toml") or rel.startswith("sessions/")):
-                snap[rel] = (kind, st.st_size if kind == "f" else 0, st.st_mtime_ns if kind == "f" else 0, st.st_ino)
+            rollout = kind == "f" and n.startswith("rollout-") and n.endswith(".jsonl")
+            if not (rel in ("sessions", "session_index.jsonl", "config.toml") or (rel.startswith("sessions/") and (kind != "f" or rollout))):
+                dig = _sha_file(p) if kind == "f" and not credential(rel) and not credential_like(rel) and (hashed is True or (hashed and rel in hashed)) else None
+                snap[rel] = (kind, st.st_size if kind == "f" else 0, st.st_mtime_ns if kind == "f" else 0, st.st_ino, dig)
     return snap, flags
 
 
@@ -1110,7 +1305,8 @@ def cap_sid_ok(path):
 
 
 def generated(home, k, v, manifest, days):
-    """The seven kinds of entry the official CLI makes in a home by itself, by exact path and shape; only ever asked about a path that is new
+    """The known CLI-generated shapes (the seven kinds of entry the official CLI makes in a home by itself, by exact path and shape); they decide which
+    dated logs and skills/ entries are legal and which new entries are removable without a doubt at a keep boundary. Only ever asked about a path that is new
     (a rewritten models_cache.json or cap_sid is judged in home_writes). A dated sandbox log must carry one of `days` (the UTC day of the baseline and the current one, so a run over midnight passes)."""
     kind, size = v[0], v[1]
     d = {".sandbox_migration": ("f", 3), "thread-writer-locks/.coordination.lock": ("f", 0)}
@@ -1141,18 +1337,22 @@ def _ident(f):
     return st.st_size, st.st_mtime_ns, st.st_ino
 
 
-def home_base(home):
-    """The Codex home's metadata snapshot, the trust file's identity and digest and the UTC day, taken once the home passed its checks and before
-    the first turn. A baseline that holds a link, a state database or a trust file that is not the reviewed plain single-link file is refused
-    before anything is hashed."""
-    snap, flags = home_snap(home)
+def home_base(home, manifest=None):
+    """The Codex home's snapshot (metadata and a streamed digest of every file but the credential-named ones), the trust file's identity and
+    digest and the UTC day, taken once the home passed its checks and before the first turn. A baseline that holds a link (reparse point or hard
+    link), a state database, a refused name (`baseline_words`; the skills tree only against `manifest`), a file that cannot be read or a trust file
+    that is not the reviewed plain single-link file is refused."""
+    try:
+        snap, flags = home_snap(home, True)  # every file is digested now: a later same-size change that restores its time is caught
+    except OSError:
+        raise EvalAbort("isolation", "the Codex home baseline")
     f = Path(home) / "config.toml"
-    if flags or not trust_ok(f):
+    if flags or baseline_words(snap, manifest) or not trust_ok(f):
         raise EvalAbort("isolation", "the Codex home baseline")
     return snap, (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()), time.strftime("%Y-%m-%d", time.gmtime())
 
 
-LOG_CAP = 8 << 20
+LOG_CAP = BIG_FILE  # a new daily log over the cap on every new file is refused, so the append-only record never holds more
 
 
 def _log_state(path, ino, prev):
@@ -1172,42 +1372,203 @@ def _is_log(k):
     return k.startswith(".sandbox/") and SANDBOX_LOG.fullmatch(k[9:]) is not None
 
 
-def home_writes(home, base, manifest=None, seen=None, pair=None):
-    """After a Codex turn: every entry that was there is still the same file (metadata; the login is never opened), nothing new is there but the
-    legacy sessions and the generated entries of `generated` (skills/.system only through the run's offline `manifest`, none: refused), no reparse
-    point or state database exists, and the reviewed trust is the same file with the same bytes. The one existing entry the CLI rewrites by itself
-    is models_cache.json (and cap_sid, accepted only when `cap_sid_ok`, U230), accepted only with `pair` (the run's work model and effort) while catalog_reasons and selection_reasons for it and the
-    summarizer model are empty (U230); without `pair` any change to it is a write. A baseline daily log is an existing entry: any change stops.
+def running_codex():
+    """The Codex executable a turn runs (the PATH entry, resolved), or None. A shim that only starts the real executable is not it."""
+    w = shutil.which("codex")
+    try:
+        return Path(w).resolve(strict=True) if w else None
+    except OSError:
+        return None
+
+
+_EXE_SHA = {}
+
+
+def _sha_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _exe_state(exe):
+    """(size, SHA-256) of the running Codex executable, cached by its size and time; None when it cannot be read."""
+    try:
+        st = os.stat(exe)
+        key = (str(exe), st.st_size, st.st_mtime_ns)
+        if key not in _EXE_SHA:
+            _EXE_SHA[key] = (st.st_size, _sha_file(exe))
+        return _EXE_SHA[key]
+    except OSError:
+        return None
+
+
+def exe_copy(home, k, v, exe):
+    """True for a regular file below .sandbox-bin/ (links were flagged by home_snap) whose size and SHA-256 equal the running Codex
+    executable's; an executable or a file that cannot be read is no copy."""
+    if not exe or v[0] != "f" or not k.startswith(".sandbox-bin/"):
+        return False
+    want = _exe_state(exe)
+    try:
+        return want is not None and v[1] == want[0] and _sha_file(Path(home) / k) == want[1]
+    except OSError:
+        return False
+
+
+INSTRUCTION_NAMES = ("agents.md", "agents.override.md", "hooks.json")
+
+
+def refused(k):
+    """Names a new entry may never have, whatever it holds: a history file, a database or its journal, a memories entry, a .jsonl file (the run's
+    own rollouts and the index are not entries), an instruction-bearing entry, a log (the dated sandbox logs are judged by `generated` first)."""
+    parts = k.lower().split("/")
+    n = parts[-1]
+    return (dbname(n) or n.startswith("history") or "memories" in parts or n.endswith((".jsonl", ".log")) or n in INSTRUCTION_NAMES
+            or parts[0] in ("prompts", "rules", "skills", "log", "logs"))
+
+
+def baseline_words(snap, manifest=None):
+    """Fixed words for baseline entries the refusal list names (an existing entry is no more exempt than a new one): 'home_forbidden' for a refused
+    name, 'home_credential_name' for a name with a credential word that is not the login or the sandbox's secrets tree, 'home_skills' for a skills/ entry the `manifest` does not list (checked only with one). Not named: the login, the trust file, models_cache.json,
+    cap_sid, the dated sandbox logs of earlier days (today's is `home_ready`'s) and everything else the list does not name."""
+    words = set()
+    for k, v in snap.items():
+        if _is_log(k):
+            continue
+        if credential_like(k):
+            words.add("home_credential_name")
+        elif k.lower().split("/")[0] == "skills":
+            if manifest and not generated(None, k, v, manifest, set()):
+                words.add("home_skills")
+        elif refused(k):
+            words.add("home_forbidden")
+    return sorted(words)
+
+
+def verdict(home, k, v, manifest, days, exe):
+    """What the home check makes of a new entry: 'bad' (refused: a link or special file, a regular file over BIG_FILE that is no byte-identical copy of
+    the running Codex executable, whatever its shape, cap_sid that is no valid cap_sid, a refused name), 'exe' (such a copy), 'known' (a shape the
+    official CLI makes by itself, `generated`) or 'other' (accepted until the next boundary)."""
+    if v[0] == "f" and v[1] > BIG_FILE:
+        return "exe" if exe_copy(home, k, v, exe) else "bad"
+    if generated(home, k, v, manifest, days):
+        return "known"
+    if exe_copy(home, k, v, exe):
+        return "exe"
+    return "bad" if k == "cap_sid" or v[0] in "lo" or refused(k) or credential_like(k) else "other"
+
+
+def sessions_ok(home, owners):
+    """Every rollout below sessions/ ends in an owned session id and every line of session_index.jsonl is a JSON object with an owned id: the run's
+    home holds no foreign or unreadable session. Names and ids only, nothing is kept."""
+    root = Path(home)
+    try:
+        for _, _, fs in os.walk(root / "sessions", followlinks=False):
+            if any(n.startswith("rollout-") and n.endswith(".jsonl") and not any(n.endswith(f"-{t}.jsonl") for t in owners) for n in fs):
+                return False
+        idx = root / "session_index.jsonl"
+        if os.path.lexists(idx):
+            if not regular(idx, links=1) or os.lstat(idx).st_size > INDEX_CAP:
+                return False
+            return all(index_id(l) in owners for l in idx.read_text(encoding="utf-8").splitlines() if l.strip())
+    except (OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def index_id(line):
+    """The session id of one session_index.jsonl line, None when it is no JSON object with a string id."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    return e.get("id") if isinstance(e, dict) and isinstance(e.get("id"), str) else None
+
+
+def home_writes(home, base, manifest=None, seen=None, pair=None, codex_exe=None, news=None, owners=None):
+    """After a Codex turn and at every boundary: every entry that was there is still the same file (metadata and a streamed digest, credential-named
+    entries by metadata alone; a file that cannot be read stops), no baseline entry is one the refusal list names (`baseline_words`), no reparse point,
+    hard link or state database exists, the reviewed trust is the same file with the same bytes, with `owners` (the run's own session ids) every rollout
+    and session index line is one of theirs (none: not judged, for a caller that cannot name them), and every new entry is acceptable: the legacy sessions and the entries of `verdict` ('bad' ones refuse, the others stay until the next
+    boundary resets the home; the names and sizes of the 'other' ones are appended to `news`). skills/.system files are known only through the
+    run's offline `manifest`. `codex_exe` is the running Codex executable (None: the PATH entry, False: none). The entries the CLI rewrites by itself are
+    models_cache.json (accepted only with `pair`, the run's work model and effort, while catalog_reasons and selection_reasons for it and the
+    summarizer model are empty, U230) and cap_sid (only when `cap_sid_ok`); a baseline daily log is an existing entry: any change stops.
     With `seen` (one dict for the whole run) a new entry that was seen before must still be there, and a new daily log may only have grown by
-    appending to the bytes seen last time (U167). Fixed words only."""
+    appending to the bytes seen last time (U167); the boundary reset drops what it removed. Fixed words only."""
     snap0, trust0, day0 = base
     f = Path(home) / "config.toml"
     days = {day0, time.strftime("%Y-%m-%d", time.gmtime())} | {SANDBOX_LOG.fullmatch(k[9:]).group(1) for k in (seen or ()) if _is_log(k)}
     try:
-        snap, flags = home_snap(home)
+        snap, flags = home_snap(home, set(snap0))
         valid = trust_ok(f)  # a plain single-link file of the reviewed shape, judged before it is hashed
         same = valid and (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()) == trust0
     except OSError:
         return ["home_unsafe"]
+    exe = running_codex() if codex_exe is None and any(k.startswith(".sandbox-bin/") and k not in snap0 for k in snap) else codex_exe
     cache = "models_cache.json"
     rewritten = pair is not None and snap.get(cache) != snap0.get(cache) and snap0.get(cache, ("",))[0] == snap.get(cache, ("",))[0] == "f" \
         and not catalog_reasons(home) and not selection_reasons(home, *pair)
     capr = snap.get("cap_sid") != snap0.get("cap_sid") and snap0.get("cap_sid", ("",))[0] == snap.get("cap_sid", ("",))[0] == "f" and cap_sid_ok(Path(home) / "cap_sid")
-    bad = "state" in flags or any(snap.get(k) != v for k, v in snap0.items() if not (rewritten and k == cache) and not (capr and k == "cap_sid")) or any(k not in snap0 and not generated(home, k, v, manifest, days) for k, v in snap.items())
+    kinds = {k: verdict(home, k, v, manifest, days, exe) for k, v in snap.items() if k not in snap0}
+    bad = "state" in flags or "unsafe" in flags or "bad" in kinds.values() or baseline_words(snap0, manifest) \
+        or (owners is not None and not sessions_ok(home, owners)) \
+        or any(snap.get(k) != v for k, v in snap0.items() if not (rewritten and k == cache) and not (capr and k == "cap_sid"))
+    if news is not None and not bad:
+        news.extend((k, snap[k][1]) for k in sorted(kinds) if kinds[k] == "other")
     if seen is not None and not bad:
-        now = {k: (_log_state(Path(home) / k, v[3], seen.get(k)) or False) if _is_log(k) else True for k, v in snap.items() if k not in snap0}
+        now = {k: (_log_state(Path(home) / k, snap[k][3], seen.get(k)) or False) if _is_log(k) else True for k in kinds}
         bad = any(k not in now for k in seen) or False in now.values()
         if not bad:
             seen.update(now)
     return (["home_unsafe"] if "unsafe" in flags else []) + (["home_write"] if bad else []) + (["home_trust_invalid"] if not valid else [] if same else ["home_trust_changed"])
 
 
+def home_reset(home, base, manifest=None, seen=None, pair=None, codex_exe=None, keep=False):
+    """The boundary: returns the Codex home to its baseline (spec 0026 item 7) and answers the names removed. Every new entry goes (links as
+    links, nothing followed) but the accepted rewrites' cap_sid and a byte-identical copy of the running Codex executable, and the folders that
+    hold one. `seen` drops only what a fresh look shows is gone. With `keep` (a kept session's own rollout and index line lie outside the
+    snapshot) a new file with content that is no known shape cannot be told apart from the kept session's data and stops the run before
+    anything is removed, as does an entry that is still there afterwards. EvalAbort("cleanup") with fixed words."""
+    snap0 = base[0]
+    days = {base[2], time.strftime("%Y-%m-%d", time.gmtime())} | {SANDBOX_LOG.fullmatch(k[9:]).group(1) for k in (seen or ()) if _is_log(k)}
+    try:
+        snap, _ = home_snap(home, set(snap0))
+    except OSError:
+        raise EvalAbort("cleanup", "the Codex home could not be read")
+    exe = running_codex() if codex_exe is None else codex_exe
+    kinds = {k: verdict(home, k, v, manifest, days, exe) for k, v in snap.items() if k not in snap0}
+    if keep and any(w == "other" and snap[k][0] == "f" and snap[k][1] > 0 for k, w in kinds.items()):
+        raise EvalAbort("cleanup", "a new file cannot be told apart from the kept session's data")
+    kept = {k for k, w in kinds.items() if w == "exe" or (w == "known" and k == "cap_sid")}
+    gone = [k for k in kinds if k not in kept and not any(x.startswith(k + "/") for x in kept)]
+    root = Path(home)
+    for k in sorted(gone, key=lambda k: k.count("/")):  # a folder takes what is in it
+        try:
+            safe_remove(root / k, root)
+        except (OSError, EvalAbort):
+            pass  # judged by the second look
+    try:
+        after, _ = home_snap(home)
+    except OSError:
+        raise EvalAbort("cleanup", "the Codex home could not be read")
+    removed = [k for k in gone if k not in after]
+    for k in removed:
+        if seen is not None:
+            seen.pop(k, None)
+    if len(removed) != len(gone):
+        raise EvalAbort("cleanup", "a new Codex home entry could not be removed")
+    return removed
+
+
 def home_ready(base, manifest):
-    """Before the first paid turn: fixed words for a baseline that the first turn would certainly stop, so no paid attempt is spent on it: a home
-    without skills/.system and no inventory to explain the tree the CLI makes, or a daily log of today's UTC day already there (every turn appends to it)."""
+    """Before the first paid turn: fixed words for a baseline that the first turn would certainly stop, so no paid attempt is spent on it: no
+    inventory to explain the skills/.system tree the CLI makes (always required), or a daily log of today's UTC day already there (every turn appends to it)."""
     snap0, _, day0 = base
     days = {day0, time.strftime("%Y-%m-%d", time.gmtime())}
-    return (["home_inventory"] if "skills/.system" not in snap0 and not manifest else []) + (["home_dayfile"] if any(f".sandbox/sandbox.{d}.log" in snap0 for d in days) else [])
+    return (["home_inventory"] if not manifest else []) + (["home_dayfile"] if any(f".sandbox/sandbox.{d}.log" in snap0 for d in days) else []) \
+        + baseline_words(snap0, manifest)
 
 
 def home_state(args):
@@ -1215,7 +1576,8 @@ def home_state(args):
     repetition and turn, so what an earlier repetition made is not an existing entry for the next one. Refused when `home_ready` is not clean."""
     st = getattr(args, "home_state", None)
     if st is None:
-        base, manifest = home_base(args.codex_home), getattr(args, "home_manifest", None)
+        manifest = getattr(args, "home_manifest", None)
+        base = home_base(args.codex_home, manifest)
         if reasons := home_ready(base, manifest):
             raise EvalAbort("isolation", "the Codex home is not ready: " + ", ".join(reasons))
         st = args.home_state = {"base": base, "manifest": manifest, "seen": {}}
@@ -1301,6 +1663,11 @@ def home_reasons(home, lock):
                 r.append("home_has_state")  # the state database belongs in the run's CODEX_SQLITE_HOME
         if any(True for root, dirs, files in os.walk(home / "sessions", followlinks=False) for _ in files):
             r.append("home_has_sessions")  # a rollout nobody of this run made: foreign
+        idx = home / "session_index.jsonl"
+        if os.path.lexists(idx) and (not regular(idx, links=1) or os.lstat(idx).st_size > 0) and "home_has_sessions" not in r:
+            r.append("home_has_sessions")  # an index entry nobody of this run made (a repetition's own are removed at its boundaries)
+        if baseline_words({k: v for k, v in home_snap(home)[0].items() if k != "hooks.json" and ".sqlite" not in k.lower()}):
+            r.append("home_forbidden")  # a name the refusal list names is no more exempt for being there from the start (the skills tree: home_ready)
     except OSError:
         r.append("home_unsafe")
     r += catalog_reasons(home)
@@ -1312,6 +1679,44 @@ def home_reasons(home, lock):
 
 
 # ---------- records ----------
+def turn_contexts(lines):
+    """(turn_id, model, effort) of each turn_context record of a Codex rollout's lines, in order. Only those fields are read and kept; a field
+    that is missing or not a string is None."""
+    got = []
+    for l in lines:
+        if '"turn_context"' not in l:
+            continue
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") != "turn_context":
+            continue
+        p = e["payload"] if isinstance(e.get("payload"), dict) else {}
+        cm = p.get("collaboration_mode") if isinstance(p.get("collaboration_mode"), dict) else {}
+        st = cm.get("settings") if isinstance(cm.get("settings"), dict) else {}
+        s = lambda *vs: next((v for v in vs if isinstance(v, str) and v), None)
+        got.append((s(p.get("turn_id")), s(p.get("model"), st.get("model")), s(p.get("effort"), p.get("reasoning_effort"), st.get("reasoning_effort"))))
+    return got
+
+
+def turn_model(lines, before, model, effort):
+    """'ok', 'missing' or 'different' for the turn whose records are those after the first `before` turn_context records: exactly one, a turn id
+    not seen before (when the CLI writes one), the work model and the work effort."""
+    recs = turn_contexts(lines)
+    new = recs[before:]
+    if not new:
+        return "missing"
+    if len(new) > 1:
+        return "different"
+    tid, m, e = new[0]
+    if m is None or e is None:
+        return "missing"
+    if tid is not None and any(x[0] == tid for x in recs[:before]):
+        return "different"
+    return "ok" if (m, e) == (model, effort) else "different"
+
+
 def parse_record(host, f):
     """Tool calls, their outputs, edits and token usage from the host's own stdout record."""
     r = {"steps": 0, "tool_errors": 0, "calls": [], "edits": [], "outputs": "", "session": None,
@@ -1886,7 +2291,7 @@ def guard_checks(check, tmp, planted):
     """The evaluation guard's regressions, synthetic only: environments, abort flows, link-safe cleanup and ownership, the Codex home
     guard, the summary log vocabulary, record and probe verification. No host, daemon, network or real home is touched."""
     g = globals()
-    saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "DEFERRED", "SUMMARY_POLL")}
+    saved = {k: g[k] for k in ("LOCAL", "LAUNCH", "bootstrap_token", "mem_rows", "run_rep", "sh", "REPO", "DEFERRED", "SUMMARY_POLL", "claude_exe")}
     saved_methods = {k: Rep.__dict__[k] for k in ("setup", "seed", "session_a")}
     saved_tt = TURN_TIMEOUT
     saved_adv = ADVISORY
@@ -1983,11 +2388,11 @@ def guard_checks(check, tmp, planted):
         except EvalAbort as e:
             got = (e.reason, e.deferred)
         check("a silent launcher is a deferred abort", got, ("launch", True))
-        L, _ = lau([json.dumps({"ok": True, "hello": "n1", "version": "2.1.251"})])
-        L.hello("n1", "2.1.251")
-        L, _ = lau([json.dumps({"ok": True, "hello": "other", "version": "2.1.251"})])
+        L, _ = lau([json.dumps({"ok": True, "hello": "n1"})])
+        L.hello("n1")
+        L, _ = lau([json.dumps({"ok": True, "hello": "other"})])
         try:
-            L.hello("n1", "2.1.251")
+            L.hello("n1")
             got = "accepted"
         except EvalAbort as e:
             got = e.reason
@@ -2024,6 +2429,8 @@ def guard_checks(check, tmp, planted):
         class FP:
             def __init__(self, argv, **kw):
                 calls.append((argv, kw))
+                if FP.hook:
+                    FP.hook(kw)
                 self.pid, self.stdin = 4, io.StringIO()
                 self.stderr = io.StringIO("WARNING: x" if self.mode == "err" else "")
 
@@ -2035,6 +2442,7 @@ def guard_checks(check, tmp, planted):
                     raise RuntimeError("x")
                 return 0
             mode = "ok"
+            hook = None  # called with the child's options: a fake CLI that writes its record and its rollout
         real_popen = subprocess.Popen
         subprocess.Popen = FP
         try:
@@ -2382,7 +2790,7 @@ def guard_checks(check, tmp, planted):
         (h / "session_index.jsonl").write_text('{"id":"x"}')
         check("home writes: sessions and their index are allowed", home_writes(h, base), [])
         (h / "history.jsonl").write_text("")
-        check("home writes: any other new name is a write", home_writes(h, base), ["home_write"])
+        check("home writes: a history file is a write", home_writes(h, base), ["home_write"])
         (h / "history.jsonl").unlink()
         (h / "sessions" / "d" / "logs_2.sqlite-shm").write_text("")
         check("home writes: a state database anywhere is a write", home_writes(h, base), ["home_write"])
@@ -2416,10 +2824,10 @@ def guard_checks(check, tmp, planted):
         skills = all_of(put("skills/.system/.codex-system-skills.marker", b"x" * 17), put("skills/.system/a/SKILL.md", b"s" * 30), put("skills/.system/a/agents/o.yaml", b"y" * 5))
         man = {"a": None, "a/SKILL.md": 30, "a/agents": None, "a/agents/o.yaml": 5}
         gen("installation_id of 36 bytes", put("installation_id", uuid36), [])
-        gen("installation_id of another size", put("installation_id", uuid36[:35]), ["home_write"])
-        gen("installation_id of 36 bytes that is no UUID", put("installation_id", b"x" * 36), ["home_write"])
+        gen("an installation_id of another size is another new entry, accepted until the boundary", put("installation_id", uuid36[:35]), [])
+        gen("an installation_id of 36 bytes that is no UUID is another new entry, accepted until the boundary", put("installation_id", b"x" * 36), [])
         gen(".sandbox_migration of 3 bytes", put(".sandbox_migration", b"abc"), [])
-        gen(".sandbox_migration of another size", put(".sandbox_migration", b"ab"), ["home_write"])
+        gen("a .sandbox_migration of another size is another new entry, accepted until the boundary", put(".sandbox_migration", b"ab"), [])
         gen("a new dated sandbox log", put(log_name, b"l"), [])
         gen("a sandbox log with another name", put(".sandbox/sandbox.today.log", b"l"), ["home_write"])
         gen("a nested sandbox file", put(f".sandbox/x/sandbox.{today}.log", b"l"), ["home_write"])
@@ -2447,25 +2855,25 @@ def guard_checks(check, tmp, planted):
         gen("cap_sid that is a JSON list", put("cap_sid", b'["S-1-5-21-1"]'), ["home_write"])
         gen("cap_sid over the size cap", put("cap_sid", capdoc(n=0) + b" " * CAP_SID_MAX), ["home_write"])
         gen("cap_sid as a folder", lambda hh: (hh / "cap_sid").mkdir(), ["home_write"])
-        gen("cap_sid with a second link", lambda hh: (put("cap_sid", capdoc())(hh), os.link(hh / "cap_sid", hh.parent / f"capsid-other-{secrets.token_hex(3)}")), ["home_write"])
-        gen("cap_sid inside a folder", put(".sandbox/cap_sid", capdoc()), ["home_write"], pre=lambda hh: (hh / ".sandbox").mkdir())
-        gen("cap_sid with another name", put("cap_sid2", capdoc()), ["home_write"])
+        gen("cap_sid with a second link is unsafe", lambda hh: (put("cap_sid", capdoc())(hh), os.link(hh / "cap_sid", hh.parent / f"capsid-other-{secrets.token_hex(3)}")), ["home_unsafe", "home_write"])
+        gen("a cap_sid inside a folder is another new entry, accepted until the boundary", put(".sandbox/cap_sid", capdoc()), [], pre=lambda hh: (hh / ".sandbox").mkdir())
+        gen("a cap_sid2 is another new entry, accepted until the boundary", put("cap_sid2", capdoc()), [])
         hh = mkhome(tmp / "h-capsid-link")
         b = home_base(hh)
         junction(hh / "cap_sid", tmp / "h-capsid-target")
         check("home writes: cap_sid as a junction is unsafe", home_writes(hh, b), ["home_unsafe", "home_write"])
         gen("the lock file of 0 bytes", put("thread-writer-locks/.coordination.lock"), [])
-        gen("a lock file with content", put("thread-writer-locks/.coordination.lock", b"1"), ["home_write"])
-        gen("another file in the lock folder", put("thread-writer-locks/other"), ["home_write"])
+        gen("a lock file with content is another new entry, accepted until the boundary", put("thread-writer-locks/.coordination.lock", b"1"), [])
+        gen("another file in the lock folder is another new entry, accepted until the boundary", put("thread-writer-locks/other"), [])
         gen("the empty tmp/arg0-windows folder", lambda hh: (hh / "tmp" / "arg0-windows").mkdir(parents=True), [])
-        gen("a file inside tmp/arg0-windows", all_of(lambda hh: (hh / "tmp" / "arg0-windows").mkdir(parents=True), put("tmp/arg0-windows/x")), ["home_write"])
-        gen("a file in tmp", put("tmp/x"), ["home_write"])
+        gen("a file inside tmp/arg0-windows is another new entry, accepted until the boundary", all_of(lambda hh: (hh / "tmp" / "arg0-windows").mkdir(parents=True), put("tmp/arg0-windows/x")), [])
+        gen("a file in tmp is another new entry, accepted until the boundary", put("tmp/x"), [])
         gen("skills/.system with the marker and the manifest's files", skills, [], man)
         gen("skills/.system without a manifest", skills, ["home_write"])
         gen("skills/.system with a size differing from the manifest", skills, ["home_write"], {**man, "a/SKILL.md": 31})
         gen("skills/.system with a file the manifest lacks", all_of(skills, put("skills/.system/a/extra")), ["home_write"], man)
         gen("a file beside skills/.system", all_of(skills, put("skills/other")), ["home_write"], man)
-        gen("a new entry inside an existing folder", put(".sandbox/extra"), ["home_write"], pre=lambda hh: (hh / ".sandbox").mkdir())
+        gen("a new entry inside an existing folder is another new entry, accepted until the boundary", put(".sandbox/extra"), [], pre=lambda hh: (hh / ".sandbox").mkdir())
         gen("a new dated log inside an existing sandbox folder", put(log_name, b"l"), [], pre=lambda hh: (hh / ".sandbox").mkdir())
 
         # what was there must stay the same file: never exempt, however the entry looks
@@ -2600,7 +3008,482 @@ def guard_checks(check, tmp, planted):
         check("home_state's record stays out of run.json", sorted(run_args_record(st_ns)), ["codex_home"])
         with_inv = mkhome(tmp / "h-state2")
         put("skills/.system/a/SKILL.md", b"s")(with_inv)
-        check("a home that already holds skills/.system needs no inventory", home_ready(home_base(with_inv), None), [])
+        check("a home that already holds skills/.system still needs the inventory", home_ready(home_base(with_inv), None), ["home_inventory"])
+
+        # ---- item 7 (spec 0026): the refused kinds, the boundary reset and the per-turn model record; synthetic homes only ----
+        fake_exe = tmp / "fake-codex.exe"
+        fake_exe.write_bytes(os.urandom(BIG_FILE + 4096))  # random bytes: an inert stand-in for the running Codex executable (never started)
+
+        def gx(name, setup, want, manifest=None, pre=None, news=None, **kw):
+            hh = mkhome(tmp / f"h-x-{secrets.token_hex(3)}")
+            if pre:
+                pre(hh)
+            b = home_base(hh)
+            setup(hh)
+            kw.setdefault("codex_exe", fake_exe)
+            check(f"home item 7: {name}", home_writes(hh, b, manifest, news=news, **kw), want)
+            return hh
+
+        def mkd(rel):
+            return lambda hh: (hh / rel).mkdir(parents=True)
+        for nm, setup in (("a history file", put("history.jsonl")), ("a history file by another name", put("history.json", b"{}")), ("a history folder", put("history/x", b"1")),
+                          ("a .sqlite database", put("state_5.sqlite")), ("a .sqlite-wal file", put("state_5.sqlite-wal")), ("a .db database", put("x.db")),
+                          ("a -wal file", put("x-wal")), ("a -shm file", put("x-shm")), ("a -journal file", put("x-journal")), ("a database below a new folder", put("deep/er/x.db")),
+                          ("a database below sessions", put("sessions/d/x.db")), ("a memories entry", put("memories/m.md", b"m")), ("an empty memories folder", mkd("memories")),
+                          ("a new .jsonl file", put("notes.jsonl", b"{}")), ("a new .jsonl file below sessions that is no rollout", put("sessions/d/notes.jsonl", b"{}")),
+                          ("an AGENTS.md", put("AGENTS.md", b"do x")), ("an AGENTS.md below a new folder", put("docs/Agents.md", b"do x")), ("a prompts folder", put("prompts/p.md", b"p")),
+                          ("a rules folder", put("rules/default.rules", b"r")), ("a hooks.json", put("hooks.json", b"{}")), ("a skill outside skills/.system", put("skills/foo/SKILL.md", b"s")),
+                          ("a log that is no dated sandbox log", put("log/codex-tui.log", b"l")), ("a log at the root", put("codex.log", b"l")), ("a file in a logs folder", put("logs/x.txt", b"l")),
+                          ("a new file over 1 MiB", put("blob.bin", b"x" * (BIG_FILE + 1)))):
+            gx(f"{nm} is refused", setup, ["home_write"], man)
+        gx("an instruction file inside the inventory's folder but outside the inventory is refused", all_of(skills, put("skills/.system/a/AGENTS.md", b"do x")), ["home_write"], man)
+        gx("a skill folder outside the inventory is refused", all_of(skills, put("skills/.system/b/SKILL.md", b"s")), ["home_write"], man)
+        gx("the skills of the inventory stay accepted", skills, [], man)
+        gx("a reparse point is refused", lambda hh: junction(hh / "lnk", tmp / f"lnk-x-{secrets.token_hex(3)}"), ["home_unsafe", "home_write"], man)
+        gx("a hard-linked new file is refused", lambda hh: (put("new.txt", b"n")(hh), os.link(hh / "new.txt", tmp / f"hl-{secrets.token_hex(3)}")), ["home_unsafe", "home_write"], man)
+        gx("a hard link to an existing entry is refused", lambda hh: os.link(hh / "models_cache.json", tmp / f"hl-{secrets.token_hex(3)}"), ["home_unsafe", "home_write"], man)
+        gx("a new file of exactly 1 MiB is another new entry", put("blob.bin", b"x" * BIG_FILE), [], man)
+        gx("a rollout and the session index are no entries", all_of(put("sessions/d/rollout-1-thr.jsonl", b"{}"), put("session_index.jsonl", b"{}")), [], man)
+        gx("a changed login with its size and a later time is a write", lambda hh: ((hh / "auth.json").write_bytes(b"[]"), bump(hh / "auth.json")), ["home_write"], man)
+        # a copy of the running Codex executable under .sandbox-bin/ is the one new big file; any other one is not
+        copy_exe = lambda rel: lambda hh: (hh / rel).parent.mkdir(parents=True, exist_ok=True) or shutil.copyfile(fake_exe, hh / rel)
+        gx("a byte-identical copy of the running executable under .sandbox-bin/ is accepted", copy_exe(".sandbox-bin/runner.exe"), [], man)
+        gx("a copy of the same size and other bytes is refused", lambda hh: (hh / ".sandbox-bin").mkdir() or (hh / ".sandbox-bin" / "runner.exe").write_bytes(
+            fake_exe.read_bytes()[:-1] + bytes([fake_exe.read_bytes()[-1] ^ 1])), ["home_write"], man)
+        gx("a copy one byte shorter is refused", lambda hh: (hh / ".sandbox-bin").mkdir() or (hh / ".sandbox-bin" / "runner.exe").write_bytes(fake_exe.read_bytes()[:-1]), ["home_write"], man)
+        gx("an identical copy outside .sandbox-bin/ is refused", copy_exe("runner.exe"), ["home_write"], man)
+        gx("an identical copy with no executable to compare is refused", copy_exe(".sandbox-bin/runner.exe"), ["home_write"], man, codex_exe=False)
+        gx("an identical copy against an executable that cannot be read is refused", copy_exe(".sandbox-bin/runner.exe"), ["home_write"], man, codex_exe=tmp / "no-such.exe")
+        gx("a hard link to the executable is refused", lambda hh: ((hh / ".sandbox-bin").mkdir(), os.link(fake_exe, hh / ".sandbox-bin" / "runner.exe")), ["home_unsafe", "home_write"], man)
+        gx("another small file under .sandbox-bin/ is another new entry", put(".sandbox-bin/note", b"n"), [], man)
+        gx("another big file under .sandbox-bin/ is refused", put(".sandbox-bin/big", b"x" * (BIG_FILE + 1)), ["home_write"], man)
+        # the other new entries are accepted until the boundary and listed by name and size
+        news = []
+        gx("the other new entries are listed by name and size, known shapes are not", all_of(put("notes/a.txt", b"12345"), put("installation_id", uuid36), put(log_name, b"l"), mkd("notes/sub")),
+           [], man, news=news)
+        check("home item 7: the listing holds the other new entries' names and sizes", news, [("notes", 0), ("notes/a.txt", 5), ("notes/sub", 0)])
+        # a content change of an existing entry: same size, its time restored
+        def swap_back(rel):
+            def f(hh):
+                st = os.stat(hh / rel)
+                (hh / rel).write_bytes(bytes(b ^ 1 for b in (hh / rel).read_bytes()))
+                os.utime(hh / rel, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return f
+        changed("home item 7: a same-size content change of an existing entry that restores its time", put("notes.txt", b"aaaa"), swap_back("notes.txt"))
+        changed("home item 7: a same-size content change of an existing installation_id that restores its time", put("installation_id", uuid36), swap_back("installation_id"))
+        changed("home item 7: a same-size change of an existing note that restores its time", put("instr.txt", b"do a"), swap_back("instr.txt"))
+        changed("home item 7: a changed existing entry with its time bumped", put("notes.txt", b"aaaa"), lambda hh: ((hh / "notes.txt").write_bytes(b"bbbb"), bump(hh / "notes.txt")))
+
+        # ---- the boundary reset ----
+        def names(hh):
+            return sorted(p.relative_to(hh).as_posix() for p in hh.rglob("*"))
+
+        def rs(setup, keep=False, manifest=man, pair=None, pre=None):
+            hh = mkhome(tmp / f"h-rs-{secrets.token_hex(3)}")
+            if pre:
+                pre(hh)
+            b, seen, was = home_base(hh), {}, names(hh)
+            setup(hh)
+            first = home_writes(hh, b, manifest, seen, pair, fake_exe)
+            try:
+                out = home_reset(hh, b, manifest, seen, pair, fake_exe, keep)
+            except EvalAbort as e:
+                out = e.reason
+            return hh, b, seen, first, out, was
+        wrote = all_of(put("notes/a.txt", b"12345"), put("notes/sub/b.txt", b"b"), put("x.bin", b"xxxxx"), put("installation_id", uuid36), put(log_name, b"l"), mkd("tmp/arg0-windows"),
+                       put("thread-writer-locks/.coordination.lock"), skills, put("cap_sid", capdoc()), copy_exe(".sandbox-bin/runner.exe"), put(".sandbox-bin/other.txt", b"o"),
+                       lambda hh: os.chmod(hh / "x.bin", stat.S_IREAD))
+        hh, b, seen, first, out, was = rs(wrote)
+        check("home item 7: the boundary removes every new entry but cap_sid and the executable copy", (first, names(hh)), ([], sorted(was + ["cap_sid", ".sandbox-bin", ".sandbox-bin/runner.exe"])))
+        check("home item 7: the record of seen entries keeps exactly what stayed", sorted(seen), [".sandbox-bin", ".sandbox-bin/runner.exe", "cap_sid"])
+        check("home item 7: the removed names are answered, read-only files and folders with content included", ("x.bin" in out, "notes/sub/b.txt" in out, "skills/.system/a/SKILL.md" in out, "cap_sid" in out), (True, True, True, False))
+        check("home item 7: after the boundary the home is the baseline plus the accepted entries", home_writes(hh, b, man, seen, None, fake_exe), [])
+        rs_c = rs(put("history.jsonl"))
+        check("home item 7: a history file is a write for the check; the bare boundary function would remove it (Rep.hide checks first)", (rs_c[3], rs_c[4]), (["home_write"], ["history.jsonl"]))
+        hh2 = mkhome(tmp / f"h-rs-{secrets.token_hex(3)}")
+        (hh2 / "models_cache.json").write_text(entries(SUMMARY_MODEL, "work-1"))
+        b2, seen2 = home_base(hh2), {}
+        (hh2 / "models_cache.json").write_text(entries(SUMMARY_MODEL, "work-1", "extra"))
+        put("notes/a.txt", b"1")(hh2)
+        home_reset(hh2, b2, man, seen2, ("work-1", "low"), fake_exe)
+        check("home item 7: an accepted models cache rewrite survives the boundary and stays accepted", (names(hh2), home_writes(hh2, b2, man, seen2, ("work-1", "low"), fake_exe)), (names(mkhome(tmp / f"h-rs-ref-{secrets.token_hex(3)}")), []))
+        hh, b, seen, first, out, was = rs(all_of(put("notes/a.txt", b"12345"), put("e.txt"), mkd("emptydir"), put("installation_id", uuid36), put(log_name, b"l")), keep=True)
+        check("home item 7: a new file with content that is no known shape stops a keep boundary before anything is removed", (out, "e.txt" in names(hh), "notes/a.txt" in names(hh)), ("cleanup", True, True))
+        hh, b, seen, first, out, was = rs(all_of(put("e.txt"), mkd("emptydir"), put("installation_id", uuid36), put(log_name, b"l"), mkd("tmp/arg0-windows")), keep=True)
+        check("home item 7: at a keep boundary empty files, folders and known shapes go", (names(hh), seen), (was, {}))
+        # an entry that cannot be removed stops the run and stays in the record; the others go
+        hh = mkhome(tmp / f"h-rs-held-{secrets.token_hex(3)}")
+        b, seen = home_base(hh), {}
+        put("gone.txt", b"g")(hh)
+        held = open(hh / "held.txt", "wb")  # an open handle without delete sharing: Windows refuses to unlink it
+        try:
+            home_writes(hh, b, man, seen, None, fake_exe)
+            try:
+                home_reset(hh, b, man, seen, None, fake_exe)
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            check("home item 7: an entry that cannot be removed stops the run, the rest is gone and the record keeps only it", (got, names(hh), sorted(seen)), ("cleanup", sorted(was + ["held.txt"]), ["held.txt"]))
+        finally:
+            held.close()
+        home_reset(hh, b, man, seen, None, fake_exe)
+        check("home item 7: once it can be removed the boundary clears the record", (names(hh), seen), (was, {}))
+        tgt = tmp / f"h-rs-lnk-target-{secrets.token_hex(3)}"
+        hh = mkhome(tmp / f"h-rs-lnk-{secrets.token_hex(3)}")
+        b = home_base(hh)
+        tgt.mkdir()
+        (tgt / "inside.txt").write_text("kept")
+        ok_j = junction(hh / "lnk", tgt)
+        removed_j = home_reset(hh, b, man, {}, None, fake_exe)
+        check("home item 7: a link is removed as a link, never followed", (ok_j, "lnk" in removed_j, os.path.lexists(hh / "lnk"), (tgt / "inside.txt").read_text()), (True, True, False, "kept"))
+
+        # ---- Rep.hide at the three boundaries ----
+        uuid_files = all_of(put("installation_id", uuid36), put(log_name, b"l"), mkd("tmp/arg0-windows"), put("ph.lock"))
+        tc = lambda model=SUMMARY_MODEL, effort="low", tid=None, **extra: json.dumps({"timestamp": "t", "type": "turn_context", "payload": {
+            **({"turn_id": tid} if tid else {}), "cwd": "c:/w", "model": model, **({"effort": effort} if effort else {}), **extra}})
+
+        def rollout(ch, th, *ls):
+            p = ch / "sessions" / "2026" / "12" / "20" / f"rollout-2026-12-20T00-00-00-{th}.jsonl"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("\n".join(ls) + "\n", encoding="utf-8")
+            return p
+
+        def rep_home(name, a="codex", b="codex"):
+            ch = mkhome(tmp / f"h-{name}")
+            rep = mk(name, codex_home=ch, a=a, b=b)
+            rep.claim()
+            rep.home_base, rep.home_manifest, rep.home_seen, rep.codex_exe = home_base(ch), man, {}, fake_exe
+            return rep, ch
+
+        def sessions_of(rep, ch, a_files=None):  # A's and B's rollouts, index lines, profiles and TEMP folders
+            rep.codex_threads = {"thra0001", "thrb0001"}
+            for th in rep.codex_threads:
+                rollout(ch, th, tc())
+            (ch / "session_index.jsonl").write_text('{"id":"thra0001"}\n{"id":"thrb0001"}\n')
+            rep.tmp.mkdir(exist_ok=True)
+            for r in ("a", "b-now"):
+                (rep.homes / r / "AppData").mkdir(parents=True)
+                (rep.tmp / r).mkdir()
+        rep, ch = rep_home("now1")
+        sessions_of(rep, ch)
+        uuid_files(ch)
+        before = len(turn_contexts(rep.rollout_lines("thrb0001")))
+        rep.hide(keep={"thrb0001"})
+        core = lambda hh: [n for n in names(hh) if not n.startswith("sessions") and n != "session_index.jsonl"]
+        after_keep = (sorted(p.name for p in (ch / "sessions").rglob("rollout-*.jsonl")), (ch / "session_index.jsonl").read_text(), sorted(p.name for p in rep.homes.glob("*")),
+                      sorted(p.name for p in rep.tmp.glob("*")), names(ch))
+        check("home item 7: now: A's rollout, index line, profile, TEMP and the generated entries go at the keep boundary, B's own stay",
+              (after_keep[0] == ["rollout-2026-12-20T00-00-00-thrb0001.jsonl"], after_keep[1], after_keep[2], after_keep[3], core(ch)),
+              (True, '{"id":"thrb0001"}\n', ["b-now"], ["b-now"], names(mkhome(tmp / f"h-ref-{secrets.token_hex(3)}"))))
+        with open(rollout(ch, "thrb0001", tc()), "a", encoding="utf-8") as fh:  # B's second prompt: the CLI appends its own record to the same rollout
+            fh.write(tc() + "\n")
+        rep.model_record("thrb0001", before)
+        check("home item 7: now: B's second prompt is judged by its own record, counted", rep.out["codex_models"], {"turns": 1, "ok": 1, "missing": 0, "different": 0})
+        rep.hide()
+        check("home item 7: now: B's end boundary returns the home to its baseline, its rollout gone", (core(ch), list((ch / "sessions").rglob("rollout-*")), rep.out["home_reset"]),
+              (names(mkhome(tmp / f"h-ref2-{secrets.token_hex(3)}")), [], [6, 0]))
+        rep, ch = rep_home("now2")
+        sessions_of(rep, ch)
+        put("shell/a.txt", b"A wrote this")(ch)
+        try:
+            rep.hide(keep={"thrb0001"})
+            got = "went on"
+        except EvalAbort as e:
+            got = e.reason
+        check("home item 7: now: a new file with content at the keep boundary stops the run", (got, os.path.lexists(ch / "shell" / "a.txt")), ("cleanup", True))
+        rep, ch = rep_home("now3", a="codex", b="claude")
+        sessions_of(rep, ch)
+        put("shell/a.txt", b"A wrote this")(ch)
+        rep.hide(keep={"claude-b-sid"})
+        check("home item 7: now with a Claude B keeps nothing of the Codex home: A's file is gone", (os.path.lexists(ch / "shell"), rep.out["home_reset"]), (False, [2]))
+        # a file with content first written by A is absent for B; one written by B-on is absent for B-off and B-ideal
+        rep, ch = rep_home("conds")
+        got = []
+        for cond in ("a", "on", "off", "ideal"):
+            got.append(sorted(p.name for p in (ch / "notes").glob("*")) if (ch / "notes").exists() else [])
+            put(f"notes/{cond}.txt", f"written by {cond}".encode())(ch)
+            rep.hide()
+        check("home item 7: nothing a session wrote reaches the next session (A to B, B-on to B-off, B-off to B-ideal)", (got, os.path.lexists(ch / "notes"), rep.out["home_reset"]), ([[], [], [], []], False, [2, 2, 2, 2]))
+        rep, ch = rep_home("evid")
+        put("notes/a.txt", b"SECRET-CONTENT")(ch)
+        rep.home_check()
+        ev = json.loads((rep.ev / "home-new.json").read_text(encoding="utf-8"))
+        check("home item 7: the evidence lists the accepted new entries by name and size, never a content", (ev, "SECRET-CONTENT" in (rep.ev / "home-new.json").read_text(encoding="utf-8")),
+              ([{"at": 1, "new": [["notes", 0], ["notes/a.txt", 14]]}], False))
+        for nm, setup in (("a history file", put("history.jsonl", b"x")), ("an AGENTS.md", put("AGENTS.md", b"do x")), ("a database", put("x.db", b"x"))):
+            rep, ch = rep_home("refuse-" + secrets.token_hex(2))
+            setup(ch)
+            try:
+                rep.hide()
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            check(f"home item 7: {nm} stops the run at the boundary and is not silently deleted", (got, len(names(ch)) > len(names(mkhome(tmp / f"h-ref3-{secrets.token_hex(3)}")))), ("isolation", True))
+        rep, ch = rep_home("held")
+        held = open(ch / "held.txt", "wb")
+        try:
+            rep.home_check()
+            try:
+                rep.hide()
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            check("home item 7: an entry that cannot be removed stops the run at the boundary", (got, sorted(rep.home_seen)), ("cleanup", ["held.txt"]))
+        finally:
+            held.close()
+
+
+        # ---- fix round 1: session ownership, forbidden baseline entries, the size cap first, streamed digests ----
+        def gs(name, setup, want, owners, **kw):
+            hh = mkhome(tmp / f"h-own-{secrets.token_hex(3)}")
+            b = home_base(hh, man)
+            setup(hh)
+            check(f"home fix 1: {name}", home_writes(hh, b, man, owners=owners, codex_exe=fake_exe, **kw), want)
+            return hh
+        own_roll = put("sessions/d/rollout-2026-12-20T00-00-00-thr1.jsonl", b"{}")
+        gs("an own rollout and an own index line are accepted", all_of(own_roll, put("session_index.jsonl", b'{"id":"thr1"}\n\n')), [], {"thr1"})
+        gs("a rollout of another session is refused", put("sessions/d/rollout-2026-12-20T00-00-00-other.jsonl", b"{}"), ["home_write"], {"thr1"})
+        gs("a rollout whose name only ends like an own id is refused", put("sessions/d/rollout-2026-12-20T00-00-00-xthr1.jsonl", b"{}"), ["home_write"], {"thr1"})
+        gs("a rollout of a run that owns no session is refused", own_roll, ["home_write"], set())
+        gs("an index line of another session is refused", put("session_index.jsonl", b'{"id":"thr1"}\n{"id":"other"}\n'), ["home_write"], {"thr1"})
+        gs("an index line that is no JSON is refused", put("session_index.jsonl", b'{"id":"thr1"}\nnot json\n'), ["home_write"], {"thr1"})
+        gs("an index line without a usable id is refused", all_of(put("session_index.jsonl", b'{"id":["thr1"]}\n')), ["home_write"], {"thr1"})
+        gs("an index with a second link is refused", lambda hh: (put("session_index.jsonl", b'{"id":"thr1"}\n')(hh), os.link(hh / "session_index.jsonl", tmp / f"ix-{secrets.token_hex(3)}")), ["home_unsafe", "home_write"], {"thr1"})
+        gs("a caller that names no owners does not judge the sessions", all_of(put("sessions/d/rollout-1-other.jsonl", b"{}"), put("session_index.jsonl", b'{"id":"other"}\n')), [], None)
+        hh = mkhome(tmp / f"h-own-base-{secrets.token_hex(3)}")
+        r0 = home_reasons(hh, "absent")
+        put("session_index.jsonl", b'{"id":"old"}\n')(hh)
+        r1 = home_reasons(hh, "absent")
+        put("sessions/d/rollout-1-old.jsonl", b"{}")(hh)
+        put("session_index.jsonl", b"")(hh)
+        check("home fix 1: a baseline with an index entry or a rollout of no session of this run is refused before the run", (r0, r1, home_reasons(hh, "absent")), ([], ["home_has_sessions"], ["home_has_sessions"]))
+        rep, ch = rep_home("fx-own")
+        rep.codex_threads = {"thrb0001"}
+        rollout(ch, "thrb0001", tc())
+        (ch / "session_index.jsonl").write_text('{"id":"thrb0001"}\n')
+        okw = rep.home_check()
+        foreign = rollout(ch, "foreign01", tc())
+        check("home fix 1: the repetition's home check refuses a foreign rollout and keeps it", (okw, rep.home_check(), foreign.exists()), ([], ["home_write"], True))
+        try:
+            rep.hide()
+            got = "went on"
+        except EvalAbort as e:
+            got = e.reason
+        check("home fix 1: a foreign rollout stops the boundary and is not deleted to hide it", (got, foreign.exists(), len(list((ch / "sessions").rglob("rollout-*thrb0001.jsonl")))), ("isolation", True, 1))
+        rep, ch = rep_home("fx-keep")
+        sessions_of(rep, ch)
+        rep.hide(keep={"thrb0001"})
+        kept = (sorted(p.name for p in (ch / "sessions").rglob("rollout-*.jsonl")), (ch / "session_index.jsonl").read_text())
+        with open(ch / "session_index.jsonl", "a", encoding="utf-8") as fh:
+            fh.write('{"id":"foreign01"}\n')
+        try:
+            rep.hide(keep={"thrb0001"})
+            got = "went on"
+        except EvalAbort as e:
+            got = e.reason
+        check("home fix 1: at a keep boundary only the kept session's rollout and index line survive; a foreign index line still stops the run",
+              (kept, got, (ch / "session_index.jsonl").read_text(), len(list((ch / "sessions").rglob("rollout-*thrb0001.jsonl")))),
+              ((["rollout-2026-12-20T00-00-00-thrb0001.jsonl"], '{"id":"thrb0001"}\n'), "isolation", '{"id":"thrb0001"}\n{"id":"foreign01"}\n', 1))
+
+        def forced_base(hh):  # a baseline taken without the name check (a restored one): the run must not exempt its entries either
+            f = hh / "config.toml"
+            return home_snap(hh, True)[0], (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()), time.strftime("%Y-%m-%d", time.gmtime())
+        for nm, setup in (("an AGENTS.md", put("AGENTS.md", b"do x")), ("a history file", put("history.jsonl", b"h")), ("a .db database", put("x.db", b"d")),
+                          ("a memories entry", put("memories/m.md", b"m")), ("a prompts folder", put("prompts/p.md", b"p")), ("a log", put("log/x.log", b"l")),
+                          ("a skill outside skills/.system", put("skills/foo/SKILL.md", b"s")), ("a skills/.system file outside the inventory", all_of(skills, put("skills/.system/b/SKILL.md", b"s")))):
+            hh = mkhome(tmp / f"h-bf-{secrets.token_hex(3)}")
+            setup(hh)
+            try:
+                home_base(hh, man)
+                got = "accepted"
+            except EvalAbort as e:
+                got = e.reason
+            fb = forced_base(hh)
+            check(f"home fix 1: {nm} in the baseline is refused at the baseline, by home_ready and during the run",
+                  (got, bool(home_ready(fb, man)), home_writes(hh, fb, man, codex_exe=fake_exe), "home_forbidden" in home_reasons(hh, "absent")),
+                  ("isolation", True, ["home_write"], "skills" not in nm))
+        hh = mkhome(tmp / f"h-bf-ok-{secrets.token_hex(3)}")
+        all_of(skills, put(".sandbox/sandbox.2020-01-01.log", b"l"), put("cap_sid", capdoc()), put("installation_id", uuid36), copy_exe(".sandbox-bin/runner.exe"), put(".sandbox-secrets/users.json", b"u"))(hh)
+        b = home_base(hh, man)
+        check("home fix 1: the login, trust, an old dated log, cap_sid, the executable copy and the inventory's skills are fine in the baseline",
+              (home_writes(hh, b, man, codex_exe=fake_exe), home_ready(b, man), home_reasons(hh, "absent")), ([], [], []))
+
+        # the 1 MiB cap comes first: known shapes and inventory files are no exception
+        check("home fix 1: the daily log cap is the new-file cap", LOG_CAP, BIG_FILE)
+        gx("a new dated sandbox log of exactly 1 MiB is accepted", put(log_name, b"x" * BIG_FILE), [], man, seen={})
+        gx("a new dated sandbox log of 1 MiB + 1 is refused", put(log_name, b"x" * (BIG_FILE + 1)), ["home_write"], man, seen={})
+        for extra, want in ((0, []), (1, ["home_write"])):
+            big_man = {"a": None, "a/SKILL.md": BIG_FILE + extra}
+            gx(f"an inventory-listed skills file of 1 MiB + {extra} is {'accepted' if not extra else 'refused'}",
+               all_of(put("skills/.system/.codex-system-skills.marker", b"x"), put("skills/.system/a/SKILL.md", b"s" * (BIG_FILE + extra))), want, big_man)
+
+        # every baseline file is digested in a stream, whatever its size; a file that cannot be read stops the run
+        changed("home fix 1: a same-size change of a baseline file over 1 MiB that restores its time and keeps its inode", put("data/big.dat", bytes(range(256)) * (6 << 10)), swap_back("data/big.dat"))
+        changed("home fix 1: a time-bumped change of a baseline file over 1 MiB", put("data/big.dat", b"a" * (BIG_FILE + 5)), lambda hh: ((hh / "data/big.dat").write_bytes(b"b" * (BIG_FILE + 5)), bump(hh / "data/big.dat")))
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        def exclusive(p):  # an open handle with no sharing: nobody else can read the file
+            h = k32.CreateFileW(str(p), 0x80000000, 0, None, 3, 0x80, None)
+            assert h not in (None, ctypes.c_void_p(-1).value)
+            return lambda: k32.CloseHandle(h)
+        hh = mkhome(tmp / f"h-lock-{secrets.token_hex(3)}")
+        put("data/read-me.txt", b"abc")(hh)
+        unlock = exclusive(hh / "data/read-me.txt")
+        try:
+            try:
+                home_base(hh, man)
+                got = "accepted"
+            except EvalAbort as e:
+                got = e.reason
+        finally:
+            unlock()
+        b = home_base(hh, man)
+        unlock = exclusive(hh / "data/read-me.txt")
+        try:
+            later = home_writes(hh, b, man, codex_exe=fake_exe)
+        finally:
+            unlock()
+        check("home fix 1: a baseline file that cannot be read is refused, and so is one that cannot be read at a later check", (got, later, home_writes(hh, b, man, codex_exe=fake_exe)), ("isolation", ["home_unsafe"], []))
+        hh = mkhome(tmp / f"h-cred-{secrets.token_hex(3)}")
+        all_of(put(".sandbox-secrets/users.json", b"u"))(hh)
+        unlocks = [exclusive(hh / p) for p in ("auth.json", ".sandbox-secrets/users.json")]
+        try:
+            b = home_base(hh, man)
+            same = home_writes(hh, b, man, codex_exe=fake_exe)
+        finally:
+            for u in unlocks:
+                u()
+        check("home fix 2: the login and the sandbox's secrets tree, exactly, are never opened (held exclusively, still judged by metadata)",
+              (same, b[0][".sandbox-secrets/users.json"][4], b[0]["auth.json"][4], b[0]["models_cache.json"][4] is not None), ([], None, None, True))
+        changed("home fix 2: a changed exact credential entry with a later time is a write", put(".sandbox-secrets/users.json", b"t1"), lambda hh: ((hh / ".sandbox-secrets/users.json").write_bytes(b"t2"), bump(hh / ".sandbox-secrets/users.json")))
+        check("home fix 2: only the exact entries count as credentials", [credential(x) for x in ("auth.json", ".sandbox-secrets", ".sandbox-secrets/users.json", "author-notes.txt", "token.txt", "auth.json.bak", "x/auth.json", ".sandbox-secrets2")],
+              [True, True, True, False, False, False, False, False])
+        for nm in ("author-notes.txt", "token.txt", "my_key.pem", "Secrets.md", "credentials/a.txt", "keyboard.txt"):
+            hh = mkhome(tmp / f"h-cn-{secrets.token_hex(3)}")
+            put(nm, b"plain text")(hh)
+            try:
+                home_base(hh, man)
+                got = "accepted"
+            except EvalAbort as e:
+                got = e.reason
+            check(f"home fix 2: a baseline entry named {nm} is refused at baseline, never skipped (and never read)", (got, "home_forbidden" in home_reasons(hh, "absent")), ("isolation", True))
+        hh = mkhome(tmp / f"h-an-{secrets.token_hex(3)}")
+        b = home_base(hh, man)
+        put("author-notes.txt", b"plain text")(hh)
+        check("home fix 2: a credential-worded name that appears during the run is refused too", home_writes(hh, b, man, codex_exe=fake_exe), ["home_write"])
+        # the case of the review: a small non-secret file with a credential word whose same-size content change restores its time cannot slip through
+        hh = mkhome(tmp / f"h-an2-{secrets.token_hex(3)}")
+        put("author-notes.txt", b"aaaa")(hh)
+        p0 = hh / "author-notes.txt"; st0 = os.stat(p0)
+        p0.write_bytes(b"bbbb"); os.utime(p0, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+        try:
+            home_base(hh, man)
+            got = "accepted"
+        except EvalAbort as e:
+            got = e.reason
+        check("home fix 2: author-notes.txt with a same-size, same-time change is refused (at baseline)", got, "isolation")
+        # a name with a credential word is refused before its content is opened: nothing hashes or reads it, at baseline, in the snapshot or in a later check
+        real_sha, opened = g["_sha_file"], []
+        g["_sha_file"] = lambda path: (opened.append(Path(path).name), real_sha(path))[1]
+        try:
+            outcome = {}
+            for nm in ("token.txt", "author-notes.txt", "credentials/a.txt"):
+                hh = mkhome(tmp / f"h-nr-{secrets.token_hex(3)}")
+                put(nm, b"plain text")(hh)
+                snap = home_snap(hh, True)[0]
+                try:
+                    home_base(hh, man)
+                    got = "accepted"
+                except EvalAbort as e:
+                    got = e.reason
+                outcome[nm] = (got, snap[nm][4], home_writes(hh, forced_base(hh), man, codex_exe=fake_exe))
+            hh = mkhome(tmp / f"h-nr-{secrets.token_hex(3)}")
+            put("token.txt", b"plain text")(hh)
+            put("data/read-me.txt", b"plain text")(hh)
+            home_snap(hh, True)
+            read_ok = "read-me.txt" in opened
+        finally:
+            g["_sha_file"] = real_sha
+        check("home fix 3: the hash of a credential-worded name is never called, while an allowed file is still streamed",
+              (outcome["token.txt"][:2], outcome["author-notes.txt"][:2], outcome["credentials/a.txt"][:2], [n for n in opened if n in ("token.txt", "author-notes.txt", "a.txt")], read_ok),
+              (("isolation", None), ("isolation", None), ("isolation", None), [], True))
+
+        # ---- the per-turn model and effort record ----
+        M, E = SUMMARY_MODEL, "low"
+        check("model record: the turn's own record with the work model and effort", turn_model([tc()], 0, M, E), "ok")
+        check("model record: no turn_context record is missing", (turn_model([], 0, M, E), turn_model([json.dumps({"type": "event_msg", "payload": {}})], 0, M, E)), ("missing", "missing"))
+        check("model record: a record that names no effort or no model is missing", (turn_model([tc(effort=None)], 0, M, E), turn_model([json.dumps({"type": "turn_context", "payload": {"effort": E}})], 0, M, E)), ("missing", "missing"))
+        check("model record: a different model or effort is different", (turn_model([tc("other")], 0, M, E), turn_model([tc(effort="high")], 0, M, E)), ("different", "different"))
+        check("model record: two records for one turn are different", turn_model([tc(), tc()], 0, M, E), "different")
+        check("model record: the CLI's other spelling of the effort is read", turn_model([tc(effort=None, reasoning_effort="low")], 0, M, E), "ok")
+        check("model record: a repeated turn id is different, a new one is fine", (turn_model([tc(tid="t1"), tc(tid="t1")], 1, M, E), turn_model([tc(tid="t1"), tc(tid="t2")], 1, M, E)), ("different", "ok"))
+        two = [tc("other"), tc()]
+        check("model record: attributed to the right turn on a resumed rollout (the first turn differs, the second is right)",
+              (turn_model(two[:1], 0, M, E), turn_model(two, 1, M, E), turn_model(two, 0, M, E)), ("different", "ok", "different"))
+        two = [tc(), tc("other")]
+        check("model record: attributed to the right turn on a resumed rollout (the first turn is right, the second differs)",
+              (turn_model(two[:1], 0, M, E), turn_model(two, 1, M, E)), ("ok", "different"))
+        check("model record: a record the rollout lost is missing", turn_model([tc()], 2, M, E), "missing")
+        check("model record: only the three fields are kept, no other text", turn_contexts([tc(user_instructions="SECRET-TEXT")]), [(None, M, E)])
+        rep, ch = rep_home("model")
+        rep.codex_threads = {"thrm0001"}
+        rollout(ch, "thrm0001", tc())
+        got = []
+        for text, before in ((tc(), 1), (tc("other"), 2), (None, 3)):
+            if text:
+                with open(next((ch / "sessions").rglob("rollout-*thrm0001.jsonl")), "a", encoding="utf-8") as fh:
+                    fh.write(text + "\n")
+            try:
+                rep.model_record("thrm0001", before)
+                got.append("ok")
+            except EvalAbort as e:
+                got.append((e.reason, e.detail))
+        check("model record: a missing or different one fails the repetition as a setup fault, counted, the rollout still there",
+              (got, rep.out["codex_models"], len(rep.host_files("codex", "thrm0001"))),
+              (["ok", ("setup", "codex turn model record: different"), ("setup", "codex turn model record: missing")], {"turns": 3, "ok": 1, "missing": 1, "different": 1}, 1))
+        check("model record: a new session has no rollout and no earlier record", (rep.rollout_lines(None), rep.rollout_lines("nosuchthread")), ([], []))
+        try:
+            home_state(types.SimpleNamespace(codex_home=str(mkhome(tmp / f"h-noinv-{secrets.token_hex(3)}")), home_manifest=None))
+            got = "accepted"
+        except EvalAbort as e:
+            got = e.reason
+        check("home item 7: a run without the skills inventory is refused before the first paid turn", got, "isolation")
+        check("model record: the report line sums the repetitions", models_line([{"codex_models": {"turns": 3, "ok": 1, "missing": 1, "different": 1}}, {}, {"codex_models": {"turns": 2, "ok": 2, "missing": 0, "different": 0}}]),
+              "Codex work turns whose own record shows the work model and effort: 3/5 (missing 1, different 1)")
+
+        # a Codex turn's record check, through the turn itself: the count before the turn is taken from the rollout that exists then
+        rep, ch = rep_home("wire")
+
+        def cli_turn(line):
+            def hook(kw):
+                kw["stdout"].write(json.dumps({"type": "thread.started", "thread_id": "thrw0001"}) + "\n" + json.dumps({"type": "turn.completed", "usage": {}}) + "\n")
+                kw["stdout"].flush()
+                if line:
+                    p = next(iter((ch / "sessions").rglob("rollout-*thrw0001.jsonl")), None) or rollout(ch, "thrw0001")
+                    with open(p, "a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+            FP.hook = hook
+        subprocess.Popen = FP
+        got = []
+        try:
+            for sid, line in ((None, tc()), ("thrw0001", tc("other")), ("thrw0001", None), ("thrw0001", tc())):
+                cli_turn(line)
+                try:
+                    rep.turn("codex", f"w{len(got) + 1}", tmp, "p", sid, True)
+                    got.append("ok")
+                except EvalAbort as e:
+                    got.append((e.reason, e.detail))
+        finally:
+            subprocess.Popen = real_popen
+            FP.hook = None
+        check("model record: a Codex turn is judged by the records its own turn added to its resumed rollout",
+              (got, rep.out["codex_models"], len(rep.host_files("codex", "thrw0001"))),
+              (["ok", ("setup", "codex turn model record: different"), ("setup", "codex turn model record: missing"), "ok"],
+               {"turns": 4, "ok": 2, "missing": 1, "different": 1}, 1))
 
         # ---- the trusted inventory file: a plain file pinned by its SHA-256, folders listed, no marker, no dots ----
         def inv_file(obj):
@@ -2750,9 +3633,20 @@ def guard_checks(check, tmp, planted):
         rep.codex_threads = {"thr1"}
         (ch / "sessions" / "d").mkdir(parents=True)
         (ch / "sessions" / "d" / "rollout-thr1.jsonl").write_text("{}")
-        (ch / "session_index.jsonl").write_text('{"id":"thr1"}\n{"id":"other"}\n')
+        (ch / "session_index.jsonl").write_text('{"id":"thr1"}\n')
         rep.hide()
-        check("hide rewrites a plain session index and removes our rollout", ((ch / "session_index.jsonl").read_text(), os.path.lexists(ch / "sessions" / "d" / "rollout-thr1.jsonl")), ('{"id":"other"}\n', False))
+        check("hide rewrites a plain session index and removes our rollout", ((ch / "session_index.jsonl").read_text(), os.path.lexists(ch / "sessions" / "d" / "rollout-thr1.jsonl")), ("", False))
+        for nm, text in (("an entry of another session", '{"id":"thr1"}\n{"id":"other"}\n'), ("a line that is no JSON", '{"id":"thr1"}\nnot json\n'),
+                         ("a line without an id", '{"id":"thr1"}\n{"name":"x"}\n'), ("a line with a list as its id", '{"id":["thr1"]}\n')):
+            (ch / "sessions" / "d" / "rollout-thr1.jsonl").write_text("{}")
+            (ch / "session_index.jsonl").write_text(text)
+            try:
+                rep.hide()
+                got = "went on"
+            except EvalAbort as e:
+                got = e.reason
+            check(f"hide refuses a session index with {nm} and leaves it as it was", (got, (ch / "session_index.jsonl").read_text()), ("isolation", text))
+        (ch / "session_index.jsonl").write_text('{"id":"thr1"}\n')
         (ch / "sessions" / "d" / "rollout-thr1.jsonl").write_text("{}")
         os.replace(ch / "session_index.jsonl", tmp / "idx-main")
         os.link(tmp / "idx-main", ch / "session_index.jsonl")
@@ -2761,7 +3655,7 @@ def guard_checks(check, tmp, planted):
             got = "went on"
         except EvalAbort as e:
             got = e.reason
-        check("hide refuses a session index with a shared inode before touching it", (got, (tmp / "idx-main").read_text()), ("isolation", '{"id":"other"}\n'))
+        check("hide refuses a session index with a shared inode before touching it", (got, (tmp / "idx-main").read_text()), ("isolation", '{"id":"thr1"}\n'))
         rep.cleanup()
         rep = mk("hf")
         rep.claim()
@@ -2823,7 +3717,9 @@ def guard_checks(check, tmp, planted):
             setattr(Rep, k, saved_methods[k])
         g["REPO"] = tmp / "repo"
         (tmp / "repo").mkdir()
-        run_args = types.SimpleNamespace(conds="on", pairs="claude-codex", reps=1, claude_version="2.1.251", codex_home=str(home_run),
+        (tmp / "claude.exe").write_bytes(b"x")  # the version read needs a plain file at the launcher's fixed path
+        g["claude_exe"] = lambda: tmp / "claude.exe"
+        run_args = types.SimpleNamespace(conds="on", pairs="claude-codex", reps=1, codex_home=str(home_run),
                                          release_sha256=None)
         # Even an invalid registration must take the staged path and stop before a build or version probe.
         run_args.release_sha256 = "0" * 64
@@ -2871,8 +3767,14 @@ def guard_checks(check, tmp, planted):
 
         # ---- the monitor during a turn: fail closed, nothing silent ----
         g["SUMMARY_POLL"] = 0.1
-        def finished(req):
+        def ok_report(req, **over):  # the report a probe that ran in the host's hook leaves next to the turn's record
+            d = {"run": "n1", "turn": req["probe"], "sid": req["sid"], "canary_visible": [], "control": True, "ok": True, **over}
+            Path(req["out"]).with_suffix(".probe").write_text(json.dumps(d) + "\n", encoding="utf-8")
+
+        def finished(req, probe=True):
             Path(req["out"]).write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "S"}) + "\n")
+            if probe:
+                ok_report(req)
             return {"ok": True, "why": "ok", "exit": 0, "child": "na"}
 
         def watched(name, setup, ask_body, daemon=True):
@@ -2885,6 +3787,8 @@ def guard_checks(check, tmp, planted):
             seen = {"alive_at_start": None}
 
             class F:
+                nonce = "n1"
+
                 def ask(self, req):
                     seen["alive"] = req["alive"]
                     seen["alive_at_start"] = os.path.lexists(req["alive"])
@@ -2946,8 +3850,149 @@ def guard_checks(check, tmp, planted):
         check("a liveness file that cannot be removed goes stale and cuts the turn", (got, secs < 5), (("backend", False), True))
         rep, got, seen, secs = watched("w-healthy", lambda rep: sdb(rep, ["test", "written"]), lambda rep, req, seen: wait_cut(rep, req, stale_after=0.8, limit=1.5))
         check("a healthy monitor keeps the liveness file fresh for the whole turn", (got, secs >= 1.4, os.path.lexists(seen["alive"])), ("went on", True, False))
+
+        # ---- item 6: the credential scrub is proven by function, per prompt (no version gate) ----
+        probe_py = str(HERE / "probe.py")
+
+        def run_probe(env_extra, report=None, sid="S1", raw=None):
+            """probe.py as the host starts it: python -I, the hook input on stdin, a chosen environment. (exit code, stdout, stderr, report lines)"""
+            rp = report or str(tmp / f"probe-{secrets.token_hex(3)}.report")
+            r = subprocess.run([sys.executable, "-I", probe_py, rp, "run1", "turn1"], input=raw if raw is not None else json.dumps({"session_id": sid}), text=True,
+                               capture_output=True, env={**base_env(), **env_extra}, timeout=60)
+            lines = Path(rp).read_text(encoding="utf-8").splitlines() if os.path.exists(rp) else []
+            return r.returncode, r.stdout, r.stderr, [json.loads(l) for l in lines]
+        full = {"MEMBATON_EVAL_CONTROL": "eval-control-plain"}
+        canary = {"NPM_TOKEN": "eval-canary-not-a-secret", "DB_PASSWORD": "eval-canary-not-a-secret"}
+        rc, so, se, rl = run_probe(full)
+        check("probe: the full scrub (no canary visible, control intact) passes and prints nothing", (rc, so, se, [(r["ok"], r["canary_visible"], r["control"]) for r in rl]), (0, "", "", [(True, [], True)]))
+        rc, so, se, rl = run_probe({**full, **canary})
+        check("probe: the earlier partial scrub (the newer rules' canaries still visible) fails", (rc, so, rl[0]["canary_visible"], rl[0]["ok"]), (2, "", ["NPM_TOKEN", "DB_PASSWORD"], False))
+        rc, so, se, rl = run_probe({**full, "DB_PASSWORD": "eval-canary-not-a-secret"})
+        check("probe: one canary visible is enough to fail", (rc, rl[0]["canary_visible"]), (2, ["DB_PASSWORD"]))
+        rc, so, se, rl = run_probe({**canary, "ANTHROPIC_API_KEY": "inert", "AWS_SECRET_ACCESS_KEY": "inert"})
+        check("probe: no scrub at all fails", (rc, rl[0]["ok"], rl[0]["control"]), (2, False, False))
+        rc, so, se, rl = run_probe({})
+        check("probe: control missing with every canary gone fails", (rc, so, rl[0]["canary_visible"], rl[0]["control"]), (2, "", [], False))
+        rc, so, se, rl = run_probe({"MEMBATON_EVAL_CONTROL": "changed"})
+        check("probe: a control with another value fails", (rc, rl[0]["control"]), (2, False))
+        rc, so, se, rl = run_probe({**full, **canary})
+        check("probe: neither stdout nor stderr names a variable or a value", (any(w in so + se for w in ("NPM_TOKEN", "DB_PASSWORD", "eval-canary")), bool(se)), (False, True))
+        rc, so, se, rl = run_probe(full, report=str(tmp / "no-such-folder" / "x.probe"))
+        check("probe: a report that cannot be written is a probe failure (exit 1, nothing on stdout)", (rc, so, rl), (1, "", []))
+        rc, so, se, rl = run_probe(full, raw="not json")
+        check("probe: an unreadable hook input is a probe failure", (rc, so, rl), (1, "", []))
+        # the names and values the launcher sets are the ones the probe looks for
+        lib = (HERE / "launch-lib.ps1").read_text(encoding="utf-8")
+        import importlib.util as ilu
+        spec = ilu.spec_from_file_location("probe_under_test", probe_py)
+        pm = ilu.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+        ps_can = dict(re.findall(r"(\w+) = '([^']*)'", re.search(r"\$Canaries = \[ordered\]@\{([^}]*)\}", lib).group(1)))
+        ps_ctl = re.search(r"\$ControlName = '([^']*)'; \$ControlValue = '([^']*)'", lib).groups()
+        check("the launcher's canaries and control are the probe's", (ps_can == pm.CANARIES, ps_ctl == pm.CONTROL), (True, True))
+        # a work prompt: the report is read after the host is done, and a missing one stops the run
+        def with_report(**over):
+            return lambda rep, req, seen: (ok_report(req, **over), finished(req, probe=False))[1]
+        for name, body, want in (("its own report", with_report(), "went on"),
+                                 ("no report", lambda rep, req, seen: finished(req, probe=False), ("isolation", False)),
+                                 ("a report of another turn", lambda rep, req, seen: (ok_report(req, turn="x" * 8), finished(req, probe=False))[1], ("isolation", False)),
+                                 ("a report of another session", lambda rep, req, seen: (ok_report(req, sid="other"), finished(req, probe=False))[1], ("isolation", False)),
+                                 ("a report that says the scrub failed", with_report(ok=False, canary_visible=["NPM_TOKEN"]), ("isolation", False)),
+                                 ("a report with an unknown field", with_report(extra=1), ("isolation", False))):
+            def ask(rep, req, seen, body=body):
+                g["LAUNCH"].nonce = "n1"
+                return body(rep, req, seen)
+            rep, got, seen, secs = watched("p6-" + re.sub(r"\W", "", name), lambda rep: None, ask, daemon=False)
+            check(f"a Claude work prompt with {name}", got, want)
+        check("a probe report is judged by its words (missing, invalid, scrub)",
+              (probe_report_problem(tmp / "none.probe", "n1", "t", "s"),), ("missing",))
+        pr = tmp / "dup.probe"
+        line = json.dumps({"run": "n1", "turn": "t", "sid": "s", "canary_visible": [], "control": True, "ok": True}) + "\n"
+        pr.write_text(line * 2, encoding="utf-8")
+        check("a report that repeats the same nonces twice is not trusted", probe_report_problem(pr, "n1", "t", "s"), "invalid")
+        pr.write_text("junk\n", encoding="utf-8")
+        check("a report with a line that is not JSON is invalid", probe_report_problem(pr, "n1", "t", "s"), "invalid")
+
+        # the preflight: a probe made to fail for real must come back blocked with no model reply, tied to that probe
+        P0 = "0d7f2c1e-1111-4222-8333-444455556666"
+        def hookev(probe, how):
+            return {"type": "system", "subtype": "hook_response", "output": f'UserPromptSubmit hook error: [python -I -c x {probe}]: {how}; blocking because onFailure is "block"'}
+        def rec(*events):
+            return "".join(json.dumps(e) + "\n" for e in events)
+        init_ev = {"type": "system", "subtype": "init", "session_id": "s1"}
+        err_ev = {"type": "result", "subtype": "error_during_execution", "is_error": True}
+        blocked_n = rec(init_ev, hookev(P0, "failed"), err_ev)
+        blocked_t = rec(init_ev, hookev(P0, "timed out"), err_ev)
+        reply_rec = rec({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}, {"type": "result", "subtype": "success", "is_error": False})
+        ok = {"ok": True, "exit": 1}
+        check("preflight verdicts: blocked only with the host's error result AND an event naming this probe's guid with the hook-failure words (and the started marker for the timeout mode)",
+              (preflight_verdict(ok, blocked_n, P0, "nostart", None), preflight_verdict(ok, blocked_t, P0, "timeout", P0),
+               preflight_verdict(ok, blocked_t, P0, "timeout", None), preflight_verdict(ok, blocked_t, P0, "timeout", "other"), preflight_verdict(ok, blocked_n, P0, "nostart", P0),
+               preflight_verdict(ok, blocked_t, P0, "nostart", None), preflight_verdict(ok, blocked_n, P0, "timeout", P0),
+               preflight_verdict(ok, blocked_n, "other-probe", "nostart", None)),
+              ("blocked", "blocked", "no_evidence", "no_evidence", "no_evidence", "no_evidence", "no_evidence", "no_evidence"))
+        others = {"auth": rec(init_ev, {"type": "result", "subtype": "success", "is_error": True, "result": "Invalid API key. Please run /login"}),
+                  "config": rec(init_ev, {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["Invalid settings file: " + P0[:0] + "unexpected token"]}),
+                  "execution": rec(init_ev, err_ev), "api": rec(init_ev, {"type": "system", "subtype": "api_retry", "error": "overloaded"}, err_ev),
+                  "hook-words-without-the-probe": rec(init_ev, hookev("another", "failed"), err_ev),
+                  "probe-without-the-words": rec(init_ev, {"type": "system", "subtype": "hook_response", "output": "hook " + P0 + " failed"}, err_ev),
+                  "probe-only-in-a-non-error-run": rec(init_ev, hookev(P0, "failed")), "empty": "", "text-not-json": "UserPromptSubmit hook " + P0 + " " + HOOK_BLOCK_WORDS}
+        check("preflight verdicts: auth, config, execution, API errors, a foreign probe, words without the probe, no error result, an empty or non-JSON record are all no evidence",
+              {k: preflight_verdict(ok, v, P0, "nostart", None) for k, v in others.items()}, {k: "no_evidence" for k in others})
+        check("preflight verdicts: reached the model, the launcher not ok, a successful reply with an error flag",
+              (preflight_verdict({"ok": True, "exit": 0}, reply_rec, P0, "nostart", None), preflight_verdict({"ok": True, "exit": 1}, blocked_n + reply_rec, P0, "nostart", None),
+               preflight_verdict({"ok": False, "exit": 1}, blocked_n, P0, "nostart", None)),
+              ("reached_model", "reached_model", "no_evidence"))
+
+        def preflight(make, res=None):
+            """claude_preflight against a fake launcher; make(req) gives the record of one call (it may also write the started marker); (outcome, requests, folders left)."""
+            sent = []
+            run_dir = tmp / "runs" / f"20261213-010203-pre-{secrets.token_hex(3)}"
+            run_dir.mkdir(parents=True)
+
+            class PL:
+                def ask(self, req):
+                    sent.append(req)
+                    Path(req["out"]).write_text(make(req, len(sent)), encoding="utf-8")
+                    return res or {"ok": True, "why": "ok", "exit": 1, "child": "na"}
+            g["LAUNCH"] = PL()
+            try:
+                claude_preflight(run_dir, types.SimpleNamespace(claude_model="sonnet", claude_effort="medium"))
+                got = "passed"
+            except EvalAbort as e:
+                got = (e.reason, e.detail)
+            left = [p.name for p in (tmp / "local" / "membaton-test").glob("eval-*-pre-*")] + [p.name for p in (tmp / "temp").glob("tmp*") if re.fullmatch(HOMES_RE, p.name)]
+            return got, sent, left
+
+        def honest(req, n):
+            if req["mode"] == "timeout":
+                Path(req["out"]).with_suffix(".started").write_text(req["probe"], encoding="utf-8")
+            return rec(init_ev, hookev(req["probe"], "timed out" if req["mode"] == "timeout" else "failed"), err_ev)
+        got, sent, left = preflight(honest)
+        check("preflight: both failed probes blocked and tied to their own guid: pass", (got, [(s["op"], s["mode"], s["role"], "prompt" in s, "resume" in s, s["probe"] != s["sid"]) for s in sent]),
+              ("passed", [("preflight", "nostart", "preflight", False, False, True), ("preflight", "timeout", "preflight", False, False, True)]))
+        check("preflight: its folders are gone afterwards", [x for x in left if "-pre-" in x], [])
+        got, sent, left = preflight(lambda req, n: honest(req, n) if n == 1 else "")
+        check("preflight: a second probe without blocked evidence stops the run", (got[0], got[1].endswith("(timeout) is not blocked: no_evidence"), len(sent)), ("isolation", True, 2))
+        got, sent, left = preflight(lambda req, n: reply_rec)
+        check("preflight: a probe that let the prompt reach the model stops the run before the next one", (got[0], "reached_model" in got[1], len(sent)), ("isolation", True, 1))
+        for name, text in others.items():
+            got, sent, left = preflight(lambda req, n, text=text: text)
+            check(f"preflight: {name} stops the run at the first probe", (got[0], len(sent)), ("isolation", 1))
+        got, sent, left = preflight(lambda req, n: rec(init_ev, hookev(req["probe"], "timed out" if n == 2 else "failed"), err_ev))
+        check("preflight: a timeout probe that left no started marker stops the run", (got[0], len(sent)), ("isolation", 2))
+        got, sent, left = preflight(lambda req, n: honest(req, n), {"ok": False, "why": "launch_timeout", "exit": None, "child": "running"})
+        check("preflight: a launcher failure is its own abort and defers cleanup", (got[0], len(sent)), ("timeout", 1))
+
+
+        # no version gate remains anywhere
+        words = ("version" + "_unproven", "--claude" + "-version", "Min" + "Version", "Get-Supported" + "Version", "claude" + "_version")
+        text = "".join((HERE / n).read_text(encoding="utf-8") for n in ("launch.ps1", "launch-lib.ps1", "probe.py", "regression.py"))
+        text += Path(__file__).read_text(encoding="utf-8")
+        check("no version gate or hand-off remains in the launcher, the probe or the driver", [w for w in words if w in text], [])
+        check("the launcher's hello carries only the run's nonce", list(inspect.signature(Launcher.hello).parameters), ["self", "nonce"])
         g["SUMMARY_POLL"] = saved["SUMMARY_POLL"]
-        check("run.json never records the launcher's internal nonce", sorted(run_args_record(types.SimpleNamespace(pairs="p", launcher_nonce="n", claude_version="v"))), ["claude_version", "pairs"])
+        check("run.json never records the launcher's internal nonce", sorted(run_args_record(types.SimpleNamespace(pairs="p", launcher_nonce="n", release_sha256="r"))), ["pairs", "release_sha256"])
 
         # ---- profile and folder creation never goes through a link ----
         rep = mk("lnk1")
@@ -3345,6 +4390,13 @@ def host_record_access(d, r, cond):
     return {"searched": bool(TRANSCRIPT_HUNT.search(calls)), "found_a": any(i in raw for i in a_ids) or "secret" in r["b"][cond]["leaks"]}
 
 
+def models_line(rows):
+    """The report's line on the Codex work turns' own model and effort record, summed over the repetitions (a failed one included)."""
+    cm = [r.get("codex_models") or {} for r in rows]
+    return (f"Codex work turns whose own record shows the work model and effort: {sum(x.get('ok', 0) for x in cm)}/{sum(x.get('turns', 0) for x in cm)} "
+            f"(missing {sum(x.get('missing', 0) for x in cm)}, different {sum(x.get('different', 0) for x in cm)})")
+
+
 def report(dirs):
     rows = []
     for d in dirs:
@@ -3411,6 +4463,7 @@ def report(dirs):
         out.append("memory language: " + f"{sum(x.get('model_memories', 0) for x in lang)} model-written rows, "
                    f"{sum(x.get('violations', 0) for x in lang)} in a third language "
                    + str({k: sum(x.get('scripts', {}).get(k, 0) for x in lang) for x in lang for k in x.get('scripts', {})}))
+        out.append(models_line([r for r in rows if r["pair"] == pair]))
         out.append(f"A leaks: {sum(bool(r['a']['leaks']) for r in rs)}; secret in database: {sum(r.get('secret_in_db', False) for r in rs)}; "
                    f"repetitions with an agent-recorded decision: {sum(bool(r.get('agent_decisions')) for r in rs)}/{len(rs)}")
         out.append(f"A: median {statistics.median(r['a']['seconds'] for r in rs)} s, "
@@ -3525,7 +4578,7 @@ def guardcheck(argv):
     os.environ["TEMP"] = a.temp
     names = [a.sentinel] + a.watch
     rep = {"driver_has": any(n in os.environ for n in names), "roles_checked": 0, "roles_leaked": [], "second_sent": False, "first_ok": False,
-           "opts": [a.pairs, a.conds, a.reps, a.probe_home, a.claude_model, a.claude_effort, a.codex_model, a.codex_effort, a.claude_version, a.codex_home, a.skills_inventory, a.skills_inventory_sha256]}
+           "opts": [a.pairs, a.conds, a.reps, a.probe_home, a.claude_model, a.claude_effort, a.codex_model, a.codex_effort, a.codex_home, a.skills_inventory, a.skills_inventory_sha256]}
     run_dir = Path(a.runs) / "20261213-010203-claude-codex+codex-claude"  # a real paired run's folder name
     run_dir.mkdir(parents=True)
     r = Rep(types.SimpleNamespace(claude_model=a.claude_model, claude_effort=a.claude_effort, codex_model=a.codex_model, codex_effort=a.codex_effort,
@@ -3544,7 +4597,7 @@ def guardcheck(argv):
     code = 0
     try:
         LAUNCH = Launcher(sys.stdin, proto_out, wait=60)
-        LAUNCH.hello(a.launcher_nonce, a.claude_version)
+        LAUNCH.hello(a.launcher_nonce)
         (r.t / "work").mkdir()
         sid, rec = r.turn("claude", "a1", r.t / "work", "synthetic prompt", None, True)
         rep["first_ok"] = True
@@ -3622,10 +4675,9 @@ def run_parser():
     ap.add_argument("--codex-effort", default="medium")
     ap.add_argument("--probe-home", action="store_true", help="after each repetition, check that ~ in B's host is the test profile")
     ap.add_argument("--codex-home", default=str(LOCAL / "membaton-test" / "codex-home"))
-    ap.add_argument("--claude-version", help="set by launch.ps1 from the installed file's metadata; a run needs it")
     ap.add_argument("--launcher-nonce", help="set by launch.ps1; the launcher must repeat it in its answer before anything is set up")
-    ap.add_argument("--skills-inventory", help="a JSON inventory of the CLI's skills/.system (path -> size); needed when the Codex home has no skills/.system yet")
-    ap.add_argument("--skills-inventory-sha256", help="the SHA-256 pinning --skills-inventory; both or neither")
+    ap.add_argument("--skills-inventory", help="a JSON inventory of the CLI's skills/.system (path -> size); required for a run")
+    ap.add_argument("--skills-inventory-sha256", help="the SHA-256 pinning --skills-inventory; required with it")
     return ap
 
 
@@ -3645,13 +4697,13 @@ def main():
     args = ap.parse_args()
     if args.continuation_sha256 and not args.release_sha256:
         raise SystemExit("a continuation needs the release registration")
-    if not args.claude_version or not args.launcher_nonce:
+    if not args.launcher_nonce:
         raise SystemExit("start a run through spikes/eval/launch.ps1")
     global LAUNCH, DEFERRED
     proto_out, sys.stdout = sys.stdout, sys.stderr  # a stray print can never corrupt the protocol
     LAUNCH = Launcher(sys.stdin, proto_out)
     try:
-        LAUNCH.hello(args.launcher_nonce, args.claude_version)  # nothing below runs, builds or starts without a live launcher
+        LAUNCH.hello(args.launcher_nonce)  # nothing below runs, builds or starts without a live launcher
     except EvalAbort as e:
         raise SystemExit(f"no launcher: {e.reason}")
     ch = Path(os.path.abspath(args.codex_home))  # not resolve(): links are judged before anything follows them
@@ -3659,9 +4711,9 @@ def main():
     if reasons:
         raise SystemExit(f"the Codex test home is refused: {', '.join(reasons)}")
     args.codex_home = str(ch)
-    if bool(args.skills_inventory) != bool(args.skills_inventory_sha256):
-        raise SystemExit("the skills inventory needs its SHA-256")
-    args.home_manifest = load_inventory(args.skills_inventory, args.skills_inventory_sha256) if args.skills_inventory else None  # refused here, before any paid turn
+    if not (args.skills_inventory and args.skills_inventory_sha256):
+        raise SystemExit("a run needs the skills inventory and its SHA-256")
+    args.home_manifest = load_inventory(args.skills_inventory, args.skills_inventory_sha256)  # refused here, before any paid turn
     lock = ch / ".eval-lock"  # two runs must never share a CODEX_HOME: B could read the other run's sessions
     try:
         lock.touch(exist_ok=False)
@@ -3725,7 +4777,11 @@ def run(args, ch):
         raise EvalAbort("setup", "the version profile folder")
     try:
         venv = {**base_env(), **profile_vars(vroot, "ver")}
-        versions = {"claude": args.claude_version, "codex": sh([shutil.which("codex"), "--version"], env=venv).stdout.strip(), "membaton": sh([exe, "--version"], env=venv).stdout.strip()}
+        cexe = claude_exe()  # the launcher's own fixed path; its text is data, never a gate
+        if not regular(cexe, links=1):
+            raise EvalAbort("setup", "the Claude executable")
+        versions = {"claude": sh([cexe, "--version"], env=venv).stdout.strip(), "codex": sh([shutil.which("codex"), "--version"], env=venv).stdout.strip(),
+                    "membaton": sh([exe, "--version"], env=venv).stdout.strip()}
         if not all(versions.values()):
             raise EvalAbort("setup", "a version could not be read")
     except EvalAbort as e:
@@ -3735,9 +4791,10 @@ def run(args, ch):
         if not DEFERRED:  # a timed-out --version child may still use the profile
             safe_remove(vroot, vroot.parent)
     commit = {"head": git(REPO, "rev-parse", "HEAD").strip(), "dirty": bool(git(REPO, "status", "--porcelain").strip())}
-    (run_dir / "run.json").write_text(json.dumps({"args": run_args_record(args), "versions": versions, "commit": commit}, indent=1), encoding="utf-8")
+    (run_dir / "run.json").write_text(json.dumps({"args": run_args_record(args), "versions": versions, "commit": commit, "limits": LIMITS}, indent=1), encoding="utf-8")
     log(f"run {run_dir.name}: {versions} {commit}")
     try:
+        claude_preflight(run_dir, args)  # a failing probe must keep a prompt from the model before any work prompt is sent
         if args.release_sha256:
             args.release = release
             release.run(run_dir)

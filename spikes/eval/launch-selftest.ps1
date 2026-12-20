@@ -3,7 +3,7 @@
 # real launcher uses (launch-lib.ps1). The test doubles live only in this file; launch.ps1 cannot reach them.
 #   pwsh -NoProfile -File spikes/eval/launch-selftest.ps1
 # Output: fixed check names with PASS/FAIL, nothing else. No variable value is ever read or printed.
-param([switch]$ChildDriver, [switch]$ChildTurn, [string]$Nonce, [string]$Cfg, [string]$B64, [string]$ClaudeVersion)
+param([switch]$ChildDriver, [switch]$ChildTurn, [string]$Nonce, [string]$Cfg, [string]$B64)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\launch-lib.ps1"
 # M1: before any child, double or test input exists, the real login variable and every alternate are deleted BY NAME from this process
@@ -20,9 +20,9 @@ if ($ChildTurn) {   # the temporary turn child of the self-test chain: the produ
   $paths = @{ TestRoot = $c.TestRoot; TempRoot = $c.TempRoot; Evidence = $c.Evidence }   # (not named $cfg: that is the -Cfg parameter, a string)
   $Double = $c.Double
   $exe = if ($c.TrustedExe) { $c.TrustedExe } else { $Py }
-  $h = @{ Exe = $Py; Trusted = $exe; Banned = @($Repo); VersionOf = { param($x) $c.Version }.GetNewClosure(); Scrub = $c.Scrub; Ms = [int]$c.Ms
+  $h = @{ Exe = $Py; Trusted = $exe; Banned = @($Repo); Scrub = $c.Scrub; Ms = [int]$c.Ms; Python = $Py; Probe = $(if ($c.Probe) { $c.Probe } else { Join-Path $PSScriptRoot 'probe.py' })
           Wrap = $c.Tether; NoWrap = [bool]$c.NoWrap
-          Argv = { param($r, $p) @('-I', $Double, $c.Mode, ($c.Names | ConvertTo-Json -Compress), $c.PidFile, $r.sid) }.GetNewClosure() }
+          Argv = { param($r, $p) @('-I', $Double, $c.Mode, ($c.Names | ConvertTo-Json -Compress), $c.PidFile, $r.sid, $p.Settings, $(if ($c.Scrubber) { $c.Scrubber } else { 'full' })) }.GetNewClosure() }
   if ($c.SentinelSec) { $SentinelSec = [int]$c.SentinelSec }   # (the self-test shortens the freshness bound; the real entry never does)
   [Console]::Out.WriteLine((Invoke-TurnMode $Nonce $paths $h)); exit 0
 }
@@ -35,7 +35,7 @@ if ($ChildDriver) { # the driver child of the self-test chain: the production St
   $opts = ConvertFrom-Payload $B64   # the production transport of the run options
   if ($null -eq $opts) { exit 2 }
   $extra = if ($c.KeepSentinel) { @() } else { @($c.Sentinel) }
-  $a = @('-I', (Join-Path $PSScriptRoot 'eval.py'), 'guardcheck') + $opts + @('--claude-version', $ClaudeVersion, '--launcher-nonce', $Nonce, '--sentinel', $c.Sentinel,
+  $a = @('-I', (Join-Path $PSScriptRoot 'eval.py'), 'guardcheck') + $opts + @('--launcher-nonce', $Nonce, '--sentinel', $c.Sentinel,
         '--watch', $c.Login, '--watch', $c.Alt, '--local', $c.Local, '--temp', $c.Temp, '--runs', $c.Runs, '--report', $c.Report) + $(if ($c.Second) { @('--second') } else { @() })
   exit (Start-PythonDriver $a $extra)
 }
@@ -85,11 +85,40 @@ def report(who, names):
             "la": e.get("LOCALAPPDATA", "")}
 mode, names, pidfile = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else ""
 sid = sys.argv[4] if len(sys.argv) > 4 else ""
+settings = sys.argv[5] if len(sys.argv) > 5 else ""
+scrubber = sys.argv[6] if len(sys.argv) > 6 else "full"   # how much of the documented scrub this stand-in build applies to its hooks
+def hook_env():
+    env = dict(os.environ)
+    if scrubber == "none" or env.get("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB") != "1":
+        return env
+    if scrubber == "partial":   # the earlier rules: only these two variables
+        return {k: v for k, v in env.items() if k not in ("ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY")}
+    return scrubbed(env)
+def hook_block():
+    """Claude's synchronous UserPromptSubmit command hook with onFailure block: a hook that cannot start, times out or exits nonzero keeps the prompt from
+    the model. None when the prompt may go on, else this stand-in's own hook failure line (its wording is a guess at the host's, which is not documented)."""
+    if not settings or not os.path.exists(settings):
+        return None
+    h = json.load(open(settings, encoding="utf-8"))["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+    assert h["onFailure"] == "block" and h["type"] == "command"
+    cmd = " ".join([h["command"], *h["args"]])
+    try:
+        r = subprocess.run([h["command"], *h["args"]], input=json.dumps({"session_id": sid}), env=hook_env(), capture_output=True, text=True, timeout=h["timeout"])
+    except OSError:
+        return 'UserPromptSubmit hook error: [' + cmd + ']: failed; blocking because onFailure is "block"'
+    except subprocess.TimeoutExpired:
+        return 'UserPromptSubmit hook error: [' + cmd + ']: timed out; blocking because onFailure is "block"'
+    return None if r.returncode == 0 and r.stdout == "" else 'UserPromptSubmit hook error: [' + cmd + ']: failed; blocking because onFailure is "block"'
 if mode == "grand":
     print(json.dumps(report("grand", names)), flush=True); sys.exit(0)
 if mode == "sleeper":
     time.sleep(int(sys.argv[2]) if sys.argv[2].isdigit() else 30); sys.exit(0)
 sys.stdin.read()
+why = hook_block()
+if why:   # blocked: the model never replies, the host reports the hook failure and ends with its own error result
+    print(json.dumps({"type": "system", "subtype": "hook_response", "output": why}), flush=True)
+    print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": sid}), flush=True)
+    sys.exit(1)
 print(json.dumps(report("child", names)), flush=True)
 if mode == "ok" and sid:  # the records a finished Claude turn leaves: its stdout events and a transcript in its own profile
     d = os.path.join(os.environ["USERPROFILE"], ".claude", "projects", "synthetic")
@@ -140,7 +169,7 @@ print(g.stdout.strip(), flush=True)
     # a real paired run's folder name
     $root = Join-Path $cfg.TestRoot 'eval-20261213-010203-claude-codex+codex-claude-claude-codex-1-main-1'; [void](New-Item -ItemType Directory (Join-Path $root 'work') -Force)
     $r = [ordered]@{ v = 1; op = 'claude'; role = 'a'; on = $true; model = 'sonnet'; effort = 'medium'; sid = '11111111-2222-3333-4444-555555555555'; resume = $false
-      root = $root; homes = (Join-Path $cfg.TempRoot 'tmp0123456789ab'); cwd = (Join-Path $root 'work'); out = (Join-Path $cfg.Evidence "o$($script:ReqN).jsonl"); alive = (Join-Path $cfg.Evidence 'alive.flag'); prompt = 'synthetic prompt' }
+      root = $root; homes = (Join-Path $cfg.TempRoot 'tmp0123456789ab'); cwd = (Join-Path $root 'work'); out = (Join-Path $cfg.Evidence "o$($script:ReqN).jsonl"); alive = (Join-Path $cfg.Evidence 'alive.flag'); prompt = 'synthetic prompt'; probe = '66666666-7777-8888-9999-000000000000' }
     [IO.File]::WriteAllText($r.alive, '')   # the run's monitor keeps this fresh in a real run
     foreach ($k in $over.Keys) { if ($null -eq $over[$k] -and $k -like '-*') { $r.Remove($k.Substring(1)) } else { $r[$k] = $over[$k] } }
     $r
@@ -151,7 +180,7 @@ print(g.stdout.strip(), flush=True)
   $bad = @{ 'version-2' = @{ v = 2 }; 'version-string' = @{ v = '1' }; 'op' = @{ op = 'run' }; 'role' = @{ role = 'x' }; 'on-string' = @{ on = 'true' }; 'resume-string' = @{ resume = 'false' }
     'model-injection' = @{ model = 'a;b' }; 'effort' = @{ effort = 'ultra' }; 'sid' = @{ sid = 'not-a-guid' }; 'extra-field' = @{ extra = 1 }; 'missing-field' = @{ '-prompt' = $null }
     'root-outside' = @{ root = (Join-Path $cd 'other') }; 'root-leaf' = @{ root = (Join-Path $cfg0.TestRoot 'plain') }; 'homes-leaf' = @{ homes = (Join-Path $cfg0.TempRoot 'tmpXYZ') }
-    'cwd-outside' = @{ cwd = $cd }; 'out-ext' = @{ out = (Join-Path $cfg0.Evidence 'o.txt') }; 'out-outside' = @{ out = (Join-Path $cd 'o.jsonl') }; 'prompt-type' = @{ prompt = 5 }; 'alive-name' = @{ alive = (Join-Path $cfg0.Evidence 'stop.txt') }; 'alive-elsewhere' = @{ alive = (Join-Path $cd 'alive.flag') } }
+    'cwd-outside' = @{ cwd = $cd }; 'out-ext' = @{ out = (Join-Path $cfg0.Evidence 'o.txt') }; 'out-outside' = @{ out = (Join-Path $cd 'o.jsonl') }; 'prompt-type' = @{ prompt = 5 }; 'probe-not-a-guid' = @{ probe = 'x' }; 'probe-type' = @{ probe = 5 }; 'missing-probe' = @{ '-probe' = $null }; 'alive-name' = @{ alive = (Join-Path $cfg0.Evidence 'stop.txt') }; 'alive-elsewhere' = @{ alive = (Join-Path $cd 'alive.flag') } }
   foreach ($k in $bad.Keys) { Check "request-refused-$k" ((Test-Json (New-Req $cfg0 $bad[$k]) $cfg0) -eq 'bad_request') }
   Check 'request-not-an-object' ((Test-Request 'x' $cfg0) -eq 'bad_request')
   $jl = Join-Path $cfg0.TempRoot 'tmpaaaaaaaaaaaa'; $tgt = Join-Path $Base 'outside-home'
@@ -179,19 +208,17 @@ print(g.stdout.strip(), flush=True)
 
   # ---- argv: the baseline harness's, in order ----
   $rq3 = [pscustomobject](New-Req $cfg0); $pp3 = Get-TurnPaths $rq3
-  $argHead = @('-p', '--model', 'sonnet', '--effort', 'medium', '--setting-sources', 'project', '--strict-mcp-config', '--mcp-config')
+  $argHead = { param($pp) @('-p', '--model', 'sonnet', '--effort', 'medium', '--setting-sources', 'project', '--settings', $pp.Settings, '--strict-mcp-config', '--mcp-config') }
   $tail = @('--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'mcp__membaton')
   $on = New-ClaudeArgv $rq3 $pp3
-  Check 'argv-on-matches-baseline' ((($on -join '|') -ceq (($argHead + @((Join-Path $pp3.Plugin '.mcp.json')) + $tail + @('--plugin-dir', $pp3.Plugin, '--session-id', $rq3.sid)) -join '|')))
+  Check 'argv-on-matches-baseline' ((($on -join '|') -ceq (((& $argHead $pp3) + @((Join-Path $pp3.Plugin '.mcp.json')) + $tail + @('--plugin-dir', $pp3.Plugin, '--session-id', $rq3.sid)) -join '|')))
   $rq4 = [pscustomobject](New-Req $cfg0 @{ on = $false; role = 'b-off'; resume = $true }); $pp4 = Get-TurnPaths $rq4
-  Check 'argv-off-resume-matches-baseline' (((New-ClaudeArgv $rq4 $pp4) -join '|') -ceq (($argHead + @($pp4.McpEmpty) + $tail + @('--resume', $rq4.sid)) -join '|'))
+  Check 'argv-off-resume-matches-baseline' (((New-ClaudeArgv $rq4 $pp4) -join '|') -ceq (((& $argHead $pp4) + @($pp4.McpEmpty) + $tail + @('--resume', $rq4.sid)) -join '|'))
 
   # ---- version and trust gates ----
-  Check 'version-accepts-minimum' ((Get-SupportedVersion 'x' { '2.1.251' }) -eq '2.1.251')
-  Check 'version-accepts-newer' ((Get-SupportedVersion 'x' { '3.0.0' }) -eq '3.0.0')
-  Check 'version-refuses-older' ($null -eq (Get-SupportedVersion 'x' { '2.1.250' }))
-  Check 'version-refuses-malformed' ($null -eq (Get-SupportedVersion 'x' { 'abc' }) -and $null -eq (Get-SupportedVersion 'x' { $null }))
-  Check 'version-refuses-error' ($null -eq (Get-SupportedVersion 'x' { throw 'no' }))
+  Check 'no-version-gate-remains-in-the-launcher-library' (-not (Get-Command Get-SupportedVersion -ErrorAction SilentlyContinue) -and -not (Test-Path Variable:MinVersion) -and -not (Test-Path Variable:FileVersion))
+  $gateText = (Get-Content (Join-Path $PSScriptRoot 'launch.ps1') -Raw) + (Get-Content (Join-Path $PSScriptRoot 'launch-lib.ps1') -Raw)
+  Check 'no-version-gate-or-handoff-remains-in-the-launcher-text' ($gateText -cnotmatch ('version' + '_unproven|Claude' + 'Version|Supported' + 'Version|Min' + 'Version|VersionOf'))
   Check 'exe-accepts-genuine-pe' (Test-TrustedExe $Py $Py @($Repo))
   Check 'exe-refuses-other-path' (-not (Test-TrustedExe $Pwsh $Py @($Repo)))
   Check 'exe-refuses-relative' (-not (Test-TrustedExe 'python.exe' 'python.exe' @()))
@@ -201,20 +228,29 @@ print(g.stdout.strip(), flush=True)
 
   # ---- the temporary turn child (production boundary), one request each ----
   $script:Case = 0
-  function Invoke-One($over, $reqOver = @{}, $lineOverride = $null, [switch]$BadNonce, [switch]$NoAlive) {
+  function New-PreReq($cfg, $mode, $over = @{}) {
+    $script:ReqN++
+    $root = Join-Path $cfg.TestRoot 'eval-20261213-010203-claude-codex+codex-claude-preflight'; [void](New-Item -ItemType Directory (Join-Path $root 'work') -Force)
+    $r = [ordered]@{ v = 1; op = 'preflight'; mode = $mode; role = 'preflight'; model = 'sonnet'; effort = 'medium'; sid = '11111111-2222-3333-4444-555555555555'; probe = '99999999-8888-7777-6666-555555555555'
+      root = $root; homes = (Join-Path $cfg.TempRoot 'tmp0123456789ab'); cwd = (Join-Path $root 'work'); out = (Join-Path $cfg.Evidence "pre$($script:ReqN).jsonl"); alive = (Join-Path $cfg.Evidence 'alive.flag') }
+    [IO.File]::WriteAllText($r.alive, '')
+    foreach ($k in $over.Keys) { if ($null -eq $over[$k] -and $k -like '-*') { $r.Remove($k.Substring(1)) } else { $r[$k] = $over[$k] } }
+    $r
+  }
+  function Invoke-One($over, $reqOver = @{}, $lineOverride = $null, [switch]$BadNonce, [switch]$NoAlive, [string]$Pre = '') {
     $script:Case++
     $cdir = Join-Path $Base "one$($script:Case)"; $cfg = @{ TestRoot = Join-Path $cdir 'local\membaton-test'; TempRoot = Join-Path $cdir 'temp'; Evidence = Join-Path $cdir 'runs' }
     foreach ($d in $cfg.TestRoot, $cfg.TempRoot, $cfg.Evidence) { [void](New-Item -ItemType Directory $d -Force) }
-    $c = @{ TestRoot = $cfg.TestRoot; TempRoot = $cfg.TempRoot; Evidence = $cfg.Evidence; Mode = 'ok'; Version = '2.1.251'; Scrub = '1'; Ms = 60000; Names = $Names; PidFile = (Join-Path $cdir 'pid.txt'); Double = $Double; Tether = $Tether }
+    $c = @{ TestRoot = $cfg.TestRoot; TempRoot = $cfg.TempRoot; Evidence = $cfg.Evidence; Mode = 'ok'; Scrub = '1'; Ms = 60000; Names = $Names; PidFile = (Join-Path $cdir 'pid.txt'); Double = $Double; Tether = $Tether }
     foreach ($k in $over.Keys) { $c[$k] = $over[$k] }
     $nonce = [guid]::NewGuid().ToString()
     $argv = @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-ChildTurn', '-Nonce', $nonce, '-Cfg', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($c | ConvertTo-Json -Compress -Depth 4))))
-    $req = New-Req $cfg $reqOver
+    $req = if ($Pre) { New-PreReq $cfg $Pre $reqOver } else { New-Req $cfg $reqOver }
     if ($NoAlive) { Remove-Item $req.alive }
     $line = if ($lineOverride) { $lineOverride } else { $req | ConvertTo-Json -Compress }
     $res = (Invoke-TurnChild $argv $(if ($BadNonce) { [guid]::NewGuid().ToString() } else { $nonce }) $line) | ConvertFrom-Json
     $pin = if (Test-Path $c.PidFile) { Add-Pin ([int](Get-Content $c.PidFile)) } else { $null }
-    @{ Pin = $pin; Res = $res; Out = $req.out; Req = $req; Dir = $cdir }
+    @{ Pin = $pin; Res = $res; Out = $req.out; Req = $req; Dir = $cdir; Nonce = $nonce }
   }
   $a = Invoke-One @{}
   if ($a.Res.ok -ne $true) { "  turn-ok why=$($a.Res.why) child=$($a.Res.child)" }
@@ -229,10 +265,6 @@ print(g.stdout.strip(), flush=True)
   Check 'turn-off-has-no-test-home-and-own-localappdata' ($b.Res.ok -eq $true -and $chb.mb -eq $false -and $chb.la -like '*\b-off\AppData\Local')
   $x = Invoke-One @{ Scrub = $null }
   Check 'turn-refused-without-switch' ($x.Res.ok -eq $false -and $x.Res.why -eq 'scrub_unproven' -and -not (Test-Path $x.Out))
-  $x = Invoke-One @{ Version = '2.1.250' }
-  Check 'turn-refused-old-version' ($x.Res.why -eq 'version_unproven' -and -not (Test-Path $x.Out))
-  $x = Invoke-One @{ Version = 'garbage' }
-  Check 'turn-refused-unreadable-version' ($x.Res.why -eq 'version_unproven' -and -not (Test-Path $x.Out))
   $x = Invoke-One @{ TrustedExe = $Pwsh }
   Check 'turn-refused-untrusted-exe' ($x.Res.why -eq 'launch_untrusted' -and -not (Test-Path $x.Out))
   $x = Invoke-One @{} @{ v = 2 }
@@ -243,6 +275,49 @@ print(g.stdout.strip(), flush=True)
   Check 'turn-refused-wrong-nonce-unbound-request' ($x.Res.why -eq 'bad_request' -and -not (Test-Path $x.Out))
   $x = Invoke-One @{ Mode = 'fail' }
   Check 'turn-nonzero-exit-reported' ($x.Res.ok -eq $false -and $x.Res.why -eq 'exit_nonzero' -and $x.Res.exit -eq 3 -and $x.Res.child -eq 'na')
+
+  # ---- the probe: canaries and control reach the host, the hook entry fails closed, the report carries the run's and the request's nonces ----
+  $hk = @{ Python = $Py; Probe = (Join-Path $PSScriptRoot 'probe.py'); RunNonce = '00000000-1111-2222-3333-444444444444' }
+  $rq5 = [pscustomobject](New-Req $cfg0); $ps = (New-ProbeSettings $rq5 $hk) | ConvertFrom-Json
+  $ent = $ps.hooks.UserPromptSubmit[0].hooks[0]
+  Check 'probe-hook-entry-is-a-synchronous-command-that-blocks-on-failure' (@($ps.hooks.PSObject.Properties.Name) -ceq 'UserPromptSubmit' -and @($ps.hooks.UserPromptSubmit).Count -eq 1 -and @($ps.hooks.UserPromptSubmit[0].hooks).Count -eq 1 -and $ent.type -ceq 'command' -and $ent.onFailure -ceq 'block' -and $ent.PSObject.Properties['async'] -eq $null)
+  Check 'probe-hook-entry-has-a-finite-timeout-and-an-exec-form-command' ($ent.timeout -is [long] -and $ent.timeout -gt 0 -and $ent.timeout -le 60 -and $ent.command -ceq $Py -and $ent.args[0] -ceq '-I' -and $ent.args[1] -ceq $hk.Probe)
+  Check 'probe-hook-entry-names-the-report-and-both-nonces' ($ent.args[2] -ceq (Get-ProbeReportPath $rq5) -and $ent.args[2].EndsWith('.probe') -and $ent.args[3] -ceq $hk.RunNonce -and $ent.args[4] -ceq $rq5.probe -and $ent.args.Count -eq 5)
+  Check 'probe-hook-entry-redirects-nothing-to-stdout' (-not ($ent.command + ($ent.args -join ' ')).Contains('>') -and (Get-Content (Join-Path $PSScriptRoot 'probe.py') -Raw) -cnotmatch 'print\(')
+  $pr1 = [pscustomobject](New-PreReq $cfg0 'nostart'); $pn = (New-PreflightSettings $pr1 $hk) | ConvertFrom-Json; $en = $pn.hooks.UserPromptSubmit[0].hooks[0]
+  Check 'preflight-nostart-entry-is-a-command-that-cannot-start-and-blocks-on-failure' ($en.onFailure -ceq 'block' -and $en.type -ceq 'command' -and -not (Test-Path -LiteralPath $en.command) -and $en.command.Contains($pr1.probe) -and -not $en.command.Contains($pr1.sid) -and @($en.args).Count -eq 0)
+  $pr2 = [pscustomobject](New-PreReq $cfg0 'timeout'); $pt = (New-PreflightSettings $pr2 $hk) | ConvertFrom-Json; $et = $pt.hooks.UserPromptSubmit[0].hooks[0]
+  Check 'preflight-timeout-entry-outlives-its-own-timeout-and-blocks-on-failure' ($et.onFailure -ceq 'block' -and $et.timeout -eq 2 -and ($et.args -join ' ') -match 'sleep\(600\)' -and $et.command -ceq $Py -and $et.args[3] -ceq (Get-StartedPath $pr2) -and $et.args[4] -ceq $pr2.probe)
+  Check 'canaries-and-control-are-fixed-non-secret-values-of-documented-removed-names' (($Canaries.Keys -join ',') -ceq 'NPM_TOKEN,DB_PASSWORD' -and (@($Canaries.Values | Select-Object -Unique) -ceq 'eval-canary-not-a-secret') -and $ControlName -ceq 'MEMBATON_EVAL_CONTROL' -and $ControlValue -ceq 'eval-control-plain')
+  $x = Invoke-One @{ Scrubber = 'full' }
+  $rp = @(Get-Content ([IO.Path]::ChangeExtension($x.Out, 'probe')) | ForEach-Object { $_ | ConvertFrom-Json })
+  Check 'probe-full-scrub-through-the-production-boundary-reports-ok-with-both-nonces' ($x.Res.ok -eq $true -and $rp.Count -eq 1 -and $rp[0].ok -eq $true -and $rp[0].run -ceq $x.Nonce -and $rp[0].turn -ceq $x.Req.probe -and $rp[0].sid -ceq $x.Req.sid -and @($rp[0].canary_visible).Count -eq 0)
+  foreach ($sk in 'partial', 'none') {
+    $x = Invoke-One @{ Scrubber = $sk }
+    $rp = @(Get-Content ([IO.Path]::ChangeExtension($x.Out, 'probe')) | ForEach-Object { $_ | ConvertFrom-Json })
+    Check "probe-$sk-scrub-is-blocked-and-the-host-holds-the-canaries-it-should-have-lost" ($x.Res.ok -eq $false -and $x.Res.why -eq 'exit_nonzero' -and $rp[0].ok -eq $false -and ($rp[0].canary_visible -join ',') -ceq 'NPM_TOKEN,DB_PASSWORD' -and $rp[0].control -eq $true)
+    Check "probe-$sk-scrub-blocked-prompt-has-no-model-reply" (-not ((Get-Content $x.Out -Raw) -match '"type":\s*"assistant"|"subtype":\s*"success"'))
+  }
+  $x = Invoke-One @{ Probe = (Join-Path $Base 'no-such-probe.py') }
+  Check 'probe-that-cannot-run-blocks-the-prompt-and-leaves-no-report' ($x.Res.ok -eq $false -and $x.Res.why -eq 'exit_nonzero' -and -not (Test-Path ([IO.Path]::ChangeExtension($x.Out, 'probe'))) -and -not ((Get-Content $x.Out -Raw) -match '"subtype":\s*"success"'))
+
+  # ---- the preflight: its own request, a fixed prompt, a failing probe of each kind; the launcher reports a clean end whatever the exit code ----
+  foreach ($m in 'nostart', 'timeout') {
+    $x = Invoke-One @{} @{} $null -Pre $m
+    Check "preflight-$m-ends-under-control-with-the-host's-own-error-result" ($x.Res.ok -eq $true -and $x.Res.why -eq 'ok' -and $x.Res.exit -eq 1 -and $x.Res.child -eq 'na' -and ((Get-Content $x.Out -Raw) -match '"is_error":\s*true') -and -not ((Get-Content $x.Out -Raw) -match '"type":\s*"assistant"'))
+    Check "preflight-$m-leaves-no-probe-report" (-not (Test-Path ([IO.Path]::ChangeExtension($x.Out, 'probe'))))
+    $rec = Get-Content $x.Out -Raw; $mk = [IO.Path]::ChangeExtension($x.Out, 'started')
+    Check "preflight-$m-record-names-the-failing-probe-by-the-request-nonce" ($rec.Contains($x.Req.probe) -and $rec.Contains('onFailure is \"block\"') -and (($m -ceq 'timeout') -eq $rec.Contains('timed out')))
+    Check "preflight-$m-started-marker" ((Test-Path $mk) -eq ($m -ceq 'timeout') -and (($m -cne 'timeout') -or (Get-Content $mk -Raw) -ceq $x.Req.probe))
+  }
+  $x = Invoke-One @{ Scrubber = 'none' } @{} $null -Pre 'nostart'
+  Check 'preflight-does-not-depend-on-the-scrub-and-uses-no-plugin-or-mcp' ($x.Res.ok -eq $true -and $x.Res.exit -eq 1)
+  foreach ($bad in @(@{ mode = 'other' }, @{ role = 'a' }, @{ prompt = 'x' }, @{ op = 'claude' }, @{ '-sid' = $null }, @{ sid = 'x' }, @{ probe = 'x' }, @{ '-probe' = $null }, @{ root = (Join-Path $Base 'elsewhere') }, @{ v = 2 })) {
+    $x = Invoke-One @{} $bad $null -Pre 'nostart'
+    Check "preflight-refuses-a-request-with-$(($bad.Keys | Select-Object -First 1))" ($x.Res.ok -eq $false -and $x.Res.why -eq 'bad_request' -and -not (Test-Path $x.Out))
+  }
+  $x = Invoke-One @{ Scrub = $null } @{} $null -Pre 'nostart'
+  Check 'preflight-is-refused-without-the-scrub-switch' ($x.Res.ok -eq $false -and $x.Res.why -eq 'scrub_unproven' -and -not (Test-Path $x.Out))
 
   # output file: created first, never reused; a lock or an existing file stops before any child exists
   $d5 = Join-Path $Base 'out'; [void](New-Item -ItemType Directory $d5); $marker = Join-Path $d5 'ran.txt'
@@ -270,7 +345,7 @@ print(g.stdout.strip(), flush=True)
     $dirA = Join-Path $Base "tick$([guid]::NewGuid().ToString('N').Substring(0, 6))"; [void](New-Item -ItemType Directory $dirA)
     $cfgA = @{ TestRoot = Join-Path $dirA 'local\membaton-test'; TempRoot = Join-Path $dirA 'temp'; Evidence = Join-Path $dirA 'runs' }
     foreach ($d in $cfgA.Values) { [void](New-Item -ItemType Directory $d -Force) }
-    $reqA = New-Req $cfgA; $cA = @{ TestRoot = $cfgA.TestRoot; TempRoot = $cfgA.TempRoot; Evidence = $cfgA.Evidence; Mode = 'tick'; Version = '2.1.251'; Scrub = '1'; Ms = 120000; Names = $Names
+    $reqA = New-Req $cfgA; $cA = @{ TestRoot = $cfgA.TestRoot; TempRoot = $cfgA.TempRoot; Evidence = $cfgA.Evidence; Mode = 'tick'; Scrub = '1'; Ms = 120000; Names = $Names
       PidFile = (Join-Path $dirA 'pid.txt'); Double = $Double; Tether = $Tether }
     foreach ($k in $over.Keys) { $cA[$k] = $over[$k] }
     $nA = [guid]::NewGuid().ToString()
@@ -316,12 +391,12 @@ print(g.stdout.strip(), flush=True)
     $script:ChainN++
     $cdir = Join-Path $Base "chain$($script:ChainN)"; $d = @{ Local = Join-Path $cdir 'local'; Temp = Join-Path $cdir 'temp'; Runs = Join-Path $cdir 'runs'; Report = Join-Path $cdir 'report.json' }
     foreach ($k in 'Local', 'Temp', 'Runs') { [void](New-Item -ItemType Directory $d[$k] -Force) }
-    $c = @{ TestRoot = Join-Path $d.Local 'membaton-test'; TempRoot = $d.Temp; Evidence = $d.Runs; Mode = 'ok'; Version = '2.1.251'; Scrub = '1'; Ms = 60000; Names = $Names; PidFile = (Join-Path $cdir 'pid.txt'); Double = $Double; Tether = $Tether
+    $c = @{ TestRoot = Join-Path $d.Local 'membaton-test'; TempRoot = $d.Temp; Evidence = $d.Runs; Mode = 'ok'; Scrub = '1'; Ms = 60000; Names = $Names; PidFile = (Join-Path $cdir 'pid.txt'); Double = $Double; Tether = $Tether
             Sentinel = $Sentinel; Login = $LoginVar; Alt = 'ANTHROPIC_API_KEY'; Local = $d.Local; Temp = $d.Temp; Runs = $d.Runs; Report = $d.Report; Second = $true }
     foreach ($k in $over.Keys) { $c[$k] = $over[$k] }
     $cfgB = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($c | ConvertTo-Json -Compress -Depth 4)))
     $nonce = [guid]::NewGuid().ToString(); $self = @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath)
-    $code = Invoke-Outer ($self + @('-ChildDriver', '-Nonce', $nonce, '-ClaudeVersion', '2.1.251', '-Cfg', $cfgB, '-B64', (ConvertTo-Payload $opts))) ($self + @('-ChildTurn', '-Nonce', $nonce, '-Cfg', $cfgB)) $nonce '2.1.251'
+    $code = Invoke-Outer ($self + @('-ChildDriver', '-Nonce', $nonce, '-Cfg', $cfgB, '-B64', (ConvertTo-Payload $opts))) ($self + @('-ChildTurn', '-Nonce', $nonce, '-Cfg', $cfgB)) $nonce
     $rep = if (Test-Path $d.Report) { Get-Content $d.Report -Raw | ConvertFrom-Json } else { $null }
     @{ Code = $code; Rep = $rep; Dir = $cdir; C = $c; Out = Join-Path $d.Runs '20261213-010203-claude-codex+codex-claude\claude-codex-1-main-1' }
   }
@@ -330,7 +405,7 @@ print(g.stdout.strip(), flush=True)
   $rep = $ch.Rep
   if ($ch.Code -ne 0 -or -not $rep) { "  chain code=$($ch.Code) report=$([bool]$rep) abort=$($rep.abort) first_ok=$($rep.first_ok)" }
   Check 'chain-python-ran-and-reported' ($ch.Code -eq 0 -and $null -ne $rep)
-  Check 'chain-run-options-arrive-intact' ($rep.opts[0] -eq 'claude-codex,codex-claude' -and $rep.opts[1] -eq 'on,off,ideal,now' -and $rep.opts[2] -eq 2 -and $rep.opts[3] -eq $true -and $rep.opts[9] -eq (Join-Path $Base 'codex-home') -and $rep.opts[8] -eq '2.1.251' -and $rep.opts[10] -eq (Join-Path $Base 'inv\skills.json') -and $rep.opts[11] -eq ('cd' * 32))
+  Check 'chain-run-options-arrive-intact' ($rep.opts[0] -eq 'claude-codex,codex-claude' -and $rep.opts[1] -eq 'on,off,ideal,now' -and $rep.opts[2] -eq 2 -and $rep.opts[3] -eq $true -and $rep.opts[8] -eq (Join-Path $Base 'codex-home') -and $rep.opts[9] -eq (Join-Path $Base 'inv\skills.json') -and $rep.opts[10] -eq ('cd' * 32))
   Check 'chain-python-driver-has-no-login-or-alternates' ($rep.driver_has -eq $false)
   Check 'chain-no-role-environment-leaks-in-real-children' ($rep.roles_checked -ge 7 -and @($rep.roles_leaked).Count -eq 0)
   Check 'chain-two-claude-turns-through-protocol' ($rep.first_ok -eq $true -and $rep.second_sent -eq $true -and $rep.steps -ge 0)
@@ -344,8 +419,14 @@ print(g.stdout.strip(), flush=True)
   # failure refuses the next prompt: python sends no second turn, the launcher refuses a scripted second request
   $f = Invoke-Chain @{ Mode = 'fail' } $opts9
   Check 'chain-failed-first-turn-sends-no-second-prompt' ($f.Code -ne 0 -and $f.Rep.abort -eq 'host' -and $f.Rep.second_sent -eq $false -and -not (Test-Path (Join-Path $f.Out 'a2.jsonl')))
-  $f = Invoke-Chain @{ Version = '2.1.100' } $opts9
-  Check 'chain-unsupported-version-aborts-before-any-process' ($f.Code -ne 0 -and $f.Rep.abort -eq 'launch' -and -not (Test-Path (Join-Path $f.Out 'a1.jsonl')))
+  foreach ($sk in 'partial', 'none') {   # a build whose scrub is the earlier one, or none: the probe blocks the first prompt and no second one is sent
+    $f = Invoke-Chain @{ Scrubber = $sk } $opts9
+    Check "chain-$sk-scrub-blocks-the-first-prompt-and-ends-the-run" ($f.Code -ne 0 -and $f.Rep.abort -eq 'host' -and $f.Rep.second_sent -eq $false -and -not (Test-Path (Join-Path $f.Out 'a2.jsonl')))
+    $pl = @(Get-Content (Join-Path $f.Out 'a1.probe') | ForEach-Object { $_ | ConvertFrom-Json })
+    Check "chain-$sk-scrub-report-names-the-visible-canaries-only" ($pl.Count -eq 1 -and $pl[0].ok -eq $false -and ($pl[0].canary_visible -join ',') -eq 'NPM_TOKEN,DB_PASSWORD' -and $pl[0].control -eq $true -and -not (Get-Content (Join-Path $f.Out 'a1.probe') -Raw).Contains('eval-canary'))
+  }
+  $pl = @(Get-Content (Join-Path $ch.Out 'a1.probe') | ForEach-Object { $_ | ConvertFrom-Json })
+  Check 'chain-full-scrub-leaves-one-ok-report-per-prompt' ($pl.Count -eq 1 -and $pl[0].ok -eq $true -and @($pl[0].canary_visible).Count -eq 0 -and $pl[0].control -eq $true -and $pl[0].sid -match '^[0-9a-f-]{36}$' -and (Test-Path (Join-Path $ch.Out 'a2.probe')))
   $f = Invoke-Chain @{ Scrub = $null } $opts9
   Check 'chain-missing-switch-aborts-before-any-process' ($f.Code -ne 0 -and $f.Rep.abort -eq 'launch' -and -not (Test-Path (Join-Path $f.Out 'a1.jsonl')))
   # the launcher itself halts after the first failure (a scripted client of the protocol)
@@ -353,7 +434,7 @@ print(g.stdout.strip(), flush=True)
     $script:ChainN++; $cdir = Join-Path $Base "proto$($script:ChainN)"; [void](New-Item -ItemType Directory $cdir)
     $cfg = @{ TestRoot = Join-Path $cdir 'local\membaton-test'; TempRoot = Join-Path $cdir 'temp'; Evidence = Join-Path $cdir 'runs' }
     foreach ($d in $cfg.TestRoot, $cfg.TempRoot, $cfg.Evidence) { [void](New-Item -ItemType Directory $d -Force) }
-    $c = @{ TestRoot = $cfg.TestRoot; TempRoot = $cfg.TempRoot; Evidence = $cfg.Evidence; Mode = 'ok'; Version = '2.1.251'; Scrub = '1'; Ms = 60000; Names = $Names; PidFile = (Join-Path $cdir 'pid.txt'); Double = $Double; Tether = $Tether
+    $c = @{ TestRoot = $cfg.TestRoot; TempRoot = $cfg.TempRoot; Evidence = $cfg.Evidence; Mode = 'ok'; Scrub = '1'; Ms = 60000; Names = $Names; PidFile = (Join-Path $cdir 'pid.txt'); Double = $Double; Tether = $Tether
             Proto = (Join-Path $cdir 'proto.txt'); Replies = (Join-Path $cdir 'replies.txt') }
     foreach ($k in $over.Keys) { $c[$k] = $over[$k] }
     $reqs = @(); $outs = @()
@@ -361,12 +442,12 @@ print(g.stdout.strip(), flush=True)
     [IO.File]::WriteAllLines($c.Proto, [string[]]$reqs)
     $cfgB = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($c | ConvertTo-Json -Compress -Depth 4)))
     $nonce = [guid]::NewGuid().ToString(); $self = @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath)
-    $code = Invoke-Outer ($self + @('-ChildDriver', '-Nonce', $nonce, '-ClaudeVersion', '2.1.251', '-Cfg', $cfgB, '-B64', (ConvertTo-Payload @()))) ($self + @('-ChildTurn', '-Nonce', $nonce, '-Cfg', $cfgB)) $nonce '2.1.251'
+    $code = Invoke-Outer ($self + @('-ChildDriver', '-Nonce', $nonce, '-Cfg', $cfgB, '-B64', (ConvertTo-Payload @()))) ($self + @('-ChildTurn', '-Nonce', $nonce, '-Cfg', $cfgB)) $nonce
     @{ Code = $code; Replies = @(Get-Content $c.Replies | ForEach-Object { $_ | ConvertFrom-Json }); Outs = $outs; Nonce = $nonce }
   }
   $hello = '{"v":1,"op":"hello"}'
   $pr = Invoke-Proto @($hello, @{}, @{})
-  Check 'launcher-hello-returns-its-nonce-and-version' ($pr.Replies[0].ok -eq $true -and $pr.Replies[0].hello -eq $pr.Nonce -and $pr.Replies[0].version -eq '2.1.251')
+  Check 'launcher-hello-returns-its-nonce-only' ($pr.Replies[0].ok -eq $true -and $pr.Replies[0].hello -eq $pr.Nonce -and $null -eq $pr.Replies[0].PSObject.Properties['version'])
   Check 'launcher-serves-valid-requests-after-hello' ($pr.Replies[1].ok -eq $true -and $pr.Replies[2].ok -eq $false -and $pr.Replies[2].why -eq 'bad_request' -or $pr.Replies[2].ok -eq $true)
   $pr = Invoke-Proto @($hello, @{}, @{}) @{ Mode = 'fail' }
   Check 'launcher-halts-after-failure-and-refuses-next-unread' ($pr.Replies[1].why -eq 'exit_nonzero' -and $pr.Replies[2].why -eq 'halted' -and -not (Test-Path $pr.Outs[1]))
@@ -385,12 +466,12 @@ print(g.stdout.strip(), flush=True)
   $full = @('run', '--pairs', 'claude-codex,codex-claude', '--conds', 'on,off,ideal,now', '--reps', '8', '--probe-home', '--codex-home', 'C:\test\dummy', '--skills-inventory', 'C:\test\inv.json', '--skills-inventory-sha256', ('ab' * 32))
   foreach ($variant in @((@('-Check') + $full), ($full + @('-Check')))) {
     $e = Invoke-Entry $variant
-    Check "entry-binds-the-full-production-options-($($variant[0]))" ($e.Out -match '^mode=run status=(ok|launch_untrusted|version_unproven)$')
+    Check "entry-binds-the-full-production-options-($($variant[0]))" ($e.Out -match '^mode=run status=(ok|launch_untrusted)$')
   }
   $e = Invoke-Entry (@('-Check') + $full + @('--evil')); Check 'entry-check-still-refuses-an-unknown-option' ($e.Code -eq 2 -and $e.Out -like '*status=bad_args*')
-  $e = Invoke-Entry @('-Driver', '-Nonce', $guid, '-ClaudeVersion', '2.1.251', '-B64', (& $enc '["--evil"]')); Check 'entry-driver-refuses-arbitrary-python-options' ($e.Code -eq 2)
-  $e = Invoke-Entry @('-Driver', '-Nonce', $guid, '-ClaudeVersion', '2.1.251', '-B64', (& $enc '[["--reps","1"]]')); Check 'entry-driver-refuses-nested-payload' ($e.Code -eq 2)
-  $e = Invoke-Entry @('-Driver', '-Nonce', 'bad', '-ClaudeVersion', '2.1.251', '-B64', (& $enc '[]')); Check 'entry-driver-refuses-bad-nonce' ($e.Code -eq 2)
+  $e = Invoke-Entry @('-Driver', '-Nonce', $guid, '-B64', (& $enc '["--evil"]')); Check 'entry-driver-refuses-arbitrary-python-options' ($e.Code -eq 2)
+  $e = Invoke-Entry @('-Driver', '-Nonce', $guid, '-B64', (& $enc '[["--reps","1"]]')); Check 'entry-driver-refuses-nested-payload' ($e.Code -eq 2)
+  $e = Invoke-Entry @('-Driver', '-Nonce', 'bad', '-B64', (& $enc '[]')); Check 'entry-driver-refuses-bad-nonce' ($e.Code -eq 2)
   $e = Invoke-Entry @('-Turn', '-Nonce', 'bad'); Check 'entry-turn-refuses-bad-nonce' ($e.Code -eq 2)
   $e = Invoke-Entry @('-Turn', '-Nonce', $guid) "wrong-nonce\n{}"; Check 'entry-turn-refuses-unbound-request' ($e.Code -eq 0 -and $e.Out -like '*bad_request*')
   $src = Get-Content $LP -Raw
