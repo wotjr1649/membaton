@@ -566,12 +566,19 @@ pub fn recheck_prompt(conn: &Connection, ses: &Session, now: i64) -> rusqlite::R
     Ok(Out { due: true, code: Some(code), ..Out::default() })
 }
 
-/// The code of a due point with no open task in the worktree (injection.md, Outcome codes): the worktree's newest eligible checkpoint in
-/// work order (active, no result kept apart, written by a session that is not excluded, no forgotten ancestor). The two groups of the
-/// worktree's checkpoint index (protected, then not) are walked newest first by keyset pages of `PAGE` rows, merged by work order, until
-/// the first eligible row, judged from metadata (the session's exclusion and the existing forgotten-ancestor existence query), past ineligible
-/// rows as U104 allows: small pages, a small projection, no body but the chosen row's.
-pub fn worktree_code(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<&'static str> {
+/// The worktree's newest eligible checkpoint, as metadata: what `worktree_code` walks to, and what a recent turn is compared with.
+pub struct Newest {
+    pub id: i64,
+    pub occurred_ms: i64,
+    pub expires_ms: i64,
+    pub task: Option<i64>,
+}
+
+/// The worktree's newest eligible checkpoint in work order (active, no result kept apart, written by a session that is not excluded, no forgotten
+/// ancestor). The two groups of the worktree's checkpoint index (protected, then not) are walked newest first by keyset pages of `PAGE` rows,
+/// merged by work order, until the first eligible row, judged from metadata (the session's exclusion and the existing forgotten-ancestor
+/// existence query), past ineligible rows as U104 allows: small pages, a small projection, no body.
+pub fn newest_eligible(conn: &Connection, ses: &Session) -> rusqlite::Result<Option<Newest>> {
     // (id, occurred_ms, seq, host, session_id, expires_ms, task_id)
     type Candidate = (i64, i64, i64, String, Option<String>, i64, Option<i64>);
     struct Group {
@@ -600,27 +607,34 @@ pub fn worktree_code(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Re
             }
             g.buf.extend(page);
         }
-        let Some(g) = groups.iter_mut().filter(|g| !g.buf.is_empty()).max_by_key(|g| g.buf.front().map(|c| (c.1, c.2))) else { return Ok("no_task") };
-        let (id, _, _, host, session, expires, task) = g.buf.pop_front().expect("a non-empty buffer");
+        let Some(g) = groups.iter_mut().filter(|g| !g.buf.is_empty()).max_by_key(|g| g.buf.front().map(|c| (c.1, c.2))) else { return Ok(None) };
+        let (id, occurred_ms, _, host, session, expires_ms, task) = g.buf.pop_front().expect("a non-empty buffer");
         let excluded = match &session {
             Some(s) => crate::exclusion::is_marked(conn, &host, s)?,
             None => false,
         };
         // eligibility from metadata only: the page already proves project, worktree, kind and state, so the one thing left is the
-        // forgotten ancestor, an existence query that reads no row; the body of the chosen row is read once, below
+        // forgotten ancestor, an existence query that reads no row
         if excluded || conn.prepare_cached(&policy::forgotten_ancestor_sql())?.query_row(rusqlite::named_params! {":id": id}, |r| r.get::<_, bool>(0))? {
             continue;
         }
-        let body: String = conn.query_row("SELECT body FROM memory WHERE id = ?1", [id], |r| r.get(0))?;
-        if !policy::Checkpoint::from_parts("", &body).unfinished() {
-            return Ok("finished_only");
-        }
-        let closed = match task {
-            Some(t) => conn.query_row("SELECT closed_ms IS NOT NULL FROM task WHERE id = ?1", [t], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false) || expires <= now,
-            None => false,
-        };
-        return Ok(if closed { "closed_only" } else { "no_task" });
+        return Ok(Some(Newest { id, occurred_ms, expires_ms, task }));
     }
+}
+
+/// The code of a due point with no open task in the worktree (injection.md, Outcome codes): by the worktree's newest eligible checkpoint
+/// (`newest_eligible`); the body of the one chosen row is read once.
+pub fn worktree_code(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<&'static str> {
+    let Some(Newest { id, expires_ms: expires, task, .. }) = newest_eligible(conn, ses)? else { return Ok("no_task") };
+    let body: String = conn.query_row("SELECT body FROM memory WHERE id = ?1", [id], |r| r.get(0))?;
+    if !policy::Checkpoint::from_parts("", &body).unfinished() {
+        return Ok("finished_only");
+    }
+    let closed = match task {
+        Some(t) => conn.query_row("SELECT closed_ms IS NOT NULL FROM task WHERE id = ?1", [t], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false) || expires <= now,
+        None => false,
+    };
+    Ok(if closed { "closed_only" } else { "no_task" })
 }
 
 /// The delta head of the selected task a prompt's delta may carry: not yet served to this session as a requested state (that block is the

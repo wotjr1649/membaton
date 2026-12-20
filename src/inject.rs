@@ -240,13 +240,16 @@ pub struct Assembly {
     pub index_more: usize,
     /// Decisions left out (line limit and budget): "N more decisions (use memory_recall)".
     pub omitted: usize,
+    /// The recent turns of other sessions of a normal or late start ([crate::recent], 0026 item 4): after the decisions, before the task index,
+    /// and the first thing the reduction takes.
+    pub recent: Option<crate::recent::Section>,
     /// Character caps of why, verified and changed (truncation step 4).
     pub caps: [Option<usize>; 3],
 }
 
 impl Assembly {
     pub fn is_empty(&self) -> bool {
-        self.checkpoint.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.index.is_empty() && self.index_more == 0 && self.omitted == 0
+        self.checkpoint.is_none() && self.standing.is_empty() && self.cli.is_empty() && self.agent.is_empty() && self.index.is_empty() && self.index_more == 0 && self.omitted == 0 && self.recent.is_none()
     }
 
     /// The checkpoint's id when no cap shortened why, verified or changed: the block carries it whole (0011 spec 2).
@@ -257,7 +260,7 @@ impl Assembly {
     }
 
     pub fn items(&self) -> usize {
-        usize::from(self.checkpoint.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.index.len()
+        usize::from(self.checkpoint.is_some()) + self.standing.len() + self.cli.len() + self.agent.len() + self.index.len() + self.recent.as_ref().map_or(0, |r| r.items())
     }
 
     pub fn render(&self) -> String {
@@ -296,6 +299,9 @@ impl Assembly {
         if self.omitted > 0 {
             line(&format!("{} more decisions (use memory_recall)", self.omitted));
         }
+        if let Some(r) = &self.recent {
+            line(&r.render());
+        }
         if !self.index.is_empty() || self.index_more > 0 {
             line("Open tasks (user picks):");
             self.index.iter().for_each(|l| line(l));
@@ -317,6 +323,13 @@ impl Assembly {
     /// `fit` against any test of the rendered text that is monotone in its length.
     pub fn fit_to(&mut self, fits: &dyn Fn(&str) -> bool) {
         let ok = |a: &Assembly| fits(&a.render());
+        // (0) the recent turns go first: the oldest turn, then the answers cut shorter, then the section; and it is held to its own 2,700
+        // characters whatever the budget leaves
+        while self.recent.as_ref().is_some_and(|r| !r.fits_own_limit() || !ok(self)) {
+            if !self.recent.as_mut().is_some_and(|r| r.reduce()) {
+                self.recent = None;
+            }
+        }
         while !ok(self) && self.excerpts.pop().is_some() {}
         while !ok(self) && self.index.pop().is_some() {
             self.index_more += 1;
@@ -455,7 +468,14 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
         tx.commit()?;
         return Ok(String::new());
     }
-    let (items, text) = match assemble(&tx, cx, now)? {
+    // 0026 item 4: a normal or late start (never the one after compaction) adds the recent turns of other sessions, best effort
+    let recent = if source == Some("compact") { crate::recent::Start::default() } else { crate::recent::start(&tx, rec.recent, cx.session, cx.settings, now)? };
+    let withheld = recent.withheld;
+    let mut asm = assemble(&tx, cx, now)?;
+    if let Some(sec) = recent.section {
+        asm.get_or_insert_with(Assembly::default).recent = Some(sec);
+    }
+    let (items, text) = match asm {
         Some(mut a) => {
             let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };
             a.fit_to(&|t| b.fits(t) && host_fits(b.host, &crate::hookcli::session_start_output(notice, t)));
@@ -468,8 +488,17 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     delivery::insert(&tx, cx.session, &text, &Entry { kind: "start", source, attempt: 1, due: false, seqs: None, memory_id: None, task: None }, rec, w)?;
     started(&tx, cx.session)?;
     record(&tx, cx.settings, cx.session, now, "session_start", (items, &text), t0)?;
+    withheld_row(&tx, cx.settings, cx.session, now, withheld, t0)?;
     tx.commit()?;
     Ok(text)
+}
+
+/// The `metrics` row of a start that had to withhold recent turns (`recent_withheld:unjudged` or `:bound`, zero items, no text), beside its usual row.
+fn withheld_row(tx: &Transaction, s: &Settings, ses: &Session, at: i64, code: Option<&'static str>, t0: Instant) -> rusqlite::Result<()> {
+    match code {
+        Some(c) => record(tx, s, ses, at, &format!("{}{c}", crate::recent::WITHHELD_POINT), (0, ""), t0),
+        None => Ok(()),
+    }
 }
 
 /// A session-start answer was served: the cursor moves to the current maximum seq.
@@ -543,7 +572,8 @@ type Fitted = (Option<(usize, Delta, Option<i64>)>, bool);
 /// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
 /// host limit never stalls the session. Only the first `max` rows are read; the rest is a count (0018 spec 6). The flag is true when the page
 /// read held the selected `head` and the delta sent (or none) left it out.
-fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Fitted> {
+#[allow(clippy::too_many_arguments)]
+fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Fitted> {
     let max = s.prompt_delta_max_items as usize;
     if max == 0 {
         return Ok((None, false));
@@ -560,7 +590,7 @@ fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now:
         // the whole checkpoint's references go first: a row given up would change the range and the checkpoint this delta carries
         let mut cap = usize::MAX;
         loop {
-            let (out, refs) = render_delta(conn, now, &View { shown: &rows[..k], total, previews: true }, cap, fits)?;
+            let (out, refs) = render_delta(conn, now, &View { shown: &rows[..k], total, previews: true }, cap, fits, fresh)?;
             if let Some((d, id)) = out.filter(|(d, _)| fits(&d.text)) {
                 return Ok((Some((k, d, id)), head_in_page && id.is_none()));
             }
@@ -590,11 +620,13 @@ struct Block<'a> {
     /// of that optional line, by whole references from the end, before a row is given up or a range is called too big.
     cap: usize,
     refs: usize,
+    /// The freshness mark of a whole checkpoint's head line, live at every render (0026 item 3).
+    fresh: &'a crate::recent::Fresh<'a>,
 }
 
 impl<'a> Block<'a> {
-    fn new(conn: &'a Connection, now: i64, cap: usize, fits: &'a dyn Fn(&str) -> bool) -> Block<'a> {
-        Block { text: String::from("Changes from other sessions:"), shown: 0, served: 0, whole: None, fits, over: false, conn, now, cap, refs: 0 }
+    fn new(conn: &'a Connection, now: i64, cap: usize, fits: &'a dyn Fn(&str) -> bool, fresh: &'a crate::recent::Fresh<'a>) -> Block<'a> {
+        Block { text: String::from("Changes from other sessions:"), shown: 0, served: 0, whole: None, fits, over: false, conn, now, cap, refs: 0, fresh }
     }
 
     /// One row. The only checkpoint a range can hold is the selected head (see `delta_union`): it is shown in full (block 2 with its head
@@ -607,7 +639,8 @@ impl<'a> Block<'a> {
             let mut relies = relies_items(self.conn, r, self.now)?;
             self.refs = relies.len();
             relies.truncate(self.cap);
-            checkpoint_lines(&mut |l| self.text.push_str(&format!("\n{l}")), &head_line(r), &Checkpoint::from_row(r), &[None; 3], &relies);
+            let head = crate::recent::marked(head_line(r), self.fresh.mark(self.conn, r.occurred_ms, self.now)?);
+            checkpoint_lines(&mut |l| self.text.push_str(&format!("\n{l}")), &head, &Checkpoint::from_row(r), &[None; 3], &relies);
             self.whole = Some(r.id);
         } else {
             // the standing group is marked in a delta line (0017 spec 8)
@@ -636,8 +669,8 @@ impl<'a> Block<'a> {
 type Rendered = Option<(Delta, Option<i64>)>;
 
 /// With the references the whole checkpoint has before `cap` cut them, so a caller can tell whether reducing them can help.
-fn render_delta(conn: &Connection, now: i64, view: &View, cap: usize, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<(Rendered, usize)> {
-    let mut b = Block::new(conn, now, cap, fits);
+fn render_delta(conn: &Connection, now: i64, view: &View, cap: usize, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<(Rendered, usize)> {
+    let mut b = Block::new(conn, now, cap, fits, fresh);
     for r in view.shown {
         b.add(r, view.previews)?;
     }
@@ -671,9 +704,10 @@ enum Range {
 
 /// A whole range again (a missed prompt sent anew), read in pages of 100 rows so only a page is held at a time, and rendered
 /// only until the text stops fitting (`fits`, on the finished block's text).
-fn range_delta(conn: &Connection, ses: &Session, head: Option<i64>, now: i64, (from, upto): (i64, i64), (previews, cap): (bool, usize), fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Range> {
+#[allow(clippy::too_many_arguments)]
+fn range_delta(conn: &Connection, ses: &Session, head: Option<i64>, now: i64, (from, upto): (i64, i64), (previews, cap): (bool, usize), fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Range> {
     const PAGE: usize = 100;
-    let (mut block, mut after) = (Block::new(conn, now, cap, fits), from);
+    let (mut block, mut after) = (Block::new(conn, now, cap, fits, fresh), from);
     loop {
         let page = delta_rows(conn, ses, head, now, (after, upto), PAGE)?;
         for r in &page {
@@ -733,11 +767,15 @@ pub struct Ask<'a> {
     pub home: Option<&'a std::path::Path>,
 }
 
+/// A start part with the point of its withheld row (see `start_part`).
+type Started = (Option<(usize, String)>, Option<&'static str>);
+
 /// `prompt_answer` with the wait notice (0018 spec 7) the daemon issued for this session: it shares the user-only
 /// `systemMessage` with the lost-row notice, and the host limit counts both before any part is fitted.
 pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: Option<&str>, ask: &Ask) -> rusqlite::Result<Answer> {
     let t0 = Instant::now();
     let (ses, s) = (cx.session, cx.settings);
+    let fresh = crate::recent::Fresh::new(cx.record.recent, ses, s);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if crate::exclusion::is_marked(&tx, ses.host.as_str(), &ses.session_id)? || ask.home.is_some_and(|h| crate::exclusion::is_off(&tx, h, ses.host.as_str(), &ses.session_id).unwrap_or(true)) {
         return Ok(Answer::default());
@@ -808,10 +846,10 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 let label = if sv.read_only { crate::taskctl::task_of(&tx, ses, o.id)? } else { sv.task };
                 // with the room of its own block beside it; only when the state cannot be sent with it does the block give way, and the notice says so
                 let saved = shown.clone();
-                let mut b = task_block(&tx, label, &o, now, &mut shown, &|t| fit(t, lines_text.as_deref()))?;
+                let mut b = task_block(&tx, label, &o, now, &mut shown, &|t| fit(t, lines_text.as_deref()), &fresh)?;
                 if b.is_none() && lines_text.is_some() {
                     shown = saved;
-                    b = task_block(&tx, label, &o, now, &mut shown, &|t| fit(t, None))?;
+                    b = task_block(&tx, label, &o, now, &mut shown, &|t| fit(t, None), &fresh)?;
                     count_dropped = b.is_some();
                 }
                 b.map(|b| (o.seq, b))
@@ -878,12 +916,18 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     };
     let fits = |parts: &[String], t: &str| fit_beside(lines_text.as_deref(), parts, t);
     // injection.md's session-start injection, with the budget left after the earlier parts
-    let start_part = |parts: &[String], git: &GitState| -> rusqlite::Result<Option<(usize, String)>> {
-        let Some(mut a) = assemble(&tx, &StartCtx { session: ses, git, settings: s }, now)? else { return Ok(None) };
+    // (a start after compaction, which a block sent again may be, carries no recent turns; the second value is the point of the withheld row)
+    let start_part = |parts: &[String], git: &GitState, with_recent: bool| -> rusqlite::Result<Started> {
+        let recent = if with_recent { crate::recent::start(&tx, cx.record.recent, ses, s, now)? } else { crate::recent::Start::default() };
+        let mut asm = assemble(&tx, &StartCtx { session: ses, git, settings: s }, now)?;
+        if let Some(sec) = recent.section {
+            asm.get_or_insert_with(Assembly::default).recent = Some(sec);
+        }
+        let Some(mut a) = asm else { return Ok((None, recent.withheld)) };
         a.fit_to(&|t| est_tokens(t) <= s.session_start_max_tokens as usize && fits(parts, t));
         let text = a.render();
         // over the configured budget even at its least: there is nothing to send, now or later
-        Ok((est_tokens(&text) <= s.session_start_max_tokens as usize).then(|| (a.items(), text)))
+        Ok(((est_tokens(&text) <= s.session_start_max_tokens as usize).then(|| (a.items(), text)), recent.withheld))
     };
     let start_served: bool = tx.query_row(
         "SELECT start_served FROM session WHERE host=?1 AND session_id=?2",
@@ -891,18 +935,20 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         |r| r.get(0),
     )?;
     if !start_served && let Some(git) = cx.git {
-        match start_part(&parts, git)? {
-            None => {
+        match start_part(&parts, git, true)? {
+            (None, withheld) => {
                 started(&tx, ses)?;
                 record(&tx, s, ses, now, "session_start", (0, ""), t0)?;
+                withheld_row(&tx, s, ses, now, withheld, t0)?;
             }
-            Some((items, t)) if fits(&parts, &t) => {
+            (Some((items, t)), withheld) if fits(&parts, &t) => {
                 delivery::insert(&tx, ses, &t, &Entry { kind: "start", source: None, attempt: 1, due: true, seqs: None, memory_id: None, task: None }, cx.record, w)?;
                 started(&tx, ses)?;
                 record(&tx, s, ses, now, "session_start", (items, &t), t0)?;
+                withheld_row(&tx, s, ses, now, withheld, t0)?;
                 parts.push(t);
             }
-            Some(_) => {}
+            (Some(_), _) => {}
         }
     }
     // the head this prompt serves as a requested state is never also a delta row (nor is the older selection a request put back), and a
@@ -912,7 +958,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     for m in delivery::missed(&tx, ses)? {
         let text = match (m.kind.as_str(), m.from_seq.zip(m.upto_seq)) {
             ("start", _) => match cx.git {
-                Some(git) => start_part(&parts, git)?.map(|(_, t)| (t, None)),
+                Some(git) => start_part(&parts, git, m.source.as_deref() != Some("compact"))?.0.map(|(_, t)| (t, None)),
                 None => continue,
             },
             // a requested state is sent again while it still is the exact head of the still selected open task, judged here; when it
@@ -924,7 +970,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                         delivery::set_state(&tx, ses, &m.nonce, "withdrawn")?;
                         continue;
                     }
-                    Some(r) => match task_block(&tx, t, &r, now, &mut Vec::new(), &|t| fits(&parts, t))? {
+                    Some(r) => match task_block(&tx, t, &r, now, &mut Vec::new(), &|t| fits(&parts, t), &fresh)? {
                         Some((t, id)) => {
                             served_task = true;
                             Some((t, id))
@@ -967,7 +1013,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 // then the whole checkpoint's references one by one, from the last, while its range stays as it was
                 let (mut cap, mut previews) = (usize::MAX, true);
                 let range = loop {
-                    match range_delta(&tx, ses, head, now, (from, upto), (previews, cap), &|t| fits(&parts, t))? {
+                    match range_delta(&tx, ses, head, now, (from, upto), (previews, cap), &|t| fits(&parts, t), &fresh)? {
                         Range::TooBig(_) if previews => previews = false,
                         Range::TooBig(refs) if fewer(cap, refs).is_some() => cap = fewer(cap, refs).unwrap_or(0),
                         r => break r,
@@ -1015,7 +1061,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     // the head this prompt carried as a state block (or sent again) is not a delta row too; one that was not sent stays a delta row
     let head = if served_task { None } else { head };
     let mut seq = None;
-    let (sent, head_dropped) = delta(&tx, ses, head, s, now, &|t| fit_beside(None, &parts, t), parts.is_empty())?;
+    let (sent, head_dropped) = delta(&tx, ses, head, s, now, &|t| fit_beside(None, &parts, t), parts.is_empty(), &fresh)?;
     if let Some((items, d, memory_id)) = sent {
         let from = cursor(&tx, ses)?;
         tx.execute(
@@ -1047,11 +1093,11 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
 
 /// The requested state of a task: its head in the checkpoint format under a `Task T<n>` line, fitted to what the answer has left. The text,
 /// the checkpoint id it carries whole (None when a cap cut it); None when it does not fit at all.
-fn task_block(conn: &Connection, task: i64, r: &Row, now: i64, excerpts: &mut Vec<String>, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<(String, Option<i64>)>> {
+fn task_block(conn: &Connection, task: i64, r: &Row, now: i64, excerpts: &mut Vec<String>, fits: &dyn Fn(&str) -> bool, fresh: &crate::recent::Fresh) -> rusqlite::Result<Option<(String, Option<i64>)>> {
     let mut a = Assembly {
         heading: (task > 0).then(|| format!("Task T{task}")),
         excerpts: std::mem::take(excerpts),
-        checkpoint: Some((head_line(r), Checkpoint::from_row(r))),
+        checkpoint: Some((crate::recent::marked(head_line(r), fresh.mark(conn, r.occurred_ms, now)?), Checkpoint::from_row(r))),
         checkpoint_id: Some(r.id),
         relies: relies_items(conn, r, now)?,
         ..Assembly::default()

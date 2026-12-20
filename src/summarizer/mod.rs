@@ -35,7 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-use transcript::{Class, Part, Window};
+use transcript::{Class, Part};
 
 /// The scheduler checks this often, and after every hook.
 pub const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -53,6 +53,8 @@ type Probe = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Read windows (8 MiB each) one look at a candidate counts before it yields to the others.
 const WINDOWS_PER_LOOK: usize = 4;
+/// The bytes the background judgment of 0026 reads in one check, whatever the number of its sources: what four windows of a scan look hold.
+const JUDGE_BYTES: u64 = WINDOWS_PER_LOOK as u64 * transcript::WINDOW;
 
 /// Candidates of a round looked at per check at most; the rest of the round continues at the next check.
 // shortcut: a count, not a time; each look reads one 8 MiB window, or up to WINDOWS_PER_LOOK of them counting a size above one piece, so lower either if a check ever runs long.
@@ -389,8 +391,20 @@ pub struct State {
     pub(crate) candidates: Arc<crate::evidence::Candidates>,
     /// The sessions examined in the round under way (spec 3): each is looked at once per round.
     round: Mutex<HashSet<Key>>,
+    /// The sessions the check under way has looked at itself (0026 item 4): its own scan is their judgment, so the background one leaves
+    /// them to the next check.
+    pub(super) examined: Mutex<HashSet<Key>>,
     /// The lineage scan of a session's transcript between looks (0020 spec 4, kept by 0022), per session. Memory only: a restart scans again.
     stale: Mutex<HashMap<Key, StaleScan>>,
+    /// 0026 item 4: what the background judgment of each source established (the evidence the hook rechecks) and where each source's own history
+    /// starts. Memory only: a restart drops both and every source is withheld until it is judged again.
+    pub judged: crate::recent::Evidence,
+    /// One judgment of a source at a time (the check and the one that follows a Stop do not overlap).
+    judge: Mutex<()>,
+    /// The bytes the background judgment of the check under way may still read (the budget of one scan look, shared by all its sources, the judgments after a stand-in close of the same check included),
+    /// and the source it visited last: the next check goes on after it, so every source is reached in turn.
+    judge_left: std::sync::atomic::AtomicU64,
+    judge_after: Mutex<Option<Key>>,
     /// Sessions with a run in progress: no prune takes their rows.
     running: Mutex<Vec<Key>>,
     #[cfg(debug_assertions)]
@@ -422,7 +436,12 @@ impl State {
             heads: Mutex::default(),
             candidates: Arc::default(),
             round: Mutex::default(),
+            examined: Mutex::default(),
             stale: Mutex::default(),
+            judged: crate::recent::Evidence::new(home),
+            judge: Mutex::new(()),
+            judge_left: std::sync::atomic::AtomicU64::new(JUDGE_BYTES),
+            judge_after: Mutex::default(),
             running: Mutex::default(),
             #[cfg(debug_assertions)]
             pass_limit: std::sync::atomic::AtomicUsize::new(RUNS_PER_CHECK),
@@ -446,6 +465,7 @@ impl State {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
+        self.judged.keep(&keep);
     }
 
     /// A session switched off (U120): its label, head and scan entries and quote offer go.
@@ -454,6 +474,7 @@ impl State {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| (*h, s) != (key.0, &key.1));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        self.judged.forget(host, session);
         self.candidates.forget(host, session);
     }
 
@@ -808,6 +829,20 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
         _ => {}
     }
     tx.commit()?;
+    // 0026: where this hook established the position of the source, the allowed start boundary of its own history (memory only; the
+    // judgment that proves a source for the recent turns starts there, never inside the history it inherited)
+    if let Some(p) = given {
+        let at = if offset.is_none() {
+            end
+        } else if changed {
+            if fresh { Some(0) } else { end }
+        } else {
+            None
+        };
+        if let Some(at) = at {
+            core.summarizer.judged.set_start(key.0, key.1, p, at.max(0) as u64);
+        }
+    }
     // U116: a start or prompt hook that names a path whose file is not there yet, in a session with nothing stored, offers that one path to
     // a quote check; any other registration (Stop, no path, a file already there) withdraws the former offer
     let offer = absent.filter(|_| !had_stored && given.is_none() && matches!(r.event.as_str(), "session-start" | "prompt")).map(String::from);
@@ -834,6 +869,7 @@ pub(crate) fn mark_copy(core: &Core, host: Host, session_id: &str, bound: &exclu
     } else if let Some(end) = end {
         tx.execute(&format!("UPDATE session SET summary_offset=?3, {RESET} WHERE host=?1 AND session_id=?2 AND transcript_path=?4"), params![key.0, key.1, end, bound.path])?;
         tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
+        core.summarizer.judged.set_start(key.0, key.1, &bound.path, end.max(0) as u64);
     }
     tx.commit()
 }
@@ -1048,6 +1084,8 @@ pub fn check(core: &Core, now: &dyn Fn() -> i64) {
 
 fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
+    // the budget of the background judgment of this check, before anything of it runs (the stand-in closes below judge their sources from it too)
+    core.summarizer.judge_left.store(JUDGE_BYTES, std::sync::atomic::Ordering::SeqCst);
     lift_stops(core)?;
     // the hourly limit is gone (0023): a future hourly retry of a session that is not flagged ends at the first look, before the sweep and the selection
     core.conn().execute("UPDATE session SET retry_ms=NULL, retry_reason=NULL WHERE legacy=0 AND retry_reason='hourly' AND retry_ms > ?1", [now()])?;
@@ -1055,6 +1093,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     wait::sweep(core, &Zone::detect(), now())?;
     stand_ins(core, &s, now())?;
     crate::delivery::scheduler(core, now())?;
+    core.summarizer.examined.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // a list that no longer names both vendors ends an open episode; one not yet shown is still shown
     if let Ok(l) = &s.backends
         && !l.iter().any(|b| vendor(b) != vendor(&l[0]))
@@ -1075,12 +1114,104 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     // a round ends when it has examined every pending session; a round the run bound cut off continues at the next check
     let mut round = std::mem::take(&mut *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()));
     let r = serve(core, &s, list, now, &mut round);
+    // the sessions this check did not look at itself are judged for the recent turns now (the ones it did were scanned by its own look)
+    let judged = judge_pass(core, &s);
     // the round ends when no pending session is left that it has not examined, whatever ended the check (spec 3)
     if calls_open(core, list, now()).and_then(|c| digest::next_key(core, &round, c)).is_ok_and(|k| k.is_none()) {
         round.clear();
     }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
+    r.and(judged)
+}
+
+/// The sources the judgment of one check works on at most (the ones whose evidence already holds cost nothing and are not counted).
+const JUDGE_PER_CHECK: usize = 100;
+
+/// 0026 item 4: the lineage and exclusion judgment of every source that holds unfolded closed turns, with no provider needed: it runs at each
+/// check (so when a turn closes, a hook wakes the check, and every 30 seconds while a session has such turns), leaves its evidence in this
+/// process's memory for the hook to recheck, and commits the cursor as the scan before a call does (forward only). A pause (an empty or absent list) and a list error read no transcript.
+/// The sources are taken in a fixed order, each check going on after the one the last visited (a check that has less than one window left stops before the next source to work on, which the following check begins with), so none is left behind by the others; a source whose
+/// evidence still holds and whose file is unchanged is passed over, and the check reads no more than \`JUDGE_BYTES\` (what four windows of a scan look hold) in all, the search of each file's end and the rest of an over-long line included; the judgments after the stand-in closes of the same check draw from the same bytes.
+pub(crate) fn judge_pass(core: &Core, s: &SummarizerSettings) -> rusqlite::Result<()> {
+    if s.backends.as_ref().map_or(true, |l| l.is_empty()) {
+        return Ok(());
+    }
+    let st = &core.summarizer;
+    let list: Vec<(String, String, String)> = {
+        let conn = core.conn();
+        let mut q = conn.prepare(
+            "SELECT s.host, s.session_id, s.transcript_path FROM session s
+              WHERE s.legacy=0 AND s.transcript_path IS NOT NULL AND s.hold_reason IS NULL
+                AND EXISTS(SELECT 1 FROM turn t WHERE t.host=s.host AND t.session_id=s.session_id AND t.closed_ms IS NOT NULL)
+              ORDER BY s.host, s.session_id",
+        )?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    let after = st.judge_after.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let first = after.map_or(0, |(h, sid)| list.partition_point(|(lh, ls, _)| (lh.as_str(), ls.as_str()) <= (h, sid.as_str())));
+    let mut left = digest::Left::background(st.judge_left.load(std::sync::atomic::Ordering::SeqCst));
+    let mut last: Option<Key> = None;
+    let mut worked = 0;
+    let done = (|| -> rusqlite::Result<()> {
+        for (h, sid, path) in list[first..].iter().chain(&list[..first]) {
+            if st.stopping() || st.tests.load(std::sync::atomic::Ordering::SeqCst) > 0 || left.bytes == 0 || worked == JUDGE_PER_CHECK {
+                break;
+            }
+            let host = Host::parse(h).unwrap_or(Host::Claude);
+            let key: Key = (host.as_str(), sid.clone());
+            // the check's own scan was this session's judgment; one whose evidence holds (binding and file as judged) has nothing to do
+            if st.examined.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) || st.judged.current_range(&core.conn(), host.as_str(), sid, path)?.is_some() {
+                last = Some(key);
+                continue;
+            }
+            // a source is started only with a full window to spend: with less the check stops here and the next one begins with this very source
+            // on a full budget (the rotation stays on the one before it), so a source whose first line is longer than what a larger one left is
+            // never read in part again and again
+            if left.bytes < transcript::WINDOW {
+                break;
+            }
+            last = Some(key);
+            worked += 1;
+            digest::judge_recent(core, host, sid, &mut left)?;
+        }
+        Ok(())
+    })();
+    st.judge_left.store(left.bytes, std::sync::atomic::Ordering::SeqCst);
+    if last.is_some() {
+        *st.judge_after.lock().unwrap_or_else(|e| e.into_inner()) = last;
+    }
+    done
+}
+
+/// The judgment of one session two seconds after its Stop, run by the daemon on its own (the host appends records after it): one source, with
+/// the bytes of its own, `JUDGE_BYTES`, apart from the check's.
+pub fn judge_session(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<()> {
+    if core.summarizer.settings().backends.map_or(true, |l| l.is_empty()) {
+        return Ok(());
+    }
+    digest::judge_recent(core, host, session_id, &mut digest::Left::background(JUDGE_BYTES))
+}
+
+/// The judgment of a session whose open turn the check itself just closed (a stand-in): it draws from the bytes of the check, which the
+/// check's own judgment of the other sources then shares.
+fn judge_in_check(core: &Core, host: Host, session_id: &str) -> rusqlite::Result<()> {
+    if core.summarizer.settings().backends.map_or(true, |l| l.is_empty()) {
+        return Ok(());
+    }
+    let st = &core.summarizer;
+    let mut left = digest::Left::background(st.judge_left.load(std::sync::atomic::Ordering::SeqCst));
+    // as in the sweep, a source is started only with a full window to spend; the sweep of a later check takes it
+    if left.bytes < transcript::WINDOW {
+        return Ok(());
+    }
+    let r = digest::judge_recent(core, host, session_id, &mut left);
+    st.judge_left.store(left.bytes, std::sync::atomic::Ordering::SeqCst);
     r
+}
+
+/// The rebase generation of a session's position (0 while it was never restarted): part of the source binding a judgment stood on.
+pub(crate) fn bind_generation(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<i64> {
+    digest::bind_of(conn, host, sid)
 }
 
 /// The exclusion gate of every session that holds summary state, so a pause still ends the state of a session that was asked to be off.
@@ -1133,6 +1264,7 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
         };
         if w - delivered >= CHECK_EVERY.as_millis() as i64 {
             crate::delivery::scheduler(core, w)?;
+            judge_pass(core, s)?;
             delivered = w;
         }
         // a call needs an available backend; the flagged work of before 0022 does not (it is no call)
@@ -1358,6 +1490,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
     }
     for (host, sid) in stood {
         crate::delivery::check_session(core, host, &sid, w)?;
+        judge_in_check(core, host, &sid)?;
     }
     Ok(())
 }
@@ -1477,6 +1610,7 @@ fn reset_position(core: &Core, p: &Pending, clear_hold: bool) -> rusqlite::Resul
     if n == 1 {
         tx.execute("DELETE FROM meta WHERE k=?1", [open_key(h, sid)])?;
         digest::note_rebase(&tx, h, sid, p.hook_seq)?;
+        core.summarizer.judged.set_start(h, sid, &p.path, start.max(0) as u64);
         // what was consumed up to here is now uncertain: no range from it, or across it, is referenced again (P8d3)
         if p.offset > 0 || p.item > 0 {
             excerpt::note_rewind(&tx, h, sid, p.offset, p.item > 0)?;
@@ -1499,14 +1633,19 @@ struct StaleScan {
     end: u64,
     file: FileAt,
     next: u64,
+    /// While E is not found yet: the offset the backward search for the last LF has reached (the background judgment's reads are budgeted, so
+    /// the search can be cut off and go on at the next look).
+    locate: Option<u64>,
+    /// Inside an over-long line that is being left out up to its LF (`next` is where the reading went on).
+    skipping: bool,
     /// The unknown-record labels the windows so far consumed (stored when the scan completes).
     noted: digest::Noted,
 }
 
-type FileAt = (Option<(u32, u64)>, u64, Option<i64>);
+pub(crate) type FileAt = (Option<(u32, u64)>, u64, Option<i64>);
 
 /// The file at `path` as the scan pins it; None for a missing one. Any other error says nothing.
-fn file_at(path: &Path) -> std::io::Result<Option<FileAt>> {
+pub(crate) fn file_at(path: &Path) -> std::io::Result<Option<FileAt>> {
     match std::fs::metadata(path) {
         Ok(m) => Ok(Some((evidence::file_state(path).map(|s| s.0), m.len(), mtime_ms(path)))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

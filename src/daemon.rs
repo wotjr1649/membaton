@@ -596,6 +596,10 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
                 if let Err(e) = crate::delivery::check_session(&c, host, &s, at) {
                     crate::hooklog::append(&c.summarizer.home, host.as_str(), "delivery", &format!("check after Stop failed: database error: {e}"));
                 }
+                // the source judgment of the recent turns, once the host has written them (0026 item 4)
+                if let Err(e) = summarizer::judge_session(&c, host, &s) {
+                    crate::hooklog::append(&c.summarizer.home, host.as_str(), "summarizer", &format!("source judgment after Stop failed: database error: {e}"));
+                }
             });
         }
         resp

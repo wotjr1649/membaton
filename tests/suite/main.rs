@@ -32,6 +32,7 @@ mod mcp;
 mod memcli;
 mod notices;
 mod outcome;
+mod recent;
 mod plugin_files;
 mod policy;
 mod policy_standing;

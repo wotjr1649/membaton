@@ -34,13 +34,16 @@ pub fn nonce_of(text: &str) -> Option<&str> {
 pub struct Record<'a> {
     pub path: Option<&'a str>,
     pub offset: i64,
+    /// What the scheduler's judgment left in the daemon's memory for the recent turns and the freshness mark ([crate::recent]); None: those
+    /// are off (a caller with no daemon).
+    pub recent: Option<&'a crate::recent::Evidence>,
 }
 
 impl<'a> Record<'a> {
     /// Read before the connection is taken: an absolute path and its length (0 when the file is absent).
     pub fn of(path: Option<&'a str>) -> Record<'a> {
         let path = path.and_then(crate::summarizer::transcript::path_form);
-        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64) }
+        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None }
     }
 }
 

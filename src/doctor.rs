@@ -977,6 +977,22 @@ fn outcomes(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &m
         if parts.is_empty() { format!("{host}: none") } else { format!("{host}: {}", parts.join(", ")) }
     };
     r.ok("injection", format!("due checkpoints that carried none in the last 7 days (event counts, not a success rate): {}; {}", per_host("claude"), per_host("codex")));
+    // the starts that had to withhold recent turns of other sessions (injection.md, Recent turns at a switch): shown only when any happened
+    let withheld: rusqlite::Result<Vec<(String, String, i64)>> = conn
+        .prepare("SELECT host, point, count(*) FROM metrics WHERE at_ms >= ?1 AND point LIKE 'recent_withheld:%' GROUP BY 1, 2")
+        .and_then(|mut st| st.query_map([week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
+    if let Ok(rows) = &withheld
+        && !rows.is_empty()
+    {
+        let per_host = |host: &str| -> String {
+            let parts: Vec<String> = crate::recent::WITHHELD_CODES
+                .iter()
+                .filter_map(|code| rows.iter().find(|(h, p, _)| h == host && p.strip_prefix(crate::recent::WITHHELD_POINT) == Some(code)).map(|(_, _, n)| format!("{code} {n}")))
+                .collect();
+            if parts.is_empty() { format!("{host}: none") } else { format!("{host}: {}", parts.join(", ")) }
+        };
+        r.ok("injection", format!("starts that withheld recent turns of other sessions in the last 7 days (event counts): {}; {}", per_host("claude"), per_host("codex")));
+    }
     if !s.metrics_enabled {
         r.warn("injection", "metrics.enabled is off: no outcome code is recorded, so the counts above stop growing");
     }

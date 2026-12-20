@@ -25,6 +25,7 @@ pub mod notice;
 pub mod policy;
 pub mod port;
 pub mod proc;
+pub mod recent;
 pub mod redact;
 pub mod review;
 pub mod relay;

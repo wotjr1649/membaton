@@ -183,7 +183,7 @@ impl Core {
             })
         };
         // the serving hook's record, read without the connection held (0004 section 2)
-        let rec = Record::of(r.transcript_path.as_deref());
+        let rec = Record { recent: Some(&self.summarizer.judged), ..Record::of(r.transcript_path.as_deref()) };
         let (output, seq, lost) = match r.event.as_str() {
             "session-start" => {
                 let git = branch()?;

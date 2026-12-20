@@ -10397,7 +10397,9 @@ fn p4_a_clock_before_the_latest_activity_is_never_stale() {
     let at = len(&tp);
     p4_check(&lab, t + 10 * MIN);
     assert!(lab.log().is_empty() && lab.fake.inputs().is_empty());
-    p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, 0);
+    // 0026 P3: the closed turn's source is judged at every check, stale or not (summarizer-runs.md, Source judgment), so the position now
+    // stands at the end of the file; the session still is not stale, no call ran and the pending work is as it was
+    p4_waits(&lab, Host::Codex, "A", lab.ses(Host::Codex, "A").pending, at);
     assert!(lab.ses(Host::Codex, "A").pending.is_some() && at > 0);
 }
 
