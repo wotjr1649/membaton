@@ -74,7 +74,7 @@ impl Lab {
         let repo = dir.path().join("repo");
         new_repo(&repo);
         std::fs::create_dir_all(dir.path().join("home")).unwrap();
-        let mut sum = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000, "idle_minutes": 1440});
+        let mut sum = json!({"backends": ["anthropic"], "idle_minutes": 1440});
         for (k, v) in extra.as_object().unwrap() {
             sum[k] = v.clone();
         }
@@ -86,6 +86,10 @@ impl Lab {
 
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
+    }
+
+    fn reopen(&mut self) {
+        self.core = open(self.dir.path(), &self.fake);
     }
 
     fn settings_file(&self, v: Value) {
@@ -366,13 +370,11 @@ fn a_small_backward_step_of_the_wall_clock_judges_by_the_high_water_mark_and_lea
 #[test]
 fn the_drop_runs_before_every_call_guard_and_leaves_the_recent_work_for_the_guard() {
     let guards = [
-        "daily limit zero",
-        "daily limit invalid",
-        "daily limit exhausted",
+        "leftover daily stop zero",
+        "leftover daily stop invalid",
         "list error",
         "backend usage wait",
         "backend stopped",
-        "session guard",
         "open circuit",
     ];
     for guard in guards {
@@ -382,20 +384,12 @@ fn the_drop_runs_before_every_call_guard_and_leaves_the_recent_work_for_the_guar
         lab.sql("UPDATE session SET handoff=1");
         lab.clock(n);
         match guard {
-            "daily limit zero" => lab.settings_file(json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 5, "daily_calls": 0}, "retention": {"checkpoint": "2h"}})),
-            "daily limit invalid" => lab.settings_file(json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 5, "daily_calls": "bad"}, "retention": {"checkpoint": "2h"}})),
-            "daily limit exhausted" => {
-                lab.settings_file(json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 5, "daily_calls": 1}, "retention": {"checkpoint": "2h"}}));
-                lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, outcome, latency_ms) VALUES ({n}, 'claude', 'other', 'anthropic', 'written', 5)"));
-            }
+            "leftover daily stop zero" => lab.settings_file(json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 5, "daily_calls": 0}, "retention": {"checkpoint": "2h"}})),
+            "leftover daily stop invalid" => lab.settings_file(json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 5, "daily_calls": "bad"}, "retention": {"checkpoint": "2h"}})),
             "list error" => lab.settings_file(json!({"summarizer": {"backends": "anthropic", "idle_minutes": 5}, "retention": {"checkpoint": "2h"}})),
             "backend usage wait" => lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_limit_until_anthropic', '{}')", n + 60 * MIN)),
             "backend stopped" => lab.sql("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', 'setup'), ('summary_stop_ms_anthropic', '9999999999999')"),
-            "session guard" => {
-                lab.settings_file(json!({"summarizer": {"backends": ["anthropic"], "idle_minutes": 5, "session_calls_per_hour": 1}, "retention": {"checkpoint": "2h"}}));
-                lab.sql(&format!("INSERT INTO summary_log(at_ms, host, session_id, backend, outcome, latency_ms) VALUES ({}, 'claude', 'A', 'anthropic', 'written', 5)", n - 10 * MIN));
-            }
-            "open circuit" => lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', '{}')", json!({"streak": 3, "stage": 1, "until": n + 30 * MIN, "reason": "transient"}))),
+            "open circuit" => lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', '{}')", json!({"streak": 3, "until": n + 30 * MIN, "reason": "transient"}))),
             _ => unreachable!(),
         }
         lab.check(n);
@@ -405,25 +399,94 @@ fn the_drop_runs_before_every_call_guard_and_leaves_the_recent_work_for_the_guar
     }
 }
 
+/// 0023 section 1: an empty or absent list is a pause. It deletes nothing held (turns, marks, pending work), but the retention drop of turns
+/// past `retention.checkpoint` still runs at every check and every tick.
 #[test]
-fn an_empty_backend_list_stays_the_opt_out_that_clears_turns_and_marks_without_a_drop_row() {
-    let lab = Lab::new(json!({}));
-    let n = lab.t + 10 * HR;
-    lab.seed(Host::Claude, "A", &[("old", n - 9 * HR, n - 8 * HR), ("fresh", n - 5 * MIN, n - 4 * MIN)]);
-    lab.sql(&format!("INSERT INTO turn_mark(host, session_id, rid, expires_ms) VALUES ('claude', 'A', 'older', {})", n + HR));
-    lab.clock(n);
-    lab.settings_file(json!({"summarizer": {"backends": []}, "retention": {"checkpoint": "2h"}}));
-    assert_eq!(lab.drop(n), 0, "the routine leaves the opt-out to the check");
-    assert_eq!(lab.rows("A"), 2);
-    lab.check(n);
-    assert_eq!((lab.rows("A"), lab.marks().len(), lab.drops().len()), (0, 0, 0), "cleared as before, never counted as a drop");
-    // a tick does the same: nothing dropped under the opt-out
-    let lab = Lab::new(json!({}));
-    lab.seed(Host::Claude, "A", &[("old", n - 9 * HR, n - 8 * HR)]);
-    lab.clock(n);
-    lab.settings_file(json!({"summarizer": {"backends": []}, "retention": {"checkpoint": "2h"}}));
-    lab.core.tick(&Home { dir: lab.home(), test: true }, n);
-    assert_eq!((lab.rows("A"), lab.drops().len()), (1, 0));
+fn an_empty_or_absent_list_keeps_what_is_held_and_the_retention_drop_still_runs() {
+    for (name, paused) in [("empty", json!({"backends": []})), ("absent", json!({}))] {
+        let lab = Lab::new(json!({}));
+        let n = lab.t + 10 * HR;
+        lab.seed(Host::Claude, "A", &[("old", n - 9 * HR, n - 8 * HR), ("fresh", n - 5 * MIN, n - 4 * MIN)]);
+        lab.sql(&format!("INSERT INTO turn_mark(host, session_id, rid, expires_ms) VALUES ('claude', 'A', 'older', {})", n + HR));
+        lab.clock(n);
+        lab.settings_file(json!({"summarizer": paused, "retention": {"checkpoint": "2h"}}));
+        lab.check(n);
+        assert_eq!(lab.kept(Host::Claude, "A", &["old", "fresh"]), ["fresh"], "{name}: only the expired turn goes");
+        assert_eq!(lab.drops(), [("A".to_string(), Some(1))], "{name}: the drop is logged as always");
+        assert!(lab.marks().iter().any(|m| m.0 == "A:older"), "{name}: a mark that has not expired stays");
+        assert!(lab.col("A", "pending_ms").is_some(), "{name}: the pending work of the surviving turn stays");
+        assert!(lab.fake.inputs().is_empty(), "{name}: no call");
+        // a tick runs the same drop
+        let lab = Lab::new(json!({}));
+        lab.seed(Host::Claude, "A", &[("old", n - 9 * HR, n - 8 * HR)]);
+        lab.clock(n);
+        lab.settings_file(json!({"summarizer": {"backends": []}, "retention": {"checkpoint": "2h"}}));
+        lab.core.tick(&Home { dir: lab.home(), test: true }, n);
+        assert_eq!((lab.rows("A"), lab.drops()), (0, vec![("A".to_string(), Some(1))]), "{name}");
+    }
+}
+
+/// 0023 sections 1 and 4: a pause keeps the wait episodes (id, reason, acknowledgement) through a hook, a sweep and a restart, and prints no
+/// notice; an episode of a reason that no longer exists ends even then. A restored list continues the same episode.
+#[test]
+fn a_pause_keeps_the_wait_episodes_and_their_acknowledgements_but_ends_those_of_removed_reasons() {
+    for (name, paused) in [("empty", json!({"backends": []})), ("absent", json!({}))] {
+        let mut lab = Lab::new(json!({}));
+        let n = lab.t + 10 * HR;
+        for sid in ["A", "B", "C"] {
+            lab.seed(Host::Claude, sid, &[("new", n - 5 * MIN, n - 4 * MIN)]);
+        }
+        lab.clock(n);
+        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient' WHERE session_id='A'", n + HR));
+        let (id, token) = acknowledged_wait(&lab, n);
+        let kept = wait_cols(&lab, "A");
+        assert_eq!(kept[1].as_deref(), Some("transient"), "{name}");
+        // episodes of reasons the new version has no longer: one still running, one acknowledged
+        lab.sql("UPDATE session SET wait_id=71, wait_reason='daily', wait_ack_id=71 WHERE session_id='B'");
+        lab.sql("UPDATE session SET wait_id=72, wait_reason='pause' WHERE session_id='C'");
+        lab.settings_file(json!({"summarizer": paused, "retention": {"checkpoint": "2h"}}));
+        assert!(issue_at(&lab, "A", n + 1000).is_none(), "{name}: a pause prints nothing");
+        lab.check(n + 2000);
+        lab.reopen();
+        lab.check(n + 3000);
+        assert_eq!(wait_cols(&lab, "A"), kept, "{name}: the episode and its acknowledgement are kept");
+        assert_eq!(lab.col("A", "wait_id").as_deref(), Some(id.as_str()), "{name}");
+        assert_eq!((lab.col("B", "wait_id"), lab.col("B", "wait_reason"), lab.col("C", "wait_id")), (None, None, None), "{name}: an episode of a removed reason ends even under a pause");
+        assert_eq!(lab.rows("A"), 1, "{name}");
+        // the list returns: the same episode goes on, acknowledged, so nothing is told again; the old receipt still belongs to it
+        lab.settings_file(json!({"summarizer": {"backends": ["anthropic"]}, "retention": {"checkpoint": "2h"}}));
+        assert!(issue_at(&lab, "A", n + 4000).is_none(), "{name}: acknowledged, so not told again");
+        assert_eq!(lab.col("A", "wait_id").as_deref(), Some(id.as_str()), "{name}: the same episode");
+        assert!(token.starts_with("wait1:"), "{name}");
+    }
+}
+
+/// 0023 section 4: the first look clears the future `hourly` retry the removed guard wrote (and the episode that named it) of a session that is not
+/// flagged legacy, and keeps every live retry; the session is called again. Also under an empty list, where the call itself waits.
+#[test]
+fn the_first_look_clears_a_future_hourly_retry_and_ends_its_episode_and_keeps_every_other_retry() {
+    for (name, list) in [("listed", json!({"backends": ["anthropic"]})), ("empty", json!({"backends": []}))] {
+        let lab = Lab::new(json!({}));
+        let n = lab.t + 10 * HR;
+        for sid in ["A", "B"] {
+            lab.seed(Host::Claude, sid, &[("new", n - 5 * MIN, n - 4 * MIN)]);
+        }
+        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='hourly', fails=2, handoff=1, wait_id=5, wait_reason='hourly', wait_ack_id=5 WHERE session_id='A'", n + HR));
+        lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='transient', fails=1, wait_id=6, wait_reason='transient', wait_ack_id=6 WHERE session_id='B'", n + HR));
+        lab.clock(n);
+        lab.settings_file(json!({"summarizer": list, "retention": {"checkpoint": "2h"}}));
+        lab.check(n);
+        let a = ["retry_ms", "retry_reason", "wait_id", "wait_reason"].map(|c| lab.col("A", c));
+        assert_eq!((a[0].clone(), a[1].clone(), a[2].clone(), a[3].clone()), (None, None, None, None), "{name}: the hourly retry and its episode are gone");
+        if name == "empty" {
+            assert_eq!((lab.rows("A"), lab.col("A", "pending_ms").is_some(), lab.col("A", "fails").as_deref(), lab.col("A", "handoff").as_deref()), (1, true, Some("2"), Some("1")), "{name}: nothing else of the paused session changes");
+        } else {
+            assert_eq!((lab.rows("A"), lab.col("A", "pending_ms")), (0, None), "{name}: the session was called and its work consumed");
+        }
+        let b = ["retry_ms", "retry_reason", "wait_id", "wait_reason"].map(|c| lab.col("B", c));
+        assert_eq!((b[0].clone(), b[1].as_deref(), b[2].as_deref(), b[3].as_deref()), (Some((n + HR).to_string()), Some("transient"), Some("6"), Some("transient")), "{name}: a live retry stays");
+        assert_eq!(lab.fake.inputs().len(), usize::from(name == "listed"), "{name}: the session is selected again unless the list is empty");
+    }
 }
 
 #[test]
@@ -986,7 +1049,7 @@ fn acknowledged_wait(lab: &Lab, n: i64) -> (String, String) {
 }
 
 fn wait_cols(lab: &Lab, sid: &str) -> Vec<Option<String>> {
-    ["wait_id", "wait_reason", "wait_day", "wait_issued_day", "wait_ack_id", "wait_ack_day"].iter().map(|c| lab.col(sid, c)).collect()
+    ["wait_id", "wait_reason", "wait_ack_id"].iter().map(|c| lab.col(sid, c)).collect()
 }
 
 fn issue_at(lab: &Lab, sid: &str, w: i64) -> Option<summarizer::wait::Wait> {
@@ -1009,7 +1072,7 @@ fn a_drop_that_removes_the_last_closed_work_ends_its_acknowledged_wait_in_the_sc
             }
         }
         assert_eq!((lab.rows("A"), lab.col("A", "pending_ms")), (0, None), "{via}");
-        assert_eq!(wait_cols(&lab, "A")[..4], [None, None, None, None], "{via}: the episode ended in the same cleanup (previous {previous})");
+        assert_eq!(wait_cols(&lab, "A")[..2], [None, None], "{via}: the episode ended in the same cleanup (previous {previous})");
         // the next look and a hook without work leave it ended, and there is nothing to tell
         lab.check(n + 1000);
         assert_eq!(lab.col("A", "wait_id"), None, "{via}");
@@ -1032,7 +1095,7 @@ fn a_still_open_row_that_closes_before_any_new_prompt_or_sweep_gets_a_fresh_epis
     let notice = issue_at(&lab, "A", n + 2000).expect("the new pending interval is told about its pause");
     let fresh = lab.col("A", "wait_id").unwrap();
     assert_ne!(fresh, previous, "a fresh episode");
-    assert!(notice.token.starts_with(&format!("wait1:{fresh}:")), "{}", notice.token);
+    assert_eq!(notice.token, format!("wait1:{fresh}"));
     // the old receipt belongs to the old episode: it acknowledges nothing now
     summarizer::wait::acknowledge(&lab.core.conn(), Host::Claude, "A", &[old_token]).unwrap();
     assert_ne!(lab.col("A", "wait_ack_id"), Some(fresh.clone()));
@@ -1085,7 +1148,7 @@ fn a_failed_drop_keeps_the_wait_and_other_sessions_and_flagged_legacy_state_are_
     lab.seed(Host::Claude, "A", &[("old", n - 9 * HR, n - 8 * HR)]);
     lab.seed(Host::Claude, "B", &[("recent", n - 5 * MIN, n - 4 * MIN)]);
     lab.seed(Host::Codex, "L", &[("l-old", n - 9 * HR, n - 8 * HR)]);
-    lab.sql("UPDATE session SET legacy=1, wait_id=77, wait_reason='pause', wait_day=5, wait_issued_day=5, wait_ack_id=77, wait_ack_day=5 WHERE session_id='L'");
+    lab.sql("UPDATE session SET legacy=1, wait_id=77, wait_reason='pause', wait_ack_id=77 WHERE session_id='L'");
     lab.clock(n);
     let (previous, _) = acknowledged_wait(&lab, n);
     let ses_b = membaton::scope::load_session(&lab.core.conn(), Host::Claude, "B").unwrap().unwrap();
@@ -1098,7 +1161,7 @@ fn a_failed_drop_keeps_the_wait_and_other_sessions_and_flagged_legacy_state_are_
     assert_eq!((wait_cols(&lab, "A"), lab.rows("A")), (a_before, 1), "a rollback keeps the episode of the work it kept");
     lab.sql("DROP TRIGGER fail_drop");
     lab.drop(n);
-    assert_eq!(wait_cols(&lab, "A")[..4], [None, None, None, None], "the drop ended A's (previous {previous})");
+    assert_eq!(wait_cols(&lab, "A")[..2], [None, None], "the drop ended A's (previous {previous})");
     assert_eq!(wait_cols(&lab, "B"), b_before, "another session's episode and receipt stay");
     assert_eq!(wait_cols(&lab, "L"), l_before, "a flagged legacy session's state is its own completion's");
     assert_eq!(lab.rows("L"), 0, "its old row was dropped like any other");

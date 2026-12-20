@@ -363,28 +363,70 @@ fn excluded_switched_and_unconfirmed_sessions_store_nothing_and_a_final_exclusio
     assert_eq!(lab.n("SELECT count(*) FROM turn WHERE session_id='R'"), 0);
 }
 
+/// 0023 section 1 (U227): an empty or absent list is a pause. Nothing new is captured and no hook touches a row; the held rows, marks and
+/// pending work wait for a restored list, retention or an exclusion, through checks and a restart.
 #[test]
-fn an_empty_backend_list_stores_nothing_and_clears_the_turns_at_each_check_while_a_pause_keeps_them() {
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let t = lab.t;
-    let host = Host::Codex;
-    lab.start(host, "S", None, t);
-    lab.prompt(host, "S", Some("p1"), "MARK-PROMPT", t + 1000);
-    assert_eq!(lab.rows(host, "S").len(), 1);
-    // a paused daily cap keeps what is there and keeps capturing
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
-    lab.check(t + 2000);
-    lab.prompt(host, "S", Some("p2"), "MARK-PROMPT-2", t + 3000);
-    assert_eq!(lab.rows(host, "S").len(), 2);
-    // today's opt-out: nothing is captured, and the next check deletes what exists
-    lab.set(json!({"backends": []}));
-    lab.prompt(host, "S", Some("p3"), "MARK-PROMPT-3", t + 4000);
-    assert_eq!(lab.rows(host, "S").len(), 0, "an opt-out deletes at the prompt too");
-    lab.set(json!({"backends": ["anthropic"]}));
-    lab.prompt(host, "S", Some("p4"), "MARK-PROMPT-4", t + 5000);
-    lab.set(json!({"backends": []}));
-    lab.check(t + 6000);
-    assert_eq!(lab.n("SELECT count(*) FROM turn"), 0);
+fn an_empty_or_absent_list_captures_nothing_and_keeps_every_held_row_mark_and_pending_state() {
+    for (name, paused) in [("empty", json!({"backends": []})), ("absent", json!({}))] {
+        let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, host) = (lab.t, Host::Codex);
+        lab.start(host, "S", None, t);
+        lab.prompt(host, "S", Some("p1"), "MARK-PROMPT", t + 1000);
+        lab.stop(host, "S", Some("p1"), Some("MARK-ANSWER"), None, t + 2000);
+        lab.start(host, "O", None, t);
+        lab.prompt(host, "O", Some("o1"), "MARK-OPEN", t + 1500);
+        lab.core.conn().execute("INSERT INTO turn_mark(host, session_id, rid, expires_ms) VALUES ('codex', 'S', 'm', ?1)", [t + 30 * 86_400_000]).unwrap();
+        let pending = |lab: &Lab| -> Option<i64> { lab.core.conn().query_row("SELECT pending_ms FROM session WHERE session_id='S'", [], |r| r.get(0)).unwrap() };
+        let held = |lab: &Lab| (lab.rows(host, "S"), lab.rows(host, "O"), lab.n("SELECT count(*) FROM turn_mark"), pending(lab));
+        let before = held(&lab);
+        assert_eq!((before.0.len(), before.1.len(), before.2), (1, 1, 1), "{name}");
+        assert!(before.3.is_some(), "{name}: the closed turn is pending work");
+        lab.set(paused.clone());
+        lab.prompt(host, "S", Some("p2"), "MARK-PROMPT-2", t + 3000);
+        lab.stop(host, "O", Some("o1"), Some("MARK-LATE"), None, t + 3500);
+        lab.stop(host, "S", Some("p1"), Some("MARK-ANSWER-2"), None, t + 3600);
+        lab.check(t + 4000);
+        lab.check(t + 5000);
+        assert_eq!(held(&lab), before, "{name}: nothing captured, nothing touched or deleted");
+        lab.reopen();
+        lab.check(t + 6000);
+        assert_eq!(held(&lab), before, "{name}: a restart keeps them too");
+        // a restored list captures again and the held work is still there
+        lab.set(json!({"backends": ["anthropic"]}));
+        lab.prompt(host, "S", Some("p3"), "MARK-PROMPT-3", t + 7000);
+        assert_eq!(lab.rows(host, "S").len(), 2, "{name}");
+        assert_eq!(lab.rows(host, "S")[0], before.0[0], "{name}: the held turn is the same row");
+    }
+}
+
+/// A Stop under pause sets no pending work. It moves the cursor of a session that holds no turn, and leaves a session that holds turns alone,
+/// so the lineage judgement of what is held is kept.
+#[test]
+fn a_stop_under_pause_sets_no_pending_and_moves_the_cursor_only_of_a_session_that_holds_no_turn() {
+    for (name, paused) in [("empty", json!({"backends": []})), ("absent", json!({}))] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, host) = (lab.t, Host::Claude);
+        let (a, b) = (lab.dir.path().join("a.jsonl"), lab.dir.path().join("b.jsonl"));
+        for p in [&a, &b] {
+            std::fs::write(p, "{\"type\":\"user\"}\n").unwrap();
+        }
+        lab.start(host, "A", Some(&a), t);
+        lab.start(host, "B", Some(&b), t);
+        lab.prompt_at(host, "B", Some("b1"), "MARK-B", Some(&b), &lab.repo, t + 1000);
+        lab.stop(host, "B", Some("b1"), Some("MARK-ANSWER"), Some(&b), t + 2000);
+        let col = |sid: &str, c: &str| -> Option<String> { lab.core.conn().query_row(&format!("SELECT CAST({c} AS TEXT) FROM session WHERE session_id='{sid}'"), [], |r| r.get(0)).unwrap() };
+        let (pending_b, offset_b) = (col("B", "pending_ms"), col("B", "summary_offset"));
+        assert!(pending_b.is_some() && offset_b.is_some(), "{name}");
+        lab.set(paused);
+        for p in [&a, &b] {
+            std::fs::OpenOptions::new().append(true).open(p).unwrap().write_all(b"{\"type\":\"user\"}\n").unwrap();
+        }
+        lab.stop(host, "A", None, None, Some(&a), t + 3000);
+        lab.stop(host, "B", None, None, Some(&b), t + 3000);
+        assert_eq!((col("A", "pending_ms"), col("A", "summary_offset")), (None, Some(std::fs::metadata(&a).unwrap().len().to_string())), "{name}: no turn held: no pending, the cursor at the end");
+        assert_eq!((col("B", "pending_ms"), col("B", "summary_offset")), (pending_b, offset_b), "{name}: the held turn keeps its pending work and its cursor");
+        assert_eq!(lab.rows(host, "B").len(), 1, "{name}");
+    }
 }
 
 #[test]

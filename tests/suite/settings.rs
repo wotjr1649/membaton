@@ -96,7 +96,7 @@ fn a_corrupt_file_stops_prune_and_keys_fall_back_to_defaults() {
         checkpoints_per_worktree: Cap::Invalid,
         standing_per_session: Cap::Invalid,
         standing_policy_invalid: true,
-        summarizer: SummarizerSettings { backends: Err(LIST_FILE), daily_calls: Cap::Invalid, ..Default::default() },
+        summarizer: SummarizerSettings { backends: Err(LIST_FILE), ..Default::default() },
         ..Settings::default()
     };
     assert_eq!(l.settings, want);
@@ -195,7 +195,7 @@ fn environment_is_ignored_for_keys_marked_no() {
 fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     let d = TempDir::new("set");
     let s = load(d.path(), &no_env).settings.summarizer;
-    assert_eq!((s.backends.clone(), s.cross_vendor, s.idle_minutes, s.daily_calls, s.timeout_seconds), (Ok(vec![]), false, 5, Cap::Off, 120));
+    assert_eq!((s.backends.clone(), s.cross_vendor, s.idle_minutes, s.leftover_daily_stop, s.timeout_seconds), (Ok(vec![]), false, 5, false, 120));
     let defaults: Vec<(&str, &str)> = BACKENDS.iter().map(|b| (s.model(b), s.effort(b))).collect();
     assert_eq!(defaults, [("gpt-6-luna", "low"), ("haiku", "low"), ("claude-haiku-5-5", "low"), ("gpt-6-luna", "low")]);
     assert_eq!((&s.codex_path, &s.claude_path), (&None, &None));
@@ -214,7 +214,6 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     for (k, v) in [
         ("summarizer.backends", r#"["claude"]"#),
         ("summarizer.idle_minutes", "1440"),
-        ("summarizer.daily_calls", "0"),
         ("summarizer.timeout_seconds", "10"),
         ("summarizer.claude_path", "C:\\x\\claude.exe"),
         ("summarizer.claude.model", "sonnet"),
@@ -223,7 +222,7 @@ fn summarizer_keys_defaults_ranges_and_the_per_backend_model_and_effort() {
     }
     let s = load(d.path(), &no_env).settings.summarizer;
     assert_eq!((s.list(), s.model("claude"), s.model("codex")), (&["claude".to_string()][..], "sonnet", "gpt-6-luna"));
-    assert_eq!((s.idle_minutes, s.daily_calls, s.timeout_seconds), (1440, Cap::Limit(0), 10));
+    assert_eq!((s.idle_minutes, s.timeout_seconds), (1440, 10));
     // each backend's own model; effort none for the API backends and codex (the catalog decides what codex may run); claude runs at low
     put(&d, br#"{"summarizer": {"codex": {"model": "m1"}, "openai": {"model": "m4", "effort": "none"}, "anthropic.effort": "none", "codex.effort": "none"}}"#);
     let l = load(d.path(), &no_env);
@@ -480,47 +479,41 @@ fn the_standing_keys_ignore_the_environment_and_the_writer_validates_them() {
 }
 
 /// 0018 spec 2 and 6: an explicit "off" is unlimited, a number is a cap, and the key omitted or null is the default, which is
-/// off for all three caps since P5 (storage) joined P4 (daily calls).
+/// off for both caps (0023 removed the daily calls).
 #[test]
-fn the_three_caps_take_off_or_a_number_and_default_to_off() {
+fn the_two_caps_take_off_or_a_number_and_default_to_off() {
     let d = TempDir::new("set");
     let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.summarizer.daily_calls, l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Off, Cap::Off));
-    assert_eq!((DEFAULT_DAILY_CALLS, DEFAULT_DECISIONS_PER_PROJECT, DEFAULT_CHECKPOINTS_PER_WORKTREE), (Cap::Off, Cap::Off, Cap::Off));
-    let caps = |s: &Settings| [s.summarizer.daily_calls, s.decisions_per_project, s.checkpoints_per_worktree];
-    let keys3 = ["summarizer.daily_calls", "limits.decisions_per_project", "limits.checkpoints_per_worktree"];
-    put(&d, br#"{"summarizer": {"daily_calls": "off"}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#);
+    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Off));
+    assert_eq!((DEFAULT_DECISIONS_PER_PROJECT, DEFAULT_CHECKPOINTS_PER_WORKTREE), (Cap::Off, Cap::Off));
+    let caps = |s: &Settings| [s.decisions_per_project, s.checkpoints_per_worktree];
+    let keys2 = ["limits.decisions_per_project", "limits.checkpoints_per_worktree"];
+    put(&d, br#"{"limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?}", l.errors);
-    assert_eq!(caps(&l.settings), [Cap::Off; 3]);
-    put(&d, br#"{"summarizer": {"daily_calls": 7}, "limits": {"decisions_per_project": 1, "checkpoints_per_worktree": 4294967295}}"#);
-    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(7), Cap::Limit(1), Cap::Limit(u32::MAX)]);
-    // only the daily count permits zero (a pause)
-    put(&d, br#"{"summarizer": {"daily_calls": 0}}"#);
-    let l = load(d.path(), &no_env);
-    assert!(l.errors.is_empty());
-    assert_eq!(l.settings.summarizer.daily_calls, Cap::Limit(0));
+    assert_eq!(caps(&l.settings), [Cap::Off; 2]);
+    put(&d, br#"{"limits": {"decisions_per_project": 1, "checkpoints_per_worktree": 4294967295}}"#);
+    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(1), Cap::Limit(u32::MAX)]);
     // null is the key's default (settings.md): the default, no error
-    put(&d, br#"{"summarizer": {"daily_calls": null}, "limits": {"decisions_per_project": null, "checkpoints_per_worktree": null}}"#);
+    put(&d, br#"{"limits": {"decisions_per_project": null, "checkpoints_per_worktree": null}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty());
     assert_eq!(l.settings, Settings::default());
-    // an explicit old value is kept as it is
-    put(&d, br#"{"summarizer": {"daily_calls": 200}, "limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300}}"#);
-    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(200), Cap::Limit(200), Cap::Limit(300)], "the old default written out stays a limit");
+    // an explicit number is kept as it is
+    put(&d, br#"{"limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300}}"#);
+    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(200), Cap::Limit(300)]);
     // the settings writer stores "off" as the exact string and a number as a number, and keeps the rest of the file
     std::fs::remove_file(settings_path(d.path())).unwrap();
     set(d.path(), "metrics.enabled", "false").unwrap();
-    for k in keys3 {
+    for k in keys2 {
         set(d.path(), k, "off").unwrap();
     }
-    assert_eq!(json_of(d.path()), serde_json::json!({"metrics": {"enabled": false}, "summarizer": {"daily_calls": "off"}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}));
+    assert_eq!(json_of(d.path()), serde_json::json!({"metrics": {"enabled": false}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}));
     set(d.path(), "limits.checkpoints_per_worktree", "12").unwrap();
     assert_eq!(json_of(d.path())["limits"]["checkpoints_per_worktree"], serde_json::json!(12));
-    set(d.path(), "summarizer.daily_calls", "0").unwrap();
-    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(0), Cap::Off, Cap::Limit(12)]);
+    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Off, Cap::Limit(12)]);
     let before = std::fs::read(settings_path(d.path())).unwrap();
-    for (k, v) in [("summarizer.daily_calls", "OFF"), ("limits.decisions_per_project", "0"), ("limits.checkpoints_per_worktree", "-1"), ("limits.decisions_per_project", "none")] {
+    for (k, v) in [("limits.decisions_per_project", "0"), ("limits.checkpoints_per_worktree", "-1"), ("limits.decisions_per_project", "none"), ("limits.decisions_per_project", "OFF")] {
         assert!(set(d.path(), k, v).is_err(), "{k}={v}");
     }
     assert_eq!(std::fs::read(settings_path(d.path())).unwrap(), before);
@@ -531,17 +524,11 @@ fn the_three_caps_take_off_or_a_number_and_default_to_off() {
 fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
     let d = TempDir::new("set");
     let bad: [&str; 14] = ["\"OFF\"", "\"Off\"", "\" off\"", "\"none\"", "\"5\"", "\"\"", "true", "-1", "1.5", "4294967296", "1e3", "[]", "{}", "[\"off\"]"];
-    for (key, min0) in [("summarizer.daily_calls", false), ("limits.decisions_per_project", true), ("limits.checkpoints_per_worktree", true)] {
+    for key in ["limits.decisions_per_project", "limits.checkpoints_per_worktree"] {
         let (a, b) = key.split_once('.').unwrap();
-        let field = |s: &Settings| match key {
-            "summarizer.daily_calls" => s.summarizer.daily_calls,
-            "limits.decisions_per_project" => s.decisions_per_project,
-            _ => s.checkpoints_per_worktree,
-        };
+        let field = |s: &Settings| if key == "limits.decisions_per_project" { s.decisions_per_project } else { s.checkpoints_per_worktree };
         let mut values: Vec<&str> = bad.to_vec();
-        if min0 {
-            values.push("0");
-        }
+        values.push("0");
         for v in values {
             put(&d, format!("{{\"{a}\": {{\"{b}\": {v}}}}}").as_bytes());
             let l = load(d.path(), &no_env);
@@ -553,11 +540,11 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
         assert_eq!(field(&load(d.path(), &no_env).settings), Cap::Invalid);
     }
     // the file itself malformed, whatever the malformation: every cap is invalid and the list error stops automatic calls
-    let all = |s: &Settings| [s.summarizer.daily_calls, s.decisions_per_project, s.checkpoints_per_worktree];
+    let all = |s: &Settings| [s.decisions_per_project, s.checkpoints_per_worktree];
     for root in [&b"{ not json"[..], b"", b"[1]", b"\"off\"", b"null", b"{\"limits\": {\"decisions_per_project\": \"off\"}"] {
         put(&d, root);
         let l = load(d.path(), &no_env);
-        assert_eq!(all(&l.settings), [Cap::Invalid; 3], "{}", String::from_utf8_lossy(root));
+        assert_eq!(all(&l.settings), [Cap::Invalid; 2], "{}", String::from_utf8_lossy(root));
         assert_eq!(l.settings.summarizer.backends, Err(LIST_FILE));
         assert!(!l.prune_allowed());
     }
@@ -572,19 +559,17 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
     assert_eq!(load(d.path(), &no_env).settings.summarizer.backends, Ok(vec!["codex".to_string()]), "a later dotted list wins");
     // a parent that is not an object hides only its own caps; an object parent with a valid sibling is untouched
     for (body, want) in [
-        (r#"{"limits": 5}"#, [Cap::Off, Cap::Invalid, Cap::Invalid]),
-        (r#"{"limits": null}"#, [Cap::Off, Cap::Invalid, Cap::Invalid]),
-        (r#"{"limits": "off"}"#, [Cap::Off, Cap::Invalid, Cap::Invalid]),
-        (r#"{"summarizer": [1]}"#, [Cap::Invalid, Cap::Off, Cap::Off]),
-        (r#"{"summarizer": null}"#, [Cap::Invalid, Cap::Off, Cap::Off]),
-        (r#"{"summarizer": {"daily_calls": "off"}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#, [Cap::Off; 3]),
+        (r#"{"limits": 5}"#, [Cap::Invalid, Cap::Invalid]),
+        (r#"{"limits": null}"#, [Cap::Invalid, Cap::Invalid]),
+        (r#"{"limits": "off"}"#, [Cap::Invalid, Cap::Invalid]),
+        (r#"{"limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#, [Cap::Off; 2]),
         // an explicit valid child keeps its value wherever the malformed group stands in the file (U114 keeps this protection)
-        (r#"{"limits": 5, "limits.decisions_per_project": 7}"#, [Cap::Off, Cap::Limit(7), Cap::Invalid]),
+        (r#"{"limits": 5, "limits.decisions_per_project": 7}"#, [Cap::Limit(7), Cap::Invalid]),
     ] {
         put(&d, body.as_bytes());
         let l = load(d.path(), &no_env);
         assert_eq!(all(&l.settings), want, "{body}");
-        assert_eq!(l.prune_allowed(), want == [Cap::Off; 3], "{body}");
+        assert_eq!(l.prune_allowed(), want == [Cap::Off; 2], "{body}");
     }
     // Cap::allows is the one comparison every caller uses
     for (cap, used, ok) in [(Cap::Off, i64::MAX, true), (Cap::Limit(3), 2, true), (Cap::Limit(3), 3, false), (Cap::Limit(0), 0, false), (Cap::Invalid, 0, false)] {
@@ -592,39 +577,27 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
     }
 }
 
-/// 0018 spec 2 (U102): every new policy number is a file-only setting with a default and validation.
+/// 0018 spec 2 (U102), as 0023 section 2 leaves it: the retry delays and the storage warnings are file-only settings with a default and validation.
 #[test]
 fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
     let d = TempDir::new("set");
     let l = load(d.path(), &no_env);
     let (s, z) = (&l.settings.summarizer, &l.settings);
-    assert_eq!((s.session_calls_per_hour, s.breaker_failures), (20, 3));
-    assert_eq!((s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes), (5, 15, 60));
     assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (360, 60));
-    assert_eq!(s.open_turn_cap_percent, 80);
     assert_eq!((z.warn_checkpoints_per_worktree, z.warn_decisions_per_project, z.warn_database_mib), (10_000, 1000, 512));
     assert_eq!(z.warn_database_bytes(), 512 * 1024 * 1024);
-    put(&d, br#"{"summarizer": {"session_calls_per_hour": 1, "breaker_failures": 9, "breaker_first_minutes": 1, "breaker_second_minutes": 1, "breaker_later_minutes": 525600,
-        "stuck_retry_minutes": 2, "limit_retry_minutes": 3, "open_turn_cap_percent": 100},
+    put(&d, br#"{"summarizer": {"stuck_retry_minutes": 2, "limit_retry_minutes": 3},
         "limits": {"warn_checkpoints_per_worktree": 5, "warn_decisions_per_project": 6, "warn_database_mib": 4294967295}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?} {:?}", l.errors, l.warnings);
     let (s, z) = (&l.settings.summarizer, &l.settings);
-    assert_eq!((s.session_calls_per_hour, s.breaker_failures, s.stuck_retry_minutes, s.limit_retry_minutes), (1, 9, 2, 3));
-    assert_eq!((s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes), (1, 1, 525_600), "equal steps are allowed");
-    assert_eq!(s.open_turn_cap_percent, 100);
+    assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (2, 3));
     assert_eq!((z.warn_checkpoints_per_worktree, z.warn_decisions_per_project, z.warn_database_mib), (5, 6, u32::MAX));
     assert_eq!(z.warn_database_bytes(), u64::from(u32::MAX) * 1024 * 1024, "widened before the multiplication");
     // each wrong value: an error that stops prune, and the key behaves as its default
-    let keys: [(&str, &[&str]); 11] = [
-        ("summarizer.session_calls_per_hour", &["0", "-1", "\"20\"", "1.5", "4294967296", "\"off\""]),
-        ("summarizer.breaker_failures", &["0", "\"3\""]),
-        ("summarizer.breaker_first_minutes", &["0", "525601", "\"5m\""]),
-        ("summarizer.breaker_second_minutes", &["0", "525601", "true"]),
-        ("summarizer.breaker_later_minutes", &["0", "525601", "-60"]),
+    let keys: [(&str, &[&str]); 5] = [
         ("summarizer.stuck_retry_minutes", &["0", "525601", "1e2"]),
         ("summarizer.limit_retry_minutes", &["0", "525601", "[]"]),
-        ("summarizer.open_turn_cap_percent", &["0", "101", "80.5", "\"80%\""]),
         ("limits.warn_checkpoints_per_worktree", &["0", "4294967296", "\"off\""]),
         ("limits.warn_decisions_per_project", &["0", "-5", "\"off\""]),
         ("limits.warn_database_mib", &["0", "4294967296", "\"512\""]),
@@ -637,31 +610,14 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
             assert_eq!(l.settings, Settings::default(), "{key}={v}");
         }
     }
-    // the cooldown sequence may not decrease: an error on the later key, and the whole sequence is the defaults
-    for (body, key) in [
-        (r#"{"summarizer": {"breaker_first_minutes": 30}}"#, "summarizer.breaker_second_minutes"),
-        (r#"{"summarizer": {"breaker_second_minutes": 61}}"#, "summarizer.breaker_later_minutes"),
-        (r#"{"summarizer": {"breaker_first_minutes": 20, "breaker_second_minutes": 10, "breaker_later_minutes": 5}}"#, "summarizer.breaker_second_minutes"),
-    ] {
-        put(&d, body.as_bytes());
-        let l = load(d.path(), &no_env);
-        assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with(key), "{body}: {:?}", l.errors);
-        let s = &l.settings.summarizer;
-        assert_eq!((s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes), (5, 15, 60), "{body}");
-    }
     // file only: their environment variables change nothing
     std::fs::remove_file(settings_path(d.path())).unwrap();
-    let all = ["summarizer.session_calls_per_hour", "summarizer.breaker_failures", "summarizer.breaker_first_minutes", "summarizer.breaker_second_minutes", "summarizer.breaker_later_minutes",
-        "summarizer.stuck_retry_minutes", "summarizer.limit_retry_minutes", "summarizer.open_turn_cap_percent",
-        "limits.warn_checkpoints_per_worktree", "limits.warn_decisions_per_project", "limits.warn_database_mib", "summarizer.daily_calls", "limits.decisions_per_project", "limits.checkpoints_per_worktree"];
+    let all = ["summarizer.stuck_retry_minutes", "summarizer.limit_retry_minutes", "limits.warn_checkpoints_per_worktree", "limits.warn_decisions_per_project", "limits.warn_database_mib",
+        "limits.decisions_per_project", "limits.checkpoints_per_worktree"];
     let env = |n: &str| all.iter().any(|k| env_name(k) == n).then(|| "9".to_string());
     let l = load(d.path(), &env);
     assert!(l.errors.is_empty());
     assert_eq!(l.settings, Settings::default());
-    // the writer validates them like the loader
-    set(d.path(), "summarizer.open_turn_cap_percent", "55").unwrap();
-    assert!(set(d.path(), "summarizer.open_turn_cap_percent", "101").is_err());
-    assert_eq!(load(d.path(), &no_env).settings.summarizer.open_turn_cap_percent, 55);
 }
 
 #[test]
@@ -899,13 +855,13 @@ fn p3a_a_malformed_group_keeps_hiding_its_other_keys_with_a_null_or_valid_dotted
         let d = TempDir::new("set");
         put(&d, body.as_bytes());
         let s = load(d.path(), &no_env).settings.summarizer;
-        assert_eq!((s.backends, s.daily_calls), (Err(LIST_PARENT), Cap::Invalid), "{body}");
+        assert_eq!((s.backends, s.leftover_daily_stop), (Err(LIST_PARENT), true), "{body}");
     }
     for body in [r#"{"summarizer": 5, "summarizer.backends": ["codex"]}"#, r#"{"summarizer.backends": ["codex"], "summarizer": 5}"#] {
         let d = TempDir::new("set");
         put(&d, body.as_bytes());
         let l = load(d.path(), &no_env);
-        assert_eq!((l.settings.summarizer.backends, l.settings.summarizer.daily_calls), (Ok(vec!["codex".to_string()]), Cap::Invalid), "{body}");
+        assert_eq!((l.settings.summarizer.backends, l.settings.summarizer.leftover_daily_stop), (Ok(vec!["codex".to_string()]), true), "{body}");
         assert!(l.errors.iter().any(|e| e.starts_with("summarizer:")), "{body}");
     }
 }
@@ -930,7 +886,7 @@ fn p3a_an_unrelated_set_never_turns_a_malformed_parent_into_a_valid_one() {
     put(&d, br#"{"summarizer": 5, "summarizer.codex_path": "C:\\a.exe"}"#);
     set(d.path(), "summarizer.codex_path", "C:\\b.exe").unwrap();
     let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.summarizer.codex_path.as_deref(), l.settings.summarizer.backends, l.settings.summarizer.daily_calls), (Some("C:\\b.exe"), Err(LIST_PARENT), Cap::Invalid));
+    assert_eq!((l.settings.summarizer.codex_path.as_deref(), l.settings.summarizer.backends, l.settings.summarizer.leftover_daily_stop), (Some("C:\\b.exe"), Err(LIST_PARENT), true));
     assert!(raw(&d).contains("\"summarizer\": 5"), "{}", raw(&d));
 }
 
@@ -1118,7 +1074,18 @@ fn the_idle_task_setting_has_a_default_a_range_a_fallback_and_is_file_only() {
 
 // ---- 0022 P3 (spec section 6, U226): the stale wait and the open-turn size trigger are gone ----
 
-const REMOVED_KEYS: [&str; 3] = ["summarizer.skip_after", "summarizer.open_turn_chars", "summarizer.open_turn_interval_minutes"];
+const REMOVED_KEYS: [&str; 10] = [
+    "summarizer.skip_after",
+    "summarizer.open_turn_chars",
+    "summarizer.open_turn_interval_minutes",
+    "summarizer.daily_calls",
+    "summarizer.session_calls_per_hour",
+    "summarizer.open_turn_cap_percent",
+    "summarizer.breaker_failures",
+    "summarizer.breaker_first_minutes",
+    "summarizer.breaker_second_minutes",
+    "summarizer.breaker_later_minutes",
+];
 
 #[test]
 fn a_removed_key_gives_only_the_unknown_key_warning_in_either_spelling_with_any_value_and_the_valid_rest_is_kept() {
@@ -1138,16 +1105,11 @@ fn a_removed_key_gives_only_the_unknown_key_warning_in_either_spelling_with_any_
             }
         }
     }
-    // no loader, writer, key list or generated example knows them any more; the inert percent is still a key
+    // no loader, writer, key list or generated example knows them any more
     let example = serde_json::to_string(&membaton::homefiles::example()).unwrap();
     for key in REMOVED_KEYS {
         assert!(!keys().any(|k| k == key), "{key}");
         assert!(set(d.path(), key, "36h").is_err() && set(d.path(), key, "5").is_err(), "{key}: the writer refuses it");
         assert!(!example.contains(key.strip_prefix("summarizer.").unwrap()), "{key}: not in the generated example");
     }
-    assert!(keys().any(|k| k == "summarizer.open_turn_cap_percent") && example.contains("open_turn_cap_percent"));
-    put(&d, br#"{"summarizer": {"open_turn_cap_percent": 55}}"#);
-    let l = load(d.path(), &no_env);
-    assert!(l.errors.is_empty() && l.warnings.is_empty(), "{:?} {:?}", l.errors, l.warnings);
-    assert_eq!(l.settings.summarizer.open_turn_cap_percent, 55);
 }

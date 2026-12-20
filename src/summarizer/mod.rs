@@ -23,9 +23,9 @@ use crate::evidence;
 use crate::exclusion;
 use crate::redact::{self, Opts};
 use crate::scope::{self, GitState, Host, NO_GIT_BRANCH, Session, UNKNOWN_BRANCH};
-use crate::settings::{self, BACKENDS, Cap, SummarizerSettings, vendor};
+use crate::settings::{self, BACKENDS, SummarizerSettings, vendor};
 use crate::language::{self, Language};
-use crate::localtime::{self, Window as Day, Zone};
+use crate::localtime::{self, Zone};
 use crate::{db, hooklog, inject, proc, sanitize};
 use backend::{Backend, Failure, Reply, Request};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -69,17 +69,19 @@ const FACT_COMMIT_PATHS: usize = 60;
 pub const NO_BACKEND: &str = "MemBaton writes no checkpoints by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
 
 /// The fault, hold, block and position companions of the saved offset: gone at a rebase, a shrink below the offset and the
-/// opt-out (0018 spec 3). `fails` stays; a retry that belongs to them goes.
+/// pause (0018 spec 3). `fails` stays; a retry that belongs to them goes.
 const RESET: &str = "summary_item=0, summary_record_sha=NULL, summary_more=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL,
     fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
     hold_reason=CASE WHEN hold_record_sha LIKE '[%' THEN hold_reason END,
     hold_settings_sha=CASE WHEN hold_record_sha LIKE '[%' THEN hold_settings_sha END,
     hold_record_sha=CASE WHEN hold_record_sha LIKE '[%' THEN hold_record_sha END";
-/// `RESET` for the opt-out, which ends every hold, a digest policy hold (its `hold_record_sha` is the JSON list of its row keys) included.
+/// `RESET` for the Stop of the pause, which ends every hold, a digest policy hold (its `hold_record_sha` is the JSON list of its row keys) included.
 const RESET_ALL: &str = "summary_item=0, summary_record_sha=NULL, summary_more=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL,
     fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
     hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
 const RESET_FAULT: &str = "fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL";
+/// The session row (of the `UPDATE` that names it) holds no turn row.
+const NO_TURN: &str = "NOT EXISTS (SELECT 1 FROM turn WHERE turn.host=session.host AND turn.session_id=session.session_id)";
 const SOURCE_LOSS: &str = "possible source loss: the transcript is shorter than the saved offset; restarted at 0";
 const RESET_HOLD: &str = "hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
 /// A rebase, a copy or the legacy completion ends a hold of the legacy form only: a digest policy hold stands on its surviving rows.
@@ -573,11 +575,11 @@ impl State {
     }
 
     /// Re-reads `settings.json` for the `summarizer.*` keys when its modification time changed, and at every call
-    /// while the list error holds, so a read that failed once is retried (the other keys still need a restart).
+    /// while the list error or a leftover `daily_calls` stop holds, so a read that failed once is retried (the other keys still need a restart).
     pub fn reload(&self) {
         let m = mtime_ms(&settings::settings_path(&self.home));
         let mut c = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
-        if c.0 != m || c.1.backends.is_err() {
+        if c.0 != m || c.1.backends.is_err() || c.1.leftover_daily_stop {
             *c = (m, settings::load_from_env(&self.home).settings.summarizer);
         }
     }
@@ -701,7 +703,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     if stop {
         core.summarizer.reload();
     }
-    // `[]` means no summarizer; under the list error Stop still sets pending
+    // `[]` is the pause: nothing is captured and nothing held is deleted; under the list error Stop still sets pending
     let none = core.summarizer.settings().backends.is_ok_and(|l| l.is_empty());
     // used only in its stored form, absolute, and naming a regular file
     // one look at the file, before the connection is taken: a regular file (given), or absent (a candidate to offer, U116)
@@ -790,9 +792,15 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
                 params![key.0, key.1, ses.hook_seq],
             )?;
             if none {
-                // a flagged legacy range is judged before it is consumed (D3): this Stop leaves its position and barriers
-                tx.execute(&format!("UPDATE session SET summary_offset=coalesce(?3, summary_offset), {RESET_ALL} WHERE host=?1 AND session_id=?2 AND legacy=0"), params![key.0, key.1, end])?;
-                tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
+                // under the pause only a non-legacy session that holds no turn row gives up its input (its cursor moves to the end, no pending is
+                // made); a flagged legacy range is judged before it is consumed (D3) and a held turn keeps its position, its rows and its pending work
+                let n = tx.execute(
+                    &format!("UPDATE session SET summary_offset=coalesce(?3, summary_offset), {RESET_ALL} WHERE host=?1 AND session_id=?2 AND legacy=0 AND {NO_TURN}"),
+                    params![key.0, key.1, end],
+                )?;
+                if n > 0 {
+                    tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
+                }
             } else {
                 // the pending mark needs a stored transcript path; a session without one (Codex --ephemeral) is due from its closed turns, not from this mark
                 tx.execute(
@@ -911,50 +919,16 @@ pub fn restart_reads(core: &Core) -> rusqlite::Result<()> {
 
 // ---- notices ----
 
-/// The daily accounting window at `w` for this zone snapshot (U123), committed when it moved.
-fn day(conn: &Connection, zone: &Zone, w: i64) -> rusqlite::Result<Day> {
-    localtime::window(conn, zone, w, true)
-}
-
-/// Whether `used` calls of window `d` leave no room under `cap`: an unreadable window, or a clock set back before the window's
-/// start, never gives a fresh allowance.
-pub(crate) fn cap_hit(cap: Cap, d: &Day, used: i64) -> bool {
-    !cap.allows(used) || ((d.broken || d.outside) && matches!(cap, Cap::Limit(_)))
-}
-
-/// Why a finite daily limit holds the automatic summaries without a reached limit being known (U139): the clock was set back before
-/// the start of the window, which keeps its grant, or the record and the clock cannot be matched. It names no usage and promises
-/// no resumption, because the limit may already be used up when the start is reached.
-pub(crate) fn pause_detail(zone: &Zone, d: &Day, w: i64) -> String {
-    if d.behind {
-        format!("the clock reads {}, before the current daily period start ({}). MemBaton will recheck automatic summaries then.", zone.at(w), zone.at(d.start))
-    } else {
-        "the record of the current daily period cannot be matched with the clock. MemBaton will recheck automatic summaries later.".into()
-    }
-}
-
-/// The window and its reached calls.
-pub(crate) fn calls_today(conn: &Connection, zone: &Zone, w: i64) -> rusqlite::Result<(Day, i64)> {
-    let d = day(conn, zone, w)?;
-    let n = d.calls(conn)?;
-    Ok((d, n))
-}
-
-/// The calls of the current daily window reached `summarizer.daily_calls` (0 stops all runs).
-pub fn cap_reached(conn: &Connection, s: &SummarizerSettings, zone: &Zone, w: i64) -> rusqlite::Result<bool> {
-    let (d, n) = calls_today(conn, zone, w)?;
-    Ok(cap_hit(s.daily_calls, &d, n))
-}
-
 /// The session-start notices of section 16 (0002 section 4), each kind on its own schedule, joined with a space. `covered`: the
-/// session's own wait notice (spec 7) already says (`covers`: the list error, the daily limit, or the stops and usage limits of the
+/// session's own wait notice (spec 7) already says (`covers`: the list error or a leftover daily stop, or the stops and usage limits of the
 /// backends) are left out, and only their marks stay for a session that has no notice of its own.
 pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Covers) -> rusqlite::Result<Option<String>> {
     let s = core.summarizer.settings();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let key = |kind: &str| format!("summary_notice_{kind}_{}", host.as_str());
-    let (day, used) = calls_today(&tx, zone, w)?;
+    // the notice day only dates the stop notice (0023 section 4)
+    let day = localtime::window(&tx, zone, w, true)?;
     let mut out = Vec::new();
     match &s.backends {
         // the 0001 notice stored a bare time; this mark is tagged, so the start-up deletion of 0001 keys leaves it
@@ -968,6 +942,14 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
             if db::meta_get(&tx, &key("list"))?.as_deref() != Some(m.as_str()) {
                 out.push(format!("MemBaton's summarizer is stopped: {reason}."));
                 meta_put(&tx, &key("list"), &m)?;
+            }
+        }
+        // a leftover `daily_calls` of 0 or an invalid value, once for each modification time of settings.json
+        Ok(l) if s.leftover_daily_stop && !l.is_empty() && !covers.list => {
+            let m = mtime_ms(&settings::settings_path(&core.summarizer.home)).unwrap_or(0).to_string();
+            if db::meta_get(&tx, &key("leftover"))?.as_deref() != Some(m.as_str()) {
+                out.push(wait::LEFTOVER_TEXT.to_string());
+                meta_put(&tx, &key("leftover"), &m)?;
             }
         }
         _ => {}
@@ -988,19 +970,6 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
                 meta_put(&tx, &k, &format!("{stop} {}", w.max(day.start)))?;
             }
         }
-    }
-    if let Cap::Limit(daily) = s.daily_calls
-        && !covers.daily
-        && daily > 0
-        && cap_hit(s.daily_calls, &day, used)
-        && meta_i64(&tx, &key("cap"))?.is_none_or(|at| at < day.start)
-    {
-        out.push(if day.broken || day.outside {
-            format!("MemBaton's summarizer waits because {}", pause_detail(zone, &day, w))
-        } else {
-            format!("MemBaton's summarizer reached its daily limit of {daily} calls; summaries wait until {}. Change `summarizer.daily_calls` in `~/.membaton/settings.json`.", zone.at(day.end))
-        });
-        meta_put(&tx, &key("cap"), &w.max(day.start).to_string())?;
     }
     // once per host for each pause: `set_pause` clears these marks when a new pause starts
     for b in list {
@@ -1084,6 +1053,8 @@ pub fn check(core: &Core, now: &dyn Fn() -> i64) {
 fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let s = core.summarizer.settings();
     lift_stops(core)?;
+    // the hourly limit is gone (0023): a future hourly retry of a session that is not flagged ends at the first look, before the sweep and the selection
+    core.conn().execute("UPDATE session SET retry_ms=NULL, retry_reason=NULL WHERE legacy=0 AND retry_reason='hourly' AND retry_ms > ?1", [now()])?;
     // a wait that ended since the last hook ends its episode, so a later one is told anew
     wait::sweep(core, &Zone::detect(), now())?;
     stand_ins(core, &s, now())?;
@@ -1094,12 +1065,13 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     {
         core.conn().execute("DELETE FROM meta WHERE k='summary_vendor_open'", [])?;
     }
-    // no list, an empty one and a list error make no call; the flagged work of before 0022 needs none and goes on in every case
+    // a pause reads no transcript and deletes nothing held, but a session asked to be off (a marker that only the disk knows) is still made durable
+    if matches!(&s.backends, Ok(l) if l.is_empty()) {
+        gate_held(core)?;
+    }
+    // no list, an empty one, a list error and a leftover `daily_calls` stop make no call; the flagged work of before 0022 needs none and goes on in every case
     let list: &[String] = match &s.backends {
-        Ok(l) if l.is_empty() => {
-            clear_for_none(core)?;
-            &[]
-        }
+        Ok(_) if s.leftover_daily_stop => &[],
         Ok(l) => l,
         // the list error stops all runs; Stop still sets pending
         Err(_) => &[],
@@ -1108,11 +1080,27 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let mut round = std::mem::take(&mut *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()));
     let r = serve(core, &s, list, now, &mut round);
     // the round ends when no pending session is left that it has not examined, whatever ended the check (spec 3)
-    if calls_open(core, &s, list, now()).and_then(|c| digest::next_key(core, &round, c)).is_ok_and(|k| k.is_none()) {
+    if calls_open(core, list, now()).and_then(|c| digest::next_key(core, &round, c)).is_ok_and(|k| k.is_none()) {
         round.clear();
     }
     *core.summarizer.round.lock().unwrap_or_else(|e| e.into_inner()) = round;
     r
+}
+
+/// The exclusion gate of every session that holds summary state, so a pause still ends the state of a session that was asked to be off.
+fn gate_held(core: &Core) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = {
+        let conn = core.conn();
+        let mut st = conn.prepare(
+            "SELECT host, session_id FROM session WHERE legacy=0 AND (pending_ms IS NOT NULL OR summary_more=1 OR retry_ms IS NOT NULL
+               OR fault_end_offset IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL)",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    for (h, sid) in rows {
+        exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid)?;
+    }
+    Ok(())
 }
 
 /// The runs of one check, one piece per session: handoffs first, then the most recent Stop first, then the open
@@ -1122,7 +1110,7 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
     // the delivery check above, again between runs once 30 s have passed (0016 P0 row 5)
     let mut delivered = now();
     // the round ends when no session is left that it has not examined; the next check then starts a new one
-    if digest::next_key(core, round, calls_open(core, s, list, delivered)?)?.is_none() {
+    if digest::next_key(core, round, calls_open(core, list, delivered)?)?.is_none() {
         round.clear();
     }
     let mut looks = core.summarizer.examine_limit();
@@ -1152,8 +1140,8 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
             crate::delivery::scheduler(core, w)?;
             delivered = w;
         }
-        // a call needs an available backend under the cap; the flagged work of before 0022 does not (it is no call)
-        let calls = kept && calls_open(core, s, list, w)?;
+        // a call needs an available backend; the flagged work of before 0022 does not (it is no call)
+        let calls = kept && calls_open(core, list, w)?;
         let Some(work) = digest::next_due(core, s, w, round, &mut looks, calls)? else { return Ok(()) };
         let key: Key = match &work {
             digest::Work::Legacy(host, sid) => (host.as_str(), sid.clone()),
@@ -1170,13 +1158,13 @@ fn serve(core: &Core, s: &SummarizerSettings, list: &[String], now: &dyn Fn() ->
     Ok(())
 }
 
-/// Whether a call may be made now: a listed backend is available and the cap is not reached.
-fn calls_open(core: &Core, s: &SummarizerSettings, list: &[String], w: i64) -> rusqlite::Result<bool> {
+/// Whether a call may be made now: a listed backend is available.
+fn calls_open(core: &Core, list: &[String], w: i64) -> rusqlite::Result<bool> {
     if list.is_empty() {
         return Ok(false);
     }
     let conn = core.conn();
-    Ok(first_available(&conn, list, w)?.is_some() && !cap_reached(&conn, s, &Zone::detect(), w)?)
+    Ok(first_available(&conn, list, w)?.is_some())
 }
 
 /// A backend's stop is lifted when `settings.json` or `.env` was modified after it, whether or not it is listed. A usage-limit
@@ -1307,6 +1295,7 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
             stood.push((host, sid));
         }
     }
+    let paused = s.backends.as_ref().is_ok_and(|l| l.is_empty());
     type Open = (String, String, String, i64, i64, Option<i64>, Option<i64>, i64);
     let rows: Vec<Open> = {
         let conn = core.conn();
@@ -1351,12 +1340,14 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
             // a session with an open turn row is ended by that row's own guarded close (above) and by nothing older: this cursor-only fallback is
             // for the session with no open row, and only while the session is as it was read (hook generation, path, cursor), so a prompt that
             // registered after the read and has not been captured yet is never closed by it
+            // under the pause a non-legacy session that holds no turn row gets no pending mark (`?8`)
             let n = tx.execute(
-                "UPDATE session SET turn_open=0, stop_seq=?3, pending_ms=coalesce(pending_ms, ?4),
+                &format!("UPDATE session SET turn_open=0, stop_seq=?3,
+                   pending_ms=CASE WHEN ?8 AND legacy=0 AND {NO_TURN} THEN pending_ms ELSE coalesce(pending_ms, ?4) END,
                    stop_worktree=NULL, stop_branch=NULL, stop_head=NULL
                  WHERE host=?1 AND session_id=?2 AND turn_open=1 AND hook_seq=?5 AND transcript_path=?6 AND summary_offset=?7
-                   AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)",
-                params![h, sid, seq, w, hook_seq, path, offset],
+                   AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)"),
+                params![h, sid, seq, w, hook_seq, path, offset, paused],
             )?;
             tx.commit()?;
             if n == 0 {
@@ -1374,35 +1365,6 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
         crate::delivery::check_session(core, host, &sid, w)?;
     }
     Ok(())
-}
-
-/// An empty `summarizer.backends` (no summarizer): pending sessions are cleared and their offset moved past their last complete line. A session
-/// still flagged as pending from before 0022 keeps its range, position and barriers: its first look judges the range for lineage (D3, no call),
-/// and moving the position to the end first would take that judgment away.
-fn clear_for_none(core: &Core) -> rusqlite::Result<()> {
-    let rows: Vec<(String, String, Option<String>)> = {
-        let conn = core.conn();
-        // every session with summary state of the opt-out's kind, pending or not: partial, retry, fault, hold and block
-        let mut st = conn.prepare(
-            "SELECT host, session_id, transcript_path FROM session WHERE legacy=0 AND (pending_ms IS NOT NULL OR summary_more=1 OR retry_ms IS NOT NULL
-               OR fault_end_offset IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL)",
-        )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
-    };
-    for (h, sid, path) in rows {
-        if exclusion::gate(core, Host::parse(&h).unwrap_or(Host::Claude), &sid)? {
-            continue;
-        }
-        core.summarizer.probe(&format!("transcript {sid}"));
-        let end = path.and_then(|p| transcript::last_lf_end(Path::new(&p)).ok()).map(|e| e as i64);
-        core.conn().execute(
-            &format!("UPDATE session SET pending_ms=NULL, handoff=0, summary_offset=coalesce(?3, summary_offset), {RESET_ALL} WHERE host=?1 AND session_id=?2"),
-            params![h, sid, end],
-        )?;
-    }
-    // no backend, no open input: the attribution records go with the rest, and so do the turns (0022)
-    core.conn().execute("DELETE FROM meta WHERE k LIKE 'summary_open_%'", [])?;
-    turn::forget_all(&core.conn())
 }
 
 /// A hold: no call replays the blocked input until its release condition (0018 spec 3).
@@ -2194,52 +2156,33 @@ fn leave_out(core: &Core, a: &mut Answer, scripts: &[&str]) -> i64 {
     n
 }
 
-const HOUR: i64 = 60 * MINUTE;
-
 /// Whether an attempt may start (0018 spec 4 and 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gate {
     Go,
     /// Not now and nothing to record: the settings changed, the daemon stops or the backend is stopped or paused.
     No,
-    /// The day's calls reached `summarizer.daily_calls` (zero pauses all automatic work).
-    Daily,
-    /// The same input is due at this time: `hourly` (the session's calls in the trailing hour) or `circuit` (the backend's
-    /// transient-failure circuit is open).
+    /// The same input is due at this time: `circuit` (the backend's transient-failure circuit is open).
     Wait(i64, &'static str),
 }
 
-/// The guards before one automatic attempt at backend `b`: the daily window's reached calls (by their own times), the session's
-/// reached calls in the trailing hour and the backend's circuit. `unwritten` are the attempt times of this run's reached calls
-/// whose rows are not written yet, so each counts exactly once, on the day and in the hour it was made.
-fn gate(conn: &Connection, s: &SummarizerSettings, zone: &Zone, b: &str, p: &Pending, unwritten: &[i64], w: i64) -> rusqlite::Result<Gate> {
-    let (host, sid) = (p.host.as_str(), p.session_id.as_str());
-    let (day, calls) = calls_today(conn, zone, w)?;
-    let today = calls + unwritten.iter().filter(|&&t| day.counts(t)).count() as i64;
-    if cap_hit(s.daily_calls, &day, today) {
-        return Ok(Gate::Daily);
-    }
-    let mut st = conn.prepare("SELECT at_ms FROM summary_log WHERE host=?1 AND session_id=?2 AND latency_ms IS NOT NULL AND at_ms > ?3")?;
-    let mut hour = st.query_map(params![host, sid, w - HOUR], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?;
-    hour.extend(unwritten.iter().filter(|&&t| t > w - HOUR));
-    hour.sort_unstable();
-    let limit = s.session_calls_per_hour as usize;
-    // the oldest call that must leave the hour to make room
-    if hour.len() >= limit {
-        return Ok(Gate::Wait(hour[hour.len() - limit] + HOUR, "hourly"));
-    }
+/// The guard before one automatic attempt at backend `b`: its circuit.
+fn gate(conn: &Connection, b: &str, w: i64) -> rusqlite::Result<Gate> {
     match breaker(conn, b)? {
         Some(c) if c.until > w => Ok(Gate::Wait(c.until, "circuit")),
         _ => Ok(Gate::Go),
     }
 }
 
-/// A backend's transient-failure circuit, kept in `meta` as one JSON value (streak, stage, deadline and reason).
+/// The circuit opens at this many reached transient failures in a row, for this long (0023 section 3).
+const BREAKER_FAILURES: i64 = 3;
+const BREAKER_COOLDOWN: i64 = 15 * MINUTE;
+
+/// A backend's transient-failure circuit, kept in `meta` as one JSON value (streak, deadline and reason); a `stage` written by an earlier
+/// version is ignored and left out at the next write.
 #[derive(Debug, Clone, Default)]
 struct Breaker {
     streak: i64,
-    /// 0 closed, 1 first, 2 second, 3 later cooldown.
-    stage: i64,
     until: i64,
     reason: String,
 }
@@ -2250,7 +2193,7 @@ fn breaker_key(b: &str) -> String {
 
 fn breaker(conn: &Connection, b: &str) -> rusqlite::Result<Option<Breaker>> {
     let v: Option<Value> = db::meta_get(conn, &breaker_key(b))?.and_then(|t| serde_json::from_str(&t).ok());
-    Ok(v.map(|v| Breaker { streak: v["streak"].as_i64().unwrap_or(0), stage: v["stage"].as_i64().unwrap_or(0), until: v["until"].as_i64().unwrap_or(0), reason: v["reason"].as_str().unwrap_or("").into() }))
+    Ok(v.map(|v| Breaker { streak: v["streak"].as_i64().unwrap_or(0), until: v["until"].as_i64().unwrap_or(0), reason: v["reason"].as_str().unwrap_or("").into() }))
 }
 
 /// A usable response (or a successful test) closes the circuit and ends the streak.
@@ -2259,9 +2202,9 @@ fn breaker_reset(conn: &Connection, b: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Applies a run's reached calls in order. At `breaker_failures` in a row the circuit opens for the first cooldown; a failed
-/// probe after it advances to the second and then the later one. The provider's retry time is a lower bound.
-fn breaker_apply(conn: &Connection, s: &SummarizerSettings, b: &str, seen: &[Seen], w: i64) -> rusqlite::Result<()> {
+/// Applies a run's reached calls in order. At 3 in a row the circuit opens for 15 minutes; a failed probe opens it again for 15 more, also
+/// for a circuit an earlier version opened with fewer failures. The provider's retry time is a lower bound, and a deadline is never shortened.
+fn breaker_apply(conn: &Connection, b: &str, seen: &[Seen], w: i64) -> rusqlite::Result<()> {
     for x in seen {
         let Seen::Fail(hint) = x else {
             breaker_reset(conn, b)?;
@@ -2269,20 +2212,18 @@ fn breaker_apply(conn: &Connection, s: &SummarizerSettings, b: &str, seen: &[See
         };
         let mut c = breaker(conn, b)?.unwrap_or_default();
         c.streak += 1;
-        if c.streak >= i64::from(s.breaker_failures) {
-            c.stage = (c.stage + 1).min(3);
-            let minutes = [s.breaker_first_minutes, s.breaker_second_minutes, s.breaker_later_minutes][c.stage as usize - 1];
-            c.until = (w + i64::from(minutes) * MINUTE).max(hint.unwrap_or(0));
+        if c.streak >= BREAKER_FAILURES || c.until > 0 {
+            c.until = (w + BREAKER_COOLDOWN).max(hint.unwrap_or(0)).max(c.until);
             c.reason = "transient".into();
         }
-        meta_put(conn, &breaker_key(b), &json!({"streak": c.streak, "stage": c.stage, "until": c.until, "reason": c.reason}).to_string())?;
+        meta_put(conn, &breaker_key(b), &json!({"streak": c.streak, "until": c.until, "reason": c.reason}).to_string())?;
     }
     Ok(())
 }
 
 /// The checks before any attempt after the run began: the settings unchanged (so the backend still listed), no shutdown, the
 /// backend available, then the guards.
-fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, unwritten: &[i64], w: i64) -> rusqlite::Result<Gate> {
+fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, w: i64) -> rusqlite::Result<Gate> {
     core.summarizer.reload();
     if core.summarizer.settings() != *s || core.summarizer.stopping() {
         return Ok(Gate::No);
@@ -2296,7 +2237,7 @@ fn recheck(core: &Core, s: &SummarizerSettings, b: &str, p: &Pending, unwritten:
     if exclusion::is_off(&conn, &core.summarizer.home, p.host.as_str(), &p.session_id)? || !available(&conn, b, w)? {
         return Ok(Gate::No);
     }
-    gate(&conn, s, &Zone::detect(), b, p, unwritten, w)
+    gate(&conn, b, w)
 }
 
 /// Delay after the `n`th failure in a row: 5, 15 and 60 minutes, from the eighth `summarizer.stuck_retry_minutes`.

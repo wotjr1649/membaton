@@ -569,7 +569,7 @@ fn a_settings_error_still_serves_and_a_failed_start_record_is_logged() {
     let h = TestHome::new(true);
     let g = Guard::new(h.path());
     g.mark();
-    std::fs::write(h.path().join("settings.json"), serde_json::json!({"daemon": {"port": h.port}, "summarizer": {"daily_calls": -1}}).to_string()).unwrap();
+    std::fs::write(h.path().join("settings.json"), serde_json::json!({"daemon": {"port": h.port}, "summarizer": {"stuck_retry_minutes": -1}}).to_string()).unwrap();
     // a folder where the record's file goes: the record cannot be written
     std::fs::create_dir_all(h.path().join("state").join("starts")).unwrap();
     let mut d = daemon_run(&h);

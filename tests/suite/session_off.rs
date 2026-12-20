@@ -1481,7 +1481,7 @@ fn the_idle_turn_stand_in_reads_no_transcript_of_a_session_whose_marker_is_only_
 }
 
 #[test]
-fn the_no_backend_clearing_reads_no_transcript_of_a_session_whose_marker_is_only_on_disk() {
+fn a_pause_reads_no_transcript_and_the_exclusion_of_a_session_whose_marker_is_only_on_disk_still_clears() {
     let mut lab = Lab::new();
     let (t, a, b) = (lab.t, lab.tp("a"), lab.tp("b"));
     append(&a, &[cu("WORKA pending")]);
@@ -1489,13 +1489,14 @@ fn the_no_backend_clearing_reads_no_transcript_of_a_session_whose_marker_is_only
     lab.pending(Host::Claude, "A", &a, t);
     lab.pending(Host::Claude, "B", &b, t);
     put_marker(&lab.home(), Host::Claude, "A");
-    // no summarizer from now on: the pending rows are cleared and moved past their last line
+    // a pause from now on: the held rows stay as they are, but a session asked to be off is still cleared
     std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": []}}).to_string()).unwrap();
     lab.reopen();
     let log = probe_log(&lab);
     lab.check(t + 30 * MIN);
     assert_eq!(reads_of(&log, "A"), 0, "{:?}", log.lock().unwrap());
-    assert!(reads_of(&log, "B") >= 1, "the control is cleared as before: {:?}", log.lock().unwrap());
+    assert_eq!(reads_of(&log, "B"), 0, "a pause reads no transcript: {:?}", log.lock().unwrap());
+    assert!(lab.ses(Host::Claude, "B").0.is_some(), "the held work of the control stays");
     assert!(count_excluded(&lab, "claude", "A"));
     assert_eq!(lab.ses(Host::Claude, "A").0, None);
 }

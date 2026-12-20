@@ -292,20 +292,12 @@ pub fn admin_test(core: &Core, body: &[u8]) -> Result<Value, String> {
     {
         let mut conn = core.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-        // the first reached call of a store without a daily period (a clean install tested before any hook) starts the current one
-        // here, before its row, so the next read does not take this call for legacy UTC usage. Only a missing period, never a gate
-        // for the test and never a move of an existing one.
-        if latency.is_some() {
-            crate::localtime::start_missing(&tx, &zone, at).map_err(db)?;
-        }
         match (stop, &judged) {
             (Some(c), _) => set_stop(core, &tx, "-", b, c, w).map_err(db)?,
             (None, Ok(_)) => {
                 lift_stop(&tx, b).map_err(db)?;
                 end_pause(&tx, b).map_err(db)?;
                 breaker_reset(&tx, b).map_err(db)?;
-                // a successful explicit test of the affected backend releases an input hold (0018 spec 3, U106)
-                tx.execute(&format!("UPDATE session SET {} , fault_backend=NULL WHERE hold_reason='input' AND fault_backend=?1", super::RESET_HOLD), [b]).map_err(db)?;
             }
             (None, Err(Failure::Limit(reset))) => {
                 let until = set_pause(core, &tx, "-", b, *reset, &s, w).map_err(db)?;

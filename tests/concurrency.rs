@@ -2558,7 +2558,7 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     const N: usize = 3000;
     let home = TempDir::new("p8big");
     let (_repo_dir, r) = repo("p8big");
-    let file = json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}, "limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}});
+    let file = json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}});
     std::fs::write(home.path().join("settings.json"), file.to_string()).unwrap();
     let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
     let fake = Fake::new([]);

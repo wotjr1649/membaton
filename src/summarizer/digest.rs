@@ -4,6 +4,7 @@
 // reading: no prompt or answer text reaches a log, an error or a Debug output here; every log line is fixed or names a label of a safe form.
 
 use super::*;
+use crate::settings::Cap;
 
 /// The session part of an input: its labels, separators, marker and turns (Unicode scalar values).
 const TURNS_MAX: usize = 24_000;
@@ -946,9 +947,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             Rev::Ok => {}
             why => return halt(why, b),
         }
-        match recheck(core, s, b, p, &[], now())? {
+        match recheck(core, s, b, p, now())? {
             Gate::Go => {}
-            Gate::Daily => return Ok(()),
             Gate::Wait(until, why) => {
                 // the switch of the session's lineage may land between the gate's decision and its record: the record judges it again
                 core.summarizer.probe("defer");
@@ -963,7 +963,6 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
         }
         let after = std::cell::Cell::new(None);
-        let unwritten = std::cell::RefCell::new(Vec::<i64>::new());
         let seen = std::cell::RefCell::new(Vec::<Seen>::new());
         // the last gate before the provider (the first call, a fallback, a correction): the age of the group at the very time this attempt is stamped,
         // the startup retention and the clock rule's value; none is sent for a group known to be past the interval, and nothing is charged. No
@@ -978,9 +977,6 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             if a.is_some() {
                 after.set(a);
             }
-            if r.reached {
-                unwritten.borrow_mut().push(at);
-            }
             seen.borrow_mut().extend(saw(&r));
             Ok(Some((r, latency, at)))
         };
@@ -990,7 +986,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         }
         let row = |outcome| LogRow::of(core, outcome, Some(&input), &reply, latency).at(at1);
         let failed = |m: &str| log(core, host, &format!("call to {b} failed ({m}); retried later"));
-        let gate_now = || recheck(core, s, b, p, &unwritten.borrow(), now());
+        let gate_now = || recheck(core, s, b, p, now());
         let mut fin = match judge(&reply) {
             Ok(x) if x.skip => consumed(vec![row("skip")]),
             Ok(x) => {
@@ -1412,7 +1408,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             tx.execute("DELETE FROM meta WHERE k='summary_vendor_open'", [])?;
         }
     }
-    breaker_apply(&tx, s, b, &f.seen, w)?;
+    breaker_apply(&tx, b, &f.seen, w)?;
     for r in &rows {
         tx.execute(
             "INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, in_chars, in_tokens, out_tokens, latency_ms, prompt_sha)

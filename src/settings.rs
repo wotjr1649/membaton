@@ -70,8 +70,7 @@ pub enum Cap {
 }
 
 impl Cap {
-    /// Whether one more may be added to `used`: always when off, below the number when limited, never when invalid
-    /// (and never under `Limit(0)`, the pause of `summarizer.daily_calls`).
+    /// Whether one more may be added to `used`: always when off, below the number when limited, never when invalid.
     pub fn allows(self, used: i64) -> bool {
         match self {
             Cap::Off => true,
@@ -81,10 +80,8 @@ impl Cap {
     }
 }
 
-// The defaults of the three caps (0018 spec 2): all unlimited. The daily calls are guarded by the hourly and circuit gates and
-// the open-turn share (P4), the storage limits by the bounded reads and the branch-protecting eviction (P5). An explicit number
-// in the file, the old default written out included, stays a limit.
-pub const DEFAULT_DAILY_CALLS: Cap = Cap::Off;
+// The defaults of the two caps (0018 spec 2): both unlimited, guarded by the bounded reads and the branch-protecting eviction (P5).
+// An explicit number in the file stays a limit.
 pub const DEFAULT_DECISIONS_PER_PROJECT: Cap = Cap::Off;
 pub const DEFAULT_CHECKPOINTS_PER_WORKTREE: Cap = Cap::Off;
 
@@ -119,23 +116,15 @@ pub struct SummarizerSettings {
     pub anthropic_effort: String,
     pub openai_effort: String,
     pub idle_minutes: u32,
-    /// `Limit(0)` stops all runs; `Invalid` stops them until a valid reload.
-    pub daily_calls: Cap,
+    /// 0023 section 2: the removed `summarizer.daily_calls` still holds a 0 or an invalid value in the file. Every call stops
+    /// (capture and retention go on) until the key is deleted; any other value is only an unknown key.
+    pub leftover_daily_stop: bool,
     pub timeout_seconds: u32,
     pub codex_path: Option<String>,
     pub claude_path: Option<String>,
-    /// 0018 spec 2 (U102), file only, in the units named: reached automatic calls of one session per hour.
-    pub session_calls_per_hour: u32,
-    /// Consecutive reached transient failures of a backend that open its circuit, then the three cooldowns.
-    pub breaker_failures: u32,
-    pub breaker_first_minutes: u32,
-    pub breaker_second_minutes: u32,
-    pub breaker_later_minutes: u32,
     /// The retry delay from the eighth failure, and the wait for a usage limit that gave no reset time.
     pub stuck_retry_minutes: u32,
     pub limit_retry_minutes: u32,
-    /// `summarizer.open_turn_cap_percent` (1 to 100): accepted and inert under U226 (no open turn is ever called); 0023 removes it with the daily limit.
-    pub open_turn_cap_percent: u32,
 }
 
 impl Default for SummarizerSettings {
@@ -148,18 +137,12 @@ impl Default for SummarizerSettings {
             anthropic_effort: "low".into(),
             openai_effort: "low".into(),
             idle_minutes: 5,
-            daily_calls: DEFAULT_DAILY_CALLS,
+            leftover_daily_stop: false,
             timeout_seconds: 120,
             codex_path: None,
             claude_path: None,
-            session_calls_per_hour: 20,
-            breaker_failures: 3,
-            breaker_first_minutes: 5,
-            breaker_second_minutes: 15,
-            breaker_later_minutes: 60,
             stuck_retry_minutes: 360,
             limit_retry_minutes: 60,
-            open_turn_cap_percent: 80,
         }
     }
 }
@@ -318,16 +301,9 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("summarizer.anthropic.effort", Kind::OneOf(&["low", "none"]), false),
     ("summarizer.openai.effort", Kind::OneOf(&["low", "none"]), false),
     ("summarizer.idle_minutes", Kind::Between { min: 1, max: 1440 }, false),
-    ("summarizer.daily_calls", Kind::Cap { min: 0 }, false),
     ("summarizer.timeout_seconds", Kind::Between { min: 10, max: 600 }, false),
-    ("summarizer.session_calls_per_hour", Kind::Count { min: 1 }, false),
-    ("summarizer.breaker_failures", Kind::Count { min: 1 }, false),
-    ("summarizer.breaker_first_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
-    ("summarizer.breaker_second_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
-    ("summarizer.breaker_later_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.stuck_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
     ("summarizer.limit_retry_minutes", Kind::Between { min: 1, max: MAX_MINUTES }, false),
-    ("summarizer.open_turn_cap_percent", Kind::Between { min: 1, max: 100 }, false),
     ("summarizer.codex_path", Kind::Exe, false),
     ("summarizer.claude_path", Kind::Exe, false),
 ];
@@ -430,7 +406,6 @@ impl Settings {
         match key {
             "limits.decisions_per_project" => self.decisions_per_project = cap,
             "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap,
-            "summarizer.daily_calls" => self.summarizer.daily_calls = cap,
             "limits.standing_per_session" => self.standing_per_session = cap,
             _ => {}
         }
@@ -481,16 +456,9 @@ impl Settings {
             "summarizer.anthropic.effort" => self.summarizer.anthropic_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.openai.effort" => self.summarizer.openai_effort = v.as_str().unwrap_or("low").into(),
             "summarizer.idle_minutes" => self.summarizer.idle_minutes = num(),
-            "summarizer.daily_calls" => self.summarizer.daily_calls = cap(),
             "summarizer.timeout_seconds" => self.summarizer.timeout_seconds = num(),
-            "summarizer.session_calls_per_hour" => self.summarizer.session_calls_per_hour = num(),
-            "summarizer.breaker_failures" => self.summarizer.breaker_failures = num(),
-            "summarizer.breaker_first_minutes" => self.summarizer.breaker_first_minutes = num(),
-            "summarizer.breaker_second_minutes" => self.summarizer.breaker_second_minutes = num(),
-            "summarizer.breaker_later_minutes" => self.summarizer.breaker_later_minutes = num(),
             "summarizer.stuck_retry_minutes" => self.summarizer.stuck_retry_minutes = num(),
             "summarizer.limit_retry_minutes" => self.summarizer.limit_retry_minutes = num(),
-            "summarizer.open_turn_cap_percent" => self.summarizer.open_turn_cap_percent = num(),
             "summarizer.codex_path" => self.summarizer.codex_path = v.as_str().map(String::from),
             "summarizer.claude_path" => self.summarizer.claude_path = v.as_str().map(String::from),
             _ => {}
@@ -614,10 +582,13 @@ fn join(prefix: &str, k: &str) -> String {
     if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") }
 }
 
+/// The removed key whose leftover 0 or invalid value still stops the calls (0023 section 2). It keeps its old leaf boundary, null and file-order rules.
+const LEFTOVER: &str = "summarizer.daily_calls";
+
 /// Flattens nested objects into dotted keys in file order; a known key is a leaf even if its value is an object.
 fn flatten(prefix: &str, n: &Node, out: &mut Vec<(String, Value)>) {
     match n {
-        Node::Obj(m) if spec(prefix).is_none() => {
+        Node::Obj(m) if spec(prefix).is_none() && prefix != LEFTOVER => {
             for (k, n) in m {
                 flatten(&join(prefix, k), n, out);
             }
@@ -651,6 +622,14 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                     if key == "$schema" {
                         continue;
                     }
+                    if key == LEFTOVER {
+                        // a null is the old default (no stop) and keeps what a hidden parent set; a 0 or an invalid value stops, any other value is unknown
+                        if !v.is_null() {
+                            l.settings.summarizer.leftover_daily_stop = check(Kind::Cap { min: 0 }, &v).is_err() || v.as_u64() == Some(0);
+                        }
+                        l.warnings.push(format!("unknown key {key}"));
+                        continue;
+                    }
                     match spec(&key) {
                         Some(_) if v.is_null() => {} // a null value is the key's default (settings.md)
                         Some((kind, _)) => match check(kind, &v) {
@@ -673,6 +652,10 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
                                     l.settings.set_cap(k, Cap::Invalid);
                                 }
                             }
+                            // and it hides the leftover `daily_calls` as an invalid value, until a leaf of its own is read
+                            if key == "summarizer" {
+                                l.settings.summarizer.leftover_daily_stop = true;
+                            }
                             l.settings.summarizer.hide_codex_pair(&key);
                             // and a `summarizer` that is no object hides the list: an explicit opt-out must not be guessed from it
                             if key == "summarizer" {
@@ -693,7 +676,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     if l.errors.last().is_some_and(|e| e.starts_with("settings.json: ")) {
         l.settings.summarizer.backends = Err(LIST_FILE);
         // a file that cannot be read as an object hides every cap: the user's "off" or number is unknown, so each fails safe
-        for k in ["limits.decisions_per_project", "limits.checkpoints_per_worktree", "limits.standing_per_session", "summarizer.daily_calls"] {
+        for k in ["limits.decisions_per_project", "limits.checkpoints_per_worktree", "limits.standing_per_session"] {
             l.settings.set_cap(k, Cap::Invalid);
         }
     }
@@ -710,15 +693,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
             }
         }
     }
-    // the cooldowns never decrease; a wrong sequence is reported on the later key and all three are the defaults
     let sum = &mut l.settings.summarizer;
-    let (a, b, c) = (sum.breaker_first_minutes, sum.breaker_second_minutes, sum.breaker_later_minutes);
-    if a > b || b > c {
-        let (key, then) = if a > b { ("breaker_second_minutes", "breaker_first_minutes") } else { ("breaker_later_minutes", "breaker_second_minutes") };
-        l.errors.push(format!("summarizer.{key}: must not be less than summarizer.{then}"));
-        let d = SummarizerSettings::default();
-        (sum.breaker_first_minutes, sum.breaker_second_minutes, sum.breaker_later_minutes) = (d.breaker_first_minutes, d.breaker_second_minutes, d.breaker_later_minutes);
-    }
     // a wrong `cross_vendor` behaves as false, so a two-vendor list is then invalid
     if let Ok(list) = &sum.backends
         && !sum.cross_vendor

@@ -180,7 +180,7 @@ try {
     # unquoted in the relay line: a host may pass quotes inside cmd's /c argument as \"
     if ($mbHome -match '\s') { throw "the test home path must have no space: $mbHome" }
     New-Item -ItemType Directory -Force $mbHome | Out-Null
-    (@{ daemon = @{ port = $mbPort }; summarizer = @{ backends = @('anthropic'); daily_calls = 0 } } | ConvertTo-Json -Depth 4 -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
+    (@{ daemon = @{ port = $mbPort }; summarizer = @{ backends = @('anthropic') } } | ConvertTo-Json -Depth 4 -Compress) | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $mbHome 'settings.json')
     $la = Join-Path $out 'la space 한글'
     New-Item -ItemType Directory -Force (Join-Path $la 'membaton\bin') | Out-Null
     Copy-Item -LiteralPath $mb (Join-Path $la 'membaton\bin\membaton.exe')

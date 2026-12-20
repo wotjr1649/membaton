@@ -140,7 +140,7 @@ pub fn digest(core: &Core, raw: &str) -> Digest {
     Digest { text: Some(text), spans }
 }
 
-/// Forgets a session's turns and identity marks (an exclusion that became final, the opt-out of an empty summarizer list).
+/// Forgets a session's turns and identity marks (an exclusion that became final).
 pub(crate) fn forget(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2", params![host, session_id])?;
     conn.execute("DELETE FROM turn_mark WHERE host=?1 AND session_id=?2", params![host, session_id])?;
@@ -168,14 +168,11 @@ pub const DROP_PAGE: usize = 256;
 /// clock has no safe value or the physical deletion hold after an accepted jump runs. The expired marks go first, then the rows, each with its mark,
 /// its retry unit's dissolution and, per session, the release of a policy hold whose rows are all gone, the end of the pending state
 /// that no closed row holds any more and one `dropped_old` row of the log, all in one transaction. A session under exclusion is left to the
-/// exclusion's own deletion, and the opt-out (`summarizer.backends` = `[]`) to its own clearing. Returns the turns removed.
+/// exclusion's own deletion. It runs under the pause (an empty list) too. Returns the turns removed.
 ///
 /// Called at every scheduler look and by the daemon's tick, which also runs while a call is out: no lock of the scheduler is held, and a
 /// snapshot that lost a row is a stale call at its outcome. Only fixed columns are read, never the digest text.
 pub fn drop_old(core: &Core, w: i64) -> rusqlite::Result<usize> {
-    if opted_out(core) {
-        return Ok(0);
-    }
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
     let mut conn = core.conn();
     // the clock and the hold are read first, and a look with nothing to do takes no write lock
@@ -288,11 +285,6 @@ fn release_hold(tx: &Connection, host: &str, sid: &str) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Every turn and mark of every session: the opt-out, at each check.
-pub(crate) fn forget_all(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch("DELETE FROM turn; DELETE FROM turn_mark;")
-}
-
 /// The session's transcript (the hook's own path, else the stored one) and the end of its last complete line, when it can be read. A file the
 /// host has not created yet ends at 0: all it will hold is newer than this hook, and the position holds for that path alone.
 fn transcript_end(core: &Core, ses: &Session, r: &HookRequest) -> Option<(String, i64)> {
@@ -307,8 +299,8 @@ fn transcript_end(core: &Core, ses: &Session, r: &HookRequest) -> Option<(String
     }
 }
 
-/// While `summarizer.backends` is `[]` (no summarizer) nothing is captured and the session's turns go.
-fn opted_out(core: &Core) -> bool {
+/// While `summarizer.backends` is `[]` or absent (the pause, 0023 section 1) nothing is captured and nothing held is deleted.
+fn paused(core: &Core) -> bool {
     core.summarizer.reload();
     core.summarizer.settings().backends.is_ok_and(|l| l.is_empty())
 }
@@ -322,8 +314,8 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (O
         return Ok(());
     }
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
-    if opted_out(core) {
-        return forget(&core.conn(), host, sid);
+    if paused(core) {
+        return Ok(());
     }
     // the whole raw prompt goes through the control and the flow first: an analysis, or a control with no work, keeps neither its prompt
     // nor its answer; a harness record is no typed prompt
@@ -395,10 +387,10 @@ fn orphan_stop(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<()>
 /// does nothing; it never creates a row.
 pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     let (host, sid) = (ses.host.as_str(), ses.session_id.as_str());
-    let Some(rid) = r.rid.as_deref() else { return orphan_stop(&core.conn(), host, sid) };
-    if opted_out(core) {
-        return forget(&core.conn(), host, sid);
+    if paused(core) {
+        return Ok(());
     }
+    let Some(rid) = r.rid.as_deref() else { return orphan_stop(&core.conn(), host, sid) };
     // an absent or null answer changes nothing; a string that is empty once digested replaces the answer with none
     let answer = r.answer.as_ref().map(|t| digest(core, &t.0));
     let end = transcript_end(core, ses, r).map(|e| e.1);

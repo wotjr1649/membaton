@@ -297,7 +297,8 @@ impl Drop for TestZone {
     }
 }
 
-/// The persisted accounting window: a half-open UTC interval `[start, end)` with a nondecreasing identity.
+/// The persisted notice day (0023 section 4): a half-open UTC interval `[start, end)` with a nondecreasing identity. It only dates the
+/// once-a-day notices; no call is counted in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub id: i64,
@@ -307,12 +308,6 @@ pub struct Window {
     pub zone: String,
     /// The stored window could not be read: it counts as no allowance, never as a fresh one.
     pub broken: bool,
-    /// The clock read is before the window's start (set back): the grant is kept and the automatic summaries under a finite daily
-    /// limit wait until the clock catches up (not stored).
-    pub behind: bool,
-    /// The clock read is outside the window (`behind`, or its end is due and could not be moved): calls made now are not dated
-    /// inside it, so no allowance is given (not stored).
-    pub outside: bool,
 }
 
 /// Stored times beyond this are not a window (arithmetic on them could overflow).
@@ -320,13 +315,13 @@ const SANE: i64 = i64::MAX / 4;
 
 impl Window {
     fn broken(now: i64) -> Window {
-        Window { id: now.div_euclid(DAY), start: i64::MIN, end: now, zone: String::new(), broken: true, behind: false, outside: false }
+        Window { id: now.div_euclid(DAY), start: i64::MIN, end: now, zone: String::new(), broken: true }
     }
 
     fn parse(s: &str) -> Option<Window> {
         let v: Value = serde_json::from_str(s).ok()?;
         let n = |k: &str| v[k].as_i64();
-        let w = Window { id: n("id")?, start: n("start")?, end: n("end")?, zone: v["zone"].as_str()?.to_string(), broken: false, behind: false, outside: false };
+        let w = Window { id: n("id")?, start: n("start")?, end: n("end")?, zone: v["zone"].as_str()?.to_string(), broken: false };
         let sane = |t: i64| (-SANE..=SANE).contains(&t);
         (w.id >= 0 && sane(w.start) && sane(w.end) && w.start < w.end && !w.zone.is_empty()).then_some(w)
     }
@@ -336,23 +331,11 @@ impl Window {
         conn.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [KEY, &v.to_string()])?;
         Ok(())
     }
-
-    /// Whether a call dated `at` counts in this window.
-    pub fn counts(&self, at: i64) -> bool {
-        (self.start..self.end).contains(&at)
-    }
-
-    /// The reached calls dated in this window.
-    pub fn calls(&self, conn: &Connection) -> rusqlite::Result<i64> {
-        conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [self.start, self.end], |r| r.get(0))
-    }
-
 }
 
-/// The accounting window at `now` for this zone snapshot, written when `write` and it changed (a read-only caller never writes).
-/// A new store starts on the current local day (UTC while the zone is unknown); a store that already holds the earlier UTC
-/// accounting (a reached call, a daily notice mark or a receipt of today's UTC day) keeps that day and moves it to local midnight
-/// as a zone change. An unreadable stored window is returned `broken`, never as a new store.
+/// The notice day at `now` for this zone snapshot, written when `write` and it changed (a read-only caller never writes).
+/// A new store starts on the current local day (UTC while the zone is unknown); a store that already holds a notice mark of today's
+/// UTC day keeps that day and moves it to local midnight as a zone change. An unreadable stored window is returned `broken`, never as a new store.
 pub fn window(conn: &Connection, zone: &Zone, now: i64, write: bool) -> rusqlite::Result<Window> {
     let (mut w, fresh) = match db::meta_get(conn, KEY)? {
         Some(s) => match Window::parse(&s) {
@@ -366,34 +349,20 @@ pub fn window(conn: &Connection, zone: &Zone, now: i64, write: bool) -> rusqlite
     if write && (fresh || w != before) {
         w.put(conn)?;
     }
-    w.behind = now < w.start;
-    w.outside = w.behind || now >= w.end;
     Ok(w)
-}
-
-/// Starts the current window for a store that has none, in the caller's transaction (a reached manual attempt dated `at` that comes
-/// first). An existing window, even a future one, is left as it is.
-pub fn start_missing(conn: &Connection, zone: &Zone, at: i64) -> rusqlite::Result<()> {
-    if db::meta_get(conn, KEY)?.is_none() {
-        window(conn, zone, at, true)?;
-    }
-    Ok(())
 }
 
 /// The window a store without one starts on.
 fn fresh(conn: &Connection, zone: &Zone, now: i64) -> rusqlite::Result<Window> {
     let (id, u) = (now.div_euclid(DAY), now.div_euclid(DAY).saturating_mul(DAY));
-    // the earlier accounting is in use: a reached call of today's UTC day, a daily notice shown in it, or a receipt of its day number
+    // an earlier notice is in use: a stop notice shown in today's UTC day, or an expiry or handoff mark of its day number
     let used: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?3)
-             OR EXISTS(SELECT 1 FROM meta WHERE k LIKE 'summary\\_notice\\_cap\\_%' ESCAPE '\\' AND CAST(v AS INTEGER) >= ?1)
-             OR EXISTS(SELECT 1 FROM meta WHERE k LIKE 'summary\\_notice\\_stop\\_%' ESCAPE '\\' AND CAST(substr(v, instr(v, ' ') + 1) AS INTEGER) >= ?1)
-             OR EXISTS(SELECT 1 FROM session WHERE wait_issued_day = ?2 OR wait_ack_day = ?2)
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE k LIKE 'summary\\_notice\\_stop\\_%' ESCAPE '\\' AND CAST(substr(v, instr(v, ' ') + 1) AS INTEGER) >= ?1)
              OR EXISTS(SELECT 1 FROM notice_seen WHERE kind IN ('expiry', 'handoff') AND mark = ?2)",
-        rusqlite::params![u, id, u.saturating_add(DAY)],
+        rusqlite::params![u, id],
         |r| r.get(0),
     )?;
-    let utc = Window { id, start: u, end: u.saturating_add(DAY), zone: UTC_IDENT.into(), broken: false, behind: false, outside: false };
+    let utc = Window { id, start: u, end: u.saturating_add(DAY), zone: UTC_IDENT.into(), broken: false };
     if used {
         return Ok(utc);
     }

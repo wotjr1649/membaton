@@ -66,7 +66,7 @@ impl Lab {
         let repo = dir.path().join("repo");
         new_repo(&repo);
         std::fs::create_dir_all(dir.path().join("home")).unwrap();
-        let mut sum = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
+        let mut sum = json!({"backends": ["anthropic"]});
         for (k, v) in extra.as_object().unwrap() {
             sum[k] = v.clone();
         }
@@ -1996,17 +1996,19 @@ fn p2f2_an_invalidation_before_the_retry_of_a_malformed_unit_is_no_call_and_chan
 #[test]
 fn p2f2_a_stale_transient_counts_for_the_breaker_once_and_an_invalidation_before_the_dispatch_not_at_all() {
     for how in P2F2_HOWS {
-        let (lab, tp, t) = p2f2_bound(json!({"breaker_failures": 1}));
+        let (lab, tp, t) = p2f2_bound(json!({}));
+        // two reached failures before: the stale one is the third, which opens the circuit for the fixed 15 minutes
+        lab.sql("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', '{\"streak\": 2, \"until\": 0, \"reason\": \"\"}')");
         lab.fake.push(Step::Other);
         let inv = p2f2_invalidation(&lab, &tp, how);
         lab.tap(move || inv());
         lab.check(t + 20 * MIN);
         assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (1, vec!["stale".to_string()]), "{how}");
         let b = p2f2_breaker(&lab).unwrap_or_else(|| panic!("{how}: the reached failure counts"));
-        assert_eq!((b["streak"].as_i64(), b["stage"].as_i64(), b["until"].as_i64()), (Some(1), Some(1), Some(t + 20 * MIN + 5 * MIN)), "{how}: once, at the stage and the deadline of one failure: {b}");
+        assert_eq!((b["streak"].as_i64(), b.get("stage").is_some(), b["until"].as_i64()), (Some(3), false, Some(t + 20 * MIN + 15 * MIN)), "{how}: once, at the deadline of the fixed 15 minutes: {b}");
         assert_eq!(lab.col("A", "fails").as_deref(), Some("0"), "{how}: the session's own failure count is not touched by a stale reply");
         // before the dispatch: no attempt, no breaker
-        let (lab, tp, t) = p2f2_bound(json!({"breaker_failures": 1}));
+        let (lab, tp, t) = p2f2_bound(json!({}));
         lab.core.summarizer.set_test_prepare(p2f2_invalidation(&lab, &tp, how));
         lab.check(t + 20 * MIN);
         assert_eq!((lab.fake.inputs().len(), lab.outcomes().len()), (0, 0), "{how}");
@@ -2455,7 +2457,7 @@ fn p2f4_configure(lab: &Lab, sum: Value) {
 }
 
 fn p2f4_enabled(lab: &Lab) {
-    p2f4_configure(lab, json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    p2f4_configure(lab, json!({"backends": ["anthropic"]}));
 }
 
 fn p2f4_generation_change(rewrite: bool) -> Lab {
@@ -2518,7 +2520,8 @@ fn p2f4_after_empty(mode: &str) -> (bool, usize, i64) {
     } else {
         lab.check(lab.t + 20 * MIN);
     }
-    assert_eq!(lab.rows("A"), 0, "the required opt-out turn deletion still happens");
+    // a Stop under a pause deletes no held row; a look judges the flagged range, and the excluded session's rows go with it
+    assert_eq!(lab.rows("A"), i64::from(mode == "stop"));
     p2f4_enabled(&lab);
     lab.check(lab.t + 21 * MIN);
     let legacy_done = lab.n("SELECT count(*) FROM summary_log WHERE outcome='skipped_legacy'");
@@ -2539,6 +2542,83 @@ fn p2f4_empty_backend_cleanup_keeps_unjudged_legacy_lineage_for_reenable() {
 fn p2f4_stop_under_empty_backends_keeps_unjudged_legacy_lineage_for_reenable() {
     let (off, calls, completed) = p2f4_after_empty("stop");
     assert_eq!((off, calls, completed), (true, 0, 0), "a Stop under opt-out cannot replace a lineage judgment by EOF");
+}
+
+/// 0023 section 4 (review fix 1): an episode of a removed reason (hourly) ends whatever the list, at the hook and at the look, and no new episode
+/// is opened with a removed retry reason; the flagged session keeps its retry, pending state and turns, also while its source cannot be looked at.
+#[test]
+fn a_removed_wait_reason_ends_whatever_the_list_and_a_flagged_session_keeps_its_retry_and_pending_state() {
+    for held_back in [false, true] {
+        for (name, list) in [("listed", json!({"backends": ["anthropic"]})), ("empty", json!({"backends": []}))] {
+            let tag = format!("{name}, held back {held_back}");
+            let (lab, tp) = p2f4_legacy_with_turn("pending_ms=1000");
+            let future = lab.t + 600 * MIN;
+            let seed = |lab: &Lab| lab.sql(&format!("UPDATE session SET retry_ms={future}, retry_reason='hourly', wait_id=5, wait_reason='hourly', wait_ack_id=5 WHERE session_id='A'"));
+            lab.sql("UPDATE session SET summary_offset=NULL");
+            if held_back {
+                // the source cannot be looked at: the flagged range waits
+                let held = lab.dir.path().join("held");
+                std::fs::rename(&tp, &held).unwrap();
+                std::fs::create_dir(&tp).unwrap();
+            }
+            p2f4_configure(&lab, list);
+            // the hook: no notice of the removed reason, and the episode ends
+            seed(&lab);
+            let ses = membaton::scope::load_session(&lab.core.conn(), Host::Claude, "A").unwrap().unwrap();
+            let told = membaton::summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, lab.t + MIN, &|_| true).unwrap();
+            assert!(told.is_none(), "{tag}: a removed reason is never told");
+            assert_eq!((lab.col("A", "wait_id"), lab.col("A", "wait_reason")), (None, None), "{tag}: the hook ends the episode");
+            // the look
+            seed(&lab);
+            lab.check(lab.t + 20 * MIN);
+            assert_eq!((lab.col("A", "wait_id"), lab.col("A", "wait_reason")), (None, None), "{tag}: the look ends the episode");
+            if held_back {
+                assert_eq!(lab.col("A", "legacy").as_deref(), Some("1"), "{tag}: the flagged range is still waiting");
+                assert_eq!((lab.col("A", "retry_ms"), lab.col("A", "retry_reason").as_deref().map(String::from)), (Some(future.to_string()), Some("hourly".into())), "{tag}: its retry is kept");
+                assert!(lab.col("A", "pending_ms").is_some() && lab.rows("A") == 1, "{tag}: its pending state and turns are kept");
+            }
+        }
+    }
+}
+
+/// 0023 section 1 (review fix 2): under a pause an episode whose work is gone ends, at the hook and at the look, and when the flagged completion
+/// consumed the last work; an episode of real held work keeps its id and acknowledgement.
+#[test]
+fn under_a_pause_an_episode_whose_work_is_gone_ends_and_one_with_held_work_is_kept() {
+    for via in ["look", "hook", "flagged completion"] {
+        let (lab, _tp) = p2f4_legacy_source();
+        lab.sql("UPDATE session SET pending_ms=1000, retry_ms=5, retry_reason='transient', wait_id=9, wait_reason='transient', wait_ack_id=9 WHERE session_id='A'");
+        // a control with real held work, not flagged
+        let tb = lab.transcript("b");
+        lab.start(Host::Claude, "B", &tb, lab.t);
+        lab.sql(&format!("UPDATE session SET pending_ms=1000, retry_ms={}, retry_reason='transient', wait_id=10, wait_reason='transient', wait_ack_id=10 WHERE session_id='B'", lab.t + 600 * MIN));
+        p2f4_configure(&lab, json!({"backends": []}));
+        let issue = |sid: &str| {
+            let ses = membaton::scope::load_session(&lab.core.conn(), Host::Claude, sid).unwrap().unwrap();
+            assert!(membaton::summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, lab.t + MIN, &|_| true).unwrap().is_none());
+        };
+        match via {
+            "flagged completion" => {
+                // the first look judges the flagged range and consumes its last work; the next look or hook ends the episode
+                lab.sql("DELETE FROM turn WHERE session_id='A'");
+                lab.check(lab.t + 20 * MIN);
+                assert_eq!((lab.col("A", "legacy").as_deref(), lab.col("A", "pending_ms")), (Some("0"), None), "{via}: the flagged work is consumed");
+                lab.check(lab.t + 21 * MIN);
+            }
+            _ => {
+                lab.sql("UPDATE session SET pending_ms=NULL, retry_ms=NULL, legacy=0 WHERE session_id='A'");
+                if via == "look" {
+                    lab.check(lab.t + 20 * MIN);
+                } else {
+                    issue("A");
+                }
+            }
+        }
+        assert_eq!((lab.col("A", "wait_id"), lab.col("A", "wait_reason")), (None, None), "{via}: the episode of work that is gone ends under the pause");
+        issue("B");
+        lab.check(lab.t + 22 * MIN);
+        assert_eq!((lab.col("B", "wait_id").as_deref(), lab.col("B", "wait_reason").as_deref(), lab.col("B", "wait_ack_id").as_deref()), (Some("10"), Some("transient"), Some("10")), "{via}: held work keeps its episode and acknowledgement");
+    }
 }
 
 #[test]
@@ -2644,20 +2724,20 @@ fn p2f4_an_ordinary_legacy_range_completes_once_whatever_the_list_and_a_restart_
     let (mut lab, tp) = p2f4_legacy_with_turn("pending_ms=1000, retry_ms=5, retry_reason='transient'");
     p2f4_configure(&lab, json!({"backends": []}));
     lab.check(lab.t + 20 * MIN);
-    assert_eq!((lab.rows("A"), lab.fake.inputs().len()), (0, 0), "the opt-out clears the digest rows");
+    assert_eq!((lab.rows("A"), lab.fake.inputs().len()), (1, 0), "a pause keeps the digest rows");
     assert_eq!((skipped_legacy(&lab), lab.col("A", "legacy").as_deref().map(String::from)), (1, Some("0".into())), "the flagged range is judged and completed without a call");
     p2f4_enabled(&lab);
     lab.check(lab.t + 21 * MIN);
     lab.reopen();
     lab.check(lab.t + 22 * MIN);
-    assert_eq!((skipped_legacy(&lab), lab.fake.inputs().len()), (1, 0), "exactly once, no call");
+    assert_eq!((skipped_legacy(&lab), lab.fake.inputs().len()), (1, 1), "the range is judged exactly once; the kept turn is called once the pause ends");
     lab.turn(Host::Claude, "A", &tp, "p2", "SYNTHETIC-P2", "SYNTHETIC-A2", lab.t + 23 * MIN);
     lab.check(lab.t + 40 * MIN);
-    assert_eq!((skipped_legacy(&lab), lab.fake.inputs().len()), (1, 1), "the new turn is an ordinary call");
+    assert_eq!((skipped_legacy(&lab), lab.fake.inputs().len()), (1, 2), "the new turn is an ordinary call");
 }
 
 #[test]
-fn p2f4_an_empty_list_clears_digest_rows_but_keeps_a_waiting_legacy_range_with_its_barriers_and_a_real_stop_does_not_move_it() {
+fn p2f4_an_empty_list_keeps_digest_rows_and_keeps_a_waiting_legacy_range_with_its_barriers_and_a_real_stop_does_not_move_it() {
     let (lab, tp) = p2f4_legacy_with_turn("pending_ms=1000, retry_ms=5, retry_reason='transient', hold_reason='policy', hold_record_sha='h', hold_settings_sha='e', fault_end_offset=9, fault_end_item=0, fault_phase='sample', block_len=3, block_parser=8");
     lab.sql("UPDATE session SET summary_offset=NULL");
     // the source cannot be looked at: the range waits
@@ -2668,7 +2748,7 @@ fn p2f4_an_empty_list_clears_digest_rows_but_keeps_a_waiting_legacy_range_with_i
     let snapshot = |lab: &Lab| ["legacy", "summary_offset", "retry_ms", "hold_reason", "fault_end_offset", "block_len", "pending_ms"].map(|c| lab.col("A", c));
     let before = snapshot(&lab);
     lab.check(lab.t + 20 * MIN);
-    assert_eq!(lab.rows("A"), 0, "the opt-out still clears the digest rows");
+    assert_eq!(lab.rows("A"), 1, "a pause keeps the digest rows");
     assert_eq!(snapshot(&lab), before, "a waiting flagged range keeps its position, its barriers and its pending state");
     // a real Stop under the opt-out is the hook's own bookkeeping: it moves nothing of the flagged range either
     lab.stop(Host::Claude, "A", &tp, "p2", None, lab.t + 21 * MIN);
@@ -2694,7 +2774,7 @@ fn p2f4_a_gate_that_stops_calls_leaves_the_round_to_the_flagged_work_and_the_oth
         assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "{mode}: the flagged range is judged");
         assert!(lab.fake.inputs().is_empty(), "{mode}");
         if mode == "empty" {
-            assert_eq!(lab.rows("B"), 0, "the opt-out clears the digest rows of the other session");
+            assert_eq!(lab.rows("B"), 1, "a pause keeps the digest rows of the other session");
             continue;
         }
         assert_eq!(lab.rows("B"), 1, "{mode}: a session with digest work is not touched while no call may be made");
@@ -3142,8 +3222,7 @@ fn p4f1_row(lab: &Lab, sid: &str) -> Closed {
 /// The doctor's line of pending work, from the real aggregate.
 fn p4f1_doctor(lab: &Lab, now: i64) -> String {
     let mut r = membaton::doctor::Report::default();
-    let s = settings::load(&lab.home(), &|_| None).settings;
-    membaton::doctor::waits(&lab.core.conn(), &s, now, &membaton::localtime::Zone::Unavailable, &mut r);
+    membaton::doctor::waits(&lab.core.conn(), now, &membaton::localtime::Zone::Unavailable, &mut r);
     r.lines.into_iter().find(|l| l.contains("summarizer waits:")).unwrap_or_default()
 }
 
@@ -3199,7 +3278,7 @@ fn an_idle_close_of_a_row_in_a_session_with_no_stored_path_updates_its_pending_a
         // its own next hook is told why its work waits, with a receipt that stays until acknowledged
         let told = p4f1_hook(&lab, "session-start", "A", None, w + 2 * MIN);
         let token = p4f1_token(&told);
-        soft(token.is_some() && told.notice.as_deref().is_some_and(|n| n.contains("paused")), format!("no wait notice or receipt: {told:?}"));
+        soft(token.is_some() && told.notice.as_deref().is_some_and(|n| n.contains("removed setting")), format!("no wait notice or receipt: {told:?}"));
         assert!(fails.is_empty(), "{tag}: {fails:#?}");
         let token = token.unwrap();
         // repeated looks, and a restart between them, advance nothing twice and lose nothing
@@ -3225,7 +3304,7 @@ fn an_idle_close_of_a_row_in_a_session_with_no_stored_path_updates_its_pending_a
         assert_eq!(n, (Some("MARK-LATE".into()), closed, Some(cg)), "{tag}");
         assert_eq!((lab.col("A", "pending_ms"), lab.col("A", "turn_open").as_deref()), (pending, Some("0")), "{tag}");
         // unpaused, an ordinary look consumes the row once
-        p2f4_configure(&lab, json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+        p2f4_configure(&lab, json!({"backends": ["anthropic"]}));
         lab.check(w + 20 * MIN);
         lab.check(w + 21 * MIN);
         assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A"), lab.checkpoints()), (1, vec!["written".to_string()], 0, 1), "{tag}");
@@ -3384,6 +3463,63 @@ fn the_session_only_fallback_closes_no_session_with_a_real_open_turn_and_still_c
     lab.sql("DELETE FROM turn");
     lab.check(lab.t + 7 * MIN);
     assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some(), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), true, true));
+}
+
+/// 0023 section 1: under an empty or a truly absent list the cursor-only fallback still ends the idle turn of a session (the prompt hook set
+/// \`turn_open\`), but a session that holds no turn row gets no pending work from it, on both hosts, across a restart and after the list returns.
+/// The creation of a pending mark is observed by a trigger, so a later clearing cannot hide it.
+#[test]
+fn the_session_only_fallback_creates_no_pending_for_a_session_without_a_turn_on_both_hosts_across_a_restart_and_a_restored_list() {
+    for host in [Host::Claude, Host::Codex] {
+        for (name, list) in [("empty", json!({"backends": []})), ("absent", json!({}))] {
+            let tag = format!("{host:?} {name}");
+            let mut lab = Lab::new(json!({}));
+            p2f4_configure(&lab, list);
+            lab.sql("CREATE TABLE pend_seen(sid TEXT, at INTEGER)");
+            lab.sql("CREATE TRIGGER pend_seen_t AFTER UPDATE OF pending_ms ON session WHEN NEW.pending_ms IS NOT NULL BEGIN INSERT INTO pend_seen VALUES (NEW.session_id, NEW.pending_ms); END");
+            let tp = lab.transcript("a");
+            append(&tp, &[cu("OLD"), cend()]);
+            lab.start(host, "A", &tp, lab.t);
+            lab.prompt(host, "A", &tp, "p1", "MARK-P1", lab.t + 1000);
+            assert_eq!((lab.rows("A"), lab.col("A", "turn_open").as_deref()), (0, Some("1")), "{tag}: nothing is captured, the prompt hook opened the turn");
+            // late enough for a session without a host process too (12 times the idle time)
+            lab.check(lab.t + 90 * MIN);
+            assert_eq!(lab.col("A", "turn_open").as_deref(), Some("0"), "{tag}: the structure check still ends the turn");
+            assert_ne!(lab.col("A", "stop_seq").as_deref(), Some("0"), "{tag}");
+            assert_eq!(lab.n("SELECT count(*) FROM pend_seen"), 0, "{tag}: a pending mark was created for a session with no turn");
+            assert_eq!(lab.col("A", "pending_ms"), None, "{tag}");
+            // a restart, then the list returns: still no turn, no pending work, no call
+            lab.reopen();
+            lab.check(lab.t + 95 * MIN);
+            p2f4_enabled(&lab);
+            lab.check(lab.t + 100 * MIN);
+            lab.check(lab.t + 105 * MIN);
+            assert_eq!((lab.rows("A"), lab.col("A", "pending_ms"), lab.n("SELECT count(*) FROM pend_seen")), (0, None, 0), "{tag}: after the restart and the restored list");
+            assert!(lab.fake.inputs().is_empty() && lab.outcomes().is_empty(), "{tag}: no call");
+        }
+    }
+}
+
+/// 0023 section 1: a held open turn still closes by the structure-only idle check under a pause; the closed turn is not called; a restored
+/// list calls it once.
+#[test]
+fn a_held_open_turn_closes_by_the_idle_check_under_pause_is_not_called_and_is_called_once_the_list_returns() {
+    for (name, paused) in [("empty", json!({"backends": []})), ("absent", json!({}))] {
+        let lab = Lab::new(json!({}));
+        let (t, w) = (lab.t, lab.t + 7 * MIN);
+        p4f1_late(&lab, "A", t);
+        p2f4_configure(&lab, paused);
+        lab.check(w);
+        assert_eq!(lab.rows("A"), 1, "{name}: the held row is not deleted");
+        let (closed, cg, _, branch, _) = p4f1_row(&lab, "A");
+        assert!(closed.is_some() && cg.is_some() && branch.is_some(), "{name}: closed and attributed by the idle check");
+        assert!(lab.col("A", "pending_ms").is_some(), "{name}: its pending work is kept");
+        assert!(lab.fake.inputs().is_empty() && lab.outcomes().is_empty(), "{name}: a closed turn is not called under a pause");
+        p2f4_configure(&lab, json!({"backends": ["anthropic"]}));
+        lab.check(w + MIN);
+        lab.check(w + 2 * MIN);
+        assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A")), (1, vec!["written".to_string()], 0), "{name}: the restored list resumes the work once");
+    }
 }
 
 #[test]

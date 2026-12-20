@@ -940,17 +940,16 @@ fn summarizer_test_fills_codex_path_from_a_shim_links_and_runs_one_sample_throug
 }
 
 #[test]
-fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_setup_errors() {
+fn admin_summarizer_test_runs_past_a_stop_and_lifts_it_and_records_setup_errors() {
     let t = TempDir::new("adm");
     let (user, exe, path) = shim_tree(t.path());
-    let sum = json!({"backends": ["codex"], "codex_path": exe.to_string_lossy(), "daily_calls": 1});
+    let sum = json!({"backends": ["codex"], "codex_path": exe.to_string_lossy()});
     let env = Env::start_env(json!({"summarizer": sum}), &[("CODEX_HOME", user.as_os_str()), ("PATH", path.as_os_str())]);
     let (login, cause) = codex::link_login(env.dir.path(), &user).unwrap();
     let body = json!({"backend": "codex", "codex_home": login.to_json(), "wait_ms": 1_830_000}).to_string();
-    // the cap reached and runs stopped (a stop later than any settings change)
+    // runs stopped (a stop later than any settings change)
     let now = policy::wall_ms();
     let db = env.db();
-    db.execute("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES (?1, 'written', 5)", [now]).unwrap();
     db.execute_batch(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'backend not built'), ('summary_stop_ms_codex', '{}')", now + 3_600_000)).unwrap();
     let auth = format!("Bearer {TOKEN}");
     let post = |b: &str| env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b.as_bytes());
@@ -974,7 +973,7 @@ fn admin_summarizer_test_runs_past_the_cap_and_a_stop_and_lifts_it_and_records_s
     assert_eq!(cause, codex::STORE);
     let rows: Vec<(String, bool)> =
         db.prepare("SELECT outcome, latency_ms IS NOT NULL FROM summary_log ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-    assert_eq!(rows, [("written".to_string(), true), ("test".to_string(), true), ("setup_error".to_string(), true)]);
+    assert_eq!(rows, [("test".to_string(), true), ("setup_error".to_string(), true)]);
     // malformed requests, and the master token only
     assert_eq!(post(r#"{"backend": "codex", "codex_home": {"link": "relative\\auth.json"}}"#).status, 400);
     assert_eq!(post("not json").status, 400);

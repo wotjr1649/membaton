@@ -522,45 +522,11 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
             r.warn("summarizer", format!("{b} reached its usage limit and is paused until {}", zone.at(until)));
         }
     }
-    // U139: the allowance in force (the window the cap and the notices use) and, apart from it, the seven calendar dates ending today in the
-    // current zone (UTC while it cannot be read). Both are read-only and count the raw UTC timestamps in half-open ranges.
-    let active = crate::localtime::window(&conn, zone, now, false).ok().filter(|w| !w.broken);
+    // U139: the seven calendar dates ending today in the current zone (UTC while it cannot be read), read-only, counting the raw UTC timestamps in half-open ranges
     let days = zone.calendar_days(now, 7);
     let basis = zone.label(now);
-    let between = |from: i64, to: i64| -> Option<i64> {
-        conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [from, to], |row| row.get(0)).ok()
-    };
-    let shown = |n: Option<i64>| n.map_or_else(|| "unknown".to_string(), |n| n.to_string());
-    let window = active.as_ref().map_or_else(
-        || "the active daily window cannot be read so automatic calls under a daily limit wait".to_string(),
-        |w| {
-            let state = if w.behind { ", the clock is before its start so automatic calls under a daily limit wait" } else if w.outside { ", the clock and the window cannot be matched so automatic calls under a daily limit wait" } else { "" };
-            format!("active daily window {} to {}{state}", zone.at(w.start), zone.at(w.end))
-        },
-    );
-    let used = active.as_ref().and_then(|w| w.calls(&conn).ok());
-    // the calendar date of today only when it is not the active window
-    let differs = match (&active, days.first()) {
-        (Some(w), Some(&(a, b))) if (w.start, w.end) != (a, b) => Some(format!("the calendar date {} ({basis}) holds {} calls", zone.date(now), shown(between(a, b)))),
-        _ => None,
-    };
-    // the active window's count is today's count only while it is today's calendar date (a zone move can stretch it over more)
-    let (what, differs_note) = match &differs {
-        Some(n) => ("in the active daily window", format!(", {n}")),
-        None => ("today", String::new()),
-    };
-    let line = match s.summarizer.daily_calls {
-        settings::Cap::Limit(cap) => {
-            let reached = (!days.is_empty()).then(|| days.iter().map(|&(a, b)| between(a, b)).collect::<Option<Vec<_>>>()).flatten().map(|v| v.iter().filter(|&&n| n >= i64::from(cap)).count() as i64);
-            let tail = if cap > 0 { format!(", cap reached on {} of the last 7 calendar dates ({basis})", shown(reached)) } else { String::new() };
-            format!("{} {what} of {cap} ({window}){differs_note}{tail}", shown(used))
-        }
-        settings::Cap::Off => format!("{} {what}, no daily limit ({window}){differs_note}", shown(used)),
-        settings::Cap::Invalid => format!("{} {what}, `summarizer.daily_calls` is invalid, so automatic calls are stopped ({window}){differs_note}", shown(used)),
-    };
-    r.ok("summarizer calls", line);
-    usage(&conn, &days, &basis, differs.is_some().then(|| zone.date(now)), r);
-    waits(&conn, s, now, zone, r);
+    usage(&conn, &days, &basis, r);
+    waits(&conn, now, zone, r);
     turns(&conn, now, r);
     let week = now - 7 * 86_400_000;
     let last: Option<(i64, String, String)> = conn
@@ -588,7 +554,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
 /// Reached calls and the known tokens by backend for the calendar date of today and for the seven calendar dates ending with it, in
 /// the current zone (`days`, newest first, as half-open UTC ranges); a call whose input or output tokens are not known is counted apart,
 /// never as zero.
-fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, date: Option<String>, r: &mut Report) {
+fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, r: &mut Report) {
     let by_backend = |from: i64, to: i64| -> String {
         let rows: rusqlite::Result<Vec<String>> = conn
             .prepare(
@@ -612,15 +578,13 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, date: Op
     let (Some(&(from, to)), Some(&(week, _))) = (days.first(), days.last()) else {
         return r.ok("summarizer usage", "unknown (the current date cannot be placed)");
     };
-    // "today" is the calendar date; when the active window is a different range the date is named
-    let label = date.map_or_else(|| "today".to_string(), |d| format!("calendar date {d}"));
-    r.ok("summarizer usage", format!("{label}: {}. Last 7 calendar dates ({basis}): {}", by_backend(from, to), by_backend(week, to)));
+    r.ok("summarizer usage", format!("today: {}. Last 7 calendar dates ({basis}): {}", by_backend(from, to), by_backend(week, to)));
 }
 
 /// Pending and delayed work, the oldest wait, the next retry, policy holds, retries that wait on a removed checkpoint, open circuits and usage
 /// pauses (0018 spec 7, as 0022 amends it): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
 /// times only, no transcript text, provider output or credential.
-pub fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone: &Zone, r: &mut Report) {
+pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
     type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64);
     let counts: rusqlite::Result<Counts> = conn.query_row(
         "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
@@ -655,14 +619,8 @@ pub fn waits(conn: &rusqlite::Connection, s: &settings::Settings, now: i64, zone
         if v.is_empty() { "none".to_string() } else { v.join(", ") }
     };
     let wait = oldest.map_or_else(|| "none".to_string(), |t| format!("oldest {} min", (now - t).max(0) / 60_000));
-    let daily = match s.summarizer.daily_calls {
-        settings::Cap::Off => "no daily limit".to_string(),
-        settings::Cap::Limit(0) => "0 (automatic calls paused)".to_string(),
-        settings::Cap::Limit(n) => n.to_string(),
-        settings::Cap::Invalid => "invalid (automatic calls stopped)".to_string(),
-    };
     let text = format!(
-        "{pending} pending ({wait}), {delayed} delayed (next retry {}); policy holds: {policy}; {gone} retrying after a removed checkpoint; open circuits: {}; usage pauses: {}; daily setting: {daily}",
+        "{pending} pending ({wait}), {delayed} delayed (next retry {}); policy holds: {policy}; {gone} retrying after a removed checkpoint; open circuits: {}; usage pauses: {}",
         next.map_or_else(|| "none".to_string(), |t| zone.at(t)),
         list("summary_breaker_"),
         list("summary_limit_until_"),
@@ -1053,8 +1011,12 @@ fn summarizer(c: &Ctx, s: &settings::Settings, r: &mut Report) {
     let sm = &s.summarizer;
     match &sm.backends {
         Err(_) => {} // reported with the settings errors
-        Ok(l) if l.is_empty() => r.warn("summarizer", "no backend is listed; run `membaton summarizer detect`"),
+        Ok(l) if l.is_empty() => r.warn("summarizer", "no backend is listed, so nothing is captured while the list is empty; run `membaton summarizer detect`"),
         Ok(l) => r.ok("summarizer", l.iter().map(|b| format!("{b} ({})", sm.model(b))).collect::<Vec<_>>().join(", ")),
+    }
+    // 0023 section 2: a removed `daily_calls` of 0 or an invalid value still stops every call
+    if sm.leftover_daily_stop && sm.backends.as_ref().is_ok_and(|l| !l.is_empty()) {
+        r.error("summarizer", crate::summarizer::wait::LEFTOVER_TEXT);
     }
     for (key, v) in [("summarizer.codex_path", &sm.codex_path), ("summarizer.claude_path", &sm.claude_path)] {
         if let Some(p) = v

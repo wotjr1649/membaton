@@ -1,12 +1,10 @@
-//! 0017 P8e: the local display and the daily accounting window of U123 and U127, against synthetic zones, Windows' own zone table
+//! 0017 P8e: the local display and the notice day of U123 and U127 (0023 section 4: no call is counted in it), against synthetic zones, Windows' own zone table
 //! (read, never changed) and isolated in-memory-sized databases. No test depends on this PC's zone, clock or locale.
 #![cfg(debug_assertions)]
 use crate::common;
 
 use common::*;
 use membaton::localtime::{Zone, window};
-use membaton::settings::{Cap, Settings};
-use membaton::summarizer;
 
 const H: i64 = 3_600_000;
 const D: i64 = 24 * H;
@@ -23,13 +21,9 @@ fn kst() -> Zone {
 fn win(zone: &Zone) -> impl Fn(&rusqlite::Connection, i64) -> membaton::localtime::Window + '_ {
     move |c, now| window(c, zone, now, true).unwrap()
 }
-fn call(c: &rusqlite::Connection, at: i64) {
-    c.execute("INSERT INTO summary_log(at_ms, host, session_id, backend, outcome, latency_ms) VALUES (?1, 'codex', 's', 'openai', 'written', 5)", [at]).unwrap();
-}
-fn limit(n: u32) -> membaton::settings::SummarizerSettings {
-    let mut s = Settings::default().summarizer;
-    s.daily_calls = Cap::Limit(n);
-    s
+/// A notice of the earlier UTC accounting: the expiry notice was shown against the UTC day number `day`.
+fn utc_notice(c: &rusqlite::Connection, day: i64) {
+    c.execute("INSERT INTO notice_seen(host, scope_id, kind, mark) VALUES ('codex', 's', 'expiry', ?1)", [day]).unwrap();
 }
 fn stored(c: &rusqlite::Connection) -> Option<String> {
     membaton::db::meta_get(c, "day_window").unwrap()
@@ -89,24 +83,23 @@ fn a_new_store_starts_on_the_local_day_and_reads_again_without_writing() {
 }
 
 #[test]
-fn a_new_store_and_an_upgrade_with_an_active_utc_window_roll_at_different_midnights() {
+fn a_new_store_and_an_upgrade_with_a_notice_of_the_utc_day_roll_at_different_midnights() {
     // 23:30 local, then 00:30 the next local day
     let (late, next) = (M + 23 * H + 30 * 60_000, M + 24 * H + 30 * 60_000);
-    // a new store: the window is initialised before its first reached call, so the local day ends at local midnight
-    let d = db();
     let z = kst();
-    assert!(!summarizer::cap_reached(&d.conn, &limit(1), &z, late - 1000).unwrap());
-    call(&d.conn, late);
-    assert!(summarizer::cap_reached(&d.conn, &limit(1), &z, late + 1000).unwrap());
-    assert!(!summarizer::cap_reached(&d.conn, &limit(1), &z, next).unwrap(), "00:30 is a new local day");
-    // an upgrade: the UTC day already holds the call, so it stays until the first local midnight at or after its UTC end
+    // a new store: the notice day starts on the local day, so it ends at local midnight
+    let d = db();
+    assert_eq!(window(&d.conn, &z, late, true).unwrap().end, M + D);
+    let first_day = window(&d.conn, &z, late, true).unwrap().id;
+    assert_ne!(window(&d.conn, &z, next, true).unwrap().id, first_day, "00:30 is a new local day");
+    // an upgrade: the UTC day already holds a notice mark, so it stays until the first local midnight at or after its UTC end
     let u = db();
-    call(&u.conn, late);
-    assert!(summarizer::cap_reached(&u.conn, &limit(1), &z, late + 1000).unwrap());
-    assert!(summarizer::cap_reached(&u.conn, &limit(1), &z, next).unwrap(), "the earlier accounting is not reopened");
+    utc_notice(&u.conn, late.div_euclid(D));
+    let first = window(&u.conn, &z, late, true).unwrap();
+    assert_eq!(window(&u.conn, &z, next, true).unwrap().id, first.id, "the earlier accounting is not reopened");
     let w = window(&u.conn, &z, next, false).unwrap();
     assert_eq!(w.end, M + 2 * D, "the next local midnight at or after the UTC midnight");
-    assert!(!summarizer::cap_reached(&u.conn, &limit(1), &z, M + 2 * D).unwrap());
+    assert_eq!(window(&u.conn, &z, M + 2 * D, true).unwrap().id, first.id + 1);
 }
 
 #[test]
@@ -115,12 +108,10 @@ fn a_zone_move_extends_the_reset_once_to_the_first_midnight_of_the_new_zone() {
     let z0 = kst();
     let w = win(&z0);
     let first = w(&d.conn, M + H);
-    call(&d.conn, M + 2 * H);
     let pst = fixed("pst", false, -8.0);
     let moved = window(&d.conn, &pst, M + 3 * H, true).unwrap();
     assert_eq!((moved.id, moved.start), (first.id, first.start), "nothing resets");
     assert_eq!(moved.end, M + D + 17 * H, "08:00 UTC is midnight at -08:00: the first one at or after 15:00 UTC");
-    assert_eq!(moved.calls(&d.conn).unwrap(), 1);
     assert_eq!(window(&d.conn, &pst, M + 5 * H, true).unwrap(), moved, "repeated reads of the same zone extend nothing");
     // back and forth: each move uses the end it finds as its lower bound
     let back = window(&d.conn, &kst(), M + 6 * H, true).unwrap();
@@ -162,10 +153,8 @@ fn a_delayed_observation_skips_empty_days_without_missed_grants() {
     let d = db();
     let z = kst();
     let first = win(&z)(&d.conn, M + H);
-    call(&d.conn, M + 2 * H);
     let late = window(&d.conn, &z, M + 10 * D + 3 * H, true).unwrap();
     assert_eq!((late.id, late.start, late.end), (first.id + 1, M + 10 * D, M + 11 * D), "one new window, not ten");
-    assert!(!summarizer::cap_reached(&d.conn, &limit(1), &z, M + 10 * D + 4 * H).unwrap());
     // a real move to UTC is a zone change, not a failure
     let utc = fixed("UTC", false, 0.0);
     let to_utc = window(&d.conn, &utc, M + 10 * D + 5 * H, true).unwrap();
@@ -218,18 +207,6 @@ fn windows_real_zone_rules_give_variable_length_days() {
 }
 
 #[test]
-fn an_old_call_is_never_counted_again_after_a_clock_rollback() {
-    let d = db();
-    let z = kst();
-    let w = win(&z);
-    let cur = w(&d.conn, M + 2 * D + H);
-    call(&d.conn, cur.start - 1);
-    let back = window(&d.conn, &z, cur.start - 2 * H, true).unwrap();
-    assert_eq!((back.start, back.end, back.id), (cur.start, cur.end, cur.id), "a rollback never moves the window");
-    assert_eq!(back.calls(&d.conn).unwrap(), 0, "the call of the day before is not today's");
-}
-
-#[test]
 fn an_unreadable_or_inconsistent_stored_window_is_never_a_new_store_or_a_panic() {
     let z = kst();
     for bad in [
@@ -245,20 +222,18 @@ fn an_unreadable_or_inconsistent_stored_window_is_never_a_new_store_or_a_panic()
         let w = window(&d.conn, &z, M, true).unwrap();
         assert!(w.broken, "{bad}");
         assert_eq!(stored(&d.conn).as_deref(), Some(bad), "an unreadable window is left as it is");
-        assert!(summarizer::cap_reached(&d.conn, &limit(1), &z, M).unwrap(), "{bad}: no fresh allowance under a finite limit");
-        assert!(!summarizer::cap_reached(&d.conn, &Settings::default().summarizer, &z, M).unwrap(), "{bad}: unlimited stays unlimited");
     }
 }
 
 #[test]
-fn a_due_window_that_cannot_move_gives_no_fresh_allowance() {
+fn a_due_window_that_cannot_move_still_covers_the_clock_in_utc() {
     let d = db();
     let z0 = kst();
     let w = win(&z0)(&d.conn, M + H);
     // a zone that can place nothing after the end is no zone for that instant: the accounting continues in UTC
     let blind = Zone::synthetic("kst", true, move |t| if t < w.end { Some(9 * H) } else { None });
     let r = window(&d.conn, &blind, w.end + H, true).unwrap();
-    assert!(r.outside || (r.start <= w.end + H && w.end + H < r.end), "the window still covers the clock, or it is closed: {r:?}");
+    assert!(r.start <= w.end + H && w.end + H < r.end, "the notice day covers the clock: {r:?}");
 }
 
 #[test]
@@ -275,23 +250,6 @@ fn the_real_detection_gives_a_well_formed_display_whatever_this_pcs_zone_is() {
     let now = membaton::policy::wall_ms();
     let w = window(&d.conn, &z, now, false).unwrap();
     assert!(w.start <= now && now < w.end && w.end - w.start <= 26 * H && w.end - w.start >= 22 * H, "{w:?}");
-}
-
-#[test]
-fn behind_is_set_only_before_the_start_and_the_grant_is_kept() {
-    let d = db();
-    let z = kst();
-    let w = window(&d.conn, &z, M + 3 * H, true).unwrap();
-    assert!(!w.behind && !w.outside);
-    let back = window(&d.conn, &z, M - H, true).unwrap();
-    assert!(back.behind && back.outside, "before the start");
-    assert_eq!((back.id, back.start, back.end), (w.id, w.start, w.end), "the same grant");
-    let caught = window(&d.conn, &z, M, true).unwrap();
-    assert!(!caught.behind && !caught.outside, "the start itself is inside");
-    // an unreadable record is not behind
-    d.conn.execute("UPDATE meta SET v='x' WHERE k='day_window'", []).unwrap();
-    let broken = window(&d.conn, &z, M, true).unwrap();
-    assert!(broken.broken && !broken.behind, "an unreadable record is its own state");
 }
 
 #[test]

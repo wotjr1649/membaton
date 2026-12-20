@@ -608,7 +608,7 @@ fn a_transcript_path_changed_during_a_run_keeps_the_hooks_offset() {
 }
 
 #[test]
-fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_content() {
+fn backend_none_sets_no_pending_for_a_new_session_and_a_pause_keeps_held_work_for_its_end() {
     let lab = Lab::new(json!({}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("old work")]);
@@ -618,18 +618,19 @@ fn backend_none_sets_no_pending_so_a_backend_set_later_makes_no_call_for_old_con
     lab.set(json!({"backends": ["anthropic"]}));
     lab.check(t + 10 * MIN);
     assert!(lab.fake.inputs().is_empty());
-    // pending when the backend becomes none: cleared, so switching back makes no call either
+    // pending when the list becomes empty: a pause deletes nothing held, so the work is called after the pause ends
     append(&tp, &[xu("newer work")]);
     lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 11 * MIN);
     lab.stop(Host::Codex, "A", &tp, t + 12 * MIN);
-    assert!(lab.ses(Host::Codex, "A").pending.is_some());
+    let held = lab.ses(Host::Codex, "A");
+    assert!(held.pending.is_some());
     lab.set(json!({"backends": []}));
     lab.check(t + 13 * MIN);
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.pending, s.offset), (None, Some(len(&tp))));
+    assert_eq!(lab.ses(Host::Codex, "A"), held, "the pause changes nothing of the held work");
+    assert!(lab.fake.inputs().is_empty());
     lab.set(json!({"backends": ["anthropic"]}));
     lab.check(t + 30 * MIN);
-    assert!(lab.fake.inputs().is_empty());
+    assert_eq!(lab.fake.inputs().len(), 1, "the held work is called once the pause ends");
 }
 
 #[test]
@@ -771,7 +772,7 @@ fn pass_with_prepare_hold(lab: &Lab, w: i64, holds: usize, mut act: impl FnMut(u
 #[test]
 fn a_source_forgotten_or_purged_during_the_preparation_is_not_sent_to_any_backend() {
     for purge in [false, true] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
         pend(&lab, "A", "work", t);
@@ -794,7 +795,7 @@ fn a_source_forgotten_or_purged_during_the_preparation_is_not_sent_to_any_backen
 #[test]
 fn a_source_forgotten_before_a_fallback_or_a_language_correction_stops_that_call() {
     // fallback: the first backend has a setup error; its successor's preparation is where the source is forgotten
-    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true, "daily_calls": 5}));
+    let lab = Lab::new(json!({"backends": ["anthropic", "openai"], "cross_vendor": true}));
     let t = lab.t;
     let (project, own) = (project_of(&lab), sum_row(&lab, "codex", "A", "OwnText", &[], &[]));
     pend(&lab, "A", "work", t);
@@ -1175,70 +1176,6 @@ fn a_running_turn_with_no_recorded_host_process_is_closed_after_12_times_the_idl
     assert_eq!(lab.fake.inputs().len(), 1);
 }
 
-#[test]
-fn the_daily_cap_counts_only_calls_that_reached_a_backend() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 2}));
-    let t = lab.t;
-    for sid in ["A", "B", "C", "D"] {
-        let tp = lab.transcript(sid);
-        append(&tp, &[xu(sid)]);
-        lab.pending(Host::Codex, sid, &tp, t);
-    }
-    lab.fake.push(Step::Unreached);
-    lab.check(t + 6 * MIN);
-    let log = lab.log();
-    assert_eq!(log.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("C", "failed", false), ("B", "written", true), ("A", "written", true)]);
-    assert!(lab.ses(Host::Codex, "D").pending.is_some(), "D waits for the next UTC day");
-    // From the last check, not t: a lab made minutes before 00:00 UTC has its first check on the next day.
-    let next_day = ((t + 6 * MIN) / policy::DAY + 1) * policy::DAY + MIN;
-    lab.check(next_day);
-    assert!(lab.ses(Host::Codex, "D").pending.is_none());
-    // 0 stops all runs
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
-    let tp = lab.transcript("E");
-    append(&tp, &[xu("E")]);
-    lab.pending(Host::Codex, "E", &tp, next_day);
-    lab.check(next_day + 10 * MIN);
-    assert!(lab.ses(Host::Codex, "E").pending.is_some());
-}
-
-/// 0018 spec 2: "off" has no daily ceiling and shows no cap notice. An invalid cap suspends every automatic call
-/// without consuming pending input, and the hot reload applies a valid value without a restart.
-#[test]
-fn the_daily_cap_off_has_no_ceiling_and_an_invalid_one_suspends_automatic_calls() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": "off"}));
-    let t = lab.t;
-    for sid in ["A", "B", "C", "D", "E"] {
-        let tp = lab.transcript(sid);
-        append(&tp, &[xu(sid)]);
-        lab.pending(Host::Codex, sid, &tp, t);
-    }
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.log().iter().filter(|r| r.1 == "written").count(), 5, "every session ran");
-    assert!(!summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), &membaton::localtime::Zone::Unavailable, t + 6 * MIN).unwrap());
-    let start = |sid: &str, w: i64| lab.hook(Host::Codex, "session-start", sid, None, w).notice;
-    assert_eq!(start("n1", t + 7 * MIN), None, "no cap notice");
-    // an invalid value: nothing runs, nothing is consumed, no cap notice, the problem is a settings error
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": "soon"}));
-    lab.core.summarizer.reload();
-    assert_eq!(lab.core.summarizer.settings().daily_calls, membaton::settings::Cap::Invalid);
-    let calls = lab.fake.inputs().len();
-    let tp = lab.transcript("F");
-    append(&tp, &[xu("F")]);
-    lab.pending(Host::Codex, "F", &tp, t + 8 * MIN);
-    lab.check(t + 20 * MIN);
-    assert_eq!(lab.fake.inputs().len(), calls, "no call");
-    let s = lab.ses(Host::Codex, "F");
-    assert!(s.pending.is_some() && s.fails == 0, "pending input kept, no failure counted");
-    assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), &membaton::localtime::Zone::Unavailable, t + 20 * MIN).unwrap());
-    assert!(!start("n2", t + 21 * MIN).is_some_and(|n| n.contains("daily limit")), "an invalid setting is no cap notice");
-    // a valid value reloads without a restart and the pending session runs
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": "off"}));
-    lab.check(t + 30 * MIN);
-    assert!(lab.ses(Host::Codex, "F").pending.is_none());
-}
-
 /// 0018 spec 2: with an invalid storage limit a summary that would raise the worktree's live count is refused as a whole:
 /// nothing is stored, the window stays unconsumed and pending, no failure is counted and the run retries later. A summary
 /// that supersedes this session's own live checkpoint is no increase and still writes.
@@ -1287,10 +1224,10 @@ fn an_invalid_checkpoint_limit_holds_a_summary_that_adds_and_lets_one_that_repla
 }
 
 /// Hot reload of a malformed file and of a malformed parent: every automatic call stops while the file cannot be read
-/// (even with the cap omitted or "off" before), nothing pending is consumed, and a repaired file runs again without a restart.
+/// nothing pending is consumed, and a repaired file runs again without a restart.
 #[test]
 fn a_malformed_settings_file_or_parent_stops_automatic_calls_until_a_valid_reload() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": "off"}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let raw = |bytes: &[u8]| {
         let p = lab.home().join("settings.json");
@@ -1307,22 +1244,21 @@ fn a_malformed_settings_file_or_parent_stops_automatic_calls_until_a_valid_reloa
         raw(bytes);
         lab.core.summarizer.reload();
         let s = lab.core.summarizer.settings();
-        assert_eq!(s.daily_calls, membaton::settings::Cap::Invalid, "{name}");
-        assert!(summarizer::cap_reached(&lab.core.conn(), &s, &membaton::localtime::Zone::Unavailable, t).unwrap(), "{name}");
+        assert!(s.backends.is_err(), "{name}");
         lab.check(t + 6 * MIN);
         assert_eq!(lab.fake.inputs().len(), calls, "{name}: no call");
         let ses = lab.ses(Host::Codex, "A");
         assert!(ses.pending.is_some() && ses.fails == 0 && ses.offset == Some(0), "{name}: pending input kept");
     }
     // repaired: the next check reloads and runs
-    raw(json!({"summarizer": {"backends": ["anthropic"], "daily_calls": "off"}}).to_string().as_bytes());
+    raw(json!({"summarizer": {"backends": ["anthropic"]}}).to_string().as_bytes());
     lab.check(t + 12 * MIN);
     assert_eq!(lab.outcomes(), ["written"]);
     assert!(lab.ses(Host::Codex, "A").pending.is_none());
 }
 
 /// 0017 P3a (U114): the hot reload resolves a nested and a dotted spelling of one key by file order, a final null is the default, and
-/// a malformed parent keeps hiding the list and the cap whichever side of it an explicit null stands.
+/// a malformed parent keeps hiding the list and the removed `daily_calls` (a leftover stop) whichever side of it an explicit null stands.
 #[test]
 fn the_hot_reload_reads_the_last_spelling_of_a_key_in_file_order() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
@@ -1336,34 +1272,36 @@ fn the_hot_reload_reads_the_last_spelling_of_a_key_in_file_order() {
         lab.core.summarizer.reload();
         lab.core.summarizer.settings()
     };
-    use membaton::settings::{Cap, LIST_PARENT};
+    use membaton::settings::LIST_PARENT;
     let s = raw(r#"{"summarizer.backends": ["anthropic"], "summarizer": {"backends": []}}"#);
     assert!(s.list().is_empty());
     let s = raw(r#"{"summarizer": {"backends": []}, "summarizer.backends": ["anthropic"]}"#);
     assert_eq!(s.list(), ["anthropic"]);
-    let s = raw(r#"{"summarizer": {"daily_calls": 5}, "summarizer.daily_calls": null}"#);
-    assert_eq!(s.daily_calls, Cap::Off);
+    let s = raw(r#"{"summarizer": {"daily_calls": 0}, "summarizer.daily_calls": null}"#);
+    assert!(!s.leftover_daily_stop, "a final null is the default");
+    let s = raw(r#"{"summarizer": {"daily_calls": 5}, "summarizer.daily_calls": 0}"#);
+    assert!(s.leftover_daily_stop, "the last spelling is the one that counts");
     for text in [r#"{"summarizer": 5, "summarizer.backends": null}"#, r#"{"summarizer.backends": null, "summarizer": 5}"#] {
         let s = raw(text);
-        assert_eq!((s.backends.clone(), s.daily_calls), (Err(LIST_PARENT), Cap::Invalid), "{text}");
+        assert_eq!((s.backends.clone(), s.leftover_daily_stop), (Err(LIST_PARENT), true), "{text}");
     }
 }
 
-/// 0018 spec 2: the keys of the policy table reach the summarizer's settings through the same reload, and a change
+/// 0018 spec 2, as 0023 section 2 leaves it: the retry delays reach the summarizer's settings through the same reload, and a change
 /// is seen by the next run.
 #[test]
 fn the_new_policy_keys_reload_with_the_summarizer_settings() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let s = lab.core.summarizer.settings();
-    assert_eq!((s.session_calls_per_hour, s.breaker_failures, s.open_turn_cap_percent), (20, 3, 80));
-    lab.set(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "breaker_second_minutes": 30, "open_turn_cap_percent": 50}));
+    assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (360, 60));
+    lab.set(json!({"backends": ["anthropic"], "stuck_retry_minutes": 30, "limit_retry_minutes": 7}));
     lab.core.summarizer.reload();
     let s = lab.core.summarizer.settings();
-    assert_eq!((s.session_calls_per_hour, s.breaker_second_minutes, s.open_turn_cap_percent), (2, 30, 50));
+    assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (30, 7));
     // a wrong value falls back to its default
-    lab.set(json!({"backends": ["anthropic"], "session_calls_per_hour": 0}));
+    lab.set(json!({"backends": ["anthropic"], "stuck_retry_minutes": 0}));
     lab.core.summarizer.reload();
-    assert_eq!(lab.core.summarizer.settings().session_calls_per_hour, 20);
+    assert_eq!(lab.core.summarizer.settings().stuck_retry_minutes, 360);
 }
 
 #[test]
@@ -1428,7 +1366,7 @@ fn a_database_error_after_a_reached_call_still_logs_the_call_and_backs_off() {
     lab.sql("CREATE TEMP TRIGGER fail_cp BEFORE INSERT ON memory WHEN NEW.kind = 'checkpoint' BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
     lab.check(t + 6 * MIN);
     let log = lab.log();
-    assert_eq!(log.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("failed", true)], "recorded, counting toward the cap");
+    assert_eq!(log.iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("failed", true)], "recorded");
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.fails, s.retry, s.pending.is_some()), (1, Some(t + 11 * MIN), true));
     assert!(lab.checkpoints().is_empty());
@@ -2315,7 +2253,7 @@ fn a_clean_pushed_committed_session_records_no_1_for_its_digest_and_the_backend_
 
 #[test]
 fn a_digest_is_never_skipped_by_the_rule_even_with_the_switch_on() {
-    let s = scn_with(json!({"backends": ["claude", "anthropic"], "daily_calls": 5}));
+    let s = scn_with(json!({"backends": ["claude", "anthropic"]}));
     s.lab.core.summarizer.set_rule_on(true);
     // a digest holds no observation of the files or the tools: condition 1 fails whatever the git state
     assert_eq!(s.verdict(), "skip_rule:no:1");
@@ -2402,7 +2340,7 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     assert_eq!(start(Host::Codex, "b", t + 1000), None);
     assert_eq!(start(Host::Claude, "c", t + 2000).as_deref(), Some(summarizer::NO_BACKEND));
     // setup error: once per stop, then at most once per UTC day
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    lab.set(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.reload();
     let stop = |w: i64| lab.sql(&format!("INSERT OR REPLACE INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', 'backend not built'), ('summary_stop_ms_anthropic', '{w}')"));
     stop(t + 3000);
@@ -2416,22 +2354,11 @@ fn notices_each_kind_on_its_own_schedule_joined_with_a_space() {
     let tomorrow = ((t + 7000) / policy::DAY + 1) * policy::DAY + 1000;
     assert_eq!(start(Host::Codex, "h", tomorrow).as_deref(), Some(setup), "the next UTC day");
     lab.sql("DELETE FROM meta WHERE k IN ('summary_stop_cause_anthropic', 'summary_stop_ms_anthropic')");
-    // cap reached: at most once per UTC day, independent of the others
-    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({tomorrow}, 'written', 5)"));
-    // the reset is the end of the UTC day of the notice, with its date: the first midnight after it
-    let reset = membaton::localtime::Zone::Unavailable.at((tomorrow.div_euclid(policy::DAY) + 1) * policy::DAY);
-    let cap = format!("MemBaton's summarizer reached its daily limit of 1 calls; summaries wait until {reset}. Change `summarizer.daily_calls` in `~/.membaton/settings.json`.");
-    assert_eq!(start(Host::Codex, "i", tomorrow + 1000).as_deref(), Some(cap.as_str()));
-    assert_eq!(start(Host::Codex, "j", tomorrow + 2000), None);
+    // there is no cap notice any more: nothing is told in its place
+    assert_eq!(start(Host::Codex, "i", tomorrow + 1000), None);
     stop(tomorrow + 3000);
-    assert_eq!(start(Host::Codex, "k", tomorrow + 4000).as_deref(), Some(setup), "the setup notice alone: the cap was shown today");
-    // both at once on the other host, joined with a space
-    assert_eq!(start(Host::Claude, "l", tomorrow + 5000), Some(format!("{setup} {cap}")));
-    // a cap of 0 shows no cap notice
-    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
-    lab.core.summarizer.reload();
-    lab.sql("DELETE FROM meta WHERE k LIKE 'summary_%'");
-    assert_eq!(start(Host::Codex, "m", tomorrow + 6000), None);
+    assert_eq!(start(Host::Codex, "k", tomorrow + 4000).as_deref(), Some(setup), "a new stop");
+    assert_eq!(start(Host::Claude, "l", tomorrow + 5000).as_deref(), Some(setup), "on the other host too");
 }
 
 // ---- revision 17: unusable answers and usage limits (fake backend) ----
@@ -2640,16 +2567,34 @@ fn the_list_is_tried_in_order_and_a_run_falls_back_within_itself_except_on_a_tra
     assert_eq!((s.fails, s.pending.is_some()), (1, true));
 }
 
+/// A backend that runs `before` at each call, then answers as its fake.
+struct Before(Box<dyn Fn() + Send + Sync>, Arc<Fake>);
+
+impl Backend for Before {
+    fn call(&self, r: &Request) -> Reply {
+        (self.0)();
+        self.1.call(r)
+    }
+}
+
 #[test]
-fn the_cap_is_checked_between_calls_and_no_backend_left_ends_the_run_unchanged() {
-    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
-    let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+fn a_settings_change_is_checked_between_calls_and_no_backend_left_ends_the_run_unchanged() {
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
+    let [_, a] = own_fakes(&lab, ["claude", "anthropic"]);
     let t = lab.t;
     work(&lab, "A", t);
+    // the first backend's call finds the settings changed (a leftover `daily_calls` of 0 stops every call): the second call is not made
+    let (c, home) = (Fake::new([]), lab.home());
     c.push(Step::Setup("x"));
+    let change = move || {
+        let p = home.join("settings.json");
+        std::fs::write(&p, json!({"summarizer": {"backends": ["claude", "anthropic"], "daily_calls": 0}}).to_string()).unwrap();
+        set_mtime(&p, policy::wall_ms() + 60_000);
+    };
+    lab.core.summarizer.set_test_backend("claude", Arc::new(Before(Box::new(change), c)));
     lab.check(t + 6 * MIN);
     assert_eq!(rows(&lab), [row("claude", "haiku", "setup_error", true)]);
-    assert!(a.inputs().is_empty(), "the cap was reached before the second call");
+    assert!(a.inputs().is_empty(), "the settings changed before the second call");
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.pending.is_some(), s.fails), (true, 0));
     // four backends that all have a setup error: one row each, then no backend is available
@@ -3429,9 +3374,9 @@ fn forget_in(core: &Core, project: &str, id: i64) {
 
 #[test]
 fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_lacks_the_text() {
-    // the run's previous checkpoint is its own C (A -> B -> C), or a received B; the cap of one call keeps the next run for later
+    // the run's previous checkpoint is its own C (A -> B -> C), or a received B; its retry keeps the next run for later
     for received in [false, true] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let project = project_of(&lab);
         let anc = sum_row(&lab, "claude", "x", "AncestorText", &[], &[]);
         let b = sum_row(&lab, "codex", if received { "s1" } else { "A" }, "BText", &[anc], &[]);
@@ -3443,8 +3388,7 @@ fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_la
         let ses = in_flight(&lab, move |core| forget_in(&core, &project, anc));
         assert!(lab.fake.inputs()[0].contains(if received { "BText" } else { "CText" }), "{received}: the run started from its previous checkpoint");
         assert_eq!(lab.log(), [("A".to_string(), "source_gone".to_string(), lab.log()[0].2)]);
-        assert!(lab.log()[0].2.is_some(), "the call counts toward the cap");
-        assert!(summarizer::cap_reached(&lab.core.conn(), &lab.core.summarizer.settings(), &membaton::localtime::Zone::Unavailable, lab.t + 6 * MIN).unwrap());
+        assert!(lab.log()[0].2.is_some(), "the call reached the backend");
         assert_eq!(lab.checkpoints().len(), before, "nothing written");
         assert_eq!([b, c].map(|i| state_of(&lab, i)), ["forgotten", "forgotten"]);
         assert_eq!((ses.fails, ses.retry, ses.pending.is_some()), (0, Some(lab.t + 11 * MIN), true), "offset, pending and fails stay; retry in 5 minutes");
@@ -3512,7 +3456,7 @@ fn a_replay_writes_no_checkpoint_while_the_offset_and_the_prev_row_still_move() 
 fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
     // a forget or a purge during the call, then a valid skip answer (an input fault moves nothing, so it has no source check)
     for (purge, step) in [(false, Step::Skip), (true, Step::Skip)] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 3}));
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         let project = project_of(&lab);
         let own = sum_row(&lab, "codex", "A", "OwnText", &[], &[]);
@@ -3530,8 +3474,6 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         lab.sql(&format!("UPDATE session SET fails=2, retry_ms={}, handoff=1", t));
         let before = lab.ses(Host::Codex, "A");
         lab.core.summarizer.wake();
-        // one call only: the cap of the day ends the pass after the first run
-        lab.set(json!({"backends": ["anthropic"], "daily_calls": 1}));
         lab.check(t + 6 * MIN);
         let ses = lab.ses(Host::Codex, "A");
         let tag = format!("purge {purge}, {step:?}");
@@ -3540,7 +3482,6 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         assert_eq!(prev_points(&lab), Vec::<String>::new(), "{tag}");
         assert_eq!(lab.checkpoints().len(), usize::from(!purge), "{tag}: nothing written");
         // the next run chooses anew and the window is still there
-        lab.set(json!({"backends": ["anthropic"], "daily_calls": 5}));
         lab.fake.push(Step::Skip);
         lab.check(t + 11 * MIN);
         let input = lab.fake.inputs().pop().unwrap();
@@ -3711,8 +3652,7 @@ fn a3_r_a_handoff_an_agent_row_cited_before_it_was_served_is_read_once_served_al
 #[test]
 fn the_receipt_watermark_moves_on_written_and_skip_only() {
     for case in ["written", "skip", "malformed", "source_gone"] {
-        // one call a day: a source_gone run is not run again in the same pass
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let project = project_of(&lab);
         let own = sum_row(&lab, "codex", "A", "OwnGoal", &[], &[]);
         let b = handoff_row(&lab, "Y", "BGoal");
@@ -3828,9 +3768,9 @@ fn a_retired_summary_is_not_read_and_keeps_its_timestamps() {
     assert_eq!(policy::row_any(&lab.core.conn(), &project_of(&lab), s).unwrap().unwrap().state_changed_ms, Some(1));
 }
 
-/// A lab whose session A has S, an agent row and a received handoff R, with one call a day; their ids.
+/// A lab whose session A has S, an agent row and a received handoff R; their ids.
 fn three_inputs() -> (Lab, [i64; 3]) {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let s = sum_row(&lab, "codex", "A", "OwnGoal", &[], &[]);
     let a = agent_row(&lab, "A", "AgentGoal", &[]);
     let b = handoff_row(&lab, "Y", "BGoal");
@@ -4086,7 +4026,7 @@ fn a_violating_answer_gets_one_corrective_call_and_a_usable_second_answer_is_app
     assert_eq!(inputs.len(), 2);
     assert!(inputs[1].starts_with(&inputs[0]) && inputs[1].ends_with("\n\nYour answer used Katakana letters; answer again in English or Korean."), "the same input with the note");
     assert_eq!(outs(&lab), ["language", "written"]);
-    assert_eq!(reached(&lab), 2, "both calls count toward the cap");
+    assert_eq!(reached(&lab), 2, "both calls reached the backend");
     assert!(newest_cp(&lab).goal == "english goal", "the corrected answer is written");
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.offset, s.pending, s.fails, s.retry), (Some(len(&tp)), None, 0, None));
@@ -4112,13 +4052,21 @@ fn a_skipped_or_unusable_corrective_answer_applies_the_first_with_its_items_left
 
 #[test]
 fn without_room_for_a_corrective_call_the_first_answer_is_written_with_its_items_left_out() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
-    lab.fake.push(jp_answer());
+    // a leftover `daily_calls` of 0 is set while the first call is out: the corrective call is not made
+    let (f, home) = (Fake::new([]), lab.home());
+    f.push(jp_answer());
+    let change = move || {
+        let p = home.join("settings.json");
+        std::fs::write(&p, json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 0}}).to_string()).unwrap();
+        set_mtime(&p, policy::wall_ms() + 60_000);
+    };
+    lab.core.summarizer.set_test_backend("anthropic", Arc::new(Before(Box::new(change), f.clone())));
     pend(&lab, "A", "work", t);
     lab.check(t + 6 * MIN);
-    assert_eq!((lab.fake.inputs().len(), outs(&lab)), (1, vec!["written".to_string()]), "the cap allows no second call");
-    assert_left_out(&lab, "cap");
+    assert_eq!((f.inputs().len(), outs(&lab)), (1, vec!["written".to_string()]), "the settings allow no second call");
+    assert_left_out(&lab, "stop");
 }
 
 #[test]
@@ -4204,12 +4152,27 @@ fn a_final_write_rejected_or_source_gone_is_the_runs_outcome_and_ends_the_vendor
     assert_eq!(gone_run(&lab, 2, lab.t + 20 * MIN), 5 * MIN);
 }
 
+/// The backend of the lab's fake that writes `settings` (with a leftover `daily_calls` of 0) while its first call is out: no corrective call follows.
+fn stop_after_the_first_call(lab: &Lab, mut settings: Value) {
+    settings["summarizer"]["daily_calls"] = json!(0);
+    let home = lab.home();
+    let change = move || {
+        let p = home.join("settings.json");
+        std::fs::write(&p, settings.to_string()).unwrap();
+        set_mtime(&p, policy::wall_ms() + 60_000);
+    };
+    lab.core.summarizer.set_test_backend("anthropic", Arc::new(Before(Box::new(change), lab.fake.clone())));
+}
+
 #[test]
 fn with_metrics_off_or_a_replayed_write_no_fit_language_row_is_added() {
     let mut s = scn();
-    std::fs::write(s.lab.home().join("settings.json"), json!({"summarizer": {"backends": ["anthropic"], "daily_calls": 1}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    let metrics_off = json!({"summarizer": {"backends": ["anthropic"]}, "metrics": {"enabled": false}});
+    std::fs::write(s.lab.home().join("settings.json"), metrics_off.to_string()).unwrap();
     s.lab.reopen();
     let t = s.lab.t;
+    // no corrective call follows the first answer (a leftover stop is set while it is out)
+    stop_after_the_first_call(&s.lab, metrics_off);
     s.lab.fake.push(jp_answer());
     pend(&s.lab, "A", "work", t);
     s.lab.check(t + 6 * MIN);
@@ -4236,10 +4199,13 @@ fn an_item_whose_foreign_letters_sit_only_in_a_redacted_value_is_kept() {
     // A: English and a password value holding one Katakana letter (redacted when stored); B: three Katakana letters
     let a = "check the login password=Zq7\u{30C6}rT9vW2xK";
     for corrective in [false, true] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": if corrective { 10 } else { 1 }}));
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         lab.fake.push(answer("english goal", &[a, &format!("{JP} item")], "w", &[], &[], &["n"]));
         if corrective {
             lab.fake.push(Step::Skip);
+        } else {
+            // no corrective call follows the first answer (a leftover stop is set while it is out)
+            stop_after_the_first_call(&lab, json!({"summarizer": {"backends": ["anthropic"]}}));
         }
         pend(&lab, "A", "work", lab.t);
         lab.check(lab.t + 6 * MIN);
@@ -4557,151 +4523,6 @@ fn a_test_whose_time_ran_out_during_its_preparation_makes_no_call() {
 
 // ---- 0018 P3: call accounting ----
 
-#[test]
-fn an_hourly_guard_defers_a_session_without_a_failure_and_the_oldest_call_frees_a_place() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work 0")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.check(t + 6 * MIN);
-    for (i, at) in [(1, 7), (2, 14)] {
-        append(&tp, &[xu(&format!("work {i}"))]);
-        lab.stop(Host::Codex, "A", &tp, t + at * MIN);
-        lab.check(t + (at + 6) * MIN);
-    }
-    // two reached calls of this session within the hour: the third is deferred, not failed, and not sent
-    assert_eq!(lab.fake.inputs().len(), 2, "no call beyond session_calls_per_hour");
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.fails, s.pending.is_some()), (0, true));
-    assert_eq!(s.retry, Some(t + 6 * MIN + 60 * MIN), "due when the oldest counted call leaves the hour");
-    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("hourly"));
-    // the oldest call has left the hour: the same input goes out
-    lab.check(t + 67 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 3);
-    assert_eq!(lab.ses(Host::Codex, "A").pending, None);
-}
-
-
-/// A backend that answers like the fake but moves the shared clock on by `step` ms during each call, so the run's own
-/// calls carry their own times.
-struct Ticking {
-    clock: Arc<std::sync::atomic::AtomicI64>,
-    step: i64,
-    script: Mutex<std::collections::VecDeque<Step>>,
-    calls: Mutex<Vec<(i64, String)>>,
-}
-
-impl Ticking {
-    fn new(clock: &Arc<std::sync::atomic::AtomicI64>, step: i64, script: impl IntoIterator<Item = Step>) -> Arc<Ticking> {
-        Arc::new(Ticking { clock: clock.clone(), step, script: Mutex::new(script.into_iter().collect()), calls: Mutex::default() })
-    }
-}
-
-impl Backend for Ticking {
-    fn call(&self, req: &Request) -> Reply {
-        let at = self.clock.fetch_add(self.step, std::sync::atomic::Ordering::SeqCst);
-        self.calls.lock().unwrap().push((at, req.input.chars().take(12).collect()));
-        let step = self.script.lock().unwrap().pop_front().unwrap_or_else(|| fake::checkpoint("tick"));
-        Fake::new([step]).call(req)
-    }
-}
-
-#[test]
-fn the_daily_count_uses_each_calls_own_time_across_utc_midnight_and_counts_a_run_s_calls_once() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "claude": {"model": "sonnet"}, "daily_calls": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    // the first backend's call is made 20 s before UTC midnight, the next backend's 20 s after it: each call counts on its own day, so the
-    // cap of one does not stop the second
-    let midnight = (t.div_euclid(policy::DAY) + 1) * policy::DAY;
-    let clock = Arc::new(std::sync::atomic::AtomicI64::new(midnight - 20_000));
-    let (first, second) = (Ticking::new(&clock, 40_000, [Step::Setup("x")]), Ticking::new(&clock, 40_000, []));
-    lab.core.summarizer.set_test_backend("claude", first.clone());
-    lab.core.summarizer.set_test_backend("anthropic", second.clone());
-    // due at once, without waiting for idle time
-    lab.sql("UPDATE session SET handoff=1");
-    summarizer::check(&lab.core, &|| clock.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!((first.calls.lock().unwrap().len(), second.calls.lock().unwrap().len()), (1, 1), "{:?}", lab.log());
-    let times: Vec<i64> = {
-        let c = lab.core.conn();
-        let mut st = c.prepare("SELECT at_ms FROM summary_log ORDER BY rowid").unwrap();
-        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
-    };
-    assert_eq!(times, [midnight - 20_000, midnight + 20_000], "rows carry the times of their calls");
-    let conn = lab.core.conn();
-    let per_day = |d: i64| conn.query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND at_ms >= ?1 AND at_ms < ?2", [d, d + policy::DAY], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!((per_day(midnight - policy::DAY), per_day(midnight)), (1, 1));
-}
-
-#[test]
-fn a_call_that_reached_nothing_is_not_counted_by_the_hourly_guard() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "daily_calls": 50}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    for k in 0..3 {
-        lab.fake.push(Step::Unreached);
-        lab.check(t + (6 + 70 * k) * MIN);
-        lab.sql("UPDATE session SET retry_ms=NULL");
-    }
-    // three failed launches (a local failure, no row with a latency) leave the room of two untouched
-    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'summary_breaker_%'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "and never advance a provider streak");
-    lab.check(t + 6 * MIN + 210 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes().last().map(String::as_str)), (1, Some("written")));
-}
-
-#[test]
-fn the_hourly_count_is_per_host_and_session() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 2, "daily_calls": 50}));
-    let (t, ta, tb) = (lab.t, lab.transcript("a"), lab.transcript("b"));
-    append(&ta, &[xu("work a")]);
-    append(&tb, &[cu("work b")]);
-    // two reached calls of the codex session use its room of two
-    lab.pending(Host::Codex, "A", &ta, t);
-    lab.check(t + 6 * MIN);
-    append(&ta, &[xu("more a")]);
-    lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
-    lab.check(t + 13 * MIN);
-    assert_eq!(lab.outcomes(), ["written", "written"]);
-    append(&ta, &[xu("third a")]);
-    lab.stop(Host::Codex, "A", &ta, t + 14 * MIN);
-    // the same id on the other host is another session
-    lab.pending(Host::Claude, "A", &tb, t + 14 * MIN);
-    lab.check(t + 20 * MIN);
-    let by_host = |h: &str| lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE host=?1 AND latency_ms IS NOT NULL", [h], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!((by_host("codex"), by_host("claude")), (2, 1), "the claude session ran, the codex one waits");
-    let s = lab.ses(Host::Codex, "A");
-    assert_eq!((s.fails, s.retry), (0, Some(t + 6 * MIN + 60 * MIN)));
-    assert_eq!(lab.col(Host::Codex, "A", "retry_reason").as_deref(), Some("hourly"));
-    // a restart keeps the deferral; no call before it, the same input after it
-    let mut lab = lab;
-    lab.reopen();
-    lab.check(t + 30 * MIN);
-    assert_eq!(by_host_codex(&lab), 2);
-    lab.check(t + 6 * MIN + 61 * MIN);
-    assert_eq!(by_host_codex(&lab), 3);
-}
-
-fn by_host_codex(lab: &Lab) -> i64 {
-    lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE host='codex' AND latency_ms IS NOT NULL", [], |r| r.get(0)).unwrap()
-}
-
-#[test]
-fn a_language_correction_is_guarded_like_any_other_attempt() {
-    // a room of one: the first answer stands, the corrective call is not made, and no failure is counted
-    let lab = Lab::new(json!({"backends": ["anthropic"], "session_calls_per_hour": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
-    lab.check(t + 6 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (1, vec!["written".to_string()]));
-    assert_eq!(lab.ses(Host::Codex, "A").fails, 0);
-}
-
 
 /// `n` pending sessions of the codex host, each with one turn of work.
 fn pending_n(lab: &Lab, n: usize, w: i64) {
@@ -4717,50 +4538,46 @@ fn breaker_state(lab: &Lab, b: &str) -> Option<Value> {
 }
 
 #[test]
-fn consecutive_transient_failures_open_a_circuit_probe_once_and_close_it_on_a_usable_response() {
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "breaker_failures": 3, "daily_calls": 100, "session_calls_per_hour": 50}));
-    let t = lab.t;
-    pending_n(&lab, 8, t);
-    // the six calls that reach the failing backend: three, then one probe at each of the next three cooldowns
-    for _ in 0..6 {
-        lab.fake.push(Step::Other);
+fn a_call_that_reached_nothing_advances_no_provider_streak_and_leaves_no_row_with_a_latency() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    for k in 0..3 {
+        lab.fake.push(Step::Unreached);
+        lab.check(t + (6 + 70 * k) * MIN);
+        lab.sql("UPDATE session SET retry_ms=NULL");
     }
-    // one pass: three reached failures open the circuit, the rest wait without a call and without a failure
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 3);
-    let st = breaker_state(&lab, "anthropic").unwrap();
-    assert_eq!((st["streak"].as_i64(), st["stage"].as_i64(), st["until"].as_i64()), (Some(3), Some(1), Some(t + 11 * MIN)));
-    assert_eq!(st["reason"], "transient");
-    let waiting: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE fails=0 AND retry_reason='circuit' AND retry_ms=?1", [t + 11 * MIN], |r| r.get(0)).unwrap();
-    assert_eq!(waiting, 5, "the others are due when the circuit allows a probe");
-    lab.check(t + 9 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 3, "no extra probe while blocked");
-    // a restart keeps the circuit
-    lab.reopen();
-    lab.check(t + 10 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 3);
-    // after the first cooldown a single probe goes out; its failure opens the second cooldown for everyone
-    lab.check(t + 12 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 4, "one probe for many pending sessions");
-    let st = breaker_state(&lab, "anthropic").unwrap();
-    assert_eq!((st["streak"].as_i64(), st["stage"].as_i64(), st["until"].as_i64()), (Some(4), Some(2), Some(t + 12 * MIN + 15 * MIN)));
-    // the later cooldown after the next failed probe, and it stays the later one
-    lab.check(t + 28 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 5);
-    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 28 * MIN + 60 * MIN);
-    lab.check(t + 89 * MIN);
-    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["stage"], 3);
-    assert_eq!(lab.fake.inputs().len(), 6);
-    // a usable response closes it: the probe succeeds and the waiting sessions go on in the same pass
-    let w = t + 89 * MIN + 61 * MIN;
-    lab.check(w);
-    assert_eq!(breaker_state(&lab, "anthropic").map(|_| ()), None, "closed");
-    assert!(lab.fake.inputs().len() > 7, "the other sessions went on: {}", lab.fake.inputs().len());
+    // three failed launches (a local failure, no row with a latency)
+    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM meta WHERE k LIKE 'summary_breaker_%'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "and never advance a provider streak");
+    lab.check(t + 6 * MIN + 210 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes().last().map(String::as_str)), (1, Some("written")));
 }
 
 #[test]
+fn a_language_correction_is_guarded_like_any_other_attempt() {
+    // the circuit opens while the first call is out: the first answer stands, the corrective call is not made, and no failure is counted
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
+    let core = Arc::downgrade(&lab.core);
+    let until = t + 6 * MIN + 15 * MIN;
+    during_the_call(&lab, move || {
+        let open = json!({"streak": 3, "until": until, "reason": "transient"}).to_string();
+        core.upgrade().unwrap().conn().execute("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', ?1)", [open]).unwrap();
+    });
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (1, vec!["written".to_string()]));
+    assert_eq!(lab.ses(Host::Codex, "A").fails, 0);
+}
+
+
+#[test]
 fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_test_may_bypass_and_close_it() {
-    let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "breaker_failures": 2, "daily_calls": 100, "session_calls_per_hour": 50}));
+    let lab = Lab::new(json!({"backends": ["claude", "anthropic"]}));
     let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
     let t = lab.t;
     pending_n(&lab, 3, t);
@@ -4777,12 +4594,13 @@ fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_
     }
     lab.check(t + 80 * MIN);
     assert_eq!(breaker_state(&lab, "claude").and_then(|s| s["streak"].as_i64()), Some(1));
-    // two in a row open it: the head backend's circuit defers the run, and the second backend is never called
+    // three in a row open it: the head backend's circuit defers the run, and the second backend is never called
     lab.sql("UPDATE session SET retry_ms=NULL, fails=0, pending_ms=0");
+    c.push(Step::Other);
     c.push(Step::Other);
     lab.check(t + 160 * MIN);
     let st = breaker_state(&lab, "claude").unwrap();
-    assert_eq!(st["stage"], 1);
+    assert_eq!((st["streak"].as_i64(), st["until"].as_i64()), (Some(3), Some(t + 160 * MIN + 15 * MIN)));
     lab.sql("UPDATE session SET retry_ms=NULL, pending_ms=0");
     lab.check(t + 161 * MIN);
     assert_eq!(a.inputs().len(), 0, "a transient outage never routes work to another vendor");
@@ -4796,11 +4614,13 @@ fn the_circuit_never_moves_work_to_another_backend_ignores_local_failures_and_a_
 
 #[test]
 fn a_provider_retry_time_is_a_lower_bound_for_the_session_and_the_circuit_and_a_pause_only_grows() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "breaker_failures": 1, "limit_retry_minutes": 30, "daily_calls": 100}));
+    let lab = Lab::new(json!({"backends": ["anthropic"], "limit_retry_minutes": 30}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    // a 503 with a retry time 3 hours out: the 5 minute backoff and the 5 minute first cooldown both wait for it
+    // two reached failures before: this one is the third and opens the circuit
+    lab.sql("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', '{\"streak\": 2, \"until\": 0, \"reason\": \"\"}')");
+    // a 503 with a retry time 3 hours out: the 5 minute backoff and the 15 minute cooldown both wait for it
     lab.fake.push(Step::Delayed(t + 6 * MIN + 180 * MIN));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.ses(Host::Codex, "A").retry, Some(t + 186 * MIN));
@@ -4835,7 +4655,7 @@ impl Backend for Nap {
 
 #[test]
 fn an_explicit_test_is_logged_at_its_start_not_its_completion() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.set_test_backend("anthropic", Arc::new(Nap));
     let before = policy::wall_ms();
     let v = summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(1_830_000))).unwrap();
@@ -4849,8 +4669,8 @@ fn an_explicit_test_is_logged_at_its_start_not_its_completion() {
 
 #[test]
 fn settings_changed_during_a_backends_preparation_stop_the_run_and_its_sample_before_the_call() {
-    for withdrawn in [json!({"backends": ["anthropic"], "daily_calls": 0}), json!({"backends": [], "daily_calls": 50})] {
-        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 50}));
+    for withdrawn in [json!({"backends": ["anthropic"], "daily_calls": 0}), json!({"backends": []})] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let (prepared, go) = hold_prepare(&lab);
         let (t, tp) = (lab.t, lab.transcript("a"));
         append(&tp, &[xu("work")]);
@@ -4860,7 +4680,7 @@ fn settings_changed_during_a_backends_preparation_stop_the_run_and_its_sample_be
         let w = t + 8 * MIN;
         let run = std::thread::spawn(move || summarizer::check(&core, &move || w));
         prepared.recv_timeout(Duration::from_secs(30)).unwrap();
-        // consent withdrawn or the cap lowered after the settings were read and while the backend was being prepared
+        // consent withdrawn or a leftover stop set after the settings were read and while the backend was being prepared
         lab.set(withdrawn.clone());
         go.send(()).unwrap();
         run.join().unwrap();
@@ -4871,33 +4691,29 @@ fn settings_changed_during_a_backends_preparation_stop_the_run_and_its_sample_be
 
 #[test]
 fn a_store_failure_after_a_transient_language_correction_keeps_the_streak_and_the_retry_floor() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "breaker_failures": 1, "daily_calls": 100}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    let tb = lab.transcript("b");
-    append(&tb, &[xu("work b")]);
-    lab.pending(Host::Codex, "B", &tb, t + 1);
     // the answer is in the wrong language; the corrective call fails transiently with a provider retry time 3 hours out; then
     // the write fails with a database error
     lab.fake.push(Step::Answer(json!({"skip": false, "decisions": [], "conflicts": [], "goal": "привет мир", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string()));
     lab.fake.push(Step::Delayed(t + 6 * MIN + 180 * MIN));
     lab.sql("CREATE TEMP TRIGGER fail_cp BEFORE INSERT ON memory WHEN NEW.kind = 'checkpoint' BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;");
     lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "the other pending session is held back by the circuit, not called");
-    let b = lab.ses(Host::Codex, "B");
-    assert_eq!((b.fails, b.retry), (0, Some(t + 186 * MIN)));
+    assert_eq!(lab.fake.inputs().len(), 2);
     let s = lab.ses(Host::Codex, "A");
     assert_eq!((s.fails, s.pending.is_some()), (1, true));
     assert!(s.retry >= Some(t + 186 * MIN), "{:?}", s.retry);
     let st = breaker_state(&lab, "anthropic").expect("the transient failure of the correction was seen");
-    assert_eq!((st["streak"].as_i64(), st["until"].as_i64()), (Some(1), Some(t + 186 * MIN)));
-    // a restart keeps it: still no call before the deadline
+    // the usable first answer ended the streak, the transient failure of the correction is the first of a new one: no circuit yet
+    assert_eq!((st["streak"].as_i64(), st["until"].as_i64().unwrap_or(0)), (Some(1), 0));
+    // a restart keeps the session's retry floor: still no call before it
     let mut lab = lab;
     lab.reopen();
     lab.check(t + 60 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2);
-    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 186 * MIN);
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["streak"], 1);
 }
 
 // ---- 0018 P4: open turns, fair scheduling, retained sessions and the daily default ----
@@ -4908,21 +4724,6 @@ fn open_turn(lab: &Lab, host: Host, sid: &str, tp: &Path, w: i64) {
     std::fs::OpenOptions::new().create(true).append(true).open(tp).unwrap();
     lab.hook(host, "session-start", sid, Some(tp), w);
     lab.hook(host, "prompt", sid, Some(tp), w);
-}
-
-#[test]
-fn a_missing_daily_cap_is_unlimited_and_never_stops_calls() {
-    let d = TempDir::new("cap");
-    assert_eq!(settings::load(d.path(), &|_| None).settings.summarizer.daily_calls, settings::Cap::Off);
-    let lab = Lab::new(json!({"backends": ["anthropic"]}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    // 300 reached calls of other sessions today
-    lab.sql(&format!("WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 299)
-        INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) SELECT {}, 'codex', 'other', 'anthropic', 'm', 'written', 5 FROM n", t));
-    lab.check(t + 6 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "no cap is set");
 }
 
 #[test]
@@ -4966,7 +4767,7 @@ fn explicit_prune_and_the_tick_keep_unsent_and_retrying_sessions_and_delete_idle
 
 #[test]
 fn a_backlog_beyond_the_pass_bound_rotates_so_every_session_gets_its_piece() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     // what is tested is a backlog one past the bound, not the number 100: the debug seam sets a bound this daemon reaches with few sessions
     const BOUND: usize = 10;
     lab.core.summarizer.set_pass_limit(BOUND);
@@ -5017,7 +4818,7 @@ const NOON: i64 = 12 * policy::HOUR;
 #[test]
 fn an_open_turn_with_no_host_process_ends_at_exactly_twelve_idle_times_without_growth() {
     // the control of the 59-minute growth above: with no growth the same session is closed at the 60th minute, not before
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 10, "open_turn_cap_percent": 50}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = next_day_at(&lab, 12 * policy::HOUR);
     let tp = lab.transcript("a");
     open_turn(&lab, Host::Codex, "A", &tp, t);
@@ -5056,7 +4857,7 @@ fn open_turn_candidates_without_a_usable_transcript_or_backend_cost_nothing_and_
 /// go ahead of the old tail; a session runs once per round; the next round starts again with the handoffs, then the newest.
 #[test]
 fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_and_newer_work_go_ahead_of_the_old_tail() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.set_pass_limit(2);
     let t = lab.t;
     let add = |sid: &str, at: i64| {
@@ -5373,10 +5174,10 @@ fn an_open_turn_is_pruned_only_when_its_host_process_is_known_to_have_ended() {
     }
 }
 
-/// R2 (recheck): the opt-out clears the partial, retry, fault and hold of an open input and its attribution without a Stop, whether
-/// or not the session is pending.
+/// R2 as 0023 section 1 changes it: a pause keeps the partial, retry, fault and hold of an open input without a Stop, whether or not the
+/// session is pending; the next turn after the pause starts anew in the main worktree.
 #[test]
-fn turning_the_summarizer_off_clears_the_summary_state_of_a_session_that_is_not_pending() {
+fn turning_the_summarizer_off_keeps_the_summary_state_of_a_session_that_is_not_pending() {
     {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let (t, tp) = (lab.t, lab.transcript("a"));
@@ -5388,12 +5189,12 @@ fn turning_the_summarizer_off_clears_the_summary_state_of_a_session_that_is_not_
         lab.sql("UPDATE session SET retry_ms=1, retry_reason='x', hold_reason='policy', hold_record_sha='h', hold_settings_sha='s'");
         lab.set(json!({"backends": []}));
         lab.check(t + 3 * MIN);
-        for col in ["summary_more", "retry_ms", "retry_reason", "hold_reason", "hold_record_sha", "fault_end_offset", "fault_phase", "fault_prefix", "block_len"] {
-            let v = lab.col(Host::Codex, "A", col);
-            assert!(matches!(v.as_deref(), None | Some("0")), "{col} = {v:?}");
+        // a pause deletes nothing held: the retry and the hold stay as they were
+        for col in ["retry_ms", "retry_reason", "hold_reason", "hold_record_sha"] {
+            assert!(lab.col(Host::Codex, "A", col).is_some(), "{col} was kept");
         }
-        assert!(lab.meta("summary_open_codex_A").is_none());
-        // on again after a move: the next turn starts anew in the main worktree
+        lab.sql("UPDATE session SET retry_ms=NULL, retry_reason=NULL, hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL");
+        // on again after a move: the open input kept its attribution, so its work still names the worktree it began in, and the turn after it the main one
         let first = lab.checkpoints().len();
         lab.set(json!({"backends": ["anthropic"]}));
         append(&tp, &[xu("n"), xa("done")]);
@@ -5406,7 +5207,7 @@ fn turning_the_summarizer_off_clears_the_summary_state_of_a_session_that_is_not_
         let main = lab.core.conn().query_row("SELECT worktree_id FROM session WHERE session_id='A'", [], |r| r.get::<_, String>(0)).unwrap();
         let rows = lab.checkpoints();
         assert!(rows.len() > first && rows.iter().filter(|r| r.worktree_id.as_deref() == Some(main.as_str())).count() >= 1);
-        assert_eq!(rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count(), first);
+        assert_eq!(rows.iter().filter(|r| r.worktree_id.as_deref() == Some(wt.as_str())).count(), first + 1, "the kept open input names its own worktree");
     }
 }
 
@@ -5476,46 +5277,6 @@ fn ack_shown(lab: &Lab, host: Host, sid: &str, shown: &[String], w: i64) {
 }
 
 #[test]
-fn a_paused_session_is_told_once_per_episode_until_acknowledged_and_again_each_utc_day() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
-    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
-    append(&tp, &[xu("secret work text")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    let day = t.div_euclid(policy::DAY);
-    // the next prompt of the running session carries the notice, user-only and with no transcript text
-    let r1 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
-    let msg = system_message(&r1).expect("a systemMessage: automatic calls are paused and this session has pending work");
-    assert!(msg.contains("summarizer.daily_calls") && !msg.contains("secret work text"), "{msg}");
-    let token = wait_token(&r1).expect("a wait receipt");
-    assert!(token.ends_with(&format!(":{day}")), "{token}");
-    // not acknowledged (the hook's output was lost): the same episode is sent again at the next hook
-    let r2 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2000);
-    assert_eq!(wait_token(&r2).as_deref(), Some(token.as_str()), "stable identity within the episode");
-    // a malformed, a stale and a foreign receipt change nothing and never reach the ledger
-    ack_shown(&lab, Host::Codex, "A", &["wait1:x:1".into(), format!("wait1:999999:{day}"), format!("wait1:{}:{}", &token[6..token.rfind(':').unwrap()], day - 1)], t + 2500);
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2600)).is_some(), "still unacknowledged");
-    // the matching receipt ends it, a duplicate of it too
-    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3000);
-    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3100);
-    let r3 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4000);
-    assert!(system_message(&r3).is_none() && wait_token(&r3).is_none(), "{r3:?}");
-    // a persistent daily deferral reminds once on each UTC day
-    let tomorrow = (day + 1) * policy::DAY + 1000;
-    let r4 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow);
-    let again = wait_token(&r4).expect("the reminder of the next UTC day");
-    assert_eq!(again, format!("{}:{}", &token[..token.rfind(':').unwrap()], day + 1));
-    // recovery invalidates the episode: a later pause is a new one with its own id
-    lab.set(json!({"backends": ["openai"]}));
-    lab.core.summarizer.reload();
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 1000)).is_none(), "no wait, no notice");
-    lab.set(json!({"backends": ["openai"], "daily_calls": 0}));
-    lab.core.summarizer.reload();
-    let r5 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 2000);
-    assert_ne!(wait_token(&r5).expect("a new episode"), again);
-}
-
-#[test]
 fn the_wait_notice_rides_a_resume_skip_alone_survives_a_restart_and_takes_acks_in_any_order() {
     let mut lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
     let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
@@ -5554,40 +5315,33 @@ fn the_wait_notice_rides_a_resume_skip_alone_survives_a_restart_and_takes_acks_i
 
 #[test]
 fn a_notice_that_does_not_fit_is_not_issued_and_a_start_shows_a_covered_global_wait_once() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 1}));
-    let (t, tp, tq) = (next_day_at(&lab, NOON), lab.transcript("a"), lab.transcript("b"));
+    let lab = Lab::new(json!({"backends": ["openai"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
     append(&tp, &[xu("work")]);
     lab.pending(Host::Codex, "A", &tp, t);
-    lab.hook(Host::Codex, "session-start", "B", Some(&tq), t);
-    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({t}, 'written', 5)"));
+    // the leftover stop comes after the session's own start, which would spend the host's mark
+    lab.set(json!({"backends": ["openai"], "daily_calls": 0}));
+    lab.core.summarizer.reload();
     let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
     // no room: nothing is issued, so nothing can be acknowledged or count as delivered
     assert!(summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| false).unwrap().is_none());
-    assert_eq!(lab.col(Host::Codex, "A", "wait_issued_day"), None);
     let id = lab.col(Host::Codex, "A", "wait_id").expect("the episode is kept");
-    let day = t.div_euclid(policy::DAY);
+    assert_eq!(lab.col(Host::Codex, "A", "wait_ack_id"), None);
     // a start carries the session's own notice, and the host's global notice of the same wait stays out: once, not twice
     let start = lab.hook(Host::Codex, "session-start", "A", Some(&tp), t + 2000);
     let n = start.notice.clone().expect("a notice");
-    assert_eq!(n.matches("daily limit").count(), 1, "{n}");
-    assert_eq!(wait_token(&start).unwrap(), format!("wait1:{id}:{day}"));
+    assert_eq!(n.matches("removed setting").count(), 1, "{n}");
+    assert_eq!(wait_token(&start).unwrap(), format!("wait1:{id}"));
     // another session without work still gets the host's notice: its mark was not spent
     let other = lab.hook(Host::Codex, "session-start", "C", Some(&lab.transcript("c")), t + 2500);
-    assert!(other.notice.as_deref().is_some_and(|n| n.contains("daily limit of 1 calls")) && wait_token(&other).is_none(), "{other:?}");
+    assert!(other.notice.as_deref().is_some_and(|n| n.contains("summarizer.daily_calls")) && wait_token(&other).is_none(), "{other:?}");
     // no ack: the next prompt sends it again; the ack ends it
     let p = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 3000);
-    let reset = membaton::localtime::Zone::Unavailable.at((day + 1) * policy::DAY);
-    assert!(system_message(&p).is_some_and(|m| m.contains(&format!("wait until {reset}. Change"))), "{p:?} {reset}");
+    assert!(system_message(&p).is_some_and(|m| m.contains("Delete ") && m.contains("summarizer.daily_calls")), "{p:?}");
     ack_shown(&lab, Host::Codex, "A", &[wait_token(&p).unwrap()], t + 3500);
     assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4000)).is_none());
-    // a clock set back never moves a receipt to an earlier day
-    let tomorrow = (day + 1) * policy::DAY + 1000;
-    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({tomorrow}, 'written', 5)"));
-    let next = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 1000);
-    assert_eq!(wait_token(&next).unwrap(), format!("wait1:{id}:{}", day + 1), "the reminder of the new day");
-    let back = lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow - policy::DAY / 2);
-    assert!(back.lost.iter().all(|t| !t.starts_with("wait1:") || t.ends_with(&format!(":{}", day + 1))), "{back:?}");
+    // and it is not told again on a later day
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 3 * policy::DAY)).is_none(), "no daily reminder");
 }
 
 #[test]
@@ -5662,10 +5416,10 @@ fn each_wait_reason_has_its_own_episode_and_a_session_never_borrows_another_sess
     assert!(wait_token(&prompt(Host::Codex, "B", &b, t + 8000)).is_none());
     assert!(wait_token(&prompt(Host::Codex, "A", &a, t + 8000)).is_some(), "A is still owed");
     // a delay: the retry time of the stored reason, in UTC; once it has passed there is no wait
-    lab.sql(&format!("UPDATE session SET hold_reason=NULL, retry_ms={}, retry_reason='hourly' WHERE host='codex' AND session_id='A'", t + 2 * 3_600_000));
+    lab.sql(&format!("UPDATE session SET hold_reason=NULL, retry_ms={}, retry_reason='circuit' WHERE host='codex' AND session_id='A'", t + 2 * 3_600_000));
     let d = prompt(Host::Codex, "A", &a, t + 9000);
     let m = system_message(&d).expect("a delay notice");
-    assert!(m.contains("summarizer.session_calls_per_hour") && m.contains(&summarizer::utc(t + 2 * 3_600_000)), "{m}");
+    assert!(m.contains("repeated backend failures") && m.contains(&summarizer::utc(t + 2 * 3_600_000)), "{m}");
     lab.sql("UPDATE session SET retry_reason='transient' WHERE host='codex' AND session_id='A'");
     assert!(system_message(&prompt(Host::Codex, "A", &a, t + 10_000)).is_some_and(|m| m.contains("temporary backend failure")));
     assert!(prompt(Host::Codex, "A", &a, t + 3 * 3_600_000).lost.is_empty(), "the retry time passed: nothing waits");
@@ -5738,33 +5492,6 @@ fn broken_settings_stop_automatic_work_and_a_running_session_is_told_each_time_w
 }
 
 #[test]
-fn receipts_cross_utc_midnight_in_order_and_out_of_order() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    let day = t.div_euclid(policy::DAY);
-    let last = (day + 1) * policy::DAY - 1;
-    // issued in the last millisecond of a UTC day: the receipt carries that day
-    let r0 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), last);
-    let tok0 = wait_token(&r0).unwrap();
-    assert!(tok0.ends_with(&format!(":{day}")), "{tok0}");
-    // its ack arrives after midnight, with no newer issue: it applies
-    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&tok0), last + 1);
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last + 2)).is_some(), "the first millisecond of the next day: the daily reminder is due again");
-    let tok1 = wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last + 3)).unwrap();
-    assert!(tok1.ends_with(&format!(":{}", day + 1)), "{tok1}");
-    // acks in the reverse order of their issue: the newer applies, the older day's is stale and ignored, neither goes backwards
-    ack_shown(&lab, Host::Codex, "A", &[tok1.clone(), tok0.clone()], last + 4);
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last + 5)).is_none());
-    assert_eq!(lab.col(Host::Codex, "A", "wait_ack_day"), Some((day + 1).to_string()));
-    // a clock set back to the old day: no notice, and no receipt for an earlier day
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), last - policy::DAY / 2)).is_none());
-    assert_eq!(lab.col(Host::Codex, "A", "wait_ack_day"), Some((day + 1).to_string()));
-}
-
-#[test]
 fn the_lost_row_notice_the_wait_notice_a_late_start_and_a_resend_fit_together_on_both_hosts() {
     for host in [Host::Claude, Host::Codex] {
         let mut lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
@@ -5821,8 +5548,8 @@ fn malformed_settings_at_a_session_start_are_told_once_not_twice() {
 #[test]
 fn a_start_suppresses_only_the_global_notice_its_own_notice_covers_and_the_whole_output_fits() {
     for host in [Host::Claude, Host::Codex] {
-        let mut lab = Lab::new(json!({"backends": ["claude", "anthropic"], "daily_calls": 1}));
-        std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["claude", "anthropic"], "daily_calls": 1}, "inject": {"session_start": {"max_tokens": 3000, "decisions": 150}}}).to_string()).unwrap();
+        let mut lab = Lab::new(json!({"backends": ["claude", "anthropic"], "daily_calls": 0}));
+        std::fs::write(lab.home().join("settings.json"), json!({"summarizer": {"backends": ["claude", "anthropic"], "daily_calls": 0}, "inject": {"session_start": {"max_tokens": 3000, "decisions": 150}}}).to_string()).unwrap();
         lab.reopen();
         let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
         append(&tp, &[if host == Host::Codex { xu("work") } else { cu("work") }]);
@@ -5835,16 +5562,15 @@ fn a_start_suppresses_only_the_global_notice_its_own_notice_covers_and_the_whole
                 3_000_000 + i, "x".repeat(120), "y".repeat(200), t + 30 * policy::DAY
             ));
         }
-        // the daily limit is reached, anthropic is stopped, openai is at its usage limit; the session also has an unshown lost row
-        lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({t}, 'written', 5)"));
+        // a leftover daily stop holds, claude is stopped, anthropic is at its usage limit; the session also has an unshown lost row
         lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_claude', 'backend not built'), ('summary_stop_ms_claude', '{t}'), ('summary_limit_until_anthropic', '{}')", t + 3_600_000));
         lab.sql(&format!("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state) VALUES ('{}', 'A', 'lostnonce', 'prompt', 2, {t}, 'lost')", host.as_str()));
         let mut q = lab.req(host, "session-start", "A", Some(&tp));
         q.source = Some("startup".into());
         let r = lab.core.hook_at(host, &q, t + 1000);
         let n = r.notice.clone().expect("notices");
-        // its own notice names the daily limit; the stop and the usage limit are other causes and keep their own notices
-        assert_eq!(n.matches("daily limit").count(), 1, "{host:?}: {n}");
+        // its own notice names the leftover setting; the stop and the usage limit are other causes and keep their own notices
+        assert_eq!(n.matches("removed setting").count(), 1, "{host:?}: {n}");
         assert!(n.contains("backend claude is stopped: backend not built"), "{host:?}: {n}");
         assert!(n.contains("anthropic usage limit"), "{host:?}: {n}");
         assert!(n.contains("did not reach this session") && wait_token(&r).is_some(), "{host:?}: {n}");
@@ -9680,186 +9406,6 @@ fn the_advertised_polite_target_reaches_the_task_it_names_and_never_a_default_on
     }
 }
 
-// ---- U139: a clock set back before the daily window's start ----
-
-/// A lab whose window is the UTC day after the one of lab.t (rolled by a read at its start), a finite limit of 1 and one pending session.
-fn behind_lab(calls_in_window: bool) -> (Lab, std::path::PathBuf, i64) {
-    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 1}));
-    let (t, tp) = (lab.t, lab.transcript("a"));
-    append(&tp, &[xu("work")]);
-    lab.pending(Host::Codex, "A", &tp, t);
-    let next = (t.div_euclid(policy::DAY) + 1) * policy::DAY;
-    // the window of the next UTC day is stored by the first read inside it
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), next + policy::HOUR)).is_none());
-    if calls_in_window {
-        lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({}, 'written', 5)", next + 2 * MIN));
-    }
-    (lab, tp, next)
-}
-
-#[test]
-fn a_clock_before_the_window_start_is_told_as_such_never_as_a_reached_limit_and_the_receipt_is_kept() {
-    let _zone = common::utc_labels();
-    let (lab, tp, next) = behind_lab(true);
-    let start = membaton::localtime::Zone::Unavailable.at(next);
-    let back = next - policy::HOUR;
-    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), back);
-    let said = system_message(&r).unwrap_or_else(|| panic!("{r:?}"));
-    assert!(said.contains(&format!("the clock reads {}, before the current daily period start ({start}). MemBaton will recheck automatic summaries then.", membaton::localtime::Zone::Unavailable.at(back))), "{said}");
-    assert!(!said.contains("reached its daily limit") && !said.contains("daily limit of"), "{said}");
-    // the output was lost: it is told again with the same episode, and the receipt carries the window's day
-    let tok = wait_token(&r).unwrap();
-    assert!(tok.ends_with(&format!(":{}", next.div_euclid(policy::DAY))), "{tok}");
-    assert_eq!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), back + MIN)).as_deref(), Some(tok.as_str()), "an unacknowledged notice comes again");
-    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&tok), back + 2 * MIN);
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), back + 3 * MIN)).is_none(), "acknowledged: not again in the window");
-    // the clock catches up with the cap still used: the same grant and the same episode, so the limit is not told on top of it
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), next + 10 * MIN)).is_none());
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), next + 20 * MIN)).is_none());
-}
-
-#[test]
-fn a_reached_limit_told_and_acknowledged_is_not_repeated_by_a_clock_set_back_and_catching_up() {
-    let _zone = common::utc_labels();
-    let (lab, tp, next) = behind_lab(true);
-    // the limit is reached inside the window and told
-    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), next + 5 * MIN);
-    let said = system_message(&r).unwrap_or_else(|| panic!("{r:?}"));
-    assert!(said.contains("reached its daily limit of 1 calls"), "{said}");
-    let tok = wait_token(&r).unwrap();
-    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&tok), next + 6 * MIN);
-    // set back before the start, then catching up: neither says anything new within this grant
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), next - policy::HOUR)).is_none());
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), next + 30 * MIN)).is_none());
-    assert_eq!(lab.col(Host::Codex, "A", "wait_ack_day"), Some(next.div_euclid(policy::DAY).to_string()));
-}
-
-#[test]
-fn an_unused_window_waits_while_behind_then_goes_on_and_unlimited_and_zero_keep_their_rules() {
-    let _zone = common::utc_labels();
-    let (lab, tp, next) = behind_lab(false);
-    let zone = membaton::localtime::Zone::Unavailable;
-    let s = lab.core.summarizer.settings();
-    let (back, caught) = (next - policy::HOUR, next + 10 * MIN);
-    assert!(summarizer::cap_reached(&lab.core.conn(), &s, &zone, back).unwrap(), "a finite limit waits for the clock even with nothing used");
-    assert!(!summarizer::cap_reached(&lab.core.conn(), &s, &zone, caught).unwrap(), "the grant was never used, so it goes on");
-    // told while behind, and the episode ends once the clock is back and nothing is reached
-    assert!(system_message(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), back)).unwrap().contains("before the current daily period start"));
-    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), caught)).is_none());
-    assert_eq!(lab.col(Host::Codex, "A", "wait_id"), None);
-    // unlimited, and the zero limit's own rule, are not touched by the clock
-    let mut open = s.clone();
-    open.daily_calls = membaton::settings::Cap::Off;
-    assert!(!summarizer::cap_reached(&lab.core.conn(), &open, &zone, back).unwrap());
-    let mut zero = s;
-    zero.daily_calls = membaton::settings::Cap::Limit(0);
-    assert!(summarizer::cap_reached(&lab.core.conn(), &zero, &zone, caught).unwrap());
-}
-
-#[test]
-fn the_global_notice_and_an_unreadable_record_never_say_the_limit_was_reached() {
-    let _zone = common::utc_labels();
-    let (lab, _tp, next) = behind_lab(true);
-    let zone = membaton::localtime::Zone::Unavailable;
-    let said = summarizer::notices(&lab.core, Host::Codex, &zone, next - policy::HOUR, Default::default()).unwrap().unwrap();
-    assert!(said.contains("before the current daily period start") && !said.contains("reached its daily limit"), "{said}");
-    assert!(summarizer::notices(&lab.core, Host::Codex, &zone, next - policy::HOUR + MIN, Default::default()).unwrap().is_none_or(|t| !t.contains("daily")), "once per window");
-    // a record that cannot be read: the usage is unknown, so no count and no reached limit is claimed
-    let (lab, tp, next) = behind_lab(false);
-    lab.sql("UPDATE meta SET v='garbage' WHERE k='day_window'");
-    let said = summarizer::notices(&lab.core, Host::Codex, &zone, next + MIN, Default::default()).unwrap().unwrap();
-    assert!(said.contains("cannot be matched with the clock") && !said.contains("reached its daily limit") && !said.contains("calls"), "{said}");
-    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), next + 2 * MIN);
-    let waited = system_message(&r).unwrap_or_else(|| panic!("{r:?}"));
-    assert!(waited.contains("cannot be matched with the clock") && !waited.contains("reached its daily limit"), "{waited}");
-}
-
-/// U103 and U139: the explicit backend test is not an automatic call. Under a persisted period that starts in the future (a clock set
-/// back) and a finite limit it still runs, its reached attempt is dated at its own raw time (before the period, so it is no use of
-/// it), and the stored period is not reopened, moved or restarted by it.
-#[test]
-fn an_explicit_backend_test_under_a_future_period_and_a_finite_limit_runs_and_is_dated_at_its_raw_time() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 1}));
-    let before = policy::wall_ms();
-    let start = before + policy::DAY;
-    let stored = json!({"id": start.div_euclid(policy::DAY), "start": start, "end": start + policy::DAY, "zone": "!utc"}).to_string();
-    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('day_window', '{stored}') ON CONFLICT(k) DO UPDATE SET v=excluded.v"));
-    let zone = membaton::localtime::Zone::Unavailable;
-    let s = lab.core.summarizer.settings();
-    assert!(summarizer::cap_reached(&lab.core.conn(), &s, &zone, before).unwrap(), "the automatic path waits for the clock");
-    for _ in 0..2 {
-        lab.fake.push(fake::checkpoint("plain goal"));
-        let v = summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
-        assert_eq!(v["ok"], json!(true), "{v}");
-    }
-    let after = policy::wall_ms();
-    let rows: Vec<(i64, Option<i64>)> = {
-        let conn = lab.core.conn();
-        let mut st = conn.prepare("SELECT at_ms, latency_ms FROM summary_log WHERE outcome='test' ORDER BY at_ms").unwrap();
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
-    };
-    assert_eq!(rows.len(), 2, "each explicit test is one reached attempt");
-    assert!(rows.iter().all(|(at, latency)| (before..=after).contains(at) && latency.is_some()), "{rows:?} in {before}..={after}");
-    assert_eq!(db_meta(&lab, "day_window").as_deref(), Some(stored.as_str()), "the period is neither reopened nor moved");
-    let w = membaton::localtime::window(&lab.core.conn(), &zone, after, false).unwrap();
-    assert_eq!((w.id, w.start, w.end, w.calls(&lab.core.conn()).unwrap()), (start.div_euclid(policy::DAY), start, start + policy::DAY, 0), "none of them counts in that period");
-    assert!(summarizer::cap_reached(&lab.core.conn(), &s, &zone, after).unwrap(), "the automatic path still waits");
-}
-
-fn db_meta(lab: &Lab, k: &str) -> Option<String> {
-    membaton::db::meta_get(&lab.core.conn(), k).unwrap()
-}
-
-/// U123 first use: the explicit backend test is often the first reached call of a clean install, before any hook has stored a period.
-/// A reached attempt on a store without a period starts the current one in the test's own transaction, so the next read does not take
-/// that new-version call for legacy UTC usage. Legacy UTC usage still keeps its UTC day, and an attempt that never reached the backend
-/// stores nothing.
-#[test]
-fn the_first_reached_explicit_test_on_an_empty_store_starts_the_local_period_and_legacy_utc_usage_keeps_its_day() {
-    const H: i64 = 3_600_000;
-    let kst = membaton::localtime::Zone::synthetic("kst", true, |_| Some(9 * H));
-    let _zone = membaton::localtime::set_test_zone(kst.clone());
-    let stored = |lab: &Lab| db_meta(lab, "day_window").map(|s| serde_json::from_str::<Value>(&s).unwrap());
-    let test = |lab: &Lab| summarizer::setup::admin_test(&lab.core, br#"{"backend": "anthropic", "wait_ms": 1830000}"#).unwrap();
-    // an empty store: the period the test starts is the one a clean read would give, and the attempt counts in it
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
-    assert!(stored(&lab).is_none());
-    let preview = membaton::localtime::window(&lab.core.conn(), &kst, policy::wall_ms(), false).unwrap();
-    lab.fake.push(fake::checkpoint("plain goal"));
-    assert_eq!(test(&lab)["ok"], json!(true));
-    let w = stored(&lab).expect("the first reached attempt stores the current period");
-    assert_eq!((w["id"].as_i64(), w["start"].as_i64(), w["end"].as_i64(), w["zone"].as_str()), (Some(preview.id), Some(preview.start), Some(preview.end), Some("kst")), "{w}");
-    let read = membaton::localtime::window(&lab.core.conn(), &kst, policy::wall_ms(), false).unwrap();
-    assert_eq!((read.start, read.end, read.calls(&lab.core.conn()).unwrap()), (preview.start, preview.end, 1), "the next read is the same local period holding the attempt");
-    // legacy usage of the UTC day: the period stays that UTC day, with both attempts in it
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
-    lab.sql(&format!("INSERT INTO summary_log(at_ms, outcome, latency_ms) VALUES ({}, 'written', 5)", policy::wall_ms()));
-    lab.fake.push(fake::checkpoint("plain goal"));
-    assert_eq!(test(&lab)["ok"], json!(true));
-    let w = stored(&lab).unwrap();
-    let day = policy::wall_ms().div_euclid(policy::DAY);
-    // adopted as it was and then moved to the zone's midnight as a zone change: the UTC start and day identity stay, the end is the first local midnight at or after the UTC one
-    let utc_end = (day + 1) * policy::DAY;
-    assert_eq!((w["id"].as_i64(), w["start"].as_i64()), (Some(day), Some(day * policy::DAY)), "{w}");
-    assert_eq!(w["end"].as_i64(), kst_midnight_at_or_after(utc_end), "{w}");
-    // one guard at a time: the connection's lock is not reentrant
-    let held = membaton::localtime::window(&lab.core.conn(), &kst, policy::wall_ms(), false).unwrap();
-    assert_eq!(held.calls(&lab.core.conn()).unwrap(), 2);
-    // a failure before the backend is reached: no call, no period
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 5}));
-    lab.fake.push(Step::Unreached);
-    assert_eq!(test(&lab)["ok"], json!(false));
-    assert!(stored(&lab).is_none(), "nothing reached, nothing stored");
-}
-
-/// The first midnight at +09:00 at or after `t`.
-fn kst_midnight_at_or_after(t: i64) -> Option<i64> {
-    const H: i64 = 3_600_000;
-    Some((t + 9 * H + policy::DAY - 1).div_euclid(policy::DAY) * policy::DAY - 9 * H)
-}
-
-
 // ---- 0019 P1 (U217, U218): Claude derived-from, call-started and file-history-delta; lineage exclusion; parser 7 ----
 // Synthetic, inert content only: every opaque value that must never reach a backend, a log or a store carries the word PAYLOAD.
 
@@ -10472,27 +10018,20 @@ fn p3_backlog(lab: &Lab, n: usize) {
 }
 
 #[test]
-fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without_a_burst() {
-    let _zone = common::utc_labels();
-    // a backlog that takes days
-    let mut lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1}));
+fn p3_a_backlog_of_sessions_re_judged_at_once_drains_in_bounded_rounds_without_a_burst() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
     p3_backlog(&lab, 24);
     lab.reopen();
-    // anchored at noon of the next UTC day, so the four checks of a day never span a day boundary, whenever the suite runs
-    let mut now = next_day_at(&lab, NOON);
-    let mut day = now / policy::DAY;
+    // the bound of one check, set by the debug seam: 24 sessions take four checks of at most 7 calls each
+    lab.core.summarizer.set_pass_limit(7);
+    // anchored at noon of the next UTC day, so the checks never span a day boundary, whenever the suite runs
+    let now = next_day_at(&lab, NOON);
     let mut total = 0;
-    while total < 24 {
-        // several checks on the same day: the cap holds, whatever the number of checks and the minutes between them
-        for k in 0..4 {
-            lab.check(now + k * 20 * MIN);
-            let calls = calls_of(&lab);
-            let want = (total + 7).min(24);
-            assert_eq!(calls.len(), want, "day {day}, check {k}: {calls:?}");
-        }
-        total = calls_of(&lab).len();
-        day += 1;
-        now = day * policy::DAY + MIN;
+    for k in 0..4 {
+        lab.check(now + k * 20 * MIN);
+        let calls = calls_of(&lab);
+        assert_eq!(calls.len(), (total + 7).min(24), "check {k}: {calls:?}");
+        total = calls.len();
     }
     let calls = calls_of(&lab);
     let each: std::collections::HashSet<&String> = calls.iter().collect();
@@ -10514,7 +10053,7 @@ fn p3_a_backlog_of_sessions_re_judged_at_once_drains_under_the_daily_cap_without
 
 #[test]
 fn p3_a_backlog_beyond_the_run_bound_is_served_in_rounds_and_each_session_is_called_once() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     // the bound of one check, set by the debug seam, with 1.3 times as many sessions as the product's 100 and 130 had
     const BOUND: usize = 10;
     const N: usize = 13;
@@ -10683,7 +10222,7 @@ fn p3_sessions(lab: &Lab, n: usize) {
 
 #[test]
 fn p3_pending_sessions_run_most_recent_stop_first() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     p3_sessions(&lab, 6);
     lab.check(lab.t + 10 * MIN);
     assert_eq!(calls_of(&lab), ["R5", "R4", "R3", "R2", "R1", "R0"]);
@@ -10691,7 +10230,7 @@ fn p3_pending_sessions_run_most_recent_stop_first() {
 
 #[test]
 fn p3_handoffs_stay_ahead_of_the_other_sessions_and_run_newest_stop_first() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     p3_sessions(&lab, 6);
     lab.sql("UPDATE session SET handoff=1 WHERE session_id IN ('R1', 'R3')");
     lab.check(lab.t + 10 * MIN);
@@ -10701,7 +10240,7 @@ fn p3_handoffs_stay_ahead_of_the_other_sessions_and_run_newest_stop_first() {
 
 #[test]
 fn p3_a_new_arrival_inside_a_capped_round_goes_ahead_of_the_old_tail_and_no_session_runs_twice_in_a_round() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.set_pass_limit(2);
     p3_sessions(&lab, 5);
     lab.check(lab.t + 10 * MIN);
@@ -10719,7 +10258,7 @@ fn p3_a_new_arrival_inside_a_capped_round_goes_ahead_of_the_old_tail_and_no_sess
 
 #[test]
 fn p3_the_examined_sessions_of_a_round_are_not_examined_again_until_the_round_ends() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.set_examine_limit(2);
     p3_sessions(&lab, 5);
     // a session that is not due is examined once in the round (a retry in the future)
@@ -10746,7 +10285,7 @@ fn p3_the_examined_sessions_of_a_round_are_not_examined_again_until_the_round_en
 
 #[test]
 fn p3_a_round_ends_when_nothing_unexamined_is_left_so_a_session_that_ran_is_not_starved_by_arrivals() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let tx = lab.transcript("x");
     append(&tx, &[xu("work-x")]);
@@ -10778,7 +10317,7 @@ fn p3_a_round_ends_when_nothing_unexamined_is_left_so_a_session_that_ran_is_not_
 
 #[test]
 fn p3_a_session_that_ran_in_the_round_and_stops_again_waits_for_the_next_round() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     lab.core.summarizer.set_pass_limit(2);
     p3_sessions(&lab, 5);
     lab.check(lab.t + 10 * MIN);
@@ -10828,7 +10367,7 @@ fn p4_session(lab: &Lab, host: Host, sid: &str, at: i64) -> PathBuf {
 
 fn p4_lab(extra: Value) -> Lab {
     // 0022 removed the stale wait limit; these tests keep the rules that survive it (activity, open turns, exclusion, lineage)
-    let mut s = json!({"backends": ["anthropic"], "daily_calls": 100000, "session_calls_per_hour": 1000});
+    let mut s = json!({"backends": ["anthropic"]});
     for (k, v) in extra.as_object().unwrap() {
         s[k] = v.clone();
     }
@@ -11052,7 +10591,7 @@ fn p5_a_later_cause_is_named_as_a_new_episode_and_a_wait_that_ended_is_swept() {
     lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
     lab.check(t + 5000);
     let paused = summarizer::wait::issue(&lab.core, &ses, &zone, t + 6000, &|_| true).unwrap().expect("the pause is named");
-    assert!(paused.text.contains("paused"), "{}", paused.text);
+    assert!(paused.text.contains("removed setting"), "{}", paused.text);
     assert_ne!(lab.col(Host::Codex, "A", "wait_id"), Some(id));
     // the wait is over (its work is gone): the sweep ends the episode
     lab.sql("UPDATE session SET pending_ms=NULL, retry_ms=NULL, retry_reason=NULL");
@@ -11136,7 +10675,7 @@ fn prompt_the_explicit_test_row_carries_the_digest_and_a_row_of_no_call_holds_nu
 
 
 // ---- 0020 P8: the whole-change backlog drain (plan P8) ----
-// Hundreds of synthetic sessions in three worktrees with mixed ages drain under a small daily cap; the words WORK- and DONE- are inert markers.
+// Hundreds of synthetic sessions in three worktrees with mixed ages drain in bounded rounds; the words WORK- and DONE- are inert markers.
 
 const P8_N: usize = 210;
 const P8_CAP: usize = 12;
@@ -11190,13 +10729,14 @@ fn p8_worktree_id(lab: &Lab, name: &str) -> String {
 }
 
 #[test]
-fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_and_rows_in_work_order() {
-    let _zone = common::utc_labels();
-    let sum = json!({"backends": ["anthropic"], "daily_calls": P8_CAP, "session_calls_per_hour": 1});
+fn p8_a_synthetic_backlog_drains_in_bounded_rounds_recent_first_and_rows_in_work_order() {
+    let sum = json!({"backends": ["anthropic"]});
     let mut lab = Lab::new(sum.clone());
     // the checkpoint limit is read once, at the daemon's start: four per worktree, far below what a worktree is written
     std::fs::write(lab.home().join("settings.json"), json!({"summarizer": sum, "limits": {"checkpoints_per_worktree": P8_LIMIT}}).to_string()).unwrap();
     lab.reopen();
+    // the bound of one check, set by the debug seam: a pass serves the next P8_CAP sessions of its order
+    lab.core.summarizer.set_pass_limit(P8_CAP);
     let wts = [lab.repo.clone(), lab.dir.path().join("wt-a"), lab.dir.path().join("wt-b")];
     git(&lab.repo, &["worktree", "add", "-q", wts[1].to_str().unwrap(), "-b", "wt-a"]);
     git(&lab.repo, &["worktree", "add", "-q", wts[2].to_str().unwrap(), "-b", "wt-b"]);
@@ -11220,13 +10760,13 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_and_rows_i
     let mut pending: Vec<usize> = (0..P8_N).collect();
     let mut ran: Vec<usize> = Vec::new();
     let mut checks: Vec<(usize, Duration)> = Vec::new();
-    for day in 0..20_i64 {
+    for round in 0..40_i64 {
         if pending.is_empty() {
             break;
         }
-        let arrive = base + day * policy::DAY;
+        let arrive = base + round * 20 * MIN;
         let now = arrive + 6 * MIN;
-        if day == 1 {
+        if round == 1 {
             // a handoff and a new arrival while the old tail waits: the handoff owed first, then the newest Stop, then the tail
             p4_clock(&lab, arrive);
             for (k, sid) in ["HND1", "NEW1"].into_iter().enumerate() {
@@ -11239,25 +10779,17 @@ fn p8_a_synthetic_backlog_drains_under_a_small_daily_cap_recent_first_and_rows_i
             lab.sql("UPDATE session SET handoff=0");
             lab.sql("UPDATE session SET handoff=1 WHERE session_id='HND1'");
         }
-        // the model: owed handoffs by Stop, the others newest Stop first; each examined while the cap is not reached; one past the limit is skipped
+        // the model: owed handoffs by Stop, the others newest Stop first; one check serves the first P8_CAP of them
         let hand = |i: usize| names[i] == "HND1";
         let mut order: Vec<usize> = pending.iter().copied().filter(|i| hand(*i)).collect();
         order.extend(pending.iter().rev().copied().filter(|i| !hand(*i)));
-        let mut today_ran = Vec::new();
-        for &i in &order {
-            if today_ran.len() == P8_CAP {
-                break;
-            }
-            today_ran.push(i);
-        }
+        let today_ran: Vec<usize> = order.iter().copied().take(P8_CAP).collect();
         let calls0 = calls_of(&lab).len();
-        for k in 0..3 {
-            let started = std::time::Instant::now();
-            p4_check(&lab, now + k * 20 * MIN);
-            checks.push((order.len(), started.elapsed()));
-            let calls = calls_of(&lab);
-            assert_eq!(calls[calls0..], today_ran.iter().map(|i| names[*i].clone()).collect::<Vec<_>>()[..], "day {day}, check {k}: the order and the cap");
-        }
+        let started = std::time::Instant::now();
+        p4_check(&lab, now);
+        checks.push((order.len(), started.elapsed()));
+        let calls = calls_of(&lab);
+        assert_eq!(calls[calls0..], today_ran.iter().map(|i| names[*i].clone()).collect::<Vec<_>>()[..], "round {round}: the order and the bound");
         pending.retain(|i| !today_ran.contains(i));
         ran.extend(today_ran);
     }
@@ -11338,11 +10870,11 @@ fn wts_index(name: &str, i: usize) -> usize {
 // ---- 0020 P8 whole-change review fixes ----
 
 /// Finding 1: the marks the hooks set are kept. A session of the worktree that prompts marks every other pending, closed-turn session of it
-/// as an owed handoff, so a backlog in a busy worktree is all in the handoff group; it still runs newest Stop first under the daily cap.
+/// as an owed handoff, so a backlog in a busy worktree is all in the handoff group; it still runs newest Stop first in bounded rounds.
 #[test]
-fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_under_the_cap_and_each_session_once() {
-    let _zone = common::utc_labels();
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 7, "session_calls_per_hour": 1}));
+fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_in_bounded_rounds_and_each_session_once() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    lab.core.summarizer.set_pass_limit(7);
     let wts = [lab.repo.clone(), lab.dir.path().join("wt-a")];
     git(&lab.repo, &["worktree", "add", "-q", wts[1].to_str().unwrap(), "-b", "wt-a"]);
     for _ in 0..40 {
@@ -11363,13 +10895,10 @@ fn p8_a_backlog_marked_owed_by_the_hooks_runs_newest_stop_first_under_the_cap_an
     let marked: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE session_id LIKE 'M%' AND handoff = 1", [], |r| r.get(0)).unwrap();
     assert_eq!(marked, N as i64, "the hooks marked every pending session as owed");
     let want: Vec<String> = (0..N).rev().map(|i| format!("M{i:02}")).collect();
-    for day in 0..5_i64 {
-        let now = base + day * policy::DAY + 6 * MIN;
+    for round in 0..5_i64 {
         let before = calls_of(&lab).len();
-        for k in 0..2 {
-            p4_check(&lab, now + k * 20 * MIN);
-            assert_eq!(calls_of(&lab).len(), (before + 7).min(N), "day {day}: the cap");
-        }
+        p4_check(&lab, base + round * 20 * MIN + 6 * MIN);
+        assert_eq!(calls_of(&lab).len(), (before + 7).min(N), "round {round}: the bound");
     }
     assert_eq!(calls_of(&lab), want, "newest Stop first through the whole drain, each session once");
 }
@@ -11663,7 +11192,7 @@ fn turn_rows(lab: &Lab) -> i64 {
 /// F4: a confirmed preflight source_gone is a keep and a backoff even when the source is restored just before the finish.
 #[test]
 fn a_confirmed_source_gone_before_the_attempt_stays_a_keep_when_the_source_is_restored_before_the_finish() {
-    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 3}));
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let project = project_of(&lab);
     let anc = sum_row(&lab, "claude", "x", "AncestorText", &[], &[]);
     let b = sum_row(&lab, "codex", "A", "BText", &[anc], &[]);
@@ -11891,4 +11420,276 @@ fn a_receipt_first_delivered_for_a_later_task_is_neither_included_nor_acknowledg
     let ins = lab.fake.inputs();
     assert_eq!(ins.len(), before + 2);
     assert!(ins[before + 1].contains("Goal: task beta") && ins[before + 1].contains("beta follow-up"), "{}", ins[before + 1]);
+}
+
+
+// ---- 0023 P2: the leftover guard, the fixed breaker, the wait receipt and the host-check isolation (U227) ----
+
+/// A raw `settings.json` with a modification time that differs from the last one.
+fn raw_settings(lab: &Lab, text: &str) {
+    let p = lab.home().join("settings.json");
+    std::fs::write(&p, text).unwrap();
+    let mut b = lab.bump.lock().unwrap();
+    *b += 1;
+    set_mtime(&p, policy::wall_ms() + *b * 1000);
+}
+
+/// What the leftover guard says wherever it speaks: the key to delete and the list to empty for a pause.
+fn says_leftover(text: Option<String>) -> bool {
+    text.is_some_and(|n| n.contains("`summarizer.daily_calls`") && n.contains("`summarizer.backends`") && n.to_lowercase().contains("delete") && n.contains("empty"))
+}
+
+#[test]
+fn p2_a_leftover_daily_calls_of_zero_or_invalid_stops_every_call_but_not_capture_and_ends_with_the_key() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let tp = lab.transcript("A");
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let list = json!(["anthropic"]);
+    let nested = |v: Value| json!({"summarizer": {"backends": list, "daily_calls": v}}).to_string();
+    let stops = [
+        ("a nested 0", nested(json!(0))),
+        ("a dotted 0", json!({"summarizer.backends": list, "summarizer.daily_calls": 0}).to_string()),
+        ("an invalid string", nested(json!("soon"))),
+        ("a string that is not exactly off", nested(json!("off "))),
+        ("a negative number", nested(json!(-1))),
+        ("a fraction", nested(json!(1.5))),
+        ("a number past the range", nested(json!(4_294_967_296u64))),
+        ("an object (a leaf, not flattened)", nested(json!({"x": 1}))),
+        ("the last spelling wins", r#"{"summarizer": {"backends": ["anthropic"], "daily_calls": 100}, "summarizer.daily_calls": 0}"#.into()),
+        ("a parent that is no object hides it", r#"{"summarizer": 5, "summarizer.backends": ["anthropic"]}"#.into()),
+        ("the same in the other order", r#"{"summarizer.backends": ["anthropic"], "summarizer": 5}"#.into()),
+        ("a null leaf keeps the hidden parent", r#"{"summarizer": 5, "summarizer.backends": ["anthropic"], "summarizer.daily_calls": null}"#.into()),
+    ];
+    let calls = lab.fake.inputs().len();
+    for (k, (name, text)) in stops.iter().enumerate() {
+        raw_settings(&lab, text);
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), calls, "{name}: no call");
+        let s = lab.ses(Host::Codex, "A");
+        assert!(s.pending.is_some() && s.fails == 0, "{name}: the work waits");
+        // capture goes on as with a listed backend
+        let (sid, tq) = (format!("C{k}"), lab.transcript(&format!("c{k}")));
+        lab.hook(Host::Codex, "session-start", &sid, Some(&tq), t + 7 * MIN);
+        lab.hook(Host::Codex, "prompt", &sid, Some(&tq), t + 7 * MIN + 1);
+        let rows: i64 = lab.core.conn().query_row("SELECT count(*) FROM turn WHERE session_id=?1", [&sid], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "{name}: capture goes on");
+    }
+    // an explicit test is not blocked and makes no accounting
+    let v = summarizer::setup::admin_test(&lab.core, &test_body("anthropic", json!(1_830_000))).unwrap();
+    assert_eq!(v["outcome"], "test", "{v}");
+    assert_eq!(lab.fake.inputs().len(), calls + 1, "only the test reached the backend");
+    // the key deleted: the pending session runs at the next check
+    raw_settings(&lab, &json!({"summarizer": {"backends": list}}).to_string());
+    lab.check(t + 20 * MIN);
+    assert!(lab.ses(Host::Codex, "A").pending.is_none(), "the guard ends with the key");
+    let ran: i64 = lab.core.conn().query_row("SELECT count(*) FROM summary_log WHERE session_id='A' AND latency_ms IS NOT NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(ran, 1);
+    // the values that resolve it: a final null, a valid leaf under a hidden parent
+    for (k, (name, text)) in [
+        ("a final null after a 0", r#"{"summarizer": {"backends": ["anthropic"], "daily_calls": 0}, "summarizer.daily_calls": null}"#),
+        ("a valid dotted leaf after a nested 0", r#"{"summarizer": {"backends": ["anthropic"], "daily_calls": 0}, "summarizer.daily_calls": "off"}"#),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        raw_settings(&lab, text);
+        let tq = lab.transcript(&format!("r{name}").replace(' ', "_"));
+        append(&tq, &[xu("more work")]);
+        let sid = format!("R{}", name.len());
+        let k = k as i64 * 20;
+        lab.pending(Host::Codex, &sid, &tq, t + (21 + k) * MIN);
+        let before = lab.fake.inputs().len();
+        lab.check(t + (30 + k) * MIN);
+        assert_eq!(lab.fake.inputs().len(), before + 1, "{name}: no guard");
+    }
+}
+
+#[test]
+fn p2_any_other_value_of_the_removed_daily_calls_is_an_unknown_key_that_limits_nothing() {
+    for (name, v) in [("1", json!(1)), ("a number", json!(5)), ("off", json!("off")), ("a large number", json!(100_000)), ("null", Value::Null)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": v}));
+        let loaded = settings::load(&lab.home(), &|_| None);
+        assert!(loaded.warnings.iter().any(|w| w == "unknown key summarizer.daily_calls"), "{name}: {:?}", loaded.warnings);
+        assert!(loaded.errors.is_empty(), "{name}: {:?}", loaded.errors);
+        let t = lab.t;
+        pending_n(&lab, 3, t);
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.fake.inputs().len(), 3, "{name}: every session ran");
+    }
+}
+
+#[test]
+fn p2_the_leftover_guard_is_told_once_per_settings_change_and_is_the_wait_reason_of_a_session_with_work() {
+    let lab = Lab::new(json!({"backends": ["anthropic"], "daily_calls": 0}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("secret work text")]);
+    let start = |sid: &str, w: i64| lab.hook(Host::Codex, "session-start", sid, None, w).notice;
+    assert!(says_leftover(start("N1", t + MIN)), "the start notice");
+    // the start of the session with work spends no mark of its own: its notice is its wait notice
+    lab.pending(Host::Codex, "A", &tp, t);
+    assert!(!says_leftover(start("N2", t + 2 * MIN)), "once for each change of settings.json");
+    lab.set(json!({"backends": ["anthropic"], "daily_calls": 0}));
+    assert!(says_leftover(start("N3", t + 3 * MIN)), "told again after a change of the file");
+    // the session with pending work: its own wait notice, the reason is the setting, with a receipt
+    let r = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4 * MIN);
+    let msg = system_message(&r).expect("a wait notice");
+    assert!(says_leftover(Some(msg.clone())) && !msg.contains("secret work text"), "{msg}");
+    assert!(wait_token(&r).is_some());
+    assert_eq!(lab.col(Host::Codex, "A", "wait_reason").as_deref(), Some("setting"));
+    lab.check(t + 10 * MIN);
+    assert!(lab.fake.inputs().is_empty(), "no call");
+    // the key deleted: the wait ends, the work runs, no notice is left
+    lab.set(json!({"backends": ["anthropic"]}));
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.col(Host::Codex, "A", "wait_id")), (1, None));
+    assert!(!says_leftover(start("N4", t + 21 * MIN)));
+}
+
+fn p2_breaker_row(lab: &Lab) -> (Option<i64>, Option<i64>, bool) {
+    let st = breaker_state(lab, "anthropic").unwrap();
+    (st["streak"].as_i64(), st["until"].as_i64(), st.get("stage").is_some())
+}
+
+#[test]
+fn p2_three_consecutive_reached_transient_failures_open_the_circuit_for_fifteen_minutes_and_one_probe_goes_out_each_time() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pending_n(&lab, 8, t);
+    for _ in 0..6 {
+        lab.fake.push(Step::Other);
+    }
+    // three reached failures open it; the rest wait without a call and without a failure
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3);
+    assert_eq!(p2_breaker_row(&lab), (Some(3), Some(t + 21 * MIN), false), "15 minutes, and no stage of its own");
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["reason"], "transient");
+    let waiting: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE fails=0 AND retry_reason='circuit' AND retry_ms=?1", [t + 21 * MIN], |r| r.get(0)).unwrap();
+    assert_eq!(waiting, 5, "the others are due when the circuit allows a probe");
+    lab.check(t + 9 * MIN);
+    lab.reopen();
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3, "no probe while it is open, also after a restart");
+    // one probe after the cooldown; a failed probe reopens it for another 15 minutes, every time
+    for (k, at) in [22, 38, 54].into_iter().enumerate() {
+        lab.check(t + at * MIN);
+        assert_eq!(lab.fake.inputs().len(), 4 + k, "one probe for many pending sessions");
+        assert_eq!(p2_breaker_row(&lab), (Some(4 + k as i64), Some(t + (at + 15) * MIN), false));
+    }
+    // a usable response closes it, and the waiting sessions go on in the same pass
+    lab.check(t + 70 * MIN);
+    assert!(breaker_state(&lab, "anthropic").is_none(), "closed");
+    assert!(lab.fake.inputs().len() > 7, "{}", lab.fake.inputs().len());
+}
+
+#[test]
+fn p2_a_provider_retry_time_is_a_lower_bound_for_the_circuit_and_the_session_that_met_it() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pending_n(&lab, 3, t);
+    let hint = t + 6 * MIN + 180 * MIN;
+    lab.fake.push(Step::Other);
+    lab.fake.push(Step::Other);
+    lab.fake.push(Step::Delayed(hint));
+    lab.check(t + 6 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 3);
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], hint, "the hint is later than 15 minutes");
+    let met: i64 = lab.core.conn().query_row("SELECT count(*) FROM session WHERE retry_ms=?1 AND retry_reason='transient'", [hint], |r| r.get(0)).unwrap();
+    assert_eq!(met, 1, "the session that met the hint retries no earlier");
+}
+
+#[test]
+fn p2_an_old_open_circuit_keeps_its_until_and_streak_loses_its_stage_and_reopens_at_a_failed_probe_below_three() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    pending_n(&lab, 2, t);
+    // written by a version whose threshold was 1: the circuit is open with a streak below 3, on its second stage
+    lab.sql(&format!("INSERT INTO meta(k, v) VALUES ('summary_breaker_anthropic', '{}')", json!({"streak": 1, "stage": 2, "until": t + 30 * MIN, "reason": "transient"})));
+    lab.check(t + 6 * MIN);
+    lab.reopen();
+    lab.check(t + 29 * MIN);
+    // a clock set back never shortens it
+    lab.check(t + 10 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 0, "blocked until the old deadline, also after a restart and a clock set back");
+    assert_eq!(breaker_state(&lab, "anthropic").unwrap()["until"], t + 30 * MIN);
+    // the first failed probe reopens it for the fixed time although the streak is below 3, and the next write drops the stage
+    lab.fake.push(Step::Other);
+    lab.check(t + 31 * MIN);
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(p2_breaker_row(&lab), (Some(2), Some(t + 46 * MIN), false));
+    // a failure that reached nothing never counts, a usable reply resets
+    lab.fake.push(Step::Unreached);
+    lab.fake.push(Step::Unreached);
+    lab.check(t + 47 * MIN);
+    assert_eq!(p2_breaker_row(&lab), (Some(2), Some(t + 46 * MIN), false), "unreached: no change");
+    lab.check(t + 70 * MIN);
+    assert!(breaker_state(&lab, "anthropic").is_none(), "a reached usable reply resets it");
+}
+
+#[test]
+fn p2_the_wait_receipt_is_the_episode_id_alone_an_old_form_receipt_is_ignored_and_no_daily_reminder_comes() {
+    let _zone = common::utc_labels();
+    let lab = Lab::new(json!({"backends": ["openai"], "daily_calls": 0}));
+    let (t, tp) = (next_day_at(&lab, NOON), lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    let day = t.div_euclid(policy::DAY);
+    let r1 = lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 1000);
+    let token = wait_token(&r1).expect("a wait receipt");
+    let id = lab.col(Host::Codex, "A", "wait_id").unwrap();
+    assert_eq!(token, format!("wait1:{id}"));
+    // the old form of this very receipt is consumed and ignored: the notice is still owed
+    ack_shown(&lab, Host::Codex, "A", &[format!("wait1:{id}:{day}")], t + 2000);
+    assert_eq!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2500)).as_deref(), Some(token.as_str()));
+    // a stale and a malformed one too; the matching one ends it, a duplicate changes nothing
+    ack_shown(&lab, Host::Codex, "A", &["wait1:999999".into(), "wait1:".into(), format!("wait1:0{id}")], t + 2600);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 2700)).is_some(), "still unacknowledged");
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3000);
+    ack_shown(&lab, Host::Codex, "A", std::slice::from_ref(&token), t + 3100);
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), t + 4000)).is_none());
+    // a persistent wait is not reminded of on the next UTC day
+    let tomorrow = (day + 1) * policy::DAY + 1000;
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow)).is_none(), "no daily reminder");
+    // recovery ends the episode: a later stop is a new one with its own id
+    lab.set(json!({"backends": ["openai"]}));
+    lab.core.summarizer.reload();
+    assert!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 1000)).is_none(), "no wait, no notice");
+    lab.set(json!({"backends": ["openai"], "daily_calls": 0}));
+    lab.core.summarizer.reload();
+    assert_ne!(wait_token(&lab.hook(Host::Codex, "prompt", "A", Some(&tp), tomorrow + 2000)).expect("a new episode"), token);
+}
+
+/// 0023 section 8: the isolation the host-check scripts use, proved without any host. A scheduler look over a callable closed turn with
+/// the product's own backend, `anthropic` listed and no key in the test home: the rows and the pending work stay, the stop is the missing key, no provider is
+/// reached, and the only ledger rows are local setup errors without a latency.
+#[test]
+fn p2_a_scheduler_look_with_a_listed_backend_and_no_key_reaches_no_provider_and_keeps_rows_and_pending() {
+    let mut lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    append(&tp, &[xu("work")]);
+    lab.pending(Host::Codex, "A", &tp, t);
+    assert!(!lab.home().join(".env").exists(), "the test home holds no key");
+    // the product's own backend, no test double
+    lab.core = open(lab.dir.path(), lab.core.scoper.git.clone());
+    let count = |lab: &Lab, table: &str| -> i64 { lab.core.conn().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap() };
+    let (turns, pending) = (count(&lab, "turn"), lab.ses(Host::Codex, "A").pending);
+    assert!(turns >= 1 && pending.is_some());
+    lab.check(t + 6 * MIN);
+    lab.check(t + 7 * MIN);
+    let log = lab.log();
+    assert!(!log.is_empty() && log.iter().all(|r| r.1 == "setup_error" && r.2.is_none()), "only local setup errors, none reached a provider: {log:?}");
+    assert!(lab.meta("summary_stop_cause_anthropic").is_some(), "the stop is the missing key");
+    assert_eq!((count(&lab, "turn"), lab.ses(Host::Codex, "A").pending), (turns, pending), "rows and pending work are kept");
+}
+
+#[test]
+fn p2_the_host_check_scripts_list_anthropic_with_no_daily_calls_and_c8_checks_for_no_reached_call() {
+    for script in ["spikes/host-check/claude-check.ps1", "spikes/host-check/codex-check.ps1"] {
+        let text = std::fs::read_to_string(script).unwrap();
+        assert!(!text.contains("daily_calls"), "{script}: the removed key");
+        assert!(text.contains("summarizer = @{ backends = @('anthropic') }"), "{script}: anthropic listed, no key in the test home");
+    }
+    let c8 = std::fs::read_to_string("spikes/host-check/c8_turns.py").unwrap();
+    assert!(c8.contains(r#"count("summary_log WHERE latency_ms IS NOT NULL") == 0"#) && !c8.contains(r#"count("summary_log") == 0"#));
 }

@@ -64,16 +64,9 @@ pub fn example() -> serde_json::Value {
             "anthropic": {"model": "claude-haiku-5-5", "effort": "low"},
             "openai": {"model": "gpt-6-luna", "effort": "low"},
             "idle_minutes": 5,
-            "daily_calls": null,
             "timeout_seconds": 120,
-            "session_calls_per_hour": 20,
-            "breaker_failures": 3,
-            "breaker_first_minutes": 5,
-            "breaker_second_minutes": 15,
-            "breaker_later_minutes": 60,
             "stuck_retry_minutes": 360,
             "limit_retry_minutes": 60,
-            "open_turn_cap_percent": 80,
             "codex_path": null,
             "claude_path": null
         }

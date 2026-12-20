@@ -483,9 +483,9 @@ fn one_ack_mixes_lost_nonces_wait_receipts_and_notice_receipts() {
     let text = a.notice.clone().unwrap();
     assert!(text.starts_with(membaton::delivery::LOST_NOTICE) && text.contains("expiring one"), "the lost notice keeps its place: {text}");
     assert!(a.lost.contains(&"lostnonce".to_string()) && receipts_of(&a).len() == 1);
-    r.core.conn().execute("UPDATE session SET wait_id=7, wait_issued_day=5 WHERE session_id='mix'", []).unwrap();
+    r.core.conn().execute("UPDATE session SET wait_id=7 WHERE session_id='mix'", []).unwrap();
     let mut shown = a.lost.clone();
-    shown.push("wait1:7:5".into());
+    shown.push("wait1:7".into());
     r.ack(Host::Codex, "mix", &shown, W0);
     assert_eq!(count(&r.core.conn(), "SELECT shown FROM delivery WHERE nonce='lostnonce'"), 1);
     assert_eq!(count(&r.core.conn(), "SELECT wait_ack_id FROM session WHERE session_id='mix'"), 7);
