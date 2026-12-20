@@ -31,6 +31,7 @@ mod m2b_lib;
 mod mcp;
 mod memcli;
 mod notices;
+mod outcome;
 mod plugin_files;
 mod policy;
 mod policy_standing;

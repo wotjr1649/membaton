@@ -74,6 +74,27 @@ This file is the contract for the checkpoint fields and limits, the sanitization
 - A checkpoint's `Relies on: #<id> <title>` line lists the live standing decisions its body cites (title cut to 40), resolved at every full render from live rows, in the start block, a late or repeated start, a delta's whole checkpoint, the summarizer's inherited parts, `memory_get` and `membaton show`. A retired, forgotten or purged target disappears from it. It is never stored, supplies no source link and does not change a checkpoint's delivery identity.
 - The preface sentence "Labels: [reverify] check code; [expiring] expires soon." is rendered only when a decision line of the block, after the reduction above, carries one of these labels. A block with no label has no such sentence.
 
+### Outcome codes
+
+[U231](decisions.md#u231). A checkpoint is **due** at a valid resume or task selection, a "continue" (the first-line controls of [hosts.md](hosts.md#first-line-controls) that continue or select) and the one look of a pending-handoff recheck ([delivery.md](delivery.md#the-prompt-answer)). Not due: a request id the host repeats (a retransmission of a request already answered and counted), an ordinary or late start (it carries no checkpoint body by design), a prompt with no such request, a list, analysis, close, group, rename or new-work control, a control that is neither applied nor answered because a later one came first, and an excluded session ([scope-session.md](scope-session.md)), which records nothing.
+
+- A due injection that carried no checkpoint writes one `metrics` row with the point `inject_none:<code>`, 0 items and 0 characters, beside its usual row or alone when it had none. A checkpoint is carried by a requested task block, a task block sent again or a delta that renders it whole.
+- The code is the result the selection and fitting path itself found as it happened, taken before any rollback of the selection (a request that did not fit is put back), never recomputed from the final rows. First applicable wins:
+
+| Code | State |
+| --- | --- |
+| `budget` | A checkpoint was selected but did not fit the host budget |
+| `no_checkpoint` | The selected or requested task has no eligible checkpoint, or no open task answers the number or name |
+| `no_selection` | The worktree has open tasks and none was selected or chosen (a question was asked, or a name matched several) |
+| `finished_only` | No open task, and the worktree's newest eligible checkpoint is finished (empty `open` and `next`) |
+| `closed_only` | No open task, and the newest eligible checkpoint is unfinished but its task is closed or its row has expired |
+| `no_task` | No open task, and the worktree has no eligible checkpoint or its newest eligible checkpoint is unfinished with no task (a late ordinary row) |
+
+- The worktree's newest eligible checkpoint is the first of its active checkpoints in [work order](storage.md#work-order) that is not kept apart, was not written by an excluded session and has no forgotten ancestor; its two groups in the worktree's checkpoint index (protected, then not) are walked newest first by keyset pages of a few rows and merged in work order past ineligible rows ([U104](decisions.md#u104)), judged from metadata only (the session's exclusion and the forgotten-ancestor existence query), so an ineligible row never hides an older eligible one; the body of the one chosen row is read once.
+- A request id the host repeats is a retransmission of a request already answered and counted: it is **not due**, writes no code row whatever its first answer found, and applies nothing again. A resend of the selected head, or of a delta whose full range holds the currently selected head, counts as carrying it when it is placed and as `budget` when it did not fit; a resent delta that holds no selected checkpoint (only decisions, or a checkpoint no longer selected) is not a checkpoint's fitting. A new delta is `budget` only when the page it read and fitted held the selected head.
+- Every due outcome without a checkpoint reaches exactly one code. The list is closed, carries no text, adds no column or table, and follows `metrics.enabled` and the metrics pruning ([storage.md](storage.md)). [Doctor](distribution.md#doctor) counts the codes per host.
+- A finished checkpoint belongs to no task ([storage.md](storage.md#tasks)): a start carries none and "continue" finds none, which `finished_only` records.
+
 ### Common
 
 - At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block. Every data block served also gets a row in the delivery ledger ([delivery.md](delivery.md)): its nonce, seq bounds and, when the block carried a checkpoint whole, that checkpoint's id (`memory_id`), no text. A block sent again writes no `metrics` row.

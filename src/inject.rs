@@ -408,6 +408,13 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     Ok((!a.is_empty()).then_some(a))
 }
 
+/// The closed codes of an injection that was due a checkpoint and carried none, in the order the contract applies them
+/// ([injection.md](../docs/specs/injection.md), Outcome codes). A `metrics` row `inject_none:<code>` records one.
+pub const NONE_CODES: [&str; 6] = ["budget", "no_checkpoint", "no_selection", "finished_only", "closed_only", "no_task"];
+
+/// The `metrics` point of an outcome code.
+pub const NONE_POINT: &str = "inject_none:";
+
 /// One `metrics` row; not shown in the injection.
 fn record(tx: &Transaction, s: &Settings, ses: &Session, at: i64, point: &str, (items, text): (usize, &str), t0: Instant) -> rusqlite::Result<()> {
     if s.metrics_enabled {
@@ -490,8 +497,10 @@ fn cursor(conn: &Connection, ses: &Session) -> rusqlite::Result<i64> {
 /// must be a live checkpoint of this session's worktree `?8`. No other checkpoint is a delta row, so none is charged to the cursor, listed or
 /// counted. Parameters: `?1` now, `?2` project, `?3` from, `?4` host and `?5` session of the reader, `?6` head, `?7` upto, `?8` worktree.
 /// The two branches select `what` (columns, or `count(*) AS n`), the decisions and then the head.
+const DELTA_LIVE: &str = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5)";
+
 fn delta_branches(what: &str) -> String {
-    const LIVE: &str = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND m.seq > ?3 AND m.seq <= ?7 AND NOT (m.host = ?4 AND m.session_id IS ?5)";
+    const LIVE: &str = DELTA_LIVE;
     format!(
         "SELECT {what} FROM memory m INDEXED BY memory_delta WHERE {LIVE} AND m.kind = 'decision'
          UNION ALL SELECT {what} FROM memory m WHERE m.id = ?6 AND m.kind = 'checkpoint' AND m.worktree_id = ?8 AND {LIVE}"
@@ -513,22 +522,36 @@ fn delta_rows(conn: &Connection, ses: &Session, head: Option<i64>, now: i64, (fr
     policy::rows_of(conn, &delta_page_sql(limit), params![now, ses.project_id, from, ses.host.as_str(), ses.session_id, head, upto, ses.worktree_id])
 }
 
+/// Whether the selected head `h` is a delta row of `from < seq <= upto`: the range would carry that checkpoint (the very second branch of
+/// `delta_branches`, read by its key).
+fn head_in_range(conn: &Connection, ses: &Session, h: i64, now: i64, (from, upto): (i64, i64)) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM memory m WHERE m.id = ?6 AND m.kind = 'checkpoint' AND m.worktree_id = ?8 AND {DELTA_LIVE})"))?
+        .query_row(params![now, ses.project_id, from, ses.host.as_str(), ses.session_id, h, upto, ses.worktree_id], |r| r.get(0))
+}
+
 fn delta_count(conn: &Connection, ses: &Session, head: Option<i64>, now: i64, (from, upto): (i64, i64)) -> rusqlite::Result<usize> {
     let n: i64 = conn.prepare_cached(&delta_count_sql())?.query_row(params![now, ses.project_id, from, ses.host.as_str(), ses.session_id, head, upto, ses.worktree_id], |r| r.get(0))?;
     Ok(n as usize)
 }
 
+/// What `delta` found: the delta that fitted (items, text, whole checkpoint id), and whether the page it read held the selected head while
+/// the delta sent (or none) did not carry that checkpoint whole.
+type Fitted = (Option<(usize, Delta, Option<i64>)>, bool);
+
 /// Every prompt: titles (a decision with its preview) left by other sessions since the cursor, ascending seq, at most
 /// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq,
 /// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
-/// host limit never stalls the session. Only the first `max` rows are read; the rest is a count (0018 spec 6).
-fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta, Option<i64>)>> {
+/// host limit never stalls the session. Only the first `max` rows are read; the rest is a count (0018 spec 6). The flag is true when the page
+/// read held the selected `head` and the delta sent (or none) left it out.
+fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Fitted> {
     let max = s.prompt_delta_max_items as usize;
     if max == 0 {
-        return Ok(None);
+        return Ok((None, false));
     }
     let range = (cursor(conn, ses)?, i64::MAX);
     let rows = delta_rows(conn, ses, head, now, range, max)?;
+    // the page it read holds the selected head: a delta that leaves it out (nothing fitted, or only a prefix of the rows) failed its fitting
+    let head_in_page = head.is_some_and(|h| rows.iter().any(|r| r.id == h));
     // a full read means there may be more; fewer rows than the limit are all of them
     let total = if rows.len() < max { rows.len() } else { delta_count(conn, ses, head, now, range)? };
     let most = rows.len();
@@ -539,7 +562,7 @@ fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now:
         loop {
             let (out, refs) = render_delta(conn, now, &View { shown: &rows[..k], total, previews: true }, cap, fits)?;
             if let Some((d, id)) = out.filter(|(d, _)| fits(&d.text)) {
-                return Ok(Some((k, d, id)));
+                return Ok((Some((k, d, id)), head_in_page && id.is_none()));
             }
             match fewer(cap, refs) {
                 Some(c) => cap = c,
@@ -547,7 +570,7 @@ fn delta(conn: &Connection, ses: &Session, head: Option<i64>, s: &Settings, now:
             }
         }
     }
-    Ok(None)
+    Ok((None, head_in_page))
 }
 
 /// The delta text being built: the heading and one entry per row.
@@ -736,9 +759,15 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     let before = crate::taskctl::selection(&tx, ses)?;
     let task = match (ask.ctl, ask.sub) {
         (Some(c), false) => crate::taskctl::apply(&tx, ses, c, ask.rid, now)?,
-        (None, false) => crate::taskctl::recheck_prompt(&tx, ses)?,
+        (None, false) => crate::taskctl::recheck_prompt(&tx, ses, now)?,
         (_, true) => crate::taskctl::Out::default(),
     };
+    // a due point that carries no checkpoint records why; the cause is what the selection and fitting path itself found, taken before any
+    // rollback of the selection
+    let due = task.due;
+    let mut cause: Option<&'static str> = task.code;
+    // whether this answer carries the checkpoint in any way: a requested block, a block or delta sent again, the delta itself
+    let mut carried = false;
     let join = |last: Option<&str>| [(!lost.is_empty()).then_some(delivery::LOST_NOTICE), wait, last].into_iter().flatten().collect::<Vec<_>>().join(" ");
     // what the user asked for comes first and has the whole room: the requested state (or an analysis) is fitted before any other part, in
     // this transaction, so earlier parts of the answer never use up its room. A request whose state cannot be sent at all is not accepted:
@@ -811,6 +840,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 state = Some((t, e));
             }
             None if !sv.read_only => {
+                cause = Some(if eligible { "budget" } else { "no_checkpoint" });
                 crate::taskctl::revert(&tx, ses, before, sv.task)?;
                 swapped = Some(join(Some(if eligible { crate::taskctl::NO_ROOM } else { crate::taskctl::NOT_FOUND })));
             }
@@ -838,6 +868,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     if let Some((t, e)) = state {
         delivery::insert(&tx, ses, &t, &e, cx.record, w)?;
         served_task = e.source == Some("task");
+        carried = served_task;
         parts.push(t);
     }
     // the parts so far, `t`, and the answer to the control still to be placed (its room is kept until it is)
@@ -898,7 +929,11 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                             served_task = true;
                             Some((t, id))
                         }
-                        None => continue,
+                        // the selected head's block did not fit this answer: the fitting of a resend is a fitting too
+                        None => {
+                            cause = Some("budget");
+                            continue;
+                        }
                     },
                     None => None,
                 },
@@ -942,7 +977,15 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     Range::Empty => None,
                     Range::Fits(d, id) => Some((d.text, id)),
                     // still over the limit: the row waits as it does for any part that does not fit
-                    Range::TooBig(_) => continue,
+                    Range::TooBig(_) => {
+                        // budget only when this range tried to carry the checkpoint selected now, not on an old receipt's memory id
+                        if let Some(h) = head
+                            && head_in_range(&tx, ses, h, now, (from, upto))?
+                        {
+                            cause = Some("budget");
+                        }
+                        continue;
+                    }
                 }
             }
             _ => None,
@@ -953,9 +996,14 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                 let e = Entry { kind: &m.kind, source: m.source.as_deref(), attempt: 2, due: true, seqs: m.from_seq.zip(m.upto_seq), memory_id, task: m.task_id.filter(|_| m.source.as_deref() == Some("task")) };
                 delivery::insert(&tx, ses, &t, &e, cx.record, w)?;
                 delivery::set_state(&tx, ses, &m.nonce, "resent")?;
+                carried |= m.source.as_deref() == Some("task") || memory_id.is_some();
                 parts.push(t);
             }
-            Some(_) => {}
+            Some(_) => {
+                if m.source.as_deref() == Some("task") {
+                    cause = Some("budget");
+                }
+            }
         }
     }
     // the answer to a control: a list or a question (the requested state is already placed); its room was kept, so it is there
@@ -967,7 +1015,8 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     // the head this prompt carried as a state block (or sent again) is not a delta row too; one that was not sent stays a delta row
     let head = if served_task { None } else { head };
     let mut seq = None;
-    if let Some((items, d, memory_id)) = delta(&tx, ses, head, s, now, &|t| fit_beside(None, &parts, t), parts.is_empty())? {
+    let (sent, head_dropped) = delta(&tx, ses, head, s, now, &|t| fit_beside(None, &parts, t), parts.is_empty())?;
+    if let Some((items, d, memory_id)) = sent {
         let from = cursor(&tx, ses)?;
         tx.execute(
             "UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2",
@@ -976,7 +1025,19 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         delivery::insert(&tx, ses, &d.text, &Entry { kind: "prompt", source: None, attempt: 1, due: true, seqs: Some((from, d.served_seq)), memory_id, task: None }, cx.record, w)?;
         record(&tx, s, ses, now, "prompt", (items, &d.text), t0)?;
         seq = Some(d.served_seq);
+        carried |= memory_id.is_some();
         parts.push(d.text);
+    }
+    if head_dropped {
+        // the page this delta read held the selected head and what it sent (or nothing) left it out: a fitting failure of that checkpoint
+        cause = Some("budget");
+    }
+    if due && !carried {
+        let code = match cause {
+            Some(c) => c,
+            None => crate::taskctl::unserved_code(&tx, ses, now)?,
+        };
+        record(&tx, s, ses, now, &format!("{NONE_POINT}{code}"), (0, ""), t0)?;
     }
     let output = prompt_output(notice, &parts.join("\n"));
     let chosen = tx.query_row("SELECT task_id, task_epoch FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| Ok((r.get(0)?, r.get(1)?)))?;

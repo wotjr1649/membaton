@@ -121,15 +121,17 @@ pub struct Missed {
     pub from_seq: Option<i64>,
     pub upto_seq: Option<i64>,
     pub task_id: Option<i64>,
+    /// The checkpoint the block carried whole.
+    pub memory_id: Option<i64>,
 }
 
 /// The session's `missed` rows, oldest first.
 pub fn missed(conn: &Connection, ses: &Session) -> rusqlite::Result<Vec<Missed>> {
     let mut st = conn.prepare(
-        "SELECT nonce, kind, source, from_seq, upto_seq, task_id FROM delivery WHERE host=?1 AND session_id=?2 AND state='missed' ORDER BY served_ms, rowid",
+        "SELECT nonce, kind, source, from_seq, upto_seq, task_id, memory_id FROM delivery WHERE host=?1 AND session_id=?2 AND state='missed' ORDER BY served_ms, rowid",
     )?;
     st.query_map(params![ses.host.as_str(), ses.session_id], |r| {
-        Ok(Missed { nonce: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, from_seq: r.get(3)?, upto_seq: r.get(4)?, task_id: r.get(5)? })
+        Ok(Missed { nonce: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, from_seq: r.get(3)?, upto_seq: r.get(4)?, task_id: r.get(5)?, memory_id: r.get(6)? })
     })?
     .collect()
 }

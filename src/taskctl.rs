@@ -60,6 +60,11 @@ pub struct Out {
     pub source: &'static str,
     /// The head whose state is served now.
     pub serve: Option<Serve>,
+    /// A checkpoint was due: a valid resume or selection, a "continue", or the one look of a pending-handoff recheck (injection.md, Outcome codes).
+    pub due: bool,
+    /// Why the control itself left no checkpoint to serve, when the control knows (the closed codes of `inject::NONE_CODES`); the serving
+    /// answer adds the budget and eligibility results it alone sees.
+    pub code: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +77,11 @@ pub struct Serve {
 
 fn note(s: impl Into<String>) -> Out {
     Out { notice: Some(s.into()), ..Out::default() }
+}
+
+/// `note` of a due request that has no checkpoint to serve, with the reason.
+fn none(s: impl Into<String>, code: &'static str) -> Out {
+    Out { notice: Some(s.into()), code: Some(code), ..Out::default() }
 }
 
 fn label_of(l: &str) -> String {
@@ -182,8 +192,8 @@ fn resolve(conn: &Connection, ses: &Session, t: &Target) -> rusqlite::Result<Fou
 fn one(conn: &Connection, ses: &Session, t: &Target) -> rusqlite::Result<Result<Open, Out>> {
     Ok(match resolve(conn, ses, t)? {
         Found::One(o) => Ok(o),
-        Found::None => Err(note(NOT_FOUND)),
-        Found::Many(m, n) => Err(Out { notice: Some(AMBIGUOUS.into()), lines: question(&m, n as i64), source: "ambig", ..Out::default() }),
+        Found::None => Err(none(NOT_FOUND, "no_checkpoint")),
+        Found::Many(m, n) => Err(Out { notice: Some(AMBIGUOUS.into()), lines: question(&m, n as i64), source: "ambig", code: Some("no_selection"), ..Out::default() }),
     })
 }
 
@@ -304,6 +314,7 @@ pub fn refused(conn: &Connection, ses: &Session, c: &Control, rid: Option<&str>,
     if let Some(id) = rid
         && (if record { replay(conn, ses, id)? } else { conn.query_row("SELECT 1 FROM meta WHERE k = ?1", [format!("{}{}", rid_range(ses.host.as_str(), &ses.session_id).0, id.to_ascii_lowercase())], |_| Ok(())).optional()?.is_some() })
     {
+        // a retransmission of a request already answered and counted: nothing is applied again and it is not a due point
         return Ok(Some(Out::default()));
     }
     Ok(None)
@@ -331,7 +342,7 @@ pub fn apply(conn: &Connection, ses: &Session, c: &Control, rid: Option<&str>, n
             new_work(conn, ses)?;
             Ok(note(NEW_WORK))
         }
-        (Action::Resume, t, _) => resume(conn, ses, t),
+        (Action::Resume, t, _) => Ok(Out { due: true, ..resume(conn, ses, t, now)? }),
         (Action::List, t, _) => list(conn, ses, t),
         (Action::Analyze, t, _) => analyze(conn, ses, t, now),
         (Action::Timeline, Some(t), p) => timeline(conn, ses, t, p, now),
@@ -443,7 +454,7 @@ fn with_task(conn: &Connection, ses: &Session, t: &Target, f: impl FnOnce(Open) 
     }
 }
 
-fn resume(conn: &Connection, ses: &Session, t: Option<&Target>) -> rusqlite::Result<Out> {
+fn resume(conn: &Connection, ses: &Session, t: Option<&Target>, now: i64) -> rusqlite::Result<Out> {
     if let Some(t) = t {
         return Ok(match one(conn, ses, t)? {
             Ok(o) => {
@@ -463,8 +474,8 @@ fn resume(conn: &Connection, ses: &Session, t: Option<&Target>) -> rusqlite::Res
             select(conn, ses, Some(o.task))?;
             Ok(serve(&o, format!("MemBaton: task T{} is selected.", o.task)))
         }
-        0 => pending(conn, ses),
-        _ => Ok(Out { notice: Some(format!("MemBaton: {total} open tasks; choose one by its number.")), lines: question(&open_newest(conn, ses, ASK as i64)?, total), source: "choose", ..Out::default() }),
+        0 => pending(conn, ses, now),
+        _ => Ok(Out { notice: Some(format!("MemBaton: {total} open tasks; choose one by its number.")), lines: question(&open_newest(conn, ses, ASK as i64)?, total), source: "choose", code: Some("no_selection"), ..Out::default() }),
     }
 }
 
@@ -497,10 +508,10 @@ fn pending_sources(conn: &Connection, ses: &Session) -> rusqlite::Result<Vec<(St
 
 /// No open task and a generic request: with exactly one pending summary in this worktree, the intent to look once at its result is
 /// armed against that source and its pending generation (its Stop); anything else only says so.
-fn pending(conn: &Connection, ses: &Session) -> rusqlite::Result<Out> {
+fn pending(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Out> {
     let found = pending_sources(conn, ses)?;
     let [(host, source, generation)] = found.as_slice() else {
-        return Ok(note(if found.is_empty() { NOTHING_OPEN } else { SEVERAL_PENDING }));
+        return Ok(none(if found.is_empty() { NOTHING_OPEN } else { SEVERAL_PENDING }, worktree_code(conn, ses, now)?));
     };
     // the same source again is the same intent (resolved or not): a repeated control adds no attempt and consumes none
     let armed: (Option<String>, Option<String>, Option<i64>) = conn.query_row(
@@ -512,7 +523,7 @@ fn pending(conn: &Connection, ses: &Session) -> rusqlite::Result<Out> {
     if !same {
         conn.execute("UPDATE session SET recheck_host = ?3, recheck_session = ?4, recheck_epoch = ?5 WHERE host = ?1 AND session_id = ?2", params![ses.host.as_str(), ses.session_id, host, source, generation])?;
     }
-    Ok(note(PENDING))
+    Ok(none(PENDING, worktree_code(conn, ses, now)?))
 }
 
 /// The summary commit of `host`/`session` for its pending generation `generation` (its Stop) wrote the checkpoint `head`: an intent armed
@@ -536,7 +547,7 @@ pub fn resolve_intents(conn: &Connection, host: &str, session: &str, generation:
 }
 
 /// The next ordinary main prompt: a waiting recheck intent gets its one look and is dropped, whatever the outcome.
-pub fn recheck_prompt(conn: &Connection, ses: &Session) -> rusqlite::Result<Out> {
+pub fn recheck_prompt(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<Out> {
     let intent: (Option<String>, Option<String>, Option<i64>) = conn.query_row(
         "SELECT recheck_host, recheck_session, recheck_epoch FROM session WHERE host = ?1 AND session_id = ?2",
         params![ses.host.as_str(), ses.session_id],
@@ -545,19 +556,96 @@ pub fn recheck_prompt(conn: &Connection, ses: &Session) -> rusqlite::Result<Out>
     let (Some(h), Some(s), Some(epoch)) = intent else { return Ok(Out::default()) };
     conn.execute(&format!("UPDATE session SET {CLEAR_INTENT} WHERE host = ?1 AND session_id = ?2"), params![ses.host.as_str(), ses.session_id])?;
     // a positive value is a generation no commit named: nothing proves a result
-    Ok(if epoch < 0 { recheck(conn, ses, &h, &s, -epoch)? } else { None }.unwrap_or_default())
+    if epoch < 0
+        && let Some(out) = recheck(conn, ses, &h, &s, -epoch)?
+    {
+        return Ok(Out { due: true, ..out });
+    }
+    // the one look is a due point: it found nothing to serve, and the code is read from the worktree as it stands
+    let code = if open_count(conn, ses, None)? > 0 { "no_selection" } else { worktree_code(conn, ses, now)? };
+    Ok(Out { due: true, code: Some(code), ..Out::default() })
+}
+
+/// The code of a due point with no open task in the worktree (injection.md, Outcome codes): the worktree's newest eligible checkpoint in
+/// work order (active, no result kept apart, written by a session that is not excluded, no forgotten ancestor). The two groups of the
+/// worktree's checkpoint index (protected, then not) are walked newest first by keyset pages of `PAGE` rows, merged by work order, until
+/// the first eligible row, judged from metadata (the session's exclusion and the existing forgotten-ancestor existence query), past ineligible
+/// rows as U104 allows: small pages, a small projection, no body but the chosen row's.
+pub fn worktree_code(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<&'static str> {
+    // (id, occurred_ms, seq, host, session_id, expires_ms, task_id)
+    type Candidate = (i64, i64, i64, String, Option<String>, i64, Option<i64>);
+    struct Group {
+        held: i64,
+        buf: std::collections::VecDeque<Candidate>,
+        after: (i64, i64),
+        done: bool,
+    }
+    let mut groups = [1, 0].map(|held| Group { held, buf: Default::default(), after: (i64::MAX, i64::MAX), done: false });
+    loop {
+        for g in groups.iter_mut().filter(|g| g.buf.is_empty() && !g.done) {
+            let mut st = conn.prepare_cached(&format!(
+                "SELECT m.id, m.occurred_ms, m.seq, m.host, m.session_id, m.expires_ms, m.task_id FROM memory m INDEXED BY memory_ckpt_worktree
+                  WHERE m.project_id = ?1 AND m.worktree_id = ?2 AND m.kind = 'checkpoint' AND m.state = 'active' AND (m.expires_ms = {}) = ?3
+                    AND (m.occurred_ms, m.seq) < (?4, ?5) AND {}
+                  ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT {PAGE}",
+                policy::HELD_SQL,
+                policy::NOT_SEGREGATED
+            ))?;
+            let page = st
+                .query_map(params![ses.project_id, ses.worktree_id, g.held, g.after.0, g.after.1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+                .collect::<Result<Vec<Candidate>, _>>()?;
+            g.done = page.len() < PAGE;
+            if let Some(last) = page.last() {
+                g.after = (last.1, last.2);
+            }
+            g.buf.extend(page);
+        }
+        let Some(g) = groups.iter_mut().filter(|g| !g.buf.is_empty()).max_by_key(|g| g.buf.front().map(|c| (c.1, c.2))) else { return Ok("no_task") };
+        let (id, _, _, host, session, expires, task) = g.buf.pop_front().expect("a non-empty buffer");
+        let excluded = match &session {
+            Some(s) => crate::exclusion::is_marked(conn, &host, s)?,
+            None => false,
+        };
+        // eligibility from metadata only: the page already proves project, worktree, kind and state, so the one thing left is the
+        // forgotten ancestor, an existence query that reads no row; the body of the chosen row is read once, below
+        if excluded || conn.prepare_cached(&policy::forgotten_ancestor_sql())?.query_row(rusqlite::named_params! {":id": id}, |r| r.get::<_, bool>(0))? {
+            continue;
+        }
+        let body: String = conn.query_row("SELECT body FROM memory WHERE id = ?1", [id], |r| r.get(0))?;
+        if !policy::Checkpoint::from_parts("", &body).unfinished() {
+            return Ok("finished_only");
+        }
+        let closed = match task {
+            Some(t) => conn.query_row("SELECT closed_ms IS NOT NULL FROM task WHERE id = ?1", [t], |r| r.get::<_, bool>(0)).optional()?.unwrap_or(false) || expires <= now,
+            None => false,
+        };
+        return Ok(if closed { "closed_only" } else { "no_task" });
+    }
 }
 
 /// The delta head of the selected task a prompt's delta may carry: not yet served to this session as a requested state (that block is the
 /// delivery of this exact head). None without a valid selection.
 pub fn delta_head(conn: &Connection, ses: &Session) -> rusqlite::Result<Option<i64>> {
     let Some(o) = current(conn, ses)? else { return Ok(None) };
-    let served: bool = conn.query_row(
+    Ok((!served_head(conn, ses, o.head_seq)?).then_some(o.head))
+}
+
+/// Whether this session holds a receipt of the head at `head_seq` that is not withdrawn: served as a requested state, not proven delivered.
+fn served_head(conn: &Connection, ses: &Session, head_seq: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM delivery WHERE host = ?1 AND session_id = ?2 AND source = 'task' AND from_seq = ?3 AND state <> 'withdrawn')",
-        params![ses.host.as_str(), ses.session_id, o.head_seq],
+        params![ses.host.as_str(), ses.session_id, head_seq],
         |r| r.get(0),
-    )?;
-    Ok((!served).then_some(o.head))
+    )
+}
+
+/// The code of a due point whose answer left no checkpoint and whose own path named no cause: a selected head no path could send is
+/// `no_checkpoint`; with no selection, the worktree's state.
+pub fn unserved_code(conn: &Connection, ses: &Session, now: i64) -> rusqlite::Result<&'static str> {
+    if current(conn, ses)?.is_some() {
+        return Ok("no_checkpoint");
+    }
+    Ok(if open_count(conn, ses, None)? > 0 { "no_selection" } else { worktree_code(conn, ses, now)? })
 }
 
 /// The one look at a pending source: the exact checkpoint its summary commit named, still the active head of an open task of this
@@ -656,7 +744,7 @@ fn analyze(conn: &Connection, ses: &Session, t: Option<&Target>, now: i64) -> ru
                 None => 0,
             };
             let lines = if earlier > 0 { vec![format!("History of task T{}: {earlier} earlier versions; \"task timeline T{}\" lists them.", s.task, s.task)] } else { Vec::new() };
-            Out { notice: Some("MemBaton: the earlier session's saved state is shown for analysis only.".into()), serve: Some(s), lines, source: "list" }
+            Out { notice: Some("MemBaton: the earlier session's saved state is shown for analysis only.".into()), serve: Some(s), lines, source: "list", ..Out::default() }
         }
         Err(out) => out,
     })

@@ -203,6 +203,7 @@ DROP INDEX summary_log_session;                       -- only the removed hourly
 | --- | --- |
 | `session_start`, `prompt` | One per injection or delta served, with its items, characters, estimated tokens and latency ([injection.md](injection.md)) |
 | `session_resume_skip` | A resume start answered with no block, 0 items ([injection.md](injection.md), A resumed session) |
+| `inject_none:<code>` | A due injection that carried no checkpoint, 0 items and 0 characters, one of the closed codes ([injection.md](injection.md#outcome-codes)) |
 | `mcp:<tool name>` | One per MCP `tools/call` ([mcp-tools.md](mcp-tools.md)) |
 | `skip_rule:no:1` | Zero items for the digest [shadow verdict](summarizer-runs.md#rule-skip) on write or skip |
 | `prev:own`, `prev:received`, `prev:none` | Zero items for the [previous checkpoint choice](summarizer-runs.md#previous-checkpoint) recorded with the shadow verdict |

@@ -544,6 +544,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
         r.warn("summarizer", format!("{gone} runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)"));
     }
     delivery(&conn, now, zone, r);
+    outcomes(&conn, now, s, r);
     decisions_at(&conn, now, s, zone, r);
     standing_at(&conn, now, s, zone, r);
     handoffs_at(&conn, now, s, zone, r);
@@ -957,6 +958,27 @@ fn delivery(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) 
     let stale = n("state='pending' AND due_ms < ?2", now - 10 * 60_000).unwrap_or(0);
     if stale > 0 {
         r.warn("delivery", format!("{stale} injection(s) due over 10 minutes ago are still unchecked: is the daemon running?"));
+    }
+}
+
+/// The injections of the last 7 days that were due a checkpoint and carried none, per host and closed code (injection.md, Outcome codes):
+/// event counts of `metrics` rows, not a success rate; a host or code with none is not listed.
+fn outcomes(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
+    let week = now - crate::delivery::KEEP;
+    let rows: rusqlite::Result<Vec<(String, String, i64)>> = conn
+        .prepare("SELECT host, point, count(*) FROM metrics WHERE at_ms >= ?1 AND point LIKE 'inject_none:%' GROUP BY 1, 2")
+        .and_then(|mut st| st.query_map([week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
+    let Ok(rows) = rows else { return };
+    let per_host = |host: &str| -> String {
+        let parts: Vec<String> = crate::inject::NONE_CODES
+            .iter()
+            .filter_map(|code| rows.iter().find(|(h, p, _)| h == host && p.strip_prefix(crate::inject::NONE_POINT) == Some(code)).map(|(_, _, n)| format!("{code} {n}")))
+            .collect();
+        if parts.is_empty() { format!("{host}: none") } else { format!("{host}: {}", parts.join(", ")) }
+    };
+    r.ok("injection", format!("due checkpoints that carried none in the last 7 days (event counts, not a success rate): {}; {}", per_host("claude"), per_host("codex")));
+    if !s.metrics_enabled {
+        r.warn("injection", "metrics.enabled is off: no outcome code is recorded, so the counts above stop growing");
     }
 }
 

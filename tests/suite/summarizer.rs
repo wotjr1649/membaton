@@ -11690,3 +11690,160 @@ fn p2_the_host_check_scripts_list_anthropic_with_no_daily_calls_and_c8_checks_fo
     let c8 = std::fs::read_to_string("spikes/host-check/c8_turns.py").unwrap();
     assert!(c8.contains(r#"count("summary_log WHERE latency_ms IS NOT NULL") == 0"#) && !c8.contains(r#"count("summary_log") == 0"#));
 }
+
+// ---- 0026 P2: a finished summary through the hooks, the summarizer input and the next host's start and prompt ----
+
+/// A's whole work as the host wrote it (synthetic words): one turn that states an order and a failed attempt.
+fn replay_a_records(host: Host) -> Vec<Value> {
+    let (user, said) = ("Export the ledger as JSON lines in descending order of total_cents. A first attempt with CRLF line endings failed the LF-only test.", "The exporter is written; the failed CRLF attempt is recorded.");
+    match host {
+        Host::Claude => vec![cu(user), ca(said), cend()],
+        Host::Codex => vec![xu(user), xa(said)],
+    }
+}
+
+#[test]
+fn synthetic_one_turn_replay_a_finished_answer_reaches_no_task_and_the_next_host_is_told_so() {
+    for (a_host, b_host) in [(Host::Claude, Host::Codex), (Host::Codex, Host::Claude)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        append(&tp, &replay_a_records(a_host));
+        lab.pending(a_host, "A", &tp, t);
+        // the summarizer answers that nothing is left: a finished checkpoint (the model's own judgment, which no test here can reproduce)
+        lab.fake.push(answer("the export", &["changed the exporter"], "an order was stated", &["CRLF failed"], &[], &[]));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.outcomes(), ["written"], "{a_host:?}");
+        // what the summarizer was sent holds the order and the failed attempt: the capture lost neither
+        let input = &lab.fake.inputs()[0];
+        assert!(input.contains("descending order of total_cents") && input.contains("CRLF line endings failed"), "{a_host:?}: {input}");
+        let row = &lab.checkpoints()[0];
+        let task: Option<i64> = lab.core.conn().query_row("SELECT task_id FROM memory WHERE id = ?1", [row.id], |r| r.get(0)).unwrap();
+        assert_eq!((task, policy::Checkpoint::from_row(row).unfinished()), (None, false), "{a_host:?}: a finished checkpoint belongs to no task");
+        // B starts in the same worktree: a start that has nothing to say prints nothing, and the continue request finds no open task
+        assert_eq!(lab.hook(b_host, "session-start", "B", None, t + 7 * MIN).output, "", "{a_host:?}");
+        let ctl = membaton::control::parse("Continue the work from the previous session and finish it.");
+        let out = lab.core.hook_at(b_host, &HookRequest { ctl, ..lab.req(b_host, "prompt", "B", None) }, t + 8 * MIN).output;
+        assert!(out.contains(membaton::taskctl::NOTHING_OPEN) && !out.contains("Goal:") && !out.contains("membaton-data"), "{a_host:?}: {out}");
+        let points: Vec<String> = {
+            let c = lab.core.conn();
+            let mut st = c.prepare("SELECT point FROM metrics WHERE session_id = 'B' AND point LIKE 'inject_none:%'").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        assert_eq!(points, ["inject_none:finished_only"], "{a_host:?}");
+    }
+}
+
+// ---- 0026 P2: a three-turn hook shape (synthetic words, lengths and counts) ----
+
+/// Filler of exactly `n` Unicode scalars, led by `lead` when it fits.
+fn padded(lead: &str, n: usize) -> String {
+    let mut s = String::from(lead);
+    while s.chars().count() < n {
+        s.push_str(" filler");
+    }
+    s.chars().take(n).collect()
+}
+
+fn tool_result(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}]}})
+}
+
+/// A's three turns in the hook shape of a real session, with synthetic lengths and step counts: a prompt hook and a Stop per turn, one
+/// SessionStart per Claude turn (startup, then resume) and one for Codex. The order and the failed attempt are stated in the first and the
+/// second answer. Returns the transcript.
+fn replay_three_turns(lab: &Lab, host: Host, t: i64) -> PathBuf {
+    let tp = lab.transcript("a");
+    let (prompts, answers, steps): ([usize; 3], [usize; 3], [usize; 3]) = match host {
+        Host::Claude => ([600, 400, 400], [500, 900, 10], [4, 2, 0]),
+        Host::Codex => ([600, 400, 400], [300, 500, 10], [3, 1, 1]),
+    };
+    for i in 0..3 {
+        let w = t + i as i64 * 10_000;
+        let lead = ["Export in descending order of total_cents.", "Next step.", "Last step."][i];
+        let said = ["The exporter keeps the order.", "A first attempt with CRLF line endings failed the LF-only test.", "Done."][i];
+        let mut recs = Vec::new();
+        match host {
+            Host::Claude => {
+                recs.push(cu(&padded(lead, prompts[i])));
+                for k in 0..steps[i] {
+                    recs.push(ctool("Bash", json!({"command": format!("step {k}")})));
+                    recs.push(tool_result(&padded("output", 120)));
+                }
+                recs.push(ca(&padded(said, answers[i])));
+                recs.push(cend());
+            }
+            Host::Codex => {
+                recs.push(xu(&padded(lead, prompts[i])));
+                for k in 0..steps[i] {
+                    recs.push(xcmd(&format!("step {k}"), 0, &padded("output", 120)));
+                }
+                recs.push(xa(&padded(said, answers[i])));
+            }
+        }
+        let first = i == 0;
+        if host == Host::Claude || first {
+            let mut r = lab.req(host, "session-start", "A", Some(&tp));
+            r.source = Some(if first { "startup" } else { "resume" }.into());
+            lab.core.hook_at(host, &r, w);
+        }
+        append(&tp, &recs[..1]);
+        lab.hook(host, "prompt", "A", Some(&tp), w + 1000);
+        append(&tp, &recs[1..]);
+        lab.stop(host, "A", &tp, w + 5000);
+    }
+    tp
+}
+
+fn inject_none_points(lab: &Lab, sid: &str) -> Vec<String> {
+    let c = lab.core.conn();
+    let mut st = c.prepare("SELECT point FROM metrics WHERE session_id = ?1 AND point LIKE 'inject_none:%' ORDER BY rowid").unwrap();
+    st.query_map([sid], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn three_turn_hook_shape_main_ordering_summary_first_then_the_next_host_starts() {
+    for (a_host, b_host) in [(Host::Claude, Host::Codex), (Host::Codex, Host::Claude)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let tp = replay_three_turns(&lab, a_host, t);
+        lab.fake.push(answer("the export", &["changed the exporter"], "an order was stated", &["CRLF failed"], &[], &[]));
+        lab.check(t + 8 * MIN);
+        assert_eq!(lab.outcomes(), ["written"], "{a_host:?}: one call for the three turns");
+        let input = &lab.fake.inputs()[0];
+        assert_eq!(input.matches("User: ").count(), 3, "{a_host:?}: three turns in the summarizer input");
+        assert!(input.chars().count() > 600 + 400 + 400 + 10, "{a_host:?}: the field lengths reach the input uncut");
+        assert!(input.contains("descending order of total_cents") && input.contains("CRLF line endings failed"), "{a_host:?}");
+        let _ = tp;
+        let row = &lab.checkpoints()[0];
+        assert!(!policy::Checkpoint::from_row(row).unfinished(), "{a_host:?}");
+        // B (the next host) starts after the summary, then asks to continue
+        assert_eq!(lab.hook(b_host, "session-start", "B", None, t + 9 * MIN).output, "", "{a_host:?}");
+        let ctl = membaton::control::parse("Continue the work from the previous session and finish it.");
+        let out = lab.core.hook_at(b_host, &HookRequest { ctl, ..lab.req(b_host, "prompt", "B", None) }, t + 10 * MIN).output;
+        assert!(out.contains(membaton::taskctl::NOTHING_OPEN) && !out.contains("Goal:") && !out.contains("membaton-data"), "{a_host:?}: {out}");
+        assert_eq!(inject_none_points(&lab, "B"), ["inject_none:finished_only"], "{a_host:?}");
+    }
+}
+
+#[test]
+fn three_turn_hook_shape_now_ordering_the_next_host_asks_before_the_summary_exists() {
+    for (a_host, b_host) in [(Host::Claude, Host::Codex), (Host::Codex, Host::Claude)] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        replay_three_turns(&lab, a_host, t);
+        // B's first prompt comes while A's summary is still pending: the request only arms the one look
+        assert_eq!(lab.hook(b_host, "session-start", "B", None, t + 40_000).output, "", "{a_host:?}");
+        let ctl = membaton::control::parse("Continue the work from the previous session and finish it.");
+        let first = lab.core.hook_at(b_host, &HookRequest { ctl, ..lab.req(b_host, "prompt", "B", None) }, t + 50_000).output;
+        assert!(first.contains("still being written") && !first.contains("Goal:"), "{a_host:?}: {first}");
+        // the summary is then written as finished work (a stand-in for the model's answer), and B's second prompt is an ordinary one
+        lab.fake.push(answer("the export", &["changed the exporter"], "an order was stated", &["CRLF failed"], &[], &[]));
+        lab.check(t + 8 * MIN);
+        assert_eq!(lab.outcomes(), ["written"], "{a_host:?}");
+        let second = lab.hook(b_host, "prompt", "B", None, t + 9 * MIN).output;
+        assert!(!second.contains("Goal:") && !second.contains("membaton-data"), "{a_host:?}: {second}");
+        // the request itself found nothing (no checkpoint existed: no_task); the finished summary dropped the armed look at its commit, so the
+        // ordinary second prompt is not due and writes nothing: one code for the one request
+        assert_eq!(inject_none_points(&lab, "B"), ["inject_none:no_task"], "{a_host:?}");
+    }
+}

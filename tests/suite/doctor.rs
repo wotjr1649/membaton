@@ -548,6 +548,40 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     assert_eq!(r.errors, 0, "{}", r.text());
 }
 
+/// 0026 spec 2: the due injections that carried no checkpoint, by host and closed code for the last 7 days, as event counts; a note when metrics are off.
+#[test]
+fn the_injection_line_counts_the_outcome_codes_per_host_for_the_last_7_days_and_notes_metrics_off() {
+    let lab = Lab::good();
+    let c = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let now = membaton::auth::now_ms();
+    let (h, d) = (3_600_000, 86_400_000);
+    for (host, point, at) in [
+        ("claude", "inject_none:finished_only", now - h),
+        ("claude", "inject_none:finished_only", now - 2 * d),
+        ("claude", "inject_none:budget", now - h),
+        ("codex", "inject_none:no_task", now - 6 * d),
+        ("codex", "inject_none:no_task", now - 8 * d),
+        ("codex", "inject_none:an_unknown_code", now - h),
+        ("codex", "session_start", now - h),
+    ] {
+        c.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, 's', ?3, 0, 0, 0, NULL)", rusqlite::params![at, host, point]).unwrap();
+    }
+    drop(c);
+    let r = lab.run();
+    // the codes in the contract's order, only what happened, and nothing older than 7 days
+    assert!(has(&r, "[ok] injection:", "(event counts, not a success rate): claude: budget 1, finished_only 2; codex: no_task 1"), "{}", r.text());
+    assert!(!r.text().contains("metrics.enabled is off") && !r.text().contains("an_unknown_code"), "{}", r.text());
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "metrics": {"enabled": false}}).to_string()).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[warn] injection:", "metrics.enabled is off: no outcome code is recorded"), "{}", r.text());
+    assert_eq!(r.errors, 0, "{}", r.text());
+    // a database with no such row: none, for both hosts
+    let lab = Lab::good();
+    drop(membaton::db::open(&lab.h.path().join("membaton.db")).unwrap());
+    let r = lab.run();
+    assert!(has(&r, "[ok] injection:", "claude: none; codex: none"), "{}", r.text());
+}
+
 /// 0013 spec section 5: one `mcp` line per host from `mcp_era_<host>`, the date in UTC; a value that is not a supported
 /// version and a time reads as not observed and is never printed.
 #[test]
