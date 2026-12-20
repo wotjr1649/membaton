@@ -31,7 +31,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 
 ## Checks
 
-After code changes both must pass with no warnings:
+Both must pass with no warnings once before each step review and once after the steps are integrated; a fix round in between runs the tests it affects, and reviewers read those logs and rerun only what they need ([U227](decisions.md#u227)):
 
 ```text
 cargo test
@@ -44,8 +44,8 @@ Tests and spikes use `MEMBATON_TEST_HOME` (debug builds only, [settings](setting
 
 Widen the checks when the change touches:
 
-- The daemon's database access, write paths or tick (`src/core.rs`, `src/db.rs`, `src/policy.rs`, `src/mcp.rs`, `src/scope.rs`, `src/git.rs`, `src/daemon.rs`, or any module that opens the database): `cargo test --test concurrency -- --ignored`, as a long job with a 3,600 s limit.
-- How the daemon or a helper process is started (`src/ensure.rs`, `src/hookcli.rs`, `src/relay.rs`, `src/setup.rs`, `src/upgrade.rs`): `python -I scripts/run_breakaway_tests.py` and host-check set c8 for both hosts, from a plain terminal whose job allows breakaway, never under a job-limiting runner such as `jobrun` (Cargo's test job refuses `CREATE_BREAKAWAY_FROM_JOB`, so those tests are `#[ignore]`d, [U24](decisions.md#u24)). Claude's part runs `spikes/host-check/claude-check.ps1` in a terminal where Claude Code is logged in; an agent shell without that login cannot.
+- The daemon's database access, write paths or tick (`src/core.rs`, `src/db.rs`, `src/policy.rs`, `src/mcp.rs`, `src/scope.rs`, `src/git.rs`, `src/daemon.rs`, or any module that opens the database): `cargo test --test concurrency -- --ignored`, as a long job with a 3,600 s limit, once after integration.
+- How the daemon or a helper process is started (`src/ensure.rs`, `src/hookcli.rs`, `src/relay.rs`, `src/setup.rs`, `src/upgrade.rs`): `python -I scripts/run_breakaway_tests.py` and host-check set c8 for both hosts, once after integration, from a plain terminal whose job allows breakaway, never under a job-limiting runner such as `jobrun` (Cargo's test job refuses `CREATE_BREAKAWAY_FROM_JOB`, so those tests are `#[ignore]`d, [U24](decisions.md#u24)). Claude's part runs `spikes/host-check/claude-check.ps1` in a terminal where Claude Code is logged in; an agent shell without that login cannot.
 
 ## Real-host checks and evaluation
 
