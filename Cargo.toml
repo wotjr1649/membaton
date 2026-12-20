@@ -11,6 +11,9 @@ path = "src/lib.rs"
 name = "membaton"
 path = "src/main.rs"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [dependencies]
 axum = "=0.8.9"
 clap = { version = "=4.6.10", features = ["derive"] }
