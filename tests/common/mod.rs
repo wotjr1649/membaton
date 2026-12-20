@@ -6,21 +6,37 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// A temporary directory removed on drop.
 pub struct TempDir(PathBuf);
 
+/// The pid and creation time of this process, which name every folder it creates: a pid is reused once its process ends, a creation
+/// time with it is not, so no later process can produce one of these names and a sweep can tell by the name alone whose folder it is.
+fn me() -> (u32, i64) {
+    static ME: std::sync::OnceLock<(u32, i64)> = std::sync::OnceLock::new();
+    *ME.get_or_init(|| {
+        let pid = std::process::id();
+        (pid, membaton::proc::creation_time(i64::from(pid)).expect("the creation time of this process"))
+    })
+}
+
+/// A new, empty folder `membaton-test-<pid>-<ctime>-<tag>-<n>` under `root`; a name that exists is skipped, never reused or removed.
+pub fn create_dir_in(root: &Path, tag: &str, counter: &AtomicU32) -> PathBuf {
+    let (pid, ctime) = me();
+    loop {
+        let p = root.join(format!("membaton-test-{pid}-{ctime}-{tag}-{}", counter.fetch_add(1, Ordering::SeqCst)));
+        match std::fs::create_dir(&p) {
+            Ok(()) => return p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("{}: {e}", p.display()),
+        }
+    }
+}
+
 impl TempDir {
-    /// A new, empty folder. A pid is reused once its process ends, so a folder an ended run left with this name is
-    /// skipped, never reused (it would hand a test that run's repository and database).
+    /// A new, empty folder named for this process (see `create_dir_in`); the first call also sweeps the folders of ended processes.
     pub fn new(tag: &str) -> TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
         // Windows may supply TEMP as an 8.3 alias. Evidence fixtures need the same name as the open handle.
         let root = dunce::canonicalize(std::env::temp_dir()).expect("resolve the test temporary directory");
-        loop {
-            let p = root.join(format!("membaton-test-{}-{}-{}", std::process::id(), tag, N.fetch_add(1, Ordering::SeqCst)));
-            match std::fs::create_dir(&p) {
-                Ok(()) => return TempDir(p),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("{}: {e}", p.display()),
-            }
-        }
+        sweep_once(&root);
+        TempDir(create_dir_in(&root, tag, &N))
     }
     pub fn path(&self) -> &Path {
         &self.0
@@ -29,8 +45,99 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(e) = remove_dir(&self.0) {
+            eprintln!("test folder not removed: {e}");
+        }
     }
+}
+
+/// Removes `dir`: read-only attributes are cleared and a removal that fails (a file still held by another process, a scanner) is
+/// tried again with growing pauses, up to about 1.3 s; the last error is returned, never a panic. A folder already gone is removed.
+pub fn remove_dir(dir: &Path) -> Result<(), String> {
+    remove_dir_tries(dir, 8)
+}
+
+pub fn remove_dir_tries(dir: &Path, tries: u32) -> Result<(), String> {
+    for k in 0..tries {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if k + 1 == tries => return Err(format!("{}: {e}", dir.display())),
+            Err(_) => {}
+        }
+        clear_read_only(dir);
+        std::thread::sleep(std::time::Duration::from_millis(10 << k));
+    }
+    Ok(())
+}
+
+// Windows only: clears the read-only attribute, which is all it means there.
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_read_only(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let (Ok(t), Ok(m)) = (e.file_type(), e.metadata()) else { continue };
+        if m.permissions().readonly() {
+            let mut p = m.permissions();
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(e.path(), p);
+        }
+        if t.is_dir() && !t.is_symlink() {
+            clear_read_only(&e.path());
+        }
+    }
+}
+
+/// The owner (pid, creation time) a folder name states: exactly `membaton-test-<pid>-<ctime>-<tag>-<n>` in the notation `create_dir_in`
+/// writes, with a creation time of the size of a FILETIME of this century (17 or more digits) and a tag. Every other name, the old ones with no
+/// creation time included, is not ours to judge.
+fn owner_of(name: &str) -> Option<(i64, i64)> {
+    let rest = name.strip_prefix("membaton-test-")?;
+    let (pid, rest) = rest.split_once('-')?;
+    let (ctime, rest) = rest.split_once('-')?;
+    let (tag, n) = rest.rsplit_once('-')?;
+    // exactly what the creator writes: a nonzero u32 and a u32 counter, a positive i64, none with a sign or a leading zero
+    fn canonical<T: std::str::FromStr + std::fmt::Display>(s: &str) -> Option<T> {
+        s.parse::<T>().ok().filter(|v| v.to_string() == s)
+    }
+    let pid: u32 = canonical(pid).filter(|p| *p != 0)?;
+    let ctime: i64 = canonical(ctime).filter(|c| *c > 0 && ctime.len() >= 17)?;
+    canonical::<u32>(n)?;
+    if tag.is_empty() {
+        return None;
+    }
+    Some((i64::from(pid), ctime))
+}
+
+/// Removes the folders under `root` named for a process that is confirmed ended (`proc::has_ended`: no such pid, exited, or another
+/// creation time; access denied keeps the folder), never this process's own; returns how many. Two sweepers racing on one dead folder
+/// are harmless: a folder already gone counts as removed by the other.
+pub fn sweep(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let Some((pid, ctime)) = e.file_name().to_str().and_then(owner_of) else { continue };
+        if pid == i64::from(me().0) || !e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) || !membaton::proc::has_ended(pid, ctime) {
+            continue;
+        }
+        if remove_dir(&e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn sweep_once(root: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        sweep(root);
+    });
+}
+
+/// The libtest name of a test of this binary, for a child process that runs itself by name: `module_path!()` of the call site gives
+/// the module (the first segment is the crate), so the same call works in a merged binary and in one with the test at its root.
+pub fn libtest_name(module_path: &str, test: &str) -> String {
+    module_path.split_once("::").map_or_else(|| test.to_string(), |(_, m)| format!("{m}::{test}"))
 }
 
 /// The request digest of a synthetic turn identity (0022): what the hook process sends for the host's `prompt_id` or `turn_id`.
@@ -240,6 +347,7 @@ pub fn to_schema_4(conn: &Connection) {
 }
 
 pub mod harness;
+pub mod ident;
 pub mod m2c;
 
 // ---- part 2 helpers ----
@@ -379,7 +487,7 @@ pub fn commit(dir: &Path, name: &str) {
 }
 
 /// For a time-specific fixture of the earlier UTC assertions: the zone this thread detects is unreadable, so dates and times are
-/// UTC with their label and the daily accounting is UTC (explicit, not the PC's zone). Local-time tests use `tests/localtime.rs`.
+/// UTC with their label and the daily accounting is UTC (explicit, not the PC's zone). Local-time tests use `tests/suite/localtime.rs`.
 pub fn utc_labels() -> membaton::localtime::TestZone {
     membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable)
 }

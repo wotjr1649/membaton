@@ -1,7 +1,8 @@
 """Run the #[ignore]d tests that need a real CREATE_BREAKAWAY_FROM_JOB start, outside Cargo.
 
 Cargo runs test processes in its own job, which refuses breakaway, so the tests that start a daemon through `ensure` are
-#[ignore]d (U24). This script builds the test binaries in target/breakaway and runs each binary's ignored tests itself,
+#[ignore]d (U24). This script builds the test binaries in target/breakaway and runs each binary's ignored tests itself (the merged
+integration binary tests/suite/main.rs in one pass, its child-mode tests return at once without their environment),
 except the load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored) and the Korean search
 measurement (tests/korean_eval.rs: cargo test --release --test korean_eval -- --ignored). Run it from a shell whose job
 allows breakaway, not under jobrun:
@@ -398,18 +399,20 @@ def run_one(exe, limit, tracker, results):
         job.close()
 
 
+def is_test_binary(m):
+    """Whether a cargo message names a test binary whose ignored tests this script runs (not the load or Korean measurement binaries)."""
+    return bool(m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable")
+                and m["target"]["name"] not in ("concurrency", "korean_eval"))
+
+
 def build():
     """The test binaries (none of the load or Korean measurement tests), or None when the build failed."""
     out = subprocess.run(["cargo", "test", "--no-run", "--message-format=json"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
     if out.returncode:
         sys.stderr.write(out.stderr)
         return None
-    exes = []
-    for line in out.stdout.splitlines():
-        m = json.loads(line) if line.startswith("{") else {}
-        if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable") and m["target"]["name"] not in ("concurrency", "korean_eval"):
-            exes.append(m["executable"])
-    return exes
+    messages = (json.loads(line) for line in out.stdout.splitlines() if line.startswith("{"))
+    return [m["executable"] for m in messages if is_test_binary(m)]
 
 
 def main(argv=None):

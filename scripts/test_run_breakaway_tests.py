@@ -149,7 +149,18 @@ def check_snapshot_failure_in_cleanup(hang, second, mark):
     assert not mark.exists(), "the next binary ran"
 
 
+def check_discovery():
+    """The merged integration binary is run; the load and Korean measurement binaries and non-test artifacts are not."""
+    def msg(name, test=True, exe="x.exe"):
+        return {"reason": "compiler-artifact", "profile": {"test": test}, "executable": exe, "target": {"name": name}}
+    for name in ("suite", "ensure", "hookcli", "backends", "codex", "hook_timing", "membaton"):
+        assert rb.is_test_binary(msg(name)), name
+    for m in (msg("concurrency"), msg("korean_eval"), msg("suite", test=False), msg("suite", exe=None), {"reason": "build-finished"}):
+        assert not rb.is_test_binary(m), m
+
+
 def main():
+    check_discovery()
     check_ownership_proofs()
     if not rb.breakaway_allowed():
         print("This shell's job refuses breakaway; run the check from a plain terminal.")

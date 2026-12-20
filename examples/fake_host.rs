@@ -5,7 +5,8 @@
 // The listed MemBaton plugin version is state "plugin_version" (default "0.1.0"); a file <stem>-latest holding a version makes the
 // host's update commands (claude: plugin update; codex: marketplace upgrade) raise it to that, unless a file <stem>-stays-old exists. A file <stem>-fail whose text
 // is part of the joined arguments makes that call fail with exit code 1; a file <stem>-hang likewise makes it hang 10 minutes,
-// after starting a child (itself with --hang-child) that also sleeps 10 minutes and writes "<pid> <creation time>" to <stem>-child.pid.
+// after starting a child (itself with --hang-child) that also sleeps 10 minutes; the parent itself writes "<pid> <creation time>" of the child
+// to <stem>-child.pid right after the spawn (a temporary file, then a rename, so a reader never sees half a record).
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -15,9 +16,6 @@ fn main() {
     let stem = exe.file_stem().unwrap().to_string_lossy().to_lowercase();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--hang-child") {
-        let pid = i64::from(std::process::id());
-        let ctime = membaton::proc::creation_time(pid).unwrap_or_default();
-        std::fs::write(dir.join(format!("{stem}-child.pid")), format!("{pid} {ctime}")).unwrap();
         std::thread::sleep(std::time::Duration::from_secs(600));
         return;
     }
@@ -27,7 +25,13 @@ fn main() {
     if let Ok(hang) = std::fs::read_to_string(dir.join(format!("{stem}-hang")))
         && joined.contains(hang.trim())
     {
-        let _ = std::process::Command::new(&exe).arg("--hang-child").spawn();
+        if let Ok(child) = std::process::Command::new(&exe).arg("--hang-child").spawn() {
+            let pid = i64::from(child.id());
+            let ctime = membaton::proc::creation_time(pid).unwrap_or_default();
+            let (tmp, rec) = (dir.join(format!("{stem}-child.tmp")), dir.join(format!("{stem}-child.pid")));
+            std::fs::write(&tmp, format!("{pid} {ctime}")).unwrap();
+            std::fs::rename(&tmp, &rec).unwrap();
+        }
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
     if let Ok(fail) = std::fs::read_to_string(dir.join(format!("{stem}-fail")))
