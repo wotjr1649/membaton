@@ -9,10 +9,10 @@
 
 ## Outcome
 
-- The two misses of 0025 are explained from evidence, and each product defect among them is fixed with a regression test.
-- Every injection records, as fixed codes and counts, why it carried no checkpoint, and `membaton doctor` shows those counts.
-- An injected checkpoint says how many closed turns of its worktree are not yet summarized; at a session start right after the other host's work, the unsummarized recent turns are injected at once, bounded and without an LLM call.
-- The harness no longer gates on CLI versions, tolerates CLI-internal files in its Codex home while still refusing anything that can hold conversation or credentials, and records each Codex work turn's model.
+- Each 0025 miss has a diagnosis that separates what the evidence shows from what stays unexplained; each product or harness defect found is fixed with a regression test, and a miss the contracts intend goes to the owner as a scope question.
+- An injection that was due a checkpoint and carried none records why as a fixed code, and `membaton doctor` shows those counts.
+- An injected checkpoint says how many closed turns of its worktree are not yet summarized; at a session start right after another session's work, its unsummarized recent turns that already passed the summarizer's own eligibility judgment are injected at once as labelled past excerpts, bounded, best effort and without an LLM call, and a start that had to withhold them is counted.
+- The harness no longer gates on CLI versions but checks the credential scrub by function, tolerates CLI-internal files in its Codex home without letting anything survive between repetitions, and records each Codex work turn's model.
 
 ## Out of scope
 
