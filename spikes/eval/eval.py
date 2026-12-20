@@ -1084,13 +1084,34 @@ SANDBOX_LOG = re.compile(r"sandbox\.(\d{4}-\d{2}-\d{2})\.log")
 UUID_ID = re.compile(rb"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
-# cap_sid is a short file of the CLI's Windows sandbox: 1 KiB is a tight cap, far too small for anything but a short identifier
-CAP_SID_MAX = 1024
+# cap_sid is the CLI's Windows sandbox file of capability SIDs: two SIDs and two maps of one folder path -> SID entry per workspace folder, so it
+# grows during a run. 256 KiB leaves room for a few hundred workspace entries; the shape (not the size) is what makes it acceptable.
+CAP_SID_MAX = 256 << 10
+SID_RE = re.compile(r"S-1-[0-9]+(-[0-9]+)+")
+
+
+def cap_sid_ok(path):
+    """True for a regular single-link file of at most CAP_SID_MAX bytes that parses as UTF-8 JSON: an object with exactly the keys
+    workspace and readonly (SID strings) and workspace_by_cwd and writable_root_by_path (objects whose values are SID strings).
+    Its bytes are read in memory only and never printed (it holds no login)."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or is_reparse(path) or st.st_nlink != 1 or st.st_size > CAP_SID_MAX:
+            return False
+        with open(path, "rb") as fh:
+            data = fh.read(CAP_SID_MAX + 1)
+        doc = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    sid = lambda x: isinstance(x, str) and SID_RE.fullmatch(x) is not None
+    return len(data) <= CAP_SID_MAX and isinstance(doc, dict) and set(doc) == {"workspace", "readonly", "workspace_by_cwd", "writable_root_by_path"} \
+        and sid(doc["workspace"]) and sid(doc["readonly"]) \
+        and all(isinstance(doc[m], dict) and all(sid(v) for v in doc[m].values()) for m in ("workspace_by_cwd", "writable_root_by_path"))
 
 
 def generated(home, k, v, manifest, days):
     """The seven kinds of entry the official CLI makes in a home by itself, by exact path and shape; only ever asked about a path that is new
-    (a rewritten models_cache.json is judged in home_writes). A dated sandbox log must carry one of `days` (the UTC day of the baseline and the current one, so a run over midnight passes)."""
+    (a rewritten models_cache.json or cap_sid is judged in home_writes). A dated sandbox log must carry one of `days` (the UTC day of the baseline and the current one, so a run over midnight passes)."""
     kind, size = v[0], v[1]
     d = {".sandbox_migration": ("f", 3), "thread-writer-locks/.coordination.lock": ("f", 0)}
     if k == "installation_id":  # the one file whose few bytes are read: its shape must be a UUID
@@ -1102,7 +1123,7 @@ def generated(home, k, v, manifest, days):
     if k in d:
         return (kind, size) == d[k]
     if k == "cap_sid":  # a regular file at the home root only
-        return kind == "f" and size <= CAP_SID_MAX
+        return kind == "f" and cap_sid_ok(Path(home) / k)
     if k in (".sandbox", "thread-writer-locks", "tmp", "tmp/arg0-windows", "skills", "skills/.system"):
         return kind == "d"
     if k.startswith(".sandbox/"):
@@ -1155,7 +1176,7 @@ def home_writes(home, base, manifest=None, seen=None, pair=None):
     """After a Codex turn: every entry that was there is still the same file (metadata; the login is never opened), nothing new is there but the
     legacy sessions and the generated entries of `generated` (skills/.system only through the run's offline `manifest`, none: refused), no reparse
     point or state database exists, and the reviewed trust is the same file with the same bytes. The one existing entry the CLI rewrites by itself
-    is models_cache.json, accepted only with `pair` (the run's work model and effort) while catalog_reasons and selection_reasons for it and the
+    is models_cache.json (and cap_sid, accepted only when `cap_sid_ok`, U230), accepted only with `pair` (the run's work model and effort) while catalog_reasons and selection_reasons for it and the
     summarizer model are empty (U230); without `pair` any change to it is a write. A baseline daily log is an existing entry: any change stops.
     With `seen` (one dict for the whole run) a new entry that was seen before must still be there, and a new daily log may only have grown by
     appending to the bytes seen last time (U167). Fixed words only."""
@@ -1171,7 +1192,8 @@ def home_writes(home, base, manifest=None, seen=None, pair=None):
     cache = "models_cache.json"
     rewritten = pair is not None and snap.get(cache) != snap0.get(cache) and snap0.get(cache, ("",))[0] == snap.get(cache, ("",))[0] == "f" \
         and not catalog_reasons(home) and not selection_reasons(home, *pair)
-    bad = "state" in flags or any(snap.get(k) != v for k, v in snap0.items() if not (rewritten and k == cache)) or any(k not in snap0 and not generated(home, k, v, manifest, days) for k, v in snap.items())
+    capr = snap.get("cap_sid") != snap0.get("cap_sid") and snap0.get("cap_sid", ("",))[0] == snap.get("cap_sid", ("",))[0] == "f" and cap_sid_ok(Path(home) / "cap_sid")
+    bad = "state" in flags or any(snap.get(k) != v for k, v in snap0.items() if not (rewritten and k == cache) and not (capr and k == "cap_sid")) or any(k not in snap0 and not generated(home, k, v, manifest, days) for k, v in snap.items())
     if seen is not None and not bad:
         now = {k: (_log_state(Path(home) / k, v[3], seen.get(k)) or False) if _is_log(k) else True for k, v in snap.items() if k not in snap0}
         bad = any(k not in now for k in seen) or False in now.values()
@@ -2406,12 +2428,28 @@ def guard_checks(check, tmp, planted):
         b = home_base(hh)
         put(".sandbox/sandbox.2020-01-01.log", b"l")(hh)
         check("home writes: the launch day's log passes after midnight, any other day does not", (home_writes(hh, (*b[:2], "2020-01-01")), home_writes(hh, (*b[:2], "2020-01-02"))), ([], ["home_write"]))
-        gen("cap_sid well under the size cap", put("cap_sid", b"s" * 700), [])
-        gen("cap_sid at the size cap", put("cap_sid", b"s" * CAP_SID_MAX), [])
-        gen("cap_sid over the size cap", put("cap_sid", b"s" * (CAP_SID_MAX + 1)), ["home_write"])
+        def capdoc(n=1, **over):
+            d = {"workspace": "S-1-5-21-1-2-3-1001", "readonly": "S-1-5-21-1-2-3-1002",
+                 "workspace_by_cwd": {f"c:/w/p{i}": "S-1-5-21-1-2-3-2000" for i in range(n)},
+                 "writable_root_by_path": {f"c:/w/p{i}": "S-1-5-21-1-2-3-2001" for i in range(n)}}
+            d.update(over)
+            return json.dumps({k: v for k, v in d.items() if v is not None}).encode()
+        gen("a valid new cap_sid", put("cap_sid", capdoc()), [])
+        gen("a valid new cap_sid with a few hundred entries", put("cap_sid", capdoc(300)), [])
+        gen("cap_sid that is not JSON", put("cap_sid", b"s" * 700), ["home_write"])
+        gen("cap_sid that is not UTF-8", put("cap_sid", b"\xff\xfe{}"), ["home_write"])
+        gen("cap_sid with an extra key", put("cap_sid", capdoc(extra="S-1-5-21-1")), ["home_write"])
+        gen("cap_sid with a missing key", put("cap_sid", capdoc(readonly=None)), ["home_write"])
+        gen("cap_sid with a non-SID workspace", put("cap_sid", capdoc(workspace="x")), ["home_write"])
+        gen("cap_sid with a non-SID map value", put("cap_sid", capdoc(workspace_by_cwd={"c:/w": "not-a-sid"})), ["home_write"])
+        gen("cap_sid with a non-string map value", put("cap_sid", capdoc(writable_root_by_path={"c:/w": 5})), ["home_write"])
+        gen("cap_sid with a map that is a list", put("cap_sid", capdoc(workspace_by_cwd=["S-1-5-21-1"])), ["home_write"])
+        gen("cap_sid that is a JSON list", put("cap_sid", b'["S-1-5-21-1"]'), ["home_write"])
+        gen("cap_sid over the size cap", put("cap_sid", capdoc(n=0) + b" " * CAP_SID_MAX), ["home_write"])
         gen("cap_sid as a folder", lambda hh: (hh / "cap_sid").mkdir(), ["home_write"])
-        gen("cap_sid inside a folder", put(".sandbox/cap_sid", b"s"), ["home_write"], pre=lambda hh: (hh / ".sandbox").mkdir())
-        gen("cap_sid with another name", put("cap_sid2", b"s"), ["home_write"])
+        gen("cap_sid with a second link", lambda hh: (put("cap_sid", capdoc())(hh), os.link(hh / "cap_sid", hh.parent / f"capsid-other-{secrets.token_hex(3)}")), ["home_write"])
+        gen("cap_sid inside a folder", put(".sandbox/cap_sid", capdoc()), ["home_write"], pre=lambda hh: (hh / ".sandbox").mkdir())
+        gen("cap_sid with another name", put("cap_sid2", capdoc()), ["home_write"])
         hh = mkhome(tmp / "h-capsid-link")
         b = home_base(hh)
         junction(hh / "cap_sid", tmp / "h-capsid-target")
@@ -2447,7 +2485,31 @@ def guard_checks(check, tmp, planted):
         changed("a preexisting file replaced by a copy", lambda hh: None, lambda hh: (shutil.copy2(hh / "auth.json", hh / "auth.new"), os.replace(hh / "auth.new", hh / "auth.json")))
         changed("a preexisting login grown", lambda hh: None, lambda hh: (hh / "auth.json").write_bytes(b"{}  "))
         changed("a preexisting dated sandbox log appended", put(log_name, b"l"), put(log_name, b"ll"))
-        changed("a preexisting cap_sid rewritten", put("cap_sid", b"a"), put("cap_sid", b"ab"))
+        changed("a preexisting cap_sid rewritten into a non-JSON file", put("cap_sid", capdoc()), put("cap_sid", b"ab"))
+        changed("a preexisting cap_sid rewritten with an extra key", put("cap_sid", capdoc()), put("cap_sid", capdoc(extra="S-1-5-21-1")))
+        changed("a preexisting cap_sid rewritten with a missing key", put("cap_sid", capdoc()), put("cap_sid", capdoc(workspace=None)))
+        changed("a preexisting cap_sid rewritten with a non-SID value", put("cap_sid", capdoc()), put("cap_sid", capdoc(workspace="x")))
+        changed("a preexisting cap_sid rewritten with a map that is not an object", put("cap_sid", capdoc()), put("cap_sid", capdoc(workspace_by_cwd="S-1-5-21-1")))
+        changed("a preexisting cap_sid rewritten over the size cap", put("cap_sid", capdoc()), put("cap_sid", capdoc(n=0) + b" " * CAP_SID_MAX))
+        changed("a preexisting cap_sid replaced by a folder", put("cap_sid", capdoc()), lambda hh: ((hh / "cap_sid").unlink(), (hh / "cap_sid").mkdir()))
+        changed("a preexisting cap_sid removed", put("cap_sid", capdoc()), lambda hh: (hh / "cap_sid").unlink())
+        changed("a valid cap_sid rewrite does not excuse another changed entry", put("cap_sid", capdoc()), lambda hh: (put("cap_sid", capdoc(2))(hh), (hh / "auth.json").write_bytes(b"{}  ")))
+        # a valid baseline cap_sid rewritten with one more entry, then again across two turns, with the run-wide record
+        hh = mkhome(tmp / "h-capsid-wide")
+        put("cap_sid", capdoc(1))(hh)
+        b, seen, got = home_base(hh), {}, []
+        for n in (2, 3):
+            put("cap_sid", capdoc(n))(hh)
+            got.append(home_writes(hh, b, man, seen))
+        check("run-wide home: a baseline cap_sid rewritten with one more entry on each of two turns", got, [[], []])
+        hh = mkhome(tmp / "h-capsid-wide2")
+        b, seen, got = home_base(hh), {}, []
+        for n in (1, 2, 3):
+            put("cap_sid", capdoc(n))(hh)
+            got.append(home_writes(hh, b, man, seen))
+        put("cap_sid", b"junk")(hh)
+        got.append(home_writes(hh, b, man, seen))
+        check("run-wide home: a new cap_sid grows across turns and a later invalid one stops", got, [[], [], [], ["home_write"]])
 
         # a rewritten models_cache.json (the CLI refreshes it): accepted only with the run's pair and both models still listed
         def entries(*slugs):
