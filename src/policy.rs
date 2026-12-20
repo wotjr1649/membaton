@@ -2768,15 +2768,13 @@ pub fn prune(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bool) -> ru
     prune_sessions(conn, loaded, w, accept, None)
 }
 
-/// A session row the summarizer's state keeps (0018 spec 4): input or a retry waits, a hold or fault is recorded, or the unknown
-/// format of its transcript is waiting, or an open turn's first piece was read under a worktree (`summary_open_*`, written in the
+/// A session row the summarizer's state keeps (0018 spec 4): input or a retry waits, a hold is recorded, or an open turn's first piece was read under a worktree (`summary_open_*`, written in the
 /// transaction that starts the run, so a prune cannot take a row between the daemon's read and that start), or a turn row or a live identity
 /// mark of the session (live at the clock the caller names) exists, or the flag of the pending state of before 0022 is still set (D3 or an
 /// exclusion ends it). No prune takes it, however long ago its last hook was.
 fn unsent(now: &str) -> String {
     format!(
-        "pending_ms IS NULL AND summary_more = 0 AND retry_ms IS NULL AND hold_reason IS NULL AND fault_end_offset IS NULL
-    AND fault_phase IS NULL AND block_len IS NULL
+        "pending_ms IS NULL AND retry_ms IS NULL AND hold_reason IS NULL
     AND NOT EXISTS (SELECT 1 FROM turn t WHERE t.host = session.host AND t.session_id = session.session_id)
     AND NOT EXISTS (SELECT 1 FROM turn_mark m WHERE m.host = session.host AND m.session_id = session.session_id AND m.expires_ms > {now})
     AND legacy = 0

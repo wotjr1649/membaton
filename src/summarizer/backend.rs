@@ -96,7 +96,7 @@ pub fn deadline_at_secs(secs: i64) -> Option<i64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub result: Result<Answer, Failure>,
-    /// A process was started or a request sent: the call counts toward the daily cap and its
+    /// A process was started or a request sent: the call is a reached one and its
     /// `summary_log` row has a latency.
     pub reached: bool,
 }

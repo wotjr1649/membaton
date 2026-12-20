@@ -198,7 +198,7 @@ impl Core {
                 // the wait notice is reserved before the data block is fitted: the output counts it. A session whose own notice
                 // covers a machine-wide wait leaves the host's global notice of it out, so the start shows it once.
                 let join = |parts: &[Option<&str>]| parts.iter().flatten().copied().collect::<Vec<_>>().join(" ");
-                // one zone snapshot for the whole start: every daily window and time shown below is judged in it
+                // one zone snapshot for the whole start: every notice day and time shown below is judged in it
                 let zone = crate::localtime::Zone::detect();
                 let covers = summarizer::wait::covers(self, ses, &zone, w)?;
                 let global = summarizer::notices(self, host, &zone, w, covers)?;
@@ -478,7 +478,7 @@ impl Core {
         let Ok(cutoff) = policy::max_seq(&self.conn()) else { return };
         let Ok(live) = summarizer::live_sessions(self, w) else { return };
         let sessions: HashSet<(&str, &str)> = live.iter().map(|(h, s, _)| (h.as_str(), s.as_str())).collect();
-        self.summarizer.keep_measured(|h, s| sessions.contains(&(h, s)));
+        self.summarizer.keep_sessions(|h, s| sessions.contains(&(h, s)));
         self.summarizer.keep_candidates(cutoff, |h, s| sessions.contains(&(h, s)));
         let worktrees: HashSet<&str> = live.iter().map(|l| l.2.as_str()).collect();
         self.drift_seen.lock().unwrap_or_else(|e| e.into_inner()).retain(|wt, _| worktrees.contains(wt.as_str()));

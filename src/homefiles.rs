@@ -13,7 +13,9 @@ This folder holds MemBaton's data for Claude Code and Codex. MemBaton rewrites t
 settings.example.json at each `membaton setup` and `membaton update`; do not edit them.
 
 - `settings.json`: your settings; only the keys you change. `membaton setup` stores `daemon.port` and
-  `membaton summarizer test` stores executable paths; nothing else writes it.
+  `membaton summarizer test` stores executable paths; nothing else writes it. An empty or missing
+  `summarizer.backends` pauses automatic summaries: nothing new is stored and held work waits. The removed
+  setting `summarizer.daily_calls`, if it is still 0 or invalid, keeps calls stopped until you delete it.
 - `settings.example.json`: every setting at its default (`null` where there is none), for reference. MemBaton
   never reads it.
 - `.env`: the summarizer's keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`), one

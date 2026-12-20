@@ -67,15 +67,17 @@ Use the timeline to see how a task changed without switching tasks. It lists the
 
 When you [configure a summarizer](docs/specs/summarizer-backends.md), MemBaton temporarily stores [filtered prompts and final answers](docs/specs/summarizer-runs.md#capture) in its local database. It sends them to the configured backend with git facts and relevant memory. Redaction can miss sensitive text. Closed turns wait for idle time or a handoff and are removed after consumption or when older than `retention.checkpoint`. A missing answer leaves the prompt alone. A malformed response is retried once on the same turns, then skipped and counted by `membaton doctor`.
 
-### Local time and daily limits
+To pause automatic summaries, set `summarizer.backends` to an empty list: nothing new is stored, and the turns, pending work and wait state already held stay until a backend is listed again or `retention.checkpoint` removes them. There are no daily or hourly call limits. A backend that fails three times in a row with a temporary error is not called for 15 minutes, or until the provider's reset time if that is later, and is then tried once. If `settings.json` still holds the removed `summarizer.daily_calls` set to 0 or to an invalid value, automatic calls stay stopped: the start notice and `membaton doctor` say so, and deleting that key resumes them (or empty `summarizer.backends` to pause on purpose). Any other value of that key only draws the unknown-key warning. See [limits](docs/specs/summarizer-runs.md#limits-setup-errors-and-notices).
+
+### Local time
 
 The CLI, `membaton doctor` and user notices use the Windows time zone. Times in Korea show `+09:00 KST`. If the zone is unavailable, the display says UTC. Stored times, logs and API timestamps stay in UTC.
 
-If you set a positive `summarizer.daily_calls` limit, the limit normally resets at local midnight. A time-zone change can delay the next reset. Turning the clock back before the current period pauses capped automatic summaries until the clock catches up. Doctor shows the current allowance separately from usage over seven calendar dates in your current time zone. Changing zones can move earlier calls between dates. See [daily limits](docs/specs/cli.md#local-time).
+Once-a-day notices, such as the summarizer's stop notice, show at most once per local day. Turning the clock back or changing zones does not repeat one earlier. See [local time](docs/specs/cli.md#local-time).
 
 ### Updating stored memories
 
-Before upgrading to schema 11, let pending summaries drain as far as possible and check the pending count with `membaton doctor`. Work pending from the earlier format is consumed without a summary on its first examination. An older executable cannot open schema 11. Restoring the backup is manual and loses changes made since that backup.
+Before upgrading to schema 12, let pending summaries drain as far as possible and check the pending count with `membaton doctor`. Work pending from the earlier format is consumed without a summary on its first examination. Schema 12 only removes summarizer state columns and an index that no longer have a use. An older executable cannot open schema 12. The way back is to restore, by hand, the backup made before the upgrade; that loses the changes made since the backup.
 
 A storage upgrade makes one backup before migrating the existing database. Reopening the current format does not create another migration backup. A backup can contain memories you later delete. Use `membaton doctor` to check backup counts, age and disk use.
 

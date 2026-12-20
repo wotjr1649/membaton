@@ -691,7 +691,7 @@ fn skipped_legacy(lab: &Lab) -> i64 {
 
 #[test]
 fn a_legacy_session_is_consumed_without_a_call_and_completed_once_leaving_the_turns_and_the_hook_state_alone() {
-    let (lab, tp, t) = legacy_lab("pending_ms=1000, summary_item=2, summary_more=1, summary_record_sha='x', retry_ms=5, retry_reason='transient', hold_reason='policy', hold_record_sha='h', hold_settings_sha='e', fault_end_offset=9, fault_end_item=0, fault_phase='sample', block_len=3, block_parser=8, fails=2");
+    let (lab, tp, t) = legacy_lab("pending_ms=1000, summary_item=2, retry_ms=5, retry_reason='transient', hold_reason='policy', hold_record_sha='h', hold_settings_sha='e', fails=2");
     lab.sql("UPDATE session SET handoff=1, stop_seq=77, turn_open=0");
     lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
     let before = (lab.col("A", "handoff"), lab.col("A", "stop_seq"), lab.col("A", "turn_open"));
@@ -702,10 +702,8 @@ fn a_legacy_session_is_consumed_without_a_call_and_completed_once_leaving_the_tu
     assert_eq!(lab.col("A", "legacy").as_deref(), Some("0"));
     let end = std::fs::metadata(&tp).unwrap().len().to_string();
     assert_eq!(lab.col("A", "summary_offset").as_deref(), Some(end.as_str()));
-    for c in ["summary_item", "summary_more"] {
-        assert_eq!(lab.col("A", c).as_deref(), Some("0"), "{c}");
-    }
-    for c in ["summary_record_sha", "retry_ms", "retry_reason", "hold_reason", "hold_record_sha", "hold_settings_sha", "fault_end_offset", "fault_phase", "block_len"] {
+    assert_eq!(lab.col("A", "summary_item").as_deref(), Some("0"));
+    for c in ["retry_ms", "retry_reason", "hold_reason", "hold_record_sha", "hold_settings_sha"] {
         assert_eq!(lab.col("A", c), None, "{c}");
     }
     assert_eq!(skipped_legacy(&lab), 1);
@@ -2738,14 +2736,14 @@ fn p2f4_an_ordinary_legacy_range_completes_once_whatever_the_list_and_a_restart_
 
 #[test]
 fn p2f4_an_empty_list_keeps_digest_rows_and_keeps_a_waiting_legacy_range_with_its_barriers_and_a_real_stop_does_not_move_it() {
-    let (lab, tp) = p2f4_legacy_with_turn("pending_ms=1000, retry_ms=5, retry_reason='transient', hold_reason='policy', hold_record_sha='h', hold_settings_sha='e', fault_end_offset=9, fault_end_item=0, fault_phase='sample', block_len=3, block_parser=8");
+    let (lab, tp) = p2f4_legacy_with_turn("pending_ms=1000, retry_ms=5, retry_reason='transient', hold_reason='policy', hold_record_sha='h', hold_settings_sha='e'");
     lab.sql("UPDATE session SET summary_offset=NULL");
     // the source cannot be looked at: the range waits
     let held = lab.dir.path().join("held");
     std::fs::rename(&tp, &held).unwrap();
     std::fs::create_dir(&tp).unwrap();
     p2f4_configure(&lab, json!({"backends": []}));
-    let snapshot = |lab: &Lab| ["legacy", "summary_offset", "retry_ms", "hold_reason", "fault_end_offset", "block_len", "pending_ms"].map(|c| lab.col("A", c));
+    let snapshot = |lab: &Lab| ["legacy", "summary_offset", "retry_ms", "hold_reason", "pending_ms"].map(|c| lab.col("A", c));
     let before = snapshot(&lab);
     lab.check(lab.t + 20 * MIN);
     assert_eq!(lab.rows("A"), 1, "a pause keeps the digest rows");

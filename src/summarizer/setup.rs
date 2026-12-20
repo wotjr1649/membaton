@@ -1,6 +1,6 @@
 //! `membaton summarizer test` (spec section 16): the CLI side in the user's terminal (the Codex login link and
 //! `summarizer.codex_path` or `summarizer.claude_path` from `PATH`, then the daemon; no Claude link, U38) and the
-//! daemon's `/admin/summarizer/test`, which sends the fixed sample as a run would, past the daily cap and while runs are stopped.
+//! daemon's `/admin/summarizer/test`, which sends the fixed sample as a run would, also while runs are stopped or a leftover `daily_calls` stops them.
 
 use super::backend::{self, Failure, Request};
 use super::codex::{self, Login};
@@ -177,7 +177,7 @@ fn test_one(
 }
 
 /// `/admin/summarizer/test`: records the Codex login the CLI sends (`meta.summary_codex_home`), then sends the fixed sample through the named backend (`backend`, listed or not) as a
-/// run would, after any run in flight, even past the daily cap, while that backend is stopped or paused and while the
+/// run would, after any run in flight, even under the leftover `daily_calls` guard, while that backend is stopped or paused and while the
 /// list error holds (which it leaves in place). Its `summary_log` row has outcome `test` when the answer fits the
 /// schema, which lifts that backend's stop and pause; a setup error stops it and a usage limit pauses it as a run's
 /// would. For claude, a `.credentials.json` in MemBaton's Claude folder is deleted before and after the call as in a

@@ -190,12 +190,12 @@ fn a_session_start_notice_names_an_expiring_decision_and_its_ack_marks_the_day_s
     assert!(r.start(Host::Codex, "fourth", W0 + 4 * policy::HOUR).notice.is_none(), "seen today");
 }
 
-/// Red 2 (schema): a fresh database is schema 11 with every table of 0017 spec 5.3.
+/// Red 2 (schema): a fresh database is schema 12 with every table of 0017 spec 5.3.
 #[test]
 fn a_fresh_database_is_schema_8_with_the_standing_and_notice_tables() {
     let dir = TempDir::new("ntc-db");
     let c = db::open(&dir.path().join("m.db")).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("11"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("12"));
     for t in ["decision_attest", "decision_flag", "standing_event", "notice_seen", "notice_issued"] {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
@@ -214,7 +214,7 @@ fn a_schema_7_database_migrates_to_8_after_one_backup() {
         insert_decision(&c, "p", 1, "t", "kept title", "kept body", 100);
     }
     let c = db::open(&p).unwrap();
-    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("11"));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("12"));
     let title: String = c.query_row("SELECT title FROM memory", [], |r| r.get(0)).unwrap();
     assert_eq!(title, "kept title");
     let backups = std::fs::read_dir(dir.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak")).count();

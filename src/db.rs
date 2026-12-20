@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "11";
+pub const SCHEMA_VERSION: &str = "12";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,30 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 11 to 12 (0023): the `session` columns and the index no current code path reads or writes are dropped. The columns belong to the
+/// ordered processing of before 0022 (the split position, the failed range, the fixed sample, the unknown-format block, the open-turn call
+/// time) and to the daily wait notices (`wait_day`, `wait_issued_day`, `wait_ack_day`); a session that used any of them was flagged
+/// `legacy` by `MIGRATE_11`, and the legacy guard keeps pruning off it. `summary_log_session` served only the removed hourly count;
+/// `summary_log_at` stays. `summary_item`, `retry_*`, `fails`, `hold_*`, `wait_id`, `wait_reason`, `wait_ack_id`, `pending_ms`, `handoff`,
+/// `turn_gen` and `legacy` stay. No row of any other column changes. A fresh database runs it after `MIGRATE_11`.
+const MIGRATE_12: &str = "
+DROP INDEX summary_log_session;
+ALTER TABLE session DROP COLUMN summary_record_sha;
+ALTER TABLE session DROP COLUMN summary_more;
+ALTER TABLE session DROP COLUMN block_len;
+ALTER TABLE session DROP COLUMN block_parser;
+ALTER TABLE session DROP COLUMN fault_end_offset;
+ALTER TABLE session DROP COLUMN fault_end_item;
+ALTER TABLE session DROP COLUMN fault_prefix;
+ALTER TABLE session DROP COLUMN fault_backend;
+ALTER TABLE session DROP COLUMN fault_phase;
+ALTER TABLE session DROP COLUMN open_call_ms;
+ALTER TABLE session DROP COLUMN wait_day;
+ALTER TABLE session DROP COLUMN wait_issued_day;
+ALTER TABLE session DROP COLUMN wait_ack_day;
+UPDATE meta SET v='12' WHERE k='schema_version';
 ";
 
 /// Schema 10 to 11 (0022 turn digest): the per-turn digest and the flag of the work that was pending before it.
@@ -448,6 +472,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_9)?;
         tx.execute_batch(MIGRATE_10)?;
         tx.execute_batch(MIGRATE_11)?;
+        tx.execute_batch(MIGRATE_12)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -469,7 +494,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -513,7 +538,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 11, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 12, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -613,6 +638,10 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
     }
     if meta_get(&tx, "schema_version")?.as_deref() == Some("10") {
         tx.execute_batch(MIGRATE_11)?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("11") {
+        tx.execute_batch(MIGRATE_12)?;
         indexed = true;
     }
     tx.commit()?;
@@ -758,7 +787,8 @@ mod guard_tests {
     fn set_version(path: &Path, v: Option<&str>) {
         let c = Connection::open(path).unwrap();
         match v {
-            Some(v) => c.execute("UPDATE meta SET v=?1 WHERE k='schema_version'", [v]).unwrap(),
+            // an upsert: after a `None` the row is gone, and a plain UPDATE would leave the version missing instead of the value a case names
+            Some(v) => c.execute("INSERT INTO meta(k, v) VALUES ('schema_version', ?1) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [v]).unwrap(),
             None => c.execute("DELETE FROM meta WHERE k='schema_version'", []).unwrap(),
         };
     }
@@ -781,11 +811,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("10")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("13")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -808,7 +838,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

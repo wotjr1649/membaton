@@ -133,7 +133,7 @@ fn collision_suffixes_are_deleted_and_every_impostor_stays() {
     let impostors = [
         "MEMBATON.DB.v7-{}.bak", "membaton.db.V7-{}.bak", "membaton.db.v7-{}.BAK", "membaton.db.v7-{}.Bak", "membaton.db.v7-{}-0.bak", "membaton.db.v7-{}-01.bak",
         "membaton.db.v7-{}-1-2.bak", "membaton.db.v7-{}-.bak", "membaton.db.v7-0{}.bak", "membaton.db.v07-{}.bak", "membaton.db.v0-{}.bak", "membaton.db.v12-{}.bak",
-        "membaton.db.v11-{}.bak", "membaton.db.v7-+{}.bak", "membaton.db.v4294967296-{}.bak", "membaton.db.v7-{}.bak.tmp", "membaton.db.v7-{}.bak.bak",
+        "membaton.db.v13-{}.bak", "membaton.db.v7-+{}.bak", "membaton.db.v4294967296-{}.bak", "membaton.db.v7-{}.bak.tmp", "membaton.db.v7-{}.bak.bak",
         "old.membaton.db.v7-{}.bak", "membaton.dbv7-{}.bak", "membaton.db-v7-{}.bak", "membaton.db.v7-{}-4294967296.bak", "membaton.db.v-{}.bak",
     ];
     for (i, p) in impostors.iter().enumerate() {

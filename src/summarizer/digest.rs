@@ -1311,7 +1311,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         let progress = matches!(take, Take::Consume) || matches!(take, Take::Malformed) && c.unit;
         match if gone || capped { Fails::Keep } else { f.fails } {
             Fails::Reset => {
-                tx.execute("UPDATE session SET fails=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
+                tx.execute("UPDATE session SET fails=0, retry_ms=NULL, retry_reason=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
             }
             Fails::Bump => {
                 tx.execute(

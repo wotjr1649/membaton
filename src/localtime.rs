@@ -1,11 +1,11 @@
-//! Windows local time for display and daily accounting (0017 P8e, U123 and U127). Stored and wire times stay UTC milliseconds;
-//! this module only presents them and places the daily accounting window.
+//! Windows local time for display and the notice day (0017 P8e, U123 and U127; 0023 removed the daily accounting). Stored and wire times stay UTC milliseconds;
+//! this module only presents them and places the notice day.
 //!
 //! A [Zone] is one snapshot of the current Windows dynamic time-zone configuration, or [Zone::Unavailable] when it cannot be read;
 //! an operation takes one snapshot and uses it throughout. The offset is derived at the represented instant by the system's own
-//! conversion (historical and fractional offsets included); no zone is inferred from a locale. The daily window ([Window]) is a
+//! conversion (historical and fractional offsets included); no zone is inferred from a locale. The notice day ([Window]) is a
 //! half-open UTC interval persisted in `meta`: it moves only at its end, or to the first valid midnight of a changed zone at or
-//! after that end (a failure to detect the zone changes nothing until the end is due, then accounting uses UTC).
+//! after that end (a failure to detect the zone changes nothing until the end is due, then the notice day uses UTC).
 
 use crate::db;
 use rusqlite::Connection;

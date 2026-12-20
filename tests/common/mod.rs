@@ -251,8 +251,29 @@ pub const INDEXES_8: [&str; 4] = ["standing_rate", "standing_notice", "standing_
 
 pub const SESSION_9: [&str; 5] = ["task_id", "task_epoch", "recheck_host", "recheck_session", "recheck_epoch"];
 
+/// The `session` columns schema 12 drops (0023 spec 5) with the definitions schema 7 gave them, and the index it drops.
+pub const DROPPED_12: [(&str, &str); 13] = [
+    ("summary_record_sha", "TEXT"), ("summary_more", "INTEGER NOT NULL DEFAULT 0"), ("block_len", "INTEGER"), ("block_parser", "INTEGER"),
+    ("fault_end_offset", "INTEGER"), ("fault_end_item", "INTEGER"), ("fault_prefix", "INTEGER"), ("fault_backend", "TEXT"), ("fault_phase", "TEXT"),
+    ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
+];
+
+/// Turns a fresh database back into schema 11 by adding what schema 12 dropped (after the other columns, which only a fixture sees), for
+/// migration fixtures: the migration drops them again, so a migrated table equals a fresh one.
+pub fn to_schema_11(conn: &Connection) {
+    for (c, ty) in DROPPED_12 {
+        conn.execute_batch(&format!("ALTER TABLE session ADD COLUMN {c} {ty};")).unwrap();
+    }
+    conn.execute_batch(
+        "CREATE INDEX summary_log_session ON summary_log(host, session_id, at_ms) WHERE latency_ms IS NOT NULL;
+         UPDATE meta SET v='11' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Turns a fresh database back into schema 10 by dropping what schema 11 added (0022 P1), for migration fixtures.
 pub fn to_schema_10(conn: &Connection) {
+    to_schema_11(conn);
     conn.execute_batch("DROP TABLE turn_mark; DROP TABLE turn; ALTER TABLE session DROP COLUMN legacy; ALTER TABLE session DROP COLUMN turn_gen; ALTER TABLE summary_log DROP COLUMN dropped_turns; UPDATE meta SET v='10' WHERE k='schema_version';").unwrap();
 }
 

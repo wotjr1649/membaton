@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 11"),
+        ("[ok] database:", "integrity ok, schema 12"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick deletes a backup once its name time and its file time are both more than 30d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
@@ -1122,25 +1122,24 @@ fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circui
     }
 }
 
-/// 0022 spec section 6: a session that an older version blocked (block columns) is an ordinary delay now; no source is statted and no
+/// 0022 spec section 6: a session that an older version blocked (its retry reason) is an ordinary delay now; no source is statted and no
 /// wording of "eligible again" remains. The doctor only reads.
 #[test]
-fn the_waits_line_counts_every_future_retry_as_delayed_whatever_the_block_columns_and_reads_no_source() {
+fn the_waits_line_counts_every_future_retry_as_delayed_whatever_its_stored_reason_and_reads_no_source() {
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"daily_calls": 0}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let now = membaton::auth::now_ms();
-    let parser = membaton::summarizer::transcript::PARSER;
     for n in 0..201 {
         conn.execute(
-            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, transcript_path, retry_ms, retry_reason, block_len, block_parser)
-             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, 'PAYLOAD-nowhere.jsonl', ?3, 'format_unknown', 10, ?4)",
-            rusqlite::params![format!("S{n:03}"), now - 60_000, now + 3_600_000 + n * 60_000, parser - 1],
+            "INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq, pending_ms, transcript_path, retry_ms, retry_reason)
+             VALUES ('codex', ?1, 'w', 'p', 'c', 0, 0, 0, 0, ?2, 'PAYLOAD-nowhere.jsonl', ?3, 'format_unknown')",
+            rusqlite::params![format!("S{n:03}"), now - 60_000, now + 3_600_000 + n * 60_000],
         )
         .unwrap();
     }
     let dump = || -> String {
-        conn.prepare("SELECT json_array(retry_ms, retry_reason, block_len, block_parser, pending_ms, summary_offset, wait_id) FROM session UNION ALL SELECT CAST(count(*) AS TEXT) FROM summary_log")
+        conn.prepare("SELECT json_array(retry_ms, retry_reason, pending_ms, summary_offset, wait_id) FROM session UNION ALL SELECT CAST(count(*) AS TEXT) FROM summary_log")
             .unwrap()
             .query_map([], |r| r.get::<_, String>(0))
             .unwrap()

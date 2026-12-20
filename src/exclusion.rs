@@ -346,10 +346,8 @@ pub(crate) fn turn_off_if(core: &Core, host: &'static str, session_id: &str, hol
 fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE session SET legacy=0, pending_ms=NULL, retry_ms=NULL, retry_reason=NULL, turn_open=0, handoff=0, fails=0,
-           summary_item=0, summary_record_sha=NULL, summary_more=0, block_len=NULL, block_parser=NULL,
-           fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
-           hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL, open_call_ms=NULL,
-           wait_id=NULL, wait_reason=NULL, wait_day=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL,
+           summary_item=0, hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL,
+           wait_id=NULL, wait_reason=NULL, wait_ack_id=NULL,
            recheck_host=NULL, recheck_session=NULL, recheck_epoch=NULL
          WHERE host=?1 AND session_id=?2",
         params![host, session_id],

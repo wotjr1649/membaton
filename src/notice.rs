@@ -2,7 +2,7 @@
 //! `systemMessage`, about decisions and a handoff that are about to leave memory, and the notice state kept across sessions.
 //!
 //! Three kinds, each with a scope and a mark in `notice_seen` (schema 8): `expiry` (per host and project) and `handoff` (per host and
-//! worktree), whose mark is the identity of the daily window shown in (`localtime`), and `standing` (per host and project), whose mark is the last event number shown, with
+//! worktree), whose mark is the identity of the notice day shown in (`localtime`), and `standing` (per host and project), whose mark is the last event number shown, with
 //! the counts `held` and `held_upto` that pruned events were folded into. A notice is issued only when the answer has room for it,
 //! and only the hook's ack after it wrote its output (the `lost`/`shown` path, receipts `notice1:<id>`) moves a mark, so a lost
 //! output shows the notice again: duplicates are possible, losses are not. A receipt names only its `notice_issued` row, which holds the
@@ -151,7 +151,7 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, zone: &Zone, w: i64,
     let (soon, grace, before) = (policy::ms(s.stale_promote_before_expiry), policy::ms(s.retention_grace), policy::ms(s.stale_handoff_before_expiry));
     let mut parts = Vec::new();
 
-    // decisions about to expire or expired within the grace period, once per host, project and daily window. At most `TITLES` titles
+    // decisions about to expire or expired within the grace period, once per host, project and notice day. At most `TITLES` titles
     // in all, the ones expiring soon first; every count is exact
     if seen(conn, host, &ses.project_id, "expiry")?.is_none_or(|(m, ..)| m < day) {
         let project = ses.project_id.as_str();
@@ -183,7 +183,7 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, zone: &Zone, w: i64,
         }
     }
 
-    // the worktree's newest handoff, once per host, worktree and daily window
+    // the worktree's newest handoff, once per host, worktree and notice day
     if seen(conn, host, &ses.worktree_id, "handoff")?.is_none_or(|(m, ..)| m < day) {
         let (project, worktree) = (ses.project_id.as_str(), ses.worktree_id.as_str());
         let (n, rows) = picked(conn, policy::HANDOFFS_IN, &[(":now", &now), (":before", &before), (":grace", &grace), (":project", &project), (":worktree", &worktree)], 1)?;

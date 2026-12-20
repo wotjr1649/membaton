@@ -68,18 +68,14 @@ const FACT_COMMIT_PATHS: usize = 60;
 
 pub const NO_BACKEND: &str = "MemBaton writes no checkpoints by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
 
-/// The fault, hold, block and position companions of the saved offset: gone at a rebase, a shrink below the offset and the
+/// The hold and position companions of the saved offset: gone at a rebase, a shrink below the offset and the
 /// pause (0018 spec 3). `fails` stays; a retry that belongs to them goes.
-const RESET: &str = "summary_item=0, summary_record_sha=NULL, summary_more=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL,
-    fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
+const RESET: &str = "summary_item=0, retry_ms=NULL, retry_reason=NULL,
     hold_reason=CASE WHEN hold_record_sha LIKE '[%' THEN hold_reason END,
     hold_settings_sha=CASE WHEN hold_record_sha LIKE '[%' THEN hold_settings_sha END,
     hold_record_sha=CASE WHEN hold_record_sha LIKE '[%' THEN hold_record_sha END";
 /// `RESET` for the Stop of the pause, which ends every hold, a digest policy hold (its `hold_record_sha` is the JSON list of its row keys) included.
-const RESET_ALL: &str = "summary_item=0, summary_record_sha=NULL, summary_more=0, retry_ms=NULL, retry_reason=NULL, block_len=NULL, block_parser=NULL,
-    fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL,
-    hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
-const RESET_FAULT: &str = "fault_end_offset=NULL, fault_end_item=NULL, fault_prefix=NULL, fault_backend=NULL, fault_phase=NULL";
+const RESET_ALL: &str = "summary_item=0, retry_ms=NULL, retry_reason=NULL, hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL";
 /// The session row (of the `UPDATE` that names it) holds no turn row.
 const NO_TURN: &str = "NOT EXISTS (SELECT 1 FROM turn WHERE turn.host=session.host AND turn.session_id=session.session_id)";
 const SOURCE_LOSS: &str = "possible source loss: the transcript is shorter than the saved offset; restarted at 0";
@@ -446,7 +442,7 @@ impl State {
     }
 
     /// Keeps the label, head and lineage-scan entries of the sessions `keep(host, session id)` names (the tick, 0016 P0 row 7).
-    pub(crate) fn keep_measured(&self, keep: impl Fn(&str, &str) -> bool) {
+    pub(crate) fn keep_sessions(&self, keep: impl Fn(&str, &str) -> bool) {
         self.labels.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s, _)| keep(h, s));
         self.heads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
         self.stale.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, s), _| keep(h, s));
@@ -712,7 +708,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     let absent = stat.as_ref().filter(|(p, m)| p.len() <= CANDIDATE_PATH_MAX && matches!(m, Err(e) if e.kind() == std::io::ErrorKind::NotFound)).map(|(p, _)| *p);
     let key = (ses.host.as_str(), ses.session_id.as_str());
     let (stored, offset, unsent, latest): (Option<String>, Option<i64>, bool, i64) = core.conn().query_row(
-        "SELECT transcript_path, summary_offset, pending_ms IS NOT NULL OR summary_more=1, hook_seq FROM session WHERE host=?1 AND session_id=?2",
+        "SELECT transcript_path, summary_offset, pending_ms IS NOT NULL, hook_seq FROM session WHERE host=?1 AND session_id=?2",
         key,
         |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)),
     )?;
@@ -962,7 +958,7 @@ pub fn notices(core: &Core, host: Host, zone: &Zone, w: i64, covers: wait::Cover
     // only listed backends: a stop or pause of another one is not shown
     for b in list {
         if let (Some(cause), Some(stop)) = (db::meta_get(&tx, &format!("summary_stop_cause_{b}"))?, meta_i64(&tx, &format!("summary_stop_ms_{b}"))?) {
-            // "<stop ms> <shown ms>": once for each stop, then at most once per accounting window
+            // "<stop ms> <shown ms>": once for each stop, then at most once per notice day
             let k = key(&format!("stop_{b}"));
             let last = db::meta_get(&tx, &k)?.and_then(|v| v.split_once(' ').and_then(|(a, b)| Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?))));
             if !covers.backends && last.is_none_or(|(st, at)| st != stop || at < day.start) {
@@ -1092,8 +1088,7 @@ fn gate_held(core: &Core) -> rusqlite::Result<()> {
     let rows: Vec<(String, String)> = {
         let conn = core.conn();
         let mut st = conn.prepare(
-            "SELECT host, session_id FROM session WHERE legacy=0 AND (pending_ms IS NOT NULL OR summary_more=1 OR retry_ms IS NOT NULL
-               OR fault_end_offset IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL)",
+            "SELECT host, session_id FROM session WHERE legacy=0 AND (pending_ms IS NOT NULL OR retry_ms IS NOT NULL OR hold_reason IS NOT NULL)",
         )?;
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
@@ -1476,7 +1471,7 @@ fn reset_position(core: &Core, p: &Pending, clear_hold: bool) -> rusqlite::Resul
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n = tx.execute(
-        &format!("UPDATE session SET summary_offset=?7, summary_item=0, summary_record_sha=NULL, summary_more=0, {RESET_FAULT}, {RESET_LEGACY_HOLD} WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset=?4 AND summary_item=?5 AND hook_seq=?6{unheld}"),
+        &format!("UPDATE session SET summary_offset=?7, summary_item=0, {RESET_LEGACY_HOLD} WHERE host=?1 AND session_id=?2 AND transcript_path=?3 AND summary_offset=?4 AND summary_item=?5 AND hook_seq=?6{unheld}"),
         params![h, sid, p.path, p.offset as i64, p.item, p.hook_seq, start],
     )?;
     if n == 1 {
@@ -1543,7 +1538,7 @@ fn open_attribution(core: &Core, host: &str, sid: &str) -> rusqlite::Result<Opti
     let row: Option<(Option<String>, Option<i64>, i64, bool)> = conn
         .query_row(
             "SELECT transcript_path, summary_offset, summary_item,
-                    summary_more=1 OR retry_ms IS NOT NULL OR fault_end_offset IS NOT NULL OR hold_reason IS NOT NULL OR block_len IS NOT NULL
+                    retry_ms IS NOT NULL OR hold_reason IS NOT NULL
              FROM session WHERE host=?1 AND session_id=?2",
             params![host, sid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),

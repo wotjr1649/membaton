@@ -991,7 +991,7 @@ fn changed_nested_shapes_are_unknown_and_supported_ones_stay_eligible() {
     assert!(matches!(kind(Host::Claude, &json!({"type": "user", "message": {"content": []}, "toolUseResult": "Error: x"})), transcript::Class::Items(_)));
 }
 
-/// 0016 P0 row 7: the hourly tick keeps `measured` and `git_states` entries of live sessions only (a recorded host process
+/// 0016 P0 row 7: the hourly tick keeps the label, head and lineage-scan entries and the worktree reads of live sessions only (a recorded host process
 /// that has not ended; without one, a hook or transcript growth within 12 times the idle time, as summarizer-runs.md reads
 /// a host process) and clears the scope cache.
 #[test]
@@ -4890,13 +4890,10 @@ fn a_session_in_a_large_backlog_rotates_and_a_late_handoff_and_newer_work_go_ahe
 
 #[test]
 fn prune_keeps_every_session_with_summary_work_or_a_live_host_and_takes_idle_ones_at_each_entry_point() {
-    let states: [(&str, &str); 7] = [
+    let states: [(&str, &str); 4] = [
         ("pending", "pending_ms=1"),
-        ("more", "summary_more=1"),
         ("retry", "retry_ms=1"),
         ("hold", "hold_reason='input'"),
-        ("fault", "fault_end_offset=1, fault_end_item=0, fault_phase='sample'"),
-        ("blocked", "block_len=1, block_parser=1"),
         ("idle", "fails=0"),
     ];
     for mode in ["explicit", "tick", "library"] {
@@ -4940,7 +4937,7 @@ fn prune_keeps_every_session_with_summary_work_or_a_live_host_and_takes_idle_one
             let mut st = c.prepare("SELECT session_id FROM session ORDER BY session_id").unwrap();
             st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
-        assert_eq!(left, ["blocked", "fault", "hold", "live", "more", "pending", "recent", "retry"], "{mode}");
+        assert_eq!(left, ["hold", "live", "pending", "recent", "retry"], "{mode}");
     }
 }
 
@@ -10552,17 +10549,17 @@ fn p5_a_retry_notice_names_its_own_cause_and_a_removed_checkpoint_never_a_transc
     p4_session(&lab, Host::Codex, "A", t);
     let ses = scope::load_session(&lab.core.conn(), Host::Codex, "A").unwrap().unwrap();
     let notice = |extra: &str, reason: &str| {
-        lab.sql("UPDATE session SET wait_id=NULL, wait_reason=NULL, wait_issued_day=NULL, wait_ack_id=NULL, wait_ack_day=NULL");
+        lab.sql("UPDATE session SET wait_id=NULL, wait_reason=NULL, wait_ack_id=NULL");
         lab.sql(&format!("UPDATE session SET retry_ms={}, retry_reason='{reason}'{extra}", t + 40 * H));
         summarizer::wait::issue(&lab.core, &ses, &membaton::localtime::Zone::Unavailable, t + 1000, &|_| true).unwrap().map(|w| w.text)
     };
     let gone = notice("", "source_gone").expect("a delay");
     assert!(gone.contains("delayed by a checkpoint it builds on being removed") && !gone.contains("transcript") && !gone.contains("source"), "{gone}");
-    // an ordinary retry is named; the block columns of an older version and the reasons it stored change nothing: the same delay as any other
-    let transient = notice(", block_len=3, block_parser=1", "transient").expect("a transient retry is named");
+    // an ordinary retry is named; the reasons an older version stored change nothing: the same delay as any other
+    let transient = notice("", "transient").expect("a transient retry is named");
     assert!(transient.contains("temporary backend failure"), "{transient}");
     for old in ["format_unknown", "source_missing"] {
-        let m = notice(&format!(", block_len={}, block_parser={}", 3, transcript::PARSER), old).unwrap_or_else(|| panic!("{old}: a retry ahead is a delay"));
+        let m = notice("", old).unwrap_or_else(|| panic!("{old}: a retry ahead is a delay"));
         assert!(m.contains("delayed by a temporary wait") && !m.contains("transcript") && !m.contains("recognize"), "{old}: {m}");
     }
     // a retry in the past is no wait: nothing is told, the open episode ends, and the pending work itself stays
