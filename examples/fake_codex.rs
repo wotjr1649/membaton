@@ -16,7 +16,7 @@
 //!   replace the default turn (an agent message with `answer`, token usage, `turn/completed`). A message with `id`
 //!   and `method` is a server request whose answer is read before going on; `{"hang": true}` waits until killed.
 //!
-//! It records its command line, folder, pid, environment variable names (values only of `CODEX_HOME` and `PATH`)
+//! It records its command line, folder, pid, environment variable names (values only of `CODEX_HOME`, `CODEX_SQLITE_HOME` and `PATH`)
 //! and every message it receives in `fake_codex.log` there. It reads no other file, `auth.json` included.
 
 use serde_json::{Value, json};
@@ -49,6 +49,7 @@ fn main() {
         "cwd": std::env::current_dir().unwrap().to_string_lossy(),
         "env_names": names,
         "codex_home": std::env::var("CODEX_HOME").ok(),
+        "sqlite_home": std::env::var("CODEX_SQLITE_HOME").ok(),
         "path": std::env::var("PATH").ok(),
     });
     writeln!(log, "{start}").unwrap();

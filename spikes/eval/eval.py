@@ -266,6 +266,7 @@ class Rep:
         self.hook_exe = None  # the built membaton the reviewed hook trust names: one fixed path for every repetition (set by setup)
         self.home_base = None  # the Codex home's metadata and trust digest before the first turn (home_base)
         self.home_manifest = None  # the run's offline inventory of skills/.system, supplied by the caller (skills_manifest); none: such files are refused
+        self.pair = (args.codex_model, args.codex_effort)  # the work model and effort a rewritten models_cache.json must still list
         self.home_seen = None  # the run-wide record of the new entries seen so far (home_writes), shared by every repetition
         # test profiles live outside the repetition's folder, under the harness's own TEMP with a random name, so no B
         # reaches another session's profile by a relative path from its worktree
@@ -420,7 +421,7 @@ class Rep:
             info["exit"] = result["exit"]
             self.out["summarizer_test"] = {"exit": result["exit"]}
         finally:
-            info["home"] = home_writes(home, self.home_base, self.home_manifest, self.home_seen)
+            info["home"] = home_writes(home, self.home_base, self.home_manifest, self.home_seen, self.pair)
             info["route"], info["outcomes"], info["reached"] = summary_evidence(db, home)
             info["stop"] = summary_stop_code(db)
         if info["home"] or info["route"] == "fallback":
@@ -663,7 +664,7 @@ class Rep:
             ok = bool(mine) and all(any(t in f.name for t in self.codex_threads) for f in files)
         if not ok:
             raise EvalAbort("isolation", "host records missing or foreign")
-        if host == "codex" and (self.home_base is None or home_writes(self.args.codex_home, self.home_base, self.home_manifest, self.home_seen)):
+        if host == "codex" and (self.home_base is None or home_writes(self.args.codex_home, self.home_base, self.home_manifest, self.home_seen, self.pair)):
             raise EvalAbort("isolation", "the Codex home changed")
 
     def tmp_env(self, tag):
@@ -1083,9 +1084,13 @@ SANDBOX_LOG = re.compile(r"sandbox\.(\d{4}-\d{2}-\d{2})\.log")
 UUID_ID = re.compile(rb"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
+# cap_sid is a short file of the CLI's Windows sandbox: 1 KiB is a tight cap, far too small for anything but a short identifier
+CAP_SID_MAX = 1024
+
+
 def generated(home, k, v, manifest, days):
-    """The six kinds of entry the official CLI makes in a home by itself, by exact path and shape; only ever asked about a path that is new.
-    A dated sandbox log must carry one of `days` (the UTC day of the baseline and the current one, so a run over midnight passes)."""
+    """The seven kinds of entry the official CLI makes in a home by itself, by exact path and shape; only ever asked about a path that is new
+    (a rewritten models_cache.json is judged in home_writes). A dated sandbox log must carry one of `days` (the UTC day of the baseline and the current one, so a run over midnight passes)."""
     kind, size = v[0], v[1]
     d = {".sandbox_migration": ("f", 3), "thread-writer-locks/.coordination.lock": ("f", 0)}
     if k == "installation_id":  # the one file whose few bytes are read: its shape must be a UUID
@@ -1096,6 +1101,8 @@ def generated(home, k, v, manifest, days):
             return False
     if k in d:
         return (kind, size) == d[k]
+    if k == "cap_sid":  # a regular file at the home root only
+        return kind == "f" and size <= CAP_SID_MAX
     if k in (".sandbox", "thread-writer-locks", "tmp", "tmp/arg0-windows", "skills", "skills/.system"):
         return kind == "d"
     if k.startswith(".sandbox/"):
@@ -1144,10 +1151,12 @@ def _is_log(k):
     return k.startswith(".sandbox/") and SANDBOX_LOG.fullmatch(k[9:]) is not None
 
 
-def home_writes(home, base, manifest=None, seen=None):
+def home_writes(home, base, manifest=None, seen=None, pair=None):
     """After a Codex turn: every entry that was there is still the same file (metadata; the login is never opened), nothing new is there but the
     legacy sessions and the generated entries of `generated` (skills/.system only through the run's offline `manifest`, none: refused), no reparse
-    point or state database exists, and the reviewed trust is the same file with the same bytes. A baseline daily log is an existing entry: any change stops.
+    point or state database exists, and the reviewed trust is the same file with the same bytes. The one existing entry the CLI rewrites by itself
+    is models_cache.json, accepted only with `pair` (the run's work model and effort) while catalog_reasons and selection_reasons for it and the
+    summarizer model are empty (U230); without `pair` any change to it is a write. A baseline daily log is an existing entry: any change stops.
     With `seen` (one dict for the whole run) a new entry that was seen before must still be there, and a new daily log may only have grown by
     appending to the bytes seen last time (U167). Fixed words only."""
     snap0, trust0, day0 = base
@@ -1159,7 +1168,10 @@ def home_writes(home, base, manifest=None, seen=None):
         same = valid and (_ident(f), hashlib.sha256(f.read_bytes()).hexdigest()) == trust0
     except OSError:
         return ["home_unsafe"]
-    bad = "state" in flags or any(snap.get(k) != v for k, v in snap0.items()) or any(k not in snap0 and not generated(home, k, v, manifest, days) for k, v in snap.items())
+    cache = "models_cache.json"
+    rewritten = pair is not None and snap.get(cache) != snap0.get(cache) and snap0.get(cache, ("",))[0] == snap.get(cache, ("",))[0] == "f" \
+        and not catalog_reasons(home) and not selection_reasons(home, *pair)
+    bad = "state" in flags or any(snap.get(k) != v for k, v in snap0.items() if not (rewritten and k == cache)) or any(k not in snap0 and not generated(home, k, v, manifest, days) for k, v in snap.items())
     if seen is not None and not bad:
         now = {k: (_log_state(Path(home) / k, v[3], seen.get(k)) or False) if _is_log(k) else True for k, v in snap.items() if k not in snap0}
         bad = any(k not in now for k in seen) or False in now.values()
@@ -2394,6 +2406,16 @@ def guard_checks(check, tmp, planted):
         b = home_base(hh)
         put(".sandbox/sandbox.2020-01-01.log", b"l")(hh)
         check("home writes: the launch day's log passes after midnight, any other day does not", (home_writes(hh, (*b[:2], "2020-01-01")), home_writes(hh, (*b[:2], "2020-01-02"))), ([], ["home_write"]))
+        gen("cap_sid well under the size cap", put("cap_sid", b"s" * 700), [])
+        gen("cap_sid at the size cap", put("cap_sid", b"s" * CAP_SID_MAX), [])
+        gen("cap_sid over the size cap", put("cap_sid", b"s" * (CAP_SID_MAX + 1)), ["home_write"])
+        gen("cap_sid as a folder", lambda hh: (hh / "cap_sid").mkdir(), ["home_write"])
+        gen("cap_sid inside a folder", put(".sandbox/cap_sid", b"s"), ["home_write"], pre=lambda hh: (hh / ".sandbox").mkdir())
+        gen("cap_sid with another name", put("cap_sid2", b"s"), ["home_write"])
+        hh = mkhome(tmp / "h-capsid-link")
+        b = home_base(hh)
+        junction(hh / "cap_sid", tmp / "h-capsid-target")
+        check("home writes: cap_sid as a junction is unsafe", home_writes(hh, b), ["home_unsafe", "home_write"])
         gen("the lock file of 0 bytes", put("thread-writer-locks/.coordination.lock"), [])
         gen("a lock file with content", put("thread-writer-locks/.coordination.lock", b"1"), ["home_write"])
         gen("another file in the lock folder", put("thread-writer-locks/other"), ["home_write"])
@@ -2425,6 +2447,30 @@ def guard_checks(check, tmp, planted):
         changed("a preexisting file replaced by a copy", lambda hh: None, lambda hh: (shutil.copy2(hh / "auth.json", hh / "auth.new"), os.replace(hh / "auth.new", hh / "auth.json")))
         changed("a preexisting login grown", lambda hh: None, lambda hh: (hh / "auth.json").write_bytes(b"{}  "))
         changed("a preexisting dated sandbox log appended", put(log_name, b"l"), put(log_name, b"ll"))
+        changed("a preexisting cap_sid rewritten", put("cap_sid", b"a"), put("cap_sid", b"ab"))
+
+        # a rewritten models_cache.json (the CLI refreshes it): accepted only with the run's pair and both models still listed
+        def entries(*slugs):
+            return json.dumps({"models": [{"slug": s, "supported_reasoning_levels": [{"effort": "low"}]} for s in slugs]})
+
+        def recache(name, text, want, pair=("work-1", "low"), also=None):
+            hh = mkhome(tmp / f"h-cache-{secrets.token_hex(3)}")
+            (hh / "models_cache.json").write_text(entries(SUMMARY_MODEL, "work-1"))
+            b = home_base(hh)
+            (hh / "models_cache.json").write_text(text)
+            if also:
+                also(hh)
+            check(f"home writes: {name}", home_writes(hh, b, pair=pair), want)
+        recache("a models cache rewritten with both models", entries(SUMMARY_MODEL, "work-1", "extra"), [])
+        recache("a models cache rewritten without the work model", entries(SUMMARY_MODEL, "extra"), ["home_write"])
+        recache("a models cache rewritten without the summarizer model", entries("work-1", "extra"), ["home_write"])
+        recache("a models cache rewritten unparsable", "{", ["home_write"])
+        recache("a models cache rewritten without the work effort", entries(SUMMARY_MODEL, "work-1", "extra"), ["home_write"], pair=("work-1", "medium"))
+        recache("a rewritten models cache without the run's pair is a change", entries(SUMMARY_MODEL, "work-1", "extra"), ["home_write"], pair=None)
+        recache("a valid models cache does not excuse another changed entry", entries(SUMMARY_MODEL, "work-1", "extra"), ["home_write"], also=lambda hh: (hh / "auth.json").write_bytes(b"{}  "))
+        recache("a valid models cache does not excuse a state database", entries(SUMMARY_MODEL, "work-1", "extra"), ["home_write"], also=lambda hh: (hh / "logs_2.sqlite").write_text(""))
+        recache("a valid models cache does not excuse a new entry", entries(SUMMARY_MODEL, "work-1", "extra"), ["home_write"], also=lambda hh: (hh / "history.jsonl").write_text(""))
+        recache("a models cache replaced by a folder", "x", ["home_write"], also=lambda hh: ((hh / "models_cache.json").unlink(), (hh / "models_cache.json").mkdir()))
         h = mkhome(tmp / "h-trust-ident")
         b = home_base(h)
         shutil.copy2(h / "config.toml", h / "c.new")

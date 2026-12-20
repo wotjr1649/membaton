@@ -360,10 +360,11 @@ fn codex_backend_speaks_the_s1a_subset_turns_servers_off_and_declines_approvals(
     assert!(argv[9].contains("o'brien x 한글") && argv[9].contains(r"\\"), "{}", argv[9]);
     assert_eq!(start["cwd"], json!(work.to_string_lossy()));
     assert_eq!(start["codex_home"], json!(mode_home.to_string_lossy()));
+    assert_eq!(start["sqlite_home"], json!(codex::codex_home(&rig.home).to_string_lossy()), "the databases go to MemBaton's home, link or fallback (U230)");
     assert_eq!(start["path"], json!(system32()));
     let mut names: Vec<String> = serde_json::from_value::<Vec<String>>(start["env_names"].clone()).unwrap().iter().map(|n| n.to_uppercase()).collect();
     names.sort();
-    assert_eq!(names, ["APPDATA", "CODEX_HOME", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "USERPROFILE", "WINDIR"], "the minimal environment plus CODEX_HOME");
+    assert_eq!(names, ["APPDATA", "CODEX_HOME", "CODEX_SQLITE_HOME", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "USERPROFILE", "WINDIR"], "the minimal environment plus CODEX_HOME and CODEX_SQLITE_HOME");
     let got = rig.received();
     let pos = |m: &str| got.iter().position(|x| x["method"] == m).unwrap_or_else(|| panic!("{m} not sent"));
     assert!(pos("initialize") < pos("initialized") && pos("initialized") < pos("config/read"));
@@ -660,6 +661,7 @@ fn fallback_runs_in_the_recorded_home_with_models_json_under_membaton() {
     assert!(rig.call(Duration::from_secs(30)).result.is_ok());
     let start = &rig.starts()[0];
     assert_eq!(start["codex_home"], json!(rig.user.to_string_lossy()));
+    assert_eq!(start["sqlite_home"], json!(codex::codex_home(&rig.home).to_string_lossy()), "forced fallback: the databases still go to MemBaton's home (U230)");
     assert!(start["argv"][9].as_str().unwrap().contains("membaton\\\\state\\\\codex-home\\\\models.json"), "{}", start["argv"][9]);
     assert!(rig.catalog().is_file());
     rig.script(json!({"instruction_sources": [rig.user.join("AGENTS.override.md").to_string_lossy()]}));

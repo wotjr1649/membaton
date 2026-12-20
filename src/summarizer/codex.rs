@@ -282,7 +282,7 @@ fn prepared(core: &Core, s: &SummarizerSettings) -> Result<Codex, Failure> {
         write_catalog(&cache, model, effort, &catalog)?;
         super::meta_put(&core.conn(), "summary_catalog_src", &src).map_err(db)?;
     }
-    Ok(Codex { exe, env_home, catalog, work: work_dir(home), fallback, pair: (model.into(), effort.into()) })
+    Ok(Codex { exe, env_home, sqlite_home: mine, catalog, work: work_dir(home), fallback, pair: (model.into(), effort.into()) })
 }
 
 /// One prepared call: the executable, the `CODEX_HOME` it runs with, and in fallback the user's home
@@ -290,11 +290,30 @@ fn prepared(core: &Core, s: &SummarizerSettings) -> Result<Codex, Failure> {
 pub struct Codex {
     exe: PathBuf,
     env_home: PathBuf,
+    /// MemBaton's own Codex home, in link mode and in fallback: Codex's state and log databases never land in the user's home (U230).
+    sqlite_home: PathBuf,
     catalog: PathBuf,
     work: PathBuf,
     fallback: Option<PathBuf>,
     /// The model and effort the catalog was checked for: a call with another pair never starts.
     pair: (String, String),
+}
+
+impl Codex {
+    /// The app-server child: the minimal environment plus `CODEX_HOME` and `CODEX_SQLITE_HOME`, nothing inherited.
+    fn command(&self, env: impl IntoIterator<Item = (String, String)>) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(args(&self.catalog))
+            .env_clear()
+            .envs(env)
+            .env("CODEX_HOME", &self.env_home)
+            .env("CODEX_SQLITE_HOME", &self.sqlite_home)
+            .current_dir(&self.work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd
+    }
 }
 
 impl Backend for Codex {
@@ -307,15 +326,7 @@ impl Backend for Codex {
         let Ok(env) = backend::child_env() else {
             return Reply { result: Err(Failure::Transient("cannot build the minimal environment".into())), reached: false };
         };
-        let mut cmd = Command::new(&self.exe);
-        cmd.args(args(&self.catalog))
-            .env_clear()
-            .envs(env)
-            .env("CODEX_HOME", &self.env_home)
-            .current_dir(&self.work)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let mut cmd = self.command(env);
         let mut sp = match crate::proc::spawn(&mut cmd) {
             Ok(sp) => sp,
             Err(e) => return Reply { result: Err(backend::not_started(e, NO_EXE)), reached: false },
@@ -751,4 +762,30 @@ fn thread_params(req: &Request, work: &str, servers: &[String]) -> Value {
         "serviceName": "membaton", "baseInstructions": "", "developerInstructions": req.instructions, "config": cfg,
         "environments": [], "dynamicTools": [], "ephemeral": true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codex(env_home: &str, fallback: Option<&str>) -> Codex {
+        Codex {
+            exe: "codex.exe".into(), env_home: env_home.into(), sqlite_home: r"C:\mb\state\codex-home".into(), catalog: "models.json".into(),
+            work: "work".into(), fallback: fallback.map(PathBuf::from), pair: ("m".into(), "low".into()),
+        }
+    }
+
+    /// U230: the child's databases go to MemBaton's home in link mode and in fallback; `CODEX_HOME` and the cleared environment stay.
+    #[test]
+    fn child_env_carries_sqlite_home_in_both_modes() {
+        for c in [codex(r"C:\mb\state\codex-home", None), codex(r"C:\user\.codex", Some(r"C:\user\.codex"))] {
+            let cmd = c.command([("PATH".to_string(), "p".to_string())]);
+            let env: Vec<(String, Option<String>)> =
+                cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+            let get = |k: &str| env.iter().find(|(n, _)| n == k).and_then(|(_, v)| v.clone());
+            assert_eq!(get("CODEX_SQLITE_HOME").as_deref(), Some(r"C:\mb\state\codex-home"));
+            assert_eq!(get("CODEX_HOME").as_deref(), Some(c.env_home.to_str().unwrap()));
+            assert_eq!(get("PATH").as_deref(), Some("p"));
+        }
+    }
 }
