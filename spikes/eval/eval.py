@@ -291,14 +291,33 @@ def _strings(x):
             yield from _strings(v)
 
 
+def _used_model(e):
+    """True when a result event shows the model did anything: a turn, model usage, cost or tokens (any non-zero number in usage)."""
+    def nonzero(x):
+        if isinstance(x, bool):
+            return False
+        if isinstance(x, (int, float)):
+            return x != 0
+        if isinstance(x, dict):
+            return any(nonzero(v) for v in x.values())
+        if isinstance(x, list):
+            return any(nonzero(v) for v in x)
+        return False
+    turns, cost = e.get("num_turns"), e.get("total_cost_usd")
+    return ((isinstance(turns, (int, float)) and turns > 0) or bool(e.get("modelUsage")) or (isinstance(cost, (int, float)) and cost > 0) or nonzero(e.get("usage")))
+
+
 def preflight_verdict(res, record, probe, mode, started):
-    """The host's own blocked result of a preflight turn whose probe was made to fail, tied to THAT probe: 'blocked' only when the launcher saw the host
-    end under control, the model never replied (no assistant event, no successful result), the host's record holds its own error result AND an event
-    whose text names this preflight's failing probe (its own random guid is in the failing command) with the documented hook-failure words
-    ('timed out' for the timeout mode, 'failed' for the one that cannot start); the timeout probe must also have left its 'started' marker holding the
-    same guid (so it really ran and outlived its timeout). 'reached_model' when anything of the model's came back; else 'no_evidence': a generic, auth,
-    config, API or execution error, an empty record or an unknown result never passes. The stream-json shape of a blocked prompt is not documented
-    (the hooks page words only the terminal message), so the first real preflight may stop here; that is accepted, never worked around."""
+    """The host's own blocked result of a preflight turn whose probe was made to fail, tied to THAT probe. 'reached_model' when anything of the model's
+    came back: an assistant event, or a result with num_turns above 0, a non-empty modelUsage, a cost above 0 or non-zero usage tokens.
+    'blocked' only when the launcher saw the host end under control (res ok), the record ends in a result with no model use, and a system
+    'informational' event says the prompt was dropped (prevent_continuation true, prompt_submit_outcome.prompt_kept false) in a string that names this
+    preflight's failing probe (its own random guid is in the failing command) with the documented hook-failure words and the mode's words ('failed'
+    for the one that cannot start, which must not say 'timed out'; 'timed out' for the timeout mode); the timeout probe must also have left its
+    'started' marker holding the same guid (so it really ran and outlived its timeout). Otherwise 'no_evidence': a generic, auth, config, API or
+    execution error, an empty record or an unknown result never passes. The result's is_error and the outcome's no_verdict_kind are not required: the
+    real block (Claude Code CLI, nostart mode) is a successful result with num_turns 0 and no_verdict_kind hook_failed; the timeout mode's shape is not
+    seen yet, so only the same structure with its words is accepted."""
     events = []
     for l in record.splitlines():
         try:
@@ -307,14 +326,17 @@ def preflight_verdict(res, record, probe, mode, started):
             continue
         if isinstance(e, dict):
             events.append(e)
-    if any(e.get("type") == "assistant" or (e.get("type") == "result" and e.get("subtype") == "success" and e.get("is_error") is not True) for e in events):
+    results = [e for e in events if e.get("type") == "result"]
+    if any(e.get("type") == "assistant" for e in events) or any(_used_model(e) for e in results):
         return "reached_model"
-    failed = any(e.get("type") == "result" and e.get("is_error") is True for e in events)  # the host's own error result; an empty record proves nothing
     words = ("timed out",) if mode == "timeout" else ("failed",)
-    tied = any(probe in s and HOOK_BLOCK_WORDS in s and all(w in s for w in words) and (mode == "timeout" or "timed out" not in s)
+    def dropped(e):
+        o = e.get("prompt_submit_outcome")
+        return e.get("type") == "system" and e.get("subtype") == "informational" and e.get("prevent_continuation") is True and isinstance(o, dict) and o.get("prompt_kept") is False
+    tied = any(dropped(e) and probe in s and HOOK_BLOCK_WORDS in s and all(w in s for w in words) and (mode == "timeout" or "timed out" not in s)
                for e in events for s in _strings(e))
     marker_ok = (started == probe) if mode == "timeout" else started is None
-    return "blocked" if res.get("ok") is True and failed and tied and marker_ok else "no_evidence"
+    return "blocked" if res.get("ok") is True and results and tied and marker_ok else "no_evidence"
 
 
 def claude_preflight(run_dir, args):
@@ -4014,28 +4036,58 @@ def guard_checks(check, tmp, planted):
         # the preflight: a probe made to fail for real must come back blocked with no model reply, tied to that probe
         P0 = "0d7f2c1e-1111-4222-8333-444455556666"
         def hookev(probe, how):
-            return {"type": "system", "subtype": "hook_response", "output": f'UserPromptSubmit hook error: [python -I -c x {probe}]: {how}; blocking because onFailure is "block"'}
+            """the real shape of a blocked prompt (Claude Code CLI): the informational event that drops the prompt; the probe path is synthetic."""
+            txt = f'[C:\\synthetic\\eval-no-such-probe-{probe}.exe]: {how}; blocking because onFailure is "block"'
+            return {"type": "system", "subtype": "informational", "content": "UserPromptSubmit operation blocked by hook:\n" + txt, "level": "warning", "prevent_continuation": True,
+                    "prompt_submit_outcome": {"kind": "no_verdict", "prompt_kept": False, "no_verdict_kind": "hook_failed", "reason": txt},
+                    "prompt_hook_notice": {"kind": "blocked", "event": "UserPromptSubmit"}}
         def rec(*events):
             return "".join(json.dumps(e) + "\n" for e in events)
+        def hook_start_ev(probe):
+            return [{"type": "system", "subtype": "hook_started", "hook_event": "UserPromptSubmit"},
+                    {"type": "system", "subtype": "hook_response", "hook_event": "UserPromptSubmit", "outcome": "error", "exit_code": 1,
+                     "stderr": f"Error occurred while executing hook command: ENOENT: no such file or directory, uv_spawn 'C:\\synthetic\\eval-no-such-probe-{probe}.exe'"}]
         init_ev = {"type": "system", "subtype": "init", "session_id": "s1"}
+        zero_usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "server_tool_use": {"web_search_requests": 0}, "iterations": []}
+        def res_ev(**kw):
+            return {"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "total_cost_usd": 0, "usage": zero_usage, "modelUsage": {}, **kw}
         err_ev = {"type": "result", "subtype": "error_during_execution", "is_error": True}
-        blocked_n = rec(init_ev, hookev(P0, "failed"), err_ev)
-        blocked_t = rec(init_ev, hookev(P0, "timed out"), err_ev)
+        blocked_n = rec(*hook_start_ev(P0), init_ev, hookev(P0, "failed"), res_ev())
+        blocked_t = rec(*hook_start_ev(P0), init_ev, hookev(P0, "timed out"), res_ev())
         reply_rec = rec({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}, {"type": "result", "subtype": "success", "is_error": False})
         ok = {"ok": True, "exit": 1}
-        check("preflight verdicts: blocked only with the host's error result AND an event naming this probe's guid with the hook-failure words (and the started marker for the timeout mode)",
+        check("preflight verdicts: blocked only with the host's dropped-prompt event naming this probe's guid with the hook-failure words and a result without model use (and the started marker for the timeout mode)",
               (preflight_verdict(ok, blocked_n, P0, "nostart", None), preflight_verdict(ok, blocked_t, P0, "timeout", P0),
                preflight_verdict(ok, blocked_t, P0, "timeout", None), preflight_verdict(ok, blocked_t, P0, "timeout", "other"), preflight_verdict(ok, blocked_n, P0, "nostart", P0),
                preflight_verdict(ok, blocked_t, P0, "nostart", None), preflight_verdict(ok, blocked_n, P0, "timeout", P0),
                preflight_verdict(ok, blocked_n, "other-probe", "nostart", None)),
               ("blocked", "blocked", "no_evidence", "no_evidence", "no_evidence", "no_evidence", "no_evidence", "no_evidence"))
+        base = [init_ev, hookev(P0, "failed")]
+        def variant(*events, **kw):
+            return preflight_verdict(kw.get("res", ok), rec(*events), P0, kw.get("mode", "nostart"), kw.get("started"))
+        asst = {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}
+        bad_outcome = hookev(P0, "failed")
+        bad_outcome["prompt_submit_outcome"] = {**bad_outcome["prompt_submit_outcome"], "prompt_kept": True}
+        no_stop = {k: v for k, v in hookev(P0, "failed").items() if k != "prevent_continuation"}
+        check("preflight verdicts: the real blocked shape is blocked; an assistant event, turns, model usage, cost or tokens make it reached_model; a kept prompt, a foreign guid, 'timed out' in nostart or a missing stop are not blocked",
+              {"real": variant(*base, res_ev()), "assistant": variant(*base, asst, res_ev()), "turns": variant(*base, res_ev(num_turns=1)),
+               "model-usage": variant(*base, res_ev(modelUsage={"claude-sonnet-5-5": {"inputTokens": 1}})), "cost": variant(*base, res_ev(total_cost_usd=0.01)),
+               "tokens": variant(*base, res_ev(usage={**zero_usage, "output_tokens": 3})), "kept": variant(init_ev, bad_outcome, res_ev()),
+               "other-guid": variant(init_ev, hookev("other-probe", "failed"), res_ev()), "timed-out-in-nostart": variant(init_ev, hookev(P0, "timed out"), res_ev()),
+               "no-prevent-continuation": variant(init_ev, no_stop, res_ev()), "no-result": variant(*base), "error-result-still-blocked": variant(*base, res_ev(is_error=True, subtype="error_during_execution")),
+               "no-verdict-kind-not-required": variant(init_ev, {**hookev(P0, "failed"), "prompt_submit_outcome": {"kind": "no_verdict", "prompt_kept": False}}, res_ev())},
+              {"real": "blocked", "assistant": "reached_model", "turns": "reached_model", "model-usage": "reached_model", "cost": "reached_model", "tokens": "reached_model",
+               "kept": "no_evidence", "other-guid": "no_evidence", "timed-out-in-nostart": "no_evidence", "no-prevent-continuation": "no_evidence", "no-result": "no_evidence",
+               "error-result-still-blocked": "blocked", "no-verdict-kind-not-required": "blocked"})
         others = {"auth": rec(init_ev, {"type": "result", "subtype": "success", "is_error": True, "result": "Invalid API key. Please run /login"}),
                   "config": rec(init_ev, {"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["Invalid settings file: " + P0[:0] + "unexpected token"]}),
                   "execution": rec(init_ev, err_ev), "api": rec(init_ev, {"type": "system", "subtype": "api_retry", "error": "overloaded"}, err_ev),
-                  "hook-words-without-the-probe": rec(init_ev, hookev("another", "failed"), err_ev),
-                  "probe-without-the-words": rec(init_ev, {"type": "system", "subtype": "hook_response", "output": "hook " + P0 + " failed"}, err_ev),
-                  "probe-only-in-a-non-error-run": rec(init_ev, hookev(P0, "failed")), "empty": "", "text-not-json": "UserPromptSubmit hook " + P0 + " " + HOOK_BLOCK_WORDS}
-        check("preflight verdicts: auth, config, execution, API errors, a foreign probe, words without the probe, no error result, an empty or non-JSON record are all no evidence",
+                  "hook-words-without-the-probe": rec(init_ev, hookev("another", "failed"), res_ev()),
+                  "probe-without-the-words": rec(init_ev, {"type": "system", "subtype": "informational", "prevent_continuation": True, "content": "hook " + P0 + " failed",
+                                                            "prompt_submit_outcome": {"prompt_kept": False}}, res_ev()),
+                  "probe-in-an-event-that-drops-nothing": rec(init_ev, {"type": "system", "subtype": "hook_response", "output": hookev(P0, "failed")["content"]}, res_ev()),
+                  "probe-only-without-a-result": rec(init_ev, hookev(P0, "failed")), "empty": "", "text-not-json": "UserPromptSubmit hook " + P0 + " " + HOOK_BLOCK_WORDS}
+        check("preflight verdicts: auth, config, execution, API errors, a foreign probe, words without the probe, an event that drops nothing, no result, an empty or non-JSON record are all no evidence",
               {k: preflight_verdict(ok, v, P0, "nostart", None) for k, v in others.items()}, {k: "no_evidence" for k in others})
         check("preflight verdicts: reached the model, the launcher not ok, a successful reply with an error flag",
               (preflight_verdict({"ok": True, "exit": 0}, reply_rec, P0, "nostart", None), preflight_verdict({"ok": True, "exit": 1}, blocked_n + reply_rec, P0, "nostart", None),
@@ -4065,7 +4117,7 @@ def guard_checks(check, tmp, planted):
         def honest(req, n):
             if req["mode"] == "timeout":
                 Path(req["out"]).with_suffix(".started").write_text(req["probe"], encoding="utf-8")
-            return rec(init_ev, hookev(req["probe"], "timed out" if req["mode"] == "timeout" else "failed"), err_ev)
+            return rec(init_ev, hookev(req["probe"], "timed out" if req["mode"] == "timeout" else "failed"), res_ev())
         got, sent, left = preflight(honest)
         check("preflight: both failed probes blocked and tied to their own guid: pass", (got, [(s["op"], s["mode"], s["role"], "prompt" in s, "resume" in s, s["probe"] != s["sid"]) for s in sent]),
               ("passed", [("preflight", "nostart", "preflight", False, False, True), ("preflight", "timeout", "preflight", False, False, True)]))
@@ -4077,7 +4129,7 @@ def guard_checks(check, tmp, planted):
         for name, text in others.items():
             got, sent, left = preflight(lambda req, n, text=text: text)
             check(f"preflight: {name} stops the run at the first probe", (got[0], len(sent)), ("isolation", 1))
-        got, sent, left = preflight(lambda req, n: rec(init_ev, hookev(req["probe"], "timed out" if n == 2 else "failed"), err_ev))
+        got, sent, left = preflight(lambda req, n: rec(init_ev, hookev(req["probe"], "timed out" if n == 2 else "failed"), res_ev()))
         check("preflight: a timeout probe that left no started marker stops the run", (got[0], len(sent)), ("isolation", 2))
         got, sent, left = preflight(lambda req, n: honest(req, n), {"ok": False, "why": "launch_timeout", "exit": None, "child": "running"})
         check("preflight: a launcher failure is its own abort and defers cleanup", (got[0], len(sent)), ("timeout", 1))
