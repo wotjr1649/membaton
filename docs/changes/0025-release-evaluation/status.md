@@ -1,6 +1,6 @@
 # 0025 Release evaluation: Status
 
-- State: open on 2026-12-20 under [U229](../../specs/decisions.md#u229); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- State: closed on 2026-12-20; opened 2026-12-20 under [U229](../../specs/decisions.md#u229); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
 - Before opening, the owner chose the evaluation and its work models, and to remove the release script's leftover folder at its source.
 - P0: the owner approved the plan and accepted 0016's partial measurement as its close; independent [U15](../../specs/decisions.md#u15) spec audit PASS on the second round (the first asked for the exception, a wider harness check, a release-script lifetime check and no host measurements in public text).
 - P1 (0016 closed, `release.py` removes its temporary folder with an offline lifetime check run by the installer tests, the evaluation harness matched to the outcomes the product writes and to what completes a summary) passed step review on the second round; full suite and Clippy passed after it.
@@ -8,4 +8,6 @@
 - P1b: independent [U15](../../specs/decisions.md#u15) audit of the amended spec PASS on the first round.
 - P1b (the codex backend sets `CODEX_SQLITE_HOME` to MemBaton's Codex home; the harness accepts `cap_sid` and a refreshed model cache) passed step review on the third round (the first asked for a test through the real setup path and no host measurement in public text, the second for link-mode evidence, which the owner ran from an elevated terminal); full suite and Clippy passed after it.
 - The rerun then stopped after its first repetition on `cap_sid`, which the CLI rewrites as it adds a workspace; no state database appeared. The harness accepts it, new or rewritten, only in its SID-map shape (spec 3); step review ACCEPT on the first round, its three minor notes applied, self-check passed.
-- Next: P2, the evaluation run again.
+- The fifth attempt stopped at the CLI's copy of its own executable, kept in the evaluation home as baseline without a harness change. The sixth ran all 32 repetitions with none discarded.
+- P2 result (report and independent review ACCEPT on the second round in private evidence): no leakage, and on beat off in both directions, but the declared criteria are not met in either direction; one on session per direction received no injection although its checkpoint was written, and no checkpoint carried the order decision. The work-model count promised from saved records could not be made, since Codex records carry no model; the model rests on the harness's arguments. The owner received the counts; no product change follows inside 0025.
+- P3: the evaluation homes were removed with the owner's approval. Next: change 0026, diagnosing the missed injections and the order missing from checkpoints, chosen by the owner; another paid evaluation needs the owner's word.
