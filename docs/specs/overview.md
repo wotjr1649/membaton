@@ -10,7 +10,7 @@ MemBaton's memory is a small handoff buffer ([U63](decisions.md#u63)). It carrie
 
 1. Claude Code and Codex share the valid working memory of the same project in both directions.
 2. No legacy memory piles up. Every memory follows rules for expiry, supersession and deletion.
-3. Earlier work is kept for a set period as checkpoints, a handoff buffer: only the work state that the repository and git do not hold, as defined above.
+3. Earlier work is kept for a set period as one living handoff document per worktree, a handoff buffer: only the work state that the repository and git do not hold, as defined above ([U234](decisions.md#u234)).
 4. Search works on mixed Korean, English and code identifiers.
 5. It runs on native Windows 11 as a single Rust executable.
 
@@ -31,7 +31,7 @@ The number of stored memories is not a success criterion.
 - Do not use ChromaDB.
 - Do not use OpenRouter (user-specified).
 - LLM calls go only through the [summarizer backends](summarizer-backends.md).
-- A separate summarizer model writes checkpoints from [turn digests](summarizer-runs.md#capture) and git facts ([U27](decisions.md#u27), [U226](decisions.md#u226)). Without a configured backend MemBaton writes none by itself.
+- A separate summarizer model edits the handoff document from [turn digests](summarizer-runs.md#capture) and git facts ([U27](decisions.md#u27), [U226](decisions.md#u226)). Without a configured backend MemBaton edits nothing by itself.
 - Do not keep full conversations permanently.
 - MemBaton never writes the configuration files of Claude Code or Codex; it may run their official commands after the user's consent ([U42](decisions.md#u42)).
 - MemBaton installs, runs, tests and releases without any other product and reads no other product's files, database, ports or tools. `tests/suite/independence.rs` fails when the product source (`src/`, `plugin/`, `examples/`, `Cargo.toml`) names another product, or a spike or script opens another product's folder; hosts and API vendors are not other products, and documents and test data may name them.
@@ -69,7 +69,7 @@ Connection structure of other memory tools, from their source code:
 - No existing tool was found that meets all six conditions (shared by both hosts, real expiry, period summaries, Korean, no ChromaDB, single Windows executable). The closest, Engram, has no expiry (`review_after` is only a review marker) and uses trigram, so it cannot find two-syllable Korean.
 - Measured on claude-mem on this PC: its resident cost grows with the number of sessions (one stdio relay per session plus several per-user workers), and its stored data is large (several GB).
 
-### Injection budget, checkpoint size, per-prompt delta and excluded features (D8, D9, D10, D17)
+### Injection budget, document size, per-prompt delta and excluded features (D8, D10, D17)
 
 Measured read-only on this PC from recent Claude and Codex transcripts and the claude-mem database. Tokens are estimated as 1 token per Hangul character and 1 token per 3.5 other characters.
 
@@ -77,7 +77,7 @@ Measured read-only on this PC from recent Claude and Codex transcripts and the c
 - claude-mem's PreToolUse file-context hook ran on every tool use, produced almost no output, and cost about 213 ms per run at the median. This supports leaving out related memory on file read ([D17](decisions.md#d17)).
 - MCP search was used in a small fraction of sessions; a result is about 900 tokens at the median.
 - Skill descriptions add a fixed cost to every Codex session: 31 skills, about 2,775 tokens.
-- claude-mem summary lengths are the reference for the checkpoint limits ([D9](decisions.md#d9)).
+- claude-mem summary lengths were the reference for the size limits of the handoff document ([storage.md](storage.md#handoff-documents), [U234](decisions.md#u234)).
 - The user's claude-mem settings keep injection small: `CONTEXT_OBSERVATIONS=10` (default 50), `SESSION_COUNT=3` (default 10), `SHOW_LAST_SUMMARY=false`, `SEMANTIC_INJECT=false`, `PROVIDER=codex`.
 - Measurement method: from Claude transcripts, `attachment.hookEvent`, `stdout` and `durationMs`; from Codex transcripts, the developer messages; from the database, `observations` and `session_summaries`. M6 compares MemBaton with the same method.
 
@@ -91,7 +91,7 @@ Measured read-only on this PC from recent Claude and Codex transcripts and the c
 ### No merge-base check (U26)
 
 - MemBaton's goal is shared, current work memory; git in hooks serves only to identify the project and worktree, which all four reference tools also do. None of them judges a memory's validity by git ancestry.
-- The ancestor check behind `[reverify]` cost a merge-base call per decision at session start, a cache, and the lock work of M3 and [U25](decisions.md#u25), for a label the 60-day time rule already gives. It is removed; scope and worktree identification and branch-based checkpoint selection stay.
+- The ancestor check behind `[reverify]` cost a merge-base call per decision at session start, a cache, and the lock work of M3 and [U25](decisions.md#u25), for a label the 60-day time rule already gives. It is removed; scope and worktree identification stay.
 
 ### Summarizer (U27, U28)
 
@@ -99,10 +99,10 @@ From the claude-mem source, the Codex source and the vendors' documentation.
 
 - Why a separate model: asking the working model ([D11](decisions.md#d11)'s Stop nudge) spends the most expensive model on a summary. A light model (Haiku, Luna) at no or low reasoning writes it from the [bounded inputs](summarizer-runs.md#input) collected by the daemon.
 - How claude-mem does it: it records every tool call into an observer conversation and asks for a summary at every Stop, so it calls the model once per tool batch and once per turn, which drives its cost. Codex's own memories wait until a chat has been idle for 6 hours, which is too late for a handoff between hosts.
-- [Scheduling](summarizer-runs.md#when-a-run-starts) covers closed turns after idle time or a same-worktree handoff. Compaction alone triggers no run. Use one normal call per contiguous group with the same task, selection epoch and worktree.
-- [Input limits](summarizer-runs.md#input) bound the stored prompt and final answer and the turns sent together. Inherited checkpoints, standing decisions and git facts have separate bounds. A missing transcript leaves the digest usable. The model may omit details.
+- [Scheduling](summarizer-runs.md#when-a-run-starts) covers closed turns after idle time or a same-worktree handoff. Compaction alone triggers no run. Use one normal call per contiguous group of one session with the same worktree.
+- [Input limits](summarizer-runs.md#input) bound the stored prompt and final answer and the turns sent together. The document, standing decisions and git facts have separate bounds. A missing transcript leaves the digest usable. The model may omit details.
 - Backends ([U27](decisions.md#u27)): Codex through `codex app-server` as claude-mem uses it, rather than `codex exec`, which loads Codex's base instructions on every call (35,000-40,000 input tokens per call in a measurement) where the app-server takes empty ones; OpenAI's app-server page points automation to the Codex SDK, which is not available for Rust. The app-server path follows claude-mem (an ephemeral read-only thread, empty base instructions, an output schema, Codex's tools, hooks, memories and MCP servers turned off and checked, and the loaded instruction files checked), with MemBaton's own Codex home ([U30](decisions.md#u30)). Codex has no setting that leaves the user's `AGENTS.md` out (only `CODEX_HOME` does; upstream requests are open or closed as not planned), and a copy of `auth.json` is unsafe because refresh tokens rotate: whichever copy refreshes second is logged out. A symbolic link shares one file and its commit lock, which Codex's storage code handles, and needs no second login. A one-entry `model_catalog_json`, a documented setting, removes the patch tool Codex otherwise registers for the model. Claude through the unmodified `claude` binary in print mode with no setting sources, tools or MCP servers (the Agent SDK does the same; there is none for Rust; `--bare` cannot use a plan login). Anthropic and OpenAI through their HTTP APIs with keys from `~/.membaton/.env`. The user picks the model; Haiku and Luna are the expected choices.
-- No backend means no automatic checkpoints, and session-start says so once per host ([U29](decisions.md#u29)); the agent can still write one with `work_checkpoint`.
+- No backend means no automatic document edits, and session-start says so once per host ([U29](decisions.md#u29)); the agent can still edit the document with `handoff_edit`.
 - Automatic summaries can use subscription or API capacity throughout the day. There is no daily or per-session call limit; to pause them, empty `summarizer.backends` (nothing new is stored and held work waits). See [limits](summarizer-runs.md#limits-setup-errors-and-notices).
 - Terms and remaining risks:
   - Anthropic permits a user to sign in to the unmodified Claude Code binary with their own plan, and signed-in `claude -p` draws from the plan's limits. Its rule that developers may not "collect, store, or intermediate Claude.ai credentials or session tokens" makes a token the user places in MemBaton's `.env` (created with `claude setup-token`) a grey area; MemBaton never reads Claude's own credential files. Legal judgment not confirmed.

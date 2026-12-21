@@ -3,8 +3,8 @@
   python -B -I spikes/eval/language_check.py [--exe <debug membaton.exe>]
 
 The evaluation judges stored memory rows, so each case is judged on its stored form: decisions are stored through the
-product's own `decision add` in a test home (sanitized and redacted by the product); checkpoints, which only the summarizer
-stores, are fitted to the product's limits (summarizer::fit) and joined as goal and JSON body. Prints one verdict per case
+product's own `decision add` in a test home (sanitized and redacted by the product); summarizer answers, which only the summarizer
+writes, are fitted to the document's limits (summarizer::fit) and joined as goal and items. Prints one verdict per case
 and exits 1 when any differs from the product's (the fixture's expect, which the product's tests assert).
 """
 import argparse, json, os, sys, tempfile, types
@@ -18,25 +18,20 @@ def fit_text(s, mx):
     return s if len(s) <= mx else s[:mx - 1] + "…"
 
 
-def fit_list(v, items, mx):
-    out, left = [], mx
-    for s in v[:items]:
-        if len(s) <= left:
-            left -= len(s)
-            out.append(s)
-            continue
-        if left >= 2:
-            out.append(s[:left - 1] + "…")
-        break
-    return out
+# the section limits of src/handoff.rs (an item's characters), as summarizer::fit cuts a summarizer answer
+GOAL = 120
+SECTIONS = {"changed": 400, "agreed": 600, "tried": 300, "open": 240, "next": 300}
 
 
 def checkpoint_text(c):
-    """summarizer::fit's limits (goal 120, changed 5x300, why 400, verified 3x200, open 3x150, next 3x200), then goal and body."""
-    body = {"changed": fit_list(c.get("changed", []), 5, 300), "why": fit_text(c.get("why", ""), 400),
-            "verified": fit_list(c.get("verified", []), 3, 200), "open": fit_list(c.get("open", []), 3, 150),
-            "next": fit_list(c.get("next", []), 3, 200)}
-    return fit_text(c.get("goal", ""), 120) + "\n" + json.dumps(body, ensure_ascii=False)
+    """The fixture keeps the fields of the retired checkpoint: why is one `agreed` item and verified are the `tried` items. The answer is
+    fitted as summarizer::fit does (the goal to 120, each item to its section's characters, ending in an ellipsis), then goal and items joined."""
+    items = {"changed": c.get("changed", []), "agreed": [c["why"]] if c.get("why") else [], "tried": c.get("verified", []),
+             "open": c.get("open", []), "next": c.get("next", [])}
+    parts = [fit_text(c.get("goal", ""), GOAL)]
+    for sec, mx in SECTIONS.items():
+        parts += [fit_text(s, mx) for s in items[sec]]
+    return "\n".join(parts)
 
 
 def main():
@@ -46,7 +41,7 @@ def main():
     fx = json.loads((ev.REPO / "tests" / "fixtures" / "language.json").read_text(encoding="utf-8"))
     assert fx["locale"][0].split("-")[0] == "ko", "the evaluation's allowed scripts are Korean's"
     run_dir = Path(tempfile.mkdtemp(prefix="langcheck-", dir=ev.LOCAL / "membaton-test"))
-    rep = ev.Rep(types.SimpleNamespace(codex_home=""), run_dir, "claude", "codex", 0, "langcheck", 1)
+    rep = ev.Rep(types.SimpleNamespace(codex_home="", codex_model="none", codex_effort="none", claude_model="none", claude_effort="none"), run_dir, "claude", "codex", 0, "langcheck", 1)
     texts = {}
     try:
         rep.setup(exe)
@@ -60,7 +55,7 @@ def main():
         for m in ev.dbq(rep.mbhome / "membaton.db", {"-"})["memory"]:
             if m["topic_key"].startswith("case-"):
                 texts[int(m["topic_key"][5:])] = f"{m['title']}\n{m['body']}"
-        ev.sh([rep.mb, "daemon", "stop"], env=rep.env(True), timeout=60)
+        ev.sh([rep.mb, "daemon", "stop"], env=rep.cli_env(), timeout=60)
     finally:
         rep.cleanup()
         ev.rmtree(run_dir)

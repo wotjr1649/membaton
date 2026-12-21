@@ -862,10 +862,6 @@ fn prune_at(c: &mut Connection, w: i64) -> usize {
     }
 }
 
-fn wide() -> Settings {
-    Settings { checkpoints_per_worktree: Cap::Limit(100), ..st() }
-}
-
 #[test]
 fn a_checkpoint_stores_one_row_per_direct_source_and_reach_is_recursive() {
     let mut d = db();
@@ -890,7 +886,7 @@ fn prune_links_a_pruned_rows_existing_parents_to_its_children_also_for_two_adjac
         let mut ids: Vec<i64> = vec![];
         for i in 0..n {
             let src: Vec<i64> = ids.last().copied().into_iter().collect();
-            ids.push(agent_cp(c, &format!("{tag}{i}"), &src, &wide(), T0));
+            ids.push(agent_cp(c, &format!("{tag}{i}"), &src, &st(), T0));
         }
         ids
     };
@@ -974,12 +970,12 @@ fn a_pruned_decision_keeps_its_topic_reach_across_separate_prunes_one_prune_and_
 fn a_chain_pruned_newest_first_keeps_its_frontier_parent_and_reach_after_every_pass() {
     let mut d = db();
     let c = &mut d.conn;
-    let mut r = vec![agent_cp(c, "r0", &[], &wide(), T0)];
+    let mut r = vec![agent_cp(c, "r0", &[], &st(), T0)];
     for i in 1..=12 {
         let p = *r.last().unwrap();
-        r.push(agent_cp(c, &format!("r{i}"), &[p], &wide(), T0));
+        r.push(agent_cp(c, &format!("r{i}"), &[p], &st(), T0));
     }
-    let top = agent_cp(c, "c", &[r[12]], &wide(), T0);
+    let top = agent_cp(c, "c", &[r[12]], &st(), T0);
     for k in (1..=12).rev() {
         let w = T0 + 8 * D + (13 - k as i64) * H;
         supersede_at(c, r[k], T0);
@@ -1054,8 +1050,8 @@ fn a_child_relinked_over_pruned_revisions_keeps_one_anchor_and_the_existing_forg
 /// A decision a (topic auth), checkpoint b built on a, checkpoint cc built on b; in a fresh database ids 1, 2 and 3.
 fn lineage(c: &mut Connection) -> (i64, i64, i64) {
     let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
-    let b = agent_cp(c, "b", &[a], &wide(), T0);
-    let cc = agent_cp(c, "cc", &[b], &wide(), T0);
+    let b = agent_cp(c, "b", &[a], &st(), T0);
+    let cc = agent_cp(c, "cc", &[b], &st(), T0);
     (a, b, cc)
 }
 
@@ -1109,7 +1105,7 @@ fn the_forget_token_is_a_sha256_prefix_of_the_affected_set_and_follows_only_that
     let t0 = token_of(&o);
     let tok = |c: &mut Connection| token_of(&plan(c, Target::Id(a), Trust::User, None, T0));
     // an unrelated row changes nothing
-    let u = agent_cp(c, "unrelated", &[], &wide(), T0);
+    let u = agent_cp(c, "unrelated", &[], &st(), T0);
     leave_active(c, u, T0);
     assert_eq!(tok(c), t0);
     // a descendant changes state
@@ -1117,7 +1113,7 @@ fn the_forget_token_is_a_sha256_prefix_of_the_affected_set_and_follows_only_that
     let t1 = tok(c);
     assert_ne!(t1, t0);
     // a descendant is added, then removed (forgotten under its own root)
-    let dd = agent_cp(c, "dd", &[b], &wide(), T0);
+    let dd = agent_cp(c, "dd", &[b], &st(), T0);
     let t2 = tok(c);
     assert_ne!(t2, t1);
     assert!(matches!(forget(c, Target::Id(dd), Trust::User, T0), ForgetOutcome::Done { .. }));
@@ -1130,7 +1126,7 @@ fn a_forget_plan_marks_nothing_and_a_matching_token_marks() {
     let c = &mut d.conn;
     let (a, b, cc) = lineage(c);
     // no token and no others: marks at once
-    let solo = agent_cp(c, "solo", &[], &wide(), T0);
+    let solo = agent_cp(c, "solo", &[], &st(), T0);
     assert_eq!(plan(c, Target::Id(solo), Trust::User, None, T0), ForgetOutcome::Done { root_id: solo, forgotten: vec![solo], cascade: vec![], superseded: vec![] });
     let before = snapshot(c);
     let token = token_of(&plan(c, Target::Id(a), Trust::User, None, T0 + H));
@@ -1149,7 +1145,7 @@ fn an_old_token_after_its_descendant_left_gives_a_changed_plan_with_no_others() 
         let mut d = db();
         let c = &mut d.conn;
         let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
-        let b = agent_cp(c, "b", &[a], &wide(), T0);
+        let b = agent_cp(c, "b", &[a], &st(), T0);
         let ForgetOutcome::Plan { others, token, changed: false } = plan(c, Target::Id(a), Trust::User, None, T0) else { panic!("{way}") };
         assert_eq!(others, [b]);
         let w = match way {
@@ -1181,9 +1177,9 @@ fn a_descendant_written_between_plan_and_confirm_gives_a_changed_plan() {
     let mut d = db();
     let c = &mut d.conn;
     let a = written(agent_dec(c, "auth", "rule", &gs("main", Some('a')), T0)).0;
-    let b = agent_cp(c, "b", &[a], &wide(), T0);
+    let b = agent_cp(c, "b", &[a], &st(), T0);
     let token = token_of(&plan(c, Target::Topic("auth"), Trust::User, None, T0));
-    let late = agent_cp(c, "late", &[b], &wide(), T0);
+    let late = agent_cp(c, "late", &[b], &st(), T0);
     let o = plan(c, Target::Topic("auth"), Trust::User, Some(&token), T0);
     assert!(matches!(&o, ForgetOutcome::Plan { others, changed: true, .. } if others == &vec![b, late]), "{o:?}");
     assert_eq!([a, b, late].map(|i| state(c, i)), ["active", "active", "active"]);
@@ -1204,7 +1200,7 @@ fn the_agent_refusals_hold_on_the_plan_and_on_the_confirming_call() {
     }
     // a user decision with an agent descendant: not allowed on both calls
     let u = written(policy::write_decision(c, &origin(Trust::User, "cli", &g), &dec("u", "user rule"), &st(), T0).unwrap()).0;
-    agent_cp(c, "on u", &[u], &wide(), T0);
+    agent_cp(c, "on u", &[u], &st(), T0);
     let token = token_of(&plan(c, Target::Id(u), Trust::User, None, T0));
     for confirm in [None, Some(token.as_str())] {
         assert_eq!(plan(c, Target::Topic("u"), Trust::Agent, confirm, T0), ForgetOutcome::NotAllowed(policy::USER_DECISION.into()));

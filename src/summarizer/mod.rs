@@ -68,7 +68,7 @@ const FACT_PATHS: usize = 50;
 const FACT_COMMITS: usize = 20;
 const FACT_COMMIT_PATHS: usize = 60;
 
-pub const NO_BACKEND: &str = "MemBaton writes no checkpoints by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
+pub const NO_BACKEND: &str = "MemBaton edits no handoff document by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`.";
 
 /// The hold and position companions of the saved offset: gone at a rebase, a shrink below the offset and the
 /// pause (0018 spec 3). `fails` stays; a retry that belongs to them goes.
@@ -1731,7 +1731,7 @@ fn clean(core: &Core, s: &str) -> String {
     clean_within(core, s, &|| true).unwrap_or_default()
 }
 
-/// `clean` that gives up, with None, when `alive` says the time is up (an excerpt verification's limit): the very same two steps.
+/// `clean` that gives up, with None, when `alive` says the time is up (a bounded read's limit): the very same two steps.
 fn clean_within(core: &Core, s: &str, alive: &dyn Fn() -> bool) -> Option<String> {
     redact::redact_within(&sanitize::sanitize_within(s, true, alive)?, &Opts { entropy: true, daemon_token: Some(&core.token) }, alive)
 }

@@ -545,6 +545,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     }
     delivery(&conn, now, zone, r);
     outcomes(&conn, now, s, r);
+    documents(c, &conn, now, r);
     decisions_at(&conn, now, s, zone, r);
     standing_at(&conn, now, s, zone, r);
     counts(&conn, now, s, r);
@@ -649,51 +650,85 @@ fn turns(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     }
 }
 
-/// Live checkpoints per worktree and live agent decisions per project at or above `limits.warn_*`: one grouped read each, at
-/// most 5 named and the rest counted. A warning writes and deletes nothing.
+/// Live agent decisions per project at or above `limits.warn_decisions_per_project`: one grouped read, at most 5 named and the rest
+/// counted. A warning writes and deletes nothing.
 fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
     const SHOWN: usize = 5;
-    let run = |sql: &str, limit: u32| -> rusqlite::Result<Vec<(i64, String)>> {
-        conn.prepare(sql).and_then(|mut st| st.query_map(rusqlite::params![now, limit, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+    let (item, limit, key, what) = ("decision count", s.warn_decisions_per_project, "limits.warn_decisions_per_project", "live agent decisions in");
+    let rows: rusqlite::Result<Vec<(i64, String)>> = conn
+        .prepare(
+            "SELECT c.n, coalesce(sc.display_path, c.p) FROM
+               (SELECT project_id p, count(*) n FROM memory WHERE kind = 'decision' AND trust = 'agent' AND state = 'active' AND expires_ms > ?1
+                GROUP BY project_id HAVING count(*) >= ?2 ORDER BY n DESC, p LIMIT ?3) c
+             LEFT JOIN scope sc ON sc.id = c.p AND sc.kind = 'project' ORDER BY c.n DESC, c.p",
+        )
+        .and_then(|mut st| st.query_map(rusqlite::params![now, limit, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?)))?.collect());
+    let Ok(rows) = rows else {
+        return r.warn(item, format!("unknown: the live count cannot be read (warning at {limit}, `{key}`)"));
     };
-    for (item, limit, key, what, rows) in [
-        (
-            "checkpoint count",
-            s.warn_checkpoints_per_worktree,
-            "limits.warn_checkpoints_per_worktree",
-            "live checkpoints in",
-            run(
-                "SELECT c.n, coalesce(sc.display_path, c.w) FROM
-                   (SELECT worktree_id w, count(*) n FROM memory WHERE kind = 'checkpoint' AND state = 'active' AND expires_ms > ?1
-                    GROUP BY project_id, worktree_id HAVING count(*) >= ?2 ORDER BY n DESC, w LIMIT ?3) c
-                 LEFT JOIN scope sc ON sc.id = c.w ORDER BY c.n DESC, c.w",
-                s.warn_checkpoints_per_worktree,
-            ),
-        ),
-        (
-            "decision count",
-            s.warn_decisions_per_project,
-            "limits.warn_decisions_per_project",
-            "live agent decisions in",
-            run(
-                "SELECT c.n, coalesce(sc.display_path, c.p) FROM
-                   (SELECT project_id p, count(*) n FROM memory WHERE kind = 'decision' AND trust = 'agent' AND state = 'active' AND expires_ms > ?1
-                    GROUP BY project_id HAVING count(*) >= ?2 ORDER BY n DESC, p LIMIT ?3) c
-                 LEFT JOIN scope sc ON sc.id = c.p AND sc.kind = 'project' ORDER BY c.n DESC, c.p",
-                s.warn_decisions_per_project,
-            ),
-        ),
-    ] {
-        let Ok(rows) = rows else {
-            r.warn(item, format!("unknown: the live count cannot be read (warning at {limit}, `{key}`)"));
-            continue;
-        };
-        if rows.is_empty() {
-            continue;
+    if rows.is_empty() {
+        return;
+    }
+    let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} {what} {name}")).collect();
+    let more = if rows.len() > SHOWN { "; and more" } else { "" };
+    r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
+}
+
+/// The handoff documents that hold anything, per project: live, finished (live, nothing open or next) and expired, at most 5 projects named
+/// (0028 spec 8); and the worktrees whose live document is withheld because the memory state of one of its authors cannot be read (spec 1),
+/// judged without adopting a marker or writing anything. Counts only: no goal, item or session is shown.
+fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
+    const SHOWN: usize = 5;
+    const HOLDS: &str = "(h.goal <> '' OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id))";
+    let rows: rusqlite::Result<Vec<(String, i64, i64, i64)>> = conn
+        .prepare(&format!(
+            "SELECT coalesce(s.display_path, h.project_id) AS p, coalesce(sum(h.expires_ms > ?1), 0),
+                    coalesce(sum(h.expires_ms > ?1 AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND i.section IN ('open', 'next'))), 0),
+                    coalesce(sum(h.expires_ms <= ?1), 0)
+             FROM handoff h LEFT JOIN scope s ON s.id = h.project_id AND s.kind = 'project'
+             WHERE {HOLDS} GROUP BY h.project_id ORDER BY p, h.project_id LIMIT ?2"
+        ))
+        .and_then(|mut st| st.query_map(rusqlite::params![now, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect());
+    match rows {
+        Err(_) => r.warn("handoff documents", "unknown: the documents cannot be read"),
+        Ok(v) if v.is_empty() => r.ok("handoff documents", "none"),
+        Ok(v) => {
+            let named: Vec<String> = v.iter().take(SHOWN).map(|(p, live, done, old)| format!("{p}: {live} live ({done} finished), {old} expired")).collect();
+            let more = if v.len() > SHOWN { "; and more projects" } else { "" };
+            r.ok("handoff documents", format!("{}{more}", named.join("; ")));
         }
-        let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} {what} {name}")).collect();
-        let more = if rows.len() > SHOWN { "; and more" } else { "" };
-        r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
+    }
+    // the authors of the live documents, once each: a marker that cannot be looked at withholds every document it wrote into
+    let authors: rusqlite::Result<Vec<(String, String, String)>> = conn
+        .prepare(
+            "SELECT h.worktree_id, h.goal_host, h.goal_session FROM handoff h WHERE h.expires_ms > ?1 AND h.goal <> '' AND h.goal_session IS NOT NULL
+             UNION SELECT h.worktree_id, i.host, i.session_id FROM handoff h JOIN handoff_item i ON i.worktree_id = h.worktree_id
+              WHERE h.expires_ms > ?1 AND i.session_id IS NOT NULL",
+        )
+        .and_then(|mut st| st.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
+    let Ok(authors) = authors else {
+        return r.warn("handoff documents", "unknown: the authors of the documents cannot be read");
+    };
+    let mut state: std::collections::HashMap<(String, String), bool> = std::collections::HashMap::new();
+    let mut withheld: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (worktree, host, session) in authors {
+        let unsure = match state.get(&(host.clone(), session.clone())) {
+            Some(u) => *u,
+            None => {
+                let u = crate::exclusion::peek(conn, &c.home.dir, &host, &session).map_or(true, |s| s == crate::exclusion::State::Unsure);
+                state.insert((host, session), u);
+                u
+            }
+        };
+        if unsure {
+            withheld.insert(worktree);
+        }
+    }
+    if !withheld.is_empty() {
+        r.warn(
+            "handoff documents",
+            format!("{} worktree(s) hold a live document that is withheld: the memory state of one of its authors cannot be read now (a session's marker cannot be looked at); it is carried again once the state is known", withheld.len()),
+        );
     }
 }
 

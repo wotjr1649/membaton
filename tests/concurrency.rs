@@ -33,7 +33,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 fn limits() -> Value {
-    json!({"limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}})
+    json!({"limits": {"decisions_per_project": 100000}})
 }
 
 fn repo(tag: &str) -> (TempDir, PathBuf) {
@@ -690,7 +690,7 @@ struct L7 {
 
 impl L7 {
     fn new(tag: &str, seed: usize) -> L7 {
-        let s = Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() };
+        let s = Settings { decisions_per_project: Cap::Limit(100_000), ..Settings::default() };
         L7::with(tag, seed, s)
     }
 
@@ -1023,7 +1023,7 @@ fn host_of(n: usize) -> (&'static str, &'static str) {
 }
 
 fn wide() -> Settings {
-    Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() }
+    Settings { decisions_per_project: Cap::Limit(100_000), ..Settings::default() }
 }
 
 /// An old checkpoint row (the retired kind, which stays in a database) of worktree `wt`, written by the session of `host_of(k)` at T0, with exactly these
@@ -2598,7 +2598,7 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     const N: usize = 3000;
     let home = TempDir::new("p8big");
     let (_repo_dir, r) = repo("p8big");
-    let file = json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"decisions_per_project": 100000, "checkpoints_per_worktree": 100000}});
+    let file = json!({"summarizer": {"backends": ["anthropic"]}, "limits": {"decisions_per_project": 100000}});
     std::fs::write(home.path().join("settings.json"), file.to_string()).unwrap();
     let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
     let fake = Fake::new([]);

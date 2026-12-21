@@ -21,8 +21,6 @@ pub const DECISION_ABS_LIMIT: i64 = 365 * DAY;
 pub const AUX_RETENTION: i64 = 30 * DAY;
 pub const USER_DECISION: &str = "This decision was entered through the CLI; change it with the CLI.";
 pub const FORGOTTEN_TOPIC: &str = "forgotten topic";
-/// `source_ids` of a checkpoint holds at most this many ids (section 15).
-pub const MAX_SOURCES: usize = 50;
 
 pub fn ms(d: Duration) -> i64 {
     d.as_millis() as i64
@@ -485,10 +483,9 @@ pub fn get(conn: &Connection, project: &str, id: i64, w: i64) -> rusqlite::Resul
 
 /// The visibility selections of 0017 spec 4 as narrow relations of (id, project_id, worktree_id, expires_ms), so doctor and the
 /// session-start notices use one definition. Named parameters: `:now`, `:grace` (`retention.grace`), for expiring decisions `:soon`
-/// (`inject.stale.promote_before_expiry`) and for handoffs `:before` (`inject.stale.handoff_before_expiry`). A row is expired from
-/// `expires_ms <= :now`, as recall stops, and is gone from `expires_ms + :grace <= :now`, as prune deletes it. Each has an `_IN`
-/// form with the same text limited by `:project` (and for handoffs `:worktree`), the pruned path of the session-start hook,
-/// which must not enumerate every project in a latency-sensitive call.
+/// (`inject.stale.promote_before_expiry`). A row is expired from `expires_ms <= :now`, as recall stops, and is gone from
+/// `expires_ms + :grace <= :now`, as prune deletes it. Each has an `_IN` form with the same text limited by `:project`, the pruned
+/// path of the session-start hook, which must not enumerate every project in a latency-sensitive call.
 macro_rules! expiring_decisions {
     ($via:literal, $also:literal, $scope:literal) => {
         concat!(

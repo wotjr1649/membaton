@@ -18,9 +18,9 @@ fn fixture(name: &str) -> Vec<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
-/// No limit evicts or refuses the synthetic copies.
+/// No limit refuses the synthetic copies.
 fn settings() -> Settings {
-    Settings { decisions_per_project: Cap::Limit(1_000_000), checkpoints_per_worktree: Cap::Limit(1_000_000), ..Settings::default() }
+    Settings { decisions_per_project: Cap::Limit(1_000_000), ..Settings::default() }
 }
 
 fn strs(v: &Value) -> Vec<&str> {

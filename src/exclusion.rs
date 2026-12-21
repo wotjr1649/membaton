@@ -133,9 +133,9 @@ pub fn mid_kind(conn: &Connection, host: &str, session_id: &str) -> rusqlite::Re
     conn.query_row("SELECT v FROM meta WHERE k=?1", [mid_key(host, session_id)], |r| r.get(0)).optional()
 }
 
-/// Whether the session a copy names is switched off: the direct digest, else its local marker (one `stat`); the original is never queried
-/// otherwise, and nothing is adopted or recorded for it.
-fn original_state(conn: &Connection, home: &Path, host: &str, original: &str) -> rusqlite::Result<State> {
+/// Whether a session is switched off, read-only: the direct digest, else its local marker (one `stat`); nothing is adopted or recorded for it.
+/// The session a copy names, and doctor's count of documents withheld by an unknown state, use it.
+pub fn peek(conn: &Connection, home: &Path, host: &str, original: &str) -> rusqlite::Result<State> {
     if is_marked(conn, host, original)? {
         return Ok(State::Off);
     }
@@ -278,7 +278,7 @@ pub(crate) fn judge(core: &Core, host: Host, session_id: &str) -> rusqlite::Resu
         }
         Origin::Copy(original) => {
             let known = match original {
-                Some(o) => original_state(&core.conn(), home, h, &o)?,
+                Some(o) => peek(&core.conn(), home, h, &o)?,
                 None => State::Normal,
             };
             match known {

@@ -21,6 +21,6 @@ The contract for how stored text is normalized, indexed with Korean syllable big
 - Korean evaluation (criteria declared before measurement; fixtures in [eval/](../../eval/), test `tests/korean_eval.rs`): 105 agent-written Korean records and 80 Korean queries, each naming one record's topic. Bigram recall@5 was 0.90 against the criterion 0.85, so no morphological analyser (Lindera) is built; the `instr` baseline's was 0. p95 search latency in a release build with the set grown to 10,000 records was about 16 ms (target 50 ms or less). The records are agent-written, so real memory is measured separately (0006).
 - If `meta.tokenizer_version` changes, reindex; the reindex rebuilds `norm_text` and `fts_text` exactly as a write does.
 
-## History and analysis
+## Past work
 
-[U234](decisions.md#u234). No timeline or session-analysis view exists, and nothing reads history apart from search. A period of past work is read with the `since` and `kinds` filters of `memory_recall` over the rows still stored (decisions and legacy checkpoints, under the live predicate). The [handoff document](storage.md#handoff-documents) keeps no history of its removed items.
+[U234](decisions.md#u234). Nothing reads history apart from search: a period of past work is read with the `since` and `kinds` filters of `memory_recall` over the rows still stored (decisions and legacy checkpoints, under the live predicate). The [handoff document](storage.md#handoff-documents) keeps no history of its removed items.

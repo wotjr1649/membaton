@@ -23,8 +23,8 @@ fn defaults_without_a_file() {
     assert!(l.errors.is_empty() && l.prune_allowed());
     let s = l.settings;
     assert_eq!((s.retention_checkpoint, s.retention_decision, s.retention_grace), (days(30), days(90), days(7)));
-    assert_eq!((s.session_start_max_tokens, s.session_start_decisions, s.session_start_other_worktrees), (1200, 15, 3));
-    assert_eq!((s.prompt_delta_max_items, s.decisions_per_project, s.checkpoints_per_worktree), (3, Cap::Off, Cap::Off));
+    assert_eq!((s.session_start_max_tokens, s.session_start_decisions), (1200, 15));
+    assert_eq!((s.prompt_delta_max_items, s.decisions_per_project), (3, Cap::Off));
     assert_eq!((s.stale_reverify_after, s.stale_promote_before_expiry), (days(60), days(14)));
     assert_eq!((s.daemon_port, s.git_path, s.metrics_enabled), (None, None, true));
 }
@@ -93,7 +93,6 @@ fn a_corrupt_file_stops_prune_and_keys_fall_back_to_defaults() {
     // 0017 spec 2: and the standing policy is invalid with its session cap, so no admission can fall back to a default
     let want = Settings {
         decisions_per_project: Cap::Invalid,
-        checkpoints_per_worktree: Cap::Invalid,
         standing_per_session: Cap::Invalid,
         standing_policy_invalid: true,
         summarizer: SummarizerSettings { backends: Err(LIST_FILE), ..Default::default() },
@@ -178,12 +177,12 @@ fn environment_is_ignored_for_keys_marked_no() {
     let d = TempDir::new("set");
     put(&d, br#"{"retention": {"checkpoint": "40d"}}"#);
     // every key's variable is set; only the "Yes" keys may change
-    let env = |n: &str| Some(if n.ends_with("ENABLED") { "false" } else if n.contains("PORT") || n.contains("MAX") || n.contains("DECISIONS") || n.contains("WORKTREES") || n.contains("ITEMS") { "9" } else { "1h" }.to_string());
+    let env = |n: &str| Some(if n.ends_with("ENABLED") { "false" } else if n.contains("PORT") || n.contains("MAX") || n.contains("DECISIONS") || n.contains("ITEMS") { "9" } else { "1h" }.to_string());
     let l = load(d.path(), &env);
     assert_eq!(l.settings.retention_checkpoint, days(40));
     assert_eq!(l.settings.retention_decision, days(90));
     assert_eq!(l.settings.retention_grace, days(7));
-    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Off));
+    assert_eq!(l.settings.decisions_per_project, Cap::Off);
     assert_eq!((l.settings.daemon_port, l.settings.git_path.clone()), (None, None));
     // the Yes keys did change
     assert_eq!(l.settings.session_start_max_tokens, 9);
@@ -260,8 +259,8 @@ fn a_wrong_codex_pair_never_falls_back_to_its_defaults() {
 /// `retention.codex_logs` waits for the P7 source check (Codex caps its own logs, so no unconditional key).
 const DEFERRED: [&str; 1] = ["retention.codex_logs"];
 
-/// The eleven keys 0017 P2 turned into typed, file-only settings.
-const STANDING: [&str; 11] = [
+/// The ten keys 0017 P2 turned into typed, file-only settings (the eleventh, the handoff expiry window, is retired by 0028).
+const STANDING: [&str; 10] = [
     "limits.standing_per_project",
     "limits.standing_per_session",
     "limits.standing_per_project_window",
@@ -272,7 +271,6 @@ const STANDING: [&str; 11] = [
     "retention.standing_grace",
     "retention.backup",
     "inject.stale.standing_review_after",
-    "inject.stale.handoff_before_expiry",
 ];
 
 /// 0018 spec 1 as 0017 P2 amends it: a deferred key is an unknown key (a warning, never an error, no typed value, kept by
@@ -328,7 +326,7 @@ fn the_standing_keys_have_defaults_and_both_edges_of_every_bound() {
     let s = load(d.path(), &no_env).settings;
     assert_eq!((s.standing_per_project, s.standing_per_session, s.standing_per_project_window), (30, Cap::Off, 30));
     assert_eq!((s.standing_window, s.standing_quote_text_max, s.standing_repeat_sessions, s.standing_repeat_gap), (days(1), 2000, 2, days(1)));
-    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.stale_handoff_before_expiry, s.retention_backup), (days(90), days(180), days(7), days(30)));
+    assert_eq!((s.retention_standing_grace, s.stale_standing_review_after, s.retention_backup), (days(90), days(180), days(30)));
     assert!(!s.standing_policy_invalid);
     let hours = |h: u64| Duration::from_secs(h * 3600);
     // (key, accepted values with their typed result, rejected values); each rejected one is an error naming the key
@@ -356,8 +354,6 @@ fn the_standing_keys_have_defaults_and_both_edges_of_every_bound() {
         ("retention.backup", "\"365d\"", Box::new(|s| s.retention_backup == days(365))),
         ("inject.stale.standing_review_after", "\"1h\"", Box::new(move |s| s.stale_standing_review_after == hours(1))),
         ("inject.stale.standing_review_after", "\"365d\"", Box::new(|s| s.stale_standing_review_after == days(365))),
-        ("inject.stale.handoff_before_expiry", "\"1h\"", Box::new(move |s| s.stale_handoff_before_expiry == hours(1))),
-        ("inject.stale.handoff_before_expiry", "\"365d\"", Box::new(|s| s.stale_handoff_before_expiry == days(365))),
     ];
     for (key, v, test) in &ok {
         let l = one(&d, key, v);
@@ -365,7 +361,7 @@ fn the_standing_keys_have_defaults_and_both_edges_of_every_bound() {
         assert!(test(&l.settings), "{key}={v}");
     }
     let counts = ["limits.standing_per_project", "limits.standing_per_project_window", "limits.standing_quote_text_max"];
-    let durations = ["retention.standing_grace", "retention.backup", "inject.stale.standing_review_after", "inject.stale.handoff_before_expiry", "limits.standing_repeat_gap"];
+    let durations = ["retention.standing_grace", "retention.backup", "inject.stale.standing_review_after", "limits.standing_repeat_gap"];
     let mut bad: Vec<(&str, &str)> = vec![
         ("limits.standing_per_project", "\"off\""),
         ("limits.standing_per_session", "0"),
@@ -418,9 +414,9 @@ fn a_hidden_standing_policy_is_invalid_and_null_or_missing_is_the_default() {
     let l = load(d.path(), &no_env);
     assert!(!l.prune_allowed() && !l.settings.standing_policy_invalid);
     // numbers written before 0017 stay limits
-    put(&d, br#"{"limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300}, "inject": {"stale": {"reverify_after": "60d"}}}"#);
+    put(&d, br#"{"limits": {"decisions_per_project": 200}, "inject": {"stale": {"reverify_after": "60d"}}}"#);
     let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree, l.settings.stale_reverify_after), (Cap::Limit(200), Cap::Limit(300), days(60)));
+    assert_eq!((l.settings.decisions_per_project, l.settings.stale_reverify_after), (Cap::Limit(200), days(60)));
     assert!(l.errors.is_empty() && !l.settings.standing_policy_invalid);
 }
 
@@ -441,7 +437,6 @@ fn the_example_file_names_each_activated_key_at_its_default_and_leaves_the_defer
         ("retention.standing_grace", serde_json::json!("90d")),
         ("retention.backup", serde_json::json!("30d")),
         ("inject.stale.standing_review_after", serde_json::json!("180d")),
-        ("inject.stale.handoff_before_expiry", serde_json::json!("7d")),
     ];
     assert_eq!(want.len(), STANDING.len());
     for (key, value) in want {
@@ -479,41 +474,37 @@ fn the_standing_keys_ignore_the_environment_and_the_writer_validates_them() {
 }
 
 /// 0018 spec 2 and 6: an explicit "off" is unlimited, a number is a cap, and the key omitted or null is the default, which is
-/// off for both caps (0023 removed the daily calls).
+/// off (0023 removed the daily calls, 0028 the checkpoint cap).
 #[test]
-fn the_two_caps_take_off_or_a_number_and_default_to_off() {
+fn the_decision_cap_takes_off_or_a_number_and_defaults_to_off() {
     let d = TempDir::new("set");
     let l = load(d.path(), &no_env);
-    assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Off, Cap::Off));
-    assert_eq!((DEFAULT_DECISIONS_PER_PROJECT, DEFAULT_CHECKPOINTS_PER_WORKTREE), (Cap::Off, Cap::Off));
-    let caps = |s: &Settings| [s.decisions_per_project, s.checkpoints_per_worktree];
-    let keys2 = ["limits.decisions_per_project", "limits.checkpoints_per_worktree"];
-    put(&d, br#"{"limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#);
+    assert_eq!((l.settings.decisions_per_project, DEFAULT_DECISIONS_PER_PROJECT), (Cap::Off, Cap::Off));
+    let caps = |s: &Settings| s.decisions_per_project;
+    put(&d, br#"{"limits": {"decisions_per_project": "off"}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?}", l.errors);
-    assert_eq!(caps(&l.settings), [Cap::Off; 2]);
-    put(&d, br#"{"limits": {"decisions_per_project": 1, "checkpoints_per_worktree": 4294967295}}"#);
-    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(1), Cap::Limit(u32::MAX)]);
+    assert_eq!(caps(&l.settings), Cap::Off);
+    put(&d, br#"{"limits": {"decisions_per_project": 4294967295}}"#);
+    assert_eq!(caps(&load(d.path(), &no_env).settings), Cap::Limit(u32::MAX));
     // null is the key's default (settings.md): the default, no error
-    put(&d, br#"{"limits": {"decisions_per_project": null, "checkpoints_per_worktree": null}}"#);
+    put(&d, br#"{"limits": {"decisions_per_project": null}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty());
     assert_eq!(l.settings, Settings::default());
     // an explicit number is kept as it is
-    put(&d, br#"{"limits": {"decisions_per_project": 200, "checkpoints_per_worktree": 300}}"#);
-    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Limit(200), Cap::Limit(300)]);
+    put(&d, br#"{"limits": {"decisions_per_project": 200}}"#);
+    assert_eq!(caps(&load(d.path(), &no_env).settings), Cap::Limit(200));
     // the settings writer stores "off" as the exact string and a number as a number, and keeps the rest of the file
     std::fs::remove_file(settings_path(d.path())).unwrap();
     set(d.path(), "metrics.enabled", "false").unwrap();
-    for k in keys2 {
-        set(d.path(), k, "off").unwrap();
-    }
-    assert_eq!(json_of(d.path()), serde_json::json!({"metrics": {"enabled": false}, "limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}));
-    set(d.path(), "limits.checkpoints_per_worktree", "12").unwrap();
-    assert_eq!(json_of(d.path())["limits"]["checkpoints_per_worktree"], serde_json::json!(12));
-    assert_eq!(caps(&load(d.path(), &no_env).settings), [Cap::Off, Cap::Limit(12)]);
+    set(d.path(), "limits.decisions_per_project", "off").unwrap();
+    assert_eq!(json_of(d.path()), serde_json::json!({"metrics": {"enabled": false}, "limits": {"decisions_per_project": "off"}}));
+    set(d.path(), "limits.decisions_per_project", "12").unwrap();
+    assert_eq!(json_of(d.path())["limits"]["decisions_per_project"], serde_json::json!(12));
+    assert_eq!(caps(&load(d.path(), &no_env).settings), Cap::Limit(12));
     let before = std::fs::read(settings_path(d.path())).unwrap();
-    for (k, v) in [("limits.decisions_per_project", "0"), ("limits.checkpoints_per_worktree", "-1"), ("limits.decisions_per_project", "none"), ("limits.decisions_per_project", "OFF")] {
+    for (k, v) in [("limits.decisions_per_project", "0"), ("limits.decisions_per_project", "-1"), ("limits.decisions_per_project", "none"), ("limits.decisions_per_project", "OFF")] {
         assert!(set(d.path(), k, v).is_err(), "{k}={v}");
     }
     assert_eq!(std::fs::read(settings_path(d.path())).unwrap(), before);
@@ -524,9 +515,9 @@ fn the_two_caps_take_off_or_a_number_and_default_to_off() {
 fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
     let d = TempDir::new("set");
     let bad: [&str; 14] = ["\"OFF\"", "\"Off\"", "\" off\"", "\"none\"", "\"5\"", "\"\"", "true", "-1", "1.5", "4294967296", "1e3", "[]", "{}", "[\"off\"]"];
-    for key in ["limits.decisions_per_project", "limits.checkpoints_per_worktree"] {
+    for key in ["limits.decisions_per_project"] {
         let (a, b) = key.split_once('.').unwrap();
-        let field = |s: &Settings| if key == "limits.decisions_per_project" { s.decisions_per_project } else { s.checkpoints_per_worktree };
+        let field = |s: &Settings| s.decisions_per_project;
         let mut values: Vec<&str> = bad.to_vec();
         values.push("0");
         for v in values {
@@ -540,7 +531,7 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
         assert_eq!(field(&load(d.path(), &no_env).settings), Cap::Invalid);
     }
     // the file itself malformed, whatever the malformation: every cap is invalid and the list error stops automatic calls
-    let all = |s: &Settings| [s.decisions_per_project, s.checkpoints_per_worktree];
+    let all = |s: &Settings| [s.decisions_per_project, s.standing_per_session];
     for root in [&b"{ not json"[..], b"", b"[1]", b"\"off\"", b"null", b"{\"limits\": {\"decisions_per_project\": \"off\"}"] {
         put(&d, root);
         let l = load(d.path(), &no_env);
@@ -562,7 +553,7 @@ fn an_invalid_cap_is_reported_and_never_becomes_unlimited() {
         (r#"{"limits": 5}"#, [Cap::Invalid, Cap::Invalid]),
         (r#"{"limits": null}"#, [Cap::Invalid, Cap::Invalid]),
         (r#"{"limits": "off"}"#, [Cap::Invalid, Cap::Invalid]),
-        (r#"{"limits": {"decisions_per_project": "off", "checkpoints_per_worktree": "off"}}"#, [Cap::Off; 2]),
+        (r#"{"limits": {"decisions_per_project": "off", "standing_per_session": "off"}}"#, [Cap::Off; 2]),
         // an explicit valid child keeps its value wherever the malformed group stands in the file (U114 keeps this protection)
         (r#"{"limits": 5, "limits.decisions_per_project": 7}"#, [Cap::Limit(7), Cap::Invalid]),
     ] {
@@ -584,21 +575,20 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
     let l = load(d.path(), &no_env);
     let (s, z) = (&l.settings.summarizer, &l.settings);
     assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (360, 60));
-    assert_eq!((z.warn_checkpoints_per_worktree, z.warn_decisions_per_project, z.warn_database_mib), (10_000, 1000, 512));
+    assert_eq!((z.warn_decisions_per_project, z.warn_database_mib), (1000, 512));
     assert_eq!(z.warn_database_bytes(), 512 * 1024 * 1024);
     put(&d, br#"{"summarizer": {"stuck_retry_minutes": 2, "limit_retry_minutes": 3},
-        "limits": {"warn_checkpoints_per_worktree": 5, "warn_decisions_per_project": 6, "warn_database_mib": 4294967295}}"#);
+        "limits": {"warn_decisions_per_project": 6, "warn_database_mib": 4294967295}}"#);
     let l = load(d.path(), &no_env);
     assert!(l.errors.is_empty() && l.warnings.is_empty() && l.prune_allowed(), "{:?} {:?}", l.errors, l.warnings);
     let (s, z) = (&l.settings.summarizer, &l.settings);
     assert_eq!((s.stuck_retry_minutes, s.limit_retry_minutes), (2, 3));
-    assert_eq!((z.warn_checkpoints_per_worktree, z.warn_decisions_per_project, z.warn_database_mib), (5, 6, u32::MAX));
+    assert_eq!((z.warn_decisions_per_project, z.warn_database_mib), (6, u32::MAX));
     assert_eq!(z.warn_database_bytes(), u64::from(u32::MAX) * 1024 * 1024, "widened before the multiplication");
     // each wrong value: an error that stops prune, and the key behaves as its default
-    let keys: [(&str, &[&str]); 5] = [
+    let keys: [(&str, &[&str]); 4] = [
         ("summarizer.stuck_retry_minutes", &["0", "525601", "1e2"]),
         ("summarizer.limit_retry_minutes", &["0", "525601", "[]"]),
-        ("limits.warn_checkpoints_per_worktree", &["0", "4294967296", "\"off\""]),
         ("limits.warn_decisions_per_project", &["0", "-5", "\"off\""]),
         ("limits.warn_database_mib", &["0", "4294967296", "\"512\""]),
     ];
@@ -612,8 +602,8 @@ fn the_0018_policy_keys_have_defaults_ranges_and_are_file_only() {
     }
     // file only: their environment variables change nothing
     std::fs::remove_file(settings_path(d.path())).unwrap();
-    let all = ["summarizer.stuck_retry_minutes", "summarizer.limit_retry_minutes", "limits.warn_checkpoints_per_worktree", "limits.warn_decisions_per_project", "limits.warn_database_mib",
-        "limits.decisions_per_project", "limits.checkpoints_per_worktree"];
+    let all = ["summarizer.stuck_retry_minutes", "summarizer.limit_retry_minutes", "limits.warn_decisions_per_project", "limits.warn_database_mib",
+        "limits.decisions_per_project"];
     let env = |n: &str| all.iter().any(|k| env_name(k) == n).then(|| "9".to_string());
     let l = load(d.path(), &env);
     assert!(l.errors.is_empty());
@@ -836,19 +826,19 @@ fn raw(d: &TempDir) -> String {
 
 #[test]
 fn p3a_a_malformed_group_keeps_hiding_its_other_keys_with_a_null_or_valid_dotted_child_in_either_order() {
-    let caps = ["limits.decisions_per_project", "limits.checkpoints_per_worktree"];
+    let caps = ["limits.decisions_per_project", "limits.standing_per_session"];
     for body in [r#"{"limits": 5, "limits.decisions_per_project": null}"#, r#"{"limits.decisions_per_project": null, "limits": 5}"#] {
         let d = TempDir::new("set");
         put(&d, body.as_bytes());
         let l = load(d.path(), &no_env);
-        assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Invalid, Cap::Invalid), "{body}");
+        assert_eq!((l.settings.decisions_per_project, l.settings.standing_per_session), (Cap::Invalid, Cap::Invalid), "{body}");
         assert!(l.errors.iter().any(|e| e.starts_with("limits:")) && l.settings.standing_policy_invalid && !l.prune_allowed(), "{body}");
     }
     for body in [r#"{"limits": 5, "limits.decisions_per_project": 7}"#, r#"{"limits.decisions_per_project": 7, "limits": 5}"#] {
         let d = TempDir::new("set");
         put(&d, body.as_bytes());
         let l = load(d.path(), &no_env);
-        assert_eq!((l.settings.decisions_per_project, l.settings.checkpoints_per_worktree), (Cap::Limit(7), Cap::Invalid), "{body} {caps:?}");
+        assert_eq!((l.settings.decisions_per_project, l.settings.standing_per_session), (Cap::Limit(7), Cap::Invalid), "{body} {caps:?}");
         assert!(l.errors.iter().any(|e| e.starts_with("limits:")) && l.settings.standing_policy_invalid, "{body}");
     }
     for body in [r#"{"summarizer": 5, "summarizer.backends": null}"#, r#"{"summarizer.backends": null, "summarizer": 5}"#] {
@@ -1043,35 +1033,46 @@ fn p3a_files_without_a_repeated_key_are_unchanged_by_the_resolution() {
 
 
 #[test]
-fn the_idle_task_setting_has_a_default_a_range_a_fallback_and_is_file_only() {
+fn a_key_of_a_retired_feature_gives_only_the_unknown_key_warning_and_nothing_reads_or_writes_it() {
+    // 0028 spec 5: the idle closure of tasks, the checkpoint count limits, the handoff expiry notice and the other-worktrees block are gone
+    const RETIRED: [&str; 5] = [
+        "retention.task_idle",
+        "limits.checkpoints_per_worktree",
+        "limits.warn_checkpoints_per_worktree",
+        "inject.stale.handoff_before_expiry",
+        "inject.session_start.other_worktrees",
+    ];
     let d = TempDir::new("set");
-    assert_eq!(load(d.path(), &no_env).settings.retention_task_idle, Duration::from_secs(7 * 86_400));
-    for (v, want) in [("1h", 3600), ("7d", 7 * 86_400), ("36h", 36 * 3600), ("365d", 365 * 86_400), ("8760h", 8760 * 3600)] {
-        put(&d, format!("{{\"retention\": {{\"task_idle\": \"{v}\"}}}}").as_bytes());
-        let l = load(d.path(), &no_env);
-        assert!(l.errors.is_empty() && l.warnings.is_empty(), "{v}: {:?} {:?}", l.errors, l.warnings);
-        assert_eq!(l.settings.retention_task_idle, Duration::from_secs(want), "{v}");
+    let example = serde_json::to_string(&membaton::homefiles::example()).unwrap();
+    for key in RETIRED {
+        let mut nested = serde_json::json!("7d");
+        for part in key.rsplit('.') {
+            nested = serde_json::json!({ part: nested });
+        }
+        for body in [nested.to_string(), format!(r#"{{"{key}": "off", "retention.checkpoint": "10d"}}"#), format!(r#"{{"{key}": 5, "retention.checkpoint": "10d"}}"#)] {
+            put(&d, body.as_bytes());
+            let l = load(d.path(), &no_env);
+            assert!(l.errors.is_empty() && l.prune_allowed(), "{body}: {:?}", l.errors);
+            assert_eq!(l.warnings, [format!("unknown key {key}")], "{body}");
+            assert_eq!(l.settings.retention_grace, Duration::from_secs(7 * 86_400), "{body}");
+        }
+        // a variable names no setting, the writer refuses it, no key list or generated example knows it
+        std::fs::remove_file(settings_path(d.path())).unwrap();
+        let env = |n: &str| (n == env_name(key)).then(|| "2h".to_string());
+        let l = load(d.path(), &env);
+        assert!(l.errors.is_empty() && l.warnings.is_empty(), "{key}: {:?}", l.errors);
+        assert_eq!(l.settings, Settings::default(), "{key}");
+        assert!(!keys().any(|k| k == key), "{key}");
+        assert!(set(d.path(), key, "10d").is_err() && set(d.path(), key, "off").is_err(), "{key}: the writer refuses it");
+        assert!(!example.contains(key.rsplit('.').next().unwrap()), "{key}: not in the generated example");
     }
-    // each wrong value: an error that stops prune, and the key behaves as its default (no "off": 365 days turns it off in practice)
-    for v in ["\"0h\"", "\"366d\"", "\"8761h\"", "\"7\"", "\"7m\"", "\"off\"", "\"\"", "7", "true"] {
-        put(&d, format!("{{\"retention\": {{\"task_idle\": {v}}}}}").as_bytes());
-        let l = load(d.path(), &no_env);
-        assert!(!l.prune_allowed() && l.errors.len() == 1 && l.errors[0].starts_with("retention.task_idle"), "{v}: {:?}", l.errors);
-        assert_eq!(l.settings.retention_task_idle, Duration::from_secs(7 * 86_400), "{v}");
-    }
-    // file only: the environment variable changes nothing
-    std::fs::remove_file(settings_path(d.path())).unwrap();
-    let env = |n: &str| (n == env_name("retention.task_idle")).then(|| "2h".to_string());
-    let l = load(d.path(), &env);
-    assert!(l.errors.is_empty());
-    assert_eq!(l.settings.retention_task_idle, Duration::from_secs(7 * 86_400));
-    // the writer validates like the loader
-    set(d.path(), "retention.task_idle", "10d").unwrap();
-    assert!(set(d.path(), "retention.task_idle", "0h").is_err() && set(d.path(), "retention.task_idle", "off").is_err());
-    assert_eq!(load(d.path(), &no_env).settings.retention_task_idle, Duration::from_secs(10 * 86_400));
-    assert!(keys().any(|k| k == "retention.task_idle"));
+    // the valid rest of a file with the retired keys stays
+    put(&d, br#"{"retention": {"task_idle": "2d", "checkpoint": "10d"}, "limits": {"checkpoints_per_worktree": 3, "decisions_per_project": 9}}"#);
+    let l = load(d.path(), &no_env);
+    assert!(l.errors.is_empty() && l.prune_allowed());
+    assert_eq!((l.settings.retention_checkpoint, l.settings.decisions_per_project), (Duration::from_secs(10 * 86_400), Cap::Limit(9)));
+    assert_eq!(l.warnings, ["unknown key limits.checkpoints_per_worktree".to_string(), "unknown key retention.task_idle".to_string()]);
 }
-
 // ---- 0022 P3 (spec section 6, U226): the stale wait and the open-turn size trigger are gone ----
 
 const REMOVED_KEYS: [&str; 10] = [

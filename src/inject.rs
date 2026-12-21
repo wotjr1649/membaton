@@ -671,7 +671,7 @@ struct Block<'a> {
     text: String,
     shown: usize,
     served: i64,
-    /// The host fitting of the finished block (monotone in its length): once the text so far does not fit, no row is added
+    /// The host fitting of the completed block (monotone in its length): once the text so far does not fit, no row is added
     /// and the block is not sent, so a range that grew never builds more text than the limit allows.
     fits: Option<&'a dyn Fn(&str) -> bool>,
     over: bool,
@@ -715,7 +715,7 @@ fn render_delta(shown: &[Row], total: usize, previews: bool) -> Option<Delta> {
 }
 
 /// A whole range again (a missed prompt sent anew), read in pages of 100 rows so only a page is held at a time, and rendered only until the
-/// text stops fitting (`fits`, on the finished block's text). None: it did not fit, or no live row is left (the flag tells which).
+/// text stops fitting (`fits`, on the completed block's text). None: it did not fit, or no live row is left (the flag tells which).
 fn range_delta(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), previews: bool, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<(Option<Delta>, bool)> {
     const PAGE: usize = 100;
     let (mut block, mut after) = (Block::new(Some(fits)), from);

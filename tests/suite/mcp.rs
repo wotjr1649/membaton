@@ -249,7 +249,7 @@ fn writes_are_agent_trust_with_branch_and_head_and_the_daemon_token_is_redacted(
 }
 
 #[test]
-fn another_projects_ids_and_source_ids_behave_as_not_found() {
+fn another_projects_ids_behave_as_not_found_and_its_document_is_never_seen() {
     let env = Env::start();
     let (_t1, r1) = repo("m7a");
     let (_t2, r2) = repo("m7b");

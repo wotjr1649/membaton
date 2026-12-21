@@ -137,8 +137,6 @@ After the first malformed answer, store count one and the same retry unit id on 
 
 ### Document in the input
 
-<a id="previous-checkpoint"></a>
-
 [U234](decisions.md#u234). The input opens with the group's worktree's [handoff document](storage.md#handoff-documents), read once at assembly as `membaton handoff show` reads it (an author found excluded has its items deleted first), then `Session turns since then:`, the standing decisions and `Git facts:`.
 
 - Layout: `Handoff document:`, `Goal: <goal>` (`(none)` when empty), then for each section in the order `changed`, `agreed`, `tried`, `open`, `next` the line `<section> (room: N items, M characters):` with the items and characters still free, and its items as `- [id] text`. An absent, empty or expired document is `Handoff document:` and `(empty)`. The ids are what `remove` names.
@@ -194,8 +192,6 @@ The [prompt filter](#capture) recognizes the following host records. Except for 
 
 ### Edit time
 
-<a id="work-time"></a>
-
 [U220](decisions.md#u220). A summarizer edit is stamped with the clock rule's `:now` at its apply like any document edit, and the document lives `retention.checkpoint` from then ([storage.md](storage.md#handoff-documents), Expiry); a summary of old turns written late has no earlier time of its own. The event id, payload hash and replay rules do not include a time.
 
 ## Rule skip
@@ -216,7 +212,7 @@ With `metrics.enabled` record `skip_rule:no:1` once in the consuming transaction
 - At start the daemon deletes the `meta` keys of the single-backend design (`summary_stop_cause`, `summary_stop_ms`, `summary_limit_until`, `summary_limit_backend`, `summary_claude_cred`, `summary_notice_setup_error_<host>`, `summary_notice_limit_<host>`, and a `summary_notice_none_<host>` whose value does not start with `0002 `) without converting them ([U37](decisions.md#u37)), so a host that saw the old no-backend notice sees the new text. A stop or pause they held is dropped; the checks before each call find a missing key or link again, at the cost of at most two calls per backend.
 - Every call writes one `summary_log` row: time, host, session, backend, model, outcome, input characters, input and output tokens when the backend reports them, latency and the [prompt digest](#prompt-digest). Rows older than 30 days are pruned with the other auxiliary rows ([storage.md](storage.md)).
 - [Summary wait notices](delivery.md#summary-wait-notices) also reach running sessions. The following host notices travel at session start via [systemMessage](network-auth.md), with suppression state per kind and host in `meta`. Avoid duplicating a covered cause. Below, `<b>` and `<c>` are backend names. `<rest>` is "Summaries continue with <c>." for the first available backend, otherwise "No other backend is available, so summaries wait."
-  - No backend, shown once per host (marked `0002 <ms>`): "MemBaton writes no checkpoints by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`."
+  - No backend, shown once per host (marked `0002 <ms>`): "MemBaton edits no handoff document by itself: no summarizer is set. Set `summarizer.backends` in `~/.membaton/settings.json` (`membaton summarizer detect` suggests a value), then run `membaton summarizer test`."
   - List error, once per host for each modification time of `settings.json`: "MemBaton's summarizer is stopped: <reason>." with the list error's reason.
   - Backend stopped, once per host for each stop of that backend (`summary_stop_ms_<b>`), then at most once per [notice day](cli.md#local-time) while it lasts: "MemBaton's summarizer backend <b> is stopped: <cause>. Run `membaton summarizer test --backend <b>`. <rest>" The cause is one of a fixed set of texts and holds no value from `.env`.
   - Leftover daily limit, once per host for each modification time of `settings.json` while the flag holds and the list is not empty: "MemBaton's automatic summaries are stopped because the removed setting `summarizer.daily_calls` is still 0 or invalid in `~/.membaton/settings.json`. Pending work is kept. Delete `summarizer.daily_calls` to resume, or set `summarizer.backends` to an empty list to pause on purpose."

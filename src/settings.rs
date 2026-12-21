@@ -20,18 +20,13 @@ pub struct Settings {
     pub retention_grace: Duration,
     pub session_start_max_tokens: u32,
     pub session_start_decisions: u32,
-    pub session_start_other_worktrees: u32,
     pub prompt_delta_max_items: u32,
     pub stale_reverify_after: Duration,
     pub stale_promote_before_expiry: Duration,
-    /// 0017 spec 2 (U102), file only: the standing-decision policy. Nothing reads these before P4 except the ordinary-decision
-    /// reads of P2 (grace and the handoff window). A wrong value behaves as its default and sets `standing_policy_invalid`.
+    /// 0017 spec 2 (U102), file only: the standing-decision policy. A wrong value behaves as its default and sets `standing_policy_invalid`.
     pub stale_standing_review_after: Duration,
-    pub stale_handoff_before_expiry: Duration,
     pub retention_standing_grace: Duration,
     pub retention_backup: Duration,
-    /// 0020 spec 8, file only: an open task nobody touched is closed by the tick when its head has had no successor for this long.
-    pub retention_task_idle: Duration,
     /// Live standing decisions per project (at least 1; never unlimited) and per session (`Off` by default).
     pub standing_per_project: u32,
     pub standing_per_session: Cap,
@@ -47,9 +42,7 @@ pub struct Settings {
     /// must refuse while it holds: a fallback default or an unlimited cap never admits.
     pub standing_policy_invalid: bool,
     pub decisions_per_project: Cap,
-    pub checkpoints_per_worktree: Cap,
     /// 0018 spec 2: the capacity warnings of doctor (`limits.warn_*`); a warning never writes or deletes.
-    pub warn_checkpoints_per_worktree: u32,
     pub warn_decisions_per_project: u32,
     pub warn_database_mib: u32,
     /// Optional here: the per-user default is computed in M2.
@@ -80,10 +73,8 @@ impl Cap {
     }
 }
 
-// The defaults of the two caps (0018 spec 2): both unlimited, guarded by the bounded reads and the branch-protecting eviction (P5).
-// An explicit number in the file stays a limit.
+// The default of the decision cap (0018 spec 2): unlimited, guarded by the bounded reads. An explicit number in the file stays a limit.
 pub const DEFAULT_DECISIONS_PER_PROJECT: Cap = Cap::Off;
-pub const DEFAULT_CHECKPOINTS_PER_WORKTREE: Cap = Cap::Off;
 
 /// The four summarizer backends.
 pub const BACKENDS: [&str; 4] = ["codex", "claude", "anthropic", "openai"];
@@ -210,15 +201,12 @@ impl Default for Settings {
             retention_grace: days(7),
             session_start_max_tokens: 1200,
             session_start_decisions: 15,
-            session_start_other_worktrees: 3,
             prompt_delta_max_items: 3,
             stale_reverify_after: days(60),
             stale_promote_before_expiry: days(14),
             stale_standing_review_after: days(180),
-            stale_handoff_before_expiry: days(7),
             retention_standing_grace: days(90),
             retention_backup: days(30),
-            retention_task_idle: days(7),
             standing_per_project: 30,
             standing_per_session: Cap::Off,
             standing_per_project_window: 30,
@@ -228,8 +216,6 @@ impl Default for Settings {
             standing_repeat_gap: days(1),
             standing_policy_invalid: false,
             decisions_per_project: DEFAULT_DECISIONS_PER_PROJECT,
-            checkpoints_per_worktree: DEFAULT_CHECKPOINTS_PER_WORKTREE,
-            warn_checkpoints_per_worktree: 10_000,
             warn_decisions_per_project: 1000,
             warn_database_mib: 512,
             daemon_port: None,
@@ -267,17 +253,13 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("retention.grace", Kind::Duration, false),
     ("retention.standing_grace", Kind::Duration, false),
     ("retention.backup", Kind::Duration, false),
-    ("retention.task_idle", Kind::Duration, false),
     ("inject.session_start.max_tokens", Kind::Count { min: 1 }, true),
     ("inject.session_start.decisions", Kind::Count { min: 0 }, true),
-    ("inject.session_start.other_worktrees", Kind::Count { min: 0 }, true),
     ("inject.prompt_delta.max_items", Kind::Count { min: 0 }, true), // 0 turns the delta off
     ("inject.stale.reverify_after", Kind::Duration, true),
     ("inject.stale.promote_before_expiry", Kind::Duration, true),
     ("inject.stale.standing_review_after", Kind::Duration, false),
-    ("inject.stale.handoff_before_expiry", Kind::Duration, false),
     ("limits.decisions_per_project", Kind::Cap { min: 1 }, false),
-    ("limits.checkpoints_per_worktree", Kind::Cap { min: 1 }, false),
     ("limits.standing_per_project", Kind::Count { min: 1 }, false),
     ("limits.standing_per_session", Kind::Cap { min: 1 }, false),
     ("limits.standing_per_project_window", Kind::Count { min: 1 }, false),
@@ -285,7 +267,6 @@ const KEYS: &[(&str, Kind, bool)] = &[
     ("limits.standing_quote_text_max", Kind::Count { min: 1 }, false),
     ("limits.standing_repeat_sessions", Kind::Count { min: 2 }, false),
     ("limits.standing_repeat_gap", Kind::Duration, false),
-    ("limits.warn_checkpoints_per_worktree", Kind::Count { min: 1 }, false),
     ("limits.warn_decisions_per_project", Kind::Count { min: 1 }, false),
     ("limits.warn_database_mib", Kind::Count { min: 1 }, false),
     ("daemon.port", Kind::Port, false),
@@ -405,7 +386,6 @@ impl Settings {
     fn set_cap(&mut self, key: &str, cap: Cap) {
         match key {
             "limits.decisions_per_project" => self.decisions_per_project = cap,
-            "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap,
             "limits.standing_per_session" => self.standing_per_session = cap,
             _ => {}
         }
@@ -422,15 +402,12 @@ impl Settings {
             "retention.grace" => self.retention_grace = dur(),
             "inject.session_start.max_tokens" => self.session_start_max_tokens = num(),
             "inject.session_start.decisions" => self.session_start_decisions = num(),
-            "inject.session_start.other_worktrees" => self.session_start_other_worktrees = num(),
             "inject.prompt_delta.max_items" => self.prompt_delta_max_items = num(),
             "inject.stale.reverify_after" => self.stale_reverify_after = dur(),
             "inject.stale.promote_before_expiry" => self.stale_promote_before_expiry = dur(),
             "inject.stale.standing_review_after" => self.stale_standing_review_after = dur(),
-            "inject.stale.handoff_before_expiry" => self.stale_handoff_before_expiry = dur(),
             "retention.standing_grace" => self.retention_standing_grace = dur(),
             "retention.backup" => self.retention_backup = dur(),
-            "retention.task_idle" => self.retention_task_idle = dur(),
             "limits.standing_per_project" => self.standing_per_project = num(),
             "limits.standing_per_session" => self.standing_per_session = cap(),
             "limits.standing_per_project_window" => self.standing_per_project_window = num(),
@@ -439,8 +416,6 @@ impl Settings {
             "limits.standing_repeat_sessions" => self.standing_repeat_sessions = num(),
             "limits.standing_repeat_gap" => self.standing_repeat_gap = dur(),
             "limits.decisions_per_project" => self.decisions_per_project = cap(),
-            "limits.checkpoints_per_worktree" => self.checkpoints_per_worktree = cap(),
-            "limits.warn_checkpoints_per_worktree" => self.warn_checkpoints_per_worktree = num(),
             "limits.warn_decisions_per_project" => self.warn_decisions_per_project = num(),
             "limits.warn_database_mib" => self.warn_database_mib = num(),
             "daemon.port" => self.daemon_port = Some(num() as u16),
@@ -676,7 +651,7 @@ pub fn load(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Loaded {
     if l.errors.last().is_some_and(|e| e.starts_with("settings.json: ")) {
         l.settings.summarizer.backends = Err(LIST_FILE);
         // a file that cannot be read as an object hides every cap: the user's "off" or number is unknown, so each fails safe
-        for k in ["limits.decisions_per_project", "limits.checkpoints_per_worktree", "limits.standing_per_session"] {
+        for k in ["limits.decisions_per_project", "limits.standing_per_session"] {
             l.settings.set_cap(k, Cap::Invalid);
         }
     }

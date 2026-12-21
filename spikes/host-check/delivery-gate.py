@@ -5,7 +5,7 @@ README
   shell whose job allows breakaway (not under jobrun), against the debug build:
     python -I spikes/host-check/delivery-gate.py --host claude|codex --exe target/debug/membaton.exe [--runs 30] [--forced]
   Every run gets a new MEMBATON_TEST_HOME and a free daemon.port under --out (default
-  %LOCALAPPDATA%\membaton-test\gate-<host>-<time>), a test git project ("work") holding one checkpoint, and writes
+  %LOCALAPPDATA%\membaton-test\gate-<host>-<time>), a test git project ("work") whose worktree holds one handoff document, and writes
   results.jsonl and summary.json there. Per source (startup, resume, clear, compact) x --runs it opens a herdr pane,
   starts the host TUI, writes one decision as another (fake Codex) session, sends one short prompt, waits for the
   Stop and for the session's delivery rows to leave "pending" (at most 90 s), then judges the rows (spec 6) and its
@@ -531,7 +531,7 @@ class Gate:
             sys.exit(f"membaton ensure failed: {r.stdout}{r.stderr}")
         self.d = Daemon(self.port, (self.home / "token").read_text(encoding="ascii").strip())
         self.d.register(self.writer, str(self.work))
-        self.d.tool(self.writer, "work_checkpoint", {"goal": "Delivery gate test project", "why": "The gate's one checkpoint."})
+        self.d.tool(self.writer, "handoff_edit", {"goal": "Delivery gate test project", "add": {"next": ["The gate's one document item."]}})
         self.db = sqlite3.connect(Path(self.home / "membaton.db").as_uri() + "?mode=ro", uri=True, timeout=10)
         self.db.row_factory = sqlite3.Row
 
@@ -800,7 +800,7 @@ class Gate:
 
     def freeze_memory(self, padded):
         """The home's memory, written once before the first source: the padded home holds DECISIONS Hangul-titled
-        decisions (Korean test data), the plain home one. The setup's checkpoint is in both."""
+        decisions (Korean test data), the plain home one. The setup's document is in both."""
         n = DECISIONS if padded else 1
         for i in range(1, n + 1):
             title = "".join(random.choice(HANGUL) for _ in range(40)) if padded else "Gate decision 1"

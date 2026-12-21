@@ -783,7 +783,7 @@ fn the_new_retention_keys_stop_prune_when_changed_and_the_standing_limits_do_not
         std::fs::write(h.dir.path().join("settings.json"), v.to_string()).unwrap();
     };
     let changed = "settings.json changed since the daemon started; run `membaton daemon stop`";
-    write(json!({"limits": {"standing_per_project": 12, "standing_per_session": 3, "standing_window": "2d"}, "inject": {"stale": {"handoff_before_expiry": "2d"}}}));
+    write(json!({"limits": {"standing_per_project": 12, "standing_per_session": 3, "standing_window": "2d"}, "inject": {"stale": {"standing_review_after": "200d"}}}));
     assert_eq!(core.settings_stop(), None);
     for retention in [json!({"standing_grace": "30d"}), json!({"backup": "10d"})] {
         write(json!({"retention": retention}));
@@ -812,14 +812,14 @@ fn limits_are_read_at_start_and_a_wrong_cap_stops_prune_like_any_settings_error(
     let core = core_in(&h);
     let started = core.settings.clone();
     let write = |limits: serde_json::Value| std::fs::write(h.dir.path().join("settings.json"), json!({"daemon": {"port": h.port}, "limits": limits}).to_string()).unwrap();
-    write(json!({"checkpoints_per_worktree": "off", "decisions_per_project": 7, "warn_database_mib": 1}));
+    write(json!({"decisions_per_project": 7, "warn_database_mib": 1}));
     assert_eq!(core.settings_stop(), None, "limits are not retention");
     assert_eq!(core.settings, started, "no hot reload of the daemon's settings");
-    write(json!({"checkpoints_per_worktree": "OFF"}));
+    write(json!({"decisions_per_project": "OFF"}));
     assert_eq!(core.settings_stop().as_deref(), Some("settings error"), "an invalid cap is a settings error");
     // a start with a wrong cap keeps its stop and never treats the cap as unlimited
     let loaded = membaton::settings::load(h.dir.path(), &|_| None);
-    assert_eq!(loaded.settings.checkpoints_per_worktree, membaton::settings::Cap::Invalid);
+    assert_eq!(loaded.settings.decisions_per_project, membaton::settings::Cap::Invalid);
     assert!(!loaded.prune_allowed());
 }
 

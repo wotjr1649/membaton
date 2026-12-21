@@ -248,7 +248,7 @@ struct Builder<'a> {
     items: Vec<Item>,
     files: Vec<String>,
     clean: &'a dyn Fn(&str) -> String,
-    /// The time limit of an excerpt verification (always true for a summary input): looked at before each text is cleaned.
+    /// The time limit of a bounded read (always true for a summary input): looked at before each text is cleaned.
     alive: &'a dyn Fn() -> bool,
     /// The ids of a whole `derived-from` record of the session being read.
     derived: Option<Vec<String>>,
@@ -624,7 +624,7 @@ fn kind_ok(k: FieldKind, v: &Value) -> bool {
 /// a Codex session boundary still has a say about ownership, copied history and origin (the evidence reader), though never about text.
 /// Everything else is read as before, opaque data included.
 ///
-/// `alive` is the verification's time limit (the excerpt reader's; always true elsewhere): looked at every `POLL` array elements and
+/// `alive` is the time limit of a bounded read (always true elsewhere): looked at every `POLL` array elements and
 /// object members, so a record of very many of them stops with an error, as any malformed line does, when the time is up.
 struct Scan<'a> {
     level: Option<u8>,
@@ -1124,7 +1124,7 @@ pub fn classify(host: Host, session: &str, line: &[u8], clean: &dyn Fn(&str) -> 
 }
 
 /// `classify` of a line that is parsed already, with the same reading: a caller that needs the parsed record too interprets it once.
-/// `alive` is the time limit of an excerpt verification: a record being read when it passes is unknown (the caller looks at the time again).
+/// `alive` is the time limit of a bounded read: a record being read when it passes is unknown (the caller looks at the time again).
 pub fn classify_parsed(host: Host, session: &str, parsed: &Line, clean: &dyn Fn(&str) -> String, alive: &dyn Fn() -> bool) -> Class {
     let (r, ambiguous) = (&parsed.value, parsed.ambiguous);
     if !r.is_object() || ambiguous {
@@ -1145,7 +1145,7 @@ pub fn classify_parsed(host: Host, session: &str, parsed: &Line, clean: &dyn Fn(
 
 /// `classify` for the lineage-only scan, which honors the discriminators: a line that gives its `type` (or its payload's) twice is unknown
 /// whatever else it says, and a Codex `event_msg` or `response_item` whose payload names no `type` or a non-string one is unknown. Forms
-/// that carry no payload discriminator (a header, a context record) stay known. The strict readers of an MCP read or an older excerpt
+/// that carry no payload discriminator (a header, a context record) stay known. The strict readers of an MCP read
 /// are the ones above and are not changed.
 pub fn scan_class(host: Host, session: &str, line: &[u8], clean: &dyn Fn(&str) -> String) -> Class {
     let Ok(text) = std::str::from_utf8(line) else { return Class::Unknown("utf8") };

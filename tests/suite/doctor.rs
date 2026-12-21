@@ -989,20 +989,104 @@ fn memory_row(c: &rusqlite::Connection, seq: i64, kind: &str, (project, worktree
     .unwrap();
 }
 
-/// 0018 spec 7: at or above the configured live counts doctor warns, below it does not; the warning writes and deletes nothing.
+/// 0028 spec 8: the handoff documents that hold anything, per project (live, finished, expired), bounded to 5 projects; counts only.
 #[test]
-fn the_live_checkpoint_and_decision_counts_warn_at_their_thresholds_and_change_nothing() {
+fn the_documents_line_counts_live_finished_and_expired_documents_per_project_and_shows_no_text() {
+    use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
+    let lab = Lab::good();
+    let db_path = lab.h.path().join("membaton.db");
+    let mut conn = membaton::db::open(&db_path).unwrap();
+    let r = lab.run();
+    assert!(has(&r, "[ok] handoff documents:", "none"), "{}", r.text());
+    let now = membaton::auth::now_ms();
+    let ctx = Ctx { token: None, language: None, retention_ms: 30 * 86_400_000 };
+    let who = Who { actor: Actor::Agent, host: "codex", session: Some("S1") };
+    let mut put = |project: &str, worktree: &str, section: Section, text: &str| {
+        handoff::edit(&mut conn, project, worktree, &who, &Edit { add: vec![(section, text)], ..Edit::default() }, &ctx, now).unwrap();
+    };
+    put("p1", "w1", Section::Next, "PRIVATE-next-item");
+    put("p1", "w2", Section::Changed, "PRIVATE-changed-item");
+    put("p1", "w3", Section::Agreed, "PRIVATE-old-agreed");
+    put("p2", "w4", Section::Open, "PRIVATE-expired-open");
+    conn.execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id IN ('w3', 'w4')", [now - 1000]).unwrap();
+    // a document without a goal and items holds nothing
+    conn.execute("INSERT INTO handoff(worktree_id, project_id, goal, revision, base_rev, updated_ms, expires_ms, host) VALUES ('w5', 'proj-empty', '', 1, 1, ?1, ?2, 'user')", [now, now + 86_400_000]).unwrap();
+    drop(conn);
+    let r = lab.run();
+    assert!(has(&r, "[ok] handoff documents:", "p1: 2 live (1 finished), 1 expired; p2: 0 live (0 finished), 1 expired"), "{}", r.text());
+    assert!(!r.text().contains("PRIVATE") && !r.text().contains("proj-empty"), "{}", r.text());
+    assert!(!r.text().contains("withheld"), "{}", r.text());
+    assert_eq!(r.errors, 0, "{}", r.text());
+    // more than 5 projects: the first 5 by name, then a note
+    let conn = membaton::db::open(&db_path).unwrap();
+    for (i, p) in ["p4", "p5", "p6", "p7"].into_iter().enumerate() {
+        conn.execute("INSERT INTO handoff(worktree_id, project_id, goal, revision, base_rev, updated_ms, expires_ms, host) VALUES (?1, ?2, 'g', 1, 1, ?3, ?4, 'user')", rusqlite::params![format!("x{i}"), p, now, now + 86_400_000]).unwrap();
+    }
+    drop(conn);
+    let r = lab.run();
+    assert!(has(&r, "[ok] handoff documents:", "p6: 1 live (1 finished), 0 expired; and more projects") && !r.text().contains("p7:"), "{}", r.text());
+}
+
+/// 0028 spec 1: doctor counts the worktrees whose live document is withheld because an author's memory state cannot be read (a marker that
+/// cannot be looked at), without adopting a marker or changing the database.
+#[test]
+fn doctor_counts_the_worktrees_whose_document_is_withheld_by_an_unknown_author_state_and_changes_nothing() {
+    use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
+    use membaton::scope::Host;
+    let lab = Lab::good();
+    let db_path = lab.h.path().join("membaton.db");
+    let mut conn = membaton::db::open(&db_path).unwrap();
+    let now = membaton::auth::now_ms();
+    let ctx = Ctx { token: None, language: None, retention_ms: 30 * 86_400_000 };
+    for (wt, session) in [("w1", "S1"), ("w2", "S1"), ("w3", "S2"), ("w4", "S3")] {
+        let who = Who { actor: Actor::Agent, host: "codex", session: Some(session) };
+        handoff::edit(&mut conn, "p", wt, &who, &Edit { add: vec![(Section::Open, "work")], ..Edit::default() }, &ctx, now).unwrap();
+    }
+    // w4's author wrote only into an expired document
+    conn.execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id = 'w4'", [now - 1000]).unwrap();
+    drop(conn);
+    let r = lab.run();
+    assert!(!r.text().contains("withheld"), "no marker: every state is known\n{}", r.text());
+    // S1's marker path holds a folder: its state cannot be established; S3's too, but its document is expired; S2 left a real marker (off)
+    for s in ["S1", "S3"] {
+        std::fs::create_dir_all(membaton::exclusion::marker_path(lab.h.path(), Host::Codex, s)).unwrap();
+    }
+    let off = membaton::exclusion::marker_path(lab.h.path(), Host::Codex, "S2");
+    std::fs::create_dir_all(off.parent().unwrap()).unwrap();
+    std::fs::write(&off, b"").unwrap();
+    let rows = |p: &Path| {
+        let c = membaton::db::open(p).unwrap();
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (n("SELECT count(*) FROM handoff"), n("SELECT count(*) FROM handoff_item"), n("SELECT count(*) FROM handoff_rev"), n("SELECT count(*) FROM meta"))
+    };
+    let before = rows(&db_path);
+    let r = lab.run();
+    assert!(has(&r, "[warn] handoff documents:", "2 worktree(s) hold a live document that is withheld"), "{}", r.text());
+    assert_eq!(rows(&db_path), before, "doctor adopts no marker and deletes nothing");
+    assert_eq!(r.errors, 0, "{}", r.text());
+    // the folder goes: the state is known again
+    for s in ["S1", "S3"] {
+        std::fs::remove_dir(membaton::exclusion::marker_path(lab.h.path(), Host::Codex, s)).unwrap();
+    }
+    let r = lab.run();
+    assert!(!r.text().contains("withheld"), "{}", r.text());
+}
+
+/// 0018 spec 7: at or above the configured live count doctor warns, below it does not; the warning writes and deletes nothing. Legacy checkpoints
+/// (0028 spec 5) are no longer counted, however many are live.
+#[test]
+fn the_live_decision_count_warns_at_its_threshold_and_changes_nothing() {
     let lab = Lab::good();
     std::fs::write(
         lab.h.path().join("settings.json"),
-        json!({"daemon": {"port": lab.h.port}, "limits": {"warn_checkpoints_per_worktree": 3, "warn_decisions_per_project": 2}}).to_string(),
+        json!({"daemon": {"port": lab.h.port}, "limits": {"warn_decisions_per_project": 2}}).to_string(),
     )
     .unwrap();
     let db_path = lab.h.path().join("membaton.db");
     let conn = membaton::db::open(&db_path).unwrap();
     let now = membaton::auth::now_ms();
     let (live, dead) = (now + 86_400_000, now - 1000);
-    // two live checkpoints in each of two worktrees, one expired and one superseded in the first: all below 3
+    // legacy checkpoints in any number: no count line
     for (i, wt) in ["w1", "w1", "w2", "w2"].into_iter().enumerate() {
         memory_row(&conn, i as i64 + 1, "checkpoint", ("p", Some(wt)), ("agent", "active"), live);
     }
@@ -1014,16 +1098,15 @@ fn the_live_checkpoint_and_decision_counts_warn_at_their_thresholds_and_change_n
         memory_row(&conn, seq, "decision", ("p", None), ("user", "active"), live);
     }
     let r = lab.run();
-    assert!(!r.text().contains("[warn] checkpoint count:") && !r.text().contains("[warn] decision count:"), "{}", r.text());
-    // the third live checkpoint of w1 and the second live agent decision of p reach the thresholds
-    memory_row(&conn, 12, "checkpoint", ("p", Some("w1")), ("agent", "active"), live);
+    assert!(!r.text().contains("[warn] decision count:"), "{}", r.text());
+    // the second live agent decision of p reaches the threshold
     memory_row(&conn, 13, "decision", ("p", None), ("agent", "active"), live);
     drop(conn);
     // SQLite's own -wal and -shm of the read-only open (doctor's integrity check) are not the warning's doing
     let names = |p: &Path| std::fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name()).filter(|n| !n.to_string_lossy().starts_with("membaton.db-")).collect::<std::collections::BTreeSet<_>>();
     let before = (names(lab.h.path()), std::fs::metadata(&db_path).unwrap().modified().unwrap(), std::fs::metadata(&db_path).unwrap().len());
     let r = lab.run();
-    assert!(has(&r, "[warn] checkpoint count:", "3") && has(&r, "[warn] checkpoint count:", "limits.warn_checkpoints_per_worktree"), "{}", r.text());
+    assert!(!r.text().contains("checkpoint count"), "{}", r.text());
     assert!(has(&r, "[warn] decision count:", "2") && has(&r, "[warn] decision count:", "limits.warn_decisions_per_project"), "{}", r.text());
     assert_eq!(r.errors, 0, "{}", r.text());
     let after = (names(lab.h.path()), std::fs::metadata(&db_path).unwrap().modified().unwrap(), std::fs::metadata(&db_path).unwrap().len());
@@ -1290,10 +1373,10 @@ fn a_mixed_log_tail_counts_only_the_digest_events_and_leaks_no_label() {
     assert!(!r.text().contains("PRIVATE"), "{}", r.text());
 }
 
-/// 0018 spec 7 at the default thresholds (10,000 live checkpoints in a worktree, 1,000 live agent decisions in a project): just below,
-/// at and above, on rows of the real schema.
+/// 0018 spec 7 at the default threshold (1,000 live agent decisions in a project): just below, at and above, on rows of the real schema;
+/// 10,001 legacy checkpoints in a worktree draw no warning.
 #[test]
-fn the_default_warning_thresholds_are_10000_checkpoints_and_1000_agent_decisions() {
+fn the_default_warning_threshold_is_1000_agent_decisions_and_legacy_checkpoints_are_not_counted() {
     let lab = Lab::good();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let live = membaton::auth::now_ms() + 86_400_000;
@@ -1308,30 +1391,27 @@ fn the_default_warning_thresholds_are_10000_checkpoints_and_1000_agent_decisions
     };
     let warns = |lab: &Lab| {
         let r = lab.run();
-        (r.lines.iter().find(|l| l.starts_with("[warn] checkpoint count:")).cloned(), r.lines.iter().find(|l| l.starts_with("[warn] decision count:")).cloned())
+        assert!(!r.text().contains("checkpoint count"), "{}", r.text());
+        r.lines.iter().find(|l| l.starts_with("[warn] decision count:")).cloned()
     };
-    fill("checkpoint", 1, 9_999);
+    fill("checkpoint", 1, 10_001);
     fill("decision", 100_000, 100_998);
-    assert_eq!(warns(&lab), (None, None), "9,999 checkpoints and 999 decisions");
-    fill("checkpoint", 10_000, 10_000);
+    assert_eq!(warns(&lab), None, "999 decisions");
     fill("decision", 100_999, 100_999);
-    let (c, d) = warns(&lab);
-    assert!(c.is_some_and(|l| l.contains("10000 live checkpoints") && l.contains("(warning at 10000,")), "at 10,000");
+    let d = warns(&lab);
     assert!(d.is_some_and(|l| l.contains("1000 live agent decisions") && l.contains("(warning at 1000,")), "at 1,000");
-    fill("checkpoint", 10_001, 10_001);
     fill("decision", 101_000, 101_000);
-    let (c, d) = warns(&lab);
-    assert!(c.is_some_and(|l| l.contains("10001 live checkpoints")) && d.is_some_and(|l| l.contains("1001 live agent decisions")), "above");
+    let d = warns(&lab);
+    assert!(d.is_some_and(|l| l.contains("1001 live agent decisions")), "above");
 }
 
 /// A read that fails is reported unknown, never as an empty list, a zero or a pass.
 #[test]
 fn a_failed_read_is_reported_unknown_never_as_zero_or_none() {
     let lab = Lab::good();
-    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"warn_checkpoints_per_worktree": 1, "warn_decisions_per_project": 1}}).to_string()).unwrap();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"warn_decisions_per_project": 1}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
     let live = membaton::auth::now_ms() + 86_400_000;
-    memory_row(&conn, 1, "checkpoint", ("p", Some("w1")), ("agent", "active"), live);
     memory_row(&conn, 2, "decision", ("p", None), ("agent", "active"), live);
     // the sessions cannot be read: the waits line says so instead of showing zero pending
     conn.execute_batch("DROP TABLE session").unwrap();
@@ -1340,7 +1420,7 @@ fn a_failed_read_is_reported_unknown_never_as_zero_or_none() {
     // the scope names cannot be read: the count warnings still say that a threshold was reached or that they cannot tell
     conn.execute_batch("DROP TABLE scope").unwrap();
     let r = lab.run();
-    assert!(has(&r, "[warn] checkpoint count:", "unknown") && has(&r, "[warn] decision count:", "unknown"), "{}", r.text());
+    assert!(has(&r, "[warn] decision count:", "unknown"), "{}", r.text());
 }
 
 /// 0017 P5: the standing lines hold counts, ids, dates and stored paths only.

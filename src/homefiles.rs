@@ -43,15 +43,15 @@ the logs.
 /// Every key of settings.md's table at its default, nested; `null` where there is none.
 pub fn example() -> serde_json::Value {
     json!({
-        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d", "standing_grace": "90d", "backup": "30d", "task_idle": "7d"},
+        "retention": {"checkpoint": "30d", "decision": "90d", "grace": "7d", "standing_grace": "90d", "backup": "30d"},
         "inject": {
-            "session_start": {"max_tokens": 1200, "decisions": 15, "other_worktrees": 3},
+            "session_start": {"max_tokens": 1200, "decisions": 15},
             "prompt_delta": {"max_items": 3},
-            "stale": {"reverify_after": "60d", "promote_before_expiry": "14d", "standing_review_after": "180d", "handoff_before_expiry": "7d"}
+            "stale": {"reverify_after": "60d", "promote_before_expiry": "14d", "standing_review_after": "180d"}
         },
         // the caps default to unlimited (null); an explicit number is a limit. The standing project cap is 30 and never unlimited
         "limits": {
-            "decisions_per_project": null, "checkpoints_per_worktree": null, "warn_checkpoints_per_worktree": 10000, "warn_decisions_per_project": 1000, "warn_database_mib": 512,
+            "decisions_per_project": null, "warn_decisions_per_project": 1000, "warn_database_mib": 512,
             "standing_per_project": 30, "standing_per_session": null, "standing_per_project_window": 30, "standing_window": "24h",
             "standing_quote_text_max": 2000, "standing_repeat_sessions": 2, "standing_repeat_gap": "24h"
         },

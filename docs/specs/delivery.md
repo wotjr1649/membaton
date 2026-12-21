@@ -64,7 +64,7 @@ All parts go into one answer within the host limit of [injection.md](injection.m
 
 ## Session-start notices
 
-[U99](decisions.md#u99) and [U100](decisions.md#u100). A session-start `systemMessage` tells the user, never the model or memory, what is about to leave memory and what changed in the standing decisions; a handoff document has no expiry notice (`inject.stale.handoff_before_expiry` is retired and unused). It shows at most three titles per kind, each cut to 40 characters, then the exact omitted count, shrinks to counts when space is short, and reserves its room before memory is fitted. Doctor uses the same selections ([doctor](distribution.md#doctor)).
+[U99](decisions.md#u99) and [U100](decisions.md#u100). A session-start `systemMessage` tells the user, never the model or memory, what is about to leave memory and what changed in the standing decisions; a handoff document has no expiry notice. It shows at most three titles per kind, each cut to 40 characters, then the exact omitted count, shrinks to counts when space is short, and reserves its room before memory is fitted. Doctor uses the same selections ([doctor](distribution.md#doctor)).
 
 | Kind | Scope | Content |
 | --- | --- | --- |

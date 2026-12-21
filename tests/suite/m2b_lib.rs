@@ -1,5 +1,5 @@
 //! M2b library pieces without the daemon: process liveness, the git executable choice, the
-//! token in the write path, the reindex, the source_ids limit, the nonce, the hooks' git use.
+//! token in the write path, the reindex, the nonce, the hooks' git use.
 use crate::common;
 
 use common::*;
