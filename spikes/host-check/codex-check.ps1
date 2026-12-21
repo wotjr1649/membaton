@@ -367,7 +367,7 @@ try {
     #    run's folder runs its own h11 set, which leaves a schema 4 test home with real checkpoints (A; B from A; C from B and A).
     # 2) The current debug build opens that home (daemon run --home, no summarizer backend): schema 13, one .v4-*.bak backup, the direct
     #    sources kept, every checkpoint state unchanged, and no handoff document made (0029: the migration seeds nothing).
-    # 3) Forget of A through the CLI and of B through MCP (bound to the old session of B): a plan that changes nothing, then the confirmed
+    # 3) Forget of A through the CLI and then through MCP (bound to the old session of B): a plan that changes nothing, then the confirmed
     #    cascade forget, then restore to the state before. Nothing writes a checkpoint, retires one or sends a receipt any more, so the
     #    old release's retire and receipt checks have no counterpart here. p8.json records ids, states and counts only; the worktree and
     #    old target are removed.
@@ -455,25 +455,27 @@ try {
         $p.forget_cli.pass = $fe -eq 1 -and $p.forget_cli.plan_n -eq $expect.Count -and $p.forget_cli.plan_ids -eq ($expect -join ', ') -and $token.Length -eq 16 -and
           $p.forget_cli.plan_changed_nothing -and $fce -eq 0 -and ($marked -join ',') -eq ((@($A) + $expect | Sort-Object) -join ',') -and $rse -eq 0 -and $p.forget_cli.restored_to_before
 
-        # 3b. Cascading forget of B through MCP (bound to B's old session): a plan, then confirm, then restore.
+        # 3b. Cascading forget of A through MCP (bound to B's old session): a plan, then confirm, then restore. An agent forgets
+        # live rows only (B is superseded), and the cascade of its answer lists the rows that were active.
         $X = $h11.s2.thread
         $q0 = Q
-        $desc = @(& $py -I (Join-Path $here 'p8_query.py') $db desc $B | ConvertFrom-Json)
+        $desc = @(& $py -I (Join-Path $here 'p8_query.py') $db desc $A | ConvertFrom-Json)
         $expect = @($desc | Where-Object { (St $q0 $_).state -in 'active', 'superseded' } | Sort-Object)
-        $plan = Mcp $X 'memory_forget' @("id=$B")
+        $active = @($expect | Where-Object { (St $q0 $_).state -eq 'active' })
+        $plan = Mcp $X 'memory_forget' @("id=$A")
         $q1 = Q
-        $done = Mcp $X 'memory_forget' @("id=$B", "confirm=$($plan.result.confirm)")
+        $done = Mcp $X 'memory_forget' @("id=$A", "confirm=$($plan.result.confirm)")
         $q2 = Q
-        $marked = @($q2.memory | Where-Object { $_.state -eq 'forgotten' -and $_.forget_root_id -eq $B } | ForEach-Object id | Sort-Object)
-        $rs = (& $mb restore $B 2>&1 | Out-String).Trim()
+        $marked = @($q2.memory | Where-Object { $_.state -eq 'forgotten' -and $_.forget_root_id -eq $A } | ForEach-Object id | Sort-Object)
+        $rs = (& $mb restore $A 2>&1 | Out-String).Trim()
         $rse = $LASTEXITCODE
         $q3 = Q
-        $p.forget_mcp = [ordered]@{ target = $B; descendants = $desc; expected_others = $expect; plan_error = $plan.error; plan = $plan.result
+        $p.forget_mcp = [ordered]@{ target = $A; descendants = $desc; expected_others = $expect; expected_cascade = $active; plan_error = $plan.error; plan = $plan.result
           plan_changed_nothing = (States $q0) -eq (States $q1) -and $q0.tombstones -eq $q1.tombstones -and (Docs $q0) -eq (Docs $q1)
           confirm_error = $done.error; confirmed = $done.result; marked_with_root = $marked; restore_exit = $rse; restored_to_before = (States $q0) -eq (States $q3) }
         $p.forget_mcp.pass = -not $plan.error -and $plan.result.would_hide -eq $expect.Count -and (@($plan.result.ids) -join ',') -eq ($expect -join ',') -and -not $plan.result.changed -and
-          @($plan.result.forgotten).Count -eq 0 -and $p.forget_mcp.plan_changed_nothing -and -not $done.error -and (@($done.result.forgotten) -join ',') -eq "$B" -and
-          ((@($done.result.cascade | ForEach-Object id) | Sort-Object) -join ',') -eq ($expect -join ',') -and ($marked -join ',') -eq ((@($B) + $expect | Sort-Object) -join ',') -and
+          @($plan.result.forgotten).Count -eq 0 -and $p.forget_mcp.plan_changed_nothing -and -not $done.error -and (@($done.result.forgotten) -join ',') -eq "$A" -and
+          ((@($done.result.cascade | ForEach-Object id) | Sort-Object) -join ',') -eq ($active -join ',') -and ($marked -join ',') -eq ((@($A) + $expect | Sort-Object) -join ',') -and
           $rse -eq 0 -and $p.forget_mcp.restored_to_before
       } finally { Pop-Location }
       $q = Q

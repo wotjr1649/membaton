@@ -1,10 +1,11 @@
 """0012 P8: one MCP tool call through the debug build's relay, as Codex's plugin entry would make it (mcp-relay --host codex
 --home <test home>; Codex binds by _meta.sessionId). Usage: python -I p8_mcp.py <membaton.exe> <home> <session id> <tool> [key=value ...]
-(digits become integers). Prints {"error": bool, "result": ...} with every "title" and "preview" field dropped (ids, states, counts only)."""
+(digits become integers, except confirm: a token stays a string). Prints
+{"error": bool, "result": ...} with every "title" and "preview" field dropped (ids, states, counts only)."""
 import json, subprocess, sys
 
 exe, home, sid, tool = sys.argv[1:5]
-args = {k: int(v) if v.isdigit() else v for k, v in (a.split("=", 1) for a in sys.argv[5:])}
+args = {k: int(v) if k != "confirm" and v.isdigit() else v for k, v in (a.split("=", 1) for a in sys.argv[5:])}
 
 def strip(v):
     if isinstance(v, dict):
