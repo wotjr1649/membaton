@@ -357,8 +357,15 @@ fn live<'a>(core: &'a Core, ses: &Session) -> Result<std::sync::MutexGuard<'a, r
         return Err(crate::exclusion::DENIED.into());
     }
     let conn = core.conn();
+    judge_under(core, &conn, ses)?;
+    Ok(conn)
+}
+
+/// The checks of `live` under the connection: the bound session is not switched off, and (Claude) is not shadowed by a switched-off later session of its process.
+/// Run again after a read that can adopt a marker.
+fn judge_under(core: &Core, conn: &rusqlite::Connection, ses: &Session) -> Result<(), String> {
     let (home, host) = (&core.summarizer.home, ses.host.as_str());
-    if crate::exclusion::is_off(&conn, home, host, &ses.session_id).map_err(db_err)? {
+    if crate::exclusion::is_off(conn, home, host, &ses.session_id).map_err(db_err)? {
         return Err(crate::exclusion::DENIED.into());
     }
     // Claude binds a call to the latest session of its process: a session that registered on the process since (a /clear) and is
@@ -370,12 +377,67 @@ fn live<'a>(core: &'a Core, ses: &Session) -> Result<std::sync::MutexGuard<'a, r
             .optional()
             .map_err(db_err)?;
         if let Some(n) = newest.filter(|n| *n != ses.session_id)
-            && crate::exclusion::is_off(&conn, home, host, &n).map_err(db_err)?
+            && crate::exclusion::is_off(conn, home, host, &n).map_err(db_err)?
         {
             return Err(crate::exclusion::DENIED.into());
         }
     }
-    Ok(conn)
+    Ok(())
+}
+
+/// `handoff_edit` of a bound call (a function of its own, so that a test can run it with the probe in the window of its author read).
+#[doc(hidden)]
+pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut {
+    let w = policy::wall_ms();
+    let mut conn = live(core, ses)?;
+    core.summarizer.probe("handoff-read");
+    // an author whose memory state cannot be read withholds the document: refused before anything is stored
+    if matches!(handoff::read(&conn, &core.summarizer.home, &ses.project_id, &ses.worktree_id, w).map_err(db_err)?, handoff::Read::Withheld) {
+        return Err(handoff::WITHHELD.into());
+    }
+    // the read looks at each author's state and can adopt a marker (the caller's own among them, or the newest session of its Claude process): the
+    // caller is judged again under the same connection, before an edit or the document is returned (the adopted exclusion and its cleanup stay)
+    judge_under(core, &conn, ses)?;
+    let add = a.add.unwrap_or_default();
+    let sections: [(Section, &Vec<String>); 5] = [(Section::Changed, &add.changed), (Section::Agreed, &add.agreed), (Section::Tried, &add.tried), (Section::Open, &add.open), (Section::Next, &add.next)];
+    let e = handoff::Edit {
+        goal: a.goal.as_deref(),
+        add: sections.iter().flat_map(|(s, v)| v.iter().map(move |t| (*s, t.as_str()))).collect(),
+        remove: a.remove.clone().unwrap_or_default(),
+        event_id: a.event_id.as_deref(),
+    };
+    let who = Who { actor: Actor::Agent, host: ses.host.as_str(), session: Some(&ses.session_id) };
+    let c = handoff::Ctx { token: Some(&core.token), language: Some(&core.language), retention_ms: policy::ms(core.settings.retention_checkpoint) };
+    let out = handoff::edit(&mut conn, &ses.project_id, &ses.worktree_id, &who, &e, &c, w).map_err(db_err)?;
+    let applied = match &out.outcome {
+        handoff::Outcome::Applied { .. } => true,
+        handoff::Outcome::Unchanged | handoff::Outcome::Replayed => false,
+        handoff::Outcome::Conflict => return Err("event_id was used with another edit; nothing changed".into()),
+        handoff::Outcome::Rejected(m) => return Err(m.clone()),
+        handoff::Outcome::TooLong(over) => {
+            let said: Vec<String> = over
+                .iter()
+                .map(|x| match x.unit {
+                    "items" => format!("{}: remove {} items (limit {}, got {}); name ids in remove", x.field, x.actual - x.max, x.max, x.actual),
+                    _ => format!("{}: cut {} characters (limit {}, got {})", x.field, x.actual - x.max, x.max, x.actual),
+                })
+                .collect();
+            return Err(said.join("; "));
+        }
+    };
+    // the session has now seen the document it is answered with
+    if let Some(d) = &out.doc {
+        conn.execute(
+            "UPDATE session SET doc_seen = max(doc_seen, ?3), doc_owed = 0 WHERE host=?1 AND session_id=?2",
+            rusqlite::params![ses.host.as_str(), ses.session_id, d.revision],
+        )
+        .map_err(db_err)?;
+    }
+    let (revision, text) = match out.doc.as_ref().filter(|d| !d.is_empty()) {
+        Some(d) => (d.revision, d.render()),
+        None => (out.doc.as_ref().map_or(0, |d| d.revision), "(empty)".to_string()),
+    };
+    Ok(json!({"applied": applied, "revision": revision, "document": text}).to_string())
 }
 
 /// Checks the user's quote against the bound session's own transcript, with no database held: the binding is read under a short
@@ -589,55 +651,7 @@ impl Mcp {
         description = "Worktree handoff beyond repo; no args reads"
     )]
     async fn handoff_edit(&self, Parameters(a): Parameters<HandoffArgs>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("handoff_edit", ctx, move |core, ses| {
-            let w = policy::wall_ms();
-            let mut conn = live(core, ses)?;
-            // an author whose memory state cannot be read withholds the document: refused before anything is stored
-            if matches!(handoff::read(&conn, &core.summarizer.home, &ses.project_id, &ses.worktree_id, w).map_err(db_err)?, handoff::Read::Withheld) {
-                return Err(handoff::WITHHELD.into());
-            }
-            let add = a.add.unwrap_or_default();
-            let sections: [(Section, &Vec<String>); 5] = [(Section::Changed, &add.changed), (Section::Agreed, &add.agreed), (Section::Tried, &add.tried), (Section::Open, &add.open), (Section::Next, &add.next)];
-            let e = handoff::Edit {
-                goal: a.goal.as_deref(),
-                add: sections.iter().flat_map(|(s, v)| v.iter().map(move |t| (*s, t.as_str()))).collect(),
-                remove: a.remove.clone().unwrap_or_default(),
-                event_id: a.event_id.as_deref(),
-            };
-            let who = Who { actor: Actor::Agent, host: ses.host.as_str(), session: Some(&ses.session_id) };
-            let c = handoff::Ctx { token: Some(&core.token), language: Some(&core.language), retention_ms: policy::ms(core.settings.retention_checkpoint) };
-            let out = handoff::edit(&mut conn, &ses.project_id, &ses.worktree_id, &who, &e, &c, w).map_err(db_err)?;
-            let applied = match &out.outcome {
-                handoff::Outcome::Applied { .. } => true,
-                handoff::Outcome::Unchanged | handoff::Outcome::Replayed => false,
-                handoff::Outcome::Conflict => return Err("event_id was used with another edit; nothing changed".into()),
-                handoff::Outcome::Rejected(m) => return Err(m.clone()),
-                handoff::Outcome::TooLong(over) => {
-                    let said: Vec<String> = over
-                        .iter()
-                        .map(|x| match x.unit {
-                            "items" => format!("{}: remove {} items (limit {}, got {}); name ids in remove", x.field, x.actual - x.max, x.max, x.actual),
-                            _ => format!("{}: cut {} characters (limit {}, got {})", x.field, x.actual - x.max, x.max, x.actual),
-                        })
-                        .collect();
-                    return Err(said.join("; "));
-                }
-            };
-            // the session has now seen the document it is answered with
-            if let Some(d) = &out.doc {
-                conn.execute(
-                    "UPDATE session SET doc_seen = max(doc_seen, ?3), doc_owed = 0 WHERE host=?1 AND session_id=?2",
-                    rusqlite::params![ses.host.as_str(), ses.session_id, d.revision],
-                )
-                .map_err(db_err)?;
-            }
-            let (revision, text) = match out.doc.as_ref().filter(|d| !d.is_empty()) {
-                Some(d) => (d.revision, d.render()),
-                None => (out.doc.as_ref().map_or(0, |d| d.revision), "(empty)".to_string()),
-            };
-            Ok(json!({"applied": applied, "revision": revision, "document": text}).to_string())
-        })
-        .await
+        self.run("handoff_edit", ctx, move |core, ses| handoff_edit_call(core, ses, a)).await
     }
 
     #[tool(

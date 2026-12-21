@@ -1013,6 +1013,10 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         if !document_holds(core, &conn, p, &shown, w)? {
             return Ok(Rev::Source);
         }
+        // the read of the document's authors can adopt this session's own marker: judged once more after it, as the binding is
+        if exclusion::is_off(&conn, &core.summarizer.home, host, &p.session_id)? {
+            return Ok(Rev::Snapshot);
+        }
         Ok(Rev::Ok)
     };
     for b in list {
@@ -1266,7 +1270,9 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                     log(core, h, RECHECK_FAILED);
                     true
                 })
-                && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))? =>
+                && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))?
+                // the read of the document's authors can adopt this session's own marker: judged once more after it
+                && !exclusion::is_off(&tx, &core.summarizer.home, h, sid)? =>
         {
             Some(x)
         }

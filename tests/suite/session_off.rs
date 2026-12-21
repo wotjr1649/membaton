@@ -1140,6 +1140,73 @@ fn the_latest_session_of_a_claude_process_is_judged_again_at_the_actual_read_or_
     assert!(membaton::mcp::still_live(&lab2.core, &b1).is_ok());
 }
 
+/// A lab whose worktree holds a document of the session S (a goal and an item) and of Q (an item), and the call of S bound to it, with a probe that
+/// writes S's local marker in the window of the call's author read: after the gate of the call has passed and before the read adopts it.
+fn marker_lands_in_the_author_read() -> (Lab, scope::Session) {
+    let lab = Lab::new();
+    let t = lab.t;
+    for sid in ["S", "Q"] {
+        lab.hook(Host::Codex, "session-start", sid, None, t);
+    }
+    let call = |sid: &str, args: Value| {
+        let ses = lab.core.bind(None, Some(sid)).unwrap();
+        membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(args).unwrap()).unwrap();
+        ses
+    };
+    let ses = call("S", json!({"goal": "goal of S", "add": {"open": ["open by S"]}}));
+    call("Q", json!({"add": {"next": ["next by Q"]}}));
+    let home = lab.home();
+    lab.core.summarizer.set_test_probe(Arc::new(move |what| {
+        if what == "handoff-read" {
+            put_marker(&home, Host::Codex, "S");
+        }
+    }));
+    (lab, ses)
+}
+
+/// What the call must leave: S's marker adopted and its text cut by the author read (one user revision), the text of Q kept, and nothing of the call stored.
+fn assert_denied_after_the_adoption(lab: &Lab, answer: Result<String, String>, before: (i64, i64, i64), seen: (i64, i64)) {
+    assert_eq!(answer, Err(exclusion::DENIED.to_string()), "the fixed answer, and no document");
+    // (the lab's helpers take the connection themselves: none is held across them)
+    assert_eq!(lab.authored("S"), 0, "its cleanup stays");
+    assert_eq!(lab.texts(handoff::Section::Next), ["next by Q"]);
+    assert!(lab.texts(handoff::Section::Open).is_empty() && lab.goal().is_empty());
+    let conn = lab.core.conn();
+    assert!(exclusion::is_marked(&conn, "codex", "S").unwrap(), "the adopted exclusion stays");
+    assert_eq!(
+        (count(&conn, "SELECT count(*) FROM handoff_rev"), count(&conn, "SELECT count(*) FROM handoff_item"), count(&conn, "SELECT count(*) FROM handoff_event")),
+        (before.0 + 1, before.1 - 1, before.2),
+        "the cut is the one new revision; no item, event or revision of the call"
+    );
+    let doc: (i64, i64) = conn.query_row("SELECT doc_seen, doc_owed FROM session WHERE session_id='S'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(doc, seen, "no doc_seen or debt change");
+}
+
+fn before_the_call(lab: &Lab) -> ((i64, i64, i64), (i64, i64)) {
+    let conn = lab.core.conn();
+    let seen = conn.query_row("SELECT doc_seen, doc_owed FROM session WHERE session_id='S'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    ((count(&conn, "SELECT count(*) FROM handoff_rev"), count(&conn, "SELECT count(*) FROM handoff_item"), count(&conn, "SELECT count(*) FROM handoff_event")), seen)
+}
+
+#[test]
+fn a_marker_adopted_by_the_author_read_after_the_gate_ends_a_read_only_handoff_call_with_the_fixed_answer() {
+    let (lab, ses) = marker_lands_in_the_author_read();
+    let (before, seen) = before_the_call(&lab);
+    let answer = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({})).unwrap());
+    assert_denied_after_the_adoption(&lab, answer, before, seen);
+}
+
+#[test]
+fn a_marker_adopted_by_the_author_read_after_the_gate_ends_a_keyed_handoff_edit_with_the_fixed_answer_and_stores_nothing() {
+    let (lab, ses) = marker_lands_in_the_author_read();
+    let (before, seen) = before_the_call(&lab);
+    let answer = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({"goal": "new goal of S", "add": {"open": ["new by S"]}, "event_id": "ev-after-the-marker"})).unwrap());
+    assert_denied_after_the_adoption(&lab, answer, before, seen);
+    // the replay of the same event finds no stored event and is refused the same way
+    let again = membaton::mcp::handoff_edit_call(&lab.core, &ses, serde_json::from_value(json!({"add": {"open": ["new by S"]}, "event_id": "ev-after-the-marker"})).unwrap());
+    assert_eq!(again, Err(exclusion::DENIED.to_string()));
+}
+
 #[test]
 fn no_raw_session_id_is_kept_for_the_exclusion_or_the_mid_conversation_rule() {
     let lab = Lab::new();
