@@ -2,7 +2,7 @@
 # 2025-only stdio MCP server (mcp2025.py). Both servers run behind relaylog.py / their own log, so the logs hold what each
 # server received (methods, protocol versions, _meta keys, tool names; no content). Runs: off (default), on-enable
 # (--enable), on-config (-c features.mcp_2026_07_28=true), on-file (config.toml written by codex features enable).
-# The test CODEX_HOME must carry .membaton-test-home and no config.toml; it ends without one. Not under jobrun (as h11).
+# The test CODEX_HOME must carry .membaton-test-home and no config.toml; it ends without one. Run from a job that allows breakaway (as h11).
 # -Extra instead runs off-disable (--disable, the same two servers) and http-off / http-on: server.py (a 2025-only Streamable
 # HTTP server; server/discover gets -32601) as a url server, the flag off, then on.
 # -Matrix instead runs mcp_2026_07_28 x mcp_connection_sharing (both servers), sharing off + flag on with the per-server

@@ -7,7 +7,7 @@
 # -Set c7 runs the helper as an absolute .exe with http_headers_helper_env_vars (needs rustc; writes and then deletes config.toml in the test home).
 # -Set c8 runs the real membaton debug build (cargo build) with hooks and a test copy of plugin/codex (MCP relay) installed from a
 # local marketplace, against a test daemon; config.toml in the test home must be absent and ends so. Run it from a shell whose job
-# allows breakaway (not under jobrun).
+# allows breakaway (CREATE_BREAKAWAY_FROM_JOB).
 # -Set h11 runs the H11 synthetic acceptance (persisted sessions, a summarizer stub, the handoff document and its show and clear) against a test
 # daemon started directly; also from a shell whose job allows breakaway. Writes h11.json (ids, states and counts only).
 # -Set p8 runs the 0012 P8 acceptance on legacy checkpoint rows (0028 spec 7): v0.5.3's h11 in a worktree leaves a schema 4 home, the current build
@@ -362,7 +362,7 @@ try {
     }
   }
   if ($Set -eq 'p8') {
-    # 0012 P8, kept for the legacy rows of 0028 spec 7 (self-check only; run from a shell whose job allows breakaway, not under jobrun).
+    # 0012 P8, kept for the legacy rows of 0028 spec 7 (self-check only; run from a shell whose job allows breakaway).
     # 1) The previous release (v0.5.3, the origin tag's commit) in a detached worktree with its own target folder under this
     #    run's folder runs its own h11 set, which leaves a schema 4 test home with real checkpoints (A; B from A; C from B and A).
     # 2) The current debug build opens that home (daemon run --home, no summarizer backend): schema 13, one .v4-*.bak backup, the direct

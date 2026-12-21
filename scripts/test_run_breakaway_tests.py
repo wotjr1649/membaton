@@ -1,5 +1,5 @@
 """Checks run_breakaway_tests.py's timeout path with synthetic binaries (0016 plan, Tests). Run it from a shell whose job
-allows breakaway, not under jobrun:
+allows breakaway (CREATE_BREAKAWAY_FROM_JOB):
     python -I scripts/test_run_breakaway_tests.py
 A hanging binary starts, through a short-lived starter, a breakaway System32 helper (cmd.exe with a PING.EXE child)
 recorded in procs.txt: after the timeout the summary is printed and nothing of the run survives, while a stand-in

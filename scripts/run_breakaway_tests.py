@@ -5,7 +5,7 @@ Cargo runs test processes in its own job, which refuses breakaway, so the tests 
 integration binary tests/suite/main.rs in one pass, its child-mode tests return at once without their environment),
 except the load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored) and the Korean search
 measurement (tests/korean_eval.rs: cargo test --release --test korean_eval -- --ignored). Run it from a shell whose job
-allows breakaway, not under jobrun:
+allows breakaway (CREATE_BREAKAWAY_FROM_JOB):
     python -I scripts/run_breakaway_tests.py
 One run at a time (target/breakaway.lock); TEMP and TMP name a new run folder, so this run's test homes lie there. Each
 binary runs in a kill-on-close job that allows breakaway, assigned before the binary runs. While it runs, the identity
@@ -421,7 +421,7 @@ def main(argv=None):
     a.add_argument("--timeout", type=int, default=900, help="seconds per binary (default 900)")
     a = a.parse_args(argv)
     if not breakaway_allowed():
-        print("This shell's job refuses breakaway (for example under jobrun); run the script from a plain terminal.")
+        print("This shell's job refuses breakaway; run the script from a terminal or job that allows CREATE_BREAKAWAY_FROM_JOB.")
         return 2
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     lock = open(LOCK, "a+b")

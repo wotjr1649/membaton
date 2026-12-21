@@ -2,7 +2,7 @@ r"""MemBaton 0004 repetition gate (spec section 6, plan E7).
 
 README
   Run with Python 3 (stdlib only) inside a herdr pane where Claude Code is logged in (HERDR_ENV=1), from a
-  shell whose job allows breakaway (not under jobrun), against the debug build:
+  shell whose job allows breakaway (CREATE_BREAKAWAY_FROM_JOB), against the debug build:
     python -I spikes/host-check/delivery-gate.py --host claude|codex --exe target/debug/membaton.exe [--runs 30] [--forced]
   Every run gets a new MEMBATON_TEST_HOME and a free daemon.port under --out (default
   %LOCALAPPDATA%\membaton-test\gate-<host>-<time>), a test git project ("work") whose worktree holds one handoff document, and writes

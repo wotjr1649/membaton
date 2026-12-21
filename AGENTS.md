@@ -6,7 +6,7 @@
 
 ## Checks
 
-- A fix round runs the affected tests; `cargo test` and `cargo clippy --all-targets` pass with no warnings once before each step review and once after integration. After integration, database, write-path or tick changes add the load tests once; start-path changes add the breakaway tests and host-check c8 once, run outside `jobrun` ([process](docs/specs/process.md#checks)).
+- A fix round runs the affected tests; `cargo test` and `cargo clippy --all-targets` pass with no warnings once before each step review and once after integration. After integration, database, write-path or tick changes add the load tests once; start-path changes add the breakaway tests and host-check c8 once, run from a job that allows breakaway ([process](docs/specs/process.md#checks)).
 - Tests and spikes use `MEMBATON_TEST_HOME` (debug builds only) and their own free `daemon.port`, and never open the real `~/.membaton` or another tool's data; test and spike `codex exec` runs pass `-c features.hooks=false`; checks that need hooks use a test-only `CODEX_HOME` outside the repository. Never copy or commit host login files. Queries on the user's database are read-only and print ids, states and counts only.
 - The repository is public: observed host, tool and crate versions, machine-specific measurements, briefs, reports and logs stay in git-ignored `artifacts/`.
 - Reports to the user are Korean.
