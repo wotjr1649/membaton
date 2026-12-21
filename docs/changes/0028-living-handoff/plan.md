@@ -6,11 +6,22 @@ Follow [process](../../specs/process.md). One Cargo command at a time under `tet
 | --- | --- | --- |
 | P0 | Intent, spec, plan, owner approval and rulings (U234), independent audit, adversarial review | Audit PASS and review ACCEPT recorded in [status](status.md) before any edit outside these documents |
 | P1 | Additive: schema 13's new objects and seed (spec 6), the document store and edits (spec 1, 2), exclusion, forget, purge and clear against documents and `handoff show` and `clear` (spec 8); storage, scope-session and cli contracts. No writer or reader of checkpoints or tasks changes; legacy rows keep their protected sentinel | Step review ACCEPT, then a normal push |
-| P2 | Cutover: the summarizer edits the document (spec 3), `handoff_edit` replaces `work_checkpoint`, injection, ack and ledger switch to the document (spec 4), and every checkpoint and task path that depended on new checkpoints goes in the same step (task state, index, continue, finished block, recheck, delta head, outcome codes, controls, idle closure), with held-head expiry and the schema drops (spec 6 Removed); their tests are deleted or rewritten; summarizer-runs, injection, delivery, hosts and mcp-tools contracts | Step review ACCEPT, then a normal push |
-| P3 | Sweep: remaining retirements (spec 5: settings, doctor, CLI, search, overview, daemon, network-auth, decision rows), legacy exceptions (spec 7), harness self-check (spec 9) | Step review ACCEPT, then a normal push |
+| P2 | Cutover: the summarizer edits the document (spec 3), `handoff_edit` replaces `work_checkpoint`, injection, ack and ledger switch to the document (spec 4), and every checkpoint and task path that depended on new checkpoints or reads a dropped object goes or is rewritten in the same step: retired are task state, index, continue, finished block, recheck, delta head, outcome codes, controls, idle closure, checkpoint retirement and its undo (CLI and MCP), the recall task rank; rewritten without task references are forget (`release`), restore (`rehold`), purge, prune, session prune, exclusion and the worktree move; with held-head expiry and the schema drops (spec 6 Removed). Contracts: summarizer-runs, injection, delivery, hosts, mcp-tools, search (rank), cli (retire, restore), storage (Tasks, Lifetime items 4 to 7) | Step review ACCEPT, then a normal push |
+| P3 | Sweep: remaining retirements (spec 5: settings, doctor, overview, daemon, network-auth, decision rows), legacy exceptions (spec 7), harness self-check (spec 9) | Step review ACCEPT, then a normal push |
 | P4 | Spec 11 integration checks, whole-change review; close with the next action named | Status updated and pushed |
 
 Every push passes the full suite: a schema object, setting, writer or path is removed only in the step that removes its last reader and every test that relies on it. No release happens between P1 and P4, so the schema-13 migration takes its final form in P2; databases migrated by an intermediate build exist only in tests.
+
+## Tests at P2
+
+| Disposition | Tests |
+| --- | --- |
+| Deleted (retired behaviour only) | `tests/suite/tasks.rs`, `idle_tasks.rs`, `outcome.rs`, `work_order.rs`; in `control.rs` all but memory off; the task, continue, finished, recheck and delta-head cases elsewhere |
+| Rewritten onto `handoff_edit` | Common MCP guarantees that used `work_checkpoint` as a fixture: trust and token redaction, project scope refusal, per-call metrics, exclusion denial (`mcp.rs`, `session_off.rs`, `language.rs`, `eval.rs`), the fixed-cost digest, the load tests' agent writes (`tests/concurrency.rs`) |
+| Kept on legacy rows | Recall, get, show, list, forget, purge, restore and cascade cases (`policy.rs`, `retrieval.rs`, `mcp.rs` recall filters, `memcli.rs`), seeded by direct schema-13 checkpoint rows with their `memory_source` links or a schema-12 migration fixture |
+| Rewritten onto the document | Summarizer output and apply (`summarizer.rs`, `digest.rs`, `backends.rs`), injection (`inject.rs`, `recent.rs`, `bounded.rs`, `visibility.rs`), delivery, doctor and notices cases that read checkpoints |
+
+A test mixing kinds keeps its surviving assertions in a rewritten test; no gate of kept behaviour is dropped.
 
 ## Decision rows at P3
 
