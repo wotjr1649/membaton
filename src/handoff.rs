@@ -812,6 +812,27 @@ struct Meta {
 
 const PAGE: usize = 64;
 
+/// The query of one keyset page of a worktree's checkpoints (a group of `memory_ckpt_worktree`): parameters project, worktree, now, group (1 = protected),
+/// and the cursor (`occurred_ms`, `seq`) of the last row of the page before it. The cursor is one row value, so the index is entered after the whole cursor
+/// and rows that were passed (rows of the same time with a greater `seq` included) are never walked again. Public for the tests that read its plan and its steps.
+pub fn page_sql() -> String {
+    format!(
+        "SELECT m.id, m.host, m.session_id, m.occurred_ms, m.seq,
+                (m.expires_ms = {HELD_EXPIRES} AND EXISTS (SELECT 1 FROM task t WHERE {} AND t.closed_ms IS NULL))
+           FROM memory m INDEXED BY memory_ckpt_worktree
+          WHERE m.state='active' AND m.kind='checkpoint' AND m.expires_ms > ?3 AND m.project_id=?1 AND m.worktree_id=?2
+            AND (m.expires_ms = {HELD_EXPIRES}) = ?4 AND (m.occurred_ms, m.seq) < (?5, ?6)
+          ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT {PAGE}",
+        policy::TASK_HEAD_ON
+    )
+}
+
+/// The query of the seed's walk over worktrees: the first (project, worktree) of a live checkpoint after the cursor `(?1, ?2)`, seeking with the whole
+/// composite cursor, so the worktrees (and the projects) that were passed are not walked again. Public for the tests that read its plan and its steps.
+pub const NEXT_WORKTREE: &str = "SELECT m.project_id, m.worktree_id FROM memory m INDEXED BY memory_ckpt_worktree
+      WHERE m.kind='checkpoint' AND m.state='active' AND (m.project_id, m.worktree_id) > (?1, ?2)
+      ORDER BY m.project_id, m.worktree_id LIMIT 1";
+
 /// One of the two ordered groups of a worktree's live checkpoints in `memory_ckpt_worktree` (ordinary, protected), read newest work first in keyset pages of
 /// metadata: the work-order index is the only thing walked, and a page is read only when the one before it is used up.
 struct Stream<'a> {
@@ -833,15 +854,7 @@ impl<'a> Stream<'a> {
     fn fill(&mut self) -> rusqlite::Result<()> {
         let rows: Vec<Meta> = self
             .conn
-            .prepare_cached(&format!(
-                "SELECT m.id, m.host, m.session_id, m.occurred_ms, m.seq,
-                        (m.expires_ms = {HELD_EXPIRES} AND EXISTS (SELECT 1 FROM task t WHERE {} AND t.closed_ms IS NULL))
-                   FROM memory m INDEXED BY memory_ckpt_worktree
-                  WHERE m.state='active' AND m.kind='checkpoint' AND m.expires_ms > ?3 AND m.project_id=?1 AND m.worktree_id=?2
-                    AND (m.expires_ms = {HELD_EXPIRES}) = ?4 AND (m.occurred_ms < ?5 OR (m.occurred_ms = ?5 AND m.seq < ?6))
-                  ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT {PAGE}",
-                policy::TASK_HEAD_ON
-            ))?
+            .prepare_cached(&page_sql())?
             .query_map(params![self.project, self.worktree, self.now, i64::from(self.protected), self.after.0, self.after.1], |r| {
                 Ok(Meta { id: r.get(0)?, host: r.get(1)?, session: r.get(2)?, occurred: r.get(3)?, seq: r.get(4)?, held: r.get(5)? })
             })?
@@ -892,9 +905,7 @@ pub fn seed(conn: &Connection, now: i64, retention_ms: i64) -> rusqlite::Result<
     loop {
         let next: Option<(String, String)> = conn
             .query_row(
-                "SELECT m.project_id, m.worktree_id FROM memory m INDEXED BY memory_ckpt_worktree
-                  WHERE m.kind='checkpoint' AND m.state='active' AND (m.project_id > ?1 OR (m.project_id = ?1 AND m.worktree_id > ?2))
-                  ORDER BY m.project_id, m.worktree_id LIMIT 1",
+                NEXT_WORKTREE,
                 [&after.0, &after.1],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

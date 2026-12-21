@@ -1248,3 +1248,195 @@ fn the_commands_show_the_document_or_why_there_is_none_and_clear_only_with_yes()
     let mut half = |_: &str, _: Value| -> Result<Value, String> { Ok(json!({"cleared": false, "turns": 0, "complete": false})) };
     assert_eq!(memcli::handoff_clear(&mut half, &mut Lines::default(), "D:/p", true), Err(policy::PURGE_INCOMPLETE.to_string()));
 }
+
+// ---- fix round 2: the seed's keyset cursors seek with the whole composite cursor ----
+
+/// Counts the SQLite virtual-machine steps (in units of 100) of a connection while it lives.
+struct Steps(Box<std::sync::atomic::AtomicU64>, *mut rusqlite::ffi::sqlite3);
+
+impl Steps {
+    fn on(c: &Connection) -> Steps {
+        unsafe extern "C" fn tick(arg: *mut std::ffi::c_void) -> std::ffi::c_int {
+            unsafe { &*(arg as *const std::sync::atomic::AtomicU64) }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        let n = Box::new(std::sync::atomic::AtomicU64::new(0));
+        let h = unsafe { c.handle() };
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(h, 100, Some(tick), &*n as *const std::sync::atomic::AtomicU64 as *mut _) };
+        Steps(n, h)
+    }
+
+    fn read(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.1, 0, None, std::ptr::null_mut()) };
+    }
+}
+
+/// Active checkpoints written straight into the table: (project, worktree, work time, expiry, session, title); the seq comes from the counter. Returns the ids.
+fn raw_cps(c: &Connection, rows: impl Iterator<Item = (String, String, i64, i64, String, String)>) -> Vec<i64> {
+    c.execute_batch("BEGIN").unwrap();
+    let mut ins = c
+        .prepare(
+            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
+               branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
+             VALUES (?1, ?2, ?3, 'checkpoint', ?4, '{}', '', '', 'agent', 1, ?5, 'codex', ?6, 'main', ?7, ?5, ?5, ?5, ?8)",
+        )
+        .unwrap();
+    let ids = rows
+        .map(|(p, w, at, exp, s, title)| {
+            ins.execute(params![policy::next_seq(c).unwrap(), p, w, title, at, s, sha('a'), exp]).unwrap();
+            c.last_insert_rowid()
+        })
+        .collect();
+    drop(ins);
+    c.execute_batch("COMMIT").unwrap();
+    ids
+}
+
+fn plan(c: &Connection, sql: &str, args: &[rusqlite::types::Value]) -> String {
+    let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let rows: Vec<String> = s.query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+    rows.join(" | ")
+}
+
+fn text(s: &str) -> rusqlite::types::Value {
+    rusqlite::types::Value::Text(s.into())
+}
+
+fn int(i: i64) -> rusqlite::types::Value {
+    rusqlite::types::Value::Integer(i)
+}
+
+const LIVE: i64 = T0 + 100 * D;
+const HELD: i64 = 253_402_300_799_999;
+
+#[test]
+fn the_worktree_walk_seeks_with_the_whole_cursor_across_many_worktrees_and_project_boundaries() {
+    let d = db();
+    // project "pa" has a worktree named "z", project "pb" 300 worktrees with 40 checkpoints each (12,000 rows), "pc" two: a cursor that compared the worktree
+    // alone, or that walked the project's earlier rows again, fails here
+    let mut want: Vec<(String, String)> = vec![("pa".into(), "z".into()), ("pa".into(), "a".into())];
+    want.extend((0..300).map(|i| ("pb".to_string(), format!("w{i:04}"))));
+    want.extend([("pc".to_string(), "b".to_string()), ("pc".to_string(), "a".to_string())]);
+    want.sort();
+    raw_cps(&d.conn, want.iter().flat_map(|(p, w)| (0..40).map(move |i| (p.clone(), w.clone(), T0 + i, LIVE, "S1".to_string(), format!("{w} {i}")))));
+    let args = [text(""), text("")];
+    // the plan: the work-order index, a range on both cursor columns, no scan and no sort
+    let pl = plan(&d.conn, handoff::NEXT_WORKTREE, &args);
+    assert!(pl.contains("memory_ckpt_worktree") && !pl.contains("SCAN") && !pl.contains("TEMP B-TREE"), "{pl}");
+    assert!(pl.contains("(project_id,worktree_id)>(?,?)"), "the whole cursor is in the seek: {pl}");
+    // the walk: every worktree once, in key order, each step the same small cost whatever lies behind the cursor
+    let mut stmt = d.conn.prepare(handoff::NEXT_WORKTREE).unwrap();
+    let (mut got, mut steps, mut after) = (Vec::new(), Vec::new(), ("".to_string(), "".to_string()));
+    loop {
+        stmt.reset_status(rusqlite::StatementStatus::VmStep);
+        let next: Option<(String, String)> = stmt.query_row([&after.0, &after.1], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        steps.push(stmt.get_status(rusqlite::StatementStatus::VmStep));
+        let Some(n) = next else { break };
+        got.push(n.clone());
+        after = n;
+    }
+    assert_eq!(got, want, "order and boundaries");
+    // a step reads the checkpoints of the worktree it passes (its own history) and nothing of the project behind it: every step of the 300 worktrees costs the
+    // same, and the whole walk is linear in the rows (a cursor that went through the project's passed rows again costs thousands of steps at the last worktrees)
+    let mut sorted = steps.clone();
+    sorted.sort_unstable();
+    let (median, max, total) = (sorted[sorted.len() / 2], *sorted.last().unwrap(), steps.iter().sum::<i32>());
+    assert!(max <= median + 30, "every step costs the same: median {median}, max {max}");
+    assert!(total < 15 * 40 * 306, "linear in the 12,240 rows: {total} steps");
+}
+
+#[test]
+fn a_checkpoint_page_seeks_past_the_cursor_through_deep_pages_of_equal_work_time() {
+    let d = db();
+    // four work times of 1,000 checkpoints each (seq decides inside a time), 150 expired rows and 100 protected rows in the same worktree
+    let at = |b: i64| T0 + b * 1000;
+    let rows = (0..4).flat_map(|b| (0..1000).map(move |i| ("pp".to_string(), "ww".to_string(), at(b), LIVE, "S1".to_string(), format!("o {b} {i}"))));
+    raw_cps(&d.conn, rows);
+    raw_cps(&d.conn, (0..150).map(|i| ("pp".to_string(), "ww".to_string(), at(2), T0 + 5, "S1".to_string(), format!("expired {i}"))));
+    let held = raw_cps(&d.conn, (0..100).map(|i| ("pp".to_string(), "ww".to_string(), at(1), HELD, "S1".to_string(), format!("held {i}"))));
+    let ordered: Vec<i64> = {
+        let mut v: Vec<(i64, i64, i64)> = Vec::new();
+        let mut s = d.conn.prepare("SELECT id, occurred_ms, seq FROM memory WHERE expires_ms = ?1 OR expires_ms > ?2 AND expires_ms < ?1").unwrap();
+        for r in s.query_map(params![HELD - 1, T0 + 1000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap() {
+            v.push(r.unwrap());
+        }
+        v.retain(|x| !held.contains(&x.0));
+        v.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
+        v.into_iter().map(|x| x.0).collect()
+    };
+    assert_eq!(ordered.len(), 4000);
+    let sql = handoff::page_sql();
+    let pl = plan(&d.conn, &sql, &[text("pp"), text("ww"), int(T0 + 1000), int(0), int(i64::MAX), int(i64::MAX)]);
+    assert!(pl.contains("memory_ckpt_worktree") && !pl.contains("SCAN") && !pl.contains("TEMP B-TREE"), "{pl}");
+    assert!(pl.contains("(occurred_ms,seq)<(?,?)"), "the whole cursor is in the seek: {pl}");
+    let mut stmt = d.conn.prepare(&sql).unwrap();
+    for (group, want) in [(0, ordered.clone()), (1, {
+        let mut h = held.clone();
+        h.reverse();
+        h
+    })] {
+        let (mut got, mut steps, mut after) = (Vec::new(), Vec::new(), (i64::MAX, i64::MAX));
+        loop {
+            stmt.reset_status(rusqlite::StatementStatus::VmStep);
+            let page: Vec<(i64, i64, i64)> = stmt
+                .query_map(params!["pp", "ww", T0 + 1000, group, after.0, after.1], |r| Ok((r.get(0)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            steps.push(stmt.get_status(rusqlite::StatementStatus::VmStep));
+            got.extend(page.iter().map(|x| x.0));
+            match page.last() {
+                Some(l) if page.len() == 64 => after = (l.1, l.2),
+                _ => break,
+            }
+        }
+        assert_eq!(got, want, "group {group}: the rows, once each, in work order");
+        let (first, max) = (steps[0], *steps.iter().max().unwrap());
+        // 64 rows at about 22 steps each, and the expired rows a page passes through (150 here); a cursor that walked the passed rows of its time again
+        // adds about 6 steps for each of up to 1,000 of them to a deep page
+        assert!(max < 3000, "group {group}: a deep page costs what the first one does: first {first}, max {max}, {steps:?}");
+    }
+}
+
+#[test]
+fn the_seed_skips_ineligible_rows_across_pages_of_equal_work_time_and_picks_the_right_one() {
+    let d = db();
+    // one work time: 100 eligible checkpoints written first (lower seq), then 200 of a kept-apart session (higher seq, so newer in work order)
+    let rows = (0..300).map(|i| ("pp".to_string(), "ww".to_string(), T0, LIVE, "S1".to_string(), format!("cp {i}")));
+    let ids = raw_cps(&d.conn, rows);
+    for id in &ids[100..] {
+        d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")]).unwrap();
+    }
+    let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+    let doc = handoff::get(&d.conn, "pp", "ww", T0 + 1000).unwrap().expect("a document");
+    assert_eq!(doc.goal, "cp 99", "the newest eligible row of the time, after 200 skipped ones over three pages");
+    assert_eq!((s.worktrees, s.documents, s.bodies, s.scanned), (1, 1, 1, 201));
+}
+
+#[test]
+fn the_seed_walks_many_worktrees_in_linear_reads_and_in_key_order_across_projects() {
+    let seeded = |n: usize| -> (u64, handoff::Seeded, usize) {
+        let d = db();
+        let mut want: Vec<(String, String)> = vec![("pa".into(), "z".into())];
+        want.extend((0..n).map(|i| ("pb".to_string(), format!("w{i:04}"))));
+        want.push(("pc".to_string(), "a".to_string()));
+        raw_cps(&d.conn, want.iter().flat_map(|(p, w)| (0..30).map(move |i| (p.clone(), w.clone(), T0 + i, LIVE, "S1".to_string(), format!("{w} {i}")))));
+        let k = Steps::on(&d.conn);
+        let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+        let steps = k.read();
+        drop(k);
+        let docs: i64 = d.conn.query_row("SELECT count(*) FROM handoff WHERE goal LIKE '% 29'", [], |r| r.get(0)).unwrap();
+        (steps, s, docs as usize)
+    };
+    let (small, s1, docs1) = seeded(150);
+    let (large, s2, docs2) = seeded(300);
+    assert_eq!((s1.worktrees, s1.documents, docs1), (152, 152, 152), "every worktree of every project got the document of its newest checkpoint");
+    assert_eq!((s2.worktrees, s2.documents, docs2, s2.bodies, s2.scanned), (302, 302, 302, 302, 302));
+    assert!(large < small * 3, "twice the worktrees costs about twice the reads, not four times: {small} -> {large} (units of 100 steps)");
+}
