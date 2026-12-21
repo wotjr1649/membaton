@@ -357,12 +357,16 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Rig::with(st())
+    }
+
+    fn with(settings: Settings) -> Rig {
         let dir = TempDir::new("hoff");
         let repo = dir.path().join("repo");
         new_repo(&repo);
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let core = Core::open(&home, "t".repeat(64), st(), common::loaded_git(real_git()), dir.path().join("userhome")).unwrap();
+        let core = Core::open(&home, "t".repeat(64), settings, common::loaded_git(real_git()), dir.path().join("userhome")).unwrap();
         core.admin_memory("list", &json!({"cwd": repo}), policy::wall_ms()).unwrap();
         let id = |k: &str| -> String { core.conn().query_row("SELECT id FROM scope WHERE kind=?1", [k], |r| r.get(0)).unwrap() };
         let (project, worktree) = (id("project"), id("worktree"));
@@ -524,18 +528,28 @@ fn show_and_clear_are_the_current_worktrees_and_a_purge_route_lists_and_binds_th
 }
 
 #[test]
-fn a_forget_answer_says_a_document_may_hold_a_copy_only_when_a_checkpoint_was_in_the_set() {
+fn a_forget_answer_says_a_document_may_hold_a_copy_whenever_the_bound_project_has_one() {
     let rig = Rig::new();
-    let (project, worktree) = (rig.project.clone(), rig.worktree.clone());
+    let decide = |topic: &str| rig.call("decision-add", json!({"topic": topic, "title": "Use X", "body": "b"})).unwrap()["id"].as_i64().unwrap();
+    let may = |id: i64| rig.call("forget", json!({"id": id})).unwrap()["documents_may_hold_copies"].clone();
+    // no document in the project
+    assert_eq!(may(decide("none")), json!(false));
+    // a document of another project only
+    applied(&handoff::edit(&mut rig.core.conn(), "another-project", "another-wt", &A, &add(Section::Agreed, "elsewhere"), &ctx(), policy::wall_ms()).unwrap());
+    assert_eq!(may(decide("other")), json!(false));
+    // a cleared (empty) document of this project holds nothing
+    rig.two_authors();
+    rig.call("handoff-clear", json!({})).unwrap();
+    assert_eq!(may(decide("empty")), json!(false));
+    // a document that holds something: a decision-only forget (no checkpoint anywhere) says so, and so does a checkpoint's
+    rig.two_authors();
+    assert_eq!(may(decide("with-document")), json!(true));
     let g = gs("main", Some('a'));
+    let (project, worktree) = (rig.project.clone(), rig.worktree.clone());
     let o = Origin { project_id: &project, worktree_id: &worktree, host: "codex", session_id: Some("S1"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
     let i = CheckpointInput { goal: "G", changed: &["c"], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
     let cp = written(policy::write_checkpoint(&mut rig.core.conn(), &o, &i, &st(), policy::wall_ms()).unwrap()).0;
-    let dec = rig.call("decision-add", json!({"topic": "t", "title": "Use X", "body": "b"})).unwrap()["id"].as_i64().unwrap();
-    let d = rig.call("forget", json!({"id": dec})).unwrap();
-    assert_eq!(d["documents_may_hold_copies"], json!(false), "{d}");
-    let c = rig.call("forget", json!({"id": cp})).unwrap();
-    assert_eq!(c["documents_may_hold_copies"], json!(true), "{c}");
+    assert_eq!(may(cp), json!(true));
 }
 
 #[test]
@@ -684,6 +698,225 @@ fn a_clear_and_a_purge_consume_the_scopes_earlier_closed_turns_and_no_others() {
     assert_eq!((turns(&d.conn, "S2"), turns(&d.conn, "S3")), (0, 1));
     assert!(mark(&d.conn, "r2").is_some() && mark(&d.conn, "r3").is_none());
     assert_eq!((pending(&d.conn, "S2"), pending(&d.conn, "S3").is_some()), (None, true));
+}
+
+// ---- fix round 1 ----
+
+fn days(x: u64) -> Settings {
+    Settings { retention_checkpoint: Duration::from_secs(x * 86_400), ..st() }
+}
+
+#[test]
+fn a_deleting_edit_on_an_expired_document_restarts_it_and_uses_the_current_retention() {
+    // the cut itself, with the retention given
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("S1 goal"), ..add(Section::Open, "S1 open") }, T0));
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "S2 agreed"), T0 + 1000));
+    let old = doc(&d.conn);
+    let late = T0 + 31 * D;
+    walk(&d.conn, late);
+    assert!(handoff::get(&d.conn, "p", "w", late).unwrap().is_none(), "the document expired, its S2 item hidden");
+    let changed = handoff::cut(&d.conn, &handoff::Within::Everywhere, &handoff::Cut::Author("codex", "S1"), &Who::USER, 7 * D, late).unwrap();
+    assert_eq!(changed, ["w"]);
+    let now = doc(&d.conn);
+    assert!(now.is_empty(), "the rest of an expired document is not exposed again: {now:?}");
+    assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D), "a new base_rev and the current retention, not the old length");
+    assert!(now.base_rev > old.base_rev && handoff::get(&d.conn, "p", "w", late).unwrap().is_some_and(|d| d.is_empty()));
+    let rev: (String, i64, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed, cleared FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    assert_eq!(rev, ("user".to_string(), 1, 1, 1));
+    // a live document keeps its base_rev and takes the current retention too
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("S1 goal"), ..add(Section::Open, "S1 open") }, T0));
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "S2 agreed"), T0 + 1000));
+    let live = doc(&d.conn);
+    handoff::cut(&d.conn, &handoff::Within::Everywhere, &handoff::Cut::Author("codex", "S1"), &Who::USER, 7 * D, T0 + 2000).unwrap();
+    let now = doc(&d.conn);
+    assert_eq!((texts_of(&now, Section::Agreed), now.base_rev, now.expires_ms - now.updated_ms), (vec!["S2 agreed".to_string()], live.base_rev, 7 * D));
+}
+
+#[test]
+fn a_forget_on_an_expired_document_wipes_it_with_the_settings_retention() {
+    let mut d = db();
+    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], T0);
+    handoff::seed(&d.conn, T0, MONTH).unwrap();
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
+    let late = T0 + 31 * D;
+    walk(&d.conn, late);
+    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
+    let now = doc(&d.conn);
+    assert!(now.is_empty(), "the note of another author is not revived: {now:?}");
+    assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D));
+}
+
+#[test]
+fn an_exclusion_on_an_expired_document_wipes_it_and_uses_the_retention_the_daemon_loaded() {
+    let rig = Rig::with(days(7));
+    rig.two_authors();
+    let before = rig.doc();
+    rig.core.conn().execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id = ?2", params![before.updated_ms - 1, rig.worktree]).unwrap();
+    exclusion::turn_off(&rig.core, "codex", "S1").unwrap();
+    let now = rig.doc();
+    assert!(now.is_empty(), "the S2 item of the expired document is not exposed again: {now:?}");
+    assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D), "{now:?}");
+    // the same for a marker adopted at render
+    let rig = Rig::with(days(7));
+    rig.two_authors();
+    let updated = rig.doc().updated_ms;
+    rig.core.conn().execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id = ?2", params![updated - 1, rig.worktree]).unwrap();
+    rig.mark("S1");
+    assert_eq!(exclusion::state(&rig.core.conn(), &rig.home, "codex", "S1").unwrap(), exclusion::State::Off);
+    assert!(rig.doc().is_empty(), "adopting the marker restarts the expired document too");
+}
+
+#[test]
+fn an_exclusion_finds_documents_through_the_author_indexes_among_many_unrelated_ones() {
+    let rig = Rig::new();
+    rig.two_authors();
+    {
+        let c = rig.core.conn();
+        c.execute_batch("BEGIN").unwrap();
+        for i in 0..3000 {
+            c.execute("INSERT INTO handoff(worktree_id, project_id, goal, goal_host, goal_session, goal_ms, revision, base_rev, updated_ms, expires_ms, host) VALUES (?1, ?2, 'g', 'codex', ?3, 1, 1, 1, 1, 9999999999999, 'codex')", params![format!("u{i}"), format!("proj{}", i % 50), format!("other{i}")]).unwrap();
+            c.execute("INSERT INTO handoff_item(id, worktree_id, section, text, host, session_id, written_ms) VALUES (?1, ?2, 'open', 'x', 'codex', ?3, 1)", params![10_000_000 + i, format!("u{i}"), format!("other{i}")]).unwrap();
+        }
+        c.execute_batch("COMMIT").unwrap();
+        // the plan of the query that finds the author's documents: both indexes, no scan of the documents
+        let plan: Vec<String> = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", handoff::AUTHOR_DOCS))
+            .unwrap()
+            .query_map(["codex", "S1"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("handoff_goal_author") && plan.contains("handoff_item_author") && !plan.contains("SCAN handoff") && !plan.contains("SCAN h"), "{plan}");
+        assert_eq!(c.prepare(handoff::AUTHOR_DOCS).unwrap().query_map(["codex", "S1"], |r| r.get::<_, String>(0)).unwrap().count(), 1, "only the author's document is a candidate");
+    }
+    // the adoption of a marker at render is within the budget and touches only the author's document
+    rig.mark("S1");
+    let t = Instant::now();
+    rig.call("handoff-show", json!({})).unwrap();
+    assert!(t.elapsed() < BUDGET, "{:?}", t.elapsed());
+    assert_eq!(rig.count("SELECT count(*) FROM handoff WHERE worktree_id LIKE 'u%' AND revision = 1"), 3000, "no unrelated document was written");
+    assert!(texts_of(&rig.doc(), Section::Agreed) == ["S2 agreed"]);
+}
+
+/// Checkpoints of one worktree, finished, newest last: ids oldest first.
+fn history(c: &mut Connection, n: usize, at: i64) -> Vec<i64> {
+    (0..n).map(|i| ckpt(c, "codex", "S1", "w", &format!("Goal {i}"), &[&format!("changed {i}")], &[], &[], &[], at + i as i64)).collect()
+}
+
+#[test]
+fn the_seed_walks_the_work_order_in_pages_and_reads_bodies_only_for_what_it_takes() {
+    let mut d = db();
+    // two open task heads written first (the oldest), then a large ordinary history above them
+    let h1 = ckpt(&mut d.conn, "codex", "S5", "w", "Head one", &[], &["Head one open"], &[], &[], T0);
+    let h2 = ckpt(&mut d.conn, "claude", "S6", "w", "Head two", &[], &["Head two open"], &["Head two next"], &[], T0 + 1);
+    let ids = history(&mut d.conn, 400, T0 + 100);
+    // the newest 70 cannot seed (kept apart): the walk crosses a page and goes on
+    for id in &ids[ids.len() - 70..] {
+        d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")]).unwrap();
+    }
+    let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+    let doc = doc(&d.conn);
+    assert_eq!(doc.goal, format!("Goal {}", 400 - 71), "the newest eligible one, after the 70 skipped");
+    assert_eq!(texts_of(&doc, Section::Open), ["Head two open", "Head one open"], "newest head first");
+    assert_eq!(texts_of(&doc, Section::Next), ["Head two next"]);
+    assert_eq!((s.worktrees, s.documents, s.from_heads), (1, 1, 3), "three items from the two heads");
+    assert_eq!(s.bodies, 3, "the chosen checkpoint and the two heads, no other body of the 402 live ones");
+    assert_eq!(s.scanned, 71 + 2, "70 skipped, the chosen one and the two heads judged on metadata: the other ordinary rows are never read");
+    let _ = (h1, h2);
+}
+
+#[test]
+fn the_seed_stops_reading_heads_once_open_and_next_are_full() {
+    let mut d = db();
+    for i in 0..10 {
+        ckpt(&mut d.conn, "codex", &format!("H{i}"), "w", &format!("Head {i}"), &[], &[&format!("open {i}")], &[&format!("next {i}")], &[], T0 + i);
+    }
+    ckpt(&mut d.conn, "codex", "S1", "w", "Newest", &["done"], &[], &[], &[], T0 + 100);
+    let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+    assert_eq!(texts_of(&doc(&d.conn), Section::Open).len(), 4);
+    assert_eq!(s.bodies, 1 + 4, "four heads fill open and next; the other six are not read");
+}
+
+/// A schema 12 database whose clock state is set after the checkpoints were written: the newer checkpoint expires at \`soon\`, the older one at \`later\`
+/// (both relative to the wall clock \`n\` of the write), the clock keys as given.
+fn clocked(hw: i64, since: Option<i64>, last: Option<i64>, soon: i64, later: i64) -> (TempDir, PathBuf, Connection, i64, String) {
+    let mut keys = String::new();
+    let (dir, home, c, n) = migrate(|c, n| {
+        ckpt(c, "codex", "S1", "w", "Older live", &["older"], &[], &[], &[], n);
+        let newer = ckpt(c, "codex", "S1", "w", "Newer expiring", &["newer"], &[], &[], &[], n + 1000);
+        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![newer, n + soon]).unwrap();
+        c.execute("UPDATE memory SET expires_ms = ?1 WHERE title = 'Older live'", [n + later]).unwrap();
+        c.execute("UPDATE meta SET v = ?1 WHERE k = 'high_water_ms'", [(n + hw).to_string()]).unwrap();
+        for (k, v) in [("jump_since_ms", since), ("jump_last_w_ms", last)] {
+            if let Some(v) = v {
+                c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)", params![k, (n + v).to_string()]).unwrap();
+            }
+        }
+        keys = format!("{hw} {since:?} {last:?}");
+    });
+    (dir, home, c, n, keys)
+}
+
+fn clock_keys(c: &Connection) -> Vec<Option<String>> {
+    ["high_water_ms", "jump_since_ms", "jump_last_w_ms", "prune_hold_until_ms"].iter().map(|k| db::meta_get(c, k).unwrap()).collect()
+}
+
+#[test]
+fn the_seed_judges_and_stamps_with_the_clock_rule_through_a_backward_or_pending_jump_and_records_no_clock_state() {
+    // a backward jump: high water 10 days ahead of the wall clock, the newer checkpoint expired at it, the older one live at it
+    let (_d, _h, c, n, _) = clocked(10 * D, None, None, 5 * D, 15 * D);
+    let doc = at(&c, "w").expect("a document");
+    assert_eq!(doc.goal, "Older live", "the row expired at the rule's :now is not seeded, whatever the wall clock says");
+    assert_eq!((doc.updated_ms, doc.expires_ms), (n + 10 * D, n + 10 * D + MONTH), "stamped at high_water_ms");
+    assert_eq!(clock_keys(&c), [Some((n + 10 * D).to_string()), None, None, None], "the migration changed no clock key");
+    // the same while a pending jump is not yet an hour old: the rule still answers high_water_ms
+    let (_d, _h, c, n, _) = clocked(10 * D, Some(-60_000), Some(-30_000), 5 * D, 15 * D);
+    assert_eq!(at(&c, "w").unwrap().goal, "Older live");
+    assert_eq!(at(&c, "w").unwrap().updated_ms, n + 10 * D);
+    assert_eq!(clock_keys(&c)[1..3], [Some((n - 60_000).to_string()), Some((n - 30_000).to_string())], "the pending jump is left as it was");
+    // a pending jump that the rule accepts by now (an hour of use) answers the wall clock: the newer checkpoint is live again
+    let (_d, _h, c, n, _) = clocked(10 * D, Some(-2 * H), Some(-60_000), 5 * D, 15 * D);
+    let doc = at(&c, "w").unwrap();
+    assert_eq!(doc.goal, "Newer expiring");
+    assert!(doc.updated_ms >= n && doc.updated_ms < n + H, "stamped at the wall clock the rule accepted, {}", doc.updated_ms - n);
+    assert_eq!(clock_keys(&c)[0], Some((n + 10 * D).to_string()), "high water is left to the clock rule's own next call");
+    // a forward jump not yet accepted: the wall clock
+    let (_d, _h, c, _, _) = clocked(-10 * D, None, None, 5 * D, 15 * D);
+    assert_eq!(at(&c, "w").unwrap().goal, "Newer expiring");
+}
+
+#[test]
+fn an_empty_edit_with_an_event_key_is_recorded_replayed_and_conflicts() {
+    let mut d = db();
+    let keyed = |id: &'static str| Edit { event_id: Some(id), ..Edit::default() };
+    let events = |c: &Connection| n(c, "SELECT count(*) FROM handoff_event");
+    // first: recorded, nothing written, no document made
+    assert_eq!(put(&mut d.conn, &A, keyed("z1"), T0).outcome, Outcome::Unchanged);
+    assert_eq!((events(&d.conn), n(&d.conn, "SELECT count(*) FROM handoff_event WHERE revision IS NULL"), n(&d.conn, "SELECT count(*) FROM handoff")), (1, 1, 0));
+    // the same payload again: a replay
+    assert_eq!(put(&mut d.conn, &A, keyed("z1"), T0 + 1000).outcome, Outcome::Replayed);
+    // blank goal and blank text normalise to the same empty payload
+    let blank = Edit { event_id: Some("z1"), goal: Some("  "), add: vec![(Section::Open, " ")], ..Edit::default() };
+    assert_eq!(put(&mut d.conn, &B, blank, T0 + 2000).outcome, Outcome::Replayed);
+    // another payload under the key: a conflict, nothing written
+    assert_eq!(put(&mut d.conn, &A, Edit { event_id: Some("z1"), ..add(Section::Open, "late") }, T0 + 3000).outcome, Outcome::Conflict);
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff"), 0);
+    // a key first used with content: an empty request under it is a conflict, not a read
+    applied(&put(&mut d.conn, &A, Edit { event_id: Some("z2"), ..add(Section::Open, "x") }, T0 + 4000));
+    let rev = doc(&d.conn).revision;
+    assert_eq!(put(&mut d.conn, &A, keyed("z2"), T0 + 5000).outcome, Outcome::Conflict);
+    assert_eq!(doc(&d.conn).revision, rev);
+    // without a key an empty request is the plain read it was: nothing recorded
+    let before = events(&d.conn);
+    let e = put(&mut d.conn, &A, Edit::default(), T0 + 6000);
+    assert_eq!((e.outcome, events(&d.conn)), (Outcome::Unchanged, before));
+    // an empty keyed request does not restart an expired document
+    walk(&d.conn, T0 + 31 * D);
+    assert_eq!(put(&mut d.conn, &A, keyed("z3"), T0 + 31 * D).outcome, Outcome::Unchanged);
+    assert_eq!((doc(&d.conn).revision, doc(&d.conn).items.len()), (rev, 1), "the expired document is untouched by a request with nothing in it");
 }
 
 // ---- the migration to schema 13 and its seed ----
@@ -842,7 +1075,8 @@ fn the_seed_turns_lf_into_a_space_cuts_over_long_items_drops_the_overflow_and_sk
     });
     d.conn.execute("UPDATE memory SET body = ?2 WHERE id = ?1", params![id, body.to_string()]).unwrap();
     let s = handoff::seed(&d.conn, T0, MONTH).unwrap();
-    assert_eq!(s, handoff::Seeded { worktrees: 1, documents: 1, from_heads: 0, dropped: 1, cut: 1, duplicates: 1 }, "{}", s.line());
+    assert_eq!(s, handoff::Seeded { worktrees: 1, documents: 1, from_heads: 0, dropped: 1, cut: 1, duplicates: 1, ..s }, "{}", s.line());
+    assert_eq!((s.bodies, s.scanned), (1, 1));
     let doc = doc(&d.conn);
     assert_eq!(texts_of(&doc, Section::Changed), ["c1", "c2", "c3", "c4", "c5"], "the sixth does not fit its section's count");
     let open = texts_of(&doc, Section::Open).remove(0);

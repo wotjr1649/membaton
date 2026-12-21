@@ -117,11 +117,20 @@ pub fn accept_jump(conn: &Connection, w: i64) -> rusqlite::Result<Now> {
     clock_rule(conn, w, true)
 }
 
-fn clock_rule(conn: &Connection, w: i64, force: bool) -> rusqlite::Result<Now> {
+/// The `:now` of the clock rule for the wall clock `w`, computed without recording anything: what `clock` would answer, for work that must not change the clock
+/// state (the schema migration's seed). Unlike `peek_now` it answers in every state: a backward jump gives `high_water_ms`, a jump that the rule would accept
+/// by now gives `w`, and before any clock was recorded `w`.
+pub fn rule_now(conn: &Connection, w: i64) -> rusqlite::Result<i64> {
+    Ok(judge(conn, w, false)?.0.now)
+}
+
+/// The rule itself: the answer, the state it leaves behind (`high water`, jump start, last wall clock of the jump) and whether it accepted a jump.
+fn judge(conn: &Connection, w: i64, force: bool) -> rusqlite::Result<(Now, Option<i64>, Option<i64>, bool)> {
     let mut hw = meta_i64(conn, "high_water_ms")?.unwrap_or(w);
     let mut since = meta_i64(conn, "jump_since_ms")?;
     let mut last = meta_i64(conn, "jump_last_w_ms")?;
     let mut now;
+    let mut accepted = false;
     if (w - hw).abs() <= DAY {
         // normal: a small backward step does not revive expired items; a jump state clears
         hw = hw.max(w);
@@ -141,13 +150,21 @@ fn clock_rule(conn: &Connection, w: i64, force: bool) -> rusqlite::Result<Now> {
             hw = w;
             now = w;
             (since, last) = (None, None);
-            meta_put(conn, "prune_hold_until_ms", Some(w + DAY))?;
+            accepted = true;
         }
     }
-    meta_put(conn, "high_water_ms", Some(hw))?;
+    Ok((Now { now, hw, jump: since.is_some() }, since, last, accepted))
+}
+
+fn clock_rule(conn: &Connection, w: i64, force: bool) -> rusqlite::Result<Now> {
+    let (n, since, last, accepted) = judge(conn, w, force)?;
+    if accepted {
+        meta_put(conn, "prune_hold_until_ms", Some(w + DAY))?;
+    }
+    meta_put(conn, "high_water_ms", Some(n.hw))?;
     meta_put(conn, "jump_since_ms", since)?;
     meta_put(conn, "jump_last_w_ms", last)?;
-    Ok(Now { now, hw, jump: since.is_some() })
+    Ok(n)
 }
 
 // ---- rows and the one recall path ----
@@ -2556,7 +2573,7 @@ pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Tr
             Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session },
         };
         let set: Vec<i64> = affected.iter().map(|r| r.id).collect();
-        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set), &who, w)?;
+        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set), &who, ms(s.retention_checkpoint), w)?;
         Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade, superseded })
     })()?;
     tx.commit()?;
@@ -2743,7 +2760,7 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
     tx.execute(&format!("DELETE FROM meta WHERE k IN ({})", marks.join(", ")), [])?;
     // a document may hold a copy of the purged text: every document of the project is cleared, and the closed turns that could write
     // it back are consumed without a summary, in this transaction (0028 spec 8)
-    let documents = crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::All, &crate::handoff::Who::USER, w)?.len();
+    let documents = crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::All, &crate::handoff::Who::USER, ms(s.retention_checkpoint), w)?.len();
     let turns = crate::summarizer::turn::consume_closed(&tx, &crate::handoff::Within::Project(project), ms(s.retention_checkpoint))?;
     tx.commit()?;
     Ok(PurgeOutcome::Done(Purged { deleted: ids, documents, turns, complete: finish_delete(conn)? }))

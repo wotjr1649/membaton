@@ -691,10 +691,10 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
     let mut seeded = None;
     if meta_get(&tx, "schema_version")?.as_deref() == Some("12") {
         tx.execute_batch(MIGRATE_13)?;
-        // the seed is an edit at the migration's `:now` (the guarded clock when it is known, read only, else the wall clock) that lives
-        // `retention.checkpoint` from then: the setting beside the database (the default when the file cannot be read)
+        // the seed judges liveness and stamps its edit with the clock rule's `:now` for the wall clock (computed read only: the migration records no
+        // clock state) and lives `retention.checkpoint` from then: the setting beside the database (the default when the file cannot be read)
         let wall = crate::policy::wall_ms();
-        let now = crate::policy::peek_now(&tx, wall)?.unwrap_or(wall);
+        let now = crate::policy::rule_now(&tx, wall)?;
         let retention = Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings.retention_checkpoint).unwrap_or(std::time::Duration::from_secs(30 * 86_400));
         seeded = Some(crate::handoff::seed(&tx, now, crate::policy::ms(retention))?);
         indexed = true;

@@ -53,6 +53,9 @@ impl Core {
         let mut conn = db::open_with(&dir.join("membaton.db"), Some(&token)).map_err(|e| format!("cannot open the database: {e}"))?;
         db::reindex_if_stale(&mut conn).map_err(|e| format!("cannot reindex the database: {e}"))?;
         summarizer::path_forms(&mut conn).map_err(|e| format!("cannot update the stored transcript paths: {e}"))?;
+        // the deletions that run without settings in hand (an exclusion adopted in a hook) use the retention this daemon loaded
+        conn.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", rusqlite::params![crate::handoff::RETENTION_KEY, policy::ms(settings.retention_checkpoint).to_string()])
+            .map_err(|e| format!("cannot record the handoff retention: {e}"))?;
         let summarizer = summarizer::State::new(dir, &settings.summarizer);
         Ok(Core { conn: Mutex::new(conn), scoper: Scoper::new(git, user_home), settings, token, git_states: Mutex::default(), summarizer, language: crate::language::user(), start_errors: Vec::new(), tick_state: Mutex::default(), mcp_eras: Mutex::default(), drift_seen: Mutex::default() })
     }
@@ -675,13 +678,9 @@ impl Core {
                             .query_row("SELECT min(state_changed_ms) FROM memory WHERE forget_root_id=?1 AND state='forgotten'", [root_id], |r| r.get(0))
                             .map_err(db)?;
                         let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
-                        // a document may still hold a copy of a forgotten checkpoint's text (0028 spec 8)
-                        let ids: Vec<i64> = forgotten.iter().copied().chain(cascade.iter().map(|c| c["id"].as_i64().unwrap_or(0))).chain(superseded.iter().copied()).collect();
-                        let checkpoint: bool = self
-                            .conn()
-                            .query_row("SELECT EXISTS(SELECT 1 FROM memory WHERE kind='checkpoint' AND id IN (SELECT value FROM json_each(?1)))", [json!(ids).to_string()], |r| r.get(0))
-                            .map_err(db)?;
-                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": checkpoint}))
+                        // a document may hold a copy of what was forgotten (0028 spec 8): the answer says so whenever the project has one; documents are not searched
+                        let documents = crate::handoff::has_documents(&self.conn(), p).map_err(db)?;
+                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": documents}))
                     }
                     ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
                     ForgetOutcome::NotAllowed(m) => Err(m),
