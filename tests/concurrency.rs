@@ -1385,6 +1385,8 @@ fn lineage_d_schema_4_closure_migrates_within_120_seconds() {
     let t = Instant::now();
     let (l, generated) = {
         let mut c = membaton::db::open(&p).unwrap();
+        // the task objects schema 13 dropped come back first: the chain down to schema 4 drops what an older schema added from them
+        add_task_objects(&c);
         to_schema_4(&c);
         let tx = c.transaction().unwrap();
         let mut seq = 0;
@@ -1779,12 +1781,12 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
             let p = query_plan(&c, &format!("SELECT m.id FROM memory m INDEXED BY {index} WHERE {live} AND {tail}"), &args);
             assert!(p.contains(index) && !p.contains("TEMP B-TREE"), "{index}: {p}");
         }
-        // the prompt delta of a session far behind the range: the production page walks seq (the selected head by its key) and the production
-        // count reads index entries only
-        let (zero, top, head) = (0i64, i64::MAX, Some(1i64));
-        let dargs: Vec<&dyn rusqlite::ToSql> = vec![&now, &project, &zero, &"codex", &"t00", &head, &top, &mine];
+        // the prompt delta of a session far behind the range: the production page walks seq in the range of the one delta index (the selected head is
+        // retired, so no second branch reads a row by its key) and the production count reads index entries only
+        let (zero, top) = (0i64, i64::MAX);
+        let dargs: Vec<&dyn rusqlite::ToSql> = vec![&now, &project, &zero, &"codex", &"t00", &top];
         let page = query_plan(&c, &membaton::inject::delta_page_sql(30), &dargs);
-        assert!(page.contains("memory_delta") && page.contains("INTEGER PRIMARY KEY") && !page.contains("TEMP B-TREE") && !page.contains("SCAN m"), "delta page: {page}");
+        assert!(page.contains("memory_delta (project_id=? AND seq>? AND seq<?)") && !page.contains("TEMP B-TREE") && !page.contains("SCAN m"), "delta page: {page}");
         let sql = membaton::inject::delta_count_sql();
         let cplan = query_plan(&c, &sql, &dargs);
         assert!(cplan.contains("COVERING INDEX memory_delta") && !cplan.contains("SCAN m"), "delta count: {cplan}");
@@ -1813,6 +1815,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let steps = Steps::on(&c);
         let tq = Instant::now();
         let a = inject::assemble(&c, &StartCtx { session: &ses, git: &git, settings: &s }, now).unwrap().expect("a start block");
+        // the start's second block is the worktree's document, which `assemble` leaves to the start (0028 P2): its read is part of what the start costs
+        let read = handoff::read(&c, membaton::delivery::Record::default().home(), &project, &mine, now).unwrap();
         let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
         eprintln!("P5 capacity: session start {took:?}, {units} step units, {built} rows built");
         // the 15 decisions shown; the document is read by its key and builds no memory row
@@ -1824,15 +1828,15 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         }
         // no old checkpoint is ever a start part: the second block is the worktree's document and nothing else carries a goal
         assert!(!a.render().contains("w0 09999") && !a.render().contains("zqjjjj"), "an old checkpoint reached the start");
-        let d = a.document.as_ref().expect("the worktree's document is the second block of the start");
+        let handoff::Read::Doc(Some(doc)) = read else { panic!("the worktree's document is the second block of the start") };
         // the document read by a plain query, not through the read under test: its revision, goal and items
         let (rev, goal): (i64, String) = c.query_row("SELECT revision, goal FROM handoff WHERE worktree_id = ?1 AND project_id = ?2", [&mine, &project], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         let items: BTreeSet<String> = {
             let mut st = c.prepare("SELECT text FROM handoff_item WHERE worktree_id = ?1").unwrap();
             st.query_map([&mine], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
-        assert_eq!((d.doc.revision, d.doc.goal.as_str()), (rev, goal.as_str()));
-        assert_eq!(d.doc.items.iter().map(|i| i.text.clone()).collect::<BTreeSet<_>>(), items, "the items of the document are the stored ones");
+        assert_eq!((doc.revision, doc.goal.as_str()), (rev, goal.as_str()));
+        assert_eq!(doc.items.iter().map(|i| i.text.clone()).collect::<BTreeSet<_>>(), items, "the items of the document are the stored ones");
         assert_eq!(items.len(), 4);
         // 15 decisions in all (the 20 user ones first), the rest counted
         assert_eq!((a.cli.len(), a.agent.len(), a.omitted), (15, 0, 1_020 - 15));
