@@ -116,7 +116,7 @@ pub fn accept_jump(conn: &Connection, w: i64) -> rusqlite::Result<Now> {
 }
 
 /// The `:now` of the clock rule for the wall clock `w`, computed without recording anything: what `clock` would answer, for work that must not change the clock
-/// state (the schema migration's seed). Unlike `peek_now` it answers in every state: a backward jump gives `high_water_ms`, a jump that the rule would accept
+/// state (the schema migration's release of the held expiries). Unlike `peek_now` it answers in every state: a backward jump gives `high_water_ms`, a jump that the rule would accept
 /// by now gives `w`, and before any clock was recorded `w`.
 pub fn rule_now(conn: &Connection, w: i64) -> rusqlite::Result<i64> {
     Ok(judge(conn, w, false)?.0.now)
@@ -1563,14 +1563,6 @@ pub const HELD_SQL: &str = "253402300799999";
 /// however late it was stored. The mark is one `meta` row under the exact memory id (ids are never reused), removed with the row.
 pub const NOT_SEGREGATED: &str = "NOT EXISTS (SELECT 1 FROM meta WHERE k = 'seg_' || m.id)";
 
-pub fn is_segregated(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k = ?1)", [format!("seg_{id}")], |r| r.get(0))
-}
-
-/// How a task meets its head: the task names the row as its head, the row names the task back and is a checkpoint. A task has no project or
-/// worktree of its own: the head's are its scope, so a missing or disagreeing head gives a task no standing anywhere (P8d4).
-pub const TASK_HEAD_ON: &str = "t.head_id = m.id AND t.id = m.task_id AND m.kind = 'checkpoint'";
-
 /// A new task whose head is the checkpoint `id`, which keeps its ordinary `deadline` in the task. Returns the task; the row is linked by the caller.
 fn new_task(tx: &Connection, id: i64, deadline: i64, now: i64) -> rusqlite::Result<i64> {
     tx.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", params![now, id, deadline])?;
@@ -1862,7 +1854,7 @@ pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Tr
         for r in f.chain.iter().filter(|r| r.standing && r.state == "active") {
             standing_event(&tx, project, r.id, "retired", now)?;
         }
-        // the goal and items of a handoff document that were migrated from a row of the set go with it (0028 spec 8)
+        // the goal and items of a handoff document that carry a row of the set as their source go with it (0028 spec 8)
         let who = match trust {
             Trust::User => crate::handoff::Who::USER,
             Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session },

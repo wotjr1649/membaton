@@ -1610,7 +1610,7 @@ fn schema_8_migrates_to_13_releasing_each_held_checkpoint_to_the_later_of_its_de
     };
     assert!(backups(dir.path()).is_empty());
     let (lo, c, hi) = (policy::wall_ms(), db::open(&p).unwrap(), policy::wall_ms());
-    // the schema 9 step still holds each unfinished one (the seed reads the tasks), and the end of schema 13 gives the holds back as ordinary expiries:
+    // the schema 9 step still holds each unfinished one (the release at the end of schema 13 reads the tasks), and the end of schema 13 gives the holds back as ordinary expiries:
     // past the retention every one of them has expired like any other checkpoint
     assert_eq!(live_ids(&c, l.hw + 25 * D), l.protect, "within the retention every one that was held is readable");
     assert_eq!(live_ids(&c, l.hw + 120 * D), Vec::<i64>::new(), "and none is held for ever");
@@ -1663,7 +1663,7 @@ fn many_openers_of_a_schema_8_database_with_unfinished_checkpoints_migrate_and_r
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("13"));
     assert_eq!(strings(&c, LEGACY_ROWS), rows);
     assert_eq!(expiries(&c, &l.other), others);
-    assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM handoff", [], |r| r.get(0)).unwrap(), 2, "one document per worktree with a live unfinished checkpoint, made once");
+    assert_eq!(c.query_row::<i64, _, _>("SELECT count(*) FROM handoff", [], |r| r.get(0)).unwrap(), 0, "no document, whatever the live unfinished checkpoints");
     assert_eq!(backups(dir.path()).len(), 1, "one migration, one backup: a loser removes the backup it made");
 }
 
@@ -2354,7 +2354,7 @@ fn store_12(dir: &TempDir) -> (std::path::PathBuf, i64, [i64; 2]) {
     let at = policy::wall_ms();
     let c = db::open(&home.join("membaton.db")).unwrap();
     policy::clock(&c, at).unwrap();
-    // the newest work is read first by the seed: A (deadline in 30 days, later than the setting) and B (deadline in 3 days, earlier than it)
+    // the held heads: A (deadline in 30 days, later than the setting) and B (deadline in 3 days, earlier than it)
     let a = common::Legacy { open: &["A is still open"], expires_ms: Some(at + 30 * D), ..common::Legacy::new("s1", "Goal of A", &[]) }.seed(&c, at - D);
     let b = common::Legacy { open: &["B is still open"], expires_ms: Some(at + 3 * D), ..common::Legacy::new("s2", "Goal of B", &[]) }.seed(&c, at - 2 * D);
     common::Legacy { worktree: "f", expires_ms: Some(at + 20 * D), ..common::Legacy::new("s3", "Finished goal", &[]) }.seed(&c, at - D);
@@ -2382,12 +2382,9 @@ const LEGACY_META_GONE: [&str; 5] = ["seg_9001", "seg_zz", "rst_9001", "ctlr_abc
 /// What the end of schema 13 leaves, read on the migrated store.
 fn assert_end_of_13(c: &Connection, at: i64, lo: i64, hi: i64, held: [i64; 2], rows: &[String], fresh: &Connection) {
     assert_eq!(db::meta_get(c, "schema_version").unwrap().as_deref(), Some("13"));
-    // the seed read the task objects before they were dropped: the document of `w` holds the open item of the second open task head too
-    let doc = membaton::handoff::load(c, "p", "w").unwrap().expect("the seed made a document");
-    let open: Vec<String> = doc.section(membaton::handoff::Section::Open).map(|i| i.text.clone()).collect();
-    assert_eq!((doc.goal.as_str(), open.len()), ("Goal of A", 2), "{open:?}");
-    assert!(open.contains(&"A is still open".to_string()) && open.contains(&"B is still open".to_string()), "{open:?}");
-    assert_eq!(membaton::handoff::load(c, "p", "f").unwrap().expect("the finished one seeds a finished document").goal, "Finished goal");
+    // no document is made, whatever the live and held checkpoints: a worktree's document begins with its first edit (0029)
+    assert_eq!(count(c, "SELECT (SELECT count(*) FROM handoff) + (SELECT count(*) FROM handoff_item) + (SELECT count(*) FROM handoff_rev) + (SELECT count(*) FROM handoff_event)"), 0);
+    assert!(membaton::handoff::load(c, "p", "w").unwrap().is_none() && membaton::handoff::load(c, "p", "f").unwrap().is_none());
     // the held rows: max(their own deadline, now + retention.checkpoint from the settings file beside the database), no sentinel left
     let ten = 10 * D;
     let a: i64 = c.query_row("SELECT expires_ms FROM memory WHERE id=?1", [held[0]], |r| r.get(0)).unwrap();
@@ -2418,7 +2415,7 @@ fn assert_end_of_13(c: &Connection, at: i64, lo: i64, hi: i64, held: [i64; 2], r
 }
 
 #[test]
-fn schema_12_migrates_to_13_dropping_the_task_objects_after_the_seed_and_releasing_the_held_heads_and_the_ledger_and_meta_rows_of_the_retired_features() {
+fn schema_12_migrates_to_13_making_no_document_dropping_the_task_objects_and_releasing_the_held_heads_and_the_ledger_and_meta_rows_of_the_retired_features() {
     let dir = TempDir::new("m13");
     let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
     let (home, at, held) = store_12(&dir);
@@ -2433,6 +2430,8 @@ fn schema_12_migrates_to_13_dropping_the_task_objects_after_the_seed_and_releasi
     };
     let (lo, c, hi) = (policy::wall_ms(), db::open(&p).unwrap(), policy::wall_ms());
     assert_end_of_13(&c, at, lo, hi, held, &rows, &fresh);
+    let log = std::fs::read_to_string(home.join("logs").join("hook.log")).unwrap_or_default();
+    assert!(!log.contains("schema 13"), "the migration writes no log line: {log}");
     drop(c);
     let b = backups(&home);
     assert_eq!(b.len(), 1, "{b:?}");
@@ -2444,14 +2443,14 @@ fn schema_12_migrates_to_13_dropping_the_task_objects_after_the_seed_and_releasi
 }
 
 #[test]
-fn a_schema_13_migration_that_fails_at_the_drops_rolls_back_the_seed_the_release_and_the_withdrawals_and_a_retry_does_them_once() {
+fn a_schema_13_migration_that_fails_at_the_drops_rolls_back_the_release_and_the_withdrawals_and_a_retry_does_them_once() {
     let dir = TempDir::new("fail13");
     let fresh = db::open(&dir.path().join("fresh.db")).unwrap();
     let (home, at, held) = store_12(&dir);
     let p = home.join("membaton.db");
     let rows = {
         let c = Connection::open(&p).unwrap();
-        // the last drop of the end of schema 13 but two fails, after the seed, the release, the withdrawals, the deletions and the earlier drops
+        // the last drop of the end of schema 13 but two fails, after the release, the withdrawals, the deletions and the earlier drops
         c.execute_batch("ALTER TABLE session DROP COLUMN recheck_epoch;").unwrap();
         strings(&c, LEGACY_ROWS)
     };
@@ -2459,7 +2458,7 @@ fn a_schema_13_migration_that_fails_at_the_drops_rolls_back_the_seed_the_release
     {
         let c = Connection::open(&p).unwrap();
         assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("12"), "rolled back");
-        assert!(columns(&c, "handoff").is_empty() && columns(&c, "handoff_rev").is_empty(), "no document table, so no seed is left");
+        assert!(columns(&c, "handoff").is_empty() && columns(&c, "handoff_rev").is_empty(), "no handoff table is left");
         assert_eq!(count(&c, "SELECT count(*) FROM task"), 2);
         assert_eq!(count(&c, "SELECT count(*) FROM memory WHERE expires_ms = 253402300799999"), 2, "the holds are still held");
         assert_eq!(strings(&c, LEGACY_ROWS), rows);

@@ -1,10 +1,10 @@
 //! The living handoff document (0028 spec 1, 2, 6 and 8): one per worktree, a goal and items in five sections, edited by id.
-//! This is the store: reads, edits, the deletions that exclusion, forget, purge and clear make, expiry and the seed of schema 13.
+//! This is the store: reads, edits, the deletions that exclusion, forget, purge and clear make, and expiry.
 //! Revisions and item ids come from `meta.next_seq`, so none is reused. Nothing here injects, summarizes or answers a host.
 
 use crate::exclusion::{self, State};
 use crate::language::Language;
-use crate::policy::{self, HELD_EXPIRES};
+use crate::policy;
 use crate::redact::{self, Opts};
 use crate::sanitize::{self, Excess};
 use crate::scope::sha256_hex;
@@ -89,7 +89,7 @@ impl Actor {
     }
 }
 
-/// Who makes an edit: for an agent or a summary the host and the session; `user` and `migration` carry their own name as the host.
+/// Who makes an edit: for an agent or a summary the host and the session; `user` carries its own name as the host (`migration` is the actor of a pre-0029 build's seed and is only read).
 #[derive(Debug, Clone, Copy)]
 pub struct Who<'a> {
     pub actor: Actor,
@@ -98,11 +98,9 @@ pub struct Who<'a> {
 }
 
 impl Who<'static> {
-    pub const USER: Who<'static> = Who { actor: Actor::User, host: "user", session: None };
-    pub const MIGRATION: Who<'static> = Who { actor: Actor::Migration, host: "migration", session: None };
-}
+    pub const USER: Who<'static> = Who { actor: Actor::User, host: "user", session: None };}
 
-/// The session behind a goal or an item, when it was written, and the checkpoint it was migrated from.
+/// The session behind a goal or an item, when it was written, and the checkpoint a pre-0029 build migrated it from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Author {
     pub host: String,
@@ -129,7 +127,7 @@ pub struct Document {
     pub base_rev: i64,
     pub updated_ms: i64,
     pub expires_ms: i64,
-    /// The host of the last edit; `migration` or `user` for those edits.
+    /// The host of the last edit; `user` for the user's, `migration` only on a document a pre-0029 build seeded.
     pub host: String,
     /// In section order, then oldest first.
     pub items: Vec<Item>,
@@ -729,258 +727,4 @@ pub fn prune(conn: &Connection, now: i64, grace: i64, keep: i64) -> rusqlite::Re
     conn.execute("DELETE FROM handoff_rev WHERE at_ms + ?1 <= ?2", params![keep, now])?;
     conn.execute("DELETE FROM handoff_event WHERE at_ms + ?1 <= ?2", params![keep, now])?;
     Ok(n)
-}
-
-// ---- the seed of schema 13 ----
-
-/// What the seed did, for the migration's log line.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Seeded {
-    /// Worktrees that had a live eligible checkpoint, and the documents made from them.
-    pub worktrees: usize,
-    pub documents: usize,
-    /// Items taken from other open task heads.
-    pub from_heads: usize,
-    /// Items judged and left out: no room in their section (the heads after the sections filled were never read).
-    pub dropped: usize,
-    pub cut: usize,
-    /// Items skipped as exact duplicates of an item already in their section.
-    pub duplicates: usize,
-    /// Checkpoint bodies read (by key: the chosen checkpoint and the task heads that were needed) and metadata rows judged, for the bound a test pins.
-    pub bodies: usize,
-    pub scanned: usize,
-}
-
-impl Seeded {
-    pub fn line(&self) -> String {
-        format!(
-            "schema 13 seed: {} documents from {} worktrees, {} items from other open task heads, {} items dropped for the limits, {} cut, {} exact duplicates skipped",
-            self.documents, self.worktrees, self.from_heads, self.dropped, self.cut, self.duplicates
-        )
-    }
-}
-
-fn cut_to(text: &str, max: usize) -> (String, bool) {
-    if text.chars().count() <= max {
-        return (text.into(), false);
-    }
-    (text.chars().take(max.saturating_sub(1)).chain(std::iter::once('…')).collect(), true)
-}
-
-struct Seed {
-    goal: Option<(String, Author)>,
-    items: Vec<(Section, String, Author)>,
-    stats: Seeded,
-}
-
-impl Seed {
-    /// The item, cut to its section's limit with "…" and dropped when its section has no room (count or characters) left.
-    fn put(&mut self, s: Section, text: &str, by: &Author, from_head: bool) {
-        let one: String = clean(text);
-        if one.trim().is_empty() {
-            return;
-        }
-        let (max_items, max_chars) = s.limit();
-        let (t, cut) = cut_to(&one, max_chars);
-        let have = self.items.iter().filter(|(x, ..)| *x == s);
-        if have.clone().any(|(_, x, _)| *x == t) {
-            self.stats.duplicates += 1;
-        } else if have.clone().count() >= max_items || have.map(|(_, x, _)| x.chars().count()).sum::<usize>() + t.chars().count() > max_chars {
-            self.stats.dropped += 1;
-        } else {
-            self.stats.cut += usize::from(cut);
-            self.stats.from_heads += usize::from(from_head);
-            self.items.push((s, t, by.clone()));
-        }
-    }
-
-    /// Whether the section cannot take another item (its count is reached or its characters are used up).
-    fn full(&self, s: Section) -> bool {
-        let (max_items, max_chars) = s.limit();
-        let have = self.items.iter().filter(|(x, ..)| *x == s);
-        have.clone().count() >= max_items || have.map(|(_, x, _)| x.chars().count()).sum::<usize>() >= max_chars
-    }
-}
-
-/// Whether the checkpoint may seed (0028 spec 6): not kept apart, not written by an excluded session, no forgotten ancestor.
-fn eligible(conn: &Connection, id: i64, host: &str, session: Option<&str>) -> rusqlite::Result<bool> {
-    if policy::is_segregated(conn, id)? {
-        return Ok(false);
-    }
-    if let Some(s) = session
-        && exclusion::is_marked(conn, host, s)?
-    {
-        return Ok(false);
-    }
-    let blocked: bool = conn.prepare_cached(&policy::forgotten_ancestor_sql())?.query_row(rusqlite::named_params! {":id": id}, |r| r.get(0))?;
-    Ok(!blocked)
-}
-
-/// The rows of a keyset page: what a candidate is judged on, no body.
-struct Meta {
-    id: i64,
-    host: String,
-    session: Option<String>,
-    occurred: i64,
-    seq: i64,
-    /// A protected head of a task that is still open.
-    held: bool,
-}
-
-const PAGE: usize = 64;
-
-/// The query of one keyset page of a worktree's checkpoints (a group of `memory_ckpt_worktree`): parameters project, worktree, now, group (1 = protected),
-/// and the cursor (`occurred_ms`, `seq`) of the last row of the page before it. The cursor is one row value, so the index is entered after the whole cursor
-/// and rows that were passed (rows of the same time with a greater `seq` included) are never walked again. Public for the tests that read its plan and its steps.
-pub fn page_sql() -> String {
-    format!(
-        "SELECT m.id, m.host, m.session_id, m.occurred_ms, m.seq,
-                (m.expires_ms = {HELD_EXPIRES} AND EXISTS (SELECT 1 FROM task t WHERE {} AND t.closed_ms IS NULL))
-           FROM memory m INDEXED BY memory_ckpt_worktree
-          WHERE m.state='active' AND m.kind='checkpoint' AND m.expires_ms > ?3 AND m.project_id=?1 AND m.worktree_id=?2
-            AND (m.expires_ms = {HELD_EXPIRES}) = ?4 AND (m.occurred_ms, m.seq) < (?5, ?6)
-          ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT {PAGE}",
-        policy::TASK_HEAD_ON
-    )
-}
-
-/// The query of the seed's walk over worktrees: the first (project, worktree) of a live checkpoint after the cursor `(?1, ?2)`, seeking with the whole
-/// composite cursor, so the worktrees (and the projects) that were passed are not walked again. Public for the tests that read its plan and its steps.
-pub const NEXT_WORKTREE: &str = "SELECT m.project_id, m.worktree_id FROM memory m INDEXED BY memory_ckpt_worktree
-      WHERE m.kind='checkpoint' AND m.state='active' AND (m.project_id, m.worktree_id) > (?1, ?2)
-      ORDER BY m.project_id, m.worktree_id LIMIT 1";
-
-/// One of the two ordered groups of a worktree's live checkpoints in `memory_ckpt_worktree` (ordinary, protected), read newest work first in keyset pages of
-/// metadata: the work-order index is the only thing walked, and a page is read only when the one before it is used up.
-struct Stream<'a> {
-    conn: &'a Connection,
-    project: &'a str,
-    worktree: &'a str,
-    now: i64,
-    protected: bool,
-    after: (i64, i64),
-    buf: std::collections::VecDeque<Meta>,
-    done: bool,
-}
-
-impl<'a> Stream<'a> {
-    fn new(conn: &'a Connection, project: &'a str, worktree: &'a str, now: i64, protected: bool) -> Stream<'a> {
-        Stream { conn, project, worktree, now, protected, after: (i64::MAX, i64::MAX), buf: Default::default(), done: false }
-    }
-
-    fn fill(&mut self) -> rusqlite::Result<()> {
-        let rows: Vec<Meta> = self
-            .conn
-            .prepare_cached(&page_sql())?
-            .query_map(params![self.project, self.worktree, self.now, i64::from(self.protected), self.after.0, self.after.1], |r| {
-                Ok(Meta { id: r.get(0)?, host: r.get(1)?, session: r.get(2)?, occurred: r.get(3)?, seq: r.get(4)?, held: r.get(5)? })
-            })?
-            .collect::<Result<_, _>>()?;
-        self.done = rows.len() < PAGE;
-        if let Some(l) = rows.last() {
-            self.after = (l.occurred, l.seq);
-        }
-        self.buf.extend(rows);
-        Ok(())
-    }
-
-    fn peek(&mut self) -> rusqlite::Result<Option<(i64, i64)>> {
-        if self.buf.is_empty() && !self.done {
-            self.fill()?;
-        }
-        Ok(self.buf.front().map(|m| (m.occurred, m.seq)))
-    }
-
-    fn pop(&mut self) -> Option<Meta> {
-        self.buf.pop_front()
-    }
-}
-
-/// The next candidate of the two groups in work order.
-fn merged(ordinary: &mut Stream, held: &mut Stream) -> rusqlite::Result<Option<Meta>> {
-    Ok(match (ordinary.peek()?, held.peek()?) {
-        (None, None) => None,
-        (Some(_), None) => ordinary.pop(),
-        (None, Some(_)) => held.pop(),
-        (Some(a), Some(b)) => if a >= b { ordinary.pop() } else { held.pop() },
-    })
-}
-
-fn body_of(conn: &Connection, id: i64) -> rusqlite::Result<policy::Checkpoint> {
-    let (title, body): (String, String) = conn.query_row("SELECT title, body FROM memory WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(policy::Checkpoint::from_parts(&title, &body))
-}
-
-/// The seed of schema 13, an edit at the migration's `now` (actor `migration`): for each worktree the first live eligible checkpoint in work order gives the
-/// goal, `changed`, `verified` as `tried`, `open`, `next` and `why` as one `agreed` item; then the `open` and `next` items of the worktree's other
-/// open task heads that pass the same test, newest work first, while the limits allow. A held head is live while its task is open, whatever its ordinary
-/// deadline. Bounded reads: the worktrees are walked by key, each one's checkpoints in keyset pages of metadata from the work-order index (eligibility is judged
-/// on that), and a body is read by key only for the chosen checkpoint and the heads that are needed (the heads stop once `open` and `next` are full).
-pub fn seed(conn: &Connection, now: i64, retention_ms: i64) -> rusqlite::Result<Seeded> {
-    let mut total = Seeded::default();
-    let mut after = (String::new(), String::new());
-    loop {
-        let next: Option<(String, String)> = conn
-            .query_row(
-                NEXT_WORKTREE,
-                [&after.0, &after.1],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((project, worktree)) = next else { break };
-        after = (project.clone(), worktree.clone());
-        let (mut ordinary, mut held) = (Stream::new(conn, &project, &worktree, now, false), Stream::new(conn, &project, &worktree, now, true));
-        let mut first = None;
-        while let Some(c) = merged(&mut ordinary, &mut held)? {
-            total.scanned += 1;
-            if eligible(conn, c.id, &c.host, c.session.as_deref())? {
-                first = Some(c);
-                break;
-            }
-        }
-        let Some(p) = first else { continue };
-        total.worktrees += 1;
-        let by = |c: &Meta| Author { host: c.host.clone(), session: c.session.clone(), at_ms: c.occurred, source: Some(c.id) };
-        let mut seed = Seed { goal: None, items: Vec::new(), stats: Seeded::default() };
-        let cp = body_of(conn, p.id)?;
-        total.bodies += 1;
-        let (goal, cut) = cut_to(&clean(&cp.goal), GOAL_CHARS);
-        seed.stats.cut += usize::from(cut);
-        if !goal.trim().is_empty() {
-            seed.goal = Some((goal, by(&p)));
-        }
-        let a = by(&p);
-        for (s, texts) in [(Section::Changed, &cp.changed), (Section::Tried, &cp.verified), (Section::Open, &cp.open), (Section::Next, &cp.next), (Section::Agreed, &vec![cp.why.clone()])] {
-            for t in texts {
-                seed.put(s, t, &a, false);
-            }
-        }
-        // the other open task heads, newest work first; the ordinary group is not read any further
-        while !(seed.full(Section::Open) && seed.full(Section::Next)) {
-            let Some(h) = (if held.peek()?.is_some() { held.pop() } else { None }) else { break };
-            total.scanned += 1;
-            if !h.held || !eligible(conn, h.id, &h.host, h.session.as_deref())? {
-                continue;
-            }
-            let cp = body_of(conn, h.id)?;
-            total.bodies += 1;
-            let a = by(&h);
-            for (s, texts) in [(Section::Open, &cp.open), (Section::Next, &cp.next)] {
-                for t in texts {
-                    seed.put(s, t, &a, true);
-                }
-            }
-        }
-        total.from_heads += seed.stats.from_heads;
-        total.dropped += seed.stats.dropped;
-        total.cut += seed.stats.cut;
-        total.duplicates += seed.stats.duplicates;
-        if seed.goal.is_none() && seed.items.is_empty() {
-            continue;
-        }
-        let ch = Change { restart: false, remove: Vec::new(), goal: seed.goal, add: seed.items };
-        apply(conn, (&project, &worktree), &Who::MIGRATION, &ch, now, retention_ms, None)?;
-        total.documents += 1;
-    }
-    Ok(total)
 }

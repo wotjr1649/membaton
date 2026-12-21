@@ -1,4 +1,4 @@
-//! 0028 P1 (U234): the living handoff document's store, its schema-13 migration and seed, its deletions (exclusion, forget, purge, clear)
+//! 0028 P1 (U234): the living handoff document's store, its schema-13 migration (which makes no document), its deletions (exclusion, forget, purge, clear)
 //! and the commands that show and clear it. No MCP tool or injection exists yet (P2). Synthetic homes and ports only.
 use crate::common;
 
@@ -82,6 +82,15 @@ fn ckpt(c: &mut Connection, host: &str, sid: &str, wt: &str, goal: &str, changed
     // the retired writer also kept the verified list in the body
     c.execute("UPDATE memory SET body = json_set(body, '$.verified', json('[\"cargo test is green\"]')) WHERE id = ?1", [id]).unwrap();
     id
+}
+
+/// A document as a pre-0029 migration left it, built directly: worktree "w" holds a goal and three items of the session `A`, and the goal and every item name
+/// the checkpoint `id` as their source (`goal_source` and `source_memory_id`; nothing writes either any more).
+fn migrated_document(c: &mut Connection, id: i64, at: i64) {
+    let e = Edit { goal: Some("Goal X"), add: vec![(Section::Changed, "Changed X"), (Section::Open, "Open X"), (Section::Next, "Next X")], ..Edit::default() };
+    applied(&put(c, &A, e, at));
+    c.execute("UPDATE handoff SET goal_source = ?1 WHERE worktree_id = 'w'", [id]).unwrap();
+    c.execute("UPDATE handoff_item SET source_memory_id = ?1 WHERE worktree_id = 'w'", [id]).unwrap();
 }
 
 fn texts_of(d: &Document, s: Section) -> Vec<String> {
@@ -580,37 +589,44 @@ fn reads_and_writes_by_key_stay_within_the_hook_budget_for_a_full_document_of_24
 // ---- forget, purge, clear against documents; the consumption of closed turns ----
 
 #[test]
-fn a_forget_removes_the_seeded_goal_and_items_of_its_checkpoint_and_nothing_else() {
-    // seeded by the real migration (the seed reads task objects that only a schema-12 database has)
-    let mut id = 0;
-    let (_dir, _home, mut c, at) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &["Next X"], &[], n));
-    let seeded = doc(&c);
-    assert_eq!(seeded.goal, "Goal X");
-    assert!(seeded.goal_by.as_ref().unwrap().source == Some(id) && seeded.items.iter().all(|i| i.by.source == Some(id)), "{seeded:?}");
-    applied(&put(&mut c, &B, add(Section::Agreed, "Manual note"), at + 1000));
-    forget_confirmed(&mut c, "p", Target::Id(id), Trust::User, &st(), at + 2000).unwrap();
-    let after = doc(&c);
-    assert_eq!((after.goal.as_str(), after.items.len(), texts_of(&after, Section::Agreed)), ("", 1, vec!["Manual note".to_string()]));
-    assert_eq!(after.base_rev, seeded.base_rev, "a cut keeps the content's beginning");
-    let last: (String, i64, i64) = c.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+fn a_forget_removes_the_goal_and_items_that_name_its_checkpoint_as_their_source_and_nothing_else() {
+    // a document as a pre-0029 migration left it, built directly: the goal and the items carry the checkpoint's id in both source columns
+    let mut d = db();
+    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    let other = ckpt(&mut d.conn, "codex", "S1", "w", "Another old goal", &["another"], &[], &[], &[], T0 + 1);
+    migrated_document(&mut d.conn, id, T0 + 500);
+    let before = doc(&d.conn);
+    assert_eq!(before.goal, "Goal X");
+    assert!(before.goal_by.as_ref().unwrap().source == Some(id) && before.items.len() == 3 && before.items.iter().all(|i| i.by.source == Some(id)), "{before:?}");
+    // unrelated content: a note of another author with no source, and one that names another checkpoint
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Item of another checkpoint"), T0 + 1500));
+    d.conn.execute("UPDATE handoff_item SET source_memory_id = ?1 WHERE text = 'Item of another checkpoint'", [other]).unwrap();
+    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
+    let after = doc(&d.conn);
+    assert_eq!((after.goal.as_str(), after.items.len(), texts_of(&after, Section::Agreed)), ("", 2, vec!["Manual note".to_string(), "Item of another checkpoint".to_string()]));
+    assert_eq!(after.base_rev, before.base_rev, "a cut keeps the content's beginning");
+    let last: (String, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(last, ("user".to_string(), 1, 1));
 }
 
 #[test]
-fn a_purge_clears_every_document_of_the_project_and_nothing_of_another_project() {
-    let mut id = 0;
-    let (_dir, _home, mut c, at) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], n));
-    applied(&put(&mut c, &B, add(Section::Agreed, "Manual note"), at + 1000));
-    applied(&handoff::edit(&mut c, "p", "w2", &A, &add(Section::Open, "elsewhere"), &ctx(), at + 2000).unwrap());
-    applied(&handoff::edit(&mut c, "q", "wq", &A, &add(Section::Open, "another project"), &ctx(), at + 3000).unwrap());
-    let plan = policy::purge_plan(&mut c, "p", Target::Id(id), &st(), at + 4000).unwrap().unwrap();
-    assert_eq!(plan.documents, [("w".to_string(), doc(&c).revision), ("w2".to_string(), handoff::load(&c, "p", "w2").unwrap().unwrap().revision)]);
-    let PurgeOutcome::Done(p) = policy::purge_planned(&mut c, "p", Target::Id(id), &[id], &plan.documents, &st(), at + 5000).unwrap() else { panic!("done") };
+fn a_purge_clears_every_document_of_the_project_whatever_its_sources_and_nothing_of_another_project() {
+    let mut d = db();
+    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    migrated_document(&mut d.conn, id, T0 + 500);
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
+    applied(&handoff::edit(&mut d.conn, "p", "w2", &A, &add(Section::Open, "elsewhere"), &ctx(), T0 + 2000).unwrap());
+    applied(&handoff::edit(&mut d.conn, "q", "wq", &A, &add(Section::Open, "another project"), &ctx(), T0 + 3000).unwrap());
+    let c = &mut d.conn;
+    let plan = policy::purge_plan(c, "p", Target::Id(id), &st(), T0 + 4000).unwrap().unwrap();
+    assert_eq!(plan.documents, [("w".to_string(), doc(c).revision), ("w2".to_string(), handoff::load(c, "p", "w2").unwrap().unwrap().revision)]);
+    let PurgeOutcome::Done(p) = policy::purge_planned(c, "p", Target::Id(id), &[id], &plan.documents, &st(), T0 + 5000).unwrap() else { panic!("done") };
     assert_eq!(p.documents, 2);
-    assert!(doc(&c).is_empty() && handoff::load(&c, "p", "w2").unwrap().unwrap().is_empty());
-    assert!(handoff::documents(&c, "p").unwrap().is_empty());
-    assert_eq!(handoff::load(&c, "q", "wq").unwrap().unwrap().items.len(), 1, "another project's document stays");
-    assert!(!exists(&c, id));
+    assert!(doc(c).is_empty() && handoff::load(c, "p", "w2").unwrap().unwrap().is_empty());
+    assert!(handoff::documents(c, "p").unwrap().is_empty());
+    assert_eq!(handoff::load(c, "q", "wq").unwrap().unwrap().items.len(), 1, "another project's document stays");
+    assert!(!exists(c, id));
 }
 
 #[test]
@@ -733,13 +749,14 @@ fn a_deleting_edit_on_an_expired_document_restarts_it_and_uses_the_current_reten
 
 #[test]
 fn a_forget_on_an_expired_document_wipes_it_with_the_settings_retention() {
-    let mut id = 0;
-    let (_dir, _home, mut c, at) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], n));
-    applied(&put(&mut c, &B, add(Section::Agreed, "Manual note"), at + 1000));
-    let late = at + 31 * D;
-    walk(&c, late);
-    forget_confirmed(&mut c, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
-    let now = doc(&c);
+    let mut d = db();
+    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Old goal", &["old"], &[], &[], &[], T0);
+    migrated_document(&mut d.conn, id, T0 + 500);
+    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
+    let late = T0 + 31 * D;
+    walk(&d.conn, late);
+    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
+    let now = doc(&d.conn);
     assert!(now.is_empty(), "the note of another author is not revived: {now:?}");
     assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D));
 }
@@ -797,70 +814,26 @@ fn an_exclusion_finds_documents_through_the_author_indexes_among_many_unrelated_
     assert!(texts_of(&rig.doc(), Section::Agreed) == ["S2 agreed"]);
 }
 
-/// Checkpoints of one worktree, finished, newest last: ids oldest first.
-/// The seed on a schema-13 database made to look like schema 12 for it: the task objects, with each unfinished checkpoint heading its own open task.
-fn seed_with_tasks(c: &Connection, now: i64) -> handoff::Seeded {
-    add_task_objects(c);
-    hold_unfinished(c);
-    handoff::seed(c, now, MONTH).unwrap()
-}
-
-fn history(c: &mut Connection, n: usize, at: i64) -> Vec<i64> {
-    (0..n).map(|i| ckpt(c, "codex", "S1", "w", &format!("Goal {i}"), &[&format!("changed {i}")], &[], &[], &[], at + i as i64)).collect()
-}
-
-#[test]
-fn the_seed_walks_the_work_order_in_pages_and_reads_bodies_only_for_what_it_takes() {
-    let mut d = db();
-    // two open task heads written first (the oldest), then a large ordinary history above them
-    let h1 = ckpt(&mut d.conn, "codex", "S5", "w", "Head one", &[], &["Head one open"], &[], &[], T0);
-    let h2 = ckpt(&mut d.conn, "claude", "S6", "w", "Head two", &[], &["Head two open"], &["Head two next"], &[], T0 + 1);
-    let ids = history(&mut d.conn, 400, T0 + 100);
-    // the newest 70 cannot seed (kept apart): the walk crosses a page and goes on
-    for id in &ids[ids.len() - 70..] {
-        d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")]).unwrap();
-    }
-    let s = seed_with_tasks(&d.conn, T0 + 1000);
-    let doc = doc(&d.conn);
-    assert_eq!(doc.goal, format!("Goal {}", 400 - 71), "the newest eligible one, after the 70 skipped");
-    assert_eq!(texts_of(&doc, Section::Open), ["Head two open", "Head one open"], "newest head first");
-    assert_eq!(texts_of(&doc, Section::Next), ["Head two next"]);
-    assert_eq!((s.worktrees, s.documents, s.from_heads), (1, 1, 3), "three items from the two heads");
-    assert_eq!(s.bodies, 3, "the chosen checkpoint and the two heads, no other body of the 402 live ones");
-    assert_eq!(s.scanned, 71 + 2, "70 skipped, the chosen one and the two heads judged on metadata: the other ordinary rows are never read");
-    let _ = (h1, h2);
-}
-
-#[test]
-fn the_seed_stops_reading_heads_once_open_and_next_are_full() {
-    let mut d = db();
-    for i in 0..10 {
-        ckpt(&mut d.conn, "codex", &format!("H{i}"), "w", &format!("Head {i}"), &[], &[&format!("open {i}")], &[&format!("next {i}")], &[], T0 + i);
-    }
-    ckpt(&mut d.conn, "codex", "S1", "w", "Newest", &["done"], &[], &[], &[], T0 + 100);
-    let s = seed_with_tasks(&d.conn, T0 + 1000);
-    assert_eq!(texts_of(&doc(&d.conn), Section::Open).len(), 4);
-    assert_eq!(s.bodies, 1 + 4, "four heads fill open and next; the other six are not read");
-}
-
-/// A schema 12 database whose clock state is set after the checkpoints were written: the newer checkpoint expires at \`soon\`, the older one at \`later\`
-/// (both relative to the wall clock \`n\` of the write), the clock keys as given.
-fn clocked(hw: i64, since: Option<i64>, last: Option<i64>, soon: i64, later: i64) -> (TempDir, PathBuf, Connection, i64, String) {
-    let mut keys = String::new();
-    let (dir, home, c, n) = migrate(|c, n| {
-        ckpt(c, "codex", "S1", "w", "Older live", &["older"], &[], &[], &[], n);
-        let newer = ckpt(c, "codex", "S1", "w", "Newer expiring", &["newer"], &[], &[], &[], n + 1000);
-        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![newer, n + soon]).unwrap();
-        c.execute("UPDATE memory SET expires_ms = ?1 WHERE title = 'Older live'", [n + later]).unwrap();
+/// A schema 12 database with two held heads whose clock state is set after they were written: the far head's deadline (200 days) is later than any `:now` plus
+/// retention, the near head's (5 days) earlier; the clock keys as given.
+fn clocked(hw: i64, since: Option<i64>, last: Option<i64>) -> (TempDir, PathBuf, Connection, i64) {
+    migrate(|c, n| {
+        let far = ckpt(c, "codex", "S1", "w", "Far deadline", &[], &["far open"], &[], &[], n);
+        let near = ckpt(c, "codex", "S2", "w", "Near deadline", &[], &["near open"], &[], &[], n + 1000);
+        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![far, n + 200 * D]).unwrap();
+        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![near, n + 5 * D]).unwrap();
         c.execute("UPDATE meta SET v = ?1 WHERE k = 'high_water_ms'", [(n + hw).to_string()]).unwrap();
         for (k, v) in [("jump_since_ms", since), ("jump_last_w_ms", last)] {
             if let Some(v) = v {
                 c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?1, ?2)", params![k, (n + v).to_string()]).unwrap();
             }
         }
-        keys = format!("{hw} {since:?} {last:?}");
-    });
-    (dir, home, c, n, keys)
+    })
+}
+
+/// The released expiries of the far and the near head.
+fn released(c: &Connection) -> (i64, i64) {
+    (n(c, "SELECT expires_ms FROM memory WHERE title = 'Far deadline'"), n(c, "SELECT expires_ms FROM memory WHERE title = 'Near deadline'"))
 }
 
 fn clock_keys(c: &Connection) -> Vec<Option<String>> {
@@ -868,27 +841,27 @@ fn clock_keys(c: &Connection) -> Vec<Option<String>> {
 }
 
 #[test]
-fn the_seed_judges_and_stamps_with_the_clock_rule_through_a_backward_or_pending_jump_and_records_no_clock_state() {
-    // a backward jump: high water 10 days ahead of the wall clock, the newer checkpoint expired at it, the older one live at it
-    let (_d, _h, c, n, _) = clocked(10 * D, None, None, 5 * D, 15 * D);
-    let doc = at(&c, "w").expect("a document");
-    assert_eq!(doc.goal, "Older live", "the row expired at the rule's :now is not seeded, whatever the wall clock says");
-    assert_eq!((doc.updated_ms, doc.expires_ms), (n + 10 * D, n + 10 * D + MONTH), "stamped at high_water_ms");
+fn a_held_expiry_is_released_to_the_later_of_its_deadline_and_the_clock_rules_now_plus_retention_and_no_clock_key_is_written() {
+    // a backward jump: high water 10 days ahead of the wall clock, so the rule's `:now` is high_water_ms whatever the wall clock says
+    let (_d, _h, c, n) = clocked(10 * D, None, None);
+    assert!(at(&c, "w").is_none(), "the migration makes no document");
+    assert_eq!(released(&c), (n + 200 * D, n + 10 * D + MONTH), "the later deadline stays; the earlier one becomes high water plus retention");
     assert_eq!(clock_keys(&c), [Some((n + 10 * D).to_string()), None, None, None], "the migration changed no clock key");
     // the same while a pending jump is not yet an hour old: the rule still answers high_water_ms
-    let (_d, _h, c, n, _) = clocked(10 * D, Some(-60_000), Some(-30_000), 5 * D, 15 * D);
-    assert_eq!(at(&c, "w").unwrap().goal, "Older live");
-    assert_eq!(at(&c, "w").unwrap().updated_ms, n + 10 * D);
+    let (_d, _h, c, n) = clocked(10 * D, Some(-60_000), Some(-30_000));
+    assert_eq!(released(&c), (n + 200 * D, n + 10 * D + MONTH));
     assert_eq!(clock_keys(&c)[1..3], [Some((n - 60_000).to_string()), Some((n - 30_000).to_string())], "the pending jump is left as it was");
-    // a pending jump that the rule accepts by now (an hour of use) answers the wall clock: the newer checkpoint is live again
-    let (_d, _h, c, n, _) = clocked(10 * D, Some(-2 * H), Some(-60_000), 5 * D, 15 * D);
-    let doc = at(&c, "w").unwrap();
-    assert_eq!(doc.goal, "Newer expiring");
-    assert!(doc.updated_ms >= n && doc.updated_ms < n + H, "stamped at the wall clock the rule accepted, {}", doc.updated_ms - n);
+    // a pending jump that the rule accepts by now (an hour of use) answers the wall clock
+    let (_d, _h, c, n) = clocked(10 * D, Some(-2 * H), Some(-60_000));
+    let (far, near) = released(&c);
+    assert_eq!(far, n + 200 * D);
+    assert!(near >= n + MONTH && near < n + MONTH + H, "the wall clock the rule accepted plus retention, {}", near - n - MONTH);
     assert_eq!(clock_keys(&c)[0], Some((n + 10 * D).to_string()), "high water is left to the clock rule's own next call");
     // a forward jump not yet accepted: the wall clock
-    let (_d, _h, c, _, _) = clocked(-10 * D, None, None, 5 * D, 15 * D);
-    assert_eq!(at(&c, "w").unwrap().goal, "Newer expiring");
+    let (_d, _h, c, n) = clocked(-10 * D, None, None);
+    let (far, near) = released(&c);
+    assert_eq!(far, n + 200 * D);
+    assert!(near >= n + MONTH && near < n + MONTH + H, "{}", near - n - MONTH);
 }
 
 #[test]
@@ -922,7 +895,7 @@ fn an_empty_edit_with_an_event_key_is_recorded_replayed_and_conflicts() {
     assert_eq!((doc(&d.conn).revision, doc(&d.conn).items.len()), (rev, 1), "the expired document is untouched by a request with nothing in it");
 }
 
-// ---- the migration to schema 13 and its seed ----
+// ---- the migration to schema 13 (it makes no document) ----
 
 /// A database at schema 12 built by build (which writes legacy checkpoint rows on a fresh database, written at n, the wall clock), given the task
 /// objects schema 12 had (an unfinished checkpoint heads its own open task, as the retired writer made it), changed by tweak (a task closed, a deadline
@@ -969,136 +942,43 @@ fn snapshot(c: &Connection) -> String {
 }
 
 #[test]
-fn finished_work_seeds_a_finished_document_from_its_checkpoint() {
-    let mut id = 0;
-    let (_d, home, c, at_ms) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Ship the parser", &["Rewrote the parser"], &[], &[], &[], n));
-    let doc = at(&c, "w").expect("a document");
-    assert_eq!(doc.goal, "Ship the parser");
-    assert_eq!((texts_of(&doc, Section::Changed), texts_of(&doc, Section::Tried), texts_of(&doc, Section::Agreed)), (vec!["Rewrote the parser".to_string()], vec!["cargo test is green".to_string()], vec!["Because the old one was slow".to_string()]));
-    assert!(doc.finished() && !doc.is_empty());
-    let by = doc.goal_by.as_ref().unwrap();
-    assert_eq!((by.host.as_str(), by.session.as_deref(), by.source), ("codex", Some("S1"), Some(id)));
-    assert!(doc.items.iter().all(|i| i.by.host == "codex" && i.by.session.as_deref() == Some("S1") && i.by.source == Some(id)));
-    assert_eq!((doc.host.as_str(), doc.base_rev == doc.revision), ("migration", true));
-    assert!(doc.updated_ms >= at_ms && doc.expires_ms == doc.updated_ms + MONTH, "the document lives retention.checkpoint from the migration");
-    let rev: (String, Option<String>, i64) = c.query_row("SELECT actor, host, count(*) FROM handoff_rev", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-    assert_eq!(rev, ("migration".to_string(), None, 1));
-    assert!(hook_log(&home).contains("schema 13 seed: 1 documents from 1 worktrees"), "{}", hook_log(&home));
+fn a_migration_creates_no_document_whatever_the_checkpoints_and_task_heads_and_releases_each_held_expiry_once() {
+    let (_d, home, c, at_ms) = migrate_with(
+        |c, n| {
+            ckpt(c, "codex", "S0", "w", "Finished", &["done"], &[], &[], &[], n + 3000);
+            ckpt(c, "codex", "S1", "w", "Task one", &["one changed"], &["Task one open"], &["Task one next"], &[], n);
+            ckpt(c, "codex", "S4", "w", "Task closed", &[], &["Closed task open"], &[], &[], n + 500);
+            ckpt(c, "claude", "S2", "w2", "Held work", &[], &["Still open"], &[], &[], n + 1000);
+        },
+        |c, n| {
+            assert_eq!(crate::handoff::n(c, "SELECT count(*) FROM task"), 3, "each unfinished checkpoint heads its own task");
+            c.execute("UPDATE task SET closed_ms = ?1 WHERE head_id = (SELECT id FROM memory WHERE title = 'Task closed')", [n + 600]).unwrap();
+            c.execute("UPDATE task SET head_expires_ms = ?1 WHERE head_id = (SELECT id FROM memory WHERE title = 'Held work')", [n - 5]).unwrap();
+        },
+    );
+    let rows = |c: &Connection| n(c, "SELECT (SELECT count(*) FROM handoff) + (SELECT count(*) FROM handoff_item) + (SELECT count(*) FROM handoff_rev) + (SELECT count(*) FROM handoff_event)");
+    assert_eq!(rows(&c), 0, "no document, item or revision");
+    assert!(!hook_log(&home).contains("schema 13"), "{}", hook_log(&home));
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("13"));
+    let held = |c: &Connection| ["Task one", "Task closed", "Held work"].map(|t| n(c, &format!("SELECT expires_ms FROM memory WHERE title = '{t}'")));
+    let released = held(&c);
+    assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES)), 0, "no row keeps the sentinel");
+    assert!(released.iter().all(|e| *e >= at_ms + MONTH), "each held head is released to max(its deadline, now + retention): {released:?}");
+    assert_eq!(n(&c, "SELECT expires_ms FROM memory WHERE title = 'Finished'"), at_ms + 3000 + MONTH, "a finished checkpoint keeps its own expiry");
+    drop(c);
+    let c = db::open(&home.join("membaton.db")).unwrap();
+    assert_eq!((held(&c), rows(&c)), (released, 0), "a reopen releases nothing again and makes no document");
 }
 
 #[test]
-fn unfinished_work_seeds_its_open_and_next_items() {
-    let (_d, _h, c, _) = migrate(|c, n| {
-        ckpt(c, "codex", "S1", "w", "Fix the flake", &[], &["Find the race"], &["Run the suite twice"], &[], n);
-    });
-    let doc = at(&c, "w").unwrap();
-    assert!(!doc.finished());
-    assert_eq!((texts_of(&doc, Section::Open), texts_of(&doc, Section::Next)), (vec!["Find the race".to_string()], vec!["Run the suite twice".to_string()]));
-}
-
-#[test]
-fn several_open_tasks_add_only_their_open_and_next_items_to_the_first_checkpoints_document() {
-    let (_d, _h, c, _) = migrate_with(|c, n| {
-        ckpt(c, "codex", "S1", "w", "Task one", &["one changed"], &["Task one open"], &["Task one next"], &[], n);
-        ckpt(c, "codex", "S4", "w", "Task closed", &[], &["Closed task open"], &[], &[], n + 500);
-        ckpt(c, "claude", "S2", "w", "Task two", &["two changed"], &["Task two open"], &["Task two next"], &[], n + 1000);
-        ckpt(c, "codex", "S3", "w", "Newest finished", &["done"], &[], &[], &[], n + 2000);
-    }, |c, n| {
-        assert_eq!(crate::handoff::n(c, "SELECT count(*) FROM task"), 3, "each unfinished checkpoint heads its own task");
-        c.execute("UPDATE task SET closed_ms = ?1 WHERE head_id = (SELECT id FROM memory WHERE title = 'Task closed')", [n + 600]).unwrap();
-    });
-    let doc = at(&c, "w").unwrap();
-    assert_eq!(doc.goal, "Newest finished");
-    assert_eq!(texts_of(&doc, Section::Changed), ["done"], "the other tasks' changed items are not taken");
-    assert_eq!(texts_of(&doc, Section::Open), ["Task two open", "Task one open"], "newest work first; a closed task's items are not taken");
-    assert_eq!(texts_of(&doc, Section::Next), ["Task two next", "Task one next"]);
-    assert!(!doc.finished());
-}
-
-#[test]
-fn no_checkpoint_seeds_nothing_and_logs_nothing() {
+fn a_migration_of_a_store_without_checkpoints_creates_no_document_and_logs_nothing() {
     let (_d, home, c, _) = migrate(|c, n| {
         let g = gs("main", Some('a'));
         policy::write_decision(c, &origin(Trust::Agent, "s1", &g), &dec("auth", "Use tokens"), &st(), n).unwrap();
     });
     assert_eq!(n(&c, "SELECT count(*) FROM handoff") + n(&c, "SELECT count(*) FROM handoff_item") + n(&c, "SELECT count(*) FROM handoff_rev"), 0);
-    assert!(!hook_log(&home).contains("schema 13 seed"), "{}", hook_log(&home));
+    assert!(!hook_log(&home).contains("schema 13"), "{}", hook_log(&home));
     assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("13"));
-}
-
-#[test]
-fn an_old_touched_head_whose_ordinary_deadline_passed_still_seeds_while_its_task_is_open() {
-    let mut id = 0;
-    let (_d, _h, c, at_ms) = migrate_with(
-        |c, n| id = ckpt(c, "codex", "S1", "w", "Held work", &[], &["Still open"], &[], &[], n),
-        |c, n| {
-            c.execute("UPDATE task SET head_expires_ms = ?1", [n - 5]).unwrap();
-        },
-    );
-    let doc = at(&c, "w").expect("the held head is live");
-    assert_eq!((doc.goal.as_str(), texts_of(&doc, Section::Open)), ("Held work", vec!["Still open".to_string()]));
-    // P2 releases the sentinel in the transaction that drops task: max(the head's own deadline, :now + retention.checkpoint), so the row is judged by the ordinary rules from here
-    let expires = n(&c, &format!("SELECT expires_ms FROM memory WHERE id={id}"));
-    assert!(expires != policy::HELD_EXPIRES && expires >= at_ms + MONTH, "released to now + retention, not to the passed deadline: {expires}");
-}
-
-#[test]
-fn a_newer_expired_row_above_a_live_head_never_hides_the_head() {
-    let (_d, _h, c, _) = migrate(|c, n| {
-        ckpt(c, "codex", "S1", "w", "Live older", &["live"], &[], &[], &[], n);
-        let newer = ckpt(c, "codex", "S1", "w", "Expired newer", &["gone"], &[], &[], &[], n + 1000);
-        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![newer, n - 1]).unwrap();
-    });
-    let doc = at(&c, "w").unwrap();
-    assert_eq!((doc.goal.as_str(), texts_of(&doc, Section::Changed)), ("Live older", vec!["live".to_string()]));
-}
-
-#[test]
-fn kept_apart_excluded_and_forgotten_ancestor_checkpoints_are_not_seeded() {
-    let (_d, _h, c, _) = migrate(|c, n| {
-        // the newest is kept apart: the older eligible one seeds
-        ckpt(c, "codex", "S1", "w_seg", "Older eligible", &["older"], &[], &[], &[], n);
-        let seg = ckpt(c, "codex", "S1", "w_seg", "Kept apart", &["apart"], &[], &[], &[], n + 1000);
-        c.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{seg}")]).unwrap();
-        // written by an excluded session
-        ckpt(c, "codex", "SX", "w_exc", "Excluded", &["x"], &[], &[], &[], n);
-        c.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("exclude_session_{}", exclusion::digest(Host::Codex, "SX"))]).unwrap();
-        // a forgotten ancestor, the checkpoint itself still active
-        let g = gs("main", Some('a'));
-        let dec_id = written(policy::write_decision(c, &origin(Trust::Agent, "s1", &g), &dec("auth", "Use tokens"), &st(), n).unwrap()).0;
-        ckpt(c, "codex", "S1", "w_forgot", "Descends from a forgotten row", &["f"], &[], &[], &[dec_id], n + 10);
-        c.execute("UPDATE memory SET state = 'forgotten', forget_root_id = id WHERE id = ?1", [dec_id]).unwrap();
-        ckpt(c, "codex", "S1", "w_ok", "Fine", &["ok"], &[], &[], &[], n);
-    });
-    assert_eq!(at(&c, "w_seg").unwrap().goal, "Older eligible");
-    for none in ["w_exc", "w_forgot"] {
-        assert!(at(&c, none).is_none(), "{none} is not seeded");
-    }
-    assert_eq!(at(&c, "w_ok").unwrap().goal, "Fine");
-    assert_eq!(n(&c, "SELECT count(*) FROM handoff"), 2);
-}
-
-#[test]
-fn the_seed_turns_lf_into_a_space_cuts_over_long_items_drops_the_overflow_and_skips_duplicates() {
-    let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Counts", &[], &[], &[], &[], T0);
-    let body = json!({
-        "changed": ["c1", "c2", "c3", "c4", "c5", "c6"],
-        "why": "w",
-        "verified": ["same", "same"],
-        "open": ["o".repeat(300)],
-        "next": ["line1\nline2"]
-    });
-    d.conn.execute("UPDATE memory SET body = ?2 WHERE id = ?1", params![id, body.to_string()]).unwrap();
-    let s = seed_with_tasks(&d.conn, T0);
-    assert_eq!(s, handoff::Seeded { worktrees: 1, documents: 1, from_heads: 0, dropped: 1, cut: 1, duplicates: 1, ..s }, "{}", s.line());
-    assert_eq!((s.bodies, s.scanned), (1, 1));
-    let doc = doc(&d.conn);
-    assert_eq!(texts_of(&doc, Section::Changed), ["c1", "c2", "c3", "c4", "c5"], "the sixth does not fit its section's count");
-    let open = texts_of(&doc, Section::Open).remove(0);
-    assert_eq!((open.chars().count(), open.ends_with('…')), (240, true));
-    assert_eq!(texts_of(&doc, Section::Next), ["line1 line2"]);
-    assert_eq!(texts_of(&doc, Section::Tried), ["same"]);
 }
 
 #[test]
@@ -1131,13 +1011,13 @@ fn the_migration_takes_one_backup_releases_held_heads_changes_no_other_checkpoin
     let revs = n(&c, "SELECT count(*) FROM handoff_rev");
     drop(c);
     let c = db::open(&home.join("membaton.db")).unwrap();
-    assert_eq!((list(&home).len(), n(&c, "SELECT count(*) FROM handoff_rev"), n(&c, "SELECT count(*) FROM handoff")), (1, revs, 2), "a reopen seeds and backs up nothing again");
+    assert_eq!((list(&home).len(), n(&c, "SELECT count(*) FROM handoff_rev"), n(&c, "SELECT count(*) FROM handoff")), (1, revs, 0), "a reopen backs up nothing again and no document exists");
     // the old checkpoint reads still answer as before
     assert!(policy::get(&c, "p", 1, policy::wall_ms()).unwrap().is_some());
 }
 
 #[test]
-fn a_seeded_item_of_a_session_excluded_afterwards_is_deleted_at_the_switch() {
+fn an_item_a_pre_0029_migration_made_of_a_session_excluded_afterwards_is_deleted_at_the_switch() {
     let dir = TempDir::new("hmig-excl");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -1146,13 +1026,11 @@ fn a_seeded_item_of_a_session_excluded_afterwards_is_deleted_at_the_switch() {
         let mut c = db::open(&path).unwrap();
         let at = policy::wall_ms();
         policy::clock(&c, at).unwrap();
-        ckpt(&mut c, "codex", "S1", "w", "Goal of S1", &["S1 changed"], &["S1 open"], &[], &[], at);
-        add_task_objects(&c);
-        hold_unfinished(&c);
-        to_schema_12(&c);
+        let cp = ckpt(&mut c, "codex", "S1", "w", "Goal of S1", &["S1 changed"], &["S1 open"], &[], &[], at);
+        migrated_document(&mut c, cp, at);
     }
     let core = Core::open(&home, "t".repeat(64), st(), common::loaded_git(real_git()), dir.path().join("userhome")).unwrap();
-    assert!(doc(&core.conn()).items.len() >= 3, "seeded on open");
+    assert!(doc(&core.conn()).items.len() >= 3, "the document is there on open");
     exclusion::turn_off(&core, "codex", "S1").unwrap();
     let after = doc(&core.conn());
     assert!(after.is_empty(), "{after:?}");
@@ -1274,200 +1152,4 @@ fn the_commands_show_the_document_or_why_there_is_none_and_clear_only_with_yes()
     // an incomplete file cleanup is the purge message
     let mut half = |_: &str, _: Value| -> Result<Value, String> { Ok(json!({"cleared": false, "turns": 0, "complete": false})) };
     assert_eq!(memcli::handoff_clear(&mut half, &mut Lines::default(), "D:/p", true), Err(policy::PURGE_INCOMPLETE.to_string()));
-}
-
-// ---- fix round 2: the seed's keyset cursors seek with the whole composite cursor ----
-
-/// Counts the SQLite virtual-machine steps (in units of 100) of a connection while it lives.
-struct Steps(Box<std::sync::atomic::AtomicU64>, *mut rusqlite::ffi::sqlite3);
-
-impl Steps {
-    fn on(c: &Connection) -> Steps {
-        unsafe extern "C" fn tick(arg: *mut std::ffi::c_void) -> std::ffi::c_int {
-            unsafe { &*(arg as *const std::sync::atomic::AtomicU64) }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            0
-        }
-        let n = Box::new(std::sync::atomic::AtomicU64::new(0));
-        let h = unsafe { c.handle() };
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(h, 100, Some(tick), &*n as *const std::sync::atomic::AtomicU64 as *mut _) };
-        Steps(n, h)
-    }
-
-    fn read(&self) -> u64 {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
-    }
-}
-
-impl Drop for Steps {
-    fn drop(&mut self) {
-        unsafe { rusqlite::ffi::sqlite3_progress_handler(self.1, 0, None, std::ptr::null_mut()) };
-    }
-}
-
-/// Active checkpoints written straight into the table: (project, worktree, work time, expiry, session, title); the seq comes from the counter. Returns the ids.
-fn raw_cps(c: &Connection, rows: impl Iterator<Item = (String, String, i64, i64, String, String)>) -> Vec<i64> {
-    c.execute_batch("BEGIN").unwrap();
-    let mut ins = c
-        .prepare(
-            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
-               branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
-             VALUES (?1, ?2, ?3, 'checkpoint', ?4, '{}', '', '', 'agent', 1, ?5, 'codex', ?6, 'main', ?7, ?5, ?5, ?5, ?8)",
-        )
-        .unwrap();
-    let ids = rows
-        .map(|(p, w, at, exp, s, title)| {
-            ins.execute(params![policy::next_seq(c).unwrap(), p, w, title, at, s, sha('a'), exp]).unwrap();
-            c.last_insert_rowid()
-        })
-        .collect();
-    drop(ins);
-    c.execute_batch("COMMIT").unwrap();
-    ids
-}
-
-fn plan(c: &Connection, sql: &str, args: &[rusqlite::types::Value]) -> String {
-    let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-    let rows: Vec<String> = s.query_map(rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
-    rows.join(" | ")
-}
-
-fn text(s: &str) -> rusqlite::types::Value {
-    rusqlite::types::Value::Text(s.into())
-}
-
-fn int(i: i64) -> rusqlite::types::Value {
-    rusqlite::types::Value::Integer(i)
-}
-
-const LIVE: i64 = T0 + 100 * D;
-const HELD: i64 = 253_402_300_799_999;
-
-#[test]
-fn the_worktree_walk_seeks_with_the_whole_cursor_across_many_worktrees_and_project_boundaries() {
-    let d = db();
-    // project "pa" has a worktree named "z", project "pb" 300 worktrees with 40 checkpoints each (12,000 rows), "pc" two: a cursor that compared the worktree
-    // alone, or that walked the project's earlier rows again, fails here
-    let mut want: Vec<(String, String)> = vec![("pa".into(), "z".into()), ("pa".into(), "a".into())];
-    want.extend((0..300).map(|i| ("pb".to_string(), format!("w{i:04}"))));
-    want.extend([("pc".to_string(), "b".to_string()), ("pc".to_string(), "a".to_string())]);
-    want.sort();
-    raw_cps(&d.conn, want.iter().flat_map(|(p, w)| (0..40).map(move |i| (p.clone(), w.clone(), T0 + i, LIVE, "S1".to_string(), format!("{w} {i}")))));
-    let args = [text(""), text("")];
-    // the plan: the work-order index, a range on both cursor columns, no scan and no sort
-    let pl = plan(&d.conn, handoff::NEXT_WORKTREE, &args);
-    assert!(pl.contains("memory_ckpt_worktree") && !pl.contains("SCAN") && !pl.contains("TEMP B-TREE"), "{pl}");
-    assert!(pl.contains("(project_id,worktree_id)>(?,?)"), "the whole cursor is in the seek: {pl}");
-    // the walk: every worktree once, in key order, each step the same small cost whatever lies behind the cursor
-    let mut stmt = d.conn.prepare(handoff::NEXT_WORKTREE).unwrap();
-    let (mut got, mut steps, mut after) = (Vec::new(), Vec::new(), ("".to_string(), "".to_string()));
-    loop {
-        stmt.reset_status(rusqlite::StatementStatus::VmStep);
-        let next: Option<(String, String)> = stmt.query_row([&after.0, &after.1], |r| Ok((r.get(0)?, r.get(1)?))).ok();
-        steps.push(stmt.get_status(rusqlite::StatementStatus::VmStep));
-        let Some(n) = next else { break };
-        got.push(n.clone());
-        after = n;
-    }
-    assert_eq!(got, want, "order and boundaries");
-    // a step reads the checkpoints of the worktree it passes (its own history) and nothing of the project behind it: every step of the 300 worktrees costs the
-    // same, and the whole walk is linear in the rows (a cursor that went through the project's passed rows again costs thousands of steps at the last worktrees)
-    let mut sorted = steps.clone();
-    sorted.sort_unstable();
-    let (median, max, total) = (sorted[sorted.len() / 2], *sorted.last().unwrap(), steps.iter().sum::<i32>());
-    assert!(max <= median + 30, "every step costs the same: median {median}, max {max}");
-    assert!(total < 15 * 40 * 306, "linear in the 12,240 rows: {total} steps");
-}
-
-#[test]
-fn a_checkpoint_page_seeks_past_the_cursor_through_deep_pages_of_equal_work_time() {
-    let d = db();
-    // four work times of 1,000 checkpoints each (seq decides inside a time), 150 expired rows and 100 protected rows in the same worktree
-    let at = |b: i64| T0 + b * 1000;
-    let rows = (0..4).flat_map(|b| (0..1000).map(move |i| ("pp".to_string(), "ww".to_string(), at(b), LIVE, "S1".to_string(), format!("o {b} {i}"))));
-    raw_cps(&d.conn, rows);
-    raw_cps(&d.conn, (0..150).map(|i| ("pp".to_string(), "ww".to_string(), at(2), T0 + 5, "S1".to_string(), format!("expired {i}"))));
-    // the page query reads the task table of schema 12 for its protected group
-    add_task_objects(&d.conn);
-    let held = raw_cps(&d.conn, (0..100).map(|i| ("pp".to_string(), "ww".to_string(), at(1), HELD, "S1".to_string(), format!("held {i}"))));
-    let ordered: Vec<i64> = {
-        let mut v: Vec<(i64, i64, i64)> = Vec::new();
-        let mut s = d.conn.prepare("SELECT id, occurred_ms, seq FROM memory WHERE expires_ms = ?1 OR expires_ms > ?2 AND expires_ms < ?1").unwrap();
-        for r in s.query_map(params![HELD - 1, T0 + 1000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap() {
-            v.push(r.unwrap());
-        }
-        v.retain(|x| !held.contains(&x.0));
-        v.sort_by_key(|a| std::cmp::Reverse((a.1, a.2)));
-        v.into_iter().map(|x| x.0).collect()
-    };
-    assert_eq!(ordered.len(), 4000);
-    let sql = handoff::page_sql();
-    let pl = plan(&d.conn, &sql, &[text("pp"), text("ww"), int(T0 + 1000), int(0), int(i64::MAX), int(i64::MAX)]);
-    assert!(pl.contains("memory_ckpt_worktree") && !pl.contains("SCAN") && !pl.contains("TEMP B-TREE"), "{pl}");
-    assert!(pl.contains("(occurred_ms,seq)<(?,?)"), "the whole cursor is in the seek: {pl}");
-    let mut stmt = d.conn.prepare(&sql).unwrap();
-    for (group, want) in [(0, ordered.clone()), (1, {
-        let mut h = held.clone();
-        h.reverse();
-        h
-    })] {
-        let (mut got, mut steps, mut after) = (Vec::new(), Vec::new(), (i64::MAX, i64::MAX));
-        loop {
-            stmt.reset_status(rusqlite::StatementStatus::VmStep);
-            let page: Vec<(i64, i64, i64)> = stmt
-                .query_map(params!["pp", "ww", T0 + 1000, group, after.0, after.1], |r| Ok((r.get(0)?, r.get(3)?, r.get(4)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            steps.push(stmt.get_status(rusqlite::StatementStatus::VmStep));
-            got.extend(page.iter().map(|x| x.0));
-            match page.last() {
-                Some(l) if page.len() == 64 => after = (l.1, l.2),
-                _ => break,
-            }
-        }
-        assert_eq!(got, want, "group {group}: the rows, once each, in work order");
-        let (first, max) = (steps[0], *steps.iter().max().unwrap());
-        // 64 rows at about 22 steps each, and the expired rows a page passes through (150 here); a cursor that walked the passed rows of its time again
-        // adds about 6 steps for each of up to 1,000 of them to a deep page
-        assert!(max < 3000, "group {group}: a deep page costs what the first one does: first {first}, max {max}, {steps:?}");
-    }
-}
-
-#[test]
-fn the_seed_skips_ineligible_rows_across_pages_of_equal_work_time_and_picks_the_right_one() {
-    let d = db();
-    // one work time: 100 eligible checkpoints written first (lower seq), then 200 of a kept-apart session (higher seq, so newer in work order)
-    let rows = (0..300).map(|i| ("pp".to_string(), "ww".to_string(), T0, LIVE, "S1".to_string(), format!("cp {i}")));
-    let ids = raw_cps(&d.conn, rows);
-    for id in &ids[100..] {
-        d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")]).unwrap();
-    }
-    let s = seed_with_tasks(&d.conn, T0 + 1000);
-    let doc = handoff::get(&d.conn, "pp", "ww", T0 + 1000).unwrap().expect("a document");
-    assert_eq!(doc.goal, "cp 99", "the newest eligible row of the time, after 200 skipped ones over three pages");
-    assert_eq!((s.worktrees, s.documents, s.bodies, s.scanned), (1, 1, 1, 201));
-}
-
-#[test]
-fn the_seed_walks_many_worktrees_in_linear_reads_and_in_key_order_across_projects() {
-    let seeded = |n: usize| -> (u64, handoff::Seeded, usize) {
-        let d = db();
-        let mut want: Vec<(String, String)> = vec![("pa".into(), "z".into())];
-        want.extend((0..n).map(|i| ("pb".to_string(), format!("w{i:04}"))));
-        want.push(("pc".to_string(), "a".to_string()));
-        raw_cps(&d.conn, want.iter().flat_map(|(p, w)| (0..30).map(move |i| (p.clone(), w.clone(), T0 + i, LIVE, "S1".to_string(), format!("{w} {i}")))));
-        // the objects first: their making (an index over every row) is not the seed's cost
-        add_task_objects(&d.conn);
-        let k = Steps::on(&d.conn);
-        let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
-        let steps = k.read();
-        drop(k);
-        let docs: i64 = d.conn.query_row("SELECT count(*) FROM handoff WHERE goal LIKE '% 29'", [], |r| r.get(0)).unwrap();
-        (steps, s, docs as usize)
-    };
-    let (small, s1, docs1) = seeded(150);
-    let (large, s2, docs2) = seeded(300);
-    assert_eq!((s1.worktrees, s1.documents, docs1), (152, 152, 152), "every worktree of every project got the document of its newest checkpoint");
-    assert_eq!((s2.worktrees, s2.documents, docs2, s2.bodies, s2.scanned), (302, 302, 302, 302, 302));
-    assert!(large < small * 3, "twice the worktrees costs about twice the reads, not four times: {small} -> {large} (units of 100 steps)");
 }

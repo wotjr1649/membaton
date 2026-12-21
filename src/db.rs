@@ -100,10 +100,10 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
 ///
 /// - `handoff`: one document per worktree (`worktree_id`, checked against `project_id` on every read and write): the goal with the host, session,
 ///   time and source checkpoint of its writer, the revision of its last edit and the `base_rev` where its current content began, `updated_ms`
-///   and `expires_ms` (`updated_ms` plus `retention.checkpoint`) and the host of the last edit (`migration` or `user` for those edits).
+///   and `expires_ms` (`updated_ms` plus `retention.checkpoint`) and the host of the last edit (`migration` only on a document a pre-0029 build seeded, else `user` or an agent's host).
 ///   The row stays when the document is emptied, so revisions keep their order.
 /// - `handoff_item`: one line of text in a section, numbered from `meta.next_seq` (never reused), with its writer and the checkpoint it was
-///   migrated from (`source_memory_id`, no foreign key). The (host, session) index serves session exclusion, the source index forget.
+///   migrated from by a pre-0029 build (`source_memory_id`, no foreign key; nothing writes one now). The (host, session) index serves session exclusion, the source index forget.
 /// - `handoff_rev`: one row per applied edit, no text: the actor, the host and session of an agent or a summary, and whether it removed anything,
 ///   changed the goal or cleared.
 /// - `handoff_event`: the edits that carried an event key, by (worktree, digest of the key), with the digest of their payload and the revision
@@ -111,7 +111,7 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
 /// - `session.doc_seen`, `doc_served`, `doc_owed` and `delivery.doc_rev`: the revision a session has seen, the one last served, the owed-document
 ///   flag and the revision a ledger row carried; written from P2.
 ///
-/// The seed (`handoff::seed`) runs in the same transaction. A fresh database runs this batch after `MIGRATE_12` and seeds nothing.
+/// No document is created: a worktree's document begins with its first edit (0029). A fresh database runs this batch after `MIGRATE_12`.
 const MIGRATE_13: &str = "
 CREATE TABLE handoff(worktree_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
   goal TEXT NOT NULL DEFAULT '', goal_host TEXT, goal_session TEXT, goal_ms INTEGER, goal_source INTEGER,
@@ -139,8 +139,8 @@ ALTER TABLE delivery ADD COLUMN doc_rev INTEGER;
 UPDATE meta SET v='13' WHERE k='schema_version';
 ";
 
-/// The end of schema 13 (0028 spec 6 "Removed", P2): the task objects go in the transaction that follows the seed (a migration from schema 12 or
-/// earlier reads them to seed; a fresh database runs it on empty tables). A legacy checkpoint that held a protected position (its expiry is the long
+/// The end of schema 13 (0028 spec 6 "Removed", P2): the task objects go in the same transaction (a migration from schema 12 or
+/// earlier reads them to release the held expiries; a fresh database runs it on empty tables). A legacy checkpoint that held a protected position (its expiry is the long
 /// sentinel) gets `max(task.head_expires_ms, ?1)` (`?1` is `:now + retention.checkpoint`) as its expiry, so it expires and is pruned by the ordinary rules;
 /// `memory_ckpt_worktree` is made again without the task column and its protected group; the pending and missed ledger rows of a task or finished block
 /// are withdrawn; the segregation, restoration and task-control keys of `meta` and the handoff-expiry `notice_seen` rows go. No other row changes.
@@ -725,22 +725,17 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         tx.execute_batch(MIGRATE_12)?;
         indexed = true;
     }
-    let mut seeded = None;
     if meta_get(&tx, "schema_version")?.as_deref() == Some("12") {
         tx.execute_batch(MIGRATE_13)?;
-        // the seed judges liveness and stamps its edit with the clock rule's `:now` for the wall clock (computed read only: the migration records no
-        // clock state) and lives `retention.checkpoint` from then: the setting beside the database (the default when the file cannot be read)
+        // the held expiries are released to the clock rule's `:now` for the wall clock (computed read only: the migration records no clock state) plus
+        // `retention.checkpoint`: the setting beside the database (the default when the file cannot be read)
         let wall = crate::policy::wall_ms();
         let now = crate::policy::rule_now(&tx, wall)?;
         let retention = Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings.retention_checkpoint).unwrap_or(std::time::Duration::from_secs(30 * 86_400));
-        seeded = Some(crate::handoff::seed(&tx, now, crate::policy::ms(retention))?);
         finish_13(&tx, now.saturating_add(crate::policy::ms(retention)))?;
         indexed = true;
     }
     tx.commit()?;
-    if let (Some(s), Some(home)) = (seeded.filter(|s| s.worktrees > 0), Path::new(backup).parent()) {
-        crate::hooklog::append(home, "membaton", "migration", &s.line());
-    }
     Ok(indexed)
 }
 

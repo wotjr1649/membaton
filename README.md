@@ -47,7 +47,7 @@ Once-a-day notices, such as the summarizer's stop notice, show at most once per 
 
 ### Updating stored memories
 
-Before upgrading to schema 13, let pending summaries drain as far as possible and check the pending count with `membaton doctor`. Schema 13 gives each worktree its handoff document, seeded from the worktree's newest checkpoints, and removes the objects of the former task numbers; the old checkpoints stay readable until they expire. An older executable cannot open schema 13. The way back is to restore, by hand, the backup made before the upgrade; that loses the changes made since the backup.
+Schema 13 creates no handoff document and removes the objects of the former task numbers: a worktree's document begins with its first edit after the upgrade, and the old checkpoints stay readable until they expire (they are never injected). Closed turns that are still waiting for a summary at the upgrade are kept; afterwards the usual rules handle them, so a run whose summary has nothing to add, or a turn with no usable text, consumes them without an edit, and the first edit that writes content creates the worktree's document. `membaton doctor` shows the pending count. An older executable cannot open schema 13. The way back is to restore, by hand, the backup made before the upgrade; that loses the changes made since the backup.
 
 A storage upgrade makes one backup before migrating the existing database. Reopening the current format does not create another migration backup. A backup can contain memories you later delete. Use `membaton doctor` to check backup counts, age and disk use.
 

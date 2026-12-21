@@ -561,6 +561,33 @@ fn a_summary_edit_is_stamped_with_the_apply_time_and_credits_the_summarized_sess
     assert_eq!(lab.n("SELECT count(*) FROM handoff WHERE goal_host='claude' AND goal_session='A' AND goal<>''"), 1);
 }
 
+#[test]
+fn a_closed_turn_pending_at_the_upgrade_is_kept_by_the_migration_and_the_first_edit_that_writes_content_creates_the_document() {
+    let mut lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1 first request", "MARK-A1 first answer", t + 1000);
+    assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM handoff")), (1, 0));
+    // the store as schema 12 left it: the task objects back, the handoff objects gone, the closed turn not yet summarized
+    {
+        let c = lab.core.conn();
+        add_task_objects(&c);
+        to_schema_12(&c);
+    }
+    lab.reopen();
+    assert_eq!(membaton::db::meta_get(&lab.core.conn(), "schema_version").unwrap().as_deref(), Some("13"));
+    assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM handoff")), (1, 0), "the migration keeps the closed turn and makes no document");
+    // the existing trigger and guards take it from here: a run whose backend returns a non-empty edit writes the document from that turn
+    lab.check(t + 20 * MIN);
+    let ins = lab.fake.inputs();
+    assert!(ins.len() == 1 && ins[0].contains("MARK-P1 first request") && ins[0].contains("MARK-A1 first answer"), "{ins:?}");
+    assert_eq!((lab.outcomes(), lab.edits()), (vec!["written".to_string()], 1));
+    assert_eq!(lab.n("SELECT count(*) FROM handoff WHERE goal_host='claude' AND goal_session='A' AND goal<>''"), 1);
+    assert_eq!(lab.n("SELECT count(*) FROM handoff_rev WHERE actor='summarizer' AND host='claude' AND session_id='A'"), 1);
+    assert!(lab.n("SELECT count(*) FROM handoff_item") > 0);
+    assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn_mark")), (0, 1), "the turn is consumed");
+}
+
 // ---- the instruction ----
 
 #[test]

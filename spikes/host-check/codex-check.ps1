@@ -11,7 +11,7 @@
 # -Set h11 runs the H11 synthetic acceptance (persisted sessions, a summarizer stub, the handoff document and its show and clear) against a test
 # daemon started directly; also from a shell whose job allows breakaway. Writes h11.json (ids, states and counts only).
 # -Set p8 runs the 0012 P8 acceptance on legacy checkpoint rows (0028 spec 7): v0.5.3's h11 in a worktree leaves a schema 4 home, the current build
-# opens it (migration backup, direct sources, seeded document), and the two-step cascade forget over the CLI and over MCP is planned, confirmed and
+# opens it (migration backup, direct sources, no document), and the two-step cascade forget over the CLI and over MCP is planned, confirmed and
 # restored. Also breakaway. Writes p8.json (ids, states, counts).
 # -Set cold runs the 0003 D8 Codex cold start (U17): three runs of an optimized build with a new test home each, no daemon
 # before the first turn; also from a shell whose job allows breakaway.
@@ -366,7 +366,7 @@ try {
     # 1) The previous release (v0.5.3, the origin tag's commit) in a detached worktree with its own target folder under this
     #    run's folder runs its own h11 set, which leaves a schema 4 test home with real checkpoints (A; B from A; C from B and A).
     # 2) The current debug build opens that home (daemon run --home, no summarizer backend): schema 13, one .v4-*.bak backup, the direct
-    #    sources kept, every checkpoint state unchanged, and the worktree's document seeded from them.
+    #    sources kept, every checkpoint state unchanged, and no handoff document made (0029: the migration seeds nothing).
     # 3) Forget of A through the CLI and of B through MCP (bound to the old session of B): a plan that changes nothing, then the confirmed
     #    cascade forget, then restore to the state before. Nothing writes a checkpoint, retires one or sends a receipt any more, so the
     #    old release's retire and receipt checks have no counterpart here. p8.json records ids, states and counts only; the worktree and
@@ -426,7 +426,7 @@ try {
       $mig = Q
       $p.migrate = [ordered]@{ schema = $mig.schema_version; backups = @(Get-ChildItem -LiteralPath $mbHome -Filter 'membaton.db.v4-*.bak' | ForEach-Object Name)
         source_rows = @($mig.sources).Count; sources_B = Src $mig $B; sources_C = Src $mig $C; states_unchanged = (States $pre) -eq (States $mig); documents = @($mig.documents).Count }
-      $p.migrate.pass = $mig.schema_version -eq '13' -and $p.migrate.backups.Count -eq 1 -and $p.migrate.sources_B -eq "$A" -and $p.migrate.sources_C -eq "$B" -and $p.migrate.states_unchanged -and $p.migrate.documents -eq 1
+      $p.migrate.pass = $mig.schema_version -eq '13' -and $p.migrate.backups.Count -eq 1 -and $p.migrate.sources_B -eq "$A" -and $p.migrate.sources_C -eq "$B" -and $p.migrate.states_unchanged -and $p.migrate.documents -eq 0
 
       Push-Location $work  # the memory commands take the project from the current folder
       try {
