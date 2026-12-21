@@ -925,11 +925,19 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     // one copy to an answer: a document already carried stays out of this start
                     let compact = m.source.as_deref() == Some("compact");
                     match build_start(&tx, &cs, now, j, (compact, doc_carried.is_none()), &|t| b.fits(t) && fits(&parts, t), &|t| fits(&parts, t))? {
-                        Some(x) if !x.text.is_empty() => {
-                            resent_doc = x.doc_rev;
-                            Some(x.text)
+                        Some(x) => {
+                            // a live document the budget cut out of this copy is no document that is gone: it is owed, and comes with a later prompt
+                            if x.none == Some("budget") {
+                                owe(&tx, ses)?;
+                            }
+                            if x.text.is_empty() {
+                                None
+                            } else {
+                                resent_doc = x.doc_rev;
+                                Some(x.text)
+                            }
                         }
-                        _ => None,
+                        None => None,
                     }
                 }
                 _ => continue,
@@ -993,7 +1001,8 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             Some(_) => {}
         }
     }
-    // (3) the document item: placed before the decisions, one to an answer
+    // (3) the document item: placed before the decisions, one to an answer; a new one (no resend) counts in the answer's prompt metrics
+    let mut fresh_doc: Option<String> = None;
     if let Some(j) = &j {
         match &j.doc {
             Doc::Withheld => owe(&tx, ses)?,
@@ -1008,17 +1017,19 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     delivery::insert(&tx, ses, &t, &Entry { kind: "prompt", source: Some(DOC_SOURCE), attempt: 1, due: true, seqs: None, doc_rev: Some(d.revision) }, cx.record, w)?;
                     serve_copy(&tx, ses, d.revision)?;
                     doc_carried = Some(d.revision);
+                    fresh_doc = Some(t.clone());
                     parts.push(t);
                 }
             }
             Doc::Empty(d) if doc_carried.is_none() && (d.revision > seen || owed) => {
-                let other = d.revision > seen && found_in_range(&tx, ses, seen, d.revision)?;
+                let other = d.revision > seen && found_in_range(&tx, ses, seen, d.revision)? && !own_edit(&tx, ses, d.revision)?;
                 if other && seen > 0 {
                     let t = sanitize::data_block(CLEARED_LINE);
                     if fits(&parts, &t) {
                         delivery::insert(&tx, ses, &t, &Entry { kind: "prompt", source: Some(DOC_SOURCE), attempt: 1, due: true, seqs: None, doc_rev: Some(d.revision) }, cx.record, w)?;
                         serve_copy(&tx, ses, d.revision)?;
                         doc_carried = Some(d.revision);
+                        fresh_doc = Some(t.clone());
                         parts.push(t);
                     }
                 } else {
@@ -1038,9 +1049,16 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
         let from = cursor(&tx, ses)?;
         tx.execute("UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id, d.served_seq])?;
         delivery::insert(&tx, ses, &d.text, &Entry { kind: "prompt", source: None, attempt: 1, due: true, seqs: Some((from, d.served_seq)), doc_rev: None }, cx.record, w)?;
-        record(&tx, s, ses, now, "prompt", (items, &d.text), t0)?;
+        // one `prompt` row for what the answer newly injects: the decisions and a new document, which counts as one item with its block
+        let (n, text) = match &fresh_doc {
+            Some(t) => (items + 1, format!("{t}\n{}", d.text)),
+            None => (items, d.text.clone()),
+        };
+        record(&tx, s, ses, now, "prompt", (n, &text), t0)?;
         seq = Some(d.served_seq);
         parts.push(d.text);
+    } else if let Some(t) = &fresh_doc {
+        record(&tx, s, ses, now, "prompt", (1, t), t0)?;
     }
     let output = prompt_output(notice, &parts.join("\n"));
     tx.commit()?;

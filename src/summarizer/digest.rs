@@ -1008,8 +1008,9 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || !bound_ok(core, &conn, p)? {
             return Ok(Rev::Snapshot);
         }
-        // an author of the document whose state cannot be read waits like a source that is not judged (the document is withheld)
-        if matches!(handoff::read(&conn, &core.summarizer.home, &p.project_id, &p.stop_worktree, w)?, handoff::Read::Withheld) {
+        // the document the input showed holds as for the result (an author whose state cannot be read, a created, deleted, expired or rebased
+        // document, a removal or a goal change since): nothing is sent from an input that shows what the document no longer is
+        if !document_holds(core, &conn, p, &shown, w)? {
             return Ok(Rev::Source);
         }
         Ok(Rev::Ok)
@@ -1147,6 +1148,8 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
             }
         };
         fin.seen = seen.take();
+        // the shown document is the snapshot of the whole input: every outcome (a skip, a malformed answer, a failure) is judged against it
+        fin.shown = Some(shown.clone());
         // the source can have changed while the call was out: a newly observable excluding or uncertain lineage record voids the result (one stale
         // row, nothing of it applied); a plain append is judged and the result applies. A judgment that cannot finish voids it too; the reached
         // call's accounting is recorded exactly once either way
@@ -1202,11 +1205,13 @@ pub(super) struct Fin {
     pub(super) defer: Option<(i64, &'static str)>,
     /// The result is of a call whose source was no longer as judged: applied like a lost snapshot, nothing but the ledger and the backend's state.
     pub(super) void: bool,
+    /// The document the input showed (0028 spec 3): the outcome is stale when it no longer holds, whatever the outcome is.
+    pub(super) shown: Option<Shown>,
 }
 
 impl Fin {
     pub(super) fn new(rows: Vec<LogRow>, fails: Fails) -> Fin {
-        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false }
+        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false, shown: None }
     }
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
         Fin { stop: Some(cause), ..Fin::new(rows, Fails::Keep) }
@@ -1261,7 +1266,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                     log(core, h, RECHECK_FAILED);
                     true
                 })
-                && f.write.as_ref().map_or(Ok(true), |wr| document_holds(core, &tx, p, &wr.shown, w))? =>
+                && f.shown.as_ref().or(f.write.as_ref().map(|wr| &wr.shown)).map_or(Ok(true), |sh| document_holds(core, &tx, p, sh, w))? =>
         {
             Some(x)
         }

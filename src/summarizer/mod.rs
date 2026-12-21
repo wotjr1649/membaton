@@ -257,7 +257,8 @@ pub struct Loss {
 }
 
 fn fit_text(s: &str, multiline: bool, max: usize, loss: &mut Loss) -> String {
-    let s = sanitize::sanitize(s, multiline);
+    // a one-line field turns LF into a space first, as the store's `handoff::clean` does: the same text has the same words and length on both paths
+    let s = if multiline { sanitize::sanitize(s, true) } else { sanitize::sanitize(&s.replace('\n', " "), false) };
     let n = s.chars().count();
     if n <= max {
         return s;

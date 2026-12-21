@@ -392,15 +392,57 @@ fn an_expired_document_is_not_announced_and_the_receivers_own_clearing_edit_says
     put_doc(&mut d.conn, "codex", "other", Some("goal"), &[(Section::Open, "x")], T0);
     start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0 + 1);
     assert_eq!(ask(&mut d.conn, &ses, T0 + MONTH + D), "", "expired: hidden, not announced");
-    // the receiver clears everything itself through its own edit
+    // the receiver empties the document itself through its own edit: no goal and no item are left (the empty branch, not the live one)
     let mut e = db();
     let me = session(&e.conn, Host::Claude, "me", "w");
-    let r = put_doc(&mut e.conn, "claude", "me", Some("goal"), &[(Section::Open, "x")], T0);
+    let r = put_doc(&mut e.conn, "claude", "me", None, &[(Section::Open, "x")], T0);
     start(&mut e.conn, &me, &main_git(), &Settings::default(), T0 + 1);
     let id = doc_ids(&e.conn, T0 + 1)[0];
     edit_by(&mut e.conn, "w", &who(Actor::Agent, "claude", "me"), None, &[], &[id], T0 + 2);
-    assert!(handoff::get(&e.conn, "p", "w", T0 + 2).unwrap().unwrap().revision > r);
+    let now = handoff::get(&e.conn, "p", "w", T0 + 2).unwrap().unwrap();
+    assert!(now.goal.is_empty() && now.items.is_empty() && now.is_empty() && now.revision > r, "the store reads the document as empty: {now:?}");
     assert_eq!(ask(&mut e.conn, &me, T0 + 3), "", "its own edit");
+    assert_eq!(doc_state(&e.conn, "me").0, now.revision, "doc_seen moves silently");
+}
+
+#[test]
+fn a_document_the_receivers_own_edit_emptied_after_another_sessions_edit_says_nothing_and_another_actors_emptying_gives_the_line() {
+    // the receiver got r1; another session adds an item (r2); then an edit removes every item and the document is empty (r3)
+    for (name, by, line) in [
+        ("own summarizer", who(Actor::Summarizer, "claude", "me"), false),
+        ("own agent", who(Actor::Agent, "claude", "me"), false),
+        ("another session's agent", who(Actor::Agent, "codex", "other"), true),
+        ("another session's summarizer", who(Actor::Summarizer, "codex", "other"), true),
+        ("the user", Who::USER, true),
+    ] {
+        let mut d = db();
+        let ses = session(&d.conn, Host::Claude, "me", "w");
+        let r1 = put_doc(&mut d.conn, "codex", "other", None, &[(Section::Open, "first open"), (Section::Next, "first next")], T0);
+        start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0 + 1);
+        assert_eq!(doc_state(&d.conn, "me"), (r1, r1, 0), "{name}");
+        let r2 = put_doc(&mut d.conn, "codex", "other", None, &[(Section::Open, "added by another session")], T0 + 2);
+        assert!(r2 > r1);
+        let ids = doc_ids(&d.conn, T0 + 2);
+        assert_eq!(ids.len(), 3);
+        edit_by(&mut d.conn, "w", &by, None, &[], &ids, T0 + 3);
+        let now = handoff::get(&d.conn, "p", "w", T0 + 3).unwrap().unwrap();
+        assert!(now.goal.is_empty() && now.items.is_empty() && now.revision > r2, "{name}: the document is empty: {now:?}");
+        let r3 = now.revision;
+        let a = answer(&mut d.conn, &ses, &Settings::default(), T0 + 4);
+        let text = context(&a.output);
+        if line {
+            assert!(text.contains(inject::CLEARED_LINE), "{name}: {text}");
+            assert_eq!((a.doc, doc_state(&d.conn, "me")), (Some(r3), (r1, r3, 0)), "{name}: served, seen after the ack");
+            inject::ack(&d.conn, Host::Claude, "me", None, a.doc).unwrap();
+        } else {
+            assert!(!text.contains(inject::CLEARED_LINE), "{name}: the receiver's own edit emptied it: {text}");
+            assert_eq!((text.as_str(), a.doc), ("", None), "{name}");
+            assert_eq!(doc_state(&d.conn, "me"), (r3, r1, 0), "{name}: doc_seen moves silently and nothing is owed");
+            assert_eq!(rows(&d.conn, "me").iter().filter(|r| r.1.as_deref() == Some("handoff")).count(), 0, "{name}: no row");
+        }
+        assert_eq!(doc_state(&d.conn, "me").0, r3, "{name}");
+        assert_eq!(ask(&mut d.conn, &ses, T0 + 5), "", "{name}: once");
+    }
 }
 
 #[test]
@@ -1210,4 +1252,250 @@ fn a_forget_of_the_checkpoint_an_item_came_from_is_an_edit_by_the_user_and_the_n
     // once per revision
     inject::ack(&d.conn, Host::Codex, "me", None, a.doc).unwrap();
     assert_eq!(ask(&mut d.conn, &ses, T0 + 6), "");
+}
+
+
+// ---- 0028 P2 fix 1 (review finding 6): the prompt metrics row of an answer that newly injects a document ----
+
+/// (items, chars) of the `prompt` metrics rows of a session, oldest first.
+fn prompt_rows(c: &Connection, sid: &str) -> Vec<(i64, i64)> {
+    c.prepare("SELECT items, chars FROM metrics WHERE session_id=?1 AND point='prompt' ORDER BY rowid")
+        .unwrap()
+        .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn chars(s: &str) -> i64 {
+    s.chars().count() as i64
+}
+
+/// The two data blocks of an answer that carries a document and a decision delta: (the document block, the delta block).
+fn two_blocks(out: &str) -> (&str, &str) {
+    let at = out.rfind("\n<membaton-data nonce=").expect("a second data block");
+    (&out[..at], &out[at + 1..])
+}
+
+#[test]
+fn a_document_alone_records_one_prompt_row_of_one_item_and_its_block_even_when_the_delta_is_off() {
+    let mut d = db();
+    let off = Settings { prompt_delta_max_items: 0, ..Default::default() };
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    start(&mut d.conn, &ses, &main_git(), &off, T0);
+    others_write(&mut d.conn, 2, T0 + 1);
+    put_doc(&mut d.conn, "claude", "other", Some("goal of the work"), &[(Section::Open, "an open item"), (Section::Next, "a next step")], T0 + 2);
+    let a = answer(&mut d.conn, &ses, &off, T0 + 3);
+    assert!(a.output.contains(inject::CHANGED_LINE) && a.output.contains("Goal: goal of the work") && !a.output.contains("delta 0"), "{}", a.output);
+    assert_eq!(a.output.matches("<membaton-data nonce=").count(), 1, "one data block: {}", a.output);
+    assert_eq!(prompt_rows(&d.conn, "me"), [(1, chars(&a.output))], "one row: the document is one item and its block is the whole output");
+}
+
+#[test]
+fn a_document_beside_decisions_records_one_prompt_row_of_the_decision_items_plus_one_and_both_blocks() {
+    let mut d = db();
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0);
+    others_write(&mut d.conn, 2, T0 + 1);
+    put_doc(&mut d.conn, "claude", "other", Some("goal of the work"), &[(Section::Open, "an open item")], T0 + 2);
+    let a = answer(&mut d.conn, &ses, &Settings::default(), T0 + 3);
+    let (doc_block, delta_block) = two_blocks(&a.output);
+    assert!(doc_block.contains(inject::CHANGED_LINE) && doc_block.contains("Goal: goal of the work") && !doc_block.contains("delta 0"), "{doc_block}");
+    assert!(delta_block.contains("delta 0") && delta_block.contains("delta 1") && !delta_block.contains("Goal:"), "{delta_block}");
+    let decisions = delta_block.lines().filter(|l| l.starts_with("- [decision")).count() as i64;
+    assert_eq!(decisions, 2);
+    // the answer is the two blocks joined by one line feed, and the one row counts what the answer injected
+    assert_eq!(chars(&a.output), chars(doc_block) + 1 + chars(delta_block));
+    assert_eq!(prompt_rows(&d.conn, "me"), [(1 + decisions, chars(doc_block) + 1 + chars(delta_block))], "one row for the whole answer");
+    // a later answer with decisions only records a row of the decisions
+    others_write(&mut d.conn, 1, T0 + 4);
+    inject::ack(&d.conn, Host::Codex, "me", a.seq, a.doc).unwrap();
+    let b = answer(&mut d.conn, &ses, &Settings::default(), T0 + 5);
+    assert_eq!(b.output.matches("<membaton-data nonce=").count(), 1, "{}", b.output);
+    assert_eq!(prompt_rows(&d.conn, "me")[1..], [(1, chars(&b.output))]);
+}
+
+#[test]
+fn a_cleared_line_records_one_prompt_row_of_one_item_and_its_block() {
+    let mut d = db();
+    let ses = session(&d.conn, Host::Claude, "me", "w");
+    put_doc(&mut d.conn, "codex", "other", Some("goal"), &[(Section::Open, "x")], T0);
+    start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0 + 1);
+    handoff::clear(&mut d.conn, "p", "w", MONTH, T0 + 2).unwrap();
+    let off = Settings { prompt_delta_max_items: 0, ..Default::default() };
+    let a = answer(&mut d.conn, &ses, &off, T0 + 3);
+    assert!(a.output.contains(inject::CLEARED_LINE), "{}", a.output);
+    assert_eq!(prompt_rows(&d.conn, "me"), [(1, chars(&membaton::sanitize::data_block(inject::CLEARED_LINE)))]);
+    assert_eq!(chars(&a.output), prompt_rows(&d.conn, "me")[0].1, "the block is the whole output");
+}
+
+#[test]
+fn a_plain_resend_of_a_missed_document_row_or_decision_range_records_no_prompt_row() {
+    // a missed copy of the document, and a newer revision before the resend
+    let mut d = db();
+    let off = Settings { prompt_delta_max_items: 0, ..Default::default() };
+    let ses = session(&d.conn, Host::Claude, "me", "w");
+    put_doc(&mut d.conn, "codex", "other", Some("goal"), &[(Section::Open, "first")], T0);
+    start(&mut d.conn, &ses, &main_git(), &off, T0 + 1);
+    put_doc(&mut d.conn, "codex", "other", None, &[(Section::Next, "second")], T0 + 2);
+    let a = answer(&mut d.conn, &ses, &off, T0 + 3);
+    assert!(a.output.contains("second"));
+    assert_eq!(prompt_rows(&d.conn, "me").len(), 1, "the new copy is one row");
+    d.conn.execute("UPDATE delivery SET state='missed' WHERE session_id='me' AND kind='prompt'", []).unwrap();
+    put_doc(&mut d.conn, "codex", "other", None, &[(Section::Next, "third")], T0 + 4);
+    let b = answer(&mut d.conn, &ses, &off, T0 + 5);
+    assert!(b.output.contains("second") && b.output.contains("third"), "sent again: {}", b.output);
+    assert_eq!(rows(&d.conn, "me")[1].3, "resent");
+    assert_eq!(prompt_rows(&d.conn, "me").len(), 1, "a resend adds no row");
+    // a missed decision range
+    let mut e = db();
+    let me = session(&e.conn, Host::Codex, "me", "w");
+    start(&mut e.conn, &me, &main_git(), &Settings::default(), T0);
+    others_write(&mut e.conn, 2, T0 + 1);
+    let a = answer(&mut e.conn, &me, &Settings::default(), T0 + 2);
+    inject::ack(&e.conn, Host::Codex, "me", a.seq, None).unwrap();
+    assert_eq!(prompt_rows(&e.conn, "me"), [(2, chars(&a.output))]);
+    e.conn.execute("UPDATE delivery SET state='missed' WHERE session_id='me' AND kind='prompt'", []).unwrap();
+    let b = answer(&mut e.conn, &me, &Settings::default(), T0 + 3);
+    assert!(b.output.contains("delta 0") && b.output.contains("delta 1"), "sent again: {}", b.output);
+    assert_eq!(rows(&e.conn, "me")[0].3, "resent");
+    assert_eq!(prompt_rows(&e.conn, "me").len(), 1, "a resend adds no row");
+}
+
+#[test]
+fn no_document_and_no_delta_records_no_prompt_row() {
+    let mut d = db();
+    let ses = session(&d.conn, Host::Codex, "me", "w");
+    // a start that carries the document, then nothing new: the start has its own point, a prompt has none
+    put_doc(&mut d.conn, "claude", "other", Some("goal"), &[(Section::Open, "x")], T0);
+    start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0 + 1);
+    assert_eq!(ask(&mut d.conn, &ses, T0 + 2), "");
+    // the receiver's own edit is no delta either
+    edit_by(&mut d.conn, "w", &who(Actor::Agent, "codex", "me"), None, &[(Section::Next, "mine")], &[], T0 + 3);
+    assert_eq!(ask(&mut d.conn, &ses, T0 + 4), "");
+    assert_eq!(prompt_rows(&d.conn, "me"), []);
+    // and a session with no document at all
+    let mut e = db();
+    let me = session(&e.conn, Host::Codex, "me", "w");
+    start(&mut e.conn, &me, &main_git(), &Settings::default(), T0);
+    assert_eq!(ask(&mut e.conn, &me, T0 + 1), "");
+    assert_eq!(prompt_rows(&e.conn, "me"), []);
+}
+
+
+// ---- 0028 P2 fix 1 (review finding 2): a resent start whose live document the host limit cuts ----
+
+/// A prompt answer of a session that may serve a start (git known), with the settings of the case.
+fn answer_git_with(c: &mut Connection, ses: &Session, s: &Settings, w: i64) -> inject::Answer {
+    let ses = reload(c, ses);
+    inject::prompt_answer_with(c, &inject::PromptCtx { session: &ses, settings: s, git: Some(&main_git()), record: Default::default() }, w, None).unwrap()
+}
+
+/// A Claude session (host limit 9000 characters) with two missed rows, the decision range first and a compact start after it:
+/// `n` decisions of other sessions served in one delta (the last with a body of `last_body` characters, which sets how much of the limit the
+/// range uses), then a document written by another session and a compact start that served it (`doc_seen` is its revision at once), both rows
+/// missed in the host record. The start carries one decision line, so what is left of it without the document can still be a text.
+struct Cut {
+    d: Db,
+    ses: Session,
+    s: Settings,
+    rev: i64,
+    /// What is left of the host limit once the decision range is sent again.
+    left: i64,
+    /// The compact start as first served.
+    served: String,
+}
+
+fn cut_start(n: usize, last_body: usize) -> Cut {
+    let mut d = db();
+    let s = Settings { session_start_max_tokens: 100_000, session_start_decisions: 1, prompt_delta_max_items: 100, ..Default::default() };
+    let ses = session(&d.conn, Host::Claude, "me", "w");
+    start(&mut d.conn, &ses, &main_git(), &s, T0);
+    let g = gs("main", Some('a'));
+    for i in 0..n {
+        let (k, title) = (format!("t{i:02}"), format!("{i:02} {}", "d".repeat(75)));
+        let body = "b".repeat(if i + 1 == n { last_body } else { 240 });
+        let mut input = dec(&k, &title);
+        input.body = &body;
+        written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "writer", &g), &input, &s, T0 + 1).unwrap());
+    }
+    let first = answer(&mut d.conn, &ses, &s, T0 + 2);
+    assert_eq!(first.output.matches("- [decision").count(), n, "the whole range is one delta");
+    assert_eq!(first.output.matches("<membaton-data nonce=").count(), 1);
+    inject::ack(&d.conn, Host::Claude, "me", first.seq, None).unwrap();
+    let rev = put_doc(
+        &mut d.conn,
+        "codex",
+        "other",
+        Some("goal of the work that stays above the limit"),
+        &[
+            (Section::Agreed, &format!("order one {}", "a".repeat(100))),
+            (Section::Agreed, &format!("order two {}", "b".repeat(100))),
+            (Section::Agreed, &format!("order three {}", "c".repeat(100))),
+            (Section::Agreed, &format!("order four {}", "d".repeat(100))),
+            (Section::Open, &format!("open one {}", "e".repeat(100))),
+            (Section::Open, &format!("open two {}", "f".repeat(100))),
+            (Section::Next, &format!("next one {}", "g".repeat(100))),
+            (Section::Next, &format!("next two {}", "h".repeat(100))),
+        ],
+        T0 + 3,
+    );
+    let served = inject::session_start(&mut d.conn, &StartCtx { session: &ses, git: &main_git(), settings: &s }, Default::default(), Some("compact"), None, false, T0 + 4).unwrap();
+    assert!(served.contains("Goal: goal of the work") && served.contains("order four"), "the start served the document: {served}");
+    assert_eq!(doc_state(&d.conn, "me"), (rev, rev, 0));
+    d.conn.execute("UPDATE delivery SET state='missed' WHERE session_id='me'", []).unwrap();
+    assert_eq!(rows(&d.conn, "me").iter().map(|r| (r.0.as_str(), r.3.as_str())).collect::<Vec<_>>(), [("prompt", "missed"), ("start", "missed")]);
+    let left = inject::CLAUDE_MAX_CHARS as i64 - chars(&first.output) - 1;
+    Cut { d, ses, s, rev, left, served }
+}
+
+/// After the resend: a later prompt with room carries the document and its ack clears the debt, once.
+fn the_owed_document_comes_with_a_later_prompt(c: &mut Cut) {
+    let rev = c.rev;
+    let b = answer(&mut c.d.conn, &c.ses, &c.s, T0 + 6);
+    let text = context(&b.output);
+    assert!(text.contains(inject::CHANGED_LINE) && text.contains("Goal: goal of the work") && text.contains("order four"), "the later prompt carries the document: {text}");
+    assert_eq!(text.matches("Goal: goal of the work").count(), 1);
+    assert_eq!(b.doc, Some(rev));
+    assert_eq!(doc_state(&c.d.conn, "me"), (rev, rev, 1), "served; the debt stays until the hook's ack");
+    inject::ack(&c.d.conn, Host::Claude, "me", None, b.doc).unwrap();
+    assert_eq!(doc_state(&c.d.conn, "me"), (rev, rev, 0), "the ack pays the debt");
+    assert_eq!(ask(&mut c.d.conn, &c.ses, T0 + 7), "", "exactly once");
+}
+
+#[test]
+fn a_missed_start_whose_document_the_host_limit_cuts_and_whose_rest_does_not_fit_is_withdrawn_but_the_document_stays_owed() {
+    let mut c = cut_start(26, 1);
+    assert!(c.left < 150, "the decision range takes nearly the whole limit: {} left", c.left);
+    let a = answer_git_with(&mut c.d.conn, &c.ses, &c.s, T0 + 5);
+    assert!(a.output.chars().count() <= inject::CLAUDE_MAX_CHARS, "within the host limit");
+    assert_eq!(a.output.matches("- [decision").count(), 26, "the earlier row's range is sent again: {}", a.output);
+    assert!(!a.output.contains("Goal:") && !a.output.contains(inject::CHANGED_LINE), "no document fits beside it: {}", a.output);
+    assert_eq!((a.doc, a.seq), (None, None));
+    let r = rows(&c.d.conn, "me");
+    assert_eq!(r.iter().map(|r| (r.0.as_str(), r.3.as_str(), r.4)).collect::<Vec<_>>(), [("prompt", "resent", None), ("start", "withdrawn", Some(c.rev)), ("prompt", "pending", None)], "{r:?}");
+    assert_eq!(doc_state(&c.d.conn, "me"), (c.rev, 0, 1), "a live document the budget cut is owed, and no serve of it counts");
+    the_owed_document_comes_with_a_later_prompt(&mut c);
+}
+
+#[test]
+fn a_missed_start_whose_other_parts_fit_is_sent_again_without_the_document_which_stays_owed() {
+    let mut c = cut_start(23, 240);
+    assert!((400..1300).contains(&c.left), "room for the rest of the start and not for the document: {} left", c.left);
+    let a = answer_git_with(&mut c.d.conn, &c.ses, &c.s, T0 + 5);
+    let text = context(&a.output);
+    assert!(a.output.chars().count() <= inject::CLAUDE_MAX_CHARS, "within the host limit");
+    assert_eq!(text.matches("- [decision").count(), 23, "the range of the earlier row: {text}");
+    assert!(text.contains("23 more decisions (use memory_recall)"), "what is left of the start without its document: {text}");
+    assert!(!text.contains("Goal:") && !text.contains(inject::CHANGED_LINE), "{text}");
+    assert_eq!((a.doc, a.seq), (None, None));
+    let r = rows(&c.d.conn, "me");
+    assert_eq!(
+        r.iter().map(|r| (r.0.as_str(), r.1.as_deref(), r.2, r.3.as_str(), r.4)).collect::<Vec<_>>(),
+        [("prompt", None, 1, "resent", None), ("start", Some("compact"), 1, "resent", Some(c.rev)), ("prompt", None, 2, "pending", None), ("start", Some("compact"), 2, "pending", None)],
+        "the new start row records no document: {r:?}"
+    );
+    assert_eq!(doc_state(&c.d.conn, "me"), (c.rev, 0, 1), "the copy without the document is no serve of it; it is owed");
+    assert!(c.served.contains("Goal:"));
+    the_owed_document_comes_with_a_later_prompt(&mut c);
 }

@@ -114,3 +114,61 @@ fn the_agent_edit_and_fitting_agree_on_every_limit_boundary() {
         }
     }
 }
+
+/// The same fields with line feeds inside (never first or last, never twice in a row): the store turns each into a space before it counts, so the
+/// summary's fitting must too, or the same text is cut at another place and stored as other words.
+fn with_line_feeds(ch: &str, chars: usize) -> String {
+    (0..chars).map(|i| if i % 7 == 3 && i != 0 && i != chars - 1 { "\n".to_string() } else { ch.to_string() }).collect()
+}
+
+#[test]
+fn a_text_with_line_feeds_has_the_same_words_and_the_same_boundary_on_the_store_path_and_in_fitting() {
+    for ch in ["a", "\u{D55C}", "\u{1F600}"] {
+        for field in std::iter::once(None).chain(Section::ALL.map(Some)) {
+            let limit = field.map_or(handoff::GOAL_CHARS, |s| s.limit().1);
+            let name = field.map_or("goal", Section::name);
+            for chars in [limit, limit + 1] {
+                let tag = format!("{name} of {chars} {ch:?} with line feeds");
+                let raw = with_line_feeds(ch, chars);
+                assert!(raw.contains('\n') && raw.chars().count() == chars, "{tag}");
+                let spaced = raw.replace('\n', " ");
+                // the store path
+                let mut d = db();
+                let e = Edit { goal: field.is_none().then_some(raw.as_str()), add: field.map(|s| (s, raw.as_str())).into_iter().collect(), remove: vec![], event_id: None };
+                let who = Who { actor: Actor::Agent, host: "codex", session: Some("s1") };
+                let c = Ctx { token: None, language: None, retention_ms: 30 * 86_400_000 };
+                let out = handoff::edit(&mut d.conn, "p", "w", &who, &e, &c, T0).unwrap();
+                // the summary's fitting
+                let mut a = answer(ch, None, 0);
+                match field {
+                    None => a.goal = raw.clone(),
+                    Some(s) => a.add.of_mut(s).push(raw.clone()),
+                }
+                let (fitted, loss) = summarizer::fit(&a);
+                let fitted_text = match field {
+                    None => fitted.goal.clone(),
+                    Some(s) => fitted.add.of(s).first().cloned().unwrap_or_default(),
+                };
+                if chars == limit {
+                    // at the limit: both accept it, and keep the same words
+                    let Outcome::Applied { .. } = out.outcome else { panic!("{tag}: the store refuses it: {:?}", out.outcome) };
+                    let doc = out.doc.unwrap();
+                    let stored = match field {
+                        None => doc.goal.clone(),
+                        Some(s) => doc.section(s).next().unwrap().text.clone(),
+                    };
+                    assert_eq!(stored, spaced, "{tag}: the store turns each line feed into a space");
+                    assert_eq!(loss, summarizer::Loss::default(), "{tag}: fitting cuts nothing");
+                    assert_eq!(fitted_text, stored, "{tag}: fitting keeps the words the store keeps");
+                } else {
+                    // one character over: the store refuses it and fitting cuts it to the limit, ending in an ellipsis, from the same words
+                    assert!(matches!(out.outcome, Outcome::TooLong(_)), "{tag}: the store refuses it: {:?}", out.outcome);
+                    assert_eq!(loss.cut.0, 1, "{tag}: fitting cuts it ({loss:?})");
+                    assert_eq!(fitted_text.chars().count(), limit, "{tag}");
+                    let head: String = spaced.chars().take(limit - 1).collect();
+                    assert_eq!(fitted_text, format!("{head}\u{2026}"), "{tag}: the cut text is the spaced words");
+                }
+            }
+        }
+    }
+}

@@ -9080,3 +9080,232 @@ fn finished_work_and_then_a_new_session_in_the_same_worktree_carries_the_order_a
         assert_eq!(decision_rows(&lab), 0, "{b_host:?}: no decision row carries it");
     }
 }
+
+
+// ---- P2 fix 1 (review finding 1): the document the input showed is the snapshot of the whole input ----
+
+/// The document of the cases below before the run: an agent's goal and one next item (its id returned), or none ("created": the input shows "(empty)").
+fn seed_doc(lab: &Lab, case: &str, t: i64) -> i64 {
+    if case == "created" {
+        return 0;
+    }
+    lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[(Section::Next, "seeded step")], &[], t);
+    lab.document().unwrap().section(Section::Next).next().unwrap().id
+}
+
+/// What another session does to the document while the run is in flight: "removal" removes the seeded item, "goal change" sets another goal,
+/// "created" creates the document the input showed as "(empty)", "addition" only adds an item.
+fn doc_change(case: &'static str, project: String, wt: String, seeded: i64, t: i64) -> impl FnOnce(&Core) + Send + 'static {
+    move |core| {
+        match case {
+            "removal" => agent_edit_in(core, &project, &wt, Host::Claude, "agent", None, &[], &[seeded], t + 2000),
+            "goal change" => agent_edit_in(core, &project, &wt, Host::Claude, "agent", Some("agent goal"), &[], &[], t + 2000),
+            "created" => agent_edit_in(core, &project, &wt, Host::Claude, "agent", Some("agent goal"), &[(Section::Open, "an agent item")], &[], t + 2000),
+            _ => agent_edit_in(core, &project, &wt, Host::Claude, "agent", None, &[(Section::Open, "an added item")], &[], t + 2000),
+        };
+    }
+}
+
+#[test]
+fn a_skip_a_malformed_answer_or_a_failure_after_a_changed_document_is_stale_keeps_the_turns_and_the_next_look_rebuilds_the_input() {
+    for step in [Step::Skip, Step::BadSchema, Step::Other] {
+        for case in ["goal change", "removal", "created"] {
+            let tag = format!("{step:?} after a {case}");
+            let lab = Lab::new(json!({"backends": ["anthropic"]}));
+            let t = lab.t;
+            let seeded = seed_doc(&lab, case, t);
+            let change = doc_change(case, lab.project(), lab.worktree_id(), seeded, t);
+            lab.fake.push(step.clone());
+            let ses = in_flight(&lab, move |core| change(&core));
+            // the answer says nothing to write, but the input showed a document that is no longer the one there: no outcome of the call is applied
+            assert_eq!(outs(&lab), ["stale"], "{tag}");
+            assert_eq!((ses.pending.is_some(), ses.fails, ses.retry, turn_rows(&lab)), (true, 0, None, 1), "{tag}: the turns stay due and nothing is held back or counted as a failure");
+            assert!(lab.texts(Section::Changed).is_empty() && lab.edits() == 0, "{tag}: nothing was written");
+            // the next look builds the input again from the document as it is now
+            lab.fake.push(answer("summary goal", &["c"], "", &[], &[], &[]));
+            lab.check(t + 12 * MIN);
+            assert_eq!(outs(&lab), ["stale", "written"], "{tag}");
+            let input = &lab.fake.inputs()[1];
+            match case {
+                "removal" => assert!(input.contains("Goal: seed goal") && !input.contains("seeded step"), "{tag}: {input}"),
+                "goal change" => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{tag}: {input}"),
+                _ => assert!(input.contains("Goal: agent goal") && input.contains("an agent item") && !input.contains("(empty)"), "{tag}: {input}"),
+            }
+            assert_eq!((turn_rows(&lab), lab.texts(Section::Changed)), (0, vec!["c".to_string()]), "{tag}");
+        }
+    }
+}
+
+#[test]
+fn an_edit_that_only_adds_items_during_a_run_leaves_a_skip_consuming_its_turns() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let seeded = seed_doc(&lab, "addition", t);
+    let change = doc_change("addition", lab.project(), lab.worktree_id(), seeded, t);
+    lab.fake.push(Step::Skip);
+    let ses = in_flight(&lab, move |core| change(&core));
+    assert_eq!(outs(&lab), ["skip"]);
+    assert_eq!((ses.pending.is_some(), ses.fails, ses.retry, turn_rows(&lab)), (false, 0, None, 0), "the turns are consumed");
+    assert_eq!((lab.goal().as_str(), lab.texts(Section::Open), lab.texts(Section::Next)), ("seed goal", vec!["an added item".to_string()], vec!["seeded step".to_string()]), "the added item stays");
+}
+
+#[test]
+fn a_document_changed_while_the_backend_is_prepared_sends_no_call_and_keeps_the_turns() {
+    for case in ["goal change", "removal", "created"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let seeded = seed_doc(&lab, case, t);
+        pend(&lab, "A", "work", t);
+        let mut change = Some(doc_change(case, lab.project(), lab.worktree_id(), seeded, t));
+        let core = lab.core.clone();
+        pass_with_prepare_hold(&lab, t + 6 * MIN, 1, |_| (change.take().unwrap())(&core));
+        drop(core);
+        // the input was assembled before the change: nothing is sent from it, nothing is charged, and the turns wait
+        assert!(lab.fake.inputs().is_empty(), "{case}: the input of the old document was not sent");
+        assert!(lab.log().is_empty(), "{case}: no call and no row");
+        let ses = lab.ses(Host::Codex, "A");
+        assert_eq!((ses.pending.is_some(), ses.fails, ses.retry, turn_rows(&lab)), (true, 0, None, 1), "{case}");
+        // the next look runs on the rebuilt input
+        lab.fake.push(answer("summary goal", &["c"], "", &[], &[], &[]));
+        lab.check(t + 12 * MIN);
+        assert_eq!(outs(&lab), ["written"], "{case}");
+        let input = &lab.fake.inputs()[0];
+        match case {
+            "removal" => assert!(input.contains("Goal: seed goal") && !input.contains("seeded step"), "{case}: {input}"),
+            "goal change" => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{case}: {input}"),
+            _ => assert!(input.contains("Goal: agent goal") && !input.contains("(empty)"), "{case}: {input}"),
+        }
+    }
+}
+
+#[test]
+fn a_fallback_is_not_sent_the_input_of_a_document_that_changed_while_the_first_backend_was_called() {
+    const SECRET: &str = "zqx-excluded-writer-order";
+    for case in ["excluded author", "additive edit"] {
+        let lab = Lab::new(json!({"backends": ["claude", "anthropic"], "claude": {"model": "sonnet"}}));
+        let [c, a] = own_fakes(&lab, ["claude", "anthropic"]);
+        let t = lab.t;
+        // one author whose goal and item the input shows, and another whose item stays whatever happens to the first
+        lab.agent_edit(Host::Claude, "writer", Some("writer goal"), &[(Section::Agreed, SECRET)], &[], t);
+        lab.agent_edit(Host::Claude, "keeper", None, &[(Section::Agreed, "a kept order")], &[], t + 1);
+        work(&lab, "A", t + 2);
+        let weak = Arc::downgrade(&lab.core);
+        let (project, wt) = (lab.project(), lab.worktree_id());
+        let hook = move || {
+            let core = weak.upgrade().unwrap();
+            if case == "excluded author" {
+                // the session that wrote the goal and one item is switched off during the first call: its text is deleted from the document
+                membaton::exclusion::turn_off(&core, "claude", "writer").unwrap();
+            } else {
+                agent_edit_in(&core, &project, &wt, Host::Claude, "keeper", None, &[(Section::Open, "an added item")], &[], t + 3000);
+            }
+        };
+        lab.core.summarizer.set_test_backend("claude", Arc::new(Before(Box::new(hook), c.clone())));
+        c.push(Step::Limit(None));
+        a.push(answer("summary goal", &["c"], "", &[], &[], &[]));
+        lab.check(t + 6 * MIN);
+        assert_eq!(c.inputs().len(), 1, "{case}");
+        assert!(c.inputs()[0].contains(SECRET), "{case}: the first input showed the text");
+        if case == "excluded author" {
+            assert!(a.inputs().is_empty(), "{case}: the next backend gets no input at all");
+            assert!(a.inputs().iter().all(|i| !i.contains(SECRET)), "{case}");
+            assert_eq!(rows(&lab), [row("claude", "sonnet", "stale", true)], "{case}: the reached call is recorded once, as stale");
+            let s = lab.ses(Host::Codex, "A");
+            assert_eq!((s.pending.is_some(), s.fails, s.retry, turn_rows(&lab)), (true, 0, None, 1), "{case}: the turns are kept");
+            assert!(lab.document().unwrap().items.iter().all(|i| i.text != SECRET) && lab.goal().is_empty(), "{case}: the excluded author's text is gone");
+            // claude is paused by its limit: the next look goes to the next backend on the input rebuilt without the deleted text
+            lab.check(t + 12 * MIN);
+            assert_eq!(a.inputs().len(), 1, "{case}");
+            assert!(!a.inputs()[0].contains(SECRET) && a.inputs()[0].contains("a kept order"), "{case}: {}", a.inputs()[0]);
+        } else {
+            // an edit that only adds items leaves the input valid: the run goes on to the next backend and applies there
+            assert_eq!(a.inputs().len(), 1, "{case}");
+            assert_eq!(rows(&lab), [row("claude", "sonnet", "limited", true), row("anthropic", "claude-haiku-5-5", "written", true)], "{case}");
+            assert_eq!(turn_rows(&lab), 0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn no_corrective_call_is_made_for_a_document_that_changed_during_the_first_call() {
+    for case in ["removal", "addition"] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let seeded = seed_doc(&lab, case, t);
+        let change = doc_change(case, lab.project(), lab.worktree_id(), seeded, t);
+        lab.fake.push(jp_answer());
+        lab.fake.push(good_answer());
+        let ses = in_flight(&lab, move |core| change(&core));
+        if case == "removal" {
+            // the first answer violates the language rule, but the document its input showed is gone: the correction would be sent from that input
+            assert_eq!(lab.fake.inputs().len(), 1, "no corrective call");
+            assert_eq!(outs(&lab), ["stale"]);
+            assert_eq!((ses.pending.is_some(), ses.fails, ses.retry, turn_rows(&lab)), (true, 0, None, 1));
+            assert!(lab.texts(Section::Changed).is_empty() && lab.texts(Section::Next).is_empty() && lab.goal() == "seed goal", "nothing was written");
+        } else {
+            // only an addition: the input is still valid, so the correction is made and its answer applied
+            assert_eq!(lab.fake.inputs().len(), 2);
+            assert_eq!(outs(&lab), ["language", "written"]);
+            assert_eq!((lab.goal().as_str(), turn_rows(&lab)), ("english goal", 0));
+        }
+    }
+}
+
+
+// ---- P2 fix 1 (review finding 4): a line feed in a one-line field is a space on the summary's path as on the store's ----
+
+/// Goal and one item of every section, each with a line feed inside.
+const LF_GOAL: &str = "export CSV\nbefore JSON";
+const LF_ITEMS: [(Section, &str); 5] =
+    [(Section::Changed, "edited the\nexporter"), (Section::Agreed, "CSV\nbefore JSON"), (Section::Tried, "tabs\nfailed"), (Section::Open, "run\nthe tests"), (Section::Next, "ship\nit")];
+
+fn lf_answer() -> Step {
+    let mut add = json!({"changed": [], "agreed": [], "tried": [], "open": [], "next": []});
+    for (s, t) in LF_ITEMS {
+        add[s.name()] = json!([t]);
+    }
+    Step::Answer(json!({"skip": false, "goal": LF_GOAL, "add": add, "remove": [], "conflicts": []}).to_string())
+}
+
+/// What both paths store: each line feed is a space.
+fn lf_want() -> (String, Vec<Vec<String>>) {
+    ("export CSV before JSON".to_string(), vec![vec!["edited the exporter".to_string()], vec!["CSV before JSON".to_string()], vec!["tabs failed".to_string()], vec!["run the tests".to_string()], vec!["ship it".to_string()]])
+}
+
+fn lf_kept(lab: &Lab) -> (String, Vec<Vec<String>>) {
+    (lab.goal(), Section::ALL.iter().map(|s| lab.texts(*s)).collect())
+}
+
+#[test]
+fn a_summary_with_line_feeds_stores_what_the_store_path_stores() {
+    let want = lf_want();
+    // the store path: the same strings through the edit of an agent
+    let store = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = store.t;
+    store.agent_edit(Host::Claude, "agent", Some(LF_GOAL), &LF_ITEMS, &[], t);
+    assert_eq!(lf_kept(&store), want, "the store turns each line feed into a space");
+    // the summary path: a first edit of a worktree without a document stores the same
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    pend(&lab, "A", "work", lab.t);
+    lab.fake.push(lf_answer());
+    lab.check(lab.t + 6 * MIN);
+    assert_eq!(outs(&lab), ["written"]);
+    assert_eq!(lf_kept(&lab), want, "the summary's fitting turns each line feed into a space too");
+}
+
+#[test]
+fn the_same_items_with_line_feeds_over_a_document_the_store_wrote_are_duplicates_and_add_nothing() {
+    let want = lf_want();
+    let store = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = store.t;
+    store.agent_edit(Host::Claude, "agent", Some(LF_GOAL), &LF_ITEMS, &[], t);
+    assert_eq!(lf_kept(&store), want);
+    // the same items over it are duplicates, one item each: nothing is added and each is counted
+    pend(&store, "A", "work", t + 1000);
+    store.fake.push(lf_answer());
+    store.check(t + 6 * MIN);
+    assert_eq!(outs(&store), ["written"]);
+    assert_eq!(lf_kept(&store), want, "no second item of any section");
+    let dup: i64 = fit_rows(&store).iter().filter(|r| r.0 == "fit:duplicate").map(|r| r.1).sum();
+    assert_eq!(dup, 5, "{:?}", fit_rows(&store));
+}

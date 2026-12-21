@@ -95,4 +95,4 @@ When a document is rendered into a start, a late start, a block sent again or a 
 
 ### Common
 
-- At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block. Every data block served also gets a row in the delivery ledger ([delivery.md](delivery.md)): its nonce, seq bounds and, when the block carried the document or the cleared line, the document's revision (`doc_rev`), no text. A block sent again writes no `metrics` row.
+- At every injection, record the point, item count, character count, estimated tokens and latency in `metrics`. They are not shown in the injection block. Every data block served also gets a row in the delivery ledger ([delivery.md](delivery.md)): its nonce, seq bounds and, when the block carried the document or the cleared line, the document's revision (`doc_rev`), no text. A prompt that newly carries the document or the cleared line writes one `prompt` row with the decision delta of the same answer (the document counts as one item, its block's characters are added to the delta's); a block sent again writes no `metrics` row.
