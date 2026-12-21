@@ -2481,13 +2481,15 @@ def judge_call(blocks, calls, no, start):
             elif b["form"] == "start":
                 b["role"] = "candidate" if row else "no_row"
             else:
-                b["role"] = "bad_form" if row else "other"  # served by a start, but its form is not shown
-        first = next((i for i in mine if blocks[i]["role"] in ("candidate", "no_row", "bad_form")), None)
+                b["role"] = "bad_form" if row else "unshown"  # neither its form nor its ledger row is shown: it may be the start, so it is never skipped
+        maybe = [i for i in mine if blocks[i]["role"] in ("candidate", "no_row", "bad_form", "unshown")]  # every block that could be the first start
+        first = maybe[0] if maybe else None
         if first is not None and blocks[first]["role"] != "candidate":
             return {"state": "unknown", "why": {"no_row": "the first start-form block has no ledger row" if c["ledger_read"] else "the ledger was not read",
-                                                "bad_form": "a block served by a start has no start form"}[blocks[first]["role"]], "block": None}
-        found = [i for i in mine if blocks[i]["role"] == "candidate"]
-        if len({blocks[i]["file"] for i in found}) > 1:
+                                                "bad_form": "a block served by a start has no start form",
+                                                "unshown": "a block has neither a known form nor a ledger row"}[blocks[first]["role"]], "block": None}
+        found = [i for i in maybe if blocks[i]["role"] == "candidate"]
+        if len({blocks[i]["file"] for i in maybe}) > 1:  # file names are no time order, so a block of unsure standing in another file may be the first
             return {"state": "unknown", "why": "start-form blocks in several host files: their order is not shown", "block": None}
         for i in found:
             blocks[i]["role"] = "start" if i == first else "later_start"
@@ -4977,6 +4979,20 @@ def selfcheck():
         text = cb("s1", *d0, *dec) + "\n" + cb("p1", "Changes from other sessions:", "- [decision · codex] x — y")
         e = calls_of("claude", [crec(text)], [crec(cb("s1", *d0, *dec)), plain], ledger={"s1": lrow("start", "startup"), "p1": lrow("prompt")})
         check("a hook string with two blocks is two blocks; a replayed block is no call-2 evidence", ([b["nonce"] for b in e["blocks"]], e["call2"]["state"]), (["s1", "p1"], "absent"))
+        # fix round 1: blocks of unsure standing count in every file, and a block with no shown form and no ledger row is never skipped
+        mf = lambda *items: start_evidence([{"call": 1, "files": {}, "unreadable": 0, "complete": True, "blocks": [file_blocks("codex", n, xrec(cb(k, *ls)) + b"\n")[0][0] for n, k, ls in items]}],
+                                           {"s1": lrow("start", "startup")})
+        check("a known candidate in the first file and a start-form block without a ledger row in a later file: unknown",
+              sv(mf(("a.jsonl", "s1", d0 + dec), ("b.jsonl", "s2", d1 + dec))), ("unknown", None))
+        check("a known candidate in the first file and a block with no known form and no ledger row in a later file: unknown",
+              sv(mf(("a.jsonl", "s1", d0 + dec), ("b.jsonl", "s2", ("Some notice.",)))), ("unknown", None))
+        check("a block with no known form and no ledger row is unknown, not absent", sv(calls_of("claude", [crec(cb("u1", "Some notice."))], ledger={})), ("unknown", None))
+        check("such a block followed by a known start is unknown, the start does not override it",
+              sv(calls_of("claude", [crec(cb("u1", "Some notice.")), crec(cb("s1", *d0, *dec))], ledger={"s1": lrow("start", "startup")})), ("unknown", None))
+        check("such a block followed by a known compaction re-injection is unknown",
+              sv(calls_of("claude", [crec(cb("u1", "Some notice.")), crec(cb("c1", *d1, *dec))], ledger={"c1": lrow("start", "compact")})), ("unknown", None))
+        check("a block with no known form but a start ledger row stays unknown too", sv(calls_of("claude", [crec(cb("u1", "Some notice."))], ledger={"u1": lrow("start", "startup")})), ("unknown", None))
+        check("a block with no known form served as a prompt row is no start block", sv(calls_of("claude", [crec(cb("u1", "Some notice."), "UserPromptSubmit")], ledger={"u1": lrow("prompt")})), ("absent", None))
         # the ledger row of a nonce, read-only from a database
         ldb = tmp / "delivery.db"
         lc = sqlite3.connect(ldb)
