@@ -1,0 +1,6 @@
+# 0030 Living handoff document re-evaluation: Status
+
+- State: open at P1; opened 2026-12-22 as the next change the owner chose ([U235](../../specs/decisions.md#u235); order by [U236](../../specs/decisions.md#u236), after 0029); see the [intent](intent.md), [spec](spec.md) and [plan](plan.md).
+- P0: the owner approved the plan on 2026-12-22, choosing to measure document staleness on the current product as a baseline (strict reading, spec 4) and to take the root fixes (task boundary, reconciliation, superseded `agreed` items, invalidation, item age) and a task-switch scenario to a later change with its own evaluation.
+- P0: independent [U15](../../specs/decisions.md#u15) spec audit PASS on the third round, confirmed on the fourth after the last spec fix (the first asked for B's prompt as in 0025 and 0027, a separable start document, the measures changed since 0027, the build folder, the Claude model alias, the stop rules by link, the plan steps, the cost and the counts' attribution; the second for the hook source, the call boundary, the first-prompt copy, the sign-in leftovers and the call counts). Adversarial review ACCEPT (5/5) on the fourth round (start-injection evidence kept before cleanup, the now cell's document measure named, start attribution per call apart from the hook, compaction starts kept apart).
+- P1: in progress (harness step, spec 2).
