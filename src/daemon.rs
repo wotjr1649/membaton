@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The daemon API level reported by `/health`; `ensure` replaces a daemon whose `api` differs.
-pub const API: u64 = 2;
+pub const API: u64 = 3;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const TEST_HOME_VAR: &str = "MEMBATON_TEST_HOME";
 
