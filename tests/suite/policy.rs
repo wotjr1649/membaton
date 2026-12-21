@@ -660,15 +660,15 @@ fn purge_plan_rows_equal_the_deleted_rows_and_a_later_row_refuses_the_delete() {
     assert_eq!(until, Some(T0 + 7 * D));
     assert!(exists(&d.conn, v1), "the plan deletes nothing");
     let c2 = agent_cp(&mut d.conn, "also cites v2", &[v2], &st(), T0);
-    assert_eq!(policy::purge_planned(&mut d.conn, "p", Target::Topic("auth"), &planned, &st(), T0).unwrap(), PurgeOutcome::Changed);
+    assert_eq!(policy::purge_planned(&mut d.conn, "p", Target::Topic("auth"), &planned, &[], &st(), T0).unwrap(), PurgeOutcome::Changed);
     assert!(exists(&d.conn, v1) && exists(&d.conn, c2), "a refused delete deletes nothing");
     let (planned, _) = plan_ids(&mut d);
-    let PurgeOutcome::Done(p) = policy::purge_planned(&mut d.conn, "p", Target::Topic("auth"), &planned, &st(), T0).unwrap() else { panic!() };
+    let PurgeOutcome::Done(p) = policy::purge_planned(&mut d.conn, "p", Target::Topic("auth"), &planned, &[], &st(), T0).unwrap() else { panic!() };
     let mut deleted = p.deleted.clone();
     deleted.sort_unstable();
     assert_eq!(deleted, planned);
     assert!(p.complete && planned.iter().all(|&id| !exists(&d.conn, id)));
-    assert_eq!(policy::purge_planned(&mut d.conn, "p", Target::Id(v1), &[v1], &st(), T0).unwrap(), PurgeOutcome::NotFound);
+    assert_eq!(policy::purge_planned(&mut d.conn, "p", Target::Id(v1), &[v1], &[], &st(), T0).unwrap(), PurgeOutcome::NotFound);
 }
 
 #[test]
@@ -721,7 +721,7 @@ fn retention_apply_shortens_lengthens_clamps_and_leaves_other_rows() {
     let c2 = agent_cp(&mut d.conn, "new", &[], &st(), now);
     let before: Vec<i64> = [v1, f, e].iter().map(|&id| row(&d.conn, id).expires_ms).collect();
     let s2 = Settings { retention_decision: std::time::Duration::from_secs(120 * 86_400), retention_checkpoint: std::time::Duration::from_secs(7 * 86_400), ..st() };
-    let want = RetentionPlan { decision: Shift { earlier: 0, later: 2, hidden: 0 }, checkpoint: Shift { earlier: 1, later: 0, hidden: 1 } };
+    let want = RetentionPlan { decision: Shift { earlier: 0, later: 2, hidden: 0 }, checkpoint: Shift { earlier: 1, later: 0, hidden: 1 }, handoff: Shift::default() };
     assert_eq!(policy::retention_apply(&mut d.conn, &s2, now, None).unwrap(), RetentionOutcome::Plan(want));
     assert_eq!(row(&d.conn, a).expires_ms, T0 + 90 * D, "the plan changes nothing");
     let wrong = RetentionPlan { checkpoint: Shift { hidden: 2, ..want.checkpoint }, ..want };

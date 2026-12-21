@@ -258,9 +258,21 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Turns a fresh database back into schema 12 by dropping what schema 13 added (0028 P1), for migration fixtures.
+pub fn to_schema_12(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TABLE handoff_event; DROP TABLE handoff_rev; DROP TABLE handoff_item; DROP TABLE handoff;
+         ALTER TABLE session DROP COLUMN doc_seen; ALTER TABLE session DROP COLUMN doc_served; ALTER TABLE session DROP COLUMN doc_owed;
+         ALTER TABLE delivery DROP COLUMN doc_rev;
+         UPDATE meta SET v='12' WHERE k='schema_version';",
+    )
+    .unwrap();
+}
+
 /// Turns a fresh database back into schema 11 by adding what schema 12 dropped (after the other columns, which only a fixture sees), for
 /// migration fixtures: the migration drops them again, so a migrated table equals a fresh one.
 pub fn to_schema_11(conn: &Connection) {
+    to_schema_12(conn);
     for (c, ty) in DROPPED_12 {
         conn.execute_batch(&format!("ALTER TABLE session ADD COLUMN {c} {ty};")).unwrap();
     }

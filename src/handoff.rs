@@ -1,0 +1,802 @@
+//! The living handoff document (0028 spec 1, 2, 6 and 8): one per worktree, a goal and items in five sections, edited by id.
+//! This is the store: reads, edits, the deletions that exclusion, forget, purge and clear make, expiry and the seed of schema 13.
+//! Revisions and item ids come from `meta.next_seq`, so none is reused. Nothing here injects, summarizes or answers a host.
+
+use crate::exclusion::{self, State};
+use crate::language::Language;
+use crate::policy::{self, HELD_EXPIRES};
+use crate::redact::{self, Opts};
+use crate::sanitize::{self, Excess};
+use crate::scope::sha256_hex;
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use serde_json::json;
+use std::path::Path;
+
+/// The goal's limit in characters.
+pub const GOAL_CHARS: usize = 120;
+/// The most distinct authors a document can have: its goal and every item (1 + 5 + 6 + 4 + 4 + 4 is 24 at most).
+pub const MAX_AUTHORS: usize = 24;
+/// The fixed answer where an author's memory state cannot be read and the document is withheld.
+pub const WITHHELD: &str = "the handoff document is withheld: the memory state of one of its authors cannot be read now; try again";
+const FOREIGN: &str = "the handoff document of this worktree belongs to another project";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Changed,
+    Agreed,
+    Tried,
+    Open,
+    Next,
+}
+
+impl Section {
+    pub const ALL: [Section; 5] = [Section::Changed, Section::Agreed, Section::Tried, Section::Open, Section::Next];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Section::Changed => "changed",
+            Section::Agreed => "agreed",
+            Section::Tried => "tried",
+            Section::Open => "open",
+            Section::Next => "next",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|x| x.name() == s)
+    }
+
+    /// The rendered label of the section.
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Changed => "Changed:",
+            Section::Agreed => "Agreed:",
+            Section::Tried => "Tried:",
+            Section::Open => "Open:",
+            Section::Next => "Next:",
+        }
+    }
+
+    /// (items, characters): the characters are the limit of the sum and of one item.
+    pub const fn limit(self) -> (usize, usize) {
+        match self {
+            Section::Changed => (5, 400),
+            Section::Agreed => (6, 600),
+            Section::Tried => (4, 300),
+            Section::Open => (4, 240),
+            Section::Next => (4, 300),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    Agent,
+    Summarizer,
+    User,
+    Migration,
+}
+
+impl Actor {
+    fn name(self) -> &'static str {
+        match self {
+            Actor::Agent => "agent",
+            Actor::Summarizer => "summarizer",
+            Actor::User => "user",
+            Actor::Migration => "migration",
+        }
+    }
+}
+
+/// Who makes an edit: for an agent or a summary the host and the session; `user` and `migration` carry their own name as the host.
+#[derive(Debug, Clone, Copy)]
+pub struct Who<'a> {
+    pub actor: Actor,
+    pub host: &'a str,
+    pub session: Option<&'a str>,
+}
+
+impl Who<'static> {
+    pub const USER: Who<'static> = Who { actor: Actor::User, host: "user", session: None };
+    pub const MIGRATION: Who<'static> = Who { actor: Actor::Migration, host: "migration", session: None };
+}
+
+/// The session behind a goal or an item, when it was written, and the checkpoint it was migrated from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Author {
+    pub host: String,
+    pub session: Option<String>,
+    pub at_ms: i64,
+    pub source: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub id: i64,
+    pub section: Section,
+    pub text: String,
+    pub by: Author,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    pub worktree: String,
+    pub project: String,
+    pub goal: String,
+    pub goal_by: Option<Author>,
+    pub revision: i64,
+    pub base_rev: i64,
+    pub updated_ms: i64,
+    pub expires_ms: i64,
+    /// The host of the last edit; `migration` or `user` for those edits.
+    pub host: String,
+    /// In section order, then oldest first.
+    pub items: Vec<Item>,
+}
+
+impl Document {
+    pub fn is_empty(&self) -> bool {
+        self.goal.is_empty() && self.items.is_empty()
+    }
+
+    pub fn live(&self, now: i64) -> bool {
+        self.expires_ms > now
+    }
+
+    pub fn section(&self, s: Section) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(move |i| i.section == s)
+    }
+
+    /// Empty `open` and `next`.
+    pub fn finished(&self) -> bool {
+        self.section(Section::Open).next().is_none() && self.section(Section::Next).next().is_none()
+    }
+
+    /// The distinct (host, session) of the goal and the items that name a session.
+    pub fn authors(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = Vec::new();
+        for a in self.goal_by.iter().filter(|_| !self.goal.is_empty()).chain(self.items.iter().map(|i| &i.by)) {
+            if let Some(s) = &a.session {
+                let k = (a.host.clone(), s.clone());
+                if !v.contains(&k) {
+                    v.push(k);
+                }
+            }
+        }
+        v
+    }
+
+    /// The head line of the injected form, without the count of other sessions' turns (the injection adds it).
+    pub fn head_line(&self) -> String {
+        let secs = self.updated_ms.div_euclid(1000).rem_euclid(86_400);
+        format!("[Handoff document · {} {:02}:{:02} UTC · {}]", crate::inject::ymd(self.updated_ms), secs / 3600, secs / 60 % 60, self.host)
+    }
+
+    /// The form `membaton handoff show` prints and the injection will carry: head line, the finished label, the goal and the
+    /// sections that hold items, each item as `- [id] text`.
+    pub fn render(&self) -> String {
+        let mut out = vec![self.head_line()];
+        if self.finished() {
+            out.push("Finished work (nothing open):".into());
+        }
+        if !self.goal.is_empty() {
+            out.push(format!("Goal: {}", self.goal));
+        }
+        for s in Section::ALL {
+            let mut it = self.section(s).peekable();
+            if it.peek().is_some() {
+                out.push(s.label().into());
+                out.extend(it.map(|i| format!("- [{}] {}", i.id, i.text)));
+            }
+        }
+        out.join("\n")
+    }
+}
+
+// ---- reads ----
+
+fn author(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Option<Author>> {
+    let host: Option<String> = r.get(at)?;
+    Ok(host.map(|host| Author { host, session: r.get(at + 1).ok().flatten(), at_ms: r.get(at + 2).unwrap_or(0), source: r.get(at + 3).ok().flatten() }))
+}
+
+/// The document of the worktree, checked against its project, expired or not.
+pub fn load(conn: &Connection, project: &str, worktree: &str) -> rusqlite::Result<Option<Document>> {
+    let head = conn
+        .query_row(
+            "SELECT goal, goal_host, goal_session, goal_ms, goal_source, revision, base_rev, updated_ms, expires_ms, host FROM handoff WHERE worktree_id=?1 AND project_id=?2",
+            params![worktree, project],
+            |r| Ok((r.get::<_, String>(0)?, author(r, 1)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?, r.get::<_, String>(9)?)),
+        )
+        .optional()?;
+    let Some((goal, goal_by, revision, base_rev, updated_ms, expires_ms, host)) = head else { return Ok(None) };
+    let mut st = conn.prepare_cached("SELECT id, section, text, host, session_id, written_ms, source_memory_id FROM handoff_item WHERE worktree_id=?1 ORDER BY id")?;
+    let mut items: Vec<Item> = st
+        .query_map([worktree], |r| {
+            Ok(Item {
+                id: r.get(0)?,
+                section: Section::parse(&r.get::<_, String>(1)?).unwrap_or(Section::Changed),
+                text: r.get(2)?,
+                by: Author { host: r.get(3)?, session: r.get(4)?, at_ms: r.get(5)?, source: r.get(6)? },
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    items.sort_by_key(|i| Section::ALL.iter().position(|s| *s == i.section));
+    Ok(Some(Document { worktree: worktree.into(), project: project.into(), goal, goal_by, revision, base_rev, updated_ms, expires_ms, host, items }))
+}
+
+/// The live document (an expired one is hidden), empty or not.
+pub fn get(conn: &Connection, project: &str, worktree: &str, now: i64) -> rusqlite::Result<Option<Document>> {
+    Ok(load(conn, project, worktree)?.filter(|d| d.live(now)))
+}
+
+/// What a read that judges the authors finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read {
+    /// The live document as it stands once every author is known to be normal (None: absent or expired).
+    Doc(Option<Box<Document>>),
+    /// An author's state cannot be established: the whole document is withheld, nothing is deleted and nothing counts as delivered.
+    Withheld,
+}
+
+/// The author-state gate (0028 spec 1): the live document after the exclusion state of each distinct author is looked at (at most
+/// `MAX_AUTHORS`). An author found excluded (its marker adopted by the look, or its durable record) has its goal and items deleted and the
+/// document is read again from what remains; when any author's state cannot be established the whole document is withheld.
+pub fn read(conn: &Connection, home: &Path, project: &str, worktree: &str, w: i64) -> rusqlite::Result<Read> {
+    for _ in 0..=MAX_AUTHORS {
+        let now = policy::clock(conn, w)?.now;
+        let Some(doc) = get(conn, project, worktree, now)? else { return Ok(Read::Doc(None)) };
+        let (mut off, mut unsure) = (Vec::new(), false);
+        for (host, session) in doc.authors() {
+            match exclusion::state(conn, home, &host, &session)? {
+                State::Normal => {}
+                State::Off => off.push((host, session)),
+                State::Unsure => unsure = true,
+            }
+        }
+        if unsure {
+            return Ok(Read::Withheld);
+        }
+        if off.is_empty() {
+            return Ok(Read::Doc(Some(Box::new(doc))));
+        }
+        for (host, session) in off {
+            cut(conn, &Within::Everywhere, &Cut::Author(&host, &session), &Who::USER, w)?;
+        }
+    }
+    Ok(Read::Withheld)
+}
+
+// ---- edits ----
+
+/// What the caller asks for; `remove` first, then `goal` (empty keeps it), then `add` in order.
+#[derive(Debug, Clone, Default)]
+pub struct Edit<'a> {
+    pub goal: Option<&'a str>,
+    pub add: Vec<(Section, &'a str)>,
+    pub remove: Vec<i64>,
+    pub event_id: Option<&'a str>,
+}
+
+impl Edit<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.goal.is_none_or(str::is_empty) && self.add.is_empty() && self.remove.is_empty()
+    }
+}
+
+/// What every edit needs besides the request: the redaction token, the language rule (checked for an agent only) and the
+/// retention of a document in milliseconds (`retention.checkpoint`).
+#[derive(Debug, Clone, Copy)]
+pub struct Ctx<'a> {
+    pub token: Option<&'a str>,
+    pub language: Option<&'a Language>,
+    pub retention_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Applied as this revision.
+    Applied { revision: i64 },
+    /// The edit changed nothing (an event key, if any, is recorded), or asked for nothing.
+    Unchanged,
+    /// The same event key with the same payload: nothing applied, the current document returned.
+    Replayed,
+    /// The same event key with another payload: nothing changed.
+    Conflict,
+    Rejected(String),
+    /// A goal, item or section over its limit; nothing was stored.
+    TooLong(Vec<Excess>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edited {
+    pub outcome: Outcome,
+    /// The live document after the edit (None: absent or expired, or the edit was rejected).
+    pub doc: Option<Document>,
+}
+
+fn red(s: &str, token: Option<&str>) -> String {
+    redact::redact(s, &Opts { entropy: true, daemon_token: token })
+}
+
+/// One line of stored text before redaction: LF becomes a space, then the characters section 8 removes go and the text is NFC.
+fn clean(s: &str) -> String {
+    sanitize::sanitize(&s.replace('\n', " "), false)
+}
+
+struct Head {
+    project: String,
+    goal: String,
+    expires_ms: i64,
+}
+
+fn head(conn: &Connection, worktree: &str) -> rusqlite::Result<Option<Head>> {
+    conn.query_row("SELECT project_id, goal, expires_ms FROM handoff WHERE worktree_id=?1", [worktree], |r| Ok(Head { project: r.get(0)?, goal: r.get(1)?, expires_ms: r.get(2)? }))
+    .optional()
+}
+
+#[derive(Default)]
+struct Flags {
+    removed: bool,
+    goal_changed: bool,
+    cleared: bool,
+}
+
+fn record(conn: &Connection, worktree: &str, who: &Who, rev: i64, f: &Flags, now: i64) -> rusqlite::Result<()> {
+    let by = matches!(who.actor, Actor::Agent | Actor::Summarizer);
+    conn.execute(
+        "INSERT INTO handoff_rev(worktree_id, revision, actor, host, session_id, removed, goal_changed, cleared, at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![worktree, rev, who.actor.name(), by.then_some(who.host), if by { who.session } else { None }, f.removed, f.goal_changed, f.cleared, now],
+    )?;
+    Ok(())
+}
+
+/// What an edit that passed every check writes.
+struct Change {
+    /// Delete the goal and every item first and start at this revision (an edit to an expired document).
+    restart: bool,
+    remove: Vec<i64>,
+    goal: Option<(String, Author)>,
+    add: Vec<(Section, String, Author)>,
+}
+
+/// Writes `ch` as one revision: the document row, its items, its `handoff_rev` row and, when given, the event key.
+fn apply(conn: &Connection, (project, worktree): (&str, &str), who: &Who, ch: &Change, now: i64, retention_ms: i64, event: Option<(&str, &str)>) -> rusqlite::Result<i64> {
+    let rev = policy::next_seq(conn)?;
+    let before = head(conn, worktree)?;
+    let mut f = Flags::default();
+    if ch.restart {
+        f.removed = conn.execute("DELETE FROM handoff_item WHERE worktree_id=?1", [worktree])? > 0;
+        f.goal_changed = before.as_ref().is_some_and(|h| !h.goal.is_empty());
+        f.cleared = f.removed || f.goal_changed;
+    }
+    if before.is_none() {
+        conn.execute(
+            "INSERT INTO handoff(worktree_id, project_id, goal, revision, base_rev, updated_ms, expires_ms, host) VALUES (?1, ?2, '', ?3, ?3, ?4, ?5, ?6)",
+            params![worktree, project, rev, now, now.saturating_add(retention_ms), who.host],
+        )?;
+    }
+    if ch.restart {
+        conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, base_rev=?2 WHERE worktree_id=?1", params![worktree, rev])?;
+    }
+    for id in &ch.remove {
+        f.removed |= conn.execute("DELETE FROM handoff_item WHERE id=?1 AND worktree_id=?2", params![id, worktree])? > 0;
+    }
+    if let Some((text, by)) = &ch.goal {
+        conn.execute(
+            "UPDATE handoff SET goal=?2, goal_host=?3, goal_session=?4, goal_ms=?5, goal_source=?6 WHERE worktree_id=?1",
+            params![worktree, text, by.host, by.session, by.at_ms, by.source],
+        )?;
+        f.goal_changed = true;
+    }
+    for (section, text, by) in &ch.add {
+        let id = policy::next_seq(conn)?;
+        conn.execute(
+            "INSERT INTO handoff_item(id, worktree_id, section, text, host, session_id, written_ms, source_memory_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, worktree, section.name(), text, by.host, by.session, by.at_ms, by.source],
+        )?;
+    }
+    conn.execute(
+        "UPDATE handoff SET revision=?2, updated_ms=?3, expires_ms=?4, host=?5 WHERE worktree_id=?1",
+        params![worktree, rev, now, now.saturating_add(retention_ms), who.host],
+    )?;
+    record(conn, worktree, who, rev, &f, now)?;
+    if let Some((key, sha)) = event {
+        conn.execute("INSERT INTO handoff_event(worktree_id, key, payload_sha, revision, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)", params![worktree, key, sha, rev, now])?;
+    }
+    Ok(rev)
+}
+
+fn rejected(m: impl Into<String>) -> Edited {
+    Edited { outcome: Outcome::Rejected(m.into()), doc: None }
+}
+
+/// The edit of spec 2, in one transaction on the current document (created when absent). Rejections and limit failures store nothing.
+/// An edit with nothing in it returns the document.
+pub fn edit(conn: &mut Connection, project: &str, worktree: &str, who: &Who, e: &Edit, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
+    if let Some(id) = e.event_id {
+        if let Some(m) = policy::event_id_problem(id, c.token) {
+            return Ok(rejected(m));
+        }
+        if id.starts_with("sum-") && who.actor != Actor::Summarizer {
+            return Ok(rejected("event_id may not begin with sum-; that prefix is the summarizer's"));
+        }
+    }
+    // the stored text of each piece: counted after sanitization and before redaction, then redacted
+    let mut excess = Vec::new();
+    let mut piece = |field: &'static str, max: usize, text: &str| -> Option<String> {
+        let t = clean(text);
+        let n = t.chars().count();
+        if n > max {
+            excess.push(Excess { field, unit: "characters", max, actual: n });
+        }
+        (!t.trim().is_empty()).then(|| red(&t, c.token))
+    };
+    let goal = e.goal.and_then(|g| piece("goal", GOAL_CHARS, g));
+    let add: Vec<(Section, String)> = e.add.iter().filter_map(|(s, t)| piece(s.name(), s.limit().1, t).map(|t| (*s, t))).collect();
+    if !excess.is_empty() {
+        return Ok(Edited { outcome: Outcome::TooLong(excess), doc: None });
+    }
+    if let Some(l) = c.language.filter(|_| who.actor == Actor::Agent)
+        && let Some(s) = goal.iter().chain(add.iter().map(|(_, t)| t)).find_map(|t| l.violating(t).first().copied())
+    {
+        return Ok(rejected(l.rejection(s)));
+    }
+    let mut remove = e.remove.clone();
+    remove.sort_unstable();
+    remove.dedup();
+    let payload = sha256_hex(json!(["handoff", goal, add.iter().map(|(s, t)| (s.name(), t)).collect::<Vec<_>>(), remove]).to_string().as_bytes());
+    let key = e.event_id.map(policy::event_key);
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = policy::clock(&tx, w)?.now;
+    let at = Author { host: who.host.into(), session: who.session.map(String::from), at_ms: now, source: None };
+    let present = head(&tx, worktree)?;
+    if present.as_ref().is_some_and(|h| h.project != project) {
+        return Ok(rejected(FOREIGN));
+    }
+    let done = |tx: rusqlite::Transaction, outcome: Outcome| -> rusqlite::Result<Edited> {
+        let doc = get(&tx, project, worktree, now)?;
+        tx.commit()?;
+        Ok(Edited { outcome, doc })
+    };
+    if goal.is_none() && add.is_empty() && remove.is_empty() {
+        return done(tx, Outcome::Unchanged);
+    }
+    if let Some(k) = &key
+        && let Some(sha) = tx.query_row("SELECT payload_sha FROM handoff_event WHERE worktree_id=?1 AND key=?2", params![worktree, k], |r| r.get::<_, String>(0)).optional()?
+    {
+        return done(tx, if sha == payload { Outcome::Replayed } else { Outcome::Conflict });
+    }
+    let expired = present.as_ref().is_some_and(|h| h.expires_ms <= now);
+    let mut doc = load(&tx, project, worktree)?.unwrap_or_else(|| Document {
+        worktree: worktree.into(),
+        project: project.into(),
+        goal: String::new(),
+        goal_by: None,
+        revision: 0,
+        base_rev: 0,
+        updated_ms: 0,
+        expires_ms: 0,
+        host: String::new(),
+        items: Vec::new(),
+    });
+    // an edit to an expired document starts from nothing
+    let wipes = expired && !doc.is_empty();
+    if expired {
+        doc.items.clear();
+        doc.goal.clear();
+    }
+    let removing: Vec<i64> = remove.iter().copied().filter(|id| doc.items.iter().any(|i| i.id == *id)).collect();
+    doc.items.retain(|i| !removing.contains(&i.id));
+    let new_goal = goal.filter(|g| *g != doc.goal);
+    let mut added: Vec<(Section, String, Author)> = Vec::new();
+    for (s, t) in add {
+        if !doc.items.iter().any(|i| i.section == s && i.text == t) && !added.iter().any(|(a, x, _)| *a == s && *x == t) {
+            added.push((s, t, at.clone()));
+        }
+    }
+    let mut over = Vec::new();
+    for s in Section::ALL {
+        let (max_items, max_chars) = s.limit();
+        let texts: Vec<usize> = doc.items.iter().filter(|i| i.section == s).map(|i| i.text.chars().count()).chain(added.iter().filter(|(a, ..)| *a == s).map(|(_, t, _)| t.chars().count())).collect();
+        if texts.len() > max_items {
+            over.push(Excess { field: s.name(), unit: "items", max: max_items, actual: texts.len() });
+        }
+        let chars: usize = texts.iter().sum();
+        if chars > max_chars {
+            over.push(Excess { field: s.name(), unit: "characters", max: max_chars, actual: chars });
+        }
+    }
+    if !over.is_empty() {
+        return Ok(Edited { outcome: Outcome::TooLong(over), doc: None });
+    }
+    let changed = wipes || !removing.is_empty() || new_goal.is_some() || !added.is_empty();
+    if !changed {
+        if let Some(k) = &key {
+            tx.execute("INSERT INTO handoff_event(worktree_id, key, payload_sha, revision, at_ms) VALUES (?1, ?2, ?3, NULL, ?4)", params![worktree, k, payload, now])?;
+        }
+        return done(tx, Outcome::Unchanged);
+    }
+    let ch = Change { restart: expired, remove: removing, goal: new_goal.map(|g| (g, at.clone())), add: added };
+    let revision = apply(&tx, (project, worktree), who, &ch, now, c.retention_ms, key.as_deref().map(|k| (k, payload.as_str())))?;
+    done(tx, Outcome::Applied { revision })
+}
+
+// ---- deletions ----
+
+/// Which documents a deletion reaches.
+#[derive(Debug, Clone, Copy)]
+pub enum Within<'a> {
+    Worktree(&'a str),
+    Project(&'a str),
+    Everywhere,
+}
+
+/// What a deletion removes: what one session wrote, what came from checkpoints, or the whole goal and every item.
+#[derive(Debug, Clone, Copy)]
+pub enum Cut<'a> {
+    Author(&'a str, &'a str),
+    Sources(&'a [i64]),
+    All,
+}
+
+/// The conditions of a cut on the goal columns and on the item columns (each with its table alias, `""` for none) and their
+/// arguments for `?2` and `?3`.
+fn conds(c: &Cut, h: &str, i: &str) -> (String, String, Vec<Value>) {
+    match c {
+        Cut::Author(host, session) => (
+            format!("{h}goal_host=?2 AND {h}goal_session=?3"),
+            format!("{i}host=?2 AND {i}session_id=?3"),
+            vec![Value::Text((*host).into()), Value::Text((*session).into())],
+        ),
+        Cut::Sources(ids) => (
+            format!("{h}goal_source IN (SELECT value FROM json_each(?2))"),
+            format!("{i}source_memory_id IN (SELECT value FROM json_each(?2))"),
+            vec![Value::Text(json!(ids).to_string())],
+        ),
+        Cut::All => (format!("{h}goal<>''"), "1=1".into(), vec![]),
+    }
+}
+
+/// Deletes what `what` names from every document `within` reaches, in the caller's transaction (the writer of the durable
+/// exclusion, of forget, purge and clear): each document that lost anything gets one revision by `who`; a cut of everything
+/// starts a new `base_rev`. A document keeps the length of life it had. Returns the worktrees changed.
+pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, w: i64) -> rusqlite::Result<Vec<String>> {
+    let (scope, key) = match within {
+        Within::Worktree(x) => ("h.worktree_id=?1", *x),
+        Within::Project(x) => ("h.project_id=?1", *x),
+        Within::Everywhere => ("?1 IS NOT NULL", ""),
+    };
+    let (goal_h, item_i, args) = conds(what, "h.", "i.");
+    let (_, item_plain, _) = conds(what, "", "");
+    let docs: Vec<(String, i64, i64, bool)> = {
+        let mut st = conn.prepare(&format!(
+            "SELECT h.worktree_id, h.updated_ms, h.expires_ms, coalesce(({goal_h}), 0) FROM handoff h
+              WHERE {scope} AND (({goal_h}) OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND ({item_i})))"
+        ))?;
+        st.query_map(params_from_iter(std::iter::once(Value::Text(key.into())).chain(args.clone())), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
+    };
+    if docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = policy::clock(conn, w)?.now;
+    let mut changed = Vec::new();
+    for (worktree, updated, expires, goal_hit) in docs {
+        let items = conn.execute(&format!("DELETE FROM handoff_item WHERE worktree_id=?1 AND {item_plain}"), params_from_iter(std::iter::once(Value::Text(worktree.clone())).chain(args.clone())))?;
+        if goal_hit {
+            conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL WHERE worktree_id=?1", [&worktree])?;
+        }
+        let all = matches!(what, Cut::All);
+        let rev = policy::next_seq(conn)?;
+        conn.execute(
+            "UPDATE handoff SET revision=?2, updated_ms=?3, expires_ms=?4, host=?5, base_rev=CASE WHEN ?6 THEN ?2 ELSE base_rev END WHERE worktree_id=?1",
+            params![worktree, rev, now, now.saturating_add((expires - updated).max(0)), who.host, all],
+        )?;
+        record(conn, &worktree, who, rev, &Flags { removed: items > 0, goal_changed: goal_hit, cleared: all }, now)?;
+        changed.push(worktree);
+    }
+    Ok(changed)
+}
+
+/// An excluded session's goal and items leave every document (0028 spec 1): called where the exclusion is recorded, in its transaction.
+pub fn exclude(conn: &Connection, host: &str, session: &str) -> rusqlite::Result<()> {
+    cut(conn, &Within::Everywhere, &Cut::Author(host, session), &Who::USER, policy::wall_ms())?;
+    Ok(())
+}
+
+/// The documents of a project that hold anything, as (worktree, revision) in worktree order: what a purge plan lists and its confirmation covers.
+pub fn documents(conn: &Connection, project: &str) -> rusqlite::Result<Vec<(String, i64)>> {
+    conn.prepare(
+        "SELECT h.worktree_id, h.revision FROM handoff h WHERE h.project_id=?1 AND (h.goal<>'' OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id)) ORDER BY h.worktree_id",
+    )?
+    .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+/// What `membaton handoff clear` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleared {
+    /// A document lost its goal and items.
+    pub cleared: bool,
+    /// The closed turns of the worktree that were consumed without a summary.
+    pub turns: usize,
+    /// False: the file cleanup could not finish (`policy::PURGE_INCOMPLETE`).
+    pub complete: bool,
+}
+
+/// `membaton handoff clear`: the worktree's goal and items go (actor `user`, a new `base_rev`) and every unconsumed closed turn of the worktree is
+/// consumed without a summary, in one transaction, so neither a run in flight nor a later look can write the cleared work back; then purge's file
+/// cleanup. No author state is read.
+pub fn clear(conn: &mut Connection, project: &str, worktree: &str, keep_ms: i64, w: i64) -> rusqlite::Result<Cleared> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // a document is the project's: one that belongs to another is not this worktree's to clear
+    let cleared = head(&tx, worktree)?.is_some_and(|h| h.project == project) && !cut(&tx, &Within::Worktree(worktree), &Cut::All, &Who::USER, w)?.is_empty();
+    let turns = crate::summarizer::turn::consume_closed(&tx, &Within::Worktree(worktree), keep_ms)?;
+    tx.commit()?;
+    Ok(Cleared { cleared, turns, complete: policy::finish_delete(conn)? })
+}
+
+// ---- lifetime ----
+
+/// Prune, in the caller's transaction under the clock rule and the hold: a document goes `grace` after its expiry, with its
+/// items and `handoff_rev` rows; `handoff_rev` and `handoff_event` rows older than `keep` go whatever their document. Returns the documents deleted.
+pub fn prune(conn: &Connection, now: i64, grace: i64, keep: i64) -> rusqlite::Result<usize> {
+    let gone = "SELECT worktree_id FROM handoff WHERE expires_ms + ?1 <= ?2";
+    conn.execute(&format!("DELETE FROM handoff_item WHERE worktree_id IN ({gone})"), params![grace, now])?;
+    conn.execute(&format!("DELETE FROM handoff_rev WHERE worktree_id IN ({gone})"), params![grace, now])?;
+    let n = conn.execute("DELETE FROM handoff WHERE expires_ms + ?1 <= ?2", params![grace, now])?;
+    conn.execute("DELETE FROM handoff_rev WHERE at_ms + ?1 <= ?2", params![keep, now])?;
+    conn.execute("DELETE FROM handoff_event WHERE at_ms + ?1 <= ?2", params![keep, now])?;
+    Ok(n)
+}
+
+// ---- the seed of schema 13 ----
+
+/// What the seed did, for the migration's log line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seeded {
+    /// Worktrees that had a live eligible checkpoint, and the documents made from them.
+    pub worktrees: usize,
+    pub documents: usize,
+    /// Items taken from other open task heads.
+    pub from_heads: usize,
+    pub dropped: usize,
+    pub cut: usize,
+    /// Items skipped as exact duplicates of an item already in their section.
+    pub duplicates: usize,
+}
+
+impl Seeded {
+    pub fn line(&self) -> String {
+        format!(
+            "schema 13 seed: {} documents from {} worktrees, {} items from other open task heads, {} items dropped for the limits, {} cut, {} exact duplicates skipped",
+            self.documents, self.worktrees, self.from_heads, self.dropped, self.cut, self.duplicates
+        )
+    }
+}
+
+fn cut_to(text: &str, max: usize) -> (String, bool) {
+    if text.chars().count() <= max {
+        return (text.into(), false);
+    }
+    (text.chars().take(max.saturating_sub(1)).chain(std::iter::once('…')).collect(), true)
+}
+
+struct Seed {
+    goal: Option<(String, Author)>,
+    items: Vec<(Section, String, Author)>,
+    stats: Seeded,
+}
+
+impl Seed {
+    /// The item, cut to its section's limit with "…" and dropped when its section has no room (count or characters) left.
+    fn put(&mut self, s: Section, text: &str, by: &Author, from_head: bool) {
+        let one: String = clean(text);
+        if one.trim().is_empty() {
+            return;
+        }
+        let (max_items, max_chars) = s.limit();
+        let (t, cut) = cut_to(&one, max_chars);
+        let have = self.items.iter().filter(|(x, ..)| *x == s);
+        if have.clone().any(|(_, x, _)| *x == t) {
+            self.stats.duplicates += 1;
+        } else if have.clone().count() >= max_items || have.map(|(_, x, _)| x.chars().count()).sum::<usize>() + t.chars().count() > max_chars {
+            self.stats.dropped += 1;
+        } else {
+            self.stats.cut += usize::from(cut);
+            self.stats.from_heads += usize::from(from_head);
+            self.items.push((s, t, by.clone()));
+        }
+    }
+}
+
+/// Whether the checkpoint may seed (0028 spec 6): not kept apart, not written by an excluded session, no forgotten ancestor.
+fn eligible(conn: &Connection, id: i64, host: &str, session: Option<&str>) -> rusqlite::Result<bool> {
+    if policy::is_segregated(conn, id)? {
+        return Ok(false);
+    }
+    if let Some(s) = session
+        && exclusion::is_marked(conn, host, s)?
+    {
+        return Ok(false);
+    }
+    let blocked: bool = conn.prepare_cached(&policy::forgotten_ancestor_sql())?.query_row(rusqlite::named_params! {":id": id}, |r| r.get(0))?;
+    Ok(!blocked)
+}
+
+/// The seed of schema 13, an edit at the migration's `now` (actor `migration`): for each worktree the first live eligible checkpoint in work order gives the
+/// goal, `changed`, `verified` as `tried`, `open`, `next` and `why` as one `agreed` item; then the `open` and `next` items of the worktree's other
+/// open task heads that pass the same test, newest work first, while the limits allow. A held head is live while its task is open, whatever its ordinary deadline.
+pub fn seed(conn: &Connection, now: i64, retention_ms: i64) -> rusqlite::Result<Seeded> {
+    let mut total = Seeded::default();
+    let worktrees: Vec<(String, String)> = conn
+        .prepare("SELECT DISTINCT project_id, worktree_id FROM memory WHERE kind='checkpoint' AND state='active' AND expires_ms > ?1 ORDER BY project_id, worktree_id")?
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    type Cand = (i64, String, String, String, Option<String>, i64, bool);
+    for (project, worktree) in worktrees {
+        let rows: Vec<Cand> = conn
+            .prepare(&format!(
+                "SELECT m.id, m.title, m.body, m.host, m.session_id, m.occurred_ms,
+                        (m.expires_ms = {HELD_EXPIRES} AND EXISTS (SELECT 1 FROM task t WHERE {} AND t.closed_ms IS NULL))
+                   FROM memory m WHERE m.project_id=?1 AND m.worktree_id=?2 AND m.kind='checkpoint' AND m.state='active' AND m.expires_ms > ?3
+                  ORDER BY m.occurred_ms DESC, m.seq DESC",
+                policy::TASK_HEAD_ON
+            ))?
+            .query_map(params![project, worktree, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut first = None;
+        let mut heads = Vec::new();
+        for c in rows {
+            if first.is_some() && !c.6 {
+                continue;
+            }
+            if !eligible(conn, c.0, &c.3, c.4.as_deref())? {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(c);
+            } else {
+                heads.push(c);
+            }
+        }
+        let Some(p) = first else { continue };
+        total.worktrees += 1;
+        let by = |c: &Cand| Author { host: c.3.clone(), session: c.4.clone(), at_ms: c.5, source: Some(c.0) };
+        let mut seed = Seed { goal: None, items: Vec::new(), stats: Seeded::default() };
+        let cp = policy::Checkpoint::from_parts(&p.1, &p.2);
+        let (goal, cut) = cut_to(&clean(&cp.goal), GOAL_CHARS);
+        seed.stats.cut += usize::from(cut);
+        if !goal.trim().is_empty() {
+            seed.goal = Some((goal, by(&p)));
+        }
+        let a = by(&p);
+        for (s, texts) in [(Section::Changed, &cp.changed), (Section::Tried, &cp.verified), (Section::Open, &cp.open), (Section::Next, &cp.next), (Section::Agreed, &vec![cp.why.clone()])] {
+            for t in texts {
+                seed.put(s, t, &a, false);
+            }
+        }
+        for h in &heads {
+            let cp = policy::Checkpoint::from_parts(&h.1, &h.2);
+            let a = by(h);
+            for (s, texts) in [(Section::Open, &cp.open), (Section::Next, &cp.next)] {
+                for t in texts {
+                    seed.put(s, t, &a, true);
+                }
+            }
+        }
+        total.from_heads += seed.stats.from_heads;
+        total.dropped += seed.stats.dropped;
+        total.cut += seed.stats.cut;
+        total.duplicates += seed.stats.duplicates;
+        if seed.goal.is_none() && seed.items.is_empty() {
+            continue;
+        }
+        let ch = Change { restart: false, remove: Vec::new(), goal: seed.goal, add: seed.items };
+        apply(conn, (&project, &worktree), &Who::MIGRATION, &ch, now, retention_ms, None)?;
+        total.documents += 1;
+    }
+    Ok(total)
+}

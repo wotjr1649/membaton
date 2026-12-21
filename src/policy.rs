@@ -2550,6 +2550,13 @@ pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Tr
         }
         release(&tx, &affected.iter().map(|r| r.id).collect::<Vec<_>>(), now)?;
         withdraw(&tx, &f.chain.iter().chain(&deps).map(|r| r.id).collect::<Vec<_>>())?;
+        // the goal and items of a handoff document that were migrated from a row of the set go with it (0028 spec 8)
+        let who = match trust {
+            Trust::User => crate::handoff::Who::USER,
+            Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session },
+        };
+        let set: Vec<i64> = affected.iter().map(|r| r.id).collect();
+        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set), &who, w)?;
         Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade, superseded })
     })()?;
     tx.commit()?;
@@ -2637,6 +2644,9 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Purged {
     pub deleted: Vec<i64>,
+    /// The handoff documents of the project that lost their goal and items, and the closed turns consumed without a summary (0028 spec 8).
+    pub documents: usize,
+    pub turns: usize,
     /// False: FTS optimize or `wal_checkpoint(TRUNCATE)` could not finish (another program has the
     /// DB open), so data may remain in the .db and -wal files.
     pub complete: bool,
@@ -2650,6 +2660,8 @@ pub const PURGE_INCOMPLETE: &str = "Data may remain in the DB files (.db, -wal).
 pub struct PurgePlan {
     pub rows: Vec<Row>,
     pub tombstone_until: Option<i64>,
+    /// The project's handoff documents that hold anything, as (worktree, revision): a purge clears them all and its confirmation covers each.
+    pub documents: Vec<(String, i64)>,
 }
 
 pub fn purge_plan(conn: &mut Connection, project: &str, target: Target, s: &Settings, w: i64) -> rusqlite::Result<Option<PurgePlan>> {
@@ -2662,7 +2674,7 @@ pub fn purge_plan(conn: &mut Connection, project: &str, target: Target, s: &Sett
             let keys = f.topic.is_some() || f.chain.iter().chain(&deps).any(|r| r.event_id.is_some());
             let mut rows = f.chain;
             rows.extend(deps);
-            Some(PurgePlan { rows, tombstone_until: keys.then(|| now + ms(s.retention_grace)) })
+            Some(PurgePlan { rows, tombstone_until: keys.then(|| now + ms(s.retention_grace)), documents: crate::handoff::documents(&tx, project)? })
         }
     };
     tx.commit()?;
@@ -2687,11 +2699,14 @@ pub fn purge(conn: &mut Connection, project: &str, target: Target, s: &Settings,
 }
 
 /// `purge` bound to a plan: deletes only when the set computed in the delete transaction equals `planned`.
-pub fn purge_planned(conn: &mut Connection, project: &str, target: Target, planned: &[i64], s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
-    purge_inner(conn, project, target, Some(planned), s, w)
+pub fn purge_planned(conn: &mut Connection, project: &str, target: Target, planned: &[i64], documents: &[(String, i64)], s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
+    purge_inner(conn, project, target, Some((planned, documents)), s, w)
 }
 
-fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Option<&[i64]>, s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
+/// What a confirmed purge was planned against: its row ids and its (worktree, revision) documents.
+type Planned<'a> = (&'a [i64], &'a [(String, i64)]);
+
+fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Option<Planned>, s: &Settings, w: i64) -> rusqlite::Result<PurgeOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let Some(f) = resolve(&tx, project, &target, Trust::User, now, s)? else {
@@ -2706,7 +2721,9 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
         v.dedup();
         v
     };
-    if planned.is_some_and(|p| sorted(p) != sorted(&ids)) {
+    // the documents are part of the plan: one created, deleted or edited since (a new revision) gives another plan and deletes nothing
+    let docs = crate::handoff::documents(&tx, project)?;
+    if planned.is_some_and(|(p, d)| sorted(p) != sorted(&ids) || d != docs.as_slice()) {
         tx.commit()?; // keeps the clock state
         return Ok(PurgeOutcome::Changed);
     }
@@ -2724,8 +2741,12 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
     // exactly the marks of the rows just deleted, by their ids: no other key is read or touched
     let marks: Vec<String> = ids.iter().flat_map(|id| [format!("'seg_{id}'"), format!("'rst_{id}'")]).collect();
     tx.execute(&format!("DELETE FROM meta WHERE k IN ({})", marks.join(", ")), [])?;
+    // a document may hold a copy of the purged text: every document of the project is cleared, and the closed turns that could write
+    // it back are consumed without a summary, in this transaction (0028 spec 8)
+    let documents = crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::All, &crate::handoff::Who::USER, w)?.len();
+    let turns = crate::summarizer::turn::consume_closed(&tx, &crate::handoff::Within::Project(project), ms(s.retention_checkpoint))?;
     tx.commit()?;
-    Ok(PurgeOutcome::Done(Purged { deleted: ids, complete: finish_delete(conn)? }))
+    Ok(PurgeOutcome::Done(Purged { deleted: ids, documents, turns, complete: finish_delete(conn)? }))
 }
 
 /// The busy timeout of the file cleanup, so a reader in another program blocks hooks at most this long.
@@ -2843,6 +2864,7 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
         tx.execute("DELETE FROM meta WHERE k IN (SELECT 'rst_' || value FROM json_each(?1))", [&list])?;
     }
     let deleted = tx.execute("DELETE FROM memory WHERE id IN (SELECT value FROM json_each(?1))", [&list])?;
+    let documents = crate::handoff::prune(&tx, n.now, grace, ms(loaded.settings.retention_checkpoint))?;
     db::trim_missing_sources(&tx, Some(&children))?;
     tx.execute("DELETE FROM metrics WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
     tx.execute("DELETE FROM summary_log WHERE at_ms < ?1", [n.now - AUX_RETENTION])?;
@@ -2891,12 +2913,13 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
     crate::notice::prune(&tx, n.now)?;
     tx.execute(
         "DELETE FROM scope WHERE id NOT IN (SELECT project_id FROM memory UNION SELECT worktree_id FROM memory
-           WHERE worktree_id IS NOT NULL UNION SELECT project_id FROM session UNION SELECT worktree_id FROM session)",
+           WHERE worktree_id IS NOT NULL UNION SELECT project_id FROM session UNION SELECT worktree_id FROM session
+           UNION SELECT project_id FROM handoff UNION SELECT worktree_id FROM handoff)",
         [],
     )?;
     meta_put(&tx, "last_prune_ms", Some(n.now))?;
     tx.commit()?;
-    Ok(PruneOutcome::Done { deleted, complete: cleanup(conn, deleted + tombs > 0)? })
+    Ok(PruneOutcome::Done { deleted, complete: cleanup(conn, deleted + tombs + documents > 0)? })
 }
 
 /// Prune relink (0012 spec 3): each row the prune deletes, in ascending `seq`, gives each child (a row naming it) every
@@ -2934,6 +2957,9 @@ pub struct Shift {
 pub struct RetentionPlan {
     pub decision: Shift,
     pub checkpoint: Shift,
+    /// The handoff documents (0028): their expiry is `updated_ms + retention.checkpoint`.
+    #[serde(default)]
+    pub handoff: Shift,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2979,11 +3005,30 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
             }
         }
     }
+    {
+        let mut st = tx.prepare(
+            "SELECT CASE WHEN new = ?1 THEN 0 WHEN new < expires_ms THEN 1 ELSE 2 END, count(*)
+             FROM (SELECT expires_ms, max(updated_ms + ?2, ?1) AS new FROM handoff WHERE expires_ms > ?1) WHERE new <> expires_ms GROUP BY 1",
+        )?;
+        let mut counts = st.query(params![n.now, ms(s.retention_checkpoint)])?;
+        while let Some(r) = counts.next()? {
+            let (how, n): (i64, i64) = (r.get(0)?, r.get(1)?);
+            match how {
+                0 => plan.handoff.hidden += n as usize,
+                1 => plan.handoff.earlier += n as usize,
+                _ => plan.handoff.later += n as usize,
+            }
+        }
+    }
     let out = match apply {
         None => RetentionOutcome::Plan(plan),
         Some(p) if *p != plan => RetentionOutcome::Changed,
         Some(_) => {
             tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE state = 'active' AND standing = 0 AND expires_ms > ?1 AND NOT (kind = 'checkpoint' AND expires_ms = {HELD_SQL}) AND {new} <> expires_ms"), args)?;
+            tx.execute(
+                "UPDATE handoff SET expires_ms = max(updated_ms + ?2, ?1) WHERE expires_ms > ?1 AND max(updated_ms + ?2, ?1) <> expires_ms",
+                params![n.now, ms(s.retention_checkpoint)],
+            )?;
             RetentionOutcome::Applied(plan)
         }
     };

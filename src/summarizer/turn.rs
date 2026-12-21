@@ -234,6 +234,51 @@ pub fn drop_old(core: &Core, w: i64) -> rusqlite::Result<usize> {
     Ok(total)
 }
 
+/// Consumes without a summary every unconsumed closed turn attributed to the scope (a worktree, a project or everywhere; the Stop attribution
+/// when it was read, else the worktree bound at the prompt), as the "no eligible text" outcome consumes turns: each identity stays as a
+/// content-free mark until `keep` after its close, its retry unit dissolves, and a session with no closed turn left ends its pending state,
+/// wait and policy hold. Open turns and turns that close later are untouched, so a run in flight loses its snapshot and nothing is written
+/// back (0028 spec 8: `handoff clear` and purge). Returns the turns consumed.
+pub(crate) fn consume_closed(tx: &Connection, within: &crate::handoff::Within, keep: i64) -> rusqlite::Result<usize> {
+    use crate::handoff::Within;
+    const WHERE: &str = "coalesce(stop_worktree, worktree_id)";
+    let (cond, arg) = match within {
+        Within::Worktree(w) => (format!("{WHERE} = ?1"), *w),
+        Within::Project(p) => (format!("{WHERE} IN (SELECT id FROM scope WHERE project_id = ?1)"), *p),
+        Within::Everywhere => ("?1 IS NOT NULL".to_string(), ""),
+    };
+    type Row = (String, String, i64, Option<String>, i64, Option<i64>);
+    let rows: Vec<Row> = tx
+        .prepare(&format!("SELECT host, session_id, turn, rid, closed_ms, retry_unit FROM turn WHERE closed_ms IS NOT NULL AND {cond} ORDER BY host, session_id, turn"))?
+        .query_map([arg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut sessions: Vec<(String, String)> = Vec::new();
+    for (host, sid, turn, rid, closed, unit) in &rows {
+        if unit.is_some() {
+            dissolve(tx, host, sid, *turn)?;
+        }
+        tx.execute("DELETE FROM turn WHERE host=?1 AND session_id=?2 AND turn=?3", params![host, sid, turn])?;
+        if let Some(rid) = rid {
+            tx.execute("INSERT OR REPLACE INTO turn_mark(host, session_id, rid, expires_ms) VALUES (?1, ?2, ?3, ?4)", params![host, sid, rid, closed.saturating_add(keep)])?;
+        }
+        if sessions.last() != Some(&(host.clone(), sid.clone())) {
+            sessions.push((host.clone(), sid.clone()));
+        }
+    }
+    for (host, sid) in sessions {
+        release_hold(tx, &host, &sid)?;
+        tx.execute(
+            &format!(
+                "UPDATE session SET pending_ms=NULL, handoff=0, retry_ms=NULL, retry_reason=NULL, {}
+                  WHERE host=?1 AND session_id=?2 AND legacy=0 AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL)",
+                super::wait::END
+            ),
+            params![host, sid],
+        )?;
+    }
+    Ok(rows.len())
+}
+
 /// Ends the drop from one session: a policy hold whose rows are all gone ends, the pending state of work that no closed row holds any more goes (a
 /// legacy session's own state is its completion's), and one `dropped_old` row of the log says how many turns went.
 fn settle(tx: &Connection, at: Option<(String, String, bool, i64)>, w: i64) -> rusqlite::Result<()> {

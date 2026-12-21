@@ -358,6 +358,8 @@ fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()>
     // the digest of its turns (0022) goes with the rest, in this transaction
     crate::summarizer::turn::forget(tx, host, session_id)?;
     crate::taskctl::forget_requests(tx, host, session_id)?;
+    // the goal and items it wrote leave every handoff document (0028 spec 1)
+    crate::handoff::exclude(tx, host, session_id)?;
     tx.execute("UPDATE delivery SET state='withdrawn' WHERE host=?1 AND session_id=?2 AND state IN ('pending', 'missed')", params![host, session_id])?;
     Ok(())
 }

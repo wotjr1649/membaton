@@ -248,6 +248,9 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
     if let Some(u) = v["restore_until"].as_i64() {
         ui.say(&format!("restore with `membaton restore {root}` until {}", Zone::detect().at(u)));
     }
+    if v["documents_may_hold_copies"] == true {
+        ui.say("A handoff document may still hold a copy of the forgotten text: run `membaton handoff show`, and `membaton handoff clear --yes` to delete its goal and items.");
+    }
     if superseded.is_some() || !v["cascade"].as_array().is_none_or(Vec::is_empty) {
         ui.say(&format!("These later checkpoints may also hold later work. `membaton restore {root}` undoes the whole forget, the forgotten text included; to keep only the later work, ask an agent in that session for a new handoff; for a secret, use `forget --purge`."));
     }
@@ -279,6 +282,14 @@ pub fn purge(call: Call, ui: &mut dyn Ui, body: Value, backups: &[String]) -> Re
         let title = if console { format!(" {}", s(r, "title")) } else { String::new() };
         ui.say(&format!("{} {} {}{title}", r["id"], s(r, "kind"), s(r, "state")));
     }
+    let documents = plan["documents"].as_array().cloned().unwrap_or_default();
+    if !documents.is_empty() {
+        ui.say("Handoff documents to clear (a document may hold a copy of the purged text):");
+        for d in &documents {
+            ui.say(&if console { format!("{} r{}", s(d, "path"), d["revision"]) } else { format!("r{}", d["revision"]) });
+        }
+    }
+    ui.say("Closed turns of this project that no summary has taken yet are consumed without a summary, so no run writes the text back; open and later turns go on as usual.");
     let named = if backups.is_empty() { String::new() } else { format!(": {}", backups.join(", ")) };
     ui.say(&format!("Values in host conversation records and in backups cannot be erased{named}"));
     if let Some(u) = plan["tombstone_until"].as_i64() {
@@ -294,8 +305,33 @@ pub fn purge(call: Call, ui: &mut dyn Ui, body: Value, backups: &[String]) -> Re
     }
     let mut del = body;
     del["planned"] = json!(rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>());
+    del["planned_documents"] = json!(documents.iter().map(|d| json!({"worktree": d["worktree"], "revision": d["revision"]})).collect::<Vec<_>>());
     let v = call("purge", del)?;
     ui.say(&format!("deleted: {}", ids(&v["deleted"])));
+    ui.say(&format!("cleared {} handoff documents; consumed {} closed turns without a summary", v["documents"], v["turns"]));
+    if v["complete"] != true {
+        return Err(policy::PURGE_INCOMPLETE.into());
+    }
+    Ok(true)
+}
+
+/// `membaton handoff show`: the current worktree's document as the injection carries it, or why there is none.
+pub fn handoff_show(call: Call, ui: &mut dyn Ui, cwd: &str) -> Result<bool, String> {
+    let v = call("handoff-show", json!({"cwd": cwd}))?;
+    ui.say(v["text"].as_str().unwrap_or("No handoff document for this worktree."));
+    Ok(true)
+}
+
+/// `membaton handoff clear --yes`: deletes the worktree's goal and items and consumes its closed turns that no summary has taken. Without
+/// `--yes` it says what it would do and changes nothing (exit 1).
+pub fn handoff_clear(call: Call, ui: &mut dyn Ui, cwd: &str, yes: bool) -> Result<bool, String> {
+    if !yes {
+        ui.say("This deletes the goal and items of this worktree's handoff document and consumes this worktree's closed turns that no summary has taken yet, so no run writes the work back; open and later turns go on as usual. Run `membaton handoff clear --yes` to do it.");
+        return Ok(false);
+    }
+    let v = call("handoff-clear", json!({"cwd": cwd}))?;
+    let first = if v["cleared"] == true { "handoff document cleared" } else { "no handoff document with content to clear" };
+    ui.say(&format!("{first}; consumed {} closed turns without a summary; open and later turns go on as usual", v["turns"]));
     if v["complete"] != true {
         return Err(policy::PURGE_INCOMPLETE.into());
     }
@@ -327,7 +363,7 @@ pub fn prune(call: Call, ui: &mut dyn Ui) -> Result<bool, String> {
 }
 
 fn say_plan(ui: &mut dyn Ui, p: &Value) {
-    for k in ["decision", "checkpoint"] {
+    for k in ["decision", "checkpoint", "handoff"] {
         let c = &p[k];
         ui.say(&format!("{k}: {} earlier, {} later, {} hidden at once", c["earlier"], c["later"], c["hidden"]));
     }

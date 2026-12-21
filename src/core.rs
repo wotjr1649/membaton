@@ -550,7 +550,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" => {}
+            "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         // a fresh lookup (spec 2.2)
@@ -566,6 +566,19 @@ impl Core {
         let title = |r: &Row| if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
         let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
         match op {
+            "handoff-show" => {
+                // the author-state gate: a document whose author's state cannot be read is withheld whole
+                let conn = self.conn();
+                match crate::handoff::read(&conn, &self.summarizer.home, p, &sc.worktree_id, w).map_err(db)? {
+                    crate::handoff::Read::Withheld => Err(crate::handoff::WITHHELD.into()),
+                    crate::handoff::Read::Doc(d) => Ok(json!({"text": d.filter(|d| !d.is_empty()).map(|d| d.render())})),
+                }
+            }
+            "handoff-clear" => {
+                // no author state is read: clearing never waits for one
+                let r = crate::handoff::clear(&mut self.conn(), p, &sc.worktree_id, policy::ms(s.retention_checkpoint), w).map_err(db)?;
+                Ok(json!({"cleared": r.cleared, "turns": r.turns, "complete": r.complete}))
+            }
             "session-default" => {
                 // U120: only the host's default for new sessions of this worktree; no session id or path is taken from the caller
                 let host = Host::parse(b["host"].as_str().unwrap_or("")).ok_or("host must be claude or codex")?;
@@ -662,7 +675,13 @@ impl Core {
                             .query_row("SELECT min(state_changed_ms) FROM memory WHERE forget_root_id=?1 AND state='forgotten'", [root_id], |r| r.get(0))
                             .map_err(db)?;
                         let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
-                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace))}))
+                        // a document may still hold a copy of a forgotten checkpoint's text (0028 spec 8)
+                        let ids: Vec<i64> = forgotten.iter().copied().chain(cascade.iter().map(|c| c["id"].as_i64().unwrap_or(0))).chain(superseded.iter().copied()).collect();
+                        let checkpoint: bool = self
+                            .conn()
+                            .query_row("SELECT EXISTS(SELECT 1 FROM memory WHERE kind='checkpoint' AND id IN (SELECT value FROM json_each(?1)))", [json!(ids).to_string()], |r| r.get(0))
+                            .map_err(db)?;
+                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": checkpoint}))
                     }
                     ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
                     ForgetOutcome::NotAllowed(m) => Err(m),
@@ -684,15 +703,29 @@ impl Core {
             "purge-plan" => {
                 let o = policy::purge_plan(&mut self.conn(), p, target()?, s, w).map_err(db)?;
                 let plan = o.ok_or(NOT_FOUND)?;
-                Ok(json!({"rows": plan.rows.iter().map(item).collect::<Vec<_>>(), "tombstone_until": plan.tombstone_until}))
+                let conn = self.conn();
+                let documents: Vec<Value> = plan
+                    .documents
+                    .iter()
+                    .map(|(worktree, revision)| {
+                        let path: Option<String> = conn.query_row("SELECT display_path FROM scope WHERE id=?1", [worktree], |r| r.get(0)).ok();
+                        json!({"worktree": worktree, "path": path, "revision": revision})
+                    })
+                    .collect();
+                Ok(json!({"rows": plan.rows.iter().map(item).collect::<Vec<_>>(), "tombstone_until": plan.tombstone_until, "documents": documents}))
             }
             _ => {
                 let planned: Vec<i64> = serde_json::from_value(b["planned"].clone()).map_err(|_| "give the planned ids")?;
-                let o = policy::purge_planned(&mut self.conn(), p, target()?, &planned, s, w).map_err(db)?;
+                // the documents of the plan, each with the revision it had; an older client that sends none matches a project with none
+                let documents: Vec<(String, i64)> = b["planned_documents"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|d| Some((d["worktree"].as_str()?.to_string(), d["revision"].as_i64()?))).collect())
+                    .unwrap_or_default();
+                let o = policy::purge_planned(&mut self.conn(), p, target()?, &planned, &documents, s, w).map_err(db)?;
                 match o {
                     PurgeOutcome::NotFound => Err(NOT_FOUND.into()),
                     PurgeOutcome::Changed => Err(CHANGED.into()),
-                    PurgeOutcome::Done(x) => Ok(json!({"deleted": x.deleted, "complete": x.complete})),
+                    PurgeOutcome::Done(x) => Ok(json!({"deleted": x.deleted, "documents": x.documents, "turns": x.turns, "complete": x.complete})),
                 }
             }
         }

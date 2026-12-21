@@ -1209,7 +1209,7 @@ fn forget_purge_and_restore_of_a_large_cascade_take_no_bodies_and_keep_their_pla
     assert_eq!(bytes(c), before_bytes);
 
     // the purge deletes what its plan listed, and leaves the row outside
-    let done = policy::purge_planned(c, "p", policy::Target::Topic("auth"), &want, &s, T0).unwrap();
+    let done = policy::purge_planned(c, "p", policy::Target::Topic("auth"), &want, &[], &s, T0).unwrap();
     let policy::PurgeOutcome::Done(done) = done else { panic!("{done:?}") };
     let mut gone = done.deleted.clone();
     gone.sort_unstable();

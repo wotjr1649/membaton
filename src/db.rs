@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "12";
+pub const SCHEMA_VERSION: &str = "13";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -94,6 +94,49 @@ CREATE TABLE delivery(host TEXT NOT NULL, session_id TEXT NOT NULL, nonce TEXT N
   state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','delivered','missed','resent','lost','unverifiable','unchecked','withdrawn','abandoned')),
   shown INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(host, session_id, nonce));
+";
+
+/// Schema 12 to 13 (0028 living handoff, spec 6), the objects P1 adds; nothing is dropped and no checkpoint or task row changes.
+///
+/// - `handoff`: one document per worktree (`worktree_id`, checked against `project_id` on every read and write): the goal with the host, session,
+///   time and source checkpoint of its writer, the revision of its last edit and the `base_rev` where its current content began, `updated_ms`
+///   and `expires_ms` (`updated_ms` plus `retention.checkpoint`) and the host of the last edit (`migration` or `user` for those edits).
+///   The row stays when the document is emptied, so revisions keep their order.
+/// - `handoff_item`: one line of text in a section, numbered from `meta.next_seq` (never reused), with its writer and the checkpoint it was
+///   migrated from (`source_memory_id`, no foreign key). The (host, session) index serves session exclusion, the source index forget.
+/// - `handoff_rev`: one row per applied edit, no text: the actor, the host and session of an agent or a summary, and whether it removed anything,
+///   changed the goal or cleared.
+/// - `handoff_event`: the edits that carried an event key, by (worktree, digest of the key), with the digest of their payload and the revision
+///   they made (NULL: they changed nothing).
+/// - `session.doc_seen`, `doc_served`, `doc_owed` and `delivery.doc_rev`: the revision a session has seen, the one last served, the owed-document
+///   flag and the revision a ledger row carried; written from P2.
+///
+/// The seed (`handoff::seed`) runs in the same transaction. A fresh database runs this batch after `MIGRATE_12` and seeds nothing.
+const MIGRATE_13: &str = "
+CREATE TABLE handoff(worktree_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+  goal TEXT NOT NULL DEFAULT '', goal_host TEXT, goal_session TEXT, goal_ms INTEGER, goal_source INTEGER,
+  revision INTEGER NOT NULL, base_rev INTEGER NOT NULL, updated_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, host TEXT NOT NULL);
+CREATE INDEX handoff_project ON handoff(project_id);
+CREATE INDEX handoff_goal_author ON handoff(goal_host, goal_session) WHERE goal_session IS NOT NULL;
+CREATE TABLE handoff_item(id INTEGER PRIMARY KEY, worktree_id TEXT NOT NULL REFERENCES handoff(worktree_id) ON DELETE CASCADE,
+  section TEXT NOT NULL CHECK(section IN ('changed','agreed','tried','open','next')),
+  text TEXT NOT NULL, host TEXT NOT NULL, session_id TEXT, written_ms INTEGER NOT NULL, source_memory_id INTEGER);
+CREATE INDEX handoff_item_worktree ON handoff_item(worktree_id, id);
+CREATE INDEX handoff_item_author ON handoff_item(host, session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX handoff_item_source ON handoff_item(source_memory_id) WHERE source_memory_id IS NOT NULL;
+CREATE TABLE handoff_rev(worktree_id TEXT NOT NULL, revision INTEGER NOT NULL,
+  actor TEXT NOT NULL CHECK(actor IN ('agent','summarizer','user','migration')), host TEXT, session_id TEXT,
+  removed INTEGER NOT NULL DEFAULT 0, goal_changed INTEGER NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
+  PRIMARY KEY(worktree_id, revision)) WITHOUT ROWID;
+CREATE INDEX handoff_rev_at ON handoff_rev(at_ms);
+CREATE TABLE handoff_event(worktree_id TEXT NOT NULL, key TEXT NOT NULL, payload_sha TEXT NOT NULL, revision INTEGER, at_ms INTEGER NOT NULL,
+  PRIMARY KEY(worktree_id, key)) WITHOUT ROWID;
+CREATE INDEX handoff_event_at ON handoff_event(at_ms);
+ALTER TABLE session ADD COLUMN doc_seen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN doc_served INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session ADD COLUMN doc_owed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE delivery ADD COLUMN doc_rev INTEGER;
+UPDATE meta SET v='13' WHERE k='schema_version';
 ";
 
 /// Schema 11 to 12 (0023): the `session` columns and the index no current code path reads or writes are dropped. The columns belong to the
@@ -473,6 +516,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_10)?;
         tx.execute_batch(MIGRATE_11)?;
         tx.execute_batch(MIGRATE_12)?;
+        tx.execute_batch(MIGRATE_13)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -494,7 +538,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -538,7 +582,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 12, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 13, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -644,7 +688,21 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         tx.execute_batch(MIGRATE_12)?;
         indexed = true;
     }
+    let mut seeded = None;
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("12") {
+        tx.execute_batch(MIGRATE_13)?;
+        // the seed is an edit at the migration's `:now` (the guarded clock when it is known, read only, else the wall clock) that lives
+        // `retention.checkpoint` from then: the setting beside the database (the default when the file cannot be read)
+        let wall = crate::policy::wall_ms();
+        let now = crate::policy::peek_now(&tx, wall)?.unwrap_or(wall);
+        let retention = Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings.retention_checkpoint).unwrap_or(std::time::Duration::from_secs(30 * 86_400));
+        seeded = Some(crate::handoff::seed(&tx, now, crate::policy::ms(retention))?);
+        indexed = true;
+    }
     tx.commit()?;
+    if let (Some(s), Some(home)) = (seeded.filter(|s| s.worktrees > 0), Path::new(backup).parent()) {
+        crate::hooklog::append(home, "membaton", "migration", &s.line());
+    }
     Ok(indexed)
 }
 
@@ -811,11 +869,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("13")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("14")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -838,7 +896,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

@@ -431,11 +431,11 @@ mod tests {
 
     #[test]
     fn a_name_is_ours_only_in_the_exact_form_make_backup_and_reserve_write() {
-        for ok in [format!("{DB}.v7-{OLD}.bak"), format!("{DB}.v1-5.bak"), format!("{DB}.v7-{OLD}-1.bak"), format!("{DB}.v7-{OLD}-12.bak"), format!("{DB}.v7-9223372036854775807.bak"), format!("{DB}.v7-{OLD}-2147483647.bak"), format!("{DB}.v11-{OLD}.bak")] {
+        for ok in [format!("{DB}.v7-{OLD}.bak"), format!("{DB}.v1-5.bak"), format!("{DB}.v7-{OLD}-1.bak"), format!("{DB}.v7-{OLD}-12.bak"), format!("{DB}.v7-9223372036854775807.bak"), format!("{DB}.v7-{OLD}-2147483647.bak"), format!("{DB}.v11-{OLD}.bak"), format!("{DB}.v12-{OLD}.bak")] {
             assert!(name_time(DB, &ok).is_some(), "{ok}");
         }
         assert_eq!(name_time(DB, &format!("{DB}.v7-{OLD}-3.bak")), Some(OLD));
-        assert_eq!(name_time(DB, &format!("{DB}.v9-{OLD}.bak")), Some(OLD), "schema 9 is below the current schema 12");
+        assert_eq!(name_time(DB, &format!("{DB}.v9-{OLD}.bak")), Some(OLD), "schema 9 is below the current schema 13");
         for bad in [
             format!("{DB}.v7-{OLD}-0.bak"),
             format!("{DB}.v7-{OLD}-01.bak"),
@@ -449,8 +449,8 @@ mod tests {
             format!("{DB}.v7--{OLD}.bak"),
             format!("{DB}.v07-{OLD}.bak"),
             format!("{DB}.v0-{OLD}.bak"),
-            format!("{DB}.v12-{OLD}.bak"),
             format!("{DB}.v13-{OLD}.bak"),
+            format!("{DB}.v14-{OLD}.bak"),
             format!("{DB}.v4294967296-{OLD}.bak"),
             format!("{DB}.v-{OLD}.bak"),
             format!("{DB}.v7-0.bak"),

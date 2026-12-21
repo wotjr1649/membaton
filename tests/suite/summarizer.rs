@@ -785,8 +785,14 @@ fn a_source_forgotten_or_purged_during_the_preparation_is_not_sent_to_any_backen
             }
         });
         assert!(lab.fake.inputs().is_empty(), "purge {purge}: the forgotten text was not sent");
-        assert_eq!(lab.log().iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("source_gone", false)], "purge {purge}: a row without a call");
         let s = lab.ses(Host::Codex, "A");
+        if purge {
+            // a purge consumes the project's closed turns in its transaction (0028 spec 8): the pass finds nothing to run, writes no row and retries nothing
+            assert!(lab.log().is_empty(), "purge: no call and no row");
+            assert_eq!((s.pending.is_some(), s.fails, s.retry), (false, 0, None), "purge");
+            continue;
+        }
+        assert_eq!(lab.log().iter().map(|r| (r.1.as_str(), r.2.is_some())).collect::<Vec<_>>(), [("source_gone", false)], "purge {purge}: a row without a call");
         assert_eq!((s.pending.is_some(), s.fails), (true, 0), "purge {purge}");
         assert_eq!(s.retry, Some(t + 11 * MIN), "purge {purge}");
     }
@@ -3433,19 +3439,20 @@ fn an_ancestor_forgotten_during_a_run_ends_it_in_source_gone_and_the_next_run_la
 }
 
 #[test]
-fn a_purge_during_a_run_gives_source_gone_and_a_received_source_superseded_during_a_run_is_accepted() {
+fn a_purge_during_a_run_consumes_its_turns_and_a_received_source_superseded_during_a_run_is_accepted() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let project = project_of(&lab);
     let own = sum_row(&lab, "codex", "A", "OwnText", &[], &[]);
     let ses = in_flight(&lab, move |core| {
         policy::purge(&mut core.conn(), &project, Target::Id(own), &core.settings, policy::wall_ms()).unwrap().unwrap();
     });
-    // the purged previous checkpoint ends the first run; the session waits 5 minutes, then runs again from nothing
-    assert_eq!((lab.outcomes(), ses.retry), (vec!["source_gone".to_string()], Some(lab.t + 11 * MIN)));
+    // a purge consumes the project's closed turns in its own transaction (0028 spec 8), so the run in flight finds its turns gone: its result is
+    // stale, nothing is retried and nothing is written back (a forget keeps its turns and ends in source_gone: the tests around this one)
+    assert_eq!((lab.outcomes(), ses.retry, ses.pending), (vec!["stale".to_string()], None, None));
     lab.check(lab.t + 11 * MIN);
-    assert_eq!(lab.outcomes(), ["source_gone", "written"]);
-    assert!(lab.fake.inputs()[0].contains("OwnText") && lab.fake.inputs()[1].starts_with("Previous checkpoint:\n(none)\n"));
-    assert_eq!(prev_points(&lab), ["prev:none"]);
+    assert_eq!(lab.outcomes(), ["stale"], "the consumed turns are never run again");
+    assert_eq!(lab.fake.inputs().len(), 1);
+    assert_eq!(lab.checkpoints().len(), 0);
 
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let b = sum_row(&lab, "codex", "s1", "BText", &[], &[]);
@@ -3507,6 +3514,14 @@ fn a_source_lost_during_a_run_ends_a_skip_or_a_rejection_in_source_gone_too() {
         lab.check(t + 6 * MIN);
         let ses = lab.ses(Host::Codex, "A");
         let tag = format!("purge {purge}, {step:?}");
+        if purge {
+            // a purge consumes the project's closed turns in its transaction (0028 spec 8): the run in flight is stale and nothing is run again
+            assert_eq!(lab.outcomes(), ["stale"], "{tag}");
+            assert_eq!((ses.pending, ses.retry), (None, None), "{tag}");
+            lab.check(t + 11 * MIN);
+            assert_eq!((lab.outcomes(), lab.fake.inputs().len(), lab.checkpoints().len()), (vec!["stale".to_string()], 1, 0), "{tag}: the consumed turns are not run again");
+            continue;
+        }
         assert_eq!(lab.outcomes()[0], "source_gone", "{tag}: {:?}", lab.outcomes());
         assert_eq!((ses.pending, ses.fails, ses.retry, ses.handoff), (before.pending, 2, Some(t + 11 * MIN), 1), "{tag}: the session is unchanged but its retry deadline");
         assert_eq!(prev_points(&lab), Vec::<String>::new(), "{tag}");
@@ -7050,7 +7065,8 @@ fn p6_references_and_conflicts_are_revalidated_live_at_commit_each_on_its_own() 
     during_the_call(&lab, move || {
         let core = core.upgrade().unwrap();
         retire_in(&core, retired);
-        policy::purge(&mut core.conn(), &project, Target::Id(purged), &core.settings, policy::wall_ms()).unwrap().unwrap();
+        // the row is gone at the commit, as after a purge; the delete is direct because a purge would also consume this run's turns (0028 spec 8)
+        core.conn().execute("DELETE FROM memory WHERE id = ?1", [purged]).unwrap();
         // the latest revision is a new row: the old id is history, and nothing replaces it
         let c = core.conn();
         c.execute("UPDATE memory SET state = 'superseded', state_changed_ms = 1 WHERE id = ?1", [revised]).unwrap();

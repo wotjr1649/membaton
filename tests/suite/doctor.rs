@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 12"),
+        ("[ok] database:", "integrity ok, schema 13"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick deletes a backup once its name time and its file time are both more than 30d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),

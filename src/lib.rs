@@ -15,6 +15,7 @@ pub mod exclusion;
 pub mod homefiles;
 pub mod hook;
 pub mod hookcli;
+pub mod handoff;
 pub mod hooklog;
 pub mod inject;
 pub mod language;

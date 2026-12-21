@@ -136,6 +136,11 @@ enum Cmd {
         #[command(subcommand)]
         action: RetentionCmd,
     },
+    /// The living handoff document of this worktree
+    Handoff {
+        #[command(subcommand)]
+        action: HandoffCmd,
+    },
     /// Memory for new sessions of a host in this worktree: exclude, normal, or status (a running or excluded session is not changed)
     Memory {
         #[arg(value_enum)]
@@ -162,6 +167,18 @@ enum SessionAction {
 enum DecisionCmd {
     /// Add a decision, or replace the one on this topic; `-` as body reads it from standard input
     Add { topic: String, title: String, body: String },
+}
+
+#[derive(Subcommand)]
+enum HandoffCmd {
+    /// Print this worktree's document
+    Show,
+    /// Delete this worktree's goal and items and consume its closed turns that no summary has taken
+    Clear {
+        /// Do it (without it the command only says what it would do)
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -329,6 +346,8 @@ fn main() -> ExitCode {
         }
         Cmd::Restore { id } => return memory(|call, ui, cwd, _| memcli::restore(call, ui, cwd, id)),
         Cmd::Prune => return memory(|call, ui, _, _| memcli::prune(call, ui)),
+        Cmd::Handoff { action: HandoffCmd::Show } => return memory(|call, ui, cwd, _| memcli::handoff_show(call, ui, cwd)),
+        Cmd::Handoff { action: HandoffCmd::Clear { yes } } => return memory(|call, ui, cwd, _| memcli::handoff_clear(call, ui, cwd, yes)),
         Cmd::Memory { host, action } => {
             let (host, action) = (if let SessionHost::Claude = host { "claude" } else { "codex" }, match action {
                 SessionAction::Exclude => "exclude",
