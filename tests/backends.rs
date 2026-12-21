@@ -33,7 +33,7 @@ fn instr() -> String {
 
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
-const ANSWER: &str = r#"{"skip":false,"decisions":[],"conflicts":[],"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
+const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","add":{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"conflicts":[]}"#;
 
 fn fake_exe() -> PathBuf {
     let p = Path::new(env!("CARGO_BIN_EXE_membaton")).with_file_name("examples").join("fake_claude.exe");

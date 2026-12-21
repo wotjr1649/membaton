@@ -148,7 +148,7 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, zone: &Zone, w: i64,
     // read without writing: `issue` commits the window before it asks. The daily identity follows the wall clock `w` like the other
     // daily paths; `now` (the policy clock, which never goes back) only decides what has expired
     let (host, day) = (ses.host.as_str(), localtime::window(conn, zone, w, false)?.id);
-    let (soon, grace, before) = (policy::ms(s.stale_promote_before_expiry), policy::ms(s.retention_grace), policy::ms(s.stale_handoff_before_expiry));
+    let (soon, grace) = (policy::ms(s.stale_promote_before_expiry), policy::ms(s.retention_grace));
     let mut parts = Vec::new();
 
     // decisions about to expire or expired within the grace period, once per host, project and notice day. At most `TITLES` titles
@@ -179,22 +179,6 @@ pub fn owed(conn: &Connection, ses: &Session, s: &Settings, zone: &Zone, w: i64,
                 mark: day,
                 full: format!("MemBaton: in this project, {}. {keep}{grace_note}", join(true)),
                 short: format!("MemBaton: in this project, {}. Ask your agent to save the ones to keep again.", join(false)),
-            });
-        }
-    }
-
-    // the worktree's newest handoff, once per host, worktree and notice day
-    if seen(conn, host, &ses.worktree_id, "handoff")?.is_none_or(|(m, ..)| m < day) {
-        let (project, worktree) = (ses.project_id.as_str(), ses.worktree_id.as_str());
-        let (n, rows) = picked(conn, policy::HANDOFFS_IN, &[(":now", &now), (":before", &before), (":grace", &grace), (":project", &project), (":worktree", &worktree)], 1)?;
-        if let Some((name, at)) = rows.first().filter(|_| n > 0) {
-            let (what, tail) = if *at > now { ("expires", "Ask your agent to save a new one before then.") } else { ("expired and is no longer given to the agent", "Ask your agent to save a new one.") };
-            parts.push(Part {
-                kind: "handoff",
-                scope: ses.worktree_id.clone(),
-                mark: day,
-                full: format!("MemBaton: this worktree's latest handoff \"{name}\" {what} on {}. {tail}", zone.date(*at)),
-                short: format!("MemBaton: this worktree's latest handoff {what} on {}. {tail}", zone.date(*at)),
             });
         }
     }
@@ -291,7 +275,7 @@ pub fn acknowledge(conn: &Connection, host: Host, session_id: &str, shown: &[Str
             .query_row(
                 "SELECT i.kind, i.scope_id, i.mark FROM notice_issued i JOIN session s ON s.host = i.host AND s.session_id = i.session_id
                  WHERE i.id=?1 AND i.host=?2 AND i.session_id=?3
-                   AND ((i.kind IN ('expiry', 'standing') AND s.project_id = i.scope_id) OR (i.kind = 'handoff' AND s.worktree_id = i.scope_id))",
+                   AND i.kind IN ('expiry', 'standing') AND s.project_id = i.scope_id",
                 params![id, host.as_str(), session_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
             )
@@ -318,7 +302,7 @@ pub fn acknowledge(conn: &Connection, host: Host, session_id: &str, shown: &[Str
 /// (1) each standing mark below an event older than `EVENT_KEEP` folds the count and the greatest number of those events into
 /// `held` and `held_upto`; (2) those events are deleted (events never cascade from memory and are never deleted for being
 /// acknowledged); (3) receipts older than `RECEIPT_KEEP` are deleted; (4) a mark of a scope with no memory row is deleted when it is
-/// fully acknowledged: always for `expiry` and `handoff` (they render from live rows), for `standing` only with no `held` and no event
+/// fully acknowledged: always for `expiry` (it renders from live rows), for `standing` only with no `held` and no event
 /// above the mark, so pending counts survive the last memory row.
 pub fn prune(tx: &Transaction, now: i64) -> rusqlite::Result<()> {
     let old = "e.project_id = notice_seen.scope_id AND e.at_ms < ?1 AND e.seq > notice_seen.mark";
@@ -335,7 +319,6 @@ pub fn prune(tx: &Transaction, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM notice_seen WHERE
            (kind = 'expiry' AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.project_id = notice_seen.scope_id))
-        OR (kind = 'handoff' AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.worktree_id = notice_seen.scope_id))
         OR (kind = 'standing' AND held = 0 AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.project_id = notice_seen.scope_id)
             AND NOT EXISTS (SELECT 1 FROM standing_event e WHERE e.project_id = notice_seen.scope_id AND e.seq > notice_seen.mark))",
         [],

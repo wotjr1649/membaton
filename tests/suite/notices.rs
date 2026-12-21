@@ -17,7 +17,7 @@ use membaton::localtime::Zone;
 use membaton::notice;
 use rusqlite::{Connection, ToSql, params};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -82,19 +82,9 @@ impl Rig {
         tx.commit().unwrap();
     }
 
+    /// An old checkpoint row (nothing writes one any more): it must never make a notice.
     fn checkpoint(&self, project: &str, worktree: &str, goal: &str, expires: i64) -> i64 {
-        let c = self.core.conn();
-        let seq = policy::next_seq(&c).unwrap();
-        let body = r#"{"changed":[],"why":"","verified":[],"open":[],"next":[]}"#;
-        let (norm, fts) = membaton::search::index_row(goal, "");
-        c.execute(
-            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
-               branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
-             VALUES (?1, ?2, ?3, 'checkpoint', ?4, ?5, ?6, ?7, 'agent', 1, ?8, 'codex', NULL, 'main', NULL, ?8, ?8, ?8, ?9)",
-            params![seq, project, worktree, goal, body, norm, fts, W0, expires],
-        )
-        .unwrap();
-        c.last_insert_rowid()
+        Legacy { project, worktree, expires_ms: Some(expires), ..Legacy::new("s", goal, &[]) }.seed(&self.core.conn(), W0)
     }
 
     fn worktree(&self, host: Host, sid: &str) -> String {
@@ -103,16 +93,6 @@ impl Rig {
 
     fn session(&self, host: Host, sid: &str) -> scope::Session {
         scope::load_session(&self.core.conn(), host, sid).unwrap().unwrap()
-    }
-
-    /// A start in another folder of the same repository.
-    fn start_in(&self, host: Host, sid: &str, cwd: &Path, w: i64) -> HookResponse {
-        let mut q = self.req(host, "session-start", sid);
-        q.cwd = cwd.to_string_lossy().into_owned();
-        q.claude_project_dir = (host == Host::Claude).then(|| q.cwd.clone());
-        let a = self.core.hook_at(host, &q, w);
-        assert!(a.log.is_none(), "{a:?}");
-        a
     }
 
     fn event(&self, project: &str, at_ms: i64) -> i64 {
@@ -210,6 +190,8 @@ fn a_schema_7_database_migrates_to_8_after_one_backup() {
     {
         // written against schema 7 (red: the fresh database was still 7); now turned back into 7 from a fresh 8
         let c = db::open(&p).unwrap();
+        // a schema 12 database had the task objects, which the chain below it drops again
+        add_task_objects(&c);
         to_schema_7(&c);
         insert_decision(&c, "p", 1, "t", "kept title", "kept body", 100);
     }
@@ -242,6 +224,31 @@ fn the_expiry_notice_follows_the_p2_selection_inside_the_project() {
         assert!(!text.contains(hidden), "{hidden}: {text}");
     }
     assert!(text.contains("until its grace period ends") && !text.contains("membaton doctor") && !text.contains("until it is deleted"), "{text}");
+}
+
+/// 0028: the handoff notice kind is gone. A document about to expire, an expired one inside its grace period and an old checkpoint row say nothing at a
+/// start, with no mark written, while a decision still does.
+#[test]
+fn a_document_and_an_old_checkpoint_row_never_make_a_notice_while_a_decision_still_does() {
+    let r = Rig::new();
+    r.start(Host::Codex, "s0", W0);
+    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    // a live document that expires tomorrow (a day of retention from its last edit) and an old checkpoint row of another worktree that expires tomorrow too
+    let who = membaton::handoff::Who { actor: membaton::handoff::Actor::Agent, host: "codex", session: Some("s0") };
+    let ctx = membaton::handoff::Ctx { token: None, language: None, retention_ms: D };
+    let edit = membaton::handoff::Edit { goal: Some("release train"), add: vec![], remove: vec![], event_id: None };
+    membaton::handoff::edit(&mut r.core.conn(), &p, &wt, &who, &edit, &ctx, W0).unwrap();
+    r.checkpoint(&p, "another-worktree", "an old handoff", W0 + D);
+    assert!(r.start(Host::Codex, "s1", W0).notice.is_none(), "nothing announces a document or an old checkpoint");
+    // the same document two days later: expired and still inside its grace period
+    assert!(r.start(Host::Codex, "s2", W0 + 2 * D).notice.is_none(), "an expired document is not announced either");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM notice_seen WHERE kind NOT IN ('expiry', 'standing')"), 0, "no mark of a handoff kind");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM notice_issued"), 0, "no receipt was issued");
+    assert_eq!(count(&r.core.conn(), "SELECT count(*) FROM notice_seen WHERE kind='expiry'"), 0, "and no expiry mark either");
+    // a decision that expires soon is still announced, and only it
+    r.decision(&p, "x", "expiring one", W0 + 10 * D);
+    let text = r.start(Host::Codex, "s3", W0 + 2 * D).notice.unwrap();
+    assert!(text.contains("expiring one") && !text.contains("release train") && !text.contains("old handoff"), "{text}");
 }
 
 #[test]
@@ -304,68 +311,6 @@ fn counts_are_exact_beyond_a_thousand_with_titles_for_three_only() {
     assert_eq!(r.marks(Host::Codex, "standing"), [(p.clone(), last, 0, 0)]);
     let c = r.start(Host::Codex, "s3", W0 + 3 * H).notice.unwrap_or_default();
     assert!(!c.contains("standing decisions"), "{c}");
-}
-
-#[test]
-fn a_handoff_notice_is_the_newest_handoff_of_the_sessions_own_worktree() {
-    let _zone = common::utc_labels();
-    let r = Rig::new();
-    r.start(Host::Codex, "s0", W0);
-    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
-    r.checkpoint(&p, &wt, "release train", W0 + 3 * D);
-    r.checkpoint(&p, "another-worktree", "someone else's handoff", W0 + D);
-    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
-    assert!(text.contains(&format!("this worktree's latest handoff \"release train\" expires on {} UTC.", inject::ymd(W0 + 3 * D))), "{text}");
-    assert!(!text.contains("someone else"), "{text}");
-    // a newer live handoff hides the older expiring one
-    r.checkpoint(&p, &wt, "fresh start", W0 + 30 * D);
-    assert!(r.start(Host::Codex, "s2", W0).notice.is_none(), "hidden by the newer one");
-    // outside the window: nothing
-    let r = Rig::new();
-    r.start(Host::Codex, "s0", W0);
-    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
-    r.checkpoint(&p, &wt, "far away", W0 + 8 * D);
-    assert!(r.start(Host::Codex, "s1", W0).notice.is_none());
-    // an expired newest handoff within the grace period is named; one past it is not
-    let r = Rig::new();
-    r.start(Host::Codex, "s0", W0);
-    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
-    r.checkpoint(&p, &wt, "last week", W0 - 2 * D);
-    let text = r.start(Host::Codex, "s1", W0).notice.unwrap();
-    assert!(text.contains(&format!("\"last week\" expired and is no longer given to the agent on {} UTC.", inject::ymd(W0 - 2 * D))), "{text}");
-    let r = Rig::new();
-    r.start(Host::Codex, "s0", W0);
-    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
-    r.checkpoint(&p, &wt, "long ago", W0 - 90 * D);
-    assert!(r.start(Host::Codex, "s1", W0).notice.is_none());
-}
-
-#[test]
-fn two_worktrees_of_a_project_each_get_their_handoff_notice_on_one_day() {
-    let r = Rig::new();
-    let wt2 = r._dir.path().join("second");
-    git(&r.repo, &["worktree", "add", "-q", "-b", "side", wt2.to_str().unwrap()]);
-    r.start(Host::Codex, "a0", W0);
-    r.start_in(Host::Codex, "b0", &wt2, W0);
-    let (p, wa, wb) = (r.project(Host::Codex, "a0"), r.worktree(Host::Codex, "a0"), r.worktree(Host::Codex, "b0"));
-    assert_eq!(p, r.project(Host::Codex, "b0"));
-    assert_ne!(wa, wb);
-    r.checkpoint(&p, &wa, "handoff of a", W0 + D);
-    r.checkpoint(&p, &wb, "handoff of b", W0 + 2 * D);
-    let (a, b) = (r.start(Host::Codex, "a1", W0), r.start_in(Host::Codex, "b1", &wt2, W0));
-    let (ta, tb) = (a.notice.clone().unwrap(), b.notice.clone().unwrap());
-    assert!(ta.contains("handoff of a") && !ta.contains("handoff of b"), "{ta}");
-    assert!(tb.contains("handoff of b") && !tb.contains("handoff of a"), "{tb}");
-    // crosswise: the other worktree's session cannot acknowledge a receipt of this one
-    r.ack(Host::Codex, "b1", &receipts_of(&a), W0);
-    assert!(r.marks(Host::Codex, "handoff").is_empty());
-    r.ack(Host::Codex, "a1", &receipts_of(&a), W0);
-    assert_eq!(r.marks(Host::Codex, "handoff"), [(wa.clone(), day(W0), 0, 0)]);
-    // the other worktree is still owed its own, on the same day
-    assert!(r.start_in(Host::Codex, "b2", &wt2, W0).notice.unwrap().contains("handoff of b"));
-    r.ack(Host::Codex, "b1", &receipts_of(&b), W0);
-    assert!(r.start_in(Host::Codex, "b3", &wt2, W0).notice.is_none());
-    assert!(r.start(Host::Codex, "a2", W0).notice.is_none());
 }
 
 // ---- receipts ----
@@ -633,12 +578,12 @@ fn prune_folds_only_events_above_the_mark_in_the_documented_order() {
 }
 
 #[test]
-fn expiry_and_handoff_marks_are_cleaned_when_their_scope_has_no_memory_row() {
+fn expiry_marks_are_cleaned_when_their_scope_has_no_memory_row() {
     let d = db();
     let c = &d.conn;
     insert_decision(c, "has", 1, "t", "a", "b", 100);
     c.execute(
-        "INSERT INTO notice_seen(host, scope_id, kind, mark) VALUES ('codex', 'has', 'expiry', 1), ('codex', 'none', 'expiry', 1), ('codex', 'wt-none', 'handoff', 1),
+        "INSERT INTO notice_seen(host, scope_id, kind, mark) VALUES ('codex', 'has', 'expiry', 1), ('codex', 'none', 'expiry', 1),
            ('codex', 'has', 'standing', 1), ('codex', 'none', 'standing', 1)",
         [],
     )
@@ -683,14 +628,13 @@ fn model<'a>(parts: &'a [notice::Part], fits: &dyn Fn(&str) -> bool) -> (Vec<&'s
 fn only_the_notices_that_fit_are_issued_and_an_omitted_one_carries_no_receipt() {
     let r = Rig::new();
     r.start(Host::Codex, "s0", W0);
-    let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
+    let p = r.project(Host::Codex, "s0");
     r.decisions(&p, "soon", 3, |i| W0 + (i as i64 + 1) * D);
-    r.checkpoint(&p, &wt, "release train", W0 + 2 * D);
     r.event(&p, W0);
     r.event(&p, W0);
     let ses = r.session(Host::Codex, "s0");
     let parts = notice::owed(&r.core.conn(), &ses, &Settings::default(), &Zone::Unavailable, W0, W0, false).unwrap();
-    assert_eq!(parts.iter().map(|p| p.kind).collect::<Vec<_>>(), ["expiry", "handoff", "standing"]);
+    assert_eq!(parts.iter().map(|p| p.kind).collect::<Vec<_>>(), ["expiry", "standing"], "no handoff notice any more (0028): a document is never announced as expiring");
     let full_len = parts.iter().map(|p| p.full.chars().count() + 1).sum::<usize>();
     let before = r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen");
     let mut seen_budgets = std::collections::BTreeSet::new();
@@ -706,7 +650,7 @@ fn only_the_notices_that_fit_are_issued_and_an_omitted_one_carries_no_receipt() 
         assert_eq!(r.rows("SELECT json_array(host, scope_id, kind, mark, held, held_upto) FROM notice_seen"), before, "issuing moves no mark");
         seen_budgets.insert(kinds.len());
     }
-    assert_eq!(seen_budgets.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "every tier was exercised, from nothing to all three");
+    assert_eq!(seen_budgets.into_iter().collect::<Vec<_>>(), [0, 1, 2], "every tier was exercised, from nothing to both");
 }
 
 #[test]
@@ -830,18 +774,16 @@ impl Drop for Steps<'_> {
 fn the_scoped_selections_search_by_index_and_the_global_ones_scan() {
     let d = db();
     let c = &d.conn;
-    let (now, soon, grace, before, p, wt) = (T0, 14 * D, 7 * D, 7 * D, "p", "w");
-    let scoped: [(&str, Vec<String>); 3] = [
+    let (now, soon, grace, p) = (T0, 14 * D, 7 * D, "p");
+    let scoped: [(&str, Vec<String>); 2] = [
         ("expiring", plan(c, policy::EXPIRING_DECISIONS_IN, &[(":now", &now), (":soon", &soon), (":project", &p)])),
         ("expired", plan(c, policy::EXPIRED_DECISIONS_IN, &[(":now", &now), (":grace", &grace), (":project", &p)])),
-        ("handoff", plan(c, policy::HANDOFFS_IN, &[(":now", &now), (":before", &before), (":grace", &grace), (":project", &p), (":worktree", &wt)])),
     ];
     for (name, lines) in &scoped {
         eprintln!("plan {name}: {lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("SEARCH m")), "{name}: {lines:?}");
         assert!(!lines.iter().any(|l| l.starts_with("SCAN m")), "{name} never scans the memory table: {lines:?}");
-        let via = if *name == "handoff" { "memory_ckpt_worktree" } else { "memory_dec_trust" };
-        assert!(lines.iter().any(|l| l.contains(via)), "{name} reads through {via}: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("memory_dec_trust")), "{name} reads through memory_dec_trust: {lines:?}");
     }
     let global = plan(c, policy::EXPIRED_DECISIONS, &[(":now", &now), (":grace", &grace)]);
     assert!(global.iter().any(|l| l.starts_with("SCAN m")), "the doctor's selection is global: {global:?}");
@@ -909,7 +851,7 @@ fn the_hooks_reads_stay_flat_with_unrelated_projects_and_worktrees() {
     let (quiet, noisy) = (build(false), build(true));
     let ((base, parts), (loaded, parts_noisy)) = (read(&quiet.0, &quiet.1), read(&noisy.0, &noisy.1));
     eprintln!("hook notice read: {base} steps alone, {loaded} steps among 3000 unrelated decisions and 1200 checkpoints of other worktrees (900 of this project)");
-    assert_eq!((parts, parts_noisy), (2, 2), "an expiry and a handoff part either way");
+    assert_eq!((parts, parts_noisy), (1, 1), "an expiry part either way, and no handoff part (0028)");
     assert!(loaded <= base + 25, "scoped reads do not grow with unrelated rows: {base} -> {loaded}");
     // the doctor's global selection does
     let steps = Steps::on(&noisy.0.conn);
@@ -1568,49 +1510,4 @@ fn the_daily_identity_follows_the_wall_clock_not_a_high_water_mark_across_midnig
     // the wall clock itself passing midnight does
     r.start(Host::Codex, "s2", midnight + 3 * 60_000);
     assert_eq!(id(&r), day + 1);
-}
-
-
-/// A finished summary of the worktree written now (at W0) for the work time `work`: the summarizer's path, so the row's expiry counts from its work.
-fn late_summary(r: &Rig, project: &str, worktree: &str, goal: &str, work: i64) -> i64 {
-    let mut c = r.core.conn();
-    let g = common::gs("main", Some('a'));
-    let eid = format!("sum-{goal}");
-    let input = policy::CheckpointInput { event_id: Some(&eid), work_ms: Some(work), ..common::cp(goal, &[]) };
-    let o = policy::Origin { project_id: project, worktree_id: worktree, host: "codex", session_id: Some("writer"), trust: policy::Trust::Agent, git: &g, daemon_token: None, language: None };
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-    let out = policy::write_summary_in(&tx, &o, &input, &Settings::default(), W0, &[], &[], None).unwrap();
-    tx.commit().unwrap();
-    common::written(out).0
-}
-
-fn doctor_handoffs(r: &Rig, now: i64) -> String {
-    let mut rep = membaton::doctor::Report::default();
-    membaton::doctor::handoffs(&r.core.conn(), now, &Settings::default(), &mut rep);
-    rep.lines.join("\n")
-}
-
-/// 0020 spec 2: the handoff notice and its doctor line judge the newest live checkpoint of the worktree by work, not by write.
-/// Twelve late summaries written after it, for older work, never take its place.
-#[test]
-fn work_order_the_handoff_notice_and_its_doctor_line_follow_the_newest_work_not_the_last_write() {
-    let _zone = common::utc_labels();
-    for newest_expires_soon in [true, false] {
-        let r = Rig::new();
-        r.start(Host::Codex, "s0", W0);
-        let (p, wt) = (r.project(Host::Codex, "s0"), r.worktree(Host::Codex, "s0"));
-        // a work time of 24 days ago expires in 6 days (inside the notice window, retention.checkpoint is 30 days); 5 days ago, in 25
-        let newest = late_summary(&r, &p, &wt, "newest-work", W0 - if newest_expires_soon { 24 * D } else { 5 * D });
-        let late: Vec<i64> = (1..=12).map(|i| late_summary(&r, &p, &wt, &format!("late-{i}"), W0 - 26 * D - i * H)).collect();
-        assert!(late.iter().all(|id| *id > newest));
-        let notice = r.start(Host::Codex, "s1", W0 + H).notice.unwrap_or_default();
-        let doctor = doctor_handoffs(&r, W0 + H);
-        if newest_expires_soon {
-            assert!(notice.contains("newest-work") && !notice.contains("late-"), "{notice}");
-            assert!(doctor.contains(&format!(" {newest} (")) && late.iter().all(|id| !doctor.contains(&format!(" {id} ("))), "{doctor}");
-        } else {
-            assert!(!notice.contains("late-") && !notice.contains("newest-work"), "hidden by the newer work: {notice}");
-            assert!(doctor.is_empty(), "{doctor}");
-        }
-    }
 }

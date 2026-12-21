@@ -9,7 +9,7 @@ use crate::exclusion;
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::daemon::{self, Home};
-use crate::policy::{DecisionInput, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetireOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
+use crate::policy::{DecisionInput, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
 use crate::settings::{self, Loaded, Settings};
 use crate::{db, hooklog, policy, proc, summarizer, upgrade};
@@ -124,15 +124,15 @@ impl Core {
                 exclusion::State::Off => return Ok(HookResponse { excluded: true, ..Default::default() }),
                 exclusion::State::Unsure => return Ok(HookResponse::default()),
             }
-            // ack changes nothing but the cursor and the lost rows' `shown`
-            if r.seq.is_none() && r.shown.is_empty() {
+            // ack changes nothing but the cursor, the document the session has seen and the lost rows' `shown`
+            if r.seq.is_none() && r.doc.is_none() && r.shown.is_empty() {
                 return Err(HookFail::Log("ack without seq".into()));
             }
             // the wait receipts (spec 7) are split out first; the ledger sees only its own nonces
             let shown = summarizer::wait::acknowledge(&self.conn(), host, &r.session_id, &r.shown)?;
             let shown = crate::notice::acknowledge(&self.conn(), host, &r.session_id, &shown)?;
             delivery::mark_shown(&self.conn(), host, &r.session_id, &shown)?;
-            return match r.seq.map(|a| inject::ack(&self.conn(), host, &r.session_id, a)).transpose()? {
+            return match (r.seq.is_some() || r.doc.is_some()).then(|| inject::ack(&self.conn(), host, &r.session_id, r.seq, r.doc)).transpose()? {
                 Some(None) => Err(HookFail::Log("ack for an unknown session".into())),
                 _ => Ok(HookResponse::default()),
             };
@@ -187,7 +187,7 @@ impl Core {
         };
         // the serving hook's record, read without the connection held (0004 section 2)
         let rec = Record { recent: Some(&self.summarizer.judged), ..Record::of(r.transcript_path.as_deref()) };
-        let (output, seq, lost) = match r.event.as_str() {
+        let (output, seq, doc, lost) = match r.event.as_str() {
             "session-start" => {
                 let git = branch()?;
                 self.summarizer.probe("serve");
@@ -220,7 +220,7 @@ impl Core {
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
-                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, lost)
+                (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, None, lost)
             }
             "prompt" => {
                 self.summarizer.probe("serve");
@@ -235,45 +235,25 @@ impl Core {
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
-                // an explicit analysis reads the earlier conversation's verified range here, outside the connection; the transaction judges it again
-                let analysing = r.ctl.as_ref().filter(|c| !r.sub && c.action == crate::control::Action::Analyze);
-                let ev = analysing.and_then(|c| {
-                    let head = {
-                        let conn = self.conn();
-                        // a control that would not be applied, or a target that is nobody's earlier session, opens no file
-                        crate::taskctl::refused(&conn, ses, c, r.rid.as_deref(), false).ok()?.is_none().then_some(())?;
-                        crate::taskctl::analysis_of(&conn, ses, c.target.as_ref(), w).ok()?.ok()?.head
-                    };
-                    let now = policy::peek_now(&self.conn(), w).ok().flatten().unwrap_or(w);
-                    summarizer::excerpt::prepare(self, ses, head, now)
-                });
-                // the unlocked read is new time in which this session's own marker can appear: judged again before anything is served, whether
-                // the evidence was accepted or not
-                if analysing.is_some()
-                    && let Some(held) = self.held_back(host, &r.session_id, &log)?
-                {
-                    return Ok(held);
-                }
-                let ask = inject::Ask { ctl: r.ctl.as_ref(), rid: r.rid.as_deref(), sub: r.sub, ev: ev.as_ref(), home: analysing.map(|_| self.summarizer.home.as_path()) };
-                let a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()), &ask);
-                // the turn digest (0022), after the selection this hook committed, and judged again for the exclusion gate: a failure never costs the answer
+                let a = inject::prompt_answer_with(&mut self.conn(), &cx, w, wait.as_ref().map(|x| x.text.as_str()));
+                // the turn digest (0022), judged again for the exclusion gate: a failure never costs the answer
                 self.summarizer.probe("capture");
-                if let Ok(inject::Answer { chosen: Some(chosen), .. }) = &a
+                if let Ok(inject::Answer { served: true, .. }) = &a
                     && self.held_back(host, &r.session_id, &log)?.is_none()
                 {
-                    self.capture(host, "prompt", summarizer::turn::on_prompt(self, ses, r, w, *chosen));
+                    self.capture(host, "prompt", summarizer::turn::on_prompt(self, ses, r, w));
                 }
                 let mut a = a?;
                 a.lost.extend(wait.map(|x| x.token));
-                (a.output, a.seq, a.lost)
+                (a.output, a.seq, a.doc, a.lost)
             }
             // Stop prints nothing and runs no git (sections 3 and 16); the daemon reads the branch afterwards
             _ => {
                 self.capture(host, "stop", summarizer::turn::on_stop(self, ses, r, w));
-                (String::new(), None, Vec::new())
+                (String::new(), None, None, Vec::new())
             }
         };
-        Ok(HookResponse { output, seq, log, notice, lost, excluded: false })
+        Ok(HookResponse { output, seq, doc, log, notice, lost, excluded: false })
     }
 
     /// A failed capture of a turn (0022) is logged, with no text, and changes nothing else about the hook.
@@ -434,15 +414,6 @@ impl Core {
         {
             log(&format!("review: failed: database error: {e}"));
         }
-        // idle open tasks (0020 spec 8) close only after a prune that ran, so its settings, hold and clock rules apply, and only while
-        // settings.json still holds the values this daemon started with; each page of 200 is its own short transaction
-        if matches!(prune, Some(PruneOutcome::Done { .. })) && self.settings_stop().is_none() {
-            match policy::close_idle_tasks(&mut self.conn(), &self.settings, w) {
-                Ok(0) => {}
-                Ok(n) => log(&format!("tasks: closed {n} idle")),
-                Err(e) => log(&format!("tasks: failed: database error: {e}")),
-            }
-        }
         // old migration backups (0017 spec 9) go only after a prune that ran, so its settings, hold and clock rules apply, and only while
         // settings.json still holds the values this daemon started with; no database connection is held for the file work
         if matches!(prune, Some(PruneOutcome::Done { .. })) && self.settings_stop().is_none() {
@@ -553,7 +524,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "list" | "show" | "retire" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" => {}
+            "decision-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         // a fresh lookup (spec 2.2)
@@ -659,15 +630,6 @@ impl Core {
                 v["sources_more"] = json!(sources.more);
                 Ok(v)
             }
-            "retire" => {
-                let id = b["id"].as_i64().ok_or("give an id")?;
-                match policy::retire(&mut self.conn(), p, id, Trust::User, s, w).map_err(db)? {
-                    RetireOutcome::Retired { restore_until } => Ok(json!({"retired": id, "restore_until": restore_until})),
-                    RetireOutcome::NotFound => Err(NOT_FOUND_ID.into()),
-                    RetireOutcome::Decision => Err(policy::RETIRE_DECISION.into()),
-                    RetireOutcome::NotActive => Err(format!("{id} is not active")),
-                }
-            }
             "forget" => {
                 let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, b["confirm"].as_str(), s, w).map_err(db)?;
                 match o {
@@ -692,8 +654,7 @@ impl Core {
                 let o = policy::restore(&mut self.conn(), p, root, s, w).map_err(db)?;
                 match o {
                     RestoreOutcome::Restored(ids) => Ok(json!({"restored": ids})),
-                    RestoreOutcome::Unretired(id) => Ok(json!({"unretired": id})),
-                    RestoreOutcome::NotFound => Err(format!("not found: no forgotten rows with root {root} and no retired checkpoint {root} in this project")),
+                    RestoreOutcome::NotFound => Err(format!("not found: no forgotten rows with root {root} in this project")),
                     RestoreOutcome::GraceOver => Err("the grace period is over; not restored".into()),
                     RestoreOutcome::ActiveExists(m) => Err(m),
                     RestoreOutcome::Standing => Err(policy::STANDING_CLI.into()),
@@ -785,6 +746,10 @@ impl Core {
                     // the date is table C's deletion deadline. The CLI restore refuses a forget root that holds a standing row (table B) and nothing
                     // restores a forgotten standing chain; only an explicitly retired standing head returns, by a verified agent rewrite
                     v["restorable_until"] = json!(r.restorable_until.filter(|&u| u > now));
+                    // the restore command undoes a forget only (0028 P2): a retired row that is no standing decision is never restorable
+                    if r.retired && !r.standing {
+                        v["restorable_until"] = Value::Null;
+                    }
                     if r.root_standing || (r.retired && r.standing) {
                         v["cli_restore"] = json!(false);
                     }

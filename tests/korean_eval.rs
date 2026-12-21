@@ -1,10 +1,11 @@
 //! 0005 plan step L6, spec section 7 "Korean search": the committed fixtures (`eval/korean-*.json`, not edited after
-//! the first measurement) stored through policy's write path; bigram search (what `memory_recall` runs) against an
+//! the first measurement) stored through policy's write path (decisions) or seeded as the retired checkpoint rows that stay in the
+//! database (0028; nothing writes a checkpoint any more, but old rows stay searchable); bigram search (what `memory_recall` runs) against an
 //! instr baseline. The search measurement is #[ignore]d and runs with `--release`; it reports, it does not judge.
 mod common;
 
 use common::*;
-use membaton::policy::{self, CheckpointInput, DecisionInput, Outcome, Trust};
+use membaton::policy::{self, DecisionInput, Outcome, Trust};
 use membaton::search::{self, Params};
 use membaton::settings::{Cap, Settings};
 use rusqlite::Connection;
@@ -38,9 +39,12 @@ fn store(c: &mut Connection, r: &Value, suffix: &str) -> Option<i64> {
         policy::write_decision(c, &o, &d, &settings(), T0).unwrap()
     } else {
         let goal = format!("{}{suffix}", s("goal"));
-        let (ch, ve, op, ne) = (strs(&r["changed"]), strs(&r["verified"]), strs(&r["open"]), strs(&r["next"]));
-        let cp = CheckpointInput { goal: &goal, changed: &ch, why: s("why"), verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None, work_ms: None };
-        policy::write_checkpoint(c, &o, &cp, &settings(), T0).unwrap()
+        // The seeded row has no verified list: its lines join the changed ones, so the indexed text keeps every word of the record.
+        let ch: Vec<&str> = strs(&r["changed"]).into_iter().chain(strs(&r["verified"])).collect();
+        let (op, ne) = (strs(&r["open"]), strs(&r["next"]));
+        let l = Legacy { changed: &ch, why: s("why"), open: &op, next: &ne, ..Legacy::new("s1", &goal, &[]) };
+        // Seeding cannot be refused (no write path, no cap), so a copy is always stored.
+        return Some(l.seed(c, T0));
     };
     match out {
         Outcome::Written { id, .. } => Some(id),

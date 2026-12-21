@@ -86,75 +86,15 @@ pub fn check_len(field: &'static str, s: &str, max: usize) -> Result<(), Excess>
     if actual > max { Err(Excess { field, unit: "characters", max, actual }) } else { Ok(()) }
 }
 
-fn check_items(field: &'static str, items: &[&str], max_items: usize, max_chars: usize, out: &mut Vec<Excess>) {
-    if items.len() > max_items {
-        out.push(Excess { field, unit: "items", max: max_items, actual: items.len() });
-    }
-    let actual: usize = items.iter().map(|s| s.chars().count()).sum();
-    if actual > max_chars {
-        out.push(Excess { field, unit: "characters", max: max_chars, actual });
-    }
-}
-
-/// The section 7 checkpoint fields (sanitized).
-pub struct CheckpointFields<'a> {
-    pub goal: &'a str,
-    pub changed: &'a [&'a str],
-    pub why: &'a str,
-    pub verified: &'a [&'a str],
-    pub open: &'a [&'a str],
-    pub next: &'a [&'a str],
-}
-
-/// A checkpoint field's limit: `chars` characters, and for a list `items` of them, the characters counted over all items.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limit {
-    pub field: &'static str,
-    pub items: Option<usize>,
-    pub chars: usize,
-}
-
-const fn text(field: &'static str, chars: usize) -> Limit {
-    Limit { field, items: None, chars }
-}
-
-const fn list(field: &'static str, items: usize, chars: usize) -> Limit {
-    Limit { field, items: Some(items), chars }
-}
-
-pub const GOAL: Limit = text("goal", 120);
-pub const CHANGED: Limit = list("changed", 5, 300);
-pub const WHY: Limit = text("why", 400);
-pub const VERIFIED: Limit = list("verified", 3, 200);
-pub const OPEN: Limit = list("open", 3, 150);
-pub const NEXT: Limit = list("next", 3, 200);
-
-/// The one table of the checkpoint field limits ([injection](docs/specs/injection.md#checkpoint-contract)), in the order the summarizer's
-/// instruction tells them: MCP rejection (`check_checkpoint`), the summarizer's fitting and that sentence all read it.
-pub const CHECKPOINT_LIMITS: [Limit; 6] = [GOAL, CHANGED, WHY, VERIFIED, OPEN, NEXT];
-
-/// The instruction's sentence about the limits, built from the table.
+/// The instruction's sentence about the room of the document: the goal's limit and each section's items and characters, read from the
+/// one table of [`Section::limit`].
 pub fn limits_sentence() -> String {
-    let each: Vec<String> = CHECKPOINT_LIMITS
-        .iter()
-        .map(|l| match l.items {
-            None => format!("{} {} characters", l.field, l.chars),
-            Some(n) => format!("{} up to {n} items, {} characters in all", l.field, l.chars),
-        })
-        .collect();
-    format!("Fill the fields within their limits: {}.", each.join("; "))
-}
-
-/// All excesses of a checkpoint. The 1,370-character total is the sum of the field limits,
-/// so it cannot be exceeded once every field is within its own limit.
-pub fn check_checkpoint(c: &CheckpointFields) -> Vec<Excess> {
-    let mut out = Vec::new();
-    out.extend(check_len(GOAL.field, c.goal, GOAL.chars).err());
-    out.extend(check_len(WHY.field, c.why, WHY.chars).err());
-    for (l, items) in [(CHANGED, c.changed), (VERIFIED, c.verified), (OPEN, c.open), (NEXT, c.next)] {
-        check_items(l.field, items, l.items.unwrap_or(usize::MAX), l.chars, &mut out);
+    let mut each = vec![format!("goal {} characters", crate::handoff::GOAL_CHARS)];
+    for s in crate::handoff::Section::ALL {
+        let (items, chars) = s.limit();
+        each.push(format!("{} up to {items} items, {chars} characters in all", s.name()));
     }
-    out
+    format!("Keep the document within its limits, using the room shown with each section: {}.", each.join("; "))
 }
 
 /// `head_sha` accepts only 40 or 64 lowercase hex characters.

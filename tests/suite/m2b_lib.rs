@@ -4,7 +4,8 @@ use crate::common;
 
 use common::*;
 use membaton::git;
-use membaton::policy::{self, Origin, Outcome, Trust};
+use membaton::handoff::{self, Section};
+use membaton::policy::{self, Origin, Trust};
 use membaton::scope::{Git, Scoper};
 use membaton::{db, proc, search};
 use std::path::{Path, PathBuf};
@@ -85,39 +86,27 @@ fn the_daemon_token_is_redacted_from_stored_writes() {
     let r = row(&d.conn, id);
     let all = format!("{} {} {:?}", r.title, r.body, r.evidence);
     assert!(!all.contains(SECRET) && all.contains("[REDACTED]"), "{all}");
-    let (cid, _) = written(
-        policy::write_checkpoint(
-            &mut d.conn,
-            &o,
-            &policy::CheckpointInput { goal: SECRET, changed: &[SECRET], why: SECRET, verified: &[SECRET], open: &[SECRET], next: &[SECRET], source_ids: &[], event_id: None, work_ms: None },
-            &Default::default(),
-            T0,
-        )
-        .unwrap(),
-    );
-    let r = row(&d.conn, cid);
-    assert!(!format!("{} {}", r.title, r.body).contains(SECRET));
-    let (norm, fts): (String, String) = d.conn.query_row("SELECT norm_text, fts_text FROM memory WHERE id=?1", [cid], |x| Ok((x.get(0)?, x.get(1)?))).unwrap();
-    assert!(!norm.contains(SECRET) && !fts.contains(SECRET));
+    // the document is the other write path of an agent: its goal and every item are redacted as the decision was
+    let who = handoff::Who { actor: handoff::Actor::Agent, host: "codex", session: Some("s") };
+    let all = |t: &'static str| vec![(Section::Changed, t), (Section::Agreed, t), (Section::Tried, t), (Section::Open, t), (Section::Next, t)];
+    let ctx = |token| handoff::Ctx { token, language: None, retention_ms: 30 * D };
+    let edit = handoff::Edit { goal: Some(SECRET), add: all(SECRET), remove: vec![], event_id: None };
+    let done = handoff::edit(&mut d.conn, "p", "w", &who, &edit, &ctx(Some(SECRET)), T0).unwrap();
+    assert!(matches!(done.outcome, handoff::Outcome::Applied { .. }), "{:?}", done.outcome);
+    let stored = handoff::load(&d.conn, "p", "w").unwrap().unwrap();
+    assert_eq!(stored.section(Section::Next).count(), 1);
+    let shown = format!("{} {}", stored.goal, stored.render());
+    assert!(!shown.contains(SECRET) && shown.contains("[REDACTED]"), "{shown}");
+    let items: Vec<String> = d.conn.prepare("SELECT text FROM handoff_item").unwrap().query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect();
+    assert!(items.len() == 5 && items.iter().all(|t| !t.contains(SECRET)), "{items:?}");
     // negative control: without the token (the CLI path) the same value is stored, so the token option is what redacts it
     let o2 = Origin { daemon_token: None, ..origin(Trust::Agent, "s", &g) };
     let plain = policy::DecisionInput { topic_key: "t2", title: "x", body: &format!("b {SECRET} c"), evidence: None, expected_revision: None, event_id: None };
     let (pid, _) = written(policy::write_decision(&mut d.conn, &o2, &plain, &Default::default(), T0).unwrap());
     assert!(row(&d.conn, pid).body.contains(SECRET));
-}
-
-#[test]
-fn source_ids_hold_at_most_50() {
-    let mut d = db();
-    let g = gs("main", Some('a'));
-    let o = origin(Trust::Agent, "s", &g);
-    let ids: Vec<i64> = (0..51).map(|i| written(policy::write_decision(&mut d.conn, &o, &dec(&format!("t{i}"), &format!("d{i}")), &Default::default(), T0).unwrap()).0).collect();
-    let before: i64 = d.conn.query_row("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap();
-    let out = policy::write_checkpoint(&mut d.conn, &o, &cp("too many", &ids), &Default::default(), T0).unwrap();
-    assert!(matches!(&out, Outcome::Rejected(m) if m.contains("at most 50")), "{out:?}");
-    assert_eq!(d.conn.query_row::<i64, _, _>("SELECT count(*) FROM memory", [], |r| r.get(0)).unwrap(), before, "nothing stored");
-    let out = policy::write_checkpoint(&mut d.conn, &o, &cp("fifty", &ids[..50]), &Default::default(), T0).unwrap();
-    assert!(matches!(out, Outcome::Written { .. }), "{out:?}");
+    let other = handoff::edit(&mut d.conn, "p", "w2", &who, &edit, &ctx(None), T0).unwrap();
+    assert!(matches!(other.outcome, handoff::Outcome::Applied { .. }), "{:?}", other.outcome);
+    assert!(handoff::load(&d.conn, "p", "w2").unwrap().unwrap().goal.contains(SECRET), "the token option is what redacts a document too");
 }
 
 #[test]
@@ -126,8 +115,13 @@ fn reindex_rebuilds_norm_text_and_keeps_json_keys_out_of_fts_text() {
     let g = gs("main", Some('a'));
     let o = origin(Trust::Agent, "s", &g);
     let (did, _) = written(policy::write_decision(&mut d.conn, &o, &dec("dec", "Decision Title"), &Default::default(), T0).unwrap());
-    let cpi = policy::CheckpointInput { goal: "Checkpoint Goal", changed: &["Alpha Edit"], why: "Because", verified: &["cargo test passes"], open: &["Pending Item"], next: &["Following Step"], source_ids: &[], event_id: None, work_ms: None };
-    let (cid, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cpi, &Default::default(), T0).unwrap());
+    // an old checkpoint row (nothing writes one any more, but its row stays readable and searchable, so its index must survive a reindex)
+    let cid = Legacy { changed: &["Alpha Edit"], why: "Because", open: &["Pending Item"], next: &["Following Step"], ..Legacy::new("s", "Checkpoint Goal", &[]) }.seed(&d.conn, T0);
+    // the seed leaves `verified` empty and indexes no line for it; the retired writer had one, so the row is made whole as it wrote it: the body holds
+    // every field and the index text is the goal, then changed, why, verified, open and next
+    let body = serde_json::json!({"changed": ["Alpha Edit"], "why": "Because", "verified": ["cargo test passes"], "open": ["Pending Item"], "next": ["Following Step"]});
+    let (norm, fts) = search::index_row("Checkpoint Goal", "Alpha Edit\nBecause\ncargo test passes\nPending Item\nFollowing Step");
+    d.conn.execute("UPDATE memory SET body=?2, norm_text=?3, fts_text=?4 WHERE id=?1", rusqlite::params![cid, body.to_string(), norm, fts]).unwrap();
     let texts = |c: &rusqlite::Connection| -> Vec<(i64, String, String)> {
         let mut st = c.prepare("SELECT id, norm_text, fts_text FROM memory ORDER BY id").unwrap();
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()

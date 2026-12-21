@@ -821,12 +821,6 @@ pub fn same_file(f: &std::fs::File, path: &Path) -> bool {
     matches!((identity(f), identity(&g)), (Some(a), Some(b)) if a == b)
 }
 
-/// The range `from..to` of a session's transcript read for an excerpt of an earlier conversation (0017 P8d3), with its head.
-pub struct Ranged {
-    pub body: Vec<u8>,
-    pub head: Head,
-}
-
 /// A plain local file with plain folders above it, opened without following a link and judged by its handle.
 fn open_plain(path: &Path) -> Option<std::fs::File> {
     if !local_drive(path.to_str()?) || plain_ancestors(path).is_err() {
@@ -857,45 +851,6 @@ fn own_head(host: Host, f: &mut std::fs::File, session: &str) -> Option<Head> {
 /// The head of the transcript at `path` as `own_head` proves it, for a write that wants to know the session's own file is there.
 pub fn head_at(host: Host, path: &Path, session: &str) -> Option<Head> {
     own_head(host, &mut open_plain(path)?, session)
-}
-
-/// The bytes of `from..to` of `f`, which must start on a record boundary, end on one and match `sha`.
-fn range_bytes(f: &mut std::fs::File, (from, to): (u64, u64), sha: &[u8; 32]) -> Option<Vec<u8>> {
-    // one byte before the range proves it starts on a record boundary
-    let lead = u64::from(from > 0);
-    f.seek(SeekFrom::Start(from - lead)).ok()?;
-    let mut buf = vec![0u8; (to - from + lead) as usize];
-    f.read_exact(&mut buf).ok()?;
-    let body = buf.split_off(lead as usize);
-    ((lead == 0 || buf[0] == b'\n') && body.last() == Some(&b'\n') && crate::scope::sha256(&body) == *sha).then_some(body)
-}
-
-/// Reads the whole-record range `from..to` (at most one window) of the transcript at `path` for the bound `session`, with no database held.
-/// The file is a plain local one; a Codex rollout must open with its own, interactive, uncopied `session_meta`. `between` runs after the read
-/// and before the last look, which reads the head and the range once more on the same handle and wants the same bytes and the same head:
-/// a file rewritten in place under the same name, size and identity is caught there, and a plain append is not a change.
-pub fn read_range(host: Host, session: &str, path: &Path, (from, to): (u64, u64), sha: &[u8; 32], between: &dyn Fn(), alive: &dyn Fn() -> bool) -> Option<Ranged> {
-    if to <= from || to - from > WINDOW || !alive() {
-        return None;
-    }
-    let mut f = open_plain(path)?;
-    if f.metadata().ok()?.len() < to || !alive() {
-        return None;
-    }
-    let head = own_head(host, &mut f, session)?;
-    if !alive() {
-        return None;
-    }
-    let body = range_bytes(&mut f, (from, to), sha)?;
-    between();
-    // the time is looked at before each step that costs, and again before the result is used
-    if !(alive() && plain_ancestors(path).is_ok() && plain_handle(&f, path).is_ok() && same_file(&f, path) && f.metadata().ok()?.len() >= to) {
-        return None;
-    }
-    if own_head(host, &mut f, session)? != head || !alive() || range_bytes(&mut f, (from, to), sha)? != body {
-        return None;
-    }
-    alive().then_some(Ranged { body, head })
 }
 
 /// Whether a record that is no typed input (an assistant's) is the bound session's own, by the bindings a typed input stands on (P8d3):

@@ -5,7 +5,7 @@
 use crate::evidence::{Proof, Verified};
 use crate::language::Language;
 use crate::redact::{self, Opts};
-use crate::sanitize::{self, CheckpointFields, Excess};
+use crate::sanitize::{self, Excess};
 use crate::scope::{GitState, Host, sha256_hex};
 use crate::settings::{Cap, Loaded, Settings};
 use crate::{db, search};
@@ -329,20 +329,6 @@ pub fn live_by(conn: &Connection, via: &str, project: &str, now: i64, cond: &str
     rows_by(conn, via, &format!("m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND ({cond})"), &all, tail)
 }
 
-/// The newest `limit` live checkpoint rows of one worktree that satisfy `cond` (parameters from `?3`), newest work first (`occurred_ms`, then `seq`), from the one
-/// index of the worktree's active checkpoints: its two ordered groups (protected, then not) are each read newest first up to `limit` and
-/// merged here, so no ordinary row is sorted behind a protected one and no protected one behind many ordinary ones.
-pub fn newest_live_in_worktree(conn: &Connection, project: &str, now: i64, cond: &str, args: &[&dyn ToSql], limit: usize) -> rusqlite::Result<Vec<Row>> {
-    let mut rows = Vec::new();
-    for protected in [1, 0] {
-        let part = format!("({cond}) AND (m.expires_ms = {HELD_SQL}) = {protected}");
-        rows.extend(live_by(conn, "INDEXED BY memory_ckpt_worktree", project, now, &part, args, &format!("ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT {limit}"))?);
-    }
-    rows.sort_by_key(|r| std::cmp::Reverse((r.occurred_ms, r.seq)));
-    rows.truncate(limit);
-    Ok(rows)
-}
-
 /// How many rows `live` would return, without building them.
 pub fn live_count(conn: &Connection, via: &str, project: &str, now: i64, cond: &str, args: &[&dyn ToSql]) -> rusqlite::Result<i64> {
     let mut all: Vec<&dyn ToSql> = vec![&now, &project];
@@ -529,42 +515,6 @@ macro_rules! expired_decisions {
     };
 }
 
-/// Per worktree the newest live checkpoint in work order (`occurred_ms`, then `seq`: 0020 spec 2), or only if none is live the newest active one that expired within grace,
-/// kept when it expires within `:before` or has expired. The candidates are the worktrees with a row in that window (the scoped form: the one pair it is given); an ordered
-/// lookup in each of the index's two groups (protected `a`, not `b`, the literal of `HELD_SQL` written out) and one for the newest in grace
-/// (`g`, never protected) find the head, the newer of `a` and `b` when both exist, so a newer live handoff hides an older expiring one.
-macro_rules! handoffs {
-    ($cand:literal) => {
-        concat!(
-            "WITH cand(p, w) AS (",
-            $cand,
-            "),
-    head(a, b, g) AS (
-      SELECT
-        (SELECT m.id FROM memory m INDEXED BY memory_ckpt_worktree
-         WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active'
-           AND (m.expires_ms = 253402300799999) = 1 AND m.expires_ms > :now
-         ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1),
-        (SELECT m.id FROM memory m INDEXED BY memory_ckpt_worktree
-         WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active'
-           AND (m.expires_ms = 253402300799999) = 0 AND m.expires_ms > :now
-         ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1),
-        (SELECT m.id FROM memory m INDEXED BY memory_ckpt_worktree
-         WHERE m.project_id = cand.p AND m.worktree_id = cand.w AND m.kind = 'checkpoint' AND m.state = 'active'
-           AND (m.expires_ms = 253402300799999) = 0 AND m.expires_ms <= :now AND m.expires_ms + :grace > :now
-         ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1)
-      FROM cand)
-    SELECT m.id, m.project_id, m.worktree_id, m.expires_ms FROM head
-      LEFT JOIN memory ma ON ma.id = head.a
-      LEFT JOIN memory mb ON mb.id = head.b
-      JOIN memory m ON m.id = CASE WHEN ma.id IS NOT NULL AND mb.id IS NOT NULL
-                                   THEN (CASE WHEN (ma.occurred_ms, ma.seq) > (mb.occurred_ms, mb.seq) THEN ma.id ELSE mb.id END)
-                                   ELSE coalesce(ma.id, mb.id, head.g) END
-      WHERE m.expires_ms <= :now + :before"
-        )
-    };
-}
-
 /// The doctor's near-expiry selection: expiring within `:soon` or, with `:old`, verified that long ago (0011 spec 8); the notices use the
 /// same text without the verification clause.
 pub const EXPIRING_OR_OLD_DECISIONS: &str = expiring_decisions!("", " OR :now - m.verified_ms >= :old", "");
@@ -573,14 +523,6 @@ pub const EXPIRING_OR_OLD_DECISIONS: &str = expiring_decisions!("", " OR :now - 
 pub const EXPIRING_DECISIONS_IN: &str = expiring_decisions!(" INDEXED BY memory_dec_trust", "", " AND m.project_id = :project");
 pub const EXPIRED_DECISIONS: &str = expired_decisions!("", "");
 pub const EXPIRED_DECISIONS_IN: &str = expired_decisions!(" INDEXED BY memory_dec_trust", " AND m.project_id = :project");
-pub const HANDOFFS: &str = handoffs!(
-    "SELECT DISTINCT m.project_id, m.worktree_id FROM memory m
-      WHERE m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms <= :now + :before AND m.expires_ms + :grace > :now"
-);
-/// U130: the scoped form is given the session's own pair (`:project`, `:worktree`) as its only candidate and looks up that worktree's heads
-/// directly, so it reads no row to find the pair again. A pair with no row in the window ends with no head, as in the global form.
-pub const HANDOFFS_IN: &str = handoffs!("VALUES (:project, :worktree)");
-
 /// What `memory_get` adds for a decision (0017 spec 4, tables C and F): the displayed row's state and its topic's pair, read in the
 /// snapshot of the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -741,81 +683,6 @@ pub fn eligible_source(conn: &Connection, project: &str, id: i64) -> rusqlite::R
     Ok((!blocked).then_some(r))
 }
 
-/// The stronger witness an excerpt of the earlier conversation needs (0017 P8d3), never `eligible_source` in disguise: the row is the
-/// active checkpoint itself and every record it descends from still exists, is live (active or superseded) and was never retired. A
-/// missing ancestor, a limit eviction, a forgotten or retired one is a link that cannot be verified, so no excerpt stands on it. A
-/// decision among the ancestors must be a current one (active, unexpired at `now`): a replaced or expired decision is no witness, while
-/// an earlier version of a checkpoint (superseded, expired) stays ordinary lineage.
-pub fn excerpt_witness(conn: &Connection, project: &str, id: i64, now: i64) -> rusqlite::Result<Option<Row>> {
-    let Some(r) = row_any(conn, project, id)?.filter(|r| r.kind == "checkpoint" && r.state == "active") else { return Ok(None) };
-    // a summary of no task (a completed or ordinary record) stands on its own proofs, but only a genuinely ordinary one: not protected and
-    // not the head some task still claims (a link missing on this side only). One that names a task stands only as that task's exact
-    // current head, the task open: a closed task's summary, an older member and a stale or missing number have no excerpt (the saved state stays)
-    let linked: bool = conn.query_row(
-        &format!(
-            "SELECT CASE WHEN m.task_id IS NULL
-                         THEN m.expires_ms <> {HELD_SQL} AND NOT EXISTS (SELECT 1 FROM task t WHERE t.head_id = m.id)
-                         ELSE EXISTS (SELECT 1 FROM task t WHERE t.id = m.task_id AND t.head_id = m.id AND t.closed_ms IS NULL) END
-             FROM memory m WHERE m.id = ?1"
-        ),
-        [id],
-        |r| r.get(0),
-    )?;
-    if !linked {
-        return Ok(None);
-    }
-    let sound: bool = conn
-        .prepare_cached(&format!(
-            "{} SELECT NOT EXISTS(SELECT 1 FROM up LEFT JOIN memory a ON a.id = up.id WHERE a.id IS NULL OR a.state NOT IN ('active', 'superseded') OR a.retired_ms IS NOT NULL
-               OR (a.kind = 'decision' AND (a.state <> 'active' OR a.expires_ms <= :now)))",
-            db::ANCESTORS
-        ))?
-        .query_row(named_params! {":id": id, ":now": now}, |r| r.get(0))?;
-    Ok(sound.then_some(r))
-}
-
-/// Whether every decision a stored checkpoint body names (its exact reference ids, at most 5, one primary-key probe each) is still a live
-/// standing decision of the project: a replaced, retired, expired, forgotten or purged one makes the range of that summary unavailable for
-/// good, since a restored decision is a new row with a new id.
-pub fn references_live(conn: &Connection, project: &str, now: i64, body: &str) -> rusqlite::Result<bool> {
-    let ids = decisions_of(body);
-    Ok(live_standing_titles(conn, project, now, &ids)?.len() == ids.len())
-}
-
-/// The mark of an actual restore of row `id` (a retirement undone, a forget undone): the seq of the event, under the row's own key. Only
-/// a restore writes one; it goes with the row at purge and prune.
-fn restored_mark(tx: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
-    let seq = next_seq(tx)?;
-    for id in ids {
-        tx.execute("INSERT INTO meta(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", params![format!("rst_{id}"), seq.to_string()])?;
-    }
-    Ok(())
-}
-
-/// Whether any of `sources`, or any record they descend from, was restored after seq `base` (read before they were chosen): a source
-/// that was withdrawn and brought back while a run was out is no source of a range, however alike its state looks again and whatever the
-/// clock says. One keyed probe per source and per ancestor; none for a row that never was restored.
-pub fn restored_since(conn: &Connection, sources: &[i64], base: i64) -> rusqlite::Result<bool> {
-    let mut direct = conn.prepare_cached("SELECT 1 FROM meta WHERE k = 'rst_' || ?1 AND CAST(v AS INTEGER) > ?2")?;
-    let mut above = conn.prepare_cached(&format!(
-        "{} SELECT EXISTS(SELECT 1 FROM up JOIN meta ON meta.k = 'rst_' || up.id WHERE CAST(meta.v AS INTEGER) > :base)",
-        db::ANCESTORS
-    ))?;
-    for id in sources {
-        if direct.exists(params![id, base])? || above.query_row(named_params! {":id": id, ":base": base}, |r| r.get::<_, bool>(0))? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Withdraws the range references of `ids` and of every row that descends from them: a row that is forgotten or retired, or that stands
-/// behind one, is no witness again, whatever a restore brings back. Called where a forget or a retirement happens, in its transaction.
-fn withdraw(tx: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
-    let all: Vec<i64> = ids.iter().copied().chain(descendants(tx, ids, None)?).collect();
-    tx.execute(&format!("DELETE FROM memory_range WHERE memory_id IN ({})", id_list(&all)), []).map(drop)
-}
-
 /// The ids of the rows descending from the rows `ids` and, unless None, from topic `topic` (0012 spec 3), in any state.
 fn descendants(conn: &Connection, ids: &[i64], topic: Option<&str>) -> rusqlite::Result<Vec<i64>> {
     let mut st = conn.prepare_cached(&format!("{} SELECT id FROM down", db::DESCENDANTS))?;
@@ -923,11 +790,6 @@ pub fn decision_stored_text(title: &str, body: &str, token: Option<&str>) -> Str
 {}", red(&sanitize::sanitize(title, false), token), red(&sanitize::sanitize(body, true), token))
 }
 
-/// A checkpoint's goal and JSON body as stored, as one text; None when the input would be rejected for another reason.
-pub fn checkpoint_stored_text(c: &CheckpointInput, token: Option<&str>) -> Option<String> {
-    prepare_checkpoint(token, c, &[]).ok().map(|p| p.stored_text())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// `replayed`: the same `event_id` with the same content; the first result is returned.
@@ -993,20 +855,6 @@ pub fn live_standing_titles(conn: &Connection, project: &str, now: i64, ids: &[i
     Ok(out)
 }
 
-/// The checkpoint fields of section 7, as given by the caller.
-pub struct CheckpointInput<'a> {
-    pub goal: &'a str,
-    pub changed: &'a [&'a str],
-    pub why: &'a str,
-    pub verified: &'a [&'a str],
-    pub open: &'a [&'a str],
-    pub next: &'a [&'a str],
-    pub source_ids: &'a [i64],
-    pub event_id: Option<&'a str>,
-    /// The time the work happened (0020 spec 1), already bounded by the summarizer; `None` is `:now`. Only a summarizer write supplies it.
-    pub work_ms: Option<i64>,
-}
-
 /// A stored checkpoint: `title` is the goal, `body` holds the other fields as JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -1036,15 +884,6 @@ impl Checkpoint {
             open: list("open"),
             next: list("next"),
         }
-    }
-    /// The body JSON. `decisions` (0017 P6) are the summarizer's references to standing decisions: ids only, and absent when
-    /// there are none, so a checkpoint without references keeps its body and its payload hash.
-    fn body(&self, decisions: &[i64]) -> String {
-        let mut v = json!({"changed": self.changed, "why": self.why, "verified": self.verified, "open": self.open, "next": self.next});
-        if !decisions.is_empty() {
-            v["decisions"] = json!(decisions);
-        }
-        v.to_string()
     }
     /// Unfinished work (0017 task-continuity): an open item or a next action that is not empty once sanitized and trimmed.
     pub fn unfinished(&self) -> bool {
@@ -1712,263 +1551,6 @@ pub fn write_decision_as(conn: &mut Connection, o: &Origin, d: &DecisionInput, i
     Ok(out)
 }
 
-/// Section 6 item 4 and section 7: checkpoint write, with the source closure and the limit eviction.
-pub fn write_checkpoint(conn: &mut Connection, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64) -> rusqlite::Result<Outcome> {
-    // an agent's checkpoint never carries references: only the summarizer's transaction supplies them
-    let p = match prepare_checkpoint(o.daemon_token, c, &[]) {
-        Ok(p) => p,
-        Err(r) => return Ok(r),
-    };
-    if let Some(r) = language_rejection(o, &p.stored_text()) {
-        return Ok(r);
-    }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let out = store_checkpoint(&tx, o, &p, c.event_id, s, w, None, None)?;
-    if let Outcome::Written { id, replayed: false, .. } = out {
-        evict(&tx, o, s, clock(&tx, w)?.now, id)?;
-    }
-    tx.commit()?;
-    Ok(out)
-}
-
-/// `write_checkpoint` inside the caller's transaction (the summarizer writes and moves its offset in one), with the
-/// provenance check of its sources (`eligible_source`) instead of the MCP's live check. `supersede`: the rows of the project
-/// this write supersedes (0012 spec 2), each only while still `active`, in the same transaction; the limit eviction runs after
-/// it, so a superseded row is not evicted and counts no more toward the limit. Empty supersedes nothing (the eviction still
-/// runs); a replay supersedes and evicts nothing.
-pub fn write_checkpoint_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: &[i64]) -> rusqlite::Result<Outcome> {
-    write_summary_in(tx, o, c, s, w, supersede, &[], None)
-}
-
-/// `write_checkpoint_in` for the summarizer's answer, which also carries `decisions`: the ids of live standing decisions it relies on,
-/// kept in the body and the payload hash (never as `memory_source` rows, so no cascade). The caller validated them in this transaction.
-///
-/// `cont` (0017 P8d1): the head of the open task this write proved it continues. An unfinished write takes over that head's position
-/// in this transaction (the head becomes superseded, a direct source stays), if it is still the head; otherwise the write starts its own
-/// task. A held head named only in `supersede` is never superseded: a position moves through `cont` alone.
-#[allow(clippy::too_many_arguments)]
-pub fn write_summary_in(tx: &Transaction, o: &Origin, c: &CheckpointInput, s: &Settings, w: i64, supersede: &[i64], decisions: &[i64], cont: Option<Cont>) -> rusqlite::Result<Outcome> {
-    let p = match prepare_checkpoint(o.daemon_token, c, decisions) {
-        Ok(p) => p,
-        Err(r) => return Ok(r),
-    };
-    if let Some(r) = language_rejection(o, &p.stored_text()) {
-        return Ok(r);
-    }
-    let out = store_checkpoint(tx, o, &p, c.event_id, s, w, Some(supersede), cont)?;
-    if !supersede.is_empty()
-        && let Outcome::Written { id, replayed: false, .. } = out
-    {
-        tx.execute(
-            &format!(
-                "UPDATE memory SET state='superseded', state_changed_ms=?3 WHERE project_id=?1 AND id IN ({}) AND state='active' AND id <> ?2
-                   AND NOT (kind='checkpoint' AND expires_ms = {HELD_SQL})",
-                id_list(supersede)
-            ),
-            params![o.project_id, id, clock(tx, w)?.now],
-        )?;
-    }
-    if let Outcome::Written { id, replayed: false, .. } = out {
-        evict(tx, o, s, clock(tx, w)?.now, id)?;
-    }
-    Ok(out)
-}
-
-/// A checkpoint that passed its checks: sanitized, redacted, with its body and payload hash.
-struct PreparedCheckpoint {
-    cp: Checkpoint,
-    body: String,
-    payload: String,
-    sources: Vec<i64>,
-    /// The work time the caller gave (never part of the payload hash or the event id).
-    work_ms: Option<i64>,
-}
-
-impl PreparedCheckpoint {
-    fn stored_text(&self) -> String {
-        format!("{}\n{}", self.cp.goal, self.body)
-    }
-}
-
-fn prepare_checkpoint(tok: Option<&str>, c: &CheckpointInput, decisions: &[i64]) -> Result<PreparedCheckpoint, Outcome> {
-    if let Some(r) = bad_event_id(c.event_id, tok) {
-        return Err(r);
-    }
-    let multi = |v: &[&str]| -> Vec<String> { v.iter().map(|x| sanitize::sanitize(x, true)).collect() };
-    let mut cp = Checkpoint {
-        goal: sanitize::sanitize(c.goal, false),
-        changed: multi(c.changed),
-        why: sanitize::sanitize(c.why, true),
-        verified: multi(c.verified),
-        open: multi(c.open),
-        next: multi(c.next),
-    };
-    fn refs(v: &[String]) -> Vec<&str> {
-        v.iter().map(String::as_str).collect()
-    }
-    let (ch, ve, op, ne) = (refs(&cp.changed), refs(&cp.verified), refs(&cp.open), refs(&cp.next));
-    let excess = sanitize::check_checkpoint(&CheckpointFields {
-        goal: &cp.goal,
-        changed: &ch,
-        why: &cp.why,
-        verified: &ve,
-        open: &op,
-        next: &ne,
-    });
-    if !excess.is_empty() {
-        return Err(Outcome::TooLong(excess));
-    }
-    let redl = |v: &mut Vec<String>| v.iter_mut().for_each(|x| *x = red(x, tok));
-    cp.goal = red(&cp.goal, tok);
-    cp.why = red(&cp.why, tok);
-    redl(&mut cp.changed);
-    redl(&mut cp.verified);
-    redl(&mut cp.open);
-    redl(&mut cp.next);
-    let mut sources = c.source_ids.to_vec();
-    sources.sort_unstable();
-    sources.dedup();
-    if sources.len() > MAX_SOURCES {
-        return Err(Outcome::Rejected(format!("source_ids holds at most {MAX_SOURCES} ids (got {})", sources.len())));
-    }
-    let body = cp.body(decisions);
-    let payload = sha256_hex(json!(["checkpoint", cp.goal, body, sources]).to_string().as_bytes());
-    Ok(PreparedCheckpoint { cp, body, payload, sources, work_ms: c.work_ms })
-}
-
-/// `supersede`: None for an agent write (sources must be live); Some for the summarizer's write, whose sources are checked by
-/// provenance and which supersedes these rows (possibly none) in the same transaction once the write succeeds.
-#[allow(clippy::too_many_arguments)]
-fn store_checkpoint(tx: &Transaction, o: &Origin, p: &PreparedCheckpoint, event_id: Option<&str>, s: &Settings, w: i64, supersede: Option<&[i64]>, cont: Option<Cont>) -> rusqlite::Result<Outcome> {
-    let provenance = supersede.is_some();
-    let n = clock(tx, w)?;
-    let (cp, body, payload) = (&p.cp, &p.body, &p.payload);
-    if let Some(r) = replay(tx, o.project_id, event_id, payload, n.hw)? {
-        return Ok(r);
-    }
-    let mut src = Vec::new();
-    for id in &p.sources {
-        let found = if provenance { eligible_source(tx, o.project_id, *id)? } else { live(tx, o.project_id, n.now, "m.id = ?3", &[id])?.pop() };
-        match found {
-            Some(r) => src.push(r),
-            None => return Ok(Outcome::Rejected(format!("source {id} is not {} item of this project", if provenance { "an eligible" } else { "a live" }))),
-        }
-    }
-    // An invalid checkpoint limit refuses a write that raises the worktree's live count (never evicts, never unlimited). A write
-    // that supersedes a live checkpoint of this worktree in the same transaction is not an increase. Nothing is written yet.
-    // 0020 spec 1: the work time W (never after :now; :now for a write that gives none) stamps `occurred_ms` and `verified_ms`; the
-    // deadline counts from W and is never before the write, so a work older than the retention is written already past expiry
-    let work = p.work_ms.map_or(n.now, |x| x.min(n.now));
-    // The position this write takes over: only an unfinished write, naming that head among its direct sources, and only while the head
-    // is still the head (checked here, in the transaction, against the exact row the run saw). 0020 spec 2: and only when W is not before
-    // the head's work time; a write that proves it continues a head with newer work is an ordinary row (not held, no task) and the head stays.
-    let (cont, late) = match cont {
-        Some(c) if cp.unfinished() && p.sources.contains(&c.head) => match cont_head_work(tx, o.project_id, o.worktree_id, &c)? {
-            Some(head_work) if work >= head_work => (Some(c), false),
-            Some(_) => (None, true),
-            None => (None, false),
-        },
-        _ => (None, false),
-    };
-    if s.checkpoints_per_worktree == Cap::Invalid {
-        // the live rows this transaction frees: the plain list without held heads (those move only through `cont`), and a taken-over head
-        let listed: i64 = match supersede {
-            Some(ids) if !ids.is_empty() => tx.query_row(
-                &format!(
-                    "SELECT count(*) FROM memory WHERE project_id=?1 AND worktree_id=?2 AND kind='checkpoint' AND state='active' AND expires_ms > ?3
-                       AND expires_ms <> {HELD_SQL} AND id IN ({})",
-                    id_list(ids)
-                ),
-                params![o.project_id, o.worktree_id, n.now],
-                |r| r.get(0),
-            )?,
-            _ => 0,
-        };
-        let freed = listed + i64::from(cont.is_some());
-        if freed < 1 {
-            return Ok(Outcome::LimitInvalid(limit_invalid("limits.checkpoints_per_worktree")));
-        }
-    }
-    let (deadline, unfinished) = ((work + ms(s.retention_checkpoint)).max(n.now), cp.unfinished() && !late);
-    let new = NewRow {
-        kind: "checkpoint",
-        worktree_id: Some(o.worktree_id),
-        topic: None,
-        title: &cp.goal,
-        body,
-        index_body: &cp.text(),
-        evidence: None,
-        revision: 1,
-        chain_created_ms: n.now,
-        occurred_ms: work,
-        verified_ms: work,
-        // U136: unfinished work is inserted held; its ordinary deadline is kept once, in its task
-        expires_ms: if unfinished { HELD_EXPIRES } else { deadline },
-        event_id,
-        payload_sha: payload,
-        standing: false,
-        attest: None,
-        note: None,
-    };
-    let (id, seq) = insert(tx, o, &new, n.now)?;
-    // direct sources only (0012 spec 3); reach is recursive
-    for r in &src {
-        tx.execute(
-            "INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(memory_id, source_id) DO NOTHING",
-            params![id, r.id, r.topic_key, r.title],
-        )?;
-    }
-    // unfinished work holds a protected position: it continues the task of a proven predecessor (still the head, judged here) or
-    // starts its own. Completed work keeps its ordinary lifetime and never touches another record's position.
-    if unfinished {
-        let task = match cont {
-            Some(c) => {
-                advance(tx, &c, id, deadline, n.now)?;
-                c.task
-            }
-            None => new_task(tx, id, deadline, n.now)?,
-        };
-        tx.execute("UPDATE memory SET task_id = ?2 WHERE id = ?1", params![id, task])?; // the expiry was written once, by the insert
-    }
-    Ok(Outcome::Written { id, revision: 1, seq, replayed: false })
-}
-
-/// Section 6 item 8, in work order (0020 spec 2): over the limit, the live checkpoints of the worktree with the oldest work (least
-/// `occurred_ms`, then `seq`) become forgotten with `forget_root_id` NULL. The new checkpoint is never rejected, and `keep`, the row this
-/// write inserted, is not evicted by it.
-fn evict(tx: &Transaction, o: &Origin, s: &Settings, now: i64, keep: i64) -> rusqlite::Result<()> {
-    // off: no count eviction; invalid: none either, until the setting is fixed
-    let Cap::Limit(limit) = s.checkpoints_per_worktree else { return Ok(()) };
-    // the live rows, grouped by branch (NULL and `(unknown)` are one group): each group's newest work (greatest `occurred_ms`, then `seq`) is
-    // protected (0018 spec 6, 0020 spec 2), so the count may stay above the limit by the number of groups beyond it
-    let live = "project_id=?1 AND worktree_id=?2 AND kind='checkpoint' AND state='active' AND expires_ms > ?3";
-    let group = format!("coalesce(branch, '{}')", crate::scope::UNKNOWN_BRANCH);
-    let count: i64 = tx.query_row(&format!("SELECT count(*) FROM memory WHERE {live}"), params![o.project_id, o.worktree_id, now], |r| r.get(0))?;
-    // the protected rows are the union of each branch's newest work, the held heads of open tasks (0017 P8d1) and the row this write
-    // inserted, a row in several counted once; they may exceed the limit and are never evicted (the doctor reports it)
-    let newest = format!("SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY {group} ORDER BY occurred_ms DESC, seq DESC) AS rn FROM memory WHERE {live}) WHERE rn = 1");
-    let protected: i64 = tx.query_row(
-        &format!("SELECT count(*) FROM memory WHERE {live} AND (expires_ms = {HELD_SQL} OR id = ?4 OR id IN ({newest}))"),
-        params![o.project_id, o.worktree_id, now, keep],
-        |r| r.get(0),
-    )?;
-    let over = count - i64::from(limit).max(protected);
-    if over <= 0 {
-        return Ok(());
-    }
-    // the unprotected rows with the oldest work, in this transaction: the selection and the marking cannot interleave with another write
-    tx.execute(
-        &format!(
-            "UPDATE memory SET state='forgotten', forgotten_from='active', forget_root_id=NULL, state_changed_ms=?4
-             WHERE id IN (SELECT id FROM memory WHERE {live} AND expires_ms <> {HELD_SQL} AND id <> ?6
-               AND id NOT IN ({newest}) ORDER BY occurred_ms, seq LIMIT ?5)"
-        ),
-        params![o.project_id, o.worktree_id, now, now, over, keep],
-    )?;
-    Ok(())
-}
-
 // ---- held checkpoints: the head of an open task (0017 P8d1) ----
 
 /// The stored expiry of a checkpoint that holds the protected position of an open task: the sentinel a standing decision uses, so every
@@ -1979,127 +1561,18 @@ pub const HELD_EXPIRES: i64 = STANDING_EXPIRES;
 /// `HELD_EXPIRES` as the literal of the partial index `memory_held` (a test keeps the two equal).
 pub const HELD_SQL: &str = "253402300799999";
 
-/// Whether the checkpoint holds a protected position (its expiry is not a date).
-pub fn is_held(r: &Row) -> bool {
-    r.kind == "checkpoint" && r.expires_ms == HELD_EXPIRES
-}
-
-/// A goal compared for continuation: NFC, lower case, whitespace collapsed. An empty result never matches.
-pub fn norm_goal(goal: &str) -> String {
-    search::bigram::normalize(goal).split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// U132: whether a task label is the requested name `want` (already `norm_goal`). A label made only of ASCII and precomposed Hangul
-/// syllables is normalized by word (NFC and lowercasing change nothing else in it), every other label by the full `norm_goal`.
-pub fn same_name(label: &str, want: &str) -> bool {
-    if label.chars().all(|c| c.is_ascii() || ('\u{AC00}'..='\u{D7A3}').contains(&c)) {
-        let mut words = want.split_whitespace();
-        label.split_whitespace().all(|w| words.next().is_some_and(|x| w.eq_ignore_ascii_case(x))) && words.next().is_none()
-    } else {
-        norm_goal(label) == want
-    }
-}
-
-/// The head of an open task that a write proved it continues (its inputs and goal, or an explicit selection), as the summarizer
-/// judged it before the commit. It is judged again, inside the write's transaction, by `cont_head_work`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cont {
-    pub task: i64,
-    pub head: i64,
-}
-
 /// A result kept apart (0017 P8d2): written by a run whose selection had changed by its commit, or over a range that spans a switch.
 /// It is stored and protected like any other, under the input's own event id, but is never taken for work of the selection that follows it
 /// however late it was stored. The mark is one `meta` row under the exact memory id (ids are never reused), removed with the row.
 pub const NOT_SEGREGATED: &str = "NOT EXISTS (SELECT 1 FROM meta WHERE k = 'seg_' || m.id)";
 
-pub fn segregate(tx: &Connection, id: i64) -> rusqlite::Result<()> {
-    tx.execute("INSERT OR IGNORE INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")])?;
-    Ok(())
-}
-
 pub fn is_segregated(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k = ?1)", [format!("seg_{id}")], |r| r.get(0))
-}
-
-/// Whether the session's selection and its generation are still exactly `sel`, as a run read them when it began.
-pub fn selection_is(tx: &Connection, host: &str, session: &str, sel: (Option<i64>, i64)) -> rusqlite::Result<bool> {
-    let now: Option<(Option<i64>, i64)> = tx
-        .query_row("SELECT task_id, task_epoch FROM session WHERE host = ?1 AND session_id = ?2", [host, session], |r| Ok((r.get(0)?, r.get(1)?)))
-        .optional()?;
-    Ok(now == Some(sel))
-}
-
-/// The head the summary of a session continues, judged inside the commit of its write (0017 P8d1). `sel` is the session's selection and
-/// switch epoch as the run read them when it started: if either changed meanwhile nothing is linked (a stale run never moves a position).
-/// An explicit selection of an open task of this worktree is continued before any inference. Otherwise the summary continues the one
-/// task whose head is among the inputs that reached the run (its own, or a handoff it received whole: `sources`) and has the same
-/// nonempty normalized goal; two tasks, or none, mean separate work.
-#[allow(clippy::too_many_arguments)]
-pub fn continuation(tx: &Connection, project: &str, worktree: &str, who: (&str, &str), sel: (Option<i64>, i64), sel_head: Option<i64>, sources: &[i64], goal: &str) -> rusqlite::Result<Option<Cont>> {
-    if !selection_is(tx, who.0, who.1, sel)? {
-        return Ok(None);
-    }
-    // an explicit selection continues the exact head the input showed, never whatever the head is by now (another session may have
-    // advanced it): the write still has to name it among its direct sources, and the commit checks it is still the head
-    if let Some(task) = sel.0.filter(|t| *t > 0) {
-        return Ok(sel_head.filter(|h| sources.contains(h)).map(|head| Cont { task, head }));
-    }
-    let want = norm_goal(goal);
-    if want.is_empty() {
-        return Ok(None);
-    }
-    let mut found: Vec<Cont> = Vec::new();
-    for id in sources {
-        let t: Option<(i64, String)> = tx
-            .query_row(
-                &format!("SELECT t.id, m.title FROM task t JOIN memory m ON {TASK_HEAD_ON}
-                  WHERE t.head_id = ?1 AND m.project_id = ?2 AND m.worktree_id = ?3 AND t.closed_ms IS NULL"),
-                params![id, project, worktree],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((task, title)) = t
-            && norm_goal(&title) == want
-            && !found.iter().any(|c| c.task == task)
-        {
-            found.push(Cont { task, head: *id });
-        }
-    }
-    Ok(if found.len() == 1 { found.pop() } else { None })
-}
-
-/// Whether a write may replace a live checkpoint of this worktree: one of `own` is live and not held (a plain supersession frees it), or
-/// one of `sources` is the active head of an open task of this worktree (a continuation frees it).
-pub fn can_replace(conn: &Connection, project: &str, worktree: &str, own: &[i64], sources: &[i64]) -> rusqlite::Result<bool> {
-    conn.query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM memory WHERE project_id = ?1 AND worktree_id = ?2 AND kind = 'checkpoint' AND state = 'active'
-                              AND expires_ms <> {HELD_SQL} AND id IN ({own}))
-                 OR EXISTS (SELECT 1 FROM task t JOIN memory m ON {TASK_HEAD_ON}
-                            WHERE t.head_id IN ({src}) AND m.project_id = ?1 AND m.worktree_id = ?2 AND t.closed_ms IS NULL
-                              AND m.state = 'active' AND m.expires_ms = {HELD_SQL})",
-            own = id_list(own),
-            src = id_list(sources)
-        ),
-        params![project, worktree],
-        |r| r.get(0),
-    )
 }
 
 /// How a task meets its head: the task names the row as its head, the row names the task back and is a checkpoint. A task has no project or
 /// worktree of its own: the head's are its scope, so a missing or disagreeing head gives a task no standing anywhere (P8d4).
 pub const TASK_HEAD_ON: &str = "t.head_id = m.id AND t.id = m.task_id AND m.kind = 'checkpoint'";
-
-/// The head of an open task of this project and worktree, if any.
-pub fn task_head(conn: &Connection, project: &str, worktree: &str, task: i64) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        &format!("SELECT m.id FROM task t JOIN memory m ON {TASK_HEAD_ON} WHERE t.id = ?1 AND m.project_id = ?2 AND m.worktree_id = ?3 AND t.closed_ms IS NULL"),
-        params![task, project, worktree],
-        |r| r.get(0),
-    )
-    .optional()
-}
 
 /// A new task whose head is the checkpoint `id`, which keeps its ordinary `deadline` in the task. Returns the task; the row is linked by the caller.
 fn new_task(tx: &Connection, id: i64, deadline: i64, now: i64) -> rusqlite::Result<i64> {
@@ -2113,142 +1586,6 @@ fn hold(tx: &Connection, id: i64, now: i64) -> rusqlite::Result<i64> {
     let task = new_task(tx, id, deadline, now)?;
     tx.execute("UPDATE memory SET expires_ms = ?2, task_id = ?3 WHERE id = ?1", params![id, HELD_EXPIRES, task])?;
     Ok(task)
-}
-
-/// The work time (`occurred_ms`) of the head `c` names when it still is the head of an open task of this project and worktree and
-/// still the held active row; None when it is not (the write then starts its own task). A write continues it only for work not before this.
-fn cont_head_work(tx: &Connection, project: &str, worktree: &str, c: &Cont) -> rusqlite::Result<Option<i64>> {
-    tx.query_row(
-        &format!("SELECT m.occurred_ms FROM task t JOIN memory m ON {TASK_HEAD_ON}
-           WHERE t.id = ?1 AND t.head_id = ?2 AND t.closed_ms IS NULL
-             AND m.project_id = ?3 AND m.worktree_id = ?4 AND m.state = 'active' AND m.expires_ms = ?5"),
-        params![c.task, c.head, project, worktree, HELD_EXPIRES],
-        |r| r.get(0),
-    )
-    .optional()
-}
-
-/// The position moves from the head `c.head` to the new checkpoint `id` in one step: the old head becomes superseded (a direct source
-/// stays, the ordinary supersession grace counts from now) with its own deadline back, the task now names the new head (inserted held; the
-/// caller links it) and keeps its ordinary `new` deadline.
-fn advance(tx: &Connection, c: &Cont, new_head: i64, new: i64, now: i64) -> rusqlite::Result<()> {
-    let old: i64 = tx.query_row("SELECT coalesce(head_expires_ms, 0) FROM task WHERE id = ?1", [c.task], |r| r.get(0))?;
-    tx.execute("UPDATE memory SET state = 'superseded', state_changed_ms = ?2, expires_ms = max(?3, ?2) WHERE id = ?1", params![c.head, now, old])?;
-    tx.execute("UPDATE task SET head_id = ?2, head_expires_ms = ?3 WHERE id = ?1", params![c.task, new_head, new])?;
-    Ok(())
-}
-
-/// Puts back the own deadline (raised to `now` when it has passed) of those of `ids` that are held and no longer an active head of an
-/// open task: after a retirement, a forget, an explicit closure. Only the rows named are looked at (the primary key, and
-/// `task_head` for each), so a project with many open tasks costs nothing more. A held row without a task gets `now`: nothing stays
-/// permanent by accident.
-fn release(tx: &Connection, ids: &[i64], now: i64) -> rusqlite::Result<usize> {
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    tx.execute(
-        &format!(
-            "UPDATE memory SET expires_ms = max(coalesce((SELECT t.head_expires_ms FROM task t WHERE t.head_id = memory.id AND t.id = memory.task_id), 0), ?1)
-             WHERE id IN ({}) AND kind = 'checkpoint' AND expires_ms = {HELD_SQL}
-               AND (state <> 'active' OR NOT EXISTS (SELECT 1 FROM task t WHERE t.head_id = memory.id AND t.id = memory.task_id AND t.closed_ms IS NULL))",
-            id_list(ids)
-        ),
-        [now],
-    )
-}
-
-/// A restore brings a row back to `active`: it holds its position again only when it is still, exactly, the head of its open task
-/// (no successor took the position, no closure) and is an eligible source under the existing policy (no forgotten ancestor). The
-/// earlier or newest other row of the worktree never takes it over.
-fn rehold(tx: &Connection, project: &str, ids: &[i64]) -> rusqlite::Result<()> {
-    for id in ids {
-        let head: bool = tx.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM task t JOIN memory m ON {TASK_HEAD_ON} WHERE t.head_id = ?1 AND t.closed_ms IS NULL
-               AND m.project_id = ?2 AND m.state = 'active')"),
-            params![id, project],
-            |r| r.get(0),
-        )?;
-        if head && eligible_source(tx, project, *id)?.is_some() {
-            tx.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![id, HELD_EXPIRES])?;
-        }
-    }
-    Ok(())
-}
-
-/// The head of a task of any state of closure.
-fn task_head_any(tx: &Connection, task: i64) -> rusqlite::Result<Option<i64>> {
-    Ok(tx.query_row("SELECT head_id FROM task WHERE id = ?1", [task], |r| r.get(0)).optional()?.flatten())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseOutcome {
-    Closed,
-    /// No such task in this project and worktree.
-    NotFound,
-    AlreadyClosed,
-}
-
-/// Explicit closure of a task of this worktree: it leaves the open work at once and its head returns to the ordinary lifetime with its
-/// own deadline (raised to now when it has passed, so the ordinary grace starts here). Nothing is deleted or forgotten.
-pub fn close_task(conn: &mut Connection, project: &str, worktree: &str, task: i64, w: i64) -> rusqlite::Result<CloseOutcome> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let out = close_task_in(&tx, project, worktree, task, w)?;
-    tx.commit()?;
-    Ok(out)
-}
-
-/// `close_task` inside the caller's transaction (the prompt hook's control).
-pub fn close_task_in(tx: &Connection, project: &str, worktree: &str, task: i64, w: i64) -> rusqlite::Result<CloseOutcome> {
-    let now = clock(tx, w)?.now;
-    let closed: Option<Option<i64>> = tx
-        .query_row(&format!("SELECT t.closed_ms FROM task t JOIN memory m ON {TASK_HEAD_ON} WHERE t.id = ?1 AND m.project_id = ?2 AND m.worktree_id = ?3"), params![task, project, worktree], |r| r.get(0))
-        .optional()?;
-    let out = match closed {
-        None => CloseOutcome::NotFound,
-        Some(Some(_)) => CloseOutcome::AlreadyClosed,
-        Some(None) => {
-            tx.execute("UPDATE task SET closed_ms = ?2 WHERE id = ?1", params![task, now])?;
-            if let Some(head) = task_head_any(tx, task)? {
-                release(tx, &[head], now)?;
-            }
-            CloseOutcome::Closed
-        }
-    };
-    Ok(out)
-}
-
-/// Tasks closed per transaction by `close_idle_tasks`.
-const IDLE_PAGE: usize = 200;
-
-/// 0020 spec 8: every open task nobody touched (`touched_ms` null) whose active held head has `occurred_ms + retention.task_idle <= now`
-/// is closed as an explicit closure is (its head returns to ordinary retention with its own deadline, raised to now when it has passed).
-/// Nothing is deleted or forgotten. Pages of 200 task ids, each its own short transaction, until none is left; returns how many closed.
-pub fn close_idle_tasks(conn: &mut Connection, s: &Settings, w: i64) -> rusqlite::Result<usize> {
-    let idle = ms(s.retention_task_idle);
-    let (mut closed, mut after) = (0, 0_i64);
-    loop {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = clock(&tx, w)?.now;
-        let page: Vec<(i64, i64)> = tx
-            .prepare(&format!(
-                "SELECT t.id, m.id FROM task t JOIN memory m ON {TASK_HEAD_ON}
-                  WHERE t.closed_ms IS NULL AND t.touched_ms IS NULL AND t.id > ?1 AND m.state = 'active' AND m.expires_ms = {HELD_SQL}
-                    AND m.occurred_ms + ?2 <= ?3
-                  ORDER BY t.id LIMIT {IDLE_PAGE}"
-            ))?
-            .query_map(params![after, idle, now], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (task, head) in &page {
-            tx.execute("UPDATE task SET closed_ms = ?2 WHERE id = ?1", params![task, now])?;
-            release(&tx, &[*head], now)?;
-        }
-        tx.commit()?;
-        closed += page.len();
-        match page.last() {
-            Some((t, _)) if page.len() == IDLE_PAGE => after = *t,
-            _ => return Ok(closed),
-        }
-    }
 }
 
 /// How many rows `protect_legacy` reads at once.
@@ -2283,43 +1620,6 @@ pub fn protect_legacy(tx: &Connection, w: i64) -> rusqlite::Result<usize> {
 }
 
 // ---- retire, forget, restore, purge ----
-
-pub const RETIRE_DECISION: &str = "retire takes a checkpoint; give a decision a new revision or forget it";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RetireOutcome {
-    /// `restore_until`: the end of the grace period in which `restore <id>` undoes it.
-    Retired { restore_until: i64 },
-    NotFound,
-    /// The id names a decision.
-    Decision,
-    /// A checkpoint in another state (CLI only; the agent path sees live rows only, so it gets NotFound).
-    NotActive,
-}
-
-/// Retire (0012 spec 4): one `active` checkpoint of the project becomes `superseded` with `retired_ms`, without a
-/// cascade, tombstone or `memory_source` change. The agent path sees live rows only; the CLI also an expired one.
-pub fn retire(conn: &mut Connection, project: &str, id: i64, trust: Trust, s: &Settings, w: i64) -> rusqlite::Result<RetireOutcome> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = clock(&tx, w)?.now;
-    let r = match trust {
-        Trust::Agent => live(&tx, project, now, "m.id = ?3", &[&id])?.pop(),
-        Trust::User => row_any(&tx, project, id)?,
-    };
-    let out = match r {
-        None => RetireOutcome::NotFound,
-        Some(r) if r.kind != "checkpoint" => RetireOutcome::Decision,
-        Some(r) if r.state != "active" => RetireOutcome::NotActive,
-        Some(r) => {
-            tx.execute("UPDATE memory SET state='superseded', state_changed_ms=?2, retired_ms=?2 WHERE id=?1", params![id, now])?;
-            release(&tx, &[id], now)?;
-            withdraw(&tx, &[id])?;
-            RetireOutcome::Retired { restore_until: now.min(r.expires_ms) + ms(s.retention_grace) }
-        }
-    };
-    tx.commit()?;
-    Ok(out)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionRetire {
@@ -2565,8 +1865,6 @@ pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Tr
         for r in f.chain.iter().filter(|r| r.standing && r.state == "active") {
             standing_event(&tx, project, r.id, "retired", now)?;
         }
-        release(&tx, &affected.iter().map(|r| r.id).collect::<Vec<_>>(), now)?;
-        withdraw(&tx, &f.chain.iter().chain(&deps).map(|r| r.id).collect::<Vec<_>>())?;
         // the goal and items of a handoff document that were migrated from a row of the set go with it (0028 spec 8)
         let who = match trust {
             Trust::User => crate::handoff::Who::USER,
@@ -2583,8 +1881,6 @@ pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Tr
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreOutcome {
     Restored(Vec<i64>),
-    /// A retired checkpoint (no forget root of that id) returned to `active`.
-    Unretired(i64),
     /// No forgotten rows with this root (a limit eviction has root NULL and is never restored).
     NotFound,
     GraceOver,
@@ -2595,25 +1891,14 @@ pub enum RestoreOutcome {
 }
 
 /// `membaton restore <forget_root_id>` (CLI, within the grace period), limited to the project: a root of
-/// another project is not found. Without forgotten rows of that root, `restore <id>` of a retired checkpoint.
+/// another project is not found.
 pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings, w: i64) -> rusqlite::Result<RestoreOutcome> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<RestoreOutcome> {
         let rs = meta_rows(&tx, "m.forget_root_id = ?1 AND m.state = 'forgotten' AND m.project_id = ?2", &[&root_id, &project])?;
         if rs.is_empty() {
-            // no forget root: a retired checkpoint of that id (0012 spec 4) returns to active within its grace period
-            let Some(r) = row_any(&tx, project, root_id)?.filter(|r| r.kind == "checkpoint" && r.state == "superseded" && r.retired_ms.is_some()) else {
-                return Ok(RestoreOutcome::NotFound);
-            };
-            let Some(until) = restorable_until(&r, s) else { return Ok(RestoreOutcome::NotFound) };
-            if until <= now {
-                return Ok(RestoreOutcome::GraceOver);
-            }
-            tx.execute("UPDATE memory SET state='active', retired_ms=NULL, state_changed_ms=?2 WHERE id=?1", params![root_id, now])?;
-            restored_mark(&tx, &[root_id])?;
-            rehold(&tx, project, &[root_id])?;
-            return Ok(RestoreOutcome::Unretired(root_id));
+            return Ok(RestoreOutcome::NotFound);
         }
         if rs.iter().any(|r| r.standing) {
             return Ok(RestoreOutcome::Standing);
@@ -2649,10 +1934,7 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
                 )?;
             }
         }
-        let ids: Vec<i64> = rs.iter().map(|r| r.id).collect();
-        restored_mark(&tx, &ids)?;
-        rehold(&tx, project, &ids)?;
-        Ok(RestoreOutcome::Restored(ids))
+        Ok(RestoreOutcome::Restored(rs.iter().map(|r| r.id).collect()))
     })()?;
     tx.commit()?;
     Ok(out)
@@ -2754,10 +2036,6 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
         params![project, f.topic],
     )?;
     tx.execute(&format!("DELETE FROM memory WHERE id IN ({})", id_list(&ids)), [])?;
-    tx.execute(&format!("DELETE FROM task WHERE head_id IN ({})", id_list(&ids)), [])?;
-    // exactly the marks of the rows just deleted, by their ids: no other key is read or touched
-    let marks: Vec<String> = ids.iter().flat_map(|id| [format!("'seg_{id}'"), format!("'rst_{id}'")]).collect();
-    tx.execute(&format!("DELETE FROM meta WHERE k IN ({})", marks.join(", ")), [])?;
     // a document may hold a copy of the purged text: every document of the project is cleared, and the closed turns that could write
     // it back are consumed without a summary, in this transaction (0028 spec 8)
     let documents = crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::All, &crate::handoff::Who::USER, ms(s.retention_checkpoint), w)?.len();
@@ -2871,15 +2149,6 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
     // one bound list for every step (never a growing statement)
     let list = serde_json::to_string(&ids).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let children = relink(&tx, &gone, &ids, &list, grace, standing_grace, n.now)?;
-    // a task goes with its head (a held head is never in the set), never by a scan of every task
-    tx.execute("DELETE FROM task WHERE head_id IN (SELECT value FROM json_each(?1))", [&list])?;
-    // the marks of exactly the rows about to be deleted, by their ids: never a pattern over the other keys
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k >= 'seg_' AND k < 'seg_~')", [], |r| r.get(0))? {
-        tx.execute("DELETE FROM meta WHERE k IN (SELECT 'seg_' || value FROM json_each(?1))", [&list])?;
-    }
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE k >= 'rst_' AND k < 'rst_~')", [], |r| r.get(0))? {
-        tx.execute("DELETE FROM meta WHERE k IN (SELECT 'rst_' || value FROM json_each(?1))", [&list])?;
-    }
     let deleted = tx.execute("DELETE FROM memory WHERE id IN (SELECT value FROM json_each(?1))", [&list])?;
     let documents = crate::handoff::prune(&tx, n.now, grace, ms(loaded.settings.retention_checkpoint))?;
     db::trim_missing_sources(&tx, Some(&children))?;
@@ -2897,8 +2166,6 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
             for (h, s) in rows {
                 tx.execute("DELETE FROM meta WHERE k=?1 AND NOT EXISTS (SELECT 1 FROM session WHERE host=?2 AND session_id=?3)", params![crate::exclusion::mid_key(&h, &s), h, s])?;
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE host=?1 AND session_id=?2)", params![h, s], |r| r.get(0))? {
-                    crate::taskctl::forget_requests(&tx, &h, &s)?;
-                    crate::summarizer::excerpt::forget_rewind(&tx, &h, &s)?;
                     crate::summarizer::forget_labels(&tx, &h, &s)?;
                 }
             }
@@ -2913,8 +2180,6 @@ pub fn prune_sessions(conn: &mut Connection, loaded: &Loaded, w: i64, accept: bo
                 )?;
                 if n > 0 {
                     tx.execute("DELETE FROM meta WHERE k=?1", [crate::exclusion::mid_key(h, s)])?;
-                    crate::taskctl::forget_requests(&tx, h, s)?;
-                    crate::summarizer::excerpt::forget_rewind(&tx, h, s)?;
                     crate::summarizer::forget_labels(&tx, h, s)?;
                 }
                 gone += n;
@@ -2973,7 +2238,6 @@ pub struct Shift {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RetentionPlan {
     pub decision: Shift,
-    pub checkpoint: Shift,
     /// The handoff documents (0028): their expiry is `updated_ms + retention.checkpoint`.
     #[serde(default)]
     pub handoff: Shift,
@@ -3003,18 +2267,19 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
     }
     // the new expiry of every live row by the write rules, computed in SQL: the plan is three counts per kind and the apply one
     // UPDATE, so no row is read into memory. A row hidden at once (new == now) is not also counted as earlier.
-    let new = "max(CASE WHEN kind = 'decision' THEN min(verified_ms + ?2, chain_created_ms + ?3) ELSE occurred_ms + ?4 END, ?1)";
-    let args = params![n.now, ms(s.retention_decision), DECISION_ABS_LIMIT, ms(s.retention_checkpoint)];
+    // decisions only: a legacy checkpoint expires and is pruned by the rule it was written under (0028 spec 7)
+    let new = "max(min(verified_ms + ?2, chain_created_ms + ?3), ?1)";
+    let args = params![n.now, ms(s.retention_decision), DECISION_ABS_LIMIT];
     let mut plan = RetentionPlan::default();
     {
         let mut st = tx.prepare(&format!(
-            "SELECT kind = 'decision', CASE WHEN new = ?1 THEN 0 WHEN new < expires_ms THEN 1 ELSE 2 END, count(*)
-             FROM (SELECT kind, expires_ms, {new} AS new FROM memory WHERE state = 'active' AND standing = 0 AND expires_ms > ?1 AND NOT (kind = 'checkpoint' AND expires_ms = {HELD_SQL})) WHERE new <> expires_ms GROUP BY 1, 2"
+            "SELECT CASE WHEN new = ?1 THEN 0 WHEN new < expires_ms THEN 1 ELSE 2 END, count(*)
+             FROM (SELECT expires_ms, {new} AS new FROM memory WHERE kind = 'decision' AND state = 'active' AND standing = 0 AND expires_ms > ?1) WHERE new <> expires_ms GROUP BY 1"
         ))?;
         let mut counts = st.query(args)?;
         while let Some(r) = counts.next()? {
-            let (decision, how, n): (bool, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            let k = if decision { &mut plan.decision } else { &mut plan.checkpoint };
+            let (how, n): (i64, i64) = (r.get(0)?, r.get(1)?);
+            let k = &mut plan.decision;
             match how {
                 0 => k.hidden += n as usize,
                 1 => k.earlier += n as usize,
@@ -3041,7 +2306,7 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
         None => RetentionOutcome::Plan(plan),
         Some(p) if *p != plan => RetentionOutcome::Changed,
         Some(_) => {
-            tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE state = 'active' AND standing = 0 AND expires_ms > ?1 AND NOT (kind = 'checkpoint' AND expires_ms = {HELD_SQL}) AND {new} <> expires_ms"), args)?;
+            tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE kind = 'decision' AND state = 'active' AND standing = 0 AND expires_ms > ?1 AND {new} <> expires_ms"), args)?;
             tx.execute(
                 "UPDATE handoff SET expires_ms = max(updated_ms + ?2, ?1) WHERE expires_ms > ?1 AND max(updated_ms + ?2, ?1) <> expires_ms",
                 params![n.now, ms(s.retention_checkpoint)],

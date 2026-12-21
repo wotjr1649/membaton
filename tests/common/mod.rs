@@ -199,7 +199,7 @@ impl Bridge {
     /// Gives a prompt or Stop request the identity, text and answer of the turn its transcript holds. A request that carries its own is left as it is.
     /// `floor`: the session's saved position, before which the transcript is history the session did not write (a copy or a fork).
     pub fn fill(&self, host: membaton::scope::Host, r: &mut membaton::hook::HookRequest, floor: u64) {
-        if r.rid.is_some() || r.ctl.is_some() || !matches!(r.event.as_str(), "prompt" | "stop") {
+        if r.rid.is_some() || !matches!(r.event.as_str(), "prompt" | "stop") {
             return;
         }
         let key = (r.host.clone(), r.session_id.clone());
@@ -385,7 +385,7 @@ pub mod m2c;
 
 // ---- part 2 helpers ----
 
-use membaton::policy::{self, CheckpointInput, DecisionInput, ForgetOutcome, Origin, Outcome, Row, Target, Trust};
+use membaton::policy::{self, DecisionInput, ForgetOutcome, Origin, Outcome, Row, Target, Trust};
 use membaton::scope::GitState;
 use membaton::settings::Settings;
 
@@ -443,8 +443,56 @@ pub fn dec<'a>(topic: &'a str, title: &'a str) -> DecisionInput<'a> {
     DecisionInput { topic_key: topic, title, body: "body", evidence: None, expected_revision: None, event_id: None }
 }
 
-pub fn cp<'a>(goal: &'a str, sources: &'a [i64]) -> CheckpointInput<'a> {
-    CheckpointInput { goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: sources, event_id: None, work_ms: None }
+/// A checkpoint row of the retired writer (0028 left the old rows in place), written as the schema-13 data model holds it: the goal as title,
+/// the other fields as JSON in the body, one `memory_source` row per direct source and then each source's own. Project `p`, worktree `w` unless given,
+/// host `codex` unless given. Only for the tests of what stays with old rows (retention, forget, search, reads); nothing writes one any more.
+pub struct Legacy<'a> {
+    pub session: &'a str,
+    pub goal: &'a str,
+    pub changed: &'a [&'a str],
+    pub why: &'a str,
+    pub open: &'a [&'a str],
+    pub next: &'a [&'a str],
+    pub sources: &'a [i64],
+    pub event_id: Option<&'a str>,
+    pub worktree: &'a str,
+    pub project: &'a str,
+    pub host: &'a str,
+    pub branch: &'a str,
+    /// `None`: 90 days after `w`.
+    pub expires_ms: Option<i64>,
+}
+
+impl<'a> Legacy<'a> {
+    pub fn new(session: &'a str, goal: &'a str, sources: &'a [i64]) -> Legacy<'a> {
+        Legacy { session, goal, changed: &[], why: "", open: &[], next: &[], sources, event_id: None, worktree: "w", project: "p", host: "codex", branch: "main", expires_ms: None }
+    }
+    pub fn seed(&self, conn: &Connection, w: i64) -> i64 {
+        let body = serde_json::json!({"changed": self.changed, "why": self.why, "verified": [], "open": self.open, "next": self.next}).to_string();
+        let text = [self.changed.join("\n"), self.why.to_string(), self.open.join("\n"), self.next.join("\n")].join("\n");
+        let (norm, fts) = membaton::search::index_row(self.goal, &text);
+        let seq = policy::next_seq(conn).unwrap();
+        conn.execute(
+            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms,
+               host, session_id, event_id, branch, occurred_ms, verified_ms, created_ms, expires_ms)
+             VALUES (?1, ?11, ?2, 'checkpoint', ?3, ?4, ?5, ?6, 'agent', 1, ?7, ?12, ?8, ?9, ?13, ?7, ?7, ?7, ?10)",
+            params![seq, self.worktree, self.goal, body, norm, fts, w, self.session, self.event_id, self.expires_ms.unwrap_or(w + 90 * D), self.project, self.host, self.branch],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        for s in self.sources {
+            conn.execute("INSERT INTO memory_source SELECT ?1, id, topic_key, title FROM memory WHERE id=?2 ON CONFLICT DO NOTHING", [id, *s]).unwrap();
+        }
+        for s in self.sources {
+            conn.execute("INSERT INTO memory_source SELECT ?1, source_id, source_topic, source_title FROM memory_source WHERE memory_id=?2 ON CONFLICT DO NOTHING", [id, *s]).unwrap();
+        }
+        id
+    }
+}
+
+/// `Legacy::new(session, goal, sources).seed(conn, w)`.
+pub fn seed_cp(conn: &Connection, session: &str, goal: &str, sources: &[i64], w: i64) -> i64 {
+    Legacy::new(session, goal, sources).seed(conn, w)
 }
 
 /// A one-step forget as before 0012: a plan (0012 spec 5) is confirmed at once with its token.
@@ -474,17 +522,6 @@ pub fn exists(conn: &Connection, id: i64) -> bool {
 /// Whether the row is visible through the recall path at wall clock `w`.
 pub fn visible(conn: &Connection, id: i64, w: i64) -> bool {
     policy::get(conn, "p", id, w).unwrap().is_some()
-}
-
-/// Makes the checkpoint `head` the protected head of a new open task and the selection of session `sid` (0017 P8d2: the delta and the
-/// requested state carry only the selected task's head, so a test that reads a checkpoint through a prompt selects it). Returns the task.
-pub fn select_head(conn: &Connection, host: &str, sid: &str, head: i64) -> i64 {
-    let expires: i64 = conn.query_row("SELECT expires_ms FROM memory WHERE id = ?1", [head], |r| r.get(0)).unwrap();
-    conn.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", params![T0, head, expires]).unwrap();
-    let task = conn.last_insert_rowid();
-    conn.execute("UPDATE memory SET task_id = ?2, expires_ms = ?3 WHERE id = ?1", params![head, task, policy::HELD_EXPIRES]).unwrap();
-    conn.execute("UPDATE session SET task_id = ?3 WHERE host = ?1 AND session_id = ?2", params![host, sid, task]).unwrap();
-    task
 }
 
 /// git for an in-process core whose test does not exercise git's limit: the product's 2 s is for a hook on a quiet
@@ -523,4 +560,52 @@ pub fn commit(dir: &Path, name: &str) {
 /// UTC with their label and the daily accounting is UTC (explicit, not the PC's zone). Local-time tests use `tests/suite/localtime.rs`.
 pub fn utc_labels() -> membaton::localtime::TestZone {
     membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable)
+}
+
+// ---- 0028 P2: the objects of schema 12 that schema 13 dropped (tasks), for the fixtures of the migration and its seed ----
+
+/// Gives a schema-13 database back the task objects its migration drops (as schema 12 had them: the `task` table, `memory.task_id`, `memory_range`, the
+/// session, turn and ledger task columns, `session.recv_rowid`, and the checkpoint index with its protected group), so the seed, which reads them, and
+/// the `to_schema_N` chain below schema 12 have something to read and drop. Nothing writes these objects any more.
+pub fn add_task_objects(conn: &Connection) {
+    conn.execute_batch(
+        "DROP INDEX memory_ckpt_worktree;
+         CREATE TABLE task(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created_ms INTEGER NOT NULL, closed_ms INTEGER, head_id INTEGER, head_expires_ms INTEGER, group_id INTEGER, touched_ms INTEGER);
+         CREATE INDEX task_head ON task(head_id) WHERE head_id IS NOT NULL;
+         CREATE TABLE memory_range(memory_id INTEGER PRIMARY KEY REFERENCES memory(id) ON DELETE CASCADE,
+           from_offset INTEGER NOT NULL, to_offset INTEGER NOT NULL, range_sha BLOB NOT NULL, path_sha BLOB NOT NULL, parser INTEGER NOT NULL);
+         ALTER TABLE memory ADD COLUMN task_id INTEGER;
+         CREATE INDEX memory_task ON memory(task_id, seq) WHERE task_id IS NOT NULL;
+         ALTER TABLE session ADD COLUMN task_id INTEGER;
+         ALTER TABLE session ADD COLUMN task_epoch INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE session ADD COLUMN recheck_host TEXT;
+         ALTER TABLE session ADD COLUMN recheck_session TEXT;
+         ALTER TABLE session ADD COLUMN recheck_epoch INTEGER;
+         ALTER TABLE session ADD COLUMN recv_rowid INTEGER;
+         ALTER TABLE turn ADD COLUMN task_id INTEGER;
+         ALTER TABLE turn ADD COLUMN task_epoch INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE delivery ADD COLUMN task_id INTEGER;
+         CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, (expires_ms = 253402300799999), occurred_ms, seq, expires_ms, task_id) WHERE kind='checkpoint' AND state='active';",
+    )
+    .unwrap();
+}
+
+/// What the retired writer did to an unfinished checkpoint (one with open or next items), on a database that has the task objects: it heads its own open
+/// task, whose `head_expires_ms` is the ordinary deadline the row had, and the row holds the protected sentinel instead.
+pub fn hold_unfinished(conn: &Connection) {
+    let rows: Vec<(i64, i64, i64)> = conn
+        .prepare(
+            "SELECT id, occurred_ms, expires_ms FROM memory WHERE kind='checkpoint' AND state='active' AND expires_ms <> 253402300799999
+               AND (json_array_length(json_extract(body, '$.open')) > 0 OR json_array_length(json_extract(body, '$.next')) > 0) ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (id, at, expires) in rows {
+        conn.execute("INSERT INTO task(created_ms, head_id, head_expires_ms) VALUES (?1, ?2, ?3)", rusqlite::params![at, id, expires]).unwrap();
+        let task = conn.last_insert_rowid();
+        conn.execute("UPDATE memory SET task_id = ?2, expires_ms = 253402300799999 WHERE id = ?1", rusqlite::params![id, task]).unwrap();
+    }
 }

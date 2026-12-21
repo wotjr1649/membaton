@@ -358,24 +358,6 @@ fn the_last_failure_is_a_real_failure_and_a_starting_daemon_is_not_a_port_error(
 }
 
 #[test]
-fn source_gone_runs_of_the_last_7_days_are_counted_only_when_there_are_some() {
-    let lab = Lab::good();
-    let line = |n: i64| format!("{n} runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)");
-    let add = |dt: i64, o: &str| {
-        let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
-        conn.execute("INSERT INTO summary_log(at_ms, outcome) VALUES (?1, ?2)", rusqlite::params![membaton::auth::now_ms() - dt, o]).unwrap();
-    };
-    add(8 * 86_400_000, "source_gone");
-    add(1000, "written");
-    let r = lab.run();
-    assert!(!r.text().contains("source_gone"), "none at 0, the 8-day-old row not counted: {}", r.text());
-    add(3_600_000, "source_gone");
-    add(6 * 86_400_000, "source_gone");
-    let r = lab.run();
-    assert!(has(&r, "[warn] summarizer:", &line(2)), "{}", r.text());
-}
-
-#[test]
 fn the_hook_log_is_bounded_and_doctor_reads_its_end() {
     let lab = Lab::good();
     let logs = lab.h.path().join("logs");
@@ -548,7 +530,7 @@ fn delivery_lines_count_the_last_7_days_and_warn_on_loss_missing_files_old_misse
     assert_eq!(r.errors, 0, "{}", r.text());
 }
 
-/// 0026 spec 2: the due injections that carried no checkpoint, by host and closed code for the last 7 days, as event counts; a note when metrics are off.
+/// 0028 spec 4 (Codes): the starts that carried no handoff document, by host and closed code (`handoff_none:*`) for the last 7 days, as event counts; a note when metrics are off.
 #[test]
 fn the_injection_line_counts_the_outcome_codes_per_host_for_the_last_7_days_and_notes_metrics_off() {
     let lab = Lab::good();
@@ -556,12 +538,14 @@ fn the_injection_line_counts_the_outcome_codes_per_host_for_the_last_7_days_and_
     let now = membaton::auth::now_ms();
     let (h, d) = (3_600_000, 86_400_000);
     for (host, point, at) in [
-        ("claude", "inject_none:finished_only", now - h),
-        ("claude", "inject_none:finished_only", now - 2 * d),
-        ("claude", "inject_none:budget", now - h),
-        ("codex", "inject_none:no_task", now - 6 * d),
-        ("codex", "inject_none:no_task", now - 8 * d),
-        ("codex", "inject_none:an_unknown_code", now - h),
+        ("claude", "handoff_none:absent", now - h),
+        ("claude", "handoff_none:absent", now - 2 * d),
+        ("claude", "handoff_none:budget", now - h),
+        ("codex", "handoff_none:expired", now - 6 * d),
+        ("codex", "handoff_none:expired", now - 8 * d),
+        ("codex", "handoff_none:an_unknown_code", now - h),
+        // the retired code family is not counted any more, whatever an old database still holds
+        ("codex", "inject_none:no_task", now - h),
         ("codex", "session_start", now - h),
     ] {
         c.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, 's', ?3, 0, 0, 0, NULL)", rusqlite::params![at, host, point]).unwrap();
@@ -569,8 +553,8 @@ fn the_injection_line_counts_the_outcome_codes_per_host_for_the_last_7_days_and_
     drop(c);
     let r = lab.run();
     // the codes in the contract's order, only what happened, and nothing older than 7 days
-    assert!(has(&r, "[ok] injection:", "(event counts, not a success rate): claude: budget 1, finished_only 2; codex: no_task 1"), "{}", r.text());
-    assert!(!r.text().contains("metrics.enabled is off") && !r.text().contains("an_unknown_code"), "{}", r.text());
+    assert!(has(&r, "[ok] injection:", "(event counts, not a success rate): claude: absent 2, budget 1; codex: expired 1"), "{}", r.text());
+    assert!(!r.text().contains("metrics.enabled is off") && !r.text().contains("an_unknown_code") && !r.text().contains("no_task"), "{}", r.text());
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "metrics": {"enabled": false}}).to_string()).unwrap();
     let r = lab.run();
     assert!(has(&r, "[warn] injection:", "metrics.enabled is off: no outcome code is recorded"), "{}", r.text());
@@ -1117,10 +1101,11 @@ fn the_usage_line_counts_reached_calls_by_backend_with_known_and_unknown_tokens(
     assert!(line.contains("Last 7 calendar dates (UTC): claude 1 calls, 7 input and 3 output tokens known, 0 with unknown tokens; codex 4 calls, 170 input and 15 output tokens known, 2 with unknown tokens"), "{line}");
 }
 
-/// 0018 spec 7 as 0022 amends it: pending and delayed counts, the oldest wait, the next retry, policy holds, a retry that waits on a removed
-/// checkpoint, open circuits and usage pauses; never text, and no wording of a stale wait, a refused input, a blocked source or "eligible again".
+/// 0018 spec 7 as 0022 and 0028 amend it: pending and delayed counts, the oldest wait, the next retry, policy holds, open circuits and usage pauses
+/// (no count of a retry that waits on a removed checkpoint: that outcome is retired); never text, and no wording of a stale wait, a refused input, a
+/// blocked source or "eligible again".
 #[test]
-fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circuits_and_pauses() {
+fn the_waits_line_counts_pending_delayed_policy_holds_circuits_and_pauses() {
     let lab = Lab::good();
     std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "summarizer": {"backends": ["codex"]}}).to_string()).unwrap();
     let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
@@ -1137,6 +1122,7 @@ fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circui
     };
     ses("a", &format!("pending_ms={}", now - 120 * 60_000));
     ses("b", &format!("pending_ms={}, retry_ms={}, retry_reason='transient'", now - 5 * 60_000, now + 30 * 60_000));
+    // a retry reason an older version stored (source_gone) is an ordinary delay now
     ses("c", &format!("pending_ms={}, retry_ms={}, retry_reason='source_gone'", now - 5 * 60_000, now + 90 * 60_000));
     ses("d", &format!("pending_ms={}, hold_reason='policy'", now - 5 * 60_000));
     ses("e", &format!("pending_ms={}, hold_reason='input'", now - 5 * 60_000));
@@ -1149,9 +1135,9 @@ fn the_waits_line_counts_pending_delayed_policy_holds_removed_checkpoints_circui
     .unwrap();
     let l = line(&lab);
     assert!(l.starts_with("[warn] summarizer waits: 5 pending (oldest 12"), "{l}");
-    assert!(l.contains(", 2 delayed (next retry ") && l.contains("; policy holds: 1; 1 retrying after a removed checkpoint;"), "{l}");
+    assert!(l.contains(", 2 delayed (next retry ") && l.contains("; policy holds: 1; open circuits: codex until "), "{l}");
     assert!(l.contains("open circuits: codex until ") && !l.contains("claude until ") && l.contains("usage pauses: codex until "), "{l}");
-    for gone in ["held input", "refused", "missing source", "eligible again", "stale"] {
+    for gone in ["held input", "refused", "missing source", "eligible again", "stale", "removed checkpoint", "retrying after"] {
         assert!(!l.contains(gone), "{gone}: {l}");
     }
 }
@@ -1618,27 +1604,6 @@ fn doctor_counts_only_collision_suffixes_that_reserve_can_write() {
     }
     let r = lab.run();
     assert!(has(&r, "[warn] backups:", "1 migration backups, 3 bytes, the oldest from 2023-11-14 22:13 UTC;"), "{}", r.text());
-}
-
-/// 0017 P8d1: with a finite checkpoint limit, live checkpoints above it (kept because they hold unfinished work) are counted, not cut.
-#[test]
-fn live_checkpoints_over_a_finite_limit_are_reported_and_change_nothing() {
-    let lab = Lab::good();
-    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"checkpoints_per_worktree": 2}}).to_string()).unwrap();
-    let db_path = lab.h.path().join("membaton.db");
-    let conn = membaton::db::open(&db_path).unwrap();
-    let live = membaton::auth::now_ms() + 86_400_000;
-    for (i, wt) in ["w1", "w1", "w2", "w2"].into_iter().enumerate() {
-        memory_row(&conn, i as i64 + 1, "checkpoint", ("p", Some(wt)), ("agent", "active"), live);
-    }
-    let r = lab.run();
-    assert!(!r.text().contains("[warn] checkpoint limit:"), "at the limit: {}", r.text());
-    memory_row(&conn, 5, "checkpoint", ("p", Some("w1")), ("agent", "active"), 253_402_300_799_999);
-    drop(conn);
-    let r = lab.run();
-    assert!(has(&r, "[warn] checkpoint limit:", "3 live checkpoints in") && has(&r, "[warn] checkpoint limit:", "limits.checkpoints_per_worktree"), "{}", r.text());
-    assert_eq!(membaton::db::open(&db_path).unwrap().query_row::<i64, _, _>("SELECT count(*) FROM memory WHERE state = 'active'", [], |x| x.get(0)).unwrap(), 5, "nothing is deleted");
-    assert_eq!(r.errors, 0, "{}", r.text());
 }
 
 // ---- 0017 P8e: one zone snapshot for the whole report, the calendar dates of the usage line ----

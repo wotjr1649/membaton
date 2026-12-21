@@ -94,13 +94,35 @@ fn dec(topic: &str, title: &str, body: &str, event: Option<&str>, expected: Opti
     a
 }
 
-fn cp(goal: &str, changed: &str, event: Option<&str>) -> Value {
-    let mut a = json!({"goal": goal, "changed": [changed], "why": "plain reason"});
+/// A `handoff_edit` call (0028): the goal, the items to add as (section, text), the ids to remove and an event key. Nothing given is left out of the call.
+fn doc(goal: Option<&str>, add: &[(&str, &str)], remove: &[i64], event: Option<&str>) -> Value {
+    let mut a = json!({});
+    if let Some(g) = goal {
+        a["goal"] = json!(g);
+    }
+    if !add.is_empty() {
+        let mut by_section = serde_json::Map::new();
+        for (section, text) in add {
+            by_section.entry(section.to_string()).or_insert_with(|| json!([])).as_array_mut().unwrap().push(json!(text));
+        }
+        a["add"] = Value::Object(by_section);
+    }
+    if !remove.is_empty() {
+        a["remove"] = json!(remove);
+    }
     if let Some(e) = event {
         a["event_id"] = json!(e);
     }
     a
 }
+
+/// The id of the item with exactly this text in a rendered document (`- [id] text`).
+fn item_id(document: &str, text: &str) -> Option<i64> {
+    document.lines().find_map(|l| l.strip_prefix("- [")?.split_once("] ").filter(|(_, t)| *t == text).and_then(|(id, _)| id.parse().ok()))
+}
+
+/// The section a client writes its one item to: 20 clients over 5 sections keep every section at 4 items, inside the limits of all five.
+const SECTIONS: [&str; 5] = ["changed", "agreed", "tried", "open", "next"];
 
 /// A unique lowercase word for `n`: digits become letters, so nothing in it looks like a secret.
 fn word(n: usize) -> String {
@@ -109,6 +131,10 @@ fn word(n: usize) -> String {
 
 fn project_of(env: &Env, sid: &str) -> String {
     env.db().query_row("SELECT project_id FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
+}
+
+fn worktree_of(env: &Env, sid: &str) -> String {
+    env.db().query_row("SELECT worktree_id FROM session WHERE session_id=?1", [sid], |r| r.get(0)).unwrap()
 }
 
 struct Row {
@@ -157,47 +183,80 @@ fn twenty_clients_write_two_hundred_times_each() {
     for c in 0..CLIENTS {
         codex(&env, &format!("a{c:02}"), &r);
     }
-    // (client, write, tool, id)
-    let acked = clients(CLIENTS, |c| {
+    // (client, write, tool, id): a decision's memory id, or the revision a document edit made. Even writes are decisions; odd ones edit the
+    // worktree's one document: a new goal and one item that replaces the client's own previous item (its id comes back in the answer), so the
+    // 20 clients hold 20 items between them, 4 in each section, however many edits run.
+    let acked: Vec<_> = clients(CLIENTS, |c| {
         let sid = format!("a{c:02}");
-        (0..200usize)
-            .map(|i| {
-                let tag = format!("c{c:02} w{i:03}");
-                let event = format!("a-c{c:02}-w{i:03}");
-                let (tool, args) = if i.is_multiple_of(2) {
-                    ("decision_upsert", dec(&format!("a-c{c:02}-w{i:03}"), &format!("title {tag}"), &format!("body {tag} text"), Some(&event), None))
-                } else {
-                    ("work_checkpoint", cp(&format!("goal {tag}"), &format!("changed {tag}"), Some(&event)))
-                };
-                let v = call_ok(&env, era(c), tool, args, &sid);
-                assert_eq!((v["replayed"].as_bool(), v["revision"].as_i64()), (Some(false), Some(1)), "{tool} {tag}: {v}");
-                (c, i, tool, v["id"].as_i64().unwrap())
-            })
-            .collect::<Vec<_>>()
-    });
+        let mut mine: Option<i64> = None;
+        let mut out = Vec::new();
+        for i in 0..200usize {
+            let tag = format!("c{c:02} w{i:03}");
+            let event = format!("a-c{c:02}-w{i:03}");
+            if i.is_multiple_of(2) {
+                let args = dec(&format!("a-c{c:02}-w{i:03}"), &format!("title {tag}"), &format!("body {tag} text"), Some(&event), None);
+                let v = call_ok(&env, era(c), "decision_upsert", args, &sid);
+                assert_eq!((v["replayed"].as_bool(), v["revision"].as_i64()), (Some(false), Some(1)), "decision_upsert {tag}: {v}");
+                out.push((c, i, "decision_upsert", v["id"].as_i64().unwrap()));
+            } else {
+                let item = format!("item {tag}");
+                let remove: Vec<i64> = mine.into_iter().collect();
+                let args = doc(Some(&format!("goal {tag}")), &[(SECTIONS[c % 5], &item)], &remove, Some(&event));
+                let v = call_ok(&env, era(c), "handoff_edit", args, &sid);
+                assert_eq!(v["applied"].as_bool(), Some(true), "handoff_edit {tag}: {v}");
+                mine = Some(item_id(v["document"].as_str().unwrap(), &item).unwrap_or_else(|| panic!("{item} is not in the answered document: {v}")));
+                out.push((c, i, "handoff_edit", v["revision"].as_i64().unwrap()));
+            }
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     let project = project_of(&env, "a00");
+    let wt = worktree_of(&env, "a00");
     let rows = rows_of(&env, &project);
+    // a document edit makes no memory row
     assert_eq!(rows.values().filter(|x| x.kind == "decision").count(), 2000);
-    assert_eq!(rows.values().filter(|x| x.kind == "checkpoint").count(), 2000);
-    assert_eq!(rows.len(), 4000);
-    assert_eq!(rows.values().map(|x| x.seq).collect::<BTreeSet<_>>().len(), 4000, "seq values are distinct");
+    assert_eq!(rows.len(), 2000);
+    assert_eq!(rows.values().map(|x| x.seq).collect::<BTreeSet<_>>().len(), 2000, "seq values are distinct");
     assert!(rows.values().all(|x| x.revision == 1 && x.state == "active"));
-    let mut ids = BTreeSet::new();
-    for (c, i, tool, id) in acked.into_iter().flatten() {
-        assert!(ids.insert(id), "id {id} answered twice");
-        let row = rows.get(&id).unwrap_or_else(|| panic!("row {id} missing"));
+    let db = env.db();
+    let (mut ids, mut revisions, mut by_revision) = (BTreeSet::new(), BTreeSet::new(), HashMap::new());
+    for (c, i, tool, id) in &acked {
         let tag = format!("c{c:02} w{i:03}");
-        assert_eq!(row.session, format!("a{c:02}"));
-        if tool == "decision_upsert" {
+        if *tool == "decision_upsert" {
+            assert!(ids.insert(*id), "id {id} answered twice");
+            let row = rows.get(id).unwrap_or_else(|| panic!("row {id} missing"));
+            assert_eq!(row.session, format!("a{c:02}"));
             assert_eq!((row.kind.as_str(), row.topic.as_deref()), ("decision", Some(format!("a-c{c:02}-w{i:03}").as_str())));
             assert_eq!((row.title.as_str(), row.body.as_str()), (format!("title {tag}").as_str(), format!("body {tag} text").as_str()));
         } else {
-            assert_eq!(row.kind, "checkpoint");
-            assert_eq!(row.title, format!("goal {tag}"));
-            assert!(row.body.contains(&format!("changed {tag}")), "{}", row.body);
+            // the revision is the edit's own: unique, recorded for this session as an agent edit, and its event key points at it
+            assert!(revisions.insert(*id), "revision {id} answered twice");
+            by_revision.insert(*id, tag.clone());
+            let who: (String, String, String) = db
+                .query_row("SELECT actor, host, session_id FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![wt, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap_or_else(|e| panic!("acknowledged revision {id} is missing: {e}"));
+            assert_eq!(who, ("agent".to_string(), "codex".to_string(), format!("a{c:02}")), "revision {id}");
+            let key = membaton::policy::event_key(&format!("a-c{c:02}-w{i:03}"));
+            let at: Option<i64> = db.query_row("SELECT revision FROM handoff_event WHERE worktree_id=?1 AND key=?2", params![wt, key], |r| r.get(0)).unwrap();
+            assert_eq!(at, Some(*id), "the event key of {tag}");
         }
     }
-    assert_eq!(ids.len(), 4000);
+    assert_eq!((ids.len(), revisions.len()), (2000, 2000));
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), 2000, "one revision row per applied edit, none lost");
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_event"), 2000);
+    // the document ends as the last applied edit left it: its goal, and each client's last item in the client's section
+    let (rev, goal): (i64, String) = db.query_row("SELECT revision, goal FROM handoff WHERE worktree_id=?1", [&wt], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(rev, *revisions.last().unwrap());
+    assert_eq!(goal, format!("goal {}", by_revision[&rev]));
+    let items: BTreeSet<(String, String, String)> = {
+        let mut st = db.prepare("SELECT section, text, session_id FROM handoff_item WHERE worktree_id=?1").unwrap();
+        st.query_map([&wt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    };
+    let want: BTreeSet<(String, String, String)> = (0..CLIENTS).map(|c| (SECTIONS[c % 5].to_string(), format!("item c{c:02} w199"), format!("a{c:02}"))).collect();
+    assert_eq!(items, want, "one item per client, the newest");
     // git now runs beside other writes; a git timeout would store an unknown HEAD
     let head = git(&r, &["rev-parse", "HEAD"]).trim().to_string();
     assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM memory WHERE head_sha IS NOT '{head}'")), 0, "rows without the repository HEAD");
@@ -216,65 +275,98 @@ fn event_id_retransmission_under_contention() {
         codex(&env, &format!("b{c:02}"), &r);
     }
     const EVENTS: usize = 12;
+    // even events are decisions, odd ones edits of the worktree's document (six items of `agreed` fill that section to its limit and no more);
+    // every client sends every event with the same content
     let write = |e: usize, text: &str| {
         let event = format!("b-ev{e:02}");
         if e.is_multiple_of(2) {
             ("decision_upsert", dec(&format!("b-topic-{e:02}"), &format!("title {text} {e}"), &format!("body {text} {e}"), Some(&event), None))
         } else {
-            ("work_checkpoint", cp(&format!("goal {text} {e}"), &format!("changed {text} {e}"), Some(&event)))
+            ("handoff_edit", doc(Some(&format!("goal {text} {e}")), &[("agreed", &format!("agreed {text} {e}"))], &[], Some(&event)))
         }
     };
-    // (event, id, replayed, revision) per client
+    // (event, key, replayed) per client: a decision's key is its memory id (revision 1 in every answer); an edit's key is the revision the answer
+    // names, which is the edit's own only for the one client that applied it (a replay names the document's current one)
     let answers = clients(CLIENTS, |c| {
         let sid = format!("b{c:02}");
         (0..EVENTS)
             .map(|e| {
                 let (tool, args) = write(e, "same");
                 let v = call_ok(&env, era(c), tool, args, &sid);
-                (e, v["id"].as_i64().unwrap(), v["replayed"].as_bool().unwrap(), v["revision"].as_i64().unwrap())
+                if tool == "decision_upsert" {
+                    assert_eq!(v["revision"].as_i64(), Some(1));
+                    (e, v["id"].as_i64().unwrap(), v["replayed"].as_bool().unwrap())
+                } else {
+                    (e, v["revision"].as_i64().unwrap(), !v["applied"].as_bool().unwrap())
+                }
             })
             .collect::<Vec<_>>()
     });
     let project = project_of(&env, "b00");
+    let wt = worktree_of(&env, "b00");
     let db = env.db();
-    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), EVENTS as i64);
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), (EVENTS / 2) as i64, "the decisions only");
     for e in 0..EVENTS {
         let got: Vec<_> = answers.iter().flatten().filter(|a| a.0 == e).collect();
         assert_eq!(got.len(), CLIENTS);
-        let id = got[0].1;
-        assert!(got.iter().all(|a| a.1 == id && a.3 == 1), "event {e}: {got:?}");
-        assert_eq!(got.iter().filter(|a| !a.2).count(), 1, "event {e}: exactly one original write");
-        let n: i64 = db.query_row("SELECT count(*) FROM memory WHERE project_id=?1 AND event_id=?2", [&project, &format!("b-ev{e:02}")], |r| r.get(0)).unwrap();
-        assert_eq!(n, 1);
-        let rid: i64 = db.query_row("SELECT id FROM memory WHERE project_id=?1 AND event_id=?2", [&project, &format!("b-ev{e:02}")], |r| r.get(0)).unwrap();
-        assert_eq!(rid, id);
+        let first: Vec<_> = got.iter().filter(|a| !a.2).collect();
+        assert_eq!(first.len(), 1, "event {e}: exactly one original write");
+        if e.is_multiple_of(2) {
+            let id = got[0].1;
+            assert!(got.iter().all(|a| a.1 == id), "event {e}: {got:?}");
+            let n: i64 = db.query_row("SELECT count(*) FROM memory WHERE project_id=?1 AND event_id=?2", [&project, &format!("b-ev{e:02}")], |r| r.get(0)).unwrap();
+            assert_eq!(n, 1);
+            let rid: i64 = db.query_row("SELECT id FROM memory WHERE project_id=?1 AND event_id=?2", [&project, &format!("b-ev{e:02}")], |r| r.get(0)).unwrap();
+            assert_eq!(rid, id);
+        } else {
+            // the key of the event names the revision of the one client that applied it, and that revision is the edit of exactly this event's goal
+            let key = membaton::policy::event_key(&format!("b-ev{e:02}"));
+            let at: Option<i64> = db.query_row("SELECT revision FROM handoff_event WHERE worktree_id=?1 AND key=?2", params![wt, key], |r| r.get(0)).unwrap();
+            assert_eq!(at, Some(first[0].1), "event {e}");
+            let (actor, goal_changed): (String, bool) = db.query_row("SELECT actor, goal_changed FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![wt, first[0].1], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((actor.as_str(), goal_changed), ("agent", true));
+        }
     }
-    // the same event_id with different content: a conflict, no new row
+    // six edits made six revisions and six items, once each, whatever the number of clients that sent them
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_event"), (EVENTS / 2) as i64);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_item WHERE section='agreed'"), (EVENTS / 2) as i64);
+    let rev_before: i64 = db.query_row("SELECT revision FROM handoff WHERE worktree_id=?1", [&wt], |r| r.get(0)).unwrap();
+    // the same event_id with different content: a conflict, no new row, no new revision
     for e in [0, 1] {
         let (tool, args) = write(e, "other");
         let (err, text) = call(&env, Era::Init, tool, args, "b00");
         assert!(err);
-        // a decision names the topic's pair after the old words (table F); a checkpoint has none and keeps the old text as it was
-        let words = "conflict: this event_id was already used with different content";
-        let expected = if e == 0 { format!(r#"{words} {{"current_revision":1,"current_state":"active"}}"#) } else { words.to_string() };
+        // a decision names the topic's pair after the old words (table F); an edit has none
+        let expected = if e == 0 {
+            r#"conflict: this event_id was already used with different content {"current_revision":1,"current_state":"active"}"#.to_string()
+        } else {
+            "event_id was used with another edit; nothing changed".to_string()
+        };
         assert_eq!(text, expected);
     }
-    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), EVENTS as i64);
-    // the same event_id in another project writes a new row there
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), (EVENTS / 2) as i64);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64);
+    assert_eq!(db.query_row("SELECT revision FROM handoff WHERE worktree_id=?1", [&wt], |r| r.get::<_, i64>(0)).unwrap(), rev_before);
+    // the same event_id in another project writes a new row (a new revision of that project's worktree) there
     let (_t2, r2) = repo("c2b");
     codex(&env, "b-other", &r2);
     let other = project_of(&env, "b-other");
+    let other_wt = worktree_of(&env, "b-other");
     assert_ne!(other, project);
-    let mut other_ids = BTreeSet::new();
     for e in [0, 1] {
         let (tool, args) = write(e, "same");
         let v = call_ok(&env, Era::Discover, tool, args, "b-other");
-        assert_eq!((v["replayed"].as_bool(), v["revision"].as_i64()), (Some(false), Some(1)));
-        other_ids.insert(v["id"].as_i64().unwrap());
+        if e == 0 {
+            assert_eq!((v["replayed"].as_bool(), v["revision"].as_i64()), (Some(false), Some(1)));
+        } else {
+            assert_eq!(v["applied"].as_bool(), Some(true), "{v}");
+        }
     }
-    assert_eq!(other_ids.len(), 2);
-    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{other}'")), 2);
-    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), EVENTS as i64);
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{other}'")), 1);
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM handoff_rev WHERE worktree_id='{other_wt}'")), 1);
+    assert_eq!(count(&db, &format!("SELECT count(*) FROM memory WHERE project_id='{project}'")), (EVENTS / 2) as i64);
+    assert_eq!(count(&db, "SELECT count(*) FROM handoff_rev"), (EVENTS / 2) as i64 + 1);
     done("event_id", t0);
 }
 
@@ -385,6 +477,7 @@ fn same_topic_contention() {
     done("same-topic", t0);
 }
 
+/// An acknowledged write: `id` is a decision's memory id, or the revision a `handoff_edit` made.
 struct Acked {
     tool: &'static str,
     args: Value,
@@ -436,7 +529,7 @@ fn taskkill_during_writes_leaves_a_sound_database() {
                             let (tool, args) = if n.is_multiple_of(2) {
                                 ("decision_upsert", dec(&format!("d-{round}-{c:02}-{n:05}"), &format!("title {tag}"), &format!("body {tag}"), Some(&event), None))
                             } else {
-                                ("work_checkpoint", cp(&format!("goal {tag}"), &format!("changed {tag}"), Some(&event)))
+                                ("handoff_edit", doc(Some(&format!("goal {tag}")), &[], &[], Some(&event)))
                             };
                             let t = Instant::now();
                             inflight_n.fetch_add(1, Ordering::SeqCst);
@@ -445,7 +538,8 @@ fn taskkill_during_writes_leaves_a_sound_database() {
                             inflight_n.fetch_sub(1, Ordering::SeqCst);
                             match res {
                                 Ok((false, text)) => {
-                                    let id = serde_json::from_str::<Value>(&text).unwrap()["id"].as_i64().unwrap();
+                                    let v = serde_json::from_str::<Value>(&text).unwrap();
+                                    let id = if tool == "decision_upsert" { v["id"].as_i64().unwrap() } else { v["revision"].as_i64().unwrap() };
                                     mine.push(Acked { tool, args, id, session: sid.clone() });
                                     acked_n.fetch_add(1, Ordering::SeqCst);
                                 }
@@ -486,12 +580,27 @@ fn taskkill_during_writes_leaves_a_sound_database() {
             db.execute("INSERT INTO memory_fts(memory_fts, rank) VALUES('integrity-check', 1)", []).unwrap();
             all.append(&mut round_acked);
             let mut st = db.prepare("SELECT session_id, kind, title, event_id FROM memory WHERE id=?1").unwrap();
+            let wt = worktree_of(&env, "k00");
             for a in &all {
-                let (sid, kind, title, event): (String, String, String, String) =
-                    st.query_row([a.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap_or_else(|e| panic!("acknowledged write {} is missing: {e}", a.id));
-                let (want_kind, want_title) = if a.tool == "decision_upsert" { ("decision", a.args["title"].as_str()) } else { ("checkpoint", a.args["goal"].as_str()) };
-                assert_eq!((sid.as_str(), kind.as_str(), title.as_str(), event.as_str()), (a.session.as_str(), want_kind, want_title.unwrap(), a.args["event_id"].as_str().unwrap()));
+                if a.tool == "decision_upsert" {
+                    let (sid, kind, title, event): (String, String, String, String) =
+                        st.query_row([a.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap_or_else(|e| panic!("acknowledged write {} is missing: {e}", a.id));
+                    assert_eq!((sid.as_str(), kind.as_str(), title.as_str(), event.as_str()), (a.session.as_str(), "decision", a.args["title"].as_str().unwrap(), a.args["event_id"].as_str().unwrap()));
+                } else {
+                    // an acknowledged edit is a revision row of its session and its event key names it: both committed before the answer
+                    let who: (String, String) = db
+                        .query_row("SELECT actor, session_id FROM handoff_rev WHERE worktree_id=?1 AND revision=?2", params![wt, a.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap_or_else(|e| panic!("acknowledged revision {} is missing: {e}", a.id));
+                    assert_eq!((who.0.as_str(), who.1.as_str()), ("agent", a.session.as_str()));
+                    let key = membaton::policy::event_key(a.args["event_id"].as_str().unwrap());
+                    let at: Option<i64> = db.query_row("SELECT revision FROM handoff_event WHERE worktree_id=?1 AND key=?2", params![wt, key], |r| r.get(0)).unwrap();
+                    assert_eq!(at, Some(a.id), "the event key of revision {}", a.id);
+                }
             }
+            // the document row and its newest revision row were committed together
+            let (doc_rev, newest): (i64, i64) = db.query_row("SELECT (SELECT revision FROM handoff WHERE worktree_id=?1), (SELECT max(revision) FROM handoff_rev WHERE worktree_id=?1)", [&wt], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(doc_rev, newest);
+            assert!(all.iter().filter(|a| a.tool == "handoff_edit").all(|a| a.id <= doc_rev));
         }
 
         // restart on the same home and port
@@ -500,18 +609,22 @@ fn taskkill_during_writes_leaves_a_sound_database() {
             Err(e) => panic!("M3 restart after kill round {round} failed: {e}"),
         };
         eprintln!("M3 restart round {round}: {up:?}");
-        // recall finds a write by a word unique to it (the last acknowledged of each tool), a retransmission replays it
-        for tool in ["decision_upsert", "work_checkpoint"] {
-            let a = all.iter().rev().find(|a| a.tool == tool).unwrap();
-            let text = a.args["title"].as_str().or(a.args["goal"].as_str()).unwrap();
-            let w = text.split(' ').next_back().unwrap();
-            let hits = call_ok(&env, Era::Init, "memory_recall", json!({"query": w, "limit": 10}), "k00");
-            assert!(hits.as_array().unwrap().iter().any(|h| h["id"] == a.id), "recall {w}: {hits}");
-            let v = call_ok(&env, Era::Discover, tool, a.args.clone(), &a.session);
-            assert_eq!((v["id"].as_i64(), v["replayed"].as_bool()), (Some(a.id), Some(true)), "{v}");
-        }
-        let v = call_ok(&env, Era::Init, "work_checkpoint", cp(&format!("goal after restart {round}"), "changed after restart", Some(&format!("d{round}-post"))), "k01");
-        assert_eq!(v["replayed"], false);
+        // recall finds a decision by a word unique to it (the last acknowledged), a retransmission replays it
+        let a = all.iter().rev().find(|a| a.tool == "decision_upsert").unwrap();
+        let w = a.args["title"].as_str().unwrap().split(' ').next_back().unwrap();
+        let hits = call_ok(&env, Era::Init, "memory_recall", json!({"query": w, "limit": 10}), "k00");
+        assert!(hits.as_array().unwrap().iter().any(|h| h["id"] == a.id), "recall {w}: {hits}");
+        let v = call_ok(&env, Era::Discover, a.tool, a.args.clone(), &a.session);
+        assert_eq!((v["id"].as_i64(), v["replayed"].as_bool()), (Some(a.id), Some(true)), "{v}");
+        // a retransmitted edit changes nothing: its event key is known, so the answer is a replay of the document as it stands
+        let a = all.iter().rev().find(|a| a.tool == "handoff_edit").unwrap();
+        let revision_before = count(&env.db(), "SELECT revision FROM handoff");
+        let v = call_ok(&env, Era::Discover, a.tool, a.args.clone(), &a.session);
+        assert_eq!((v["applied"].as_bool(), v["revision"].as_i64()), (Some(false), Some(revision_before)), "{v}");
+        assert_eq!(count(&env.db(), "SELECT revision FROM handoff"), revision_before);
+        // an edit after the restart applies
+        let v = call_ok(&env, Era::Init, "handoff_edit", doc(Some(&format!("goal after restart {round}")), &[], &[], Some(&format!("d{round}-post"))), "k01");
+        assert_eq!(v["applied"].as_bool(), Some(true), "{v}");
     }
     done("taskkill", t0);
 }
@@ -520,20 +633,56 @@ fn taskkill_during_writes_leaves_a_sound_database() {
 
 use membaton::core::Core;
 use membaton::hook::HookRequest;
-use membaton::policy::{self, CheckpointInput, Origin, Outcome, PruneOutcome, Trust};
-use membaton::scope::{GitState, Host};
+use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
+use membaton::policy::{self, Origin, Outcome, PruneOutcome, Trust};
+use membaton::scope::Host;
 use membaton::search::{self as msearch, Params};
 use membaton::settings::{Cap, Settings};
 use std::sync::Arc;
 
+/// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
+/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one (why
+/// becomes one agreed item, verified the tried items) and leaves any other text as it is (the same adapter as tests/suite/digest.rs).
+#[cfg(debug_assertions)]
+fn reshape(text: &str) -> String {
+    let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+    if o.contains_key("add") || !o.contains_key("changed") {
+        return text.to_string();
+    }
+    let why = o.remove("why").and_then(|w| w.as_str().map(str::to_string)).filter(|w| !w.is_empty());
+    let take = |o: &mut serde_json::Map<String, Value>, k: &str| o.remove(k).unwrap_or(json!([]));
+    let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
+    o.remove("decisions");
+    o.insert("add".into(), add);
+    o.insert("remove".into(), json!([]));
+    Value::Object(o).to_string()
+}
+
+/// The fake backend as the summarizer's backend, answering in the shape of the document edit.
+#[cfg(debug_assertions)]
+struct Doc(Arc<membaton::summarizer::backend::fake::Fake>);
+
+#[cfg(debug_assertions)]
+impl membaton::summarizer::backend::Backend for Doc {
+    fn call(&self, req: &membaton::summarizer::backend::Request) -> membaton::summarizer::backend::Reply {
+        let mut r = membaton::summarizer::backend::Backend::call(&*self.0, req);
+        if let Ok(a) = &mut r.result {
+            a.text = reshape(&a.text);
+        }
+        r
+    }
+}
+
 /// A shared `Core` on a test home (no daemon), 20 registered Codex sessions in a real repository, and `seed` live
-/// checkpoints in another project that a test makes due.
+/// rows of old checkpoints (the retired kind that stays in a database until it expires) in another project that a test makes due.
 struct L7 {
     core: Arc<Core>,
     mh: daemon::Home,
     s: Settings,
     r: PathBuf,
     seeds: Vec<i64>,
+    /// The revisions the clients' document edits made.
+    revisions: Mutex<Vec<i64>>,
     /// Client iterations finished.
     progress: AtomicUsize,
     _dirs: (TempDir, TempDir),
@@ -552,21 +701,16 @@ impl L7 {
         // next hooks of all 20 clients look their folder up again at once
         let core = Arc::new(Core::open(home.path(), "t".repeat(64), s.clone(), common::loaded_git("git"), home.path().join("user")).unwrap());
         let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
-        let mut l = L7 { core, mh, s, r, seeds: Vec::new(), progress: AtomicUsize::new(0), _dirs: (home, t) };
+        let mut l = L7 { core, mh, s, r, seeds: Vec::new(), revisions: Mutex::new(Vec::new()), progress: AtomicUsize::new(0), _dirs: (home, t) };
         for c in 0..CLIENTS {
             l.hook(&format!("t{c:02}"), "session-start", &|| {});
         }
         let now = policy::wall_ms();
-        let unknown = GitState::unknown();
-        let o = Origin { project_id: "seed-p", worktree_id: "seed-w", host: "codex", session_id: None, trust: Trust::Agent, git: &unknown, daemon_token: None, language: None };
+        // old checkpoint rows as a migrated database holds them; nothing writes one any more
         l.seeds = (0..seed)
             .map(|i| {
                 let goal = format!("seed {}", word(i));
-                let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
-                match policy::write_checkpoint(&mut l.core.conn(), &o, &input, &l.s, now).unwrap() {
-                    Outcome::Written { id, .. } => id,
-                    o => panic!("{o:?}"),
-                }
+                Legacy { project: "seed-p", worktree: "seed-w", ..Legacy::new("seed", &goal, &[]) }.seed(&l.core.conn(), now)
             })
             .collect();
         l
@@ -599,7 +743,7 @@ impl L7 {
     }
 
     /// 20 clients, 100 iterations each: a prompt hook, then what the MCP tools do (bind, git without the connection,
-    /// a decision or checkpoint write, a recall that finds it). Every prompt hook's start and end. `gate` runs before each
+    /// a decision write and a recall that finds it, or an edit of the worktree's document). Every prompt hook's start and end. `gate` runs before each
     /// prompt hook, `started` right after its start is taken.
     fn clients(&self, gate: &(dyn Fn() + Sync), started: &(dyn Fn() + Sync)) -> Vec<(Instant, Instant, Instant)> {
         clients(CLIENTS, |c| {
@@ -614,20 +758,26 @@ impl L7 {
                 let git = core.git_state(&ses).unwrap();
                 let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some(&sid), trust: Trust::Agent, git: &git, daemon_token: Some(&core.token), language: None };
                 let tag = format!("c{c:02} i{i:03} {}", word(c * 1000 + i));
-                let out = if i.is_multiple_of(2) {
+                if i.is_multiple_of(2) {
                     let d = policy::DecisionInput { topic_key: &format!("l7-{c:02}-{i:03}"), title: &format!("title {tag}"), body: "body", evidence: None, expected_revision: None, event_id: None };
-                    policy::write_decision(&mut core.conn(), &o, &d, &self.s, policy::wall_ms()).unwrap()
+                    let out = policy::write_decision(&mut core.conn(), &o, &d, &self.s, policy::wall_ms()).unwrap();
+                    let Outcome::Written { id, .. } = out else { panic!("{tag}: {out:?}") };
+                    let conn = core.conn();
+                    let n = policy::clock(&conn, policy::wall_ms()).unwrap().now;
+                    let hits = msearch::search(&conn, &word(c * 1000 + i), &Params { project_id: &ses.project_id, now_ms: n, limit: 5 }).unwrap();
+                    drop(conn);
+                    assert!(hits.iter().any(|h| h.id == id), "recall {tag}");
                 } else {
+                    // the clients share one worktree: every edit changes the goal, so each applies as a revision of its own
+                    let who = Who { actor: Actor::Agent, host: "codex", session: Some(&sid) };
                     let goal = format!("goal {tag}");
-                    let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
-                    policy::write_checkpoint(&mut core.conn(), &o, &input, &self.s, policy::wall_ms()).unwrap()
-                };
-                let Outcome::Written { id, .. } = out else { panic!("{tag}: {out:?}") };
-                let conn = core.conn();
-                let n = policy::clock(&conn, policy::wall_ms()).unwrap().now;
-                let hits = msearch::search(&conn, &word(c * 1000 + i), &Params { project_id: &ses.project_id, now_ms: n, limit: 5 }).unwrap();
-                drop(conn);
-                assert!(hits.iter().any(|h| h.id == id), "recall {tag}");
+                    let e = Edit { goal: Some(&goal), add: vec![], remove: vec![], event_id: None };
+                    let ctx = Ctx { token: Some(&core.token), language: None, retention_ms: policy::ms(self.s.retention_checkpoint) };
+                    match handoff::edit(&mut core.conn(), &ses.project_id, &ses.worktree_id, &who, &e, &ctx, policy::wall_ms()).unwrap().outcome {
+                        handoff::Outcome::Applied { revision } => self.revisions.lock().unwrap().push(revision),
+                        o => panic!("{tag}: {o:?}"),
+                    }
+                }
                 SLOWEST_MS.fetch_max(t.elapsed().as_millis() as u64, Ordering::SeqCst);
                 self.progress.fetch_add(1, Ordering::SeqCst);
             }
@@ -645,7 +795,13 @@ impl L7 {
         let n = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(deleted, due, "the ticks deleted every due row");
         assert_eq!(n("SELECT count(*) FROM memory WHERE project_id='seed-p'"), (self.seeds.len() - due) as i64, "and nothing else of the seed");
-        assert_eq!(n("SELECT count(*) FROM memory WHERE project_id<>'seed-p'"), (CLIENTS * 100) as i64, "every client write is kept");
+        assert_eq!(n("SELECT count(*) FROM memory WHERE project_id<>'seed-p'"), (CLIENTS * 50) as i64, "every client decision is kept");
+        // and every client edit: a revision row each, all different, and the document stands at the newest
+        let revisions = self.revisions.lock().unwrap().clone();
+        assert_eq!(revisions.len(), CLIENTS * 50);
+        assert_eq!(revisions.iter().collect::<BTreeSet<_>>().len(), CLIENTS * 50, "no revision twice");
+        assert_eq!(n("SELECT count(*) FROM handoff_rev"), (CLIENTS * 50) as i64, "every client edit is kept");
+        assert_eq!(n("SELECT revision FROM handoff"), *revisions.iter().max().unwrap());
         let ic: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
         assert_eq!(ic, "ok");
         let log = std::fs::read_to_string(self.mh.dir.join("logs").join("hook.log")).unwrap_or_default();
@@ -870,7 +1026,20 @@ fn wide() -> Settings {
     Settings { decisions_per_project: Cap::Limit(100_000), checkpoints_per_worktree: Cap::Limit(100_000), ..Settings::default() }
 }
 
-/// A database with the lineage written through the policy's write paths at T0; the connection closes first.
+/// An old checkpoint row (the retired kind, which stays in a database) of worktree `wt`, written by the session of `host_of(k)` at T0, with exactly these
+/// direct sources (the retired write path stored direct sources only: reach is recursive). The shared fixture `Legacy` also copies each source's own rows,
+/// which is the schema 4 closure shape that `cp4` builds; the lineage here is the one after 0012, so the rows are added by hand.
+fn old_checkpoint(c: &Connection, wt: &str, name: &str, k: usize, src: &[i64]) -> i64 {
+    let (host, sid) = host_of(k);
+    let goal = format!("{name} {k}");
+    let id = Legacy { worktree: wt, host, ..Legacy::new(sid, &goal, &[]) }.seed(c, T0);
+    for s in src {
+        c.execute("INSERT INTO memory_source SELECT ?1, id, topic_key, title FROM memory WHERE id=?2 ON CONFLICT DO NOTHING", [id, *s]).unwrap();
+    }
+    id
+}
+
+/// A database with the lineage in place at T0 (the decisions through the policy's write path, the checkpoints as old rows); the connection closes first.
 struct Fx {
     c: Connection,
     l: Lineage,
@@ -894,11 +1063,7 @@ fn written_lineage(tag: &str) -> Fx {
                 return written(policy::write_decision(&mut c, &o, &d, &s, T0).unwrap()).0;
             }
         };
-        let (host, sid) = host_of(k);
-        let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-        let goal = format!("{name} {k}");
-        let input = CheckpointInput { goal: &goal, changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: src, event_id: None, work_ms: None };
-        written(policy::write_checkpoint(&mut c, &o, &input, &s, T0).unwrap()).0
+        old_checkpoint(&c, wt, name, k, src)
     });
     let rows = count(&c, "SELECT count(*) FROM memory_source");
     eprintln!("0012 P7 {tag}: lineage written in {:.1} s: {} memory rows, {rows} memory_source rows", t.elapsed().as_secs_f64(), count(&c, "SELECT count(*) FROM memory"));
@@ -1324,7 +1489,6 @@ fn turn_hooks(core: &Core, repo: &Path, sid: &str, tp: &Path, id: &str, stop: bo
     };
     let mut prompt = req("prompt");
     prompt.prompt = Some(format!("synthetic prompt of {sid}").into());
-    prompt.ctl = membaton::control::parse(&format!("synthetic prompt of {sid}"));
     core.hook_at(Host::Codex, &req("session-start"), w);
     core.hook_at(Host::Codex, &prompt, w);
     if stop {
@@ -1352,7 +1516,7 @@ fn scheduler_rounds_and_session_prune_beside_hook_clients() {
     std::fs::write(home.path().join("settings.json"), file_json.to_string()).unwrap();
     let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
     let fake = Fake::new([]);
-    core.summarizer.set_test_backend("anthropic", fake.clone());
+    core.summarizer.set_test_backend("anthropic", Arc::new(Doc(fake.clone())));
     let mh = daemon::Home { dir: home.path().to_path_buf(), test: true };
     let rec = |text: &str| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}});
     let req = |ev: &str, sid: &str, tp: Option<&Path>| HookRequest {
@@ -1480,7 +1644,7 @@ impl Drop for Steps {
 #[ignore = "0018 P5 capacity run, several minutes in a debug build: cargo test --test concurrency p5_capacity -- --ignored --nocapture"]
 fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_prune() {
     use membaton::inject::{self, StartCtx};
-    use membaton::policy::{CheckpointInput, DecisionInput};
+    use membaton::policy::DecisionInput;
     let _g = serial();
     let t0 = Instant::now();
     const SEED: usize = 600;
@@ -1491,7 +1655,9 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     let (project, mine): (String, String) = l.core.conn().query_row("SELECT project_id, worktree_id FROM session WHERE session_id='t00'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     let now = policy::wall_ms();
     let wts: Vec<(String, usize)> = vec![(mine.clone(), 10_000), ("cap-w1".into(), 10_000), ("cap-w2".into(), 10_000), ("cap-w3".into(), 20_000)];
-    // ---- the fixture: the write path itself, fields at their limits (goal 120, why 400, changed 5x60, tried 3x66, open 3x50, next 3x66) ----
+    // ---- the fixture: old checkpoint rows as a migrated database holds them (nothing writes one any more), fields at their old limits (goal 120,
+    // why 400, changed 5x60, verified 3x66, open 3x50, next 3x66); the seeded row has no verified list, so those lines join the changed ones and the
+    // row is as large as the one the write path made ----
     let (changed, verified, open, next): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (
         (0..5).map(|i| format!("{i}{}", "변".repeat(59))).collect(),
         (0..3).map(|i| format!("{i}{}", "검".repeat(65))).collect(),
@@ -1499,8 +1665,7 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         (0..3).map(|i| format!("{i}{}", "다".repeat(65))).collect(),
     );
     let why = "이".repeat(400);
-    let chr: Vec<&str> = changed.iter().map(String::as_str).collect();
-    let ver: Vec<&str> = verified.iter().map(String::as_str).collect();
+    let chr: Vec<&str> = changed.iter().chain(&verified).map(String::as_str).collect();
     let opr: Vec<&str> = open.iter().map(String::as_str).collect();
     let ner: Vec<&str> = next.iter().map(String::as_str).collect();
     let s = Settings::default();
@@ -1510,17 +1675,13 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let mut c = l.core.conn();
         let tx = c.transaction().unwrap();
         let mut put = |tx: &rusqlite::Transaction, project: &str, wt: &str, branch: Option<&str>, goal: &str| -> i64 {
-            let git = match branch {
-                Some(b) => gs(b, Some('a')),
-                None => GitState::unknown(),
-            };
-            let o = Origin { project_id: project, worktree_id: wt, host: "codex", session_id: Some("fx"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
-            let input = CheckpointInput { goal, changed: &chr, why: &why, verified: &ver, open: &opr, next: &ner, source_ids: &[], event_id: None, work_ms: None };
-            fixture_rows += 1;
-            match policy::write_checkpoint_in(tx, &o, &input, &s, now, &[]).unwrap() {
-                Outcome::Written { id, .. } => id,
-                o => panic!("{goal}: {o:?}"),
+            let l = Legacy { changed: &chr, why: &why, open: &opr, next: &ner, worktree: wt, project, branch: branch.unwrap_or("main"), ..Legacy::new("fx", goal, &[]) };
+            let id = l.seed(tx, now);
+            if branch.is_none() {
+                tx.execute("UPDATE memory SET branch = NULL WHERE id = ?1", [id]).unwrap();
             }
+            fixture_rows += 1;
+            id
         };
         let in_grace = |tx: &rusqlite::Transaction, id: i64| tx.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![id, now - policy::DAY]).unwrap();
         for (wi, (wt, live)) in wts.iter().enumerate() {
@@ -1590,19 +1751,29 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     let (title, body): (String, String) = l.core.conn().query_row(&format!("SELECT title, body FROM memory WHERE {live_where} AND kind='checkpoint' ORDER BY seq DESC LIMIT 1"), [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     let newest_id = count(&format!("SELECT id FROM memory WHERE {live_where} AND kind='checkpoint' ORDER BY seq DESC LIMIT 1"));
     let stored = policy::Checkpoint::from_row(&policy::row_any(&l.core.conn(), &project, newest_id).unwrap().unwrap());
-    assert_eq!((stored.goal.as_str(), stored.changed.len(), stored.why.chars().count(), stored.verified.len(), stored.open.len(), stored.next.len()), (title.as_str(), 5, 400, 3, 3, 3), "{}", body.chars().take(80).collect::<String>());
+    assert_eq!((stored.goal.as_str(), stored.changed.len(), stored.why.chars().count(), stored.verified.len(), stored.open.len(), stored.next.len()), (title.as_str(), 8, 400, 0, 3, 3), "{}", body.chars().take(80).collect::<String>());
+    // the worktree's live document, written by another session: what the start carries as its second block, read next to the old rows
+    {
+        let who = Who { actor: Actor::Agent, host: "codex", session: Some("fx") };
+        let e = Edit {
+            goal: Some("the capacity run goal"),
+            add: vec![(Section::Changed, "changed item of the capacity run"), (Section::Agreed, "agreed item of the capacity run"), (Section::Open, "open item of the capacity run"), (Section::Next, "next item of the capacity run")],
+            remove: vec![],
+            event_id: None,
+        };
+        let ctx = Ctx { token: None, language: None, retention_ms: 30 * policy::DAY };
+        let out = handoff::edit(&mut l.core.conn(), &project, &mine, &who, &e, &ctx, now).unwrap();
+        assert!(matches!(out.outcome, handoff::Outcome::Applied { .. }), "{:?}", out.outcome);
+    }
 
     // ---- the plans, with statistics, of the statements the reads send ----
     {
         let c = l.core.conn();
         let live = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2";
-        for (index, tail, extra) in [
-            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 1 ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
-            ("memory_ckpt_worktree", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND (m.expires_ms = 253402300799999) = 0 ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 1", vec![&mine as &dyn rusqlite::ToSql]),
-            ("memory_ckpt_branch", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.branch = ?4 ORDER BY m.seq DESC LIMIT 1", vec![&mine, &"main"]),
-            ("memory_dec_trust", "m.kind = 'decision' AND m.trust = ?3 ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 15", vec![&"agent"]),
-            ("memory_ckpt_session", "m.kind = 'checkpoint' AND m.worktree_id = ?3 AND m.host = ?4 AND m.session_id = ?5 ORDER BY m.seq DESC LIMIT 8", vec![&mine, &"codex", &"fx"]),
-        ] {
+        // the checkpoint reads of the start (by worktree, branch and session) are retired with the injection of a checkpoint: the start reads
+        // the document by its primary key and the decisions by their index, so the decision read is the one plan left to pin here
+        {
+            let (index, tail, extra) = ("memory_dec_trust", "m.kind = 'decision' AND m.trust = ?3 ORDER BY m.verified_ms DESC, m.seq DESC LIMIT 15", vec![&"agent" as &dyn rusqlite::ToSql]);
             let mut args: Vec<&dyn rusqlite::ToSql> = vec![&now, &project];
             args.extend(extra);
             let p = query_plan(&c, &format!("SELECT m.id FROM memory m INDEXED BY {index} WHERE {live} AND {tail}"), &args);
@@ -1644,37 +1815,25 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let a = inject::assemble(&c, &StartCtx { session: &ses, git: &git, settings: &s }, now).unwrap().expect("a start block");
         let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
         eprintln!("P5 capacity: session start {took:?}, {units} step units, {built} rows built");
-        if built > 2 + 15 + 3 {
+        // the 15 decisions shown; the document is read by its key and builds no memory row
+        if built > 15 + 3 {
             problems.push(format!("start built {built} rows for a project of {live_rows} live rows"));
         }
         if units >= 3_000 {
             problems.push(format!("start took {units} step units: it walks indexes, not the project"));
         }
-        // no goal of any checkpoint and no other worktree's line is a start part: only the common decisions and the task index
-        assert!(a.checkpoint.is_none() && a.checkpoint_id.is_none() && a.heading.is_none(), "the start carries no body");
-        // the open work of this worktree: its three newest open tasks (the expired and superseded decoys are none), in head order, and the
-        // rest counted; read here by a plain scan of the rows and the task table, not through the index helper or the head condition under
-        // test: an active protected checkpoint of this project and worktree whose task is not closed and names it back (both ways)
-        let (reference, live_local): (Vec<String>, i64) = {
-            let open = format!(
-                "FROM memory m NOT INDEXED CROSS JOIN task t ON t.id = m.task_id AND t.head_id = m.id WHERE m.project_id = '{project}' AND m.worktree_id = '{mine}' \
-                 AND m.kind = 'checkpoint' AND m.state = 'active' AND m.expires_ms = 253402300799999 AND t.closed_ms IS NULL"
-            );
-            let rows: Vec<(String, i64)> = c
-                .prepare(&format!("SELECT m.title, t.id {open} ORDER BY m.occurred_ms DESC, m.seq DESC LIMIT 3"))
-                .unwrap()
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["w0 09999 zqjjjj", "w0 09998 zqjjji", "w0 09997 zqjjjh"], "the newest open tasks of the fixture");
-            (rows.into_iter().map(|(title, task)| format!("- T{task} {title}")).collect(), c.query_row(&format!("SELECT count(*) {open}"), [], |r| r.get(0)).unwrap())
+        // no old checkpoint is ever a start part: the second block is the worktree's document and nothing else carries a goal
+        assert!(!a.render().contains("w0 09999") && !a.render().contains("zqjjjj"), "an old checkpoint reached the start");
+        let d = a.document.as_ref().expect("the worktree's document is the second block of the start");
+        // the document read by a plain query, not through the read under test: its revision, goal and items
+        let (rev, goal): (i64, String) = c.query_row("SELECT revision, goal FROM handoff WHERE worktree_id = ?1 AND project_id = ?2", [&mine, &project], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let items: BTreeSet<String> = {
+            let mut st = c.prepare("SELECT text FROM handoff_item WHERE worktree_id = ?1").unwrap();
+            st.query_map([&mine], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
         };
-        assert_eq!(live_local, 10_000, "the fixture's open local tasks, each with its own live checkpoint");
-        assert_eq!(reference.len(), 3);
-        assert!(reference.iter().all(|l| l.contains(" w0 ")), "the newest live rows are the local ones: {reference:?}");
-        assert_eq!(a.index, reference, "the three labels, their task numbers and their order");
-        assert_eq!(a.index_more, 9_997, "the other open tasks are counted, not listed");
+        assert_eq!((d.doc.revision, d.doc.goal.as_str()), (rev, goal.as_str()));
+        assert_eq!(d.doc.items.iter().map(|i| i.text.clone()).collect::<BTreeSet<_>>(), items, "the items of the document are the stored ones");
+        assert_eq!(items.len(), 4);
         // 15 decisions in all (the 20 user ones first), the rest counted
         assert_eq!((a.cli.len(), a.agent.len(), a.omitted), (15, 0, 1_020 - 15));
         // the retention plan and the doctor's list read no row into memory
@@ -1744,17 +1903,14 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         assert_eq!((view.state, view.current_state), ("expired", "active"));
         assert_eq!(view.until, Some(now - policy::DAY + policy::ms(s.retention_grace)));
         assert!(policy::get_view(&c, &project, expired, now + 7 * policy::DAY, &s).unwrap().is_none());
-        // the doctor's lines: the expired decisions and the handoff of a worktree whose newest checkpoint expires soon
-        let head: i64 = c.query_row(&format!("SELECT id FROM memory WHERE {live_where} AND kind = 'checkpoint' AND worktree_id = 'cap-w1' ORDER BY seq DESC LIMIT 1"), [], |r| r.get(0)).unwrap();
-        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![head, now + 2 * policy::DAY]).unwrap();
+        // the doctor's line: the expired decisions (its line for a worktree's newest checkpoint expiring soon is retired with the checkpoint handoff)
         let (before, steps, tq) = (policy::rows_built(), Steps::on(&c), Instant::now());
         let mut rep = membaton::doctor::Report::default();
         membaton::doctor::decisions(&c, now, &s, &mut rep);
-        membaton::doctor::handoffs(&c, now, &s, &mut rep);
         let (took, units, built) = (tq.elapsed(), steps.read(), policy::rows_built() - before);
         let text = rep.text();
-        eprintln!("P2 capacity: doctor decisions and handoffs {took:?}, {units} step units, {built} rows built");
-        assert!(text.contains("300 expired within the grace period") && text.contains(&format!("{head} (")), "{text}");
+        eprintln!("P2 capacity: doctor decisions {took:?}, {units} step units, {built} rows built");
+        assert!(text.contains("300 expired within the grace period"), "{text}");
         assert!(!text.contains("decision 0"), "ids, dates and paths only, never a title");
         if built != 0 || took > Duration::from_secs(20) {
             problems.push(format!("doctor lines: {built} rows built, {took:?}"));
@@ -1763,7 +1919,6 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         for (id, verified, expires) in marked {
             c.execute("UPDATE memory SET verified_ms = ?2, expires_ms = ?3 WHERE id = ?1", params![id, verified, expires]).unwrap();
         }
-        c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![head, now + 30 * policy::DAY]).unwrap();
     }
     // a list page at the top and one in the middle of the table, and the delta of a fresh session after 30 other rows
     {
@@ -1792,8 +1947,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
             let git = gs("main", Some('a'));
             for i in 0..30 {
                 let o = Origin { project_id: &project, worktree_id: &mine, host: "codex", session_id: Some("fx2"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
-                let input = CheckpointInput { goal: &format!("backlog {i}"), changed: &[], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
-                policy::write_checkpoint(&mut c, &o, &input, &s, policy::wall_ms()).unwrap();
+                let d = DecisionInput { topic_key: &format!("backlog-{i}"), title: &format!("backlog {i}"), body: "body", evidence: None, expected_revision: None, event_id: None };
+                policy::write_decision(&mut c, &o, &d, &s, policy::wall_ms()).unwrap();
             }
         }
         let steps = Steps::on(&l.core.conn());
@@ -1923,7 +2078,11 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     assert_eq!(deleted, SEED, "every due seed row was pruned");
     assert_eq!(count("SELECT count(*) FROM memory WHERE project_id='seed-p'"), 0);
     assert_eq!(count("SELECT count(*) FROM memory WHERE session_id IN ('fx')"), fixture_before, "no fixture row was pruned");
-    assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE project_id='{project}' AND session_id LIKE 't__'")), (CLIENTS * 100) as i64, "every client write is kept");
+    assert_eq!(count(&format!("SELECT count(*) FROM memory WHERE project_id='{project}' AND session_id LIKE 't__'")), (CLIENTS * 50) as i64, "every client decision is kept");
+    // and every client edit of the worktree's document: a revision row each (the fixture's own edit is the 21st session's)
+    let revisions = l.revisions.lock().unwrap().clone();
+    assert_eq!((revisions.len(), revisions.iter().collect::<BTreeSet<_>>().len()), (CLIENTS * 50, CLIENTS * 50));
+    assert_eq!(count(&format!("SELECT count(*) FROM handoff_rev WHERE worktree_id='{mine}' AND session_id LIKE 't__'")), (CLIENTS * 50) as i64, "every client edit is kept");
     let (db_mib, wal_mib) = file_mib(&dir);
     assert!(db_mib + wal_mib >= CAP_MIB, "{} MiB at the end", db_mib + wal_mib);
     let ic: String = l.core.conn().query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
@@ -1932,8 +2091,8 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
     assert!(!log.contains("failed") && !log.contains("incomplete"), "{log}");
     eprintln!("P5 capacity: database {db_mib} MiB + WAL {wal_mib} MiB at the end");
     // ---- 0017 P4: the decision lookup, retained revision, attestation transfer and admission at the warning size ----
-    // The project holds about 52,000 live and superseded checkpoints and 1,320 decisions beside the topic these writes touch: each
-    // statement must walk an index by its topic or by the standing and rate keys, never the project's checkpoints.
+    // The project holds about 52,000 live and superseded old checkpoint rows and 1,350 decisions beside the topic these writes touch: each
+    // statement must walk an index by its topic or by the standing and rate keys, never the project's old checkpoint rows.
     {
         use membaton::evidence::{Bound, Proof, Verified};
         use membaton::policy::Intent;
@@ -2423,125 +2582,6 @@ fn p5_standing_reads_notices_and_review_at_warning_size_beside_hooks_ticks_and_c
 }
 
 
-// ---- 0020 P8: the idle-task closing beside a large task table (owed from P7) ----
-
-/// Rows of one kind for the idle-task walk: `n` open or closed tasks, each with its protected head. `occurred` is the head's work time.
-fn seed_tasks(c: &Connection, tag: &str, n: usize, occurred: i64, closed: Option<i64>, touched: Option<i64>) {
-    let tx = c.unchecked_transaction().unwrap();
-    {
-        let mut mem = tx
-            .prepare(
-                "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
-                   occurred_ms, verified_ms, created_ms, expires_ms)
-                 VALUES (?1, 'p', ?2, 'checkpoint', ?3, '{}', '', '', 'agent', 1, ?4, 'codex', 'writer', ?4, ?4, ?4, ?5)",
-            )
-            .unwrap();
-        let mut task = tx.prepare("INSERT INTO task(created_ms, head_id, head_expires_ms, closed_ms, touched_ms) VALUES (?1, ?2, ?3, ?4, ?5)").unwrap();
-        let mut link = tx.prepare("UPDATE memory SET task_id = ?2 WHERE id = ?1").unwrap();
-        for i in 0..n {
-            let seq = membaton::policy::next_seq(&tx).unwrap();
-            // a closed task's head is an ordinary row; an open one's head holds the protected position
-            let expires = if closed.is_some() { occurred + 30 * D } else { membaton::policy::HELD_EXPIRES };
-            mem.execute(params![seq, format!("w{}", i % 40), format!("{tag} {i}"), occurred, expires]).unwrap();
-            let head = tx.last_insert_rowid();
-            task.execute(params![occurred, head, occurred + 30 * D, closed, touched]).unwrap();
-            link.execute(params![head, tx.last_insert_rowid()]).unwrap();
-        }
-    }
-    tx.commit().unwrap();
-}
-
-/// 0020 P8 (owed from P7): the closing of idle open tasks reads the task table in pages of 200 by id under the write lock, each page its own
-/// transaction. With a large table of closed, touched and young tasks and a thousand idle ones at the end of it (the worst order for the
-/// walk), a writer on another connection measures how long the lock is held: the longest wait to begin a write while the closing runs.
-#[test]
-#[ignore = "0020 P8 load run: cargo test --test concurrency idle_task_closing -- --ignored --nocapture"]
-fn idle_task_closing_walks_a_large_task_table_and_holds_the_write_lock_only_for_a_short_page() {
-    let _g = serial();
-    let t0 = Instant::now();
-    const NOW: i64 = T0 + 400 * D;
-    const CLOSED: usize = 40_000;
-    const TOUCHED: usize = 15_000;
-    const YOUNG: usize = 15_000;
-    const IDLE: usize = 1_000;
-    let dir = TempDir::new("idle-walk");
-    let path = dir.path().join("m.db");
-    let mut conn = membaton::db::open(&path).unwrap();
-    membaton::policy::clock(&conn, NOW).unwrap();
-    let seeded = Instant::now();
-    seed_tasks(&conn, "closed", CLOSED, NOW - 60 * D, Some(NOW - 50 * D), None);
-    seed_tasks(&conn, "touched", TOUCHED, NOW - 60 * D, None, Some(NOW - 55 * D));
-    seed_tasks(&conn, "young", YOUNG, NOW - D, None, None);
-    conn.execute_batch("ANALYZE").unwrap();
-    eprintln!("P8 idle walk: seeded {} tasks in {:?}", CLOSED + TOUCHED + YOUNG, seeded.elapsed());
-    let settings = membaton::settings::Settings::default();
-    // the writer on its own connection: the wait to begin a write transaction, every millisecond, while `f` runs
-    let probe = |f: &mut dyn FnMut()| -> Duration {
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|sc| {
-            let writer = sc.spawn(|| {
-                let mut w = membaton::db::open(&path).unwrap();
-                let mut worst = Duration::ZERO;
-                while !stop.load(Ordering::SeqCst) {
-                    let t = Instant::now();
-                    let tx = w.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
-                    tx.commit().unwrap();
-                    worst = worst.max(t.elapsed());
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                worst
-            });
-            std::thread::sleep(Duration::from_millis(50));
-            let _stop = SetOnDrop(&stop);
-            f();
-            drop(_stop);
-            writer.join().unwrap()
-        })
-    };
-    // nothing to close: one page that walks the whole table
-    let mut walks = Vec::new();
-    let mut worst = Duration::ZERO;
-    for _ in 0..3 {
-        let w = probe(&mut || {
-            let t = Instant::now();
-            assert_eq!(membaton::policy::close_idle_tasks(&mut conn, &settings, NOW).unwrap(), 0);
-            walks.push(t.elapsed());
-        });
-        worst = worst.max(w);
-    }
-    // a thousand idle tasks at the highest ids: the first page walks everything before them, the others resume from the cursor
-    seed_tasks(&conn, "idle", IDLE, NOW - 20 * D, None, None);
-    let mut closing = Duration::ZERO;
-    let wait = probe(&mut || {
-        let t = Instant::now();
-        assert_eq!(membaton::policy::close_idle_tasks(&mut conn, &settings, NOW).unwrap(), IDLE);
-        closing = t.elapsed();
-    });
-    let n = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(n("SELECT count(*) FROM task WHERE closed_ms = (SELECT max(closed_ms) FROM task) AND touched_ms IS NULL"), IDLE as i64);
-    assert_eq!(n("SELECT count(*) FROM task WHERE closed_ms IS NULL"), (TOUCHED + YOUNG) as i64, "the touched and the young stay open");
-    assert_eq!(n("SELECT count(*) FROM memory WHERE expires_ms = 253402300799999"), (TOUCHED + YOUNG) as i64, "only their heads keep the protected position");
-    let plan = {
-        let sql = format!(
-            "SELECT t.id, m.id FROM task t JOIN memory m ON {} WHERE t.closed_ms IS NULL AND t.touched_ms IS NULL AND t.id > 0 AND m.state = 'active' AND m.expires_ms = 253402300799999 AND m.occurred_ms + 1 <= 2 ORDER BY t.id LIMIT 200",
-            membaton::policy::TASK_HEAD_ON
-        );
-        query_plan(&conn, &sql, &[])
-    };
-    walks.sort();
-    eprintln!(
-        "P8 idle walk: {} tasks; one page over the whole table {:?} (best {:?}, worst {:?}); {IDLE} closed in {closing:?} over 5 pages; the longest wait of a writer: {worst:?} in the walks, {wait:?} in the closing; plan: {plan}",
-        CLOSED + TOUCHED + YOUNG + IDLE,
-        walks[1],
-        walks[0],
-        walks[2]
-    );
-    // material would be a lock held for a good part of a second; the walk is a primary-key range scan, so the partial index of the plan is not needed
-    assert!(worst.max(wait) < Duration::from_millis(500), "the write lock was held {:?}", worst.max(wait));
-    done("P8 idle walk", t0);
-}
-
-
 // ---- 0020 P8 whole-change review, finding 4: one check beside a few thousand pending sessions ----
 
 /// A few thousand pending sessions of one worktree, each with one closed, attributed turn and an owed handoff as the hooks leave them: most of them
@@ -2562,7 +2602,7 @@ fn p8_a_few_thousand_pending_sessions_are_checked_beside_hook_clients() {
     std::fs::write(home.path().join("settings.json"), file.to_string()).unwrap();
     let core = Arc::new(Core::open(home.path(), "t".repeat(64), membaton::settings::load_from_env(home.path()).settings, common::loaded_git("git"), home.path().join("user")).unwrap());
     let fake = Fake::new([]);
-    core.summarizer.set_test_backend("anthropic", fake.clone());
+    core.summarizer.set_test_backend("anthropic", Arc::new(Doc(fake.clone())));
     let req = |ev: &str, sid: &str, tp: Option<&Path>| HookRequest {
         host: "codex".into(),
         event: ev.into(),

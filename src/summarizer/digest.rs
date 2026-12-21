@@ -4,7 +4,6 @@
 // reading: no prompt or answer text reaches a log, an error or a Debug output here; every log line is fixed or names a label of a safe form.
 
 use super::*;
-use crate::settings::Cap;
 
 /// The session part of an input: its labels, separators, marker and turns (Unicode scalar values).
 const TURNS_MAX: usize = 24_000;
@@ -93,10 +92,7 @@ pub(super) fn next_due(core: &Core, s: &SummarizerSettings, w: i64, round: &mut 
 struct Row {
     turn: i64,
     version: i64,
-    captured_ms: i64,
     closed_ms: i64,
-    task: Option<i64>,
-    epoch: i64,
     worktree: String,
     stop: Option<(String, String, Option<String>)>,
     unit: Option<i64>,
@@ -106,29 +102,26 @@ struct Row {
 
 fn closed_rows(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<Vec<Row>> {
     let mut st = conn.prepare_cached(
-        "SELECT turn, version, closed_ms, task_id, task_epoch, worktree_id, stop_worktree, stop_branch, stop_head, retry_unit, length(prompt), length(answer), captured_ms
+        "SELECT turn, version, closed_ms, worktree_id, stop_worktree, stop_branch, stop_head, retry_unit, length(prompt), length(answer)
            FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL ORDER BY turn",
     )?;
     let rows = st.query_map(params![host, sid], |r| {
-        let stop: Option<String> = r.get(6)?;
+        let stop: Option<String> = r.get(4)?;
         Ok(Row {
             turn: r.get(0)?,
             version: r.get(1)?,
             closed_ms: r.get(2)?,
-            task: r.get(3)?,
-            epoch: r.get(4)?,
-            worktree: r.get(5)?,
-            stop: stop.map(|w| Ok::<_, rusqlite::Error>((w, r.get::<_, Option<String>>(7)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()), r.get(8)?))).transpose()?,
-            unit: r.get(9)?,
-            prompt: r.get::<_, Option<i64>>(10)?.map(|n| n as usize),
-            answer: r.get::<_, Option<i64>>(11)?.map(|n| n as usize),
-            captured_ms: r.get(12)?,
+            worktree: r.get(3)?,
+            stop: stop.map(|w| Ok::<_, rusqlite::Error>((w, r.get::<_, Option<String>>(5)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()), r.get(6)?))).transpose()?,
+            unit: r.get(7)?,
+            prompt: r.get::<_, Option<i64>>(8)?.map(|n| n as usize),
+            answer: r.get::<_, Option<i64>>(9)?.map(|n| n as usize),
         })
     })?;
     rows.collect()
 }
 
-/// One call to make: the session as the look read it with the group's own task, worktree and Stop attribution, and the snapshot.
+/// One call to make: the session as the look read it with the group's own worktree and Stop attribution, and the snapshot.
 pub(super) struct Call {
     pub(super) p: Pending,
     rows: Vec<Row>,
@@ -138,7 +131,7 @@ pub(super) struct Call {
     src: std::cell::RefCell<Src>,
 }
 
-/// The first attribution group of a session, as a call: closed rows cut at a change of task, epoch or worktree, oldest group first; the
+/// The first attribution group of a session, as a call: closed rows cut at a change of worktree, oldest group first; the
 /// exact retry unit while one exists. None: nothing is due (no closed row, the session in use, no Stop attribution stored yet).
 pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64) -> rusqlite::Result<Option<Call>> {
     let (rows, open) = {
@@ -147,8 +140,7 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
         (closed_rows(&conn, p.host.as_str(), &p.session_id)?, open)
     };
     let Some(head) = rows.first() else { return Ok(None) };
-    let key = |r: &Row| (r.task, r.epoch, r.worktree.clone());
-    let group: Vec<Row> = rows.iter().take_while(|r| key(r) == key(head)).cloned().collect();
+    let group: Vec<Row> = rows.iter().take_while(|r| r.worktree == head.worktree).cloned().collect();
     let unit = group.iter().find_map(|r| r.unit);
     let snap: Vec<Row> = match unit {
         Some(u) => group.into_iter().filter(|r| r.unit == Some(u)).collect(),
@@ -166,14 +158,12 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
     // a group whose last row has no stored attribution is not due
     let Some((worktree, branch, head_sha)) = snap.last().and_then(|r| r.stop.clone()) else { return Ok(None) };
     (p.stop_worktree, p.stop_branch, p.stop_head) = (worktree, branch, head_sha);
-    p.task_sel = (snap[0].task, snap[0].epoch);
     Ok(Some(Call { p: p.clone(), rows: snap, unit: unit.is_some(), src: std::cell::RefCell::new(Src::Null) }))
 }
 
 /// Whether the session is still bound as the look read it: the same stored path, project and current worktree (`p.worktree`, the live value at
 /// selection), no pending state of before 0022, no rebase since the selection (the binding fact) and not switched off. A move of the worktree before the look is legitimate (the older group
-/// keeps its own `stop_worktree`); one between selection and an attempt or the finish invalidates the look. The group's task selection is no
-/// part of it, and a hook that only appended (`hook_seq`) leaves it.
+/// keeps its own `stop_worktree`); one between selection and an attempt or the finish invalidates the look. A hook that only appended (`hook_seq`) leaves it.
 fn bound_ok(core: &Core, conn: &Connection, p: &Pending) -> rusqlite::Result<bool> {
     let (h, sid) = (p.host.as_str(), p.session_id.as_str());
     let path = (!p.path.is_empty()).then_some(p.path.as_str());
@@ -182,20 +172,6 @@ fn bound_ok(core: &Core, conn: &Connection, p: &Pending) -> rusqlite::Result<boo
         .optional()?
         .unwrap_or(false);
     Ok(same && bind_of(conn, h, sid)? == p.bind && !exclusion::is_off(conn, &core.summarizer.home, h, sid)?)
-}
-
-/// The first switch of the session's selection after the group of `c`: the epoch of the next waiting group of another selection, or of the live
-/// selection when it moved on; `i64::MAX` when none did.
-pub(super) fn next_switch(conn: &Connection, p: &Pending, last: i64) -> rusqlite::Result<i64> {
-    let (h, sid) = (p.host.as_str(), p.session_id.as_str());
-    let epoch = p.task_sel.1;
-    let later: Option<i64> = conn.query_row(
-        "SELECT min(task_epoch) FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL AND turn > ?3 AND task_epoch > ?4",
-        params![h, sid, last, epoch],
-        |r| r.get(0),
-    )?;
-    let live: Option<i64> = conn.query_row("SELECT task_epoch FROM session WHERE host=?1 AND session_id=?2 AND task_epoch > ?3", params![h, sid, epoch], |r| r.get(0)).optional()?;
-    Ok(later.into_iter().chain(live).min().unwrap_or(i64::MAX))
 }
 
 /// Whether every row of the snapshot still exists, closed, with the version it had.
@@ -568,7 +544,6 @@ fn absent(core: &Core, host: Host, sid: &str, b: &Basis) -> rusqlite::Result<Opt
     }
     if exclusion::mid_kind(&tx, host.as_str(), sid)?.is_none() {
         tx.execute("UPDATE session SET summary_offset=0, summary_item=0 WHERE host=?1 AND session_id=?2", params![host.as_str(), sid])?;
-        excerpt::note_rewind(&tx, host.as_str(), sid, at as u64, false)?;
     }
     tx.commit()?;
     Ok(Some(Src::Absent))
@@ -591,13 +566,12 @@ pub(super) fn scanned(core: &Core, c: &mut Call) -> rusqlite::Result<bool> {
 /// prompt or a Stop is not a rebase); not switched off (`binding_stands`). A conversation that began here goes back to byte 0 (what a changed
 /// file held before the old position is not proven by that position or by a longer file, and a position set over a file that was not there
 /// proves nothing of the one that came); one first seen inside a conversation stays where its scan began, never going into the history it
-/// inherited. Moving a consumed position away from a file that was replaced or shortened is a real rewind: the ranges older checkpoints refer
-/// to are withdrawn as at a shrink. False: the session is bound otherwise now and nothing moved.
-fn rewind(core: &Core, p: &Pending, src: &Src, now: &std::io::Result<Option<FileAt>>) -> rusqlite::Result<bool> {
+/// inherited. False: the session is bound otherwise now and nothing moved.
+fn rewind(core: &Core, p: &Pending, src: &Src) -> rusqlite::Result<bool> {
     // the position the judgment left (None: it moved nothing, whatever the position is now) and where a mid-conversation session goes back to
-    let (left, from, file) = match src {
-        Src::At { file, from, to, .. } => (*to, *from, Some(file)),
-        Src::Absent => (None, None, None),
+    let (left, from) = match src {
+        Src::At { from, to, .. } => (*to, *from),
+        Src::Absent => (None, None),
         Src::Null => return Ok(true),
     };
     let (host, sid) = (p.host, p.session_id.as_str());
@@ -621,7 +595,6 @@ fn rewind(core: &Core, p: &Pending, src: &Src, now: &std::io::Result<Option<File
     if matches!(src, Src::At { .. }) && b.pos != left {
         return Ok(false);
     }
-    let at = b.pos.unwrap_or(0);
     let target = if mid { from.filter(|_| left.is_some()) } else { Some(0) };
     if (mid && left.is_none()) || target == b.pos || (b.pos.is_none() && target == Some(0)) {
         return Ok(true);
@@ -630,14 +603,6 @@ fn rewind(core: &Core, p: &Pending, src: &Src, now: &std::io::Result<Option<File
         return Ok(false);
     }
     tx.execute("UPDATE session SET summary_offset=?3, summary_item=0 WHERE host=?1 AND session_id=?2", params![host.as_str(), sid, target])?;
-    let real = match (now, file) {
-        (Ok(Some(f)), Some(file)) => f.0 != file.0 || f.1 < at as u64,
-        (Err(_), _) => false,
-        _ => true,
-    };
-    if target == Some(0) && at > 0 && real {
-        excerpt::note_rewind(&tx, host.as_str(), sid, at as u64, false)?;
-    }
     tx.commit()?;
     Ok(true)
 }
@@ -669,7 +634,7 @@ pub(super) fn source_holds(core: &Core, c: &Call) -> rusqlite::Result<bool> {
         }
         // the evidence no longer holds (a rebase since the selection, which ends the look, was ruled out by `bound_ok` above): the position goes
         // back first (also when the file cannot be looked at now), then the range is judged again
-        if !rewind(core, p, &src, &now)? {
+        if !rewind(core, p, &src)? {
             return Ok(false);
         }
         if round == 2 || now.is_err() {
@@ -848,14 +813,13 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
     let restart = seen_missing && exclusion::mid_kind(&tx, h, sid)?.is_none();
     if !stands {
         // nothing is completed and the flag stays; only the start of the next judgment is made safe, over the very state this look read
-        if let Some(at) = offset.filter(|a| restart && (*a > 0 || item > 0)) {
+        if offset.is_some_and(|a| restart && (a > 0 || item > 0)) {
             let n = tx.execute(
                 "UPDATE session SET summary_offset=0, summary_item=0 WHERE host=?1 AND session_id=?2 AND legacy=1 AND transcript_path IS ?3 AND summary_offset IS ?4
                    AND summary_item=?5 AND hook_seq=?6 AND project_id=?7",
                 params![h, sid, path, offset, item, hook_seq, project],
             )?;
             if n == 1 {
-                excerpt::note_rewind(&tx, h, sid, at as u64, item > 0)?;
                 tx.commit()?;
             }
         }
@@ -872,9 +836,6 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
         params![h, sid, to, path, offset, item, hook_seq, project],
     )?;
     if n == 1 {
-        if let Some(at) = offset.filter(|a| restart && (*a > 0 || item > 0)) {
-            excerpt::note_rewind(&tx, h, sid, at as u64, item > 0)?;
-        }
         tx.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome) VALUES (?1, ?2, ?3, 'skipped_legacy')", params![w, h, sid])?;
         let fresh = store_labels(&tx, host, sid, &noted)?;
         tx.commit()?;
@@ -887,11 +848,10 @@ pub(super) fn legacy(core: &Core, host: Host, sid: &str, w: i64) -> rusqlite::Re
 
 // ---- the input ----
 
-/// The turns of a snapshot as the input shows them, the typed evidence of the prompts it sends and the work time of the group.
+/// The turns of a snapshot as the input shows them and the typed evidence of the prompts it sends.
 struct Rendered {
     text: String,
     sent: Vec<SentLine>,
-    work: Option<i64>,
 }
 
 fn marker(answers: usize, prompts: usize) -> String {
@@ -964,7 +924,7 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
             lines.push(format!("Assistant: {text}"));
         }
     }
-    Ok(Some(Rendered { text: lines.join("\n"), sent, work: c.rows.iter().map(|r| r.closed_ms).max() }))
+    Ok(Some(Rendered { text: lines.join("\n"), sent }))
 }
 
 // ---- the run ----
@@ -974,20 +934,15 @@ fn render(core: &Core, c: &Call) -> rusqlite::Result<Option<Rendered>> {
 pub(super) enum Take {
     /// Nothing: a failure, a stop, a limit, a guard or a stale result.
     Keep,
-    /// A checkpoint, a skip or a clean-skip: the rows are consumed with the call.
+    /// An applied edit, a skip or a clean-skip: the rows are consumed with the call.
     Consume,
     /// A malformed answer: the first one makes the snapshot a retry unit, the second consumes it (`skipped_malformed`).
     Malformed,
-    /// The write path refused the input, or its event is forgotten: a policy hold on the rows (the forgotten event id, if any).
-    Hold(Option<String>),
 }
 
 /// What stands between a call and its attempt.
 enum Rev {
     Ok,
-    /// An inherited source is gone: the call is not made, the next one chooses its inputs anew.
-    Gone,
-    Forgotten(String),
     /// A row of the snapshot changed or is gone, or the session moved: no call, nothing written.
     Snapshot,
     /// The source is not as the scan judged it and could not be judged anew now: no attempt, nothing charged.
@@ -1009,7 +964,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     if !snapshot_ok(&core.conn(), host, &p.session_id, &c.rows)? {
         return Ok(());
     }
-    // a group with no prompt and no answer to send (controls and analyses keep neither): consumed with its marks, no call, checkpoint, receipt or metrics
+    // a group with no prompt and no answer to send: consumed with its marks, no call, edit or metrics
     if c.rows.iter().all(|r| r.prompt.unwrap_or(0) == 0 && r.answer.unwrap_or(0) == 0) {
         if !source_holds(core, c)? {
             return Ok(());
@@ -1017,66 +972,32 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         return finish(core, s, &first, c, Fin { take: Take::Consume, ..Fin::new(vec![], Fails::Keep) }, w);
     }
     let Some(turns) = render(core, c)? else { return Ok(()) };
-    let prev = previous(core, p, w, false, c.rows.last().map_or(0, |r| r.turn))?;
-    let sel_head = match p.task_sel.0 {
-        Some(t) if t > 0 => policy::task_head(&core.conn(), &p.project_id, &p.stop_worktree, t)?,
-        _ => None,
-    };
+    // the document the input shows (0028 spec 3), read under the author-state gate once; an author whose state cannot be read waits like an
+    // unjudged source: no call, nothing charged, the next look reads it again
+    let Some((doc_text, shown)) = document_input(core, p, w)? else { return Ok(()) };
     let (listed, listing) = standing_listing(core, p, w)?;
     let t0 = Instant::now();
     let wt = scope::worktree_path(&core.conn(), &p.stop_worktree)?;
-    let facts = git_facts(core, p, wt.as_deref().map(Path::new), prev.head_sha.as_deref());
+    let facts = git_facts(core, p, wt.as_deref().map(Path::new));
     let facts_text = facts.render();
-    let inherit = |text: &str, agents: &[String], received: &Option<String>| {
-        let mut s = format!("Previous checkpoint:\n{text}");
-        for x in agents {
-            s.push_str(&format!("\n\nAgent checkpoint (this session, not yet merged):\n{x}"));
-        }
-        if let Some(r) = received {
-            s.push_str(&format!("\n\nHandoff received from another session:\n{r}"));
-        }
-        s
-    };
-    let inherited = inherit(&prev.text, &prev.agents, &prev.received);
     let standing = if listing.is_empty() { String::new() } else { format!("\n\nStanding decisions:\n{listing}") };
-    let input = format!("{inherited}\n\nSession turns since then:\n{}{standing}\n\nGit facts:\n{facts_text}", turns.text);
+    let input = format!("{doc_text}\n\nSession turns since then:\n{}{standing}\n\nGit facts:\n{facts_text}", turns.text);
     let eid = event_id(p.host, &p.session_id, &input);
-    // the forgotten event holds the input before any call (0018 spec 3)
-    if policy::event_forgotten(&core.conn(), &p.project_id, &eid, w)? {
-        return finish(core, s, &first, c, Fin { take: Take::Hold(Some(eid)), ..Fin::new(vec![], Fails::Keep) }, w);
-    }
     // the rule skip's verdict, once per run: a digest holds none of its observations, so it records "no" and the switch stays off
     let failed = rule_failed(core, p, wt.as_deref(), &Part::default(), &facts, w)?;
-    let metrics: Vec<MetricRow> = if core.settings.metrics_enabled {
-        let rule = rule_row(failed, now(), t0);
-        let mut v = vec![(prev.point.to_string(), rule.1, rule.2, 0)];
-        if !prev.agents.is_empty() {
-            v.push(("prev:agent".into(), rule.1, rule.2, prev.agents.len() as i64));
-        }
-        if prev.received.is_some() {
-            v.push(("prev:received_new".into(), rule.1, rule.2, 1));
-        }
-        v.push(rule);
-        v
-    } else {
-        vec![]
-    };
-    let consumed = |rows: Vec<LogRow>| Fin { take: Take::Consume, sources: prev.sources.clone(), recv: prev.recv, metrics: metrics.clone(), ..Fin::new(rows, Fails::Reset) };
+    let metrics: Vec<MetricRow> = if core.settings.metrics_enabled { vec![rule_row(failed, now(), t0)] } else { vec![] };
+    let consumed = |rows: Vec<LogRow>| Fin { take: Take::Consume, metrics: metrics.clone(), ..Fin::new(rows, Fails::Reset) };
     if rule_skip(core.summarizer.rule_on(), failed) {
         return finish(core, s, &first, c, consumed(vec![LogRow::none("skipped_clean")]), w);
-    }
-    // a malformed checkpoint limit refuses a write that raises the worktree's count: no call; nothing is consumed; it waits an hour
-    if core.settings.checkpoints_per_worktree == Cap::Invalid && !may_replace(core, p, &prev)? {
-        return finish(core, s, &first, c, Fin { defer: Some((now() + 60 * MINUTE, "cap_invalid")), ..Fin::new(vec![LogRow::none("cap_invalid")], Fails::Keep) }, now());
     }
     let paths = wt.as_deref().filter(|_| facts.whole()).map(|wt| PathCheck {
         root: PathBuf::from(wt),
         known: facts.known.clone(),
-        seen: format!("{}\n{inherited}\n{facts_text}", turns.text).replace('\\', "/"),
+        seen: format!("{}\n{doc_text}\n{facts_text}", turns.text).replace('\\', "/"),
     });
     let keys = backend::read_env(&core.summarizer.home);
-    // right before every attempt (after the backend's preparation, before a fallback and a correction): the rows, the inherited sources and
-    // the event are as they were. The connection is never held while a provider is called.
+    // right before every attempt (after the backend's preparation, before a fallback and a correction): the rows and the authors of the
+    // document are as they were. The connection is never held while a provider is called.
     let revalidate = || -> rusqlite::Result<Rev> {
         // the scan's judgment of the source is used only while it holds (judged anew when it changed); no file is read under the connection
         if !source_holds(core, c)? {
@@ -1087,34 +1008,19 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || !bound_ok(core, &conn, p)? {
             return Ok(Rev::Snapshot);
         }
-        for id in &prev.sources {
-            if policy::eligible_source(&conn, &p.project_id, *id)?.is_none() {
-                return Ok(Rev::Gone);
-            }
-        }
-        if policy::event_forgotten(&conn, &p.project_id, &eid, w)? {
-            return Ok(Rev::Forgotten(eid.clone()));
+        // an author of the document whose state cannot be read waits like a source that is not judged (the document is withheld)
+        if matches!(handoff::read(&conn, &core.summarizer.home, &p.project_id, &p.stop_worktree, w)?, handoff::Read::Withheld) {
+            return Ok(Rev::Source);
         }
         Ok(Rev::Ok)
-    };
-    let halt = |why: Rev, b: &str| -> rusqlite::Result<()> {
-        match why {
-            Rev::Gone => {
-                core.summarizer.probe("gone");
-                finish(core, s, b, c, Fin { gone: true, ..Fin::new(vec![LogRow::none("source_gone")], Fails::Keep) }, now())
-            }
-            Rev::Forgotten(e) => finish(core, s, b, c, Fin { take: Take::Hold(Some(e)), ..Fin::new(vec![], Fails::Keep) }, now()),
-            Rev::Snapshot | Rev::Source | Rev::Ok => Ok(()),
-        }
     };
     for b in list {
         if !available(&core.conn(), b, now())? {
             continue;
         }
         let Some(backend) = backend_for(core, s, b) else { continue };
-        match revalidate()? {
-            Rev::Ok => {}
-            why => return halt(why, b),
+        if !matches!(revalidate()?, Rev::Ok) {
+            return Ok(());
         }
         match recheck(core, s, b, p, now())? {
             Gate::Go => {}
@@ -1220,7 +1126,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
-                let write = Write { answer, loss, event_id: eid.clone(), own: prev.own.clone(), s_seq: prev.s_seq, left_out, refs, sel_head, work: (turns.work, p.pending_ms.unwrap_or(w)) };
+                let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), left_out, refs };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
             }
             // a malformed answer: retried once on exactly the same turns, then skipped and counted. It is no failure of the provider
@@ -1286,10 +1192,6 @@ pub(super) struct Fin {
     pub(super) take: Take,
     pub(super) fails: Fails,
     pub(super) rows: Vec<LogRow>,
-    /// The inherited inputs of a write: each read again before the rows are consumed.
-    pub(super) sources: Vec<i64>,
-    /// R's receipt number when R was in the input: stored on `written` and `skip` only.
-    pub(super) recv: Option<i64>,
     pub(super) write: Option<Write>,
     pub(super) metrics: Vec<MetricRow>,
     pub(super) stop: Option<&'static str>,
@@ -1298,15 +1200,13 @@ pub(super) struct Fin {
     pub(super) seen: Vec<Seen>,
     pub(super) hint: Option<i64>,
     pub(super) defer: Option<(i64, &'static str)>,
-    /// An inherited source was confirmed gone before an attempt: the outcome is `source_gone` whatever the sources are at the finish.
-    pub(super) gone: bool,
     /// The result is of a call whose source was no longer as judged: applied like a lost snapshot, nothing but the ledger and the backend's state.
     pub(super) void: bool,
 }
 
 impl Fin {
     pub(super) fn new(rows: Vec<LogRow>, fails: Fails) -> Fin {
-        Fin { take: Take::Keep, fails, rows, sources: vec![], recv: None, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, gone: false, void: false }
+        Fin { take: Take::Keep, fails, rows, write: None, metrics: vec![], stop: None, limit: None, fin_row: 0, seen: vec![], hint: None, defer: None, void: false }
     }
     fn stopped(cause: &'static str, rows: Vec<LogRow>) -> Fin {
         Fin { stop: Some(cause), ..Fin::new(rows, Fails::Keep) }
@@ -1316,7 +1216,7 @@ impl Fin {
     }
 }
 
-/// Deletes exactly the snapshot's (row, version) pairs and keeps each identity as a mark until the checkpoint retention of its turn ends.
+/// Deletes exactly the snapshot's (row, version) pairs and keeps each identity as a mark until the retention of its turn ends.
 fn consume(core: &Core, tx: &Connection, c: &Call) -> rusqlite::Result<()> {
     let (h, sid) = (c.p.host.as_str(), c.p.session_id.as_str());
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
@@ -1331,7 +1231,7 @@ fn consume(core: &Core, tx: &Connection, c: &Call) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Applies the outcome of a call to backend `b` in one transaction: the write, the rows' fate, `fails` and `retry_ms`, `handoff`, the
+/// Applies the outcome of a call to backend `b` in one transaction: the edit, the rows' fate, `fails` and `retry_ms`, `handoff`, the
 /// backend's stop or pause, the vendor episode and the `summary_log` rows. A snapshot that is no longer as it was, or a session that moved on,
 /// changes nothing of the session and the rows: only the call's ledger and the backend's own state are recorded, its rows marked `stale`.
 pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: Fin, w: i64) -> rusqlite::Result<()> {
@@ -1360,7 +1260,8 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                 && !turn::expired_known(core, &tx, w, c.rows.iter().map(|r| r.closed_ms)).unwrap_or_else(|_| {
                     log(core, h, RECHECK_FAILED);
                     true
-                }) =>
+                })
+                && f.write.as_ref().map_or(Ok(true), |wr| document_holds(core, &tx, p, &wr.shown, w))? =>
         {
             Some(x)
         }
@@ -1369,116 +1270,23 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     if cur.is_none() {
         // not applied: the call still counts (its latency and tokens stay), but no row claims an effect it did not have. Every attempt that
         // reached a backend is one `stale` row, a failure or a stop included
-        for r in rows.iter_mut().filter(|r| r.prompt_sha.is_some() || matches!(r.outcome, "source_gone" | "cap_invalid")) {
+        for r in rows.iter_mut().filter(|r| r.prompt_sha.is_some()) {
             r.outcome = "stale";
         }
     }
     if let Some((seq_now, fails, ..)) = cur.as_ref().map(|(a, _, c, d, ..)| (*a, *c, d)) {
-        let mut gone = false;
-        let mut capped = false;
-        let mut refused: Option<Option<String>> = None;
-        let mut written: Option<i64> = None;
-        if f.gone {
-            gone = true;
-        } else if matches!(f.take, Take::Consume) {
-            for id in &f.sources {
-                if policy::eligible_source(&tx, &p.project_id, *id)?.is_none() {
-                    gone = true;
-                    break;
-                }
-            }
-        }
-        if gone {
-            rows[f.fin_row].outcome = "source_gone";
-            let n: i64 = tx.query_row(
-                "SELECT count(*) FROM summary_log WHERE host=?1 AND session_id=?2 AND outcome='source_gone'
-                   AND rowid > coalesce((SELECT max(rowid) FROM summary_log WHERE host=?1 AND session_id=?2
-                     AND outcome IN ('written', 'skip', 'skipped_clean', 'rejected')), 0)",
-                params![h, sid],
-                |r| r.get(0),
-            )?;
-            tx.execute("UPDATE session SET retry_ms=?3, retry_reason='source_gone' WHERE host=?1 AND session_id=?2", params![h, sid, w + retry_after(n + 1, s).min(60 * MINUTE)])?;
-        } else if let Some(Write { answer: a, loss, event_id: eid, own, s_seq, left_out, refs: links, sel_head, work }) = &f.write {
-            // a result of a run whose selection is no longer the one it began with is kept apart: no later input takes it for work of the
-            // current selection, and no waiting handoff look resolves to it
-            let seg = !policy::selection_is(&tx, h, sid, p.task_sel)?;
-            let git = GitState { branch: p.stop_branch.clone(), head_sha: p.stop_head.clone() };
-            let o = Origin { project_id: &p.project_id, worktree_id: &p.stop_worktree, host: h, session_id: Some(sid), trust: Trust::Agent, git: &git, daemon_token: Some(&core.token), language: Some(&core.language) };
-            fn refs(v: &[String]) -> Vec<&str> {
-                v.iter().map(String::as_str).collect()
-            }
-            let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-            let mut ck = CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &f.sources, event_id: Some(eid), work_ms: None };
-            let mut supersede = own.clone();
-            if let Some(sq) = s_seq {
-                let mut st = tx.prepare(
-                    "SELECT id FROM memory WHERE project_id=?1 AND worktree_id=?2 AND host=?3 AND session_id=?4 AND kind='checkpoint'
-                       AND state='active' AND substr(event_id, 1, 4)='sum-' AND seq <= ?5",
-                )?;
-                supersede.extend(st.query_map(params![p.project_id, p.stop_worktree, h, sid, sq], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()?);
-            }
-            let forgotten_id = policy::event_forgotten(&tx, &p.project_id, eid, w)?.then(|| eid.clone());
-            let now = policy::clock(&tx, w)?.now;
-            ck.work_ms = Some(work_time(&tx, p, work.0.unwrap_or(work.1), now)?);
-            let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(&tx, &p.project_id, now, &[id])?.is_empty()) };
-            let mut decisions = Vec::new();
-            for id in &links.decisions {
-                if decisions.len() < policy::MAX_REFERENCES && live(*id)? {
-                    decisions.push(*id);
-                }
-            }
-            let cont = policy::continuation(&tx, &p.project_id, &p.stop_worktree, (h, sid), p.task_sel, *sel_head, &f.sources, &a.goal)?;
-            let outcome = if forgotten_id.is_some() { Outcome::Forgotten } else { policy::write_summary_in(&tx, &o, &ck, &core.settings, w, &supersede, &decisions, cont)? };
-            match outcome {
-                Outcome::Written { replayed, id, .. } => {
-                    written = Some(id);
-                    if seg && !replayed {
-                        policy::segregate(&tx, id)?;
-                    }
-                    // a digest checkpoint records no `memory_range`: it has no whole-record range of the transcript
-                    if !replayed {
-                        let mut flagged = 0;
-                        for (id, digest) in &links.conflicts {
-                            if flagged < MAX_CONFLICTS && live(*id)? {
-                                flagged += 1;
-                                if tx.execute("INSERT OR IGNORE INTO decision_flag(memory_id, kind, worktree_id, at_ms, detail) VALUES (?1, 'conflict', '', ?2, ?3)", params![id, now, digest])? == 1 {
-                                    policy::standing_event(&tx, &p.project_id, *id, "flagged", now)?;
-                                }
-                            }
-                        }
-                    }
-                    if let Some((script, n)) = left_out
-                        && !replayed
-                    {
-                        log(core, h, &format!("language: {script}, {n} items left out"));
-                    }
-                    if core.settings.metrics_enabled && !replayed {
-                        for (point, (items, chars)) in [("fit:dropped", loss.dropped), ("fit:cut", loss.cut), ("fit:language", (left_out.map_or(0, |l| l.1), 0))] {
-                            if items > 0 {
-                                tx.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL)", params![w, h, sid, point, items, chars])?;
-                            }
-                        }
-                    }
-                }
-                Outcome::LimitInvalid(_) => {
-                    capped = true;
-                    rows[f.fin_row].outcome = "cap_invalid";
-                    tx.execute("UPDATE session SET retry_ms=?3, retry_reason='cap_invalid' WHERE host=?1 AND session_id=?2", params![h, sid, w + 60 * MINUTE])?;
-                }
-                // the write path refused it (forgotten, a conflicting event, a rejected input): a durable hold on these rows
-                _ => {
-                    rows[f.fin_row].outcome = "rejected";
-                    refused = Some(forgotten_id);
-                }
-            }
-        }
-        let take = match (&f.take, gone || capped, refused) {
-            (_, true, _) => Take::Keep,
-            (_, _, Some(e)) => Take::Hold(e),
-            (t, _, None) => t.clone(),
+        // a refusal of the edit path (a conflicting event key or a limit the fitting should have kept: no real run reaches it): the rows are
+        // kept and the call backs off like a failed one
+        let refused = match &f.write {
+            Some(wr) => apply_edit(core, &tx, p, wr, w)?,
+            None => false,
         };
+        if refused {
+            rows[f.fin_row].outcome = "rejected";
+        }
+        let take = if refused { Take::Keep } else { f.take.clone() };
         let progress = matches!(take, Take::Consume) || matches!(take, Take::Malformed) && c.unit;
-        match if gone || capped { Fails::Keep } else { f.fails } {
+        match if refused { Fails::Bump } else { f.fails } {
             Fails::Reset => {
                 tx.execute("UPDATE session SET fails=0, retry_ms=NULL, retry_reason=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
             }
@@ -1500,14 +1308,6 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                     tx.execute("UPDATE turn SET malformed=1, retry_unit=?5 WHERE host=?1 AND session_id=?2 AND turn=?3 AND version=?4", params![h, sid, r.turn, r.version, unit])?;
                 }
             }
-            Take::Hold(event) => {
-                let ids = serde_json::to_string(&c.rows.iter().map(|r| (r.turn, r.captured_ms)).collect::<Vec<_>>()).unwrap_or_default();
-                tx.execute(
-                    "UPDATE session SET hold_reason='policy', hold_record_sha=?3, hold_settings_sha=?4 WHERE host=?1 AND session_id=?2",
-                    params![h, sid, ids, event],
-                )?;
-                log(core, h, "hold: the write path refused this input; it is not sent again until the refusal is restored or its rows are gone");
-            }
             Take::Keep => {}
         }
         if progress {
@@ -1523,9 +1323,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
                 }
             }
         }
-        if let Some((until, reason)) = f.defer
-            && !gone
-        {
+        if let Some((until, reason)) = f.defer {
             tx.execute(
                 "UPDATE session SET retry_ms=?3, retry_reason=?4 WHERE host=?1 AND session_id=?2 AND (retry_ms IS NULL OR retry_ms < ?3)",
                 params![h, sid, until, reason],
@@ -1537,20 +1335,9 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             if !rest && seq_now == p.stop_seq {
                 tx.execute("UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
             }
-            if let Some(head) = written
-                && !rest
-                && seq_now == p.stop_seq
-            {
-                crate::taskctl::resolve_intents(&tx, h, sid, p.stop_seq, head)?;
-            }
             // the handoff ends with the last closed row: a later group of the same wait is still due by it
             if !rest {
                 tx.execute("UPDATE session SET handoff=0 WHERE host=?1 AND session_id=?2", params![h, sid])?;
-            }
-            if let Some(n) = f.recv
-                && matches!(rows[f.fin_row].outcome, "written" | "skip")
-            {
-                tx.execute("UPDATE session SET recv_rowid=?3 WHERE host=?1 AND session_id=?2", params![h, sid, n])?;
             }
         }
     }
@@ -1586,4 +1373,152 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         )?;
     }
     tx.commit()
+}
+
+// ---- the document ----
+
+/// The part of an input that shows the handoff document of the group's worktree (0028 spec 3): its goal, each section's free room and every
+/// item as `- [id] text`, or "(empty)" for an absent, empty or expired document, with the state the run keeps. None: an author's state cannot
+/// be established, the document is withheld and the run waits.
+fn document_input(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Option<(String, Shown)>> {
+    let conn = core.conn();
+    let doc = match handoff::read(&conn, &core.summarizer.home, &p.project_id, &p.stop_worktree, w)? {
+        handoff::Read::Withheld => return Ok(None),
+        handoff::Read::Doc(d) => d,
+    };
+    let now = policy::clock(&conn, w)?.now;
+    let state = handoff::load(&conn, &p.project_id, &p.stop_worktree)?.map(|d| (d.base_rev, d.revision, !d.live(now)));
+    let Some(doc) = doc.filter(|d| !d.is_empty()) else {
+        return Ok(Some(("Handoff document:\n(empty)".into(), Shown { state, ids: vec![] })));
+    };
+    let mut out = vec!["Handoff document:".to_string(), format!("Goal: {}", if doc.goal.is_empty() { "(none)".into() } else { clean(core, &doc.goal) })];
+    for s in Section::ALL {
+        let items: Vec<&handoff::Item> = doc.section(s).collect();
+        let (max_items, max_chars) = s.limit();
+        let used: usize = items.iter().map(|i| i.text.chars().count()).sum();
+        out.push(format!("{} (room: {} items, {} characters):", s.name(), max_items.saturating_sub(items.len()), max_chars.saturating_sub(used)));
+        out.extend(items.iter().map(|i| format!("- [{}] {}", i.id, clean(core, &i.text))));
+    }
+    let ids = doc.items.iter().map(|i| i.id).collect();
+    Ok(Some((out.join("\n"), Shown { state, ids })))
+}
+
+/// Whether the document is still the one the input showed, read inside the outcome transaction (0028 spec 3): the authors' states can be
+/// established, and the document was not created, deleted, expired or given a new `base_rev` since, and no edit since removed an item or
+/// changed the goal (`handoff_rev` flags); edits that only added items leave it valid.
+fn document_holds(core: &Core, tx: &Connection, p: &Pending, shown: &Shown, w: i64) -> rusqlite::Result<bool> {
+    if matches!(handoff::read(tx, &core.summarizer.home, &p.project_id, &p.stop_worktree, w)?, handoff::Read::Withheld) {
+        return Ok(false);
+    }
+    let now = policy::clock(tx, w)?.now;
+    let head: Option<(i64, i64, i64)> = tx
+        .query_row("SELECT base_rev, revision, expires_ms FROM handoff WHERE worktree_id=?1 AND project_id=?2", params![p.stop_worktree, p.project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    match (shown.state, head) {
+        (None, None) => Ok(true),
+        (Some((base, rev, expired)), Some((b, r, exp))) => {
+            if b != base || (exp <= now) != expired {
+                return Ok(false);
+            }
+            if r == rev {
+                return Ok(true);
+            }
+            // the edits since must be readable (a revision's row can be gone) and only additions
+            let (known, flagged): (bool, bool) = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM handoff_rev WHERE worktree_id=?1 AND revision=?3),
+                        EXISTS(SELECT 1 FROM handoff_rev WHERE worktree_id=?1 AND revision>?2 AND (removed=1 OR goal_changed=1 OR cleared=1))",
+                params![p.stop_worktree, rev, r],
+                |x| Ok((x.get(0)?, x.get(1)?)),
+            )?;
+            Ok(known && !flagged)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Applies a summary's edit to the document of the group's worktree inside the outcome transaction. `remove` acts only on the ids the input
+/// showed (any other is ignored and counted `fit:unknown_id`); an added item equal to one of its section is not added (`fit:duplicate`);
+/// a section over its count or characters after the edit drops its oldest items (`fit:dropped`). Conflicts are verified and flagged as ever.
+/// True: the edit path refused the edit.
+fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> rusqlite::Result<bool> {
+    let (h, sid) = (p.host.as_str(), p.session_id.as_str());
+    let now = policy::clock(tx, w)?.now;
+    let tok = Some(core.token.as_str());
+    let a = &wr.answer;
+    let doc = handoff::get(tx, &p.project_id, &p.stop_worktree, now)?;
+    let mut remove: Vec<i64> = Vec::new();
+    let mut unknown = 0i64;
+    for id in &a.remove {
+        if remove.contains(id) {
+            continue;
+        }
+        if wr.shown.ids.contains(id) { remove.push(*id) } else { unknown += 1 }
+    }
+    let mut dropped = wr.loss.dropped;
+    let mut duplicates = 0i64;
+    let mut add: Vec<(Section, String)> = Vec::new();
+    for s in Section::ALL {
+        let (max_items, max_chars) = s.limit();
+        // the section as it will stand, oldest first: what is left of the document, then the new items
+        let mut list: Vec<(Option<i64>, String, String)> = doc.iter().flat_map(|d| d.section(s)).filter(|i| !remove.contains(&i.id)).map(|i| (Some(i.id), i.text.clone(), i.text.clone())).collect();
+        for t in a.add.of(s) {
+            let st = handoff::stored(t, tok);
+            if st.trim().is_empty() {
+                continue;
+            }
+            if list.iter().any(|(_, x, _)| *x == st) {
+                duplicates += 1;
+            } else {
+                list.push((None, st, t.clone()));
+            }
+        }
+        let chars = |l: &[(Option<i64>, String, String)]| l.iter().map(|(_, t, _)| t.chars().count()).sum::<usize>();
+        let mut start = 0;
+        while list.len() - start > max_items || chars(&list[start..]) > max_chars {
+            let (id, t, _) = &list[start];
+            dropped = (dropped.0 + 1, dropped.1 + t.chars().count() as i64);
+            remove.extend(*id);
+            start += 1;
+        }
+        add.extend(list[start..].iter().filter(|(id, ..)| id.is_none()).map(|(_, _, t)| (s, t.clone())));
+    }
+    let goal = (!a.goal.trim().is_empty()).then_some(a.goal.as_str());
+    let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove, event_id: Some(&wr.event_id) };
+    let who = handoff::Who { actor: handoff::Actor::Summarizer, host: h, session: Some(sid) };
+    let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);
+    let ctx = handoff::Ctx { token: Some(&core.token), language: None, retention_ms: keep };
+    let out = handoff::edit_in(tx, &p.project_id, &p.stop_worktree, &who, &e, &ctx, w)?;
+    match out.outcome {
+        handoff::Outcome::Replayed => return Ok(false),
+        handoff::Outcome::Applied { .. } | handoff::Outcome::Unchanged => {}
+        _ => return Ok(true),
+    }
+    let live = |id: i64| -> rusqlite::Result<bool> { Ok(!policy::live_standing_titles(tx, &p.project_id, now, &[id])?.is_empty()) };
+    let mut flagged = 0;
+    for (id, digest) in &wr.refs.conflicts {
+        if flagged < MAX_CONFLICTS && live(*id)? {
+            flagged += 1;
+            if tx.execute("INSERT OR IGNORE INTO decision_flag(memory_id, kind, worktree_id, at_ms, detail) VALUES (?1, 'conflict', '', ?2, ?3)", params![id, now, digest])? == 1 {
+                policy::standing_event(tx, &p.project_id, *id, "flagged", now)?;
+            }
+        }
+    }
+    if let Some((script, n)) = wr.left_out {
+        log(core, h, &format!("language: {script}, {n} items left out"));
+    }
+    if core.settings.metrics_enabled {
+        let points = [
+            ("fit:dropped", dropped.0, dropped.1),
+            ("fit:cut", wr.loss.cut.0, wr.loss.cut.1),
+            ("fit:language", wr.left_out.map_or(0, |l| l.1), 0),
+            ("fit:duplicate", duplicates, 0),
+            ("fit:unknown_id", unknown, 0),
+        ];
+        for (point, items, chars) in points {
+            if items > 0 {
+                tx.execute("INSERT INTO metrics(at_ms, host, session_id, point, items, chars, est_tokens, latency_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL)", params![w, h, sid, point, items, chars])?;
+            }
+        }
+    }
+    Ok(false)
 }

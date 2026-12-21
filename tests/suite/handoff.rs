@@ -10,7 +10,7 @@ use membaton::git;
 use membaton::handoff::{self, Actor, Ctx, Document, Edit, Outcome, Read, Section, Who};
 use membaton::language::Language;
 use membaton::memcli;
-use membaton::policy::{self, CheckpointInput, Origin, PruneOutcome, PurgeOutcome, RetentionOutcome, Shift, Target, Trust};
+use membaton::policy::{self, PruneOutcome, PurgeOutcome, RetentionOutcome, Shift, Target, Trust};
 use membaton::scope::Host;
 use membaton::settings::{Loaded, Settings};
 use membaton::setup::Ui;
@@ -77,10 +77,11 @@ fn real_git() -> PathBuf {
 /// A checkpoint by an agent of the session in the worktree of project "p".
 #[allow(clippy::too_many_arguments)]
 fn ckpt(c: &mut Connection, host: &str, sid: &str, wt: &str, goal: &str, changed: &[&str], open: &[&str], next: &[&str], sources: &[i64], w: i64) -> i64 {
-    let g = gs("main", Some('a'));
-    let o = Origin { project_id: "p", worktree_id: wt, host, session_id: Some(sid), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-    let i = CheckpointInput { goal, changed, why: "Because the old one was slow", verified: &["cargo test is green"], open, next, source_ids: sources, event_id: None, work_ms: None };
-    written(policy::write_checkpoint(c, &o, &i, &st(), w).unwrap()).0
+    // the retired writer gave a checkpoint 30 days (retention.checkpoint); an unfinished one also held a protected position (hold_unfinished, for the fixtures that need it)
+    let id = Legacy { changed, why: "Because the old one was slow", open, next, worktree: wt, host, expires_ms: Some(w + MONTH), ..Legacy::new(sid, goal, sources) }.seed(c, w);
+    // the retired writer also kept the verified list in the body
+    c.execute("UPDATE memory SET body = json_set(body, '$.verified', json('[\"cargo test is green\"]')) WHERE id = ?1", [id]).unwrap();
+    id
 }
 
 fn texts_of(d: &Document, s: Section) -> Vec<String> {
@@ -544,11 +545,8 @@ fn a_forget_answer_says_a_document_may_hold_a_copy_whenever_the_bound_project_ha
     // a document that holds something: a decision-only forget (no checkpoint anywhere) says so, and so does a checkpoint's
     rig.two_authors();
     assert_eq!(may(decide("with-document")), json!(true));
-    let g = gs("main", Some('a'));
     let (project, worktree) = (rig.project.clone(), rig.worktree.clone());
-    let o = Origin { project_id: &project, worktree_id: &worktree, host: "codex", session_id: Some("S1"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-    let i = CheckpointInput { goal: "G", changed: &["c"], why: "", verified: &[], open: &[], next: &[], source_ids: &[], event_id: None, work_ms: None };
-    let cp = written(policy::write_checkpoint(&mut rig.core.conn(), &o, &i, &st(), policy::wall_ms()).unwrap()).0;
+    let cp = Legacy { changed: &["c"], worktree: &worktree, project: &project, ..Legacy::new("S1", "G", &[]) }.seed(&rig.core.conn(), policy::wall_ms());
     assert_eq!(may(cp), json!(true));
 }
 
@@ -583,37 +581,36 @@ fn reads_and_writes_by_key_stay_within_the_hook_budget_for_a_full_document_of_24
 
 #[test]
 fn a_forget_removes_the_seeded_goal_and_items_of_its_checkpoint_and_nothing_else() {
-    let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &["Next X"], &[], T0);
-    assert_eq!(handoff::seed(&d.conn, T0, MONTH).unwrap().documents, 1);
-    let seeded = doc(&d.conn);
+    // seeded by the real migration (the seed reads task objects that only a schema-12 database has)
+    let mut id = 0;
+    let (_dir, _home, mut c, at) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &["Next X"], &[], n));
+    let seeded = doc(&c);
     assert_eq!(seeded.goal, "Goal X");
     assert!(seeded.goal_by.as_ref().unwrap().source == Some(id) && seeded.items.iter().all(|i| i.by.source == Some(id)), "{seeded:?}");
-    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
-    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &st(), T0 + 2000).unwrap();
-    let after = doc(&d.conn);
+    applied(&put(&mut c, &B, add(Section::Agreed, "Manual note"), at + 1000));
+    forget_confirmed(&mut c, "p", Target::Id(id), Trust::User, &st(), at + 2000).unwrap();
+    let after = doc(&c);
     assert_eq!((after.goal.as_str(), after.items.len(), texts_of(&after, Section::Agreed)), ("", 1, vec!["Manual note".to_string()]));
     assert_eq!(after.base_rev, seeded.base_rev, "a cut keeps the content's beginning");
-    let last: (String, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    let last: (String, i64, i64) = c.query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert_eq!(last, ("user".to_string(), 1, 1));
 }
 
 #[test]
 fn a_purge_clears_every_document_of_the_project_and_nothing_of_another_project() {
-    let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], T0);
-    handoff::seed(&d.conn, T0, MONTH).unwrap();
-    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
-    applied(&handoff::edit(&mut d.conn, "p", "w2", &A, &add(Section::Open, "elsewhere"), &ctx(), T0 + 2000).unwrap());
-    applied(&handoff::edit(&mut d.conn, "q", "wq", &A, &add(Section::Open, "another project"), &ctx(), T0 + 3000).unwrap());
-    let plan = policy::purge_plan(&mut d.conn, "p", Target::Id(id), &st(), T0 + 4000).unwrap().unwrap();
-    assert_eq!(plan.documents, [("w".to_string(), doc(&d.conn).revision), ("w2".to_string(), handoff::load(&d.conn, "p", "w2").unwrap().unwrap().revision)]);
-    let PurgeOutcome::Done(p) = policy::purge_planned(&mut d.conn, "p", Target::Id(id), &[id], &plan.documents, &st(), T0 + 5000).unwrap() else { panic!("done") };
+    let mut id = 0;
+    let (_dir, _home, mut c, at) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], n));
+    applied(&put(&mut c, &B, add(Section::Agreed, "Manual note"), at + 1000));
+    applied(&handoff::edit(&mut c, "p", "w2", &A, &add(Section::Open, "elsewhere"), &ctx(), at + 2000).unwrap());
+    applied(&handoff::edit(&mut c, "q", "wq", &A, &add(Section::Open, "another project"), &ctx(), at + 3000).unwrap());
+    let plan = policy::purge_plan(&mut c, "p", Target::Id(id), &st(), at + 4000).unwrap().unwrap();
+    assert_eq!(plan.documents, [("w".to_string(), doc(&c).revision), ("w2".to_string(), handoff::load(&c, "p", "w2").unwrap().unwrap().revision)]);
+    let PurgeOutcome::Done(p) = policy::purge_planned(&mut c, "p", Target::Id(id), &[id], &plan.documents, &st(), at + 5000).unwrap() else { panic!("done") };
     assert_eq!(p.documents, 2);
-    assert!(doc(&d.conn).is_empty() && handoff::load(&d.conn, "p", "w2").unwrap().unwrap().is_empty());
-    assert!(handoff::documents(&d.conn, "p").unwrap().is_empty());
-    assert_eq!(handoff::load(&d.conn, "q", "wq").unwrap().unwrap().items.len(), 1, "another project's document stays");
-    assert!(!exists(&d.conn, id));
+    assert!(doc(&c).is_empty() && handoff::load(&c, "p", "w2").unwrap().unwrap().is_empty());
+    assert!(handoff::documents(&c, "p").unwrap().is_empty());
+    assert_eq!(handoff::load(&c, "q", "wq").unwrap().unwrap().items.len(), 1, "another project's document stays");
+    assert!(!exists(&c, id));
 }
 
 #[test]
@@ -655,8 +652,8 @@ fn session_row(c: &Connection, sid: &str, wt: &str, project: &str) {
 
 fn closed_turn(c: &Connection, sid: &str, turn: i64, rid: &str, wt: &str) {
     c.execute(
-        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version, task_id, task_epoch, worktree_id, close_gen, close_end, stop_worktree, malformed)
-         VALUES ('codex', ?1, ?2, ?3, 'p', '[[0,1]]', 'a', '[[0,1]]', 0, ?4, ?5, 1, NULL, 0, ?6, 1, 500, ?6, 0)",
+        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version, worktree_id, close_gen, close_end, stop_worktree, malformed)
+         VALUES ('codex', ?1, ?2, ?3, 'p', '[[0,1]]', 'a', '[[0,1]]', 0, ?4, ?5, 1, ?6, 1, 500, ?6, 0)",
         params![sid, turn, rid, T0 - 2000, T0 - 1000, wt],
     )
     .unwrap();
@@ -736,14 +733,13 @@ fn a_deleting_edit_on_an_expired_document_restarts_it_and_uses_the_current_reten
 
 #[test]
 fn a_forget_on_an_expired_document_wipes_it_with_the_settings_retention() {
-    let mut d = db();
-    let id = ckpt(&mut d.conn, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], T0);
-    handoff::seed(&d.conn, T0, MONTH).unwrap();
-    applied(&put(&mut d.conn, &B, add(Section::Agreed, "Manual note"), T0 + 1000));
-    let late = T0 + 31 * D;
-    walk(&d.conn, late);
-    forget_confirmed(&mut d.conn, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
-    let now = doc(&d.conn);
+    let mut id = 0;
+    let (_dir, _home, mut c, at) = migrate(|c, n| id = ckpt(c, "codex", "S1", "w", "Goal X", &["Changed X"], &["Open X"], &[], &[], n));
+    applied(&put(&mut c, &B, add(Section::Agreed, "Manual note"), at + 1000));
+    let late = at + 31 * D;
+    walk(&c, late);
+    forget_confirmed(&mut c, "p", Target::Id(id), Trust::User, &days(7), late).unwrap();
+    let now = doc(&c);
     assert!(now.is_empty(), "the note of another author is not revived: {now:?}");
     assert_eq!((now.base_rev, now.expires_ms - now.updated_ms), (now.revision, 7 * D));
 }
@@ -802,6 +798,13 @@ fn an_exclusion_finds_documents_through_the_author_indexes_among_many_unrelated_
 }
 
 /// Checkpoints of one worktree, finished, newest last: ids oldest first.
+/// The seed on a schema-13 database made to look like schema 12 for it: the task objects, with each unfinished checkpoint heading its own open task.
+fn seed_with_tasks(c: &Connection, now: i64) -> handoff::Seeded {
+    add_task_objects(c);
+    hold_unfinished(c);
+    handoff::seed(c, now, MONTH).unwrap()
+}
+
 fn history(c: &mut Connection, n: usize, at: i64) -> Vec<i64> {
     (0..n).map(|i| ckpt(c, "codex", "S1", "w", &format!("Goal {i}"), &[&format!("changed {i}")], &[], &[], &[], at + i as i64)).collect()
 }
@@ -817,7 +820,7 @@ fn the_seed_walks_the_work_order_in_pages_and_reads_bodies_only_for_what_it_take
     for id in &ids[ids.len() - 70..] {
         d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")]).unwrap();
     }
-    let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+    let s = seed_with_tasks(&d.conn, T0 + 1000);
     let doc = doc(&d.conn);
     assert_eq!(doc.goal, format!("Goal {}", 400 - 71), "the newest eligible one, after the 70 skipped");
     assert_eq!(texts_of(&doc, Section::Open), ["Head two open", "Head one open"], "newest head first");
@@ -835,7 +838,7 @@ fn the_seed_stops_reading_heads_once_open_and_next_are_full() {
         ckpt(&mut d.conn, "codex", &format!("H{i}"), "w", &format!("Head {i}"), &[], &[&format!("open {i}")], &[&format!("next {i}")], &[], T0 + i);
     }
     ckpt(&mut d.conn, "codex", "S1", "w", "Newest", &["done"], &[], &[], &[], T0 + 100);
-    let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+    let s = seed_with_tasks(&d.conn, T0 + 1000);
     assert_eq!(texts_of(&doc(&d.conn), Section::Open).len(), 4);
     assert_eq!(s.bodies, 1 + 4, "four heads fill open and next; the other six are not read");
 }
@@ -921,9 +924,10 @@ fn an_empty_edit_with_an_event_key_is_recorded_replayed_and_conflicts() {
 
 // ---- the migration to schema 13 and its seed ----
 
-/// A database at schema 12 built by \`build\` (which writes through the current code on a fresh database, written at \`n\`, the wall clock), then
-/// migrated by opening it: (folder, home, the migrated connection, n).
-fn migrate(build: impl FnOnce(&mut Connection, i64)) -> (TempDir, PathBuf, Connection, i64) {
+/// A database at schema 12 built by build (which writes legacy checkpoint rows on a fresh database, written at n, the wall clock), given the task
+/// objects schema 12 had (an unfinished checkpoint heads its own open task, as the retired writer made it), changed by tweak (a task closed, a deadline
+/// moved), then migrated by opening it: (folder, home, the migrated connection, n).
+fn migrate_with(build: impl FnOnce(&mut Connection, i64), tweak: impl FnOnce(&Connection, i64)) -> (TempDir, PathBuf, Connection, i64) {
     let dir = TempDir::new("hmig");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -933,10 +937,17 @@ fn migrate(build: impl FnOnce(&mut Connection, i64)) -> (TempDir, PathBuf, Conne
         let mut c = db::open(&path).unwrap();
         policy::clock(&c, at).unwrap();
         build(&mut c, at);
+        add_task_objects(&c);
+        hold_unfinished(&c);
+        tweak(&c, at);
         to_schema_12(&c);
     }
     let c = db::open(&path).unwrap();
     (dir, home, c, at)
+}
+
+fn migrate(build: impl FnOnce(&mut Connection, i64)) -> (TempDir, PathBuf, Connection, i64) {
+    migrate_with(build, |_, _| {})
 }
 
 fn at(c: &Connection, wt: &str) -> Option<Document> {
@@ -947,12 +958,12 @@ fn hook_log(home: &Path) -> String {
     std::fs::read_to_string(home.join("logs").join("hook.log")).unwrap_or_default()
 }
 
+/// The checkpoint rows as the migration must leave them (identity, state and order; the expiry is judged apart) and the marker rows.
 fn snapshot(c: &Connection) -> String {
     let q = |sql: &str| -> String { c.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(";") };
     format!(
-        "{} | {} | {}",
-        q("SELECT id||':'||kind||':'||state||':'||expires_ms||':'||coalesce(task_id,'-')||':'||seq FROM memory ORDER BY id"),
-        q("SELECT id||':'||head_id||':'||head_expires_ms||':'||coalesce(closed_ms,'-') FROM task ORDER BY id"),
+        "{} | {}",
+        q("SELECT id||':'||kind||':'||state||':'||seq FROM memory ORDER BY id"),
         q("SELECT k||'='||v FROM meta WHERE k NOT IN ('schema_version', 'next_seq', 'high_water_ms') AND k NOT LIKE 'handoff%' ORDER BY k")
     )
 }
@@ -987,11 +998,12 @@ fn unfinished_work_seeds_its_open_and_next_items() {
 
 #[test]
 fn several_open_tasks_add_only_their_open_and_next_items_to_the_first_checkpoints_document() {
-    let (_d, _h, c, _) = migrate(|c, n| {
+    let (_d, _h, c, _) = migrate_with(|c, n| {
         ckpt(c, "codex", "S1", "w", "Task one", &["one changed"], &["Task one open"], &["Task one next"], &[], n);
         ckpt(c, "codex", "S4", "w", "Task closed", &[], &["Closed task open"], &[], &[], n + 500);
         ckpt(c, "claude", "S2", "w", "Task two", &["two changed"], &["Task two open"], &["Task two next"], &[], n + 1000);
         ckpt(c, "codex", "S3", "w", "Newest finished", &["done"], &[], &[], &[], n + 2000);
+    }, |c, n| {
         assert_eq!(crate::handoff::n(c, "SELECT count(*) FROM task"), 3, "each unfinished checkpoint heads its own task");
         c.execute("UPDATE task SET closed_ms = ?1 WHERE head_id = (SELECT id FROM memory WHERE title = 'Task closed')", [n + 600]).unwrap();
     });
@@ -1017,13 +1029,17 @@ fn no_checkpoint_seeds_nothing_and_logs_nothing() {
 #[test]
 fn an_old_touched_head_whose_ordinary_deadline_passed_still_seeds_while_its_task_is_open() {
     let mut id = 0;
-    let (_d, _h, c, _) = migrate(|c, n| {
-        id = ckpt(c, "codex", "S1", "w", "Held work", &[], &["Still open"], &[], &[], n);
-        c.execute("UPDATE task SET head_expires_ms = ?1", [n - 5]).unwrap();
-    });
+    let (_d, _h, c, at_ms) = migrate_with(
+        |c, n| id = ckpt(c, "codex", "S1", "w", "Held work", &[], &["Still open"], &[], &[], n),
+        |c, n| {
+            c.execute("UPDATE task SET head_expires_ms = ?1", [n - 5]).unwrap();
+        },
+    );
     let doc = at(&c, "w").expect("the held head is live");
     assert_eq!((doc.goal.as_str(), texts_of(&doc, Section::Open)), ("Held work", vec!["Still open".to_string()]));
-    assert_eq!(n(&c, &format!("SELECT expires_ms FROM memory WHERE id={id}")), policy::HELD_EXPIRES, "the legacy row keeps its sentinel");
+    // P2 releases the sentinel in the transaction that drops task: max(the head's own deadline, :now + retention.checkpoint), so the row is judged by the ordinary rules from here
+    let expires = n(&c, &format!("SELECT expires_ms FROM memory WHERE id={id}"));
+    assert!(expires != policy::HELD_EXPIRES && expires >= at_ms + MONTH, "released to now + retention, not to the passed deadline: {expires}");
 }
 
 #[test]
@@ -1074,7 +1090,7 @@ fn the_seed_turns_lf_into_a_space_cuts_over_long_items_drops_the_overflow_and_sk
         "next": ["line1\nline2"]
     });
     d.conn.execute("UPDATE memory SET body = ?2 WHERE id = ?1", params![id, body.to_string()]).unwrap();
-    let s = handoff::seed(&d.conn, T0, MONTH).unwrap();
+    let s = seed_with_tasks(&d.conn, T0);
     assert_eq!(s, handoff::Seeded { worktrees: 1, documents: 1, from_heads: 0, dropped: 1, cut: 1, duplicates: 1, ..s }, "{}", s.line());
     assert_eq!((s.bodies, s.scanned), (1, 1));
     let doc = doc(&d.conn);
@@ -1086,17 +1102,27 @@ fn the_seed_turns_lf_into_a_space_cuts_over_long_items_drops_the_overflow_and_sk
 }
 
 #[test]
-fn the_migration_takes_one_backup_changes_no_checkpoint_or_task_row_and_a_reopen_does_nothing_more() {
-    let mut before = String::new();
-    let (_d, home, c, _) = migrate(|c, n| {
-        ckpt(c, "codex", "S1", "w", "A", &["a"], &["open a"], &[], &[], n);
-        ckpt(c, "claude", "S2", "w2", "B", &["b"], &[], &[], &[], n + 10);
-        before = snapshot(c);
-    });
+fn the_migration_takes_one_backup_releases_held_heads_changes_no_other_checkpoint_row_and_a_reopen_does_nothing_more() {
+    let (mut before, mut deadline) = (String::new(), 0);
+    let (_d, home, c, at_ms) = migrate_with(
+        |c, n| {
+            ckpt(c, "codex", "S1", "w", "A", &["a"], &["open a"], &[], &[], n);
+            ckpt(c, "claude", "S2", "w2", "B", &["b"], &[], &[], &[], n + 10);
+        },
+        |c, _| {
+            assert_eq!(n(c, "SELECT count(*) FROM task"), 1, "the unfinished checkpoint heads an open task");
+            before = snapshot(c);
+            deadline = n(c, "SELECT head_expires_ms FROM task");
+        },
+    );
     assert!(!before.is_empty());
-    assert_eq!(snapshot(&c), before, "no checkpoint, task or marker row changed");
-    let held: i64 = n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES));
-    assert_eq!(held, 1, "the unfinished checkpoint stays held");
+    assert_eq!(snapshot(&c), before, "no checkpoint changed identity or state, no marker row changed");
+    // spec 6 Removed: the task objects are dropped and the protected sentinel is released in that transaction, to max(the head's own deadline, :now + retention)
+    assert_eq!(n(&c, "SELECT count(*) FROM sqlite_master WHERE name IN ('task', 'memory_range', 'memory_task')"), 0);
+    assert_eq!(n(&c, &format!("SELECT count(*) FROM memory WHERE expires_ms = {}", policy::HELD_EXPIRES)), 0, "no row keeps the sentinel");
+    let released = n(&c, "SELECT expires_ms FROM memory WHERE title = 'A'");
+    assert!(released >= deadline && released >= at_ms + MONTH, "released to max(deadline {deadline}, now + retention): {released}");
+    assert_eq!(n(&c, "SELECT expires_ms FROM memory WHERE title = 'B'"), at_ms + 10 + MONTH, "a finished checkpoint keeps its own expiry");
     let list = |home: &Path| -> Vec<String> { std::fs::read_dir(home).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".v12-") && n.ends_with(".bak")).collect() };
     assert_eq!(list(&home).len(), 1, "one backup of the schema 12 database");
     let old = Connection::open(home.join(&list(&home)[0])).unwrap();
@@ -1106,9 +1132,8 @@ fn the_migration_takes_one_backup_changes_no_checkpoint_or_task_row_and_a_reopen
     drop(c);
     let c = db::open(&home.join("membaton.db")).unwrap();
     assert_eq!((list(&home).len(), n(&c, "SELECT count(*) FROM handoff_rev"), n(&c, "SELECT count(*) FROM handoff")), (1, revs, 2), "a reopen seeds and backs up nothing again");
-    // the checkpoint and task reads still answer as before
+    // the old checkpoint reads still answer as before
     assert!(policy::get(&c, "p", 1, policy::wall_ms()).unwrap().is_some());
-    assert_eq!(policy::task_head(&c, "p", "w", 1).unwrap(), Some(1), "the open task's head is found");
 }
 
 #[test]
@@ -1122,6 +1147,8 @@ fn a_seeded_item_of_a_session_excluded_afterwards_is_deleted_at_the_switch() {
         let at = policy::wall_ms();
         policy::clock(&c, at).unwrap();
         ckpt(&mut c, "codex", "S1", "w", "Goal of S1", &["S1 changed"], &["S1 open"], &[], &[], at);
+        add_task_objects(&c);
+        hold_unfinished(&c);
         to_schema_12(&c);
     }
     let core = Core::open(&home, "t".repeat(64), st(), common::loaded_git(real_git()), dir.path().join("userhome")).unwrap();
@@ -1359,6 +1386,8 @@ fn a_checkpoint_page_seeks_past_the_cursor_through_deep_pages_of_equal_work_time
     let rows = (0..4).flat_map(|b| (0..1000).map(move |i| ("pp".to_string(), "ww".to_string(), at(b), LIVE, "S1".to_string(), format!("o {b} {i}"))));
     raw_cps(&d.conn, rows);
     raw_cps(&d.conn, (0..150).map(|i| ("pp".to_string(), "ww".to_string(), at(2), T0 + 5, "S1".to_string(), format!("expired {i}"))));
+    // the page query reads the task table of schema 12 for its protected group
+    add_task_objects(&d.conn);
     let held = raw_cps(&d.conn, (0..100).map(|i| ("pp".to_string(), "ww".to_string(), at(1), HELD, "S1".to_string(), format!("held {i}"))));
     let ordered: Vec<i64> = {
         let mut v: Vec<(i64, i64, i64)> = Vec::new();
@@ -1413,7 +1442,7 @@ fn the_seed_skips_ineligible_rows_across_pages_of_equal_work_time_and_picks_the_
     for id in &ids[100..] {
         d.conn.execute("INSERT INTO meta(k, v) VALUES (?1, '1')", [format!("seg_{id}")]).unwrap();
     }
-    let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
+    let s = seed_with_tasks(&d.conn, T0 + 1000);
     let doc = handoff::get(&d.conn, "pp", "ww", T0 + 1000).unwrap().expect("a document");
     assert_eq!(doc.goal, "cp 99", "the newest eligible row of the time, after 200 skipped ones over three pages");
     assert_eq!((s.worktrees, s.documents, s.bodies, s.scanned), (1, 1, 1, 201));
@@ -1427,6 +1456,8 @@ fn the_seed_walks_many_worktrees_in_linear_reads_and_in_key_order_across_project
         want.extend((0..n).map(|i| ("pb".to_string(), format!("w{i:04}"))));
         want.push(("pc".to_string(), "a".to_string()));
         raw_cps(&d.conn, want.iter().flat_map(|(p, w)| (0..30).map(move |i| (p.clone(), w.clone(), T0 + i, LIVE, "S1".to_string(), format!("{w} {i}")))));
+        // the objects first: their making (an index over every row) is not the seed's cost
+        add_task_objects(&d.conn);
         let k = Steps::on(&d.conn);
         let s = handoff::seed(&d.conn, T0 + 1000, MONTH).unwrap();
         let steps = k.read();

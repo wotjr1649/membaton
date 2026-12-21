@@ -347,17 +347,13 @@ fn cancel(tx: &Connection, host: &str, session_id: &str) -> rusqlite::Result<()>
     tx.execute(
         "UPDATE session SET legacy=0, pending_ms=NULL, retry_ms=NULL, retry_reason=NULL, turn_open=0, handoff=0, fails=0,
            summary_item=0, hold_reason=NULL, hold_record_sha=NULL, hold_settings_sha=NULL,
-           wait_id=NULL, wait_reason=NULL, wait_ack_id=NULL,
-           recheck_host=NULL, recheck_session=NULL, recheck_epoch=NULL
+           wait_id=NULL, wait_reason=NULL, wait_ack_id=NULL
          WHERE host=?1 AND session_id=?2",
         params![host, session_id],
     )?;
-    // a receiver's waiting look at this session's result is moot
-    tx.execute("UPDATE session SET recheck_host=NULL, recheck_session=NULL, recheck_epoch=NULL WHERE recheck_host=?1 AND recheck_session=?2", params![host, session_id])?;
     tx.execute("DELETE FROM meta WHERE k=?1", [format!("summary_open_{host}_{session_id}")])?;
     // the digest of its turns (0022) goes with the rest, in this transaction
     crate::summarizer::turn::forget(tx, host, session_id)?;
-    crate::taskctl::forget_requests(tx, host, session_id)?;
     // the goal and items it wrote leave every handoff document (0028 spec 1)
     crate::handoff::exclude(tx, host, session_id)?;
     tx.execute("UPDATE delivery SET state='withdrawn' WHERE host=?1 AND session_id=?2 AND state IN ('pending', 'missed')", params![host, session_id])?;

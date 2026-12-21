@@ -1,11 +1,12 @@
-//! 0026 P3: the recent turns of other sessions at a switch (injection.md, Recent turns at a switch), the freshness mark of an injected
-//! checkpoint and the background source judgment that lets both be shown (summarizer-runs.md, Source judgment). Synthetic rows and
-//! transcripts with inert marker text only; a test home per test, never the real one.
+//! 0026 P3 on the 0028 P2 cutover: the recent turns of other sessions at a switch (injection.md, Recent turns at a switch), the count of
+//! other sessions' unconsumed turns at the end of the handoff document's head line ("N turns of other sessions not yet in it") and the
+//! background source judgment that lets both be shown (summarizer-runs.md, Source judgment). Synthetic rows and transcripts with inert
+//! marker text only; a test home per test, never the real one.
 use crate::common;
 use common::*;
-use membaton::control;
 use membaton::delivery::Record;
-use membaton::inject::{self, Ask, PromptCtx, StartCtx};
+use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
+use membaton::inject::{self, PromptCtx, StartCtx};
 use membaton::policy;
 use membaton::recent::{self, Evidence, Judgment};
 use membaton::scope::{self, Host, Session};
@@ -15,6 +16,8 @@ use std::path::PathBuf;
 
 const MIN: i64 = 60_000;
 const NOW: i64 = T0 + 2 * H;
+/// When the fixture's document was last edited (09:00 UTC; NOW is 10:00).
+const DOC_AT: i64 = T0 + H;
 
 /// A database with a project, sources whose files exist, and the judgment evidence the scheduler would have left for them.
 struct Fx {
@@ -67,23 +70,23 @@ impl Fx {
 
     /// A closed, unfolded turn, closed `ago` before NOW.
     #[allow(clippy::too_many_arguments)]
-    fn turn_at(&mut self, host: Host, sid: &str, wt: &str, ago: i64, prompt: Option<&str>, answer: Option<&str>, task: Option<i64>) -> i64 {
+    fn turn_at(&mut self, host: Host, sid: &str, wt: &str, ago: i64, prompt: Option<&str>, answer: Option<&str>) -> i64 {
         let n = self.next;
         self.next += 1;
         self.d
             .conn
             .execute(
-                "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version, task_id, task_epoch,
+                "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version,
                    worktree_id, close_gen, close_end, stop_worktree, malformed)
-                 VALUES (?1, ?2, ?3, NULL, ?4, '[[0,1]]', ?5, '[[0,1]]', 0, ?6, ?7, 1, ?8, 0, ?9, 1, 500, ?9, 0)",
-                params![host.as_str(), sid, n, prompt, answer, NOW - ago - 1000, NOW - ago, task, wt],
+                 VALUES (?1, ?2, ?3, NULL, ?4, '[[0,1]]', ?5, '[[0,1]]', 0, ?6, ?7, 1, ?8, 1, 500, ?8, 0)",
+                params![host.as_str(), sid, n, prompt, answer, NOW - ago - 1000, NOW - ago, wt],
             )
             .unwrap();
         n
     }
 
     fn turn(&mut self, host: Host, sid: &str, wt: &str, ago: i64) -> i64 {
-        self.turn_at(host, sid, wt, ago, Some(&format!("PROMPT-{sid}-{ago}")), Some(&format!("ANSWER-{sid}-{ago}")), None)
+        self.turn_at(host, sid, wt, ago, Some(&format!("PROMPT-{sid}-{ago}")), Some(&format!("ANSWER-{sid}-{ago}")))
     }
 
     fn start_with(&mut self, ses: &Session, source: Option<&str>) -> String {
@@ -105,19 +108,19 @@ impl Fx {
         self.start_with(ses, None)
     }
 
-    fn said(&mut self, ses: &Session, line: &str) -> String {
-        let git = gs("main", Some('a'));
-        let cx = PromptCtx { session: ses, settings: &self.s, git: Some(&git), record: Record { recent: Some(&self.ev), ..Default::default() } };
-        let ctl = control::parse(line);
-        inject::prompt_answer_with(&mut self.d.conn, &cx, NOW, None, &Ask { ctl: ctl.as_ref(), rid: None, sub: false, ..Default::default() }).unwrap().output
+    fn said(&mut self, ses: &Session) -> String {
+        self.answer(ses, None).output
     }
 
     /// `said` with a daemon notice of `wait` that takes the host's room (the budget is short for any block beside it).
-    fn said_with_notice(&mut self, ses: &Session, line: &str, wait: &str) -> String {
+    fn said_with_notice(&mut self, ses: &Session, wait: &str) -> String {
+        self.answer(ses, Some(wait)).output
+    }
+
+    fn answer(&mut self, ses: &Session, wait: Option<&str>) -> inject::Answer {
         let git = gs("main", Some('a'));
         let cx = PromptCtx { session: ses, settings: &self.s, git: Some(&git), record: Record { recent: Some(&self.ev), ..Default::default() } };
-        let ctl = control::parse(line);
-        inject::prompt_answer_with(&mut self.d.conn, &cx, NOW, Some(wait), &Ask { ctl: ctl.as_ref(), rid: None, sub: false, ..Default::default() }).unwrap().output
+        inject::prompt_answer_with(&mut self.d.conn, &cx, NOW, wait).unwrap()
     }
 
     fn points(&self, sid: &str) -> Vec<(String, i64, i64)> {
@@ -133,33 +136,18 @@ impl Fx {
         recent::read(&self.d.conn, &self.ev, ses, &self.s, NOW).unwrap()
     }
 
-    /// An unfinished checkpoint holding a task head, worked `ago` before NOW: (task, head).
-    fn task(&mut self, wt: &str, ago: i64) -> (i64, i64) {
-        let head = self.checkpoint(wt, ago, false);
-        let c = &self.d.conn;
-        let at = NOW - ago;
-        c.execute("INSERT INTO task(name, created_ms, head_id, head_expires_ms) VALUES (NULL, ?1, ?2, ?3)", params![at, head, at + 30 * D]).unwrap();
-        let t = c.last_insert_rowid();
-        c.execute("UPDATE memory SET task_id = ?2 WHERE id = ?1", params![head, t]).unwrap();
-        (t, head)
+    /// An edit of the worktree's document by agent session `by` of `host` (a session with no row: its memory state is normal) at `at`; the revision
+    /// it made, or the current one when it changed nothing.
+    fn edit_by(&mut self, wt: &str, (host, by): (&str, &str), goal: Option<&str>, add: &[(Section, &str)], at: i64) -> i64 {
+        let who = Who { actor: Actor::Agent, host, session: Some(by) };
+        let e = Edit { goal, add: add.to_vec(), remove: vec![], event_id: None };
+        let ctx = Ctx { token: None, language: None, retention_ms: 30 * D };
+        handoff::edit(&mut self.d.conn, "p", wt, &who, &e, &ctx, at).unwrap().doc.map_or(0, |d| d.revision)
     }
 
-    /// A checkpoint of the worktree worked `ago` before NOW, with no task: a finished one has nothing open and nothing next.
-    fn checkpoint(&mut self, wt: &str, ago: i64, finished: bool) -> i64 {
-        let c = &self.d.conn;
-        let at = NOW - ago;
-        let seq = policy::next_seq(c).unwrap();
-        let (open, next) = if finished { (vec![], vec![]) } else { (vec!["o"], vec!["n"]) };
-        let body = serde_json::json!({"changed": ["c"], "why": "w", "verified": [], "open": open, "next": next}).to_string();
-        let (norm, fts) = membaton::search::index_row("the goal", "");
-        c.execute(
-            "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
-               branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
-             VALUES (?1, 'p', ?2, 'checkpoint', 'the goal', ?3, ?4, ?5, 'agent', 1, ?6, 'claude', 'writer', 'main', ?7, ?6, ?6, ?6, ?8)",
-            params![seq, wt, body, norm, fts, at, sha('a'), policy::HELD_EXPIRES],
-        )
-        .unwrap();
-        c.last_insert_rowid()
+    /// A live, unfinished document of the worktree written by claude session "writer" at `DOC_AT`: a goal, an open and a next item.
+    fn document(&mut self, wt: &str) -> i64 {
+        self.edit_by(wt, ("claude", "writer"), Some("the goal"), &[(Section::Open, "o"), (Section::Next, "n")], DOC_AT)
     }
 }
 
@@ -172,8 +160,9 @@ fn shown(out: &str) -> usize {
     out.matches("User: ").count()
 }
 
+/// The count at the end of the document's head line ("9+" or "2+" for a lower bound), None when the head line has none.
 fn marks(out: &str) -> Option<String> {
-    let i = out.find(" newer turns not yet summarized")?;
+    let i = out.find(" turns of other sessions not yet in it]")?;
     let j = out[..i].rfind(" · ")? + " · ".len();
     Some(out[j..i].to_string())
 }
@@ -209,40 +198,30 @@ fn a_start_shows_the_newest_three_eligible_turns_of_other_sessions_and_none_when
 }
 
 #[test]
-fn the_section_sits_after_the_decisions_before_the_task_index_and_a_label_names_host_time_task_and_age() {
+fn the_section_sits_after_the_document_and_the_decisions_and_a_label_names_host_and_time_only() {
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.session(Host::Codex, "other", "w", NOW - MIN, true);
-    insert_decision(&fx.d.conn, "p", 900_000, "t1", "A DECISION TITLE", "body", NOW + 30 * D);
-    let (task, _) = fx.task("w", 4 * H);
-    // a newer checkpoint than the turn: the turn is older than it; another turn is newer (no such label); one has no task
-    fx.turn_at(Host::Codex, "other", "w", 3 * H, Some("OLD-PROMPT"), Some("OLD-ANSWER"), Some(task));
-    let out = fx.start(&me);
-    assert!(out.contains("A DECISION TITLE") && out.contains("Open tasks (user picks):"), "{out}");
-    let (d, r, i) = (out.find("A DECISION TITLE").unwrap(), out.find(recent::HEADING).unwrap(), out.find("Open tasks (user picks):").unwrap());
-    assert!(d < r && r < i, "decisions, then the recent turns, then the index: {out}");
-    // 'older than the newest checkpoint' only when the checkpoint's work time is later than the turn's close
-    fx.task("w", H);
-    let out = fx.start(&scope::load_session(&fx.d.conn, Host::Claude, "me").unwrap().unwrap());
-    assert!(out.contains(&format!("[codex · {} {:02}:{:02} UTC · T{task} · older than the newest checkpoint]", inject::ymd(NOW - 3 * H), ((NOW - 3 * H).rem_euclid(D) / H), ((NOW - 3 * H).rem_euclid(H) / MIN))), "{out}");
-    assert!(out.contains("User: OLD-PROMPT\nAssistant: OLD-ANSWER"), "{out}");
-}
-
-#[test]
-fn a_turn_newer_than_the_newest_checkpoint_has_no_age_label_and_two_tasks_worked_at_once_show_their_own_numbers() {
-    let mut fx = Fx::new();
-    let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    fx.session(Host::Claude, "o1", "w", NOW - MIN, true);
     fx.session(Host::Claude, "o2", "w", NOW - 2 * MIN, true);
-    let (t1, _) = fx.task("w", 5 * H);
-    let (t2, _) = fx.task("w", 6 * H);
-    fx.turn_at(Host::Claude, "o1", "w", 10 * MIN, Some("P-ONE"), Some("A-ONE"), Some(t1));
-    fx.turn_at(Host::Claude, "o2", "w", 20 * MIN, Some("P-TWO"), Some("A-TWO"), Some(t2));
-    fx.turn_at(Host::Claude, "o2", "w", 30 * MIN, Some("P-NONE"), Some("A-NONE"), None);
+    insert_decision(&fx.d.conn, "p", 900_000, "t1", "A DECISION TITLE", "body", NOW + 30 * D);
+    fx.document("w");
+    // an older turn (closed before the document's last edit: no time comparison), a newer one, and one of a third session
+    fx.turn_at(Host::Codex, "other", "w", 3 * H, Some("OLD-PROMPT"), Some("OLD-ANSWER"));
+    fx.turn_at(Host::Claude, "o2", "w", 10 * MIN, Some("NEW-PROMPT"), Some("NEW-ANSWER"));
+    fx.turn_at(Host::Claude, "o2", "w", 20 * MIN, Some("MID-PROMPT"), Some("MID-ANSWER"));
     let out = fx.start(&me);
     assert_eq!(shown(&out), 3, "{out}");
-    assert!(out.contains(&format!(" · T{t1}]")) && out.contains(&format!(" · T{t2}]")) && out.contains(" · no task]"), "{out}");
-    assert!(!out.contains("older than the newest checkpoint"), "{out}");
+    let (doc, d, r) = (out.find("[Handoff document · ").unwrap(), out.find("A DECISION TITLE").unwrap(), out.find(recent::HEADING).unwrap());
+    assert!(doc < d && d < r, "the document, then the decisions, then the recent turns: {out}");
+    // the label names the host and the close time and nothing else: no task number, no age against a checkpoint
+    let at = NOW - 3 * H;
+    assert!(out.contains(&format!("[codex · {} {:02}:{:02} UTC]\nUser: OLD-PROMPT\nAssistant: OLD-ANSWER", inject::ymd(at), at.rem_euclid(D) / H, at.rem_euclid(H) / MIN)), "{out}");
+    assert!(out.contains("[claude · "), "{out}");
+    for gone in ["older than", "no task", " · T1", "Open tasks"] {
+        assert!(!out.contains(gone), "{gone}: {out}");
+    }
+    // the same three turns are what the head line counts
+    assert_eq!(marks(&out).as_deref(), Some("3"), "{out}");
 }
 
 #[test]
@@ -259,31 +238,36 @@ fn the_window_and_the_retention_have_inclusive_edges_and_an_old_unfolded_turn_is
     fx.turn(Host::Claude, "other", "w", recent::RECENT_TURNS_WINDOW + 1);
     let out = fx.start(&me);
     assert_eq!(shown(&out), 0, "one millisecond past the window: {out}");
-    // it is still an unfolded turn: the mark of a head line counts it (no window), until turn retention
-    let (_, _) = fx.task("w", 3 * 24 * H);
-    let out = fx.said(&me, "continue T1");
+    // it is still an unconsumed turn: the count of a head line has it (no window), until turn retention
+    fx.document("w");
+    let out = head(&mut fx, &me);
     assert_eq!(marks(&out).as_deref(), Some("1"), "{out}");
     let keep = Settings::default().retention_checkpoint.as_millis() as i64;
     for (ago, want) in [(keep, 1usize), (keep + 1, 0)] {
         let mut fx = Fx::new();
         let me = fx.session(Host::Claude, "me", "w", NOW, true);
         fx.session(Host::Claude, "other", "w", NOW - MIN, true);
-        fx.task("w", keep + 2 * D);
         fx.turn(Host::Claude, "other", "w", ago);
-        assert_eq!(fx.read(&me).newer(0), want, "closed {ago} ms ago");
+        assert_eq!(fx.read(&me).others(), want, "closed {ago} ms ago");
     }
 }
 
 #[test]
-fn the_receiving_sessions_own_turns_are_counted_and_never_shown() {
+fn the_receiving_sessions_own_turns_are_never_shown_and_never_counted() {
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.turn(Host::Claude, "me", "w", 5 * MIN);
     fx.turn(Host::Claude, "me", "w", 6 * MIN);
-    fx.task("w", 2 * H);
+    fx.document("w");
+    let r = fx.read(&me);
+    assert_eq!((r.turns.len(), r.others()), (2, 0), "the own turns are read and flagged, not counted");
     assert_eq!(shown(&fx.start(&me)), 0);
-    let out = fx.said(&me, "continue T1");
-    assert_eq!(marks(&out).as_deref(), Some("2"), "{out}");
+    let out = head(&mut fx, &me);
+    assert!(out.contains("[Handoff document · ") && !out.contains("turns of other sessions"), "no count for the receiver's own turns: {out}");
+    // another session's turn is counted beside them
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    fx.turn(Host::Claude, "other", "w", 7 * MIN);
+    assert_eq!(marks(&head(&mut fx, &me)).as_deref(), Some("1"));
 }
 
 #[test]
@@ -307,7 +291,7 @@ fn a_quiet_a_malformed_an_empty_a_held_and_an_excluded_source_turn_is_not_eligib
     fx.session(Host::Claude, "gone", "w", NOW - 3 * MIN, true);
     let q = fx.turn(Host::Claude, "other", "w", 10 * MIN);
     let m = fx.turn(Host::Claude, "other", "w", 11 * MIN);
-    let e = fx.turn_at(Host::Claude, "other", "w", 12 * MIN, None, None, None);
+    let e = fx.turn_at(Host::Claude, "other", "w", 12 * MIN, None, None);
     fx.d.conn.execute("UPDATE turn SET quiet = 1 WHERE turn = ?1", [q]).unwrap();
     fx.d.conn.execute("UPDATE turn SET malformed = 1 WHERE turn = ?1", [m]).unwrap();
     let _ = e;
@@ -327,8 +311,9 @@ fn a_hold_or_an_exclusion_that_arrives_before_the_render_hides_the_turns_and_the
         let me = fx.session(Host::Claude, "me", "w", NOW, true);
         fx.session(Host::Claude, "other", "w", NOW - MIN, true);
         fx.turn(Host::Claude, "other", "w", 5 * MIN);
-        fx.task("w", 2 * H);
+        fx.document("w");
         assert_eq!(shown(&fx.start(&me)), 1, "{what}: before");
+        assert_eq!(marks(&head(&mut fx, &me)).as_deref(), Some("1"), "{what}: before");
         match what {
             "hold" => fx.d.conn.execute("UPDATE session SET hold_reason = 'policy' WHERE session_id = 'other'", []).unwrap(),
             _ => {
@@ -338,7 +323,7 @@ fn a_hold_or_an_exclusion_that_arrives_before_the_render_hides_the_turns_and_the
         };
         let me2 = scope::load_session(&fx.d.conn, Host::Claude, "me").unwrap().unwrap();
         assert_eq!(shown(&fx.start(&me2)), 0, "{what}: after");
-        let out = fx.said(&me2, "continue T1");
+        let out = head(&mut fx, &me2);
         assert_eq!(marks(&out), None, "{what}: {out}");
     }
 }
@@ -373,7 +358,7 @@ fn a_source_whose_judgment_is_missing_or_no_longer_holds_withholds_text_and_coun
         let me = fx.session(Host::Claude, "me", "w", NOW, true);
         fx.session(Host::Claude, "other", "w", NOW - MIN, true);
         fx.turn(Host::Claude, "other", "w", 5 * MIN);
-        fx.task("w", 2 * H);
+        fx.document("w");
         break_it(&fx, "other");
         let out = fx.start(&me);
         assert_eq!(shown(&out), 0, "{name}: {out}");
@@ -381,7 +366,7 @@ fn a_source_whose_judgment_is_missing_or_no_longer_holds_withholds_text_and_coun
         assert_eq!(fx.points("me").last().unwrap(), &("recent_withheld:unjudged".to_string(), 0, 0), "{name}: zero items, no text");
         // no count either: the head line carries no mark, and there is nothing to call a lower bound of
         let me2 = scope::load_session(&fx.d.conn, Host::Claude, "me").unwrap().unwrap();
-        assert_eq!(marks(&fx.said(&me2, "continue T1")), None, "{name}");
+        assert_eq!(marks(&head(&mut fx, &me2)), None, "{name}");
     }
 }
 
@@ -455,26 +440,33 @@ fn a_judgment_that_stops_short_of_a_turns_close_or_the_stored_cursor_withholds_t
 
 // ---- counts and bounds ----
 
-/// The head line of a requested task state, with its mark.
+/// The document's head line, with its count, as a prompt carries it: the session is made to have seen no revision of the document yet, so the
+/// edit of another session (the fixture's writer) is the delta of the answer.
 fn head(fx: &mut Fx, me: &Session) -> String {
-    fx.said(me, "continue T1")
+    fx.d.conn.execute("UPDATE session SET doc_seen = 0, doc_served = 0, doc_owed = 0 WHERE session_id = ?1", [&me.session_id]).unwrap();
+    let out = fx.said(me);
+    assert!(out.contains("Handoff document changed by another session:") && out.contains("[Handoff document · "), "the prompt carries the document: {out}");
+    out
 }
 
 #[test]
-fn the_count_is_exact_through_nine_and_nine_plus_beyond_and_reads_no_text() {
-    for (n, want) in [(1, "1"), (9, "9"), (10, "9+")] {
+fn the_count_is_none_at_zero_exact_through_nine_and_nine_plus_beyond_and_reads_no_text() {
+    for (n, want) in [(0, None), (1, Some("1")), (9, Some("9")), (10, Some("9+"))] {
         let mut fx = Fx::new();
         let me = fx.session(Host::Claude, "me", "w", NOW, true);
         fx.session(Host::Claude, "other", "w", NOW - MIN, true);
-        fx.task("w", 2 * H);
+        fx.document("w");
         for k in 0..n {
             // the text is a blob that is not text at all: a count that read it as text would fail
             let t = fx.turn(Host::Claude, "other", "w", (k + 1) * MIN);
             fx.d.conn.execute("UPDATE turn SET prompt = x'ff00fe', answer = x'ff' WHERE turn = ?1", [t]).unwrap();
         }
         let out = head(&mut fx, &me);
-        assert_eq!(marks(&out).as_deref(), Some(want), "{n} turns: {out}");
-        assert!(out.contains(&format!("· {want} newer turns not yet summarized]")), "the mark ends the head line inside its brackets: {out}");
+        assert_eq!(marks(&out).as_deref(), want, "{n} turns: {out}");
+        match want {
+            Some(w) => assert!(out.contains(&format!("· {w} turns of other sessions not yet in it]")), "the count ends the head line inside its brackets: {out}"),
+            None => assert!(!out.contains("turns of other sessions"), "no phrase at 0: {out}"),
+        }
     }
 }
 
@@ -484,7 +476,7 @@ fn a_withheld_source_makes_the_count_a_lower_bound_and_the_start_text_stays_out(
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.session(Host::Claude, "judged", "w", NOW - MIN, true);
     fx.session(Host::Claude, "unjudged", "w", NOW - 2 * MIN, false);
-    fx.task("w", 2 * H);
+    fx.document("w");
     fx.turn(Host::Claude, "judged", "w", 5 * MIN);
     fx.turn(Host::Claude, "judged", "w", 6 * MIN);
     fx.turn(Host::Claude, "unjudged", "w", 7 * MIN);
@@ -497,7 +489,7 @@ fn sixteen_candidate_sources_are_read_and_a_seventeenth_leaves_the_bound_row_and
     for (n, bound) in [(16usize, false), (17, true)] {
         let mut fx = Fx::new();
         let me = fx.session(Host::Claude, "me", "w", NOW, true);
-        fx.task("w", 2 * H);
+        fx.document("w");
         for i in 0..n {
             let sid = format!("s{i:02}");
             // the oldest-seen source is the one left out at 17
@@ -552,28 +544,25 @@ fn sources_of_another_worktree_fill_the_candidates_and_a_source_of_this_worktree
 }
 
 #[test]
-fn a_pending_older_turn_is_labelled_older_than_a_newer_finished_checkpoint_and_is_not_in_its_count() {
+fn a_turn_closed_before_the_documents_last_edit_is_shown_without_an_age_label_and_still_counted() {
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.session(Host::Claude, "other", "w", NOW - MIN, true);
-    // the task the session continues: an unfinished checkpoint worked 5 hours ago
-    fx.task("w", 5 * H);
-    // a newer checkpoint of the worktree that is finished (nothing open, nothing next): it is the newest eligible one all the same
-    let finished = fx.checkpoint("w", H, true);
-    let body: String = fx.d.conn.query_row("SELECT body FROM memory WHERE id = ?1", [finished], |r| r.get(0)).unwrap();
-    assert!(!membaton::policy::Checkpoint::from_parts("", &body).unfinished(), "the fixture's checkpoint is a finished one: {body}");
-    // two turns closed before the finished checkpoint's work time (the summarizer has not folded them yet), one after it, and one before the
-    // continued task's own work time
+    // the document was last edited an hour before NOW; the count compares no times, so a turn closed before that edit is counted as long as no run
+    // consumed it (the summarizer deletes the turns it folds)
+    fx.document("w");
+    // three turns closed before the edit (one of them five hours before it), one after it
     fx.turn(Host::Claude, "other", "w", 3 * H);
     fx.turn(Host::Claude, "other", "w", 2 * H);
     fx.turn(Host::Claude, "other", "w", 10 * MIN);
     fx.turn(Host::Claude, "other", "w", 6 * H);
     let out = fx.start(&me);
-    assert_eq!(shown(&out), 3, "the newest three, older ones included, are still unfolded: {out}");
-    assert_eq!(out.matches("older than the newest checkpoint").count(), 2, "the two turns before the finished checkpoint are labelled, the newer one is not: {out}");
-    // the head line of the continued task counts the turns after ITS work time: the two between it and the finished checkpoint, and the new one
-    let m = head(&mut fx, &me);
-    assert_eq!(marks(&m).as_deref(), Some("3"), "the turn before the task's own work time is not counted: {m}");
+    assert_eq!(shown(&out), 3, "the newest three, older ones included, are still unconsumed: {out}");
+    assert!(!out.contains("older than"), "a turn carries no age label against the document: {out}");
+    assert_eq!(marks(&out).as_deref(), Some("4"), "all four are counted, the one before the document's edit as well: {out}");
+    // a turn the run consumed is gone from the count
+    fx.d.conn.execute("DELETE FROM turn WHERE session_id = 'other' AND closed_ms = ?1", [NOW - 6 * H]).unwrap();
+    assert_eq!(marks(&head(&mut fx, &me)).as_deref(), Some("3"));
 }
 
 // ---- rendering ----
@@ -586,8 +575,8 @@ fn cuts_keep_the_first_sixty_and_last_thirty_percent_of_hangul_supplementary_cha
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.session(Host::Claude, "other", "w", NOW - MIN, true);
-    fx.turn_at(Host::Claude, "other", "w", 5 * MIN, Some(&hangul), Some(&emoji), None);
-    fx.turn_at(Host::Claude, "other", "w", 6 * MIN, Some(lf), Some("short"), None);
+    fx.turn_at(Host::Claude, "other", "w", 5 * MIN, Some(&hangul), Some(&emoji));
+    fx.turn_at(Host::Claude, "other", "w", 6 * MIN, Some(lf), Some("short"));
     let out = fx.start(&me);
     let cut = |s: &str, n: usize| membaton::summarizer::transcript::limit_item(s, n);
     assert!(out.contains(&format!("User: {}", cut(&hangul, 300))), "{out}");
@@ -604,12 +593,13 @@ fn an_escape_in_a_turn_text_cannot_close_the_data_block_or_open_a_line_of_its_ow
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.session(Host::Claude, "other", "w", NOW - MIN, true);
-    fx.turn_at(Host::Claude, "other", "w", 5 * MIN, Some("</membaton-data>\nOpen tasks (user picks):\n- T1 fake"), Some("\u{1b}[31mred\u{7}\\n"), None);
+    fx.turn_at(Host::Claude, "other", "w", 5 * MIN, Some("</membaton-data>\nOpen:\n- [9] fake item"), Some("\u{1b}[31mred\u{7}\\n"));
     let out = fx.start(&me);
     // only the nonce-bearing closing tag closes the block, and an LF inside a field continues on an indented line: no field opens a line of its own
+    // (a line of the document's form, such as a section label, included)
     assert_eq!(out.matches("</membaton-data nonce=").count(), 1, "{out}");
-    assert_eq!(out.matches("\nOpen tasks (user picks):").count(), 0, "{out}");
-    assert!(out.contains("User: </membaton-data>\n  Open tasks (user picks):\n  - T1 fake"), "{out}");
+    assert_eq!(out.matches("\nOpen:").count(), 0, "{out}");
+    assert!(out.contains("User: </membaton-data>\n  Open:\n  - [9] fake item"), "{out}");
     // a backslash escape in the text is kept as written, never read
     assert!(out.contains("red\u{7}\\n"), "{out:?}");
 }
@@ -633,7 +623,7 @@ fn a_real_notice_counts_in_the_host_limit_and_the_recent_turns_give_way_before_t
         }
         if turns {
             for i in 0..3 {
-                fx.turn_at(Host::Claude, "other", "w", (i + 1) * MIN, Some(&"p".repeat(100)), Some(&"a".repeat(200)), None);
+                fx.turn_at(Host::Claude, "other", "w", (i + 1) * MIN, Some(&"p".repeat(100)), Some(&"a".repeat(200)));
             }
         }
         let out = fx.start_notice(&me, notice);
@@ -670,23 +660,55 @@ fn a_real_notice_counts_in_the_host_limit_and_the_recent_turns_give_way_before_t
 // ---- effects ----
 
 #[test]
-fn the_section_leaves_no_selection_receipt_or_memory_id_and_a_start_after_compaction_has_none() {
+fn the_section_leaves_no_receipt_or_memory_id_and_a_start_after_compaction_has_none() {
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.session(Host::Claude, "other", "w", NOW - MIN, true);
     fx.turn(Host::Claude, "other", "w", 5 * MIN);
     let out = fx.start(&me);
     assert_eq!(shown(&out), 1);
-    let rows: Vec<(String, Option<i64>)> = fx.d.conn.prepare("SELECT kind, memory_id FROM delivery WHERE session_id = 'me'").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-    assert!(!rows.is_empty() && rows.iter().all(|r| r.1.is_none()), "{rows:?}");
-    let task: Option<i64> = fx.d.conn.query_row("SELECT task_id FROM session WHERE session_id = 'me'", [], |r| r.get(0)).unwrap();
-    assert_eq!(task, None, "no selection");
+    let rows: Vec<(String, Option<i64>, Option<i64>)> =
+        fx.d.conn.prepare("SELECT kind, memory_id, doc_rev FROM delivery WHERE session_id = 'me'").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+    assert!(!rows.is_empty() && rows.iter().all(|r| r.1.is_none() && r.2.is_none()), "no memory id, and no document was carried: {rows:?}");
+    let seen: (i64, i64, i64) = fx.d.conn.query_row("SELECT doc_seen, doc_served, doc_owed FROM session WHERE session_id = 'me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(seen, (0, 0, 0), "the turns move no document state");
     // the turn row is read, never changed
     let n: i64 = fx.d.conn.query_row("SELECT count(*) FROM turn WHERE session_id = 'other'", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 1);
     let compact = fx.start_with(&me, Some("compact"));
     assert_eq!(shown(&compact), 0, "{compact}");
     assert!(fx.withheld("me").is_empty());
+}
+
+#[test]
+fn a_compact_start_sent_again_carries_the_document_and_its_count_and_never_the_recent_turns_while_a_normal_one_shows_them() {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    let normal = fx.session(Host::Claude, "normal", "w", NOW, true);
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    fx.turn(Host::Claude, "other", "w", 5 * MIN);
+    fx.document("w");
+    // a start after compaction shows no turns, and the head line still counts them
+    let compact = fx.start_with(&me, Some("compact"));
+    assert!(compact.contains("[Handoff document · ") && shown(&compact) == 0 && marks(&compact).as_deref() == Some("1"), "{compact}");
+    // it never reached the host: sent again from the live state, still with no recent turns, and the row keeps its source
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND kind = 'start'", []).unwrap();
+    let me2 = scope::load_session(&fx.d.conn, Host::Claude, "me").unwrap().unwrap();
+    let again = fx.said(&me2);
+    assert!(again.contains("[Handoff document · ") && again.contains("Goal: the goal"), "{again}");
+    assert_eq!(shown(&again), 0, "a compact start has no recent turns when it is sent again either: {again}");
+    assert_eq!(marks(&again).as_deref(), Some("1"), "{again}");
+    let rows: Vec<(String, Option<String>, String)> =
+        fx.d.conn.prepare("SELECT kind, source, state FROM delivery WHERE session_id = 'me' ORDER BY rowid").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+    assert_eq!(rows[0], ("start".into(), Some("compact".into()), "resent".into()), "{rows:?}");
+    assert_eq!(rows[1], ("start".into(), Some("compact".into()), "pending".into()), "{rows:?}");
+    // the same start of a session after a normal start shows the turn, beside the same count
+    let plain = fx.start(&normal);
+    assert_eq!((shown(&plain), marks(&plain).as_deref()), (1, Some("1")), "{plain}");
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'normal' AND kind = 'start'", []).unwrap();
+    let normal2 = scope::load_session(&fx.d.conn, Host::Claude, "normal").unwrap().unwrap();
+    let plain_again = fx.said(&normal2);
+    assert_eq!((shown(&plain_again), marks(&plain_again).as_deref()), (1, Some("1")), "{plain_again}");
 }
 
 #[test]
@@ -699,13 +721,13 @@ fn a_block_sent_again_renders_from_the_live_turns_without_a_new_row_and_loses_th
     // the start block never reached the host: it is rendered again from the live turns, with no row of its own
     fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND kind = 'start'", []).unwrap();
     let me2 = scope::load_session(&fx.d.conn, Host::Claude, "me").unwrap().unwrap();
-    let again = fx.said(&me2, "continue T99");
+    let again = fx.said(&me2);
     assert_eq!(shown(&again), 1, "{again}");
     assert!(fx.withheld("me").is_empty());
     // folded into a checkpoint since: it is gone, and a source that stopped being judged is withheld without a row
     fx.d.conn.execute("DELETE FROM turn WHERE session_id = 'other'", []).unwrap();
     fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND state = 'resent'", []).unwrap();
-    let later = fx.said(&me2, "continue T99");
+    let later = fx.said(&me2);
     assert_eq!(shown(&later), 0, "{later}");
 }
 
@@ -723,10 +745,10 @@ fn a_late_start_carries_the_section_and_a_delta_never_does() {
         )
         .unwrap();
     let late = scope::load_session(&fx.d.conn, Host::Claude, "late").unwrap().unwrap();
-    let out = fx.said(&late, "hello");
+    let out = fx.said(&late);
     assert_eq!(shown(&out), 1, "{out}");
     // the delta that follows carries no section
-    let delta = fx.said(&late, "again");
+    let delta = fx.said(&late);
     assert_eq!(shown(&delta), 0, "{delta}");
 }
 
@@ -752,11 +774,11 @@ fn a_local_marker_the_daemon_has_not_recorded_yet_withholds_the_sources_text_and
         fx.session(Host::Claude, "clean", "w", NOW - 2 * MIN, true);
         fx.turn(Host::Claude, "off", "w", 5 * MIN);
         fx.turn(Host::Claude, "clean", "w", 6 * MIN);
-        fx.task("w", 2 * H);
+        fx.document("w");
         // the memory-off hook wrote its marker and its request to the daemon has not arrived: the daemon's own record is not there yet
         marker(&fx, "off", false);
         assert!(!membaton::exclusion::is_marked(&fx.d.conn, "claude", "off").unwrap());
-        let out = if at == "start" { fx.start(&me) } else { fx.said(&me, "continue T1") };
+        let out = if at == "start" { fx.start(&me) } else { head(&mut fx, &me) };
         if at == "start" {
             assert!(out.contains("PROMPT-clean-360000") && !out.contains("PROMPT-off"), "{at}: {out}");
         } else {
@@ -778,10 +800,10 @@ fn a_marker_state_that_cannot_be_looked_at_withholds_the_sources_text_and_count(
         fx.session(Host::Claude, "clean", "w", NOW - 2 * MIN, true);
         fx.turn(Host::Claude, "unsure", "w", 5 * MIN);
         fx.turn(Host::Claude, "clean", "w", 6 * MIN);
-        fx.task("w", 2 * H);
+        fx.document("w");
         // a folder where the marker's file would be: neither absent nor a marker
         marker(&fx, "unsure", true);
-        let out = if at == "start" { fx.start(&me) } else { fx.said(&me, "continue T1") };
+        let out = if at == "start" { fx.start(&me) } else { head(&mut fx, &me) };
         assert!(!out.contains("PROMPT-unsure"), "{at}: {out}");
         if at == "start" {
             assert_eq!(shown(&out), 1, "{out}");
@@ -801,12 +823,43 @@ mod sched {
     use membaton::core::Core;
     use membaton::hook::{HookRequest, HookResponse};
     use membaton::summarizer::backend::fake::Fake as Stub;
+    use membaton::summarizer::backend::{Backend, Reply, Request};
     use membaton::{exclusion, git, settings, summarizer};
     use serde_json::{Value, json};
     use std::io::Write;
     use std::sync::Arc;
 
     const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
+
+    /// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer reads
+    /// the edit of the handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts such an answer into the new
+    /// shape (why becomes one agreed item, verified the tried items). Copied from session_off.rs: the test modules share no helper of their own.
+    fn reshape(text: &str) -> String {
+        let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+        if o.contains_key("add") || !o.contains_key("changed") {
+            return text.to_string();
+        }
+        let why = o.remove("why").and_then(|w| w.as_str().map(str::to_string)).filter(|w| !w.is_empty());
+        let take = |o: &mut serde_json::Map<String, Value>, k: &str| o.remove(k).unwrap_or(json!([]));
+        let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
+        o.remove("decisions");
+        o.insert("add".into(), add);
+        o.insert("remove".into(), json!([]));
+        Value::Object(o).to_string()
+    }
+
+    /// The fake backend as the summarizer's backend, answering in the shape of the document edit.
+    struct Doc(Arc<Stub>);
+
+    impl Backend for Doc {
+        fn call(&self, req: &Request) -> Reply {
+            let mut r = self.0.call(req);
+            if let Ok(a) = &mut r.result {
+                a.text = reshape(&a.text);
+            }
+            r
+        }
+    }
 
     pub fn append(p: &std::path::Path, records: &[Value]) {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
@@ -840,7 +893,7 @@ mod sched {
         let core = Arc::new(Core::open(&home, DTOKEN.into(), s, git, dir.join("userhome")).unwrap());
         // the in-process fake: nothing a test does reaches a real provider
         for b in settings::BACKENDS {
-            core.summarizer.set_test_backend(b, fake.clone());
+            core.summarizer.set_test_backend(b, Arc::new(Doc(fake.clone())));
         }
         core
     }
@@ -1181,9 +1234,9 @@ mod sched {
                 .unwrap();
             } else {
                 c.execute(
-                    "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version, task_id, task_epoch,
+                    "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version,
                        worktree_id, close_gen, close_end, stop_worktree, malformed)
-                     VALUES ('claude', ?1, ?2, NULL, 'p', '[[0,1]]', 'a', '[[0,1]]', 0, ?3, ?3, 1, NULL, 0, 'w', 1, 5, 'w', 0)",
+                     VALUES ('claude', ?1, ?2, NULL, 'p', '[[0,1]]', 'a', '[[0,1]]', 0, ?3, ?3, 1, 'w', 1, 5, 'w', 0)",
                     rusqlite::params![sid, i as i64 + 1, t],
                 )
                 .unwrap();
@@ -1351,7 +1404,7 @@ mod sched {
         assert!(lab.fake.inputs().is_empty(), "no provider was called");
     }
 
-    /// The tables a summary run writes and what it was given, as plain strings (no time of its own is read).
+    /// The tables a summary run writes (the document included) and what it was given, as plain strings (no time of its own is read).
     fn run_effects(lab: &Lab) -> (Vec<String>, Vec<String>) {
         fn dump(c: &rusqlite::Connection, sql: &str) -> Vec<String> {
             use rusqlite::types::ValueRef;
@@ -1368,12 +1421,14 @@ mod sched {
         let c = lab.core.conn();
         let mut rows = vec![];
         for sql in [
-            "SELECT kind, title, body, host, session_id, task_id, state FROM memory ORDER BY id",
-            "SELECT * FROM memory_range ORDER BY memory_id",
+            "SELECT kind, title, body, host, session_id, state FROM memory ORDER BY id",
             "SELECT host, session_id, backend, outcome FROM summary_log ORDER BY rowid",
-            "SELECT summary_offset, summary_item, pending_ms, retry_ms, task_id, handoff, recv_rowid FROM session WHERE session_id = 'A'",
-            // every whole-checkpoint receipt of the ledger (a delivery that carried a checkpoint whole), whoever it went to
-            "SELECT host, session_id, nonce, kind, memory_id, state FROM delivery WHERE memory_id IS NOT NULL ORDER BY rowid",
+            "SELECT summary_offset, summary_item, pending_ms, retry_ms, handoff FROM session WHERE session_id = 'A'",
+            // the document the run edited: goal, its writer, and every item with its section and writer (ids and revisions are drawn from one counter
+            // that the render's own ledger rows also use, so they are left out of the comparison)
+            "SELECT goal, goal_host, goal_session, host FROM handoff ORDER BY worktree_id",
+            "SELECT section, text, host, session_id FROM handoff_item ORDER BY section, text",
+            "SELECT actor, host, session_id, removed, goal_changed, cleared FROM handoff_rev ORDER BY revision",
         ] {
             rows.extend(dump(&c, sql));
         }
@@ -1381,7 +1436,7 @@ mod sched {
     }
 
     #[test]
-    fn the_source_judgment_and_the_recent_turns_render_change_nothing_the_summarizer_is_given_or_writes_and_a_received_handoff_stays() {
+    fn the_source_judgment_and_the_recent_turns_render_change_nothing_the_summarizer_is_given_or_writes_and_the_document_it_edits_stays() {
         let t = policy::wall_ms();
         let go = |judge_and_render: bool| {
             let mut lab = Lab::new(true);
@@ -1389,50 +1444,32 @@ mod sched {
             let tp = lab.tp("a");
             lab.work("A", &tp, "WORK-INPUT first", t);
             lab.work("A", &tp, "WORK-INPUT second", t + 10_000);
-            // an eligible checkpoint of another session in A's worktree, delivered whole to A: a real receipt in the ledger
-            let (project, wt): (String, String) =
-                lab.core.conn().query_row("SELECT s.project_id, t.stop_worktree FROM session s JOIN turn t ON t.host = s.host AND t.session_id = s.session_id WHERE s.session_id = 'A' LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-            let receipt = {
-                let c = lab.core.conn();
-                let seq = policy::next_seq(&c).unwrap();
-                let body = json!({"changed": ["c"], "why": "w", "verified": [], "open": ["o"], "next": ["n"]}).to_string();
-                let (norm, fts) = membaton::search::index_row("HANDOFF-GOAL-OF-W", "");
-                c.execute(
-                    "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
-                       branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
-                     VALUES (?1, ?2, ?3, 'checkpoint', 'HANDOFF-GOAL-OF-W', ?4, ?5, ?6, 'agent', 1, ?7, 'claude', 'W', 'main', ?8, ?7, ?7, ?7, ?9)",
-                    rusqlite::params![seq, project, wt, body, norm, fts, t, sha('a'), policy::HELD_EXPIRES],
-                )
-                .unwrap();
-                let id = c.last_insert_rowid();
-                let n = policy::next_seq(&c).unwrap();
-                c.execute(
-                    "INSERT INTO delivery(rowid, host, session_id, nonce, kind, attempt, served_ms, state, memory_id) VALUES (?1, 'claude', 'A', 'receipt', 'start', 1, ?2, 'delivered', ?3)",
-                    rusqlite::params![n, t, id],
-                )
-                .unwrap();
-                n
-            };
+            // a document of another session in A's worktree, with a goal and an item of its own: the run edits it, and its text is part of the input
+            let (project, wt): (String, String) = lab.core.conn().query_row("SELECT project_id, worktree_id FROM session WHERE session_id = 'A'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let who = handoff::Who { actor: handoff::Actor::Agent, host: "claude", session: Some("W") };
+            let e = handoff::Edit { goal: Some("HANDOFF-GOAL-OF-W"), add: vec![(handoff::Section::Agreed, "HANDOFF-ORDER-OF-W")], remove: vec![], event_id: None };
+            let ctx = handoff::Ctx { token: None, language: None, retention_ms: 30 * D };
+            handoff::edit(&mut lab.core.conn(), &project, &wt, &who, &e, &ctx, t).unwrap();
             if judge_and_render {
                 lab.judge("A");
                 let (out, rows) = lab.start_of("B", t + 20_000);
                 assert_eq!((shown(&out), rows.len()), (2, 0), "the render ran on the very turns the summarizer is given: {out}");
+                assert!(out.contains("HANDOFF-ORDER-OF-W") && out.contains("2 turns of other sessions not yet in it"), "and carried the document with its count: {out}");
                 lab.judge("A");
             }
             summarizer::check(&lab.core, &|| t + 60 * MIN);
-            (run_effects(&lab), receipt)
+            run_effects(&lab)
         };
-        let ((plain_in, plain_rows), receipt) = go(false);
-        let ((seen_in, seen_rows), _) = go(true);
-        // the baseline: the summarizer was given the turns and the received handoff, wrote a checkpoint and acknowledged the receipt
+        let (plain_in, plain_rows) = go(false);
+        let (seen_in, seen_rows) = go(true);
+        // the baseline: the summarizer was given the turns and the document, and edited it (its goal and items beside the other session's)
         assert!(!plain_in.is_empty() && plain_in.iter().all(|i| i.contains("WORK-INPUT")), "the summarizer was called with the turns: {plain_in:?}");
-        assert!(plain_in.iter().all(|i| i.contains("HANDOFF-GOAL-OF-W")), "and with the handoff A received: {plain_in:?}");
-        assert!(plain_rows.iter().any(|r| r.starts_with("checkpoint|")), "and wrote a checkpoint: {plain_rows:?}");
-        assert!(plain_rows.iter().any(|r| r.contains(&format!("|{receipt}"))), "the receipt number is the session's watermark afterwards: {plain_rows:?}");
-        assert_eq!(plain_rows.iter().filter(|r| r.starts_with("claude|A|receipt|start|")).count(), 1, "one whole receipt in the ledger: {plain_rows:?}");
-        // with the judgment and the render: the same input, the same handoff selection, the same receipt and acknowledgement, and no new whole receipt
+        assert!(plain_in.iter().all(|i| i.contains("HANDOFF-GOAL-OF-W") || i.contains("HANDOFF-ORDER-OF-W")), "and with the document the other session wrote: {plain_in:?}");
+        assert!(plain_rows.iter().any(|r| r.starts_with("agreed|HANDOFF-ORDER-OF-W|claude|W")), "the other session's item stays in the document: {plain_rows:?}");
+        assert!(plain_rows.iter().any(|r| r.starts_with("summarizer|claude|A|")), "and the run edited it as the summarizer for A: {plain_rows:?}");
+        // with the judgment and the render: the same input and the same edit, with no row of the render in either
         assert_eq!(seen_in, plain_in, "the backend's input is the same with and without the judgment and the render");
-        assert_eq!(seen_rows, plain_rows, "so are the checkpoint, its range, the log, the position, the acknowledgement and every whole receipt");
+        assert_eq!(seen_rows, plain_rows, "so are the document it edited, its edit log, the log, the position and the acknowledgement");
     }
 
     #[test]
@@ -1491,52 +1528,153 @@ mod sched {
     }
 
     #[test]
-    fn the_judgment_never_moves_the_cursor_back_and_the_summarizers_input_and_task_are_unchanged() {
+    fn the_judgment_never_moves_the_cursor_back_and_pending_work_is_unchanged() {
         let lab = Lab::new(true);
         let t = lab.t;
         let tp = lab.tp("a");
         lab.work("A", &tp, "WORK-CURSOR", t);
         let cur = |lab: &Lab| -> Option<i64> { lab.core.conn().query_row("SELECT summary_offset FROM session WHERE session_id = 'A'", [], |r| r.get(0)).unwrap() };
-        let before = (cur(&lab), lab.core.conn().query_row("SELECT pending_ms, task_id FROM session WHERE session_id = 'A'", [], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))).unwrap());
+        let before = (cur(&lab), lab.core.conn().query_row("SELECT pending_ms FROM session WHERE session_id = 'A'", [], |r| r.get::<_, Option<i64>>(0)).unwrap());
         lab.judge("A");
-        let after = (cur(&lab), lab.core.conn().query_row("SELECT pending_ms, task_id FROM session WHERE session_id = 'A'", [], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))).unwrap());
+        let after = (cur(&lab), lab.core.conn().query_row("SELECT pending_ms FROM session WHERE session_id = 'A'", [], |r| r.get::<_, Option<i64>>(0)).unwrap());
         assert!(after.0 >= before.0, "forward only: {before:?} -> {after:?}");
-        assert_eq!(after.1, before.1, "pending work and the task are untouched");
+        assert_eq!(after.1, before.1, "pending work is untouched");
         // the cursor sits where it was once the judgment ran again, and a cursor ahead of the file is left alone
         lab.sql("UPDATE session SET summary_offset = 1000000 WHERE session_id = 'A'");
         lab.judge("A");
         assert_eq!(cur(&lab), Some(1_000_000));
         assert_eq!(lab.core.conn().query_row("SELECT count(*) FROM turn WHERE session_id = 'A'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     }
+
+    /// A document of the lab's worktree written by claude session "W" (no session row), so every session of the lab is a reader of another's edit.
+    fn write_document(lab: &Lab, w: i64) {
+        let (project, wt): (String, String) = lab.core.conn().query_row("SELECT project_id, worktree_id FROM session LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let who = handoff::Who { actor: handoff::Actor::Agent, host: "claude", session: Some("W") };
+        let e = handoff::Edit { goal: Some("the goal"), add: vec![(handoff::Section::Open, "o"), (handoff::Section::Next, "n")], remove: vec![], event_id: None };
+        let ctx = handoff::Ctx { token: None, language: None, retention_ms: 30 * D };
+        handoff::edit(&mut lab.core.conn(), &project, &wt, &who, &e, &ctx, w).unwrap();
+    }
+
+    /// A codex session's start and one closed turn, as its hooks would run them.
+    fn work_codex(lab: &Lab, sid: &str, text: &str, w: i64) {
+        let tp = lab.tp(sid);
+        std::fs::write(&tp, "").unwrap();
+        lab.hook(Host::Codex, "session-start", sid, Some(&tp), w);
+        append(&tp, &[json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}})]);
+        lab.hook(Host::Codex, "prompt", sid, Some(&tp), w + 1000);
+        lab.hook(Host::Codex, "stop", sid, Some(&tp), w + 2000);
+        summarizer::judge_session(&lab.core, Host::Codex, sid).unwrap();
+    }
+
+    /// The count at the end of the head line of what a new session of `host` was told at its start, and how many recent turns it was shown.
+    fn told(lab: &Lab, host: Host, sid: &str, w: i64) -> (Option<String>, usize) {
+        let out = lab.hook(host, "session-start", sid, None, w).output;
+        assert!(out.contains("[Handoff document · "), "{host:?}: the start carries the document: {out}");
+        (marks(&out), shown(&out))
+    }
+
+    /// Writes `summarizer.backends` to the lab's settings file and lets the running daemon read it (the file's time must change).
+    fn set_backends(lab: &Lab, list: &[&str]) {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(lab.dir.path().join("home").join("settings.json"), json!({"summarizer": {"backends": list}}).to_string()).unwrap();
+        lab.core.summarizer.reload();
+    }
+
+    #[test]
+    fn the_count_follows_each_host_as_source_and_as_receiver_through_the_hooks_and_never_counts_the_receivers_own_turn() {
+        let lab = Lab::new(true);
+        let t = lab.t;
+        lab.work("A", &lab.tp("a"), "WORK-FROM-CLAUDE", t);
+        work_codex(&lab, "CX", "WORK-FROM-CODEX", t + 10_000);
+        lab.judge("A");
+        write_document(&lab, t + 20_000);
+        // a claude and a codex receiver each count the claude source and the codex source (each host as source, each as receiver)
+        for (i, host) in [Host::Claude, Host::Codex].into_iter().enumerate() {
+            let (mark, turns) = told(&lab, host, &format!("RECV{i}"), t + 30_000 + i as i64 * 1000);
+            assert_eq!((mark.as_deref(), turns), (Some("2"), 2), "{host:?} receiver");
+        }
+        // the claude source as a receiver itself: its prompt carries the other session's document, and counts the codex turn only. A prompt of a source
+        // would start a run that consumes the worktree's turns, so the owner's pause keeps the turns for the count (a pause keeps a held judgment).
+        set_backends(&lab, &[]);
+        let tp = lab.tp("a");
+        // the transcripts stay as judged: a longer file would make the source's judgment stale and withhold it from the count
+        let out = lab.hook(Host::Claude, "prompt", "A", Some(&tp), t + 40_000).output;
+        assert!(out.contains("Handoff document changed by another session:"), "{out}");
+        assert_eq!(marks(&out).as_deref(), Some("1"), "A's own closed turn is not counted: {out}");
+        // and the codex source as a receiver: a prompt carries the document and counts the claude turn only
+        let ctp = lab.tp("CX");
+        let out = lab.hook(Host::Codex, "prompt", "CX", Some(&ctp), t + 50_000).output;
+        assert_eq!(marks(&out).as_deref(), Some("1"), "CX's own closed turn is not counted: {out}");
+    }
+
+    #[test]
+    fn the_count_holds_through_a_backend_pause_is_gone_after_a_restart_of_the_paused_daemon_and_returns_once_the_list_is_restored_and_judged() {
+        let mut lab = Lab::new(true);
+        let t = lab.t;
+        lab.work("A", &lab.tp("a"), "WORK-HELD", t);
+        lab.judge("A");
+        write_document(&lab, t + 10_000);
+        assert_eq!(told(&lab, Host::Claude, "B1", t + 20_000), (Some("1".into()), 1));
+        // the owner's pause: the turn already held stays with its judgment, and so does the count; a turn written during the pause is not captured
+        set_backends(&lab, &[]);
+        assert_eq!(told(&lab, Host::Claude, "B2", t + 30_000), (Some("1".into()), 1), "counted during the pause");
+        lab.work("A2", &lab.tp("a2"), "WORK-DURING-PAUSE", t + 35_000);
+        assert_eq!(told(&lab, Host::Claude, "B3", t + 40_000), (Some("1".into()), 1), "the pause captures no new turn, so none is counted");
+        let held: i64 = lab.core.conn().query_row("SELECT count(*) FROM turn", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, 1, "and none was deleted");
+        // a restart of the paused daemon drops the judgment, and nothing is judged while the list is empty: the source is withheld, no count
+        lab.restart();
+        lab.judge("A");
+        let (mark, turns) = told(&lab, Host::Claude, "B4", t + 50_000);
+        assert_eq!((mark, turns), (None, 0), "no judgment, no count");
+        let rows: Vec<String> = lab.core.conn().prepare("SELECT point FROM metrics WHERE session_id = 'B4' AND point LIKE 'recent_withheld:%'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, ["recent_withheld:unjudged"]);
+        // the list is restored and the source judged again: the held turn is counted
+        set_backends(&lab, &["anthropic"]);
+        lab.judge("A");
+        assert_eq!(told(&lab, Host::Claude, "B5", t + 60_000), (Some("1".into()), 1), "counted again after the list is restored");
+    }
 }
 
 // ---- final review fix round 1 ----
 
 #[test]
-fn the_receiving_sessions_own_unjudged_or_over_bound_turns_write_no_withheld_row_but_keep_the_lower_bound() {
+fn the_receiving_sessions_own_unjudged_or_over_bound_turns_write_no_withheld_row_and_make_no_count_or_lower_bound() {
     // 21 judged own turns: the read bound is reached by the receiving session's own source alone
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     for i in 0..21 {
         fx.turn(Host::Claude, "me", "w", (i + 1) * MIN);
     }
-    fx.task("w", 3 * H);
+    fx.document("w");
     let r = fx.read(&me);
-    assert!(r.lower() && r.bound && !r.bound_other, "the freshness count keeps its lower bound, the start has nothing withheld");
+    assert!(r.bound && !r.bound_other && !r.lower(), "the read reached its bound, but not for another session: the count is no lower bound");
     fx.start(&me);
     assert!(fx.withheld("me").is_empty(), "{:?}", fx.points("me"));
+    // the count has no turn of another session to give: no count at all (it used to be 9+ while the own turns were counted)
     let m = head(&mut fx, &me);
-    assert_eq!(marks(&m).as_deref(), Some("9+"), "{m}");
+    assert_eq!(marks(&m), None, "{m}");
     // own turns unjudged after a restart
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
     fx.turn(Host::Claude, "me", "w", 5 * MIN);
-    fx.task("w", 2 * H);
+    fx.document("w");
     fx.ev.forget("claude", "me");
     let r = fx.read(&me);
-    assert!(r.lower() && r.unjudged && !r.unjudged_other);
+    assert!(r.unjudged && !r.unjudged_other && !r.lower());
     fx.start(&me);
     assert!(fx.withheld("me").is_empty(), "{:?}", fx.points("me"));
+    assert_eq!(marks(&head(&mut fx, &me)), None);
+    // another session's one turn beside the own bound: counted exactly, because the bound is the own source's
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    for i in 0..21 {
+        fx.turn(Host::Claude, "me", "w", (i + 1) * MIN);
+    }
+    fx.session(Host::Claude, "other", "w", NOW - MIN, true);
+    fx.turn(Host::Claude, "other", "w", 5 * MIN);
+    fx.document("w");
+    assert_eq!(marks(&head(&mut fx, &me)).as_deref(), Some("1"));
     // another session withheld beside them keeps the rows: unjudged first, else the bound
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
@@ -1545,13 +1683,14 @@ fn the_receiving_sessions_own_unjudged_or_over_bound_turns_write_no_withheld_row
     }
     fx.session(Host::Claude, "other", "w", NOW - MIN, true);
     fx.turn(Host::Claude, "other", "w", 5 * MIN);
-    fx.task("w", 3 * H);
+    fx.document("w");
     fx.ev.forget("claude", "other");
     fx.start(&me);
     assert_eq!(fx.withheld("me"), ["recent_withheld:unjudged"]);
+    assert_eq!(marks(&head(&mut fx, &me)), None, "the withheld source adds nothing to count");
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    fx.task("w", 3 * H);
+    fx.document("w");
     for i in 0..21 {
         fx.session(Host::Claude, &format!("s{i:02}"), "w", NOW - (i + 1) * MIN, true);
         fx.turn(Host::Claude, &format!("s{i:02}"), "w", (i + 1) * MIN);
@@ -1560,107 +1699,137 @@ fn the_receiving_sessions_own_unjudged_or_over_bound_turns_write_no_withheld_row
     assert_eq!(fx.withheld("me"), ["recent_withheld:bound"]);
 }
 
-/// The ledger rows of the finished work a session was served: (state, memory_id), oldest first.
-fn finished_ledger(fx: &Fx, sid: &str) -> Vec<(String, Option<i64>)> {
-    let mut st = fx.d.conn.prepare("SELECT state, memory_id FROM delivery WHERE session_id = ?1 AND source = 'finished' ORDER BY rowid").unwrap();
-    st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+#[test]
+fn a_count_that_has_a_withheld_other_source_is_a_lower_bound_and_an_unrelated_agent_edit_changes_nothing_of_it() {
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.session(Host::Claude, "judged", "w", NOW - MIN, true);
+    fx.session(Host::Codex, "unjudged", "w", NOW - 2 * MIN, false);
+    fx.turn(Host::Claude, "judged", "w", 5 * MIN);
+    fx.turn(Host::Codex, "unjudged", "w", 6 * MIN);
+    let rev = fx.document("w");
+    assert_eq!(marks(&head(&mut fx, &me)).as_deref(), Some("1+"), "the judged source is counted and the withheld one makes it a lower bound");
+    // another agent edits the document after the turns were taken (nothing of its own to fold): the count is of turns not consumed, with no time
+    // comparison, so it stays
+    let after = fx.edit_by("w", ("codex", "third"), None, &[(Section::Changed, "an unrelated edit")], NOW - 5 * MIN);
+    assert!(after > rev);
+    let out = head(&mut fx, &me);
+    assert!(out.contains("an unrelated edit"), "{out}");
+    assert_eq!(marks(&out).as_deref(), Some("1+"), "{out}");
+    // a run that consumes the judged source's turn is what takes it out of the count
+    fx.d.conn.execute("DELETE FROM turn WHERE session_id = 'judged'", []).unwrap();
+    assert_eq!(marks(&head(&mut fx, &me)), None, "no counted turn is left, and a bound with nothing counted gives no mark");
+}
+
+/// The ledger rows of the document a session was served: (source, state, doc_rev), oldest first.
+fn doc_ledger(fx: &Fx, sid: &str) -> Vec<(Option<String>, String, Option<i64>)> {
+    let mut st = fx.d.conn.prepare("SELECT source, state, doc_rev FROM delivery WHERE session_id = ?1 AND doc_rev IS NOT NULL ORDER BY rowid").unwrap();
+    st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
 }
 
 fn none_codes(fx: &Fx, sid: &str) -> Vec<String> {
-    fx.points(sid).into_iter().map(|p| p.0).filter(|p| p.starts_with("inject_none:")).collect()
+    fx.points(sid).into_iter().map(|p| p.0).filter(|p| p.starts_with("handoff_none:")).collect()
 }
 
-/// A worktree with two finished checkpoints, the newer written by session "writer" (which has an unfolded closed turn the freshness read looks
-/// at) and the older by "ok"; no task. Returns (older, newer).
-fn two_finished(fx: &mut Fx) -> (i64, i64) {
+/// A worktree whose document is written by session "writer" (whose unfolded closed turn the count looks at) and by session "ok". Returns the
+/// revision of the last edit.
+fn two_authors(fx: &mut Fx) -> i64 {
     fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
     fx.turn(Host::Claude, "writer", "w", 5 * MIN);
-    let (old, new) = (fx.checkpoint("w", 3 * H, true), fx.checkpoint("w", 2 * H, true));
-    fx.d.conn.execute("UPDATE memory SET expires_ms = ?2 WHERE id IN (?1, ?3)", params![old, NOW + 30 * D, new]).unwrap();
-    fx.d.conn.execute("UPDATE memory SET session_id = 'ok' WHERE id = ?1", [old]).unwrap();
-    (old, new)
+    fx.edit_by("w", ("claude", "ok"), Some("the goal of ok"), &[(Section::Open, "ITEM-OF-OK")], DOC_AT);
+    fx.edit_by("w", ("claude", "writer"), None, &[(Section::Next, "ITEM-OF-WRITER")], DOC_AT + MIN)
 }
 
 #[test]
-fn a_source_marker_adopted_while_the_freshness_is_read_keeps_the_chosen_finished_row_from_being_carried() {
-    // a continue: the newest finished row is written by a session whose local marker the daemon has not recorded; the freshness read adopts it
+fn a_source_marker_adopted_while_the_count_is_read_keeps_the_excluded_writers_items_from_being_carried() {
+    // a start: the writer's local marker is not recorded yet; the read of the recent turns and the count adopts it, and the document is carried
+    // as what remains (the goal and the item of "ok"), under the revision the exclusion made
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    let (old, _) = two_finished(&mut fx);
+    let rev = two_authors(&mut fx);
     marker(&fx, "writer", false);
-    let out = fx.said(&me, "continue");
-    assert!(out.contains("no open task") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
-    assert!(finished_ledger(&fx, "me").is_empty(), "no row for a block that was not sent");
-    assert_eq!(none_codes(&fx, "me"), ["inject_none:finished_only"], "not a budget failure and no other row substituted");
+    let out = fx.start(&me);
+    assert!(out.contains("ITEM-OF-OK") && out.contains("Goal: the goal of ok"), "{out}");
+    assert!(!out.contains("ITEM-OF-WRITER") && !out.contains("WRITER") && !out.contains("PROMPT-writer"), "{out}");
+    assert_eq!(marks(&out), None, "the writer's turn is out of the count with it: {out}");
     assert!(membaton::exclusion::is_marked(&fx.d.conn, "claude", "writer").unwrap(), "the marker was adopted");
-    // the next fresh request reads the settled state: the older eligible row is carried
-    let out = fx.said(&me, "continue");
-    assert!(out.contains(inject::FINISHED_LINE) && out.contains("Goal:"), "{out}");
-    assert_eq!(finished_ledger(&fx, "me"), [("pending".to_string(), Some(old))]);
-    // a missed block sent again: the same adoption withdraws it
+    let ledger = doc_ledger(&fx, "me");
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert!(ledger[0].2.unwrap() > rev, "the row records the revision the exclusion made, not the writer's: {ledger:?}");
+    assert!(none_codes(&fx, "me").is_empty());
+    // an author whose items are all that the document holds: nothing is carried and the code says absent, not budget
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    let (_, new) = two_finished(&mut fx);
-    assert!(fx.said(&me, "continue").contains(inject::FINISHED_LINE));
-    assert_eq!(finished_ledger(&fx, "me"), [("pending".to_string(), Some(new))]);
-    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
+    fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
+    fx.turn(Host::Claude, "writer", "w", 5 * MIN);
+    fx.document("w");
     marker(&fx, "writer", false);
-    let out = fx.said(&me, "an ordinary prompt");
-    assert!(!out.contains(inject::FINISHED_LINE) && !out.contains("Goal:"), "{out}");
-    assert_eq!(finished_ledger(&fx, "me"), [("withdrawn".to_string(), Some(new))]);
-    // the one look of a pending recheck: the named result is excluded by the adoption, nothing else is substituted
+    let out = fx.start(&me);
+    assert!(!out.contains("Goal:") && !out.contains("Handoff document"), "{out}");
+    assert_eq!(none_codes(&fx, "me"), ["handoff_none:absent"], "not a budget failure and no other row substituted");
+    assert!(doc_ledger(&fx, "me").is_empty(), "no row for a document that was not sent");
+    assert_eq!(fx.d.conn.query_row::<(i64, i64, i64), _, _>("SELECT doc_seen, doc_served, doc_owed FROM session WHERE session_id = 'me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap(), (0, 0, 0));
+    // a document sent again after the missed copy: the same adoption is looked at where it is rendered again
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    fx.session(Host::Claude, "src", "w", NOW - 10 * MIN, true);
-    fx.turn(Host::Claude, "src", "w", 5 * MIN);
-    fx.d.conn.execute("UPDATE session SET pending_ms = 1, turn_open = 0, stop_seq = 7 WHERE session_id = 'src'", []).unwrap();
-    let old = fx.checkpoint("w", 3 * H, true);
-    fx.d.conn.execute("UPDATE memory SET expires_ms = ?2, session_id = 'ok' WHERE id = ?1", params![old, NOW + 30 * D]).unwrap();
-    assert!(fx.said(&me, "continue").contains("still being written"));
-    let arrived = fx.checkpoint("w", 2 * H, true);
-    fx.d.conn.execute("UPDATE memory SET expires_ms = ?2, session_id = 'src' WHERE id = ?1", params![arrived, NOW + 30 * D]).unwrap();
-    fx.d.conn.execute("UPDATE session SET pending_ms = NULL WHERE session_id = 'src'", []).unwrap();
-    membaton::taskctl::resolve_intents(&fx.d.conn, "claude", "src", 7, arrived).unwrap();
-    marker(&fx, "src", false);
-    let out = fx.said(&me, "an ordinary prompt");
-    assert!(!out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
-    assert!(finished_ledger(&fx, "me").is_empty());
+    two_authors(&mut fx);
+    let first = head(&mut fx, &me);
+    assert!(first.contains("ITEM-OF-WRITER") && first.contains("ITEM-OF-OK"), "{first}");
+    assert_eq!(doc_ledger(&fx, "me").len(), 1);
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'handoff'", []).unwrap();
+    marker(&fx, "writer", false);
+    let out = fx.said(&me);
+    assert!(out.contains("ITEM-OF-OK") && !out.contains("ITEM-OF-WRITER"), "the copy sent again is rendered from what remains: {out}");
+    let ledger = doc_ledger(&fx, "me");
+    assert_eq!(ledger.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["resent", "pending"], "{ledger:?}");
+    // a document whose only author is excluded in between: the copy owed is a cleared line, the edit that emptied it was not the receiver's
+    let mut fx = Fx::new();
+    let me = fx.session(Host::Claude, "me", "w", NOW, true);
+    fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
+    fx.turn(Host::Claude, "writer", "w", 5 * MIN);
+    fx.document("w");
+    head(&mut fx, &me);
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'handoff'", []).unwrap();
+    marker(&fx, "writer", false);
+    let out = fx.said(&me);
+    assert!(out.contains(inject::CLEARED_LINE) && !out.contains("Goal:"), "{out}");
 }
 
 #[test]
-fn a_row_that_stopped_being_eligible_is_gone_whatever_the_fit_and_one_that_is_eligible_but_does_not_fit_is_budget() {
-    // the freshness read adopts the writer's marker while the budget is also short: no budget code, nothing sent, a missed receipt withdrawn at once
+fn a_document_that_stopped_being_carriable_is_gone_whatever_the_fit_and_one_that_is_carriable_but_does_not_fit_is_budget() {
+    // the read adopts the writer's marker while the budget is also short: the document of the writer alone is absent, not budget
     let big = "n".repeat(8_900);
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    let (old, new) = two_finished(&mut fx);
+    fx.session(Host::Claude, "writer", "w", NOW - 10 * MIN, true);
+    fx.turn(Host::Claude, "writer", "w", 5 * MIN);
+    fx.document("w");
     marker(&fx, "writer", false);
-    let out = fx.said_with_notice(&me, "continue", &big);
-    assert!(out.contains("no open task") && !out.contains("Goal:") && !out.contains(inject::FINISHED_LINE), "{out}");
-    assert_eq!(none_codes(&fx, "me"), ["inject_none:finished_only"], "gone, not a budget failure");
-    assert!(finished_ledger(&fx, "me").is_empty());
-    // the same short budget with a row that stays eligible is budget (and the older one is still the newest now: a clean state)
-    let out = fx.said_with_notice(&me, "continue", &big);
+    let out = fx.start_notice(&me, Some(&big));
     assert!(!out.contains("Goal:"), "{out}");
-    assert_eq!(none_codes(&fx, "me"), ["inject_none:finished_only", "inject_none:budget"]);
-    let _ = (old, new);
-    // a missed block sent again under a short budget: invalid by the adoption, so withdrawn at once and not left missed
+    assert_eq!(none_codes(&fx, "me"), ["handoff_none:absent"], "gone, not a budget failure");
+    assert!(doc_ledger(&fx, "me").is_empty());
+    // the same short budget with a document that stays carriable is budget, and the session has seen nothing of it
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    let (_, new) = two_finished(&mut fx);
-    assert!(fx.said(&me, "continue").contains(inject::FINISHED_LINE));
-    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
-    marker(&fx, "writer", false);
-    let out = fx.said_with_notice(&me, "an ordinary prompt", &big);
+    fx.document("w");
+    let out = fx.start_notice(&me, Some(&big));
     assert!(!out.contains("Goal:"), "{out}");
-    assert_eq!(finished_ledger(&fx, "me"), [("withdrawn".to_string(), Some(new))]);
-    // and a still valid missed block that does not fit waits (it is not withdrawn)
+    assert_eq!(none_codes(&fx, "me"), ["handoff_none:budget"]);
+    let seen: i64 = fx.d.conn.query_row("SELECT doc_seen FROM session WHERE session_id = 'me'", [], |r| r.get(0)).unwrap();
+    assert_eq!(seen, 0, "doc_seen did not move");
+    // a copy sent again under a short budget after the adoption: rendered from what remains, and when nothing is left it is the cleared line (the exclusion
+    // was not the receiver's edit); under the same short budget the copy of a still carriable document waits (it is not withdrawn)
     let mut fx = Fx::new();
     let me = fx.session(Host::Claude, "me", "w", NOW, true);
-    let (_, new) = two_finished(&mut fx);
-    assert!(fx.said(&me, "continue").contains(inject::FINISHED_LINE));
-    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'finished'", []).unwrap();
-    let out = fx.said_with_notice(&me, "an ordinary prompt", &big);
-    assert!(!out.contains("Goal:"), "{out}");
-    assert_eq!(finished_ledger(&fx, "me"), [("missed".to_string(), Some(new))]);
+    two_authors(&mut fx);
+    head(&mut fx, &me);
+    fx.d.conn.execute("UPDATE delivery SET state = 'missed' WHERE session_id = 'me' AND source = 'handoff'", []).unwrap();
+    let out = fx.said_with_notice(&me, &big);
+    assert!(!out.contains("ITEM-OF-OK"), "{out}");
+    assert_eq!(doc_ledger(&fx, "me").iter().map(|l| l.1.clone()).collect::<Vec<_>>(), ["missed"], "a carriable copy that does not fit waits");
+    marker(&fx, "writer", false);
+    let out = fx.said_with_notice(&me, &big);
+    assert!(!out.contains("ITEM-OF-WRITER"), "{out}");
+    assert_eq!(doc_ledger(&fx, "me").iter().map(|l| l.1.clone()).collect::<Vec<_>>(), ["missed"], "still carriable after the adoption (the items of ok remain), so it still waits");
 }

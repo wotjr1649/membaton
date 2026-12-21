@@ -1,4 +1,4 @@
-//! The recent turns of other sessions at a switch and the freshness mark of an injected checkpoint (0026 spec items 3 to 5,
+//! The recent turns of other sessions at a switch and the freshness mark of the injected handoff document (0026 spec items 3 to 5, 0028 spec 4,
 //! [injection.md](../docs/specs/injection.md)). Both read the same bounded set of turn rows, through the existing indexes and primary keys, on
 //! the hook's path: at most [CANDIDATE_SOURCES] sessions of the project, at most [TURNS_PER_SOURCE] scalar rows each, and text only for the
 //! final [SHOWN_TURNS]. The hook never reads a transcript: whether a source passed the summarizer's own judgment (exclusion and lineage) is
@@ -45,7 +45,7 @@ const SQL_A: &str = "SELECT s.host, s.session_id FROM
   WHERE EXISTS (SELECT 1 FROM turn INDEXED BY turn_newest WHERE turn.host = s.host AND turn.session_id = s.session_id AND turn.closed_ms IS NOT NULL)
   LIMIT ?2";
 /// (b) One source: its newest closed turns by the index, scalar columns and the byte length of the text only, at most 20 rows.
-const SQL_B: &str = "SELECT turn, closed_ms, worktree_id, quiet, malformed, task_id, close_end, version,
+const SQL_B: &str = "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end, version,
     COALESCE(octet_length(prompt), 0) + COALESCE(octet_length(answer), 0)
   FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20";
 /// (b2) Whether the source has a closed turn below the oldest row read: one index probe, no row data.
@@ -102,6 +102,11 @@ impl Evidence {
         Evidence { home: home.to_path_buf(), judged: Mutex::default(), starts: Mutex::default() }
     }
 
+    /// The daemon's own home: where the exclusion markers of the sources are looked at.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn record(&self, host: &str, sid: &str, j: Judgment) {
         self.judged.lock().unwrap_or_else(|e| e.into_inner()).insert(key(host, sid), j);
     }
@@ -153,7 +158,6 @@ pub struct Eligible {
     pub session_id: String,
     pub turn: i64,
     pub closed_ms: i64,
-    pub task: Option<i64>,
     pub version: i64,
     /// The turn belongs to the receiving session (counted, never shown).
     pub own: bool,
@@ -174,14 +178,14 @@ pub struct Read {
 }
 
 impl Read {
-    /// Eligible turns closed after `work_ms`.
-    pub fn newer(&self, work_ms: i64) -> usize {
-        self.turns.iter().filter(|t| t.closed_ms > work_ms).count()
+    /// The eligible turns of other sessions than the receiving one that no run has consumed: the count of the document's head line (no time comparison).
+    pub fn others(&self) -> usize {
+        self.turns.iter().filter(|t| !t.own).count()
     }
 
-    /// The count is a lower bound: a bound was reached or a source was withheld.
+    /// The count of other sessions' turns is a lower bound: a bound was reached or a source was withheld, as far as it concerns another session.
     pub fn lower(&self) -> bool {
-        self.bound || self.unjudged
+        self.bound_other || self.unjudged_other
     }
 
     /// The point of the `recent_withheld` row this read calls for, first applicable: an unjudged source, else a bound; only another session's
@@ -237,10 +241,10 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             out.unjudged_other |= !own;
             continue;
         };
-        type Row = (i64, i64, String, bool, bool, Option<i64>, Option<i64>, i64, i64);
+        type Row = (i64, i64, String, bool, bool, Option<i64>, i64, i64);
         let rows: Vec<Row> = conn
             .prepare_cached(SQL_B)?
-            .query_map(params![host, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
+            .query_map(params![host, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
             .collect::<Result<_, _>>()?;
         // exactly the bound is no loss: one more index probe below the oldest row read says whether a 21st turn exists
         if rows.len() >= TURNS_PER_SOURCE {
@@ -249,7 +253,7 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
             out.bound |= more;
             out.bound_other |= more && !own;
         }
-        for (turn, closed_ms, worktree, quiet, malformed, task, close_end, version, text) in rows {
+        for (turn, closed_ms, worktree, quiet, malformed, close_end, version, text) in rows {
             if worktree != ses.worktree_id || quiet || malformed || text == 0 || closed_ms < now - keep {
                 continue;
             }
@@ -260,7 +264,7 @@ pub fn read(conn: &Connection, ev: &Evidence, ses: &Session, s: &Settings, now: 
                 out.unjudged_other |= !own;
                 continue;
             }
-            out.turns.push(Eligible { host: host.clone(), session_id: sid.clone(), turn, closed_ms, task, version, own });
+            out.turns.push(Eligible { host: host.clone(), session_id: sid.clone(), turn, closed_ms, version, own });
         }
     }
     Ok(out)
@@ -282,23 +286,41 @@ impl<'a> Fresh<'a> {
         Fresh { ev, ses, s, read: OnceCell::new() }
     }
 
-    /// "N newer turns not yet summarized" for a checkpoint whose work time is `work_ms`: the eligible turns of its worktree that closed after
-    /// it, the receiving session's own included, no window; "N+" when a bound was reached or a source withheld, "9+" beyond 9; None at 0.
-    pub fn mark(&self, conn: &Connection, work_ms: i64, now: i64) -> rusqlite::Result<Option<String>> {
+    /// The one bounded read of this answer (read once, on the first call); None when the feature is off.
+    pub fn read(&self, conn: &Connection, now: i64) -> rusqlite::Result<Option<&Read>> {
         let Some(ev) = self.ev else { return Ok(None) };
         if self.read.get().is_none() {
             let _ = self.read.set(read(conn, ev, self.ses, self.s, now)?);
         }
-        let r = self.read.get().expect("set above");
-        let n = r.newer(work_ms);
+        Ok(self.read.get())
+    }
+
+    /// The distinct sessions other than the receiver whose turns the read found eligible: judged again after the last read that can adopt a marker.
+    pub fn sources(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = Vec::new();
+        for t in self.read.get().iter().flat_map(|r| r.turns.iter()).filter(|t| !t.own) {
+            let k = (t.host.clone(), t.session_id.clone());
+            if !v.contains(&k) {
+                v.push(k);
+            }
+        }
+        v
+    }
+
+    /// "N turns of other sessions not yet in it" for the document's head line: the eligible turns of its worktree from sessions other than the
+    /// receiver that no run has consumed (the receiving session's own never counted), no window and no comparison of times; "N+" when a bound was
+    /// reached or a source withheld, "9+" beyond 9; None at 0.
+    pub fn mark(&self, conn: &Connection, now: i64) -> rusqlite::Result<Option<String>> {
+        let Some(r) = self.read(conn, now)? else { return Ok(None) };
+        let n = r.others();
         Ok((n > 0).then(|| {
             let shown = if n > MARK_CAP { format!("{MARK_CAP}+") } else if r.lower() { format!("{n}+") } else { n.to_string() };
-            format!("{shown} newer turns not yet summarized")
+            format!("{shown} turns of other sessions not yet in it")
         }))
     }
 }
 
-/// A checkpoint's head line with the mark at its end, inside the brackets.
+/// The document's head line with the mark at its end, inside the brackets.
 pub fn marked(head: String, mark: Option<String>) -> String {
     match (mark, head.strip_suffix(']')) {
         (Some(m), Some(h)) => format!("{h} · {m}]"),
@@ -311,9 +333,7 @@ pub fn marked(head: String, mark: Option<String>) -> String {
 #[derive(Debug, Clone)]
 struct Shown {
     host: String,
-    task: Option<i64>,
     closed_ms: i64,
-    older: bool,
     user: Option<String>,
     assistant: Option<String>,
 }
@@ -336,9 +356,7 @@ impl Section {
         let mut out = vec![HEADING.to_string()];
         for t in &self.turns {
             let (h, m) = ((t.closed_ms.rem_euclid(policy::DAY) / policy::HOUR), (t.closed_ms.rem_euclid(policy::HOUR) / 60_000));
-            let task = t.task.map_or("no task".to_string(), |n| format!("T{n}"));
-            let older = if t.older { " · older than the newest checkpoint" } else { "" };
-            out.push(format!("[{} · {} {h:02}:{m:02} UTC · {task}{older}]", t.host, inject::ymd(t.closed_ms)));
+            out.push(format!("[{} · {} {h:02}:{m:02} UTC]", t.host, inject::ymd(t.closed_ms)));
             if let Some(u) = &t.user {
                 out.push(format!("User: {}", indent(&transcript::limit_item(u, PROMPT_CHARS))));
             }
@@ -375,14 +393,13 @@ impl Section {
 
 /// The section for a start of `ses` from what `read` found: the three newest eligible turns of other sessions closed within the window, their
 /// text read by primary key only while the row is still the version read. None when no turn qualifies.
-pub fn section(conn: &Connection, read: &Read, ses: &Session, now: i64) -> rusqlite::Result<Option<Section>> {
+pub fn section(conn: &Connection, read: &Read, now: i64) -> rusqlite::Result<Option<Section>> {
     let mut pick: Vec<&Eligible> = read.turns.iter().filter(|t| !t.own && t.closed_ms >= now - RECENT_TURNS_WINDOW).collect();
     pick.sort_by(|a, b| b.closed_ms.cmp(&a.closed_ms).then_with(|| a.host.cmp(&b.host)).then_with(|| a.session_id.cmp(&b.session_id)).then_with(|| a.turn.cmp(&b.turn)));
     pick.truncate(SHOWN_TURNS);
     if pick.is_empty() {
         return Ok(None);
     }
-    let newest = crate::taskctl::newest_eligible(conn, ses)?.map(|c| c.occurred_ms);
     let mut turns = Vec::new();
     for t in pick {
         let text: Option<(Option<String>, Option<String>)> =
@@ -390,9 +407,7 @@ pub fn section(conn: &Connection, read: &Read, ses: &Session, now: i64) -> rusql
         let Some((user, assistant)) = text else { continue };
         turns.push(Shown {
             host: t.host.clone(),
-            task: t.task,
             closed_ms: t.closed_ms,
-            older: newest.is_some_and(|w| w > t.closed_ms),
             user: user.filter(|u| !u.is_empty()),
             assistant: assistant.filter(|a| !a.is_empty()),
         });
@@ -408,8 +423,7 @@ pub struct Start {
 }
 
 /// Read for a normal or late start (never the start after compaction: the caller does not ask). None evidence: the feature is off.
-pub fn start(conn: &Connection, ev: Option<&Evidence>, ses: &Session, s: &Settings, now: i64) -> rusqlite::Result<Start> {
-    let Some(ev) = ev else { return Ok(Start::default()) };
-    let r = read(conn, ev, ses, s, now)?;
-    Ok(Start { section: section(conn, &r, ses, now)?, withheld: r.withheld_code() })
+pub fn start(conn: &Connection, fresh: &Fresh, now: i64) -> rusqlite::Result<Start> {
+    let Some(r) = fresh.read(conn, now)? else { return Ok(Start::default()) };
+    Ok(Start { section: section(conn, r, now)?, withheld: r.withheld_code() })
 }

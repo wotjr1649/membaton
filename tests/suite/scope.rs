@@ -1,6 +1,5 @@
 use crate::common;
 use common::*;
-use membaton::policy::{self, Outcome, Trust};
 use membaton::scope::{self, BindError, Git, GitState, HookCall, Host, RegisterError, Scoper};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -251,38 +250,29 @@ fn claude_mcp_call_binds_to_the_exact_session_by_process_key() {
 }
 
 #[test]
-fn writes_from_two_claude_sessions_of_one_project_do_not_mix() {
+fn handoff_edits_from_two_claude_sessions_of_one_project_do_not_mix() {
+    use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
     let mut f = fixture();
     let (main, wt) = (f.p("main"), f.p("wt"));
     f.claude("s1", Some(&main), &main, (100, 1)).unwrap();
     f.claude("s2", Some(&main), &wt, (200, 2)).unwrap();
     let all = |_: i64, _: i64| true;
-    let mut ids = Vec::new();
+    let mut bound = Vec::new();
     for (header, goal) in [("100.1", "goal of s1"), ("200.2", "goal of s2")] {
         let ses = scope::bind(&f.db.conn, Some(header), None, &all).unwrap();
-        let path = scope::worktree_path(&f.db.conn, &ses.worktree_id).unwrap().unwrap();
-        let state = f.sc.state(&path);
-        let o = policy::Origin {
-            project_id: &ses.project_id,
-            worktree_id: &ses.worktree_id,
-            host: "claude",
-            session_id: Some(&ses.session_id),
-            trust: Trust::Agent,
-            git: &state,
-            daemon_token: None, language: None,
-        };
-        let out = policy::write_checkpoint(&mut f.db.conn, &o, &cp(goal, &[]), &Default::default(), T0).unwrap();
-        let Outcome::Written { id, .. } = out else { panic!("{out:?}") };
-        ids.push((id, ses));
+        let who = Who { actor: Actor::Agent, host: "claude", session: Some(&ses.session_id) };
+        let e = Edit { goal: Some(goal), add: vec![(Section::Open, goal)], remove: vec![], event_id: None };
+        let c = Ctx { token: None, language: None, retention_ms: 30 * 86_400_000 };
+        handoff::edit(&mut f.db.conn, &ses.project_id, &ses.worktree_id, &who, &e, &c, T0).unwrap();
+        bound.push(ses);
     }
-    for (id, ses) in &ids {
-        let r = policy::row_any(&f.db.conn, &ses.project_id, *id).unwrap().unwrap();
-        assert_eq!(r.session_id.as_deref(), Some(ses.session_id.as_str()));
-        assert_eq!(r.worktree_id.as_deref(), Some(ses.worktree_id.as_str()));
+    assert_ne!(bound[0].worktree_id, bound[1].worktree_id);
+    for (ses, goal) in bound.iter().zip(["goal of s1", "goal of s2"]) {
+        let d = handoff::get(&f.db.conn, &ses.project_id, &ses.worktree_id, T0).unwrap().unwrap();
+        assert_eq!(d.goal, goal);
+        assert_eq!(d.authors(), [("claude".to_string(), ses.session_id.clone())], "only its own session wrote it");
+        assert_eq!(d.items.len(), 1);
     }
-    assert_ne!(ids[0].1.worktree_id, ids[1].1.worktree_id);
-    let r = policy::row_any(&f.db.conn, &ids[1].1.project_id, ids[1].0).unwrap().unwrap();
-    assert_eq!(r.branch.as_deref(), Some("feature"));
 }
 
 // ---- 0014 P1: git's three outcomes and fresh lookups (spec 2) ----
@@ -698,33 +688,32 @@ fn a_status_over_256_kib_is_incomplete() {
 
 
 #[test]
-fn a_session_that_really_moves_to_another_worktree_leaves_its_transient_choice_behind_and_a_return_does_not_bring_it_back() {
+fn a_session_that_really_moves_to_another_worktree_leaves_its_document_state_behind_and_a_return_does_not_bring_it_back() {
     let mut f = fixture();
     let (main, wt, other) = (f.p("main"), f.p("wt"), f.p("other"));
     for (sid, parent) in [("s1", (100, 1)), ("s2", (200, 2)), ("s3", (300, 3))] {
         f.claude(sid, Some(&main), &main, parent).unwrap();
     }
-    // s1 and s2 chose a task and wait for a handoff; s3 chose nothing
-    f.db.conn.execute("UPDATE session SET task_id = 7, task_epoch = 3, recheck_host = 'codex', recheck_session = 'x', recheck_epoch = 4 WHERE session_id IN ('s1', 's2')", []).unwrap();
-    let read = |f: &Fixture, sid: &str| -> (Option<i64>, i64, Option<i64>) {
-        f.db.conn.query_row("SELECT task_id, task_epoch, recheck_epoch FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    // s1 and s2 have seen revision 7 of their worktree's handoff document, were served 6 and are owed a copy; s3 has seen nothing
+    f.db.conn.execute("UPDATE session SET doc_seen = 7, doc_served = 6, doc_owed = 1 WHERE session_id IN ('s1', 's2')", []).unwrap();
+    let read = |f: &Fixture, sid: &str| -> (i64, i64, i64) {
+        f.db.conn.query_row("SELECT doc_seen, doc_served, doc_owed FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
     };
     // the same worktree again, and a cwd of another project (ignored): nothing moves
     f.claude("s1", Some(&main), &main, (100, 1)).unwrap();
     f.claude("s1", Some(&main), &other, (100, 1)).unwrap();
-    assert_eq!(read(&f, "s1"), (Some(7), 3, Some(4)));
-    // the move: the choice and the waiting look are gone, with a generation of the move
-    let seq = f.claude("s1", Some(&main), &wt, (100, 1)).unwrap().session.hook_seq;
-    assert_eq!(read(&f, "s1"), (None, seq, None));
+    assert_eq!(read(&f, "s1"), (7, 6, 1));
+    // the move: the revisions seen and served and the owed copy were another worktree's, so all three are reset
+    f.claude("s1", Some(&main), &wt, (100, 1)).unwrap();
+    assert_eq!(read(&f, "s1"), (0, 0, 0));
     // back again: nothing is reapplied; the other sessions are untouched
     f.claude("s1", Some(&main), &main, (100, 1)).unwrap();
-    assert_eq!(read(&f, "s1").0, None);
-    assert_eq!(read(&f, "s1").2, None);
-    assert_eq!(read(&f, "s2"), (Some(7), 3, Some(4)));
-    // a session with nothing to leave behind keeps its generation
-    let before = read(&f, "s3");
+    assert_eq!(read(&f, "s1"), (0, 0, 0));
+    assert_eq!(read(&f, "s2"), (7, 6, 1));
+    // a session with nothing to leave behind stays at zero
+    assert_eq!(read(&f, "s3"), (0, 0, 0));
     f.claude("s3", Some(&main), &wt, (300, 3)).unwrap();
-    assert_eq!(read(&f, "s3"), before);
+    assert_eq!(read(&f, "s3"), (0, 0, 0));
 }
 
 // ---- 0017 U131: a damaged checkout never borrows the Git facts of an enclosing repository ----

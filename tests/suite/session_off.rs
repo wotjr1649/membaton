@@ -13,8 +13,9 @@ use membaton::exclusion;
 use membaton::hook::{HookRequest, HookResponse};
 use membaton::policy;
 use membaton::git;
-use membaton::scope::{Git, Host};
-use membaton::summarizer::backend::fake::Fake as Stub;
+use membaton::scope::{self, Git, Host};
+use membaton::handoff;
+use membaton::summarizer::backend::fake::{Fake as Stub, Step};
 use membaton::summarizer::backend::{self, Backend, Reply, Request};
 use membaton::summarizer;
 use membaton::language::Language;
@@ -29,6 +30,43 @@ use std::time::Duration;
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
 const TITLE: &str = "Use Redis for the cache";
+/// What the fake's default answer puts into a document: its goal and one item in each of the five sections.
+const SUMMARY_ITEMS: i64 = 6;
+
+/// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
+/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
+/// (why becomes one agreed item, verified the tried items) and leaves any other text as it is, so a malformed script stays malformed.
+/// (Copied from digest.rs: the test modules share no helper of their own.)
+fn reshape(text: &str) -> String {
+    let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+    if o.contains_key("add") || !o.contains_key("changed") {
+        return text.to_string();
+    }
+    let why = o.remove("why").and_then(|w| w.as_str().map(str::to_string)).filter(|w| !w.is_empty());
+    let take = |o: &mut serde_json::Map<String, Value>, k: &str| o.remove(k).unwrap_or(json!([]));
+    let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
+    o.remove("decisions");
+    o.insert("add".into(), add);
+    o.insert("remove".into(), json!([]));
+    Value::Object(o).to_string()
+}
+
+/// The fake backend as the summarizer's backend, answering in the shape of the document edit.
+struct Doc(Arc<Stub>);
+
+impl Backend for Doc {
+    fn call(&self, req: &Request) -> Reply {
+        let mut r = self.0.call(req);
+        if let Ok(a) = &mut r.result {
+            a.text = reshape(&a.text);
+        }
+        r
+    }
+}
+
+fn doc(f: &Arc<Stub>) -> Arc<dyn Backend> {
+    Arc::new(Doc(f.clone()))
+}
 
 fn repo(tag: &str) -> (TempDir, PathBuf) {
     let t = TempDir::new(tag);
@@ -82,12 +120,19 @@ fn denied(env: &Env, tool: &str, args: Value, header: Option<&str>, session: Opt
     text
 }
 
+/// (revisions, items, goal) of the stored handoff documents: a refused tool call changes none of them.
+fn doc_state(env: &Env) -> (i64, i64, String) {
+    let db = env.db();
+    let goals: Vec<String> = db.prepare("SELECT goal FROM handoff ORDER BY worktree_id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    (count(&db, "SELECT count(*) FROM handoff_rev"), count(&db, "SELECT count(*) FROM handoff_item"), goals.join("|"))
+}
+
 type ToolArgs = fn() -> Value;
 const TOOLS: [(&str, ToolArgs); 5] = [
     ("memory_recall", || json!({"query": "cache"})),
     ("memory_get", || json!({"id": 1})),
     ("decision_upsert", || json!({"topic_key": "k", "title": "t", "body": "b"})),
-    ("work_checkpoint", || json!({"goal": "g"})),
+    ("handoff_edit", || json!({"goal": "g", "add": {"open": ["o"]}})),
     ("memory_forget", || json!({"id": 1})),
 ];
 
@@ -126,8 +171,44 @@ fn an_explicit_request_is_confirmed_durable_and_serves_nothing_while_a_normal_se
     // another session of the same worktree keeps working, and so does the same id on the other host
     let p = Proc::start();
     env.hook_ok("session-start", &claude_start("X", &r, &p));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "claude with the same id"}), Some(&p.pair()), None);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "claude with the same id"}), Some(&p.pair()), None);
+    // the excluded codex session wrote nothing; the claude session of the same id wrote the document
+    let (author, goal): (String, String) = env.db().query_row("SELECT goal_host || '/' || goal_session, goal FROM handoff", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((author.as_str(), goal.as_str()), ("claude/X", "claude with the same id"));
     assert!(out(&env.hook_ok("prompt", &hreq("codex", "prompt", "N", &r))).contains("second"), "the other session still gets its delta");
+}
+
+#[test]
+fn an_explicit_switch_takes_the_sessions_goal_and_items_out_of_the_document_and_its_edits_are_refused_while_the_other_sessions_text_stays() {
+    let env = Env::start();
+    let (_t, r) = repo("so1d");
+    for s in ["A", "B"] {
+        env.hook_ok("session-start", &hreq("codex", "session-start", s, &r));
+    }
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "goal of A", "add": {"open": ["open by A"], "tried": ["tried by A"]}}), None, Some("A"));
+    env.call_ok(Era::Init, "handoff_edit", json!({"add": {"next": ["next by B"]}}), None, Some("B"));
+    assert_eq!(count_where(&env, "SELECT count(*) FROM handoff_item"), 3);
+    let before: i64 = env.db().query_row("SELECT revision FROM handoff", [], |r| r.get(0)).unwrap();
+    let v = env.hook_ok("prompt", &off("codex", "prompt", "A", &r));
+    assert_eq!(v["excluded"], json!(true), "{v}");
+    // the cut is one user revision; what B wrote stays, the goal A wrote does not
+    let (rev, goal): (i64, String) = env.db().query_row("SELECT revision, goal FROM handoff", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(rev > before && goal.is_empty(), "revision {rev} after {before}, goal {goal:?}");
+    let texts: Vec<String> = env.db().prepare("SELECT text FROM handoff_item ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(texts, ["next by B"]);
+    let actor: String = env.db().query_row("SELECT actor FROM handoff_rev WHERE revision=?1", [rev], |r| r.get(0)).unwrap();
+    assert_eq!(actor, "user");
+    // A's edits and reads are refused with the fixed words and change nothing
+    let doc = doc_state(&env);
+    assert_eq!(denied(&env, "handoff_edit", json!({"goal": "again"}), None, Some("A")), exclusion::DENIED);
+    assert_eq!(denied(&env, "handoff_edit", json!({}), None, Some("A")), exclusion::DENIED);
+    assert_eq!(doc_state(&env), doc);
+    // the other session reads the document without A's text, and a new session starts with it
+    let read = env.call_ok(Era::Init, "handoff_edit", json!({}), None, Some("B"));
+    let shown = read["document"].as_str().unwrap();
+    assert!(shown.contains("next by B") && !shown.contains("by A") && !shown.contains("goal of A"), "{read}");
+    let start = out(&env.hook_ok("session-start", &hreq("codex", "session-start", "C", &r))).to_string();
+    assert!(start.contains("next by B") && !start.contains("by A"), "{start}");
 }
 
 #[test]
@@ -157,12 +238,17 @@ fn all_five_tools_are_refused_with_one_fixed_reason_and_nothing_is_written() {
     let (_t, r) = repo("so3");
     seed_decision(&env, &r);
     env.hook_ok("prompt", &off("codex", "prompt", "X", &r));
+    // another session's document is there to be edited, and the refused calls must leave it as it is
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "seed goal", "add": {"open": ["seed item"]}}), None, Some("seed"));
     let rows = count_where(&env, "SELECT count(*) FROM memory");
+    let doc = doc_state(&env);
+    assert_eq!(doc, (1, 1, "seed goal".to_string()));
     let metrics = count_where(&env, "SELECT count(*) FROM metrics WHERE session_id='X'");
     for (tool, args) in TOOLS {
         assert_eq!(denied(&env, tool, args(), None, Some("X")), exclusion::DENIED, "{tool}");
     }
     assert_eq!(count_where(&env, "SELECT count(*) FROM memory"), rows, "no write, no forget");
+    assert_eq!(doc_state(&env), doc, "no document edit, not even a read that would move a revision");
     assert_eq!(count_where(&env, "SELECT count(*) FROM metrics WHERE session_id='X'"), metrics, "no row names the session");
     // the reason is not part of any tool description: the fixed budget does not grow
     assert!(!membaton::mcp::description_text().contains("memory_off"));
@@ -177,19 +263,24 @@ fn a_claude_call_is_denied_by_the_latest_session_of_its_process_and_never_falls_
     let (_t, r) = repo("so4");
     let p = Proc::start();
     env.hook_ok("session-start", &claude_start("c1", &r, &p));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "from c1"}), Some(&p.pair()), None);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from c1", "add": {"open": ["c1 item"]}}), Some(&p.pair()), None);
     // /clear: a new session on the same process, switched off at its first hook
     let mut b = claude_start("c2", &r, &p);
     b["off"] = json!(true);
     assert_eq!(env.hook_ok("session-start", &b)["excluded"], json!(true));
     let rows = count_where(&env, "SELECT count(*) FROM memory");
+    let doc = doc_state(&env);
+    assert_eq!(doc, (1, 1, "from c1".to_string()), "the earlier session's document stays: only the switched-off session's own text leaves");
     for (tool, args) in TOOLS {
         assert_eq!(denied(&env, tool, args(), Some(&p.pair()), None), exclusion::DENIED, "{tool}");
     }
     assert_eq!(count_where(&env, "SELECT count(*) FROM memory"), rows, "the earlier normal session was not used");
+    assert_eq!(doc_state(&env), doc, "the earlier normal session was not used to edit the document");
     // a later normal session on the process binds normally again (it is a new session, not a re-enabled one)
     env.hook_ok("session-start", &claude_start("c3", &r, &p));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "from c3"}), Some(&p.pair()), None);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from c3"}), Some(&p.pair()), None);
+    let goal_by: (String, String) = env.db().query_row("SELECT goal, goal_session FROM handoff", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(goal_by, ("from c3".to_string(), "c3".to_string()), "the new session wrote under its own id, never c1's or c2's");
     assert_eq!(env.hook_ok("prompt", &hreq("claude", "prompt", "c2", &r))["excluded"], json!(true), "c2 stays off");
 }
 
@@ -320,6 +411,28 @@ fn only_an_exact_first_physical_line_switches_the_session_off() {
     assert!(o.stdout.contains(TITLE), "{}", o.stdout);
 }
 
+/// The first-line controls but memory off are retired (0028): a line that used to steer tasks or the handoff is now an ordinary prompt, so it neither
+/// switches the session off nor is dropped from the turn the summarizer reads.
+#[test]
+fn a_former_control_line_is_no_command_and_passes_as_prompt_text() {
+    let lab = Lab::new();
+    let t = lab.t;
+    let lines = [
+        "new task", "이어서", "continue", "resume T12", "list tasks", "작업 목록", "close task T3", "작업 닫기 T3", "analyze previous session T3", "이전 세션을 분석해",
+        "task timeline T3", "group tasks T3 T5", "rename task T3 \"x\"",
+    ];
+    for (i, text) in lines.iter().enumerate() {
+        assert!(!exclusion::is_command(text), "{text:?}");
+        let (sid, tp) = (format!("F{i}"), lab.tp(&format!("f{i}")));
+        append(&tp, &[xu(text)]);
+        lab.hook(Host::Codex, "session-start", &sid, Some(&tp), t);
+        let r = lab.hook(Host::Codex, "prompt", &sid, Some(&tp), t + 1);
+        assert!(!r.excluded && !excluded(&lab, &sid), "{text:?} must not switch the session off: {r:?}");
+        let stored: String = lab.core.conn().query_row("SELECT prompt FROM turn WHERE session_id=?1", [&sid], |r| r.get(0)).unwrap();
+        assert_eq!(&stored, text, "the line is the turn's prompt text as typed");
+    }
+}
+
 #[test]
 fn a_marker_written_before_a_failed_request_is_honored_and_nothing_is_injected_or_acknowledged() {
     // a listener with a wrong proof stands in for a daemon that cannot confirm anything
@@ -424,7 +537,7 @@ impl Lab {
         let core = open(dir.path(), loaded_git(git::choose_git(Some(&reg), None).expect("git.exe")));
         let fake = Stub::new([]);
         for b in settings::BACKENDS {
-            core.summarizer.set_test_backend(b, fake.clone());
+            core.summarizer.set_test_backend(b, doc(&fake));
         }
         Lab { core, fake, repo, t, dir, bridge: Bridge::default() }
     }
@@ -490,8 +603,27 @@ impl Lab {
             .unwrap()
     }
 
-    fn memory_of(&self, sid: &str) -> i64 {
-        count(&self.core.conn(), &format!("SELECT count(*) FROM memory WHERE session_id='{sid}'"))
+    /// The handoff document of the lab's worktree as stored (expired or not); None while none was ever written.
+    fn document(&self) -> Option<handoff::Document> {
+        let project = scope::scope_id(&self.repo.join(".git").to_string_lossy());
+        handoff::load(&self.core.conn(), &project, &scope::scope_id(&self.repo.to_string_lossy())).unwrap()
+    }
+
+    /// The texts of one section of the document, oldest first.
+    fn texts(&self, s: handoff::Section) -> Vec<String> {
+        self.document().map_or_else(Vec::new, |d| d.section(s).map(|i| i.text.clone()).collect())
+    }
+
+    fn goal(&self) -> String {
+        self.document().map_or_else(String::new, |d| d.goal)
+    }
+
+    /// How many items of the worktree's document the session wrote, its goal included: what a summary of it leaves in the document.
+    fn authored(&self, sid: &str) -> i64 {
+        count(
+            &self.core.conn(),
+            &format!("SELECT (SELECT count(*) FROM handoff_item WHERE session_id='{sid}') + (SELECT count(*) FROM handoff WHERE goal_session='{sid}' AND goal<>'')"),
+        )
     }
 
     fn sent(&self) -> String {
@@ -518,7 +650,7 @@ fn a_queued_summary_is_cancelled_at_the_switch_and_later_text_is_never_read() {
     }
     assert!(!lab.sent().contains("WORKA"), "nothing of the excluded session reached a backend");
     assert!(lab.sent().contains("WORKB"), "a normal session in the same worktree is summarized as before");
-    assert_eq!((lab.memory_of("A"), lab.memory_of("B")), (0, 1));
+    assert_eq!((lab.authored("A"), lab.authored("B")), (0, SUMMARY_ITEMS));
 }
 
 struct Gate {
@@ -536,7 +668,7 @@ impl Backend for Gate {
 }
 
 fn answered() -> Reply {
-    let text = json!({"skip": false, "decisions": [], "conflicts": [], "goal": "g", "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string();
+    let text = json!({"skip": false, "goal": "g", "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 
@@ -565,7 +697,7 @@ fn a_result_that_comes_back_after_the_switch_writes_nothing_and_restores_nothing
     assert!(started.elapsed() < Duration::from_secs(5));
     reply.send(answered()).unwrap();
     run.join().unwrap();
-    assert_eq!(lab.memory_of("A"), 0, "the stale answer is not written");
+    assert_eq!(lab.authored("A"), 0, "the stale answer is not written");
     let (pending, turn, _, _, _) = lab.ses(Host::Codex, "A");
     assert_eq!((pending, turn), (None, 0), "the stale answer does not restore pending work");
     lab.check(w + 20 * MIN);
@@ -575,16 +707,39 @@ fn a_result_that_comes_back_after_the_switch_writes_nothing_and_restores_nothing
 }
 
 #[test]
-fn a_summary_committed_before_the_switch_stays_and_the_switch_does_not_delete_it() {
+fn a_summary_committed_before_the_switch_leaves_the_document_with_the_switch_and_another_sessions_text_stays() {
     let lab = Lab::new();
-    let (t, a) = (lab.t, lab.tp("a"));
+    let (t, a, b) = (lab.t, lab.tp("a"), lab.tp("b"));
+    // one scripted answer per session, in the new schema: A sets the goal and adds two items, B only adds one
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "goal of A", "add": {"changed": ["changed by A"], "agreed": [], "tried": [], "open": ["open by A"], "next": []}, "remove": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": ["next by B"]}, "remove": [], "conflicts": []}).to_string()));
     append(&a, &[xu("WORKA early")]);
+    append(&b, &[xu("WORKB early")]);
     lab.pending(Host::Codex, "A", &a, t);
     lab.check(t + 8 * MIN);
+    lab.pending(Host::Codex, "B", &b, t + 9 * MIN);
+    lab.check(t + 20 * MIN);
     let log: Vec<(String, String)> = lab.core.conn().prepare("SELECT session_id, outcome FROM summary_log").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
-    assert_eq!(lab.memory_of("A"), 1, "setup: {log:?} {:?}", lab.ses(Host::Codex, "A"));
-    assert!(lab.switch_off(Host::Codex, "A", &a, t + 9 * MIN).excluded);
-    assert_eq!(lab.memory_of("A"), 1, "existing memory is left intact");
+    assert_eq!((lab.authored("A"), lab.authored("B")), (3, 1), "setup: {log:?} {:?}", lab.ses(Host::Codex, "A"));
+    assert_eq!((lab.goal().as_str(), lab.texts(handoff::Section::Open)), ("goal of A", vec!["open by A".to_string()]));
+    let before = lab.document().unwrap().revision;
+    assert!(lab.switch_off(Host::Codex, "A", &a, t + 21 * MIN).excluded);
+    // the exclusion takes what A wrote out of the document (it replaced "existing memory is left intact"): the goal and both items, once, as a user edit
+    assert_eq!((lab.authored("A"), lab.authored("B")), (0, 1), "A's goal and items are gone, B's item is not");
+    assert_eq!((lab.goal().as_str(), lab.texts(handoff::Section::Next), lab.texts(handoff::Section::Changed).len()), ("", vec!["next by B".to_string()], 0));
+    let doc = lab.document().unwrap();
+    assert!(doc.revision > before, "the cut is one revision of the document");
+    let (actor, removed, goal_changed): (String, i64, i64) = lab
+        .core
+        .conn()
+        .query_row("SELECT actor, removed, goal_changed FROM handoff_rev WHERE revision=?1", [doc.revision], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    assert_eq!((actor.as_str(), removed, goal_changed), ("user", 1, 1));
+    // the ledger and the summarizer never bring it back: a later check summarizes nothing of A and a start of another session shows no text of A
+    lab.check(t + 60 * MIN);
+    assert_eq!(lab.authored("A"), 0);
+    let start = lab.hook(Host::Codex, "session-start", "N", None, t + 61 * MIN);
+    assert!(!start.output.contains("by A") && !start.output.contains("goal of A"), "{}", start.output);
 }
 
 #[test]
@@ -850,7 +1005,7 @@ impl Lab {
         let g = self.core.scoper.git.clone();
         self.core = open(self.dir.path(), g);
         for b in settings::BACKENDS {
-            self.core.summarizer.set_test_backend(b, self.fake.clone());
+            self.core.summarizer.set_test_backend(b, doc(&self.fake));
         }
     }
 }
@@ -874,7 +1029,7 @@ fn a_marker_on_disk_alone_stops_pending_work_and_tools_in_a_restarted_daemon_bef
     lab.check(t + 30 * MIN);
     assert!(!lab.sent().contains("WORKA"), "a marker on disk stopped A: {}", lab.sent());
     assert!(lab.sent().contains("WORKB"), "a normal session is summarized as before");
-    assert_eq!((lab.memory_of("A"), lab.memory_of("B")), (0, 1));
+    assert_eq!((lab.authored("A"), lab.authored("B")), (0, SUMMARY_ITEMS));
     assert_eq!(lab.ses(Host::Claude, "A").0, None, "the pending work was cancelled when the daemon saw the marker");
     // the tools: the Codex session is refused by the bind with the fixed words, with no hook in between
     assert_eq!(lab.core.bind(None, Some("C")).unwrap_err(), exclusion::DENIED);
@@ -888,6 +1043,11 @@ fn a_marker_on_disk_alone_is_honored_by_a_running_and_a_restarted_daemon_on_tool
     let (_t, r) = repo("so10");
     seed_decision(&env, &r);
     env.hook_ok("session-start", &hreq("codex", "session-start", "X", &r));
+    // X wrote the document before its marker appeared: adopting the marker takes that text out of it
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "goal of X", "add": {"open": ["item of X"]}}), None, Some("X"));
+    env.hook_ok("session-start", &hreq("codex", "session-start", "Y", &r));
+    env.call_ok(Era::Init, "handoff_edit", json!({"add": {"next": ["item of Y"]}}), None, Some("Y"));
+    assert_eq!(count_where(&env, "SELECT count(*) FROM handoff_item"), 2);
     put_marker(env.dir.path(), Host::Codex, "X");
     let rows = count_where(&env, "SELECT count(*) FROM memory");
     for round in 0..2 {
@@ -902,6 +1062,10 @@ fn a_marker_on_disk_alone_is_honored_by_a_running_and_a_restarted_daemon_on_tool
     // a hook that carries no request is answered as excluded, with nothing served
     let v = env.hook_ok("prompt", &hreq("codex", "prompt", "X", &r));
     assert_eq!((v["excluded"].clone(), out(&v)), (json!(true), ""), "{v}");
+    // the daemon adopted the marker: X's goal and item left the document, Y's item stayed
+    let texts: Vec<String> = env.db().prepare("SELECT text FROM handoff_item ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(texts, ["item of Y"]);
+    assert_eq!(doc_state(&env).2, "", "the goal X wrote is gone with it");
     // a session with no marker is untouched
     assert!(out(&env.hook_ok("session-start", &hreq("codex", "session-start", "Y", &r))).contains(TITLE));
 }
@@ -1725,11 +1889,11 @@ fn a_file_replaced_while_a_call_is_out_stops_its_result_and_a_plain_replacement_
         reply.send(answered()).unwrap();
         run.join().unwrap();
         if copy {
-            assert_eq!(lab.memory_of("RP"), 0, "a result for a session now known to be off is not written");
+            assert_eq!(lab.authored("RP"), 0, "a result for a session now known to be off is not written");
             assert!(excluded(&lab, "RP"));
             assert_eq!(lab.ses(Host::Codex, "RP").0, None);
         } else {
-            assert_eq!(lab.memory_of("RP"), 1, "a replaced file that is still the session's own changes nothing");
+            assert_eq!(lab.authored("RP"), SUMMARY_ITEMS, "a replaced file that is still the session's own changes nothing");
             assert!(!excluded(&lab, "RP"));
         }
     }

@@ -1,4 +1,5 @@
-//! 0026 P1: feasibility proof of item 5 (read bounds of items 3 and 4) on schema 12, with no schema change.
+//! 0026 P1: feasibility proof of item 5 (read bounds of items 3 and 4), first on schema 12 and, since the 0028 cutover, on the product schema
+//! (13: no task columns, the handoff document in place of the checkpoint the count was read for), with no schema change of its own.
 //!
 //! Run (seconds in a debug build; it prints its plans, timings and page counts with --nocapture; its numbers belong in
 //! git-ignored artifacts/, never in a tracked file):
@@ -9,7 +10,7 @@
 //!
 //! What it builds: a product-schema database (`Core::open` and `db::open` on test homes under the temporary folder, no daemon, no
 //! network, never the real home) seeded to the size of the 0020 P8 load run (3,000 pending sessions of one worktree) and of the
-//! 0018 P5 capacity run (live checkpoints, tasks and decisions of the project), plus a ten-times-larger session table. It then models
+//! 0018 P5 capacity run (old checkpoint rows, a handoff document per worktree and decisions of the project), plus a ten-times-larger session table. It then models
 //! the four bounded reads of item 5, prints EXPLAIN QUERY PLAN, timings, SQLite step units and page-cache misses, checks the results
 //! against an independent unbounded reference, and compares the sum with the hook budgets of docs/specs/hosts.md and with the start
 //! and prompt work the daemon already does (`Core::hook`, git included).
@@ -31,7 +32,8 @@ mod common;
 use common::*;
 use membaton::core::Core;
 use membaton::hook::HookRequest;
-use membaton::policy::{self, CheckpointInput, Origin, Outcome, Trust};
+use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
+use membaton::policy;
 use membaton::scope::Host;
 use membaton::settings::Settings;
 use rusqlite::{Connection, Transaction, params};
@@ -68,7 +70,7 @@ const SQL_A_WT: &str = "SELECT s.host, s.session_id FROM
   LIMIT ?2";
 /// (b) One source: its newest closed turns by the index, scalar columns and the text length only (octet_length of a TEXT value needs no
 /// decoding), at most the bound of 20 rows. 20 rows back mean the bound was reached; a 21st row is never read.
-const SQL_B: &str = "SELECT turn, closed_ms, worktree_id, quiet, malformed, task_id, close_end,
+const SQL_B: &str = "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end,
     COALESCE(octet_length(prompt), 0) + COALESCE(octet_length(answer), 0)
   FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20";
 /// (c) The text of one chosen turn, by primary key.
@@ -137,9 +139,9 @@ impl<'t> Seed<'t> {
             .unwrap();
         let t = tx
             .prepare(
-                "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version, task_id, task_epoch,
+                "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, answer, answer_spans, quiet, captured_ms, closed_ms, version,
                    worktree_id, close_gen, close_end, stop_worktree, malformed)
-                 VALUES ('codex', ?1, ?2, NULL, ?3, '[[0,1]]', ?4, '[[0,1]]', ?9, ?5, ?6, 1, NULL, 0, ?7, 1, ?8, ?7, 0)",
+                 VALUES ('codex', ?1, ?2, NULL, ?3, '[[0,1]]', ?4, '[[0,1]]', ?9, ?5, ?6, 1, ?7, 1, ?8, ?7, 0)",
             )
             .unwrap();
         Seed { s, t, next: first_turn, sessions: 0, turns: 0, src: src.to_path_buf() }
@@ -349,7 +351,6 @@ struct T {
     wt: String,
     quiet: bool,
     malformed: bool,
-    task: Option<i64>,
     close_end: i64,
     bytes: i64,
 }
@@ -369,7 +370,6 @@ struct Out {
     count: usize,
     selected: Vec<(String, i64)>,
     text_chars: usize,
-    tasked: usize,
     time: [Duration; 4],
     /// Of the time of (d): the memory lookup and the file recheck of the evidence.
     recheck: Duration,
@@ -541,7 +541,7 @@ fn shape_ok(t: &T, wt: &str, now: i64) -> bool {
 
 /// The four reads in the order the hook runs them: (a) candidates, (d) the stored cursor and the evidence recheck of each, (b) the turn
 /// rows of each source that is not withheld, then the selection in memory and (c) the text of the final turns.
-fn pipeline(c: &Connection, jd: &Judged, project: &str, wt: &str, now: i64, work_ms: i64, with_steps: bool) -> Out {
+fn pipeline(c: &Connection, jd: &Judged, project: &str, wt: &str, now: i64, with_steps: bool) -> Out {
     let mut o = Out::default();
     let steps = with_steps.then(|| Steps::on(c));
     let (mut t, mut m, mut s) = (Instant::now(), misses(c), 0u64);
@@ -593,7 +593,7 @@ fn pipeline(c: &Connection, jd: &Judged, project: &str, wt: &str, now: i64, work
             .prepare_cached(SQL_B)
             .unwrap()
             .query_map(params![h, sid], |r| {
-                Ok(T { host: h.clone(), sid: sid.clone(), turn: r.get(0)?, closed: r.get(1)?, wt: r.get(2)?, quiet: r.get(3)?, malformed: r.get(4)?, task: r.get(5)?, close_end: r.get(6)?, bytes: r.get(7)? })
+                Ok(T { host: h.clone(), sid: sid.clone(), turn: r.get(0)?, closed: r.get(1)?, wt: r.get(2)?, quiet: r.get(3)?, malformed: r.get(4)?, close_end: r.get(5)?, bytes: r.get(6)? })
             })
             .unwrap()
             .map(Result::unwrap)
@@ -616,10 +616,10 @@ fn pipeline(c: &Connection, jd: &Judged, project: &str, wt: &str, now: i64, work
     }
     end(&mut o, 2, &mut t, &mut m, &mut s);
     o.eligible = all.len();
-    o.count = all.iter().filter(|t| t.closed > work_ms).count();
+    // the count of the document's head line compares no times (0028 spec 4): every eligible turn counts
+    o.count = all.len();
     all.sort_by(|a, b| b.closed.cmp(&a.closed).then_with(|| a.host.cmp(&b.host)).then_with(|| a.sid.cmp(&b.sid)).then_with(|| a.turn.cmp(&b.turn)));
     all.truncate(SELECTED);
-    o.tasked = all.iter().filter(|t| t.task.is_some()).count();
     // (c)
     for t in &all {
         let (p, a): (Option<String>, Option<String>) =
@@ -646,7 +646,7 @@ struct Ref {
 /// closed turns by its primary key (all of them, no `INDEXED BY`, the bound of 20 applied in memory and reached when 20 or more exist),
 /// and the judgment by its own rules: the evidence compared with std metadata (creation time, length, modification time) and the
 /// boundary map, not the handle information and not `recheck`.
-fn reference(c: &Connection, jd: &Judged, with_turns: &HashSet<(String, String)>, project: &str, wt: &str, now: i64, work_ms: i64) -> Ref {
+fn reference(c: &Connection, jd: &Judged, with_turns: &HashSet<(String, String)>, project: &str, wt: &str, now: i64) -> Ref {
     let mut sessions: Vec<RefSession> = c
         .prepare("SELECT host, session_id, transcript_path, hold_reason IS NOT NULL, summary_offset FROM session WHERE project_id = ?1 ORDER BY last_seen_ms DESC, host, session_id")
         .unwrap()
@@ -679,10 +679,10 @@ fn reference(c: &Connection, jd: &Judged, with_turns: &HashSet<(String, String)>
             continue;
         };
         let rows: Vec<T> = c
-            .prepare("SELECT turn, closed_ms, worktree_id, quiet, malformed, task_id, close_end, length(CAST(prompt AS BLOB)) + length(CAST(answer AS BLOB)) FROM turn WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC")
+            .prepare("SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end, length(CAST(prompt AS BLOB)) + length(CAST(answer AS BLOB)) FROM turn WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC")
             .unwrap()
             .query_map(params![h, sid], |r| {
-                Ok(T { host: h.clone(), sid: sid.clone(), turn: r.get(0)?, closed: r.get(1)?, wt: r.get(2)?, quiet: r.get(3)?, malformed: r.get(4)?, task: r.get(5)?, close_end: r.get(6)?, bytes: r.get::<_, Option<i64>>(7)?.unwrap_or(0) })
+                Ok(T { host: h.clone(), sid: sid.clone(), turn: r.get(0)?, closed: r.get(1)?, wt: r.get(2)?, quiet: r.get(3)?, malformed: r.get(4)?, close_end: r.get(5)?, bytes: r.get::<_, Option<i64>>(6)?.unwrap_or(0) })
             })
             .unwrap()
             .map(Result::unwrap)
@@ -701,7 +701,7 @@ fn reference(c: &Connection, jd: &Judged, with_turns: &HashSet<(String, String)>
         }
     }
     let eligible = all.len();
-    let count = all.iter().filter(|t| t.closed > work_ms).count();
+    let count = all.len();
     all.sort_by(|a, b| b.closed.cmp(&a.closed).then_with(|| a.host.cmp(&b.host)).then_with(|| a.sid.cmp(&b.sid)).then_with(|| a.turn.cmp(&b.turn)));
     Ref { selected: all.into_iter().take(SELECTED).map(|t| (t.sid, t.turn)).collect(), eligible, count, bound }
 }
@@ -731,14 +731,13 @@ fn print_plans(label: &str, c: &Connection, project: &str, wt: &str) {
 }
 
 fn run_shape(label: &str, c: &Connection, jd: &Judged, path: &Path, sh: &Shape, now: i64, with_turns: &HashSet<(String, String)>) -> Out {
-    let work_ms = now - 6 * 3_600_000;
-    let first = pipeline(c, jd, &sh.project, &sh.wt, now, work_ms, false);
-    let mut runs: Vec<Out> = (0..WARM_RUNS).map(|_| pipeline(c, jd, &sh.project, &sh.wt, now, work_ms, false)).collect();
-    let steps = pipeline(c, jd, &sh.project, &sh.wt, now, work_ms, true);
+    let first = pipeline(c, jd, &sh.project, &sh.wt, now, false);
+    let mut runs: Vec<Out> = (0..WARM_RUNS).map(|_| pipeline(c, jd, &sh.project, &sh.wt, now, false)).collect();
+    let steps = pipeline(c, jd, &sh.project, &sh.wt, now, true);
     // a connection that has read nothing: pages read from the file for each phase
     let cold = {
         let cc = Connection::open(path).unwrap();
-        pipeline(&cc, jd, &sh.project, &sh.wt, now, work_ms, false)
+        pipeline(&cc, jd, &sh.project, &sh.wt, now, false)
     };
     let med: Vec<Duration> = (0..4).map(|i| median(runs.iter().map(|r| r.time[i]).collect())).collect();
     let recheck_med = median(runs.iter().map(|r| r.recheck).collect());
@@ -747,7 +746,7 @@ fn run_shape(label: &str, c: &Connection, jd: &Judged, path: &Path, sh: &Shape, 
     let worst = runs.last().unwrap().time.iter().sum::<Duration>();
     let o = &first;
     eprintln!(
-        "P1F [{label}] {:8} cands={} more={} withheld={} withheld_turns={} rows={} src20={} eligible={} count={} selected={} (with a task {}) text_chars={} | warm median ms a={} d={} (evidence recheck {}) b={} c={} total={} (worst {}) first={} | steps/100 a={} d={} b={} c={} | cold pages a={} d={} b={} c={}",
+        "P1F [{label}] {:8} cands={} more={} withheld={} withheld_turns={} rows={} src20={} eligible={} count={} selected={} text_chars={} | warm median ms a={} d={} (evidence recheck {}) b={} c={} total={} (worst {}) first={} | steps/100 a={} d={} b={} c={} | cold pages a={} d={} b={} c={}",
         sh.name,
         o.cands.len(),
         o.cand_more,
@@ -758,7 +757,6 @@ fn run_shape(label: &str, c: &Connection, jd: &Judged, path: &Path, sh: &Shape, 
         o.eligible,
         o.shown(),
         o.selected.len(),
-        o.tasked,
         o.text_chars,
         ms(med[0]),
         ms(med[1]),
@@ -779,7 +777,7 @@ fn run_shape(label: &str, c: &Connection, jd: &Judged, path: &Path, sh: &Shape, 
     );
     assert!(o.rows <= o.cands.len() * PER_SOURCE, "{}: {} rows read for {} sources (at most 20 each)", sh.name, o.rows, o.cands.len());
     assert_eq!((cold.selected.clone(), cold.rows), (o.selected.clone(), o.rows), "{} cold and warm agree", sh.name);
-    let r = reference(c, jd, with_turns, &sh.project, &sh.wt, now, work_ms);
+    let r = reference(c, jd, with_turns, &sh.project, &sh.wt, now);
     assert_eq!(o.selected, r.selected, "{}: the bounded reads choose what the unbounded reference chooses", sh.name);
     assert_eq!((o.eligible, o.count, o.bound()), (r.eligible, r.count, r.bound), "{}: eligible turns, count and bound agree with the reference", sh.name);
     let mut o = first;
@@ -826,9 +824,9 @@ fn text_proof(path: &Path, project: &str) {
     let variants: [(&str, &str); 5] = [
         ("index entries only (covering)", "SELECT turn FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
         ("b as designed (octet_length, scalar columns)", SQL_B),
-        ("b with the scalar columns alone", "SELECT turn, closed_ms, worktree_id, quiet, malformed, task_id, close_end FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
-        ("b with length() of the text", "SELECT turn, closed_ms, worktree_id, quiet, malformed, task_id, close_end, length(prompt) + length(answer) FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
-        ("b with the text itself", "SELECT turn, closed_ms, worktree_id, quiet, malformed, task_id, close_end, prompt, answer FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
+        ("b with the scalar columns alone", "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
+        ("b with length() of the text", "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end, length(prompt) + length(answer) FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
+        ("b with the text itself", "SELECT turn, closed_ms, worktree_id, quiet, malformed, close_end, prompt, answer FROM turn INDEXED BY turn_newest WHERE host = ?1 AND session_id = ?2 AND closed_ms IS NOT NULL ORDER BY turn DESC LIMIT 20"),
     ];
     for (name, sql) in variants {
         let c = Connection::open(path).unwrap();
@@ -861,7 +859,7 @@ fn session_row(c: &Connection, sid: &str) -> (String, String) {
 
 #[test]
 #[ignore = "0026 P1 feasibility run, minutes in a debug build: cargo test --test recent_turns_feasibility -- --ignored --nocapture"]
-fn item_5_reads_are_bounded_on_schema_12_and_fit_the_hook_budgets() {
+fn item_5_reads_are_bounded_on_the_product_schema_and_fit_the_hook_budgets() {
     let t_all = Instant::now();
     let home = TempDir::new("p1feas");
     let (_repo_dir, r) = repo("p1feas");
@@ -893,21 +891,25 @@ fn item_5_reads_are_bounded_on_schema_12_and_fit_the_hook_budgets() {
     let w2 = "w2-base".to_string();
     let now = policy::wall_ms();
 
-    // memory of the project through the product's write path (open work, so the start reads tasks) and 1,000 decisions
+    // memory of the project: the old checkpoint rows that stay in a migrated database (1,500 per worktree, seeded as rows: nothing writes one any
+    // more), one live handoff document per worktree written by another session (so a prompt of the receiving sessions has a document delta and
+    // a start reads the document), and 1,000 decisions
     {
         let mut c = core.conn();
         let tx = c.transaction().unwrap();
-        let git = gs("main", Some('a'));
         for (wi, wt) in [&w1, &w2].into_iter().enumerate() {
             for i in 0..1_500 {
-                let o = Origin { project_id: &project, worktree_id: wt, host: "codex", session_id: Some("fx"), trust: Trust::Agent, git: &git, daemon_token: None, language: None };
                 let goal = format!("w{wi} {i:05} feasibility goal");
-                let input = CheckpointInput { goal: &goal, changed: &["changed a file"], why: "a plain reason", verified: &[], open: &["open work item"], next: &["next step"], source_ids: &[], event_id: None, work_ms: None };
-                match policy::write_checkpoint_in(&tx, &o, &input, &s, now - 1_000 * (3_000 - i as i64), &[]).unwrap() {
-                    Outcome::Written { .. } => {}
-                    o => panic!("{goal}: {o:?}"),
-                }
+                let (changed, open, next) = (["changed a file"], ["open work item"], ["next step"]);
+                let l = Legacy { changed: &changed, why: "a plain reason", open: &open, next: &next, worktree: wt, project: &project, ..Legacy::new("fx", &goal, &[]) };
+                l.seed(&tx, now - 1_000 * (3_000 - i as i64));
             }
+            let who = Who { actor: Actor::Agent, host: "codex", session: Some("fx") };
+            let goal = format!("w{wi} feasibility document goal");
+            let e = Edit { goal: Some(&goal), add: vec![(Section::Changed, "changed a file"), (Section::Open, "open work item"), (Section::Next, "next step")], remove: vec![], event_id: None };
+            let ctx = Ctx { token: None, language: None, retention_ms: 30 * policy::DAY };
+            let out = handoff::edit_in(&tx, &project, wt, &who, &e, &ctx, now).unwrap();
+            assert!(matches!(out.outcome, handoff::Outcome::Applied { .. }), "{goal}: {:?}", out.outcome);
         }
         for i in 0..1_000 {
             let seq = policy::next_seq(&tx).unwrap();
@@ -930,11 +932,11 @@ fn item_5_reads_are_bounded_on_schema_12_and_fit_the_hook_budgets() {
         let c = core.conn();
         let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
         format!(
-            "{} sessions, {} turns, {} memory rows, {} tasks, page size {}, {} pages",
+            "{} sessions, {} turns, {} memory rows, {} documents, page size {}, {} pages",
             n("SELECT count(*) FROM session"),
             n("SELECT count(*) FROM turn"),
             n("SELECT count(*) FROM memory"),
-            n("SELECT count(*) FROM task"),
+            n("SELECT count(*) FROM handoff"),
             n("PRAGMA page_size"),
             n("PRAGMA page_count")
         )
@@ -1027,7 +1029,7 @@ fn item_5_reads_are_bounded_on_schema_12_and_fit_the_hook_budgets() {
         let sh = shapes.iter().find(|s| s.name == name).unwrap();
         let before = get(name);
         let empty = Judged::default();
-        let after = pipeline(&conn, &empty, &sh.project, &sh.wt, now, now - 6 * 3_600_000, false);
+        let after = pipeline(&conn, &empty, &sh.project, &sh.wt, now, false);
         assert_eq!((after.rows, after.eligible, after.count, after.selected.len(), after.text_chars), (0, 0, 0, 0, 0), "{name}: restart");
         assert_eq!(after.withheld, after.cands.len(), "{name}: every candidate withheld");
         assert!(after.bound() && after.shown() == "0+", "{name}: {}", after.shown());
@@ -1036,7 +1038,7 @@ fn item_5_reads_are_bounded_on_schema_12_and_fit_the_hook_budgets() {
         if name == "evid" {
             setup_evid(&conn, &mut again);
         }
-        let back = pipeline(&conn, &again, &sh.project, &sh.wt, now, now - 6 * 3_600_000, false);
+        let back = pipeline(&conn, &again, &sh.project, &sh.wt, now, false);
         assert_eq!(back.selected, before.selected, "{name}: judged again, the same turns");
     }
     // the worktree-restricted form of (a), for comparison: the receiving worktree's one source is found, at the cost of walking the rows

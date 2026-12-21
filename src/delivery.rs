@@ -45,6 +45,12 @@ impl<'a> Record<'a> {
         let path = path.and_then(crate::summarizer::transcript::path_form);
         Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None }
     }
+
+    /// The daemon's home, where the exclusion markers are looked at; a caller with no daemon (no evidence) has none, and a home that does not exist
+    /// holds no marker, so only the durable record counts there.
+    pub fn home(&self) -> &Path {
+        self.recent.map_or(Path::new("/membaton-no-home"), |e| e.home())
+    }
 }
 
 /// One served data block.
@@ -56,10 +62,8 @@ pub struct Entry<'a> {
     pub due: bool,
     /// `prompt`: the cursor when served and `served_seq`.
     pub seqs: Option<(i64, i64)>,
-    /// The checkpoint the block carried whole (0011 spec 2); None for any other block.
-    pub memory_id: Option<i64>,
-    /// The task a `source = 'task'` block served (0017 P8d2); None for any other block.
-    pub task: Option<i64>,
+    /// The revision of the handoff document the block carried (a copy or the cleared line); None for a block with none (0028 spec 4).
+    pub doc_rev: Option<i64>,
 }
 
 /// One `pending` row for the data block that opens `text`, inside the transaction that serves it. Its `rowid` is its
@@ -67,8 +71,8 @@ pub struct Entry<'a> {
 pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Record, w: i64) -> rusqlite::Result<()> {
     let Some(nonce) = nonce_of(text) else { return Ok(()) };
     conn.execute(
-        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, memory_id, task_id, rowid)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, due_ms, transcript_path, from_offset, from_seq, upto_seq, doc_rev, rowid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             ses.host.as_str(),
             ses.session_id,
@@ -82,8 +86,7 @@ pub fn insert(conn: &Connection, ses: &Session, text: &str, e: &Entry, rec: Reco
             rec.offset,
             e.seqs.map(|s| s.0),
             e.seqs.map(|s| s.1),
-            e.memory_id,
-            e.task,
+            e.doc_rev,
             crate::policy::next_seq(conn)?
         ],
     )?;
@@ -123,18 +126,17 @@ pub struct Missed {
     pub source: Option<String>,
     pub from_seq: Option<i64>,
     pub upto_seq: Option<i64>,
-    pub task_id: Option<i64>,
-    /// The checkpoint the block carried whole.
-    pub memory_id: Option<i64>,
+    /// The revision of the handoff document the block carried.
+    pub doc_rev: Option<i64>,
 }
 
 /// The session's `missed` rows, oldest first.
 pub fn missed(conn: &Connection, ses: &Session) -> rusqlite::Result<Vec<Missed>> {
     let mut st = conn.prepare(
-        "SELECT nonce, kind, source, from_seq, upto_seq, task_id, memory_id FROM delivery WHERE host=?1 AND session_id=?2 AND state='missed' ORDER BY served_ms, rowid",
+        "SELECT nonce, kind, source, from_seq, upto_seq, doc_rev FROM delivery WHERE host=?1 AND session_id=?2 AND state='missed' ORDER BY served_ms, rowid",
     )?;
     st.query_map(params![ses.host.as_str(), ses.session_id], |r| {
-        Ok(Missed { nonce: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, from_seq: r.get(3)?, upto_seq: r.get(4)?, task_id: r.get(5)?, memory_id: r.get(6)? })
+        Ok(Missed { nonce: r.get(0)?, kind: r.get(1)?, source: r.get(2)?, from_seq: r.get(3)?, upto_seq: r.get(4)?, doc_rev: r.get(5)? })
     })?
     .collect()
 }

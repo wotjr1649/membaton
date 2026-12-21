@@ -63,13 +63,9 @@ pub fn index_row(title: &str, body: &str) -> (String, String) {
 
 const OUTER: &str = "m.project_id = :project AND m.state = 'active' AND m.expires_ms > :now";
 const COLS: &str = "m.id, m.seq, m.title, m.kind, m.body";
-/// The rank of a row before the page is cut: the exact identifiers it holds, then the selected task (its head, then a row the head cites),
-/// then a current correction; then (full text) relevance. `:head` is NULL without a verified selection, `:ids` NULL without an identifier.
-const CONTEXT: &str = "CASE WHEN :head IS NULL THEN 0 WHEN m.id = :head THEN 2
-    WHEN EXISTS (SELECT 1 FROM memory_source s WHERE s.memory_id = :head AND s.source_id = m.id) THEN 1
-    WHEN m.kind = 'decision' AND EXISTS (SELECT 1 FROM memory_source s CROSS JOIN memory d ON d.id = s.source_id
-      WHERE s.memory_id = :head AND s.source_topic IS NOT NULL AND d.kind = 'decision' AND d.project_id = m.project_id AND d.topic_key = m.topic_key AND d.topic_key = s.source_topic
-        AND d.chain_created_ms = m.chain_created_ms AND d.revision < m.revision) THEN 1 ELSE 0 END DESC, (m.kind = 'decision' AND m.revision > 1) DESC";
+/// The rank of a row before the page is cut: the exact identifiers it holds, then a current correction; then (full text) relevance. `:ids` is NULL
+/// without an identifier.
+const CONTEXT: &str = "(m.kind = 'decision' AND m.revision > 1) DESC";
 const EXACT: &str = "CASE WHEN :ids IS NULL THEN 0 ELSE membaton_exact(m.norm_text, :ids) END DESC";
 
 const EXACT_ONLY: &str = " AND membaton_exact(m.norm_text, :ids) > 0";
@@ -95,16 +91,15 @@ fn register(conn: &Connection) -> rusqlite::Result<()> {
     })
 }
 
-/// What a ranked search is given besides the text: the exact identifiers of the query and the selected task's verified head.
+/// What a ranked search is given besides the text: the exact identifiers of the query.
 struct Rank<'a> {
     ids: Option<&'a str>,
-    head: Option<i64>,
     /// U185: only rows that hold the identifiers (a single clear identifier query), cut before the `LIMIT`.
     exact_only: bool,
 }
 
 fn run_fts(conn: &Connection, q: &str, p: &Params, f: &Filter, r: &Rank) -> rusqlite::Result<Vec<Hit>> {
-    collect(conn, &fts_sql(f, r.exact_only), p, f, &[(":q", &q), (":ids", &r.ids), (":head", &r.head)])
+    collect(conn, &fts_sql(f, r.exact_only), p, f, &[(":q", &q), (":ids", &r.ids)])
 }
 
 fn run_instr(conn: &Connection, q: &str, p: &Params, f: &Filter, r: &Rank) -> rusqlite::Result<Vec<Hit>> {
@@ -113,8 +108,8 @@ fn run_instr(conn: &Connection, q: &str, p: &Params, f: &Filter, r: &Rank) -> ru
         f.sql(),
         if r.exact_only { EXACT_ONLY } else { "" }
     );
-    let args: [(&str, &dyn rusqlite::ToSql); 3] = [(":q", &q), (":head", &r.head), (":ids", &r.ids)];
-    collect(conn, &sql, p, f, &args[..if r.exact_only { 3 } else { 2 }])
+    let args: [(&str, &dyn rusqlite::ToSql); 2] = [(":q", &q), (":ids", &r.ids)];
+    collect(conn, &sql, p, f, &args[..if r.exact_only { 2 } else { 1 }])
 }
 
 fn collect(conn: &Connection, sql: &str, p: &Params, f: &Filter, more: &[(&str, &dyn rusqlite::ToSql)]) -> rusqlite::Result<Vec<Hit>> {
@@ -137,23 +132,18 @@ pub fn search(conn: &Connection, query: &str, p: &Params) -> rusqlite::Result<Ve
 }
 
 /// `search` with the `memory_recall` filters.
-pub fn search_with(conn: &Connection, query: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
-    search_task(conn, query, p, f, None)
-}
-
-/// `search_with` ranked for the selected task: `head` is the exact, verified head of the session's open task (the caller judged it), or None.
 /// The order is decided in one query before `LIMIT`, never by moving rows inside a page.
-pub fn search_task(conn: &Connection, query: &str, p: &Params, f: &Filter, head: Option<i64>) -> rusqlite::Result<Vec<Hit>> {
-    ranked(conn, query, p, f, head, false)
+pub fn search_with(conn: &Connection, query: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
+    ranked(conn, query, p, f, false)
 }
 
-/// `search_task` for `memory_recall` (U185): a query that is one clear code identifier returns only the rows that hold it as a whole token (the
-/// same SQL exactness as the ranking, so a checkpoint's plain fields count), empty on a miss; any other query is `search_task`.
-pub fn recall_task(conn: &Connection, query: &str, p: &Params, f: &Filter, head: Option<i64>) -> rusqlite::Result<Vec<Hit>> {
-    ranked(conn, query, p, f, head, bigram::single_identifier(query).is_some())
+/// `search_with` for `memory_recall` (U185): a query that is one clear code identifier returns only the rows that hold it as a whole token (the
+/// same SQL exactness as the ranking, so a checkpoint's plain fields count), empty on a miss; any other query is `search_with`.
+pub fn recall(conn: &Connection, query: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
+    ranked(conn, query, p, f, bigram::single_identifier(query).is_some())
 }
 
-fn ranked(conn: &Connection, query: &str, p: &Params, f: &Filter, head: Option<i64>, exact_only: bool) -> rusqlite::Result<Vec<Hit>> {
+fn ranked(conn: &Connection, query: &str, p: &Params, f: &Filter, exact_only: bool) -> rusqlite::Result<Vec<Hit>> {
     let norm = bigram::normalize(query);
     let norm = norm.trim();
     if norm.is_empty() {
@@ -161,7 +151,7 @@ fn ranked(conn: &Connection, query: &str, p: &Params, f: &Filter, head: Option<i
     }
     register(conn)?;
     let ids = bigram::identifiers(query).join("\u{1f}");
-    let r = Rank { ids: (!ids.is_empty()).then_some(ids.as_str()), head, exact_only };
+    let r = Rank { ids: (!ids.is_empty()).then_some(ids.as_str()), exact_only };
     let Some(q) = bigram::fts_query(query) else {
         return run_instr(conn, norm, p, f, &r);
     };
@@ -197,7 +187,7 @@ mod tests {
         let plan: Vec<String> = c
             .prepare(&sql)
             .unwrap()
-            .query_map(rusqlite::named_params! {":q": "x", ":project": "p", ":now": 0, ":wt": None::<String>, ":since": None::<i64>, ":limit": 5, ":ids": None::<String>, ":head": None::<i64>}, |r| r.get(3))
+            .query_map(rusqlite::named_params! {":q": "x", ":project": "p", ":now": 0, ":wt": None::<String>, ":since": None::<i64>, ":limit": 5, ":ids": None::<String>}, |r| r.get(3))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();

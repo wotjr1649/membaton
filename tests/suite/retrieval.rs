@@ -1,5 +1,6 @@
 //! 0017 P8f (U124): retrieval through the served MCP path, both protocol eras and both synthetic hosts: ranking before the page is cut, the one result
-//! look-ahead (`more`), the selected task and its evidence, scope, corrections and deletion between calls.
+//! look-ahead (`more`), scope, corrections and deletion between calls. Checkpoints in these tests are old rows seeded into the database (0028: no tool writes one;
+//! the selected-task rank went with the tasks).
 // MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
 #![cfg(debug_assertions)]
 use crate::common;
@@ -50,6 +51,19 @@ fn decision_with(env: &Env, era: Era, w: &Who, topic: &str, title: &str, body: &
     call(env, era, w, "decision_upsert", json!({"topic_key": topic, "title": title, "body": body}))["id"].as_i64().unwrap()
 }
 
+/// A checkpoint row of the retired writer in the worktree of the registered session `sid`, written straight into the database at the real clock (0028 left
+/// the old rows in place and no tool writes one any more; recall, get and search still read them). Returns its id.
+fn legacy(env: &Env, sid: &str, host: &str, goal: &str, open: &[&str], why: &str) -> i64 {
+    let c = env.db();
+    let (project, worktree): (String, String) = c.query_row("SELECT project_id, worktree_id FROM session WHERE session_id = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let w = membaton::auth::now_ms();
+    Legacy { project: &project, worktree: &worktree, host, open, why, expires_ms: Some(w + 30 * D), ..Legacy::new(sid, goal, &[]) }.seed(&c, w)
+}
+
+fn host_of(w: &Who) -> &'static str {
+    if w.header.is_some() { "claude" } else { "codex" }
+}
+
 const LONG: &str = "a long note about the worker pool and its startup where the cache layer is used in many places and more words follow";
 
 #[test]
@@ -78,7 +92,7 @@ fn recall_says_more_only_when_another_eligible_result_exists_and_never_displaces
         // an extra row that is not eligible is neither shown nor counted: another project, a forgotten row, a kind that is filtered out
         let db = env.db();
         insert_decision(&db, "another-project", 9_000_000 + ids3[0], &format!("o{tag}"), &format!("{tag} needle other project"), "", i64::MAX);
-        call(&env, era, w, "work_checkpoint", json!({"goal": format!("{tag} needle checkpoint")}));
+        legacy(&env, &w.id, host_of(w), &format!("{tag} needle checkpoint"), &[], "");
         let dec = q(json!({"limit": 3, "kinds": ["decision"]}));
         assert!(dec.as_array().unwrap().iter().all(|i| i.get("more").is_none()), "{dec}");
         let plan = call(&env, era, w, "memory_forget", json!({"topic_key": format!("{tag}-t0")}));
@@ -116,7 +130,7 @@ fn an_exact_identifier_is_ranked_before_the_page_is_cut_and_scope_never_widens()
             assert_ne!(ids(&hits).get(1), Some(&longer), "{q}: a longer identifier is no exact match");
         }
         // the only exact match is in another worktree: a worktree-scoped call neither returns it nor broadens
-        let other = call(&env, era, &Who { header: None, session: Some("other".into()), id: "other".into() }, "work_checkpoint", json!({"goal": format!("exactonly{tag} getExactOnly{tag}")}))["id"].as_i64().unwrap();
+        let other = legacy(&env, "other", "codex", &format!("exactonly{tag} getExactOnly{tag}"), &[], "");
         let scoped = call(&env, era, w, "memory_recall", json!({"query": format!("getExactOnly{tag}"), "scope": "worktree"}));
         assert!(!ids(&scoped).contains(&other) && ids(&scoped).is_empty(), "{scoped}");
         let wide = call(&env, era, w, "memory_recall", json!({"query": format!("getExactOnly{tag}")}));
@@ -136,47 +150,6 @@ fn an_exact_identifier_is_ranked_before_the_page_is_cut_and_scope_never_widens()
         // the words still reach the decoys through the OR retry, as before, but never the forgotten rows
         let forgotten: Vec<i64> = serde_json::from_value(plan["forgotten"].clone()).unwrap_or_default();
         assert!(ids(&gone).iter().all(|i| !forgotten.contains(i) && *i != target), "{gone}");
-    }
-}
-
-#[test]
-fn the_selected_task_its_head_and_direct_evidence_rank_first_and_another_session_is_unaffected() {
-    let env = Env::start();
-    let (_t, r) = repo("p8f-task");
-    let fake = Fake::start();
-    let who = hosts(&env, &r, &fake);
-    for (era, w) in ERAS.into_iter().flat_map(|e| who.iter().map(move |w| (e, w))) {
-        let tag = format!("{era:?}{}", w.id).to_lowercase();
-        let evidence = decision(&env, era, w, &format!("{tag}-ev"), &format!("{tag}cache policy evidence"));
-        let head = call(&env, era, w, "work_checkpoint", json!({"goal": format!("{tag}cache policy handoff"), "open": ["finish it"], "source_ids": [evidence]}))["id"].as_i64().unwrap();
-        // the cited decision is corrected afterwards (the old row is withdrawn, the link is not rewritten); an unrelated decision is corrected too
-        let corrected = call(&env, era, w, "decision_upsert", json!({"topic_key": format!("{tag}-ev"), "title": format!("{tag}cache policy evidence two"), "body": "", "expected_revision": 1}))["id"].as_i64().unwrap();
-        for i in 0..3 {
-            decision(&env, era, w, &format!("{tag}-x{i}"), &format!("{tag}cache policy decoy {i}"));
-        }
-        decision(&env, era, w, &format!("{tag}-y"), &format!("{tag}cache policy decoy corrected"));
-        let decoy = call(&env, era, w, "decision_upsert", json!({"topic_key": format!("{tag}-y"), "title": format!("{tag}cache policy decoy corrected two"), "body": "", "expected_revision": 1}))["id"].as_i64().unwrap();
-        let q = || ids(&call(&env, era, w, "memory_recall", json!({"query": format!("{tag}cache policy"), "limit": 10})));
-        let before = q();
-        assert_eq!(before.len(), 6);
-        assert!(before[0] != head, "without a selection the text relevance and the newer row decide: {before:?}");
-        let db = env.db();
-        let task: i64 = db.query_row("SELECT task_id FROM memory WHERE id = ?1", [head], |r| r.get(0)).unwrap();
-        db.execute("UPDATE session SET task_id = ?2 WHERE session_id = ?1", rusqlite::params![w.id, task]).unwrap();
-        let after = q();
-        assert_eq!(after[..3], [head, corrected, decoy], "the head, then the cited decision's current correction (by its chain), then an unrelated correction: {after:?}");
-        let rest: Vec<i64> = before.iter().copied().filter(|i| ![head, corrected, decoy].contains(i)).collect();
-        assert_eq!(after[3..], rest[..], "the others keep their order");
-        // another session without that selection sees the plain order
-        let other = who.iter().find(|o| o.id != w.id).unwrap();
-        let theirs = ids(&call(&env, era, other, "memory_recall", json!({"query": format!("{tag}cache policy"), "limit": 10})));
-        assert_eq!(theirs, before);
-        // a closed task no longer ranks anything, and a search changes no selection or task
-        db.execute("UPDATE task SET closed_ms = 1 WHERE id = ?1", [task]).unwrap();
-        assert_eq!(q(), before);
-        let sel: Option<i64> = db.query_row("SELECT task_id FROM session WHERE session_id = ?1", [&w.id], |r| r.get(0)).unwrap();
-        assert_eq!(sel, Some(task));
-        db.execute("UPDATE session SET task_id = NULL WHERE session_id = ?1", [&w.id]).unwrap();
     }
 }
 
@@ -217,7 +190,7 @@ fn a_single_identifier_recalls_only_exact_rows_and_every_other_query_stays_ordin
         // exact: a title, a body next to a Korean particle, a checkpoint's plain field
         let a = dec("a", &format!("{id} first"), "");
         let b = dec("b", &format!("note {n}"), &format!("see {id}를 and more"));
-        let c = call(&env, era, w, "work_checkpoint", json!({"goal": format!("handoff n{n}"), "open": [format!("finish {id}")]}))["id"].as_i64().unwrap();
+        let c = legacy(&env, &w.id, host_of(w), &format!("handoff n{n}"), &[&format!("finish {id}")], "");
         // near: a longer name, a prefixed name, a member access, the spaced words
         let near = [dec("l", &format!("{id}Name longer"), ""), dec("p", &format!("my_{id} prefix"), ""), dec("m", "call", &format!("api.{id}() later")), dec("s", &format!("load {lower} item spaced"), "")];
         let exact = set([a, b, c]);
@@ -245,7 +218,7 @@ fn a_single_identifier_recalls_only_exact_rows_and_every_other_query_stays_ordin
         // several identifiers are ordinary: AND, then the OR retry reaches the near rows
         assert!(ids(&recall(&format!("{id} {miss}"), json!({}))).contains(&s));
         // scope: the exact row is in another worktree, a near row is visible; a worktree-scoped call returns nothing and never broadens
-        let oc = call(&env, era, &other, "work_checkpoint", json!({"goal": format!("handoff other{n}"), "open": [format!("see {only}")]}))["id"].as_i64().unwrap();
+        let oc = legacy(&env, &other.id, "codex", &format!("handoff other{n}"), &[&format!("see {only}")], "");
         dec("os", &format!("scoped {lower} only spaced"), "");
         assert_eq!(recall(&only, json!({"scope": "worktree"})), json!([]));
         assert_eq!(ids(&recall(&only, json!({}))), [oc]);
@@ -382,7 +355,7 @@ fn a_single_identifier_preview_shows_the_first_whole_match_the_prefix_hides() {
         // a checkpoint: the plain fields, the goal is its title
         let id = format!("late_cp_{n}");
         let why = format!("{}{id} done", ab(80));
-        let c = call(&env, era, w, "work_checkpoint", json!({"goal": format!("handoff p8o{n}"), "why": why}))["id"].as_i64().unwrap();
+        let c = legacy(&env, &w.id, host_of(w), &format!("handoff p8o{n}"), &[], &why);
         let want = excerpt(&why, 240, 240 + id.len());
         assert_eq!(preview(&id, c), want);
         assert!(want.ends_with(" done") && want.starts_with('…'));

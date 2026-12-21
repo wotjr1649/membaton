@@ -11,8 +11,9 @@ const PREFACE_MAX: usize = 60;
 const TOTAL_MAX: usize = 500;
 /// 0017 U121: M + P + the parameter documents D, all disclosed prose.
 const ALL_PROSE_MAX: usize = 300;
-/// The catalog without any description string, as the five tools were before P8t: names, schemas, bounds, requiredness, enums.
-const SHAPE_SHA: &str = "756f683128681979e38fda2048b83ccbd7ff918a9277361bca3d09f5e11a204c";
+/// The catalog without any description string: names, schemas, bounds, requiredness, enums. Re-pinned at 0028 P2, where `handoff_edit` replaced
+/// `work_checkpoint` and nothing else changed: the digest of the five tools as they were before it is 756f6831...a204c.
+const SHAPE_SHA: &str = "e1e9fbea8081ec2d3fb48507a71026641c4e81ced55491feeb5e50fa279023cc";
 
 fn catalog() -> Vec<Value> {
     mcp::tools_list_result(None)["tools"].as_array().expect("tools").clone()
@@ -69,7 +70,7 @@ fn the_fixed_cost_stays_within_its_limits() {
     assert!(all <= ALL_PROSE_MAX, "all prose: {all} estimated tokens");
 }
 
-/// Prose is the only thing P8t changes: a canonical hash of the catalog without its description strings.
+/// Prose is the only thing a wording change touches: a canonical hash of the catalog without its description strings.
 #[test]
 fn the_catalog_shape_is_unchanged() {
     let mut tools = Value::Array(catalog());

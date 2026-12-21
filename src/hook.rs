@@ -74,9 +74,9 @@ pub struct HookRequest {
     /// The hook's marker or first-line command asks to switch this session's memory off (U120). Never prompt text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
-    /// prompt only: the typed task control of the prompt's first line (U122); never prompt text.
+    /// ack only: the revision of the handoff document the answer served (0028 spec 4); the daemon applies it only when it equals the session's `doc_served`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ctl: Option<crate::control::Control>,
+    pub doc: Option<i64>,
     /// The digest of the host's own identity of a main prompt and of its closing event (`prompt_id` or `turn_id`); never the id itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
@@ -98,6 +98,9 @@ pub struct HookResponse {
     pub output: String,
     /// prompt only: the last seq shown, for `/hook/ack`.
     pub seq: Option<i64>,
+    /// The revision of the handoff document this answer carried (a start or a prompt), for `/hook/ack`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<i64>,
     /// A one-line cause for `hook.log`.
     pub log: Option<String>,
     /// session-start only: the summarizer notices (section 16), shown as a `systemMessage`.

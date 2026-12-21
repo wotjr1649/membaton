@@ -148,8 +148,6 @@ fn judge(row: &Row, m: &Machine, w: i64) -> Option<Why> {
         let what = match reason.as_str() {
             "transient" => "a temporary backend failure",
             "circuit" => "repeated backend failures",
-            "source_gone" => "a checkpoint it builds on being removed",
-            "cap_invalid" => "an invalid storage limit in `~/.membaton/settings.json`",
             _ => "a temporary wait",
         };
         return Some(Why { reason: reason.clone(), covers: Covers::default(), text: format!("MemBaton's summary of this session is delayed by {what}. Pending work is kept; the next attempt is after {}.", m.zone.at(*until)) });

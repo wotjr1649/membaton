@@ -1,7 +1,7 @@
 use crate::common;
 use common::*;
 use membaton::policy::{self, ForgetOutcome, Now, Outcome, PruneOutcome, Target, Trust};
-use membaton::settings::{Cap, Loaded, Settings};
+use membaton::settings::{Loaded, Settings};
 use rusqlite::Connection;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ fn held(o: &PruneOutcome) -> bool {
 }
 
 fn cp_at(c: &mut Connection, goal: &str, s: &Settings, w: i64) -> i64 {
-    written(policy::write_checkpoint(c, &origin(Trust::Agent, "s1", &gs("main", Some('a'))), &cp(goal, &[]), s, w).unwrap()).0
+    Legacy { expires_ms: Some(w + policy::ms(s.retention_checkpoint)), ..Legacy::new("s1", goal, &[]) }.seed(c, w)
 }
 
 fn count(c: &Connection) -> i64 {
@@ -116,20 +116,6 @@ fn during_a_forward_jump_an_agent_cannot_take_over_a_user_head_that_only_looks_e
     let w = T0 + 100 * D; // the user head expires at T0 + 90 days, but hw is still T0
     let o = policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s1", &g), &dec("t", "agent"), &Settings::default(), w).unwrap();
     assert_eq!(o, Outcome::Rejected(policy::USER_DECISION.into()));
-}
-
-#[test]
-fn work_order_eviction_at_the_limit_follows_the_work_time_not_the_write_order() {
-    let mut d = db();
-    let s = Settings { checkpoints_per_worktree: Cap::Limit(2), ..Default::default() };
-    let first = cp_at(&mut d.conn, "first, stamped in the future", &s, T0 + 30 * D);
-    clock(&d.conn, T0 + M); // back to normal
-    let second = cp_at(&mut d.conn, "second", &s, T0 + 2 * M);
-    assert!(row(&d.conn, first).occurred_ms > row(&d.conn, second).occurred_ms);
-    let third = cp_at(&mut d.conn, "third", &s, T0 + 3 * M);
-    // 0020 spec 2: the branch protects its greatest work time, so the row stamped by the wrong clock stays until later work passes it
-    assert_eq!(row(&d.conn, second).state, "forgotten");
-    assert_eq!((row(&d.conn, first).state.as_str(), row(&d.conn, third).state.as_str()), ("active", "active"));
 }
 
 #[test]

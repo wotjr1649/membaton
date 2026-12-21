@@ -3,7 +3,6 @@
 // reading: no text of a prompt or an answer is ever logged, returned in an error or shown by a Debug impl here; the log lines are fixed.
 
 use super::{mtime_ms, transcript};
-use crate::control::Flow;
 use crate::core::Core;
 use crate::exclusion;
 use crate::hook::HookRequest;
@@ -351,10 +350,10 @@ fn paused(core: &Core) -> bool {
 }
 
 /// A main prompt (spec sections 1 and 2): closes the turn that is still open as a stand-in, then opens its own row. The caller has judged the
-/// exclusion gate and the copy judgment, and ran the prompt's selection, whose committed task and epoch (`chosen`) the row takes with the
-/// worktree and hook generation this hook was registered with; the exclusion is judged again under the write lock. A prompt older than the
+/// exclusion gate and the copy judgment; the row takes the worktree and hook generation this hook was registered with, and the exclusion is judged again
+/// under the write lock. A prompt older than the
 /// newest row of its session (its hook registered before that row's) opens nothing and closes nothing.
-pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (Option<i64>, i64)) -> rusqlite::Result<()> {
+pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite::Result<()> {
     if r.sub || r.off {
         return Ok(());
     }
@@ -362,16 +361,13 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (O
     if paused(core) {
         return Ok(());
     }
-    // the whole raw prompt goes through the control and the flow first: an analysis, or a control with no work, keeps neither its prompt
-    // nor its answer; a harness record is no typed prompt
+    // a harness record is no typed prompt; every other line, a former first-line control included, is ordinary prompt text (0028 spec 5)
     let raw = r.prompt.as_ref().map(|t| t.0.as_str());
-    let kept = raw.is_some_and(|p| Flow::default().keep(&format!("User: {p}")));
     let d = match raw {
-        // the control line of a prompt that carries work is no part of what is kept: its removal is the start of the text
-        Some(p) if kept && !transcript::is_host_record(p) => digest(core, crate::control::without_control(p)),
+        Some(p) if !transcript::is_host_record(p) => digest(core, p),
         _ => Digest::default(),
     };
-    let quiet = raw.is_some() && !kept;
+    let quiet = false;
     let (path, end) = transcript_end(core, ses, r).unzip();
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -406,12 +402,11 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64, chosen: (O
         .optional()?
         .flatten();
     let anchor = end.map(|e| before.map_or(e, |b| b.min(e)));
-    let (task, epoch) = chosen;
     let turn = policy::next_seq(&tx)?;
     tx.execute(
-        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, task_id, task_epoch, worktree_id, anchor, anchor_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![host, sid, turn, r.rid, d.text, d.spans, quiet, w, task, epoch, ses.worktree_id, anchor, anchor.and(path)],
+        "INSERT INTO turn(host, session_id, turn, rid, prompt, prompt_spans, quiet, captured_ms, worktree_id, anchor, anchor_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![host, sid, turn, r.rid, d.text, d.spans, quiet, w, ses.worktree_id, anchor, anchor.and(path)],
     )?;
     tx.commit()
 }

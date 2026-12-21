@@ -1,5 +1,5 @@
-Previous checkpoint:
-(none)
+Handoff document:
+(empty)
 
 Session turns since then:
 User: Add a unit test for the date parser.

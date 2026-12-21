@@ -54,40 +54,6 @@ fn limits_count_characters() {
 }
 
 #[test]
-fn checkpoint_limits() {
-    let g = "a".repeat(120);
-    let w = "b".repeat(200);
-    let c300 = "c".repeat(60);
-    let changed = [c300.as_str(); 5];
-    let ok = CheckpointFields {
-        goal: &g,
-        changed: &changed,
-        why: &w,
-        verified: &["x"; 3],
-        open: &["y"; 3],
-        next: &["z"; 3],
-    };
-    assert!(check_checkpoint(&ok).is_empty());
-
-    let g2 = "a".repeat(121);
-    let long_item = "d".repeat(301);
-    let over = CheckpointFields {
-        goal: &g2,
-        changed: &["1", "2", "3", "4", "5", "6"],
-        why: &w,
-        verified: &[long_item.as_str()],
-        open: &["y"; 4],
-        next: &[],
-    };
-    let ex = check_checkpoint(&over);
-    let got: Vec<_> = ex.iter().map(|e| (e.field, e.unit)).collect();
-    assert_eq!(
-        got,
-        [("goal", "characters"), ("changed", "items"), ("verified", "characters"), ("open", "items")]
-    );
-}
-
-#[test]
 fn head_sha_form() {
     assert!(valid_head_sha(&"a".repeat(40)));
     assert!(valid_head_sha(&"0f".repeat(32)));

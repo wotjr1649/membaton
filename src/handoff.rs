@@ -173,10 +173,13 @@ impl Document {
         format!("[Handoff document · {} {:02}:{:02} UTC · {}]", crate::inject::ymd(self.updated_ms), secs / 3600, secs / 60 % 60, self.host)
     }
 
-    /// The form `membaton handoff show` prints and the injection will carry: head line, the finished label, the goal and the
-    /// sections that hold items, each item as `- [id] text`.
-    pub fn render(&self) -> String {
-        let mut out = vec![self.head_line()];
+    /// [`Self::render`] with the injection's count of other sessions' turns at the end of the head line.
+    pub fn render_marked(&self, mark: Option<&str>) -> String {
+        let head = match (mark, self.head_line().strip_suffix(']')) {
+            (Some(m), Some(h)) => format!("{h} · {m}]"),
+            _ => self.head_line(),
+        };
+        let mut out = vec![head];
         if self.finished() {
             out.push("Finished work (nothing open):".into());
         }
@@ -191,6 +194,12 @@ impl Document {
             }
         }
         out.join("\n")
+    }
+
+    /// The form `membaton handoff show` prints and the injection will carry: head line, the finished label, the goal and the
+    /// sections that hold items, each item as `- [id] text`.
+    pub fn render(&self) -> String {
+        self.render_marked(None)
     }
 }
 
@@ -316,6 +325,11 @@ pub struct Edited {
     pub doc: Option<Document>,
 }
 
+/// The stored form of a piece of text: sanitized to one line, then redacted (what `edit` compares and stores).
+pub fn stored(s: &str, token: Option<&str>) -> String {
+    red(&clean(s), token)
+}
+
 fn red(s: &str, token: Option<&str>) -> String {
     redact::redact(s, &Opts { entropy: true, daemon_token: token })
 }
@@ -415,6 +429,14 @@ fn rejected(m: impl Into<String>) -> Edited {
 /// The edit of spec 2, in one transaction on the current document (created when absent). Rejections and limit failures store nothing.
 /// An edit with nothing in it returns the document.
 pub fn edit(conn: &mut Connection, project: &str, worktree: &str, who: &Who, e: &Edit, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let r = edit_in(&tx, project, worktree, who, e, c, w)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// [`edit`] inside the caller's write transaction (the summarizer's outcome transaction); the caller commits.
+pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Edit, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
     if let Some(id) = e.event_id {
         if let Some(m) = policy::event_id_problem(id, c.token) {
             return Ok(rejected(m));
@@ -449,18 +471,13 @@ pub fn edit(conn: &mut Connection, project: &str, worktree: &str, who: &Who, e: 
     let payload = sha256_hex(json!(["handoff", goal, add.iter().map(|(s, t)| (s.name(), t)).collect::<Vec<_>>(), remove]).to_string().as_bytes());
     let key = e.event_id.map(policy::event_key);
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = policy::clock(&tx, w)?.now;
+    let now = policy::clock(tx, w)?.now;
     let at = Author { host: who.host.into(), session: who.session.map(String::from), at_ms: now, source: None };
-    let present = head(&tx, worktree)?;
+    let present = head(tx, worktree)?;
     if present.as_ref().is_some_and(|h| h.project != project) {
         return Ok(rejected(FOREIGN));
     }
-    let done = |tx: rusqlite::Transaction, outcome: Outcome| -> rusqlite::Result<Edited> {
-        let doc = get(&tx, project, worktree, now)?;
-        tx.commit()?;
-        Ok(Edited { outcome, doc })
-    };
+    let done = |tx: &Connection, outcome: Outcome| -> rusqlite::Result<Edited> { Ok(Edited { outcome, doc: get(tx, project, worktree, now)? }) };
     let content = goal.is_some() || !add.is_empty() || !remove.is_empty();
     if !content && key.is_none() {
         return done(tx, Outcome::Unchanged);
@@ -471,7 +488,7 @@ pub fn edit(conn: &mut Connection, project: &str, worktree: &str, who: &Who, e: 
         return done(tx, if sha == payload { Outcome::Replayed } else { Outcome::Conflict });
     }
     let expired = present.as_ref().is_some_and(|h| h.expires_ms <= now);
-    let mut doc = load(&tx, project, worktree)?.unwrap_or_else(|| Document {
+    let mut doc = load(tx, project, worktree)?.unwrap_or_else(|| Document {
         worktree: worktree.into(),
         project: project.into(),
         goal: String::new(),
@@ -521,7 +538,7 @@ pub fn edit(conn: &mut Connection, project: &str, worktree: &str, who: &Who, e: 
         return done(tx, Outcome::Unchanged);
     }
     let ch = Change { restart: expired && content, remove: removing, goal: new_goal.map(|g| (g, at.clone())), add: added };
-    let revision = apply(&tx, (project, worktree), who, &ch, now, c.retention_ms, key.as_deref().map(|k| (k, payload.as_str())))?;
+    let revision = apply(tx, (project, worktree), who, &ch, now, c.retention_ms, key.as_deref().map(|k| (k, payload.as_str())))?;
     done(tx, Outcome::Applied { revision })
 }
 

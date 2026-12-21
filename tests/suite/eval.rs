@@ -4,7 +4,7 @@
 #![cfg(debug_assertions)]
 use crate::common;
 
-use common::TempDir;
+use common::{Legacy, TempDir};
 use common::harness::{Env, Era, TOKEN, hreq};
 use membaton::{auth, policy};
 use rusqlite::{Connection, OpenFlags};
@@ -28,6 +28,16 @@ fn cwd(p: &TempDir) -> String {
 /// A Codex session registered in the project, so MCP calls bind to it.
 fn session(env: &Env, p: &TempDir, sid: &str) {
     env.hook_ok("session-start", &hreq("codex", "session-start", sid, p.path()));
+}
+
+/// A checkpoint row of the retired writer in the worktree of a registered session, written straight into the database at the real clock (0028 left the old
+/// rows in place and no tool writes one any more; these tests are about what stays with them: forget, purge, restore and expiry).
+fn legacy_checkpoint(env: &Env, session: &str, goal: &str, sources: &[i64]) -> i64 {
+    let c = Connection::open(env.db_path()).unwrap();
+    c.busy_timeout(Duration::from_secs(10)).unwrap();
+    let (project, worktree): (String, String) = c.query_row("SELECT project_id, worktree_id FROM session WHERE session_id = ?1", [session], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let w = auth::now_ms();
+    Legacy { project: &project, worktree: &worktree, expires_ms: Some(w + 30 * D), ..Legacy::new(session, goal, sources) }.seed(&c, w)
 }
 
 fn admin(env: &Env, op: &str, body: Value) -> (u16, Value) {
@@ -76,7 +86,7 @@ fn lifetime_add_forget_cascade_list_restore_and_agent_rejected() {
     let p = project();
     session(&env, &p, "s1");
     let d = ok(&env, "decision-add", json!({"cwd": cwd(&p), "topic": "auth", "title": "use tokens", "body": "rule"}))["id"].as_i64().unwrap();
-    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "built on the rule", "source_ids": [d]}), None, Some("s1"))["id"].as_i64().unwrap();
+    let c = legacy_checkpoint(&env, "s1", "built on the rule", &[d]);
     // 0012 spec 5: a plan naming the checkpoint it would also hide, then the forget confirmed with its token
     let plan = ok(&env, "forget", json!({"cwd": cwd(&p), "id": d}));
     assert_eq!((plan["would_hide"].clone(), plan["ids"].clone()), (json!(1), json!([c])), "{plan}");
@@ -160,7 +170,7 @@ fn expiry_canary() {
     let mut env = Env::start();
     let p = project();
     session(&env, &p, "s1");
-    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "canary checkpoint"}), None, Some("s1"))["id"].as_i64().unwrap();
+    let c = legacy_checkpoint(&env, "s1", "canary checkpoint", &[]);
     let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "canary", "title": "canary decision", "body": "x"}), None, Some("s1"))["id"].as_i64().unwrap();
     env.stop();
     let real = auth::now_ms();
@@ -205,7 +215,7 @@ fn purge_with_redaction_off_leaves_no_fragment() {
     let mut ids = Vec::new();
     for (i, s) in secrets.iter().enumerate() {
         let d = ok(&env, "decision-add", json!({"cwd": cwd(&p), "topic": format!("purge-{i}"), "title": format!("title {s}"), "body": format!("body {s} end")}))["id"].as_i64().unwrap();
-        env.call_ok(Era::Init, "work_checkpoint", json!({"goal": format!("cites {i}"), "source_ids": [d]}), None, Some("s1"));
+        legacy_checkpoint(&env, "s1", &format!("cites {i}"), &[d]);
         ids.push(d);
     }
     let topic = rand_letters(8);

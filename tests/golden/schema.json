@@ -1,11 +1,49 @@
 {
   "additionalProperties": false,
   "properties": {
-    "changed": {
-      "items": {
-        "type": "string"
+    "add": {
+      "additionalProperties": false,
+      "description": "Items to add to each section; only what these turns add and the document lacks.",
+      "properties": {
+        "agreed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "changed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "next": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tried": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
       },
-      "type": "array"
+      "required": [
+        "changed",
+        "agreed",
+        "tried",
+        "open",
+        "next"
+      ],
+      "type": "object"
     },
     "conflicts": {
       "description": "At most 3: the id of a listed standing decision and the user's exact words that contradict or withdraw it; empty when none.",
@@ -28,50 +66,26 @@
       },
       "type": "array"
     },
-    "decisions": {
-      "description": "Ids of the listed standing decisions this work relied on, at most 5; empty when none.",
+    "goal": {
+      "description": "The work of this worktree; empty keeps the document's goal.",
+      "type": "string"
+    },
+    "remove": {
+      "description": "Ids of document items to remove: done, committed, wrong or abandoned; empty when none.",
       "items": {
         "type": "integer"
       },
       "type": "array"
     },
-    "goal": {
-      "type": "string"
-    },
-    "next": {
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
-    },
-    "open": {
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
-    },
     "skip": {
       "type": "boolean"
-    },
-    "verified": {
-      "items": {
-        "type": "string"
-      },
-      "type": "array"
-    },
-    "why": {
-      "type": "string"
     }
   },
   "required": [
     "skip",
     "goal",
-    "changed",
-    "why",
-    "verified",
-    "open",
-    "next",
-    "decisions",
+    "add",
+    "remove",
     "conflicts"
   ],
   "type": "object"

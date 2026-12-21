@@ -231,7 +231,7 @@ pub mod fake {
 
     #[derive(Debug, Clone)]
     pub enum Step {
-        /// An answer with this JSON text (a checkpoint, or anything else to fail the schema check).
+        /// An answer with this JSON text (a document edit, or anything else to fail the schema check).
         Answer(String),
         /// `{"skip": true, …}`
         Skip,
@@ -252,9 +252,9 @@ pub mod fake {
         Setup(&'static str),
     }
 
-    /// A checkpoint answer with this goal and one item in each list.
+    /// An edit answer with this goal and one added item in each section.
     pub fn checkpoint(goal: &str) -> Step {
-        Step::Answer(serde_json::json!({"skip": false, "decisions": [], "conflicts": [], "goal": goal, "changed": ["c"], "why": "w", "verified": ["v"], "open": ["o"], "next": ["n"]}).to_string())
+        Step::Answer(serde_json::json!({"skip": false, "goal": goal, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string())
     }
 
     /// Answers from its script, then with `checkpoint("fake")`; records each input.
@@ -293,8 +293,8 @@ pub mod fake {
             let fail = |f: Failure, reached: bool| Reply { result: Err(f), reached };
             match step {
                 Step::Answer(t) => answer(t),
-                Step::Skip => answer(r#"{"skip":true,"goal":"","changed":[],"why":"","verified":[],"open":[],"next":[],"decisions":[],"conflicts":[]}"#.into()),
-                Step::BadSchema => answer(r#"{"skip":false,"decisions":[],"conflicts":[],"goal":"g"}"#.into()),
+                Step::Skip => answer(r#"{"skip":true,"goal":"","add":{"changed":[],"agreed":[],"tried":[],"open":[],"next":[]},"remove":[],"conflicts":[]}"#.into()),
+                Step::BadSchema => answer(r#"{"skip":false,"conflicts":[],"goal":"g"}"#.into()),
                 Step::InputFault => fail(Failure::InputFault, true),
                 Step::Unusable => fail(Failure::Unusable, true),
                 Step::Limit(r) => fail(Failure::Limit(r), true),

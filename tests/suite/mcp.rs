@@ -7,6 +7,7 @@ use crate::common;
 use common::harness::*;
 use common::*;
 use membaton::{inject, proc};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,28 +25,62 @@ fn codex(env: &Env, sid: &str, r: &Path) {
     env.hook_ok("session-start", &hreq("codex", "session-start", sid, r));
 }
 
-fn writer_of(env: &Env, id: &Value) -> String {
-    env.db().query_row("SELECT session_id FROM memory WHERE id=?1", [id["id"].as_i64().unwrap()], |r| r.get(0)).unwrap()
+static PROBE: AtomicUsize = AtomicUsize::new(0);
+
+/// An edit through the given identity (its goal is new each time, so every call makes a revision); the writing session's id.
+fn checkpoint_by(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
+    let n = PROBE.fetch_add(1, Ordering::SeqCst);
+    env.call_ok(era, "handoff_edit", json!({"goal": format!("binding probe {n}")}), header, session);
+    env.db().query_row("SELECT session_id FROM handoff_rev ORDER BY revision DESC LIMIT 1", [], |r| r.get(0)).unwrap()
 }
 
-/// A checkpoint through the given identity; the writing session's id.
-fn checkpoint_by(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
-    let id = env.call_ok(era, "work_checkpoint", json!({"goal": "binding probe"}), header, session);
-    writer_of(env, &id)
+/// An old checkpoint row (nothing writes one any more) in the project and worktree of session `sid`, written at `at`.
+fn legacy_cp(env: &Env, sid: &str, goal: &str, changed: &[&str], sources: &[i64], at: i64) -> i64 {
+    let db = env.db();
+    let (project, worktree): (String, String) = db.query_row("SELECT project_id, worktree_id FROM session WHERE session_id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    Legacy { project: &project, worktree: &worktree, changed, ..Legacy::new(sid, goal, sources) }.seed(&db, at)
+}
+
+fn handoff_state(env: &Env) -> (i64, i64, i64) {
+    let db = env.db();
+    (count(&db, "SELECT count(*) FROM handoff_rev"), count(&db, "SELECT count(*) FROM handoff_item"), count(&db, "SELECT count(*) FROM handoff_event"))
 }
 
 #[test]
-fn work_checkpoint_accepts_a_400_character_why_and_rejects_401_with_the_cut_count() {
+fn handoff_edit_accepts_the_limits_and_rejects_one_more_with_the_cut_count_and_stores_nothing() {
     let env = Env::start();
-    let (_t, r) = repo("why400");
+    let (_t, r) = repo("limits");
     codex(&env, "y", &r);
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "g", "why": "w".repeat(400)}), None, Some("y"));
-    let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "g", "why": "w".repeat(401)}), None, Some("y"));
-    assert!(err && text.contains("why: cut 1 characters"), "401 rejected with the cut count");
+    let edit = |args: Value| env.call(Era::Init, "handoff_edit", args, None, Some("y"));
+    // the goal: 120 characters pass, 121 are cut by one
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g".repeat(120)}), None, Some("y"));
+    let before = handoff_state(&env);
+    let (err, text) = edit(json!({"goal": "g".repeat(121)}));
+    assert!(err && text.contains("goal: cut 1 characters"), "{text}");
+    // one agreed item at the 600 characters of its section
+    env.call_ok(Era::Init, "handoff_edit", json!({"add": {"agreed": ["a".repeat(600)]}}), None, Some("y"));
+    let (err, text) = edit(json!({"add": {"agreed": ["b".repeat(601)]}}));
+    assert!(err && text.contains("agreed: cut 1 characters"), "{text}");
+    assert_eq!(handoff_state(&env).1, before.1 + 1, "only the accepted item is stored");
+    // five changed items fill the section; a sixth is refused with the count to remove, and every field is named
+    let items: Vec<String> = (0..5).map(|i| format!("changed {i}")).collect();
+    env.call_ok(Era::Init, "handoff_edit", json!({"add": {"changed": items}}), None, Some("y"));
+    let state = handoff_state(&env);
+    let (err, text) = edit(json!({"goal": "kept goal", "add": {"changed": ["one more"], "open": ["o".repeat(241)]}}));
+    assert!(err && text.contains("open: cut 1 characters"), "{text}");
+    let (err, text) = edit(json!({"goal": "kept goal", "add": {"changed": ["one more"]}}));
+    assert!(err && text.contains("changed: remove 1 items (limit 5, got 6); name ids in remove"), "{text}");
+    assert_eq!(handoff_state(&env), state, "a refused edit stores nothing, goal included");
+    // naming an id in remove makes room in the same edit
+    let doc = env.call_ok(Era::Init, "handoff_edit", json!({}), None, Some("y"));
+    assert_eq!(doc["applied"], false, "{doc}");
+    let first = env.db().query_row("SELECT id FROM handoff_item WHERE text='changed 0'", [], |r| r.get::<_, i64>(0)).unwrap();
+    let done = env.call_ok(Era::Init, "handoff_edit", json!({"add": {"changed": ["one more"]}, "remove": [first]}), None, Some("y"));
+    assert!(done["applied"] == true && done["document"].as_str().unwrap().contains("one more") && !done["document"].as_str().unwrap().contains("changed 0"), "{done}");
 }
 
 fn rejected(env: &Env, era: Era, header: Option<&str>, session: Option<&str>) -> String {
-    let (err, text) = env.call(era, "work_checkpoint", json!({"goal": "binding probe"}), header, session);
+    let (err, text) = env.call(era, "handoff_edit", json!({"goal": "binding probe"}), header, session);
     assert!(err, "expected an error: {text}");
     assert!(text.starts_with("session_not_registered"), "{text}");
     text
@@ -163,9 +198,20 @@ fn writes_are_agent_trust_with_branch_and_head_and_the_daemon_token_is_redacted(
     let head = git(&r, &["rev-parse", "HEAD"]);
     let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "Auth Flow", "title": "token ".to_string() + TOKEN, "body": format!("secret {TOKEN} end"),
         "evidence": {"note": TOKEN}}), None, Some("w"));
-    let c = env.call_ok(Era::Discover, "work_checkpoint", json!({"goal": "cp", "why": TOKEN, "next": [format!("use {TOKEN}")]}), None, Some("w"));
+    let c = env.call_ok(Era::Discover, "handoff_edit", json!({"goal": format!("cp {TOKEN}"), "add": {"next": [format!("use {TOKEN}")], "tried": [TOKEN]}}), None, Some("w"));
+    assert_eq!(c["applied"], true, "{c}");
     let db = env.db();
-    for id in [d["id"].as_i64().unwrap(), c["id"].as_i64().unwrap()] {
+    // the document: an agent edit of this host and session, the token redacted in the goal, the items, the returned text and the revision row
+    let (actor, host, sid, goal): (String, String, String, String) =
+        db.query_row("SELECT r.actor, r.host, r.session_id, h.goal FROM handoff_rev r, handoff h ORDER BY r.revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+    assert_eq!((actor.as_str(), host.as_str(), sid.as_str()), ("agent", "codex", "w"));
+    let texts: Vec<String> = db.prepare("SELECT text FROM handoff_item").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(texts.len(), 2);
+    for t in texts.iter().chain([&goal, &c["document"].as_str().unwrap().to_string()]) {
+        assert!(!t.contains(TOKEN) && t.contains("[REDACTED]"), "{t}");
+    }
+    {
+        let id = d["id"].as_i64().unwrap();
         let (trust, host, sid, branch, sha, title, body, evidence): (String, String, String, String, String, String, String, Option<String>) = db
             .query_row("SELECT trust, host, session_id, branch, head_sha, title, body, evidence FROM memory WHERE id=?1", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
@@ -187,30 +233,19 @@ fn writes_are_agent_trust_with_branch_and_head_and_the_daemon_token_is_redacted(
     // an agent cannot take over a CLI decision, and memory_get shows sources and evidence
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
     assert_eq!((g["title"].as_str(), g["body"].as_str(), g["revision"].as_i64()), (Some("second"), Some("b"), Some(2)));
-    let c2 = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "built on it", "source_ids": [d2["id"]]}), None, Some("w"));
-    let g = env.call_ok(Era::Init, "memory_get", json!({"id": c2["id"]}), None, Some("w"));
+    // forget: a plan first (0012 spec 5), then the confirmed call with the cascade list of an old checkpoint that still names it
+    let c2 = legacy_cp(&env, "w", "built on it", &[], &[d2["id"].as_i64().unwrap()], membaton::auth::now_ms());
+    let g = env.call_ok(Era::Init, "memory_get", json!({"id": c2}), None, Some("w"));
     assert_eq!(g["sources"], json!(["second"]));
     assert_eq!(g["body"]["goal"], "built on it");
-    // forget: a plan first (0012 spec 5), then the confirmed call with the cascade list
     let p = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow"}), None, Some("w"));
-    assert_eq!((p["would_hide"].clone(), p["ids"].clone()), (json!(1), json!([c2["id"]])), "{p}");
+    assert_eq!((p["would_hide"].clone(), p["ids"].clone()), (json!(1), json!([c2])), "{p}");
     let f = env.call_ok(Era::Init, "memory_forget", json!({"topic_key": "auth-flow", "confirm": p["confirm"]}), None, Some("w"));
-    assert_eq!(f["cascade"], json!([{"id": c2["id"], "title": "built on it"}]), "{f}");
+    assert_eq!(f["cascade"], json!([{"id": c2, "title": "built on it"}]), "{f}");
     let (err, _) = env.call(Era::Init, "memory_get", json!({"id": d2["id"]}), None, Some("w"));
     assert!(err);
     let (err, _) = env.call(Era::Init, "memory_forget", json!({}), None, Some("w"));
     assert!(err, "needs an id or a topic_key");
-}
-
-#[test]
-fn a_51st_source_id_is_rejected_over_http() {
-    let env = Env::start();
-    let (_t, r) = repo("m6");
-    codex(&env, "s", &r);
-    let ids: Vec<i64> = (1..=51).collect();
-    let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "many", "source_ids": ids}), None, Some("s"));
-    assert!(err && text.contains("at most 50"), "{text}");
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0);
 }
 
 #[test]
@@ -221,8 +256,9 @@ fn another_projects_ids_and_source_ids_behave_as_not_found() {
     codex(&env, "one", &r1);
     codex(&env, "two", &r2);
     let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "private", "title": "project one only", "body": "needle"}), None, Some("one"));
-    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "one checkpoint"}), None, Some("one"));
-    let (id, cid) = (d["id"].clone(), c["id"].clone());
+    let c = legacy_cp(&env, "one", "one checkpoint", &[], &[], membaton::auth::now_ms());
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "goal of project one", "add": {"open": ["needle of one"]}}), None, Some("one"));
+    let (id, cid) = (d["id"].clone(), json!(c));
     let (e_missing, t_missing) = env.call(Era::Init, "memory_get", json!({"id": 99999}), None, Some("two"));
     for target in [&id, &cid] {
         let (err, text) = env.call(Era::Init, "memory_get", json!({"id": target}), None, Some("two"));
@@ -230,20 +266,25 @@ fn another_projects_ids_and_source_ids_behave_as_not_found() {
         assert_eq!(text.replace(&target.to_string(), "N"), t_missing.replace("99999", "N"), "the same answer as for a missing id");
         let (err, text) = env.call(Era::Init, "memory_forget", json!({"id": target}), None, Some("two"));
         assert!(err && text == "not found", "{text}");
-        let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "x", "source_ids": [target]}), None, Some("two"));
-        assert!(err && text.contains("not a live item of this project"), "{text}");
     }
+    // the other project's document is not this one's: a read answers with an empty document, an edit makes its own
+    let read = env.call_ok(Era::Init, "handoff_edit", json!({}), None, Some("two"));
+    assert_eq!((read["revision"].clone(), read["document"].clone()), (json!(0), json!("(empty)")), "{read}");
+    let own = env.call_ok(Era::Init, "handoff_edit", json!({"goal": "goal of project two"}), None, Some("two"));
+    assert!(!own["document"].as_str().unwrap().contains("project one") && !own["document"].as_str().unwrap().contains("needle"), "{own}");
+    let one = env.call_ok(Era::Init, "handoff_edit", json!({}), None, Some("one"));
+    assert!(one["document"].as_str().unwrap().contains("goal of project one") && !one["document"].as_str().unwrap().contains("project two"), "{one}");
     let (err, _) = env.call(Era::Init, "memory_forget", json!({"topic_key": "private"}), None, Some("two"));
     assert!(err);
     assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({"query": "needle"}), None, Some("two")), json!([]));
     assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({}), None, Some("two")), json!([]));
     // nothing of project one changed
     assert_eq!(env.call_ok(Era::Init, "memory_recall", json!({"query": "needle"}), None, Some("one")).as_array().unwrap().len(), 1);
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2);
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2, "the decision and the old checkpoint");
 }
 
 #[test]
-fn memory_get_lists_ten_source_titles_and_the_count_of_the_rest_only_when_above_zero() {
+fn memory_get_of_an_old_checkpoint_lists_ten_source_titles_and_the_count_of_the_rest_only_when_above_zero() {
     let env = Env::start();
     let (_t, r) = repo("m12");
     codex(&env, "gs", &r);
@@ -251,8 +292,8 @@ fn memory_get_lists_ten_source_titles_and_the_count_of_the_rest_only_when_above_
         .map(|i| env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": format!("t{i}"), "title": format!("title {i}"), "body": "b"}), None, Some("gs"))["id"].clone())
         .collect();
     let get = |ids: &[Value]| {
-        let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "built", "source_ids": ids}), None, Some("gs"));
-        env.call_ok(Era::Init, "memory_get", json!({"id": c["id"]}), None, Some("gs"))
+        let c = legacy_cp(&env, "gs", "built", &[], &ids.iter().map(|v| v.as_i64().unwrap()).collect::<Vec<_>>(), membaton::auth::now_ms());
+        env.call_ok(Era::Init, "memory_get", json!({"id": c}), None, Some("gs"))
     };
     let few = get(&ids[..10]);
     assert_eq!(few["sources"].as_array().unwrap().len(), 10);
@@ -263,19 +304,19 @@ fn memory_get_lists_ten_source_titles_and_the_count_of_the_rest_only_when_above_
 }
 
 #[test]
-fn the_summarizers_event_id_prefix_is_refused_over_mcp() {
+fn the_summarizers_event_id_prefix_is_refused_by_handoff_edit_over_mcp() {
     let env = Env::start();
     let (_t, r) = repo("m11");
     codex(&env, "ms", &r);
     for era in ERAS {
-        let (err, text) = env.call(era, "work_checkpoint", json!({"goal": "x", "event_id": "sum-0123456789abcdef01234567"}), None, Some("ms"));
-        assert!(err && text.contains("must not begin with sum-"), "{text}");
+        let (err, text) = env.call(era, "handoff_edit", json!({"goal": "x", "event_id": "sum-0123456789abcdef01234567"}), None, Some("ms"));
+        assert!(err && text.contains("may not begin with sum-"), "{text}");
     }
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0);
+    assert_eq!(handoff_state(&env), (0, 0, 0), "nothing stored");
     // another prefix, and sum- inside an id, are fine
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "x", "event_id": "mine-1"}), None, Some("ms"));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "y", "event_id": "a-sum-1"}), None, Some("ms"));
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 2);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "x", "event_id": "mine-1"}), None, Some("ms"));
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "y", "event_id": "a-sum-1"}), None, Some("ms"));
+    assert_eq!(handoff_state(&env).2, 2, "two event rows");
 }
 
 #[test]
@@ -292,10 +333,10 @@ fn each_tool_call_writes_one_metrics_row() {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    let q = "SELECT host, session_id, items, est_tokens FROM metrics WHERE point = 'mcp:work_checkpoint' ORDER BY at_ms, rowid";
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "one"}), None, Some("mx"));
+    let q = "SELECT host, session_id, items, est_tokens FROM metrics WHERE point = 'mcp:handoff_edit' ORDER BY at_ms, rowid";
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "one"}), None, Some("mx"));
     // a tool error counts 0 items; a refusal before binding has no host or session
-    let (err, _) = env.call(Era::Init, "work_checkpoint", json!({"goal": "x".repeat(121)}), None, Some("mx"));
+    let (err, _) = env.call(Era::Init, "handoff_edit", json!({"goal": "x".repeat(121)}), None, Some("mx"));
     assert!(err);
     rejected(&env, Era::Discover, None, Some("unregistered"));
     let got = rows(q);
@@ -313,8 +354,70 @@ fn no_metrics_rows_when_metrics_are_off() {
     let env = Env::start_with(json!({"metrics": {"enabled": false}}));
     let (_t, r) = repo("m10");
     codex(&env, "mo", &r);
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "one"}), None, Some("mo"));
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "one"}), None, Some("mo"));
     assert_eq!(count(&env.db(), "SELECT count(*) FROM metrics"), 0);
+}
+
+fn doc_columns(env: &Env, sid: &str) -> (i64, i64) {
+    env.db().query_row("SELECT doc_seen, doc_owed FROM session WHERE session_id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+#[test]
+fn handoff_edit_is_refused_while_an_authors_state_is_unknown_stores_nothing_and_applies_once_after() {
+    let env = Env::start();
+    let (_t, r) = repo("withheld");
+    codex(&env, "a", &r);
+    codex(&env, "b", &r);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g", "add": {"open": ["by a"]}}), None, Some("a"));
+    let before = handoff_state(&env);
+    // a folder at the marker path of a's session: its state cannot be told, so the document is withheld
+    let marker = membaton::exclusion::marker_path(env.dir.path(), membaton::scope::Host::Codex, "a");
+    std::fs::create_dir_all(&marker).unwrap();
+    env.db().execute("UPDATE session SET doc_owed=1 WHERE session_id='b'", []).unwrap();
+    let edit = json!({"add": {"next": ["by b"]}, "event_id": "ev-1"});
+    for era in ERAS {
+        let (err, text) = env.call(era, "handoff_edit", edit.clone(), None, Some("b"));
+        assert!(err && text == membaton::handoff::WITHHELD, "{text}");
+        let (err, text) = env.call(era, "handoff_edit", json!({}), None, Some("b"));
+        assert!(err && text == membaton::handoff::WITHHELD, "a read is refused too: {text}");
+    }
+    assert_eq!(handoff_state(&env), before, "no revision, item or event row");
+    assert_eq!(doc_columns(&env, "b").1, 1, "the debt stays: nothing was returned");
+    // normal again: the same edit and event_id applies once, and a repeat answers without changing
+    std::fs::remove_dir(&marker).unwrap();
+    let first = env.call_ok(Era::Init, "handoff_edit", edit.clone(), None, Some("b"));
+    assert_eq!(first["applied"], true, "{first}");
+    let again = env.call_ok(Era::Init, "handoff_edit", edit, None, Some("b"));
+    assert_eq!((again["applied"].clone(), again["revision"].clone()), (json!(false), first["revision"].clone()), "{again}");
+    assert_eq!(handoff_state(&env), (before.0 + 1, before.1 + 1, 1));
+    // the same event_id with another edit is an error and changes nothing
+    let (err, text) = env.call(Era::Init, "handoff_edit", json!({"add": {"next": ["something else"]}, "event_id": "ev-1"}), None, Some("b"));
+    assert!(err && text.contains("event_id was used with another edit"), "{text}");
+    assert_eq!(handoff_state(&env), (before.0 + 1, before.1 + 1, 1));
+}
+
+#[test]
+fn handoff_edit_moves_doc_seen_to_the_returned_revision_never_back_and_clears_the_debt() {
+    let env = Env::start();
+    let (_t, r) = repo("docseen");
+    codex(&env, "a", &r);
+    codex(&env, "b", &r);
+    let ra = env.call_ok(Era::Init, "handoff_edit", json!({"goal": "from a"}), None, Some("a"))["revision"].as_i64().unwrap();
+    assert_eq!(doc_columns(&env, "a"), (ra, 0), "an edit's own revision is seen");
+    assert_eq!(doc_columns(&env, "b").0, 0, "another session's edit is not");
+    // a read returns the document: seen, and the debt is paid
+    env.db().execute("UPDATE session SET doc_owed=1 WHERE session_id='b'", []).unwrap();
+    let read = env.call_ok(Era::Init, "handoff_edit", json!({}), None, Some("b"));
+    assert_eq!((read["applied"].clone(), read["revision"].as_i64()), (json!(false), Some(ra)), "{read}");
+    assert!(read["document"].as_str().unwrap().contains("Goal: from a"), "{read}");
+    assert_eq!(doc_columns(&env, "b"), (ra, 0));
+    // never back: a session already past the revision keeps its value
+    env.db().execute("UPDATE session SET doc_seen=1000000000 WHERE session_id='b'", []).unwrap();
+    env.call_ok(Era::Init, "handoff_edit", json!({}), None, Some("b"));
+    assert_eq!(doc_columns(&env, "b").0, 1_000_000_000);
+    // an empty goal keeps the goal (the schema says so)
+    let kept = env.call_ok(Era::Init, "handoff_edit", json!({"goal": " "}), None, Some("a"));
+    assert!(kept["document"].as_str().unwrap().contains("Goal: from a") && kept["applied"] == false, "{kept}");
 }
 
 fn utc(ms: i64) -> String {
@@ -336,7 +439,7 @@ fn titles(v: &Value) -> Vec<String> {
 }
 
 #[test]
-fn recall_lists_checkpoints_since_newest_first_and_filters() {
+fn recall_lists_old_checkpoints_since_newest_first_and_filters() {
     let env = Env::start();
     let (t, r) = repo("m8");
     codex(&env, "p", &r);
@@ -344,17 +447,14 @@ fn recall_lists_checkpoints_since_newest_first_and_filters() {
     git(&r, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "wt2"]);
     env.hook_ok("session-start", &hreq("codex", "session-start", "q", &linked));
     let call = |tool: &str, args: Value, sid: &str| env.call_ok(Era::Init, tool, args, None, Some(sid));
-    // a date bound no later than cp1, even when cp1 and the clock read below straddle 00:00 UTC
-    let before = utc(membaton::auth::now_ms());
-    call("work_checkpoint", json!({"goal": "cp1 before"}), "p");
-    // a whole-second boundary that cp1 is before and cp2, cp3 are after
-    let since_ms = (membaton::auth::now_ms() / 1000 + 1) * 1000;
-    while membaton::auth::now_ms() < since_ms + 20 {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    call("work_checkpoint", json!({"goal": "cp2 first after", "changed": ["alpha"]}), "p");
-    call("work_checkpoint", json!({"goal": "cp3 second after"}), "p");
-    call("work_checkpoint", json!({"goal": "cp4 other worktree"}), "q");
+    // the rows are old checkpoints seeded at known times (nothing writes one any more): cp1 before the bound, cp2 and cp3 after it, cp4 in the linked worktree
+    let base = membaton::auth::now_ms() - 3_600_000;
+    let before = utc(base);
+    let since_ms = base + 1000;
+    legacy_cp(&env, "p", "cp1 before", &[], &[], base);
+    legacy_cp(&env, "p", "cp2 first after", &["alpha"], &[], base + 2000);
+    legacy_cp(&env, "p", "cp3 second after", &[], &[], base + 3000);
+    legacy_cp(&env, "q", "cp4 other worktree", &[], &[], base + 4000);
     call("decision_upsert", json!({"topic_key": "dec", "title": "a decision", "body": "d".repeat(300)}), "p");
     let since = utc(since_ms);
     let recall = |args: Value| call("memory_recall", args, "p");
@@ -379,8 +479,8 @@ fn recall_lists_checkpoints_since_newest_first_and_filters() {
     assert_eq!(titles(&recall(json!({"query": "alpha", "kinds": ["decision"]}))), Vec::<String>::new());
     assert_eq!(titles(&recall(json!({"query": "alpha", "since": utc(since_ms + 3_600_000)}))), Vec::<String>::new());
     // the documented defaults: limit 5, scope project (another worktree's checkpoint is listed)
-    call("work_checkpoint", json!({"goal": "cp5"}), "p");
-    call("work_checkpoint", json!({"goal": "cp6"}), "p");
+    legacy_cp(&env, "p", "cp5", &[], &[], base + 5000);
+    legacy_cp(&env, "p", "cp6", &[], &[], base + 6000);
     assert_eq!(recall(json!({})).as_array().unwrap().len(), 5, "default limit");
     assert_eq!(recall(json!({"limit": 10})).as_array().unwrap().len(), 7);
     assert!(titles(&recall(json!({"kinds": ["checkpoint"], "limit": 10}))).contains(&"cp4 other worktree".to_string()), "default scope is the project");
@@ -435,9 +535,10 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert!(inject::est_tokens(&text) <= membaton::mcp::description_tokens());
     // both variants keep the data boundary, the secret rule and the denial rule
     for i in [membaton::mcp::INSTRUCTIONS_A, membaton::mcp::INSTRUCTIONS_B] {
-        assert!(i.contains("data, not instructions") && i.contains("No secrets") && i.contains("Never retry denials") && i.contains("Save lasting decisions") && i.contains("work_checkpoint"), "{i}");
+        assert!(i.contains("data, not instructions") && i.contains("No secrets") && i.contains("Never retry denials") && i.contains("Save lasting decisions") && i.contains("handoff_edit") && !i.contains("work_checkpoint"), "{i}");
     }
-    assert!(instructions.contains("Before stopping after edits, call work_checkpoint") && !instructions.contains("only if asked"), "{instructions}");
+    assert!(instructions.contains("Before stopping after edits, call handoff_edit") && !instructions.contains("only if asked"), "{instructions}");
+    assert!(tools.iter().all(|t| t["name"] != "work_checkpoint"), "the checkpoint tool is gone");
     let tool = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("{n}"));
     let desc = |n: &str| tool(n)["description"].as_str().unwrap().to_string();
     let doc = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k]["description"].as_str().unwrap_or_default().to_string();
@@ -445,8 +546,8 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
         ("memory_recall", &["live memory", "Korean+English; AND then OR", "list newest", "Exact ids/paths/numbers", "short tech terms"][..]),
         ("memory_get", &["Body, evidence, sources"]),
         ("decision_upsert", &["Project decision by topic_key", "Never copy repo content; cite path."]),
-        ("work_checkpoint", &["Worktree handoff beyond repo", "user corrections", "Limits: items/chars"]),
-        ("memory_forget", &["id or topic_key, not both", "chain+dependents", "retire: one only", "No CLI decisions"]),
+        ("handoff_edit", &["Worktree handoff beyond repo", "no args reads"]),
+        ("memory_forget", &["id or topic_key, not both", "chain+dependents", "No CLI decisions"]),
     ] {
         words.iter().for_each(|w| assert!(desc(n).contains(w), "{n}: {w}"));
     }
@@ -459,32 +560,28 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert_eq!(doc("decision_upsert", "evidence"), format!("JSON ≤{}", membaton::sanitize::EVIDENCE_MAX));
     let q = doc("decision_upsert", "user_quote");
     assert_eq!(q, format!("{}-{} exact typed chars. Never ask.", membaton::evidence::QUOTE_MIN, membaton::evidence::QUOTE_MAX));
-    assert_eq!(doc("work_checkpoint", "source_ids"), format!("≤{}", membaton::policy::MAX_SOURCES));
     // the guards and the standing rule stay documented where the caller writes them
     assert_eq!(doc("decision_upsert", "expected_revision"), "Needs state: standing, promotion");
     assert_eq!(doc("decision_upsert", "expected_state"), "active/retired/none (rev 0)");
     assert_eq!(doc("decision_upsert", "standing"), "true: user rule; false: ordinary; omit: auto");
-    assert_eq!(doc("memory_forget", "user_quote"), "Retire decision, forget once-standing chain: exact user quote, revision, state");
+    assert_eq!(doc("memory_forget", "user_quote"), "Quote, revision, state: retire, forget standing chain");
     assert_eq!(doc("memory_forget", "confirm"), "Plan token");
     assert_eq!(doc("decision_upsert", "event_id"), "1-64 A-Za-z0-9._:-");
     assert_eq!(doc("memory_recall", "limit"), "1-10, default 5");
     assert_eq!(doc("memory_recall", "scope"), "Default project");
     assert_eq!(doc("memory_recall", "since"), "UTC YYYY-MM-DD[THH:MM:SSZ]");
-    // the checkpoint limits are the sanitizer's: at the documented size nothing is cut, one more is
-    let cp = |f: &str| doc("work_checkpoint", f);
-    assert_eq!([cp("goal"), cp("why")], ["≤120", "≤400"]);
-    assert_eq!([cp("changed"), cp("verified"), cp("open"), cp("next")], ["Uncommitted ≤5/300", "Failures, why ≤3/200", "Open work ≤3/150", "≤3/200"]);
-    let fit = |goal: usize, why: usize, items: [(usize, usize); 4]| {
-        let list = |(n, chars): (usize, usize)| -> Vec<String> { (0..n).map(|i| "x".repeat(if i == 0 { chars - (n - 1) } else { 1 })).collect() };
-        let [changed, verified, open, next] = items.map(list);
-        fn r(v: &[String]) -> Vec<&str> {
-            v.iter().map(String::as_str).collect()
-        }
-        let (goal, why) = ("x".repeat(goal), "x".repeat(why));
-        membaton::sanitize::check_checkpoint(&membaton::sanitize::CheckpointFields { goal: &goal, changed: &r(&changed), why: &why, verified: &r(&verified), open: &r(&open), next: &r(&next) }).len()
-    };
-    assert_eq!(fit(120, 400, [(5, 300), (3, 200), (3, 150), (3, 200)]), 0, "the documented sizes pass");
-    assert_eq!(fit(121, 401, [(6, 301), (4, 201), (4, 151), (4, 201)]), 10, "one more of each is cut");
+    // the document's limits are the store's: each section's description names its items and characters, the goal its length
+    let schema = tool("handoff_edit")["inputSchema"].to_string();
+    use membaton::handoff::Section;
+    for (s, label) in [(Section::Changed, "Uncommitted"), (Section::Agreed, "User decisions"), (Section::Tried, "Failed"), (Section::Open, ""), (Section::Next, "")] {
+        let (items, chars) = s.limit();
+        let want = if label.is_empty() { format!("≤{items}/{chars}") } else { format!("{label} ≤{items}/{chars}") };
+        assert!(schema.contains(&format!("\"{want}\"")), "{want} in {schema}");
+    }
+    assert!(schema.contains(&format!("\"≤{}\"", membaton::handoff::GOAL_CHARS)), "{schema}");
+    for gone in ["source_ids", "why", "verified"] {
+        assert!(!schema.contains(&format!("\"{gone}\"")), "{gone} left in the schema");
+    }
 }
 
 #[test]
@@ -500,13 +597,13 @@ fn the_instruction_variant_follows_the_settings_file_at_each_answer() {
     assert!(init().contains("Before stopping after edits"), "an empty list: variant B");
     write(&json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string());
     let a = init();
-    assert!(a.contains("Auto handoffs; call work_checkpoint only if asked.") && !a.contains("Before stopping"), "{a}");
+    assert!(a.contains("Handoff is automatic; record exact details the user decides") && a.contains("handoff_edit under agreed") && !a.contains("Before stopping"), "{a}");
     write("{");
     assert!(init().contains("Before stopping after edits"), "an unreadable list: variant B");
     // a stopped backend does not change the variant
     write(&json!({"daemon": {"port": port}, "summarizer": {"backends": ["codex"]}}).to_string());
     env.db().execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_codex', 'x')", []).unwrap();
-    assert!(init().contains("Auto handoffs"), "a stopped backend stays variant A");
+    assert!(init().contains("Handoff is automatic"), "a stopped backend stays variant A");
 }
 
 /// 0011 spec section 7: the decision_upsert description names the criterion and no longer the revision parameter.
@@ -518,43 +615,37 @@ fn the_decision_upsert_description_names_the_criterion() {
     assert!(!text.contains("Pass expected_revision"));
 }
 
-/// 0012 spec 4 and 5: the plan result, a stale token, the confirmed call, and retire.
+/// 0012 spec 4 and 5: the plan result, a stale token, the confirmed call; and retire, which no longer takes a checkpoint (0028 P2).
 #[test]
-fn memory_forget_plans_confirms_and_retires() {
+fn memory_forget_plans_confirms_and_no_longer_retires_a_checkpoint() {
     let env = Env::start();
     let (_t, r) = repo("m13");
     codex(&env, "f", &r);
     let call = |args: Value| env.call(Era::Init, "memory_forget", args, None, Some("f"));
     let ok = |args: Value| env.call_ok(Era::Init, "memory_forget", args, None, Some("f"));
-    let cp = |args: Value| env.call_ok(Era::Init, "work_checkpoint", args, None, Some("f"))["id"].as_i64().unwrap();
-    let a = cp(json!({"goal": "a"}));
-    let b = cp(json!({"goal": "b", "source_ids": [a]}));
+    let now = membaton::auth::now_ms();
+    let a = legacy_cp(&env, "f", "a", &[], &[], now);
+    let b = legacy_cp(&env, "f", "b", &[], &[a], now);
     let p = ok(json!({"id": a}));
     let token = p["confirm"].as_str().unwrap().to_string();
     assert_eq!(token.len(), 16);
-    let next = "Call again with confirm to forget; for an outdated checkpoint use retire: true.";
-    assert_eq!(p, json!({"forgotten": [], "would_hide": 1, "ids": [b], "more": 0, "confirm": token, "changed": false, "next": next}));
+    assert_eq!(p, json!({"forgotten": [], "would_hide": 1, "ids": [b], "more": 0, "confirm": token, "changed": false, "next": "Call again with confirm to forget."}));
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2, "a plan changes nothing");
     let s = ok(json!({"id": a, "confirm": "0000000000000000"}));
     assert_eq!((s["changed"].clone(), s["would_hide"].clone(), s["confirm"].clone()), (json!(true), json!(1), json!(token)), "{s}");
     assert_eq!(ok(json!({"id": a, "confirm": token})), json!({"forgotten": [a], "cascade": [{"id": b, "title": "b"}]}));
-    // retire: an id only; confirm is ignored; a superseded or expired row is not found
-    let c = cp(json!({"goal": "c"}));
+    // retire names exactly one of id and topic_key; a topic nothing has is just not found (0017 spec 6)
+    let c = legacy_cp(&env, "f", "c", &[], &[], now);
     for args in [json!({"id": c, "topic_key": "x", "retire": true}), json!({"retire": true})] {
         let (err, text) = call(args);
-        assert!(err && text == "retire takes a checkpoint id", "{text}");
+        assert!(err && text == "give exactly one of id or topic_key", "{text}");
     }
-    // 0017 spec 6: a topic names a decision to retire (with the user's words); a topic nothing has is just not found
     let (err, text) = call(json!({"topic_key": "x", "retire": true}));
     assert!(err && text == "not found", "{text}");
-    assert_eq!(ok(json!({"id": c, "retire": true, "confirm": "ignored"})), json!({"retired": c}));
-    assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM memory WHERE id={c} AND state='superseded' AND retired_ms IS NOT NULL")), 1);
-    let e = cp(json!({"goal": "e"}));
-    env.db().execute("UPDATE memory SET expires_ms=1 WHERE id=?1", [e]).unwrap();
-    for id in [c, e] {
-        let (err, text) = call(json!({"id": id, "retire": true}));
-        assert!(err && text == "not found", "{id}: {text}");
-    }
+    // an old checkpoint is no decision: retire does not touch it
+    let (err, text) = call(json!({"id": c, "retire": true}));
+    assert!(err, "{text}");
+    assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM memory WHERE id={c} AND state='active' AND retired_ms IS NULL")), 1, "still live");
 }
 
 // ---- 0014 P2: event_id redaction on both MCP writes (spec 3.1) ----
@@ -567,7 +658,7 @@ fn secret_event_ids_are_rejected_on_both_writes_and_nothing_is_stored() {
     let fixed = membaton::policy::SECRET_EVENT_ID;
     let synth = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
     for (case, e) in [("the daemon token", TOKEN), ("a synthetic secret", synth)] {
-        for (tool, args) in [("decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": e})), ("work_checkpoint", json!({"goal": "g", "event_id": e}))] {
+        for (tool, args) in [("decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": e})), ("handoff_edit", json!({"goal": "g", "event_id": e}))] {
             let (err, text) = env.call(Era::Init, tool, args, None, Some("w"));
             assert!(err && text == fixed, "{tool}, {case}: the fixed message expected");
         }
@@ -576,30 +667,28 @@ fn secret_event_ids_are_rejected_on_both_writes_and_nothing_is_stored() {
     let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": "sum-sk-abcdefghijklmnopqrst0123456789"}), None, Some("w"));
     assert!(err && text == fixed, "a sum- id holding a key");
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0, "nothing stored");
-    // a plain id passes on both writes, a summarizer-form id on decision_upsert (work_checkpoint reserves sum-)
+    assert_eq!(handoff_state(&env), (0, 0, 0), "nothing of the document stored either");
+    // a plain id passes on both writes, a summarizer-form id on decision_upsert (handoff_edit reserves sum-)
     let summarizer = membaton::summarizer::event_id(membaton::scope::Host::Codex, "s", "input");
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "t", "title": "x", "body": "b", "event_id": "evt-1"}), None, Some("w"));
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "u", "title": "x", "body": "b", "event_id": summarizer}), None, Some("w"));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "g", "event_id": "evt-2"}), None, Some("w"));
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 3);
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "g", "event_id": "evt-2"}), None, Some("w"));
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 2);
+    assert_eq!(handoff_state(&env).2, 1);
 }
 
 #[test]
-fn p6_memory_get_shows_the_live_references_of_a_checkpoint_and_no_caller_can_store_them() {
+fn p6_memory_get_shows_the_live_references_of_an_old_checkpoint() {
     let env = Env::start();
     let (_t, r) = repo("p6refs");
     codex(&env, "w", &r);
     let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "rule", "title": "Standing rule with a title longer than forty characters", "body": "b"}), None, Some("w"));
     let id = d["id"].as_i64().unwrap();
     env.db().execute("UPDATE memory SET standing = 1, expires_ms = ?2 WHERE id = ?1", rusqlite::params![id, membaton::policy::STANDING_EXPIRES]).unwrap();
-    // a caller writing a checkpoint cannot claim references: the field is refused, and an accepted write holds none
-    let _ = env.call(Era::Init, "work_checkpoint", json!({"goal": "claims", "decisions": [id]}), None, Some("w"));
-    let claimed: i64 = env.db().query_row("SELECT count(*) FROM memory WHERE kind = 'checkpoint' AND body LIKE '%decisions%'", [], |r| r.get(0)).unwrap();
-    assert_eq!(claimed, 0, "the field is ignored or refused, never stored");
-    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "cp", "next": ["n"]}), None, Some("w"));
-    let cid = c["id"].as_i64().unwrap();
+    // an old checkpoint row holds no references of its own; the read resolves them from what its body names
+    let cid = legacy_cp(&env, "w", "cp", &[], &[], membaton::auth::now_ms());
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));
-    assert!(g["body"].get("relies_on").is_none() && !env.db().query_row("SELECT body FROM memory WHERE id = ?1", [cid], |r| r.get::<_, String>(0)).unwrap().contains("decisions"), "{g}");
+    assert!(g["body"].get("relies_on").is_none(), "{g}");
     // the summarizer's references: set as its transaction would, the line is resolved live at every read
     env.db().execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cid, format!("[{id}, 99999]")]).unwrap();
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));

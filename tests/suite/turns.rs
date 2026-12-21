@@ -49,8 +49,6 @@ struct Turn {
     version: i64,
     quiet: i64,
     captured: i64,
-    task_id: Option<i64>,
-    epoch: i64,
     worktree: String,
     close_gen: Option<i64>,
     stop_worktree: Option<String>,
@@ -111,7 +109,7 @@ impl Lab {
         self.core.hook_at(host, &self.req(host, "session-start", sid, tp), w);
     }
 
-    /// A main prompt: its identity (when the host gave one) and its raw text, with the control its first line may carry.
+    /// A main prompt: its identity (when the host gave one) and its raw text (a first line that was a control is ordinary text now).
     fn prompt(&self, host: Host, sid: &str, id: Option<&str>, text: &str, w: i64) -> HookResponse {
         self.prompt_at(host, sid, id, text, None, &self.repo, w)
     }
@@ -121,7 +119,6 @@ impl Lab {
         let mut r = self.req(host, "prompt", sid, tp);
         r.cwd = cwd.to_string_lossy().into_owned();
         r.rid = id.and_then(|i| rid(host, i));
-        r.ctl = membaton::control::parse(text);
         r.prompt = Some(text.into());
         self.core.hook_at(host, &r, w)
     }
@@ -138,7 +135,7 @@ impl Lab {
         let c = self.core.conn();
         let mut st = c
             .prepare(
-                "SELECT turn, rid, prompt, answer, closed_ms, version, quiet, captured_ms, task_id, task_epoch, worktree_id, close_gen,
+                "SELECT turn, rid, prompt, answer, closed_ms, version, quiet, captured_ms, worktree_id, close_gen,
                    stop_worktree, stop_branch, stop_head, anchor, prompt_spans FROM turn WHERE host=?1 AND session_id=?2 ORDER BY turn",
             )
             .unwrap();
@@ -152,15 +149,13 @@ impl Lab {
                 version: r.get(5)?,
                 quiet: r.get(6)?,
                 captured: r.get(7)?,
-                task_id: r.get(8)?,
-                epoch: r.get(9)?,
-                worktree: r.get(10)?,
-                close_gen: r.get(11)?,
-                stop_worktree: r.get(12)?,
-                stop_branch: r.get(13)?,
-                stop_head: r.get(14)?,
-                anchor: r.get(15)?,
-                spans: r.get(16)?,
+                worktree: r.get(8)?,
+                close_gen: r.get(9)?,
+                stop_worktree: r.get(10)?,
+                stop_branch: r.get(11)?,
+                stop_head: r.get(12)?,
+                anchor: r.get(13)?,
+                spans: r.get(14)?,
             })
         })
         .unwrap()
@@ -430,39 +425,28 @@ fn a_stop_under_pause_sets_no_pending_and_moves_the_cursor_only_of_a_session_tha
 }
 
 #[test]
-fn controls_follow_the_flow_rules_and_the_row_takes_the_selection_this_hook_committed() {
+fn a_former_control_or_analysis_line_is_ordinary_prompt_text_with_its_answer_kept_and_no_selection_is_made() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let host = Host::Codex;
     lab.start(host, "S", None, t);
-    let sel = || -> (Option<i64>, i64) { lab.core.conn().query_row("SELECT task_id, task_epoch FROM session WHERE session_id='S'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
     lab.prompt(host, "S", Some("p0"), "MARK-PROMPT-0", t + 500);
-    let earlier = sel();
-    // an analysis suppresses its turn's prompt and answer, and closes the earlier turn
-    lab.prompt(host, "S", Some("a1"), "analyze previous session", t + 1000);
-    lab.stop(host, "S", Some("a1"), Some("MARK-ANSWER-ANALYSIS"), None, t + 2000);
+    // task controls and the analysis request are retired (0028 spec 5): each of these used to switch the task, or to keep neither prompt nor
+    // answer; now the whole text is the prompt, its answer is kept and a prompt still closes the turn before it
+    let cases = [("a1", "analyze previous session"), ("c1", "new task"), ("w1", "new task\nMARK-WORK implement it"), ("f1", "continue T999\nMARK-WORK-2")];
+    for (i, (id, text)) in cases.iter().enumerate() {
+        let w = t + 1000 + i as i64 * 2000;
+        lab.prompt(host, "S", Some(id), text, w);
+        lab.stop(host, "S", Some(id), Some(&format!("MARK-ANSWER-{id}")), None, w + 1000);
+    }
     let rows = lab.rows(host, "S");
-    assert_eq!((rows[0].closed, rows[1].prompt.clone(), rows[1].answer.clone(), rows[1].quiet), (Some(t + 1000), None, None, 1), "{rows:?}");
-    // a control only: a content-free row that closes the earlier turn and suppresses its own answer
-    lab.prompt(host, "S", Some("c1"), "new task", t + 3000);
-    lab.stop(host, "S", Some("c1"), Some("MARK-ANSWER-CONTROL"), None, t + 4000);
-    let rows = lab.rows(host, "S");
-    assert_eq!((rows[2].prompt.clone(), rows[2].answer.clone(), rows[2].quiet), (None, None, 1), "{rows:?}");
-    let after = sel();
-    assert_ne!(after, earlier, "the control switched the task");
-    assert_eq!((rows[2].task_id, rows[2].epoch), after, "the row has the selection this hook committed");
-    assert_eq!((rows[0].task_id, rows[0].epoch), earlier, "an earlier row keeps its own");
-    // a control followed by work keeps the work text, and its answer
-    lab.prompt(host, "S", Some("w1"), "new task\nMARK-WORK implement it", t + 5000);
-    lab.stop(host, "S", Some("w1"), Some("MARK-ANSWER-WORK"), None, t + 6000);
-    let rows = lab.rows(host, "S");
-    assert!(rows[3].prompt.as_deref() == Some("MARK-WORK implement it") && rows[3].answer.as_deref() == Some("MARK-ANSWER-WORK") && rows[3].quiet == 0, "{rows:?}");
-    // a selection that is not applied leaves the earlier values on the row
-    let kept = sel();
-    lab.prompt(host, "S", Some("f1"), "continue T999\nMARK-WORK-2", t + 7000);
-    let rows = lab.rows(host, "S");
-    assert_eq!(sel(), kept, "nothing was selected");
-    assert_eq!((rows[4].task_id, rows[4].epoch), kept);
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    assert_eq!(rows[0].closed, Some(t + 1000), "the earlier turn is closed by the next prompt as ever: {rows:?}");
+    for (i, (id, text)) in cases.iter().enumerate() {
+        let r = &rows[i + 1];
+        let want = (Some(text.to_string()), Some(format!("MARK-ANSWER-{id}")), 0, Some(format!("[[0,{}]]", text.len())));
+        assert_eq!((r.prompt.clone(), r.answer.clone(), r.quiet, r.spans.clone()), want, "{id}: {rows:?}");
+    }
 }
 
 #[test]
@@ -809,15 +793,10 @@ fn the_daemon_takes_a_hook_body_up_to_the_limit_plus_its_room_and_refuses_one_by
 
 // ---- 0022 P1 fix round 1 ----
 
-fn selection(lab: &Lab, sid: &str) -> (Option<i64>, i64) {
-    lab.core.conn().query_row("SELECT task_id, task_epoch FROM session WHERE session_id=?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
-}
-
 /// A main prompt's request as the hook process builds it, to be handled later or elsewhere.
 fn prompt_req(lab: &Lab, host: Host, sid: &str, id: &str, text: &str) -> HookRequest {
     let mut r = lab.req(host, "prompt", sid, None);
     r.rid = rid(host, id);
-    r.ctl = membaton::control::parse(text);
     r.prompt = Some(text.into());
     r
 }
@@ -828,8 +807,8 @@ fn overlapping_prompts_one_captured_after_a_newer_prompts_row_opens_nothing_and_
     let t = lab.t;
     let host = Host::Codex;
     lab.start(host, "S", None, t);
-    // A's selection runs, then B's whole hook (selection and capture), then A's capture
-    let (core, b) = (lab.core.clone(), prompt_req(&lab, host, "S", "b", "new task\nMARK-WORK-B"));
+    // A's answer is served, then B's whole hook (answer and capture), then A's capture
+    let (core, b) = (lab.core.clone(), prompt_req(&lab, host, "S", "b", "MARK-WORK-B"));
     let fired = Arc::new(AtomicBool::new(false));
     let f = fired.clone();
     lab.core.summarizer.set_test_probe(Arc::new(move |what: &str| {
@@ -837,13 +816,13 @@ fn overlapping_prompts_one_captured_after_a_newer_prompts_row_opens_nothing_and_
             core.hook_at(host, &b, t + 2000);
         }
     }));
-    lab.core.hook_at(host, &prompt_req(&lab, host, "S", "a", "new task\nMARK-WORK-A"), t + 1000);
+    lab.core.hook_at(host, &prompt_req(&lab, host, "S", "a", "MARK-WORK-A"), t + 1000);
     lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
     assert!(fired.load(SeqCst), "A's capture was reached");
     let rows = lab.rows(host, "S");
     assert_eq!(rows.len(), 1, "the older prompt opens no row after the newer one's: {rows:?}");
     assert_eq!((rows[0].rid.clone(), rows[0].closed, rows[0].captured), (rid(host, "b"), None, t + 2000), "{rows:?}");
-    assert_eq!((rows[0].task_id, rows[0].epoch), selection(&lab, "S"), "B's own selection");
+    assert_eq!(rows[0].prompt.as_deref(), Some("MARK-WORK-B"), "B's own text");
     // its identity is no mark either: the host's retry of it would be a new prompt, and a late Stop of it matches nothing
     assert_eq!(lab.n("SELECT count(*) FROM turn_mark"), 0);
     lab.stop(host, "S", Some("a"), Some("MARK-ANSWER-A"), None, t + 3000);
@@ -851,18 +830,17 @@ fn overlapping_prompts_one_captured_after_a_newer_prompts_row_opens_nothing_and_
 }
 
 #[test]
-fn overlapping_prompts_each_row_takes_the_selection_its_own_hook_committed_and_is_closed_by_the_newer_one() {
+fn overlapping_prompts_each_row_keeps_its_own_hooks_text_and_is_closed_by_the_newer_one() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let host = Host::Codex;
     lab.start(host, "S", None, t);
-    // A is an ordinary prompt (the selection stays), B switches the task
-    let (a, b) = (prompt_req(&lab, host, "S", "a", "MARK-WORK-A"), prompt_req(&lab, host, "S", "b", "new task\nMARK-WORK-B"));
-    // A selects and waits before its capture; B then selects and waits before its capture; A captures; B captures
+    // the task selection each row used to take from its own hook is retired: what stays is that two hooks overlapping before their captures each open
+    // their own row with their own text, and the newer one closes the older at its own capture time
+    let (a, b) = (prompt_req(&lab, host, "S", "a", "MARK-WORK-A"), prompt_req(&lab, host, "S", "b", "MARK-WORK-B"));
+    // A is served and waits before its capture; B is then served and waits before its capture; A captures; B captures
     let step = Arc::new((Mutex::new(0u8), Condvar::new()));
-    type Seen = Vec<(String, (Option<i64>, i64))>;
-    let seen: Arc<Mutex<Seen>> = Arc::default();
-    let (st, sn, core) = (step.clone(), seen.clone(), lab.core.clone());
+    let st = step.clone();
     let wait_for = |st: &(Mutex<u8>, Condvar), n: u8| drop(st.1.wait_while(st.0.lock().unwrap(), |s| *s < n).unwrap());
     let set = |st: &(Mutex<u8>, Condvar), n: u8| {
         *st.0.lock().unwrap() = n;
@@ -872,10 +850,7 @@ fn overlapping_prompts_each_row_takes_the_selection_its_own_hook_committed_and_i
         if what != "capture" {
             return;
         }
-        let me = std::thread::current().name().unwrap_or("").to_string();
-        let sel = core.conn().query_row("SELECT task_id, task_epoch FROM session WHERE session_id='S'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        sn.lock().unwrap().push((me.clone(), sel));
-        if me == "A" {
+        if std::thread::current().name() == Some("A") {
             set(&st, 1);
             wait_for(&st, 2);
         } else {
@@ -895,13 +870,10 @@ fn overlapping_prompts_each_row_takes_the_selection_its_own_hook_committed_and_i
     set(&step, 3);
     tb.join().unwrap();
     lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
-    let seen = seen.lock().unwrap().clone();
-    let of = |n: &str| seen.iter().find(|(m, _)| m == n).unwrap().1;
-    assert_ne!(of("A"), of("B"), "the two selections differ");
     let rows = lab.rows(host, "S");
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!((rows[0].rid.clone(), (rows[0].task_id, rows[0].epoch)), (rid(host, "a"), of("A")), "A keeps what its own selection committed: {rows:?}");
-    assert_eq!((rows[1].rid.clone(), (rows[1].task_id, rows[1].epoch)), (rid(host, "b"), of("B")), "{rows:?}");
+    assert_eq!((rows[0].rid.clone(), rows[0].prompt.as_deref()), (rid(host, "a"), Some("MARK-WORK-A")), "{rows:?}");
+    assert_eq!((rows[1].rid.clone(), rows[1].prompt.as_deref()), (rid(host, "b"), Some("MARK-WORK-B")), "{rows:?}");
     assert_eq!((rows[0].closed, rows[1].closed), (Some(t + 2000), None), "the newer prompt closes the older row at its own capture time: {rows:?}");
 }
 
@@ -922,7 +894,7 @@ fn a_stand_in_close_reads_its_attribution_with_no_later_hook_and_no_restart() {
 }
 
 #[test]
-fn control_then_work_stores_only_the_work_text_and_the_removed_control_is_no_span() {
+fn a_former_control_line_before_work_is_stored_whole_with_its_answer() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let host = Host::Codex;
@@ -932,15 +904,18 @@ fn control_then_work_stores_only_the_work_text_and_the_removed_control_is_no_spa
         lab.stop(host, "S", Some(id), Some("MARK-ANSWER"), None, w + 100);
         lab.rows(host, "S").into_iter().find(|r| r.rid == rid(host, id)).unwrap()
     };
-    let r = one("w1", "new task\nMARK-WORK implement it", t + 1000);
-    assert_eq!((r.prompt.as_deref(), r.spans.as_deref(), r.answer.as_deref(), r.quiet), (Some("MARK-WORK implement it"), Some("[[0,22]]"), Some("MARK-ANSWER"), 0));
+    // the control line is no longer removed: it is part of the text and of its one preserved span
+    let text = "new task\nMARK-WORK implement it";
+    let r = one("w1", text, t + 1000);
+    assert_eq!((r.prompt.as_deref(), r.spans, r.answer.as_deref(), r.quiet), (Some(text), Some(format!("[[0,{}]]", text.len())), Some("MARK-ANSWER"), 0));
+    // an analysis request keeps its prompt and answer like any other
     let r = one("w2", "analyze previous session\r\n\r\nMARK-WORK-2", t + 2000);
-    assert_eq!((r.prompt.as_deref(), r.answer.as_deref(), r.quiet), (None, None, 1), "an analysis keeps neither prompt nor answer");
+    assert_eq!((r.prompt.as_deref(), r.answer.as_deref(), r.quiet), (Some("analyze previous session\n\nMARK-WORK-2"), Some("MARK-ANSWER"), 0), "line ends are stored as LF; an analysis keeps its prompt and answer");
     let r = one("w5", "작업 목록\r\n\r\nMARK-WORK-5", t + 2500);
-    assert_eq!((r.prompt.as_deref(), r.answer.as_deref(), r.quiet), (Some("MARK-WORK-5"), Some("MARK-ANSWER"), 0));
+    assert_eq!((r.prompt.as_deref(), r.answer.as_deref(), r.quiet), (Some("작업 목록\n\nMARK-WORK-5"), Some("MARK-ANSWER"), 0));
+    // the surrounding blanks are still trimmed
     let r = one("w3", "resume task T1\r\n\r\n  MARK-WORK-3  ", t + 3000);
-    assert_eq!((r.prompt.as_deref(), r.spans.as_deref()), (Some("MARK-WORK-3"), Some("[[0,11]]")));
-    // work on the control's own line has no boundary to cut at: the line stays whole
+    assert_eq!(r.prompt.as_deref(), Some("resume task T1\n\n  MARK-WORK-3"));
     let r = one("w4", "Continue the work from the previous session and finish it.", t + 4000);
     assert_eq!(r.prompt.as_deref(), Some("Continue the work from the previous session and finish it."));
 }
@@ -1063,12 +1038,12 @@ fn the_request_stays_within_the_daemons_body_limit_with_the_largest_escaped_envi
     let body_len = |route: &str, n: usize| fake.requests().into_iter().filter(|q| q.starts_with(&format!("POST /hook/{route} "))).nth(n).unwrap().split("\r\n\r\n").nth(1).unwrap().len();
     // the largest raw environment field made only of characters JSON writes as six bytes: 196,608 bytes once serialized
     let worst = "\u{1}".repeat(32 * 1024);
-    // a control on the prompt's first line, then a prompt just below the standard-input limit
+    // a former control line (retired, so plain text) on the prompt's first line, then a prompt just below the standard-input limit
     let (p, plen) = fit(json!({"prompt_id": "t1", "prompt": ""}), "prompt", &format!("rename task T1 \"{}\"\n", "가".repeat(120)));
     cli(&h, "claude", "prompt", p.clone(), &[("CLAUDE_PROJECT_DIR", &worst)]);
     let b = sent(&fake, "prompt").remove(0);
     assert!(body_len("prompt", 0) <= limit, "{} bytes", body_len("prompt", 0));
-    assert_eq!((b["prompt"].as_str().map(str::len), b.get("claude_project_dir").is_none(), b["ctl"]["action"].as_str()), (Some(plen), true, Some("rename")));
+    assert_eq!((b["prompt"].as_str().map(str::len), b.get("claude_project_dir").is_none(), b.get("ctl").is_none()), (Some(plen), true, true), "the hook process sends no control any more");
     assert!(read_log(h.path()).contains("CLAUDE_PROJECT_DIR is over 32 KiB; left out"));
     // the largest escaped field that fits its own bound reaches the daemon whole beside the same prompt, and beside an answer
     let fits = "\u{1}".repeat(5_000);
@@ -1089,7 +1064,7 @@ fn an_overtaken_prompt_opens_nothing_even_after_the_newer_row_was_consumed_and_m
     let t = lab.t;
     let host = Host::Codex;
     lab.start(host, "S", None, t);
-    // A's selection runs; then B opens, is closed by its Stop, and is consumed (its row gone, only its mark left); then A captures
+    // A is served; then B opens, is closed by its Stop, and is consumed (its row gone, only its mark left); then A captures
     let (core, b) = (lab.core.clone(), prompt_req(&lab, host, "S", "b", "MARK-WORK-B"));
     let mut stop = lab.req(host, "stop", "S", None);
     stop.rid = rid(host, "b");

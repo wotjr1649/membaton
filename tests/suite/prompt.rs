@@ -1,8 +1,9 @@
 //! 0020 P6: the prompt's golden files, its digest and the one limit table.
 
+use crate::common::{T0, db};
+use membaton::handoff::{self, Actor, Ctx, Edit, Outcome, Section, Who};
 use membaton::language::Language;
-use membaton::sanitize::{self, CheckpointFields};
-use membaton::summarizer::{self, Answer};
+use membaton::summarizer::{self, Add, Answer};
 use serde_json::{Value, json};
 
 fn golden(name: &str) -> String {
@@ -63,72 +64,52 @@ fn one_character_of_the_instruction_or_of_the_schema_changes_the_digest() {
     assert_ne!(summarizer::prompt_sha("ab", &json!("c")), summarizer::prompt_sha("a", &json!("bc")));
 }
 
-/// The injection contract's values ([injection](docs/specs/injection.md#checkpoint-contract)).
+/// The document's limits ([injection](docs/specs/injection.md), the handoff document): one table, in the code and in the instruction.
 #[test]
 fn the_limit_table_holds_the_contract_values_and_tells_them_in_the_instruction() {
-    let table: Vec<(&str, Option<usize>, usize)> = sanitize::CHECKPOINT_LIMITS.iter().map(|l| (l.field, l.items, l.chars)).collect();
-    assert_eq!(
-        table,
-        [("goal", None, 120), ("changed", Some(5), 300), ("why", None, 400), ("verified", Some(3), 200), ("open", Some(3), 150), ("next", Some(3), 200)]
-    );
-    let told = "Fill the fields within their limits: goal 120 characters; changed up to 5 items, 300 characters in all; why 400 characters; verified up to 3 items, 200 characters in all; open up to 3 items, 150 characters in all; next up to 3 items, 200 characters in all. Answer with skip: true";
+    let table: Vec<(&str, usize, usize)> = Section::ALL.iter().map(|s| (s.name(), s.limit().0, s.limit().1)).collect();
+    assert_eq!(table, [("changed", 5, 400), ("agreed", 6, 600), ("tried", 4, 300), ("open", 4, 240), ("next", 4, 300)]);
+    assert_eq!(handoff::GOAL_CHARS, 120);
+    let told = "Keep the document within its limits, using the room shown with each section: goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all; tried up to 4 items, 300 characters in all; open up to 4 items, 240 characters in all; next up to 4 items, 300 characters in all.";
     for l in [Language::english(), korean()] {
         assert!(summarizer::instructions(&l).contains(told), "{}", summarizer::instructions(&l));
     }
 }
 
-/// An answer whose `over` field has `extra_chars` characters and `extra_items` items more than its limit; every other field sits exactly at its own.
-fn answer(ch: &str, over: &str, extra_chars: usize, extra_items: usize) -> Answer {
-    let list = |n: usize, chars: usize| -> Vec<String> {
-        // n items of one character, the last one takes the rest of the total
-        let mut v = vec![ch.to_string(); n];
-        v[n - 1] = ch.repeat(chars - (n - 1));
-        v
-    };
-    let by = |name: &str| {
-        let l = sanitize::CHECKPOINT_LIMITS.iter().find(|l| l.field == name).unwrap();
-        let (c, i) = if name == over { (extra_chars, extra_items) } else { (0, 0) };
-        match l.items {
-            None => vec![ch.repeat(l.chars + c)],
-            Some(n) => list(n + i, l.chars + c),
-        }
-    };
-    Answer {
-        skip: false,
-        goal: by("goal").concat(),
-        changed: by("changed"),
-        why: by("why").concat(),
-        verified: by("verified"),
-        open: by("open"),
-        next: by("next"),
-        decisions: vec![],
-        conflicts: vec![],
+/// An answer whose goal or one section's single item has `chars` characters of `ch`.
+fn answer(ch: &str, over: Option<Section>, chars: usize) -> Answer {
+    let mut add = Add::default();
+    if let Some(s) = over {
+        add.of_mut(s).push(ch.repeat(chars));
     }
+    Answer { skip: false, goal: if over.is_none() { ch.repeat(chars) } else { String::new() }, add, remove: vec![], conflicts: vec![] }
 }
 
-fn excesses(a: &Answer) -> usize {
-    fn r(v: &[String]) -> Vec<&str> {
-        v.iter().map(String::as_str).collect()
-    }
-    let (c, v, o, n) = (r(&a.changed), r(&a.verified), r(&a.open), r(&a.next));
-    sanitize::check_checkpoint(&CheckpointFields { goal: &a.goal, changed: &c, why: &a.why, verified: &v, open: &o, next: &n }).len()
-}
-
-/// MCP rejection (`check_checkpoint`) and the summarizer's fitting (`fit`) read one table: at every boundary of every field they agree.
+/// The agent's edit (`handoff::edit`) and the summarizer's fitting (`fit`) read one table: at every boundary of every field they agree.
 #[test]
-fn mcp_rejection_and_fitting_agree_on_every_limit_boundary() {
+fn the_agent_edit_and_fitting_agree_on_every_limit_boundary() {
     // characters of one, two and four bytes, so a byte count cannot stand in for a character count
     for ch in ["a", "\u{D55C}", "\u{1F600}"] {
-        for l in sanitize::CHECKPOINT_LIMITS.iter() {
-            // at the limit, one character over, and (lists) one item over
-            for (extra_chars, extra_items) in [(0, 0), (1, 0), (0, 1)].into_iter().filter(|&(_, i)| i == 0 || l.items.is_some()) {
-                let a = answer(ch, l.field, extra_chars, extra_items);
+        for field in std::iter::once(None).chain(Section::ALL.map(Some)) {
+            let limit = field.map_or(handoff::GOAL_CHARS, |s| s.limit().1);
+            let tag = |n: usize| format!("{} of {n} {ch:?}", field.map_or("goal", Section::name));
+            // at the limit and one character over
+            for chars in [limit, limit + 1] {
+                let over = chars > limit;
+                let a = answer(ch, field, chars);
                 let (fitted, loss) = summarizer::fit(&a);
-                let over = extra_chars + extra_items > 0;
-                let tag = format!("{} +{extra_chars} characters +{extra_items} items of {ch:?}", l.field);
-                assert_eq!(excesses(&a) > 0, over, "{tag}: MCP rejection");
-                assert_eq!(loss != summarizer::Loss::default(), over, "{tag}: fitting changes it");
-                assert_eq!(excesses(&fitted), 0, "{tag}: what fitting returns is within the limits");
+                assert_eq!(loss != summarizer::Loss::default(), over, "{}: fitting changes it", tag(chars));
+                let mut d = db();
+                let text = ch.repeat(chars);
+                let e = Edit { goal: field.is_none().then_some(text.as_str()), add: field.map(|s| (s, text.as_str())).into_iter().collect(), remove: vec![], event_id: None };
+                let who = Who { actor: Actor::Agent, host: "codex", session: Some("s1") };
+                let c = Ctx { token: None, language: None, retention_ms: 30 * 86_400_000 };
+                let out = handoff::edit(&mut d.conn, "p", "w", &who, &e, &c, T0).unwrap().outcome;
+                assert_eq!(matches!(out, Outcome::TooLong(_)), over, "{}: the edit is refused over the limit: {out:?}", tag(chars));
+                // what fitting returns is accepted as it is
+                let e = Edit { goal: field.is_none().then_some(fitted.goal.as_str()), add: Section::ALL.iter().flat_map(|s| fitted.add.of(*s).iter().map(move |t| (*s, t.as_str()))).collect(), remove: vec![], event_id: None };
+                let out = handoff::edit(&mut d.conn, "p", "w", &who, &e, &c, T0 + 1).unwrap().outcome;
+                assert!(!matches!(out, Outcome::TooLong(_)), "{}: what fitting returns is within the limits: {out:?}", tag(chars));
             }
         }
     }

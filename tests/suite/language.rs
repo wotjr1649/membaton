@@ -7,12 +7,9 @@ use crate::common;
 use common::harness::*;
 use common::*;
 use membaton::language::{self, Language};
+use membaton::handoff::{self, Section};
 use membaton::{policy, summarizer};
 use serde_json::{Value, json};
-
-fn refs(v: &[String]) -> Vec<&str> {
-    v.iter().map(String::as_str).collect()
-}
 
 fn lang(locale: &str, name: &str) -> Language {
     Language::of(Some((locale, name)))
@@ -73,15 +70,19 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
         let text = if let Some(d) = c.get("decision") {
             policy::decision_stored_text(d[0].as_str().unwrap(), d[1].as_str().unwrap(), None)
         } else {
-            // a summarizer answer: fitted, then stored
-            let mut a = json!({"skip": false, "decisions": [], "conflicts": [], "goal": "", "changed": [], "why": "", "verified": [], "open": [], "next": []});
-            for (k, v) in c["checkpoint"].as_object().unwrap() {
-                a[k] = v.clone();
-            }
+            // a summarizer answer: the fixture keeps the fields of the retired checkpoint (why is one agreed item, verified are the tried items); the
+            // answer is fitted, then judged on the stored form of its goal and added items together (storage: memory language, Check)
+            let f = &c["checkpoint"];
+            let list = |k: &str| f.get(k).cloned().unwrap_or(json!([]));
+            let why = f.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or(json!([]), |w| json!([w]));
+            let a = json!({
+                "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")),
+                "add": {"changed": list("changed"), "agreed": why, "tried": list("verified"), "open": list("open"), "next": list("next")},
+                "remove": [], "conflicts": []
+            });
             let (a, _) = summarizer::fit(&summarizer::parse_answer(&a.to_string()).unwrap());
-            let (ch, ve, op, ne) = (refs(&a.changed), refs(&a.verified), refs(&a.open), refs(&a.next));
-            let cp = policy::CheckpointInput { goal: &a.goal, changed: &ch, why: &a.why, verified: &ve, open: &op, next: &ne, source_ids: &[], event_id: None, work_ms: None };
-            policy::checkpoint_stored_text(&cp, None).unwrap()
+            let parts = std::iter::once(a.goal.as_str()).chain(Section::ALL.iter().flat_map(|s| a.add.of(*s).iter().map(String::as_str)));
+            parts.map(|t| handoff::stored(t, None)).collect::<Vec<_>>().join("\n")
         };
         assert_eq!(l.violating(&text).first().copied(), c["expect"].as_str(), "{name}");
     }
@@ -98,10 +99,13 @@ fn a_test_daemon_set_to_korean_rejects_japanese_agent_writes_without_echoing_the
     let want = "write in English or Korean; found Katakana letters";
     let (err, text) = env.call(Era::Init, "decision_upsert", json!({"topic_key": "plan", "title": jp, "body": "b"}), None, Some("A"));
     assert!(err && text.contains(want) && !text.contains(jp), "decision_upsert rejected without its text");
-    let (err, text) = env.call(Era::Init, "work_checkpoint", json!({"goal": "g", "next": [jp]}), None, Some("A"));
-    assert!(err && text.contains(want) && !text.contains(jp), "work_checkpoint rejected without its text");
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 0, "nothing stored");
+    let (err, text) = env.call(Era::Init, "handoff_edit", json!({"goal": "g", "add": {"next": [jp]}}), None, Some("A"));
+    assert!(err && text.contains(want) && !text.contains(jp), "handoff_edit rejected without its text");
+    let (err, text) = env.call(Era::Init, "handoff_edit", json!({"goal": jp}), None, Some("A"));
+    assert!(err && text.contains(want) && !text.contains(jp), "a goal is judged on its own as well");
+    assert_eq!((count(&env.db(), "SELECT count(*) FROM memory"), count(&env.db(), "SELECT count(*) FROM handoff_rev")), (0, 0), "nothing stored");
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "plan", "title": "\u{ACC4}\u{D68D} plan", "body": "English body"}), None, Some("A"));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "\u{D55C}\u{AE00} goal", "next": ["next step"]}), None, Some("A"));
-    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 2, "Korean and English stored");
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "\u{D55C}\u{AE00} goal", "add": {"next": ["next step"]}}), None, Some("A"));
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM memory"), 1, "the Korean and English decision is stored");
+    assert_eq!(count(&env.db(), "SELECT count(*) FROM handoff_item"), 1, "the Korean goal and the English item are stored in the document");
 }

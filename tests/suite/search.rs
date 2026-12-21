@@ -283,35 +283,3 @@ fn variants_never_widen_scope_or_resurrect_rows_and_do_not_depend_on_insertion_o
         assert_eq!(f.find("깃허브 설정"), ["GitHub 설정"], "a forgotten target is gone, the other spelling stays");
     }
 }
-
-#[test]
-fn a_selected_task_ranks_the_current_revision_of_the_chain_it_cited_and_nothing_on_a_mismatched_link_or_topic() {
-    use membaton::search::{search_task, Filter};
-    let mut f = Fixture::new(&[]);
-    let old = f.add("p", "cache policy text old", i64::MAX);
-    let mk = |f: &mut Fixture, topic: &str, text: &str, rev: i64| {
-        let id = f.add("p", text, i64::MAX);
-        f.conn.execute("UPDATE memory SET topic_key = ?2, revision = ?3, chain_created_ms = 5 WHERE id = ?1", rusqlite::params![id, topic, rev]).unwrap();
-        id
-    };
-    f.conn.execute("UPDATE memory SET topic_key = 'cache', chain_created_ms = 5, state = 'superseded' WHERE id = ?1", [old]).unwrap();
-    let current = mk(&mut f, "cache", "cache policy text new", 2);
-    let same_clock = mk(&mut f, "other", "cache policy text clock", 3); // same chain clock, another topic, a later revision
-    f.conn.execute("UPDATE memory SET seq = 100 WHERE id = ?1", [same_clock]).unwrap(); // would win a tie on recency
-    let head = f.add("p", "cache policy handoff", i64::MAX);
-    let find = |f: &Fixture| {
-        let p = Params { project_id: "p", now_ms: 1000, limit: 10 };
-        search_task(&f.conn, "cache policy text", &p, &Filter::default(), Some(head)).unwrap().into_iter().map(|h| h.id).collect::<Vec<_>>()
-    };
-    let link = |f: &Fixture, topic: &str| {
-        f.conn.execute("DELETE FROM memory_source WHERE memory_id = ?1", [head]).unwrap();
-        f.conn.execute("INSERT INTO memory_source(memory_id, source_id, source_topic, source_title) VALUES (?1, ?2, ?3, 'x')", rusqlite::params![head, old, topic]).unwrap();
-    };
-    link(&f, "cache");
-    assert_eq!(find(&f)[0], current, "the cited chain's current revision comes first");
-    link(&f, "other"); // the link names a topic the cited row does not have
-    assert_eq!(find(&f)[0], same_clock, "the mismatched link gives the chain no head evidence, so the newer correction keeps its place");
-    f.conn.execute("UPDATE memory SET chain_created_ms = 9 WHERE id = ?1", [current]).unwrap();
-    link(&f, "cache");
-    assert_eq!(find(&f)[0], same_clock, "another chain of the same topic is no evidence either");
-}

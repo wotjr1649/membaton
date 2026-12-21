@@ -139,6 +139,42 @@ ALTER TABLE delivery ADD COLUMN doc_rev INTEGER;
 UPDATE meta SET v='13' WHERE k='schema_version';
 ";
 
+/// The end of schema 13 (0028 spec 6 "Removed", P2): the task objects go in the transaction that follows the seed (a migration from schema 12 or
+/// earlier reads them to seed; a fresh database runs it on empty tables). A legacy checkpoint that held a protected position (its expiry is the long
+/// sentinel) gets `max(task.head_expires_ms, ?1)` (`?1` is `:now + retention.checkpoint`) as its expiry, so it expires and is pruned by the ordinary rules;
+/// `memory_ckpt_worktree` is made again without the task column and its protected group; the pending and missed ledger rows of a task or finished block
+/// are withdrawn; the segregation, restoration and task-control keys of `meta` and the handoff-expiry `notice_seen` rows go. No other row changes.
+const DROP_13: &str = "
+UPDATE delivery SET state='withdrawn' WHERE source IN ('task','finished') AND state IN ('pending','missed');
+DELETE FROM notice_seen WHERE kind='handoff';
+DELETE FROM meta WHERE k >= 'seg_' AND k < 'seg`' OR k >= 'rst_' AND k < 'rst`' OR k >= 'ctlr_' AND k < 'ctlr`' OR k >= 'ctlx_' AND k < 'ctlx`';
+DROP INDEX memory_ckpt_worktree;
+DROP INDEX memory_task;
+ALTER TABLE memory DROP COLUMN task_id;
+CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, occurred_ms, seq, expires_ms) WHERE kind='checkpoint' AND state='active';
+DROP TABLE memory_range;
+DROP TABLE task;
+ALTER TABLE session DROP COLUMN task_id;
+ALTER TABLE session DROP COLUMN task_epoch;
+ALTER TABLE session DROP COLUMN recheck_host;
+ALTER TABLE session DROP COLUMN recheck_session;
+ALTER TABLE session DROP COLUMN recheck_epoch;
+ALTER TABLE session DROP COLUMN recv_rowid;
+ALTER TABLE turn DROP COLUMN task_id;
+ALTER TABLE turn DROP COLUMN task_epoch;
+ALTER TABLE delivery DROP COLUMN task_id;
+";
+
+/// The first statement of the end of schema 13: see `DROP_13`.
+const RELEASE_13: &str = "UPDATE memory SET expires_ms = max(coalesce((SELECT t.head_expires_ms FROM task t WHERE t.head_id = memory.id AND t.id = memory.task_id), 0), ?1)
+  WHERE kind='checkpoint' AND expires_ms = 253402300799999";
+
+/// The end of schema 13 inside the caller's transaction; `expires` is `:now + retention.checkpoint` (0 for a fresh database, which has no rows).
+fn finish_13(tx: &Connection, expires: i64) -> rusqlite::Result<()> {
+    tx.execute(RELEASE_13, [expires])?;
+    tx.execute_batch(DROP_13)
+}
+
 /// Schema 11 to 12 (0023): the `session` columns and the index no current code path reads or writes are dropped. The columns belong to the
 /// ordered processing of before 0022 (the split position, the failed range, the fixed sample, the unknown-format block, the open-turn call
 /// time) and to the daily wait notices (`wait_day`, `wait_issued_day`, `wait_ack_day`); a session that used any of them was flagged
@@ -517,6 +553,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_11)?;
         tx.execute_batch(MIGRATE_12)?;
         tx.execute_batch(MIGRATE_13)?;
+        finish_13(&tx, 0)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -697,6 +734,7 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         let now = crate::policy::rule_now(&tx, wall)?;
         let retention = Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings.retention_checkpoint).unwrap_or(std::time::Duration::from_secs(30 * 86_400));
         seeded = Some(crate::handoff::seed(&tx, now, crate::policy::ms(retention))?);
+        finish_13(&tx, now.saturating_add(crate::policy::ms(retention)))?;
         indexed = true;
     }
     tx.commit()?;

@@ -22,7 +22,7 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
-const ANSWER: &str = r#"{"skip":false,"decisions":[],"conflicts":[],"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
+const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","add":{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"conflicts":[]}"#;
 
 fn main() {
     if std::env::var_os("FAKE_SLEEPER").is_some() {

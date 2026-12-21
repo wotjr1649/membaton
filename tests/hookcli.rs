@@ -399,7 +399,7 @@ fn concurrent_prompt_hooks_on_a_cold_home_record_one_start_and_leave_one_daemon(
     }
 }
 
-// ---- 0017 P8d2: what the hook sends of a control ----
+// ---- 0017 P8d2, 0028: what the hook sends of the host's request identity (the first-line controls but memory off are retired) ----
 
 fn prompt_input(sid: &str, cwd: &Path, prompt: &str, ids: &[(&str, &str)], agent: Option<&str>) -> Vec<u8> {
     let mut v = json!({"session_id": sid, "cwd": cwd.to_string_lossy(), "prompt": prompt});
@@ -413,15 +413,18 @@ fn prompt_input(sid: &str, cwd: &Path, prompt: &str, ids: &[(&str, &str)], agent
 }
 
 #[test]
-fn a_control_carries_a_digest_of_the_hosts_own_request_identity_and_nothing_else_does() {
-    let env = Env::start();
+fn a_prompt_carries_a_digest_of_the_hosts_own_request_identity_and_stores_no_control_digest() {
+    // a backend in the list, so the daemon captures turns (no list pauses the capture); no call is made within the test
+    let env = Env::start_with(json!({"summarizer": {"backends": ["anthropic"]}}));
     let (_t, r) = repo("hc-ctl");
     let home = env.dir.path();
-    let digests = |env: &Env| -> Vec<String> {
+    // the digest each turn of the session was opened with (NULL: the request had no identity of the host's own)
+    let rids = |env: &Env, sid: &str| -> Vec<Option<String>> {
         let db = env.db();
-        let mut st = db.prepare("SELECT k FROM meta WHERE k LIKE 'ctlr\\_%' ESCAPE '\\' ORDER BY k").unwrap();
-        st.query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect()
+        let mut st = db.prepare("SELECT rid FROM turn WHERE host = 'codex' AND session_id = ?1 ORDER BY turn").unwrap();
+        st.query_map([sid], |x| x.get(0)).unwrap().map(Result::unwrap).collect()
     };
+    let control_digests = |env: &Env| -> i64 { env.db().query_row("SELECT count(*) FROM meta WHERE k LIKE 'ctlr\\_%' ESCAPE '\\'", [], |x| x.get(0)).unwrap() };
     // a Claude hook needs a Claude process above it, so its identity is read here as the hook reads it
     let (c, x) = (hookcli::request_digest(scope::Host::Claude, &json!({"prompt_id": "id-1", "turn_id": "id-1"})), hookcli::request_digest(scope::Host::Codex, &json!({"prompt_id": "id-1", "turn_id": "id-1"})));
     assert!(c.as_ref().is_some_and(|d| d.len() == 32 && d.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())) && x.is_some() && c != x, "one host's id never stands for the other's: {c:?} {x:?}");
@@ -429,29 +432,20 @@ fn a_control_carries_a_digest_of_the_hosts_own_request_identity_and_nothing_else
     for bad in [json!(""), json!("a b"), json!("é"), json!("x".repeat(129)), json!(5), json!(null)] {
         assert_eq!(hookcli::request_digest(scope::Host::Codex, &json!({"turn_id": bad})), None, "{bad}");
     }
-    {
-        let (host, field, other) = ("codex", "turn_id", "prompt_id");
-        hook(home, host, "session-start", &input("S", &r));
-        // an ordinary prompt with an identity writes nothing; a control with the other host's field has no identity to send
-        let before = digests(&env);
-        hook(home, host, "prompt", &prompt_input("S", &r, "please fix the parser", &[(field, "id-1")], None));
-        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(other, "id-1")], None));
-        assert_eq!(digests(&env), before, "{host}: neither wrote a digest");
-        // a control with the host's own identity writes one digest, and the same identity again no second
-        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(field, "id-1")], None));
-        assert_eq!(digests(&env).len(), before.len() + 1, "{host}");
-        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(field, "id-1")], None));
-        assert_eq!(digests(&env).len(), before.len() + 1, "{host}: a repeat is the same request");
-        // a subagent's prompt is never a control
-        hook(home, host, "prompt", &prompt_input("S", &r, "continue", &[(field, "id-2")], Some("agent-1")));
-        assert_eq!(digests(&env).len(), before.len() + 1, "{host}: a subagent");
-        // digests only, no raw identity
-        assert!(digests(&env).iter().all(|k| !k.contains("id-1") && k.len() == 5 + 64 + 32), "{host}: digests only");
-    }
-    assert_eq!(digests(&env).len(), 1, "one control, one digest");
-    // memory off first: the command carries no control, and a marked session's later control is none either
+    hook(home, "codex", "session-start", &input("S", &r));
+    // a prompt with the host's own identity opens its turn with the digest only, never the raw identity; the other host's field gives none
+    hook(home, "codex", "prompt", &prompt_input("S", &r, "please fix the parser", &[("turn_id", "id-1")], None));
+    hook(home, "codex", "prompt", &prompt_input("S", &r, "continue", &[("prompt_id", "id-1")], None));
+    let want = hookcli::request_digest(scope::Host::Codex, &json!({"turn_id": "id-1"}));
+    assert!(want.is_some());
+    assert_eq!(rids(&env, "S"), vec![want, None], "the host's own identity is sent as its digest, the other host's field as none");
+    // nothing a prompt says first is a control any more: no digest of one is stored, whatever the words
+    hook(home, "codex", "prompt", &prompt_input("S", &r, "continue", &[("turn_id", "id-2")], None));
+    assert_eq!(control_digests(&env), 0, "no control digest is stored");
+    // memory off first: the command is the one control that stays, and a marked session's later prompts store no turn
     hook(home, "codex", "session-start", &input("M", &r));
     hook(home, "codex", "prompt", &prompt_input("M", &r, "memory off", &[("turn_id", "id-3")], None));
     hook(home, "codex", "prompt", &prompt_input("M", &r, "continue", &[("turn_id", "id-4")], None));
-    assert_eq!(digests(&env).len(), 1, "an excluded session sends and stores no control");
+    assert_eq!(rids(&env, "M"), Vec::<Option<String>>::new(), "an excluded session sends and stores no turn");
+    assert_eq!(control_digests(&env), 0);
 }

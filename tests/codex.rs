@@ -31,7 +31,7 @@ fn instr() -> String {
 
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
-const ANSWER: &str = r#"{"skip":false,"decisions":[],"conflicts":[],"goal":"fake goal","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"]}"#;
+const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","add":{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"conflicts":[]}"#;
 
 /// `target/debug/examples/fake_codex.exe`, next to the `membaton` executable cargo built for the tests.
 fn fake_exe() -> PathBuf {
@@ -1294,15 +1294,18 @@ fn p6r_the_admin_endpoint_and_the_cli_never_return_or_print_a_rejected_sample_an
     let body = json!({"backend": "codex", "codex_home": login.to_json(), "wait_ms": 1_830_000}).to_string();
     let auth = format!("Bearer {TOKEN}");
     let post = |b: &str| env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b.as_bytes());
-    let answer = |conflicts: &str, extra: &str| format!(r#"{{"skip":false,"goal":"g","changed":["c"],"why":"w","verified":["v"],"open":["o"],"next":["n"],"decisions":[],"conflicts":{conflicts}{extra}}}"#);
+    // an answer in the shape of the document edit (0028): the removal ids are integers by the schema check itself
+    let answer = |conflicts: &str, extra: &str, remove: &str| {
+        format!(r#"{{"skip":false,"goal":"g","add":{{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"conflicts":{conflicts}{extra}}}"#)
+    };
     let script = |text: &str| std::fs::write(exe.with_file_name("fake_codex.json"), json!({"answer": text}).to_string()).unwrap();
     let rejected = [
-        answer(&format!(r#"{{"id":1,"quote":"{M}"}}"#), ""),
-        answer("[]", &format!(r#","extra":"{M}""#)),
+        answer(&format!(r#"{{"id":1,"quote":"{M}"}}"#), "", "[]"),
+        answer("[]", &format!(r#","extra":"{M}""#), "[]"),
         format!(r#"{{"skip":false,"goal":"g","conflicts":[{{"id":1,"quote":"{M} and the rest is cl"#),
-        format!(r#"{},"conflicts":[]}}"#, answer(&format!(r#"[{{"id":1,"quote":"{M}"}}]"#), "").trim_end_matches('}')),
+        format!(r#"{},"conflicts":[]}}"#, answer(&format!(r#"[{{"id":1,"quote":"{M}"}}]"#), "", "[]").trim_end_matches('}')),
         format!("the user wrote {M} here"),
-        format!(r#"[false,"g",["c"],"w",["v"],["o"],["n"],[],[{{"id":1,"quote":"{M}"}}]]"#),
+        format!(r#"[false,"g",{{"changed":["c"],"agreed":[],"tried":[],"open":[],"next":[]}},[1],[{{"id":1,"quote":"{M}"}}]]"#),
     ];
     for (n, text) in rejected.iter().enumerate() {
         script(text);
@@ -1316,14 +1319,14 @@ fn p6r_the_admin_endpoint_and_the_cli_never_return_or_print_a_rejected_sample_an
         assert!(out.contains("summarizer test failed") && !out.contains(M), "case {n}: the CLI prints nothing of it");
     }
     // a usable answer with malformed entries: integers and withheld words only
-    script(&answer(&format!(r#"[{{"id":1,"quote":"{M}"}},"stray {M}"]"#), "").replace(r#""decisions":[]"#, &format!(r#""decisions":[2,"{M}"]"#)));
+    script(&answer(&format!(r#"[{{"id":1,"quote":"{M}"}},"stray {M}"]"#), "", "[2]"));
     let r = post(&body);
     let v = r.json();
     assert_eq!(v["ok"], json!(true), "{v}");
     assert!(!r.text().contains(M));
     let shown: Value = serde_json::from_str(v["answer"].as_str().unwrap()).unwrap();
-    assert_eq!((&shown["decisions"], &shown["conflicts"]), (&json!([2]), &json!([{"id": 1, "quote": "[withheld]"}])));
-    script(&answer(&format!(r#"[{{"id":1,"quote":"{M}"}},"stray {M}"]"#), "").replace(r#""decisions":[]"#, &format!(r#""decisions":[2,"{M}"]"#)));
+    assert_eq!((&shown["remove"], &shown["conflicts"]), (&json!([2]), &json!([{"id": 1, "quote": "[withheld]"}])));
+    script(&answer(&format!(r#"[{{"id":1,"quote":"{M}"}},"stray {M}"]"#), "", "[2]"));
     let out = setup::cli_test(&home, Path::new(env!("CARGO_BIN_EXE_membaton")), None, &user, Some(&path)).unwrap();
     assert!(out.contains("answer: ") && !out.contains(M), "{out}");
     let all = std::fs::read_to_string(env.dir.path().join("logs").join("hook.log")).unwrap_or_default();

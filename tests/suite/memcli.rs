@@ -43,7 +43,7 @@ fn daemon(called: &mut Vec<String>) -> impl FnMut(&str, Value) -> Result<Value, 
                 assert_eq!(body["planned"], json!([7]));
                 json!({"deleted": [7], "complete": true})
             }
-            "retention-plan" | "retention-apply" => json!({"decision": {"earlier": 1, "later": 0, "hidden": 2}, "checkpoint": {"earlier": 0, "later": 0, "hidden": 0}}),
+            "retention-plan" | "retention-apply" => json!({"decision": {"earlier": 1, "later": 0, "hidden": 2}, "handoff": {"earlier": 0, "later": 3, "hidden": 0}}),
             _ => panic!("{op}"),
         })
     }
@@ -89,6 +89,8 @@ fn retention_apply_asks_its_own_question() {
     let mut ui = console(&["Y"]);
     assert_eq!(run(&mut ui, false), (true, vec!["retention-plan".into(), "retention-apply".into()]));
     assert!(ui.lines.iter().any(|l| l == "decision: 1 earlier, 0 later, 2 hidden at once"), "{:?}", ui.lines);
+    assert!(ui.lines.iter().any(|l| l == "handoff: 0 earlier, 3 later, 0 hidden at once"), "{:?}", ui.lines);
+    assert!(!ui.lines.iter().any(|l| l.starts_with("checkpoint:")), "no checkpoint line: {:?}", ui.lines);
     for mut ui in [console(&["n"]), console(&[]), Script { answers: ["y".to_string()].into(), ..Script::default() }] {
         assert_eq!(run(&mut ui, false), (false, vec!["retention-plan".into()]));
     }
@@ -159,18 +161,14 @@ fn a_404_names_the_daemon_without_memory_commands() {
     assert_eq!(e, "the running daemon 0.2.1 has no memory commands; run `membaton daemon stop`, then try again");
 }
 
-// ---- 0012 P4 and P5: retire, restore <id>, list --all, the two-step forget ----
+// ---- 0012 P4 and P5: restore <id>, list --all, the two-step forget ----
 
 #[test]
-fn retire_restore_and_list_print_their_lines() {
+fn restore_and_list_print_their_lines() {
     let _zone = common::utc_labels();
-    let mut call = |op: &str, body: Value| {
+    let mut call = |op: &str, _body: Value| {
         Ok(match op {
-            "retire" => {
-                assert_eq!(body["id"], 7);
-                json!({"retired": 7, "restore_until": 1_800_000_000_000i64})
-            }
-            "restore" => json!({"unretired": 7}),
+            "restore" => json!({"restored": [7]}),
             "list" => json!({"rows": [
                 {"id": 7, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 0, "title": "old", "retired": true, "restorable_until": 1_800_000_000_000i64},
                 {"id": 6, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 0, "title": "older", "retired": true, "restorable_until": null},
@@ -179,12 +177,10 @@ fn retire_restore_and_list_print_their_lines() {
         })
     };
     let mut ui = Script::default();
-    assert!(memcli::retire(&mut call, &mut ui, "D:/p", 7).unwrap());
     assert!(memcli::restore(&mut call, &mut ui, "D:/p", 7).unwrap());
     assert!(memcli::list(&mut call, &mut ui, "D:/p", true).unwrap());
     assert_eq!(ui.lines, [
-        "retired 7; no other checkpoint changed; undo with `membaton restore 7` until 2027-01-15 08:00 UTC",
-        "restored 7",
+        "restored: 7",
         "7 checkpoint superseded agent r1 expires 1970-01-01 UTC retired, restorable until 2027-01-15 08:00 UTC old",
         "6 checkpoint superseded agent r1 expires 1970-01-01 UTC retired, not restorable older",
         "5 checkpoint superseded agent r1 expires 1970-01-01 UTC replaced",
@@ -205,21 +201,23 @@ fn forget_with(answer: Value) -> (bool, Vec<String>, Value) {
 
 #[test]
 fn a_forget_plan_prints_the_others_and_the_token_and_exits_1() {
-    let tail = ["For an outdated checkpoint use `membaton retire <id>`; it hides nothing else.", "To forget, run the same command with --confirm 0123456789abcdef"];
+    // the hint to retire an outdated checkpoint is gone with the retirement (0028): the plan ends with the token line
+    let tail = ["To forget, run the same command with --confirm 0123456789abcdef"];
     let ids: Vec<i64> = (10..30).collect();
     let (ok, lines, sent) = forget_with(json!({"would_hide": 23, "ids": ids, "more": 3, "confirm": "0123456789abcdef", "changed": false}));
     assert!(!ok, "a plan exits 1");
     assert_eq!(sent["confirm"], "abc", "the token goes to the daemon");
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
-    assert_eq!(lines, [format!("This forget would also hide 23 other checkpoint(s): {list} +3 more"), tail[0].into(), tail[1].into()]);
+    assert_eq!(lines, [format!("This forget would also hide 23 other checkpoint(s): {list} +3 more"), tail[0].into()]);
     // a stale token: the changed line, then the new plan; nothing forgotten
     let (ok, lines, _) = forget_with(json!({"would_hide": 1, "ids": [8], "more": 0, "confirm": "0123456789abcdef", "changed": true}));
     assert!(!ok);
-    assert_eq!(lines, ["The checkpoints changed since the plan; nothing was forgotten.", "This forget would also hide 1 other checkpoint(s): 8", tail[0], tail[1]]);
+    assert_eq!(lines, ["The checkpoints changed since the plan; nothing was forgotten.", "This forget would also hide 1 other checkpoint(s): 8", tail[0]]);
     // n 0
     let (ok, lines, _) = forget_with(json!({"would_hide": 0, "ids": [], "more": 0, "confirm": "0123456789abcdef", "changed": true}));
     assert!(!ok);
     assert_eq!(lines[1], "This forget now hides no other checkpoint.");
+    assert!(!lines.iter().any(|l| l.contains("retire")), "{lines:?}");
     // a forget that marks prints today's output, exit 0
     let (ok, lines, _) = forget_with(json!({"root_id": 5, "forgotten": [5], "cascade": [], "superseded": [], "restore_until": null}));
     assert!(ok);
@@ -387,10 +385,11 @@ fn a_forgotten_standing_root_and_a_retired_standing_head_never_promise_the_cli_r
 }
 
 #[test]
-fn a_protected_checkpoint_never_prints_its_sentinel_date_and_an_ordinary_one_keeps_its_real_date() {
+fn an_old_checkpoint_row_prints_its_real_date_and_a_retired_one_says_so_and_none_says_it_is_kept_while_open() {
+    // 0028: no checkpoint holds a protected position any more (the migration gave every old one a real date), so the list and show have no "kept while its
+    // work is open" wording; an old row prints its stored date, and a row retired in the past keeps its retired and restorable labels
     let _zone = common::utc_labels();
     let rows = json!({"rows": [
-        {"id": 9, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 253_402_300_799_999i64, "title": "open work"},
         {"id": 8, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "finished or closed"},
         {"id": 7, "kind": "checkpoint", "state": "superseded", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "title": "taken over", "retired": true, "restorable_until": 1_800_000_000_000i64}]});
     let mut ui = Script::default();
@@ -399,15 +398,13 @@ fn a_protected_checkpoint_never_prints_its_sentinel_date_and_an_ordinary_one_kee
     assert_eq!(
         ui.lines,
         [
-            "9 checkpoint active agent r1 kept while its work is open open work",
             "8 checkpoint active agent r1 expires 2027-01-15 UTC finished or closed",
             "7 checkpoint superseded agent r1 expires 2027-01-15 UTC retired, restorable until 2027-01-15 08:00 UTC taken over"
         ]
     );
-    assert!(!ui.lines.iter().any(|l| l.contains("9999")));
     let mut ui = Script::default();
-    let mut call = |_: &str, _: Value| Ok(json!({"id": 9, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 253_402_300_799_999i64, "topic": null, "text": "T\nB", "evidence": null, "sources": [], "sources_more": 0}));
-    memcli::show(&mut call, &mut ui, "D:/p", 9).unwrap();
-    assert!(ui.lines[0].starts_with("9 checkpoint active agent r1 kept while its work is open"), "{:?}", ui.lines);
-    assert!(!ui.lines.join("\n").contains("9999"));
+    let mut call = |_: &str, _: Value| Ok(json!({"id": 8, "kind": "checkpoint", "state": "active", "trust": "agent", "revision": 1, "expires_ms": 1_800_000_000_000i64, "topic": null, "text": "T\nB", "evidence": null, "sources": [], "sources_more": 0}));
+    memcli::show(&mut call, &mut ui, "D:/p", 8).unwrap();
+    assert!(ui.lines[0].starts_with("8 checkpoint active agent r1 expires 2027-01-15 UTC"), "{:?}", ui.lines);
+    assert!(!ui.lines.join("\n").contains("kept while"));
 }

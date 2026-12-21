@@ -30,6 +30,36 @@ fn real_git() -> Git {
     loaded_git(mgit::choose_git(Some(&reg), None).expect("git.exe"))
 }
 
+/// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
+/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
+/// (why becomes one agreed item, verified the tried items) and leaves any other text as it is, so a malformed script stays malformed.
+fn reshape(text: &str) -> String {
+    let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+    if o.contains_key("add") || !o.contains_key("changed") {
+        return text.to_string();
+    }
+    let why = o.remove("why").and_then(|w| w.as_str().map(str::to_string)).filter(|w| !w.is_empty());
+    let take = |o: &mut serde_json::Map<String, Value>, k: &str| o.remove(k).unwrap_or(json!([]));
+    let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
+    o.remove("decisions");
+    o.insert("add".into(), add);
+    o.insert("remove".into(), json!([]));
+    Value::Object(o).to_string()
+}
+
+/// The fake backend as the summarizer's backend, answering in the shape of the document edit.
+struct Doc(Arc<Fake>);
+
+impl Backend for Doc {
+    fn call(&self, req: &Request) -> Reply {
+        let mut r = self.0.call(req);
+        if let Ok(a) = &mut r.result {
+            a.text = reshape(&a.text);
+        }
+        r
+    }
+}
+
 /// A backend that runs one closure when its next call arrives (the call is then answered by the fake).
 struct Tap {
     inner: Arc<Fake>,
@@ -42,7 +72,7 @@ impl Backend for Tap {
         if let Some(f) = f {
             f();
         }
-        self.inner.call(req)
+        Doc(self.inner.clone()).call(req)
     }
 }
 
@@ -62,7 +92,7 @@ fn open(dir: &Path, fake: &Arc<Fake>) -> Arc<Core> {
     core.language = membaton::language::Language::of(Some(("ko-KR", "Korean")));
     let core = Arc::new(core);
     for b in settings::BACKENDS {
-        core.summarizer.set_test_backend(b, fake.clone());
+        core.summarizer.set_test_backend(b, Arc::new(Doc(fake.clone())));
     }
     core
 }
@@ -128,7 +158,6 @@ impl Lab {
     fn prompt(&self, host: Host, sid: &str, tp: &Path, id: &str, text: &str, w: i64) {
         let mut r = self.req(host, "prompt", sid, tp);
         r.rid = rid(host, id);
-        r.ctl = membaton::control::parse(text);
         r.prompt = Some(text.into());
         self.core.hook_at(host, &r, w);
     }
@@ -218,8 +247,9 @@ impl Lab {
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
     }
 
-    fn checkpoints(&self) -> i64 {
-        self.n("SELECT count(*) FROM memory WHERE kind='checkpoint'")
+    /// The handoff documents the summarizer made (a run that applies writes one for a worktree without a document).
+    fn documents(&self) -> i64 {
+        self.n("SELECT count(*) FROM handoff")
     }
 
     fn tap(&self, f: impl FnOnce() + Send + 'static) {
@@ -270,7 +300,7 @@ fn a_closed_turn_is_dropped_only_when_its_close_time_is_strictly_older_than_the_
         assert_eq!(lab.kept(host, "A", &["over", "equal", "recent", "older", "fresh", "open"]), ["equal", "recent", "fresh", "open"], "{host:?}");
         assert_eq!(lab.drops(), [("A".to_string(), Some(2))], "{host:?}: one row, two turns");
         assert!(lab.fake.inputs().is_empty(), "{host:?}: no call");
-        assert_eq!(lab.checkpoints(), 0);
+        assert_eq!(lab.documents(), 0);
     }
 }
 
@@ -531,7 +561,7 @@ fn a_drop_during_an_outstanding_call_makes_the_reached_call_stale_with_no_checkp
     assert_eq!(lab.drops(), [("A".to_string(), Some(1))]);
     let latency: Option<i64> = lab.core.conn().query_row("SELECT latency_ms FROM summary_log WHERE outcome='stale'", [], |r| r.get(0)).unwrap();
     assert!(latency.is_some(), "the reached call keeps its latency");
-    assert_eq!(lab.checkpoints(), 0, "no checkpoint is written for a snapshot that lost a row");
+    assert_eq!(lab.documents(), 0, "no checkpoint is written for a snapshot that lost a row");
     assert_eq!(lab.kept(Host::Claude, "A", &["edge", "fresh"]), ["fresh"], "only the dropped row went: the recent one is neither consumed nor changed");
     assert_eq!(lab.n("SELECT version FROM turn WHERE session_id='A'"), version);
     // the look after the tick cleans the mark that was born expired; the survivor never had one
@@ -643,16 +673,23 @@ fn pending_retry_and_handoff_state_ends_with_the_last_closed_row_and_newer_or_le
 }
 
 #[test]
-fn a_drop_never_writes_a_checkpoint_moves_a_receipt_or_resolves_a_handoff() {
+fn a_drop_never_writes_a_document_or_moves_a_served_revision() {
     let lab = Lab::new(json!({}));
     let n = lab.t + 10 * HR;
     lab.seed(Host::Claude, "A", &[("a1", n - 9 * HR, n - 8 * HR)]);
-    lab.sql("UPDATE session SET recv_rowid=5, handoff=1, recheck_host='claude', recheck_session='B', recheck_epoch=3");
-    let before = lab.n("SELECT count(*) FROM memory") + lab.n("SELECT count(*) FROM delivery") + lab.n("SELECT count(*) FROM task");
+    lab.sql("UPDATE session SET doc_seen=5, doc_served=6, doc_owed=1");
+    let rows = |lab: &Lab| {
+        ["memory", "delivery", "handoff", "handoff_item", "handoff_rev", "handoff_event"].iter().map(|t| lab.n(&format!("SELECT count(*) FROM {t}"))).collect::<Vec<_>>()
+    };
+    let before = rows(&lab);
     lab.clock(n);
     assert_eq!(lab.drop(n), 1);
-    assert_eq!((lab.col("A", "recv_rowid").as_deref(), lab.col("A", "recheck_host").as_deref(), lab.col("A", "recheck_epoch").as_deref()), (Some("5"), Some("claude"), Some("3")));
-    assert_eq!(lab.n("SELECT count(*) FROM memory") + lab.n("SELECT count(*) FROM delivery") + lab.n("SELECT count(*) FROM task"), before);
+    assert_eq!(
+        (lab.col("A", "doc_seen").as_deref(), lab.col("A", "doc_served").as_deref(), lab.col("A", "doc_owed").as_deref()),
+        (Some("5"), Some("6"), Some("1")),
+        "the revisions seen and served and the owed flag stay as they were"
+    );
+    assert_eq!(rows(&lab), before, "no document, edit, event, ledger row or memory row was written");
     assert_eq!(lab.outcomes(), ["dropped_old"], "no call row, no written, no skip");
 }
 
@@ -739,7 +776,7 @@ fn a_failed_drop_sends_no_expired_input_leaves_everything_and_after_recovery_onl
     lab.check(n);
     assert!(lab.fake.inputs().is_empty(), "no digest reaches a provider while the expired input could not be deleted");
     assert_eq!((lab.n("SELECT count(*) FROM turn"), lab.marks(), lab.n("SELECT count(*) FROM summary_log")), before, "the rollback left rows, marks and log");
-    assert_eq!(lab.checkpoints(), 0);
+    assert_eq!(lab.documents(), 0);
     // recovery: the next look drops the expired turn and only the recent one is sent
     lab.sql("DROP TRIGGER fail_drop");
     lab.check(n + 1000);
@@ -931,7 +968,7 @@ fn a_group_that_expires_between_the_look_and_its_first_attempt_is_not_sent_under
     lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
     assert_eq!(lab.fake.inputs().len(), 0, "known expired under the hold: nothing is sent");
     assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM summary_log"), lab.col("A", "pending_ms")), (1, 0, pending), "held row stays, no row of the ledger, no charge, no progress");
-    assert_eq!(lab.checkpoints(), 0);
+    assert_eq!(lab.documents(), 0);
     // the hold ends (exactly at its end it has ended): the normal drop removes it and nothing was ever sent
     check_on(&lab, &clock_at(n + HR));
     assert_eq!(lab.drops(), [("A".to_string(), Some(1))]);
@@ -965,7 +1002,7 @@ fn a_fallback_does_not_send_a_group_that_expired_during_the_first_call_and_the_r
     assert_eq!(lab.outcomes(), ["stale"], "the reached call is recorded once, applying nothing");
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "its latency stays");
     assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_stop_cause_anthropic'"), 1, "the backend's stop of that call is kept");
-    assert_eq!(lab.checkpoints(), 0);
+    assert_eq!(lab.documents(), 0);
 }
 
 #[test]
@@ -976,7 +1013,7 @@ fn a_recent_group_still_falls_back_during_the_hold() {
     move_during_call(&lab, &c, n + 2000);
     check_on(&lab, &c);
     assert_eq!(lab.fake.inputs().len(), 2, "the control: a recent group keeps its legitimate fallback");
-    assert_eq!((lab.rows("A"), lab.checkpoints()), (0, 1));
+    assert_eq!((lab.rows("A"), lab.documents()), (0, 1));
 }
 
 /// A first answer in a script the language rule refuses (three Katakana letters for a Korean system), then a good one.
@@ -994,7 +1031,7 @@ fn a_language_correction_is_not_sent_for_a_group_that_expired_during_the_first_c
     check_on(&lab, &c);
     assert_eq!(lab.fake.inputs().len(), 1, "no corrective call for an expired group");
     assert_eq!(lab.outcomes(), ["stale"], "the reached reply is recorded once and consumes or writes nothing");
-    assert_eq!((lab.rows("A"), lab.checkpoints()), (1, 0));
+    assert_eq!((lab.rows("A"), lab.documents()), (1, 0));
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1);
     // the control: a recent group gets its correction
     let (lab, n) = held_lab(json!({"idle_minutes": 5}), 10 * HR, |n| n - 30 * MIN, |n| n + HR);
@@ -1003,7 +1040,7 @@ fn a_language_correction_is_not_sent_for_a_group_that_expired_during_the_first_c
     move_during_call(&lab, &c, n + 2000);
     check_on(&lab, &c);
     assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (2, vec!["language".to_string(), "written".to_string()]));
-    assert_eq!((lab.rows("A"), lab.checkpoints()), (0, 1));
+    assert_eq!((lab.rows("A"), lab.documents()), (0, 1));
 }
 
 #[test]
@@ -1015,7 +1052,7 @@ fn a_valid_reply_that_crosses_expiry_while_held_writes_and_consumes_nothing_and_
     assert_eq!(lab.fake.inputs().len(), 1);
     assert_eq!(lab.outcomes(), ["stale"]);
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "the reached call is accounted once");
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (0, 1), "no checkpoint, nothing consumed");
+    assert_eq!((lab.documents(), lab.rows("A")), (0, 1), "no checkpoint, nothing consumed");
     // after the hold the normal drop removes it
     check_on(&lab, &clock_at(n + HR));
     assert_eq!((lab.rows("A"), lab.fake.inputs().len(), lab.drops()), (0, 1, vec![("A".to_string(), Some(1))]));
@@ -1028,7 +1065,7 @@ fn a_recently_closed_group_during_the_hold_and_one_exactly_on_the_age_are_sent_a
     let c = clock_at(n);
     move_during_call(&lab, &c, n + 2000);
     check_on(&lab, &c);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A"), lab.checkpoints()), (1, vec!["written".to_string()], 0, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A"), lab.documents()), (1, vec!["written".to_string()], 0, 1));
     // equality: closed exactly one interval before the clock of the attempt (the strict rule: not older)
     let (lab, n) = held_lab(json!({"idle_minutes": 5}), 10 * HR, |n| n + 2000 - R, |n| n + HR);
     let c = clock_at(n);
@@ -1189,7 +1226,7 @@ fn equality_at_the_previous_check_and_expired_at_the_attempt_sends_nothing_and_c
     check_on(&lab, &c);
     lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
     assert_eq!(lab.fake.inputs().len(), 0, "expired at the time the attempt would be stamped: nothing is sent");
-    assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM summary_log"), lab.checkpoints()), (1, 0, 0), "no charge, nothing consumed");
+    assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM summary_log"), lab.documents()), (1, 0, 0), "no charge, nothing consumed");
     // the control: the same boundary one millisecond earlier sends
     let (lab, n) = held_lab(json!({"idle_minutes": 5}), 10 * HR, |n| n - R, |n| n + HR);
     let c = clock_at(n);
@@ -1209,7 +1246,7 @@ fn a_fallback_and_a_correction_judge_the_age_at_their_own_attempt_time() {
     lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
     assert_eq!(lab.fake.inputs().len(), 1, "the fallback is not sent");
     // the first call ended before the interval: its own row (the setup error) and its backend stop stand, once; nothing of the group is consumed
-    assert_eq!((lab.outcomes(), lab.rows("A"), lab.checkpoints()), (vec!["setup_error".to_string()], 1, 0));
+    assert_eq!((lab.outcomes(), lab.rows("A"), lab.documents()), (vec!["setup_error".to_string()], 1, 0));
     assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_stop_cause_anthropic'"), 1, "the backend's stop is kept");
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "the completed setup_error row keeps its own latency and is not rewritten");
     // correction: the first reply was reached and valid; it stays unapplied as exactly one stale row
@@ -1220,7 +1257,7 @@ fn a_fallback_and_a_correction_judge_the_age_at_their_own_attempt_time() {
     check_on(&lab, &c);
     lab.core.summarizer.set_test_probe(Arc::new(|_| {}));
     assert_eq!(lab.fake.inputs().len(), 1, "the correction is not sent");
-    assert_eq!((lab.outcomes(), lab.rows("A"), lab.checkpoints()), (vec!["stale".to_string()], 1, 0));
+    assert_eq!((lab.outcomes(), lab.rows("A"), lab.documents()), (vec!["stale".to_string()], 1, 0));
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1);
 }
 
@@ -1240,11 +1277,11 @@ fn a_result_is_judged_at_its_apply_with_the_high_water_mark_the_transaction_sees
     assert_eq!(lab.fake.inputs().len(), 1);
     assert_eq!(lab.outcomes(), ["stale"], "judged at the apply: nothing of the reply is applied");
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "the reached call is accounted once");
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (0, 1));
+    assert_eq!((lab.documents(), lab.rows("A")), (0, 1));
     // the control: the mark did not move, so the result applies at equality
     let (lab, n) = held_lab(json!({"idle_minutes": 5}), 10 * HR, |n| n - R, |n| n + HR);
     check_on(&lab, &clock_at(n));
-    assert_eq!((lab.outcomes(), lab.rows("A"), lab.checkpoints()), (vec!["written".to_string()], 0, 1));
+    assert_eq!((lab.outcomes(), lab.rows("A"), lab.documents()), (vec!["written".to_string()], 0, 1));
 }
 
 #[test]
@@ -1267,7 +1304,7 @@ fn a_read_that_fails_at_the_correction_gate_voids_the_reached_first_reply_with_o
     assert_eq!(lab.fake.inputs().len(), 1, "no corrective call when the last gate could not be read");
     assert_eq!(lab.outcomes(), ["stale"], "the reached first reply is recorded once and nothing of it is applied");
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1);
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (0, 1));
+    assert_eq!((lab.documents(), lab.rows("A")), (0, 1));
     let log = lab.log_text();
     assert!(log.contains("the source could not be judged again after the call; its result is not applied"), "{log}");
     assert!(!log.contains("no such table") && !log.contains("meta"), "a fixed diagnostic: no database text");

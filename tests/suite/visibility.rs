@@ -320,17 +320,9 @@ fn get_view_reads_live_and_expired_decisions_to_the_exact_millisecond_and_never_
     assert!(at(last + 1, cp, "p").is_none(), "an expired checkpoint stays unreadable");
 }
 
+/// An old checkpoint row (the retired writer's; nothing writes one any more) of the worktree, expiring at `expires`.
 fn put_cp(c: &Connection, project: &str, wt: &str, tag: u64, expires: i64) -> i64 {
-    let seq = policy::next_seq(c).unwrap();
-    let (norm, fts) = membaton::search::index_row(&format!("goal {tag}"), "");
-    c.execute(
-        "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms, host, session_id,
-           branch, head_sha, occurred_ms, verified_ms, created_ms, expires_ms)
-         VALUES (?1, ?2, ?3, 'checkpoint', ?4, ?5, ?6, ?7, 'agent', 1, ?8, 'codex', 's', 'main', ?9, ?8, ?8, ?8, ?10)",
-        params![seq, project, wt, format!("goal {tag}"), r#"{"changed":[],"why":"","verified":[],"open":[],"next":[]}"#, norm, fts, T0, sha('a'), expires],
-    )
-    .unwrap();
-    c.last_insert_rowid()
+    Legacy { project, worktree: wt, expires_ms: Some(expires), ..Legacy::new("s", &format!("goal {tag}"), &[]) }.seed(c, T0)
 }
 
 #[test]
@@ -370,12 +362,13 @@ fn memory_get_over_http_tells_state_head_and_deadline_and_hides_what_recall_hide
     let (e_missing, t_missing) = env.call(Era::Init, "memory_get", json!({"id": 99999}), None, Some("two"));
     let (err, text) = env.call(Era::Init, "memory_get", json!({"id": id}), None, Some("two"));
     assert!(err && e_missing && text.replace(&id.to_string(), "N") == t_missing.replace("99999", "N"), "{text}");
-    // a forgotten decision is not exposed, and a checkpoint keeps its answer
-    let c = env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "handoff"}), None, Some("one"));
-    let got = env.call_ok(Era::Init, "memory_get", json!({"id": c["id"]}), None, Some("one"));
+    // an old checkpoint row (the retired writer's) keeps its answer, with no decision fields, and an expired one is not readable
+    let (project, worktree): (String, String) = db.query_row("SELECT project_id, worktree_id FROM session WHERE session_id='one'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let c = put_cp(&db, &project, &worktree, 1, now + 20 * D);
+    let got = env.call_ok(Era::Init, "memory_get", json!({"id": c}), None, Some("one"));
     assert!(got.get("state").is_none() && got.get("until").is_none() && got.get("current_state").is_none(), "{got}");
-    db.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![c["id"].as_i64().unwrap(), now - D]).unwrap();
-    assert!(env.call(Era::Init, "memory_get", json!({"id": c["id"]}), None, Some("one")).0, "an expired checkpoint is not readable");
+    db.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", params![c, now - D]).unwrap();
+    assert!(env.call(Era::Init, "memory_get", json!({"id": c}), None, Some("one")).0, "an expired checkpoint is not readable");
 }
 
 // ---- doctor (spec 4, 8) ----
@@ -411,97 +404,4 @@ fn doctor_names_expired_decisions_to_the_millisecond_and_only_ids_dates_and_coun
     assert!(!text.contains("title ") && !text.contains("body"), "{text}");
     // nothing to report: no line at all
     assert_eq!(report(|r| membaton::doctor::decisions(&db().conn, T0, &s, r)), "");
-}
-
-#[test]
-fn doctor_names_each_worktrees_newest_handoff_when_it_expires_soon_or_expired_within_grace() {
-    let d = db();
-    let s = Settings::default();
-    let (before, grace) = (policy::ms(s.stale_handoff_before_expiry), policy::ms(s.retention_grace));
-    let a = put_cp(&d.conn, "p1", "wA", 1, T0 + 3 * D); // expires soon
-    let old_b = put_cp(&d.conn, "p1", "wB", 2, T0 + 2 * D); // hidden by a newer live handoff
-    let new_b = put_cp(&d.conn, "p1", "wB", 3, T0 + 20 * D);
-    let c = put_cp(&d.conn, "p2", "wC", 4, T0 - D); // only an expired one
-    let d_gone = put_cp(&d.conn, "p2", "wD", 5, T0 - grace); // exactly past the grace
-    let d_last = put_cp(&d.conn, "p2", "wD2", 6, T0 - grace + 1);
-    let e_in = put_cp(&d.conn, "p1", "wE", 7, T0 + before); // inclusive edge
-    let e_out = put_cp(&d.conn, "p1", "wE2", 8, T0 + before + 1);
-    let f_old = put_cp(&d.conn, "p1", "wF", 9, T0 - 6 * D); // two expired rows: only the newest by seq
-    let f_new = put_cp(&d.conn, "p1", "wF", 10, T0 - 2 * D);
-    let g_live = put_cp(&d.conn, "p2", "wG", 11, T0 + 25 * D); // a live row hides a newer expired one
-    let g_exp = put_cp(&d.conn, "p2", "wG", 12, T0 - D);
-    let i = put_cp(&d.conn, "p2", "wI", 13, T0 + D); // not active
-    d.conn.execute("UPDATE memory SET state='superseded' WHERE id=?1", [i]).unwrap();
-    let text = report(|r| membaton::doctor::handoffs(&d.conn, T0, &s, r));
-    assert!(text.starts_with("[warn] handoffs: 5 worktree(s) whose newest handoff"), "{text}");
-    for (id, wt, shown) in [(a, "wA", true), (old_b, "wB", false), (new_b, "wB", false), (c, "wC", true), (d_gone, "wD", false), (d_last, "wD2", true), (e_in, "wE", true), (e_out, "wE2", false), (f_old, "wF", false), (f_new, "wF", true), (g_live, "wG", false), (g_exp, "wG", false), (i, "wI", false)] {
-        assert_eq!(text.contains(&format!("{id} ({wt}, ")), shown, "{id} {wt}: {text}");
-    }
-    assert!(text.contains(&format!("{c} (wC, expired ")) && text.contains(&format!("{a} (wA, expires ")), "{text}");
-    assert!(!text.contains("goal "), "no title: {text}");
-    // an expired-only worktree is no longer named once a newer live handoff exists
-    put_cp(&d.conn, "p2", "wC", 14, T0 + 30 * D);
-    let text = report(|r| membaton::doctor::handoffs(&d.conn, T0, &s, r));
-    assert!(text.starts_with("[warn] handoffs: 4 worktree(s)") && !text.contains(&format!("{c} (")), "{text}");
-}
-
-#[test]
-fn doctor_handoffs_equal_a_reference_on_random_projects_and_stay_bounded() {
-    let s = Settings::default();
-    let (before, grace) = (policy::ms(s.stale_handoff_before_expiry), policy::ms(s.retention_grace));
-    for seed in 0..25 {
-        let d = db();
-        let mut g = Rng(seed * 31 + 7);
-        let tx = d.conn.unchecked_transaction().unwrap();
-        let mut rows: Vec<(String, String, i64, i64, bool)> = Vec::new(); // project, worktree, seq, expires, active
-        for n in 0..(10 + g.next(150)) {
-            let (p, w) = (format!("p{}", g.next(4)), format!("w{}", g.next(9)));
-            let edges = [T0, T0 + 1, T0 - 1, T0 + before, T0 + before + 1, T0 - grace, T0 - grace + 1];
-            let expires = if g.next(3) == 0 { edges[g.next(7) as usize] } else { T0 + g.next(60 * 24) as i64 * H - 20 * D };
-            let id = put_cp(&tx, &p, &w, n, expires);
-            let seq: i64 = tx.query_row("SELECT seq FROM memory WHERE id=?1", [id], |r| r.get(0)).unwrap();
-            let active = g.next(8) != 0;
-            if !active {
-                tx.execute("UPDATE memory SET state='superseded' WHERE id=?1", [id]).unwrap();
-            }
-            rows.push((p, w, seq, expires, active));
-        }
-        tx.commit().unwrap();
-        membaton::db::refresh_stats(&d.conn).unwrap();
-        let mut want = 0;
-        let mut seen = std::collections::BTreeSet::new();
-        for (p, w, ..) in &rows {
-            if !seen.insert((p.clone(), w.clone())) {
-                continue;
-            }
-            let mine = rows.iter().filter(|r| &r.0 == p && &r.1 == w && r.4);
-            let newest = |f: &dyn Fn(i64) -> bool| mine.clone().filter(|r| f(r.3)).max_by_key(|r| r.2).map(|r| r.3);
-            let head = newest(&|e| e > T0).or_else(|| newest(&|e| e <= T0 && e + grace > T0));
-            want += usize::from(head.is_some_and(|e| e <= T0 + before));
-        }
-        let text = report(|r| membaton::doctor::handoffs(&d.conn, T0, &s, r));
-        let got: usize = text.strip_prefix("[warn] handoffs: ").and_then(|t| t.split(' ').next()).map_or(0, |n| n.parse().unwrap());
-        assert_eq!(got, want, "seed {seed}: {text}");
-        assert!(text.matches(" (w").count() <= 25, "at most five projects of five worktrees: {text}");
-    }
-}
-
-#[test]
-fn a_large_handoff_set_names_five_projects_of_five_and_counts_the_rest() {
-    let d = db();
-    for p in ["a", "b", "c", "d", "e", "f", "g", "h"] {
-        for w in 0..12 {
-            put_cp(&d.conn, p, &format!("w{w:02}"), w, T0 + D);
-        }
-    }
-    let text = report(|r| membaton::doctor::handoffs(&d.conn, T0, &Settings::default(), r));
-    assert!(text.starts_with("[warn] handoffs: 96 worktree(s)"), "{text}");
-    assert_eq!(text.matches(" (w").count(), 25, "{text}");
-    assert!(text.contains("a: ") && text.contains("e: ") && !text.contains("f: ") && text.ends_with("; +71 more"), "{text}");
-    // the selection looks each candidate worktree's head up through the ordered partial index, never by a scan of the table per row
-    let (before, grace) = (policy::ms(Settings::default().stale_handoff_before_expiry), policy::ms(Settings::default().retention_grace));
-    let p: [(&str, &dyn rusqlite::ToSql); 3] = [(":now", &T0), (":before", &before), (":grace", &grace)];
-    let mut st = d.conn.prepare(&format!("EXPLAIN QUERY PLAN SELECT * FROM ({})", policy::HANDOFFS)).unwrap();
-    let plan: String = st.query_map(&p[..], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join(" | ");
-    assert!(plan.contains("memory_ckpt_worktree") && plan.contains("SEARCH"), "{plan}");
 }

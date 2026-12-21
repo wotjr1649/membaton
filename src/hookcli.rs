@@ -194,8 +194,6 @@ pub fn run(host: Host, event: &str) {
         source: input["source"].as_str().map(String::from),
         transcript_path: input["transcript_path"].as_str().filter(|p| !p.is_empty()).map(String::from),
         off,
-        // U122: the typed task control of a main prompt's first line, only where no exclusion applies; never the prompt itself
-        ctl: if event == "prompt" && !subagent && !command && !marked { input["prompt"].as_str().and_then(crate::control::parse) } else { None },
         rid: if main && event != "session-start" { request_digest(host, &input) } else { None },
         prompt: if main && event == "prompt" { text("prompt") } else { None },
         answer: if main && event == "stop" && input["hook_event_name"].as_str() == Some("Stop") { text("last_assistant_message") } else { None },
@@ -228,13 +226,13 @@ pub fn run(host: Host, event: &str) {
     let answer = exchange(&home, &req, wait, t0);
     let mut start_notice = None;
     let mut answer_excluded = false;
-    let (output, seq, conn, mut daemon_notice, running, lost) = match answer {
+    let (output, seq, conn, mut daemon_notice, running, lost, doc) = match answer {
         Ok((r, port, token, health)) => {
             if let Some(l) = &r.log {
                 log(l);
             }
             answer_excluded = r.excluded;
-            (r.output, r.seq, Some((port, token)), r.notice, Some(health), r.lost)
+            (r.output, r.seq, Some((port, token)), r.notice, Some(health), r.lost, r.doc)
         }
         Err(e) => {
             log(&e.cause);
@@ -245,18 +243,18 @@ pub fn run(host: Host, event: &str) {
             {
                 start_notice = Some(start_failure_notice(start_cause(&home, o).as_ref()));
             }
-            (String::new(), None, None, None, None, Vec::new())
+            (String::new(), None, None, None, None, Vec::new(), None)
         }
     };
     // U120: only the daemon's own word confirms a switch (an older daemon never sends it); an answer to a request that carried the
     // switch, or to a session the daemon holds off, is never served whatever it holds, with its notice, and nothing of it is
     // acknowledged back. The acknowledgement is this hook's: shown while its record is absent, recorded only after it was written.
     let confirmed = answer_excluded;
-    let (mut output, mut seq, mut lost) = (output, seq, lost);
+    let (mut output, mut seq, mut lost, mut doc) = (output, seq, lost, doc);
     let mut off_notice = None;
     let ack = exclusion::ack_path(&home.dir, host, session_id);
     if asked || confirmed {
-        (output, seq, lost, daemon_notice) = (String::new(), None, Vec::new(), None);
+        (output, seq, lost, daemon_notice, doc) = (String::new(), None, Vec::new(), None, None);
         if confirmed {
             if !asked {
                 // a default the daemon applied: the later hooks carry it too
@@ -288,7 +286,7 @@ pub fn run(host: Host, event: &str) {
     // the marker (or when the marker became unreadable) is dropped with its notice, never printed or acknowledged
     if !asked && !confirmed && exclusion::local(&marker) != exclusion::Local::Absent {
         log("memory off: the marker appeared while the daemon answered; the answer is dropped");
-        (output, seq, lost, daemon_notice) = (String::new(), None, Vec::new(), None);
+        (output, seq, lost, daemon_notice, doc) = (String::new(), None, Vec::new(), None, None);
     }
     // the notices share one systemMessage, separated by a space (sections 2 and 16)
     let elevated = (event == "session-start" && running.as_ref().is_some_and(|h| h.elevated)).then_some(ELEVATED_NOTICE);
@@ -322,9 +320,9 @@ pub fn run(host: Host, event: &str) {
     // whose notice was just written (0004 section 3)
     if !output_failed
         && let Some((port, token)) = conn
-        && (seq.is_some() || !lost.is_empty())
+        && (seq.is_some() || doc.is_some() || !lost.is_empty())
     {
-        let ack = HookRequest { event: "ack".into(), seq, shown: lost, source: None, rid: None, prompt: None, answer: None, ..req };
+        let ack = HookRequest { event: "ack".into(), seq, doc, shown: lost, source: None, rid: None, prompt: None, answer: None, ..req };
         let r = post(port, &token, "ack", &ack, Instant::now() + ACK_LIMIT);
         if let Err(e) = r {
             log(&format!("ack failed: {}", e.cause));

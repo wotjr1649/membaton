@@ -10,6 +10,7 @@ use common::m2c::{EXE, command, membaton, run};
 use common::*;
 use membaton::core::Core;
 use membaton::delivery::{self, LOST_NOTICE};
+use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
 use membaton::hook::{HookRequest, HookResponse};
 use membaton::inject::{self, est_tokens};
 use membaton::policy::{self, Origin, Target, Trust};
@@ -73,6 +74,13 @@ struct Rig {
 /// (kind, state, attempt, shown) of a session's rows, oldest first.
 type Led = (String, String, i64, i64);
 
+/// (kind, source, attempt, state, doc_rev) of a ledger row.
+type Doc = (String, Option<String>, i64, String, Option<i64>);
+
+fn doc(kind: &str, source: Option<&str>, attempt: i64, state: &str, rev: Option<i64>) -> Doc {
+    (kind.into(), source.map(String::from), attempt, state.into(), rev)
+}
+
 impl Rig {
     fn new() -> Rig {
         Rig::with(Settings::default())
@@ -114,22 +122,11 @@ impl Rig {
         a
     }
 
-    /// A hook, and the ack of a delta's seq as the hook process sends it after writing its output.
+    /// A hook, and the ack of a delta's seq and of the document revision it carried, as the hook process sends them after writing its output.
     fn hook(&self, host: Host, ev: &str, sid: &str, w: i64) -> HookResponse {
         let a = self.send(host, &self.req(host, ev, sid), w);
-        if a.seq.is_some() {
-            self.send(host, &HookRequest { event: "ack".into(), seq: a.seq, ..self.req(host, "ack", sid) }, w);
-        }
-        a
-    }
-
-    /// A prompt of session `sid` whose first line is the control `line`.
-    fn hook_with(&self, host: Host, sid: &str, line: &str, w: i64) -> HookResponse {
-        let ctl = membaton::control::parse(line);
-        assert!(ctl.is_some(), "{line} is a control");
-        let a = self.send(host, &HookRequest { ctl, ..self.req(host, "prompt", sid) }, w);
-        if a.seq.is_some() {
-            self.send(host, &HookRequest { event: "ack".into(), seq: a.seq, ..self.req(host, "ack", sid) }, w);
+        if a.seq.is_some() || a.doc.is_some() {
+            self.send(host, &HookRequest { event: "ack".into(), seq: a.seq, doc: a.doc, ..self.req(host, "ack", sid) }, w);
         }
         a
     }
@@ -144,16 +141,20 @@ impl Rig {
         scope::load_session(&self.core.conn(), Host::Codex, "other").unwrap().unwrap()
     }
 
-    /// A checkpoint written by the other session.
-    fn checkpoint(&self, goal: &str, next: &[&str], w: i64) -> i64 {
-        self.checkpoint_with(&policy::CheckpointInput { next, ..cp(goal, &[]) }, w)
+    /// An edit of the worktree's handoff document by the other session (an agent edit of codex session "other"): the revision it made, or the
+    /// current one when it changed nothing.
+    fn document(&self, goal: Option<&str>, add: &[(Section, &str)], w: i64) -> i64 {
+        let ses = self.other(w);
+        let who = Who { actor: Actor::Agent, host: "codex", session: Some("other") };
+        let e = Edit { goal, add: add.to_vec(), remove: vec![], event_id: None };
+        let ctx = Ctx { token: None, language: None, retention_ms: 30 * D };
+        handoff::edit(&mut self.core.conn(), &ses.project_id, &ses.worktree_id, &who, &e, &ctx, w).unwrap().doc.map_or(0, |d| d.revision)
     }
 
-    fn checkpoint_with(&self, c: &policy::CheckpointInput, w: i64) -> i64 {
+    /// A checkpoint of the retired writer left in the database: the old row of the other session, in this rig's project and worktree.
+    fn legacy(&self, goal: &str, w: i64) -> i64 {
         let ses = self.other(w);
-        let g = GitState::new("main", None);
-        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("other"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
-        written(policy::write_checkpoint(&mut self.core.conn(), &o, c, &Settings::default(), w).unwrap()).0
+        Legacy { project: &ses.project_id, worktree: &ses.worktree_id, ..Legacy::new("other", goal, &[]) }.seed(&self.core.conn(), w)
     }
 
     /// A decision written by another session of the same project.
@@ -175,6 +176,13 @@ impl Rig {
         let c = self.core.conn();
         let mut st = c.prepare("SELECT kind, attempt, memory_id FROM delivery WHERE session_id=?1 ORDER BY served_ms, rowid").unwrap();
         st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// (kind, source, attempt, state, doc_rev) of a session's rows, oldest first: what the ledger says about the document.
+    fn docs(&self, sid: &str) -> Vec<Doc> {
+        let c = self.core.conn();
+        let mut st = c.prepare("SELECT kind, source, attempt, state, doc_rev FROM delivery WHERE session_id=?1 ORDER BY served_ms, rowid").unwrap();
+        st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(Result::unwrap).collect()
     }
 
     fn state(&self, nonce: &str) -> String {
@@ -202,6 +210,8 @@ fn schema_2_migrates_to_3_after_one_backup_and_existing_sessions_count_as_starte
     let p = dir.path().join("m.db");
     {
         let c = db::open(&p).unwrap();
+        // the task objects schema 13 dropped come back first: the older fixtures below drop them again as schema 8 and 9 had them
+        add_task_objects(&c);
         to_schema_4(&c);
         c.execute_batch("ALTER TABLE session DROP COLUMN start_served; DROP TABLE delivery; UPDATE meta SET v='2' WHERE k='schema_version';").unwrap();
         c.execute("INSERT INTO session(host, session_id, worktree_id, project_id, cwd, started_ms, last_seen_ms, cursor_seq, hook_seq) VALUES ('codex','old','w','p','x',0,0,0,0)", []).unwrap();
@@ -455,78 +465,132 @@ fn a_missed_injection_is_rendered_again_from_live_memory_under_a_new_nonce_then_
 }
 
 #[test]
-fn a_resent_delta_renders_the_selected_head_the_same_and_no_other_checkpoint() {
+fn a_prompt_row_of_the_document_has_source_handoff_and_its_resend_renders_the_live_document_and_no_legacy_checkpoint() {
     let rig = Rig::new();
     let (t, h) = (rig.t, Host::Codex);
-    rig.hook(h, "session-start", "S", t + 1000);
-    rig.checkpoint("older goal", &["first step", "second step"], t + 2000);
-    let head = rig.checkpoint("newest goal", &["last step"], t + 2100);
-    select_head(&rig.core.conn(), "codex", "S", head);
+    // a start with nothing to carry leaves no row, so a decision gives the start a row to compare the prompt rows with
+    rig.decide("d", "start decision", t);
+    let start = rig.hook(h, "session-start", "S", t + 1000).output;
+    // the start reaches the host's record, so only the copy of the document is missed below
+    append(&rig.tp("S"), &[rec(h, "SessionStart", &start)]);
+    rig.legacy("legacy goal", t + 1500);
+    let rev1 = rig.document(Some("document goal"), &[(Section::Open, "first step")], t + 2000);
     let p1 = rig.hook(h, "prompt", "S", t + 3000);
-    assert!(p1.output.contains("\nGoal: newest goal") && p1.output.contains("- last step"), "{}", p1.output);
-    assert!(!p1.output.contains("older goal") && !p1.output.contains("[checkpoint ·"), "an unselected checkpoint is no delta row: {}", p1.output);
+    assert!(p1.output.contains("Handoff document changed by another session:") && p1.output.contains("Goal: document goal") && p1.output.contains("first step"), "{}", p1.output);
+    assert!(!p1.output.contains("legacy goal"), "a legacy checkpoint is never carried: {}", p1.output);
+    assert_eq!((p1.doc, p1.seq), (Some(rev1), None));
+    assert_eq!(rig.docs("S"), [doc("start", Some("startup"), 1, "pending", None), doc("prompt", Some("handoff"), 1, "pending", Some(rev1))]);
+    // the copy never reaches the host's record, and the document is edited meanwhile
     rig.check(h, "S", t + 4000);
+    assert_eq!(rig.docs("S")[1].3, "missed");
+    let rev2 = rig.document(None, &[(Section::Next, "second step")], t + 4500);
+    assert!(rev2 > rev1);
     let p2 = rig.hook(h, "prompt", "S", t + 5000);
-    assert!(p2.output.contains("\nGoal: newest goal") && p2.output.contains("- last step") && !p2.output.contains("older goal"), "{}", p2.output);
+    // sent again from live state, under the same heading, and records the revision it rendered
+    assert!(p2.output.contains("Handoff document changed by another session:") && p2.output.contains("first step") && p2.output.contains("second step"), "{}", p2.output);
+    assert_eq!(p2.output.matches("Goal: document goal").count(), 1, "one copy to an answer: {}", p2.output);
+    assert!(!p2.output.contains("legacy goal"));
+    assert_eq!(p2.doc, Some(rev2));
+    assert_eq!(rig.docs("S")[1..], [doc("prompt", Some("handoff"), 1, "resent", Some(rev1)), doc("prompt", Some("handoff"), 2, "pending", Some(rev2))]);
+    assert_eq!(rig.session_value("S", "doc_seen"), rev2, "the hook's ack of the revision moved doc_seen");
+    // the resent copy reaches the record: delivered, and a later prompt carries nothing again
+    append(&rig.tp("S"), &[rec(h, "UserPromptSubmit", &p2.output)]);
+    rig.check(h, "S", t + 6000);
+    assert_eq!(rig.docs("S")[2].3, "delivered");
+    assert_eq!(rig.hook(h, "prompt", "S", t + 7000).output, "");
 }
 
-// ---- 0011 H1: the id of the checkpoint a block carried whole ----
+// ---- the ledger rows of the new injection (0028 spec 4, Ledger) ----
 
 #[test]
-fn a_start_stores_no_checkpoint_id_and_a_delta_or_its_resend_stores_the_selected_head() {
+fn start_rows_keep_the_hooks_source_and_record_the_documents_revision_and_no_row_names_a_memory_id() {
     let rig = Rig::new();
     let (t, h) = (rig.t, Host::Codex);
     rig.decide("d", "start decision", t);
-    rig.checkpoint("older goal", &[], t);
-    rig.checkpoint("newest goal", &["step"], t + 10);
-    // no start carries a checkpoint, so none names one
+    rig.legacy("older goal", t);
+    let rev = rig.document(Some("newest goal"), &[(Section::Next, "step")], t + 10);
+    // a start carries the document: the row keeps the hook's source and records the revision
     let start = rig.hook(h, "session-start", "S", t + 1000).output;
-    assert!(start.contains("start decision") && !start.contains("Goal:"), "{start}");
-    assert_eq!(rig.ids("S"), [("start".into(), 1, None)]);
-    // a late start: the first prompt carries the start block
+    assert!(start.contains("start decision") && start.contains("Goal: newest goal") && !start.contains("older goal"), "{start}");
+    assert_eq!(rig.docs("S"), [doc("start", Some("startup"), 1, "pending", Some(rev))]);
+    // a late start: the first prompt carries the start block, with no source
     let late = rig.hook(h, "prompt", "L", t + 2000).output;
-    assert!(late.contains("start decision") && !late.contains("Goal:"), "{late}");
-    assert_eq!(rig.ids("L"), [("start".into(), 1, None)]);
-    // a start sent again
+    assert!(late.contains("start decision") && late.contains("Goal: newest goal"), "{late}");
+    assert_eq!(rig.docs("L"), [doc("start", None, 1, "pending", Some(rev))]);
+    // a start sent again renders the current document and records the revision it rendered; the copy of the start satisfies the delta
     rig.hook(h, "prompt", "S", t + 2500); // the prompt makes the start row due
     rig.check(h, "S", t + 3000);
-    rig.hook(h, "prompt", "S", t + 4000);
-    assert_eq!(rig.ids("S"), [("start".into(), 1, None), ("start".into(), 2, None)]);
-    // a delta carrying the head of the selected task, then the delta sent again
-    let delta_cp = rig.checkpoint("delta goal", &[], t + 5000);
-    select_head(&rig.core.conn(), "codex", "S", delta_cp);
-    let p = rig.hook(h, "prompt", "S", t + 6000).output;
-    assert!(p.contains("Goal: delta goal"), "{p}");
-    rig.check(h, "S", t + 7000);
-    rig.hook(h, "prompt", "S", t + 8000);
-    let ids = rig.ids("S");
-    assert_eq!(ids[2..], [("prompt".into(), 1, Some(delta_cp)), ("prompt".into(), 2, Some(delta_cp))], "{ids:?}");
+    let rev2 = rig.document(Some("renamed goal"), &[], t + 3500);
+    let again = rig.hook(h, "prompt", "S", t + 4000).output;
+    assert!(again.contains("Goal: renamed goal") && !again.contains("newest goal") && !again.contains("Handoff document changed"), "{again}");
+    assert_eq!(rig.docs("S"), [doc("start", Some("startup"), 1, "resent", Some(rev)), doc("start", Some("startup"), 2, "pending", Some(rev2))]);
+    // a start with no document: no revision
+    let rig2 = Rig::new();
+    rig2.decide("d", "start decision", t);
+    rig2.hook(h, "session-start", "N", t + 1000);
+    assert_eq!(rig2.docs("N"), [doc("start", Some("startup"), 1, "pending", None)]);
+    // no row of either rig names a memory id
+    for r in [&rig, &rig2] {
+        let named: i64 = r.core.conn().query_row("SELECT count(*) FROM delivery WHERE memory_id IS NOT NULL", [], |x| x.get(0)).unwrap();
+        assert_eq!(named, 0);
+    }
 }
 
 #[test]
-fn a_start_with_a_long_selected_checkpoint_carries_none_of_it_and_a_requested_state_names_it_whole() {
-    let long = |c: char, n: usize| c.to_string().repeat(n);
-    let (why, verified, changed) = (long('w', 190), long('v', 190), long('c', 290));
-    let (v, c) = ([verified.as_str()], [changed.as_str()]);
-    let input = policy::CheckpointInput { why: &why, verified: &v, changed: &c, ..cp("goal", &[]) };
-    // even a low start budget has nothing to cut: the start carries decisions and task labels only
-    let rig = Rig::with(Settings { session_start_max_tokens: 100, ..Default::default() });
+fn a_ledger_row_of_a_retired_task_or_finished_block_is_withdrawn_at_the_next_prompt_and_never_sent() {
+    let rig = Rig::new();
     let (t, h) = (rig.t, Host::Codex);
-    rig.decide("d", "start decision", t);
-    let id = rig.checkpoint_with(&input, t);
-    let start = rig.hook(h, "session-start", "S", t + 1000).output;
-    assert!(start.contains("start decision") && !start.contains("Goal:") && !start.contains('…'), "{start}");
-    assert_eq!(rig.ids("S"), [("start".into(), 1, None)]);
-    // the request of the session that selected it: the whole checkpoint, and its id is the delivery's identity
-    select_head(&rig.core.conn(), "codex", "S", id);
-    let a = rig.hook_with(h, "S", "continue", t + 2000);
-    assert!(a.output.contains(&why) && a.output.contains(&verified) && a.output.contains(&changed), "{}", a.output);
-    let named: Option<i64> = rig.core.conn().query_row("SELECT memory_id FROM delivery WHERE session_id = 'S' AND source = 'task'", [], |r| r.get(0)).unwrap();
-    assert_eq!(named, Some(id));
+    rig.hook(h, "session-start", "S", t);
+    // rows an older version left behind: their blocks are no longer rendered by anything
+    for (i, source) in ["task", "finished"].into_iter().enumerate() {
+        rig.core
+            .conn()
+            .execute(
+                "INSERT INTO delivery(host, session_id, nonce, kind, source, attempt, served_ms, state, memory_id) VALUES ('codex', 'S', ?1, 'prompt', ?2, 1, ?3, 'missed', NULL)",
+                params![format!("legacy-{source}"), source, t + 100 + i as i64],
+            )
+            .unwrap();
+    }
+    let out = rig.hook(h, "prompt", "S", t + 2000).output;
+    assert_eq!(out, "", "nothing of them is sent again");
+    assert_eq!(rig.state("legacy-task"), "withdrawn");
+    assert_eq!(rig.state("legacy-finished"), "withdrawn");
+    assert!(rig.rows("S").iter().all(|r| r.1 != "missed" && r.1 != "resent"), "{:?}", rig.rows("S"));
 }
 
 #[test]
-fn a_delta_without_the_selected_head_stores_null_and_an_unselected_checkpoint_is_no_delta() {
+fn a_missed_copy_of_a_document_that_expired_or_was_deleted_since_is_withdrawn_and_one_that_was_cleared_says_so() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Codex);
+    rig.decide("d", "start decision", t - 100);
+    let start = rig.hook(h, "session-start", "S", t).output;
+    append(&rig.tp("S"), &[rec(h, "SessionStart", &start)]);
+    rig.document(Some("goal"), &[(Section::Open, "x")], t + 1000);
+    assert!(rig.hook(h, "prompt", "S", t + 2000).output.contains("Goal: goal"));
+    rig.check(h, "S", t + 3000);
+    assert_eq!(rig.docs("S")[1].3, "missed");
+    // the document is expired when the copy would be sent again: nothing is rendered and the row is withdrawn, not left missed
+    rig.core.conn().execute("UPDATE handoff SET expires_ms = 1", []).unwrap();
+    assert_eq!(rig.hook(h, "prompt", "S", t + 4000).output, "");
+    assert_eq!(rig.docs("S")[1].3, "withdrawn");
+    // a document that a user cleared since: the copy sent again is the cleared line, once
+    let rig = Rig::new();
+    rig.decide("d", "start decision", t - 100);
+    let start = rig.hook(h, "session-start", "S", t).output;
+    append(&rig.tp("S"), &[rec(h, "SessionStart", &start)]);
+    rig.document(Some("goal"), &[(Section::Open, "x")], t + 1000);
+    assert!(rig.hook(h, "prompt", "S", t + 2000).output.contains("Goal: goal"));
+    rig.check(h, "S", t + 3000);
+    let ses = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap();
+    handoff::clear(&mut rig.core.conn(), &ses.project_id, &ses.worktree_id, 30 * D, t + 3500).unwrap();
+    let out = rig.hook(h, "prompt", "S", t + 4000).output;
+    assert!(out.contains(inject::CLEARED_LINE) && !out.contains("Goal:"), "{out}");
+    assert_eq!(rig.docs("S")[1].3, "resent");
+    assert_eq!(rig.hook(h, "prompt", "S", t + 5000).output, "", "once");
+}
+
+#[test]
+fn a_document_delta_is_not_counted_by_max_items_and_decision_rows_store_no_document_or_memory_id() {
     let s = Settings { prompt_delta_max_items: 1, ..Default::default() };
     let rig = Rig::with(s);
     let (t, h) = (rig.t, Host::Codex);
@@ -534,38 +598,48 @@ fn a_delta_without_the_selected_head_stores_null_and_an_unselected_checkpoint_is
     // decisions only
     rig.decide("a", "only a decision", t + 1000);
     rig.hook(h, "prompt", "S", t + 2000);
-    // a decision, then the selected head past max_items: it waits
+    // a decision and the document: max_items 1 takes the decision and the document comes beside it, in front
     rig.decide("b", "decision before", t + 3000);
-    let late = rig.checkpoint("past the limit", &[], t + 3100);
-    select_head(&rig.core.conn(), "codex", "S", late);
+    let rev = rig.document(Some("document goal"), &[], t + 3100);
+    rig.decide("c", "decision over the limit", t + 3200);
     let p = rig.hook(h, "prompt", "S", t + 4000).output;
-    assert!(p.contains("decision before") && !p.contains("Goal:"), "{p}");
-    // checkpoints nobody selected are no delta for a session
+    assert!(p.contains("decision before") && p.contains("Goal: document goal") && !p.contains("decision over the limit"), "{p}");
+    assert!(p.find("Goal: document goal").unwrap() < p.find("decision before").unwrap(), "the document item comes before the decisions: {p}");
+    let prompts: Vec<_> = rig.docs("S").into_iter().filter(|r| r.0 == "prompt").collect();
+    assert_eq!(prompts.iter().map(|r| (r.1.as_deref(), r.4)).collect::<Vec<_>>(), [(None, None), (Some("handoff"), Some(rev)), (None, None)], "{prompts:?}");
+    assert!(rig.ids("S").iter().all(|r| r.2.is_none()), "{:?}", rig.ids("S"));
+    // legacy checkpoints that no session ever wrote through the new path are no delta for a session
     rig.hook(h, "prompt", "T", t + 4500);
-    rig.checkpoint("first", &["a"], t + 5000);
-    rig.checkpoint("second", &["b"], t + 5100);
+    rig.legacy("first", t + 5000);
+    rig.legacy("second", t + 5100);
     assert_eq!(rig.hook(h, "prompt", "T", t + 6000).output, "");
-    let prompts: Vec<_> = rig.ids("S").into_iter().filter(|r| r.0 == "prompt").collect();
-    assert!(!prompts.is_empty() && prompts.iter().all(|r| r.2.is_none()), "{:?}", rig.ids("S"));
     assert!(rig.ids("T").iter().all(|r| r.0 == "start"), "{:?}", rig.ids("T"));
 }
 
 #[test]
-fn turning_a_session_off_removes_exactly_its_request_digests() {
+fn an_ack_carries_the_seq_the_document_revision_and_the_shown_notices_together_and_a_stale_revision_matches_nothing() {
     let rig = Rig::new();
-    let t = rig.t;
-    let digests = |host: Host, sid: &str| -> i64 {
-        let (lo, hi) = membaton::taskctl::rid_range(host.as_str(), sid);
-        rig.core.conn().query_row("SELECT count(*) FROM meta WHERE k >= ?1 AND k < ?2", params![lo, hi], |r| r.get(0)).unwrap()
-    };
-    for (host, sid) in [(Host::Codex, "S"), (Host::Codex, "S2"), (Host::Claude, "S")] {
-        rig.hook(host, "session-start", sid, t);
-        let ctl = membaton::control::parse("list tasks");
-        rig.send(host, &HookRequest { ctl, rid: Some(format!("{:032x}", 1)), ..rig.req(host, "prompt", sid) }, t + 1000);
-        assert_eq!(digests(host, sid), 1, "{host:?} {sid}");
-    }
-    membaton::exclusion::turn_off(&rig.core, "codex", "S").unwrap();
-    assert_eq!((digests(Host::Codex, "S"), digests(Host::Codex, "S2"), digests(Host::Claude, "S")), (0, 1, 1), "only the excluded session's digests went");
+    let (t, h) = (rig.t, Host::Codex);
+    rig.hook(h, "session-start", "S", t);
+    rig.decide("a", "delta decision", t + 1000);
+    let rev = rig.document(Some("goal"), &[(Section::Open, "x")], t + 1100);
+    // two earlier blocks that were lost: their notice is shown with this answer
+    rig.core.conn().execute("INSERT INTO delivery(host, session_id, nonce, kind, attempt, served_ms, state, shown) VALUES ('codex', 'S', 'lostnonce', 'prompt', 2, ?1, 'lost', 0)", [t + 500]).unwrap();
+    let a = rig.send(h, &rig.req(h, "prompt", "S"), t + 2000);
+    assert_eq!((a.doc, a.lost.clone()), (Some(rev), vec!["lostnonce".to_string()]));
+    assert!(a.seq.is_some());
+    // a revision that is not the one served matches nothing
+    rig.send(h, &HookRequest { event: "ack".into(), doc: Some(rev + 1000), ..rig.req(h, "ack", "S") }, t + 2500);
+    assert_eq!(rig.session_value("S", "doc_seen"), 0);
+    let before = rig.session_value("S", "cursor_seq");
+    // one ack: the cursor, the document the session has seen and the shown notice
+    rig.send(h, &HookRequest { event: "ack".into(), seq: a.seq, doc: a.doc, shown: a.lost.clone(), ..rig.req(h, "ack", "S") }, t + 3000);
+    assert_eq!((rig.session_value("S", "doc_seen"), rig.session_value("S", "doc_owed")), (rev, 0));
+    assert!(rig.session_value("S", "cursor_seq") > before);
+    assert_eq!(rig.core.conn().query_row::<i64, _, _>("SELECT shown FROM delivery WHERE nonce='lostnonce'", [], |r| r.get(0)).unwrap(), 1);
+    // an ack that says nothing is a log line, as before
+    let empty = rig.core.hook_at(h, &rig.req(h, "ack", "S"), t + 4000);
+    assert!(empty.log.is_some());
 }
 
 #[test]
@@ -975,8 +1049,7 @@ fn every_ledger_row_gets_a_receipt_number_above_every_earlier_row_and_every_seq_
             rig.hook(h, "prompt", "S", t + 4000);
         });
         step("delta", &|| {
-            let id = rig.checkpoint("delta goal", &[], t + 5000);
-            select_head(&rig.core.conn(), h.as_str(), "S", id);
+            rig.document(Some("delta goal"), &[], t + 5000);
             rig.hook(h, "prompt", "S", t + 6000);
         });
         step("resent delta", &|| {
@@ -985,9 +1058,180 @@ fn every_ledger_row_gets_a_receipt_number_above_every_earlier_row_and_every_seq_
         });
         let kinds: Vec<(String, i64)> = rig.ids("S").into_iter().map(|(k, a, _)| (k, a)).collect();
         assert_eq!(kinds, [("start".into(), 1), ("start".into(), 2), ("prompt".into(), 1), ("prompt".into(), 2)], "{h:?}");
+        // the document's own rows are ledger rows like the rest: the revision they carry is an edit's number, the row's receipt number comes after it
+        let (rev, rowid): (i64, i64) = rig.core.conn().query_row("SELECT doc_rev, rowid FROM delivery WHERE source = 'handoff' ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert!(rowid > rev, "{h:?}: row {rowid} for revision {rev}");
         // a memory row written later takes a greater number still
-        let later = rig.checkpoint("later", &[], t + 9000);
+        let later = rig.decide("later", "a later decision", t + 9000);
         let seq: i64 = rig.core.conn().query_row("SELECT seq FROM memory WHERE id=?1", [later], |r| r.get(0)).unwrap();
         assert!(seq > *seen.last().unwrap());
     }
+}
+
+// ---- 0028 P2: the document at a skipped resume, a move and a withheld start, through the hooks ----
+
+#[test]
+fn a_skipped_resume_start_leaves_the_document_state_and_the_ledger_alone_and_the_next_prompt_carries_the_newer_revision() {
+    for host in [Host::Claude, Host::Codex] {
+        let rig = Rig::new();
+        let t = rig.t;
+        rig.resume_switch("on");
+        let rev1 = rig.document(Some("goal"), &[(Section::Open, "first step")], t);
+        let start = rig.start_from(host, "S", "startup", None, t + 1000).output;
+        assert!(start.contains("Goal: goal"), "{host:?}: {start}");
+        // (a row is due once a prompt has reached the daemon after its start)
+        rig.hook(host, "prompt", "S", t + 1500);
+        append(&rig.tp("S"), &[rec(host, "SessionStart", &start)]);
+        rig.check(host, "S", t + 3000);
+        let state = || (rig.session_value("S", "doc_seen"), rig.session_value("S", "doc_served"), rig.session_value("S", "doc_owed"));
+        assert_eq!((rig.docs("S"), state()), (vec![doc("start", Some("startup"), 1, "delivered", Some(rev1))], (rev1, rev1, 0)), "{host:?}");
+        let rev2 = rig.document(None, &[(Section::Next, "second step")], t + 4000);
+        // delivered, same transcript: the resume sends nothing, writes no row and leaves seen, served and owed where they were
+        let skipped = rig.start_from(host, "S", "resume", None, t + 5000);
+        assert_eq!((skipped.output.as_str(), skipped.seq, skipped.doc), ("", None, None), "{host:?}");
+        assert_eq!((rig.docs("S").len(), state(), rig.skips("S")), (1, (rev1, rev1, 0), 1), "{host:?}");
+        // the newer revision is for the next prompt, as an edit of another session
+        let p = rig.hook(host, "prompt", "S", t + 6000);
+        assert!(p.output.contains("Handoff document changed by another session:") && p.output.contains("Goal: goal") && p.output.contains("second step"), "{host:?}: {}", p.output);
+        assert_eq!((p.doc, state()), (Some(rev2), (rev2, rev2, 0)), "{host:?}: the hook's ack moved doc_seen");
+    }
+}
+
+#[test]
+fn a_late_ack_of_a_document_served_before_a_move_matches_nothing_after_the_move_and_after_a_new_serve() {
+    let rig = Rig::new();
+    let (t, h) = (rig.t, Host::Codex);
+    let wt = rig.dir.path().join("wt");
+    git(&rig.repo, &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "feature"]);
+    let in_wt = |ev: &str| HookRequest { cwd: wt.to_string_lossy().into_owned(), ..rig.req(h, ev, "S") };
+    let ack = |rev: i64| HookRequest { event: "ack".into(), doc: Some(rev), ..rig.req(h, "ack", "S") };
+    let state = || (rig.session_value("S", "doc_seen"), rig.session_value("S", "doc_served"), rig.session_value("S", "doc_owed"));
+    // a prompt serves the main worktree's document; its ack is still on the way
+    rig.send(h, &rig.req(h, "session-start", "S"), t + 500);
+    let rev1 = rig.document(Some("main goal"), &[(Section::Open, "main item")], t + 600);
+    let a = rig.send(h, &rig.req(h, "prompt", "S"), t + 1000);
+    assert_eq!(a.doc, Some(rev1));
+    assert_eq!(state(), (0, rev1, 0));
+    // the session moves to the linked worktree: what it held was the other worktree's
+    rig.send(h, &in_wt("prompt"), t + 2000);
+    assert_eq!(state(), (0, 0, 0));
+    rig.send(h, &ack(rev1), t + 2500);
+    assert_eq!(state(), (0, 0, 0), "the late ack finds nothing served");
+    // the linked worktree's document is served; the old ack arrives again and still matches nothing
+    let ses = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap();
+    let who = Who { actor: Actor::Agent, host: "codex", session: Some("other") };
+    let ctx = Ctx { token: None, language: None, retention_ms: 30 * D };
+    let e = Edit { goal: Some("branch goal"), add: vec![(Section::Open, "branch item")], remove: vec![], event_id: None };
+    let revw = handoff::edit(&mut rig.core.conn(), &ses.project_id, &ses.worktree_id, &who, &e, &ctx, t + 3000).unwrap().doc.unwrap().revision;
+    assert_ne!(ses.worktree_id, scope::load_session(&rig.core.conn(), h, "other").unwrap().unwrap().worktree_id);
+    let p = rig.send(h, &in_wt("prompt"), t + 4000);
+    assert!(p.output.contains("Goal: branch goal") && !p.output.contains("main goal"), "{}", p.output);
+    assert_eq!((p.doc, state()), (Some(revw), (0, revw, 0)));
+    rig.send(h, &ack(rev1), t + 4500);
+    assert_eq!(state(), (0, revw, 0), "an ack of the earlier worktree's revision is ignored beside the new serve");
+    rig.send(h, &ack(revw), t + 5000);
+    assert_eq!(state(), (revw, revw, 0));
+}
+
+#[test]
+fn a_withheld_compact_start_voids_the_earlier_serves_late_ack_with_or_without_a_restart_and_the_owed_copy_is_sent_and_resent_when_missed() {
+    for restart in [false, true] {
+        let mut rig = Rig::new();
+        let (t, h) = (rig.t, Host::Codex);
+        let state = |r: &Rig| (r.session_value("S", "doc_seen"), r.session_value("S", "doc_served"), r.session_value("S", "doc_owed"));
+        rig.document(Some("goal"), &[(Section::Open, "first")], t);
+        let start = rig.hook(h, "session-start", "S", t + 1000).output;
+        append(&rig.tp("S"), &[rec(h, "SessionStart", &start)]);
+        let rev1 = rig.session_value("S", "doc_seen");
+        let rev2 = rig.document(None, &[(Section::Next, "second")], t + 2000);
+        // the earlier serve: its output reaches the host, its ack does not arrive yet
+        let served = rig.send(h, &rig.req(h, "prompt", "S"), t + 3000);
+        assert_eq!(served.doc, Some(rev2));
+        append(&rig.tp("S"), &[rec(h, "UserPromptSubmit", &served.output)]);
+        assert_eq!(state(&rig), (rev1, rev2, 0));
+        // the author's state turns unknown, and a compact start cannot carry the document: it is owed, and the serve above no longer counts
+        let marker = membaton::exclusion::marker_path(&rig.dir.path().join("home"), h, "other");
+        std::fs::create_dir_all(&marker).unwrap();
+        let compact = rig.start_from(h, "S", "compact", None, t + 4000);
+        assert!(!compact.output.contains("Goal:"), "{}", compact.output);
+        assert_eq!(state(&rig), (rev1, 0, 1), "restart {restart}");
+        if restart {
+            // the daemon restarts: the debt and the voided serve are in the database
+            let Rig { core, repo, t: t0, dir } = rig;
+            drop(core);
+            let core = Arc::new(Core::open(&dir.path().join("home"), "t".repeat(64), Settings::default(), common::loaded_git(real_git()), dir.path().join("userhome")).unwrap());
+            rig = Rig { core, repo, t: t0, dir };
+            assert_eq!(state(&rig), (rev1, 0, 1));
+        }
+        // that serve's late ack matches nothing, and a seq-only ack leaves the flag
+        rig.send(h, &HookRequest { event: "ack".into(), doc: Some(rev2), ..rig.req(h, "ack", "S") }, t + 5000);
+        rig.send(h, &HookRequest { event: "ack".into(), seq: Some(0), ..rig.req(h, "ack", "S") }, t + 5100);
+        assert_eq!(state(&rig), (rev1, 0, 1), "restart {restart}: a late ack of the voided serve and a seq-only ack change nothing");
+        let still = rig.send(h, &rig.req(h, "prompt", "S"), t + 6000);
+        assert!(!still.output.contains("Goal:") && still.doc.is_none(), "restart {restart}: still unknown");
+        assert_eq!(state(&rig), (rev1, 0, 1));
+        // the state is normal with the revision unchanged: the owed copy goes
+        std::fs::remove_dir(&marker).unwrap();
+        let owed = rig.send(h, &rig.req(h, "prompt", "S"), t + 7000);
+        assert!(owed.output.contains("Goal: goal") && owed.output.contains("second") && owed.doc == Some(rev2), "restart {restart}: {}", owed.output);
+        assert_eq!(state(&rig), (rev1, rev2, 1), "served; the debt stays until an ack");
+        // the late ack of the earlier serve arrives only now: it names the revision that is served again, so it counts
+        rig.send(h, &HookRequest { event: "ack".into(), doc: Some(rev2), ..rig.req(h, "ack", "S") }, t + 7500);
+        assert_eq!(state(&rig), (rev2, rev2, 0));
+        // but the owed copy never reaches the host record: it is missed and sent again, once
+        rig.check(h, "S", t + 9000);
+        let rows = rig.docs("S");
+        assert_eq!(rows.last().map(|r| (r.0.as_str(), r.1.as_deref(), r.3.as_str(), r.4)), Some(("prompt", Some("handoff"), "missed", Some(rev2))), "restart {restart}: {rows:?}");
+        let again = rig.send(h, &rig.req(h, "prompt", "S"), t + 10_000);
+        assert!(again.output.contains("Goal: goal") && again.doc == Some(rev2), "restart {restart}: {}", again.output);
+        assert_eq!(again.output.matches("Goal: goal").count(), 1);
+        let rows = rig.docs("S");
+        assert_eq!(rows[rows.len() - 2].3, "resent", "restart {restart}: {rows:?}");
+        assert_eq!((rows[rows.len() - 1].2, rows[rows.len() - 1].3.as_str()), (2, "pending"));
+    }
+}
+
+#[test]
+fn a_cleared_line_acked_but_missed_goes_again_beside_a_decision_delta_and_a_missed_start_row_renders_without_the_cleared_document() {
+    let h = Host::Codex;
+    // the cleared line was acked and the host record lacks it: it goes again beside the decisions that arrived meanwhile
+    let rig = Rig::new();
+    let t = rig.t;
+    rig.document(Some("goal"), &[(Section::Open, "x")], t - 50);
+    let start = rig.hook(h, "session-start", "S", t).output;
+    assert!(start.contains("Goal: goal"));
+    append(&rig.tp("S"), &[rec(h, "SessionStart", &start)]);
+    let ses = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap();
+    handoff::clear(&mut rig.core.conn(), &ses.project_id, &ses.worktree_id, 30 * D, t + 1000).unwrap();
+    let first = rig.hook(h, "prompt", "S", t + 2000);
+    assert!(first.output.contains(inject::CLEARED_LINE), "{}", first.output);
+    assert_eq!(rig.session_value("S", "doc_seen"), first.doc.unwrap(), "acked");
+    rig.check(h, "S", t + 3000);
+    assert_eq!(rig.docs("S")[1].3, "missed");
+    rig.decide("later", "a later decision", t + 3500);
+    let again = rig.hook(h, "prompt", "S", t + 4000).output;
+    assert_eq!(again.matches(inject::CLEARED_LINE).count(), 1, "{again}");
+    assert!(again.contains("a later decision") && !again.contains("Goal:"), "{again}");
+    assert_eq!(rig.docs("S")[1].3, "resent");
+
+    // a start row of the document that the host record lacks, and the document is cleared before it is sent again
+    let rig = Rig::new();
+    let t = rig.t;
+    rig.decide("d", "start decision", t - 100);
+    let rev0 = rig.document(Some("goal"), &[(Section::Open, "x")], t - 50);
+    let start = rig.hook(h, "session-start", "S", t).output;
+    assert!(start.contains("Goal: goal") && start.contains("start decision"));
+    rig.hook(h, "prompt", "S", t + 500);
+    rig.check(h, "S", t + 3000);
+    assert_eq!(rig.docs("S")[0].3, "missed");
+    let ses = scope::load_session(&rig.core.conn(), h, "S").unwrap().unwrap();
+    handoff::clear(&mut rig.core.conn(), &ses.project_id, &ses.worktree_id, 30 * D, t + 3500).unwrap();
+    let out = rig.hook(h, "prompt", "S", t + 4000).output;
+    // the start row renders without the document and keeps its other parts (doc_rev NULL); the cleared line is the ordinary item of this
+    // prompt (the revision is above doc_seen), in a block of its own, once
+    let blocks: Vec<&str> = out.split("</membaton-data nonce=").collect();
+    assert!(blocks[0].contains("start decision") && !blocks[0].contains(inject::CLEARED_LINE) && !blocks[0].contains("Goal:"), "{out}");
+    assert_eq!(out.matches(inject::CLEARED_LINE).count(), 1, "{out}");
+    let rows = rig.docs("S");
+    assert_eq!(rows[..2], [doc("start", Some("startup"), 1, "resent", Some(rev0)), doc("start", Some("startup"), 2, "pending", None)][..], "{rows:?}");
 }

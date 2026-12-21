@@ -563,8 +563,8 @@ async fn hook(app: Arc<App>, event: &'static str, body: Bytes) -> Response {
         return bad_request(format!("event must be {event}"));
     }
     let Some(host) = Host::parse(&req.host) else { return bad_request("unknown host") };
-    if event == "ack" && req.seq.is_none() && req.shown.is_empty() {
-        return bad_request("ack needs seq or shown");
+    if event == "ack" && req.seq.is_none() && req.shown.is_empty() && req.doc.is_none() {
+        return bad_request("ack needs seq, shown or doc");
     }
     let core = app.core.clone();
     match tokio::task::spawn_blocking(move || {

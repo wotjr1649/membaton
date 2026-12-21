@@ -26,6 +26,36 @@ fn real_git() -> Git {
     loaded_git(mgit::choose_git(Some(&reg), None).expect("git.exe"))
 }
 
+/// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
+/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
+/// (why becomes one agreed item, verified the tried items) and leaves any other text as it is, so a malformed script stays malformed.
+fn reshape(text: &str) -> String {
+    let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
+    if o.contains_key("add") || !o.contains_key("changed") {
+        return text.to_string();
+    }
+    let why = o.remove("why").and_then(|w| w.as_str().map(str::to_string)).filter(|w| !w.is_empty());
+    let take = |o: &mut serde_json::Map<String, Value>, k: &str| o.remove(k).unwrap_or(json!([]));
+    let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
+    o.remove("decisions");
+    o.insert("add".into(), add);
+    o.insert("remove".into(), json!([]));
+    Value::Object(o).to_string()
+}
+
+/// The fake backend as the summarizer's backend, answering in the shape of the document edit.
+struct Doc(Arc<Fake>);
+
+impl Backend for Doc {
+    fn call(&self, req: &Request) -> Reply {
+        let mut r = self.0.call(req);
+        if let Ok(a) = &mut r.result {
+            a.text = reshape(&a.text);
+        }
+        r
+    }
+}
+
 /// A backend that runs one closure when its next call arrives (the call is then answered by the fake).
 struct Tap {
     inner: Arc<Fake>,
@@ -38,7 +68,7 @@ impl Backend for Tap {
         if let Some(f) = f {
             f();
         }
-        self.inner.call(req)
+        Doc(self.inner.clone()).call(req)
     }
 }
 
@@ -55,7 +85,7 @@ fn open(dir: &Path, fake: &Arc<Fake>) -> Arc<Core> {
     let s = settings::load(&home, &|_| None).settings;
     let core = Arc::new(Core::open(&home, DTOKEN.into(), s, real_git(), dir.join("userhome")).unwrap());
     for b in settings::BACKENDS {
-        core.summarizer.set_test_backend(b, fake.clone());
+        core.summarizer.set_test_backend(b, Arc::new(Doc(fake.clone())));
     }
     core
 }
@@ -112,7 +142,6 @@ impl Lab {
     fn prompt(&self, host: Host, sid: &str, tp: &Path, id: &str, text: &str, w: i64) {
         let mut r = self.req(host, "prompt", sid, tp);
         r.rid = rid(host, id);
-        r.ctl = membaton::control::parse(text);
         r.prompt = Some(text.into());
         self.core.hook_at(host, &r, w);
     }
@@ -154,8 +183,9 @@ impl Lab {
         st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     }
 
-    fn checkpoints(&self) -> i64 {
-        self.n("SELECT count(*) FROM memory WHERE kind='checkpoint'")
+    /// The edits the summarizer applied to a handoff document (each applied summary records its event, also when the edit changed nothing; no agent edit with an event key is made in this file).
+    fn edits(&self) -> i64 {
+        self.n("SELECT count(*) FROM handoff_event")
     }
 
     fn rows(&self, sid: &str) -> i64 {
@@ -219,7 +249,7 @@ fn a_closed_turn_is_sent_as_user_and_assistant_turns_and_consumed_with_its_mark(
         assert!(ins[0].contains(&want), "{host:?}: {}", ins[0]);
         assert!(!ins[0].contains("Session transcript"), "{host:?}");
         assert_eq!(lab.outcomes(), ["written"], "{host:?}");
-        assert_eq!(lab.checkpoints(), 1, "{host:?}");
+        assert_eq!(lab.edits(), 1, "{host:?}");
         assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn_mark")), (0, 2), "{host:?}: the rows are gone, their identities stay as marks");
         // the redelivered prompt of a consumed turn creates nothing
         lab.prompt(host, "A", &tp, "p1", "MARK-P1 first request", t + 30 * MIN);
@@ -255,25 +285,25 @@ fn an_open_turn_a_session_in_use_and_an_unattributed_close_are_not_due_and_a_han
 }
 
 #[test]
-fn a_task_or_worktree_change_cuts_groups_that_run_oldest_first_one_call_each() {
+fn a_worktree_change_cuts_groups_that_run_oldest_first_one_call_each() {
     let lab = Lab::new(json!({}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     lab.start(Host::Claude, "A", &tp, t);
     for (i, id) in ["p1", "p2", "p3", "p4"].iter().enumerate() {
         lab.turn(Host::Claude, "A", &tp, id, &format!("MARK-P{}", i + 1), &format!("MARK-A{}", i + 1), t + (i as i64 + 1) * 3000);
     }
-    // turn numbers are in order: p1 and p2 belong to one selection, p3 to the next epoch, p4 to the same epoch in another worktree
-    lab.sql("UPDATE turn SET task_epoch=1 WHERE rid IN (SELECT rid FROM turn ORDER BY turn LIMIT 2 OFFSET 2)");
+    // turn numbers are in order: p1 to p3 belong to one worktree, p4 to another (a group is cut by the worktree only: no task or epoch cuts it)
     lab.sql("UPDATE turn SET worktree_id='other', stop_worktree='other' WHERE rid IN (SELECT rid FROM turn ORDER BY turn LIMIT 1 OFFSET 3)");
     lab.check(t + 20 * MIN);
     lab.check(t + 21 * MIN);
     lab.check(t + 22 * MIN);
     let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 3, "one normal call per group: {ins:?}");
-    assert!(ins[0].contains("MARK-P1") && ins[0].contains("MARK-P2") && !ins[0].contains("MARK-P3"), "{}", ins[0]);
-    assert!(ins[1].contains("MARK-P3") && !ins[1].contains("MARK-P4") && !ins[1].contains("MARK-P2"), "{}", ins[1]);
-    assert!(ins[2].contains("MARK-P4"), "{}", ins[2]);
+    assert_eq!(ins.len(), 2, "one call per group: {ins:?}");
+    assert!(["MARK-P1", "MARK-P2", "MARK-P3"].iter().all(|m| ins[0].contains(m)) && !ins[0].contains("MARK-P4"), "{}", ins[0]);
+    assert!(ins[1].contains("MARK-P4") && !ins[1].contains("MARK-P3"), "{}", ins[1]);
     assert_eq!(lab.rows("A"), 0);
+    // each group edits the document of its own worktree
+    assert_eq!(lab.n("SELECT count(*) FROM handoff"), 2);
 }
 
 #[test]
@@ -344,7 +374,7 @@ fn a_late_answer_while_the_call_is_out_makes_the_outcome_stale_keeps_its_account
     });
     lab.check(t + 20 * MIN);
     assert_eq!(lab.outcomes(), ["stale"], "the call was reached: its row stays once, marked stale");
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (0, 1), "no checkpoint, nothing consumed");
+    assert_eq!((lab.edits(), lab.rows("A")), (0, 1), "no edit applied, nothing consumed");
     assert!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL") == 1);
     // the next look (the late Stop was activity: idle again) builds a new snapshot that holds the answer
     lab.check(t + 40 * MIN);
@@ -380,7 +410,7 @@ fn a_row_gone_before_the_dispatch_is_no_call_and_one_gone_at_the_apply_discards_
     let core = lab.core.clone();
     lab.tap(move || exclusion::turn_off(&core, "claude", "A").unwrap());
     lab.check(t + 60 * MIN);
-    assert_eq!(lab.checkpoints(), 1, "no checkpoint of the excluded session's second call");
+    assert_eq!(lab.edits(), 1, "no edit of the excluded session's second call");
     assert_eq!(lab.rows("A"), 0, "the exclusion deleted the rows");
 }
 
@@ -407,7 +437,7 @@ fn a_malformed_answer_is_retried_once_on_exactly_the_same_turns_and_a_second_one
     assert_eq!(ins.len(), 2, "{ins:?}");
     assert!(ins[1].contains("MARK-P1") && !ins[1].contains("MARK-P2"), "exactly the unit: {}", ins[1]);
     assert_eq!(lab.outcomes().last().map(String::as_str), Some("skipped_malformed"));
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (0, 1), "the unit is consumed, the new turn stays");
+    assert_eq!((lab.edits(), lab.rows("A")), (0, 1), "the unit is consumed without an edit, the new turn stays");
     assert_eq!(lab.col("A", "handoff").as_deref(), Some("1"), "no handoff resolution");
     // the group goes on with the new turn afterwards
     lab.check(t + 41 * MIN);
@@ -424,7 +454,7 @@ fn a_malformed_answer_then_a_valid_one_writes_and_survives_a_restart_in_between(
     lab.reopen();
     lab.check(t + 21 * MIN);
     assert_eq!(lab.outcomes().iter().filter(|o| *o == "written").count(), 1, "{:?}", lab.outcomes());
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (1, 0));
+    assert_eq!((lab.edits(), lab.rows("A")), (1, 0));
     assert_eq!(lab.fake.inputs().len(), 2);
 }
 
@@ -467,7 +497,7 @@ fn conflict_answer(id: i64, quote: &str) -> Step {
 }
 
 #[test]
-fn a_conflict_quote_inside_a_sent_prompt_span_flags_but_one_across_a_seam_or_in_a_left_out_prompt_does_not_and_no_range_is_written() {
+fn a_conflict_quote_inside_a_sent_prompt_span_flags_but_one_across_a_seam_or_in_a_left_out_prompt_does_not() {
     let lab = Lab::new(json!({}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     lab.start(Host::Claude, "A", &tp, t);
@@ -487,7 +517,8 @@ fn a_conflict_quote_inside_a_sent_prompt_span_flags_but_one_across_a_seam_or_in_
         lab2.sql("UPDATE session SET handoff=1");
         lab2.check(t + 20 * MIN);
         assert_eq!(lab2.n("SELECT count(*) FROM decision_flag WHERE kind='conflict'"), flags, "{quote}");
-        assert_eq!(lab2.n("SELECT count(*) FROM memory_range"), 0, "a digest checkpoint writes no range");
+        // the edit applied whether or not the conflict was flagged: the flag is a separate effect of it
+        assert_eq!(lab2.outcomes().last().map(String::as_str), Some("written"), "{quote}");
         lab2.sql("DELETE FROM decision_flag");
         lab2.turn(Host::Claude, "A", &tp, &format!("q{flags}"), &format!("never use tabs here {block} use spaces always please"), "MARK-A", t + 25 * MIN + flags * 5 * MIN);
     }
@@ -510,7 +541,7 @@ fn project_of(lab: &Lab) -> String {
 }
 
 #[test]
-fn the_work_time_is_the_latest_close_of_the_group_never_after_the_write() {
+fn a_summary_edit_is_stamped_with_the_apply_time_and_credits_the_summarized_session() {
     let lab = Lab::new(json!({}));
     let (t, tp) = (lab.t, lab.transcript("a"));
     lab.start(Host::Claude, "A", &tp, t);
@@ -518,62 +549,16 @@ fn the_work_time_is_the_latest_close_of_the_group_never_after_the_write() {
     lab.turn(Host::Claude, "A", &tp, "p2", "MARK-P2", "MARK-A2", t + 5 * MIN);
     let latest = lab.n("SELECT max(closed_ms) FROM turn");
     lab.check(t + 60 * MIN);
-    assert_eq!(lab.checkpoints(), 1);
-    assert_eq!(lab.n("SELECT occurred_ms FROM memory WHERE kind='checkpoint'"), latest);
-}
-
-/// A session whose first input is forgotten before its second call: the hold stands, with no call after the first.
-fn held_lab() -> (Lab, PathBuf, i64, i64, String) {
-    let (lab, tp, t) = malformed_lab();
-    lab.sql("UPDATE session SET handoff=1");
-    // a transient failure keeps the rows and records the exact input
-    lab.fake.push(Step::Other);
-    lab.check(t + 20 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1);
-    let event = summarizer::event_id(Host::Claude, "A", &ins[0]);
-    let project = project_of(&lab);
-    let mem = {
-        let c = lab.core.conn();
-        let id = common::insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "held", "Held", "x", policy::STANDING_EXPIRES);
-        c.execute("UPDATE memory SET state='forgotten', event_id=?2 WHERE id=?1", rusqlite::params![id, event]).unwrap();
-        id
-    };
-    lab.check(t + 60 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "the forgotten input is not sent again");
-    assert_eq!(lab.col("A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!(lab.col("A", "hold_settings_sha"), Some(event.clone()));
-    assert_eq!(lab.rows("A"), 1, "a hold consumes nothing");
-    (lab, tp, t, mem, event)
-}
-
-#[test]
-fn a_policy_hold_binds_to_its_rows_survives_appends_and_a_restart_and_a_restore_or_a_deletion_ends_it() {
-    // appends and a restart never release it; restoring the event does, and the held rows go out with the new ones
-    let (mut lab, tp, t, mem, _) = held_lab();
-    lab.turn(Host::Claude, "A", &tp, "p2", "MARK-P2", "MARK-A2", t + 61 * MIN);
-    lab.sql("UPDATE session SET handoff=1");
-    lab.reopen();
-    lab.check(t + 100 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "still held after an append and a restart");
-    assert_eq!(lab.col("A", "hold_reason").as_deref(), Some("policy"));
-    lab.sql(&format!("UPDATE memory SET state='active' WHERE id={mem}"));
-    lab.check(t + 101 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 2, "{ins:?}");
-    assert!(ins[1].contains("MARK-P1") && ins[1].contains("MARK-P2"), "{}", ins[1]);
-    assert_eq!((lab.col("A", "hold_reason"), lab.rows("A")), (None, 0));
-
-    // deleting the held rows deletes the hold: a later turn is not held by it
-    let (lab, tp, t, _, _) = held_lab();
-    lab.sql("DELETE FROM turn");
-    lab.turn(Host::Claude, "A", &tp, "p9", "MARK-P9", "MARK-A9", t + 70 * MIN);
-    lab.sql("UPDATE session SET handoff=1");
-    lab.check(t + 100 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 2, "{ins:?}");
-    assert!(ins[1].contains("MARK-P9") && !ins[1].contains("MARK-P1"), "{}", ins[1]);
-    assert_eq!(lab.col("A", "hold_reason"), None);
+    assert_eq!(lab.edits(), 1);
+    // the document has no work time of its own (the retired checkpoint's occurred_ms): its time is the clock rule's now at the apply, never before the
+    // latest close of the group and never after the write
+    let (updated, expires) = (lab.n("SELECT updated_ms FROM handoff"), lab.n("SELECT expires_ms FROM handoff"));
+    assert!(updated >= latest && updated == t + 60 * MIN, "updated {updated}, latest close {latest}");
+    assert_eq!(expires, updated + i64::try_from(lab.core.settings.retention_checkpoint.as_millis()).unwrap());
+    // the summarized session is the actor of the revision and the author of the goal and every item
+    assert_eq!(lab.n("SELECT count(*) FROM handoff_rev WHERE actor='summarizer' AND host='claude' AND session_id='A'"), 1);
+    assert_eq!(lab.n("SELECT count(*) FROM handoff_item WHERE host='claude' AND session_id='A'"), lab.n("SELECT count(*) FROM handoff_item"));
+    assert_eq!(lab.n("SELECT count(*) FROM handoff WHERE goal_host='claude' AND goal_session='A' AND goal<>''"), 1);
 }
 
 // ---- the instruction ----
@@ -792,42 +777,6 @@ fn no_digest_call_is_dispatched_for_a_flagged_session_before_its_completion_and_
 
 // ---- P2 fix round 1 ----
 
-#[test]
-fn a_policy_hold_on_surviving_rows_outlives_a_path_change_a_legacy_completion_a_shrink_and_a_restart() {
-    for what in ["path change", "legacy completion", "shrink"] {
-        let (mut lab, tp, t, mem, event) = held_lab();
-        let record = lab.col("A", "hold_record_sha");
-        assert!(record.as_deref().is_some_and(|r| r.starts_with('[')), "{what}: the hold is bound to its row keys: {record:?}");
-        match what {
-            "path change" => {
-                let tp2 = lab.transcript("a2");
-                lab.start(Host::Claude, "A", &tp2, t + 61 * MIN);
-                lab.turn(Host::Claude, "A", &tp2, "p2", "MARK-P2", "MARK-A2", t + 62 * MIN);
-            }
-            "legacy completion" => lab.sql("UPDATE session SET legacy=1, summary_offset=0, hold_record_sha=hold_record_sha"),
-            _ => std::fs::write(&tp, "").unwrap(),
-        }
-        lab.sql("UPDATE session SET handoff=1");
-        lab.check(t + 100 * MIN);
-        lab.reopen();
-        lab.check(t + 101 * MIN);
-        assert_eq!(lab.fake.inputs().len(), 1, "{what}: still no second call");
-        assert_eq!(lab.col("A", "hold_reason").as_deref(), Some("policy"), "{what}");
-        assert_eq!(lab.col("A", "hold_settings_sha"), Some(event.clone()), "{what}: the event binding stays");
-        assert_eq!(lab.col("A", "hold_record_sha"), if what == "path change" { lab.col("A", "hold_record_sha") } else { record }, "{what}");
-        assert!(lab.rows("A") >= 1, "{what}");
-        if what == "legacy completion" {
-            assert_eq!(lab.col("A", "legacy").as_deref(), Some("0"), "the completion ran");
-        }
-        // the held rows still go out once the event is restored
-        lab.sql(&format!("UPDATE memory SET state='active' WHERE id={mem}"));
-        lab.check(t + 102 * MIN);
-        let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 2, "{what}: {ins:?}");
-        assert!(ins[1].contains("MARK-P1"), "{what}: {}", ins[1]);
-    }
-}
-
 fn excluding_over(tp: &Path, sid: &str, id: &str, n: usize) {
     let rec = derived(sid, &[id]).to_string();
     assert!(n >= rec.len(), "{n} < {}", rec.len());
@@ -1009,7 +958,7 @@ fn a_binding_lost_before_the_dispatch_is_no_call_and_changes_nothing() {
         assert!(lab.fake.inputs().is_empty(), "{how}: no call");
         assert!(lab.outcomes().is_empty(), "{how}: nothing is recorded: {:?}", lab.outcomes());
         // the excluded session's rows go with its exclusion (the cleanup of the exclusion itself)
-        assert_eq!((lab.rows("A"), lab.checkpoints(), lab.col("A", "fails").as_deref(), lab.col("A", "retry_ms")), (i64::from(how != "exclusion"), 0, Some("0"), None), "{how}");
+        assert_eq!((lab.rows("A"), lab.edits(), lab.col("A", "fails").as_deref(), lab.col("A", "retry_ms")), (i64::from(how != "exclusion"), 0, Some("0"), None), "{how}");
     }
 }
 
@@ -1038,7 +987,7 @@ fn every_reached_attempt_whose_binding_is_lost_during_the_call_is_one_stale_row_
             assert_eq!(lab.fake.inputs().len(), 1, "{tag}: one call");
             assert_eq!(lab.outcomes(), ["stale"], "{tag}");
             assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND prompt_sha IS NOT NULL"), 1, "{tag}: its latency and prompt digest stay");
-            assert_eq!((lab.rows("A"), lab.checkpoints(), lab.col("A", "fails").as_deref(), lab.col("A", "retry_ms")), (i64::from(how != "exclusion"), 0, Some("0"), None), "{tag}: the session and its rows are as they were (an exclusion removes its rows itself)");
+            assert_eq!((lab.rows("A"), lab.edits(), lab.col("A", "fails").as_deref(), lab.col("A", "retry_ms")), (i64::from(how != "exclusion"), 0, Some("0"), None), "{tag}: the session and its rows are as they were (an exclusion removes its rows itself)");
             assert_eq!(lab.n("SELECT count(*) FROM turn WHERE malformed<>0 OR retry_unit IS NOT NULL"), 0, "{tag}");
         }
     }
@@ -1053,15 +1002,15 @@ fn an_append_during_the_call_keeps_the_outcome_and_a_group_of_a_prior_worktree_s
     });
     lab.check(t + 20 * MIN);
     assert_eq!(lab.outcomes(), ["written"], "a valid append leaves the outcome");
-    assert_eq!((lab.rows("A"), lab.checkpoints()), (0, 1));
+    assert_eq!((lab.rows("A"), lab.edits()), (0, 1));
     // the session now stands on another worktree: its older group is still written under the worktree it was taken on
     let (lab, tp, t) = bound_lab();
     let before: Option<String> = lab.core.conn().query_row("SELECT worktree_id FROM turn", [], |r| r.get(0)).unwrap();
     lab.sql("UPDATE session SET worktree_id='a-later-worktree' WHERE session_id='A'");
     lab.check(t + 20 * MIN);
     assert_eq!(lab.outcomes(), ["written"], "{:?}", tp);
-    assert_eq!(lab.n("SELECT count(*) FROM memory WHERE kind='checkpoint' AND worktree_id='a-later-worktree'"), 0);
-    assert_eq!(lab.core.conn().query_row::<Option<String>, _, _>("SELECT worktree_id FROM memory WHERE kind='checkpoint'", [], |r| r.get(0)).unwrap(), before);
+    assert_eq!(lab.n("SELECT count(*) FROM handoff WHERE worktree_id='a-later-worktree'"), 0);
+    assert_eq!(lab.core.conn().query_row::<Option<String>, _, _>("SELECT worktree_id FROM handoff", [], |r| r.get(0)).unwrap(), before);
 }
 
 // ---- sessions with no path, a vanished source and what waits (F6) ----
@@ -1072,7 +1021,6 @@ fn hook_np(lab: &Lab, ev: &str, sid: &str, id: &str, prompt: Option<&str>, answe
     r.transcript_path = None;
     r.rid = rid(Host::Claude, id);
     if let Some(p) = prompt {
-        r.ctl = membaton::control::parse(p);
         r.prompt = Some(p.into());
     }
     r.answer = answer.map(Into::into);
@@ -1100,7 +1048,7 @@ fn a_session_with_no_path_or_a_vanished_source_is_an_empty_scan_that_proceeds_ev
             let tag = format!("{cause}, null position {null_position}");
             lab.check(t + 20 * MIN);
             assert_eq!(lab.fake.inputs().len(), 1, "{tag}: the call is made");
-            assert_eq!((lab.checkpoints(), lab.rows("A")), (1, 0), "{tag}");
+            assert_eq!((lab.edits(), lab.rows("A")), (1, 0), "{tag}");
             assert_eq!(lab.col("A", "transcript_path").is_none(), cause == "null path", "{tag}: the binding is as it was");
             assert_eq!(lab.col("A", "summary_offset").is_none(), null_position, "{tag}: the position is as it was");
         }
@@ -1305,10 +1253,11 @@ fn a_codex_unknown_record_without_a_string_payload_type_or_with_no_payload_gets_
     assert!(lines[0].contains("malformed") && !lines[0].contains("PAYLOAD"), "{}", lines[0]);
 }
 
-// ---- extra 8: a range of controls alone ----
+// ---- extra 8: a former control line is ordinary text ----
 
 #[test]
-fn a_group_of_controls_or_an_analysis_alone_is_consumed_without_a_call_a_mixed_group_is_sent_and_a_later_turn_is_ordinary() {
+fn a_former_control_or_analysis_line_is_ordinary_prompt_text_sent_with_the_others_and_a_later_turn_is_ordinary() {
+    // task controls and the analysis request are retired: no group of them is consumed without a call any more
     for controls in [vec!["list tasks"], vec!["analyze previous session"], vec!["list tasks", "analyze previous session"]] {
         let lab = Lab::new(json!({}));
         let (t, tp) = (lab.t, lab.transcript("a"));
@@ -1319,20 +1268,21 @@ fn a_group_of_controls_or_an_analysis_alone_is_consumed_without_a_call_a_mixed_g
         let tag = format!("{controls:?}");
         assert_eq!(lab.rows("A"), controls.len() as i64, "{tag}");
         lab.sql("UPDATE session SET handoff=1");
-        let metrics = lab.n("SELECT count(*) FROM metrics");
         lab.check(t + 20 * MIN);
-        assert!(lab.fake.inputs().is_empty() && lab.outcomes().is_empty(), "{tag}: no call and no row: {:?}", lab.outcomes());
-        assert_eq!((lab.checkpoints(), lab.rows("A"), lab.n("SELECT count(*) FROM turn_mark")), (0, 0, controls.len() as i64), "{tag}: consumed with their marks, nothing written");
-        assert_eq!(lab.n("SELECT count(*) FROM metrics"), metrics, "{tag}: no call metrics");
-        assert_eq!(lab.col("A", "pending_ms"), None, "{tag}");
+        let ins = lab.fake.inputs();
+        assert_eq!(ins.len(), 1, "{tag}: one call: {ins:?}");
+        for c in &controls {
+            assert!(ins[0].contains(&format!("User: {c}\nAssistant: Open tasks: T1 alpha")), "{tag}: {}", ins[0]);
+        }
+        assert_eq!((lab.edits(), lab.rows("A"), lab.n("SELECT count(*) FROM turn_mark")), (1, 0, controls.len() as i64), "{tag}: consumed with their marks by an applied edit");
         // a later ordinary turn is the next input, alone
         lab.turn(Host::Claude, "A", &tp, "w1", "MARK-P1", "MARK-A1", t + 30 * MIN);
         lab.sql("UPDATE session SET handoff=1");
         lab.check(t + 60 * MIN);
         let ins = lab.fake.inputs();
-        assert_eq!(ins.len(), 1, "{tag}");
-        assert!(ins[0].contains("MARK-P1") && !ins[0].contains("Open tasks"), "{tag}: {}", ins[0]);
-        assert_eq!((lab.checkpoints(), lab.rows("A")), (1, 0), "{tag}");
+        assert_eq!(ins.len(), 2, "{tag}");
+        assert!(ins[1].contains("MARK-P1") && !ins[1].contains("Open tasks"), "{tag}: {}", ins[1]);
+        assert_eq!((lab.edits(), lab.rows("A")), (2, 0), "{tag}");
     }
     // genuine work in a mixed group is sent with the others
     let lab = Lab::new(json!({}));
@@ -1344,8 +1294,8 @@ fn a_group_of_controls_or_an_analysis_alone_is_consumed_without_a_call_a_mixed_g
     lab.check(t + 20 * MIN);
     let ins = lab.fake.inputs();
     assert_eq!(ins.len(), 1);
-    assert!(ins[0].contains("MARK-P1") && !ins[0].contains("Open tasks"), "{}", ins[0]);
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (1, 0));
+    assert!(ins[0].contains("MARK-P1") && ins[0].contains("User: list tasks"), "{}", ins[0]);
+    assert_eq!((lab.edits(), lab.rows("A")), (1, 0));
 }
 
 #[test]
@@ -1398,7 +1348,7 @@ fn a_snapshot_lost_at_the_dispatch_or_during_the_call_is_no_call_or_one_stale_ro
             assert_eq!(lab.fake.inputs().len(), 1, "{tag}");
             assert_eq!(lab.outcomes(), ["stale"], "{tag}");
             assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "{tag}: the cap sees the call once");
-            assert_eq!(lab.checkpoints(), 0, "{tag}");
+            assert_eq!(lab.edits(), 0, "{tag}");
             let stop = lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary_stop_cause_%'");
             let pause = lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary_limit_until_%'");
             assert_eq!((stop, pause), (i64::from(*name == "setup"), i64::from(*name == "limit")), "{tag}: the backend's stop or pause is recorded once");
@@ -1408,46 +1358,6 @@ fn a_snapshot_lost_at_the_dispatch_or_during_the_call_is_no_call_or_one_stale_ro
 }
 
 /// The event of the first, transiently failed call of the held lab's session, and that session's project.
-fn failed_first_call() -> (Lab, PathBuf, i64, String, String) {
-    let (lab, tp, t) = malformed_lab();
-    lab.sql("UPDATE session SET handoff=1");
-    lab.fake.push(Step::Other);
-    lab.check(t + 20 * MIN);
-    let ins = lab.fake.inputs();
-    assert_eq!(ins.len(), 1);
-    let event = summarizer::event_id(Host::Claude, "A", &ins[0]);
-    let project = project_of(&lab);
-    (lab, tp, t, event, project)
-}
-
-fn forgotten_event(core: &Core, project: &str, event: &str) {
-    let c = core.conn();
-    let id = common::insert_decision(&c, project, policy::next_seq(&c).unwrap(), "held", "Held", "x", policy::STANDING_EXPIRES);
-    c.execute("UPDATE memory SET state='forgotten', event_id=?2 WHERE id=?1", rusqlite::params![id, event]).unwrap();
-}
-
-#[test]
-fn an_event_forgotten_during_the_preparation_is_no_call_and_one_forgotten_before_the_commit_refuses_the_write_and_holds_the_rows() {
-    // during the preparation: the revalidation before the attempt finds it
-    let (lab, _tp, t, event, project) = failed_first_call();
-    let (weak, e, p) = (Arc::downgrade(&lab.core), event.clone(), project.clone());
-    lab.core.summarizer.set_test_prepare(Arc::new(move || forgotten_event(&weak.upgrade().unwrap(), &p, &e)));
-    lab.check(t + 60 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 1, "no second call");
-    assert_eq!(lab.col("A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!((lab.checkpoints(), lab.rows("A")), (0, 1));
-    // before the commit: the call was made, its write is refused, nothing is flagged or consumed
-    let (lab, _tp, t, event, project) = failed_first_call();
-    let (weak, e, p) = (Arc::downgrade(&lab.core), event.clone(), project.clone());
-    lab.tap(move || forgotten_event(&weak.upgrade().unwrap(), &p, &e));
-    lab.check(t + 60 * MIN);
-    assert_eq!(lab.fake.inputs().len(), 2, "the second call was made");
-    assert_eq!(lab.outcomes().last().map(String::as_str), Some("rejected"), "{:?}", lab.outcomes());
-    assert_eq!(lab.col("A", "hold_reason").as_deref(), Some("policy"));
-    assert_eq!(lab.col("A", "hold_settings_sha"), Some(event));
-    assert_eq!((lab.checkpoints(), lab.rows("A"), lab.n("SELECT count(*) FROM decision_flag"), lab.n("SELECT count(*) FROM standing_event")), (0, 1, 0, 0));
-}
-
 #[test]
 fn a_shrink_whose_reset_does_not_land_moves_nothing_and_the_next_look_restarts_the_position_once() {
     let lab = Lab::new(json!({}));
@@ -1633,11 +1543,11 @@ fn p2f2_the_unchanged_missing_and_unreadable_sources_keep_their_rules() {
     // positive controls: an unchanged source runs, a source that stays missing runs (an empty scan), an unreadable one with a position waits
     let (lab, _) = p2f2_source(false);
     lab.check(lab.t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints(), lab.rows("A")), (1, 1, 0));
+    assert_eq!((lab.fake.inputs().len(), lab.edits(), lab.rows("A")), (1, 1, 0));
     let (lab, tp) = p2f2_source(false);
     std::fs::remove_file(tp).unwrap();
     lab.check(lab.t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1));
     let (lab, tp) = p2f2_source(false);
     std::fs::remove_file(&tp).unwrap();
     std::fs::create_dir(tp).unwrap();
@@ -1934,7 +1844,7 @@ fn p2f2_an_invalidation_before_the_fallback_attempt_ends_the_call_with_one_stale
             assert_eq!(lab.fake.inputs().len(), 1, "{tag}: no second attempt");
             assert_eq!(lab.outcomes(), ["stale"], "{tag}: the reached attempt is one stale row");
             assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "{tag}: the cap sees the call once");
-            assert_eq!(lab.checkpoints(), 0, "{tag}");
+            assert_eq!(lab.edits(), 0, "{tag}");
             let stop = lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary_stop_cause_%'");
             let pause = lab.n("SELECT count(*) FROM meta WHERE k LIKE 'summary_limit_until_%'");
             assert_eq!((stop, pause), (i64::from(name == "setup"), i64::from(name == "limit")), "{tag}: the first backend's stop or pause is recorded once");
@@ -1951,7 +1861,7 @@ fn p2f2_an_invalidation_before_the_language_correction_ends_the_call_with_one_st
     lab.fake.push(fake::checkpoint("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"));
     lab.fake.push(fake::checkpoint("an english goal"));
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.checkpoints()), (2, vec!["language".to_string(), "written".to_string()], 1));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits()), (2, vec!["language".to_string(), "written".to_string()], 1));
     for how in P2F2_HOWS {
         let (lab, tp, t) = p2f2_bound(json!({}));
         lab.fake.push(fake::checkpoint("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"));
@@ -1961,7 +1871,7 @@ fn p2f2_an_invalidation_before_the_language_correction_ends_the_call_with_one_st
         assert_eq!(lab.fake.inputs().len(), 1, "{how}: no correction call");
         assert_eq!(lab.outcomes(), ["stale"], "{how}: one stale row for the reached reply");
         assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "{how}");
-        assert_eq!(lab.checkpoints(), 0, "{how}");
+        assert_eq!(lab.edits(), 0, "{how}");
         assert_eq!((lab.rows("A"), lab.n("SELECT count(*) FROM turn WHERE malformed=1")), p2f2_turns_after(how), "{how}");
     }
 }
@@ -2056,7 +1966,7 @@ impl Backend for Counting {
         if k == self.at && let Some(f) = self.f.lock().unwrap().take() {
             f();
         }
-        self.inner.call(req)
+        Doc(self.inner.clone()).call(req)
     }
 }
 
@@ -2080,7 +1990,7 @@ fn p2f2_a_source_that_changed_between_the_attempts_ends_the_call_without_the_nex
     lab.fake.push(fake::checkpoint("\u{3053}\u{3093}\u{306b}\u{3061}\u{306f}"));
     lab.tap(move || append(&tp, &[derived("A", &["SYNTHETIC-excluded"])]));
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.checkpoints()), (1, vec!["stale".to_string()], 0));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits()), (1, vec!["stale".to_string()], 0));
     assert!(p2f2_excluded(&lab));
     // an ordinary append at the same boundary: judged anew and the correction goes on
     let (lab, tp, t) = p2f2_bound(json!({}));
@@ -2088,7 +1998,7 @@ fn p2f2_a_source_that_changed_between_the_attempts_ends_the_call_without_the_nex
     lab.fake.push(fake::checkpoint("an english goal"));
     lab.tap(move || append(&tp, &[cu("SYNTHETIC-NEW")]));
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.checkpoints()), (2, vec!["language".to_string(), "written".to_string()], 1));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits()), (2, vec!["language".to_string(), "written".to_string()], 1));
 }
 
 #[test]
@@ -2133,7 +2043,7 @@ fn p2f2_a_source_that_changes_while_a_successful_call_is_out_is_judged_before_th
     lab.check(t + 20 * MIN);
     assert_eq!((lab.fake.inputs().len(), lab.outcomes()), (1, vec!["stale".to_string()]));
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "the call is counted once");
-    assert_eq!((lab.n("SELECT count(*) FROM memory WHERE kind='checkpoint'"), lab.n("SELECT count(*) FROM decision_flag")), (0, 0), "no memory of it");
+    assert_eq!((lab.n("SELECT count(*) FROM handoff"), lab.n("SELECT count(*) FROM decision_flag")), (0, 0), "no memory of it");
     assert!(p2f2_excluded(&lab) && lab.rows("A") == 0);
     // an uncertain marker in the append: nothing is applied, nothing is concluded, the turn stays, the position is where the next look judges it
     let (lab, tp, t) = p2f2_bound(json!({}));
@@ -2143,7 +2053,7 @@ fn p2f2_a_source_that_changes_while_a_successful_call_is_out_is_judged_before_th
     let tp2 = tp.clone();
     lab.tap(move || append(&tp2, &[derived("A", &["SYNTHETIC-unsure"])]));
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.checkpoints()), (1, vec!["stale".to_string()], 0));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits()), (1, vec!["stale".to_string()], 0));
     assert!(!p2f2_excluded(&lab) && lab.rows("A") == 1);
     std::fs::remove_dir(&marker).unwrap();
     std::fs::write(&marker, "").unwrap();
@@ -2155,7 +2065,7 @@ fn p2f2_a_source_that_changes_while_a_successful_call_is_out_is_judged_before_th
     let tp2 = tp.clone();
     lab.tap(move || append(&tp2, &[cu("SYNTHETIC-NEW")]));
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.checkpoints(), lab.rows("A")), (1, vec!["written".to_string()], 1, 0));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits(), lab.rows("A")), (1, vec!["written".to_string()], 1, 0));
     assert_eq!(lab.col("A", "summary_offset"), Some(std::fs::metadata(&tp).unwrap().len().to_string()));
 }
 
@@ -2208,7 +2118,7 @@ fn p2f3_an_uncertain_own_gate_permits_no_permanent_lineage_exclusion() {
         }
     }));
     lab.check(lab.t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (0, 0));
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (0, 0));
     let marked = exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap();
     assert_eq!((marked, lab.rows("A")), (false, 1), "an uncertain own gate permits no permanent conclusion and preserves unsent rows");
     std::fs::remove_dir(&own_after).unwrap();
@@ -2232,14 +2142,14 @@ fn p2f3_correction_scan_fault(correct: bool) -> Lab {
 #[test]
 fn p2f3_a_rejudgment_error_before_a_language_correction_keeps_the_reached_ledger() {
     let lab = p2f3_correction_scan_fault(true);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints(), lab.rows("A")), (1, 0, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.edits(), lab.rows("A")), (1, 0, 1));
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND outcome='stale'"), 1, "a reached attempt must survive a failed source judgment before correction");
 }
 
 #[test]
 fn p2f3_a_rejudgment_error_without_a_correction_keeps_the_reached_ledger() {
     let lab = p2f3_correction_scan_fault(false);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints(), lab.rows("A")), (1, 0, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.edits(), lab.rows("A")), (1, 0, 1));
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND outcome='stale'"), 1);
 }
 
@@ -2292,7 +2202,7 @@ fn p2f3_a_replacement_before_the_dispatch_rejudges_an_excluding_old_prefix() {
         std::fs::write(&tp, format!("{marker}\n{}\n", " ".repeat(1400))).unwrap();
     }));
     lab.check(lab.t + 40 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1), "the second call must wait for a judgment of the changed prefix");
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1), "the second call must wait for a judgment of the changed prefix");
     lab.check(lab.t + 41 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1, "a deferred judgment must keep the changed prefix for the next look");
     assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap());
@@ -2313,7 +2223,7 @@ fn p2f3_an_ordinary_append_after_a_prompt_hook_keeps_an_earlier_snapshot_valid()
         append(&tp, &[cu("SYNTHETIC-NEW-RECORD")]);
     });
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.checkpoints(), lab.rows("A")), (1, vec!["written".to_string()], 1, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.edits(), lab.rows("A")), (1, vec!["written".to_string()], 1, 1));
     assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap());
 }
 
@@ -2348,7 +2258,7 @@ fn p2f3_second_call(how: &'static str, armed: Option<Arc<std::sync::atomic::Atom
 fn p2f3_an_in_place_rewrite_from_a_nonzero_start_rejudges_the_old_prefix_too() {
     let (lab, _tp) = p2f3_second_call("rewrite", None);
     lab.check(lab.t + 40 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1), "the second call must wait for a judgment of the changed prefix");
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1), "the second call must wait for a judgment of the changed prefix");
     assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "judged from the start of the rewritten file");
 }
 
@@ -2365,7 +2275,7 @@ fn p2f3_a_judgment_that_cannot_finish_keeps_the_changed_file_to_be_judged_from_i
             }
         }));
         lab.check(lab.t + 40 * MIN);
-        assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1), "{how}: the deferred look makes no call");
+        assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1), "{how}: the deferred look makes no call");
         assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "{how}: nothing was concluded from bytes that moved");
         assert_eq!(lab.col("A", "summary_offset").as_deref(), Some("0"), "{how}: the next look judges the changed file from its start");
         lab.check(lab.t + 41 * MIN);
@@ -2401,7 +2311,7 @@ fn p2f3_a_session_first_seen_inside_a_conversation_never_reads_its_inherited_his
         std::fs::write(&tp2, body).unwrap();
     }));
     lab.check(t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1));
     assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "the history before the start is not judged");
 }
 
@@ -2427,7 +2337,7 @@ fn p2f3_a_database_error_in_the_gate_before_a_correction_keeps_the_reached_ledge
         weak.upgrade().unwrap().conn().execute("INSERT INTO meta(k, v) VALUES ('summary_stop_cause_anthropic', x'00')", []).unwrap();
     });
     lab.check(lab.t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints(), lab.rows("A")), (1, 0, 1), "no correction, nothing written, the turn stays");
+    assert_eq!((lab.fake.inputs().len(), lab.edits(), lab.rows("A")), (1, 0, 1), "no correction, nothing written, the turn stays");
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL AND outcome='stale'"), 1, "the reached attempt is one stale row");
     assert_eq!(lab.n("SELECT count(*) FROM summary_log WHERE latency_ms IS NOT NULL"), 1, "accounted once");
     assert_eq!(lab.log_text().matches("could not be judged again").count(), 1);
@@ -2490,7 +2400,7 @@ fn p2f4_generation_change(rewrite: bool) -> Lab {
 #[test]
 fn p2f4_a_new_prompt_generation_does_not_prove_a_rewritten_old_prefix() {
     let lab = p2f4_generation_change(true);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1), "a new prompt generation is no proof of the changed prefix");
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1), "a new prompt generation is no proof of the changed prefix");
     lab.check(lab.t + 41 * MIN);
     assert_eq!(lab.fake.inputs().len(), 1, "a safe deferral preserves the unjudged range for the next look");
     assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap());
@@ -2499,7 +2409,7 @@ fn p2f4_a_new_prompt_generation_does_not_prove_a_rewritten_old_prefix() {
 #[test]
 fn p2f4_a_new_prompt_and_an_append_from_a_nonzero_cursor_remain_valid() {
     let lab = p2f4_generation_change(false);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints(), lab.rows("A")), (2, 2, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.edits(), lab.rows("A")), (2, 2, 1));
     assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap());
 }
 
@@ -2706,7 +2616,7 @@ fn p2f4_a_prompt_and_a_prefix_rewrite_while_the_call_is_out_void_it_and_the_next
         std::fs::write(&tp, format!("{marker}\n{}\n", " ".repeat(1600))).unwrap();
     });
     lab.check(t + 40 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (2, 1), "the reply of the second call is not applied");
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (2, 1), "the reply of the second call is not applied");
     assert_eq!(lab.outcomes().last().map(String::as_str), Some("stale"));
     assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "the rewritten prefix is judged from its start");
 }
@@ -2852,12 +2762,12 @@ fn p2f4_a_file_that_appears_after_the_scan_found_none_is_judged_from_its_start_w
     let before = lab.col("A", "summary_offset");
     assert!(before.as_deref().is_some_and(|o| o != "0"), "the cursor is past 0");
     lab.check(lab.t + 40 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1), "the second call waits for a judgment of the new file");
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1), "the second call waits for a judgment of the new file");
     assert!(exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap(), "the old cursor of an absent source does not certify the prefix of the new file");
     // genuine absence is still an empty scan: the call goes on (the cursor is taken back to byte 0 at the observation, round 5)
     let (lab, _tp) = p2f4_gone_source(false);
     lab.check(lab.t + 40 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (2, 2));
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (2, 2));
     assert!(!exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap());
 }
 
@@ -2866,12 +2776,12 @@ fn p2f4_a_file_that_appears_after_the_scan_found_none_is_judged_from_its_start_w
 
 /// A summarized session (cursor past 0) whose transcript is deleted, a second digest sent from hooks at a complete look that finds it absent, a
 /// third closed turn, and then (restart: a new Core on the same home; returns: a longer file whose first line names an excluded session) the
-/// look that follows. (excluded, calls, checkpoints, rows) after that look, which is followed by one more with no call of its own.
+/// look that follows. (excluded, calls, edits, rows) after that look, which is followed by one more with no call of its own.
 fn p2f5_observed_absence(restart: bool, returns: bool) -> (bool, usize, i64, i64) {
     let (mut lab, tp) = p2f3_source();
     append(&tp, &[cu(&"x".repeat(800))]);
     lab.check(lab.t + 20 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (1, 1));
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (1, 1));
     let old: u64 = lab.col("A", "summary_offset").unwrap().parse().unwrap();
     assert!(old > 100);
     lab.turn(Host::Claude, "A", &tp, "p2", "SYNTHETIC-P2", "SYNTHETIC-A2", lab.t + 21 * MIN);
@@ -2879,7 +2789,7 @@ fn p2f5_observed_absence(restart: bool, returns: bool) -> (bool, usize, i64, i64
     std::fs::remove_file(&tp).unwrap();
     // a complete look finds the file absent and legitimately sends this digest from the hooks alone
     lab.check(lab.t + 40 * MIN);
-    assert_eq!((lab.fake.inputs().len(), lab.checkpoints()), (2, 2));
+    assert_eq!((lab.fake.inputs().len(), lab.edits()), (2, 2));
     if restart {
         lab.reopen();
     }
@@ -2893,7 +2803,7 @@ fn p2f5_observed_absence(restart: bool, returns: bool) -> (bool, usize, i64, i64
     lab.check(lab.t + 60 * MIN);
     // the connection guard must not live through the tuple: the helpers below take the same lock
     let marked = exclusion::is_marked(&lab.core.conn(), "claude", "A").unwrap();
-    let got = (marked, lab.fake.inputs().len(), lab.checkpoints(), lab.rows("A"));
+    let got = (marked, lab.fake.inputs().len(), lab.edits(), lab.rows("A"));
     lab.check(lab.t + 61 * MIN);
     assert_eq!(lab.fake.inputs().len(), got.1, "no call of its own at the following look");
     got
@@ -3305,7 +3215,7 @@ fn an_idle_close_of_a_row_in_a_session_with_no_stored_path_updates_its_pending_a
         p2f4_configure(&lab, json!({"backends": ["anthropic"]}));
         lab.check(w + 20 * MIN);
         lab.check(w + 21 * MIN);
-        assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A"), lab.checkpoints()), (1, vec!["written".to_string()], 0, 1), "{tag}");
+        assert_eq!((lab.fake.inputs().len(), lab.outcomes(), lab.rows("A"), lab.edits()), (1, vec!["written".to_string()], 0, 1), "{tag}");
         assert_eq!(lab.col("A", "pending_ms"), None, "{tag}: the work is done");
     }
 }
@@ -3431,7 +3341,6 @@ fn p4f1_prompt(lab: &Lab, id: &str, text: &str, w: i64) {
     let mut r = lab.req(Host::Claude, "prompt", "A", &lab.dir.path().join("none.jsonl"));
     r.transcript_path = None;
     r.rid = rid(Host::Claude, id);
-    r.ctl = membaton::control::parse(text);
     r.prompt = Some(text.into());
     lab.core.hook_at(Host::Claude, &r, w);
 }

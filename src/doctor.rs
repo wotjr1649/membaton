@@ -537,17 +537,12 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     }
     let rejected: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE at_ms >= ?1 AND outcome='rejected'", [week], |row| row.get(0)).unwrap_or(0);
     if rejected > 0 {
-        r.warn("summarizer", format!("{rejected} checkpoint(s) rejected in the last 7 days"));
-    }
-    let gone: i64 = conn.query_row("SELECT count(*) FROM summary_log WHERE at_ms >= ?1 AND outcome='source_gone'", [week], |row| row.get(0)).unwrap_or(0);
-    if gone > 0 {
-        r.warn("summarizer", format!("{gone} runs ended source_gone in the last 7 days (a source was forgotten during a run; the session retries later)"));
+        r.warn("summarizer", format!("{rejected} handoff edit(s) rejected in the last 7 days"));
     }
     delivery(&conn, now, zone, r);
     outcomes(&conn, now, s, r);
     decisions_at(&conn, now, s, zone, r);
     standing_at(&conn, now, s, zone, r);
-    handoffs_at(&conn, now, s, zone, r);
     counts(&conn, now, s, r);
     size(&db, s.warn_database_bytes(), s.warn_database_mib, r);
 }
@@ -582,17 +577,17 @@ fn usage(conn: &rusqlite::Connection, days: &[(i64, i64)], basis: &str, r: &mut 
     r.ok("summarizer usage", format!("today: {}. Last 7 calendar dates ({basis}): {}", by_backend(from, to), by_backend(week, to)));
 }
 
-/// Pending and delayed work, the oldest wait, the next retry, policy holds, retries that wait on a removed checkpoint, open circuits and usage
+/// Pending and delayed work, the oldest wait, the next retry, policy holds, open circuits and usage
 /// pauses (0018 spec 7, as 0022 amends it): one aggregate over the sessions and one read of the backend keys, never a row per session. Counts and
 /// times only, no transcript text, provider output or credential.
 pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
-    type Counts = (i64, Option<i64>, i64, Option<i64>, i64, i64);
+    type Counts = (i64, Option<i64>, i64, Option<i64>, i64);
     let counts: rusqlite::Result<Counts> = conn.query_row(
         "SELECT coalesce(sum(pending_ms IS NOT NULL), 0), min(pending_ms), coalesce(sum(retry_ms > ?1), 0), min(CASE WHEN retry_ms > ?1 THEN retry_ms END),
-                coalesce(sum(hold_reason = 'policy'), 0), coalesce(sum(retry_reason = 'source_gone'), 0)
+                coalesce(sum(hold_reason = 'policy'), 0)
          FROM session WHERE pending_ms IS NOT NULL OR retry_ms IS NOT NULL OR hold_reason IS NOT NULL",
         [now],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     );
     let mut keys: Vec<(String, i64)> = Vec::new();
     let found: rusqlite::Result<()> = conn
@@ -611,7 +606,7 @@ pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report)
             Ok(())
         });
     // a read that failed is unknown: never zero pending, never "none"
-    let (Ok((pending, oldest, delayed, next, policy, gone)), Ok(())) = (counts, found) else {
+    let (Ok((pending, oldest, delayed, next, policy)), Ok(())) = (counts, found) else {
         return r.warn("summarizer waits", "unknown: the sessions or the backend state cannot be read");
     };
     keys.sort();
@@ -621,12 +616,12 @@ pub fn waits(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report)
     };
     let wait = oldest.map_or_else(|| "none".to_string(), |t| format!("oldest {} min", (now - t).max(0) / 60_000));
     let text = format!(
-        "{pending} pending ({wait}), {delayed} delayed (next retry {}); policy holds: {policy}; {gone} retrying after a removed checkpoint; open circuits: {}; usage pauses: {}",
+        "{pending} pending ({wait}), {delayed} delayed (next retry {}); policy holds: {policy}; open circuits: {}; usage pauses: {}",
         next.map_or_else(|| "none".to_string(), |t| zone.at(t)),
         list("summary_breaker_"),
         list("summary_limit_until_"),
     );
-    if policy + gone > 0 || keys.iter().any(|(k, _)| k.starts_with("summary_breaker_")) {
+    if policy > 0 || keys.iter().any(|(k, _)| k.starts_with("summary_breaker_")) {
         r.warn("summarizer waits", text);
     } else {
         r.ok("summarizer waits", text);
@@ -695,27 +690,6 @@ fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut
         let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} {what} {name}")).collect();
         let more = if rows.len() > SHOWN { "; and more" } else { "" };
         r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
-    }
-    // 0017 P8d1: unfinished work is never evicted, so a worktree can hold more live checkpoints than a finite limit allows; counted, not cut
-    if let settings::Cap::Limit(max) = s.checkpoints_per_worktree {
-        match run(
-            "SELECT c.n, coalesce(sc.display_path, c.w) FROM
-               (SELECT worktree_id w, count(*) n FROM memory WHERE kind = 'checkpoint' AND state = 'active' AND expires_ms > ?1
-                GROUP BY project_id, worktree_id HAVING count(*) > ?2 ORDER BY n DESC, w LIMIT ?3) c
-             LEFT JOIN scope sc ON sc.id = c.w ORDER BY c.n DESC, c.w",
-            max,
-        ) {
-            Ok(rows) if rows.is_empty() => {}
-            Ok(rows) => {
-                let named: Vec<String> = rows.iter().take(SHOWN).map(|(n, name)| format!("{n} live checkpoints in {name}")).collect();
-                let more = if rows.len() > SHOWN { "; and more" } else { "" };
-                r.warn(
-                    "checkpoint limit",
-                    format!("{}{more} are over `limits.checkpoints_per_worktree` ({max}): checkpoints of unfinished work are never evicted; nothing is deleted or stopped", named.join("; ")),
-                );
-            }
-            Err(_) => r.warn("checkpoint limit", format!("unknown: the live count cannot be read (limit {max}, `limits.checkpoints_per_worktree`)")),
-        }
     }
 }
 
@@ -906,31 +880,6 @@ fn standing_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zo
     }
 }
 
-/// The newest handoff of each worktree (the newest live checkpoint, or only without one the newest that expired within
-/// `retention.grace`) when it expires within `inject.stale.handoff_before_expiry` or has expired (0017 spec 4): ids, dates and paths.
-pub fn handoffs(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
-    handoffs_at(conn, now, s, &Zone::detect(), r);
-}
-
-/// `handoffs` with the zone snapshot of the whole report.
-fn handoffs_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zone: &Zone, r: &mut Report) {
-    let (before, grace) = (crate::policy::ms(s.stale_handoff_before_expiry), crate::policy::ms(s.retention_grace));
-    if let Ok((total, groups)) = grouped(conn, crate::policy::HANDOFFS, &[(":now", &now), (":before", &before), (":grace", &grace)])
-        && total > 0
-    {
-        r.warn(
-            "handoffs",
-            format!(
-                "{total} worktree(s) whose newest handoff expires within inject.stale.handoff_before_expiry or expired within the grace period (retention.grace); save a new one there. {}",
-                named(total, &groups, &|id, wt, at| {
-                    let (verb, wt) = (if at > now { "expires" } else { "expired" }, wt.unwrap_or("?"));
-                    format!("{id} ({wt}, {verb} {})", zone.date(at))
-                })
-            ),
-        );
-    }
-}
-
 /// The delivery ledger of the last 7 days (0004 section 3); nothing before the daemon migrated the database.
 fn delivery(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) {
     let week = now - crate::delivery::KEEP;
@@ -961,12 +910,12 @@ fn delivery(conn: &rusqlite::Connection, now: i64, zone: &Zone, r: &mut Report) 
     }
 }
 
-/// The injections of the last 7 days that were due a checkpoint and carried none, per host and closed code (injection.md, Outcome codes):
+/// The starts of the last 7 days that carried no handoff document, per host and closed code (injection.md, handoff_none codes):
 /// event counts of `metrics` rows, not a success rate; a host or code with none is not listed.
 fn outcomes(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
     let week = now - crate::delivery::KEEP;
     let rows: rusqlite::Result<Vec<(String, String, i64)>> = conn
-        .prepare("SELECT host, point, count(*) FROM metrics WHERE at_ms >= ?1 AND point LIKE 'inject_none:%' GROUP BY 1, 2")
+        .prepare("SELECT host, point, count(*) FROM metrics WHERE at_ms >= ?1 AND point LIKE 'handoff_none:%' GROUP BY 1, 2")
         .and_then(|mut st| st.query_map([week], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
     let Ok(rows) = rows else { return };
     let per_host = |host: &str| -> String {
@@ -976,7 +925,7 @@ fn outcomes(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &m
             .collect();
         if parts.is_empty() { format!("{host}: none") } else { format!("{host}: {}", parts.join(", ")) }
     };
-    r.ok("injection", format!("due checkpoints that carried none in the last 7 days (event counts, not a success rate): {}; {}", per_host("claude"), per_host("codex")));
+    r.ok("injection", format!("starts that carried no handoff document in the last 7 days (event counts, not a success rate): {}; {}", per_host("claude"), per_host("codex")));
     // the starts that had to withhold recent turns of other sessions (injection.md, Recent turns at a switch): shown only when any happened
     let withheld: rusqlite::Result<Vec<(String, String, i64)>> = conn
         .prepare("SELECT host, point, count(*) FROM metrics WHERE at_ms >= ?1 AND point LIKE 'recent_withheld:%' GROUP BY 1, 2")

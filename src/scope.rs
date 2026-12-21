@@ -745,10 +745,10 @@ pub fn register_prepared(conn: &mut Connection, call: &HookCall, pre: Prepared, 
                     call.clear_host
                 ],
             )?;
-            // a session that really moves to another worktree leaves its transient task choice and any waiting handoff look behind: coming
-            // back later never silently applies them again (the selection of a worktree is not a fact of the next one)
+            // a session that really moves to another worktree has seen, been served and is owed nothing of the new worktree's handoff document
+            // (0028 spec 4): the revisions it holds were another worktree's
             if moved.is_some_and(|c| c.worktree_id != s.worktree_id) {
-                crate::taskctl::leave_worktree(&tx, call.host.as_str(), call.session_id)?;
+                tx.execute("UPDATE session SET doc_seen=0, doc_served=0, doc_owed=0 WHERE host=?1 AND session_id=?2", params![call.host.as_str(), call.session_id])?;
             }
             let session = load_session(&tx, call.host, call.session_id)?.expect("session row");
             tx.commit()?;

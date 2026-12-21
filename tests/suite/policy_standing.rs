@@ -631,10 +631,7 @@ fn forgetting_a_standing_chain_with_dependents_is_a_true_two_step() {
     let s = Settings::default();
     let id = stand(&mut d, "rule", &s);
     let p = strong("s1");
-    let g = gs("main", Some('a'));
-    let o = origin(Trust::Agent, "s1", &g);
-    let out = policy::write_checkpoint(&mut d.conn, &o, &cp("depends on the rule", &[id]), &s, T0 + 2).unwrap();
-    let (cpid, _) = written(out);
+    let cpid = seed_cp(&d.conn, "s1", "depends on the rule", &[id], T0 + 2);
     let ask = |d: &mut Db, g: &Guard, confirm: Option<&str>, at: i64| policy::forget_as(&mut d.conn, "p", Target::Topic("rule"), Trust::Agent, confirm, g, &s, at).unwrap();
     assert!(matches!(ask(&mut d, &Guard::default(), None, T0 + 2), ForgetOutcome::NotAllowed(_)), "no plan without the words");
     assert_eq!(ask(&mut d, &guard(&p, 4, "active"), None, T0 + 2), ForgetOutcome::Stale { current_revision: 1, current_state: "active" });
@@ -1108,14 +1105,12 @@ fn a_forgotten_retirement_is_no_agent_target_again_by_id_or_topic_and_renews_not
     let loaded = Loaded { settings: s.clone(), errors: vec![], warnings: vec![] };
     let p = strong("s1");
     let t = T0 + 1;
-    let g = gs("main", Some('a'));
-    let o = origin(Trust::Agent, "s1", &g);
     let mut d = db();
     sessions(&d.conn);
     let forget = |c: &mut Connection, target: Target, confirm: Option<&str>, guard: &Guard, at: i64| policy::forget_as(c, "p", target, Trust::Agent, confirm, guard, &s, at).unwrap();
     // an ordinary decision with an event id, a dependent checkpoint written while it was live, and the retirement with the user's words
     let (id, _) = written(put(&mut d.conn, "s1", &W { event: Some("ev-d"), ..w("rule") }, t, &s));
-    let (c_id, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cp("depends on the rule", &[id]), &s, t + 1).unwrap());
+    let c_id = seed_cp(&d.conn, "s1", "depends on the rule", &[id], t + 1);
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, t + 2).unwrap(), DecisionRetire::Retired { restore_until, .. } if restore_until == t + 2 + hour));
     // the dependent is forgotten on its own first, so the decision's forget has nothing outside its chain and needs no plan
     let ForgetOutcome::Done { root_id: c_root, .. } = forget(&mut d.conn, Target::Id(c_id), None, &Guard::default(), t + 3) else { panic!("the dependent is forgotten") };
@@ -1436,9 +1431,7 @@ fn the_list_flags_every_row_of_a_forget_root_that_holds_a_standing_row_even_afte
     // a genuine demotion with the verified quote and the pair: the standing revision departs, an ordinary head follows
     let (head, _) = written(put(&mut d.conn, "s1", &W { rev: Some(1), state: Some("active"), standing: Some(false), proof: Some(&p), body: "ordinary now", ..w("rule") }, T0 + 2, &s));
     assert!(!row(&d.conn, head).standing && row(&d.conn, id).standing, "setup: an ordinary head over an older standing revision");
-    let g = gs("main", Some('a'));
-    let o = origin(Trust::Agent, "s1", &g);
-    let (child, _) = written(policy::write_checkpoint(&mut d.conn, &o, &cp("depends on the rule", &[head]), &s, T0 + 3).unwrap());
+    let child = seed_cp(&d.conn, "s1", "depends on the rule", &[head], T0 + 3);
     let other = written(put(&mut d.conn, "s1", &W { body: "x", ..w("plain") }, T0 + 3, &s)).0;
     // the topic has a standing past, so the CLI refuses it and an agent forgets it with the quote and the pair: the plan step, then the confirmation
     assert!(matches!(common::forget_confirmed(&mut d.conn, "p", Target::Topic("rule"), Trust::User, &s, T0 + 3), Ok(ForgetOutcome::NotAllowed(_))));
@@ -1482,10 +1475,7 @@ fn p6_a_decision_only_referenced_by_a_checkpoint_is_forgotten_by_an_agent_withou
     sessions(&d.conn);
     let s = Settings::default();
     let id = stand(&mut d, "rule", &s);
-    let g = gs("main", Some('a'));
-    let o = origin(Trust::Agent, "s1", &g);
-    let input = policy::CheckpointInput { why: "the original why of this work", ..cp("a goal", &[]) };
-    let (cp_id, _) = written(policy::write_checkpoint(&mut d.conn, &o, &input, &s, T0 + 2).unwrap());
+    let cp_id = Legacy { why: "the original why of this work", ..Legacy::new("s1", "a goal", &[]) }.seed(&d.conn, T0 + 2);
     d.conn.execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cp_id, format!("[{id}]")]).unwrap();
     assert_eq!(n(&d.conn, &format!("SELECT count(*) FROM memory_source WHERE memory_id = {cp_id}")), 0, "a reference is no source link");
     let relies = |d: &Db, at: i64| policy::get_view(&d.conn, "p", cp_id, at, &s).unwrap().unwrap().1.relies;

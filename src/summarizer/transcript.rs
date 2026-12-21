@@ -128,10 +128,6 @@ pub struct Item {
     /// text entry of a Codex message, which one line joins). Provenance for the conflict evidence of 0017 P6 and nothing else: empty for
     /// every other item, never rendered, never part of a digest.
     pub typed: Vec<usize>,
-    /// For a `User:` item: the control of the prompt as it was typed, judged on the whole text before any trimming or cut for display, as
-    /// the hook judges it (the first physical line). Transient: an item is never stored; `Flow` reads it so a leading blank line or a
-    /// long line cut for display cannot change what the prompt was.
-    pub control: Option<crate::control::Kind>,
 }
 
 /// The ids a lineage record lists (U218): compared with exclusion markers only, never stored, logged or shown; a debug print holds
@@ -264,21 +260,18 @@ impl Builder<'_> {
         if !(self.alive)() {
             return;
         }
-        // judged on the text exactly as typed, as the hook judges it: removing an embedded data block first could leave a control behind that
-        // the prompt never began with. Only the action and the work bit are kept, never an operand or a new name.
-        let control = if label == "User" { crate::control::parse(s).map(|c| c.kind()) } else { None };
-        self.push(label, &without_blocks(s), TEXT_MAX, typed, control);
+        self.push(label, &without_blocks(s), TEXT_MAX, typed);
     }
     fn item(&mut self, label: &str, s: &str, max: usize) {
-        self.push(label, s, max, vec![], None);
+        self.push(label, s, max, vec![]);
     }
-    fn push(&mut self, label: &str, s: &str, max: usize, typed: Vec<usize>, control: Option<crate::control::Kind>) {
+    fn push(&mut self, label: &str, s: &str, max: usize, typed: Vec<usize>) {
         if !(self.alive)() {
             return;
         }
         let c = (self.clean)(s);
         if !c.trim().is_empty() {
-            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![], typed, control });
+            self.items.push(Item { text: format!("{label}: {}", limit_item(c.trim(), max)), files: vec![], typed });
         }
     }
     /// Failed results keep their first 300 characters.
@@ -290,7 +283,7 @@ impl Builder<'_> {
         let n = c.chars().count();
         let first: String = c.chars().take(FAILED_MAX).collect();
         let tail = if n > FAILED_MAX { format!("[… {} characters left out …]", n - FAILED_MAX) } else { String::new() };
-        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![], typed: vec![], control: None });
+        self.items.push(Item { text: format!("Tool failed: {}{tail}", first.trim_end()), files: vec![], typed: vec![] });
     }
     fn file(&mut self, p: &str) {
         if !(self.alive)() {
@@ -306,7 +299,7 @@ impl Builder<'_> {
         if !self.files.is_empty() {
             match self.items.last_mut() {
                 Some(i) => i.files = self.files,
-                None => self.items.push(Item { text: String::new(), files: self.files, typed: vec![], control: None }),
+                None => self.items.push(Item { text: String::new(), files: self.files, typed: vec![] }),
             }
         }
         self.items
@@ -1224,7 +1217,7 @@ pub struct Packer {
 impl Packer {
     /// The joined length of the piece so far.
     pub fn chars(&self) -> usize {
-        self.len_with(&Item { text: String::new(), files: vec![], typed: vec![], control: None })
+        self.len_with(&Item { text: String::new(), files: vec![], typed: vec![] })
     }
 
     /// The joined length after adding `it`'s lines and the files it brings.

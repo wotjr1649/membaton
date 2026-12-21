@@ -168,20 +168,24 @@ fn session_start_injects_and_writes_a_metrics_row() {
     let v = env.hook_ok("session-start", &hreq("codex", "session-start", "A", &r));
     assert_eq!(out(&v), "", "nothing stored yet");
     assert_eq!(count(&env.db(), "SELECT count(*) FROM metrics WHERE point='session_start'"), 1, "an empty injection writes a row too");
-    // A stores a decision and a checkpoint through MCP (Codex rule); only the decision reaches a start (0017 P8d2)
+    // A stores a decision and edits the handoff document through MCP (Codex rule); the start of B carries both (0028 spec 4)
     env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "cache", "title": "Use Redis for the cache", "body": "decided"}), None, Some("A"));
-    env.call_ok(Era::Init, "work_checkpoint", json!({"goal": "Wire the cache", "next": ["add tests"]}), None, Some("A"));
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "Wire the cache", "add": {"next": ["add tests"]}}), None, Some("A"));
     let v = env.hook_ok("session-start", &hreq("codex", "session-start", "B", &r));
     let text = out(&v);
     assert!(text.starts_with("<membaton-data nonce="), "{text}");
-    assert!(text.contains("Use Redis for the cache") && text.contains("- T1 Wire the cache") && !text.contains("add tests") && !text.contains("Goal:"), "decisions and the task's label, no checkpoint body: {text}");
+    assert!(
+        text.contains("Use Redis for the cache") && text.contains("[Handoff document · ") && text.contains("· codex]\nGoal: Wire the cache\nNext:\n- [") && text.contains("] add tests\n"),
+        "the decision and the handoff document with its head line, goal and next item: {text}"
+    );
+    assert!(text.find("[Handoff document").unwrap() < text.find("Decisions written by agents:").unwrap(), "the document is block 2, before the decisions: {text}");
     assert!(text.contains("Decisions written by agents:"), "{text}");
     assert_eq!(v["seq"], Value::Null);
     let db = env.db();
     let (items, chars): (i64, i64) = db
         .query_row("SELECT items, chars FROM metrics WHERE session_id='B' AND point='session_start'", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
-    assert_eq!((items, chars), (2, text.chars().count() as i64), "a decision and a task label");
+    assert_eq!((items, chars), (2, text.chars().count() as i64), "a decision and the document (one item for the document, however many lines)");
     // seq is shared by memory rows and hook_seq (M1: max_seq = next_seq - 1)
     let max: i64 = db.query_row("SELECT CAST(v AS INTEGER) - 1 FROM meta WHERE k='next_seq'", [], |r| r.get(0)).unwrap();
     assert_eq!(session_row(&db, "codex", "B").5, max, "the cursor sits at the current maximum seq");
@@ -371,4 +375,36 @@ fn the_debug_override_file_switches_the_resume_rule_at_each_session_start_answer
     assert!(out(&start("resume")).starts_with("<membaton-data nonce="));
     drop(env);
     dropped(t);
+}
+
+#[test]
+fn a_hook_whose_output_cannot_be_written_sends_no_ack_for_the_document_and_the_next_prompt_carries_the_same_revision_again() {
+    use common::m2c::{closed_stdout, membaton, read_log, run};
+    let env = Env::start();
+    let (_t, r) = repo("h-doc-pipe");
+    let home = env.dir.path();
+    for sid in ["A", "B"] {
+        env.hook_ok("session-start", &hreq("codex", "session-start", sid, &r));
+    }
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "Wire the cache", "add": {"next": ["add tests"]}}), None, Some("A"));
+    let rev: i64 = env.db().query_row("SELECT revision FROM handoff", [], |x| x.get(0)).unwrap();
+    // (doc_seen, doc_served) of B
+    let state = || -> (i64, i64) { env.db().query_row("SELECT doc_seen, doc_served FROM session WHERE session_id='B'", [], |x| Ok((x.get(0)?, x.get(1)?))).unwrap() };
+    assert_eq!(state(), (0, 0));
+    let data = json!({"session_id": "B", "cwd": r.to_string_lossy(), "source": "startup", "stop_hook_active": false}).to_string().into_bytes();
+    let cmd = || {
+        let mut c = membaton(home);
+        c.args(["hook", "codex", "prompt"]);
+        c
+    };
+    // the reader of the output is closed before the hook writes: the daemon served the copy, the hook sends no ack
+    closed_stdout(cmd(), &data);
+    assert!(read_log(home).contains("cannot write standard output"));
+    assert!(!read_log(home).contains("Wire the cache"), "the log holds no document text");
+    assert_eq!(state(), (0, rev), "served, never acknowledged: doc_seen stays");
+    // the next prompt sends the same revision again, and now its ack arrives
+    let again = run(cmd(), &data, std::time::Duration::from_secs(30));
+    assert!(again.stdout.contains("Goal: Wire the cache") && again.stdout.contains("add tests"), "{}", again.stdout);
+    assert_eq!(state(), (rev, rev), "the ack of the same revision moved doc_seen");
+    assert_eq!(run(cmd(), &data, std::time::Duration::from_secs(30)).stdout, "", "once per revision");
 }

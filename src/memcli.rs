@@ -1,4 +1,4 @@
-//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `retire`, `forget [--confirm|--purge]`, `restore`,
+//! The memory commands (0005 spec sections 2, 4 and 5): `decision add`, `list`, `forget [--confirm|--purge]`, `restore`,
 //! `prune` and `retention apply`, each a request to the running daemon's `/admin/memory/<op>`.
 
 use crate::setup::{self, Ui};
@@ -122,16 +122,11 @@ pub fn list(call: Call, ui: &mut dyn Ui, cwd: &str, all: bool) -> Result<bool, S
     }
 }
 
-/// A checkpoint that holds the protected position of unfinished work: its stored expiry is the same end-of-year-9999 sentinel (0017 P8d1).
-fn is_held(v: &Value) -> bool {
-    v["kind"] == "checkpoint" && v["expires_ms"].as_i64() == Some(policy::HELD_EXPIRES)
-}
-
 fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
     let zone = Zone::detect();
     for r in rows {
         // a standing row never expires: its stored end-of-year-9999 expiry is a sentinel, not a date
-        let ends = if r["standing"] == true { "standing".to_string() } else if is_held(r) { "kept while its work is open".to_string() } else { format!("expires {}", zone.date(r["expires_ms"].as_i64().unwrap_or(0))) };
+        let ends = if r["standing"] == true { "standing".to_string() } else { format!("expires {}", zone.date(r["expires_ms"].as_i64().unwrap_or(0))) };
         let mut line = format!("{} {} {} {} r{} {ends}", r["id"], s(r, "kind"), s(r, "state"), s(r, "trust"), r["revision"]);
         if r["flagged"] == true {
             line += " flagged to re-verify";
@@ -167,7 +162,7 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
     let zone = Zone::detect();
     let topic = s(&v, "topic");
     let topic = if topic.is_empty() { "-" } else { topic };
-    let ends = if v["standing"] == true { "standing".to_string() } else if is_held(&v) { "kept while its work is open".to_string() } else { format!("expires {}", zone.date(v["expires_ms"].as_i64().unwrap_or(0))) };
+    let ends = if v["standing"] == true { "standing".to_string() } else { format!("expires {}", zone.date(v["expires_ms"].as_i64().unwrap_or(0))) };
     ui.say(&format!("{} {} {} {} r{} {ends} topic {topic}", v["id"], s(&v, "kind"), s(&v, "state"), s(&v, "trust"), v["revision"]));
     ui.say(s(&v, "text"));
     // Only the kind, the time, the count and (of a drift) the paths are read: any other field of a flag, such as a detail, is never printed
@@ -210,14 +205,6 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
     Ok(true)
 }
 
-/// `membaton retire <id>` (0012 spec 4).
-pub fn retire(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, String> {
-    let v = call("retire", json!({"cwd": cwd, "id": id}))?;
-    let until = Zone::detect().at(v["restore_until"].as_i64().unwrap_or(0));
-    ui.say(&format!("retired {id}; no other checkpoint changed; undo with `membaton restore {id}` until {until}"));
-    Ok(true)
-}
-
 /// `forget`: a forget that marks prints what it hid; a plan (0012 spec 5) prints the others and the token, exit 1.
 pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> {
     let v = call("forget", body)?;
@@ -232,7 +219,6 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
                 ui.say(&format!("This forget would also hide {n} other checkpoint(s): {}{more}", ids(&v["ids"])));
             }
         }
-        ui.say("For an outdated checkpoint use `membaton retire <id>`; it hides nothing else.");
         ui.say(&format!("To forget, run the same command with --confirm {token}"));
         return Ok(false);
     }
@@ -259,10 +245,7 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
 
 pub fn restore(call: Call, ui: &mut dyn Ui, cwd: &str, root: i64) -> Result<bool, String> {
     let v = call("restore", json!({"cwd": cwd, "root_id": root}))?;
-    match v["unretired"].as_i64() {
-        Some(id) => ui.say(&format!("restored {id}")),
-        None => ui.say(&format!("restored: {}", ids(&v["restored"]))),
-    }
+    ui.say(&format!("restored: {}", ids(&v["restored"])));
     Ok(true)
 }
 
@@ -363,7 +346,7 @@ pub fn prune(call: Call, ui: &mut dyn Ui) -> Result<bool, String> {
 }
 
 fn say_plan(ui: &mut dyn Ui, p: &Value) {
-    for k in ["decision", "checkpoint", "handoff"] {
+    for k in ["decision", "handoff"] {
         let c = &p[k];
         ui.say(&format!("{k}: {} earlier, {} later, {} hidden at once", c["earlier"], c["later"], c["hidden"]));
     }
