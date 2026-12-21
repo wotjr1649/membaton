@@ -328,6 +328,8 @@ Under [U104](decisions.md#u104), use the shared live predicate, projected fields
 
 ## Handoff documents
 
+<a id="tasks"></a>
+
 [U234](decisions.md#u234), [0028 spec](../changes/0028-living-handoff/spec.md). One living document per worktree (`scope` kind `worktree`), keyed by `worktree_id` and checked against the bound project on every read and write: a document of another worktree or project is never seen. This section is the store; [injection.md](injection.md) says how it is served, [delivery.md](delivery.md) how a session is kept current, [mcp-tools.md](mcp-tools.md) and [summarizer-runs.md](summarizer-runs.md) how it is edited.
 
 - **Content.** A `goal` and items in five sections, each one line of stored text, sanitized and redacted like every stored string ([injection](injection.md#sanitization-and-data-block), [network-auth](network-auth.md)), LF replaced by a space, counted after sanitization and before redaction. Empty or blank text is not stored. A section's character limit is the sum of its items and also the limit of one item; the whole is at most 1,960 characters.

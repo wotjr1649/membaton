@@ -1,4 +1,7 @@
-"""Shared pieces of the S1b and S1d checks: the fixed sample of codex_appserver.py, the test .env reader, redaction."""
+"""Shared pieces of the S1b and S1d checks: the document-edit schema and fixed sample of codex_appserver.py, the test .env reader, redaction.
+
+  python -I s1common.py     offline self-check of the schema and its shape test against src/summarizer/mod.rs (no call, no key)
+"""
 import importlib.util, json, os
 
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -40,17 +43,22 @@ def redactor(keys):
 
 
 def schema_ok(obj):
+    """Whether an answer has the document edit's shape (src/summarizer/mod.rs): the closed object of SCHEMA, its five item lists,
+    integer ids to remove and conflicts of an id and a quote."""
+    def strs(v):
+        return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+    def ints(v):
+        return isinstance(v, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in v)
     if not isinstance(obj, dict) or set(obj) != set(SCHEMA["required"]):
         return False
-    for k, p in SCHEMA["properties"].items():
-        v = obj[k]
-        if p["type"] == "boolean" and not isinstance(v, bool):
-            return False
-        if p["type"] == "string" and not isinstance(v, str):
-            return False
-        if p["type"] == "array" and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
-            return False
-    return True
+    add = obj["add"]
+    return (isinstance(obj["skip"], bool) and isinstance(obj["goal"], str)
+            and isinstance(add, dict) and set(add) == set(SCHEMA["properties"]["add"]["required"]) and all(strs(v) for v in add.values())
+            and ints(obj["remove"])
+            and isinstance(obj["conflicts"], list)
+            and all(isinstance(c, dict) and set(c) == {"id", "quote"} and isinstance(c["id"], int) and not isinstance(c["id"], bool)
+                    and isinstance(c["quote"], str) for c in obj["conflicts"]))
 
 
 def minimal_env():
@@ -58,3 +66,24 @@ def minimal_env():
     env = {k: os.environ[k] for k in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "SystemRoot", "windir") if k in os.environ}
     env["PATH"] = os.path.join(env.get("SystemRoot", r"C:\Windows"), "System32")
     return env
+
+
+def _self_check():
+    """No call and no key: the probe's schema has the product's fields, and the shape test accepts an edit and refuses the retired checkpoint form."""
+    import re
+    src = open(os.path.join(_here, "..", "..", "src", "summarizer", "mod.rs"), encoding="utf-8").read()
+    m = re.search(r'"required": \[("skip"[^\]]*)\]', src)
+    product = re.findall(r'"(\w+)"', m.group(1))
+    sections = re.findall(r'"(\w+)"', re.search(r'"required": \[("changed"[^\]]*)\]', src).group(1))
+    edit = {"skip": False, "goal": "g", "add": {k: [] for k in sections}, "remove": [3], "conflicts": [{"id": 1, "quote": "q"}]}
+    old = {"skip": False, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": []}
+    checks = [("required fields equal the product's", SCHEMA["required"] == product), ("sections equal the product's", list(SCHEMA["properties"]["add"]["required"]) == sections),
+              ("a document edit is accepted", schema_ok(edit)), ("the retired checkpoint form is refused", not schema_ok(old)),
+              ("a string id to remove is refused", not schema_ok(dict(edit, remove=["3"]))), ("a missing section is refused", not schema_ok(dict(edit, add={"changed": []})))]
+    for name, ok in checks:
+        print(("ok   " if ok else "FAIL ") + name)
+    return all(ok for _, ok in checks)
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if _self_check() else 1)

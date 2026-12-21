@@ -61,7 +61,7 @@ def anthropic(key, model, effort, version):
 
 def openai(key, model, effort):
     body = {"model": model, "instructions": INSTRUCTIONS, "input": SAMPLE, "reasoning": {"effort": effort},
-            "text": {"format": {"type": "json_schema", "name": "checkpoint", "schema": SCHEMA, "strict": True}},
+            "text": {"format": {"type": "json_schema", "name": "handoff_edit", "schema": SCHEMA, "strict": True}},
             "max_output_tokens": 4000, "store": False}
     r, text = call("https://api.openai.com/v1/responses", [f"Authorization: Bearer {key}"], body)
     r.update({"api": "openai", "model": model, "effort": effort})

@@ -4,6 +4,8 @@ This file is the contract for the injected form and limits of the handoff docume
 
 ## Document contract
 
+<a id="checkpoint-contract"></a>
+
 [U234](decisions.md#u234). A worktree's [handoff document](storage.md#handoff-documents) has a goal and the sections `changed`, `agreed`, `tried`, `open` and `next`. The limits of the goal and of each section (items and characters) are the table there; one table (`sanitize`) serves the MCP rejection, the summarizer's fitting and the limits sentence of the summarizer's [instruction](summarizer-runs.md#input).
 
 - The character count is the number of Unicode scalar values after [sanitization](#sanitization-and-data-block) and NFC normalization.

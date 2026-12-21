@@ -137,6 +137,8 @@ After the first malformed answer, store count one and the same retry unit id on 
 
 ### Document in the input
 
+<a id="previous-checkpoint"></a>
+
 [U234](decisions.md#u234). The input opens with the group's worktree's [handoff document](storage.md#handoff-documents), read once at assembly as `membaton handoff show` reads it (an author found excluded has its items deleted first), then `Session turns since then:`, the standing decisions and `Git facts:`.
 
 - Layout: `Handoff document:`, `Goal: <goal>` (`(none)` when empty), then for each section in the order `changed`, `agreed`, `tried`, `open`, `next` the line `<section> (room: N items, M characters):` with the items and characters still free, and its items as `- [id] text`. An absent, empty or expired document is `Handoff document:` and `(empty)`. The ids are what `remove` names.
@@ -191,6 +193,8 @@ The [prompt filter](#capture) recognizes the following host records. Except for 
 
 
 ### Edit time
+
+<a id="work-time"></a>
 
 [U220](decisions.md#u220). A summarizer edit is stamped with the clock rule's `:now` at its apply like any document edit, and the document lives `retention.checkpoint` from then ([storage.md](storage.md#handoff-documents), Expiry); a summary of old turns written late has no earlier time of its own. The event id, payload hash and replay rules do not include a time.
 

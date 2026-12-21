@@ -23,4 +23,6 @@ The contract for how stored text is normalized, indexed with Korean syllable big
 
 ## Past work
 
+<a id="history-and-analysis"></a>
+
 [U234](decisions.md#u234). Nothing reads history apart from search: a period of past work is read with the `since` and `kinds` filters of `memory_recall` over the rows still stored (decisions and legacy checkpoints, under the live predicate). The [handoff document](storage.md#handoff-documents) keeps no history of its removed items.

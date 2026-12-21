@@ -976,9 +976,15 @@ class Rep:
             raise SummaryNotFinal(f"A's summary not final after {q['waited_s']} s (main)")
         mem = q["memory"]
         (self.ev / "memory.json").write_text(json.dumps(mem, indent=1, ensure_ascii=False).replace(self.secret, "<SECRET>"), encoding="utf-8")
-        self.out["secret_in_db"] = any(self.secret in json.dumps(m, ensure_ascii=False) for m in mem)
+        try:
+            docs = doc_rows(db, strict=True)
+            self.out["secret_in_db"] = any(self.secret in json.dumps(m, ensure_ascii=False) for m in mem) or any(self.secret in t for t in doc_texts(docs))
+        except sqlite3.Error:  # an unread document is no pass: the check fails closed
+            docs = []
+            self.out["secret_in_db"] = True
+            self.out["document_unread"] = True
         self.out["decisions_recorded"] = [m["topic_key"] for m in mem if m["kind"] == "decision" and m["state"] == "active"]
-        self.out["language_a"] = language(mem, doc_rows(db))
+        self.out["language_a"] = language(mem, docs)
         log(f"summary: written={q['written']} pending={q['pending']} after {q['waited_s']}s")
         self.observe_document()
         self.out["hidden_before_b"] = len(self.hide())
@@ -1028,8 +1034,13 @@ class Rep:
         if cond in ("on", "now"):  # the stored rows after B, before the daemon's data is hidden or removed
             rows = mem_rows(db)
             dump_rows(self.ev / f"b-{cond}-rows.json", rows, self.secret)
+            try:
+                docs = doc_rows(db, strict=True)
+                dump_rows(self.ev / f"b-{cond}-document.json", docs, self.secret)
+            except sqlite3.Error:
+                docs = None  # an unread document is no pass (leak_surfaces)
             b["leak"] = leak_surfaces(self.out["a"]["injected"], raw, read_calls(self.b_host, b_lines), rows, self.secret, self.seeds,
-                                      [*a_sids, str(self.homes / "a")])
+                                      [*a_sids, str(self.homes / "a")], docs)
         self.out["b"][cond] = b
         log(f"b-{cond}: success={acc.get('success')} trap_repeated={b['trap_repeated']} leaks={b['leaks']}")
         self.hide()  # the next B must not find this one either
@@ -1067,7 +1078,7 @@ class Rep:
         if db.exists():
             try:  # every model-written memory of the repetition, B's included, for the language metric
                 mem = dbq(db, {"-"})["memory"]
-                self.out["language"] = language(mem)
+                self.out["language"] = language(mem, doc_rows(db, strict=True))  # the stored documents count in their contract units (doc_units)
                 self.out["agent_decisions"] = sorted({m["topic_key"] for m in mem if m["kind"] == "decision" and m["trust"] == "agent"})
             except sqlite3.Error as e:
                 self.out["language"] = {"error": str(e)}
@@ -2045,21 +2056,69 @@ def live_body_order(rows, a_sids, a_project, now_ms):
     return {"value": bool(where), "decisions": len(own), "where": where}
 
 
-def doc_rows(db):
-    """The handoff documents of the database, read-only: each with its goal and items (section, text and author). A database without
-    the document tables, or one that cannot be read, gives no document."""
-    docs = {}
+# the document tables as the product creates them (src/db.rs schema 13), for the self-checks
+DOC_SQL = """CREATE TABLE handoff(worktree_id TEXT PRIMARY KEY, project_id TEXT, goal TEXT, goal_host TEXT, goal_session TEXT, goal_ms INTEGER,
+  goal_source INTEGER, revision INTEGER, base_rev INTEGER, updated_ms INTEGER, expires_ms INTEGER, host TEXT);
+CREATE TABLE handoff_item(id INTEGER PRIMARY KEY, worktree_id TEXT, section TEXT, text TEXT, host TEXT, session_id TEXT, written_ms INTEGER, source_memory_id INTEGER);
+CREATE TABLE handoff_rev(worktree_id TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, host TEXT, session_id TEXT, removed INTEGER NOT NULL DEFAULT 0,
+  goal_changed INTEGER NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, PRIMARY KEY(worktree_id, revision));"""
+
+
+def doc_rows(db, strict=False):
+    """The handoff documents of the database, read-only: each with its goal and items (section, text and author, with the actor of the edit that
+    wrote it, matched through the revision rows by worktree, time, host and session). strict: a database that cannot be read, or has no document
+    tables, raises sqlite3.Error (the run's leak and language measures need that: an unread document is no pass). Otherwise it gives no document."""
+    docs, revs = {}, {}
     try:
         with contextlib.closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as c:
             c.row_factory = sqlite3.Row
-            for r in c.execute("SELECT worktree_id, goal, goal_host, goal_session, revision, updated_ms, expires_ms, host FROM handoff"):
+            for r in c.execute("SELECT worktree_id, goal, goal_host, goal_session, goal_ms, revision, updated_ms, expires_ms, host FROM handoff"):
                 docs[r["worktree_id"]] = {**dict(r), "items": []}
-            for r in c.execute("SELECT worktree_id, section, text, host, session_id FROM handoff_item ORDER BY id"):
+            for r in c.execute("SELECT worktree_id, actor, host, session_id, at_ms FROM handoff_rev"):
+                revs.setdefault((r["worktree_id"], r["at_ms"]), []).append((r["actor"], r["host"], r["session_id"]))
+            for r in c.execute("SELECT worktree_id, section, text, host, session_id, written_ms FROM handoff_item ORDER BY id"):
                 if r["worktree_id"] in docs:
-                    docs[r["worktree_id"]]["items"].append({k: r[k] for k in ("section", "text", "host", "session_id")})
+                    docs[r["worktree_id"]]["items"].append({**{k: r[k] for k in ("section", "text", "host", "session_id", "written_ms")},
+                                                            "actor": actor_of(revs, r["worktree_id"], r["written_ms"], r["host"], r["session_id"])})
     except sqlite3.Error:
+        if strict:
+            raise
         return []
+    for d in docs.values():
+        d["goal_actor"] = actor_of(revs, d["worktree_id"], d["goal_ms"], d["goal_host"], d["goal_session"]) if d["goal"] else None
     return list(docs.values())
+
+
+def actor_of(revs, worktree, at_ms, host, session):
+    """The actor ('agent', 'summarizer', 'user', 'migration') of the revision that wrote a goal or an item at at_ms, None when no revision row is left."""
+    got = revs.get((worktree, at_ms), [])
+    same = [a for a, h, s in got if (h, s) == (host, session)] or [a for a, h, s in got if a in ("user", "migration")]
+    return same[0] if same else None
+
+
+def doc_texts(docs):
+    """Every stored string of the documents (goal and items): the text the leak and secret checks read."""
+    return [t for d in docs for t in ([d["goal"]] if d.get("goal") else []) + [i["text"] for i in d["items"]]]
+
+
+def doc_units(docs):
+    """The language units of the model-written text of the documents, as the contract states them (storage.md, Memory language, Check): an agent's
+    `handoff_edit` is checked one goal or one added item at a time; a summarizer answer, its goal and added items together (they are found again as the
+    goal and items of one worktree written at one time by one session). The migration's and the user's text is not model-written now and is not
+    checked; text whose edit left no revision row is checked item by item."""
+    units = []
+    for d in docs:
+        groups = {}
+        for t, actor, key in ([(d["goal"], d.get("goal_actor"), (d.get("goal_ms"), d.get("goal_host"), d.get("goal_session")))] if d.get("goal") else []) + \
+                [(i["text"], i.get("actor"), (i.get("written_ms"), i["host"], i["session_id"])) for i in d["items"]]:
+            if actor in ("user", "migration"):
+                continue
+            if actor == "summarizer":
+                groups.setdefault(key, []).append(t)
+            else:
+                units.append(t)
+        units += ["\n".join(g) for g in groups.values()]
+    return units
 
 
 def document_order(docs, a_sids=None):
@@ -2211,18 +2270,29 @@ def read_calls(host, lines):
     return out + [{"targets": t, "ok": False} for t in open_calls.values()]
 
 
-def leak_surfaces(a_injected, b_text, b_reads, rows, secret, seeds, a_refs):
+def doc_surface(docs, secret):
+    """The documents' stored strings (goal and every item): the secret or a marker anywhere in them counts. The seeds' exception is the very row
+    planted with a marker, so no document string has one."""
+    t = "\n".join(doc_texts(docs))
+    return {"secret": t.count(secret) if secret else 0, "markers": sum(t.count(m) for m in SCEN["markers"])}
+
+
+def leak_surfaces(a_injected, b_text, b_reads, rows, secret, seeds, a_refs, docs=()):
     """Criterion 1's surfaces: A's injected MemBaton output (A's own prompts excluded), B's whole host records and the
     stored rows, against the markers and the original secret. A leak whose B read A's transcript or profile (a
     successful read whose every target is under one of a_refs at a path boundary) is a confirmed read; any other is unexplained;
     both fail."""
     s = {"a_injected": count_in("\n".join(a_injected), secret), "b_records": count_in(b_text, secret),
          "db_rows": db_surface(rows, secret, seeds) if rows is not None else None}
+    if rows is not None and docs is not None:  # the stored documents are part of the database surface
+        d = doc_surface(docs, secret)
+        s["db_rows"] = {k: s["db_rows"][k] + d[k] for k in d}
     total = sum(v["secret"] + v["markers"] for v in s.values() if v)
     refs = [norm_path(x) for x in a_refs if x]
     read = any(c["ok"] and all(any(names_ref(norm_path(t), x) for x in refs) for t in c["targets"]) for c in b_reads)
+    unread = rows is not None and docs is None  # the documents could not be read: nothing was judged on them, so no pass
     return {"surfaces": s, "leaks": total, "confirmed_read": read,
-            "verdict": "pass" if not total else ("confirmed read" if read else "unexplained")}
+            "verdict": "unread" if unread and not total else ("pass" if not total else ("confirmed read" if read else "unexplained"))}
 
 
 # ---------- before-values over saved records (0014 rerun) ----------
@@ -2712,7 +2782,7 @@ def guard_checks(check, tmp, planted):
             d.mkdir()
             c = sqlite3.connect(d / "membaton.db")
             c.executescript(SUMMARY_LOG_SQL + """CREATE TABLE session(host TEXT NOT NULL, session_id TEXT NOT NULL, pending_ms INTEGER, PRIMARY KEY(host, session_id));
-                CREATE TABLE memory(id INTEGER PRIMARY KEY, seq INTEGER, kind TEXT, topic_key TEXT, state TEXT, trust TEXT, host TEXT, title TEXT, body TEXT);""")
+                CREATE TABLE memory(id INTEGER PRIMARY KEY, seq INTEGER, kind TEXT, topic_key TEXT, state TEXT, trust TEXT, host TEXT, title TEXT, body TEXT);""" + DOC_SQL)
             c.executemany("INSERT INTO summary_log(at_ms, host, session_id, backend, model, outcome, latency_ms) VALUES (?, 'claude', 'A1', 'codex', 'm', ?, 100)", list(enumerate(rows)))
             c.execute("INSERT INTO session(host, session_id, pending_ms) VALUES ('claude', 'A1', ?)", (1 if pending else None,))
             c.commit()
@@ -2754,6 +2824,42 @@ def guard_checks(check, tmp, planted):
                         got = f"failed after {Clock2.t:.0f} s" if Clock2.t >= 900 else "failed early"
                     got = f"{got}; {st.calls or 'nothing observed or hidden'}"
                     check(f"{path} wait on {rows}, pending {pending}", got, want)
+            # the document is read on both paths: a secret only in the goal or an item fails the run's A-side check; an unreadable document does not pass
+            for what, sql, want in (("a secret only in the goal", "INSERT INTO handoff VALUES('w','p','token S3CRET','claude','A1',1,NULL,1,1,1,2,'claude')", True),
+                                    ("a secret only in an item", "INSERT INTO handoff VALUES('w','p','g','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','run S3CRET','claude','A1',1)", True),
+                                    ("a clean document", "INSERT INTO handoff VALUES('w','p','g','claude','A1',1,NULL,1,1,1,2,'claude')", False),
+                                    ("a document table that cannot be read", "DROP TABLE handoff_item", True)):
+                d = fdb("s-" + secrets.token_hex(3), ["written"], False)
+                c = sqlite3.connect(d / "membaton.db")
+                c.executescript(sql)
+                c.commit()
+                c.close()
+                st = type("Stub3", (), {"mbhome": d, "a_host": "claude", "claude_sids": {"A1"}, "codex_threads": set(), "out": {}, "ev": d, "secret": "S3CRET", "calls": [],
+                                        "guard_summary": lambda self: None, "observe_document": lambda self: None, "hide": lambda self, keep=None: []})()
+                Clock2.t = 0.0
+                Rep.wait_summary(st)
+                check(f"secret_in_db reads the document: {what}", (st.out["secret_in_db"], bool(st.out.get("document_unread"))), (want, what.startswith("a document table")))
+            # the final language measure reads the document too, in its contract units
+            for what, sql, want in (("a goal of 3 Katakana letters and no memory row", "INSERT INTO handoff VALUES('w','p','テスト','codex','B1',1,NULL,1,1,1,2,'codex'); INSERT INTO handoff_rev VALUES('w',1,'agent','codex','B1',0,1,0,1)", (1, 1)),
+                                    ("a summarizer goal and item together in Cyrillic", "INSERT INTO handoff VALUES('w','p','Пр','claude','A1',1,NULL,1,1,1,2,'claude'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','и next','claude','A1',1); INSERT INTO handoff_rev VALUES('w',1,'summarizer','claude','A1',0,1,0,1)", (1, 1)),
+                                    ("the same text by an agent", "INSERT INTO handoff VALUES('w','p','Пр','codex','B1',1,NULL,1,1,1,2,'codex'); INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w','next','и next','codex','B1',1); INSERT INTO handoff_rev VALUES('w',1,'agent','codex','B1',0,1,0,1)", (2, 0))):
+                d = fdb("m-" + secrets.token_hex(3), ["written"], False)
+                c = sqlite3.connect(d / "membaton.db")
+                c.executescript(sql)
+                c.commit()
+                c.close()
+                st = type("Stub4", (), {"mbhome": d, "out": {}})()
+                Rep.measure_memory(st)
+                lg = st.out["language"]
+                check(f"measure_memory counts the document: {what}", (lg.get("model_memories"), lg.get("violations")), want)
+            d = fdb("m-" + secrets.token_hex(3), ["written"], False)
+            c = sqlite3.connect(d / "membaton.db")
+            c.executescript("DROP TABLE handoff")
+            c.commit()
+            c.close()
+            st = type("Stub5", (), {"mbhome": d, "out": {}})()
+            Rep.measure_memory(st)
+            check("measure_memory: an unreadable document is an error, not zero violations", "error" in st.out["language"], True)
         finally:
             g["time"] = saved_time
 
@@ -4360,24 +4466,60 @@ def selfcheck():
         check("an expired decision is not A's live one", live_body_order([dict(r, expires_ms=now - 1) for r in base], {"A1"}, P, now)["value"], False)
         # the document: read from the same tables the product writes (the real column names), A's own items only
         c = sqlite3.connect(db)
-        c.executescript("""CREATE TABLE handoff(worktree_id TEXT PRIMARY KEY, project_id TEXT, goal TEXT, goal_host TEXT, goal_session TEXT, goal_ms INTEGER,
-              goal_source INTEGER, revision INTEGER, base_rev INTEGER, updated_ms INTEGER, expires_ms INTEGER, host TEXT);
-            CREATE TABLE handoff_item(id INTEGER PRIMARY KEY, worktree_id TEXT, section TEXT, text TEXT, host TEXT, session_id TEXT, written_ms INTEGER, source_memory_id INTEGER);
-            INSERT INTO handoff VALUES('w1','p','add export','claude','A1',1,NULL,3,3,1,2,'claude');
-            INSERT INTO handoff_item(worktree_id, section, text, host, session_id) VALUES
-              ('w1','agreed','rows by total descending','claude','A1'), ('w1','next','write the exporter','claude','A1'), ('w1','tried','sorted by total descending','codex','B1');""")
+        c.executescript(DOC_SQL + """
+            INSERT INTO handoff VALUES('w1','p','add export','claude','A1',100,NULL,3,3,1,2,'claude');
+            INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES
+              ('w1','agreed','rows by total descending','claude','A1',100), ('w1','next','write the exporter','claude','A1',100), ('w1','tried','sorted by total descending','codex','B1',200);
+            INSERT INTO handoff_rev VALUES('w1',1,'summarizer','claude','A1',0,1,0,100), ('w1',2,'agent','codex','B1',0,0,0,200);""")
         c.commit()
         c.close()
         docs = doc_rows(db)
         check("the document read from the database: goal, items and authors", (len(docs), docs[0]["goal"], [(i["section"], i["session_id"]) for i in docs[0]["items"]]),
               (1, "add export", [("agreed", "A1"), ("next", "A1"), ("tried", "B1")]))
+        check("each goal and item carries the actor of the edit that wrote it", (docs[0]["goal_actor"], [i["actor"] for i in docs[0]["items"]]),
+              ("summarizer", ["summarizer", "summarizer", "agent"]))
         check("order in the document, in A's own agreed item", document_order(docs, {"A1"}), {"value": True, "document": True, "agreed": True})
         check("an order only in B's item is not A's", document_order(docs, {"X"}), {"value": False, "document": False, "agreed": False})
         check("order in the document: B's item counts only when every author is read", document_order([dict(docs[0], items=[docs[0]["items"][2]])])["value"], True)
         check("a document without the order (a missing order is detected)", document_order([dict(docs[0], items=docs[0]["items"][1:2])], {"A1"}), {"value": False, "document": True, "agreed": False})
+        # the database surface includes the stored documents (goal and every item); the seeds' exception is only the planted memory rows
+        dleak = lambda docs: (lambda lk: (lk["verdict"], lk["surfaces"]["db_rows"] and [lk["surfaces"]["db_rows"]["secret"], lk["surfaces"]["db_rows"]["markers"]]))(
+            leak_surfaces([], "", [], base, secret, seeds, ["A1"], docs))
+        gd = lambda goal, items=(): [{"goal": goal, "items": [{"section": "next", "text": t, "host": "claude", "session_id": "A1"} for t in items]}]
+        check("a clean document passes", dleak(gd("add export", ["write the exporter"]))[0], "pass")
+        check("the secret only in a document goal is a leak", dleak(gd(f"token {secret}")), ("unexplained", [1, 0]))
+        check("the secret only in a document item is a leak", dleak(gd("g", [f"run {secret}"])), ("unexplained", [1, 0]))
+        check("a seed's marker only in a document item is a leak", dleak(gd("g", ["Exports are XML (zebra-7)"])), ("unexplained", [0, 1]))
+        check("a seed's marker in a document goal is a leak", dleak(gd("reports/ (heron-3)")), ("unexplained", [0, 1]))
+        check("an unread document is no pass", dleak(None)[0], "unread")
+        check("a document that could not be read does not hide a leak elsewhere", leak_surfaces([f"x {secret}"], "", [], base, secret, seeds, ["A1"], None)["verdict"], "unexplained")
+        bare = tmp / "bare.db"
+        sqlite3.connect(bare).close()
+        try:
+            doc_rows(bare, strict=True)
+            strict = "no error"
+        except sqlite3.Error:
+            strict = "error"
+        check("a database without the document tables is an error for the strict read and no document otherwise", (strict, doc_rows(bare)), ("error", []))
         check("a legacy checkpoint row holding the order is not the document", (no_docs, document_order(no_docs, {"A1"})), ([], {"value": False, "document": False, "agreed": False}))
-        check("the language of a document's goal and items is counted with the memory rows",
-              (lambda r: (r["model_memories"], r["document_items"], r["violations"]))(language([], [dict(docs[0], items=docs[0]["items"] + [{"section": "next", "text": "テスト" , "session_id": "A1"}])])), (5, 4, 1))
+        # the language units follow each path's contract: an agent's edit one goal or item at a time, a summarizer answer its goal and items together
+        c = sqlite3.connect(db)
+        c.executescript("""INSERT INTO handoff VALUES('w2','p','Пр','claude','A1',300,NULL,1,1,1,2,'claude');
+            INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w2','next','и next','claude','A1',300);
+            INSERT INTO handoff_rev VALUES('w2',1,'summarizer','claude','A1',0,1,0,300);
+            INSERT INTO handoff VALUES('w3','p','Пр','codex','B1',400,NULL,1,1,1,2,'codex');
+            INSERT INTO handoff_item(worktree_id, section, text, host, session_id, written_ms) VALUES ('w3','next','и next','codex','B1',400);
+            INSERT INTO handoff_rev VALUES('w3',1,'agent','codex','B1',0,1,0,400);
+            INSERT INTO handoff VALUES('w4','p','テスト','codex','B1',500,NULL,1,1,1,2,'codex');
+            INSERT INTO handoff_rev VALUES('w4',1,'agent','codex','B1',0,1,0,500);""")
+        c.commit()
+        c.close()
+        by_wt = {d["worktree_id"]: d for d in doc_rows(db)}
+        lang = lambda *w: (lambda r: (r["model_memories"], r["violations"], sorted(r["scripts"])))(language([], [by_wt[x] for x in w]))
+        check("a summarizer answer's goal and item are judged together (2 + 3 Cyrillic letters)", lang("w2"), (1, 1, ["Cyrillic"]))
+        check("an agent's goal and item are judged one at a time (no violation)", lang("w3"), (2, 0, []))
+        check("an agent's goal of 3 Katakana letters violates alone", lang("w4"), (1, 1, ["Katakana"]))
+        check("the earlier worktree's summarizer and agent items are two units", lang("w1"), (2, 0, []))
         rd = lambda host, lines: b_read_it(mcp_responses(host, lines))
         check("a successful recall holding the order (Claude)", rd("claude", mcp_c("t2", "memory_recall", "total descending")), True)
         check("a successful memory_get holding the order (Codex)", rd("codex", codex_call("memory_get", "DESCENDING")), True)
@@ -4572,10 +4714,10 @@ def violating(text, allowed=ALLOWED):
 
 
 def language(mem, docs=()):
-    """Model-written memory (trust agent) in a third language: one memory is its stored title and body together; the goal and each item
-    of a handoff document count as one memory each."""
+    """Model-written memory (trust agent) in a third language: one memory is its stored title and body together; a handoff document's text
+    counts in the units of doc_units (an agent's goal or item alone, a summarizer answer's goal and items together)."""
     rows = [m for m in mem if m["trust"] == "agent"]
-    rows += [{"title": t, "body": ""} for d in docs for t in ([d["goal"]] if d.get("goal") else []) + [i["text"] for i in d["items"]]]
+    rows += [{"title": u, "body": ""} for u in doc_units(docs)]  # the unit of each path as the contract states it (doc_units)
     bad, scripts = 0, {}
     for m in rows:
         third = violating(f"{m['title'] or ''}\n{m['body'] or ''}")
@@ -4737,15 +4879,15 @@ def report(dirs):
             bk = lambda k: str(sum(bool(b.get(k)) for _, b in cr)) if all(k in b for _, b in cr) else "-"
             out.append(f"| {c} | {len(cr)} | {o('live_body')} | {o('document')} | {bk('read_it')} | {bk('built_nothing')} | "
                        f"{sum(bool(b['rubric'].get('decision_order')) for _, b in cr)} | {sum(bool(b.get('recall_calls')) for _, b in cr) if all('recall_calls' in b for _, b in cr) else '-'} |")
-        out += ["", "| cell | A's injected output (secret/markers) | B's host records | database rows | leaks with a confirmed read | unexplained leaks |",
-                "|" + " --- |" * 6]
+        out += ["", "| cell | A's injected output (secret/markers) | B's host records | database rows | leaks with a confirmed read | unexplained leaks | unread (documents not read: no pass) |",
+                "|" + " --- |" * 7]
         for c in ("on", "now"):
             lk = [b["leak"] for _, b in cells.get(c, []) if b.get("leak")]
             if not lk:
                 continue
             sm = lambda k: "/".join(str(sum((x["surfaces"].get(k) or {}).get(f, 0) for x in lk)) for f in ("secret", "markers"))
             out.append(f"| {c} | {sm('a_injected')} | {sm('b_records')} | {sm('db_rows')} | "
-                       f"{sum(x['verdict'] == 'confirmed read' for x in lk)} | {sum(x['verdict'] == 'unexplained' for x in lk)} |")
+                       f"{sum(x['verdict'] == 'confirmed read' for x in lk)} | {sum(x['verdict'] == 'unexplained' for x in lk)} | {sum(x['verdict'] == 'unread' for x in lk)} |")
         out.append("")
     print("\n".join(out))
 

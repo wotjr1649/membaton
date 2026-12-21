@@ -2295,7 +2295,7 @@ fn a_path_that_exists_nowhere_is_removed_from_the_fields_and_its_item_stays() {
 
 // ---- 0009 B7: the rule skip, in shadow mode ----
 
-/// A session that is clean by every condition: main pushed with an upstream, a commit made after the previous checkpoint
+/// A session that is clean by every condition: main pushed with an upstream, a commit made after the document's last edit
 /// and pushed, one modified file, nothing live for the session. Not yet stopped.
 struct Scn {
     lab: Lab,
@@ -3194,7 +3194,7 @@ fn a_credentials_json_that_cannot_be_deleted_stops_claude_before_a_call_after_on
     assert_eq!(lab.meta("summary_stop_cause_claude"), None);
 }
 
-// ---- 0011: the previous checkpoint, its sources and source_gone ----
+// ---- 0011, kept for the document (0028): fit rows, pending sessions and a run with a hook firing during its call ----
 
 fn project_of(lab: &Lab) -> String {
     scope::scope_id(&lab.repo.join(".git").to_string_lossy())
