@@ -4,16 +4,15 @@ Follow [process](../../specs/process.md). One Cargo command at a time under `tet
 
 | Step | Deliverable | Gate |
 | --- | --- | --- |
-| P0 | Intent, spec, plan, owner approval and grace and retirement rulings (U234), independent audit, adversarial review | Audit PASS and review ACCEPT recorded in [status](status.md) before any edit outside these documents |
-| P1 | Spec 1, 2 and the added part of 6: schema 13's new objects, seed and held-head expiry, the document store and edits, `handoff_edit` replacing `work_checkpoint`; storage and mcp-tools contracts. Task and checkpoint code keeps running on its untouched tables | Step review ACCEPT, then a normal push |
-| P2 | Spec 3: the summarizer edits the document and writes no checkpoint; summarizer-runs contract | Step review ACCEPT, then a normal push |
-| P3 | Spec 4: start, prompt, ack, ledger, reduction, freshness, recent turns, `handoff_none`; injection, delivery and hosts contracts. The task block, index and controls stay until P4 | Step review ACCEPT, then a normal push |
-| P4 | Spec 5, 7, 8, 9 and the removed part of 6: retirement sweep with the schema drops in the same step as their last readers (code, tests, settings, doctor, CLI, contracts, decision rows), forget and purge against documents, harness self-check | Step review ACCEPT, then a normal push |
-| P5 | Spec 11 integration checks, whole-change review; close with the next action named | Status updated and pushed |
+| P0 | Intent, spec, plan, owner approval and rulings (U234), independent audit, adversarial review | Audit PASS and review ACCEPT recorded in [status](status.md) before any edit outside these documents |
+| P1 | Additive: schema 13's new objects and seed (spec 6), the document store and edits (spec 1, 2), exclusion, forget, purge and clear against documents and `handoff show` and `clear` (spec 8); storage, scope-session and cli contracts. No writer or reader of checkpoints or tasks changes; legacy rows keep their protected sentinel | Step review ACCEPT, then a normal push |
+| P2 | Cutover: the summarizer edits the document (spec 3), `handoff_edit` replaces `work_checkpoint`, injection, ack and ledger switch to the document (spec 4), and every checkpoint and task path that depended on new checkpoints goes in the same step (task state, index, continue, finished block, recheck, delta head, outcome codes, controls, idle closure), with held-head expiry and the schema drops (spec 6 Removed); their tests are deleted or rewritten; summarizer-runs, injection, delivery, hosts and mcp-tools contracts | Step review ACCEPT, then a normal push |
+| P3 | Sweep: remaining retirements (spec 5: settings, doctor, CLI, search, overview, daemon, network-auth, decision rows), legacy exceptions (spec 7), harness self-check (spec 9) | Step review ACCEPT, then a normal push |
+| P4 | Spec 11 integration checks, whole-change review; close with the next action named | Status updated and pushed |
 
-Every push passes the full suite: a schema object, setting or path is removed only in the step that removes its last reader. No release happens between P1 and P5, so the schema-13 migration takes its final form in P4; databases migrated by an intermediate build exist only in tests.
+Every push passes the full suite: a schema object, setting, writer or path is removed only in the step that removes its last reader and every test that relies on it. No release happens between P1 and P4, so the schema-13 migration takes its final form in P2; databases migrated by an intermediate build exist only in tests.
 
-## Decision rows at P4
+## Decision rows at P3
 
 | Class | Rows |
 | --- | --- |
