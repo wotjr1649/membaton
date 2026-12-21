@@ -562,11 +562,11 @@ pub fn utc_labels() -> membaton::localtime::TestZone {
     membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable)
 }
 
-// ---- 0028 P2: the objects of schema 12 that schema 13 dropped (tasks), for the fixtures of the migration and its seed ----
+// ---- 0028 P2: the objects of schema 12 that schema 13 dropped (tasks), for the fixtures of the migration ----
 
 /// Gives a schema-13 database back the task objects its migration drops (as schema 12 had them: the `task` table, `memory.task_id`, `memory_range`, the
-/// session, turn and ledger task columns, `session.recv_rowid`, and the checkpoint index with its protected group), so the seed, which reads them, and
-/// the `to_schema_N` chain below schema 12 have something to read and drop. Nothing writes these objects any more.
+/// session, turn and ledger task columns, `session.recv_rowid`, and the checkpoint index with its protected group), so the migration's release and drops
+/// and the `to_schema_N` chain below schema 12 have something to read and drop. Nothing writes these objects any more.
 pub fn add_task_objects(conn: &Connection) {
     conn.execute_batch(
         "DROP INDEX memory_ckpt_worktree;
