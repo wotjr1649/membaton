@@ -1,6 +1,6 @@
 # Knowledge core
 
-The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U245](decisions.md#u245).
+The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
 **Status: approved, not built.** The stages of [change 0032](../changes/0032-general-memory/plan.md#stages-after-this-change) build it. Until a stage ships, the contract in the last table stays in force for what exists, and this file binds only new work.
 
@@ -8,7 +8,7 @@ The contract for MemBaton's long-term memory: what is stored, how it is checked,
 
 - A **source** is where a claim came from: the bounded excerpts of a closed turn ([capture](summarizer-runs.md#capture)), a direct record by an agent or the CLI, or, from T5, a document or tool output the user put on an allow-list. An excerpt's text is deleted once used; the item keeps its origin (host, session, turn, time) without text.
 - An **item** is one claim, small enough that correcting it leaves every other claim alone.
-- A **relation** is `supersedes` (item to item) or `derived_from` (item to source or item). There is no other graph.
+- A **relation** is `supersedes` (item to item) or `derived_from` (item to source or item, written from T2). There is no other graph.
 
 | Kind | Holds |
 | --- | --- |
@@ -19,7 +19,7 @@ The contract for MemBaton's long-term memory: what is stored, how it is checked,
 | `preference` | How the user wants to work; always standing |
 | `work` | Unfinished work of one worktree: goal, changed, agreed, tried, open, next |
 
-An item has a kind, a scope, an optional topic, a title, a body, search words, a state, a verification, a standing mark, a revision, a writer, its anchors, the time the claim holds from and to when known, and its recorded, verified and expiry times.
+An item has a kind, a scope, an optional topic, a title, a body, search words, a state, a verification, a standing mark, a revision, a writer, its anchors, the time the claim holds from and to when known (from T2), and its recorded, verified and expiry times.
 
 A `decision` can be **standing** and a `preference` always is. The rules of [standing decisions](storage.md#standing-decisions) apply to both unchanged: the strong quote that makes one, the topic's pair, the admission limits, retirement, restoration, labels and notices. A conflict, drift or age only labels a standing item and never hides it.
 
@@ -42,7 +42,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - Reading, injection, an agent's assurance, an edit of another item and a new commit alone never verify.
 - A read may find an `anchored` item `drifted`. That is judged for the worktree that reads, since another branch can still hold the lines, and the label goes when the lines are back there. The check is bounded, and an item not checked in time is shown as `anchored`. Nothing a read does extends an item.
 - A new revision has only the verification and the anchors its own write earns, else it is `unverified`; nothing is carried over from the one before.
-- `conflicted` ends with a write that supersedes one of the two by id, on the user's words, or when the other item expires or is no longer active.
+- `conflicted` ends with a `confirmed` write, by topic or by the id of either side, which replaces both ([U246](decisions.md#u246)), or when the other item expires or is no longer active.
 
 ## Lifetimes
 
@@ -64,9 +64,11 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 - A correction supersedes the old item in the transaction that writes the new one, by topic or by id. A write that names an id or revision other than the active item's is refused with the current one, as today. Any other write on the topic of an active item supersedes it, with these exceptions, looked at in this order:
   1. The active item is standing or was entered through the CLI: today's protection holds ([storage](storage.md#standing-decisions)).
   2. The new claim's source is older than the active item's: nothing is stored. A late turn never undoes newer knowledge. The time of a source is the write for a direct record and the turn's close for an excerpt.
-  3. The active item is `confirmed` and the write is not: the active item stays as it is, and the new one is stored `conflicted`.
-  4. The write names neither the active item's id nor its revision, and comes from another session that began before the active item was recorded, so it may not have known it, and the write is not `confirmed`: both become `conflicted`.
-- The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them, and the summarizer adds them when it next handles that project, in a call it makes anyway.
+  3. The topic already holds two items in conflict and the write is not `confirmed`: it is refused, and the answer names both.
+  4. The active item is `confirmed` and the write is not: the active item stays as it is, and the new one is stored `conflicted`.
+  5. The write names neither the active item's id nor its revision, and comes from another session that began before the active item was recorded and was never given it, so it did not know it, and the write is not `confirmed`: both become `conflicted`.
+- A write that says what the active item says stores nothing when it verifies nothing, or when the active item is `confirmed` and the write is not.
+- The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them, and from T2 the summarizer adds them when it next handles that project, in a call it makes anyway.
 - **Recalled memory is not new knowledge.** The summarizer is told which items a session was shown. Repeating one stores nothing and verifies nothing. From T3, a turn that read another project's memory gives only the user's typed text as a source, to items and to the handoff document alike.
 
 ## Search
@@ -90,7 +92,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 - Who may forget, and how a forget is restored, stay as the forget rules of [storage](storage.md#lifetime-rules) say: an agent forgets only what agents wrote, and a forget can be restored within grace. A restore brings back neither removed handoff entries nor consumed excerpts.
 - One transaction hides the item, its chain, every item derived from it, and their search words and index rows, with today's plan and confirmation when others are affected. These keep the item from being written back:
-  - Today's topic and event tombstones stay, and the summarizer's writes respect them as an agent's do. Forgetting an item without a topic leaves one on the digest of its normalized title and body, which every write checks in the same way.
+  - Today's topic and event tombstones stay, and the summarizer's writes respect them as an agent's do. Forgetting an item without a topic leaves one on the digest of the normalized title and body of each row of its chain, which every write checks in the same way.
   - A generation number is raised, so a summary already running is refused.
   - Waiting excerpts of every session that wrote the item or was shown it are consumed without a summary, as a clear does today, and the answer says how many. Other sessions' excerpts go on.
 - Handoff entries that record the item go in the same transaction (next section).
@@ -100,8 +102,8 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 Until T4 the handoff document stays, with the changes the owner placed at T1 and T2 ([U245](decisions.md#u245)):
 
-- **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, never makes the document say that nothing is open, and is deleted by prune `retention.grace` later; `retention apply` recomputes each.
-- **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting or superseding the item removes the entry in the same transaction. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
+- **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, is deleted by prune `retention.grace` later, and never makes the document say that nothing is open, also not once deleted; `retention apply` recomputes each.
+- **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting, retiring or correcting the item removes the entry in the same transaction; a new revision with the same text takes it over. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
 - **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one.
 
 From T4 the document a session starts with is rendered from the worktree's `work` items and the project's standing items, so it holds no second copy, within the budgets of [injection](injection.md). It never states that work is finished because a section is empty. Whether `work` needs a named task boundary is decided there, on evaluation E10.
@@ -118,7 +120,7 @@ From T4 the document a session starts with is rendered from the worktree's `work
 
 | Stage | Kinds written, and by whom | Replaces or extends |
 | --- | --- | --- |
-| T1 | All but `work`, by agents and the CLI | Decision rows, their lifetime and forget rules ([storage](storage.md)), except the standing rules, which stay; the record, detail and forget tools and the wordings of a recall ([mcp-tools](mcp-tools.md)); indexed text ([search](search.md)); renewal and copies in the handoff document |
+| T1 | All but `work`, by agents and the CLI (`preference` by agents only, since the CLI makes no standing item) | Decision rows, their lifetime and forget rules ([storage](storage.md)), except the standing rules, which stay; the record, detail and forget tools and the wordings of a recall ([mcp-tools](mcp-tools.md)); indexed text ([search](search.md)); renewal and copies in the handoff document |
 | T2 | `decision`, `fact`, `lesson`, `reference`, also by the summarizer | What a run reads and changes ([summarizer-runs](summarizer-runs.md)) |
 | T3 | As before | Index entries and their detail; the block on other projects ([network-auth](network-auth.md), [scope-session](scope-session.md)) |
 | T4 | `work` | Handoff documents ([storage](storage.md#handoff-documents)), [injection](injection.md), [delivery](delivery.md); legacy checkpoint reading |

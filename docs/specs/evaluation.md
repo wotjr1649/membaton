@@ -26,7 +26,7 @@ What each stage of the [knowledge core](knowledge.md) must show, declared before
 | E10 | Work on A, then B, then A again | By script: B's start holds no rule of A's work and the reverse, and A's open and next items return. Behavior, *paid*: back on A, at least 7 of 8 runs keep A's rules and use none of B's | T4 |
 | E11 | The handoff scenarios of [0030](../changes/0030-document-reevaluation/spec.md), same criteria, *paid* | No criterion that 0030 met is missed | T4 |
 | E12 | Cost: calls and tokens by outcome, injected tokens per session, fixed cost of the tools | Fixed cost inside its [limit](mcp-tools.md); the rest is reported and the owner sets the cap | T2 |
-| E13 | Writes on one topic: a late turn (from T2), a stale revision, a session that did not know the active item, one that names it, an unverified write against a confirmed item | Each ends as the order in [writing](knowledge.md#writing-and-correcting) says; no conflicted item is injected; a write by id ends the conflict | T1, T2 |
+| E13 | Writes on one topic: a late turn (from T2), a stale revision, a session that did not know the active item, one that names it, an unverified write against a confirmed item | Each ends as the order in [writing](knowledge.md#writing-and-correcting) says; no conflicted item is injected; a confirmed write, by topic or by id, ends the conflict | T1, T2 |
 | E14 | Live decisions of the old schema are carried over: ordinary, standing, written by the user | Same ids, text, expiry and standing mark; verification as [moving](knowledge.md#moving-to-the-core) says; recalled as before | T1 |
 | E15 | A personal item | Made only on the user's words; appears in every project with its origin; gone everywhere once withdrawn | T5 |
 
