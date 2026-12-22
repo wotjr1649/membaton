@@ -3391,12 +3391,12 @@ fn the_session_only_fallback_closes_no_session_with_a_real_open_turn_and_still_c
     p4f1_stored(&lab);
     lab.check(lab.t + 7 * MIN);
     assert_eq!((p4f1_row(&lab, "A").0, lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (None, Some("1"), Some("0"), None));
-    // no turn row at all (the old state): the fallback is as it was
+    // no turn row at all (the old state): the fallback ends the turn and makes nothing wait
     let lab = Lab::new(json!({"daily_calls": 0}));
     p4f1_stored(&lab);
     lab.sql("DELETE FROM turn");
     lab.check(lab.t + 7 * MIN);
-    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some(), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), true, true));
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms"), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), None, true));
 }
 
 /// 0023 section 1: under an empty or a truly absent list the cursor-only fallback still ends the idle turn of a session (the prompt hook set
@@ -3525,7 +3525,7 @@ fn a_file_that_changed_after_the_session_only_fallback_read_it_grants_no_stale_c
     assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "stop_seq").as_deref(), lab.col("A", "pending_ms")), (Some("1"), Some("0"), None), "the turn the file now shows open is not closed");
     append(&tp, &[ca("MARK-A"), cend()]);
     lab.check(w + MIN);
-    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some()), (Some("0"), true), "the next look closes it once it ended");
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms")), (Some("0"), None), "the next look closes it once it ended");
 }
 
 
@@ -3555,7 +3555,7 @@ fn a_record_written_after_the_session_only_fallback_judged_the_end_grants_no_sta
     // the turn then really ends: the next look closes it
     append(&tp, &[ca("MARK-A"), cend()]);
     lab.check(w + MIN);
-    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms").is_some(), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), true, true), "the next look closes it");
+    assert_eq!((lab.col("A", "turn_open").as_deref(), lab.col("A", "pending_ms"), lab.col("A", "stop_seq").as_deref() != Some("0")), (Some("0"), None, true), "the next look closes it");
     assert_eq!(delivery(&lab), "delivered", "with its delivery follow-up");
 }
 
@@ -3599,4 +3599,207 @@ fn a_codex_late_file_idle_close_in_a_paused_session_updates_pending_and_stop_wit
     lab.reopen();
     lab.check(w + 2 * MIN);
     assert_eq!(p4f1_state(&lab, "A").iter().enumerate().filter(|(i, _)| *i != 3).map(|(_, v)| v.clone()).collect::<Vec<_>>(), settled.iter().enumerate().filter(|(i, _)| *i != 3).map(|(_, v)| v.clone()).collect::<Vec<_>>(), "a restart and a look change nothing");
+}
+
+// ---- 0033: a session waits for a summary only while it holds a closed turn; the document states what is recorded ----
+
+/// No mark on the session, and doctor counts none.
+fn nothing_waits(lab: &Lab, sid: &str, now: i64, tag: &str) {
+    assert_eq!(lab.col(sid, "pending_ms"), None, "{tag}");
+    let line = p4f1_doctor(lab, now);
+    assert!(line.contains("0 pending ("), "{tag}: {line}");
+}
+
+#[test]
+fn a_consumed_flagged_session_that_the_idle_check_closes_waits_for_no_summary() {
+    let (lab, tp, t) = legacy_lab("pending_ms=1000, turn_open=1");
+    lab.check(t + MIN);
+    assert_eq!((lab.col("A", "legacy").as_deref(), skipped_legacy(&lab), lab.col("A", "pending_ms")), (Some("0"), 1, None));
+    append(&tp, &[cu("MARK-NEXT"), ca("MARK-A"), cend()]);
+    lab.check(t + 90 * MIN);
+    assert_eq!(lab.col("A", "turn_open").as_deref(), Some("0"), "the idle check ended the turn");
+    nothing_waits(&lab, "A", t + 90 * MIN, "consumed");
+}
+
+#[test]
+fn the_idle_close_of_a_session_with_no_turn_row_marks_nothing_with_a_backend_listed_on_both_hosts() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(host, "A", &tp, t);
+        append(&tp, &[cu("OLD"), cend()]);
+        lab.prompt(host, "A", &tp, "p1", "MARK-P1", t + 1000);
+        lab.sql("DELETE FROM turn");
+        lab.check(t + 90 * MIN);
+        assert_eq!(lab.col("A", "turn_open").as_deref(), Some("0"), "{host:?}: the idle check ended the turn");
+        nothing_waits(&lab, "A", t + 90 * MIN, &format!("{host:?}"));
+    }
+}
+
+#[test]
+fn a_stop_that_matches_no_turn_beside_an_open_one_marks_nothing_and_the_turns_own_stop_does() {
+    for id in [Some("other"), None] {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(Host::Claude, "A", &tp, t);
+        lab.prompt(Host::Claude, "A", &tp, "p1", "MARK-P1", t + 1000);
+        let mut stop = lab.req(Host::Claude, "stop", "A", &tp);
+        stop.rid = id.and_then(|i| rid(Host::Claude, i));
+        lab.core.hook_at(Host::Claude, &stop, t + 2000);
+        assert_eq!(lab.rows("A"), 1, "{id:?}");
+        nothing_waits(&lab, "A", t + 2000, &format!("{id:?}"));
+        lab.stop(Host::Claude, "A", &tp, "p1", Some("MARK-A1"), t + 3000);
+        assert_eq!(lab.col("A", "pending_ms"), Some((t + 3000).to_string()), "{id:?}");
+    }
+}
+
+#[test]
+fn a_second_stop_during_the_call_of_the_last_closed_turn_leaves_nothing_waiting_unless_it_changes_the_answer() {
+    let cases = [("no identity", None, None, false), ("no answer", Some("p1"), None, false), ("the same answer", Some("p1"), Some("MARK-A1"), false), ("another answer", Some("p1"), Some("MARK-B"), true)];
+    for (tag, id, answer, stays) in cases {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        lab.start(Host::Claude, "A", &tp, t);
+        lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
+        lab.sql("UPDATE session SET handoff=1");
+        let mut again = lab.req(Host::Claude, "stop", "A", &tp);
+        again.rid = id.and_then(|i| rid(Host::Claude, i));
+        again.answer = answer.map(|a: &str| a.into());
+        let weak = Arc::downgrade(&lab.core);
+        lab.tap(move || drop(weak.upgrade().unwrap().hook_at(Host::Claude, &again, t + 5000)));
+        lab.check(t + 20 * MIN);
+        if stays {
+            assert_eq!((lab.rows("A"), lab.col("A", "pending_ms").is_some(), lab.outcomes()), (1, true, vec!["stale".to_string()]), "{tag}");
+        } else {
+            assert_eq!((lab.rows("A"), lab.col("A", "handoff").as_deref(), lab.outcomes()), (0, Some("0"), vec!["written".to_string()]), "{tag}");
+            nothing_waits(&lab, "A", t + 20 * MIN, tag);
+        }
+    }
+}
+
+#[test]
+fn a_stop_whose_capture_comes_after_the_older_turns_call_marks_its_turn_and_it_is_summarized() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
+    lab.prompt(Host::Claude, "A", &tp, "p2", "MARK-P2", t + 3000);
+    lab.sql("UPDATE session SET handoff=1");
+    let stop = |lab: &Lab| {
+        let mut r = lab.req(Host::Claude, "stop", "A", &tp);
+        (r.rid, r.answer) = (rid(Host::Claude, "p2"), Some("MARK-A2".into()));
+        r
+    };
+    // the two halves of the Stop, on either side of the end of the call: the hook during it, the capture after it
+    let (weak, r, seen) = (Arc::downgrade(&lab.core), stop(&lab), Arc::new(Mutex::new(None)));
+    let slot = seen.clone();
+    lab.tap(move || {
+        let core = weak.upgrade().unwrap();
+        let ses = membaton::scope::load_session(&core.conn(), Host::Claude, "A").unwrap().unwrap();
+        summarizer::on_hook(&core, &ses, false, &r, t + 5000).unwrap();
+        *slot.lock().unwrap() = Some(ses);
+    });
+    lab.check(t + 20 * MIN);
+    assert_eq!((lab.rows("A"), lab.outcomes()), (1, vec!["written".to_string()]));
+    let ses = seen.lock().unwrap().take().unwrap();
+    summarizer::turn::on_stop(&lab.core, &ses, &stop(&lab), t + 5000).unwrap();
+    summarizer::turn::attribute(&lab.core).unwrap();
+    assert!(lab.col("A", "pending_ms").is_some(), "the turn it closed waits");
+    lab.check(t + 40 * MIN);
+    assert_eq!((lab.fake.inputs().len(), lab.rows("A")), (2, 0));
+    assert!(lab.fake.inputs()[1].contains("MARK-P2"));
+    nothing_waits(&lab, "A", t + 40 * MIN, "summarized");
+}
+
+#[test]
+fn at_daemon_start_a_session_that_waits_with_no_closed_turn_is_released_and_no_other() {
+    for list in [json!({"backends": ["anthropic"]}), json!({"backends": []})] {
+        let lab = Lab::new(json!({}));
+        let t = lab.t;
+        let [a, b, c, open] = ["a", "b", "c", "d"].map(|n| lab.transcript(n));
+        lab.start(Host::Claude, "B", &b, t);
+        lab.turn(Host::Claude, "B", &b, "p1", "MARK-P1", "MARK-A1", t + 1000);
+        lab.start(Host::Claude, "A", &a, t);
+        lab.start(Host::Claude, "C", &c, t);
+        lab.start(Host::Claude, "D", &open, t);
+        lab.prompt(Host::Claude, "D", &open, "d1", "MARK-D", t + 3000);
+        lab.sql(
+            "UPDATE session SET pending_ms=1000, handoff=1, retry_ms=5, retry_reason='transient', wait_id=9, wait_reason='transient', hold_reason='policy', hold_record_sha='[[5,5]]'
+               WHERE session_id IN ('A', 'B', 'C');
+             UPDATE session SET legacy=1 WHERE session_id='C'",
+        );
+        p2f4_configure(&lab, list.clone());
+        let row = |sid: &str| ["pending_ms", "handoff", "retry_ms", "retry_reason", "wait_id", "wait_reason", "hold_reason", "turn_open", "legacy"].map(|c| lab.col(sid, c));
+        let kept = ["B", "C", "D"].map(row);
+        summarizer::at_start(&lab.core).unwrap();
+        let none: Option<String> = None;
+        assert_eq!(row("A")[..7], [none.clone(), Some("0".into()), none.clone(), none.clone(), none.clone(), none.clone(), none], "{list}");
+        assert_eq!(["B", "C", "D"].map(row), kept, "{list}");
+        assert_eq!((lab.n("SELECT count(*) FROM session"), lab.n("SELECT count(*) FROM turn"), lab.outcomes().len()), (4, 2, 0), "{list}");
+    }
+}
+
+#[test]
+fn a_failed_release_at_daemon_start_has_its_own_line_and_the_other_start_work_still_runs() {
+    let lab = Lab::new(json!({}));
+    let tp = lab.transcript("a");
+    lab.start(Host::Claude, "A", &tp, lab.t);
+    lab.sql(
+        "UPDATE session SET pending_ms=1000;
+         INSERT INTO meta(k, v) VALUES ('summary_stop_cause', 'x');
+         CREATE TRIGGER release_fault BEFORE UPDATE OF pending_ms ON session BEGIN SELECT RAISE(ABORT, 'synthetic release fault'); END",
+    );
+    summarizer::at_start(&lab.core).unwrap();
+    let log = lab.log_text();
+    assert!(log.contains("releasing pending state without a closed turn failed: database error: synthetic release fault"), "{log}");
+    assert_eq!(lab.n("SELECT count(*) FROM meta WHERE k='summary_stop_cause'"), 0);
+}
+
+#[test]
+fn a_released_session_old_enough_is_pruned_once_its_transcript_is_gone_or_fully_read() {
+    let lab = Lab::new(json!({}));
+    for sid in ["gone", "read", "longer"] {
+        let tp = lab.transcript(sid);
+        lab.start(Host::Claude, sid, &tp, lab.t);
+        append(&tp, &[cu("OLD")]);
+    }
+    let len = std::fs::metadata(lab.transcript("read")).unwrap().len();
+    lab.sql(&format!("UPDATE session SET pending_ms=1000, last_seen_ms=0, summary_offset=0; UPDATE session SET summary_offset={len} WHERE session_id='read'"));
+    std::fs::remove_file(lab.transcript("gone")).unwrap();
+    summarizer::at_start(&lab.core).unwrap();
+    // past the quiet time of a transcript with no recorded process
+    lab.core.admin_memory("prune", &json!({}), policy::wall_ms() + 120 * MIN).unwrap();
+    let left: Vec<String> = lab.core.conn().prepare("SELECT session_id FROM session").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(left, ["longer"]);
+}
+
+#[test]
+fn a_document_with_no_open_or_next_item_says_so_at_a_start_in_the_delta_and_in_handoff_show() {
+    use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
+    const LINE: &str = "No open or next items.";
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    let (project, worktree): (String, String) = lab.core.conn().query_row("SELECT project_id, worktree_id FROM session", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let edit = |add: &[(Section, &str)], remove: &[i64], w: i64| {
+        let who = Who { actor: Actor::Agent, host: "claude", session: Some("A") };
+        let e = Edit { goal: Some("Add the parser"), add: add.to_vec(), remove: remove.to_vec(), event_id: None };
+        let ctx = Ctx { token: None, language: None, retention_ms: 24 * 60 * MIN };
+        handoff::edit(&mut lab.core.conn(), &project, &worktree, &who, &e, &ctx, w).unwrap().doc.unwrap()
+    };
+    let start = |sid: &str, w: i64| lab.core.hook_at(Host::Claude, &lab.req(Host::Claude, "session-start", sid, &lab.transcript(sid)), w).output;
+    let show = |w: i64| lab.core.admin_memory("handoff-show", &json!({"cwd": lab.repo.to_string_lossy()}), w).unwrap()["text"].as_str().unwrap().to_string();
+    let doc = edit(&[(Section::Changed, "parser.rs"), (Section::Open, "wire the flag"), (Section::Next, "run the tests")], &[], t + 1000);
+    for text in [start("B", t + 2000), show(t + 2000)] {
+        assert!(text.contains("wire the flag") && !text.contains(LINE) && !text.contains("Finished work"), "{text}");
+    }
+    let done: Vec<i64> = doc.items.iter().filter(|i| i.section != Section::Changed).map(|i| i.id).collect();
+    edit(&[], &done, t + 3000);
+    let mut prompt = lab.req(Host::Claude, "prompt", "B", &lab.transcript("B"));
+    (prompt.rid, prompt.prompt) = (rid(Host::Claude, "b1"), Some("go on".into()));
+    let delta = lab.core.hook_at(Host::Claude, &prompt, t + 4000).output;
+    for text in [delta, start("C", t + 5000), show(t + 5000)] {
+        assert!(text.contains(LINE) && text.contains("Goal: Add the parser") && !text.contains("Finished work"), "{text}");
+    }
+    assert_eq!(show(t + 5000).lines().nth(1), Some(LINE));
 }

@@ -100,7 +100,7 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 
 Until T4 the handoff document stays, with the changes the owner placed at T1 and T2 ([U245](decisions.md#u245)):
 
-- **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, never makes the document look finished, and is deleted by prune `retention.grace` later; `retention apply` recomputes each.
+- **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, never makes the document say that nothing is open, and is deleted by prune `retention.grace` later; `retention apply` recomputes each.
 - **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting or superseding the item removes the entry in the same transaction. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
 - **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one.
 

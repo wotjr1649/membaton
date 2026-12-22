@@ -710,7 +710,7 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
     if stop {
         core.summarizer.reload();
     }
-    // `[]` is the pause: nothing is captured and nothing held is deleted; under the list error Stop still sets pending
+    // `[]` is the pause: nothing is captured and nothing held is deleted; the list error is not the pause
     let none = core.summarizer.settings().backends.is_ok_and(|l| l.is_empty());
     // used only in its stored form, absolute, and naming a regular file
     // one look at the file, before the connection is taken: a regular file (given), or absent (a candidate to offer, U116)
@@ -801,9 +801,11 @@ pub fn on_hook(core: &Core, ses: &Session, new: bool, r: &HookRequest, w: i64) -
                     tx.execute("DELETE FROM meta WHERE k=?1", [open_key(key.0, key.1)])?;
                 }
             } else {
-                // the pending mark needs a stored transcript path; a session without one (Codex --ephemeral) is due from its closed turns, not from this mark
+                // a session waits for a summary only while it holds a closed turn, and the capture marks it in the transaction that closes the turn: this
+                // hook marks one that holds a closed turn already, and a flagged legacy range, which is read from a stored transcript path
                 tx.execute(
-                    "UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2 AND transcript_path IS NOT NULL",
+                    "UPDATE session SET pending_ms=coalesce(pending_ms, ?3) WHERE host=?1 AND session_id=?2
+                       AND ((legacy=1 AND transcript_path IS NOT NULL) OR EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL))",
                     params![key.0, key.1, w],
                 )?;
             }
@@ -1038,10 +1040,13 @@ pub fn spawn(core: Arc<Core>) -> std::thread::JoinHandle<()> {
 /// At daemon start, before any hook is served: a `.credentials.json` in MemBaton's Claude folder is deleted (a failure
 /// is logged and retried at the next start or call), and the 0001 stop, pause and notice keys and the dropped Claude
 /// link record are deleted, not converted (U37, U38). A stop or pause they held is dropped; the checks
-/// before each call find it again.
+/// before each call find it again. A session that waits for a summary with no closed turn is released first (`turn::release_stuck`).
 pub fn at_start(core: &Core) -> rusqlite::Result<()> {
     if let Err(c) = clear_claude(core, "-") {
         log(core, "-", &format!("{c}; retried at the next start or claude call"));
+    }
+    if let Err(e) = turn::release_stuck(core) {
+        log(core, "-", &format!("releasing pending state without a closed turn failed: database error: {e}"));
     }
     core.conn().execute(
         "DELETE FROM meta WHERE k IN ('summary_stop_cause', 'summary_stop_ms', 'summary_limit_until', 'summary_limit_backend', 'summary_claude_cred',
@@ -1090,7 +1095,7 @@ fn pass(core: &Core, now: &dyn Fn() -> i64) -> rusqlite::Result<()> {
     let list: &[String] = match &s.backends {
         Ok(_) if s.leftover_daily_stop => &[],
         Ok(l) => l,
-        // the list error stops all runs; Stop still sets pending
+        // the list error stops all runs; turns are still captured, so a closed turn still makes its session pending
         Err(_) => &[],
     };
     // a round ends when it has examined every pending session; a round the run bound cut off continues at the next check
@@ -1404,7 +1409,6 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
             stood.push((host, sid));
         }
     }
-    let paused = s.backends.as_ref().is_ok_and(|l| l.is_empty());
     type Open = (String, String, String, i64, i64, Option<i64>, Option<i64>, i64);
     let rows: Vec<Open> = {
         let conn = core.conn();
@@ -1449,14 +1453,15 @@ fn stand_ins(core: &Core, s: &SummarizerSettings, w: i64) -> rusqlite::Result<()
             // a session with an open turn row is ended by that row's own guarded close (above) and by nothing older: this cursor-only fallback is
             // for the session with no open row, and only while the session is as it was read (hook generation, path, cursor), so a prompt that
             // registered after the read and has not been captured yet is never closed by it
-            // under the pause a non-legacy session that holds no turn row gets no pending mark (`?8`)
+            // it closes no turn, so only a session that holds a closed one is marked, and a flagged legacy range
             let n = tx.execute(
-                &format!("UPDATE session SET turn_open=0, stop_seq=?3,
-                   pending_ms=CASE WHEN ?8 AND legacy=0 AND {NO_TURN} THEN pending_ms ELSE coalesce(pending_ms, ?4) END,
+                "UPDATE session SET turn_open=0, stop_seq=?3,
+                   pending_ms=CASE WHEN legacy=1 OR EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL)
+                     THEN coalesce(pending_ms, ?4) ELSE pending_ms END,
                    stop_worktree=NULL, stop_branch=NULL, stop_head=NULL
                  WHERE host=?1 AND session_id=?2 AND turn_open=1 AND hook_seq=?5 AND transcript_path=?6 AND summary_offset=?7
-                   AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)"),
-                params![h, sid, seq, w, hook_seq, path, offset, paused],
+                   AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)",
+                params![h, sid, seq, w, hook_seq, path, offset],
             )?;
             tx.commit()?;
             if n == 0 {
@@ -1499,7 +1504,6 @@ struct Pending {
     item: i64,
     retry: Option<i64>,
     hold: Option<Hold>,
-    stop_seq: i64,
     stop_worktree: String,
     stop_branch: String,
     stop_head: Option<String>,
@@ -1514,7 +1518,7 @@ struct Pending {
     bind: i64,
 }
 
-const PENDING_COLUMNS: &str = "host, session_id, project_id, transcript_path, summary_offset, stop_seq, stop_worktree, stop_branch,
+const PENDING_COLUMNS: &str = "host, session_id, project_id, transcript_path, summary_offset, stop_worktree, stop_branch,
     stop_head, handoff, last_seen_ms, started_ms, summary_item, retry_ms, hold_reason, hold_record_sha, hold_settings_sha,
     worktree_id, hook_seq";
 
@@ -1527,18 +1531,17 @@ fn pending_of(r: &rusqlite::Row) -> rusqlite::Result<Pending> {
         path: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
         offset: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64,
         pos_null: r.get::<_, Option<i64>>(4)?.is_none(),
-        stop_seq: r.get(5)?,
-        stop_worktree: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-        stop_branch: r.get::<_, Option<String>>(7)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()),
-        stop_head: r.get(8)?,
-        handoff: r.get::<_, i64>(9)? != 0,
-        last_seen_ms: r.get(10)?,
-        started_ms: r.get(11)?,
-        item: r.get(12)?,
-        retry: r.get(13)?,
-        hold: r.get::<_, Option<String>>(14)?.map(|_| Hold { record_sha: r.get(15).unwrap_or(None), settings_sha: r.get(16).unwrap_or(None) }),
-        worktree: r.get(17)?,
-        hook_seq: r.get(18)?,
+        stop_worktree: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        stop_branch: r.get::<_, Option<String>>(6)?.unwrap_or_else(|| UNKNOWN_BRANCH.into()),
+        stop_head: r.get(7)?,
+        handoff: r.get::<_, i64>(8)? != 0,
+        last_seen_ms: r.get(9)?,
+        started_ms: r.get(10)?,
+        item: r.get(11)?,
+        retry: r.get(12)?,
+        hold: r.get::<_, Option<String>>(13)?.map(|_| Hold { record_sha: r.get(14).unwrap_or(None), settings_sha: r.get(15).unwrap_or(None) }),
+        worktree: r.get(16)?,
+        hook_seq: r.get(17)?,
         bind: 0,
     })
 }

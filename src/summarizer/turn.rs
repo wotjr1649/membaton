@@ -265,25 +265,16 @@ pub(crate) fn consume_closed(tx: &Connection, within: &crate::handoff::Within, k
         }
     }
     for (host, sid) in sessions {
-        release_hold(tx, &host, &sid)?;
-        tx.execute(
-            &format!(
-                "UPDATE session SET pending_ms=NULL, handoff=0, retry_ms=NULL, retry_reason=NULL, {}
-                  WHERE host=?1 AND session_id=?2 AND legacy=0 AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL)",
-                super::wait::END
-            ),
-            params![host, sid],
-        )?;
+        release(tx, &host, &sid)?;
     }
     Ok(rows.len())
 }
 
-/// Ends the drop from one session: a policy hold whose rows are all gone ends, the pending state of work that no closed row holds any more goes (a
-/// legacy session's own state is its completion's), and one `dropped_old` row of the log says how many turns went.
-fn settle(tx: &Connection, at: Option<(String, String, bool, i64)>, w: i64) -> rusqlite::Result<()> {
-    let Some((host, sid, false, n @ 1..)) = at else { return Ok(()) };
-    release_hold(tx, &host, &sid)?;
-    // the wait of that work ends with it, in the same cleanup, so a later Stop of a surviving open turn starts a fresh episode
+/// Ends the pending state of a session that holds no closed turn any more: a policy hold whose rows are all gone, the mark, the handoff mark, the
+/// retry and the wait episode (a legacy session's own state is its completion's). The wait of that work ends with it, so a later Stop of a surviving
+/// open turn starts a fresh one.
+fn release(tx: &Connection, host: &str, sid: &str) -> rusqlite::Result<()> {
+    release_hold(tx, host, sid)?;
     tx.execute(
         &format!(
             "UPDATE session SET pending_ms=NULL, handoff=0, retry_ms=NULL, retry_reason=NULL, {}
@@ -292,6 +283,32 @@ fn settle(tx: &Connection, at: Option<(String, String, bool, i64)>, w: i64) -> r
         ),
         params![host, sid],
     )?;
+    Ok(())
+}
+
+/// At daemon start: releases every session that waits and holds no closed turn. A database can hold such a mark, set for a Stop that closed
+/// nothing; no run can clear it, and it keeps the session from prune.
+pub(super) fn release_stuck(core: &Core) -> rusqlite::Result<()> {
+    let mut conn = core.conn();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stuck: Vec<(String, String)> = tx
+        .prepare(
+            "SELECT host, session_id FROM session s WHERE legacy=0 AND pending_ms IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM turn WHERE host=s.host AND session_id=s.session_id AND closed_ms IS NOT NULL)",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (host, sid) in &stuck {
+        release(&tx, host, sid)?;
+    }
+    tx.commit()
+}
+
+/// Ends the drop from one session: a policy hold whose rows are all gone ends, the pending state of work that no closed row holds any more goes (a
+/// legacy session's own state is its completion's), and one `dropped_old` row of the log says how many turns went.
+fn settle(tx: &Connection, at: Option<(String, String, bool, i64)>, w: i64) -> rusqlite::Result<()> {
+    let Some((host, sid, false, n @ 1..)) = at else { return Ok(()) };
+    release(tx, &host, &sid)?;
     tx.execute("INSERT INTO summary_log(at_ms, host, session_id, outcome, dropped_turns) VALUES (?1, ?2, ?3, 'dropped_old', ?4)", params![w, host, sid, n])?;
     Ok(())
 }
@@ -411,17 +428,6 @@ pub fn on_prompt(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlit
     tx.commit()
 }
 
-/// A Stop that matches no work, by an identity no row has or by none, leaves no pending state behind it (the hook that carried it set one before
-/// this capture) while the session holds no turn.
-fn orphan_stop(conn: &Connection, host: &str, sid: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2 AND legacy=0 AND pending_ms IS NOT NULL AND turn_open=0
-           AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2)",
-        params![host, sid],
-    )?;
-    Ok(())
-}
-
 /// A closing event (Stop, Claude StopFailure, Codex Interrupt; the hook process sends one as `stop`): it applies only to the row of its
 /// identity, closes it if it is open (once) and, for a Stop that carries an answer, sets the answer. Without an identity, or matching no row, it
 /// does nothing; it never creates a row.
@@ -430,7 +436,7 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
     if paused(core) {
         return Ok(());
     }
-    let Some(rid) = r.rid.as_deref() else { return orphan_stop(&core.conn(), host, sid) };
+    let Some(rid) = r.rid.as_deref() else { return Ok(()) };
     // an absent or null answer changes nothing; a string that is empty once digested replaces the answer with none
     let answer = r.answer.as_ref().map(|t| digest(core, &t.0));
     let end = transcript_end(core, ses, r).map(|e| e.1);
@@ -444,8 +450,7 @@ pub fn on_stop(core: &Core, ses: &Session, r: &HookRequest, w: i64) -> rusqlite:
         .query_row("SELECT turn, closed_ms, quiet, answer, answer_spans FROM turn WHERE host=?1 AND session_id=?2 AND rid=?3", params![host, sid, rid], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?)))
         .optional()?;
     let Some((turn, closed, quiet, had, had_spans)) = row else {
-        orphan_stop(&tx, host, sid)?;
-        return tx.commit();
+        return Ok(());
     };
     let closing = closed.is_none();
     // a digest that differs in its text or in its preserved spans replaces both

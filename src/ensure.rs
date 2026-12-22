@@ -7,6 +7,7 @@ use crate::{auth, settings};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::JobObjects::{JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
 
 /// A `/health` probe connects within 100 ms, then allows 1 s for the answer, both within the caller's deadline, as the relay
 /// does (0016 spec 6): a refused port costs one connect window, a listener that never answers one second.
@@ -19,7 +20,7 @@ const NO_WAIT_BUDGET: Duration = Duration::from_secs(1);
 const STOP_WAIT: Duration = Duration::from_secs(1);
 /// The cause while `upgrade.lock` is held.
 pub const UPDATING: &str = "an update is running";
-const ERROR_ACCESS_DENIED: i32 = 5;
+pub(crate) const ERROR_ACCESS_DENIED: i32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
@@ -321,25 +322,37 @@ impl Drop for Child {
 }
 
 /// Whether this process is in a job that neither allows breakaway nor kills on close (0010 section 10, Jobs): such a
-/// job, as the unelevated start's, cannot end the child and refuses `CREATE_BREAKAWAY_FROM_JOB`. Only the immediate job is read.
+/// job, as the unelevated start's, cannot end the child and refuses `CREATE_BREAKAWAY_FROM_JOB`.
 fn in_job_without_breakaway() -> bool {
-    use windows_sys::Win32::System::JobObjects::{
-        IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    };
+    job_limit_flags().is_some_and(|f| f & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) == 0)
+}
+
+/// Whether this process is in a job that ends what it holds when it closes and lets nothing break away: a daemon started
+/// here could not outlive it.
+pub fn job_refuses_breakaway() -> bool {
+    job_limit_flags().is_some_and(refuses_breakaway)
+}
+
+fn refuses_breakaway(flags: u32) -> bool {
+    flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0 && flags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) == 0
+}
+
+/// The limit flags of this process's job; `None` outside a job or when they cannot be read. Only the immediate job is read.
+fn job_limit_flags() -> Option<u32> {
+    use windows_sys::Win32::System::JobObjects::{IsProcessInJob, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, QueryInformationJobObject};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: a BOOL and a JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
     unsafe {
         let mut in_job = 0;
         if IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) == 0 || in_job == 0 {
-            return false;
+            return None;
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         let size = std::mem::size_of_val(&info) as u32;
         if QueryInformationJobObject(std::ptr::null_mut(), JobObjectExtendedLimitInformation, (&raw mut info).cast(), size, std::ptr::null_mut()) == 0 {
-            return false;
+            return None;
         }
-        info.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) == 0
+        Some(info.BasicLimitInformation.LimitFlags)
     }
 }
 
@@ -604,6 +617,17 @@ pub fn ensure_cli(home: &Home, exe: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a job that kills on close and lets nothing break away refuses a daemon that must outlive it.
+    #[test]
+    fn a_job_refuses_breakaway_when_it_kills_on_close_and_lets_nothing_break_away() {
+        const KILL: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        const OK: u32 = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        const SILENT: u32 = JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        for (flags, refuses) in [(0, false), (KILL, true), (OK, false), (SILENT, false), (KILL | OK, false), (KILL | SILENT, false), (KILL | OK | SILENT, false)] {
+            assert_eq!(refuses_breakaway(flags), refuses, "{flags:#x}");
+        }
+    }
 
     /// A polling pause (the token retry, the handoff's waits, the Codex grace) never sleeps past its deadline, and none
     /// starts once it has passed (0016 spec 6: nothing waits past it).

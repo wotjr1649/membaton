@@ -287,7 +287,8 @@ fn stop_failure_and_interrupt_inputs_close_the_turn_set_pending_and_print_nothin
     for (host, sid, event_name) in [("codex", "i1", "Interrupt"), ("claude", "i2", "StopFailure")] {
         let tp = t.path().join(format!("{sid}.jsonl"));
         std::fs::write(&tp, "{}\n").unwrap();
-        let body = |ev: &str| json!({"session_id": sid, "cwd": r.to_string_lossy(), "transcript_path": tp.to_string_lossy(), "hook_event_name": ev}).to_string().into_bytes();
+        // the prompt and its closing event name the same turn, as both hosts do: the session waits because that turn closed
+        let body = |ev: &str| json!({"session_id": sid, "cwd": r.to_string_lossy(), "transcript_path": tp.to_string_lossy(), "hook_event_name": ev, "prompt": "fix the parser", "prompt_id": "t1", "turn_id": "t1"}).to_string().into_bytes();
         let go = |event: &str, ev: &str| {
             let mut c = hook_cmd(home, host, event);
             c.env("CLAUDE_PROJECT_DIR", &r);

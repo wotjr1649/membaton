@@ -146,8 +146,8 @@ impl Document {
         self.items.iter().filter(move |i| i.section == s)
     }
 
-    /// Empty `open` and `next`.
-    pub fn finished(&self) -> bool {
+    /// Empty `open` and `next`: what the document records, not that the work is done.
+    pub fn nothing_open(&self) -> bool {
         self.section(Section::Open).next().is_none() && self.section(Section::Next).next().is_none()
     }
 
@@ -178,8 +178,8 @@ impl Document {
             _ => self.head_line(),
         };
         let mut out = vec![head];
-        if self.finished() {
-            out.push("Finished work (nothing open):".into());
+        if self.nothing_open() {
+            out.push("No open or next items.".into());
         }
         if !self.goal.is_empty() {
             out.push(format!("Goal: {}", self.goal));
@@ -194,7 +194,7 @@ impl Document {
         out.join("\n")
     }
 
-    /// The form `membaton handoff show` prints and the injection will carry: head line, the finished label, the goal and the
+    /// The form `membaton handoff show` prints and the injection will carry: head line, the line that says nothing is open or next, the goal and the
     /// sections that hold items, each item as `- [id] text`.
     pub fn render(&self) -> String {
         self.render_marked(None)

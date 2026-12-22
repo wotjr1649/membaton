@@ -2378,12 +2378,13 @@ def complete_record(host, f):
 
 
 DOC_HEAD = re.compile(r"^\[Handoff document · [^\]\n]*\]$", re.M)
-DOC_LINE = re.compile(r"^(Finished work \(nothing open\):|Goal: .*|(Changed|Agreed|Tried|Open|Next):|- \[\d+\] .*)$")
+# the line for a document with no open or next item reads differently between builds, and a run may compare builds: both are read
+DOC_LINE = re.compile(r"^(No open or next items\.|Finished work \(nothing open\):|Goal: .*|(Changed|Agreed|Tried|Open|Next):|- \[\d+\] .*)$")
 DOC_MARK = re.compile(r" · (\d+\+?) turns of other sessions not yet in it\]$")
 
 
 def injected_document(text):
-    """The last handoff document MemBaton injected, as (text, complete): its head line, the finished label, the goal and the
+    """The last handoff document MemBaton injected, as (text, complete): its head line, the line that says nothing is open or next, the goal and the
     sections with their `- [id] item` lines, stopping at the first other line (decision groups, delta rows, recent turns).
     complete (an absent order is evidence) only in a properly closed data block: a carried document keeps its goal, `agreed`,
     `open` and `next` whole, and an unclosed block may be cut by the host. None when no block shows a document head line."""
@@ -4791,7 +4792,8 @@ def selfcheck():
         check("order only in an other-worktree line", cpv(blk(head, "Goal: g", "Next:", "- [3] n", "[other worktree] total descending")), False)
         check("a block with no document is unknown", cpv(blk("Standing decisions (quoted from the user)", "- Order: total descending")), None)
         check("a legacy checkpoint line is not the document", cpv(blk(dl, "- [checkpoint · claude · #6] goal | next: desc")), None)
-        check("the finished label is part of the document", cpv(blk(head, "Finished work (nothing open):", "Goal: sorted descending")), True)
+        for label in ("No open or next items.", "Finished work (nothing open):"):
+            check(f"the line '{label}' is part of the document", cpv(blk(head, label, "Goal: sorted descending")), True)
         check("an unclosed block without the order is unknown", cpv(blk(head, "Goal: add export").rsplit("\n", 1)[0]), None)
         check("an unclosed block with the order is still positive", cpv(blk(head, "Goal: sort descending").rsplit("\n", 1)[0]), True)
         mk = lambda n: "[Handoff document · 2026-12-10 09:15 UTC · claude" + (f" · {n} turns of other sessions not yet in it" if n else "") + "]"

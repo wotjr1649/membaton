@@ -1250,14 +1250,14 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
     let held = exclusion::gate(core, p.host, sid)?;
     let mut conn = core.conn();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    type Cur = (i64, Option<String>, i64, String, bool, String);
+    type Cur = (Option<String>, i64, String, bool, String);
     let cur: Option<Cur> = tx
-        .query_row("SELECT stop_seq, transcript_path, fails, project_id, legacy, worktree_id FROM session WHERE host=?1 AND session_id=?2", params![h, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .query_row("SELECT transcript_path, fails, project_id, legacy, worktree_id FROM session WHERE host=?1 AND session_id=?2", params![h, sid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .optional()?;
     let mut rows = f.rows;
     let off = held || exclusion::is_off(&tx, &core.summarizer.home, h, sid)?;
     let rebased = bind_of(&tx, h, sid)? != p.bind;
-    let cur = cur.filter(|(_, path_now, _, project_now, legacy, worktree_now)| {
+    let cur = cur.filter(|(path_now, _, project_now, legacy, worktree_now)| {
         !off && !rebased && !legacy && path_now.as_deref() == (!p.path.is_empty()).then_some(p.path.as_str()) && *project_now == p.project_id && *worktree_now == p.worktree
     });
     let cur = match cur {
@@ -1285,7 +1285,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             r.outcome = "stale";
         }
     }
-    if let Some((seq_now, fails, ..)) = cur.as_ref().map(|(a, _, c, d, ..)| (*a, *c, d)) {
+    if let Some(fails) = cur.as_ref().map(|c| c.1) {
         // a refusal of the edit path (a conflicting event key or a limit the fitting should have kept: no real run reaches it): the rows are
         // kept and the call backs off like a failed one
         let refused = match &f.write {
@@ -1341,15 +1341,13 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
             )?;
         }
         if progress {
-            // the session's pending work ends with its last closed row, when no Stop came meanwhile
-            let rest: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL)", params![h, sid], |r| r.get(0))?;
-            if !rest && seq_now == p.stop_seq {
-                tx.execute("UPDATE session SET pending_ms=NULL WHERE host=?1 AND session_id=?2", params![h, sid])?;
-            }
-            // the handoff ends with the last closed row: a later group of the same wait is still due by it
-            if !rest {
-                tx.execute("UPDATE session SET handoff=0 WHERE host=?1 AND session_id=?2", params![h, sid])?;
-            }
+            // the session's pending work and its handoff end with its last closed row, whatever Stop came meanwhile (the capture of a Stop that closes
+            // a turn marks the session itself); while a row is left, a later group of the same wait is still due by the handoff
+            tx.execute(
+                "UPDATE session SET pending_ms=NULL, handoff=0
+                  WHERE host=?1 AND session_id=?2 AND NOT EXISTS (SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NOT NULL)",
+                params![h, sid],
+            )?;
         }
     }
     if let Some(cause) = f.stop {

@@ -674,7 +674,7 @@ fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut
     r.warn(item, format!("{}{more} (warning at {limit}, `{key}`); nothing is deleted or stopped at this size", named.join("; ")));
 }
 
-/// The handoff documents that hold anything, per project: live, finished (live, nothing open or next) and expired, at most 5 projects named
+/// The handoff documents that hold anything, per project: live, live with nothing open or next, and expired, at most 5 projects named
 /// (0028 spec 8); and the worktrees whose live document is withheld because the memory state of one of its authors cannot be read (spec 1),
 /// judged without adopting a marker or writing anything. Counts only: no goal, item or session is shown.
 fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
@@ -693,7 +693,7 @@ fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
         Err(_) => r.warn("handoff documents", "unknown: the documents cannot be read"),
         Ok(v) if v.is_empty() => r.ok("handoff documents", "none"),
         Ok(v) => {
-            let named: Vec<String> = v.iter().take(SHOWN).map(|(p, live, done, old)| format!("{p}: {live} live ({done} finished), {old} expired")).collect();
+            let named: Vec<String> = v.iter().take(SHOWN).map(|(p, live, bare, old)| format!("{p}: {live} live ({bare} with no open or next items), {old} expired")).collect();
             let more = if v.len() > SHOWN { "; and more projects" } else { "" };
             r.ok("handoff documents", format!("{}{more}", named.join("; ")));
         }

@@ -1528,7 +1528,7 @@ fn a_stored_drive_verbatim_transcript_path_is_rewritten_at_open_and_other_forms_
 }
 
 #[test]
-fn an_unfinished_last_line_with_an_unreadable_time_clears_pending_and_a_stop_during_the_run_still_keeps_it() {
+fn an_unfinished_last_line_with_an_unreadable_time_clears_pending_also_when_a_stop_comes_during_the_run() {
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let (head, _) = halves(&xu("never completed"));
@@ -1542,7 +1542,7 @@ fn an_unfinished_last_line_with_an_unreadable_time_clears_pending_and_a_stop_dur
     assert_eq!(lab.fake.inputs().len(), 1);
     let s = lab.ses(Host::Codex, "U");
     assert_eq!((s.offset, s.pending), (Some(len(&tu) - head.len() as i64), None), "an unreadable time counts as old");
-    // an old unfinished line during a run that a Stop interrupts: the Stop keeps pending
+    // an old unfinished line during a run that a Stop interrupts: that Stop closed no turn, so nothing waits
     let ts = lab.transcript("s");
     append(&ts, &[xu("first turn")]);
     append_bytes(&ts, &head);
@@ -1555,7 +1555,7 @@ fn an_unfinished_last_line_with_an_unreadable_time_clears_pending_and_a_stop_dur
     lab.check(t + 12 * MIN);
     assert_eq!(lab.fake.inputs().len(), 2);
     let s = lab.ses(Host::Codex, "S");
-    assert_eq!((s.offset, s.pending.is_some()), (Some(len(&ts) - head.len() as i64), true));
+    assert_eq!((s.offset, s.pending), (Some(len(&ts) - head.len() as i64), None));
 }
 
 // ---- input (bullet 5) ----
@@ -9072,11 +9072,11 @@ fn finished_work_and_then_a_new_session_in_the_same_worktree_carries_the_order_a
         lab.fake.push(order_edit());
         lab.check(t + 6 * MIN);
         assert_eq!(lab.outcomes(), ["written"]);
-        // the work is finished (nothing open, nothing next) and A is long gone: a session that never knew A starts days later
+        // nothing is open and nothing is next, and A is long gone: a session that never knew A starts days later
         let d = lab.document().unwrap();
-        assert!(d.finished(), "{d:?}");
+        assert!(d.nothing_open(), "{d:?}");
         let out = lab.hook(b_host, "session-start", "NEW", None, t + 5 * policy::DAY).output;
-        assert!(out.contains("Finished work (nothing open):") && out.contains(ORDER) && out.contains("Goal: the export"), "{b_host:?}: {out}");
+        assert!(out.contains("No open or next items.") && !out.contains("Finished work") && out.contains(ORDER) && out.contains("Goal: the export"), "{b_host:?}: {out}");
         assert_eq!(decision_rows(&lab), 0, "{b_host:?}: no decision row carries it");
     }
 }

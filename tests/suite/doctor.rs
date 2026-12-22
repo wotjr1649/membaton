@@ -989,9 +989,9 @@ fn memory_row(c: &rusqlite::Connection, seq: i64, kind: &str, (project, worktree
     .unwrap();
 }
 
-/// 0028 spec 8: the handoff documents that hold anything, per project (live, finished, expired), bounded to 5 projects; counts only.
+/// 0028 spec 8: the handoff documents that hold anything, per project (live, those with no open or next items, expired), bounded to 5 projects; counts only.
 #[test]
-fn the_documents_line_counts_live_finished_and_expired_documents_per_project_and_shows_no_text() {
+fn the_documents_line_counts_live_and_expired_documents_per_project_and_shows_no_text() {
     use membaton::handoff::{self, Actor, Ctx, Edit, Section, Who};
     let lab = Lab::good();
     let db_path = lab.h.path().join("membaton.db");
@@ -1013,7 +1013,7 @@ fn the_documents_line_counts_live_finished_and_expired_documents_per_project_and
     conn.execute("INSERT INTO handoff(worktree_id, project_id, goal, revision, base_rev, updated_ms, expires_ms, host) VALUES ('w5', 'proj-empty', '', 1, 1, ?1, ?2, 'user')", [now, now + 86_400_000]).unwrap();
     drop(conn);
     let r = lab.run();
-    assert!(has(&r, "[ok] handoff documents:", "p1: 2 live (1 finished), 1 expired; p2: 0 live (0 finished), 1 expired"), "{}", r.text());
+    assert!(has(&r, "[ok] handoff documents:", "p1: 2 live (1 with no open or next items), 1 expired; p2: 0 live (0 with no open or next items), 1 expired"), "{}", r.text());
     assert!(!r.text().contains("PRIVATE") && !r.text().contains("proj-empty"), "{}", r.text());
     assert!(!r.text().contains("withheld"), "{}", r.text());
     assert_eq!(r.errors, 0, "{}", r.text());
@@ -1024,7 +1024,7 @@ fn the_documents_line_counts_live_finished_and_expired_documents_per_project_and
     }
     drop(conn);
     let r = lab.run();
-    assert!(has(&r, "[ok] handoff documents:", "p6: 1 live (1 finished), 0 expired; and more projects") && !r.text().contains("p7:"), "{}", r.text());
+    assert!(has(&r, "[ok] handoff documents:", "p6: 1 live (1 with no open or next items), 0 expired; and more projects") && !r.text().contains("p7:"), "{}", r.text());
 }
 
 /// 0028 spec 1: doctor counts the worktrees whose live document is withheld because an author's memory state cannot be read (a marker that

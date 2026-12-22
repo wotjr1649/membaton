@@ -206,6 +206,24 @@ fn a_new_daemon_that_exits_at_once_is_rolled_back_and_the_old_one_started() {
     assert_eq!(lab.guard().outcome.as_deref(), Some("rolled_back"));
 }
 
+/// cargo test's job kills on close and refuses breakaway, so a handoff that asks for breakaway can start neither daemon: the cause names
+/// the job and where to run the command, once.
+#[test]
+fn a_handoff_in_a_job_that_refuses_breakaway_is_rolled_back_and_says_where_to_run_it() {
+    assert!(ensure::job_refuses_breakaway(), "run this through cargo test: outside its job the start is not refused");
+    let lab = Lab::new("ok");
+    lab.start_old();
+    let r = lab.upgrade_with(&fake("9.2.0", "ok", 0), &Limits { breakaway: true, ..limits() });
+    assert!(Lab::done("rolled_back")(&r), "{r:?}");
+    let denied = std::io::Error::from_raw_os_error(5);
+    let want = format!(
+        "cannot start {}: the job this process runs in refuses breakaway ({denied}), so the daemon could not outlive it; run `membaton update` (or `membaton setup`) from a terminal window you opened yourself; the previous version is back, and the next session start tries its daemon again",
+        lab.live().display()
+    );
+    assert_eq!(cause(&r), want);
+    assert_eq!(lab.live_version(), "membaton 0.1.0", "the old exe is swapped back");
+}
+
 #[test]
 fn a_new_daemon_that_never_answers_is_ended_by_its_image_and_rolled_back() {
     let lab = Lab::new("ok");

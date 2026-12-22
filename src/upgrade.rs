@@ -749,7 +749,18 @@ fn start_daemon(home: &Home, exe: &Path, l: &Limits, bind_retry: Option<Duration
         args.push("--bind-retry-ms".into());
         args.push(r.as_millis().to_string());
     }
-    ensure::spawn_child(exe, &args, &ensure::daemon_start_env()?, l.breakaway).map_err(|e| format!("cannot start {}: {e}", exe.display()))
+    ensure::spawn_child(exe, &args, &ensure::daemon_start_env()?, l.breakaway).map_err(|e| start_failure(exe, &e, l.breakaway && ensure::job_refuses_breakaway()))
+}
+
+/// The cause of a start of `exe` that failed. `refusing`: the start asked for breakaway from a job that lets nothing outlive it, where a refused
+/// start is that job's doing and a terminal of the user's own is the way out; a bare "access is denied" names neither.
+fn start_failure(exe: &Path, e: &io::Error, refusing: bool) -> String {
+    let exe = exe.display();
+    if refusing && e.raw_os_error() == Some(ensure::ERROR_ACCESS_DENIED) {
+        format!("cannot start {exe}: the job this process runs in refuses breakaway ({e}), so the daemon could not outlive it; run `membaton update` (or `membaton setup`) from a terminal window you opened yourself")
+    } else {
+        format!("cannot start {exe}: {e}")
+    }
 }
 
 enum Started {
@@ -987,6 +998,10 @@ fn rollback(home: &Home, live: &Path, swap: &Swap, schema: &Option<String>, l: &
     stage(home, t0, "rollback old start");
     match started {
         Ok(_) => ("rolled_back", Some(cause), None),
+        // the job that refused the new daemon refuses the old one too: its cause is told once
+        Err(e) if e == cause && e == start_failure(live, &io::Error::from_raw_os_error(ensure::ERROR_ACCESS_DENIED), true) => {
+            ("rolled_back", Some(format!("{cause}; the previous version is back, and the next session start tries its daemon again")), None)
+        }
         Err(e) => ("rolled_back", Some(format!("{cause}; {e}")), None),
     }
 }
@@ -997,6 +1012,18 @@ mod tests {
 
     fn sharing() -> io::Result<usize> {
         Err(io::Error::from_raw_os_error(32))
+    }
+
+    /// The job's own cause is given only for a start refused as denied by a job that lets nothing break away; any other failure keeps its text.
+    #[test]
+    fn a_start_failure_names_the_job_only_when_that_job_refused_it() {
+        let exe = Path::new("membaton.exe");
+        for (code, refusing, named) in [(5, true, true), (5, false, false), (2, true, false), (2, false, false)] {
+            let e = io::Error::from_raw_os_error(code);
+            let cause = start_failure(exe, &e, refusing);
+            assert_eq!(cause.contains("refuses breakaway"), named, "{cause}");
+            assert_eq!(cause == format!("cannot start membaton.exe: {e}"), !named, "{cause}");
+        }
     }
 
     /// A retry budget is a deadline: one already passed, or shorter than a pause, starts no retry and returns the last

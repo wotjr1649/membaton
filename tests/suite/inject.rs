@@ -1,4 +1,4 @@
-//! 0028 P2: what an injection carries now that the worktree's handoff document replaces the checkpoint: the start (head line, finished label,
+//! 0028 P2: what an injection carries now that the worktree's handoff document replaces the checkpoint: the start (head line, the line for no open or next items,
 //! empty and expired documents, the `handoff_none` codes, the reduction order, the always-kept bound), the prompt delta (another session's edit,
 //! the cleared line, the ack), and the decision lines and delta that stay. Synthetic ids and homes only.
 use crate::common;
@@ -110,7 +110,7 @@ fn a_start_carries_the_live_document_with_its_head_line_on_both_hosts_and_moves_
         ] {
             assert!(text.contains(&want), "{host:?}: {want} in {text}");
         }
-        assert!(!text.contains("Finished work") && !text.contains("turns of other sessions"), "{host:?}: {text}");
+        assert!(!text.contains("No open or next items.") && !text.contains("turns of other sessions"), "{host:?}: {text}");
         assert!(!text.contains("Tried:"), "{host:?}: an empty section is left out");
         assert_eq!(doc_state(&d.conn, "me"), (rev, rev, 0), "{host:?}: seen and served at serve");
         let (kind, source, doc_rev): (String, Option<String>, Option<i64>) = d.conn.query_row("SELECT kind, source, doc_rev FROM delivery WHERE session_id='me'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
@@ -122,14 +122,14 @@ fn a_start_carries_the_live_document_with_its_head_line_on_both_hosts_and_moves_
 }
 
 #[test]
-fn a_finished_document_has_its_label_and_an_empty_one_is_never_carried() {
+fn a_document_with_no_open_or_next_item_says_so_and_an_empty_one_is_never_carried() {
     let mut d = db();
     put_doc(&mut d.conn, "codex", "other", Some("Add the parser"), &[(Section::Changed, "parser.rs"), (Section::Tried, "regex: too slow")], T0);
     let ses = session(&d.conn, Host::Claude, "me", "w");
     let text = start(&mut d.conn, &ses, &main_git(), &Settings::default(), T0 + 1000);
     let lines: Vec<&str> = text.lines().collect();
     let head = lines.iter().position(|l| l.starts_with("[Handoff document · ")).expect("head line");
-    assert_eq!(lines[head + 1], "Finished work (nothing open):", "{text}");
+    assert_eq!(lines[head + 1], "No open or next items.", "{text}");
     assert_eq!(lines[head + 2], "Goal: Add the parser");
     // a document emptied by a clear carries nothing and gives the absent code
     let other = session(&d.conn, Host::Codex, "late", "w");
