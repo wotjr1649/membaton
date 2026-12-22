@@ -1102,7 +1102,7 @@ fn the_live_decision_count_warns_at_its_threshold_and_changes_nothing() {
         memory_row(&conn, seq, "decision", ("p", None), ("user", "active"), live);
     }
     let r = lab.run();
-    assert!(!r.text().contains("[warn] decision count:"), "{}", r.text());
+    assert!(!r.text().contains("[warn] item count:"), "{}", r.text());
     // the second live agent decision of p reaches the threshold
     memory_row(&conn, 13, "decision", ("p", None), ("agent", "active"), live);
     drop(conn);
@@ -1111,10 +1111,97 @@ fn the_live_decision_count_warns_at_its_threshold_and_changes_nothing() {
     let before = (names(lab.h.path()), std::fs::metadata(&db_path).unwrap().modified().unwrap(), std::fs::metadata(&db_path).unwrap().len());
     let r = lab.run();
     assert!(!r.text().contains("checkpoint count"), "{}", r.text());
-    assert!(has(&r, "[warn] decision count:", "2") && has(&r, "[warn] decision count:", "limits.warn_decisions_per_project"), "{}", r.text());
+    assert!(has(&r, "[warn] item count:", "2") && has(&r, "[warn] item count:", "limits.warn_decisions_per_project"), "{}", r.text());
     assert_eq!(r.errors, 0, "{}", r.text());
     let after = (names(lab.h.path()), std::fs::metadata(&db_path).unwrap().modified().unwrap(), std::fs::metadata(&db_path).unwrap().len());
     assert_eq!(before, after, "a warning writes and deletes nothing");
+}
+
+/// A row of an item (0034 spec 9): `kind` of project `p`, with or without search words and naming the other side of a conflict.
+fn item_row(c: &rusqlite::Connection, seq: i64, kind: &str, (project, trust, state): (&str, &str, &str), expires: i64, words: bool, conflict: Option<i64>) -> i64 {
+    c.execute(
+        "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms,
+           host, occurred_ms, verified_ms, created_ms, expires_ms, standing, words, aside, conflict_id)
+         VALUES (?1, ?2, ?3, CASE WHEN ?3 IN ('decision','preference') THEN 'SECRET-TOPIC-' || ?1 END, 'SECRET-TITLE', 'SECRET-BODY', '', '', ?4, ?5, 1, 0,
+           'codex', 0, 0, 0, ?6, ?3 = 'preference', ?7, ?8 IS NOT NULL, ?8)",
+        rusqlite::params![seq, project, kind, trust, state, expires, words.then_some("SECRET-WORDS"), conflict],
+    )
+    .unwrap();
+    c.last_insert_rowid()
+}
+
+/// 0034 spec 9: one line over the live items of all projects, by kind, without search words and in conflict as reads work it out.
+#[test]
+fn the_knowledge_line_counts_live_items_by_kind_without_words_and_conflicted_and_shows_no_text() {
+    let lab = Lab::good();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let line = |lab: &Lab| {
+        let r = lab.run();
+        assert!(!r.text().contains("SECRET"), "{}", r.text());
+        r.lines.iter().filter(|l| l.split(": ").next().is_some_and(|h| h.ends_with(" knowledge"))).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(line(&lab), ["[ok] knowledge: no live items"]);
+    let now = membaton::auth::now_ms();
+    let (live, dead) = (now + 86_400_000, now - 1000);
+    let p = ("p", "agent", "active");
+    memory_row(&conn, 1, "checkpoint", ("p", Some("w1")), ("agent", "active"), live);
+    item_row(&conn, 2, "fact", ("p", "agent", "superseded"), live, false, None);
+    let expired = item_row(&conn, 3, "fact", p, dead, false, None);
+    assert_eq!(line(&lab), ["[ok] knowledge: no live items"], "a checkpoint, a superseded and an expired row are no live item");
+    let d = item_row(&conn, 4, "decision", p, live, false, None);
+    item_row(&conn, 5, "decision", ("p", "user", "active"), live, true, None);
+    item_row(&conn, 6, "fact", ("q", "agent", "active"), live, true, None);
+    // stored beside the active item: conflicted while that item is active and unexpired
+    item_row(&conn, 7, "fact", p, live, false, Some(d));
+    item_row(&conn, 8, "lesson", p, live, false, Some(expired));
+    // two rows naming each other are two conflicted items
+    let a = item_row(&conn, 9, "lesson", p, live, false, None);
+    let b = item_row(&conn, 10, "lesson", p, live, false, Some(a));
+    conn.execute("UPDATE memory SET conflict_id = ?2 WHERE id = ?1", [a, b]).unwrap();
+    item_row(&conn, 11, "preference", p, live, false, None);
+    assert_eq!(line(&lab), ["[ok] knowledge: 8 live items: decision 2, fact 2, lesson 3, preference 1; 6 without search words (75%); 3 conflicted"]);
+}
+
+/// 0034 spec 9: `limits.warn_decisions_per_project` counts the live agent items of every kind; a checkpoint is no item.
+#[test]
+fn the_live_item_count_warns_over_every_kind_of_agent_item() {
+    let lab = Lab::good();
+    std::fs::write(lab.h.path().join("settings.json"), json!({"daemon": {"port": lab.h.port}, "limits": {"warn_decisions_per_project": 5}}).to_string()).unwrap();
+    let conn = membaton::db::open(&lab.h.path().join("membaton.db")).unwrap();
+    let live = membaton::auth::now_ms() + 86_400_000;
+    memory_row(&conn, 1, "checkpoint", ("p", Some("w1")), ("agent", "active"), live);
+    for (seq, kind) in [(2, "decision"), (3, "fact"), (4, "lesson"), (5, "reference")] {
+        item_row(&conn, seq, kind, ("p", "agent", "active"), live, false, None);
+    }
+    item_row(&conn, 6, "fact", ("p", "user", "active"), live, false, None);
+    let warns = |lab: &Lab| lab.run().lines.into_iter().find(|l| l.starts_with("[warn] item count:"));
+    assert_eq!(warns(&lab), None, "four agent items");
+    item_row(&conn, 7, "preference", ("p", "agent", "active"), live, false, None);
+    assert_eq!(warns(&lab).as_deref(), Some("[warn] item count: 5 live agent items in p (warning at 5, `limits.warn_decisions_per_project`); nothing is deleted or stopped at this size"));
+}
+
+/// Both item reads walk the partial index of the active items, so no checkpoint row or body is scanned, however many there are.
+#[test]
+fn the_item_reads_of_doctor_walk_the_item_index_at_10000_items() {
+    let dir = TempDir::new("doctor-item-plan");
+    let conn = membaton::db::open(&dir.path().join("m.db")).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+         INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, revision, chain_created_ms,
+           host, occurred_ms, verified_ms, created_ms, expires_ms)
+         SELECT i, 'p', CASE WHEN i > 10000 THEN 'w' END, CASE WHEN i > 10000 THEN 'checkpoint' ELSE 'fact' END, 't' || i, 'b', '', '', 'agent', 1, 0,
+           'codex', 0, 0, 0, 9000000000000 FROM n",
+    )
+    .unwrap();
+    let plan = |sql: &str, args: &[&dyn rusqlite::ToSql]| {
+        let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        st.query_map(args, |x| x.get::<_, String>(3)).unwrap().map(Result::unwrap).collect::<Vec<_>>()
+    };
+    for p in [plan(doctor::KNOWLEDGE_SQL, &[&0]), plan(doctor::ITEM_COUNTS_SQL, &[&0, &1000, &6])] {
+        assert!(p.iter().any(|l| l.contains("USING INDEX item_title")), "{p:?}");
+        // the one other reach into the table is the conflict's other side, by its id
+        assert!(p.iter().filter(|l| l.starts_with("SCAN m") || l.starts_with("SEARCH o")).all(|l| l.contains("item_title") || l.contains("INTEGER PRIMARY KEY")), "{p:?}");
+    }
 }
 
 /// 0018 spec 7: the database and its WAL, logical sizes together, warn at or above `limits.warn_database_mib`; a missing WAL is zero.
@@ -1377,7 +1464,7 @@ fn a_mixed_log_tail_counts_only_the_digest_events_and_leaks_no_label() {
     assert!(!r.text().contains("PRIVATE"), "{}", r.text());
 }
 
-/// 0018 spec 7 at the default threshold (1,000 live agent decisions in a project): just below, at and above, on rows of the real schema;
+/// 0018 spec 7 at the default threshold (1,000 live agent items in a project): just below, at and above, on rows of the real schema;
 /// 10,001 legacy checkpoints in a worktree draw no warning.
 #[test]
 fn the_default_warning_threshold_is_1000_agent_decisions_and_legacy_checkpoints_are_not_counted() {
@@ -1396,17 +1483,17 @@ fn the_default_warning_threshold_is_1000_agent_decisions_and_legacy_checkpoints_
     let warns = |lab: &Lab| {
         let r = lab.run();
         assert!(!r.text().contains("checkpoint count"), "{}", r.text());
-        r.lines.iter().find(|l| l.starts_with("[warn] decision count:")).cloned()
+        r.lines.iter().find(|l| l.starts_with("[warn] item count:")).cloned()
     };
     fill("checkpoint", 1, 10_001);
     fill("decision", 100_000, 100_998);
     assert_eq!(warns(&lab), None, "999 decisions");
     fill("decision", 100_999, 100_999);
     let d = warns(&lab);
-    assert!(d.is_some_and(|l| l.contains("1000 live agent decisions") && l.contains("(warning at 1000,")), "at 1,000");
+    assert!(d.is_some_and(|l| l.contains("1000 live agent items") && l.contains("(warning at 1000,")), "at 1,000");
     fill("decision", 101_000, 101_000);
     let d = warns(&lab);
-    assert!(d.is_some_and(|l| l.contains("1001 live agent decisions")), "above");
+    assert!(d.is_some_and(|l| l.contains("1001 live agent items")), "above");
 }
 
 /// A read that fails is reported unknown, never as an empty list, a zero or a pass.
@@ -1424,7 +1511,7 @@ fn a_failed_read_is_reported_unknown_never_as_zero_or_none() {
     // the scope names cannot be read: the count warnings still say that a threshold was reached or that they cannot tell
     conn.execute_batch("DROP TABLE scope").unwrap();
     let r = lab.run();
-    assert!(has(&r, "[warn] decision count:", "unknown"), "{}", r.text());
+    assert!(has(&r, "[warn] item count:", "unknown"), "{}", r.text());
 }
 
 /// 0017 P5: the standing lines hold counts, ids, dates and stored paths only.
@@ -1494,6 +1581,22 @@ mod standing_lines {
         // a retired or superseded row's flags are not counted
         c.execute("UPDATE memory SET state = 'superseded' WHERE id IN (?1, ?2)", rusqlite::params![ids[0], ids[2]]).unwrap();
         assert!(lines(&c, &s)[1].contains("1 flagged to re-verify; by reason: conflict 1;"), "{:?}", lines(&c, &s));
+    }
+
+    /// A live preference is standing: it is counted against the limit as the admission counts it, and its flag is named (0034 spec 9).
+    #[test]
+    fn a_preference_is_counted_and_flagged_as_a_standing_decision_is() {
+        let (_d, c) = conn();
+        let s = Settings { standing_per_project: 2, ..Settings::default() };
+        std_row(&c, "p", 1, "SECRET-TITLE-1");
+        let pref = std_row(&c, "p", 2, "SECRET-TITLE-2");
+        c.execute("UPDATE memory SET kind = 'preference' WHERE id = ?1", [pref]).unwrap();
+        c.execute("INSERT INTO decision_flag(memory_id, kind, worktree_id, at_ms, detail) VALUES (?1, 'conflict', '', ?2, 'DIGEST-SECRET')", rusqlite::params![pref, T0 - D]).unwrap();
+        let out = lines(&c, &s);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].starts_with("[warn] standing decisions: 2 live in 1 project(s); 1 at limits.standing_per_project (2);"), "{}", out[0]);
+        assert!(out[1].starts_with("[warn] standing decisions: 1 flagged to re-verify; by reason: conflict 1;"), "{}", out[1]);
+        assert!(out[1].ends_with(&format!("{pref} (conflict since {})", membaton::inject::ymd(T0 - D))), "{}", out[1]);
     }
 
     #[test]

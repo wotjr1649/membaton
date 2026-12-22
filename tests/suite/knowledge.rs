@@ -13,11 +13,12 @@ use membaton::mcp::memory_recall_call;
 use membaton::policy::{Intent, ItemInput, Origin, Trust};
 use membaton::scope::Host;
 use membaton::settings::Settings;
-use membaton::{policy, proc};
+use membaton::{exclusion, handoff, policy, proc};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const D: i64 = policy::DAY;
@@ -528,6 +529,7 @@ fn a_wrong_revision_or_state_is_refused_with_the_current_id_by_topic_too() {
         }
     }
     // a chain with no current row has no current id
+    assert_eq!(b.refused(&cx, json!({"id": 999_999, "title": "t", "body": "b"})), "not found", "the id sent is not echoed");
     let text = b.refused(&cx, json!({"topic_key": "absent", "expected_revision": 3, "title": "t", "body": "b"}));
     assert!(text.ends_with(&json!({"current_id": null, "current_revision": 0, "current_state": "none"}).to_string()), "{text}");
     let next = id(&b.write(&cx, json!({"id": fact, "title": "port", "body": "4300"})));
@@ -682,4 +684,131 @@ fn a_page_is_searched_once_and_read_again_by_id_after_its_anchors_are_checked() 
     let found = recall();
     assert_eq!(ids(&found), [kept], "{found}");
     assert_eq!(found[0]["verification"], json!("anchored"), "{found}");
+}
+
+/// A forget that commits while the cited files are read for a handoff answer: the document is read again, so the entry it cut is not answered.
+#[test]
+fn a_handoff_answer_is_composed_from_the_document_as_it_stands_after_the_files_were_read() {
+    let t = TempDir::new("k-again");
+    let repo = t.path().join("repo");
+    new_repo(&repo);
+    std::fs::write(repo.join("a.txt"), "alpha\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    let home = t.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let core = Arc::new(Core::open(&home, "t".repeat(64), Settings::default(), loaded_git("git"), t.path().join("user")).unwrap());
+    let transcript = t.path().join("S.jsonl");
+    let header = format!("{}\n", json!({"type": "session_meta", "payload": {"id": "S", "originator": "codex-tui"}}));
+    std::fs::write(&transcript, &header).unwrap();
+    let start = HookRequest { host: "codex".into(), event: "session-start".into(), session_id: "S".into(), cwd: repo.to_string_lossy().into_owned(), source: Some("startup".into()), transcript_path: Some(transcript.to_string_lossy().into_owned()), ..Default::default() };
+    core.hook_at(Host::Codex, &start, policy::wall_ms());
+    let ses = core.bind(None, Some("S")).unwrap();
+    let cites = [Cite { path: "a.txt".into(), line: 1, lines: 1 }];
+    let anchors = anchor::read(&loaded_git("git"), &repo, &cites, None).unwrap();
+    let state = gs("main", Some('a'));
+    let add = |title: &str, anchored: bool| {
+        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("S"), trust: Trust::Agent, git: &state, daemon_token: None, language: None };
+        let (cites, anchors): (&[Cite], &[anchor::Anchor]) = if anchored { (&cites, &anchors) } else { (&[], &[]) };
+        let d = ItemInput { kind: Some("fact"), id: None, topic_key: None, title, body: "b", words: None, cites, anchors, evidence: None, expected_revision: None, event_id: None };
+        let intent = Intent { standing: None, expected_state: None, proof: None, observed: None };
+        written(policy::write_item(&mut core.conn(), &o, &d, &intent, &core.settings, policy::wall_ms()).unwrap()).0
+    };
+    add("stays in the document", true);
+    let gone = add("leaves the document", false);
+    let edit = |args: Value| membaton::mcp::handoff_edit_call(&core, &ses, serde_json::from_value(args).unwrap()).unwrap();
+    edit(json!({"add": {"open": ["stays in the document", "leaves the document"]}}));
+    let (c, project, settings, path) = (core.clone(), ses.project_id.clone(), core.settings.clone(), transcript.clone());
+    let forgot = Arc::new(AtomicBool::new(false));
+    let flag = forgot.clone();
+    core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+        // the transcript is another file now, so the check after the files reads its header again: a probe inside that window
+        if what == "handoff-read" {
+            let next = path.with_extension("next");
+            std::fs::write(&next, &header).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+        } else if what == "header S" && !flag.swap(true, Ordering::SeqCst) {
+            policy::forget(&mut c.conn(), &project, policy::Target::Id(gone), Trust::User, None, &settings, policy::wall_ms()).unwrap();
+        }
+    }));
+    let answer = edit(json!({}));
+    assert!(forgot.load(Ordering::SeqCst), "setup: the forget ran while the files were read");
+    assert!(answer.contains("stays in the document") && !answer.contains("leaves the document"), "{answer}");
+
+    // an author whose state cannot be read from the same window on: a read fails, a stored edit is answered without the document, and neither
+    // counts as seen
+    core.summarizer.set_test_probe(Arc::new(|_| {}));
+    core.hook_at(Host::Codex, &HookRequest { host: "codex".into(), event: "session-start".into(), session_id: "Q".into(), cwd: repo.to_string_lossy().into_owned(), source: Some("startup".into()), ..Default::default() }, policy::wall_ms());
+    let other = core.bind(None, Some("Q")).unwrap();
+    membaton::mcp::handoff_edit_call(&core, &other, serde_json::from_value(json!({"add": {"next": ["by another session"]}})).unwrap()).unwrap();
+    core.conn().execute("UPDATE session SET doc_owed = 1 WHERE session_id = 'S'", []).unwrap();
+    let seen = || -> (i64, i64) { core.conn().query_row("SELECT doc_seen, doc_owed FROM session WHERE session_id = 'S'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap() };
+    let before = seen();
+    let marker = exclusion::marker_path(&home, Host::Codex, "Q");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let (path, header, unreadable) = (transcript.clone(), format!("{}\n", json!({"type": "session_meta", "payload": {"id": "S", "originator": "codex-tui"}})), marker.clone());
+    core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+        if what == "handoff-read" {
+            let next = path.with_extension("next");
+            std::fs::write(&next, &header).unwrap();
+            std::fs::rename(&next, &path).unwrap();
+        } else if what == "header S" {
+            // content makes it no marker: the state is not known
+            std::fs::write(&unreadable, b"x").unwrap();
+        }
+    }));
+    let call = |args: Value| membaton::mcp::handoff_edit_call(&core, &ses, serde_json::from_value(args).unwrap());
+    assert_eq!(call(json!({})), Err(handoff::WITHHELD.to_string()), "a call that only reads");
+    assert_eq!(seen(), before);
+    std::fs::remove_file(&marker).unwrap();
+    let stored: Value = serde_json::from_str(&call(json!({"add": {"open": ["added in the window"]}})).unwrap()).unwrap();
+    assert_eq!((stored["applied"].as_bool(), stored["document"].as_str()), (Some(true), Some(handoff::WITHHELD)), "{stored}");
+    assert_eq!(seen(), before);
+    core.summarizer.set_test_probe(Arc::new(|_| {}));
+    std::fs::remove_file(&marker).unwrap();
+    call(json!({})).unwrap();
+    assert!(seen().0 > before.0 && seen().1 == 0, "an answered document counts: {:?} after {before:?}", seen());
+}
+
+/// A call refused for a reused `event_id` answers no document, so none of its items count as given to the session.
+#[test]
+fn a_handoff_edit_refused_for_a_reused_event_id_records_nothing_as_given() {
+    let b = Bed::new("k-reused");
+    let other = b.codex("other");
+    let cx = b.codex("cx");
+    let a = id(&b.write(&cx, item("fact", "port", "4100")));
+    b.call(&cx, "handoff_edit", json!({"add": {"open": [format!("mem:{a} check the port")]}, "event_id": "ev-1"}));
+    let (err, text) = b.raw(&other, "handoff_edit", json!({"add": {"open": ["something else"]}, "event_id": "ev-1"}));
+    assert!(err && text.starts_with("event_id was used"), "{text}");
+    assert_eq!(b.int("SELECT count(*) FROM item_shown WHERE session_id = 'other'"), 0);
+}
+
+/// An item a session was given only by a document entry is one it knows: its write on the topic replaces it.
+#[test]
+fn a_session_given_an_item_by_a_document_entry_replaces_it() {
+    let b = Bed::new("k-by-entry");
+    let late = b.codex("late");
+    let cx = b.codex("cx");
+    let a = id(&b.write(&cx, with(item("fact", "port", "4100"), json!({"topic_key": "port"}))));
+    b.call(&cx, "handoff_edit", json!({"add": {"open": [format!("mem:{a} check the port")]}}));
+    assert!(b.call(&late, "handoff_edit", json!({}))["document"].as_str().unwrap().contains("check the port"));
+    let w = b.write(&late, json!({"topic_key": "port", "title": "port", "body": "4200"}));
+    assert_eq!((w["revision"].as_i64(), b.row(a).0.as_str()), (Some(2), "superseded"), "{w}");
+}
+
+/// `handoff show` judges a conflict by the policy clock, as the other reads do.
+#[test]
+fn handoff_show_labels_a_conflict_by_the_policy_clock() {
+    let b = Bed::new("k-show");
+    let other = b.codex("other");
+    let cx = b.codex("cx");
+    let write = |w: &Who, body: &str| id(&b.write(w, with(item("fact", "port", body), json!({"topic_key": "port"}))));
+    let (a, second) = (write(&cx, "4100"), write(&other, "4200"));
+    b.call(&cx, "handoff_edit", json!({"add": {"open": [format!("mem:{a} check the port")]}}));
+    let shown = || b.cli("handoff-show", json!({}))["text"].as_str().unwrap().to_string();
+    assert!(shown().contains("(conflicted)"), "setup: {}", shown());
+    // the clock has been further than the wall clock is now, and the other row expired between the two
+    let (w, db) = (policy::wall_ms(), b.env.db());
+    db.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", [second, w + 30 * 60 * 1000]).unwrap();
+    db.execute("UPDATE meta SET v = ?1 WHERE k = 'high_water_ms'", [w + 60 * 60 * 1000]).unwrap();
+    assert!(!shown().contains("(conflicted)"), "{}", shown());
 }

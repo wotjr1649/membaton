@@ -12,7 +12,7 @@ MemBaton keeps what a user and their agents learn while working, so that a later
 | Looked up when needed | Code structure, committed documents, git history, whether tests pass now | The repository is the truth; memory points to it by path or commit and never restates it |
 | Never stored | Secrets, whole conversations, unselected tool output, a model's guess that the user approved something | Cost, privacy, and no authority from memory |
 
-The [knowledge core](knowledge.md) is the contract for this. It is built in stages; until a stage ships, the product is the handoff document of each worktree and the project's decisions, as [storage](storage.md) describes.
+The [knowledge core](knowledge.md) is the contract for this. It is built in stages: T1 is built, so the product holds each project's decisions, facts, lessons, references and preferences and the handoff document of each worktree, as [storage](storage.md) describes; T2 to T5 are not built.
 
 ## Goals
 

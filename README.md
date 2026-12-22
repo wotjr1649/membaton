@@ -1,6 +1,6 @@
 # MemBaton
 
-MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid. The memory is a small handoff buffer: it carries only the work state that the repository and git do not hold, such as uncommitted changes, failed attempts, running work and the next step. It grew out of a ChatGPT conversation and is a proof of concept.
+MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share what they learn while working on a project and retires memory that is stale or no longer valid. The memory holds what the repository and git do not: decisions, costly facts and lessons, references, your preferences, and for each worktree a handoff of uncommitted changes, failed attempts, running work and the next step. It grew out of a ChatGPT conversation and is a proof of concept.
 
 Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the summarizer that edits the handoff document, with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `handoff show`, `handoff clear`, `prune` and `retention apply`. Real-use measurement is pending.
 
@@ -47,7 +47,9 @@ Once-a-day notices, such as the summarizer's stop notice, show at most once per 
 
 ### Project knowledge
 
-Besides decisions, the store takes facts, lessons, references and preferences. An agent writes them with `decision_upsert`, you with `membaton add <decision|fact|lesson|reference>`, and `membaton show` says how an item was verified, who recorded it and whether the lines it cites still hold. See [knowledge](docs/specs/knowledge.md) for the model and [storage](docs/specs/storage.md) for what is built.
+The store keeps one claim per item: a decision, a fact, a lesson, a reference (where an answer is) or a preference. An agent records one with `decision_upsert`, you with `membaton add <decision|fact|lesson|reference> <title> <body>`; only an agent makes a preference, from your words. To correct an item, write the new claim on its topic or with `--replace <id>`. `membaton forget <id>` removes it and the handoff entries that record it, and `membaton restore <id>` brings the item back within the grace period; a standing rule changes only through an agent with your words.
+
+Your words, your CLI command or cited lines that match verify an item. Nothing extends an unverified one, not rewriting, reading or a new commit, so it lives shorter in practice. `conflicted` means two items disagree and neither replaced the other, until your words or the CLI settle it; `drifted` means the cited lines changed or are gone in this worktree. A session start and a prompt leave out an ordinary decision in either state, and search still finds it with that label. `membaton show <id>` says how an item was verified, who recorded it and whether its cited lines still hold. See [knowledge](docs/specs/knowledge.md) for the model and [storage](docs/specs/storage.md) for how it is stored.
 
 ### Updating stored memories
 

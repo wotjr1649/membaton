@@ -2,7 +2,7 @@
 
 The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U246](decisions.md#u246).
 
-**Status: approved, not built.** The stages of [change 0032](../changes/0032-general-memory/plan.md#stages-after-this-change) build it. Until a stage ships, the contract in the last table stays in force for what exists, and this file binds only new work.
+**Status: T1 is built; T2 to T5 ([stages](../changes/0032-general-memory/plan.md#stages-after-this-change)) are not.** Built are the kinds but `work`, writing, verification, lifetimes, search, forgetting and the handoff changes marked T1. What a later stage adds binds only new work, and until it ships, what its row of the [last table](#moving-to-the-core) replaces or extends stays in force.
 
 ## Units
 
@@ -74,8 +74,8 @@ State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not
 ## Search
 
 - [Search](search.md) stays as it is, Korean syllables and exact identifiers included, over title, body and search words.
-- From T1 a call may give up to four wordings of one question. Each is searched alone, its first ten results are joined by reciprocal rank fusion (k = 60), and scope, state and expiry apply as always. A call with one exact identifier keeps today's exact recall.
-- A result is an index entry: id, kind, title, preview, date and verification. The body, origin and anchors come by id. A result is a candidate, not an answer: search also returns entries for questions the memory cannot answer.
+- A call may give up to four wordings of one question. Each is searched alone, its first ten results are joined by reciprocal rank fusion (k = 60), and scope, state and expiry apply as always. A call with one exact identifier keeps today's exact recall.
+- A result is an index entry: id, kind, title, preview and verification, and from T3 its date. The body, origin and anchors come by id. A result is a candidate, not an answer: search also returns entries for questions the memory cannot answer.
 - **Vectors** ([U241](decisions.md#u241)): no index, model or runtime is built. If the owner adopts one, it is a derived index that can be deleted and rebuilt from the items, keyed by item revision and by a digest of weights, tokenizer, pooling, prefixes and dimensions. One generation is active; a new one is filled in the background and switched in one transaction, and the old one kept until then. Forgetting removes vectors in its own transaction, search works without the index, and the model runs locally on the CPU from a file pinned by digest. The question reopens when [evaluation](evaluation.md) E1 says so.
 
 ## Scope

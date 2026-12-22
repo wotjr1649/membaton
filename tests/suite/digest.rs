@@ -613,6 +613,25 @@ fn a_conflict_quote_inside_a_sent_prompt_span_flags_but_one_across_a_seam_or_in_
     assert_eq!(lab.n("SELECT count(*) FROM decision_flag WHERE kind='conflict'"), 0);
 }
 
+#[test]
+fn a_conflict_quote_against_a_standing_preference_flags_it_as_one_against_a_decision_does() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    let project = project_of(&lab);
+    let id = {
+        let c = lab.core.conn();
+        let id = common::insert_decision(&c, &project, policy::next_seq(&c).unwrap(), "style", "Style rule", "Always use tabs for indentation.", policy::STANDING_EXPIRES);
+        c.execute("UPDATE memory SET kind = 'preference', standing = 1, verified_ms = ?2 WHERE id = ?1", rusqlite::params![id, t]).unwrap();
+        id
+    };
+    lab.turn(Host::Claude, "A", &tp, "p1", "never use tabs here", "MARK-A1", t + 1000);
+    lab.fake.push(conflict_answer(id, "never use tabs here"));
+    lab.sql("UPDATE session SET handoff=1");
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.n("SELECT count(*) FROM decision_flag WHERE kind='conflict'"), 1);
+}
+
 fn project_of(lab: &Lab) -> String {
     lab.core.conn().query_row("SELECT project_id FROM session LIMIT 1", [], |r| r.get(0)).unwrap()
 }

@@ -372,12 +372,14 @@ fn event_id_retransmission_under_contention() {
 
 const STALE: &str = "conflict: the current revision is ";
 
-/// N of "conflict: the current revision is N; read it and write again {"current_revision":N,"current_state":"active"}": the old
-/// words exactly, then exactly the pair of plan table F (these topics always have a live head). Anything else is not a conflict here.
+/// N of "conflict: the current revision is N; read it and write again {"current_id":I,"current_revision":N,"current_state":"active"}":
+/// the old words exactly, then exactly the current id, revision and state (0034 spec 2; these topics always have a live head). Anything else
+/// is not a conflict here.
 fn conflict_revision(text: &str) -> Option<i64> {
     let (n, pair) = text.strip_prefix(STALE)?.split_once("; read it and write again ")?;
     let n: i64 = n.parse().ok()?;
-    (pair == format!(r#"{{"current_revision":{n},"current_state":"active"}}"#)).then_some(n)
+    let id = serde_json::from_str::<Value>(pair).ok()?["current_id"].as_i64()?;
+    (pair == format!(r#"{{"current_id":{id},"current_revision":{n},"current_state":"active"}}"#)).then_some(n)
 }
 
 fn chain(env: &Env, project: &str, topic: &str) -> Vec<(i64, String)> {
@@ -460,21 +462,153 @@ fn same_topic_contention() {
     for stale in [0, 1, 2, 4] {
         let (err, text) = call(&env, Era::Discover, "decision_upsert", det(Some(stale), 9), "s01");
         assert!(err);
-        assert_eq!(text, r#"conflict: the current revision is 3; read it and write again {"current_revision":3,"current_state":"active"}"#);
+        assert_eq!(text, format!(r#"conflict: the current revision is 3; read it and write again {{"current_id":{},"current_revision":3,"current_state":"active"}}"#, before.0));
         assert_eq!(chain(&env, &project, "shared-det").len(), 3);
         assert_eq!(head(&env), before);
     }
 
-    // (ii) without expected_revision
+    // (ii) without expected_revision. Every session began before the topic had an item and none was given one, so the first writer alone
+    // replaces its own item; the first write of another session is stored beside it, and from then on every unverified write is refused
     let runs = clients(CLIENTS, |c| {
         let sid = format!("s{c:02}");
-        (0..10).map(|k| call_ok(&env, era(c), "decision_upsert", dec("shared-b", &format!("title c{c:02} k{k}"), &format!("body c{c:02} k{k}"), None, None), &sid)["revision"].as_i64().unwrap()).collect::<Vec<_>>()
+        (0..10).map(|k| (sid.clone(), call(&env, era(c), "decision_upsert", dec("shared-b", &format!("title c{c:02} k{k}"), &format!("body c{c:02} k{k}"), None, None), &sid))).collect::<Vec<_>>()
     });
-    let mut revs: Vec<i64> = runs.into_iter().flatten().collect();
+    // the two live rows: (id, aside, revision, session, the row it names)
+    let pair: Vec<(i64, i64, i64, String, i64)> = env
+        .db()
+        .prepare("SELECT id, aside, revision, session_id, conflict_id FROM memory WHERE project_id=?1 AND topic_key='shared-b' AND state='active' ORDER BY aside")
+        .unwrap()
+        .query_map([&project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let [(head, 0, m1, first, c1), (beside, 1, m2, second, c2)] = pair.as_slice() else { panic!("one active item and one beside it: {pair:?}") };
+    assert_eq!((c1, c2), (beside, head), "each names the other");
+    assert!(first != second && *m2 == m1 + 1, "{pair:?}");
+    let refusal = format!("conflict: ids {head} and {beside} disagree; only a write with the user's words or the CLI replaces both");
+    let (mut revs, mut refused) = (Vec::new(), 0);
+    for (sid, (err, text)) in runs.iter().flatten() {
+        if *err {
+            assert_eq!(text, &refusal, "{sid}");
+            refused += 1;
+        } else {
+            let v: Value = serde_json::from_str(text).unwrap();
+            let (id, revision) = (v["id"].as_i64().unwrap(), v["revision"].as_i64().unwrap());
+            if id == *beside {
+                assert_eq!((sid, v["conflicts_with"].as_i64()), (second, Some(*head)), "{v}");
+            } else {
+                assert_eq!(sid, first, "only the first writer replaces: {v}");
+            }
+            revs.push(revision);
+        }
+    }
     revs.sort_unstable();
-    assert_eq!(revs, (1..=200).collect::<Vec<_>>());
-    assert_chain_of(&env, &project, "shared-b", 200);
+    assert_eq!(revs, (1..=*m2).collect::<Vec<_>>());
+    assert_eq!(refused + revs.len(), 200);
+    let ch = chain(&env, &project, "shared-b");
+    assert_eq!(ch.iter().map(|c| c.0).collect::<Vec<_>>(), revs);
+    assert_eq!(ch.iter().filter(|c| c.1 == "active").count(), 2);
+    eprintln!("M3 same-topic (ii): {} stored, {refused} refused with both ids", revs.len());
     done("same-topic", t0);
+}
+
+/// 0034 spec 11: the reads that gained work, at 10,000 items of one project, beside writing clients. The items are stored as rows: 10,000
+/// tool calls would measure the seeding.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "0034 load test: cargo test --test concurrency ten_thousand_items -- --ignored --nocapture"]
+fn ten_thousand_items_answer_four_wordings_and_record_handoff_entries_beside_writing_clients() {
+    const ITEMS: usize = 10_000;
+    const ROUNDS: usize = 5;
+    let _g = serial();
+    let t0 = Instant::now();
+    let env = Env::start_with(limits());
+    let (_t, r) = repo("c-items");
+    for c in 0..CLIENTS {
+        codex(&env, &format!("w{c:02}"), &r);
+    }
+    codex(&env, "reader", &r);
+    let (project, wt) = (project_of(&env, "reader"), worktree_of(&env, "reader"));
+    let now = membaton::policy::wall_ms();
+    let title = |i: usize| format!("report order {}", word(i));
+    let mut db = env.db();
+    let tx = db.transaction().unwrap();
+    let base: i64 = tx.query_row("SELECT CAST(v AS INTEGER) FROM meta WHERE k='next_seq'", [], |r| r.get(0)).unwrap();
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, words, norm_text, fts_text, trust, revision, chain_created_ms,
+                   host, occurred_ms, verified_ms, created_ms, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'agent', 1, ?10, 'codex', ?10, ?10, ?10, ?11)",
+            )
+            .unwrap();
+        for i in 0..ITEMS {
+            let kind = ["decision", "fact", "lesson", "reference"][i % 4];
+            let topic = (kind == "decision").then(|| format!("seed-{i}"));
+            let (title, body, words) = (title(i), format!("the report order stays total descending in run {}", word(i)), "보고 순서 sorting");
+            let (norm, fts) = membaton::search::index_row(&title, &format!("{body}\n{words}"));
+            insert.execute(params![base + i as i64, project, kind, topic, title, body, words, norm, fts, now, now + 90 * membaton::policy::DAY]).unwrap();
+        }
+    }
+    tx.execute("UPDATE meta SET v = ?1 WHERE k='next_seq'", [base + ITEMS as i64]).unwrap();
+    tx.commit().unwrap();
+    eprintln!("0034 load: {ITEMS} items stored in {:?}", t0.elapsed());
+    let id_of = |i: usize| -> i64 { db.query_row("SELECT id FROM memory WHERE project_id=?1 AND title=?2", params![project, title(i)], |r| r.get(0)).unwrap() };
+
+    let (stop, written) = (AtomicBool::new(false), AtomicUsize::new(0));
+    std::thread::scope(|sc| {
+        let _stop = SetOnDrop(&stop);
+        for c in 0..CLIENTS {
+            let (env, stop, written) = (&env, &stop, &written);
+            sc.spawn(move || {
+                let _stop = OnPanic(stop);
+                let sid = format!("w{c:02}");
+                let mut i = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    let tag = format!("c{c:02} i{i:05}");
+                    if i % 2 == 0 {
+                        call_ok(env, era(c), "decision_upsert", dec(&format!("w-{c:02}-{i:05}"), &format!("title {tag}"), &format!("body {tag}"), None, None), &sid);
+                    } else {
+                        call_ok(env, era(c), "handoff_edit", doc(Some(&format!("goal {tag}")), &[], &[], None), &sid);
+                    }
+                    written.fetch_add(1, Ordering::SeqCst);
+                    i += 1;
+                }
+            });
+        }
+        let until = Instant::now() + CALL_TIMEOUT;
+        while written.load(Ordering::SeqCst) < CLIENTS {
+            assert!(Instant::now() < until && !stop.load(Ordering::SeqCst), "the writers did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!("0034 load: every writer answered once by {:?}", t0.elapsed());
+        let mut mine: Vec<i64> = Vec::new();
+        for k in 0..ROUNDS {
+            let before = written.load(Ordering::SeqCst);
+            let t = Instant::now();
+            let hits = call_ok(&env, Era::Init, "memory_recall", json!({"query": "report order", "also": ["total descending", "보고 순서", word(4321 + k)], "limit": 10}), "reader");
+            let recall = t.elapsed();
+            let hits = hits.as_array().unwrap();
+            assert_eq!((hits.len(), hits.last().unwrap()["more"].as_bool()), (10, Some(true)), "{hits:?}");
+            // one entry equal to an item's title, one that names an item by its mark
+            let (equal, marked) = (id_of(1000 + k), id_of(2000 + k));
+            let (text, note) = (title(1000 + k), format!("check run {} again", word(2000 + k)));
+            let mark = format!("mem:{marked} {note}");
+            let t = Instant::now();
+            let v = call_ok(&env, Era::Init, "handoff_edit", doc(None, &[("open", &text), ("next", &mark)], &mine, None), "reader");
+            let edit = t.elapsed();
+            let document = v["document"].as_str().unwrap_or_else(|| panic!("{v}"));
+            mine = [&text, &note].map(|t| item_id(document, t).unwrap_or_else(|| panic!("{t} is not in the answered document: {v}"))).to_vec();
+            let db = env.db();
+            for (entry, item) in mine.iter().zip([equal, marked]) {
+                let recorded: Option<i64> = db.query_row("SELECT source_memory_id FROM handoff_item WHERE worktree_id=?1 AND id=?2", params![wt, entry], |r| r.get(0)).unwrap();
+                assert_eq!(recorded, Some(item), "round {k}: entry {entry}");
+            }
+            eprintln!("0034 load, round {k}: recall of four wordings {recall:?}, handoff_edit {edit:?}, {} writes meanwhile", written.load(Ordering::SeqCst) - before);
+        }
+    });
+    eprintln!("0034 load: {} writes in all", written.load(Ordering::SeqCst));
+    done("10000 items", t0);
 }
 
 /// An acknowledged write: `id` is a decision's memory id, or the revision a `handoff_edit` made.
@@ -2118,14 +2252,15 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         // (memory_live), a scan or a sort of the topic is a failure.
         let active_sql = policy::active_head_sql();
         let head_sql = format!("SELECT {} FROM memory m WHERE m.id = ?1 ORDER BY m.seq", policy::META);
-        let shapes: [(&str, &str, &str, Vec<&dyn rusqlite::ToSql>); 7] = [
+        let shapes: [(&str, &str, &str, Vec<&dyn rusqlite::ToSql>); 8] = [
             ("active head", "one_active_decision (project_id=? AND topic_key=?)", active_sql.as_str(), vec![&project_s, &t]),
             ("newest older row of a topic without an active head", "decision_history (project_id=? AND topic_key=?)", policy::TOPIC_NEWEST_SQL, vec![&project_s, &t]),
             ("retired head row by id", "INTEGER PRIMARY KEY", head_sql.as_str(), vec![&one]),
             ("live standing count", "standing_order (project_id=?)", policy::STANDING_LIVE_SQL, vec![&project_s]),
             ("rolling window count", "standing_rate (project_id=? AND kind=? AND at_ms>?)", "SELECT count(*) FROM standing_event WHERE project_id=?1 AND kind IN ('added', 'restored') AND at_ms > ?2", vec![&project_s, &zero]),
             ("votes of a head", "(memory_id=?)", "SELECT session_sha, first_ms, attest_sha FROM decision_attest WHERE memory_id=?1", vec![&one]),
-            ("agent live count", "memory_dec_trust (project_id=? AND trust=?)", "SELECT count(*) FROM memory WHERE project_id=?1 AND kind='decision' AND trust='agent' AND state='active' AND expires_ms > ?2", vec![&project_s, &soon]),
+            ("agent live decisions", "memory_dec_trust (project_id=? AND trust=?)", policy::AGENT_DECISIONS_LIVE_SQL, vec![&project_s, &soon]),
+            ("agent live preferences", "standing_order (project_id=?)", policy::AGENT_PREFERENCES_LIVE_SQL, vec![&project_s, &soon]),
         ];
         for (what, key, sql, args) in &shapes {
             let p = query_plan(&c, sql, args);
@@ -2155,12 +2290,12 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         let (strong, weak) = (proof(true), proof(false));
         let write = |c: &mut Connection, topic: &str, title: &str, rev: Option<i64>, state: Option<&str>, standing: Option<bool>, p: Option<&Proof>| {
             let d = DecisionInput { topic_key: topic, title, body: "body", evidence: None, expected_revision: rev, event_id: None };
-            let observed = policy::observed_pair(c, &project, topic, w, &s).unwrap();
+            let observed = policy::observed_item(c, &project, None, Some(topic), w, &s).unwrap();
             let it = Intent { standing, expected_state: state, proof: p, observed };
             format!("{:?}", policy::write_decision_as(c, &o, &d, &it, &s, w).unwrap()).split(',').next().unwrap().to_string()
         };
-        measured("observed pair of an existing topic", &mut c, &mut |c| format!("{:?}", policy::observed_pair(c, &project, "cap-0500", w, &s).unwrap()));
-        measured("observed pair of a new topic", &mut c, &mut |c| format!("{:?}", policy::observed_pair(c, &project, "p4-absent", w, &s).unwrap()));
+        measured("observed pair of an existing topic", &mut c, &mut |c| format!("{:?}", policy::observed_item(c, &project, None, Some("cap-0500"), w, &s).unwrap()));
+        measured("observed pair of a new topic", &mut c, &mut |c| format!("{:?}", policy::observed_item(c, &project, None, Some("p4-absent"), w, &s).unwrap()));
         let r = measured("ordinary write of a new topic", &mut c, &mut |c| write(c, "p4-new-ordinary", "ordinary", None, None, None, None));
         assert!(r.starts_with("Written"), "{r}");
         assert_eq!(q(&c, "SELECT count(*) FROM memory WHERE topic_key='p4-new-ordinary' AND state='active' AND standing=0 AND revision=1"), 1);
@@ -2198,22 +2333,26 @@ fn p5_capacity_project_of_a_hundred_thousand_rows_beside_clients_a_reader_and_pr
         {
             let tx = c.transaction().unwrap();
             for topic in ["p4-long-old", "p4-long-retired"] {
+                // one chain, as its revisions were written: the first row names it
+                let mut chain: Option<i64> = None;
                 for rev in 1..=2_000i64 {
                     let seq = policy::next_seq(&tx).unwrap();
                     let marked = topic == "p4-long-retired" && rev == 2_000;
                     tx.execute(
                         "INSERT INTO memory(seq, project_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms, host,
-                           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, retired_ms, decision_retired)
-                         VALUES (?1, ?2, 'decision', ?3, 'older', ?4, '', '', 'agent', 'superseded', ?5, ?6, 'codex', ?6, ?6, ?6, ?7, ?6, ?8, ?9)",
-                        params![seq, project, topic, "an older body ".repeat(20), rev, w - 3_000 + rev, w + 100 * policy::DAY, if marked { Some(w) } else { None }, marked],
+                           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, retired_ms, decision_retired, thread)
+                         VALUES (?1, ?2, 'decision', ?3, 'older', ?4, '', '', 'agent', 'superseded', ?5, ?6, 'codex', ?6, ?6, ?6, ?7, ?6, ?8, ?9, ?10)",
+                        params![seq, project, topic, "an older body ".repeat(20), rev, w - 3_000 + rev, w + 100 * policy::DAY, if marked { Some(w) } else { None }, marked, chain],
                     )
                     .unwrap();
+                    chain = chain.or_else(|| Some(tx.last_insert_rowid()));
                 }
             }
             tx.commit().unwrap();
         }
+        assert_eq!(q(&c, "SELECT count(DISTINCT thread) FROM memory WHERE topic_key IN ('p4-long-old', 'p4-long-retired')"), 2, "each topic is one chain");
         let older = |c: &Connection, topic: &str| q(c, &format!("SELECT count(*) FROM memory WHERE topic_key='{topic}' AND state='superseded'"));
-        let r = measured("observed pair of a topic with a long retired history", &mut c, &mut |c| format!("{:?}", policy::observed_pair(c, &project, "p4-long-retired", w, &s).unwrap()));
+        let r = measured("observed pair of a topic with a long retired history", &mut c, &mut |c| format!("{:?}", policy::observed_item(c, &project, None, Some("p4-long-retired"), w, &s).unwrap()));
         assert!(r.starts_with("Some((2000, \"retired\""), "{r}");
         let r = measured("ordinary write of a topic with 2,000 older revisions", &mut c, &mut |c| write(c, "p4-long-old", "newest", None, None, None, None));
         assert!(r.starts_with("Written"), "{r}");

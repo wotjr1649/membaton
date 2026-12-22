@@ -468,15 +468,8 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
         }
     };
     let mut doc = out.doc;
-    // the session has now seen the document it is answered with
-    if let Some(d) = &doc {
-        conn.execute(
-            "UPDATE session SET doc_seen = max(doc_seen, ?3), doc_owed = 0 WHERE host=?1 AND session_id=?2",
-            rusqlite::params![ses.host.as_str(), ses.session_id, d.revision],
-        )
-        .map_err(db_err)?;
-    }
     // the entries of conflicted or drifted items are labelled; the cited files are read without the connection
+    let mut withheld = false;
     if let Some(d) = &mut doc {
         let cited = policy::cited(&conn, &handoff::sources(d).collect::<Vec<_>>()).map_err(db_err)?;
         let mut drifted = Default::default();
@@ -485,11 +478,27 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
             drop(conn);
             drifted = anchor::drifted(root.as_deref().map(Path::new), &cited);
             conn = live(core, ses)?;
+            withheld = !handoff::reread(&conn, &core.summarizer.home, d, w).map_err(db_err)?;
+            judge_under(core, &conn, ses)?;
+            // a call that only reads fails as it would have at its first read
+            if withheld && a.goal.is_none() && e.add.is_empty() && e.remove.is_empty() {
+                return Err(handoff::WITHHELD.into());
+            }
         }
         let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
         handoff::label(&conn, d, now, &drifted).map_err(db_err)?;
     }
+    // the session has now seen the document it is answered with
+    if let Some(d) = doc.as_ref().filter(|_| !withheld) {
+        conn.execute(
+            "UPDATE session SET doc_seen = max(doc_seen, ?3), doc_owed = 0 WHERE host=?1 AND session_id=?2",
+            rusqlite::params![ses.host.as_str(), ses.session_id, d.revision],
+        )
+        .map_err(db_err)?;
+    }
     let (revision, text) = match doc.as_ref().filter(|d| !d.is_empty()) {
+        // the edit is stored: only the document is kept back
+        Some(d) if withheld => (d.revision, handoff::WITHHELD.to_string()),
         Some(d) => (d.revision, d.render()),
         None => (doc.as_ref().map_or(0, |d| d.revision), "(empty)".to_string()),
     };

@@ -366,6 +366,25 @@ pub fn read(conn: &Connection, home: &Path, project: &str, worktree: &str, w: i6
     Ok(Read::Withheld)
 }
 
+/// [`read`] again, after the cited files were read without the connection (0034 spec 5): what a forget or a switched-off author cut meanwhile
+/// is gone from `d`, and it keeps only entries the first read held, whose items are the ones recorded as shown. False: it is withheld now.
+pub fn reread(conn: &Connection, home: &Path, d: &mut Document, w: i64) -> rusqlite::Result<bool> {
+    let held: HashSet<i64> = d.items.iter().map(|i| i.id).collect();
+    match read(conn, home, &d.project, &d.worktree, w)? {
+        Read::Withheld => return Ok(false),
+        Read::Doc(Some(mut now)) => {
+            now.items.retain(|i| held.contains(&i.id));
+            now.revision = d.revision;
+            *d = *now;
+        }
+        Read::Doc(None) => {
+            d.goal.clear();
+            d.items.clear();
+        }
+    }
+    Ok(true)
+}
+
 // ---- edits ----
 
 /// What the caller asks for; `remove` first, then `goal` (empty keeps it), then `add` in order.
@@ -599,7 +618,8 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     if let Some(k) = &key
         && let Some(sha) = tx.query_row("SELECT payload_sha FROM handoff_event WHERE worktree_id=?1 AND key=?2", params![worktree, k], |r| r.get::<_, String>(0)).optional()?
     {
-        return done(tx, if sha == payload { Outcome::Replayed } else { Outcome::Conflict });
+        // the refusal answers no document, so no item of one counts as given
+        return if sha == payload { done(tx, Outcome::Replayed) } else { Ok(Edited { outcome: Outcome::Conflict, doc: None }) };
     }
     for id in add.iter().filter_map(|(.., id)| *id) {
         let live: bool = tx.query_row(

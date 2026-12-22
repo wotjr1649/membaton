@@ -2564,6 +2564,7 @@ fn schema_13_migrates_to_14_keeping_rows_ids_the_sequence_children_and_the_index
     assert_eq!(one("SELECT expires_ms FROM handoff WHERE worktree_id='w'"), at + 9 * D);
     assert_eq!(one("SELECT expires_ms FROM handoff WHERE worktree_id='v'"), at - 3 * D + 10 * D, "a document that holds nothing: its last edit");
     assert_eq!(one("SELECT sum(lapsed) FROM handoff"), 0);
+    assert_eq!(one("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='memory_thread'"), 1, "a new item still gets a chain of its own");
     drop(c);
     assert_eq!(backups(&home).len(), 1);
 }

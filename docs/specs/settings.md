@@ -37,12 +37,12 @@ The "Yes" in the "Environment variable" column also has an effect only in the pr
 | `inject.prompt_delta.max_items` | 3 | Yes |
 | `inject.stale.reverify_after` / `.promote_before_expiry` | `60d` / `14d` | Yes |
 | `inject.stale.standing_review_after` | `180d` | No |
-| `limits.decisions_per_project` | `"off"` (live agent decisions) | No |
-| `limits.standing_per_project` / `limits.standing_per_session` | 30 live standing decisions / `"off"` | No |
+| `limits.decisions_per_project` | `"off"` (live agent decisions and preferences) | No |
+| `limits.standing_per_project` / `limits.standing_per_session` | 30 live standing decisions and preferences / `"off"` | No |
 | `limits.standing_per_project_window` / `limits.standing_window` | 30 entries / `24h` | No |
 | `limits.standing_quote_text_max` | 2000 input characters | No |
 | `limits.standing_repeat_sessions` / `limits.standing_repeat_gap` | 2 distinct sessions / `24h` | No |
-| `limits.warn_decisions_per_project` | 1000 (live agent decisions) | No |
+| `limits.warn_decisions_per_project` | 1000 (live agent items) | No |
 | `limits.warn_database_mib` | 512 (database and WAL) | No |
 | `daemon.port` | 43851 until setup stores another ([network-auth.md](network-auth.md)) | No |
 | `git.path` | none (looked up in the registry) | No |

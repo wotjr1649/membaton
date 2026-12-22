@@ -546,6 +546,7 @@ fn database(c: &Ctx, s: &settings::Settings, zone: &Zone, r: &mut Report) {
     delivery(&conn, now, zone, r);
     outcomes(&conn, now, s, r);
     documents(c, &conn, now, r);
+    knowledge(&conn, now, r);
     decisions_at(&conn, now, s, zone, r);
     standing_at(&conn, now, s, zone, r);
     counts(&conn, now, s, r);
@@ -650,18 +651,47 @@ fn turns(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     }
 }
 
-/// Live agent decisions per project at or above `limits.warn_decisions_per_project`: one grouped read, at most 5 named and the rest
+/// The live items by kind over all projects (0034 spec 9). `item_title` holds the active items alone, so no checkpoint row is read;
+/// "conflicted" is worked out as a read does it: the other item is active and unexpired.
+pub const KNOWLEDGE_SQL: &str = "SELECT m.kind, count(*), sum(m.words IS NULL),
+       sum(EXISTS(SELECT 1 FROM memory o WHERE o.id = m.conflict_id AND o.state = 'active' AND o.expires_ms > ?1))
+     FROM memory m INDEXED BY item_title WHERE m.kind <> 'checkpoint' AND m.state = 'active' AND m.expires_ms > ?1 GROUP BY m.kind";
+
+/// The projects whose live agent items reach `?2`, the largest first, with their names.
+pub const ITEM_COUNTS_SQL: &str = "SELECT c.n, coalesce(sc.display_path, c.p) FROM
+       (SELECT project_id p, count(*) n FROM memory INDEXED BY item_title WHERE kind <> 'checkpoint' AND trust = 'agent' AND state = 'active'
+          AND expires_ms > ?1 GROUP BY project_id HAVING count(*) >= ?2 ORDER BY n DESC, p LIMIT ?3) c
+     LEFT JOIN scope sc ON sc.id = c.p AND sc.kind = 'project' ORDER BY c.n DESC, c.p";
+
+/// One line of counts, never a title, a topic or a body.
+fn knowledge(conn: &rusqlite::Connection, now: i64, r: &mut Report) {
+    let rows: rusqlite::Result<Vec<(String, i64, i64, i64)>> = conn
+        .prepare(KNOWLEDGE_SQL)
+        .and_then(|mut st| st.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect());
+    let Ok(rows) = rows else {
+        return r.warn("knowledge", "unknown: the items cannot be read");
+    };
+    let total: i64 = rows.iter().map(|x| x.1).sum();
+    if total == 0 {
+        return r.ok("knowledge", "no live items");
+    }
+    let kinds: Vec<String> = ["decision", "fact", "lesson", "reference", "preference"]
+        .iter()
+        .filter_map(|k| rows.iter().find(|x| x.0 == *k).map(|x| format!("{k} {}", x.1)))
+        .collect();
+    let (bare, conflicted): (i64, i64) = (rows.iter().map(|x| x.2).sum(), rows.iter().map(|x| x.3).sum());
+    let items = if total == 1 { "item" } else { "items" };
+    let share = (bare * 100 + total / 2) / total;
+    r.ok("knowledge", format!("{total} live {items}: {}; {bare} without search words ({share}%); {conflicted} conflicted", kinds.join(", ")));
+}
+
+/// Live agent items per project at or above `limits.warn_decisions_per_project`: one grouped read, at most 5 named and the rest
 /// counted. A warning writes and deletes nothing.
 fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut Report) {
     const SHOWN: usize = 5;
-    let (item, limit, key, what) = ("decision count", s.warn_decisions_per_project, "limits.warn_decisions_per_project", "live agent decisions in");
+    let (item, limit, key, what) = ("item count", s.warn_decisions_per_project, "limits.warn_decisions_per_project", "live agent items in");
     let rows: rusqlite::Result<Vec<(i64, String)>> = conn
-        .prepare(
-            "SELECT c.n, coalesce(sc.display_path, c.p) FROM
-               (SELECT project_id p, count(*) n FROM memory WHERE kind = 'decision' AND trust = 'agent' AND state = 'active' AND expires_ms > ?1
-                GROUP BY project_id HAVING count(*) >= ?2 ORDER BY n DESC, p LIMIT ?3) c
-             LEFT JOIN scope sc ON sc.id = c.p AND sc.kind = 'project' ORDER BY c.n DESC, c.p",
-        )
+        .prepare(ITEM_COUNTS_SQL)
         .and_then(|mut st| st.query_map(rusqlite::params![now, limit, (SHOWN + 1) as i64], |row| Ok((row.get(0)?, row.get(1)?)))?.collect());
     let Ok(rows) = rows else {
         return r.warn(item, format!("unknown: the live count cannot be read (warning at {limit}, `{key}`)"));
@@ -849,7 +879,7 @@ fn standing_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zo
     let cutoff = crate::policy::rate_now(conn, now).map(|n| n.saturating_sub(crate::policy::ms(s.standing_window)));
     let live: rusqlite::Result<(i64, i64, i64)> = conn.query_row(
         "SELECT coalesce(sum(n), 0), count(*), coalesce(sum(n >= ?1), 0) FROM
-           (SELECT count(*) AS n FROM memory INDEXED BY standing_order WHERE standing = 1 AND kind = 'decision' AND state = 'active' GROUP BY project_id)",
+           (SELECT count(*) AS n FROM memory INDEXED BY standing_order WHERE standing = 1 AND state = 'active' GROUP BY project_id)",
         [limit],
         |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
     );
@@ -883,11 +913,11 @@ fn standing_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zo
     let by_kind: rusqlite::Result<Vec<(String, i64)>> = conn
         .prepare(
             "SELECT f.kind, count(DISTINCT f.memory_id) FROM decision_flag f JOIN memory m ON m.id = f.memory_id
-             WHERE m.standing = 1 AND m.kind = 'decision' AND m.state = 'active' GROUP BY f.kind ORDER BY f.kind",
+             WHERE m.standing = 1 AND m.state = 'active' GROUP BY f.kind ORDER BY f.kind",
         )
         .and_then(|mut st| st.query_map([], |x| Ok((x.get(0)?, x.get(1)?)))?.collect());
     let rows: rusqlite::Result<i64> = conn.query_row(
-        "SELECT count(DISTINCT f.memory_id) FROM decision_flag f JOIN memory m ON m.id = f.memory_id WHERE m.standing = 1 AND m.kind = 'decision' AND m.state = 'active'",
+        "SELECT count(DISTINCT f.memory_id) FROM decision_flag f JOIN memory m ON m.id = f.memory_id WHERE m.standing = 1 AND m.state = 'active'",
         [],
         |x| x.get(0),
     );
@@ -898,7 +928,7 @@ fn standing_at(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, zo
         .prepare(
             "SELECT f.memory_id, f.kind, f.at_ms, CASE WHEN f.kind = 'drift' THEN f.detail END
              FROM decision_flag f JOIN memory m ON m.id = f.memory_id
-             WHERE m.standing = 1 AND m.kind = 'decision' AND m.state = 'active'
+             WHERE m.standing = 1 AND m.state = 'active'
                AND f.worktree_id = (SELECT g.worktree_id FROM decision_flag g WHERE g.memory_id = f.memory_id AND g.kind = f.kind ORDER BY g.at_ms, g.worktree_id LIMIT 1)
              ORDER BY f.at_ms, f.memory_id, f.kind LIMIT ?1",
         )

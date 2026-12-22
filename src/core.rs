@@ -218,10 +218,11 @@ impl Core {
                 notice = (!text.is_empty()).then_some(text);
                 lost.extend(wait.map(|x| x.token));
                 lost.extend(eligible.into_iter().flat_map(|x| x.tokens));
+                // the cited files are read before the last exclusion look, as on the prompt path
+                let drifted = self.drifted(ses, true, w)?;
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
-                let drifted = self.drifted(ses, true, w)?;
                 let rec = Record { drifted: Some(&drifted), ..rec };
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, None, lost)
             }
@@ -574,7 +575,11 @@ impl Core {
                     crate::handoff::Read::Doc(mut d) => {
                         if let Some(d) = &mut d {
                             let drifted = anchor::drifted(Some(Path::new(&sc.worktree_path)), &cited);
-                            crate::handoff::label(&self.conn(), d, w, &drifted).map_err(db)?;
+                            let conn = self.conn();
+                            if !crate::handoff::reread(&conn, &self.summarizer.home, d, w).map_err(db)? {
+                                return Err(crate::handoff::WITHHELD.into());
+                            }
+                            crate::handoff::label(&conn, d, policy::clock(&conn, w).map_err(db)?.now, &drifted).map_err(db)?;
                         }
                         Ok(json!({"text": d.filter(|d| !d.is_empty()).map(|d| d.render())}))
                     }

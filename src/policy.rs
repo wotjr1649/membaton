@@ -942,11 +942,11 @@ pub fn decisions_of(body: &str) -> Vec<i64> {
     out
 }
 
-/// The titles of the live standing decisions of `project` among `ids`, in the order given: each id is one primary-key probe.
-/// A reference to a decision that is retired, expired, forgotten, purged, ordinary or of another project resolves to nothing.
+/// The titles of the live standing decisions and preferences of `project` among `ids`, in the order given: each id is one primary-key probe.
+/// A reference to one that is retired, expired, forgotten, purged, ordinary or of another project resolves to nothing.
 pub fn live_standing_titles(conn: &Connection, project: &str, now: i64, ids: &[i64]) -> rusqlite::Result<Vec<(i64, String)>> {
     let mut st = conn.prepare_cached(
-        "SELECT title FROM memory WHERE id = ?1 AND project_id = ?2 AND kind = 'decision' AND standing = 1 AND state = 'active' AND expires_ms > ?3",
+        "SELECT title FROM memory WHERE id = ?1 AND project_id = ?2 AND standing = 1 AND state = 'active' AND expires_ms > ?3",
     )?;
     let mut out = Vec::new();
     for id in ids.iter().take(MAX_REFERENCES) {
@@ -1349,12 +1349,8 @@ fn who<'a>(o: &'a Origin) -> Who<'a> {
     Who { host: o.host, session: o.session_id, project: o.project_id, trust: o.trust }
 }
 
-/// The pair of table F a topic has now, read before a quote is checked: the base an automatic promotion must still find.
-pub fn observed_pair(conn: &Connection, project: &str, topic_key: &str, w: i64, s: &Settings) -> rusqlite::Result<Option<Observed>> {
-    observed_item(conn, project, None, Some(topic_key), w, s)
-}
-
-/// The pair of the chain a write names, by id or by topic; None for an unknown id or an invalid topic.
+/// The pair of table F of the chain a write names, by id or by topic, read before a quote is checked: the base an automatic promotion must
+/// still find. None for an unknown id or an invalid topic.
 pub fn observed_item(conn: &Connection, project: &str, id: Option<i64>, topic_key: Option<&str>, w: i64, s: &Settings) -> rusqlite::Result<Option<Observed>> {
     let topic = match topic_key {
         Some(t) => match stored_topic(t, None) {
@@ -1487,6 +1483,13 @@ fn session_sha(host: &str, session: &str) -> String {
 
 /// The live standing count of a project (`standing_order`), the very text of the admission and of its capacity plan check.
 pub const STANDING_LIVE_SQL: &str = "SELECT count(*) FROM memory INDEXED BY standing_order WHERE project_id=?1 AND state='active' AND standing=1";
+
+/// The two halves of the live-count limit of agent decisions and preferences, the very text of the write and of its capacity plan check:
+/// the decisions through the decision index, the preferences, standing every one, through `standing_order`.
+pub const AGENT_DECISIONS_LIVE_SQL: &str =
+    "SELECT count(*) FROM memory INDEXED BY memory_dec_trust WHERE project_id=?1 AND kind='decision' AND trust='agent' AND state='active' AND expires_ms > ?2";
+pub const AGENT_PREFERENCES_LIVE_SQL: &str =
+    "SELECT count(*) FROM memory INDEXED BY standing_order WHERE project_id=?1 AND kind='preference' AND trust='agent' AND state='active' AND standing=1 AND expires_ms > ?2";
 
 /// Whether one more standing entry fits (0017 spec 5.2): the live count, the rolling count of added and restored entries, and
 /// for a promotion the optional per-session count. None: it fits; else the fixed code. An invalid policy admits nothing.
@@ -1635,7 +1638,7 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
             return Ok(r);
         }
         let Some((t, own_topic)) = chain_for(&tx, o.project_id, d.id, given_topic.as_deref(), n.now, s)? else {
-            return Ok(Outcome::Rejected(format!("not found: {}", d.id.unwrap_or_default())));
+            return Ok(Outcome::Rejected("not found".into()));
         };
         // a write by id keeps the item's topic; an item without one takes only a topic no retained row holds
         let topic = match (d.id, &own_topic, &given_topic) {
@@ -1841,14 +1844,10 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
                 Cap::Invalid => return Ok(Outcome::LimitInvalid(limit_invalid("limits.decisions_per_project"))),
                 Cap::Limit(limit) => {
                     // Reading: "active" counts live rows; an expired row awaiting prune no longer counts.
-                    let count: i64 = tx.query_row(
-                        "SELECT count(*) FROM memory WHERE project_id=?1 AND kind IN ('decision','preference') AND trust='agent'
-                           AND state='active' AND expires_ms > ?2",
-                        params![o.project_id, n.now],
-                        |r| r.get(0),
-                    )?;
+                    let live = |sql: &str| tx.prepare_cached(sql)?.query_row(params![o.project_id, n.now], |r| r.get::<_, i64>(0));
+                    let count = live(AGENT_DECISIONS_LIVE_SQL)? + live(AGENT_PREFERENCES_LIVE_SQL)?;
                     if count >= i64::from(limit) {
-                        return Ok(Outcome::Rejected(format!("agent decision limit reached ({limit}); raise or turn off `limits.decisions_per_project` in settings.json")));
+                        return Ok(Outcome::Rejected(format!("agent decision and preference limit reached ({limit}); raise or turn off `limits.decisions_per_project` in settings.json")));
                     }
                 }
             }
@@ -2397,11 +2396,11 @@ pub fn restore(conn: &mut Connection, project: &str, root_id: i64, s: &Settings,
         if rs.iter().any(|r| restorable_until(r, s).is_none_or(|u| u <= now)) {
             return Ok(RestoreOutcome::GraceOver);
         }
-        // the place of an active row is its chain's and its topic's, on its side of a conflict
+        // any active row of the chain or topic holds the place, one stored aside included: settling would give it that place for good
         for r in rs.iter().filter(|r| r.kind != "checkpoint" && r.forgotten_from.as_deref() == Some("active")) {
             let taken: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memory a JOIN memory r ON r.id = ?1
-                   WHERE a.state = 'active' AND a.aside = r.aside AND (a.thread = r.thread OR (a.project_id = r.project_id AND a.topic_key = r.topic_key)))",
+                   WHERE a.state = 'active' AND (a.thread = r.thread OR (a.project_id = r.project_id AND a.topic_key = r.topic_key)))",
                 [r.id],
                 |x| x.get(0),
             )?;

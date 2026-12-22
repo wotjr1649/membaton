@@ -245,10 +245,10 @@ fn a_retired_head_past_its_grace_is_not_current_but_numbers_keep_counting() {
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(id), &guard(&p, 1, "active"), &s, T0 + 2).unwrap(), DecisionRetire::Retired { .. }));
     let grace = policy::ms(s.retention_standing_grace);
     walk(&d.conn, T0 + 2 + grace - 1);
-    assert_eq!(policy::observed_pair(&d.conn, "p", "rule", T0 + 2 + grace - 1, &s).unwrap(), Some((1, "retired", Some(id))));
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 2 + grace - 1, &s).unwrap(), Some((1, "retired", Some(id))));
     walk(&d.conn, T0 + 2 + grace);
     // gone from view at the deadline although the row is still stored
-    assert_eq!(policy::observed_pair(&d.conn, "p", "rule", T0 + 2 + grace, &s).unwrap(), Some((0, "none", None)));
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 2 + grace, &s).unwrap(), Some((0, "none", None)));
     assert!(policy::get_view(&d.conn, "p", id, T0 + 2 + grace, &s).unwrap().is_none());
     assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE id=1"), 1);
     // an ordinary write needs the pair of an empty topic, and it is revision 2: the number never repeats
@@ -261,7 +261,7 @@ fn a_retired_head_past_its_grace_is_not_current_but_numbers_keep_counting() {
     let (b2, r2) = written(put(&mut d.conn, "s1", &W { body: "two", ..w("other") }, T0 + 2 + grace, &s));
     assert_eq!(r2, 2);
     d.conn.execute("DELETE FROM memory WHERE id=?1", [b2]).unwrap();
-    assert_eq!(policy::observed_pair(&d.conn, "p", "other", T0 + 2 + grace, &s).unwrap(), Some((0, "none", None)));
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("other"), T0 + 2 + grace, &s).unwrap(), Some((0, "none", None)));
     let (_, r3) = written(put(&mut d.conn, "s1", &W { body: "three", ..w("other") }, T0 + 2 + grace, &s));
     assert_eq!(r3, 2, "retained revision 1 plus one");
     assert_eq!(row(&d.conn, b1).state, "superseded");
@@ -444,7 +444,7 @@ fn a_head_that_moved_since_the_quote_check_makes_the_write_stale() {
     sessions(&d.conn);
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
-    let obs1 = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let obs1 = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     let before = counts(&d.conn);
     let p = strong("s2");
@@ -457,7 +457,7 @@ fn a_head_that_moved_since_the_quote_check_makes_the_write_stale() {
     sessions(&d.conn);
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
-    let obs1 = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let obs1 = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     // a verified edit: nothing unverified replaces a confirmed row
     written(put(&mut d.conn, "s3", &W { body: "moved on", proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     assert_eq!(votes(&d.conn), 0, "the intervening edit dropped the votes");
@@ -466,7 +466,7 @@ fn a_head_that_moved_since_the_quote_check_makes_the_write_stale() {
     assert_eq!(out, Outcome::Stale { current_revision: 2, current_state: "active" });
     assert_eq!(counts(&d.conn), before);
     assert_eq!(n(&d.conn, "SELECT count(*) FROM memory WHERE body='body' AND revision=3"), 0);
-    let obs2 = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let obs2 = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     // an observation that still holds, no observation, and a write without a quote (the legacy path) go through as before
     assert!(matches!(put(&mut d.conn, "s2", &W { proof: Some(&p), observed: obs2, ..w("rule") }, T0 + 1 + day, &s), Outcome::Written { .. }));
     assert!(matches!(put(&mut d.conn, "s2", &W { proof: Some(&p), ..w("rule") }, T0 + 1 + day, &s), Outcome::Written { .. }));
@@ -528,8 +528,33 @@ fn limits_live_count_window_session_cap_and_policy_validity() {
     let s = Settings { decisions_per_project: Cap::Limit(1), ..Settings::default() };
     stand(&mut d, "a", &s);
     match put(&mut d.conn, "s1", &W { rev: Some(0), state: Some("none"), standing: Some(true), proof: Some(&p), ..w("b") }, T0 + 2, &s) {
-        Outcome::Rejected(m) => assert!(m.contains("agent decision limit"), "{m}"),
+        Outcome::Rejected(m) => assert!(m.contains("agent decision and preference limit"), "{m}"),
         o => panic!("{o:?}"),
+    }
+}
+
+/// 0034 spec 9: `limits.decisions_per_project` counts decisions and preferences and refuses only those two kinds.
+#[test]
+fn the_live_count_limit_refuses_a_decision_or_a_preference_and_no_other_kind() {
+    let mut d = db();
+    sessions(&d.conn);
+    let s = Settings { decisions_per_project: Cap::Limit(1), ..Settings::default() };
+    stand(&mut d, "a", &s);
+    let p = strong("s1");
+    let g = gs("main", Some('a'));
+    let mut add = |kind: &str, topic: &str| {
+        let item = policy::ItemInput { kind: Some(kind), topic_key: Some(topic), title: topic, body: "body", expected_revision: Some(0), ..policy::ItemInput::default() };
+        let it = Intent { expected_state: Some("none"), proof: Some(&p), ..Intent::default() };
+        policy::write_item(&mut d.conn, &origin(Trust::Agent, "s1", &g), &item, &it, &s, T0 + 2).unwrap()
+    };
+    for kind in ["decision", "preference"] {
+        match add(kind, kind) {
+            Outcome::Rejected(m) => assert!(m.starts_with("agent decision and preference limit reached (1)"), "{kind}: {m}"),
+            o => panic!("{kind}: {o:?}"),
+        }
+    }
+    for kind in ["fact", "lesson", "reference"] {
+        written(add(kind, kind));
     }
 }
 
@@ -1013,7 +1038,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
     let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
-    let observed = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let observed = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     d.conn.execute("DELETE FROM memory WHERE id=?1", [b]).unwrap();
     let (c, rev) = written(put(&mut d.conn, "s3", &W { body: "taken over", ..w("rule") }, T0 + 1 + day, &s));
     assert_eq!(rev, 2, "the number is taken again");
@@ -1022,7 +1047,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     let out = put(&mut d.conn, "s2", &W { proof: Some(&p), observed, ..w("rule") }, T0 + 1 + day, &s);
     assert_eq!(out, Outcome::Stale { current_revision: 2, current_state: "active" }, "the head is not the row that was observed");
     assert_eq!(before, (n(&d.conn, "SELECT count(*) FROM memory"), n(&d.conn, "SELECT count(*) FROM decision_attest"), n(&d.conn, "SELECT count(*) FROM standing_event")));
-    let fresh = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let fresh = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     assert!(matches!(put(&mut d.conn, "s2", &W { proof: Some(&p), observed: fresh, ..w("rule") }, T0 + 1 + day, &s), Outcome::Written { .. }));
     // (b) forget and restore bring the same row back: the observation still holds
     let mut d = db();
@@ -1030,10 +1055,10 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
     let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
-    let observed = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let observed = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     let ForgetOutcome::Done { root_id, .. } = common::forget_confirmed(&mut d.conn, "p", Target::Id(b), Trust::User, &s, T0 + 1 + day + 1).unwrap() else { panic!("forgotten") };
     assert!(matches!(policy::restore(&mut d.conn, "p", root_id, &s, T0 + 1 + day + 2).unwrap(), RestoreOutcome::Restored(_)));
-    assert_eq!(policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day + 2, &s).unwrap(), observed, "the same head again");
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day + 2, &s).unwrap(), observed, "the same head again");
     assert!(matches!(put(&mut d.conn, "s2", &W { proof: Some(&p), observed, ..w("rule") }, T0 + 1 + day + 3, &s), Outcome::Written { .. }));
     // (c) forget, and a new row for the topic after the tombstone is gone, is another row with the same number
     let mut d = db();
@@ -1041,7 +1066,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
     let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
-    let observed = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
+    let observed = policy::observed_item(&d.conn, "p", None, Some("rule"), T0 + 1 + day, &s).unwrap();
     d.conn.execute("UPDATE memory SET state='forgotten', forgotten_from='active', state_changed_ms=?2 WHERE id=?1", rusqlite::params![b, T0 + 1 + day + 1]).unwrap();
     let (c, rev) = written(put(&mut d.conn, "s3", &W { body: "new row", ..w("rule") }, T0 + 1 + day + 2, &s));
     assert_eq!((rev, c == b), (2, false));
@@ -1062,7 +1087,7 @@ fn a_hidden_retirement_marker_is_cleared_when_the_topic_gets_a_new_row() {
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(a), &guard(&p, 1, "active"), &short, t).unwrap(), DecisionRetire::Retired { .. }));
     // past its grace, before any prune: hidden, so the topic is empty and the next write is revision 2
     walk(&d.conn, t + 2 * hour);
-    assert_eq!(policy::observed_pair(&d.conn, "p", "rule", t + 2 * hour, &short).unwrap(), Some((0, "none", None)));
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), t + 2 * hour, &short).unwrap(), Some((0, "none", None)));
     let (b, rev) = written(put(&mut d.conn, "s1", &W { body: "second", ..w("rule") }, t + 2 * hour, &short));
     assert_eq!(rev, 2);
     let markers = |d: &Db| n(&d.conn, "SELECT count(*) FROM memory WHERE topic_key='rule' AND decision_retired=1");
@@ -1071,10 +1096,10 @@ fn a_hidden_retirement_marker_is_cleared_when_the_topic_gets_a_new_row() {
     // retire the replacement, then a longer grace or a pruned successor must not bring the first row back
     assert!(matches!(policy::retire_decision(&mut d.conn, "p", Target::Id(b), &guard(&p, 2, "active"), &short, t + 2 * hour).unwrap(), DecisionRetire::Retired { .. }));
     assert_eq!(markers(&d), 1, "one retired head");
-    assert_eq!(policy::observed_pair(&d.conn, "p", "rule", t + 2 * hour, &long).unwrap(), Some((2, "retired", Some(b))));
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), t + 2 * hour, &long).unwrap(), Some((2, "retired", Some(b))));
     assert!(policy::get_view(&d.conn, "p", a, t + 2 * hour, &long).unwrap().is_none(), "the old row is history, not a head");
     d.conn.execute("DELETE FROM memory WHERE id=?1", [b]).unwrap();
-    assert_eq!(policy::observed_pair(&d.conn, "p", "rule", t + 2 * hour, &long).unwrap(), Some((0, "none", None)), "no old head comes back");
+    assert_eq!(policy::observed_item(&d.conn, "p", None, Some("rule"), t + 2 * hour, &long).unwrap(), Some((0, "none", None)), "no old head comes back");
     assert!(policy::get_view(&d.conn, "p", a, t + 2 * hour, &long).unwrap().is_none());
     // and the next number still counts on from what is retained
     let (_, rev) = written(put(&mut d.conn, "s1", &W { body: "third", ..w("rule") }, t + 2 * hour, &long));
@@ -1499,4 +1524,58 @@ fn p6_a_decision_only_referenced_by_a_checkpoint_is_forgotten_by_an_agent_withou
     assert!(cp_row.body.contains("the original why of this work"));
     assert!(relies(&d, T0 + 6).is_empty(), "the reference is gone from the live view");
     assert_eq!(kinds(&d.conn), vec!["added", "retired"]);
+}
+
+/// A restore is refused while any active row of the chain or topic stands, one stored aside included: with two chains on a topic, the prune
+/// that settles the older one would break the topic's one active item.
+#[test]
+fn a_restore_is_refused_beside_a_row_stored_aside_and_prune_still_runs() {
+    let mut d = db();
+    sessions(&d.conn);
+    let s = Settings::default();
+    let g = gs("main", Some('a'));
+    let p = strong("s1");
+    let loaded = Loaded { settings: s.clone(), errors: vec![], warnings: vec![] };
+    let forget = |c: &mut Connection, at: i64| match policy::forget(c, "p", Target::Topic("t"), Trust::User, None, &s, at).unwrap() {
+        ForgetOutcome::Done { root_id, .. } => root_id,
+        o => panic!("{o:?}"),
+    };
+    // confirmed by the user's words, then forgotten
+    let (a0, rev) = written(put(&mut d.conn, "s1", &W { body: "first", proof: Some(&p), ..w("t") }, T0 + 1, &s));
+    let first = forget(&mut d.conn, T0 + 2);
+    // the user writes the topic again, a chain of its own, and forgets that one too
+    let item = policy::ItemInput { kind: Some("fact"), topic_key: Some("t"), title: "Rule t", body: "second", ..policy::ItemInput::default() };
+    written(policy::write_item(&mut d.conn, &origin(Trust::User, "cli", &g), &item, &Intent::default(), &s, T0 + 3).unwrap());
+    let second = forget(&mut d.conn, T0 + 4);
+    assert_eq!(policy::restore(&mut d.conn, "p", first, &s, T0 + 5).unwrap(), RestoreOutcome::Restored(vec![a0]));
+    // an unverified write is stored beside the confirmed item, which the user's words then retire
+    let (aside, _) = written(put(&mut d.conn, "s2", &W { body: "third", ..w("t") }, T0 + 6, &s));
+    let retired = policy::retire_decision(&mut d.conn, "p", Target::Id(a0), &guard(&p, rev, "active"), &s, T0 + 7).unwrap();
+    assert!(matches!(retired, DecisionRetire::Retired { .. }), "{retired:?}");
+    assert_eq!(n(&d.conn, &format!("SELECT aside FROM memory WHERE id={aside}")), 1, "setup: the only active row is one stored aside");
+    let back = policy::restore(&mut d.conn, "p", second, &s, T0 + 8).unwrap();
+    // the retired row's grace passes
+    walk(&d.conn, T0 + 7 + policy::ms(s.retention_grace));
+    policy::prune(&mut d.conn, &loaded, T0 + 7 + policy::ms(s.retention_grace), false).unwrap_or_else(|e| panic!("restore gave {back:?}; prune: {e}"));
+    assert!(matches!(back, RestoreOutcome::ActiveExists(_)), "{back:?}");
+    assert!(!exists(&d.conn, a0));
+    assert_eq!(n(&d.conn, &format!("SELECT aside FROM memory WHERE id={aside}")), 0, "it takes the topic's place");
+}
+
+/// A chain forgotten while it was in conflict comes back whole: both rows active, each naming the other.
+#[test]
+fn a_chain_forgotten_in_conflict_comes_back_with_both_rows() {
+    let mut d = db();
+    sessions(&d.conn);
+    let s = Settings::default();
+    // neither verified, the second writer never given the first: each names the other
+    let (a, _) = written(put(&mut d.conn, "s1", &W { body: "first", ..w("t") }, T0 + 1, &s));
+    let (b, _) = written(put(&mut d.conn, "s2", &W { body: "second", ..w("t") }, T0 + 2, &s));
+    let other = |d: &Db, id: i64, at: i64| policy::item_meta(&d.conn, id, at).unwrap().conflicts_with;
+    assert_eq!((other(&d, a, T0 + 2), other(&d, b, T0 + 2)), (Some(b), Some(a)), "setup");
+    let ForgetOutcome::Done { root_id, .. } = policy::forget(&mut d.conn, "p", Target::Id(b), Trust::User, None, &s, T0 + 3).unwrap() else { panic!("done") };
+    let RestoreOutcome::Restored(mut back) = policy::restore(&mut d.conn, "p", root_id, &s, T0 + 4).unwrap() else { panic!("restored") };
+    back.sort_unstable();
+    assert_eq!(back, vec![a, b]);
+    assert_eq!((other(&d, a, T0 + 4), other(&d, b, T0 + 4)), (Some(b), Some(a)));
 }
