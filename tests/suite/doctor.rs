@@ -119,7 +119,7 @@ fn a_good_home_has_no_error_and_needs_no_daemon() {
         ("[ok] port:", "is free"),
         ("[ok] Claude Code:", "plugin "),
         ("[ok] Codex plugin:", "plugin "),
-        ("[ok] database:", "integrity ok, schema 13"),
+        ("[ok] database:", "integrity ok, schema 14"),
         ("[ok] last prune:", "not yet"),
         ("[ok] backups:", "no migration backups; the daemon's hourly tick deletes a backup once its name time and its file time are both more than 30d old"),
         ("[ok] Codex hooks:", "if Codex asks, approve MemBaton's hooks in /hooks; until then MCP calls fail with session_not_registered"),
@@ -726,7 +726,7 @@ mod decisions_line {
         let expired = dec(&c, "p", 7, "SECRET-TITLE-7", now - D, now - 90 * D);
         dec(&c, "p", 8, "SECRET-TITLE-8", now + 300 * D, fresh); // healthy
         let cp = dec(&c, "p", 9, "SECRET-TITLE-9", now + D, fresh);
-        c.execute("UPDATE memory SET kind = 'checkpoint', topic_key = NULL, worktree_id = 'w' WHERE id = ?1", [cp]).unwrap();
+        c.execute("UPDATE memory SET kind = 'checkpoint', topic_key = NULL, worktree_id = 'w', thread = NULL WHERE id = ?1", [cp]).unwrap();
         let l = line(&c, now, &Settings::default()).unwrap();
         let expect = format!(
             "[warn] decisions: 2 near expiry or due for re-verification (inject.stale settings); re-add them or move what must stay to AGENTS.md or CLAUDE.md, then open one with `membaton show <id>` in its project. D:/alpha: {soon} (expires {}), {old} (expires {})",

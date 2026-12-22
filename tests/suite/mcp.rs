@@ -545,7 +545,7 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     for (n, words) in [
         ("memory_recall", &["live memory", "Korean+English; AND then OR", "list newest", "Exact ids/paths/numbers", "short tech terms"][..]),
         ("memory_get", &["Body, evidence, sources"]),
-        ("decision_upsert", &["Project decision by topic_key", "Never copy repo content; cite path."]),
+        ("decision_upsert", &["Any item kind", "one current per topic_key", "id replaces one", "Never copy repo content; cite path."]),
         ("handoff_edit", &["Worktree handoff beyond repo", "no args reads"]),
         ("memory_forget", &["id or topic_key, not both", "chain+dependents", "No CLI decisions"]),
     ] {
@@ -555,19 +555,27 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     // each number is its own constant
     let (stored, shown, preview) = (membaton::sanitize::DECISION_TITLE_MAX, inject::DECISION_TITLE_CHARS, inject::DECISION_PREVIEW_CHARS);
     assert_eq!((stored, shown, preview), (80, 40, 240), "three numbers apart");
-    assert_eq!(doc("decision_upsert", "title"), format!("≤{stored}; {shown} shown"));
-    assert_eq!(doc("decision_upsert", "body"), format!("≤{}; {preview} shown", membaton::sanitize::DECISION_BODY_MAX));
+    assert_eq!(doc("decision_upsert", "title"), format!("{shown} shown"));
+    assert_eq!(doc("decision_upsert", "body"), format!("{preview} shown"));
     assert_eq!(doc("decision_upsert", "evidence"), format!("JSON ≤{}", membaton::sanitize::EVIDENCE_MAX));
-    let q = doc("decision_upsert", "user_quote");
-    assert_eq!(q, format!("{}-{} exact typed chars. Never ask.", membaton::evidence::QUOTE_MIN, membaton::evidence::QUOTE_MAX));
+    assert_eq!(doc("decision_upsert", "user_quote"), "Exact typed chars. Never ask.");
+    // the bounds the schema can carry are there, not in the prose
+    let prop = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k].clone();
+    assert_eq!(prop("decision_upsert", "title")["maxLength"], json!(stored));
+    assert_eq!(prop("decision_upsert", "body")["maxLength"], json!(membaton::sanitize::DECISION_BODY_MAX));
+    assert_eq!(prop("decision_upsert", "words")["maxLength"], json!(membaton::sanitize::WORDS_MAX));
+    let q = prop("decision_upsert", "user_quote");
+    assert_eq!((&q["minLength"], &q["maxLength"]), (&json!(membaton::evidence::QUOTE_MIN), &json!(membaton::evidence::QUOTE_MAX)));
     // the guards and the standing rule stay documented where the caller writes them
     assert_eq!(doc("decision_upsert", "expected_revision"), "Needs state: standing, promotion");
-    assert_eq!(doc("decision_upsert", "expected_state"), "active/retired/none (rev 0)");
-    assert_eq!(doc("decision_upsert", "standing"), "true: user rule; false: ordinary; omit: auto");
+    assert_eq!(doc("decision_upsert", "expected_state"), "none: rev 0");
+    assert_eq!(prop("decision_upsert", "expected_state")["enum"], json!(membaton::policy::STATES));
+    assert_eq!(doc("decision_upsert", "standing"), "user rule; false: ordinary; omit: auto");
     assert_eq!(doc("memory_forget", "user_quote"), "Quote, revision, state: retire, forget standing chain");
     assert_eq!(doc("memory_forget", "confirm"), "Plan token");
-    assert_eq!(doc("decision_upsert", "event_id"), "1-64 A-Za-z0-9._:-");
-    assert_eq!(doc("memory_recall", "limit"), "1-10, default 5");
+    assert_eq!(prop("decision_upsert", "event_id")["pattern"], json!("^[A-Za-z0-9._:-]{1,64}$"));
+    assert_eq!(doc("memory_recall", "limit"), "Default 5");
+    assert_eq!((&prop("memory_recall", "limit")["minimum"], &prop("memory_recall", "limit")["maximum"]), (&json!(1), &json!(10)));
     assert_eq!(doc("memory_recall", "scope"), "Default project");
     assert_eq!(doc("memory_recall", "since"), "UTC YYYY-MM-DD[THH:MM:SSZ]");
     // the document's limits are the store's: each section's description names its items and characters, the goal its length
@@ -578,7 +586,7 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
         let want = if label.is_empty() { format!("≤{items}/{chars}") } else { format!("{label} ≤{items}/{chars}") };
         assert!(schema.contains(&format!("\"{want}\"")), "{want} in {schema}");
     }
-    assert!(schema.contains(&format!("\"≤{}\"", membaton::handoff::GOAL_CHARS)), "{schema}");
+    assert_eq!(prop("handoff_edit", "goal")["maxLength"], json!(membaton::handoff::GOAL_CHARS));
     for gone in ["source_ids", "why", "verified"] {
         assert!(!schema.contains(&format!("\"{gone}\"")), "{gone} left in the schema");
     }
@@ -611,7 +619,7 @@ fn the_instruction_variant_follows_the_settings_file_at_each_answer() {
 fn the_decision_upsert_description_names_the_criterion() {
     let text = membaton::mcp::description_text();
     // P2 (p8ct review): a path replaces repo content the agent can already read; citing a path beside a copy is not enough
-    assert!(text.contains("Project decision by topic_key. Never copy repo content; cite path."), "{text}");
+    assert!(text.contains("Any item kind, one current per topic_key; id replaces one. Never copy repo content; cite path."), "{text}");
     assert!(!text.contains("Pass expected_revision"));
 }
 

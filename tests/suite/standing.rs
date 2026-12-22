@@ -113,13 +113,13 @@ fn answers_carry_the_pair_on_success_fallback_conflict_and_replay() {
     edit["expected_state"] = json!("active");
     let (err, text) = call(&env, "decision_upsert", edit.clone(), "cx");
     assert!(err && text.starts_with("conflict: the current revision is 1"), "{text}");
-    assert_eq!(pair_of(&text), json!({"current_revision": 1, "current_state": "active"}));
+    assert_eq!(pair_of(&text), json!({"current_id": id, "current_revision": 1, "current_state": "active"}));
     // the legacy conflict (no standing involved) carries the pair too
     let mut ord = upsert("plain", "Another note.");
     ord["expected_revision"] = json!(5);
     let (err, text) = call(&env, "decision_upsert", ord, "cx");
     assert!(err && text.starts_with("conflict: the current revision is 1"), "{text}");
-    assert_eq!(pair_of(&text), json!({"current_revision": 1, "current_state": "active"}));
+    assert_eq!(pair_of(&text), json!({"current_id": b["id"], "current_revision": 1, "current_state": "active"}));
     // a newer edit, then the first call again: the first answer, the topic's pair as it is now
     edit["expected_revision"] = json!(1);
     let e = env.call_ok(Era::Init, "decision_upsert", edit, None, Some("cx"));
@@ -314,7 +314,7 @@ fn an_event_id_conflict_and_a_revision_conflict_say_their_old_words_exactly_and_
     stale["expected_revision"] = json!(5);
     let (err, text) = call(&env, "decision_upsert", stale, "cx");
     assert!(err);
-    assert_eq!(text, r#"conflict: the current revision is 1; read it and write again {"current_revision":1,"current_state":"active"}"#);
+    assert_eq!(text, format!(r#"conflict: the current revision is 1; read it and write again {{"current_id":{},"current_revision":1,"current_state":"active"}}"#, a["id"]));
 }
 
 fn memory_state(env: &Env) -> String {

@@ -49,7 +49,7 @@ pub fn run_with(core: &Core, w: i64, between: &dyn Fn()) -> rusqlite::Result<()>
 /// A project's live standing rows whose last verification is `:cutoff` or older and that have no `age` flag: one range of `standing_order` (project,
 /// standing, verified), so what is read is bounded by the rows due, never by the project's other decisions or by the other projects.
 pub const AGE_DUE_SQL: &str = "SELECT m.id FROM memory m INDEXED BY standing_order
-     WHERE m.project_id = ?1 AND m.standing = 1 AND m.kind = 'decision' AND m.state = 'active' AND m.verified_ms <= ?2
+     WHERE m.project_id = ?1 AND m.standing = 1 AND m.state = 'active' AND m.verified_ms <= ?2
        AND NOT EXISTS (SELECT 1 FROM decision_flag f WHERE f.memory_id = m.id AND f.kind = 'age') ORDER BY m.verified_ms, m.seq LIMIT ?3";
 
 /// The projects after `after`, one page of `PROJECT_PAGE` (the `scope` rows are few: one per project).
@@ -250,7 +250,7 @@ pub fn apply(core: &Core, g: &Guard, verdicts: &[(i64, Verdict)], w: i64) -> rus
     let mut complete = true;
     for (id, v) in verdicts {
         let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND kind = 'decision' AND standing = 1 AND state = 'active' AND expires_ms > ?3)",
+            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND standing = 1 AND state = 'active' AND expires_ms > ?3)",
             params![id, g.project, now],
             |r| r.get(0),
         )?;
@@ -350,7 +350,7 @@ pub fn take_metadata_trace() -> Vec<String> {
 }
 
 /// The metadata of a path itself, never of what a link points to.
-fn meta(p: &Path) -> std::io::Result<std::fs::Metadata> {
+pub(crate) fn meta(p: &Path) -> std::io::Result<std::fs::Metadata> {
     #[cfg(debug_assertions)]
     TRACE.with(|t| {
         if let Some(v) = t.borrow_mut().as_mut() {
@@ -364,7 +364,7 @@ fn meta(p: &Path) -> std::io::Result<std::fs::Metadata> {
     std::fs::symlink_metadata(p)
 }
 
-fn is_link(m: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(m: &std::fs::Metadata) -> bool {
     m.file_type().is_symlink() || m.file_attributes() & REPARSE_POINT != 0
 }
 

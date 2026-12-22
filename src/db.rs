@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "13";
+pub const SCHEMA_VERSION: &str = "14";
 /// Bump when the token decomposition in `search::bigram` changes; `reindex_if_stale` then rebuilds.
 pub const TOKENIZER_VERSION: &str = "1";
 
@@ -173,6 +173,156 @@ const RELEASE_13: &str = "UPDATE memory SET expires_ms = max(coalesce((SELECT t.
 fn finish_13(tx: &Connection, expires: i64) -> rusqlite::Result<()> {
     tx.execute(RELEASE_13, [expires])?;
     tx.execute_batch(DROP_13)
+}
+
+/// Schema 13 to 14 (0034 knowledge items, spec 1). `memory` is built again, since its `CHECK`s cannot be altered, with the item kinds and
+/// the columns of an item; `tombstone` likewise for the `text` key. Every row, column, id and the id sequence are kept. It runs with foreign keys
+/// off (dropping the parent would otherwise empty the child tables), and `migrate_14` compares the child rows and checks the keys before the commit.
+///
+/// - `memory`: `words` (search words, never shown), `verification` (`conflicted` and `drifted` are worked out at each read and never stored),
+///   `thread` (the chain: the id of its first row; NULL on a checkpoint; the trigger starts one for a row that names none), `aside` (stored beside
+///   the active item of its chain) and `conflict_id` (the other item of a conflict, no foreign key).
+/// - `item_anchor`: the cited runs of lines of an item, as digests; `item_shown`: which session was given which item.
+/// - `scope.forget_gen`, `handoff.goal_expires_ms` and `lapsed`, `handoff_item.expires_ms`.
+///
+/// The indexes hold one active row on each side of a chain, one active row of a topic that is not aside, and serve the topic and chain reads and the
+/// equality of a title or of the first 64 characters of a body. A fresh database runs it after the end of schema 13.
+const MIGRATE_14: &str = "
+CREATE TABLE memory_14(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  seq INTEGER NOT NULL UNIQUE,
+  project_id TEXT NOT NULL, worktree_id TEXT,
+  kind TEXT NOT NULL CHECK(kind IN ('decision','fact','lesson','reference','preference','checkpoint')),
+  topic_key TEXT,
+  title TEXT NOT NULL, body TEXT NOT NULL,
+  norm_text TEXT NOT NULL,
+  fts_text TEXT NOT NULL,
+  trust TEXT NOT NULL CHECK(trust IN ('user','agent')),
+  state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','superseded','forgotten')),
+  forgotten_from TEXT CHECK(forgotten_from IN ('active','superseded')),
+  forget_root_id INTEGER,
+  revision INTEGER NOT NULL,
+  chain_created_ms INTEGER NOT NULL,
+  host TEXT NOT NULL, session_id TEXT, event_id TEXT, payload_sha TEXT,
+  branch TEXT, head_sha TEXT, evidence TEXT,
+  occurred_ms INTEGER NOT NULL, verified_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+  expires_ms INTEGER NOT NULL, state_changed_ms INTEGER,
+  retired_ms INTEGER,
+  standing INTEGER NOT NULL DEFAULT 0, attest_sha TEXT, standing_note TEXT, decision_retired INTEGER NOT NULL DEFAULT 0,
+  words TEXT,
+  verification TEXT NOT NULL DEFAULT 'unverified' CHECK(verification IN ('confirmed','anchored','unverified')),
+  thread INTEGER,
+  aside INTEGER NOT NULL DEFAULT 0 CHECK(aside IN (0,1)),
+  conflict_id INTEGER,
+  CHECK((kind='checkpoint' AND topic_key IS NULL AND worktree_id IS NOT NULL AND thread IS NULL)
+     OR (kind<>'checkpoint' AND worktree_id IS NULL)),
+  CHECK(standing=0 OR (topic_key IS NOT NULL AND kind IN ('decision','preference'))),
+  CHECK(kind<>'preference' OR standing=1),
+  UNIQUE(project_id, event_id));
+INSERT INTO memory_14(id, seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, forgotten_from,
+  forget_root_id, revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence, occurred_ms, verified_ms,
+  created_ms, expires_ms, state_changed_ms, retired_ms, standing, attest_sha, standing_note, decision_retired)
+  SELECT id, seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust, state, forgotten_from,
+  forget_root_id, revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence, occurred_ms, verified_ms,
+  created_ms, expires_ms, state_changed_ms, retired_ms, standing, attest_sha, standing_note, decision_retired FROM memory;
+-- the id sequence goes on from the highest id ever given, a deleted row's included
+INSERT INTO sqlite_sequence(name, seq) SELECT 'memory_14', 0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='memory_14');
+UPDATE sqlite_sequence SET seq = max(seq, coalesce((SELECT seq FROM sqlite_sequence WHERE name='memory'), 0)) WHERE name='memory_14';
+DROP TABLE memory;
+ALTER TABLE memory_14 RENAME TO memory;
+CREATE UNIQUE INDEX one_active_decision ON memory(project_id, topic_key) WHERE topic_key IS NOT NULL AND state='active' AND aside=0;
+CREATE UNIQUE INDEX one_active_chain ON memory(thread, aside) WHERE thread IS NOT NULL AND state='active';
+CREATE INDEX one_aside_topic ON memory(project_id, topic_key) WHERE topic_key IS NOT NULL AND state='active' AND aside=1;
+CREATE INDEX memory_live ON memory(project_id, state, expires_ms);
+CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, occurred_ms, seq, expires_ms) WHERE kind='checkpoint' AND state='active';
+CREATE INDEX memory_ckpt_branch ON memory(project_id, worktree_id, branch, seq) WHERE kind='checkpoint' AND state='active';
+CREATE INDEX memory_ckpt_session ON memory(project_id, worktree_id, host, session_id, seq) WHERE kind='checkpoint' AND state='active';
+CREATE INDEX memory_dec_trust ON memory(project_id, trust, verified_ms, seq) WHERE kind='decision' AND state='active';
+CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, expires_ms) WHERE kind='decision' AND state='active';
+CREATE INDEX standing_order ON memory(project_id, verified_ms, seq) WHERE state='active' AND standing=1;
+CREATE INDEX decision_history ON memory(project_id, topic_key, revision) WHERE topic_key IS NOT NULL;
+CREATE INDEX chain_history ON memory(thread, revision) WHERE thread IS NOT NULL;
+CREATE INDEX item_title ON memory(project_id, title) WHERE kind<>'checkpoint' AND state='active';
+CREATE INDEX item_body ON memory(project_id, substr(body, 1, 64)) WHERE kind<>'checkpoint' AND state='active';
+CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+  INSERT INTO memory_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+END;
+CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN
+  INSERT INTO memory_fts(memory_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+END;
+CREATE TRIGGER memory_au AFTER UPDATE OF fts_text ON memory BEGIN
+  INSERT INTO memory_fts(memory_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+  INSERT INTO memory_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+END;
+CREATE TRIGGER memory_thread AFTER INSERT ON memory WHEN new.thread IS NULL AND new.kind<>'checkpoint' BEGIN
+  UPDATE memory SET thread = new.id WHERE id = new.id;
+END;
+-- the chain of a topic is numbered by its first row; what the user said or entered stays confirmed
+UPDATE memory SET thread = (SELECT min(f.id) FROM memory f WHERE f.project_id = memory.project_id AND f.topic_key = memory.topic_key),
+  verification = CASE WHEN standing=1 OR trust='user' THEN 'confirmed' ELSE 'unverified' END WHERE kind<>'checkpoint';
+CREATE TABLE tombstone_14(project_id TEXT NOT NULL,
+  key_type TEXT NOT NULL CHECK(key_type IN ('topic','event','text')), key TEXT NOT NULL,
+  at_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL,
+  PRIMARY KEY(project_id, key_type, key));
+INSERT INTO tombstone_14 SELECT project_id, key_type, key, at_ms, until_ms FROM tombstone;
+DROP TABLE tombstone;
+ALTER TABLE tombstone_14 RENAME TO tombstone;
+CREATE TABLE item_anchor(memory_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE, n INTEGER NOT NULL,
+  path TEXT NOT NULL, lines INTEGER NOT NULL, sha TEXT NOT NULL, first_sha TEXT NOT NULL,
+  PRIMARY KEY(memory_id, n)) WITHOUT ROWID;
+CREATE TABLE item_shown(host TEXT NOT NULL, session_id TEXT NOT NULL,
+  memory_id INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+  PRIMARY KEY(host, session_id, memory_id),
+  FOREIGN KEY(host, session_id) REFERENCES session(host, session_id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE INDEX item_shown_item ON item_shown(memory_id);
+ALTER TABLE scope ADD COLUMN forget_gen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE handoff ADD COLUMN goal_expires_ms INTEGER;
+ALTER TABLE handoff ADD COLUMN lapsed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE handoff_item ADD COLUMN expires_ms INTEGER;
+UPDATE meta SET v='14' WHERE k='schema_version';
+";
+
+/// The expiries of a migrated document (0034 spec 1; `?1` `retention.checkpoint`, `?2` `:now + retention.grace`): a goal or entry keeps its own
+/// last edit plus the retention, at least the grace, never past its document; the document then holds the latest of them, or, holding nothing,
+/// its last edit plus the retention.
+const EXPIRIES_14: [&str; 3] = [
+    "UPDATE handoff SET goal_expires_ms = min(expires_ms, max(coalesce(goal_ms, updated_ms) + ?1, ?2)) WHERE goal <> ''",
+    "UPDATE handoff_item SET expires_ms = (SELECT min(h.expires_ms, max(handoff_item.written_ms + ?1, ?2)) FROM handoff h WHERE h.worktree_id = handoff_item.worktree_id)",
+    "UPDATE handoff SET expires_ms = coalesce(nullif(max(coalesce(goal_expires_ms, 0),
+       coalesce((SELECT max(i.expires_ms) FROM handoff_item i WHERE i.worktree_id = handoff.worktree_id), 0)), 0), updated_ms + ?1) WHERE ?2 IS NOT NULL",
+];
+
+/// Schema 13 to 14 inside the caller's transaction, which runs with foreign keys off; a child row lost or a key left dangling rolls it back.
+fn migrate_14(tx: &Connection, retention: i64, floor: i64) -> rusqlite::Result<()> {
+    let children = |tx: &Connection| {
+        tx.query_row(
+            "SELECT (SELECT count(*) FROM memory_source), (SELECT count(*) FROM decision_attest), (SELECT count(*) FROM decision_flag)",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+        )
+    };
+    let before = children(tx)?;
+    tx.execute_batch(MIGRATE_14)?;
+    for sql in EXPIRIES_14 {
+        tx.execute(sql, params![retention, floor])?;
+    }
+    let dangling: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    if children(tx)? != before || dangling != 0 {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT), Some("schema 14 would lose or orphan rows".into())));
+    }
+    Ok(())
+}
+
+/// Runs `f` with foreign keys off, read back before any transaction begins (inside one the pragma does nothing), and on again on every path.
+fn without_foreign_keys<T>(conn: &mut Connection, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    let out = match conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0)) {
+        Ok(false) => f(conn),
+        Ok(true) => Err(rusqlite::Error::InvalidParameterName("foreign keys could not be turned off".into())),
+        Err(e) => Err(e),
+    };
+    conn.execute_batch("PRAGMA foreign_keys=ON")?;
+    out
 }
 
 /// Schema 11 to 12 (0023): the `session` columns and the index no current code path reads or writes are dropped. The columns belong to the
@@ -539,6 +689,13 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    without_foreign_keys(&mut conn, create)?;
+    scrub(&mut conn, token)?;
+    Ok(conn)
+}
+
+/// Creates a fresh database; an existing one is only checked for a version this build knows.
+fn create(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !has_meta(&tx)? {
         tx.execute_batch(SCHEMA)?;
@@ -554,6 +711,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         tx.execute_batch(MIGRATE_12)?;
         tx.execute_batch(MIGRATE_13)?;
         finish_13(&tx, 0)?;
+        migrate_14(&tx, 0, 0)?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION),
             ("tokenizer_version", TOKENIZER_VERSION),
@@ -565,9 +723,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
         // another opener may have created or changed it since the first read
         version_of(&tx)?;
     }
-    tx.commit()?;
-    scrub(&mut conn, token)?;
-    Ok(conn)
+    tx.commit()
 }
 
 /// The version of a database that has `meta`, when this build supports it. A newer, malformed or missing version is refused with
@@ -575,7 +731,7 @@ pub fn open_until_scrub(path: &Path, token: Option<&str>) -> rusqlite::Result<Co
 /// untouched). Only a version this returns may be put in a file name.
 fn version_of(conn: &Connection) -> rusqlite::Result<String> {
     match meta_get(conn, "schema_version")? {
-        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | SCHEMA_VERSION) => Ok(v),
+        Some(v) if matches!(v.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | SCHEMA_VERSION) => Ok(v),
         _ => Err(rusqlite::Error::InvalidParameterName("unsupported schema_version".into())),
     }
 }
@@ -619,7 +775,7 @@ fn scrub(conn: &mut Connection, token: Option<&str>) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// The forward-only migration from schema 1 to 13, after one `VACUUM INTO` backup next to the database (spec sections 1
+/// The forward-only migration from schema 1 to 14, after one `VACUUM INTO` backup next to the database (spec sections 1
 /// and 5). The version is checked again inside the write transaction, so a process that opened the old schema at the same
 /// time migrates nothing twice and removes the backup it made.
 fn migrate(conn: &mut Connection, path: &Path) -> rusqlite::Result<()> {
@@ -664,6 +820,12 @@ fn reserve(stem: &str) -> std::io::Result<String> {
 
 /// The migration steps in one immediate transaction; true when it added indexes. `backup` is this attempt's own file.
 fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool> {
+    without_foreign_keys(conn, |conn| migration_steps(conn, backup))
+}
+
+fn migration_steps(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool> {
+    // the settings file beside the database (the default when it cannot be read)
+    let settings = || Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings).unwrap_or_default();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // under the write lock, before any step: another opener may have migrated (the backup this attempt made is not needed) or an
     // unsupported version may have been written (refused; the backup is this attempt's own, and the transaction rolls back)
@@ -731,8 +893,13 @@ fn write_migration(conn: &mut Connection, backup: &str) -> rusqlite::Result<bool
         // `retention.checkpoint`: the setting beside the database (the default when the file cannot be read)
         let wall = crate::policy::wall_ms();
         let now = crate::policy::rule_now(&tx, wall)?;
-        let retention = Path::new(backup).parent().map(|home| crate::settings::load_from_env(home).settings.retention_checkpoint).unwrap_or(std::time::Duration::from_secs(30 * 86_400));
-        finish_13(&tx, now.saturating_add(crate::policy::ms(retention)))?;
+        finish_13(&tx, now.saturating_add(crate::policy::ms(settings().retention_checkpoint)))?;
+        indexed = true;
+    }
+    if meta_get(&tx, "schema_version")?.as_deref() == Some("13") {
+        let now = crate::policy::rule_now(&tx, crate::policy::wall_ms())?;
+        let s = settings();
+        migrate_14(&tx, crate::policy::ms(s.retention_checkpoint), now.saturating_add(crate::policy::ms(s.retention_grace)))?;
         indexed = true;
     }
     tx.commit()?;
@@ -812,12 +979,12 @@ pub fn reindex_if_stale(conn: &mut Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let tx = conn.transaction()?;
-    let rows: Vec<(i64, String, String, String)> = {
-        let mut st = tx.prepare("SELECT id, kind, title, body FROM memory")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
+    let rows: Vec<(i64, String, String, String, Option<String>)> = {
+        let mut st = tx.prepare("SELECT id, kind, title, body, words FROM memory")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?
     };
-    for (id, kind, title, body) in rows {
-        let indexed = if kind == "checkpoint" { crate::policy::Checkpoint::from_parts(&title, &body).text() } else { body };
+    for (id, kind, title, body, words) in rows {
+        let indexed = if kind == "checkpoint" { crate::policy::Checkpoint::from_parts(&title, &body).text() } else { crate::policy::indexed_body(&body, words.as_deref()) };
         let (norm, fts) = crate::search::index_row(&title, &indexed);
         tx.execute("UPDATE memory SET norm_text=?1, fts_text=?2 WHERE id=?3", params![norm, fts, id])?;
     }
@@ -902,11 +1069,11 @@ mod guard_tests {
     fn only_the_supported_versions_are_accepted_and_returned_as_they_are() {
         let d = Dir::new();
         let c = open(&d.db()).unwrap();
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
             set_version(&d.db(), Some(v));
             assert_eq!(version_of(&c).unwrap(), v);
         }
-        for v in BAD.into_iter().chain([Some("0"), Some("14")]) {
+        for v in BAD.into_iter().chain([Some("0"), Some("15")]) {
             set_version(&d.db(), v);
             assert!(unsupported(&version_of(&c).unwrap_err()), "{v:?}");
         }
@@ -929,7 +1096,7 @@ mod guard_tests {
 
     #[test]
     fn a_supported_version_still_scrubs_under_every_label() {
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"] {
+        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"] {
             let d = Dir::new();
             let mut c = open(&d.db()).unwrap();
             raw_tombstone(&c);

@@ -1,4 +1,5 @@
 pub mod account;
+pub mod anchor;
 pub mod auth;
 pub mod backups;
 pub mod client;

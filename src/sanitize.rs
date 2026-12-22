@@ -4,6 +4,7 @@ use unicode_normalization::UnicodeNormalization;
 
 pub const DECISION_TITLE_MAX: usize = 80;
 pub const DECISION_BODY_MAX: usize = 2000;
+pub const WORDS_MAX: usize = 160;
 pub const EVIDENCE_MAX: usize = 1000;
 pub const BRANCH_MAX: usize = 100;
 

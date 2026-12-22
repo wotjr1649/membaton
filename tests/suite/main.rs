@@ -24,6 +24,7 @@ mod hooks;
 mod independence;
 mod inject;
 mod installer;
+mod knowledge;
 mod language;
 mod localtime;
 mod m2b_lib;

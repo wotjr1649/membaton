@@ -1308,7 +1308,9 @@ fn a_document_beside_decisions_records_one_prompt_row_of_the_decision_items_plus
     assert_eq!(chars(&a.output), chars(doc_block) + 1 + chars(delta_block));
     assert_eq!(prompt_rows(&d.conn, "me"), [(1 + decisions, chars(doc_block) + 1 + chars(delta_block))], "one row for the whole answer");
     // a later answer with decisions only records a row of the decisions
-    others_write(&mut d.conn, 1, T0 + 4);
+    let g = gs("main", Some('a'));
+    let o = Origin { project_id: "p", worktree_id: "w", host: "claude", session_id: Some("writer"), trust: Trust::Agent, git: &g, daemon_token: None, language: None };
+    written(policy::write_decision(&mut d.conn, &o, &dec("t0", "delta 0 again"), &Settings::default(), T0 + 4).unwrap());
     inject::ack(&d.conn, Host::Codex, "me", a.seq, a.doc).unwrap();
     let b = answer(&mut d.conn, &ses, &Settings::default(), T0 + 5);
     assert_eq!(b.output.matches("<membaton-data nonce=").count(), 1, "{}", b.output);

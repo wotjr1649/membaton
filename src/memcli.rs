@@ -65,6 +65,15 @@ pub fn decision_add(call: Call, ui: &mut dyn Ui, cwd: &str, topic: &str, title: 
     Ok(true)
 }
 
+/// `membaton add <kind>`: an item of this project, or with `replace` the next revision of one.
+#[allow(clippy::too_many_arguments)]
+pub fn add(call: Call, ui: &mut dyn Ui, cwd: &str, kind: &str, title: &str, body: &str, topic: Option<&str>, replace: Option<i64>, words: Option<&str>) -> Result<bool, String> {
+    let v = call("item-add", json!({"cwd": cwd, "kind": kind, "title": title, "body": body, "topic": topic, "replace": replace, "words": words}))?;
+    let topic = v["topic"].as_str().unwrap_or("-");
+    ui.say(&format!("{kind} {} topic {topic} revision {}", v["id"], v["revision"]));
+    Ok(true)
+}
+
 /// `membaton list` (0018 spec 6): pages of the project's rows, printed as received. Each request repeats the same `cwd`, `all`
 /// and the cursor the last page gave. A page is checked whole before any of it is printed: an object with a `rows` array,
 /// rows in strictly descending `seq` below the last cursor, and a `next` that names the same project and filter and
@@ -131,6 +140,9 @@ fn print_rows(ui: &mut dyn Ui, rows: &[Value]) {
         if r["flagged"] == true {
             line += " flagged to re-verify";
         }
+        if r["conflicted"] == true {
+            line += " conflicted";
+        }
         // "cli_restore": false means the restore command refuses it (a forget root with a standing decision, table B); its date is then only when
         // it is deleted. Nothing restores a forgotten standing chain; an explicitly retired standing head returns by a verified agent rewrite.
         let refused = r["cli_restore"] == false;
@@ -165,6 +177,20 @@ pub fn show(call: Call, ui: &mut dyn Ui, cwd: &str, id: i64) -> Result<bool, Str
     let ends = if v["standing"] == true { "standing".to_string() } else { format!("expires {}", zone.date(v["expires_ms"].as_i64().unwrap_or(0))) };
     ui.say(&format!("{} {} {} {} r{} {ends} topic {topic}", v["id"], s(&v, "kind"), s(&v, "state"), s(&v, "trust"), v["revision"]));
     ui.say(s(&v, "text"));
+    if let Some(verification) = v["verification"].as_str() {
+        let other = v["conflicts_with"].as_i64().map_or(String::new(), |x| format!(" with {x}"));
+        let at = zone.at(v["origin"]["recorded_ms"].as_i64().unwrap_or(0));
+        let session = v["origin"]["session"].as_str().map_or(String::new(), |x| format!(" session {x}"));
+        ui.say(&format!("Verification: {verification}{other}; recorded by {}{session} at {at}", s(&v["origin"], "host")));
+        for a in v["anchors"].as_array().into_iter().flatten() {
+            let holds = match a["holds"].as_bool() {
+                Some(true) => "holds",
+                Some(false) => "gone or changed",
+                None => "not checked",
+            };
+            ui.say(&format!("Anchor: {} ({} lines) {holds}", s(a, "path"), a["lines"]));
+        }
+    }
     // Only the kind, the time, the count and (of a drift) the paths are read: any other field of a flag, such as a detail, is never printed
     let flags: Vec<String> = v["flags"]
         .as_array()
@@ -276,7 +302,7 @@ pub fn purge(call: Call, ui: &mut dyn Ui, body: Value, backups: &[String]) -> Re
     let named = if backups.is_empty() { String::new() } else { format!(": {}", backups.join(", ")) };
     ui.say(&format!("Values in host conversation records and in backups cannot be erased{named}"));
     if let Some(u) = plan["tombstone_until"].as_i64() {
-        ui.say(&format!("The topic key and event ids stay in tombstones until {} to block re-writes", Zone::detect().at(u)));
+        ui.say(&format!("The topic key, event ids and text digests stay in tombstones until {} to block re-writes", Zone::detect().at(u)));
     }
     if !console {
         ui.say("No console to answer the question; nothing deleted.");

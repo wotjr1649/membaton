@@ -2,7 +2,7 @@
 
 MemBaton is a Rust tool for native Windows 11 that lets Claude Code and Codex share the project work memory they need and retires memory that is stale or no longer valid. The memory is a small handoff buffer: it carries only the work state that the repository and git do not hold, such as uncommitted changes, failed attempts, running work and the next step. It grew out of a ChatGPT conversation and is a proof of concept.
 
-Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the summarizer that edits the handoff document, with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `handoff show`, `handoff clear`, `prune` and `retention apply`. Real-use measurement is pending.
+Built: the core library (storage, scope, lifetime rules, redaction, Korean bigram search, injection), the per-user daemon with its MCP tools, the Claude Code and Codex plugins (hooks and a stdio MCP relay), the installer with `setup`, `update`, `uninstall`, `autostart` and `doctor`, and the summarizer that edits the handoff document, with the `codex`, `claude`, `anthropic` and `openai` backends. The memory commands `decision add`, `add`, `list`, `show`, `forget`, `restore`, `forget --purge`, `handoff show`, `handoff clear`, `prune` and `retention apply`. Real-use measurement is pending.
 
 Install in PowerShell; it checks the download and, when something would change, asks first:
 
@@ -45,9 +45,15 @@ The CLI, `membaton doctor` and user notices use the Windows time zone. Times in 
 
 Once-a-day notices, such as the summarizer's stop notice, show at most once per local day. Turning the clock back or changing zones does not repeat one earlier. See [local time](docs/specs/cli.md#local-time).
 
+### Project knowledge
+
+Besides decisions, the store takes facts, lessons, references and preferences. An agent writes them with `decision_upsert`, you with `membaton add <decision|fact|lesson|reference>`, and `membaton show` says how an item was verified, who recorded it and whether the lines it cites still hold. See [knowledge](docs/specs/knowledge.md) for the model and [storage](docs/specs/storage.md) for what is built.
+
 ### Updating stored memories
 
-Schema 13 creates no handoff document and removes the objects of the former task numbers: a worktree's document begins with its first edit after the upgrade, and the old checkpoints stay readable until they expire (they are never injected). Closed turns that are still waiting for a summary at the upgrade are kept; afterwards the usual rules handle them, so a run whose summary has nothing to add, or a turn with no usable text, consumes them without an edit, and the first edit that writes content creates the worktree's document. `membaton doctor` shows the pending count. An older executable cannot open schema 13. The way back is to restore, by hand, the backup made before the upgrade; that loses the changes made since the backup.
+Schema 14 adds knowledge items: every stored decision, checkpoint and handoff document is kept, and decisions you entered or stated as lasting count as confirmed. An older executable cannot open schema 14.
+
+Schema 13 creates no handoff document and removes the objects of the former task numbers: a worktree's document begins with its first edit after the upgrade, and the old checkpoints stay readable until they expire (they are never injected). Closed turns that are still waiting for a summary at the upgrade are kept; afterwards the usual rules handle them, so a run whose summary has nothing to add, or a turn with no usable text, consumes them without an edit, and the first edit that writes content creates the worktree's document. `membaton doctor` shows the pending count. An older executable cannot open a newer schema. The way back is to restore, by hand, the backup made before the upgrade; that loses the changes made since the backup.
 
 A storage upgrade makes one backup before migrating the existing database. Reopening the current format does not create another migration backup. A backup can contain memories you later delete. Use `membaton doctor` to check backup counts, age and disk use.
 

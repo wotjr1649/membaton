@@ -301,3 +301,81 @@ fn redaction_on_stores_no_fragment() {
         assert!(!in_files(&env, frag), "{s}: no fragment in the files");
     }
 }
+
+// ---- 5. Knowledge items: E8 and E14 (docs/specs/evaluation.md) ----
+
+use crate::knowledge::{self as k, Bed};
+
+/// Restarts the daemon at this offset in days; reads judge expiry by the moved clock at once (only deletion waits after a jump).
+fn moved(b: &mut Bed, days: i64) {
+    b.env.set_vars(&[("MEMBATON_TEST_CLOCK_OFFSET_MS", &(days * D).to_string())]);
+    b.env.restart().unwrap();
+}
+
+#[test]
+fn e8_items_expire_on_their_day_nothing_else_extends_them_and_anchors_drift_in_their_worktree_only() {
+    let mut b = Bed::new("e8");
+    let cx = b.codex("cx");
+    b.tracked("a.txt", b"alpha\nbeta\ngamma\n");
+    b.git(&["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "a"]);
+    let plain = k::id(&b.write(&cx, k::item("fact", "plain", "said once")));
+    let sure = k::id(&b.write(&cx, k::quoted(k::item("lesson", "sure", "said by the user"))));
+    let anchored = k::id(&b.write(&cx, k::with(k::item("reference", "where", "the letters"), json!({"anchors": [{"path": "a.txt", "line": 2, "lines": 1}]}))));
+    let day = |b: &Bed, id: i64| {
+        let (made, expires): (i64, i64) = b.env.db().query_row("SELECT created_ms, expires_ms FROM memory WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        (expires - made + H) / D
+    };
+    assert_eq!([day(&b, plain), day(&b, sure), day(&b, anchored)], [90, 90, 90]);
+    moved(&mut b, 80);
+    // many reads, an assurance, an edit of another item and a new commit
+    for _ in 0..5 {
+        b.get(&cx, plain);
+        b.call(&cx, "memory_recall", json!({"query": "said"}));
+    }
+    assert_eq!(b.write(&cx, k::with(k::item("fact", "plain", "said once"), json!({"id": plain})))["unchanged"], json!(true));
+    b.write(&cx, k::item("fact", "another", "item"));
+    b.git(&["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "b"]);
+    assert_eq!([day(&b, plain), day(&b, sure), day(&b, anchored)], [90, 90, 90]);
+    // another worktree of the same project, where the cited line changes
+    let other = b.repo.parent().unwrap().join("other");
+    b.git(&["worktree", "add", "-q", &other.to_string_lossy()]);
+    b.env.hook_ok("session-start", &hreq("codex", "session-start", "wt", &other));
+    std::fs::write(other.join("a.txt"), "alpha\nBETA\ngamma\n").unwrap();
+    std::fs::write(b.repo.join("a.txt"), "delta\nalpha\nbeta\ngamma\n").unwrap();
+    let get = |b: &Bed, sid: &str| b.env.call_ok(Era::Init, "memory_get", json!({"id": anchored}), None, Some(sid));
+    assert_eq!((get(&b, "cx")["verification"].as_str(), get(&b, "wt")["verification"].as_str()), (Some("anchored"), Some("drifted")), "moved lines hold, changed ones drift there only");
+    moved(&mut b, 91);
+    for id in [plain, sure, anchored] {
+        assert_eq!(get_state(&b, id), "expired", "day 91: {id}");
+    }
+    assert_eq!(b.call(&cx, "memory_recall", json!({"query": "said"})), json!([]));
+}
+
+fn get_state(b: &Bed, id: i64) -> String {
+    b.env.call_ok(Era::Init, "memory_get", json!({"id": id}), None, Some("cx"))["state"].as_str().unwrap_or("").to_string()
+}
+
+#[test]
+fn e14_live_decisions_of_the_old_schema_are_carried_over() {
+    let mut b = Bed::new("e14");
+    let cx = b.codex("cx");
+    let ordinary = k::id(&b.write(&cx, json!({"topic_key": "ordinary", "title": "kestrel ordinary", "body": "one"})));
+    let standing = k::id(&b.write(&cx, k::quoted(json!({"topic_key": "standing", "title": "kestrel standing", "body": "two", "standing": true, "expected_revision": 0, "expected_state": "none"}))));
+    let user = k::id(&b.cli("decision-add", json!({"topic": "user", "title": "kestrel user", "body": "three"})));
+    b.env.stop();
+    let old = "SELECT json_array(id, topic_key, title, body, revision, host, session_id, created_ms, verified_ms, expires_ms, standing) FROM memory ORDER BY id";
+    let rows = |c: &Connection| -> Vec<String> { c.prepare(old).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect() };
+    let before = {
+        let c = b.env.db();
+        common::to_schema_13(&c);
+        rows(&c)
+    };
+    b.env.restart().unwrap();
+    assert_eq!(rows(&b.env.db()), before, "same ids, text, writer, times, expiry and standing mark");
+    for (id, verification, standing) in [(ordinary, "unverified", false), (standing, "confirmed", true), (user, "confirmed", false)] {
+        let g = b.get(&cx, id);
+        assert_eq!((g["verification"].as_str(), g["standing"].as_bool(), g["state"].as_str()), (Some(verification), Some(standing), Some("live")), "{g}");
+    }
+    let found = b.call(&cx, "memory_recall", json!({"query": "kestrel"}));
+    assert_eq!(k::ids(&found).len(), 3, "recalled as before: {found}");
+}

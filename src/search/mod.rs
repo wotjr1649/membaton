@@ -27,9 +27,9 @@ pub struct Hit {
 /// `memory_recall` filters (spec section 9). The default passes every live row of the project.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Filter<'a> {
-    /// Empty: both kinds. Unknown kinds match nothing.
+    /// Empty: every kind. Unknown kinds match nothing.
     pub kinds: &'a [&'a str],
-    /// `scope = worktree`: the decisions of the project and the checkpoints of this worktree.
+    /// `scope = worktree`: the items of the project and the checkpoints of this worktree.
     pub worktree_id: Option<&'a str>,
     /// `occurred_ms >= since_ms`.
     pub since_ms: Option<i64>,
@@ -41,7 +41,7 @@ impl Filter<'_> {
         let ks: Vec<String> = self
             .kinds
             .iter()
-            .filter_map(|k| ["decision", "checkpoint"].iter().find(|n| *n == k))
+            .filter_map(|k| crate::policy::KINDS.iter().find(|n| *n == k))
             .map(|n| format!("'{n}'"))
             .collect();
         let kinds = match (self.kinds.is_empty(), ks.is_empty()) {
@@ -50,7 +50,7 @@ impl Filter<'_> {
             (false, false) => format!(" AND m.kind IN ({})", ks.join(",")),
         };
         format!(
-            "{OUTER} AND (:wt IS NULL OR m.kind = 'decision' OR m.worktree_id = :wt) AND (:since IS NULL OR m.occurred_ms >= :since){kinds}"
+            "{OUTER} AND (:wt IS NULL OR m.kind <> 'checkpoint' OR m.worktree_id = :wt) AND (:since IS NULL OR m.occurred_ms >= :since){kinds}"
         )
     }
 }

@@ -258,8 +258,75 @@ pub const DROPPED_12: [(&str, &str); 13] = [
     ("open_call_ms", "INTEGER"), ("wait_day", "INTEGER"), ("wait_issued_day", "INTEGER"), ("wait_ack_day", "INTEGER"),
 ];
 
+/// Turns a database holding only decisions and checkpoints back into schema 13: `memory` and `tombstone` built again as schema 13 had
+/// them, and what schema 14 added dropped (0034 P1), for migration fixtures.
+pub fn to_schema_13(conn: &Connection) {
+    // the older steps call it again on a database that already is back
+    if membaton::db::meta_get(conn, "schema_version").unwrap().as_deref() == Some("13") {
+        return;
+    }
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         -- the id sequence is kept: a rebuild would otherwise bring it down to the highest id there is
+         CREATE TEMP TABLE sequence_13 AS SELECT seq FROM sqlite_sequence WHERE name='memory';
+         CREATE TABLE memory_13(
+           id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL UNIQUE, project_id TEXT NOT NULL, worktree_id TEXT,
+           kind TEXT NOT NULL CHECK(kind IN ('decision','checkpoint')), topic_key TEXT, title TEXT NOT NULL, body TEXT NOT NULL,
+           norm_text TEXT NOT NULL, fts_text TEXT NOT NULL, trust TEXT NOT NULL CHECK(trust IN ('user','agent')),
+           state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','superseded','forgotten')),
+           forgotten_from TEXT CHECK(forgotten_from IN ('active','superseded')), forget_root_id INTEGER, revision INTEGER NOT NULL,
+           chain_created_ms INTEGER NOT NULL, host TEXT NOT NULL, session_id TEXT, event_id TEXT, payload_sha TEXT, branch TEXT, head_sha TEXT,
+           evidence TEXT, occurred_ms INTEGER NOT NULL, verified_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL,
+           state_changed_ms INTEGER, retired_ms INTEGER, standing INTEGER NOT NULL DEFAULT 0, attest_sha TEXT, standing_note TEXT,
+           decision_retired INTEGER NOT NULL DEFAULT 0,
+           CHECK((kind='decision' AND topic_key IS NOT NULL AND worktree_id IS NULL)
+              OR (kind='checkpoint' AND topic_key IS NULL AND worktree_id IS NOT NULL)),
+           UNIQUE(project_id, event_id));
+         INSERT INTO memory_13 SELECT id, seq, project_id, worktree_id, kind, topic_key, title, body, norm_text, fts_text, trust, state,
+           forgotten_from, forget_root_id, revision, chain_created_ms, host, session_id, event_id, payload_sha, branch, head_sha, evidence,
+           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, retired_ms, standing, attest_sha, standing_note, decision_retired FROM memory;
+         DROP TABLE memory;
+         ALTER TABLE memory_13 RENAME TO memory;
+         UPDATE sqlite_sequence SET seq = max(seq, coalesce((SELECT seq FROM sequence_13), 0)) WHERE name='memory';
+         DROP TABLE sequence_13;
+         CREATE UNIQUE INDEX one_active_decision ON memory(project_id, topic_key)
+  WHERE kind='decision' AND state='active';
+         CREATE INDEX memory_live ON memory(project_id, state, expires_ms);
+         CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, occurred_ms, seq, expires_ms) WHERE kind='checkpoint' AND state='active';
+         CREATE INDEX memory_ckpt_branch ON memory(project_id, worktree_id, branch, seq) WHERE kind='checkpoint' AND state='active';
+         CREATE INDEX memory_ckpt_session ON memory(project_id, worktree_id, host, session_id, seq) WHERE kind='checkpoint' AND state='active';
+         CREATE INDEX memory_dec_trust ON memory(project_id, trust, verified_ms, seq) WHERE kind='decision' AND state='active';
+         CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, expires_ms) WHERE kind='decision' AND state='active';
+         CREATE INDEX standing_order ON memory(project_id, verified_ms, seq) WHERE kind='decision' AND state='active' AND standing=1;
+         CREATE INDEX decision_history ON memory(project_id, topic_key, revision) WHERE kind='decision';
+         CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN
+           INSERT INTO memory_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+         END;
+         CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN
+           INSERT INTO memory_fts(memory_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+         END;
+         CREATE TRIGGER memory_au AFTER UPDATE OF fts_text ON memory BEGIN
+           INSERT INTO memory_fts(memory_fts, rowid, fts_text) VALUES ('delete', old.id, old.fts_text);
+           INSERT INTO memory_fts(rowid, fts_text) VALUES (new.id, new.fts_text);
+         END;
+         CREATE TABLE tombstone_13(project_id TEXT NOT NULL, key_type TEXT NOT NULL CHECK(key_type IN ('topic','event')), key TEXT NOT NULL,
+           at_ms INTEGER NOT NULL, until_ms INTEGER NOT NULL, PRIMARY KEY(project_id, key_type, key));
+         INSERT INTO tombstone_13 SELECT project_id, key_type, key, at_ms, until_ms FROM tombstone;
+         DROP TABLE tombstone;
+         ALTER TABLE tombstone_13 RENAME TO tombstone;
+         DROP TABLE item_anchor; DROP TABLE item_shown;
+         ALTER TABLE scope DROP COLUMN forget_gen;
+         ALTER TABLE handoff DROP COLUMN goal_expires_ms; ALTER TABLE handoff DROP COLUMN lapsed;
+         ALTER TABLE handoff_item DROP COLUMN expires_ms;
+         UPDATE meta SET v='13' WHERE k='schema_version';
+         PRAGMA foreign_keys=ON;",
+    )
+    .unwrap();
+}
+
 /// Turns a fresh database back into schema 12 by dropping what schema 13 added (0028 P1), for migration fixtures.
 pub fn to_schema_12(conn: &Connection) {
+    to_schema_13(conn);
     conn.execute_batch(
         "DROP TABLE handoff_event; DROP TABLE handoff_rev; DROP TABLE handoff_item; DROP TABLE handoff;
          ALTER TABLE session DROP COLUMN doc_seen; ALTER TABLE session DROP COLUMN doc_served; ALTER TABLE session DROP COLUMN doc_owed;
@@ -568,6 +635,7 @@ pub fn utc_labels() -> membaton::localtime::TestZone {
 /// session, turn and ledger task columns, `session.recv_rowid`, and the checkpoint index with its protected group), so the migration's release and drops
 /// and the `to_schema_N` chain below schema 12 have something to read and drop. Nothing writes these objects any more.
 pub fn add_task_objects(conn: &Connection) {
+    to_schema_13(conn);
     conn.execute_batch(
         "DROP INDEX memory_ckpt_worktree;
          CREATE TABLE task(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created_ms INTEGER NOT NULL, closed_ms INTEGER, head_id INTEGER, head_expires_ms INTEGER, group_id INTEGER, touched_ms INTEGER);

@@ -9,7 +9,8 @@ use crate::exclusion;
 use crate::hook::{HookRequest, HookResponse};
 use crate::inject::{self, StartCtx};
 use crate::daemon::{self, Home};
-use crate::policy::{DecisionInput, ForgetOutcome, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
+use crate::anchor;
+use crate::policy::{ForgetOutcome, Intent, ItemInput, Origin, Outcome, PruneOutcome, PurgeOutcome, RestoreOutcome, RetentionOutcome, RetentionPlan, Row, Target, Trust};
 use crate::scope::{self, BindError, GitState, Git, Host, HookCall, RegisterError, Scoper, Session};
 use crate::settings::{self, Loaded, Settings};
 use crate::{db, hooklog, policy, proc, summarizer, upgrade};
@@ -524,7 +525,7 @@ impl Core {
                     RetentionOutcome::Plan(p) | RetentionOutcome::Applied(p) => Ok(json!(p)),
                 };
             }
-            "decision-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" => {}
+            "decision-add" | "item-add" | "list" | "show" | "forget" | "restore" | "purge-plan" | "purge" | "session-default" | "handoff-show" | "handoff-clear" => {}
             _ => return Err(format!("unknown memory operation {op}")),
         }
         // a fresh lookup (spec 2.2)
@@ -537,7 +538,7 @@ impl Core {
             _ => Err("give an id or a topic".to_string()),
         };
         // reading: injection cuts decision titles only; checkpoint goals print whole
-        let title = |r: &Row| if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
+        let title = |r: &Row| if r.kind != "checkpoint" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
         let item = |r: &Row| json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title(r)});
         match op {
             "handoff-show" => {
@@ -567,17 +568,29 @@ impl Core {
                 let on = exclusion::default_on(&conn, host.as_str(), &sc.worktree_id).map_err(db)?;
                 Ok(json!({"host": host.as_str(), "default": if on { "exclude" } else { "normal" }}))
             }
-            "decision-add" => {
+            "decision-add" | "item-add" => {
                 // the identified scope's worktree path, read without the connection held
                 let git = self.scoper.state(&sc.worktree_path);
                 let o = Origin { project_id: p, worktree_id: &sc.worktree_id, host: "cli", session_id: None, trust: Trust::User, git: &git, daemon_token: Some(&self.token), language: None };
                 let str = |k: &str| b[k].as_str().unwrap_or("");
-                let d = DecisionInput { topic_key: str("topic"), title: str("title"), body: str("body"), evidence: None, expected_revision: None, event_id: None };
+                let kind = if op == "item-add" { str("kind") } else { "decision" };
+                match kind {
+                    "decision" | "fact" | "lesson" | "reference" => {}
+                    "preference" => return Err("the CLI adds no preference: it is standing, and an agent makes it with the user's words".into()),
+                    _ => return Err("kind must be decision, fact, lesson or reference".into()),
+                }
+                let topic = if op == "item-add" { b["topic"].as_str() } else { Some(str("topic")) };
+                let d = ItemInput { kind: Some(kind), id: b["replace"].as_i64(), topic_key: topic, title: str("title"), body: str("body"), words: b["words"].as_str(), ..ItemInput::default() };
                 let mut conn = self.conn();
-                match policy::write_decision(&mut conn, &o, &d, s, w).map_err(db)? {
-                    Outcome::Written { id, revision, .. } => {
+                match policy::write_item(&mut conn, &o, &d, &Intent::default(), s, w).map_err(db)? {
+                    Outcome::Written { id, revision, .. } | Outcome::Unchanged { id, revision, .. } => {
                         let topic = policy::row_any(&conn, p, id).map_err(db)?.and_then(|r| r.topic_key);
                         Ok(json!({"id": id, "topic": topic, "revision": revision}))
+                    }
+                    Outcome::Stale { current_revision, current_state } => {
+                        // only `replace` can be wrong here: the CLI gives no revision
+                        let head = policy::observed_item(&conn, p, d.id, None, w, s).map_err(db)?.and_then(|(_, _, head)| head);
+                        Err(policy::stale_refusal(current_revision, current_state, head))
                     }
                     Outcome::TooLong(ex) => Err(format!("too long: {}", ex.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))),
                     Outcome::Rejected(m) | Outcome::LimitInvalid(m) => Err(m),
@@ -588,6 +601,13 @@ impl Core {
             "show" => {
                 let id = b["id"].as_i64().ok_or("give an id")?;
                 let (r, sources) = policy::show(&self.conn(), p, id).map_err(db)?.ok_or(NOT_FOUND_ID)?;
+                let meta = if r.kind == "checkpoint" {
+                    None
+                } else {
+                    let conn = self.conn();
+                    let now = policy::clock(&conn, w).map_err(db)?.now;
+                    Some(policy::item_meta(&conn, &r, now).map_err(db)?)
+                };
                 let text = if r.kind == "checkpoint" {
                     let conn = self.conn();
                     let now = policy::clock(&conn, w).map_err(db)?.now;
@@ -628,6 +648,18 @@ impl Core {
                 v["evidence"] = json!(evidence);
                 v["sources"] = json!(sources.titles);
                 v["sources_more"] = json!(sources.more);
+                if let Some(m) = meta {
+                    // judged for the worktree the command runs in, without the connection
+                    let holds = anchor::check(Some(Path::new(&sc.worktree_path)), &m.anchors);
+                    v["verification"] = json!(m.label(&holds));
+                    v["origin"] = json!({"host": r.host, "session": r.session_id, "recorded_ms": r.created_ms});
+                    if let Some(o) = m.conflicts_with {
+                        v["conflicts_with"] = json!(o);
+                    }
+                    if !m.anchors.is_empty() {
+                        v["anchors"] = m.anchors.iter().zip(holds).map(|(a, h)| json!({"path": a.path, "lines": a.lines, "holds": h})).collect();
+                    }
+                }
                 Ok(v)
             }
             "forget" => {
@@ -729,13 +761,16 @@ impl Core {
             // the byte budget ended the page before its last row
             let mut stopped = false;
             for r in &page {
-                let title = if r.kind == "decision" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
+                let title = if r.kind != "checkpoint" { crate::inject::cut(&r.title, crate::inject::DECISION_TITLE_CHARS) } else { r.title.clone() };
                 let mut v = json!({"id": r.id, "kind": r.kind, "state": r.state, "title": title, "trust": r.trust, "revision": r.revision, "expires_ms": r.expires_ms});
                 if r.state == "forgotten" {
                     v["forget_root_id"] = json!(r.forget_root_id);
                 }
                 if r.retired {
                     v["retired"] = json!(true);
+                }
+                if r.conflicted {
+                    v["conflicted"] = json!(true);
                 }
                 // a standing row's stored expiry is a sentinel: the client shows "standing", never that date
                 if r.standing {

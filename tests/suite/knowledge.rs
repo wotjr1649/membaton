@@ -1,0 +1,546 @@
+//! 0034 knowledge items over the MCP tools and the CLI routes of a real daemon (synthetic transcripts, a test home, a free port): items of
+//! every kind, the write order, verification and lifetime, anchors and forget. The migration is in \`db.rs\`, the evaluations in \`eval.rs\`.
+// MEMBATON_TEST_HOME and --home work only in debug builds; a release build would use the real home.
+#![cfg(debug_assertions)]
+use crate::common;
+
+use common::harness::*;
+use common::*;
+use membaton::{policy, proc};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const D: i64 = policy::DAY;
+pub(crate) const SAID: &str = "From now on the report order is total descending.";
+pub(crate) const QUOTE: &str = "the report order is total descending";
+
+pub(crate) struct Who {
+    header: Option<String>,
+    session: Option<String>,
+}
+
+pub(crate) struct Bed {
+    pub(crate) env: Env,
+    _t: TempDir,
+    pub(crate) repo: PathBuf,
+    fakes: Vec<Fake>,
+}
+
+impl Bed {
+    pub(crate) fn new(tag: &str) -> Bed {
+        let t = TempDir::new(tag);
+        let repo = t.path().join("repo");
+        new_repo(&repo);
+        Bed { env: Env::start(), _t: t, repo, fakes: Vec::new() }
+    }
+
+    pub(crate) fn cwd(&self) -> String {
+        self.repo.to_string_lossy().into_owned()
+    }
+
+    /// A Codex session whose transcript holds the user's words \`SAID\`.
+    pub(crate) fn codex(&self, sid: &str) -> Who {
+        let tp = self.repo.parent().unwrap().join(format!("{sid}.jsonl"));
+        let mut f = std::fs::File::create(&tp).unwrap();
+        writeln!(f, "{}", json!({"type": "session_meta", "payload": {"id": sid, "originator": "codex-tui"}})).unwrap();
+        let item = json!({"type": "UserMessage", "content": [{"type": "text", "text": SAID}]});
+        writeln!(f, "{}", json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}})).unwrap();
+        let mut b = hreq("codex", "session-start", sid, &self.repo);
+        b["transcript_path"] = json!(tp.to_string_lossy());
+        self.env.hook_ok("session-start", &b);
+        // a later write is recorded strictly after this session began
+        std::thread::sleep(Duration::from_millis(20));
+        Who { header: None, session: Some(sid.into()) }
+    }
+
+    pub(crate) fn claude(&mut self, sid: &str) -> Who {
+        let p = Fake::start();
+        self.env.hook_ok("session-start", &claude_start(sid, &self.repo, &p));
+        std::thread::sleep(Duration::from_millis(20));
+        let header = Some(p.pair());
+        self.fakes.push(p);
+        Who { header, session: None }
+    }
+
+    pub(crate) fn raw(&self, w: &Who, tool: &str, args: Value) -> (bool, String) {
+        self.env.call(Era::Init, tool, args, w.header.as_deref(), w.session.as_deref())
+    }
+
+    pub(crate) fn call(&self, w: &Who, tool: &str, args: Value) -> Value {
+        self.env.call_ok(Era::Init, tool, args, w.header.as_deref(), w.session.as_deref())
+    }
+
+    pub(crate) fn write(&self, w: &Who, args: Value) -> Value {
+        self.call(w, "decision_upsert", args)
+    }
+
+    pub(crate) fn refused(&self, w: &Who, args: Value) -> String {
+        let (err, text) = self.raw(w, "decision_upsert", args);
+        assert!(err, "expected a refusal: {text}");
+        text
+    }
+
+    pub(crate) fn get(&self, w: &Who, id: i64) -> Value {
+        self.call(w, "memory_get", json!({"id": id}))
+    }
+
+    pub(crate) fn admin(&self, op: &str, mut body: Value) -> (u16, Value) {
+        body["cwd"] = json!(self.cwd());
+        let auth = format!("Bearer {TOKEN}");
+        let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+        let r = membaton::client::request(self.env.port, "POST", &format!("/admin/memory/{op}"), &headers, body.to_string().as_bytes(), Duration::from_secs(60)).unwrap();
+        (r.status, r.json())
+    }
+
+    pub(crate) fn cli(&self, op: &str, body: Value) -> Value {
+        let (s, v) = self.admin(op, body);
+        assert_eq!(s, 200, "{op}: {v}");
+        v
+    }
+
+    pub(crate) fn int(&self, sql: &str) -> i64 {
+        count(&self.env.db(), sql)
+    }
+
+    pub(crate) fn row(&self, id: i64) -> (String, i64, i64, i64) {
+        self.env.db().query_row("SELECT state, revision, verified_ms, expires_ms FROM memory WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+    }
+
+    /// The stored file \`path\` of the repository, written and tracked.
+    pub(crate) fn tracked(&self, path: &str, content: &[u8]) {
+        let p = self.repo.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, content).unwrap();
+        self.git(&["add", "--", path]);
+    }
+
+    pub(crate) fn git(&self, args: &[&str]) {
+        let mut c = std::process::Command::new("git");
+        c.arg("-C").arg(&self.repo).args(args);
+        let o = proc::run(&mut c, proc::Opts::new(proc::Kind::Owned, Duration::from_secs(30))).unwrap();
+        assert!(o.status.is_some_and(|s| s.success()), "git {args:?}");
+    }
+}
+
+pub(crate) fn id(v: &Value) -> i64 {
+    v["id"].as_i64().unwrap_or_else(|| panic!("no id: {v}"))
+}
+
+pub(crate) fn item(kind: &str, title: &str, body: &str) -> Value {
+    json!({"kind": kind, "title": title, "body": body})
+}
+
+pub(crate) fn with(mut v: Value, extra: Value) -> Value {
+    v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    v
+}
+
+/// The arguments of a write confirmed by the user's typed words.
+pub(crate) fn quoted(v: Value) -> Value {
+    with(v, json!({"user_quote": QUOTE}))
+}
+
+pub(crate) fn ids(v: &Value) -> Vec<i64> {
+    v.as_array().unwrap().iter().map(|i| i["id"].as_i64().unwrap()).collect()
+}
+
+#[test]
+fn an_item_without_a_topic_written_on_one_host_is_recalled_on_the_other() {
+    let mut b = Bed::new("k-kinds");
+    let cx = b.codex("cx");
+    let cl = b.claude("cl");
+    for (who, other, kind) in [(&cx, &cl, "fact"), (&cl, &cx, "lesson"), (&cx, &cl, "reference"), (&cl, &cx, "decision")] {
+        let title = format!("zebra{kind} stripes");
+        let a = b.write(who, item(kind, &title, "how the worker pool starts"));
+        assert_eq!((a["revision"].as_i64(), a["standing"].as_bool()), (Some(1), Some(false)), "{a}");
+        let found = b.call(other, "memory_recall", json!({"query": format!("zebra{kind}"), "kinds": [kind]}));
+        assert_eq!(ids(&found), [id(&a)], "{kind}: {found}");
+        assert_eq!(found[0]["kind"], json!(kind));
+        let g = b.get(other, id(&a));
+        assert_eq!((g["verification"].as_str(), g["topic_key"].is_null(), g["state"].as_str()), (Some("unverified"), true, Some("live")), "{g}");
+        assert!(g["origin"]["host"].is_string() && g["origin"]["session"].is_string() && g["origin"]["recorded_ms"].is_i64(), "{g}");
+        assert!(g.get("conflicts_with").is_none() && g.get("anchors").is_none(), "{g}");
+    }
+}
+
+#[test]
+fn a_write_by_id_replaces_the_item_and_a_wrong_id_or_topic_is_refused_with_the_current_one() {
+    let mut b = Bed::new("k-id");
+    let cx = b.codex("cx");
+    let cl = b.claude("cl");
+    let first = id(&b.write(&cx, item("fact", "port", "the port is 4100")));
+    let second = b.write(&cl, json!({"id": first, "title": "port", "body": "the port is 4200"}));
+    assert_eq!(second["revision"], json!(2), "{second}");
+    assert_eq!(b.row(first).0, "superseded");
+    assert_eq!(b.get(&cx, id(&second))["kind"], json!("fact"), "an omitted kind is that of the replaced item");
+    let text = b.refused(&cx, json!({"id": first, "title": "port", "body": "the port is 4300"}));
+    assert!(text.contains(&format!("\"current_id\":{}", id(&second))) && text.contains("\"current_revision\":2"), "{text}");
+    let text = b.refused(&cx, json!({"id": id(&second), "expected_revision": 1, "title": "port", "body": "x"}));
+    assert!(text.contains("\"current_revision\":2"), "{text}");
+    // a topic given beside an id of a topicless item must be free, then it names the chain
+    b.write(&cx, with(item("fact", "other", "y"), json!({"topic_key": "taken"})));
+    let text = b.refused(&cx, json!({"id": id(&second), "topic_key": "taken", "title": "port", "body": "z"}));
+    assert!(text.contains("topic"), "{text}");
+    let third = b.write(&cx, json!({"id": id(&second), "topic_key": "port-fact", "title": "port", "body": "the port is 4300"}));
+    assert_eq!(third["revision"], json!(3), "{third}");
+    let text = b.refused(&cx, json!({"id": id(&third), "topic_key": "elsewhere", "title": "port", "body": "w"}));
+    assert!(text.contains("topic"), "{text}");
+    // the topic found through the chain continues its thread
+    let fourth = b.write(&cl, json!({"topic_key": "port-fact", "title": "port", "body": "the port is 4400"}));
+    assert_eq!((fourth["revision"].as_i64(), b.int("SELECT count(DISTINCT thread) FROM memory WHERE title='port'")), (Some(4), 1), "{fourth}");
+}
+
+#[test]
+fn an_unchanged_unverified_write_stores_nothing_and_new_words_replace_the_old_in_place() {
+    let b = Bed::new("k-same");
+    let cx = b.codex("cx");
+    let a = b.write(&cx, with(item("lesson", "retry", "back off after a failure"), json!({"words": "quokka"})));
+    let again = b.write(&cx, with(item("lesson", "retry", "back off after a failure"), json!({"id": id(&a), "words": "narwhal"})));
+    assert_eq!((again["unchanged"].as_bool(), id(&again), again["revision"].as_i64()), (Some(true), id(&a), Some(1)), "{again}");
+    assert_eq!(b.int("SELECT count(*) FROM memory"), 1);
+    assert_eq!(ids(&b.call(&cx, "memory_recall", json!({"query": "narwhal"}))), [id(&a)]);
+    assert_eq!(ids(&b.call(&cx, "memory_recall", json!({"query": "quokka"}))), Vec::<i64>::new());
+    let g = b.get(&cx, id(&a));
+    assert!(!g.to_string().contains("narwhal"), "words are never shown: {g}");
+    // without words the old ones stay
+    b.write(&cx, with(item("lesson", "retry", "back off after a failure"), json!({"id": id(&a)})));
+    assert_eq!(ids(&b.call(&cx, "memory_recall", json!({"query": "narwhal"}))), [id(&a)]);
+    let text = b.refused(&cx, with(item("lesson", "w", "w"), json!({"words": "w".repeat(161)})));
+    assert!(text.contains("words") && !text.contains(&"w".repeat(161)), "{text}");
+}
+
+#[test]
+fn a_confirmed_item_keeps_its_place_and_the_conflict_ends_with_a_confirmed_write() {
+    let mut b = Bed::new("k-conflict");
+    let cx = b.codex("cx");
+    let cl = b.claude("cl");
+    let sure = b.write(&cx, quoted(with(item("fact", "order", "total descending"), json!({"topic_key": "order"}))));
+    assert_eq!(b.get(&cx, id(&sure))["verification"], json!("confirmed"));
+    // saying the same stores nothing
+    let same = b.write(&cl, with(item("fact", "order", "total descending"), json!({"topic_key": "order"})));
+    assert_eq!((same["unchanged"].as_bool(), id(&same)), (Some(true), id(&sure)), "{same}");
+    let other = b.write(&cl, json!({"topic_key": "order", "title": "order", "body": "by name"}));
+    assert_eq!(other["conflicts_with"], sure["id"], "{other}");
+    assert_eq!(b.row(id(&sure)).0, "active");
+    let g = b.get(&cx, id(&other));
+    assert_eq!((g["verification"].as_str(), &g["conflicts_with"]), (Some("conflicted"), &sure["id"]), "{g}");
+    let g = b.get(&cx, id(&sure));
+    assert_eq!((g["verification"].as_str(), g.get("conflicts_with")), (Some("confirmed"), None), "the confirmed one stays as it is: {g}");
+    let listed = b.cli("list", json!({"paged": true}));
+    let marked: Vec<i64> = listed["rows"].as_array().unwrap().iter().filter(|r| r["conflicted"] == json!(true)).map(id).collect();
+    assert_eq!(marked, [id(&other)], "{listed}");
+    let text = b.refused(&cl, json!({"topic_key": "order", "title": "order", "body": "by date"}));
+    assert!(text.contains(&sure["id"].to_string()) && text.contains(&other["id"].to_string()), "{text}");
+    let text = b.refused(&cl, json!({"id": id(&other), "title": "order", "body": "by date"}));
+    assert!(text.contains(&sure["id"].to_string()), "either side is current, and still refused while unverified: {text}");
+    let settled = b.write(&cx, quoted(json!({"id": id(&other), "title": "order", "body": "by total, then name"})));
+    assert_eq!((b.row(id(&sure)).0.as_str(), b.row(id(&other)).0.as_str()), ("superseded", "superseded"));
+    assert_eq!(b.get(&cx, id(&settled))["verification"], json!("confirmed"));
+}
+
+/// A write on a topic by a session that began before its item was recorded and was never given it.
+#[test]
+fn an_unaware_session_leaves_both_in_conflict_and_an_aware_one_replaces() {
+    let mut b = Bed::new("k-unaware");
+    let early = b.claude("early");
+    let cx = b.codex("cx");
+    let a = b.write(&cx, with(item("fact", "cache", "cache is on"), json!({"topic_key": "cache"})));
+    // its own writer replaces it
+    let a2 = b.write(&cx, json!({"topic_key": "cache", "title": "cache", "body": "cache is warm"}));
+    assert!(a2.get("conflicts_with").is_none() && b.row(id(&a)).0 == "superseded", "{a2}");
+    // a session that began later knows it
+    let late = b.codex("late");
+    let a3 = b.write(&late, json!({"topic_key": "cache", "title": "cache", "body": "cache is cold"}));
+    assert!(a3.get("conflicts_with").is_none(), "{a3}");
+    // naming the revision shows knowledge
+    let a4 = b.write(&early, json!({"topic_key": "cache", "expected_revision": 3, "title": "cache", "body": "cache is off"}));
+    assert!(a4.get("conflicts_with").is_none(), "{a4}");
+    let early2 = b.codex("early2");
+    let fresh = b.write(&early, json!({"topic_key": "cache", "title": "cache", "body": "cache is gone"}));
+    // shown to it: it replaces
+    b.env.db().execute("INSERT INTO item_shown(host, session_id, memory_id) VALUES ('codex', 'early2', ?1)", [id(&fresh)]).unwrap();
+    let shown = b.write(&early2, json!({"topic_key": "cache", "title": "cache", "body": "cache is back"}));
+    assert!(shown.get("conflicts_with").is_none(), "{shown}");
+    let both = b.write(&early, json!({"topic_key": "cache", "title": "cache", "body": "cache is remote"}));
+    assert_eq!(both["conflicts_with"], shown["id"], "{both}");
+    for (x, y) in [(id(&both), id(&shown)), (id(&shown), id(&both))] {
+        let g = b.get(&cx, x);
+        assert_eq!((g["verification"].as_str(), g["conflicts_with"].as_i64()), (Some("conflicted"), Some(y)), "{g}");
+    }
+    // the other row gone, the conflict is over
+    b.env.db().execute("UPDATE memory SET expires_ms = 1 WHERE id=?1", [id(&shown)]).unwrap();
+    assert_eq!(b.get(&cx, id(&both))["verification"], json!("unverified"));
+}
+
+/// The \`aside=0\` row of a chain leaves by expiry, by retirement by id or by prune: the row beside it is the active item, for a
+/// session that knows it and for one that does not, whichever of them writes first.
+#[test]
+fn a_chain_without_its_first_row_goes_on_from_the_row_beside_it() {
+    for (way, knows) in ["expired", "retired", "pruned"].into_iter().flat_map(|w| [(w, true), (w, false)]) {
+        let mut b = Bed::new(&format!("k-settle-{way}-{knows}"));
+        let unaware = b.claude("unaware");
+        let cx = b.codex("cx");
+        let sure = id(&b.write(&cx, quoted(with(item("fact", "path", "tools under bin"), json!({"topic_key": "tools"})))));
+        let aside = id(&b.write(&cx, json!({"topic_key": "tools", "title": "path", "body": "tools under sbin"})));
+        match way {
+            "retired" => {
+                let g = b.get(&cx, sure);
+                let r = b.call(&cx, "memory_forget", json!({"id": sure, "retire": true, "user_quote": QUOTE, "expected_revision": g["current_revision"], "expected_state": g["current_state"]}));
+                assert_eq!(r["retired"].as_i64(), Some(sure), "{r}");
+            }
+            _ => {
+                b.env.db().execute("UPDATE memory SET expires_ms = 1 WHERE id=?1", [sure]).unwrap();
+                if way == "pruned" {
+                    b.cli("prune", json!({}));
+                    assert_eq!(b.int(&format!("SELECT count(*) FROM memory WHERE id={sure}")), 0);
+                    assert_eq!(b.int(&format!("SELECT aside FROM memory WHERE id={aside}")), 0, "prune settles the chain");
+                }
+            }
+        }
+        assert_eq!(b.get(&cx, aside)["verification"], json!("unverified"), "{way}");
+        let w = json!({"topic_key": "tools", "title": "path", "body": "tools under opt"});
+        if knows {
+            // the writer of the remaining row replaces it
+            let w = b.write(&cx, w);
+            assert!(w.get("conflicts_with").is_none(), "{way}: {w}");
+            assert_eq!(b.row(aside).0, "superseded", "{way}");
+        } else {
+            // the unaware session began before the remaining row was recorded
+            let w = b.write(&unaware, w);
+            assert_eq!(w["conflicts_with"].as_i64(), Some(aside), "{way}: {w}");
+            assert_eq!(b.int(&format!("SELECT aside FROM memory WHERE id={aside}")), 0, "{way}");
+        }
+        // a confirmed write ends it, and a knowing session replaces what follows
+        let settled = b.write(&cx, quoted(json!({"topic_key": "tools", "title": "path", "body": "tools under usr"})));
+        let next = b.write(&cx, quoted(json!({"id": id(&settled), "title": "path", "body": "tools under lib"})));
+        assert!(next.get("conflicts_with").is_none(), "{way}: {next}");
+        assert_eq!(b.int("SELECT count(*) FROM memory WHERE state='active' AND kind<>'checkpoint'"), 1, "{way}");
+        assert_eq!(b.int("SELECT count(DISTINCT thread) FROM memory WHERE topic_key='tools'"), 1, "{way}");
+    }
+}
+
+#[test]
+fn a_preference_is_standing_or_nothing_and_a_standing_topic_takes_only_rules() {
+    let b = Bed::new("k-pref");
+    let cx = b.codex("cx");
+    let pref = |extra: Value| with(with(item("preference", "tone", "short answers"), json!({"topic_key": "tone"})), extra);
+    let text = b.refused(&cx, pref(json!({})));
+    assert!(text.contains("no_quote"), "{text}");
+    let text = b.refused(&cx, pref(json!({"user_quote": "never typed by anyone at all", "expected_revision": 0, "expected_state": "none"})));
+    assert!(text.contains("not_found") || text.contains("not verified"), "{text}");
+    let text = b.refused(&cx, pref(json!({"user_quote": QUOTE, "expected_revision": 0, "expected_state": "none", "standing": false})));
+    assert!(text.contains("preference"), "{text}");
+    let text = b.refused(&cx, with(item("preference", "tone", "short answers"), json!({"user_quote": QUOTE, "expected_revision": 0, "expected_state": "none"})));
+    assert!(text.contains("topic"), "{text}");
+    let text = b.refused(&cx, with(item("fact", "tone", "short answers"), json!({"topic_key": "tone", "standing": true, "user_quote": QUOTE, "expected_revision": 0, "expected_state": "none"})));
+    assert!(text.contains("standing"), "{text}");
+    assert_eq!(b.int("SELECT count(*) FROM memory"), 0, "nothing was stored as an ordinary item");
+    let a = b.write(&cx, pref(json!({"user_quote": QUOTE, "expected_revision": 0, "expected_state": "none"})));
+    assert_eq!(a["standing"], json!(true), "{a}");
+    let text = b.refused(&cx, with(item("fact", "tone", "long answers"), json!({"topic_key": "tone", "user_quote": QUOTE, "expected_revision": 1, "expected_state": "active"})));
+    assert!(text.contains("standing"), "{text}");
+    let next = b.write(&cx, json!({"topic_key": "tone", "title": "tone", "body": "very short answers", "user_quote": QUOTE, "expected_revision": 1, "expected_state": "active"}));
+    assert_eq!((next["standing"].as_bool(), b.get(&cx, id(&next))["kind"].as_str()), (Some(true), Some("preference")), "{next}");
+}
+
+#[test]
+fn only_a_quote_or_an_anchor_verifies_and_a_new_head_renews_nothing() {
+    let b = Bed::new("k-life");
+    let cx = b.codex("cx");
+    let a = id(&b.write(&cx, with(item("decision", "db", "sqlite"), json!({"topic_key": "db"}))));
+    let (_, _, verified, expires) = b.row(a);
+    b.git(&["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "--allow-empty", "-m", "c"]);
+    let next = id(&b.write(&cx, json!({"topic_key": "db", "title": "db", "body": "sqlite bundled"})));
+    let (_, _, v2, e2) = b.row(next);
+    assert_eq!((v2, e2), (verified, expires), "an unverified successor keeps its predecessor's time and expiry");
+    let sure = id(&b.write(&cx, quoted(json!({"id": next, "title": "db", "body": "sqlite bundled, wal"}))));
+    let (_, _, v3, e3) = b.row(sure);
+    assert!(v3 > verified && e3 == v3 + 90 * D, "a quote verifies: {v3} {e3}");
+    // stored aside: the active item's time and at most its expiry
+    let aside = id(&b.write(&cx, json!({"topic_key": "db", "title": "db", "body": "postgres"})));
+    let (_, _, v4, e4) = b.row(aside);
+    assert!(v4 == v3 && e4 <= e3, "{v4} {e4}");
+}
+
+#[test]
+fn the_cli_adds_replaces_and_shows_items_and_makes_no_preference() {
+    let b = Bed::new("k-cli");
+    let cx = b.codex("cx");
+    let a = b.cli("item-add", json!({"kind": "fact", "title": "ci", "body": "runs on push", "topic": "ci", "words": "pipeline"}));
+    assert_eq!(a["revision"], json!(1), "{a}");
+    let g = b.get(&cx, id(&a));
+    assert_eq!((g["verification"].as_str(), g["origin"]["host"].as_str()), (Some("confirmed"), Some("cli")), "{g}");
+    assert_eq!(ids(&b.call(&cx, "memory_recall", json!({"query": "pipeline"}))), [id(&a)]);
+    let r = b.cli("item-add", json!({"kind": "reference", "title": "ci", "body": "see the workflow file", "replace": id(&a)}));
+    assert_eq!((r["revision"].as_i64(), r["topic"].as_str()), (Some(2), Some("ci")), "{r}");
+    let s = b.cli("show", json!({"id": id(&r)}));
+    assert_eq!((s["kind"].as_str(), s["verification"].as_str(), s["origin"]["host"].as_str()), (Some("reference"), Some("confirmed"), Some("cli")), "{s}");
+    let (status, v) = b.admin("item-add", json!({"kind": "preference", "title": "t", "body": "b", "topic": "x"}));
+    assert!(status >= 400 && v["error"].as_str().unwrap().contains("preference"), "{status} {v}");
+    // an agent cannot change what the CLI entered
+    let text = b.refused(&cx, json!({"id": id(&r), "title": "ci", "body": "other"}));
+    assert!(text.contains("CLI"), "{text}");
+}
+
+fn anchored(path: &str, line: i64, lines: i64) -> Value {
+    with(item("fact", "anchor", "what the lines show"), json!({"anchors": [{"path": path, "line": line, "lines": lines}]}))
+}
+
+#[test]
+fn an_anchor_holds_wherever_its_lines_move_and_drifts_when_they_change_or_go() {
+    let b = Bed::new("k-anchor");
+    let cx = b.codex("cx");
+    b.tracked("src/a.rs", b"fn one() {}\r\nfn two() {}\r\nfn three() {}\r\n");
+    let a = id(&b.write(&cx, anchored("src/a.rs", 2, 2)));
+    let state = |b: &Bed| {
+        let g = b.get(&cx, a);
+        (g["verification"].as_str().unwrap().to_string(), g["anchors"][0]["holds"].as_bool())
+    };
+    assert_eq!(state(&b), ("anchored".into(), Some(true)));
+    let g = b.get(&cx, a);
+    assert_eq!((g["anchors"][0]["path"].as_str(), g["anchors"][0]["lines"].as_i64()), (Some("src/a.rs"), Some(2)), "{g}");
+    let stored: String = b.env.db().query_row("SELECT sha || first_sha || path FROM item_anchor", [], |r| r.get(0)).unwrap();
+    assert!(!stored.contains("fn two"), "no text of the file is stored");
+    let file = b.repo.join("src/a.rs");
+    std::fs::write(&file, "new\nfn one() {}\nfn zero() {}\nfn two() {}\nfn three() {}").unwrap();
+    assert_eq!(state(&b), ("anchored".into(), Some(true)), "moved, with other line ends");
+    std::fs::write(&file, "fn two() {}\nfn four() {}\n").unwrap();
+    assert_eq!(state(&b), ("drifted".into(), Some(false)));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(state(&b), ("drifted".into(), Some(false)));
+    std::fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(state(&b), ("anchored".into(), None), "an unreadable file is no evidence");
+    let s = b.cli("show", json!({"id": a}));
+    assert_eq!(s["anchors"][0]["path"], json!("src/a.rs"), "{s}");
+    // a successor earns only what its own write has
+    std::fs::write(&file, "fn two() {}\nfn three() {}\n").unwrap();
+    let next = id(&b.write(&cx, json!({"id": a, "title": "anchor", "body": "other"})));
+    assert_eq!(b.get(&cx, next)["verification"], json!("unverified"));
+    // the same words with an anchor verify anew
+    let again = id(&b.write(&cx, with(json!({"id": next, "title": "anchor", "body": "other"}), json!({"anchors": [{"path": "src/a.rs", "line": 1, "lines": 1}]}))));
+    assert!(again != next && b.get(&cx, again)["verification"] == json!("anchored"));
+}
+
+#[test]
+fn a_bad_anchor_refuses_the_write_and_names_it_by_number() {
+    let b = Bed::new("k-anchor-bad");
+    let cx = b.codex("cx");
+    b.tracked("ok.txt", b"one\ntwo\n");
+    b.tracked("bin.dat", &[0xff, 0xfe, 0x00, 0x41]);
+    b.tracked("big.txt", &vec![b'a'; 1_048_577]);
+    std::fs::write(b.repo.join("untracked.txt"), "one\n").unwrap();
+    let outside = TempDir::new("k-outside");
+    std::fs::write(outside.path().join("o.txt"), "one\n").unwrap();
+    b.tracked("dir/o.txt", b"one\n");
+    std::fs::remove_dir_all(b.repo.join("dir")).unwrap();
+    let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(b.repo.join("dir")).arg(outside.path()).output().unwrap();
+    assert!(made.status.success(), "a junction: {made:?}");
+    // a name that redaction would change
+    let secret = format!("ghp_{}.txt", "a1B2c3D4e5".repeat(4));
+    b.tracked(&secret, b"one\n");
+    let absolute = b.repo.join("ok.txt").to_string_lossy().into_owned();
+    for (path, line, lines) in [
+        (absolute.as_str(), 1, 1), ("C:ok.txt", 1, 1), ("/ok.txt", 1, 1), ("../repo/ok.txt", 1, 1), ("untracked.txt", 1, 1), ("bin.dat", 1, 1),
+        ("big.txt", 1, 1), ("dir/o.txt", 1, 1), (secret.as_str(), 1, 1), ("ok.txt", 1, 201), ("ok.txt", 2, 2), ("ok.txt", 0, 1), ("ok.txt", 1, 0), ("gone.txt", 1, 1),
+    ] {
+        let good = json!({"path": "ok.txt", "line": 1, "lines": 1});
+        let args = with(item("fact", "anchor", "b"), json!({"anchors": [good, {"path": path, "line": line, "lines": lines}]}));
+        let text = b.refused(&cx, args);
+        assert!(text.contains("anchor 2"), "{path} {line} {lines}: {text}");
+        assert!(!text.contains(&secret), "{text}");
+    }
+    let one = json!({"path": "ok.txt", "line": 1, "lines": 1});
+    let text = b.refused(&cx, with(item("fact", "anchor", "b"), json!({"anchors": vec![one; 6]})));
+    assert!(text.contains("anchor"), "{text}");
+    assert_eq!(b.int("SELECT count(*) FROM memory"), 0);
+}
+
+#[test]
+fn a_forget_protects_every_text_of_a_chain_without_a_topic_and_a_restore_lifts_it() {
+    let mut b = Bed::new("k-forget");
+    let cx = b.codex("cx");
+    let cl = b.claude("cl");
+    let a = id(&b.write(&cx, item("fact", "Old  Title", "Old body")));
+    let second = id(&b.write(&cx, json!({"id": a, "title": "new title", "body": "new body"})));
+    let third = id(&b.write(&cx, json!({"id": second, "topic_key": "named", "title": "last title", "body": "last body"})));
+    let forgot = b.call(&cx, "memory_forget", json!({"id": third}));
+    assert_eq!(forgot["forgotten"].as_array().unwrap().len(), 3, "{forgot}");
+    for (title, body) in [("old title", "old\n\nbody"), ("NEW TITLE", "new body")] {
+        let text = b.refused(&cl, item("fact", title, body));
+        assert!(text.contains("forgotten"), "{title}: {text}");
+    }
+    assert!(b.refused(&cl, json!({"topic_key": "named", "title": "x", "body": "y"})).contains("forgotten"));
+    assert_eq!(b.int("SELECT count(*) FROM tombstone WHERE key_type='text'"), 2);
+    let root: i64 = b.env.db().query_row("SELECT DISTINCT forget_root_id FROM memory", [], |r| r.get(0)).unwrap();
+    b.cli("restore", json!({"root_id": root}));
+    assert_eq!(b.int("SELECT count(*) FROM tombstone"), 0);
+    let w = b.write(&cl, item("fact", "old title", "old body"));
+    assert_eq!(w["revision"], json!(1), "a new item of its own: {w}");
+}
+
+/// A forget settles the chain first: a row that had expired is forgotten as superseded, so a newer item on the topic is not in its way.
+#[test]
+fn an_expired_row_is_settled_before_a_forget_and_comes_back_beside_a_newer_item() {
+    let b = Bed::new("k-expired");
+    let cx = b.codex("cx");
+    let topic = |body: &str| json!({"kind": "fact", "title": "gate", "body": body, "topic": "gate"});
+    let old = id(&b.cli("item-add", topic("the gate is shut")));
+    b.env.db().execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", [old, policy::wall_ms() - 1000]).unwrap();
+    let forgot = b.cli("forget", json!({"topic": "gate"}));
+    let new = id(&b.cli("item-add", topic("the gate is open")));
+    let back = b.cli("restore", json!({"root_id": forgot["root_id"]}));
+    assert_eq!(back["restored"], json!([old]), "{back}");
+    assert_eq!((b.row(old).0, b.row(new).0), ("superseded".to_string(), "active".to_string()));
+    // a live row's place taken in the meantime is still refused, in words for an item of any kind
+    let forgot = b.cli("forget", json!({"topic": "gate"}));
+    b.cli("item-add", topic("the gate is ajar"));
+    let (status, v) = b.admin("restore", json!({"root_id": forgot["root_id"]}));
+    assert!(status >= 400 && v["error"].as_str().unwrap().starts_with("a newer item was written to topic gate "), "{status} {v}");
+    drop(cx);
+}
+
+/// Every refusal of a wrong id, revision or state says which row is current, however the write or the retirement named the chain.
+#[test]
+fn a_wrong_revision_or_state_is_refused_with_the_current_id_by_topic_too() {
+    let b = Bed::new("k-current");
+    let cx = b.codex("cx");
+    let rule = id(&b.write(&cx, quoted(with(item("preference", "tone", "short answers"), json!({"topic_key": "tone", "expected_revision": 0, "expected_state": "none"})))));
+    let fact = id(&b.write(&cx, with(item("fact", "port", "4100"), json!({"topic_key": "port"}))));
+    let tail = |current: i64| format!("{}", json!({"current_id": current, "current_revision": 1, "current_state": "active"}));
+    let says = |text: &str, current: i64| assert_eq!(text, format!("conflict: the current revision is 1; read it and write again {}", tail(current)));
+    says(&b.refused(&cx, json!({"topic_key": "port", "expected_revision": 7, "title": "port", "body": "4200"})), fact);
+    for extra in [json!({"retire": true}), json!({})] {
+        for (revision, state) in [(7, "active"), (1, "retired")] {
+            let args = with(json!({"topic_key": "tone", "user_quote": QUOTE, "expected_revision": revision, "expected_state": state}), extra.clone());
+            let (err, text) = b.raw(&cx, "memory_forget", args);
+            assert!(err, "{text}");
+            says(&text, rule);
+        }
+    }
+    // a chain with no current row has no current id
+    let text = b.refused(&cx, json!({"topic_key": "absent", "expected_revision": 3, "title": "t", "body": "b"}));
+    assert!(text.ends_with(&json!({"current_id": null, "current_revision": 0, "current_state": "none"}).to_string()), "{text}");
+    let next = id(&b.write(&cx, json!({"id": fact, "title": "port", "body": "4300"})));
+    let (status, v) = b.admin("item-add", json!({"kind": "fact", "title": "port", "body": "4400", "replace": fact}));
+    let error = v["error"].as_str().unwrap();
+    assert!(status >= 400 && error.ends_with(&json!({"current_id": next, "current_revision": 2, "current_state": "active"}).to_string()), "{status} {v}");
+}
+
+#[test]
+fn a_refused_recall_or_handoff_edit_echoes_nothing_it_was_sent() {
+    let b = Bed::new("k-echo");
+    let cx = b.codex("cx");
+    let canary = "canaryWombat";
+    for (tool, args) in [
+        ("memory_recall", json!({"query": "q", "kinds": [canary]})),
+        ("memory_recall", json!({"query": "q", canary: 1})),
+        ("memory_recall", json!({"query": "q", "limit": canary})),
+        ("handoff_edit", json!({canary: 1})),
+        ("handoff_edit", json!({"goal": {canary: 1}})),
+    ] {
+        let (err, text) = b.raw(&cx, tool, args.clone());
+        assert!(err && !text.contains(canary), "{tool} {args}: {text}");
+    }
+}

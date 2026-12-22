@@ -921,7 +921,7 @@ fn memory_commands_outputs_and_exit_codes() {
     let (_, out, _) = run(&["list", "--all"]);
     assert!(out.contains(&format!("{id} decision forgotten user r1 expires ")) && out.contains(&format!("root {id} restorable until ")), "{out}");
     let (code, out, _) = run(&["show", &id.to_string()]);
-    assert!(code == Some(0) && out.starts_with(&format!("{id} decision forgotten user r1 expires ")) && out.ends_with("use tokens\nthe body"), "{out}");
+    assert!(code == Some(0) && out.starts_with(&format!("{id} decision forgotten user r1 expires ")) && out.contains("use tokens\nthe body\nVerification: confirmed; recorded by cli at "), "{out}");
     let (code, _, err) = run(&["show", "999999"]);
     assert!(code == Some(1) && err.contains("not found: no such id in this project"), "{err}");
     assert_eq!(run(&["restore", &id.to_string()]).1, format!("restored: {id}"));

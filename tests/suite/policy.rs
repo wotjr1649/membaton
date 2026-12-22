@@ -91,7 +91,8 @@ fn decision_chain_has_a_365_day_absolute_limit() {
     for (i, c) in ['a', 'b', 'c', 'd', 'e'].into_iter().enumerate() {
         let t = T0 + i as i64 * 80 * D;
         walk(&d.conn, t);
-        last = written(agent_dec(&mut d.conn, "auth", "rule", &gs("main", Some(c)), t)).0;
+        // only a verified write renews, here the CLI's
+        last = written(policy::write_decision(&mut d.conn, &origin(Trust::User, "cli", &gs("main", Some(c))), &dec("auth", "rule"), &st(), t).unwrap()).0;
     }
     let r = row(&d.conn, last);
     assert_eq!(r.chain_created_ms, T0);
@@ -296,7 +297,8 @@ fn verified_branch_and_head_come_from_git_at_write_time() {
     let rc = row(&d.conn, c);
     assert_eq!((rc.branch.as_deref(), rc.head_sha.clone()), (Some("feat"), s2.head_sha.clone()));
     assert_ne!(s2.head_sha, s1.head_sha);
-    assert_eq!((rc.verified_ms, rc.expires_ms), (T0 + 10 * D, T0 + 100 * D));
+    // a new HEAD alone renews nothing
+    assert_eq!((rc.verified_ms, rc.expires_ms), (ra.verified_ms, ra.expires_ms));
 }
 
 #[test]
@@ -424,7 +426,7 @@ fn event_id_retransmission_is_checked_before_expected_revision() {
 #[test]
 fn head_sha_null_on_one_side_only_is_not_reverification() {
     let t1 = T0 + 10 * D;
-    for (first, second, moves) in [(Some('a'), None, false), (None, Some('b'), false), (None, None, false), (Some('a'), Some('a'), false), (Some('a'), Some('b'), true)] {
+    for (first, second, moves) in [(Some('a'), None, false), (None, Some('b'), false), (None, None, false), (Some('a'), Some('a'), false), (Some('a'), Some('b'), false)] {
         let mut d = db();
         let (a, _) = written(agent_dec(&mut d.conn, "auth", "v1", &gs("main", first), T0));
         walk(&d.conn, t1);
@@ -468,7 +470,8 @@ fn agent_decision_limit_counts_only_agent_rows() {
     written(w(&mut d.conn, Trust::Agent, "b"));
     written(w(&mut d.conn, Trust::User, "u"));
     assert!(matches!(w(&mut d.conn, Trust::Agent, "c"), Outcome::Rejected(_)));
-    written(w(&mut d.conn, Trust::Agent, "a")); // an existing topic is not a new topic
+    // an existing topic is not a new topic
+    written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s", &g), &dec("a", "y"), &s, T0).unwrap());
 }
 
 /// 0018 spec 2: "off" has no limit, a finite limit names its setting and never suggests forgetting another decision, and an
@@ -489,7 +492,7 @@ fn the_decision_limit_off_has_no_ceiling_finite_names_its_setting_and_invalid_re
     assert!(matches!(&o, Outcome::LimitInvalid(m) if m.contains("limits.decisions_per_project") && !m.to_lowercase().contains("forget")), "{o:?}");
     assert_eq!(trace(&d.conn), before, "a refusal leaves every row, tombstone, source and sequence number as it was");
     // an existing live topic is a replacement, not an increase: it still writes and supersedes its head
-    let (id, rev) = written(write(&mut d.conn, &bad, "t3"));
+    let (id, rev) = written(policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s", &g), &dec("t3", "y"), &bad, T0).unwrap());
     assert_eq!(rev, 2);
     assert_eq!(state(&d.conn, id), "active");
     let heads: i64 = d.conn.query_row("SELECT count(*) FROM memory WHERE topic_key='t3' AND state='active'", [], |r| r.get(0)).unwrap();
@@ -1324,11 +1327,13 @@ const CREATED_AT: i64 = 0;
 /// Inserts one checkpoint row with exactly these lifecycle fields (the product writes them in many ways; the rule reads only these).
 fn raw_row(c: &Connection, now: i64, g: i64, r: &Raw) -> i64 {
     let seq = policy::next_seq(c).unwrap();
+    // only an item with a topic can be standing
+    let (kind, worktree, topic) = if r.standing == 1 { ("decision", None, Some(format!("raw-{seq}"))) } else { ("checkpoint", Some("w"), None) };
     c.execute(
         "INSERT INTO memory(seq, project_id, worktree_id, kind, title, body, norm_text, fts_text, trust, state, revision, chain_created_ms, host, session_id,
-           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, standing, decision_retired, retired_ms)
-         VALUES (?1, 'p', 'w', 'checkpoint', 'x', '{}', 'x', 'x', 'agent', ?2, 1, ?3, 'codex', 's1', ?3, ?3, ?3, ?4, ?5, ?6, ?7, ?8)",
-        rusqlite::params![seq, r.state, now - g + CREATED_AT, r.expires, r.changed, r.standing, r.retired_decision, r.retired],
+           occurred_ms, verified_ms, created_ms, expires_ms, state_changed_ms, standing, decision_retired, retired_ms, topic_key)
+         VALUES (?1, 'p', ?9, ?10, 'x', '{}', 'x', 'x', 'agent', ?2, 1, ?3, 'codex', 's1', ?3, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?11)",
+        rusqlite::params![seq, r.state, now - g + CREATED_AT, r.expires, r.changed, r.standing, r.retired_decision, r.retired, worktree, kind, topic],
     )
     .unwrap();
     c.last_insert_rowid()

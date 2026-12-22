@@ -103,6 +103,21 @@ enum Cmd {
         #[command(subcommand)]
         action: DecisionCmd,
     },
+    /// Add an item of this project's knowledge (kind decision, fact, lesson or reference); `-` as body reads it from standard input
+    Add {
+        kind: String,
+        title: String,
+        body: String,
+        /// The item's topic
+        #[arg(long)]
+        topic: Option<String>,
+        /// The id of the item this one replaces
+        #[arg(long)]
+        replace: Option<i64>,
+        /// Search words: indexed, never shown
+        #[arg(long)]
+        words: Option<String>,
+    },
     /// List this project's memory, newest first
     List {
         /// Also forgotten, superseded and expired rows not yet pruned
@@ -325,10 +340,10 @@ fn main() -> ExitCode {
         Cmd::Summarizer { action: SummarizerCmd::Test { backend } } => return summarizer_test(backend.as_deref()),
         Cmd::Summarizer { action: SummarizerCmd::Detect } => return summarizer_detect(),
         Cmd::Decision { action: DecisionCmd::Add { topic, title, body } } => {
-            return memory(|call, ui, cwd, _| {
-                let body = if body == "-" { std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?.trim_end().to_string() } else { body };
-                memcli::decision_add(call, ui, cwd, &topic, &title, &body)
-            });
+            return memory(|call, ui, cwd, _| memcli::decision_add(call, ui, cwd, &topic, &title, &stdin_or(body)?));
+        }
+        Cmd::Add { kind, title, body, topic, replace, words } => {
+            return memory(|call, ui, cwd, _| memcli::add(call, ui, cwd, &kind, &title, &stdin_or(body)?, topic.as_deref(), replace, words.as_deref()));
         }
         Cmd::List { all } => return memory(|call, ui, cwd, _| memcli::list(call, ui, cwd, all)),
         Cmd::Show { id } => return memory(|call, ui, cwd, _| memcli::show(call, ui, cwd, id)),
@@ -458,6 +473,14 @@ fn summarizer_detect() -> ExitCode {
 
 /// A memory command (0005 spec section 2): `ensure`, the `/health` proof, then the master token to the admin routes;
 /// exit 1 on any refusal or failure, with the cause on one line.
+/// A body argument of `-` is read from standard input.
+fn stdin_or(body: String) -> Result<String, String> {
+    if body != "-" {
+        return Ok(body);
+    }
+    Ok(std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?.trim_end().to_string())
+}
+
 fn memory(f: impl FnOnce(memcli::Call, &mut dyn setup::Ui, &str, &daemon::Home) -> Result<bool, String>) -> ExitCode {
     let run = || -> Result<bool, String> {
         let home = daemon::resolve_home(None)?;

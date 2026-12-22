@@ -344,7 +344,8 @@ fn only_a_strong_quote_votes_and_a_changed_identity_starts_over() {
     let weak = proof("s1", false, 'w');
     let failed = Proof::Failed("not_found");
     for p in [None, Some(&weak), Some(&failed)] {
-        written(put(&mut d.conn, "s1", &W { proof: p, ..w("rule") }, T0 + 1, &s));
+        // the same words again with nothing verified store nothing
+        assert!(matches!(put(&mut d.conn, "s1", &W { proof: p, ..w("rule") }, T0 + 1, &s), Outcome::Written { .. } | Outcome::Unchanged { .. }));
     }
     assert_eq!(votes(&d.conn), 0);
     written(vote(&mut d, "s1", T0 + 2, &s));
@@ -444,7 +445,7 @@ fn a_head_that_moved_since_the_quote_check_makes_the_write_stale() {
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
     let obs1 = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
-    written(put(&mut d.conn, "s3", &w("rule"), T0 + 1 + day, &s));
+    written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     let before = counts(&d.conn);
     let p = strong("s2");
     let out = put(&mut d.conn, "s2", &W { proof: Some(&p), observed: obs1, ..w("rule") }, T0 + 1 + day, &s);
@@ -457,7 +458,8 @@ fn a_head_that_moved_since_the_quote_check_makes_the_write_stale() {
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
     let obs1 = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
-    written(put(&mut d.conn, "s3", &W { body: "moved on", ..w("rule") }, T0 + 1 + day, &s));
+    // a verified edit: nothing unverified replaces a confirmed row
+    written(put(&mut d.conn, "s3", &W { body: "moved on", proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     assert_eq!(votes(&d.conn), 0, "the intervening edit dropped the votes");
     let before = counts(&d.conn);
     let out = put(&mut d.conn, "s2", &W { proof: Some(&p), observed: obs1, ..w("rule") }, T0 + 1 + day, &s);
@@ -1010,7 +1012,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     sessions(&d.conn);
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
-    let (b, _) = written(put(&mut d.conn, "s3", &w("rule"), T0 + 1 + day, &s));
+    let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     let observed = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
     d.conn.execute("DELETE FROM memory WHERE id=?1", [b]).unwrap();
     let (c, rev) = written(put(&mut d.conn, "s3", &W { body: "taken over", ..w("rule") }, T0 + 1 + day, &s));
@@ -1027,7 +1029,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     sessions(&d.conn);
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
-    let (b, _) = written(put(&mut d.conn, "s3", &w("rule"), T0 + 1 + day, &s));
+    let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     let observed = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
     let ForgetOutcome::Done { root_id, .. } = common::forget_confirmed(&mut d.conn, "p", Target::Id(b), Trust::User, &s, T0 + 1 + day + 1).unwrap() else { panic!("forgotten") };
     assert!(matches!(policy::restore(&mut d.conn, "p", root_id, &s, T0 + 1 + day + 2).unwrap(), RestoreOutcome::Restored(_)));
@@ -1038,7 +1040,7 @@ fn an_observed_head_is_bound_to_its_row_not_only_to_its_number() {
     sessions(&d.conn);
     written(vote(&mut d, "s1", T0 + 1, &s));
     walk(&d.conn, T0 + 1 + day);
-    let (b, _) = written(put(&mut d.conn, "s3", &w("rule"), T0 + 1 + day, &s));
+    let (b, _) = written(put(&mut d.conn, "s3", &W { proof: Some(&proof("s3", false, 'w')), ..w("rule") }, T0 + 1 + day, &s));
     let observed = policy::observed_pair(&d.conn, "p", "rule", T0 + 1 + day, &s).unwrap();
     d.conn.execute("UPDATE memory SET state='forgotten', forgotten_from='active', state_changed_ms=?2 WHERE id=?1", rusqlite::params![b, T0 + 1 + day + 1]).unwrap();
     let (c, rev) = written(put(&mut d.conn, "s3", &W { body: "new row", ..w("rule") }, T0 + 1 + day + 2, &s));
@@ -1306,8 +1308,11 @@ fn ordinary_renewal_by_a_verified_quote_follows_the_365_day_ceiling_from_every_k
     assert_eq!(state(&d.conn, id), (t0, at(100), t0, "active".into()));
     let step = |d: &mut Db, who: &str, proof: Option<&Proof>, head: char, days: i64| -> i64 {
         walk(&d.conn, at(days));
-        let (n, _) = written(put_with(&mut d.conn, &Pw { proof, head, ..pw(who, "rule", "body", at(days)) }, &s));
-        n
+        // the same words with nothing verified store nothing: the active row stays
+        match put_with(&mut d.conn, &Pw { proof, head, ..pw(who, "rule", "body", at(days)) }, &s) {
+            Outcome::Written { id, .. } | Outcome::Unchanged { id, .. } => id,
+            other => panic!("expected a write, got {other:?}"),
+        }
     };
     // no quote, and a quote that failed, leave the verification where it was (the same HEAD)
     let mut cur = step(&mut d, "s1", None, 'a', 10);
@@ -1326,11 +1331,11 @@ fn ordinary_renewal_by_a_verified_quote_follows_the_365_day_ceiling_from_every_k
     assert_eq!(state(&d.conn, cur), (at(270), at(365), t0, "active".into()), "the 100 days would end at day 370: the ceiling holds");
     cur = step(&mut d, "s1", Some(&strong_p), 'a', 360);
     assert_eq!(state(&d.conn, cur), (at(360), at(365), t0, "active".into()), "renewed again, still the ceiling");
-    // an unchanged HEAD without a quote leaves the verification, a moved HEAD renews it
+    // without a quote the verification stays, whether HEAD moved or not
     cur = step(&mut d, "s1", None, 'a', 362);
     assert_eq!(row(&d.conn, cur).verified_ms, at(360));
     cur = step(&mut d, "s1", None, 'b', 363);
-    assert_eq!(state(&d.conn, cur), (at(363), at(365), t0, "active".into()), "a moved HEAD renews without a quote");
+    assert_eq!(state(&d.conn, cur), (at(360), at(365), t0, "active".into()), "a moved HEAD renews nothing");
     // at the ceiling the decision is gone; the next write starts a new chain
     walk(&d.conn, at(365));
     let (n, rev) = written(put_with(&mut d.conn, &Pw { proof: Some(&strong_p), ..pw("s1", "rule", "body", at(365)) }, &s));

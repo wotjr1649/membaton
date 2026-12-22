@@ -474,7 +474,8 @@ fn a_finite_decision_limit_counts_live_agent_decisions_only_and_leaves_state_int
         o => panic!("{o:?}"),
     }
     assert_eq!(count(&d.conn), before, "a refusal changes nothing");
-    assert!(matches!(agent(&mut d.conn, "one", &s), policy::Outcome::Written { revision: 2, .. }), "a new revision does not raise the count");
+    let again = policy::write_decision(&mut d.conn, &origin(Trust::Agent, "s", &git), &dec("one", "other words"), &s, T0 + 1).unwrap();
+    assert!(matches!(again, policy::Outcome::Written { revision: 2, .. }), "a new revision does not raise the count");
     let user = policy::write_decision(&mut d.conn, &origin(Trust::User, "s", &git), &dec("user-one", "u"), &s, T0 + 2).unwrap();
     assert!(matches!(user, policy::Outcome::Written { .. }), "a CLI decision is not counted");
     for i in 0..5 {
