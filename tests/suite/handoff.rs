@@ -314,12 +314,12 @@ fn a_document_expires_retention_apply_recomputes_it_and_prune_deletes_it_after_t
     walk(&d.conn, at);
     let days = |x: u64| Settings { retention_checkpoint: Duration::from_secs(x * 86_400), ..st() };
     let RetentionOutcome::Plan(plan) = policy::retention_apply(&mut d.conn, &days(20), at, None).unwrap() else { panic!("a plan") };
-    assert_eq!(plan.handoff, Shift { earlier: 1, later: 0, hidden: 0 });
+    assert_eq!(plan.handoff, Shift { earlier: 2, later: 0, hidden: 0 }, "the goal and the entry, each counted");
     assert_eq!(doc(&d.conn).expires_ms, T0 + MONTH, "the plan changes nothing");
     assert_eq!(policy::retention_apply(&mut d.conn, &days(20), at, Some(&plan)).unwrap(), RetentionOutcome::Applied(plan));
     assert_eq!(doc(&d.conn).expires_ms, T0 + 20 * D);
     let RetentionOutcome::Plan(plan) = policy::retention_apply(&mut d.conn, &days(7), at, None).unwrap() else { panic!("a plan") };
-    assert_eq!(plan.handoff, Shift { earlier: 0, later: 0, hidden: 1 });
+    assert_eq!(plan.handoff, Shift { earlier: 0, later: 0, hidden: 2 });
     assert!(matches!(policy::retention_apply(&mut d.conn, &days(7), at, Some(&plan)).unwrap(), RetentionOutcome::Applied(_)));
     assert_eq!(doc(&d.conn).expires_ms, at, "a result at or before now is stored as now");
     assert!(handoff::get(&d.conn, "p", "w", at).unwrap().is_none());
@@ -337,6 +337,35 @@ fn a_document_expires_retention_apply_recomputes_it_and_prune_deletes_it_after_t
     assert!(matches!(policy::prune(&mut d.conn, &loaded(), at + grace + H, false).unwrap(), PruneOutcome::Done { .. }));
     assert_eq!(rows(&d.conn).0 + rows(&d.conn).1, 0);
     assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff_rev WHERE worktree_id='w'"), 0, "the revision rows went with the document");
+}
+
+#[test]
+fn prune_deletes_an_expired_entry_of_a_live_document_and_lapsed_keeps_the_nothing_open_line_away_after_a_removal() {
+    let mut d = db();
+    let line = |d: &Db| doc(&d.conn).render().contains("No open or next items.");
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..add(Section::Open, "old open") }, T0));
+    assert!(!line(&d));
+    applied(&put(&mut d.conn, &B, add(Section::Tried, "newer attempt"), T0 + 20 * D));
+    let at = T0 + MONTH + policy::ms(st().retention_grace) + H;
+    walk(&d.conn, at);
+    let revision = doc(&d.conn).revision;
+    assert!(matches!(policy::prune(&mut d.conn, &loaded(), at, false).unwrap(), PruneOutcome::Done { .. }));
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff_item WHERE text='old open'"), 0);
+    assert_eq!(n(&d.conn, "SELECT count(*) FROM handoff WHERE goal='' AND goal_expires_ms IS NULL AND lapsed=1"), 1, "the goal went and the open entry is remembered");
+    assert_eq!((doc(&d.conn).revision, line(&d)), (revision, false), "no revision, and nothing says that nothing is open");
+    // a removal keeps the mark
+    let id = doc(&d.conn).items[0].id;
+    applied(&put(&mut d.conn, &B, Edit { remove: vec![id], ..Edit::default() }, at));
+    assert!(!line(&d));
+    // a clear ends it
+    handoff::clear(&mut d.conn, "p", "w", MONTH, at).unwrap();
+    applied(&put(&mut d.conn, &B, add(Section::Tried, "after the clear"), at + H));
+    assert!(line(&d));
+    // an open entry removed by hand leaves no mark
+    applied(&put(&mut d.conn, &B, add(Section::Next, "step"), at + H));
+    let id = doc(&d.conn).items.iter().find(|i| i.text == "step").unwrap().id;
+    applied(&put(&mut d.conn, &B, Edit { remove: vec![id], ..Edit::default() }, at + H));
+    assert!(line(&d));
 }
 
 #[test]
@@ -737,14 +766,14 @@ fn a_deleting_edit_on_an_expired_document_restarts_it_and_uses_the_current_reten
     assert!(now.base_rev > old.base_rev && handoff::get(&d.conn, "p", "w", late).unwrap().is_some_and(|d| d.is_empty()));
     let rev: (String, i64, i64, i64) = d.conn.query_row("SELECT actor, removed, goal_changed, cleared FROM handoff_rev WHERE worktree_id='w' ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
     assert_eq!(rev, ("user".to_string(), 1, 1, 1));
-    // a live document keeps its base_rev and takes the current retention too
+    // a live document keeps its base_rev and lasts as long as what is left of it: a cut renews nothing
     let mut d = db();
     applied(&put(&mut d.conn, &A, Edit { goal: Some("S1 goal"), ..add(Section::Open, "S1 open") }, T0));
     applied(&put(&mut d.conn, &B, add(Section::Agreed, "S2 agreed"), T0 + 1000));
     let live = doc(&d.conn);
     handoff::cut(&d.conn, &handoff::Within::Everywhere, &handoff::Cut::Author("codex", "S1"), &Who::USER, 7 * D, T0 + 2000).unwrap();
     let now = doc(&d.conn);
-    assert_eq!((texts_of(&now, Section::Agreed), now.base_rev, now.expires_ms - now.updated_ms), (vec!["S2 agreed".to_string()], live.base_rev, 7 * D));
+    assert_eq!((texts_of(&now, Section::Agreed), now.base_rev, now.expires_ms), (vec!["S2 agreed".to_string()], live.base_rev, T0 + 1000 + MONTH));
 }
 
 #[test]

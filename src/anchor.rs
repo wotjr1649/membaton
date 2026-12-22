@@ -141,6 +141,13 @@ pub fn check(root: Option<&Path>, anchors: &[Anchor]) -> Vec<Option<bool>> {
     anchors.iter().map(|a| root.and_then(|r| holds(r, a, &|| Instant::now() >= deadline))).collect()
 }
 
+/// The items of `cited` with a run that is gone, all within one [`BUDGET`]: one not checked in time is not drifted.
+pub fn drifted(root: Option<&Path>, cited: &[(i64, Vec<Anchor>)]) -> std::collections::HashSet<i64> {
+    let all: Vec<Anchor> = cited.iter().flat_map(|(_, a)| a.iter().cloned()).collect();
+    let mut checked = check(root, &all).into_iter();
+    cited.iter().filter(|(_, a)| checked.by_ref().take(a.len()).fold(false, |gone, h| gone | (h == Some(false)))).map(|(id, _)| *id).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

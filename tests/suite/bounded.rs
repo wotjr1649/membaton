@@ -829,7 +829,8 @@ fn retention_counts_and_applies_by_the_write_rules_without_reading_a_row_and_lea
     // one stored under an earlier, longer setting (its expiry is later than the rule gives now), one under a shorter (earlier), one equal to the rule,
     // and one far beyond it; each last edit at a time of its own
     for (wt, age, expires) in [("d0", 10 * D, T0 - 10 * D + keep + 5 * D), ("d1", 5 * D, T0 - 5 * D + keep - 5 * D), ("d2", 2 * D, T0 - 2 * D + keep), ("d3", D, T0 + 400 * D)] {
-        d.conn.execute("UPDATE handoff SET updated_ms = ?2, expires_ms = ?3 WHERE worktree_id = ?1", params![wt, T0 - age, expires]).unwrap();
+        d.conn.execute("UPDATE handoff SET updated_ms = ?2, expires_ms = ?3, goal_ms = ?2, goal_expires_ms = ?3 WHERE worktree_id = ?1", params![wt, T0 - age, expires]).unwrap();
+        d.conn.execute("UPDATE handoff_item SET written_ms = ?2, expires_ms = ?3 WHERE worktree_id = ?1", params![wt, T0 - age, expires]).unwrap();
     }
     let docs_before: Vec<(String, i64)> = d.conn.prepare("SELECT worktree_id, expires_ms FROM handoff ORDER BY worktree_id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
     let cps_before: Vec<(i64, i64)> = d.conn.prepare("SELECT id, expires_ms FROM memory WHERE kind = 'checkpoint' ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
@@ -852,8 +853,9 @@ fn retention_counts_and_applies_by_the_write_rules_without_reading_a_row_and_lea
         new_at.push((*id, new));
     }
     assert!(want.decision.earlier + want.decision.later + want.decision.hidden > 0, "the fixture moves a decision");
-    // documents: d0 and d3 earlier (their stored expiry is later than the rule gives), d1 later; d2 is already what the rule gives
-    want.handoff = policy::Shift { earlier: 2, later: 1, hidden: 0 };
+    // documents, a goal and an entry each: those of d0 and d3 earlier (their stored expiry is later than the rule gives), of d1 later; d2 is
+    // already what the rule gives
+    want.handoff = policy::Shift { earlier: 4, later: 2, hidden: 0 };
     let before = policy::rows_built();
     assert_eq!(policy::retention_apply(&mut d.conn, &s, T0, None).unwrap(), policy::RetentionOutcome::Plan(want));
     assert_eq!(policy::rows_built(), before, "no row is built for a count");

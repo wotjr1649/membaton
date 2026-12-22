@@ -221,6 +221,8 @@ impl Core {
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
                     return Ok(held);
                 }
+                let drifted = self.drifted(ses, true, w)?;
+                let rec = Record { drifted: Some(&drifted), ..rec };
                 (inject::session_start(&mut self.conn(), &cx, rec, r.source.as_deref(), notice.as_deref(), inject::resume_switch(host, &self.summarizer.home), w)?, None, None, lost)
             }
             "prompt" => {
@@ -230,7 +232,8 @@ impl Core {
                 }
                 // no git in the prompt's 1.5 s: a new session's registration read, else injection.md's unknown-branch rule
                 let git = delivery::needs_start(&self.conn(), ses)?.then(|| reg.start_git.clone().unwrap_or_else(GitState::unknown));
-                let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: rec };
+                let drifted = self.drifted(ses, git.is_some(), w)?;
+                let cx = inject::PromptCtx { session: ses, settings: &self.settings, git: git.as_ref(), record: Record { drifted: Some(&drifted), ..rec } };
                 // room for the lost-row notice too, which the answer may carry besides
                 let wait = summarizer::wait::issue(self, ses, &crate::localtime::Zone::detect(), w, &|t| inject::host_fits(host, &inject::prompt_output(Some(&format!("{} {t}", delivery::LOST_NOTICE)), "")))?;
                 if let Some(held) = self.held_back(host, &r.session_id, &log)? {
@@ -255,6 +258,20 @@ impl Core {
             }
         };
         Ok(HookResponse { output, seq, doc, log, notice, lost, excluded: false })
+    }
+
+    /// The anchored items an answer to this session could carry that drifted in its worktree (0034 spec 4); their files are read with the
+    /// connection released.
+    fn drifted(&self, ses: &Session, start: bool, w: i64) -> rusqlite::Result<HashSet<i64>> {
+        let (cited, root) = {
+            let conn = self.conn();
+            let cited = inject::cited(&conn, ses, &self.settings, w, start)?;
+            if cited.is_empty() {
+                return Ok(HashSet::new());
+            }
+            (cited, scope::worktree_path(&conn, &ses.worktree_id)?)
+        };
+        Ok(anchor::drifted(root.as_deref().map(Path::new), &cited))
     }
 
     /// A failed capture of a turn (0022) is logged, with no text, and changes nothing else about the hook.
@@ -543,10 +560,24 @@ impl Core {
         match op {
             "handoff-show" => {
                 // the author-state gate: a document whose author's state cannot be read is withheld whole
-                let conn = self.conn();
-                match crate::handoff::read(&conn, &self.summarizer.home, p, &sc.worktree_id, w).map_err(db)? {
+                let (read, cited) = {
+                    let conn = self.conn();
+                    let read = crate::handoff::read(&conn, &self.summarizer.home, p, &sc.worktree_id, w).map_err(db)?;
+                    let cited = match &read {
+                        crate::handoff::Read::Doc(Some(d)) => policy::cited(&conn, &crate::handoff::sources(d).collect::<Vec<_>>()).map_err(db)?,
+                        _ => Vec::new(),
+                    };
+                    (read, cited)
+                };
+                match read {
                     crate::handoff::Read::Withheld => Err(crate::handoff::WITHHELD.into()),
-                    crate::handoff::Read::Doc(d) => Ok(json!({"text": d.filter(|d| !d.is_empty()).map(|d| d.render())})),
+                    crate::handoff::Read::Doc(mut d) => {
+                        if let Some(d) = &mut d {
+                            let drifted = anchor::drifted(Some(Path::new(&sc.worktree_path)), &cited);
+                            crate::handoff::label(&self.conn(), d, w, &drifted).map_err(db)?;
+                        }
+                        Ok(json!({"text": d.filter(|d| !d.is_empty()).map(|d| d.render())}))
+                    }
                 }
             }
             "handoff-clear" => {
@@ -663,7 +694,7 @@ impl Core {
                 Ok(v)
             }
             "forget" => {
-                let o = policy::forget(&mut self.conn(), p, target()?, Trust::User, b["confirm"].as_str(), s, w).map_err(db)?;
+                let (o, reach) = policy::forget_reaching(&mut self.conn(), p, target()?, Trust::User, b["confirm"].as_str(), &Default::default(), s, w).map_err(db)?;
                 match o {
                     ForgetOutcome::Plan { others, token, changed } => Ok(policy::plan_fields(&others, &token, changed)),
                     ForgetOutcome::Done { root_id, forgotten, cascade, superseded } => {
@@ -673,8 +704,8 @@ impl Core {
                             .map_err(db)?;
                         let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
                         // a document may hold a copy of what was forgotten (0028 spec 8): the answer says so whenever the project has one; documents are not searched
-                        let documents = crate::handoff::has_documents(&self.conn(), p).map_err(db)?;
-                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": documents}))
+                        let documents = crate::handoff::has_documents(&self.conn(), p, w).map_err(db)?;
+                        Ok(json!({"root_id": root_id, "forgotten": forgotten, "cascade": cascade, "superseded": superseded, "restore_until": since.map(|x| x + policy::ms(s.retention_grace)), "documents_may_hold_copies": documents, "entries_removed": reach.entries_removed, "turns_consumed": reach.turns_consumed}))
                     }
                     ForgetOutcome::NotFound => Err(NOT_FOUND.into()),
                     ForgetOutcome::NotAllowed(m) => Err(m),

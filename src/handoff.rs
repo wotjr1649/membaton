@@ -11,6 +11,7 @@ use crate::scope::sha256_hex;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde_json::json;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// The goal's limit in characters.
@@ -115,6 +116,10 @@ pub struct Item {
     pub section: Section,
     pub text: String,
     pub by: Author,
+    /// Its own expiry, `retention.checkpoint` after its last edit; None: it lasts as long as its document.
+    pub expires_ms: Option<i64>,
+    /// `conflicted` or `drifted` when the item it records is ([`label`]); set only for an answer that shows the entry so.
+    pub label: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +128,7 @@ pub struct Document {
     pub project: String,
     pub goal: String,
     pub goal_by: Option<Author>,
+    pub goal_expires_ms: Option<i64>,
     pub revision: i64,
     pub base_rev: i64,
     pub updated_ms: i64,
@@ -131,6 +137,8 @@ pub struct Document {
     pub host: String,
     /// In section order, then oldest first.
     pub items: Vec<Item>,
+    /// Neither `open` nor `next` holds a row: set when read, so an entry an answer leaves out still counts.
+    pub none_open: bool,
 }
 
 impl Document {
@@ -142,13 +150,22 @@ impl Document {
         self.expires_ms > now
     }
 
+    /// Takes out what expired by `now`: an expired goal or entry is in no answer and counts toward no limit (0034 spec 7).
+    pub fn retain_live(&mut self, now: i64) {
+        self.items.retain(|i| i.expires_ms.is_none_or(|e| e > now));
+        if self.goal_expires_ms.is_some_and(|e| e <= now) {
+            self.goal.clear();
+            self.goal_by = None;
+        }
+    }
+
     pub fn section(&self, s: Section) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(move |i| i.section == s)
     }
 
     /// Empty `open` and `next`: what the document records, not that the work is done.
     pub fn nothing_open(&self) -> bool {
-        self.section(Section::Open).next().is_none() && self.section(Section::Next).next().is_none()
+        self.none_open
     }
 
     /// The distinct (host, session) of the goal and the items that name a session.
@@ -188,7 +205,7 @@ impl Document {
             let mut it = self.section(s).peekable();
             if it.peek().is_some() {
                 out.push(s.label().into());
-                out.extend(it.map(|i| format!("- [{}] {}", i.id, i.text)));
+                out.extend(it.map(|i| format!("- [{}]{} {}", i.id, i.label.map_or_else(String::new, |l| format!(" ({l})")), i.text)));
             }
         }
         out.join("\n")
@@ -212,13 +229,16 @@ fn author(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Option<Author>> {
 pub fn load(conn: &Connection, project: &str, worktree: &str) -> rusqlite::Result<Option<Document>> {
     let head = conn
         .query_row(
-            "SELECT goal, goal_host, goal_session, goal_ms, goal_source, revision, base_rev, updated_ms, expires_ms, host FROM handoff WHERE worktree_id=?1 AND project_id=?2",
+            "SELECT goal, goal_host, goal_session, goal_ms, goal_source, revision, base_rev, updated_ms, expires_ms, host, goal_expires_ms, lapsed FROM handoff
+              WHERE worktree_id=?1 AND project_id=?2",
             params![worktree, project],
-            |r| Ok((r.get::<_, String>(0)?, author(r, 1)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?, r.get::<_, String>(9)?)),
+            |r| {
+                Ok((r.get::<_, String>(0)?, author(r, 1)?, r.get::<_, i64>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?, r.get::<_, String>(9)?, r.get(10)?, r.get::<_, bool>(11)?))
+            },
         )
         .optional()?;
-    let Some((goal, goal_by, revision, base_rev, updated_ms, expires_ms, host)) = head else { return Ok(None) };
-    let mut st = conn.prepare_cached("SELECT id, section, text, host, session_id, written_ms, source_memory_id FROM handoff_item WHERE worktree_id=?1 ORDER BY id")?;
+    let Some((goal, goal_by, revision, base_rev, updated_ms, expires_ms, host, goal_expires_ms, lapsed)) = head else { return Ok(None) };
+    let mut st = conn.prepare_cached("SELECT id, section, text, host, session_id, written_ms, source_memory_id, expires_ms FROM handoff_item WHERE worktree_id=?1 ORDER BY id")?;
     let mut items: Vec<Item> = st
         .query_map([worktree], |r| {
             Ok(Item {
@@ -226,16 +246,87 @@ pub fn load(conn: &Connection, project: &str, worktree: &str) -> rusqlite::Resul
                 section: Section::parse(&r.get::<_, String>(1)?).unwrap_or(Section::Changed),
                 text: r.get(2)?,
                 by: Author { host: r.get(3)?, session: r.get(4)?, at_ms: r.get(5)?, source: r.get(6)? },
+                expires_ms: r.get(7)?,
+                label: None,
             })
         })?
         .collect::<Result<_, _>>()?;
     items.sort_by_key(|i| Section::ALL.iter().position(|s| *s == i.section));
-    Ok(Some(Document { worktree: worktree.into(), project: project.into(), goal, goal_by, revision, base_rev, updated_ms, expires_ms, host, items }))
+    // an open or next row, expired ones too, and one prune has deleted since the last clear or restart keep the line away
+    let none_open = !lapsed && !items.iter().any(|i| matches!(i.section, Section::Open | Section::Next));
+    Ok(Some(Document { worktree: worktree.into(), project: project.into(), goal, goal_by, goal_expires_ms, revision, base_rev, updated_ms, expires_ms, host, items, none_open }))
 }
 
-/// The live document (an expired one is hidden), empty or not.
+/// Takes the entries of conflicted or drifted items out of a document an answer injects (0034 spec 7); true when any went. A left-out
+/// entry still counts as an open or next one.
+pub fn leave_out(conn: &Connection, d: &mut Document, now: i64, drifted: Option<&HashSet<i64>>) -> rusqlite::Result<bool> {
+    let before = d.items.len();
+    let mut kept = Vec::with_capacity(before);
+    for i in std::mem::take(&mut d.items) {
+        if !match i.by.source {
+            Some(s) => policy::left_out(conn, s, now, drifted)?,
+            None => false,
+        } {
+            kept.push(i);
+        }
+    }
+    d.items = kept;
+    Ok(d.items.len() < before)
+}
+
+/// Marks the entries of conflicted or drifted items, as `handoff_edit` and `handoff show` present them (0034 spec 7).
+pub fn label(conn: &Connection, d: &mut Document, now: i64, drifted: &HashSet<i64>) -> rusqlite::Result<()> {
+    for i in &mut d.items {
+        let Some(s) = i.by.source else { continue };
+        let conflicted = policy::item_meta(conn, s, now).optional()?.is_some_and(|m| m.conflicts_with.is_some());
+        i.label = if conflicted { Some("conflicted") } else { drifted.contains(&s).then_some("drifted") };
+    }
+    Ok(())
+}
+
+/// Entries that say an item's title or body in its words record it (0034 spec 7): called where the item is written.
+pub(crate) fn link_item(conn: &Connection, project: &str, id: i64, title: &str, body: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE handoff_item SET source_memory_id = ?1 WHERE source_memory_id IS NULL AND text IN (?3, ?4)
+           AND worktree_id IN (SELECT worktree_id FROM handoff WHERE project_id = ?2)",
+        params![id, project, title, body],
+    )?;
+    Ok(())
+}
+
+/// The live item whose title or body is `text`, through the two indexes made for it: what an entry written with those words records.
+fn equal_item(conn: &Connection, project: &str, text: &str, now: i64) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached(
+        "SELECT id FROM memory INDEXED BY item_title WHERE project_id = ?1 AND title = ?2 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?3
+         UNION ALL
+         SELECT id FROM memory INDEXED BY item_body WHERE project_id = ?1 AND substr(body, 1, 64) = substr(?2, 1, 64) AND body = ?2
+           AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?3
+         LIMIT 1",
+    )?
+    .query_row(params![project, text, now], |r| r.get(0))
+    .optional()
+}
+
+/// An agent's added text may name the item it restates: `mem:<id> ` before it. The mark is not part of the text. Digits too large for an
+/// id name no item (-1), so the edit is refused rather than the mark stored.
+fn named(text: &str) -> (Option<i64>, &str) {
+    match text.strip_prefix("mem:").and_then(|r| r.split_once(' ')) {
+        Some((id, rest)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => (Some(id.parse().unwrap_or(-1)), rest),
+        _ => (None, text),
+    }
+}
+
+/// The items the entries of a document record.
+pub fn sources(d: &Document) -> impl Iterator<Item = i64> + '_ {
+    d.items.iter().filter_map(|i| i.by.source)
+}
+
+/// The live document (an expired one is hidden), empty or not, with what is live of it.
 pub fn get(conn: &Connection, project: &str, worktree: &str, now: i64) -> rusqlite::Result<Option<Document>> {
-    Ok(load(conn, project, worktree)?.filter(|d| d.live(now)))
+    Ok(load(conn, project, worktree)?.filter(|d| d.live(now)).map(|mut d| {
+        d.retain_live(now);
+        d
+    }))
 }
 
 /// What a read that judges the authors finds.
@@ -390,34 +481,45 @@ fn apply(conn: &Connection, (project, worktree): (&str, &str), who: &Who, ch: &C
         )?;
     }
     if ch.restart {
-        conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, base_rev=?2 WHERE worktree_id=?1", params![worktree, rev])?;
+        conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, goal_expires_ms=NULL, lapsed=0, base_rev=?2 WHERE worktree_id=?1", params![worktree, rev])?;
     }
+    let expires = now.saturating_add(retention_ms);
     for id in &ch.remove {
         f.removed |= conn.execute("DELETE FROM handoff_item WHERE id=?1 AND worktree_id=?2", params![id, worktree])? > 0;
     }
     if let Some((text, by)) = &ch.goal {
         conn.execute(
-            "UPDATE handoff SET goal=?2, goal_host=?3, goal_session=?4, goal_ms=?5, goal_source=?6 WHERE worktree_id=?1",
-            params![worktree, text, by.host, by.session, by.at_ms, by.source],
+            "UPDATE handoff SET goal=?2, goal_host=?3, goal_session=?4, goal_ms=?5, goal_source=?6, goal_expires_ms=?7 WHERE worktree_id=?1",
+            params![worktree, text, by.host, by.session, by.at_ms, by.source, expires],
         )?;
         f.goal_changed = true;
     }
     for (section, text, by) in &ch.add {
         let id = policy::next_seq(conn)?;
         conn.execute(
-            "INSERT INTO handoff_item(id, worktree_id, section, text, host, session_id, written_ms, source_memory_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, worktree, section.name(), text, by.host, by.session, by.at_ms, by.source],
+            "INSERT INTO handoff_item(id, worktree_id, section, text, host, session_id, written_ms, source_memory_id, expires_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, worktree, section.name(), text, by.host, by.session, by.at_ms, by.source, expires],
         )?;
     }
-    conn.execute(
-        "UPDATE handoff SET revision=?2, updated_ms=?3, expires_ms=?4, host=?5 WHERE worktree_id=?1",
-        params![worktree, rev, now, now.saturating_add(retention_ms), who.host],
-    )?;
+    conn.execute("UPDATE handoff SET revision=?2, updated_ms=?3, host=?4 WHERE worktree_id=?1", params![worktree, rev, now, who.host])?;
+    hold(conn, worktree, retention_ms)?;
     record(conn, worktree, who, rev, &f, now)?;
     if let Some((key, sha)) = event {
         conn.execute("INSERT INTO handoff_event(worktree_id, key, payload_sha, revision, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)", params![worktree, key, sha, rev, now])?;
     }
     Ok(rev)
+}
+
+/// A document lasts as long as what it holds, the latest of the goal's and the entries' own expiries; holding nothing, `retention_ms` from its
+/// last edit (a row that had expired by then, not yet pruned, is not held). Every edit and every cut works it out again, and neither renews
+/// what it did not write.
+fn hold(conn: &Connection, worktree: &str, retention_ms: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE handoff SET expires_ms = coalesce(nullif(max(CASE WHEN goal_expires_ms > updated_ms THEN goal_expires_ms ELSE 0 END,
+           coalesce((SELECT max(i.expires_ms) FROM handoff_item i WHERE i.worktree_id = ?1 AND i.expires_ms > handoff.updated_ms), 0)), 0), updated_ms + ?2) WHERE worktree_id = ?1",
+        params![worktree, retention_ms],
+    )?;
+    Ok(())
 }
 
 fn rejected(m: impl Into<String>) -> Edited {
@@ -429,6 +531,10 @@ fn rejected(m: impl Into<String>) -> Edited {
 pub fn edit(conn: &mut Connection, project: &str, worktree: &str, who: &Who, e: &Edit, c: &Ctx, w: i64) -> rusqlite::Result<Edited> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let r = edit_in(&tx, project, worktree, who, e, c, w)?;
+    // an agent is answered with the document: the items its entries record are recorded as shown, with the edit or not at all
+    if let (Actor::Agent, Some(session), Some(d)) = (who.actor, who.session, &r.doc) {
+        policy::record_shown(&tx, who.host, session, &sources(d).collect::<Vec<_>>())?;
+    }
     tx.commit()?;
     Ok(r)
 }
@@ -454,19 +560,29 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
         (!t.trim().is_empty()).then(|| red(&t, c.token))
     };
     let goal = e.goal.and_then(|g| piece("goal", GOAL_CHARS, g));
-    let add: Vec<(Section, String)> = e.add.iter().filter_map(|(s, t)| piece(s.name(), s.limit().1, t).map(|t| (*s, t))).collect();
+    // the item an agent's entry names (0034 spec 7); the goal records none
+    let add: Vec<(Section, String, Option<i64>)> = e
+        .add
+        .iter()
+        .filter_map(|(s, t)| {
+            let (source, t) = if who.actor == Actor::Agent { named(t) } else { (None, *t) };
+            piece(s.name(), s.limit().1, t).map(|t| (*s, t, source))
+        })
+        .collect();
     if !excess.is_empty() {
         return Ok(Edited { outcome: Outcome::TooLong(excess), doc: None });
     }
     if let Some(l) = c.language.filter(|_| who.actor == Actor::Agent)
-        && let Some(s) = goal.iter().chain(add.iter().map(|(_, t)| t)).find_map(|t| l.violating(t).first().copied())
+        && let Some(s) = goal.iter().chain(add.iter().map(|(_, t, _)| t)).find_map(|t| l.violating(t).first().copied())
     {
         return Ok(rejected(l.rejection(s)));
     }
     let mut remove = e.remove.clone();
     remove.sort_unstable();
     remove.dedup();
-    let payload = sha256_hex(json!(["handoff", goal, add.iter().map(|(s, t)| (s.name(), t)).collect::<Vec<_>>(), remove]).to_string().as_bytes());
+    // a named item joins the digest only when given, so an earlier edit replays as before
+    let said: Vec<serde_json::Value> = add.iter().map(|(s, t, id)| id.map_or_else(|| json!([s.name(), t]), |id| json!([s.name(), t, id]))).collect();
+    let payload = sha256_hex(json!(["handoff", goal, said, remove]).to_string().as_bytes());
     let key = e.event_id.map(policy::event_key);
 
     let now = policy::clock(tx, w)?.now;
@@ -485,17 +601,29 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     {
         return done(tx, if sha == payload { Outcome::Replayed } else { Outcome::Conflict });
     }
+    for id in add.iter().filter_map(|(.., id)| *id) {
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND project_id = ?2 AND kind <> 'checkpoint' AND state = 'active' AND expires_ms > ?3)",
+            params![id, project, now],
+            |r| r.get(0),
+        )?;
+        if !live {
+            return Ok(rejected("an added text names no live item of this project with mem:; nothing changed"));
+        }
+    }
     let expired = present.as_ref().is_some_and(|h| h.expires_ms <= now);
     let mut doc = load(tx, project, worktree)?.unwrap_or_else(|| Document {
         worktree: worktree.into(),
         project: project.into(),
         goal: String::new(),
         goal_by: None,
+        goal_expires_ms: None,
         revision: 0,
         base_rev: 0,
         updated_ms: 0,
         expires_ms: 0,
         host: String::new(),
+        none_open: true,
         items: Vec::new(),
     });
     // an edit to an expired document starts from nothing
@@ -504,13 +632,27 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
         doc.items.clear();
         doc.goal.clear();
     }
-    let removing: Vec<i64> = remove.iter().copied().filter(|id| doc.items.iter().any(|i| i.id == *id)).collect();
+    // `remove` takes an expired entry's id too
+    let mut removing: Vec<i64> = remove.iter().copied().filter(|id| doc.items.iter().any(|i| i.id == *id)).collect();
     doc.items.retain(|i| !removing.contains(&i.id));
+    // what expired is not there for the rest of the edit: it counts toward no limit, and the same words are written anew
+    let (live, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut doc.items).into_iter().partition(|i| i.expires_ms.is_none_or(|e| e > now));
+    doc.items = live;
+    doc.retain_live(now);
     let new_goal = goal.filter(|g| *g != doc.goal);
     let mut added: Vec<(Section, String, Author)> = Vec::new();
-    for (s, t) in add {
-        if !doc.items.iter().any(|i| i.section == s && i.text == t) && !added.iter().any(|(a, x, _)| *a == s && *x == t) {
-            added.push((s, t, at.clone()));
+    // live entries the edit repeats with the name of their item: the record is kept, nothing else is written
+    let mut names: Vec<(i64, i64)> = Vec::new();
+    for (s, t, source) in add {
+        if let Some(i) = doc.items.iter().find(|i| i.section == s && i.text == t) {
+            names.extend(source.filter(|_| i.by.source.is_none()).map(|source| (i.id, source)));
+        } else if !added.iter().any(|(a, x, _)| *a == s && *x == t) {
+            removing.extend(gone.iter().filter(|i| i.section == s && i.text == t).map(|i| i.id));
+            let source = match source {
+                Some(id) => Some(id),
+                None => equal_item(tx, project, &t, now)?,
+            };
+            added.push((s, t, Author { source, ..at.clone() }));
         }
     }
     let mut over = Vec::new();
@@ -527,6 +669,9 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     }
     if !over.is_empty() {
         return Ok(Edited { outcome: Outcome::TooLong(over), doc: None });
+    }
+    for (entry, source) in names {
+        tx.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE id = ?1", [entry, source])?;
     }
     let changed = wipes || !removing.is_empty() || new_goal.is_some() || !added.is_empty();
     if !changed {
@@ -607,7 +752,8 @@ fn candidates(conn: &Connection, within: &Within, what: &Cut) -> rusqlite::Resul
 }
 
 /// Deletes what `what` names from every document `within` reaches, in the caller's transaction (the writer of the durable exclusion, of forget, purge and clear):
-/// each document that lost anything gets one revision by `who` and lives `retention_ms` (the current `retention.checkpoint`) from now. A document that
+/// each document that lost anything gets one revision by `who` and lasts as long as what it still holds (nothing: `retention_ms`, the current
+/// `retention.checkpoint`, from now). A document that
 /// had expired is hidden, so the edit restarts it as every edit does: all of its goal and items go, with a new `base_rev`, and nothing of it is exposed again.
 /// A cut of everything also starts a new `base_rev`. Documents are found by key (see `candidates`). Returns the worktrees changed.
 pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_ms: i64, w: i64) -> rusqlite::Result<Vec<String>> {
@@ -647,13 +793,14 @@ pub fn cut(conn: &Connection, within: &Within, what: &Cut, who: &Who, retention_
             (conn.execute(&format!("DELETE FROM handoff_item WHERE worktree_id=?1 AND {item_plain}"), params_from_iter(std::iter::once(Value::Text(worktree.clone())).chain(args.clone())))?, goal_hit)
         };
         if goal_gone {
-            conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL WHERE worktree_id=?1", [&worktree])?;
+            conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, goal_expires_ms=NULL WHERE worktree_id=?1", [&worktree])?;
         }
         let rev = policy::next_seq(conn)?;
         conn.execute(
-            "UPDATE handoff SET revision=?2, updated_ms=?3, expires_ms=?4, host=?5, base_rev=CASE WHEN ?6 THEN ?2 ELSE base_rev END WHERE worktree_id=?1",
-            params![worktree, rev, now, now.saturating_add(retention_ms), who.host, all || restart],
+            "UPDATE handoff SET revision=?2, updated_ms=?3, host=?4, base_rev=CASE WHEN ?5 THEN ?2 ELSE base_rev END, lapsed=CASE WHEN ?5 THEN 0 ELSE lapsed END WHERE worktree_id=?1",
+            params![worktree, rev, now, who.host, all || restart],
         )?;
+        hold(conn, &worktree, retention_ms)?;
         record(conn, &worktree, who, rev, &Flags { removed: items > 0, goal_changed: goal_gone, cleared: all || (restart && (items > 0 || goal_gone)) }, now)?;
         changed.push(worktree);
     }
@@ -674,11 +821,15 @@ pub fn exclude(conn: &Connection, host: &str, session: &str) -> rusqlite::Result
     Ok(())
 }
 
-/// Whether the project has a document that holds anything (what a forget's answer is about).
-pub fn has_documents(conn: &Connection, project: &str) -> rusqlite::Result<bool> {
+/// Whether the project has a live document with what a forget cannot find a copy in: a goal, or an entry that records no item (what a
+/// forget's answer warns about).
+pub fn has_documents(conn: &Connection, project: &str, now: i64) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM handoff h WHERE h.project_id=?1 AND (h.goal<>'' OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id)))",
-        [project],
+        "SELECT EXISTS (SELECT 1 FROM handoff h WHERE h.project_id=?1 AND h.expires_ms > ?2
+           AND ((h.goal<>'' AND coalesce(h.goal_expires_ms, h.expires_ms) > ?2)
+             OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND coalesce(i.expires_ms, h.expires_ms) > ?2
+                          AND NOT EXISTS (SELECT 1 FROM memory m WHERE m.id = i.source_memory_id AND m.kind <> 'checkpoint'))))",
+        params![project, now],
         |r| r.get(0),
     )
 }
@@ -710,6 +861,8 @@ pub fn clear(conn: &mut Connection, project: &str, worktree: &str, keep_ms: i64,
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // a document is the project's: one that belongs to another is not this worktree's to clear
     let cleared = head(&tx, worktree)?.is_some_and(|h| h.project == project) && !cut(&tx, &Within::Worktree(worktree), &Cut::All, &Who::USER, keep_ms, w)?.is_empty();
+    // also of a document that holds nothing: what prune had deleted no longer keeps the "nothing open" line away
+    tx.execute("UPDATE handoff SET lapsed=0 WHERE worktree_id=?1 AND project_id=?2", params![worktree, project])?;
     let turns = crate::summarizer::turn::consume_closed(&tx, &Within::Worktree(worktree), keep_ms)?;
     tx.commit()?;
     Ok(Cleared { cleared, turns, complete: policy::finish_delete(conn)? })
@@ -718,12 +871,22 @@ pub fn clear(conn: &mut Connection, project: &str, worktree: &str, keep_ms: i64,
 // ---- lifetime ----
 
 /// Prune, in the caller's transaction under the clock rule and the hold: a document goes `grace` after its expiry, with its
-/// items and `handoff_rev` rows; `handoff_rev` and `handoff_event` rows older than `keep` go whatever their document. Returns the documents deleted.
+/// items and `handoff_rev` rows; a goal or entry of a document that stays goes `grace` after its own, without a revision, and a deleted open or
+/// next entry is remembered in `lapsed`; `handoff_rev` and `handoff_event` rows older than `keep` go whatever their document. Returns the documents deleted.
 pub fn prune(conn: &Connection, now: i64, grace: i64, keep: i64) -> rusqlite::Result<usize> {
     let gone = "SELECT worktree_id FROM handoff WHERE expires_ms + ?1 <= ?2";
     conn.execute(&format!("DELETE FROM handoff_item WHERE worktree_id IN ({gone})"), params![grace, now])?;
     conn.execute(&format!("DELETE FROM handoff_rev WHERE worktree_id IN ({gone})"), params![grace, now])?;
     let n = conn.execute("DELETE FROM handoff WHERE expires_ms + ?1 <= ?2", params![grace, now])?;
+    conn.execute(
+        "UPDATE handoff SET lapsed = 1 WHERE worktree_id IN (SELECT worktree_id FROM handoff_item WHERE expires_ms + ?1 <= ?2 AND section IN ('open', 'next'))",
+        params![grace, now],
+    )?;
+    conn.execute("DELETE FROM handoff_item WHERE expires_ms + ?1 <= ?2", params![grace, now])?;
+    conn.execute(
+        "UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, goal_expires_ms=NULL WHERE goal_expires_ms + ?1 <= ?2",
+        params![grace, now],
+    )?;
     conn.execute("DELETE FROM handoff_rev WHERE at_ms + ?1 <= ?2", params![keep, now])?;
     conn.execute("DELETE FROM handoff_event WHERE at_ms + ?1 <= ?2", params![keep, now])?;
     Ok(n)

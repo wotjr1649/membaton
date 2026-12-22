@@ -1008,7 +1008,11 @@ fn the_documents_line_counts_live_and_expired_documents_per_project_and_shows_no
     put("p1", "w2", Section::Changed, "PRIVATE-changed-item");
     put("p1", "w3", Section::Agreed, "PRIVATE-old-agreed");
     put("p2", "w4", Section::Open, "PRIVATE-expired-open");
+    put("p1", "w6", Section::Tried, "PRIVATE-gone-tried");
     conn.execute("UPDATE handoff SET expires_ms = ?1 WHERE worktree_id IN ('w3', 'w4')", [now - 1000]).unwrap();
+    // a live document whose goal and entry are expired counts as neither live nor expired
+    conn.execute("UPDATE handoff_item SET expires_ms = ?1 WHERE worktree_id = 'w6'", [now - 1000]).unwrap();
+    conn.execute("UPDATE handoff SET goal = 'PRIVATE-gone-goal', goal_expires_ms = ?1 WHERE worktree_id = 'w6'", [now - 1000]).unwrap();
     // a document without a goal and items holds nothing
     conn.execute("INSERT INTO handoff(worktree_id, project_id, goal, revision, base_rev, updated_ms, expires_ms, host) VALUES ('w5', 'proj-empty', '', 1, 1, ?1, ?2, 'user')", [now, now + 86_400_000]).unwrap();
     drop(conn);

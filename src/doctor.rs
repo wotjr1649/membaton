@@ -680,10 +680,14 @@ fn counts(conn: &rusqlite::Connection, now: i64, s: &settings::Settings, r: &mut
 fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     const SHOWN: usize = 5;
     const HOLDS: &str = "(h.goal <> '' OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id))";
+    // a live document can hold only rows that are expired and not yet pruned: it counts as neither live nor expired
+    const LIVE: &str = "(h.expires_ms > ?1 AND ((h.goal <> '' AND coalesce(h.goal_expires_ms, h.expires_ms) > ?1)
+        OR EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND coalesce(i.expires_ms, h.expires_ms) > ?1)))";
     let rows: rusqlite::Result<Vec<(String, i64, i64, i64)>> = conn
         .prepare(&format!(
-            "SELECT coalesce(s.display_path, h.project_id) AS p, coalesce(sum(h.expires_ms > ?1), 0),
-                    coalesce(sum(h.expires_ms > ?1 AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND i.section IN ('open', 'next'))), 0),
+            "SELECT coalesce(s.display_path, h.project_id) AS p, coalesce(sum({LIVE}), 0),
+                    coalesce(sum({LIVE} AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND i.section IN ('open', 'next')
+                      AND coalesce(i.expires_ms, h.expires_ms) > ?1)), 0),
                     coalesce(sum(h.expires_ms <= ?1), 0)
              FROM handoff h LEFT JOIN scope s ON s.id = h.project_id AND s.kind = 'project'
              WHERE {HOLDS} GROUP BY h.project_id ORDER BY p, h.project_id LIMIT ?2"
@@ -702,8 +706,9 @@ fn documents(c: &Ctx, conn: &rusqlite::Connection, now: i64, r: &mut Report) {
     let authors: rusqlite::Result<Vec<(String, String, String)>> = conn
         .prepare(
             "SELECT h.worktree_id, h.goal_host, h.goal_session FROM handoff h WHERE h.expires_ms > ?1 AND h.goal <> '' AND h.goal_session IS NOT NULL
+                AND coalesce(h.goal_expires_ms, h.expires_ms) > ?1
              UNION SELECT h.worktree_id, i.host, i.session_id FROM handoff h JOIN handoff_item i ON i.worktree_id = h.worktree_id
-              WHERE h.expires_ms > ?1 AND i.session_id IS NOT NULL",
+              WHERE h.expires_ms > ?1 AND i.session_id IS NOT NULL AND coalesce(i.expires_ms, h.expires_ms) > ?1",
         )
         .and_then(|mut st| st.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect());
     let Ok(authors) = authors else {

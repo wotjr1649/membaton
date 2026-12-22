@@ -127,6 +127,8 @@ pub(super) struct Call {
     rows: Vec<Row>,
     /// The snapshot is a retry unit: a malformed answer for it was seen once.
     unit: bool,
+    /// The project's `forget_gen` as read with the snapshot: a forget since then drops the result (0034 spec 6).
+    forget_gen: i64,
     /// What the scan judged and the call stands on until an attempt uses it (`scanned` sets it).
     src: std::cell::RefCell<Src>,
 }
@@ -134,10 +136,10 @@ pub(super) struct Call {
 /// The first attribution group of a session, as a call: closed rows cut at a change of worktree, oldest group first; the
 /// exact retry unit while one exists. None: nothing is due (no closed row, the session in use, no Stop attribution stored yet).
 pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64) -> rusqlite::Result<Option<Call>> {
-    let (rows, open) = {
+    let (rows, open, forget_gen) = {
         let conn = core.conn();
         let open: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM turn WHERE host=?1 AND session_id=?2 AND closed_ms IS NULL)", params![p.host.as_str(), p.session_id], |r| r.get(0))?;
-        (closed_rows(&conn, p.host.as_str(), &p.session_id)?, open)
+        (closed_rows(&conn, p.host.as_str(), &p.session_id)?, open, forget_gen(&conn, &p.project_id)?)
     };
     let Some(head) = rows.first() else { return Ok(None) };
     let group: Vec<Row> = rows.iter().take_while(|r| r.worktree == head.worktree).cloned().collect();
@@ -158,7 +160,7 @@ pub(super) fn pick(core: &Core, s: &SummarizerSettings, p: &mut Pending, w: i64)
     // a group whose last row has no stored attribution is not due
     let Some((worktree, branch, head_sha)) = snap.last().and_then(|r| r.stop.clone()) else { return Ok(None) };
     (p.stop_worktree, p.stop_branch, p.stop_head) = (worktree, branch, head_sha);
-    Ok(Some(Call { p: p.clone(), rows: snap, unit: unit.is_some(), src: std::cell::RefCell::new(Src::Null) }))
+    Ok(Some(Call { p: p.clone(), rows: snap, unit: unit.is_some(), forget_gen, src: std::cell::RefCell::new(Src::Null) }))
 }
 
 /// Whether the session is still bound as the look read it: the same stored path, project and current worktree (`p.worktree`, the live value at
@@ -172,6 +174,10 @@ fn bound_ok(core: &Core, conn: &Connection, p: &Pending) -> rusqlite::Result<boo
         .optional()?
         .unwrap_or(false);
     Ok(same && bind_of(conn, h, sid)? == p.bind && !exclusion::is_off(conn, &core.summarizer.home, h, sid)?)
+}
+
+fn forget_gen(conn: &Connection, project: &str) -> rusqlite::Result<i64> {
+    Ok(conn.query_row("SELECT forget_gen FROM scope WHERE id=?1", [project], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
 /// Whether every row of the snapshot still exists, closed, with the version it had.
@@ -960,9 +966,13 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
     }
     let first = first_available(&core.conn(), list, w)?.unwrap_or(&list[0]).to_string();
     core.summarizer.probe("snapshot");
-    // before dispatch every row must exist with the version it had: otherwise this is no call and nothing is written
-    if !snapshot_ok(&core.conn(), host, &p.session_id, &c.rows)? {
-        return Ok(());
+    // before dispatch every row must exist with the version it had, and no forget or purge may have run in the project (its text is not sent to
+    // a model): otherwise this is no call and nothing is written
+    {
+        let conn = core.conn();
+        if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || forget_gen(&conn, &p.project_id)? != c.forget_gen {
+            return Ok(());
+        }
     }
     // a group with no prompt and no answer to send: consumed with its marks, no call, edit or metrics
     if c.rows.iter().all(|r| r.prompt.unwrap_or(0) == 0 && r.answer.unwrap_or(0) == 0) {
@@ -1005,7 +1015,7 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
         }
         let conn = core.conn();
         let w = now();
-        if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || !bound_ok(core, &conn, p)? {
+        if !snapshot_ok(&conn, host, &p.session_id, &c.rows)? || forget_gen(&conn, &p.project_id)? != c.forget_gen || !bound_ok(core, &conn, p)? {
             return Ok(Rev::Snapshot);
         }
         // the document the input showed holds as for the result (an author whose state cannot be read, a created, deleted, expired or rebased
@@ -1265,6 +1275,7 @@ pub(super) fn finish(core: &Core, s: &SummarizerSettings, b: &str, c: &Call, f: 
         // accounting of a reached call: nothing is applied (the safe side) and a fixed line says so
         Some(x)
             if !f.void
+                && forget_gen(&tx, &p.project_id)? == c.forget_gen
                 && snapshot_ok(&tx, h, sid, &c.rows)?
                 && !turn::expired_known(core, &tx, w, c.rows.iter().map(|r| r.closed_ms)).unwrap_or_else(|_| {
                     log(core, h, RECHECK_FAILED);

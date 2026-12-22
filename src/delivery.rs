@@ -37,13 +37,15 @@ pub struct Record<'a> {
     /// What the scheduler's judgment left in the daemon's memory for the recent turns and the freshness mark ([crate::recent]); None: those
     /// are off (a caller with no daemon).
     pub recent: Option<&'a crate::recent::Evidence>,
+    /// The anchored items an answer could carry that drifted in the reading worktree, judged from their files before the connection is taken.
+    pub drifted: Option<&'a std::collections::HashSet<i64>>,
 }
 
 impl<'a> Record<'a> {
     /// Read before the connection is taken: an absolute path and its length (0 when the file is absent).
     pub fn of(path: Option<&'a str>) -> Record<'a> {
         let path = path.and_then(crate::summarizer::transcript::path_form);
-        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None }
+        Record { path, offset: path.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len() as i64), recent: None, drifted: None }
     }
 
     /// The daemon's home, where the exclusion markers are looked at; a caller with no daemon (no evidence) has none, and a home that does not exist

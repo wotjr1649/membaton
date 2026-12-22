@@ -649,7 +649,7 @@ fn memory_forget_plans_confirms_and_no_longer_retires_a_checkpoint() {
     assert_eq!(count(&env.db(), "SELECT count(*) FROM memory WHERE state='active'"), 2, "a plan changes nothing");
     let s = ok(json!({"id": a, "confirm": "0000000000000000"}));
     assert_eq!((s["changed"].clone(), s["would_hide"].clone(), s["confirm"].clone()), (json!(true), json!(1), json!(token)), "{s}");
-    assert_eq!(ok(json!({"id": a, "confirm": token})), json!({"forgotten": [a], "cascade": [{"id": b, "title": "b"}]}));
+    assert_eq!(ok(json!({"id": a, "confirm": token})), json!({"forgotten": [a], "cascade": [{"id": b, "title": "b"}], "entries_removed": 0, "turns_consumed": 0}));
     // retire names exactly one of id and topic_key; a topic nothing has is just not found (0017 spec 6)
     let c = legacy_cp(&env, "f", "c", &[], &[], now);
     for args in [json!({"id": c, "topic_key": "x", "retire": true}), json!({"retire": true})] {
@@ -707,8 +707,11 @@ fn p6_memory_get_shows_the_live_references_of_an_old_checkpoint() {
     assert!(g["body"].get("relies_on").is_none(), "{g}");
     // the summarizer's references: set as its transaction would, the line is resolved live at every read
     env.db().execute("UPDATE memory SET body = json_set(body, '$.decisions', json(?2)) WHERE id = ?1", rusqlite::params![cid, format!("[{id}, 99999]")]).unwrap();
+    let shown = || count(&env.db(), &format!("SELECT count(*) FROM item_shown WHERE session_id='w' AND memory_id={id}"));
+    assert_eq!(shown(), 0);
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));
     assert_eq!(g["body"]["relies_on"], json!([format!("#{id} Standing rule with a title longer than …")]), "{g}");
+    assert_eq!(shown(), 1, "a detail that lists a decision gives it");
     // a retired decision is gone from it
     env.db().execute("UPDATE memory SET state = 'superseded' WHERE id = ?1", [id]).unwrap();
     let g = env.call_ok(Era::Init, "memory_get", json!({"id": cid}), None, Some("w"));
@@ -738,8 +741,8 @@ fn a_forget_over_mcp_says_a_document_may_hold_a_copy_naming_both_cleanups_and_ne
     codex(&env, "f", &r);
     let secret = "zebra-needle-7431";
     let d = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "copy-me", "title": format!("rule {secret}"), "body": "b"}), None, Some("f"));
-    // an ordinary free-standing copy of the same text (written through handoff_edit: no source link) beside other content
-    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "document goal words", "add": {"agreed": [format!("rule {secret}")], "next": ["unrelated step words"]}}), None, Some("f"));
+    // an ordinary free-standing copy of the same text (in other words than the item's own: no source link) beside other content
+    env.call_ok(Era::Init, "handoff_edit", json!({"goal": "document goal words", "add": {"agreed": [format!("rule {secret} as said")], "next": ["unrelated step words"]}}), None, Some("f"));
     let (state, revisions) = (handoff_state(&env), doc_revisions(&env));
     let f = env.call_ok(Era::Init, "memory_forget", json!({"id": d["id"]}), None, Some("f"));
     assert_eq!((f["forgotten"].clone(), f["cascade"].clone()), (json!([d["id"]]), json!([])), "{f}");
@@ -754,7 +757,7 @@ fn a_forget_over_mcp_says_a_document_may_hold_a_copy_naming_both_cleanups_and_ne
     assert_eq!(note, membaton::mcp::DOCUMENT_COPY_NOTE);
     // the document is not searched or changed: the copy and every revision are still there
     assert_eq!((handoff_state(&env), doc_revisions(&env)), (state, revisions));
-    assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM handoff_item WHERE text='rule {secret}'")), 1, "the copy stays until someone removes it");
+    assert_eq!(count(&env.db(), &format!("SELECT count(*) FROM handoff_item WHERE text='rule {secret} as said'")), 1, "the copy stays until someone removes it");
 }
 
 #[test]
@@ -783,7 +786,7 @@ fn a_forget_of_a_checkpoint_a_document_item_came_from_still_says_so_while_the_do
     env.db().execute("UPDATE handoff_item SET source_memory_id=?1 WHERE text='only migrated item'", [cp2]).unwrap();
     let f = env.call_ok(Era::Init, "memory_forget", json!({"id": cp2}), None, Some("g"));
     assert_eq!(count(&env.db(), "SELECT count(*) FROM handoff_item WHERE text='only migrated item'"), 0);
-    assert_eq!(f, json!({"forgotten": [cp2], "cascade": []}), "an emptied document holds nothing: {f}");
+    assert_eq!(f, json!({"forgotten": [cp2], "cascade": [], "entries_removed": 1, "turns_consumed": 0}), "an emptied document holds nothing: {f}");
 }
 
 #[test]
@@ -793,7 +796,7 @@ fn a_forget_over_mcp_has_no_document_sentence_for_a_project_without_a_document_o
     codex(&env, "f", &r);
     let a = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "one", "title": "first rule", "body": "b"}), None, Some("f"));
     let f = env.call_ok(Era::Init, "memory_forget", json!({"id": a["id"]}), None, Some("f"));
-    assert_eq!(f, json!({"forgotten": [a["id"]], "cascade": []}), "no document at all: {f}");
+    assert_eq!(f, json!({"forgotten": [a["id"]], "cascade": [], "entries_removed": 0, "turns_consumed": 0}), "no document at all: {f}");
     for field in DOC_FIELDS {
         assert!(f.get(field).is_none(), "{field} in {f}");
     }
@@ -805,7 +808,7 @@ fn a_forget_over_mcp_has_no_document_sentence_for_a_project_without_a_document_o
     assert_eq!(count(&env.db(), "SELECT count(*) FROM handoff WHERE goal=''"), 1, "the document row is there and empty");
     let b = env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "two", "title": "second rule", "body": "b"}), None, Some("f"));
     let f = env.call_ok(Era::Init, "memory_forget", json!({"id": b["id"]}), None, Some("f"));
-    assert_eq!(f, json!({"forgotten": [b["id"]], "cascade": []}), "an empty document: {f}");
+    assert_eq!(f, json!({"forgotten": [b["id"]], "cascade": [], "entries_removed": 0, "turns_consumed": 0}), "an empty document: {f}");
 }
 
 #[test]

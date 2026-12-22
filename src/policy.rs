@@ -12,6 +12,7 @@ use crate::settings::{Cap, Loaded, Settings};
 use crate::{db, search};
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, named_params, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
@@ -570,7 +571,7 @@ pub fn get_view(conn: &Connection, project: &str, id: i64, w: i64, s: &Settings)
     };
     let mut titles = source_titles(&tx, id)?;
     // resolved in this snapshot with the same `now`, so the read advances the clock once
-    titles.relies = crate::inject::relies_items(&tx, &r, now)?;
+    (titles.relies_ids, titles.relies) = crate::inject::relies_items(&tx, &r, now)?.into_iter().unzip();
     Ok(Some((r, titles, view)))
 }
 
@@ -596,6 +597,7 @@ impl ItemMeta {
 }
 
 /// [`ItemMeta`] of the item `id` at `now`.
+/// An entry's record can name a row prune has deleted; [`left_out`] and the labels take that as nothing to say.
 pub fn item_meta(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<ItemMeta> {
     let (verification, other, state): (String, Option<i64>, String) =
         conn.query_row("SELECT verification, conflict_id, state FROM memory WHERE id = ?1", [id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?;
@@ -608,6 +610,37 @@ pub fn item_meta(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<ItemM
         .query_map([id], |x| Ok(Anchor { path: x.get(0)?, lines: x.get(1)?, sha: x.get(2)?, first_sha: x.get(3)? }))?
         .collect::<Result<_, _>>()?;
     Ok(ItemMeta { verification, conflicts_with, anchors })
+}
+
+/// Records the items a session is given (0034 spec 5): those of an answer and those its document entries record. A checkpoint is no
+/// item, and a session that is not registered has nothing to record.
+pub fn record_shown(conn: &Connection, host: &str, session: &str, ids: &[i64]) -> rusqlite::Result<()> {
+    let mut st = conn.prepare_cached(
+        "INSERT OR IGNORE INTO item_shown(host, session_id, memory_id)
+         SELECT ?1, ?2, id FROM memory WHERE id = ?3 AND kind <> 'checkpoint' AND EXISTS(SELECT 1 FROM session WHERE host = ?1 AND session_id = ?2)",
+    )?;
+    for id in ids {
+        st.execute(params![host, session, id])?;
+    }
+    Ok(())
+}
+
+/// The items among `ids` that stand by their anchors, each with them: their files are read without the connection.
+pub fn cited(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<(i64, Vec<Anchor>)>> {
+    let mut out = Vec::new();
+    for id in ids {
+        let anchored: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM memory WHERE id = ?1 AND verification = 'anchored')")?.query_row([id], |x| x.get(0))?;
+        if anchored {
+            out.push((*id, item_meta(conn, *id, 0)?.anchors));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether an answer that injects memory leaves the item out (0034 spec 5): it is in conflict, or it was found drifted in the reading
+/// worktree (`drifted`, judged outside the connection from [`cited`]).
+pub fn left_out(conn: &Connection, id: i64, now: i64, drifted: Option<&HashSet<i64>>) -> rusqlite::Result<bool> {
+    Ok(drifted.is_some_and(|d| d.contains(&id)) || item_meta(conn, id, now).optional()?.is_some_and(|m| m.conflicts_with.is_some()))
 }
 
 /// The live decisions of one trust group for the start block (0017 spec 4): up to `n` rows, the labelled ones first (expiring
@@ -645,7 +678,7 @@ pub fn ordinary_first(conn: &Connection, project: &str, trust: &str, now: i64, s
 /// The reads of the start block and of the review: one range of `standing_order` for the project, newest verification first (production text, so
 /// the load tests can check the plans at the warning sizes).
 pub const STANDING_FIRST_SQL: &str = "SELECT m.seq FROM memory m INDEXED BY standing_order
-     WHERE m.project_id = ?1 AND m.standing = 1 AND m.kind = 'decision' AND m.state = 'active' AND m.expires_ms > ?2
+     WHERE m.project_id = ?1 AND m.standing = 1 AND m.state = 'active' AND m.expires_ms > ?2
      ORDER BY m.verified_ms DESC, m.seq DESC LIMIT ?3";
 pub const STANDING_IDS_SQL: &str = "SELECT m.id FROM memory m INDEXED BY standing_order
      WHERE m.project_id = ?1 AND m.standing = 1 AND m.state = 'active' AND m.expires_ms > ?2
@@ -690,6 +723,8 @@ pub struct Sources {
     /// A checkpoint's `Relies on` references (`#id title`), resolved from the live standing decisions in the snapshot that read it; empty for
     /// every other row and for a reference that is no longer live. Never part of `titles`: a reference is no source.
     pub relies: Vec<String>,
+    /// The ids of the decisions `relies` lists: a detail that shows the line gives them.
+    pub relies_ids: Vec<i64>,
     /// Distinct titles of the closure: the 10 whose newest `source_id` is greatest, oldest first.
     pub titles: Vec<String>,
     /// Distinct titles beyond those.
@@ -705,7 +740,7 @@ fn source_titles(conn: &Connection, id: i64) -> rusqlite::Result<Sources> {
     let mut titles: Vec<String> = st.query_map(params![id, SOURCE_TITLES as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let all: i64 = conn.query_row("SELECT count(DISTINCT source_title) FROM memory_source WHERE memory_id=?1", [id], |r| r.get(0))?;
     titles.reverse();
-    Ok(Sources { relies: Vec::new(), titles, more: (all as usize).saturating_sub(SOURCE_TITLES) })
+    Ok(Sources { relies: Vec::new(), relies_ids: Vec::new(), titles, more: (all as usize).saturating_sub(SOURCE_TITLES) })
 }
 
 /// Whether a row `:id` has a forgotten ancestor with a root: the very text of the source check, so a test reads its plan. CROSS JOIN fixes
@@ -1883,6 +1918,10 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
             note: note.filter(|c| *c != "demoted"),
         };
         let (id, seq) = insert(&tx, o, &new, n.now)?;
+        if !aside && let Some(thread) = t.thread {
+            follow_entries(&tx, o, s, thread, (id, &title, &body), w)?;
+        }
+        crate::handoff::link_item(&tx, o.project_id, id, &title, &body)?;
         for (i, a) in d.anchors.iter().enumerate() {
             tx.execute("INSERT INTO item_anchor(memory_id, n, path, lines, sha, first_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, i as i64 + 1, a.path, a.lines, a.sha, a.first_sha])?;
         }
@@ -1905,6 +1944,30 @@ pub fn write_item(conn: &mut Connection, o: &Origin, d: &ItemInput, it: &Intent,
     })()?;
     tx.commit()?; // also keeps the clock state of a rejected call
     Ok(out)
+}
+
+/// The handoff entries that record an earlier row of the chain follow the row that replaced it (0034 spec 7): the same title and body take
+/// them over, other words remove them, one revision to a document.
+fn follow_entries(tx: &Connection, o: &Origin, s: &Settings, thread: i64, (new, title, body): (i64, &str, &str), w: i64) -> rusqlite::Result<()> {
+    let old: Vec<(i64, bool)> = tx
+        .prepare_cached(
+            "SELECT m.id, m.title = ?3 AND m.body = ?4 FROM memory m INDEXED BY chain_history
+              WHERE m.thread = ?1 AND m.id <> ?2 AND EXISTS(SELECT 1 FROM handoff_item i WHERE i.source_memory_id = m.id)",
+        )?
+        .query_map(params![thread, new, title, body], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, _) in old.iter().filter(|(_, same)| *same) {
+        tx.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE source_memory_id = ?1", [*id, new])?;
+    }
+    let gone: Vec<i64> = old.iter().filter(|(_, same)| !same).map(|(id, _)| *id).collect();
+    if !gone.is_empty() {
+        let who = match o.trust {
+            Trust::User => crate::handoff::Who::USER,
+            Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: o.host, session: o.session_id },
+        };
+        crate::handoff::cut(tx, &crate::handoff::Within::Project(o.project_id), &crate::handoff::Cut::Sources(&gone), &who, ms(s.retention_checkpoint), w)?;
+    }
+    Ok(())
 }
 
 // ---- held checkpoints: the head of an open task (0017 P8d1) ----
@@ -2014,6 +2077,10 @@ pub fn retire_decision(conn: &mut Connection, project: &str, target: Target, g: 
                 standing_event(&tx, project, r.id, "retired", n.now)?;
             }
         }
+        // the handoff entries that record a retired row go with it
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let who = crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session };
+        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&ids), &who, ms(s.retention_checkpoint), w)?;
         Ok(DecisionRetire::Retired { id: h.id, restore_until: retired_until(&Row { retired_ms: Some(n.now), state_changed_ms: Some(n.now), ..h.clone() }, s) })
     })()?;
     tx.commit()?;
@@ -2092,7 +2159,7 @@ fn resolve(tx: &Transaction, project: &str, target: &Target, trust: Trust, now: 
     Ok(Some(Found { root, chain, topic }))
 }
 
-fn id_list(ids: &[i64]) -> String {
+pub(crate) fn id_list(ids: &[i64]) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
 }
 
@@ -2183,6 +2250,20 @@ fn guard_check(tx: &Connection, project: &str, g: &Guard, topic: &Topic) -> rusq
 
 #[allow(clippy::too_many_arguments)]
 pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<ForgetOutcome> {
+    Ok(forget_reaching(conn, project, target, trust, confirm, g, s, w)?.0)
+}
+
+/// What a forget took besides the rows: handoff entries that recorded one, and closed turns left without a summary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub entries_removed: usize,
+    pub turns_consumed: usize,
+}
+
+/// [`forget_as`], with its [`Reach`].
+#[allow(clippy::too_many_arguments)]
+pub fn forget_reaching(conn: &mut Connection, project: &str, target: Target, trust: Trust, confirm: Option<&str>, g: &Guard, s: &Settings, w: i64) -> rusqlite::Result<(ForgetOutcome, Reach)> {
+    let mut reach = Reach::default();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx, w)?.now;
     let out = (|| -> rusqlite::Result<ForgetOutcome> {
@@ -2263,11 +2344,28 @@ pub fn forget_as(conn: &mut Connection, project: &str, target: Target, trust: Tr
             Trust::Agent => crate::handoff::Who { actor: crate::handoff::Actor::Agent, host: g.host, session: g.session },
         };
         let set: Vec<i64> = affected.iter().map(|r| r.id).collect();
-        crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set), &who, ms(s.retention_checkpoint), w)?;
+        if !set.is_empty() {
+            reach.entries_removed = tx.query_row(
+                &format!("SELECT count(*) FROM handoff_item i JOIN handoff h USING (worktree_id) WHERE h.project_id = ?1 AND i.source_memory_id IN ({})", id_list(&set)),
+                [project],
+                |r| r.get::<_, i64>(0),
+            )? as usize;
+            crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::Sources(&set), &who, ms(s.retention_checkpoint), w)?;
+            // a summary run in flight drops its result, and what waits in a session that knows the text is never summarized
+            forgotten_now(&tx, project)?;
+            reach.turns_consumed = crate::summarizer::turn::consume_reached(&tx, &set, ms(s.retention_checkpoint))?;
+        }
         Ok(ForgetOutcome::Done { root_id: f.root, forgotten, cascade, superseded })
     })()?;
     tx.commit()?;
-    Ok(out)
+    Ok((out, reach))
+}
+
+/// Changes the project's `forget_gen`: a summary run that read the old one drops its result.
+fn forgotten_now(tx: &Connection, project: &str) -> rusqlite::Result<()> {
+    let generation = next_seq(tx)?;
+    tx.execute("UPDATE scope SET forget_gen = ?2 WHERE id = ?1", params![project, generation])?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2437,6 +2535,7 @@ fn purge_inner(conn: &mut Connection, project: &str, target: Target, planned: Op
     // a document may hold a copy of the purged text: every document of the project is cleared, and the closed turns that could write
     // it back are consumed without a summary, in this transaction (0028 spec 8)
     let documents = crate::handoff::cut(&tx, &crate::handoff::Within::Project(project), &crate::handoff::Cut::All, &crate::handoff::Who::USER, ms(s.retention_checkpoint), w)?.len();
+    forgotten_now(&tx, project)?;
     let turns = crate::summarizer::turn::consume_closed(&tx, &crate::handoff::Within::Project(project), ms(s.retention_checkpoint))?;
     tx.commit()?;
     Ok(PurgeOutcome::Done(Purged { deleted: ids, documents, turns, complete: finish_delete(conn)? }))
@@ -2643,7 +2742,8 @@ pub struct Shift {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RetentionPlan {
     pub decision: Shift,
-    /// The handoff documents (0028): their expiry is `updated_ms + retention.checkpoint`.
+    /// The goals and entries of the handoff documents, each expiring `retention.checkpoint` after its own last edit; a document that holds
+    /// neither counts itself.
     #[serde(default)]
     pub handoff: Shift,
 }
@@ -2694,8 +2794,15 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
     }
     {
         let mut st = tx.prepare(
-            "SELECT CASE WHEN new = ?1 THEN 0 WHEN new < expires_ms THEN 1 ELSE 2 END, count(*)
-             FROM (SELECT expires_ms, max(updated_ms + ?2, ?1) AS new FROM handoff WHERE expires_ms > ?1) WHERE new <> expires_ms GROUP BY 1",
+            "SELECT CASE WHEN new = ?1 THEN 0 WHEN new < old THEN 1 ELSE 2 END, count(*)
+             FROM (SELECT coalesce(i.expires_ms, h.expires_ms) AS old, max(i.written_ms + ?2, ?1) AS new
+                     FROM handoff_item i JOIN handoff h ON h.worktree_id = i.worktree_id WHERE h.expires_ms > ?1 AND coalesce(i.expires_ms, h.expires_ms) > ?1
+                   UNION ALL SELECT coalesce(goal_expires_ms, expires_ms), max(coalesce(goal_ms, updated_ms) + ?2, ?1)
+                     FROM handoff WHERE goal <> '' AND expires_ms > ?1 AND coalesce(goal_expires_ms, expires_ms) > ?1
+                   UNION ALL SELECT expires_ms, max(updated_ms + ?2, ?1) FROM handoff h
+                     WHERE expires_ms > ?1 AND (goal = '' OR coalesce(goal_expires_ms, expires_ms) <= ?1)
+                       AND NOT EXISTS (SELECT 1 FROM handoff_item i WHERE i.worktree_id = h.worktree_id AND coalesce(i.expires_ms, h.expires_ms) > ?1))
+             WHERE new <> old GROUP BY 1",
         )?;
         let mut counts = st.query(params![n.now, ms(s.retention_checkpoint)])?;
         while let Some(r) = counts.next()? {
@@ -2712,9 +2819,23 @@ pub fn retention_apply(conn: &mut Connection, s: &Settings, w: i64, apply: Optio
         Some(p) if *p != plan => RetentionOutcome::Changed,
         Some(_) => {
             tx.execute(&format!("UPDATE memory SET expires_ms = {new} WHERE kind <> 'checkpoint' AND state = 'active' AND standing = 0 AND expires_ms > ?1 AND {new} <> expires_ms"), args)?;
+            // the entries and goals first, each from its own last edit; then every live document from what it holds
+            let keep = params![n.now, ms(s.retention_checkpoint)];
             tx.execute(
-                "UPDATE handoff SET expires_ms = max(updated_ms + ?2, ?1) WHERE expires_ms > ?1 AND max(updated_ms + ?2, ?1) <> expires_ms",
-                params![n.now, ms(s.retention_checkpoint)],
+                "UPDATE handoff_item SET expires_ms = max(written_ms + ?2, ?1)
+                  WHERE EXISTS (SELECT 1 FROM handoff h WHERE h.worktree_id = handoff_item.worktree_id AND h.expires_ms > ?1 AND coalesce(handoff_item.expires_ms, h.expires_ms) > ?1)",
+                keep,
+            )?;
+            tx.execute(
+                "UPDATE handoff SET goal_expires_ms = max(coalesce(goal_ms, updated_ms) + ?2, ?1) WHERE goal <> '' AND expires_ms > ?1 AND coalesce(goal_expires_ms, expires_ms) > ?1",
+                keep,
+            )?;
+            tx.execute(
+                // what was just worked out is at or after now; a row that had expired before is not held
+                "UPDATE handoff SET expires_ms = max(coalesce(nullif(max(CASE WHEN goal_expires_ms >= ?1 THEN goal_expires_ms ELSE 0 END,
+                   coalesce((SELECT max(i.expires_ms) FROM handoff_item i WHERE i.worktree_id = handoff.worktree_id AND i.expires_ms >= ?1), 0)), 0), updated_ms + ?2), ?1)
+                  WHERE expires_ms > ?1",
+                keep,
             )?;
             RetentionOutcome::Applied(plan)
         }

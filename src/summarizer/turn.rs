@@ -246,6 +246,17 @@ pub(crate) fn consume_closed(tx: &Connection, within: &crate::handoff::Within, k
         Within::Project(p) => (format!("{WHERE} IN (SELECT id FROM scope WHERE project_id = ?1)"), *p),
         Within::Everywhere => ("?1 IS NOT NULL".to_string(), ""),
     };
+    consume(tx, &cond, arg, keep)
+}
+
+/// The same for every session that wrote one of `items` or was given it (a forget, 0034 spec 6), wherever its turns are.
+pub(crate) fn consume_reached(tx: &Connection, items: &[i64], keep: i64) -> rusqlite::Result<usize> {
+    let ids = policy::id_list(items);
+    let cond = format!("(host, session_id) IN (SELECT host, session_id FROM memory WHERE id IN ({ids}) UNION SELECT host, session_id FROM item_shown WHERE memory_id IN ({ids})) AND ?1 IS NOT NULL");
+    consume(tx, &cond, "", keep)
+}
+
+fn consume(tx: &Connection, cond: &str, arg: &str, keep: i64) -> rusqlite::Result<usize> {
     type Row = (String, String, i64, Option<String>, i64, Option<i64>);
     let rows: Vec<Row> = tx
         .prepare(&format!("SELECT host, session_id, turn, rid, closed_ms, retry_unit FROM turn WHERE closed_ms IS NOT NULL AND {cond} ORDER BY host, session_id, turn"))?

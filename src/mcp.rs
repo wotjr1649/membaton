@@ -230,6 +230,7 @@ pub struct AddArgs {
 pub struct HandoffArgs {
     #[schemars(length(max = 120))]
     pub goal: Option<String>,
+    /// mem:<id> first: copy of an item
     pub add: Option<AddArgs>,
     pub remove: Option<Vec<i64>>,
     pub event_id: Option<String>,
@@ -466,17 +467,31 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
             return Err(said.join("; "));
         }
     };
+    let mut doc = out.doc;
     // the session has now seen the document it is answered with
-    if let Some(d) = &out.doc {
+    if let Some(d) = &doc {
         conn.execute(
             "UPDATE session SET doc_seen = max(doc_seen, ?3), doc_owed = 0 WHERE host=?1 AND session_id=?2",
             rusqlite::params![ses.host.as_str(), ses.session_id, d.revision],
         )
         .map_err(db_err)?;
     }
-    let (revision, text) = match out.doc.as_ref().filter(|d| !d.is_empty()) {
+    // the entries of conflicted or drifted items are labelled; the cited files are read without the connection
+    if let Some(d) = &mut doc {
+        let cited = policy::cited(&conn, &handoff::sources(d).collect::<Vec<_>>()).map_err(db_err)?;
+        let mut drifted = Default::default();
+        if !cited.is_empty() {
+            let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
+            drop(conn);
+            drifted = anchor::drifted(root.as_deref().map(Path::new), &cited);
+            conn = live(core, ses)?;
+        }
+        let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+        handoff::label(&conn, d, now, &drifted).map_err(db_err)?;
+    }
+    let (revision, text) = match doc.as_ref().filter(|d| !d.is_empty()) {
         Some(d) => (d.revision, d.render()),
-        None => (out.doc.as_ref().map_or(0, |d| d.revision), "(empty)".to_string()),
+        None => (doc.as_ref().map_or(0, |d| d.revision), "(empty)".to_string()),
     };
     Ok(json!({"applied": applied, "revision": revision, "document": text}).to_string())
 }
@@ -551,6 +566,8 @@ pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut 
         hits = search::reread(&conn, &ids, &p).map_err(db_err)?;
         meta = labels(&conn, &hits, p.now_ms)?;
     }
+    // recorded as shown before the answer leaves; a failure fails the call
+    policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &hits.iter().map(|h| h.id).collect::<Vec<_>>()).map_err(db_err)?;
     // U186: a single identifier query shows its match in the preview
     let id = query.and_then(search::bigram::single_identifier);
     let mut items: Vec<Value> = hits
@@ -669,6 +686,9 @@ impl Mcp {
                 got = read(&conn)?;
             }
             let (r, src, view, meta) = got;
+            // the decisions a checkpoint's detail lists are given with it
+            let shown: Vec<i64> = std::iter::once(r.id).chain(src.relies_ids.iter().copied()).collect();
+            policy::record_shown(&conn, ses.host.as_str(), &ses.session_id, &shown).map_err(db_err)?;
             let body = if r.kind == "checkpoint" {
                 let c = policy::Checkpoint::from_row(&r);
                 let mut b = json!({"goal": c.goal, "changed": c.changed, "why": c.why, "verified": c.verified, "open": c.open, "next": c.next});
@@ -837,7 +857,8 @@ impl Mcp {
                 _ => return Err("give exactly one of id or topic_key".into()),
             };
             let mut conn = live(core, ses)?;
-            match policy::forget_as(&mut conn, &ses.project_id, target, Trust::Agent, a.confirm.as_deref(), &guard, &core.settings, policy::wall_ms()).map_err(db_err)? {
+            let (o, reach) = policy::forget_reaching(&mut conn, &ses.project_id, target, Trust::Agent, a.confirm.as_deref(), &guard, &core.settings, policy::wall_ms()).map_err(db_err)?;
+            match o {
                 ForgetOutcome::Plan { others, token, changed } => {
                     let mut v = policy::plan_fields(&others, &token, changed);
                     v["forgotten"] = json!([]);
@@ -846,9 +867,9 @@ impl Mcp {
                 }
                 ForgetOutcome::Done { forgotten, cascade, .. } => {
                     let cascade: Vec<Value> = cascade.iter().map(|(id, t)| json!({"id": id, "title": t})).collect();
-                    let mut v = json!({"forgotten": forgotten, "cascade": cascade});
+                    let mut v = json!({"forgotten": forgotten, "cascade": cascade, "entries_removed": reach.entries_removed, "turns_consumed": reach.turns_consumed});
                     // a document may hold a copy of what was forgotten (0028 spec 8): said whenever the bound project has one, without searching documents
-                    if crate::handoff::has_documents(&conn, &ses.project_id).map_err(db_err)? {
+                    if crate::handoff::has_documents(&conn, &ses.project_id, policy::wall_ms()).map_err(db_err)? {
                         v["documents_may_hold_copies"] = json!(true);
                         v["documents_note"] = json!(DOCUMENT_COPY_NOTE);
                     }

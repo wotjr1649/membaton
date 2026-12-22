@@ -1,5 +1,6 @@
 //! Injection assembly and the cursor (spec section 8).
 
+use crate::anchor::Anchor;
 use crate::delivery::{self, Entry, Missed, Record};
 use crate::exclusion::{self, State};
 use crate::handoff::{self, Document, Section};
@@ -9,6 +10,7 @@ use crate::scope::{GitState, Host, Session, UNKNOWN_BRANCH};
 use crate::settings::Settings;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
+use std::collections::HashSet;
 use std::time::Instant;
 
 /// Claude: at most 9,000 characters of output (below the host's 10,000).
@@ -174,19 +176,20 @@ fn checkpoint_lines(line: &mut dyn FnMut(&str), head: &str, c: &Checkpoint, reli
 }
 
 /// The references of the `Relies on` line of a legacy checkpoint (0017 spec 7, table D): the standing decisions its body refers to that are
-/// live in the row's project now, each `#id title` with the title cut to 40; empty when none is left.
-pub fn relies_items(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<Vec<String>> {
+/// live in the row's project now, each with its id and as `#id title` with the title cut to 40; empty when none is left.
+pub fn relies_items(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<Vec<(i64, String)>> {
     if r.kind != "checkpoint" {
         return Ok(Vec::new());
     }
     let found = policy::live_standing_titles(conn, &r.project_id, now, &policy::decisions_of(&r.body))?;
-    Ok(found.iter().map(|(id, t)| format!("#{id} {}", cut(&t.replace('\n', " "), DECISION_TITLE_CHARS))).collect())
+    Ok(found.iter().map(|(id, t)| (*id, format!("#{id} {}", cut(&t.replace('\n', " "), DECISION_TITLE_CHARS)))).collect())
 }
 
 /// A legacy checkpoint row in its old format, nothing cut, with its `Relies on` line resolved at `now` (`membaton show`).
 pub fn checkpoint_block(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<String> {
     let mut out = Vec::new();
-    checkpoint_lines(&mut |l| out.push(l.to_string()), &head_line(r), &Checkpoint::from_row(r), &relies_items(conn, r, now)?);
+    let relies: Vec<String> = relies_items(conn, r, now)?.into_iter().map(|(_, line)| line).collect();
+    checkpoint_lines(&mut |l| out.push(l.to_string()), &head_line(r), &Checkpoint::from_row(r), &relies);
     Ok(out.join("\n"))
 }
 
@@ -231,6 +234,10 @@ pub struct Assembly {
     /// The previews of the first lines of `cli` and `agent`, one per line; the reduction drops the last (oldest) first.
     pub cli_previews: Vec<String>,
     pub agent_previews: Vec<String>,
+    /// The items of the lines of `standing`, `cli` and `agent`, in their order (the reduction takes lines from the end).
+    pub standing_ids: Vec<i64>,
+    pub cli_ids: Vec<i64>,
+    pub agent_ids: Vec<i64>,
     /// Decisions left out (line limit and budget): "N more decisions (use memory_recall)".
     pub omitted: usize,
     /// The recent turns of other sessions of a normal or late start ([crate::recent], 0026 item 4): after the decisions, and the first thing the
@@ -352,11 +359,13 @@ pub fn assemble(conn: &Connection, cx: &StartCtx, now: i64) -> rusqlite::Result<
     let of = |trust: &str, n: usize| policy::ordinary_first(conn, &ses.project_id, trust, now, s, n);
     let cli = of("user", limit - standing.len())?;
     let agent = of("agent", limit - standing.len() - cli.len())?;
+    a.standing_ids = standing.iter().map(|(r, _)| r.id).collect();
+    (a.cli_ids, a.agent_ids) = (cli.iter().map(|r| r.id).collect(), agent.iter().map(|r| r.id).collect());
     (a.cli, a.cli_previews) = (cli.iter().map(line).collect(), cli.iter().map(|r| preview(&r.body)).collect());
     (a.agent, a.agent_previews) = (agent.iter().map(line).collect(), agent.iter().map(|r| preview(&r.body)).collect());
     // counted per trust group, so each count walks the decision index and not the project's checkpoints
     let count = |trust: &str| policy::live_count(conn, "INDEXED BY memory_dec_trust", &ses.project_id, now, "m.kind = 'decision' AND m.trust = ?3 AND m.standing = 0", &[&trust]);
-    let live_standing = policy::live_count(conn, "INDEXED BY standing_order", &ses.project_id, now, "m.kind = 'decision' AND m.standing = 1", &[])?;
+    let live_standing = policy::live_count(conn, "INDEXED BY standing_order", &ses.project_id, now, "m.standing = 1", &[])?;
     a.omitted = (live_standing + count("user")? + count("agent")?) as usize - a.standing.len() - a.cli.len() - a.agent.len();
 
     Ok((!a.is_empty()).then_some(a))
@@ -395,6 +404,36 @@ fn withheld_row(tx: &Transaction, s: &Settings, ses: &Session, at: i64, code: Op
         Some(c) => record(tx, s, ses, at, &format!("{}{c}", crate::recent::WITHHELD_POINT), (0, ""), t0),
         None => Ok(()),
     }
+}
+
+/// The anchored items an answer to this session could carry, each with its anchors: read before the serving transaction, so that their files
+/// are read without the connection. With `start` the decisions a start block would choose are among them. An item an answer carries beside
+/// these is shown as stored.
+pub fn cited(conn: &Connection, ses: &Session, s: &Settings, w: i64, start: bool) -> rusqlite::Result<Vec<(i64, Vec<Anchor>)>> {
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM item_anchor)", [], |r| r.get::<_, bool>(0))? {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    if start {
+        for trust in ["user", "agent"] {
+            ids.extend(policy::ordinary_first(conn, &ses.project_id, trust, w, s, s.session_start_decisions as usize)?.iter().map(|r| r.id));
+        }
+    }
+    let max = s.prompt_delta_max_items as usize;
+    if max > 0 {
+        ids.extend(delta_rows(conn, ses, w, (cursor(conn, ses)?, i64::MAX), max)?.iter().map(|r| r.id));
+        for m in delivery::missed(conn, ses)? {
+            if let Some(range) = m.from_seq.zip(m.upto_seq) {
+                ids.extend(delta_rows(conn, ses, w, range, 100)?.iter().map(|r| r.id));
+            }
+        }
+    }
+    if let Some(d) = handoff::load(conn, &ses.project_id, &ses.worktree_id)? {
+        ids.extend(handoff::sources(&d));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    policy::cited(conn, &ids)
 }
 
 /// A session-start answer was served: the cursor moves to the current maximum seq.
@@ -465,6 +504,14 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
             settled &= exclusion::state(conn, home, &h, &sid)? == State::Normal;
         }
         if settled {
+            // entries of conflicted or drifted items are in no injected document; one that then holds nothing is not carried
+            let mut doc = doc;
+            if let Doc::Live(d) | Doc::Empty(d) = &mut doc
+                && handoff::leave_out(conn, d, now, rec.drifted)?
+                && d.is_empty()
+            {
+                doc = Doc::Absent;
+            }
             return Ok(Some(Judged { recent, mark, doc }));
         }
     }
@@ -474,7 +521,10 @@ fn judged(conn: &Connection, ses: &Session, s: &Settings, rec: Record, w: i64, n
 /// The start text of an answer from what was judged: the decisions, the recent turns (not after compaction) and the live non-empty document, fitted
 /// as `full` (the configured budget with the host limit) says; the always-kept parts of the document stay above the configured budget while they fit
 /// `host_only`, and when they do not the document is left out (`budget`) and the rest is fitted alone.
+#[derive(Default)]
 struct Built {
+    /// The items the text gives: those of its lines and those its document entries record.
+    shown: Vec<i64>,
     items: usize,
     text: String,
     /// The revision of the document the text carries.
@@ -485,8 +535,19 @@ struct Built {
 
 /// `with_doc` false leaves a document out whatever was read (a copy this answer already carries).
 #[allow(clippy::too_many_arguments)]
-fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, (compact, with_doc): (bool, bool), full: &dyn Fn(&str) -> bool, host_only: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<Built>> {
+fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, drifted: Option<&HashSet<i64>>, (compact, with_doc): (bool, bool), full: &dyn Fn(&str) -> bool, host_only: &dyn Fn(&str) -> bool) -> rusqlite::Result<Option<Built>> {
     let mut a = assemble(conn, cx, now)?.unwrap_or_default();
+    // an ordinary decision that is conflicted or drifted here is left out and counted with the others not shown
+    for (lines, previews, ids) in [(&mut a.cli, &mut a.cli_previews, &mut a.cli_ids), (&mut a.agent, &mut a.agent_previews, &mut a.agent_ids)] {
+        for k in (0..ids.len()).rev() {
+            if policy::left_out(conn, ids[k], now, drifted)? {
+                lines.remove(k);
+                previews.remove(k);
+                ids.remove(k);
+                a.omitted += 1;
+            }
+        }
+    }
     if !compact {
         a.recent = j.recent.section.clone();
     }
@@ -509,18 +570,23 @@ fn build_start(conn: &Connection, cx: &StartCtx, now: i64, j: &Judged, (compact,
         if a.document.take().is_some() {
             none = Some("budget");
             if a.is_empty() {
-                return Ok(Some(Built { items: 0, text: String::new(), doc_rev: None, none }));
+                return Ok(Some(Built { none, ..Default::default() }));
             }
             a.fit_to(full);
             text = a.render();
         }
         // the least the start can say is over the configured budget: nothing is injected (never a block past the configured budget)
         if !full(&text) {
-            return Ok(Some(Built { items: 0, text: String::new(), doc_rev: None, none }));
+            return Ok(Some(Built { none, ..Default::default() }));
         }
     }
     let doc_rev = a.document.as_ref().map(|d| d.doc.revision);
-    Ok(Some(Built { items: a.items(), text, doc_rev, none }))
+    let mut shown: Vec<i64> =
+        a.standing_ids.iter().take(a.standing.len()).chain(a.cli_ids.iter().take(a.cli.len())).chain(a.agent_ids.iter().take(a.agent.len())).copied().collect();
+    if let Some(d) = &a.document {
+        shown.extend(handoff::sources(&d.doc));
+    }
+    Ok(Some(Built { shown, items: a.items(), text, doc_rev, none }))
 }
 
 /// A start served the document: `doc_seen` moves to its revision at serve (as `cursor_seq` does), `doc_served` records it and nothing is owed.
@@ -571,11 +637,13 @@ pub fn session_start(conn: &mut Connection, cx: &StartCtx, rec: Record, source: 
     let b = Budget { host: cx.session.host, max_tokens: cx.settings.session_start_max_tokens as usize };
     let full = |t: &str| b.fits(t) && host_fits(b.host, &crate::hookcli::session_start_output(notice, t));
     let host_only = |t: &str| host_fits(b.host, &crate::hookcli::session_start_output(notice, t));
-    let built = build_start(&tx, cx, now, &j, (compact, true), &full, &host_only)?;
-    let (items, text, doc_rev, none) = match built {
-        Some(x) => (x.items, x.text, x.doc_rev, x.none),
-        None => (0, String::new(), None, doc_none(&j.doc)),
+    let built = build_start(&tx, cx, now, &j, rec.drifted, (compact, true), &full, &host_only)?;
+    let (items, text, doc_rev, none, shown) = match built {
+        Some(x) => (x.items, x.text, x.doc_rev, x.none, x.shown),
+        None => (0, String::new(), None, doc_none(&j.doc), Vec::new()),
     };
+    // recorded before the answer leaves: a failure is that of any database error, and nothing of the block is sent
+    policy::record_shown(&tx, cx.session.host.as_str(), &cx.session.session_id, &shown)?;
     delivery::insert(&tx, cx.session, &text, &Entry { kind: "start", source, attempt: 1, due: false, seqs: None, doc_rev }, rec, w)?;
     started(&tx, cx.session)?;
     match (doc_rev, &j.doc) {
@@ -615,13 +683,13 @@ fn cursor(conn: &Connection, ses: &Session) -> rusqlite::Result<i64> {
     conn.query_row("SELECT cursor_seq FROM session WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id], |r| r.get(0))
 }
 
-/// The delta targets (section 8, U133) of `from < seq <= upto`: the project's live decisions of other sessions through the one partial index
-/// of active decisions. Parameters: `?1` now, `?2` project, `?3` from, `?4` host and `?5` session of the reader, `?6` upto.
+/// The delta targets (section 8, U133) of `from < seq <= upto`: the project's live decisions and preferences of other sessions through the one
+/// partial index of those. Parameters: `?1` now, `?2` project, `?3` from, `?4` host and `?5` session of the reader, `?6` upto.
 /// `what` selects the columns, or `count(*) AS n`.
 const DELTA_LIVE: &str = "m.state = 'active' AND m.expires_ms > ?1 AND m.project_id = ?2 AND m.seq > ?3 AND m.seq <= ?6 AND NOT (m.host = ?4 AND m.session_id IS ?5)";
 
 fn delta_branches(what: &str) -> String {
-    format!("SELECT {what} FROM memory m INDEXED BY memory_delta WHERE {DELTA_LIVE} AND m.kind = 'decision'")
+    format!("SELECT {what} FROM memory m INDEXED BY memory_delta WHERE {DELTA_LIVE} AND m.kind IN ('decision','preference')")
 }
 
 /// The first `limit` delta rows in ascending `seq` (production text, so the load tests can check its plan).
@@ -644,10 +712,11 @@ fn delta_count(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i
 }
 
 /// Every prompt: titles (a decision with its preview) left by other sessions since the cursor, ascending seq, at most
-/// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown and the text with its served seq,
-/// None when it does not fit. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
+/// `inject.prompt_delta.max_items` (0 turns it off), without writing: the items shown, the text with its served seq and the ids of the rows in
+/// it, None when it does not fit. An ordinary decision that is conflicted or drifted here is passed over; when that leaves nothing of the page,
+/// the text is empty and the served seq is what the cursor passes. Alone in the answer it shrinks to the most items that fit, so a delta too large for the
 /// host limit never stalls the session. Only the first `max` rows are read; the rest is a count (0018 spec 6).
-fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta)>> {
+fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, drifted: Option<&HashSet<i64>>, fits: &dyn Fn(&str) -> bool, alone: bool) -> rusqlite::Result<Option<(usize, Delta, Vec<i64>)>> {
     let max = s.prompt_delta_max_items as usize;
     if max == 0 {
         return Ok(None);
@@ -658,9 +727,15 @@ fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn
     let total = if rows.len() < max { rows.len() } else { delta_count(conn, ses, now, range)? };
     let most = rows.len();
     let least = if alone { 1 } else { most };
+    let out: Vec<bool> = rows.iter().map(|r| Ok(!r.standing && policy::left_out(conn, r.id, now, drifted)?)).collect::<rusqlite::Result<_>>()?;
+    if let Some(last) = rows.last().filter(|_| out.iter().all(|x| *x)) {
+        return Ok(Some((0, Delta { text: String::new(), served_seq: last.seq }, Vec::new())));
+    }
     for k in (least..=most).rev() {
-        if let Some(d) = render_delta(&rows[..k], total, true).filter(|d| fits(&d.text)) {
-            return Ok(Some((k, d)));
+        let shown: Vec<&Row> = rows[..k].iter().zip(&out).filter(|(_, out)| !**out).map(|(r, _)| r).collect();
+        if let Some((mut d, ids)) = render_delta(&shown, total - (k - shown.len()), true).filter(|(d, _)| fits(&d.text)) {
+            d.served_seq = rows[k - 1].seq;
+            return Ok(Some((ids.len(), d, ids)));
         }
     }
     Ok(None)
@@ -669,7 +744,7 @@ fn delta(conn: &Connection, ses: &Session, s: &Settings, now: i64, fits: &dyn Fn
 /// The delta text being built: the heading and one entry per row.
 struct Block<'a> {
     text: String,
-    shown: usize,
+    ids: Vec<i64>,
     served: i64,
     /// The host fitting of the completed block (monotone in its length): once the text so far does not fit, no row is added
     /// and the block is not sent, so a range that grew never builds more text than the limit allows.
@@ -679,7 +754,7 @@ struct Block<'a> {
 
 impl<'a> Block<'a> {
     fn new(fits: Option<&'a dyn Fn(&str) -> bool>) -> Block<'a> {
-        Block { text: String::from("Changes from other sessions:"), shown: 0, served: 0, fits, over: false }
+        Block { text: String::from("Changes from other sessions:"), ids: Vec::new(), served: 0, fits, over: false }
     }
 
     fn add(&mut self, r: &Row, previews: bool) {
@@ -689,24 +764,28 @@ impl<'a> Block<'a> {
         // the standing group is marked in a delta line (0017 spec 8)
         let line = if r.standing { format!("- [standing {} · {}] {}", r.kind, r.host, r.title) } else { format!("- [{} · {}] {}", r.kind, r.host, r.title) };
         self.text.push_str(&format!("\n{}", if previews { with_preview(&line, Some(&preview(&r.body))) } else { line }));
-        (self.shown, self.served) = (self.shown + 1, r.seq);
+        self.ids.push(r.id);
+        self.served = r.seq;
         self.over = self.fits.is_some_and(|f| !f(&sanitize::data_block(&self.text)));
     }
 
     /// The block with `more` rows left for the next prompt, None when no row was added or the text passed the host limit.
-    fn finish(mut self, more: usize) -> Option<Delta> {
-        if self.shown == 0 || self.over {
+    fn finish(mut self, more: usize) -> Option<Listed> {
+        if self.ids.is_empty() || self.over {
             return None;
         }
         if more > 0 {
             self.text.push_str(&format!("\n{more} more at the next prompt"));
         }
-        Some(Delta { text: sanitize::data_block(&self.text), served_seq: self.served })
+        Some((Delta { text: sanitize::data_block(&self.text), served_seq: self.served }, self.ids))
     }
 }
 
+/// A delta block and the items it lists.
+type Listed = (Delta, Vec<i64>);
+
 /// The delta block of `shown` (ascending seq, the first rows of a range of `total`), None when there is none.
-fn render_delta(shown: &[Row], total: usize, previews: bool) -> Option<Delta> {
+fn render_delta(shown: &[&Row], total: usize, previews: bool) -> Option<Listed> {
     let mut b = Block::new(None);
     for r in shown {
         b.add(r, previews);
@@ -716,12 +795,15 @@ fn render_delta(shown: &[Row], total: usize, previews: bool) -> Option<Delta> {
 
 /// A whole range again (a missed prompt sent anew), read in pages of 100 rows so only a page is held at a time, and rendered only until the
 /// text stops fitting (`fits`, on the completed block's text). None: it did not fit, or no live row is left (the flag tells which).
-fn range_delta(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), previews: bool, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<(Option<Delta>, bool)> {
+fn range_delta(conn: &Connection, ses: &Session, now: i64, (from, upto): (i64, i64), previews: bool, drifted: Option<&HashSet<i64>>, fits: &dyn Fn(&str) -> bool) -> rusqlite::Result<(Option<Listed>, bool)> {
     const PAGE: usize = 100;
     let (mut block, mut after) = (Block::new(Some(fits)), from);
     loop {
         let page = delta_rows(conn, ses, now, (after, upto), PAGE)?;
         for r in &page {
+            if !r.standing && policy::left_out(conn, r.id, now, drifted)? {
+                continue;
+            }
             block.add(r, previews);
             if block.over {
                 return Ok((None, true));
@@ -860,12 +942,14 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     };
     // the revision of the document (or the cleared line) a part of this answer carries: one copy to an answer
     let mut doc_carried: Option<i64> = None;
+    // the items the answer gives, recorded as shown before it leaves
+    let mut given: Vec<i64> = Vec::new();
     // the budgets of a start part: the configured one beside the earlier parts, and the host limit alone
     let b = Budget { host: ses.host, max_tokens: s.session_start_max_tokens as usize };
     // (1) a late start
     if late && let Some(git) = cx.git && let Some(j) = &j {
         let cs = StartCtx { session: ses, git, settings: s };
-        let built = build_start(&tx, &cs, now, j, (false, true), &|t| b.fits(t) && fits(&parts, t), &|t| fits(&parts, t))?;
+        let built = build_start(&tx, &cs, now, j, cx.record.drifted, (false, true), &|t| b.fits(t) && fits(&parts, t), &|t| fits(&parts, t))?;
         match built {
             Some(x) if !x.text.is_empty() && fits(&parts, &x.text) => {
                 delivery::insert(&tx, ses, &x.text, &Entry { kind: "start", source: None, attempt: 1, due: true, seqs: None, doc_rev: x.doc_rev }, cx.record, w)?;
@@ -883,6 +967,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     record(&tx, s, ses, now, &format!("{NONE_POINT}{code}"), (0, ""), t0)?;
                 }
                 withheld_row(&tx, s, ses, now, j.recent.withheld, t0)?;
+                given.extend(x.shown);
                 parts.push(x.text);
             }
             // nothing to inject, or even its least is over the configured budget: there is nothing to send, now or later
@@ -913,6 +998,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     }
     // (2) each missed row, rendered again from live memory
     let mut resent_doc: Option<i64> = None;
+    let mut resent: Vec<i64> = Vec::new();
     for m in &missed {
         let text: Option<String> = match (m.kind.as_str(), m.source.as_deref()) {
             ("start", _) => match (cx.git, &j) {
@@ -924,7 +1010,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     let cs = StartCtx { session: ses, git, settings: s };
                     // one copy to an answer: a document already carried stays out of this start
                     let compact = m.source.as_deref() == Some("compact");
-                    match build_start(&tx, &cs, now, j, (compact, doc_carried.is_none()), &|t| b.fits(t) && fits(&parts, t), &|t| fits(&parts, t))? {
+                    match build_start(&tx, &cs, now, j, cx.record.drifted, (compact, doc_carried.is_none()), &|t| b.fits(t) && fits(&parts, t), &|t| fits(&parts, t))? {
                         Some(x) => {
                             // a live document the budget cut out of this copy is no document that is gone: it is owed, and comes with a later prompt
                             if x.none == Some("budget") {
@@ -934,6 +1020,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                                 None
                             } else {
                                 resent_doc = x.doc_rev;
+                                resent = x.shown;
                                 Some(x.text)
                             }
                         }
@@ -951,6 +1038,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                         match doc_block(&mut view, true, &|t| fits(&parts, t)) {
                             Some(t) => {
                                 resent_doc = Some(d.revision);
+                                resent = handoff::sources(&view.doc).collect();
                                 Some(t)
                             }
                             None => continue,
@@ -971,21 +1059,25 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
             // a decision range again (a prompt row with its seqs): titles only when its previews do not fit (a range an older version sent without them)
             ("prompt", _) => match m.from_seq.zip(m.upto_seq) {
                 Some((from, upto)) => {
-                    let (mut d, mut over) = range_delta(&tx, ses, now, (from, upto), true, &|t| fits(&parts, t))?;
+                    let (mut d, mut over) = range_delta(&tx, ses, now, (from, upto), true, cx.record.drifted, &|t| fits(&parts, t))?;
                     if d.is_none() && over {
-                        (d, over) = range_delta(&tx, ses, now, (from, upto), false, &|t| fits(&parts, t))?;
+                        (d, over) = range_delta(&tx, ses, now, (from, upto), false, cx.record.drifted, &|t| fits(&parts, t))?;
                     }
                     if d.is_none() && over {
                         // still over the limit: the row waits as it does for any part that does not fit
                         continue;
                     }
-                    d.map(|d| d.text)
+                    d.map(|(d, ids)| {
+                        resent = ids;
+                        d.text
+                    })
                 }
                 None => None,
             },
             _ => None,
         };
         let carried_doc = resent_doc.take();
+        let carried = std::mem::take(&mut resent);
         match text {
             None => delivery::set_state(&tx, ses, &m.nonce, "withdrawn")?,
             Some(t) if fits(&parts, &t) => {
@@ -996,6 +1088,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     serve_copy(&tx, ses, rev)?;
                     doc_carried = Some(rev);
                 }
+                given.extend(carried);
                 parts.push(t);
             }
             Some(_) => {}
@@ -1018,6 +1111,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
                     serve_copy(&tx, ses, d.revision)?;
                     doc_carried = Some(d.revision);
                     fresh_doc = Some(t.clone());
+                    given.extend(handoff::sources(&view.doc));
                     parts.push(t);
                 }
             }
@@ -1045,7 +1139,13 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     }
     // (4) the decision delta
     let mut seq = None;
-    if let Some((items, d)) = delta(&tx, ses, s, now, &|t| fits(&parts, t), parts.is_empty())? {
+    let mut found = delta(&tx, ses, s, now, cx.record.drifted, &|t| fits(&parts, t), parts.is_empty())?;
+    // a page that was wholly passed over sends nothing: the cursor moves past it with no ack to wait for
+    if let Some((_, d, _)) = found.take_if(|(_, d, _)| d.text.is_empty()) {
+        tx.execute("UPDATE session SET cursor_seq = max(cursor_seq, ?3) WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id, d.served_seq])?;
+    }
+    if let Some((items, d, ids)) = found {
+        given.extend(ids);
         let from = cursor(&tx, ses)?;
         tx.execute("UPDATE session SET served_seq=?3 WHERE host=?1 AND session_id=?2", params![ses.host.as_str(), ses.session_id, d.served_seq])?;
         delivery::insert(&tx, ses, &d.text, &Entry { kind: "prompt", source: None, attempt: 1, due: true, seqs: Some((from, d.served_seq)), doc_rev: None }, cx.record, w)?;
@@ -1060,6 +1160,7 @@ pub fn prompt_answer_with(conn: &mut Connection, cx: &PromptCtx, w: i64, wait: O
     } else if let Some(t) = &fresh_doc {
         record(&tx, s, ses, now, "prompt", (1, t), t0)?;
     }
+    policy::record_shown(&tx, ses.host.as_str(), &ses.session_id, &given)?;
     let output = prompt_output(notice, &parts.join("\n"));
     tx.commit()?;
     Ok(Answer { output, seq, doc: doc_carried, lost, served: true })

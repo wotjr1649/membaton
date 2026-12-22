@@ -63,6 +63,7 @@ fn open_sets_pragmas_schema_and_meta() {
     assert_eq!(pragma(&c, "secure_delete"), "1");
     assert_eq!(pragma(&c, "busy_timeout"), "5000");
     assert_eq!(pragma(&c, "foreign_keys"), "1");
+    assert_eq!(pragma(&c, "cache_size"), "-32768"); // 32 MB
     for t in ["meta", "scope", "session", "memory", "memory_source", "tombstone", "metrics", "summary_log", "delivery", "memory_fts"] {
         let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name=?1", [t], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "table {t}");
@@ -1806,7 +1807,7 @@ fn memory_delta_is_one_partial_index_of_active_decisions_after_a_fresh_open_and_
         assert_eq!(cols, ["project_id", "seq", "host", "session_id", "expires_ms"], "{how}");
         let defs: Vec<String> = c.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='memory_delta'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         let flat = defs.iter().map(|d| d.replace(' ', "")).collect::<Vec<_>>();
-        assert!(flat.len() == 1 && flat[0].contains("kind='decision'") && flat[0].contains("state='active'"), "{how}: {defs:?}");
+        assert!(flat.len() == 1 && flat[0].contains("kindIN('decision','preference')") && flat[0].contains("state='active'"), "{how}: {defs:?}");
         let on_delta: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='memory' AND sql LIKE '%host%session_id%expires_ms%'", [], |r| r.get(0)).unwrap();
         assert_eq!(on_delta, 1, "{how}: no second index of the same columns");
         assert_eq!(strings(c, "PRAGMA quick_check"), ["ok"], "{how}");

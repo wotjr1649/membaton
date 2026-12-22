@@ -383,6 +383,83 @@ fn a_late_answer_while_the_call_is_out_makes_the_outcome_stale_keeps_its_account
 }
 
 #[test]
+fn a_forget_while_the_call_is_out_drops_the_result_and_the_turns_are_summarized_again() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
+    // an item this session neither wrote nor was given: the forget leaves its turn waiting
+    let cwd = lab.repo.to_string_lossy().into_owned();
+    let item = lab.core.admin_memory("item-add", &json!({"cwd": cwd, "kind": "fact", "title": "avocet", "body": "avocet body"}), t + 2000).unwrap()["id"].clone();
+    let core = lab.core.clone();
+    lab.tap(move || {
+        core.admin_memory("forget", &json!({"cwd": cwd, "id": item}), t + 3000).unwrap();
+    });
+    lab.check(t + 20 * MIN);
+    assert_eq!(lab.outcomes(), ["stale"], "the call is counted and its result dropped");
+    assert_eq!((lab.edits(), lab.rows("A")), (0, 1), "no edit applied, nothing consumed");
+    lab.check(t + 40 * MIN);
+    assert_eq!((lab.outcomes(), lab.rows("A")), (vec!["stale".to_string(), "written".to_string()], 0));
+}
+
+#[test]
+fn a_forgotten_item_does_not_return_with_the_summary_that_was_running() {
+    for host in HOSTS {
+        let lab = Lab::new(json!({}));
+        let (t, tp) = (lab.t, lab.transcript("a"));
+        let cwd = lab.repo.to_string_lossy().into_owned();
+        let add = json!({"cwd": cwd, "kind": "decision", "topic": "nest", "title": "the avocet nests at nine", "body": "b"});
+        let item = lab.core.admin_memory("item-add", &add, t).unwrap()["id"].clone();
+        // the start block gives the session the item, and its turn says it
+        lab.start(host, "A", &tp, t + 1000);
+        assert_eq!(lab.n("SELECT count(*) FROM item_shown WHERE session_id='A'"), 1, "{host:?}");
+        lab.turn(host, "A", &tp, "p1", "when does the avocet nest", "the avocet nests at nine", t + 2000);
+        let restated = json!({"skip": false, "goal": "g", "changed": ["the avocet nests at nine"], "why": "", "verified": [], "open": [], "next": []});
+        lab.fake.push(Step::Answer(restated.to_string()));
+        let core = lab.core.clone();
+        lab.tap(move || {
+            core.admin_memory("forget", &json!({"cwd": cwd, "id": item}), t + 4000).unwrap();
+        });
+        lab.check(t + 20 * MIN);
+        assert_eq!(lab.outcomes(), ["stale"], "{host:?}");
+        assert_eq!((lab.edits(), lab.rows("A")), (0, 0), "{host:?}: no edit applied, the turn consumed");
+        // the next summary of the same session does not bring it back
+        lab.turn(host, "A", &tp, "p2", "carry on", "done", t + 30 * MIN);
+        lab.check(t + 60 * MIN);
+        assert_eq!(lab.outcomes(), ["stale", "written"], "{host:?}");
+        assert!(!lab.fake.inputs()[1].contains("avocet"), "{host:?}: {}", lab.fake.inputs()[1]);
+        let held = lab.n("SELECT (SELECT count(*) FROM handoff_item WHERE text LIKE '%avocet%') + (SELECT count(*) FROM handoff WHERE goal LIKE '%avocet%')");
+        assert_eq!(held, 0, "{host:?}");
+    }
+}
+
+#[test]
+fn a_forget_after_the_pick_and_before_the_dispatch_makes_no_call() {
+    let lab = Lab::new(json!({}));
+    let (t, tp) = (lab.t, lab.transcript("a"));
+    lab.start(Host::Claude, "A", &tp, t);
+    lab.turn(Host::Claude, "A", &tp, "p1", "MARK-P1", "MARK-A1", t + 1000);
+    // an item this session neither wrote nor was given: its turn stays waiting
+    let cwd = lab.repo.to_string_lossy().into_owned();
+    let item = lab.core.admin_memory("item-add", &json!({"cwd": cwd, "kind": "fact", "title": "avocet", "body": "avocet body"}), t + 2000).unwrap()["id"].clone();
+    lab.core.summarizer.set_test_probe(Arc::new({
+        let core = lab.core.clone();
+        move |what: &str| {
+            if what == "snapshot" {
+                core.admin_memory("forget", &json!({"cwd": cwd, "id": item}), t + 3000).unwrap();
+            }
+        }
+    }));
+    lab.check(t + 20 * MIN);
+    lab.core.summarizer.set_test_probe(Arc::new(|_: &str| {}));
+    assert!(lab.fake.inputs().is_empty() && lab.outcomes().is_empty(), "no call, no row: {:?}", lab.outcomes());
+    assert_eq!(lab.rows("A"), 1, "nothing consumed");
+    // the next look picks with the new generation
+    lab.check(t + 21 * MIN);
+    assert_eq!(lab.outcomes(), ["written"]);
+}
+
+#[test]
 fn a_row_gone_before_the_dispatch_is_no_call_and_one_gone_at_the_apply_discards_the_outcome() {
     let lab = Lab::new(json!({}));
     let (t, tp) = (lab.t, lab.transcript("a"));

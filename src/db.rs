@@ -9,7 +9,7 @@ pub const SCHEMA_VERSION: &str = "14";
 pub const TOKENIZER_VERSION: &str = "1";
 
 const PRAGMAS: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;
-PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;";
+PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-32768;";
 
 const SCHEMA: &str = "
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
@@ -238,7 +238,7 @@ CREATE INDEX memory_ckpt_worktree ON memory(project_id, worktree_id, occurred_ms
 CREATE INDEX memory_ckpt_branch ON memory(project_id, worktree_id, branch, seq) WHERE kind='checkpoint' AND state='active';
 CREATE INDEX memory_ckpt_session ON memory(project_id, worktree_id, host, session_id, seq) WHERE kind='checkpoint' AND state='active';
 CREATE INDEX memory_dec_trust ON memory(project_id, trust, verified_ms, seq) WHERE kind='decision' AND state='active';
-CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, expires_ms) WHERE kind='decision' AND state='active';
+CREATE INDEX memory_delta ON memory(project_id, seq, host, session_id, expires_ms) WHERE kind IN ('decision','preference') AND state='active';
 CREATE INDEX standing_order ON memory(project_id, verified_ms, seq) WHERE state='active' AND standing=1;
 CREATE INDEX decision_history ON memory(project_id, topic_key, revision) WHERE topic_key IS NOT NULL;
 CREATE INDEX chain_history ON memory(thread, revision) WHERE thread IS NOT NULL;

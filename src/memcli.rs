@@ -260,6 +260,9 @@ pub fn forget(call: Call, ui: &mut dyn Ui, body: Value) -> Result<bool, String> 
     if let Some(u) = v["restore_until"].as_i64() {
         ui.say(&format!("restore with `membaton restore {root}` until {}", Zone::detect().at(u)));
     }
+    if let (Some(e), Some(t)) = (v["entries_removed"].as_u64(), v["turns_consumed"].as_u64()) {
+        ui.say(&format!("handoff entries removed: {e}; waiting turns left without a summary: {t}"));
+    }
     if v["documents_may_hold_copies"] == true {
         ui.say("A handoff document may still hold a copy of the forgotten text: run `membaton handoff show`, and `membaton handoff clear --yes` to delete its goal and items.");
     }

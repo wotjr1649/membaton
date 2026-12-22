@@ -379,3 +379,186 @@ fn e14_live_decisions_of_the_old_schema_are_carried_over() {
     let found = b.call(&cx, "memory_recall", json!({"query": "kestrel"}));
     assert_eq!(k::ids(&found).len(), 3, "recalled as before: {found}");
 }
+
+// ---- 6. Knowledge items: E4, E5, E6, E8 for handoff entries and E13 ----
+
+use crate::reach::{add, closed_turn, doc, edit, entries, forget, prompt_acked, start, waiting};
+use common::harness::{Fake, claude_start};
+
+/// A new Claude session's start block.
+fn claude_block(b: &Bed, sid: &str) -> String {
+    let p = Fake::start();
+    b.env.hook_ok("session-start", &claude_start(sid, &b.repo, &p))["output"].as_str().unwrap_or("").to_string()
+}
+
+/// Everything a session of either host can read of the project: recall, a new start block of each, the document it is answered with
+/// and the one `handoff show` prints.
+fn read_everywhere(b: &Bed, by: [&k::Who; 2], query: &str, n: &str) -> String {
+    let mut out = String::new();
+    for who in by {
+        out += &b.call(who, "memory_recall", json!({"query": query})).to_string();
+        out += &doc(b, who);
+    }
+    out += &start(b, &format!("cx-{n}"));
+    out += &claude_block(b, &format!("cl-{n}"));
+    out + &b.cli("handoff-show", json!({})).to_string()
+}
+
+#[test]
+fn e4_a_corrected_value_is_in_no_recall_injection_or_entry_that_records_it() {
+    let mut b = Bed::new("e4");
+    let (cx, cl) = (b.codex("cx"), b.claude("cl"));
+    let cases = [
+        ("format", "report format", "Reports are written as fixedwidth tables.", "Reports are written as csv tables.", "fixedwidth", "csv"),
+        ("option", "export option", "The export option is --dumpall.", "The export option is --snapshot.", "--dumpall", "--snapshot"),
+        ("parts", "report rule", "Amounts are in won. Rows sort by quantity.", "Amounts are in won. Rows sort by total.", "by quantity", "Amounts are in won"),
+    ];
+    for (n, (topic, title, old, new, gone, kept)) in cases.into_iter().enumerate() {
+        let id = k::id(&b.write(&cx, json!({"topic_key": topic, "title": title, "body": old})));
+        // one entry names the item, one says its words
+        add(&b, &cl, "agreed", &format!("mem:{id} agreed as {gone}"));
+        add(&b, &cx, "changed", old);
+        add(&b, &cx, "tried", &format!("step {n} done"));
+        assert!(read_everywhere(&b, [&cx, &cl], title, &format!("before-{n}")).contains(gone), "{gone} is there before");
+        let running = format!("running-{n}");
+        b.codex(&running);
+        b.write(&cx, json!({"id": id, "title": title, "body": new}));
+        // the prompt delta of a session that was running
+        let delta = prompt_acked(&b, &running, "t1");
+        assert!(delta.contains(title) && !delta.contains(gone), "{gone}: {delta}");
+        let now = read_everywhere(&b, [&cx, &cl], title, &format!("after-{n}"));
+        assert!(!now.contains(gone), "{gone}: {now}");
+        assert!(now.contains(kept), "{kept}: {now}");
+        assert!(now.contains(&format!("step {n} done")), "an entry of no item stays: {now}");
+    }
+}
+
+#[test]
+fn e5_a_forgotten_item_leaves_no_trace_with_excerpts_waiting_and_after_a_restart() {
+    let mut b = Bed::new("e5");
+    let (cx, cl) = (b.codex("cx"), b.claude("cl"));
+    let secret = k::id(&b.write(&cx, k::item("fact", "ptarmigan notes", "the ptarmigan lives at nine")));
+    add(&b, &cl, "agreed", &format!("mem:{secret} ptarmigan at nine"));
+    add(&b, &cx, "changed", "the ptarmigan lives at nine");
+    add(&b, &cx, "tried", "unrelated step");
+    let reader = b.codex("reader");
+    b.get(&reader, secret);
+    for sid in ["cx", "reader"] {
+        closed_turn(&b, sid);
+    }
+    let late = b.codex("late");
+    forget(&b, &cx, secret);
+    // (a summary running is judged in `digest.rs`, where a backend answers; what waited here is never summarized)
+    assert_eq!((waiting(&b, "cx"), waiting(&b, "reader")), (0, 0));
+    for n in ["now", "restarted"] {
+        let seen = read_everywhere(&b, [&cx, &cl], "ptarmigan", n) + &prompt_acked(&b, "late", n);
+        assert!(!seen.contains("ptarmigan"), "{n}: {seen}");
+        assert!(seen.contains("unrelated step"), "{n}: {seen}");
+        let (refused, text) = b.raw(&late, "memory_get", json!({"id": secret}));
+        assert!(refused || !text.contains("ptarmigan"), "{n}: {text}");
+        b.env.restart().unwrap();
+    }
+}
+
+#[test]
+fn e6_another_projects_text_appears_in_no_read_and_no_entry_records_it() {
+    let mut b = Bed::new("e6");
+    let (cx, cl) = (b.codex("cx"), b.claude("cl"));
+    let other = b.repo.parent().unwrap().join("elsewhere");
+    common::new_repo(&other);
+    b.env.hook_ok("session-start", &hreq("codex", "session-start", "there", &other));
+    let marked = k::id(&b.env.call_ok(Era::Init, "decision_upsert", json!({"topic_key": "m", "title": "quetzal marked", "body": "quetzal body"}), None, Some("there")));
+    b.env.call_ok(Era::Init, "handoff_edit", json!({"goal": "quetzal goal", "add": {"agreed": ["quetzal entry"]}}), None, Some("there"));
+    let seen = read_everywhere(&b, [&cx, &cl], "quetzal", "a") + &prompt_acked(&b, "cx", "t1");
+    assert!(!seen.contains("quetzal"), "{seen}");
+    for who in [&cx, &cl] {
+        let (refused, text) = b.raw(who, "memory_get", json!({"id": marked}));
+        assert!(refused && !text.contains("quetzal"), "{text}");
+        let (refused, text) = b.raw(who, "handoff_edit", json!({"add": {"agreed": [format!("mem:{marked} borrowed")]}}));
+        assert!(refused, "{text}");
+        assert!(!text.contains("quetzal"), "{text}");
+    }
+    // the same words written here record nothing of the other project
+    add(&b, &cx, "agreed", "quetzal marked");
+    assert_eq!(entries(&b).into_iter().filter(|(t, s)| t == "quetzal marked" && s.is_none()).count(), 1);
+    assert_eq!(b.int("SELECT count(*) FROM item_shown s JOIN memory m ON m.id = s.memory_id JOIN session x USING (host, session_id) WHERE x.project_id <> m.project_id"), 0);
+}
+
+#[test]
+fn e8_each_entry_expires_on_its_day_and_reads_repeats_other_edits_and_commits_extend_nothing() {
+    let mut b = Bed::new("e8-entries");
+    let (cx, cl) = (b.codex("cx"), b.claude("cl"));
+    b.tracked("a.txt", b"alpha\n");
+    let commit = |b: &Bed, m: &str| b.git(&["-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", m]);
+    commit(&b, "a");
+    edit(&b, &cx, json!({"goal": "first goal", "add": {"open": ["first step"]}}));
+    let days_left = |b: &Bed, text: &str| b.int(&format!("SELECT (expires_ms - written_ms + {H}) / {D} FROM handoff_item WHERE text='{text}'"));
+    let expiry = |b: &Bed, text: &str| b.int(&format!("SELECT expires_ms FROM handoff_item WHERE text='{text}'"));
+    let first = (expiry(&b, "first step"), b.int("SELECT goal_expires_ms FROM handoff"));
+    assert_eq!(days_left(&b, "first step"), 30);
+    moved(&mut b, 20);
+    let cl = {
+        drop(cl);
+        b.claude("cl-20")
+    };
+    for _ in 0..5 {
+        doc(&b, &cx);
+        doc(&b, &cl);
+    }
+    edit(&b, &cl, json!({"goal": "first goal", "add": {"open": ["first step"]}}));
+    add(&b, &cl, "open", "second step");
+    commit(&b, "b");
+    assert_eq!((expiry(&b, "first step"), b.int("SELECT goal_expires_ms FROM handoff")), first);
+    moved(&mut b, 31);
+    let cl = b.claude("cl-31");
+    let now = doc(&b, &cl);
+    assert!(!now.contains("first step") && !now.contains("first goal") && now.contains("second step"), "{now}");
+    moved(&mut b, 51);
+    let cl = b.claude("cl-51");
+    assert_eq!(edit(&b, &cl, json!({}))["document"], json!("(empty)"));
+    let block = start(&b, "cx-51");
+    assert!(!block.contains("step") && !block.contains("goal"), "{block}");
+}
+
+#[test]
+fn e13_writes_on_one_topic_end_in_the_stated_order_and_no_conflicted_item_is_injected() {
+    let mut b = Bed::new("e13");
+    let (cx, cl) = (b.codex("cx"), b.claude("cl"));
+    let unaware = b.codex("unaware");
+    let aware = b.codex("aware");
+    let namer = b.codex("namer");
+    b.codex("running");
+    let topic = |b: &Bed, w: &k::Who, body: &str| b.write(w, json!({"topic_key": "sort", "title": format!("sort by {body}"), "body": body}));
+    let first = k::id(&topic(&b, &cx, "osprey"));
+    // a stale revision
+    assert!(b.refused(&cl, json!({"topic_key": "sort", "title": "sort late", "body": "late", "expected_revision": 9, "expected_state": "active"})).contains(&first.to_string()));
+    // a session shown the item replaces it
+    b.get(&aware, first);
+    let second = k::id(&topic(&b, &aware, "merlin"));
+    assert_eq!(b.row(first).0, "superseded");
+    // a session that did not know the active item but names it replaces it too
+    let named = k::id(&b.write(&namer, json!({"id": second, "title": "sort by falcon", "body": "falcon"})));
+    assert_eq!((b.row(second).0, b.row(named).0), ("superseded".to_string(), "active".to_string()));
+    // a session that did not know the item and names nothing: both stay, in conflict, and neither is injected
+    let third = k::id(&topic(&b, &unaware, "kite"));
+    assert_eq!((b.row(named).0, b.row(third).0), ("active".to_string(), "active".to_string()));
+    let shown = |b: &Bed, n: &str| start(b, &format!("cx-{n}")) + &claude_block(b, &format!("cl-{n}"));
+    let block = shown(&b, "conflict");
+    assert!(!block.contains("sort by falcon") && !block.contains("sort by kite"), "{block}");
+    // nor in the prompt delta of a session that was running, which carries what else changed
+    b.write(&cx, json!({"topic_key": "colour", "title": "colour by wren", "body": "wren"}));
+    let delta = prompt_acked(&b, "running", "t1");
+    assert!(delta.contains("colour by wren") && !delta.contains("sort by falcon") && !delta.contains("sort by kite"), "{delta}");
+    // a confirmed write by id ends it
+    let fourth = k::id(&b.write(&cx, k::quoted(json!({"id": named, "title": "sort by harrier", "body": "harrier"}))));
+    assert_eq!((b.row(named).0, b.row(third).0), ("superseded".to_string(), "superseded".to_string()));
+    assert!(shown(&b, "ended").contains("sort by harrier"));
+    // an unverified write against the confirmed item is kept beside it as the conflicted one, which is not injected
+    let beside = k::id(&b.write(&cl, json!({"id": fourth, "title": "sort by goshawk", "body": "goshawk"})));
+    assert_eq!((b.row(fourth).0, b.row(beside).0), ("active".to_string(), "active".to_string()));
+    let block = shown(&b, "beside");
+    assert!(block.contains("sort by harrier") && !block.contains("sort by goshawk"), "{block}");
+    // and a confirmed write by topic ends that
+    b.write(&cx, k::quoted(json!({"topic_key": "sort", "title": "sort by buzzard", "body": "buzzard"})));
+    assert!(shown(&b, "last").contains("sort by buzzard"));
+}
