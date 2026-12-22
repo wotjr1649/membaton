@@ -1,0 +1,125 @@
+# Knowledge core
+
+The contract for MemBaton's long-term memory: what is stored, how it is checked, corrected, found and removed. Decisions: [U238](decisions.md#u238) to [U245](decisions.md#u245).
+
+**Status: approved, not built.** The stages of [change 0032](../changes/0032-general-memory/plan.md#stages-after-this-change) build it. Until a stage ships, the contract in the last table stays in force for what exists, and this file binds only new work.
+
+## Units
+
+- A **source** is where a claim came from: the bounded excerpts of a closed turn ([capture](summarizer-runs.md#capture)), a direct record by an agent or the CLI, or, from T5, a document or tool output the user put on an allow-list. An excerpt's text is deleted once used; the item keeps its origin (host, session, turn, time) without text.
+- An **item** is one claim, small enough that correcting it leaves every other claim alone.
+- A **relation** is `supersedes` (item to item) or `derived_from` (item to source or item). There is no other graph.
+
+| Kind | Holds |
+| --- | --- |
+| `decision` | What was chosen and why, when no committed document says it |
+| `fact` | How something works, when finding out again is costly |
+| `lesson` | What failed or worked, under which condition, and when to try again |
+| `reference` | Where an answer is (path, commit, address) and what it answers |
+| `preference` | How the user wants to work; always standing |
+| `work` | Unfinished work of one worktree: goal, changed, agreed, tried, open, next |
+
+An item has a kind, a scope, an optional topic, a title, a body, search words, a state, a verification, a standing mark, a revision, a writer, its anchors, the time the claim holds from and to when known, and its recorded, verified and expiry times.
+
+A `decision` can be **standing** and a `preference` always is. The rules of [standing decisions](storage.md#standing-decisions) apply to both unchanged: the strong quote that makes one, the topic's pair, the admission limits, retirement, restoration, labels and notices. A conflict, drift or age only labels a standing item and never hides it.
+
+An **anchor** is a repository path, a number of lines and the digest of those lines. The writer gives the path, the first line and the count; the daemon reads the lines itself when the item is written, only from a tracked text file of the bound worktree, and stores no repository text. The path guards of [storage](storage.md#standing-decisions) (Labels) apply: a path is relative without `..`, and a reparse point or a failed read is no evidence either way. An anchor holds while the file contains the same run of lines, wherever it moved. An item has at most five, of at most 200 lines each. An anchor cites text that shows the claim, so a decision not carried out yet has none and code changes cannot make it drift.
+
+## State and verification
+
+State is `active`, `superseded`, `retired` or `forgotten`; expiry is a time, not a state. Only active, unexpired items of the session's scope are recalled or injected.
+
+| Verification | Meaning | Search | Injection |
+| --- | --- | --- | --- |
+| `confirmed` | The user's typed words or CLI command support it | yes | yes |
+| `anchored` | The cited lines were read and matched | yes | yes |
+| `unverified` | Neither | with its label | yes |
+| `drifted` | A cited run of lines is gone or changed | with its label | no |
+| `conflicted` | Another item says otherwise and neither replaces the other ([below](#writing-and-correcting)) | with its label and the other id | no |
+
+- Until T4 a session start and the prompt delta carry `decision` items as they carry decisions today, and `preference` items with the standing decisions. `fact`, `lesson` and `reference` are found by search only, also after T4.
+- Only two things verify: [typed user text](transcript.md#typed-user-text) or a CLI command, and a record written again whose anchors the daemon finds in place at that moment.
+- Reading, injection, an agent's assurance, an edit of another item and a new commit alone never verify.
+- A read may find an `anchored` item `drifted`. That is judged for the worktree that reads, since another branch can still hold the lines, and the label goes when the lines are back there. The check is bounded, and an item not checked in time is shown as `anchored`. Nothing a read does extends an item.
+- A new revision has only the verification and the anchors its own write earns, else it is `unverified`; nothing is carried over from the one before.
+- `conflicted` ends with a write that supersedes one of the two by id, on the user's words, or when the other item expires or is no longer active.
+
+## Lifetimes
+
+| Memory | Without verification | When verified | Longest |
+| --- | --- | --- | --- |
+| Turn excerpt | Until used, at most 30 days | Not extended | 30 days |
+| `work` | 30 days from its own last edit | An edit of that item only | None |
+| `decision`, `fact`, `lesson`, `reference` | 90 days from the first record | 90 days from then | 365 days from the first record |
+| Standing `decision`, `preference` | No time limit | | Until the user changes or retires it |
+
+- Except for `work`, a new revision that is not verified inherits its predecessor's expiry, so rewriting alone never extends a claim. A record after expiry starts anew.
+- The 30 days are the default of `retention.checkpoint` and the 90 days of `retention.decision` ([settings](settings.md)); the 365 days are fixed.
+- An edit of one `work` item renews that item and no other. Adding text an item already holds is not an edit.
+- Grace after expiry or forget (7 days), standing grace (90 days), backups (30 days), the clock rule and the deletion hold are those of [storage](storage.md#lifetime-rules).
+
+## Writing and correcting
+
+- Items come from an agent's direct record, the CLI and, from T2, the summarizer. All pass today's sanitization, redaction and [memory language](storage.md#memory-language) rules.
+- A correction supersedes the old item in the transaction that writes the new one, by topic or by id. A write that names an id or revision other than the active item's is refused with the current one, as today. Any other write on the topic of an active item supersedes it, with these exceptions, looked at in this order:
+  1. The active item is standing or was entered through the CLI: today's protection holds ([storage](storage.md#standing-decisions)).
+  2. The new claim's source is older than the active item's: nothing is stored. A late turn never undoes newer knowledge. The time of a source is the write for a direct record and the turn's close for an excerpt.
+  3. The active item is `confirmed` and the write is not: the active item stays as it is, and the new one is stored `conflicted`.
+  4. The write names neither the active item's id nor its revision, and comes from another session that began before the active item was recorded, so it may not have known it, and the write is not `confirmed`: both become `conflicted`.
+- The writer supplies **search words**: one line of at most 160 characters, in English and the user's language, with the names, synonyms and terms someone would search by. They pass redaction, are indexed, and are never shown, injected or used as evidence. An item without them is stored; [doctor](distribution.md#doctor) shows the share that lacks them, and the summarizer adds them when it next handles that project, in a call it makes anyway.
+- **Recalled memory is not new knowledge.** The summarizer is told which items a session was shown. Repeating one stores nothing and verifies nothing. From T3, a turn that read another project's memory gives only the user's typed text as a source, to items and to the handoff document alike.
+
+## Search
+
+- [Search](search.md) stays as it is, Korean syllables and exact identifiers included, over title, body and search words.
+- From T1 a call may give up to four wordings of one question. Each is searched alone, its first ten results are joined by reciprocal rank fusion (k = 60), and scope, state and expiry apply as always. A call with one exact identifier keeps today's exact recall.
+- A result is an index entry: id, kind, title, preview, date and verification. The body, origin and anchors come by id. A result is a candidate, not an answer: search also returns entries for questions the memory cannot answer.
+- **Vectors** ([U241](decisions.md#u241)): no index, model or runtime is built. If the owner adopts one, it is a derived index that can be deleted and rebuilt from the items, keyed by item revision and by a digest of weights, tokenizer, pooling, prefixes and dimensions. One generation is active; a new one is filled in the background and switched in one transaction, and the old one kept until then. Forgetting removes vectors in its own transaction, search works without the index, and the model runs locally on the CPU from a file pinned by digest. The question reopens when [evaluation](evaluation.md) E1 says so.
+
+## Scope
+
+- An item belongs to one project; `work` also to one worktree. Injection and an ordinary search cover the session's project only.
+- **Another project, on request (T3).** `memory_recall` may name one other project when the user typed that project's name in the current session. The answer carries the project's name and each entry's date. It is read-only: nothing is copied, renewed or changed.
+  - A project's name is the final folder name of its main worktree, or of the folder that holds its `.membaton` marker, compared after NFC and without case; a name of one character never matches.
+  - It must stand in the spans that count as [typed user text](transcript.md#typed-user-text), without the length limit of a quote. The character before it and the one after it must not be a letter, a digit, `_` or `-`, except that Hangul may directly follow a name that does not itself end in Hangul, as a particle does. A name in pasted text, a tool result or only in the call does not count.
+  - The detail of an entry by id passes the same checks in the same session. Any other id of another project stays "not found".
+- A name that is not confirmed, or that fits several projects, returns a request to ask the user and names no project the user did not type. The user can close a project to such reads, and a session with memory off has none.
+- **Personal items (T5)** apply to every project. They are made only by promoting an item on the user's words, keep its origin, and can be withdrawn. Nothing is promoted automatically.
+
+## Forgetting
+
+- Who may forget, and how a forget is restored, stay as the forget rules of [storage](storage.md#lifetime-rules) say: an agent forgets only what agents wrote, and a forget can be restored within grace. A restore brings back neither removed handoff entries nor consumed excerpts.
+- One transaction hides the item, its chain, every item derived from it, and their search words and index rows, with today's plan and confirmation when others are affected. These keep the item from being written back:
+  - Today's topic and event tombstones stay, and the summarizer's writes respect them as an agent's do. Forgetting an item without a topic leaves one on the digest of its normalized title and body, which every write checks in the same way.
+  - A generation number is raised, so a summary already running is refused.
+  - Waiting excerpts of every session that wrote the item or was shown it are consumed without a summary, as a clear does today, and the answer says how many. Other sessions' excerpts go on.
+- Handoff entries that record the item go in the same transaction (next section).
+- Purge deletes the same set at once. The answer names what can remain: host transcripts, and backups until their own expiry.
+
+## The handoff
+
+Until T4 the handoff document stays, with the changes the owner placed at T1 and T2 ([U245](decisions.md#u245)):
+
+- **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, never makes the document look finished, and is deleted by prune `retention.grace` later; `retention apply` recomputes each.
+- **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting or superseding the item removes the entry in the same transaction. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
+- **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one.
+
+From T4 the document a session starts with is rendered from the worktree's `work` items and the project's standing items, so it holds no second copy, within the budgets of [injection](injection.md). It never states that work is finished because a section is empty. Whether `work` needs a named task boundary is decided there, on evaluation E10.
+
+## Cost
+
+- One daemon, one database, five MCP tools at most, inside the [fixed cost](mcp-tools.md) of today.
+- Every model call is counted with its tokens and its outcome: stored, corrected, nothing new, rejected, failed. T2 reports at least 14 days of real use in counts only, and the owner then sets a cap ([U243](decisions.md#u243)).
+
+## Moving to the core
+
+- Each stage's schema change is additive until T4 and makes one backup first. Live decisions become `decision` items with their id, revision, writer, times, expiry and standing mark; standing ones and those written by the user are `confirmed`, the others `unverified`. Nothing is extracted again.
+- Legacy checkpoints stay readable until their own expiry and never enter the core ([U244](decisions.md#u244)).
+
+| Stage | Kinds written, and by whom | Replaces or extends |
+| --- | --- | --- |
+| T1 | All but `work`, by agents and the CLI | Decision rows, their lifetime and forget rules ([storage](storage.md)), except the standing rules, which stay; the record, detail and forget tools and the wordings of a recall ([mcp-tools](mcp-tools.md)); indexed text ([search](search.md)); renewal and copies in the handoff document |
+| T2 | `decision`, `fact`, `lesson`, `reference`, also by the summarizer | What a run reads and changes ([summarizer-runs](summarizer-runs.md)) |
+| T3 | As before | Index entries and their detail; the block on other projects ([network-auth](network-auth.md), [scope-session](scope-session.md)) |
+| T4 | `work` | Handoff documents ([storage](storage.md#handoff-documents)), [injection](injection.md), [delivery](delivery.md); legacy checkpoint reading |
+| T5 | Personal items | Personal scope and allow-listed sources |

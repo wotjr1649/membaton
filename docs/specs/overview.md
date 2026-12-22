@@ -1,30 +1,40 @@
 # Overview
 
-The goals, success criteria, constraints, scope limits and rationale of MemBaton, a Rust tool that lets Claude Code and Codex share project work memory.
+The goals, success criteria, constraints, scope limits and rationale of MemBaton, a local long-term knowledge tool that Claude Code and Codex share.
 
 ## What the memory is
 
-MemBaton's memory is a small handoff buffer ([U63](decisions.md#u63)). It carries only the work state that the repository and git do not hold: uncommitted changes, failed attempts, running work, the next step and the user's corrections. Committed documents and git history are pointed to by path or commit, never restated.
+MemBaton keeps what a user and their agents learn while working, so that a later session, on either host, can find it, correct it and delete it ([U238](decisions.md#u238)). Handing unfinished work from one session to the next is one use of it.
+
+| | What | Why |
+| --- | --- | --- |
+| Stored | Decisions and corrections with their reason; facts and lessons that are costly to work out again; references; the user's preferences; unfinished work | Nothing else holds them |
+| Looked up when needed | Code structure, committed documents, git history, whether tests pass now | The repository is the truth; memory points to it by path or commit and never restates it |
+| Never stored | Secrets, whole conversations, unselected tool output, a model's guess that the user approved something | Cost, privacy, and no authority from memory |
+
+The [knowledge core](knowledge.md) is the contract for this. It is built in stages; until a stage ships, the product is the handoff document of each worktree and the project's decisions, as [storage](storage.md) describes.
 
 ## Goals
 
-1. Claude Code and Codex share the valid working memory of the same project in both directions.
-2. No legacy memory piles up. Every memory follows rules for expiry, supersession and deletion.
-3. Earlier work is kept for a set period as one living handoff document per worktree, a handoff buffer: only the work state that the repository and git do not hold, as defined above ([U234](decisions.md#u234)).
-4. Search works on mixed Korean, English and code identifiers.
+1. Claude Code and Codex share the valid knowledge of the same project in both directions.
+2. Knowledge outlives the next handoff, and every item has an origin, a verification, a lifetime and a way to be corrected and deleted. No legacy memory piles up.
+3. A session that takes over unfinished work starts from its current state ([U234](decisions.md#u234)).
+4. Search works on mixed Korean, English and code identifiers, also when the question and the memory are in different languages.
 5. It runs on native Windows 11 as a single Rust executable.
 
 ## Success criteria
 
-The number of stored memories is not a success criterion.
+The number of stored memories is not a success criterion. The scenarios and marks are in [evaluation](evaluation.md).
 
 | Metric | Criterion |
 | --- | --- |
-| Handoff accuracy | Share of sessions handed to the other host that correctly pick up the goal, unfinished work and next action |
-| Stale decision reappearance | Number of times an expired or superseded memory appears in the recall or injection path: 0 |
-| Cross-project leakage | Number of times another project's memory was injected: 0 |
+| Recall | Natural questions in Korean and English and exact identifiers find their item (E1 to E3) |
+| Stale reappearance | A corrected, expired or forgotten item in a recall or injection: 0 (E4, E5, E8) |
+| Cross-project leakage | Another project's memory shown without the user typing its name: 0 (E6) |
+| Handoff accuracy | Sessions that take over pick up the goal, unfinished work and next action, no worse than the last evaluation (E11) |
+| No harm | Unrelated memory does not make a solvable task fail (E9) |
 | Resident cost | One resident process, the daemon; each open session adds only its small MCP relay, which ends with the session ([U53](decisions.md#u53)) |
-| Token cost | Measure the fixed per-session cost (tool descriptions) and the injected amount with metrics, and compare with claude-mem |
+| Token cost | Fixed cost inside its limit; injected amount and summarizer tokens measured, then capped by the owner (E12, [U243](decisions.md#u243)) |
 
 ## Constraints
 
@@ -39,8 +49,9 @@ The number of stored memories is not a success criterion.
 
 ## Out of scope
 
-- Embeddings, vector DB, knowledge graph, multi-PC sync, and a web UI other than the read-only loopback dashboard of [U58](decisions.md#u58)
-- Collecting and re-summarizing all tool output
+- A vector index and an embedding model, unless the owner reopens the question on its declared condition ([U241](decisions.md#u241)); a vector or graph database in any case
+- Multi-PC sync, and a web UI other than the read-only loopback dashboard of [U58](decisions.md#u58)
+- Collecting and re-summarizing all tool output; selected tool output and documents enter only by allow-list ([U240](decisions.md#u240))
 - Skills and procedural-knowledge bundles ([D17](decisions.md#d17), [U65](decisions.md#u65))
 - Windows service registration
 - Retroactively removing deleted memories from the context of an already-open host session
@@ -48,6 +59,18 @@ The number of stored memories is not a success criterion.
 ## Rationale
 
 Facts behind the decisions in [decisions.md](decisions.md).
+
+### A general knowledge tool with narrow defaults (U238, U239, U242)
+
+- Broad memory harms easily. [MemDev-Bench](https://arxiv.org/abs/2610.27524) reports failures on tasks an agent would otherwise solve, more often with unrelated history, and traces them to reuse without checking that the memory applies. In a [study of replaced facts](https://arxiv.org/html/2610.36308), one obsolete version of a fact did far more damage than an unrelated one. So defaults are the current project, small injection, labels for what is unchecked, and correction that removes the old value.
+- No study was found that measures transfer between projects cleanly, so another project's memory is read only on the user's request.
+- Expiry counts from verification and not from use, because a memory that is read often is not therefore true.
+
+### Search words instead of an embedding model (U241)
+
+- Published comparisons disagree: word search beats small embedding models on some conversation benchmarks, and embedding models are far better when a question and its answer are in different languages.
+- On synthetic Korean and English records, search words written with each item closed that gap: recall@5 on natural questions rose from 0.858 to 0.988 with rewritten queries, and the local models tested then added at most 0.025. With half the items lacking search words, they still added 0.044 to 0.065. The records, questions and words came from one vendor's models, so the question has a reopening condition ([evaluation](evaluation.md)).
+- Every combination of model and runtime tested broke at least one limit on size, dependencies, memory or time that was set beforehand.
 
 ### Limits of the preserved original chat (D1)
 

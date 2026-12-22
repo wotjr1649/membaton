@@ -14,6 +14,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 | Summarizer | [summarizer-runs](summarizer-runs.md), [summarizer-backends](summarizer-backends.md) |
 | Search, CLI | [search](search.md), [cli](cli.md) |
 | Release, install, setup, update, uninstall, doctor | [distribution](distribution.md) |
+| Long-term knowledge: items, verification, lifetimes, scope, stages | [knowledge](knowledge.md), [evaluation](evaluation.md) |
 | Goals, constraints, scope limits | [overview](overview.md) |
 
 ## Changes
@@ -22,7 +23,7 @@ The contract for how MemBaton is changed, checked, reviewed and released, and wh
 - The user opens changes, one at a time; a paused one does not count. With none open, propose the newest closed `status.md`'s next action and start it only when the user agrees (a scope decision), unless the request already names it.
 - When behavior, schema, dependencies or stages change, update the change's documents before the code.
 - At the close, proven contracts move into `docs/specs/` and new user decisions into [decisions](decisions.md); `status.md` names the next action. Closed change folders are records.
-- A recorded decision is one row with its anchor (`<a id="u97"></a>U97`), its current effect and its contract location; an amendment is folded into the row it changes and names the new id; the reasons stay in Git and private evidence. Contracts cite decision ids through anchors, as `[U41](decisions.md#u41)` ([U7](decisions.md#u7), [U96](decisions.md#u96)).
+- A recorded decision is one short line under its topic in [decisions](decisions.md), with its anchor (`<a id="u97"></a>U97`), its current effect and its contract location; an amendment changes the line it amends and names the new id; the reasons stay in Git and private evidence. [Decision history](decisions-history.md) holds the full rows up to change 0032 and is not extended. Contracts cite decision ids through anchors, as `[U41](decisions.md#u41)` ([U7](decisions.md#u7), [U96](decisions.md#u96)).
 
 ## Gates
 
