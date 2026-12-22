@@ -365,8 +365,8 @@ try {
     # 0012 P8, kept for the legacy rows of 0028 spec 7 (self-check only; run from a shell whose job allows breakaway).
     # 1) The previous release (v0.5.3, the origin tag's commit) in a detached worktree with its own target folder under this
     #    run's folder runs its own h11 set, which leaves a schema 4 test home with real checkpoints (A; B from A; C from B and A).
-    # 2) The current debug build opens that home (daemon run --home, no summarizer backend): schema 13, one .v4-*.bak backup, the direct
-    #    sources kept, every checkpoint state unchanged, and no handoff document made (0029: the migration seeds nothing).
+    # 2) The current debug build opens that home (daemon run --home, no summarizer backend): schema 14, one .v4-*.bak backup, the direct
+    #    sources kept, every checkpoint state and the tombstone count unchanged, and no handoff document made (0029: the migration seeds nothing).
     # 3) Forget of A through the CLI and then through MCP (bound to the old session of B): a plan that changes nothing, then the confirmed
     #    cascade forget, then restore to the state before. Nothing writes a checkpoint, retires one or sends a receipt any more, so the
     #    old release's retire and receipt checks have no counterpart here. p8.json records ids, states and counts only; the worktree and
@@ -405,7 +405,7 @@ try {
       function Docs($q) { ($q.documents | ForEach-Object { "$($_.worktree_id):$($_.revision):$($_.items)" }) -join ' ' }
       function Mcp($sid, $tool, [string[]]$kv) { & $py -I (Join-Path $here 'p8_mcp.py') $mb $mbHome $sid $tool @kv | ConvertFrom-Json }
       $pre = Q
-      $p.before = [ordered]@{ schema = $pre.schema_version; source_rows = @($pre.sources).Count; sources_B = Src $pre $B; sources_C = Src $pre $C }
+      $p.before = [ordered]@{ schema = $pre.schema_version; source_rows = @($pre.sources).Count; sources_B = Src $pre $B; sources_C = Src $pre $C; tombstones = $pre.tombstones }
 
       # 2. The current build opens the schema 4 home; no summarizer backend, so nothing is sent anywhere.
       & cargo build -q --manifest-path (Join-Path $repo 'Cargo.toml')
@@ -425,8 +425,8 @@ try {
       $p.daemon_pid = $daemon.Id
       $mig = Q
       $p.migrate = [ordered]@{ schema = $mig.schema_version; backups = @(Get-ChildItem -LiteralPath $mbHome -Filter 'membaton.db.v4-*.bak' | ForEach-Object Name)
-        source_rows = @($mig.sources).Count; sources_B = Src $mig $B; sources_C = Src $mig $C; states_unchanged = (States $pre) -eq (States $mig); documents = @($mig.documents).Count }
-      $p.migrate.pass = $mig.schema_version -eq '13' -and $p.migrate.backups.Count -eq 1 -and $p.migrate.sources_B -eq "$A" -and $p.migrate.sources_C -eq "$B" -and $p.migrate.states_unchanged -and $p.migrate.documents -eq 0
+        source_rows = @($mig.sources).Count; sources_B = Src $mig $B; sources_C = Src $mig $C; states_unchanged = (States $pre) -eq (States $mig); tombstones = $mig.tombstones; documents = @($mig.documents).Count }
+      $p.migrate.pass = $mig.schema_version -eq '14' -and $p.migrate.backups.Count -eq 1 -and $p.migrate.sources_B -eq "$A" -and $p.migrate.sources_C -eq "$B" -and $p.migrate.states_unchanged -and $p.migrate.tombstones -eq $p.before.tombstones -and $p.migrate.documents -eq 0
 
       Push-Location $work  # the memory commands take the project from the current folder
       try {

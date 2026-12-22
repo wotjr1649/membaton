@@ -2589,3 +2589,29 @@ fn a_failed_migration_to_14_rolls_back_and_the_older_schema_stays_usable() {
     drop(c);
     assert_eq!(db::meta_get(&db::open(&p).unwrap(), "schema_version").unwrap().as_deref(), Some("14"));
 }
+
+#[test]
+fn many_openers_of_a_schema_13_database_migrate_to_14_once() {
+    let dir = TempDir::new("race14");
+    let (home, _) = store_13(&dir);
+    let p = home.join("membaton.db");
+    let rows = strings(&Connection::open(&p).unwrap(), ROWS_13);
+    let gate = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    gate.wait();
+                    db::open(&p).map(drop)
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap().unwrap();
+        }
+    });
+    let c = db::open(&p).unwrap();
+    assert_eq!(db::meta_get(&c, "schema_version").unwrap().as_deref(), Some("14"));
+    assert_eq!(strings(&c, ROWS_13), rows);
+    assert_eq!(backups(&home).len(), 1, "one migration, one backup: a loser removes the backup it made");
+}

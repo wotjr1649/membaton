@@ -19,7 +19,7 @@ axum = "=0.8.9"
 clap = { version = "=4.6.10", features = ["derive"] }
 dunce = "=1.0.5"
 hmac = "=0.13.0"
-rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-streamable-http-server", "macros"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "=1.2.3"
 rusqlite = { version = "=0.44.0", features = ["bundled", "functions"] }
 serde = { version = "=1.0.230", features = ["derive"] }
