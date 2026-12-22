@@ -1,0 +1,160 @@
+{"id":"b001","keywords":"인스톨러 logging path 저장경로 AppData permission silent failure 권한 거부"}
+{"id":"b002","keywords":"auto-update 자동 갱신 folder file lock 잠금 점유 로그 경로"}
+{"id":"b003","keywords":"프로세스간 통신 명명된 파이프 control channel endpoint 연결 시간초과 autostart 자동 실행"}
+{"id":"b004","keywords":"event stream 이벤트 log follow 읽기 전용 one-way 접근 거부 capacity"}
+{"id":"b005","keywords":"orphan 고아 프로세스 termination 종료 subprocess zombie signal"}
+{"id":"b006","keywords":"orphan cleanup 손자 프로세스 tree termination 파일 잠금 lock 일시정지 상태 생성"}
+{"id":"b007","keywords":"링크 시간 최적화 compile time 빌드 속도 optimization settings executable footprint"}
+{"id":"b008","keywords":"distribution 배포 빌드 link-time optimization 최적화 설정 symbol"}
+{"id":"b009","keywords":"상태 확인 헬스체크 liveness endpoint localhost listen address 포트 번호"}
+{"id":"b010","keywords":"메트릭 수집기 monitoring 모니터링 empty graphs 잘못된 설정 swap 포트 번호"}
+{"id":"b011","keywords":"크래시 덤프 디버깅 minidump symbol path 심볼 debugger analysis"}
+{"id":"b012","keywords":"코어 덤프 debugging symbols 디버그 심볼 stack trace 스택 systemd crash"}
+{"id":"b013","keywords":"configuration hot-reloading 시그널 watch 감시 partial write 설정파일"}
+{"id":"b014","keywords":"configuration signal Win32 이벤트 설정파일 control command hot-reload"}
+{"id":"b015","keywords":"GitHub Actions 빌드 제한시간 time limit 의존성 캐시 pipeline workflow"}
+{"id":"b016","keywords":"GitHub Actions 제한시간 hanging 멈춤 pipeline 실행 시간 duration limit"}
+{"id":"b017","keywords":"git convention 컨벤션 message style 언어 English why 이유 subject-line"}
+{"id":"b018","keywords":"encoding 인코딩 Korean garbled 글자 깨짐 code page WriteConsoleW terminal"}
+{"id":"b019","keywords":"코드페이지 인코딩 compiler UTF8 컴파일 경고 CI machine 한국어 윈도우"}
+{"id":"b020","keywords":"byte order mark interpreter launch failure line one editorconfig deploy"}
+{"id":"b021","keywords":"오류 메시지 verbatim 원본 보고 translation reporting style summary paste"}
+{"id":"b022","keywords":"installer 설치 프로그램 packaging tool choice 선택 무인 업그레이드 Windows"}
+{"id":"b023","keywords":"무인 제거 uninstaller dialog popup 팝업 멈춤 message box suppress"}
+{"id":"b024","keywords":"minimum version 호환성 compatibility libc 빌드 환경 portable"}
+{"id":"b025","keywords":"libc version mismatch 버전 불일치 compatibility 호환성 배포 dynamic linking"}
+{"id":"b026","keywords":"릴리스 배포 순서 git unreleased checklist publish"}
+{"id":"b027","keywords":"redirect 인코딩 corrupted 깨진 파일 UTF16 바이너리 손상 pwsh output"}
+{"id":"b028","keywords":"PowerShell 스크립트 언어 선택 automation 자동화 shell preference"}
+{"id":"b029","keywords":"TUI 터미널 buffer display mode 화면 모드 history full-screen"}
+{"id":"b030","keywords":"화면 깨짐 wide character 문자 폭 rendering line wrap 크기 조절"}
+{"id":"b031","keywords":"깜빡임 console escape codes compatibility tearing 화면 갱신"}
+{"id":"b032","keywords":"inheritance hang 읽기 멈춤 never-ending read subprocess Windows 핸들 상속"}
+{"id":"b033","keywords":"subprocess output 교착 full 표준출력 버퍼 blocking concurrency"}
+{"id":"b034","keywords":"length limit 명령줄 최대치 too long linker argv"}
+{"id":"b035","keywords":"escaping 이스케이프 quoting command injection 특수문자 ampersand argv"}
+{"id":"b036","keywords":"종료 코드 crash missing 누락 linking startup failure 실행 안 됨"}
+{"id":"b037","keywords":"dependency check imports checklist linked libraries redistributable"}
+{"id":"b038","keywords":"flags 빌드 옵션 path leak 경로 노출 injection strip reproducible"}
+{"id":"b039","keywords":"linking 정적 링크 musl container 컨테이너 binary CGO_ENABLED"}
+{"id":"b040","keywords":"데이터 레이스 검사 go -race slow CI build 야간 auto-filed"}
+{"id":"b041","keywords":"파일 감시 limit exhausted ENOSPC no space left max_user_watches sysctl"}
+{"id":"b042","keywords":"debouncing 디바운스 중복 빌드 duplicate triggers filesystem notification"}
+{"id":"b043","keywords":"파일 변경 감지 안 됨 polling mode 폴링 Subsystem for Linux"}
+{"id":"b044","keywords":"dependency 라이브러리 추가 승인 approval ask before adding 패키지 preference"}
+{"id":"b045","keywords":"threading 동시성 concurrency 비동기 런타임 build time footprint"}
+{"id":"b046","keywords":"atomic replace 백신 retry exponential backoff 간헐적 권한 거부"}
+{"id":"b047","keywords":"MAX_PATH 긴 경로 length limit 레지스트리 application settings"}
+{"id":"b048","keywords":"embedded verify 리소스 추출 linker flag 검사 방법"}
+{"id":"b049","keywords":"daemon 데몬 환경 변수 variable command not found 서비스 설정"}
+{"id":"b050","keywords":"restart policy unit 자동 복구 crash loop supervisor"}
+{"id":"b051","keywords":"naming convention 빌드 디렉터리 output folder CMakePresets"}
+{"id":"b052","keywords":"CMakeCache.txt stale 캐시 삭제 switch reconfigure 컴파일러 변경 안 됨"}
+{"id":"b053","keywords":"Werror treat warnings errors 경고 lint 설정 pipeline"}
+{"id":"b054","keywords":"certificate 코드 사이닝 private key 보안 배포 관리"}
+{"id":"b055","keywords":"Authenticode server 타임스탬프 expired certificate signature verification"}
+{"id":"b056","keywords":"해시 hash SHA256 integrity 무결성 검증 줄바꿈 newline"}
+{"id":"b057","keywords":"config format 파일 포맷 coercion implicit conversion 선택 이유"}
+{"id":"b058","keywords":"파싱 오류 sequence 역슬래시 따옴표 quoting config"}
+{"id":"b059","keywords":"lookup precedence 우선순위 어디서 읽나 environment variable no merge"}
+{"id":"b060","keywords":"교착 상태 safety start method hang malloc 멀티프로세싱"}
+{"id":"b061","keywords":"메모리 할당자 memory usage 선택 failure performance footprint"}
+{"id":"b062","keywords":"sandbox 디렉터리 temp directory 환경 변수 guard isolation"}
+{"id":"b063","keywords":"address already in use ephemeral 0 bind flaky 간헐 실패 concurrent"}
+{"id":"b064","keywords":"불안정한 테스트 intermittent failure 재시도 금지 reproduction rate root cause"}
+{"id":"b065","keywords":"멈춤 backtrace 스레드 스택 덤프 debugger freeze diagnosis"}
+{"id":"b066","keywords":"permission denied Operation not permitted gdb 권한 kernel.yama"}
+{"id":"b067","keywords":"좀비 프로세스 waitpid reap exit status 자식 회수 leak"}
+{"id":"b068","keywords":"graceful shutdown 정상 종료 grace period signal timeout kill 플러시"}
+{"id":"b069","keywords":"shell 자동완성 tab autocomplete install location dotfile"}
+{"id":"b070","keywords":"자동완성 캐시 autocomplete stale compdump shell 갱신 안 됨"}
+{"id":"b071","keywords":"structured 구조화 로그 format 형식 timezone verbosity output"}
+{"id":"b072","keywords":"로그 로테이션 signal file disappeared 파일 핸들 descriptor"}
+{"id":"b073","keywords":"compile 크로스 컴파일 error toolchain arm rustc"}
+{"id":"b074","keywords":"signedness i8 u8 portability signedness-error"}
+{"id":"b075","keywords":"packaging 패키징 distribution 출시 채널 Debian installer"}
+{"id":"b076","keywords":"Debian smoke test 테스트 cleanup verify 컨테이너"}
+{"id":"b077","keywords":"스크립트 service account 계정 삭제 ownership 권한 재사용"}
+{"id":"b078","keywords":"답변 형식 evidence 증거 command output 종료 코드 verification"}
+{"id":"b079","keywords":"git fetch-depth tags missing wrong 버전 오류"}
+{"id":"b080","keywords":"캐시 키 invalidation Cargo.lock rustc version stale artifacts"}
+{"id":"b081","keywords":"업로드 재시도 횟수 지수 백오프 멱등성 content hash 아티팩트"}
+{"id":"b082","keywords":"다운로드 재시도 고정 지연 미러 설정 오류 retries 아티팩트"}
+{"id":"b083","keywords":"링커 링크 시간 단축 빌드 속도 서버 linker speed"}
+{"id":"b084","keywords":"링커 선택 디버그 심볼 크래시 리포트 인라인 프레임"}
+{"id":"b085","keywords":"콘솔 종료 신호 자식 프로세스 중단 안 됨 그룹 시그널"}
+{"id":"b086","keywords":"시그널 전달 정리 중 강제 종료 감독 프로세스 그룹 interrupt"}
+{"id":"b087","keywords":"들여쓰기 탭 코딩 스타일 indentation formatting preference 정렬"}
+{"id":"b088","keywords":"들여쓰기 스페이스 코드 포맷터 줄 길이 indentation style vendored"}
+{"id":"b089","keywords":"병렬 빌드 job 수 메모리 부족 OOM parallelism 컴파일"}
+{"id":"b090","keywords":"테스트 스레드 병렬도 제한 파일 디스크립터 too many files ulimit"}
+{"id":"b091","keywords":"토큰 교체 순서 secret rotation 비밀 값 폐기 스테이징 credential"}
+{"id":"b092","keywords":"배포 SSH 키 교체 절차 운영 공개키 rotation 프로덕션"}
+{"id":"b093","keywords":"설치 프로그램 업그레이드 설정 보존 기본값 overwrite settings 유지"}
+{"id":"b094","keywords":"제거 삭제 캐시 사용자 데이터 보존 프로필 uninstaller flag"}
+{"id":"b095","keywords":"락 파일 잔존 정전 시작 거부 single instance 잠금 crash recovery"}
+{"id":"b096","keywords":"중복 실행 방지 단일 인스턴스 공유 모드 파일 잠금 mutex single instance"}
+{"id":"b097","keywords":"종료 코드 규약 에러 코드 번호 변경 금지 command-line scripting"}
+{"id":"b098","keywords":"음수 인자 파싱 오류 명령줄 옵션 Rust parser hyphen value"}
+{"id":"b099","keywords":"유닉스 소켓 경로 대체 위치 환경 변수 권한 IPC fallback directory"}
+{"id":"b100","keywords":"소켓 바인드 실패 경로 길이 제한 sun_path ENAMETOOLONG 테스트 임시폴더"}
+{"id":"b101","keywords":"커밋 단위 작은 변경 리뷰 리팩터링 분리 이름 변경 코드 검토 선호"}
+{"id":"b102","keywords":"데이터베이스 잠김 동시 쓰기 WAL 모드 SQLITE_BUSY 동시성 concurrency"}
+{"id":"b103","keywords":"단일 작성자 데몬 쓰기 직렬화 트랜잭션 재시도 single-writer 아키텍처"}
+{"id":"b104","keywords":"백업 방법 데이터베이스 복사 손상 WAL 누락 SQLite 일관성 snapshot"}
+{"id":"b105","keywords":"줄바꿈 도커 컨테이너 gitattributes 개행 문자 캐리지 리턴"}
+{"id":"b106","keywords":"슬래시 인자 경로 변환 mangling 옵션 깨짐 auto conversion"}
+{"id":"b107","keywords":"따옴표 이스케이프 깨짐 파워셸 파일 전달 escaping"}
+{"id":"b108","keywords":"링 버퍼 백프레셔 backpressure 로그 유실 드롭 카운트 큐 bounded"}
+{"id":"b109","keywords":"최소 지원 러스트 버전 MSRV 호환성 toolchain"}
+{"id":"b110","keywords":"의존성 기능 통합 cargo default-features TLS 릴리스 빌드 dev-dependency"}
+{"id":"b111","keywords":"크레이트 의존 경로 추적 역의존성 graph transitive"}
+{"id":"b112","keywords":"플러그인 격리 프로세스 분리 IPC 프로토콜 stdio 크래시 isolation"}
+{"id":"b113","keywords":"표준출력 버퍼링 교착 상태 flush 누락 호스트 무한 대기 hang"}
+{"id":"b114","keywords":"메시지 크기 제한 최대 용량 payload limit 임시 파일 전달 IPC"}
+{"id":"b115","keywords":"레지스트리 리디렉션 32비트 64비트 키 못 찾음 설치 프로그램"}
+{"id":"b116","keywords":"환경 변수 갱신 새 터미널 반영 안 됨 브로드캐스트 메시지 설치"}
+{"id":"b117","keywords":"잘림 환경 변수 길이 제한 손실 truncation 설치 프로그램"}
+{"id":"b118","keywords":"자동 업데이트 버전 폴더 교체 롤백 실행 중 바이너리 atomic"}
+{"id":"b119","keywords":"업데이터 이전 실행 파일 삭제 실패 사용 중 잠금 다음 실행 정리"}
+{"id":"b120","keywords":"패키지 서명 키 저장소 메타데이터 검증 apt trust"}
+{"id":"b121","keywords":"이모지 금지 터미널 출력 상태 표시 로그 수집기 깨짐"}
+{"id":"b122","keywords":"색상 코드 리디렉션 파일 NO_COLOR TTY 감지 isatty"}
+{"id":"b123","keywords":"가상 터미널 모드 이스케이프 시퀀스 콘솔 색상 VT100 구버전"}
+{"id":"b124","keywords":"이모지 폭 표 정렬 어긋남 문자 너비 alignment unicode"}
+{"id":"b125","keywords":"러너 릴리스 빌드 environment 깨끗한 이미지 reproducible"}
+{"id":"b126","keywords":"매트릭스 빌드 취소 다른 작업 중단 strategy continue-on-error"}
+{"id":"b127","keywords":"캐시 생성 파일 누락 빌드 단계 checkout 가짜 통과 false-positive"}
+{"id":"b128","keywords":"실패 로컬 재현 컨테이너 백트레이스 debugging replicate"}
+{"id":"b129","keywords":"배시 구버전 연관 배열 셸 호환성 portability"}
+{"id":"b130","keywords":"파이프라인 실패 무시 오류 전파 errexit 종료 코드"}
+{"id":"b131","keywords":"긴 옵션 이름 스크립트 가독성 코딩 규칙 flags style 선호"}
+{"id":"b132","keywords":"벤더링 오프라인 빌드 인터넷 없음 의존성 저장소 포함 mod vendor"}
+{"id":"b133","keywords":"고루틴 누수 채널 블로킹 타임아웃 버퍼 채널 memory"}
+{"id":"b134","keywords":"프로파일러 디버그 엔드포인트 로컬호스트 빌드 태그 보안 profiling"}
+{"id":"b135","keywords":"프로세스 트리 종료 자식 컴파일러 잔존 빌드 취소 멈춤 orphan"}
+{"id":"b136","keywords":"셸 인젝션 인자 배열 앰퍼샌드 폴더 이름 command injection 보안"}
+{"id":"b137","keywords":"버전 스키마 오류 오래된 도구 고정 설치 CMakePresets.json"}
+{"id":"b138","keywords":"정의 규칙 위반 링크 오류 디버그 릴리스 혼합 _ITERATOR_DEBUG_LEVEL vcpkg"}
+{"id":"b139","keywords":"정적 초기화 순서 문제 전역 객체 시작 크래시 SIOF singleton"}
+{"id":"b140","keywords":"주소 새니타이저 ASan 메모리 오류 검사 병합 후 CI 대기 시간"}
+{"id":"b141","keywords":"백신 증분 빌드 느림 Windows Defender 개발 드라이브 ReFS 예외"}
+{"id":"b142","keywords":"타이밍 경쟁 조건 flaky 준비 신호 대기 race-condition"}
+{"id":"b143","keywords":"준비 완료 신호 handshake 포트 폴링 오탐 서비스 시작 대기"}
+{"id":"b144","keywords":"크래시 덤프 저장 위치 WER 레지스트리 설정 미니덤프 Windows Error Reporting"}
+{"id":"b145","keywords":"패닉 메시지 사라짐 콘솔 없음 로그 파일 crash logging"}
+{"id":"b146","keywords":"장애물 보고 우회 금지 서명 라이선스 검사 실패 정직 escalate"}
+{"id":"b147","keywords":"성능 회귀 이분 탐색 벤치마크 스크립트 느려진 커밋 찾기"}
+{"id":"b148","keywords":"벤치마크 편차 주파수 거버너 측정 재현성 noise cpupower"}
+{"id":"b149","keywords":"벤치마크 기준선 비교 오류 저장된 성능 저하 착시"}
+{"id":"b150","keywords":"메모리 매핑 mmap 파일 읽기 임계값 페이지 폴트 작은 파일"}
+{"id":"b151","keywords":"버스 오류 mmap 파일 잘림 로그 로테이션 스트리밍 truncate crash"}
+{"id":"b152","keywords":"시계 보정 음수 시간 단조 시계 경과 측정 duration drift"}
+{"id":"b153","keywords":"파일 시간 변환 상수 유닉스 타임스탬프 에포크 offset"}
+{"id":"b154","keywords":"경로 정규화 UNC 접두사 긴 경로 canonical path 비교 extended-length"}
+{"id":"b155","keywords":"대소문자만 바꾸기 파일 이름 변경 무시 case-insensitive 임시 이름"}
+{"id":"b156","keywords":"파일명 인코딩 EUC-KR 깨진 이름 인덱서 크래시 OsString 바이트"}
+{"id":"b157","keywords":"ConPTY 종료 멈춤 의사 콘솔 파이프 비우기 drain 교착 hang"}
+{"id":"b158","keywords":"터미널 렌더링 테스트 골든 파일 스냅샷 파서 셀 그리드 regression"}
+{"id":"b159","keywords":"리팩터링 전 선택지 비교 장단점 설명 추천 위험 모듈 구조 변경 선호"}
+{"id":"b160","keywords":"서머타임 DST 예약 작업 중복 실행 cron 시간대 timezone"}

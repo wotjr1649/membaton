@@ -1,0 +1,105 @@
+{"id":"T001","keywords":"consolidate, deduplicate, refactor, environment probe, 통폐합, 환경 검증, folder reorganization"}
+{"id":"T002","keywords":"core crate, storage layer, migration, lifetime, redaction, retrieval, context injection, 영속 계층, unit tests"}
+{"id":"T003","keywords":"transport, bearer token, singleton lock, loopback listener, 중복 실행 방지, 접근 제어, authentication"}
+{"id":"T004","keywords":"endpoints, sessions binding, tool registration, 엔드포인트, 도구 노출, 연결 식별, integration test"}
+{"id":"T005","keywords":"credential injector, autostart daemon, command line, spawn background, 백그라운드 기동, 자격 첨부"}
+{"id":"T006","keywords":"parallelism, failure injection, lock contention, deadlock, load test, 잠금 병목, slow repository blocking database"}
+{"id":"T007","keywords":"schema upgrade, removed reminder, false positives, ancestor commit, 알림 폐지, 데이터베이스 업그레이드"}
+{"id":"T008","keywords":"work breakdown, milestone split, summarizer phases, roadmap, 분할, 단계 나누기, sub-slices"}
+{"id":"T009","keywords":"home directory symlink, junction, proof of launch, 심볼릭 연결, 실증, 증적"}
+{"id":"T010","keywords":"mock provider, stub summarizer, no real API calls, budget logic, test harness, 모의 객체, 더미 엔진"}
+{"id":"T011","keywords":"divide slices, deferred diagnostics, package wrapper layout, 쪼개기, 뒤로 미룸, 위치 기록"}
+{"id":"T012","keywords":"summarization engine, symlinked directory, model catalog, isolated profile, 압축 엔진, leftover download"}
+{"id":"T013","keywords":"rerun, disable flag, unwanted repository checkout, override, 복제 방지, 재검증"}
+{"id":"T014","keywords":"unverified, limitations note, unlink, honest reporting, 미검증, 삭제 후 보존 여부, 한계 명시"}
+{"id":"T015","keywords":"probe scripts, headless print mode, spike, login required, 점검 코드, 비대화형"}
+{"id":"T016","keywords":"rerun proof, isolated profile, regression check, cost figures, 증적 업데이트, 자체 구성"}
+{"id":"T017","keywords":"environment variable directory, isolated profile, pricing research, response handling, 폴더 분리, 요금"}
+{"id":"T018","keywords":"requirements document, fallback engine, budget cap, command line, user ruling, 요구사항, 대체 순서"}
+{"id":"T019","keywords":"symlink failure, classification, exhausted error, root cause, 연결 불가, 에러 출처"}
+{"id":"T020","keywords":"partial directory cleanup, failed creation, explanatory message, leftovers, 찌꺼기 제거, 오류 문구"}
+{"id":"T021","keywords":"credential symlink, write through, authentication works, refresh, 인증 파일, 심볼릭 연결"}
+{"id":"T022","keywords":"real provider results, live LLM proof, execution log, 실측, 호출 결과, cost cap unverified"}
+{"id":"T023","keywords":"rejected credential, leak check, exposure, 유출, 저장 여부, probe, secrets folder"}
+{"id":"T024","keywords":"move contracts, specification folder, closed change, reorganization, 이전, 명세 정리"}
+{"id":"T025","keywords":"import instructions file, shared agent rules, rationale, 규칙 공유, include directive"}
+{"id":"T026","keywords":"sign-off, user acceptance, hash, no code before approval, 게이트, 계획 확정"}
+{"id":"T027","keywords":"byte order mark, encoding bug, parse error, PowerShell stdin, 깨짐, 입력 전달"}
+{"id":"T028","keywords":"catalogue, repository location, offline verification, marketplace source, 오프라인 검증용 디렉터리"}
+{"id":"T029","keywords":"manual execution, login required, digest, untracked raw logs, 수동 수행, 요약본 기록"}
+{"id":"T030","keywords":"leftover removal, aborted run, stale folders, contamination, 청소, 중단 복구"}
+{"id":"T031","keywords":"manifest validation, plugin package, reject invalid, 매니페스트 검사, 패키징 구조"}
+{"id":"T032","keywords":"startup shim, first run initialization, lazy daemon start, self provisioning, 최초 준비, 초기 구동"}
+{"id":"T033","keywords":"self upgrade, version transition, replace running process, zero downtime, 업그레이드, 무중단 교체"}
+{"id":"T034","keywords":"listening port, removal command, start on login, 자동 시작, 삭제 흐름, lifecycle"}
+{"id":"T035","keywords":"diagnostic command, health check, troubleshooting, nonzero status, 상태 검사, 문제 해결"}
+{"id":"T036","keywords":"system proxy detection, Windows registry, corporate network, connection failure, 사내망, 접속 실패"}
+{"id":"T037","keywords":"release pipeline, CI, provenance, automation, 배포 자동화, 출처 검증"}
+{"id":"T038","keywords":"job object escape, child process detach, 콜드 스타트, 잡 오브젝트 탈출, real daemon"}
+{"id":"T039","keywords":"acknowledgement, retry resend, injection confirmation, 배달 추적, 누락 감지, tracking"}
+{"id":"T040","keywords":"delayed startup hook, empty context, first turn, 지연 실행, 초기 컨텍스트 비어 있음"}
+{"id":"T041","keywords":"folder trust dialog, resume menu, hang, fail fast, 권한 질문, 멈춤 해결"}
+{"id":"T042","keywords":"terminal window size, screen capture, scrollback, notice hidden, 잘림, 콘솔 크기"}
+{"id":"T043","keywords":"security descriptor, ACL, owner, abbreviation, permissions test, 권한 검사, 약어"}
+{"id":"T044","keywords":"hash rewrite, SHA-256 conversion, documentation references, commit identifiers, object format, 식별자 변경"}
+{"id":"T045","keywords":"first public version, tag, plugin store publish, install verification, 첫 배포, 출시"}
+{"id":"T046","keywords":"one-line installer, bootstrap script, PowerShell, single run, 원라인, 간편 인스톨"}
+{"id":"T047","keywords":"onboarding UX, consent prompt, unattended mode, progress summary, race, 인스톨 화면, 자동 옵션"}
+{"id":"T048","keywords":"fake executable, Windows popup, invalid binary, test hang, 메시지 상자, 가짜 실행 파일"}
+{"id":"T049","keywords":"marketplace reload, stale cache, outdated plugin installed, 옛 버전, 갱신 누락"}
+{"id":"T050","keywords":"scope marker, project boundary detection, directory mistaken, 프로젝트 경계, 표식 오인식"}
+{"id":"T051","keywords":"timestamp skew, future time, expired, concurrent install, clock, 시간 조정, 동시 실행"}
+{"id":"T052","keywords":"stdio bridge, proxy to daemon, server entry, plugin config, 중계기, 표준 입출력"}
+{"id":"T053","keywords":"tool approval popup, per-call confirmation, permission option, 허용 창, 매번 묻기, hint"}
+{"id":"T054","keywords":"auto approve tools, plugin manifest, fewer permission prompts, 팝업 줄이기, 자동 허용"}
+{"id":"T055","keywords":"initial data directory, first-time creation, no overwrite, 초기화, 디렉터리 생성"}
+{"id":"T056","keywords":"static linking, MSVC runtime, redistributable dependency, standalone binary, DLL 누락"}
+{"id":"T057","keywords":"empty section header, blank heading, output polish, 빈 제목, 업데이트 메시지 버그"}
+{"id":"T058","keywords":"null config fallback, round trip, startup log, sandbox, misc bugfixes, 자잘한 고침, 결함 모음"}
+{"id":"T059","keywords":"flaky test, fixed delay, race, wait for disconnect, 불안정, timing dependent, 타이밍 의존"}
+{"id":"T060","keywords":"kill process tree, timeout cleanup, orphan children, Windows, 고아, 자식 정리"}
+{"id":"T061","keywords":"numbering gap, sequential, plan output, 순번 매기기, 연속 번호, 건너뜀 버그"}
+{"id":"T062","keywords":"defer global memory, cross-project sharing, user-level scope, local first, 전역 확장 연기, 나중 논의"}
+{"id":"T063","keywords":"finish change, fresh logon, residual risks, environment variable, 종료 처리, 리스크 목록"}
+{"id":"T064","keywords":"expiry, TTL, lifetime, configurable, 보존 정책, 자동 삭제, 유효 기간"}
+{"id":"T065","keywords":"config file, overrides only, diff from defaults, 희소 기록, 변경 키, preferences"}
+{"id":"T066","keywords":"global configuration only, no per-project config, avoid committing preferences, 저장소 혼입 방지, preferences scope"}
+{"id":"T067","keywords":"architecture, one daemon owns database, stateless clients, thin hook, 아키텍처, 구성도"}
+{"id":"T068","keywords":"full-text retrieval, no morphological analyzer, n-gram, substring match, tokenizer, 국문 질의"}
+{"id":"T069","keywords":"startup context, token limit, truncation, recent records, 처음 불러오기, 컨텍스트 삽입"}
+{"id":"T070","keywords":"per-turn delta, updates from parallel agents, incremental, save tokens, 병렬 작업 알림"}
+{"id":"T071","keywords":"end of turn reminder, save prompt once, nag, unsaved changes, 정지 훅, 독촉, 1회 요청"}
+{"id":"T072","keywords":"disable other memory plugin, test isolation, interference, 끄기, 격리, 간섭 방지"}
+{"id":"T073","keywords":"installer displays configuration, copy paste, official host commands, 조각 안내, 동의 후 명령"}
+{"id":"T074","keywords":"soft delete, undo window, recover deleted memory, purge, 삭제 복원, 잊기, 보존"}
+{"id":"T075","keywords":"feature freeze, scope creep, backlog only, MVP, 확장 금지, 새 기능 제한"}
+{"id":"T076","keywords":"excluded, out of scope, vector database, embeddings, semantic search, 미채택, 시맨틱 검색"}
+{"id":"T077","keywords":"router banned, third-party proxy, disabled by default, 외부 라우터, 사용 금지"}
+{"id":"T078","keywords":"context limit, character cap, truncation priority, 컨텍스트 상한, 1200 tokens, 우선순위"}
+{"id":"T079","keywords":"character bi-gram, substring lookup, evaluate first, Korean retrieval, 2-gram, 음절 단위"}
+{"id":"T080","keywords":"auto share without consent, sanitize, length limit, agent-authored memory, 자동 반영, 즉시 공개"}
+{"id":"T081","keywords":"memory types, short-lived events, two categories only, 종류 축소, 이벤트 타입 제거"}
+{"id":"T082","keywords":"published package supersedes development copy, scoping unchanged, 배포판, 범위 정책, marketplace"}
+{"id":"T083","keywords":"documentation language, source comments, 문서 언어, 국문 예외, translation"}
+{"id":"T084","keywords":"pinning location, stale docs, release notes hygiene, 표기 위치, 버전 기록 규칙"}
+{"id":"T085","keywords":"user-facing strings, labels, error messages, 영문 메시지, UI 언어, localization"}
+{"id":"T086","keywords":"second round, severity, conditional approval, review verdict, 재감사, 경미한 결함, 통과 기준"}
+{"id":"T087","keywords":"allocation per account, superseded, backup rules, 할당 방식 변경, 기본 번호"}
+{"id":"T088","keywords":"orphan items, milestone allocation, gap check, 미배정, 마일스톤 배분"}
+{"id":"T089","keywords":"off by default, opt-in, budget limit, graceful degradation, 비활성화, 실패 시 대체"}
+{"id":"T090","keywords":"redaction before sending, secret masking, output validation, length format check, 검증 후 보관"}
+{"id":"T091","keywords":"authentication, environment variable, tokenless sign-in retired, 인증 수단 변경, 자격 증명"}
+{"id":"T092","keywords":"restructure, realignment, requirements design schedule state, 체계 개편, 계약 일원화"}
+{"id":"T093","keywords":"start second change, renewal check, adjusted range, 착수, 개시, 조정"}
+{"id":"T094","keywords":"open source, bring your own key, no hosted service, 배포 정책, 개인용, 비용 각자 부담"}
+{"id":"T095","keywords":"choose summarizer provider, disabled until chosen, user picks, 엔진 선정, 비활성"}
+{"id":"T096","keywords":"shipped inside extension, no user config edits, 확장 번들, 패키지 포함, 전역 파일 안 건드림"}
+{"id":"T097","keywords":"follow-up work order, next IDs, active folder, 향후 작업, 순차 진행"}
+{"id":"T098","keywords":"add to search path, environment variable, permission, removal, 환경 변수 등록, 원복"}
+{"id":"T099","keywords":"work permission, delegated authority, ask before shared changes, 위임, 허가 범위"}
+{"id":"T100","keywords":"git hashing algorithm, repository conversion, SHA-256 switch, commit identifiers, 변환"}
+{"id":"T101","keywords":"installer entry point, one-liner PowerShell, single consent, 시작 스크립트, 인스톨 방법"}
+{"id":"T102","keywords":"no lazy creation, made during install, never silently generated, 설치 시 초기화, 홈 디렉터리"}
+{"id":"T103","keywords":"standard IO transport, bridge, revision questions, spike findings, 결정 답변, 중계 방식"}
+{"id":"T104","keywords":"no manual config editing, clean install again, this machine, 수동 수정 불필요, 제거 후 설치"}
+{"id":"T105","keywords":"roadmap sequence, subsequent changes, revised priority, 후속 순서, 로드맵 조정"}

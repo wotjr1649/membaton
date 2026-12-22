@@ -11,9 +11,9 @@ const PREFACE_MAX: usize = 60;
 const TOTAL_MAX: usize = 500;
 /// 0017 U121: M + P + the parameter documents D, all disclosed prose.
 const ALL_PROSE_MAX: usize = 300;
-/// The catalog without any description string: names, schemas, bounds, requiredness, enums. Re-pinned when `decision_upsert` took items of
-/// every kind and the schemas took the bounds the parameter texts had carried.
-const SHAPE_SHA: &str = "62fc666ed784471e8ad0b57b6ef9ae6afb6afb10dd29b2f60218f55a34eda8fb";
+/// The catalog without any description string: names, schemas, bounds, requiredness, enums. Re-pinned when `memory_recall` took further
+/// wordings and the schemas took the date form, the defaults and the handoff sections' bounds the parameter texts had carried.
+const SHAPE_SHA: &str = "09a4870bc2d7136ab251d9c3a98ba3b62dd822e6a8c8f71e355fc4bb425f0002";
 
 fn catalog() -> Vec<Value> {
     mcp::tools_list_result(None)["tools"].as_array().expect("tools").clone()

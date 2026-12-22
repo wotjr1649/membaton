@@ -606,7 +606,7 @@ impl Core {
                 } else {
                     let conn = self.conn();
                     let now = policy::clock(&conn, w).map_err(db)?.now;
-                    Some(policy::item_meta(&conn, &r, now).map_err(db)?)
+                    Some(policy::item_meta(&conn, r.id, now).map_err(db)?)
                 };
                 let text = if r.kind == "checkpoint" {
                     let conn = self.conn();

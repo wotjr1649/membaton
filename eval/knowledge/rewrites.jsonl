@@ -1,0 +1,200 @@
+{"qid":"q001","rewrites":["Redis 캐시 세션 저장","Redis session cache instance","세션 데이터 분리 eviction"]}
+{"qid":"q002","rewrites":["상품 상세 페이지 캐시 무효화","product price cache invalidation","가격 변경 캐시 TTL"]}
+{"qid":"q003","rewrites":["31일 가입 청구일 당겨짐","billing day month end drift","청구 기준일 말일"]}
+{"qid":"q004","rewrites":["배포 마이그레이션 동시 실행 파드","migration job advisory lock deploy","database migration pods concurrently"]}
+{"qid":"q005","rewrites":["알림 메일 재시도 횟수","notification email retry attempts","메일 재발송 max retries"]}
+{"qid":"q006","rewrites":["주문 컨슈머 처리량 파티션","order consumer throughput partitions","Kafka consumer scaling"]}
+{"qid":"q007","rewrites":["모바일 결제 중복 멱등키","idempotency key payment retry","타임아웃 재요청 이중 결제"]}
+{"qid":"q008","rewrites":["인기 상품 캐시 만료 DB 부하","cache stampede","hot key expiry single flight lock"]}
+{"qid":"q009","rewrites":["커밋 제목 본문 언어","commit message language subject body"]}
+{"qid":"q010","rewrites":["탈퇴 고객 노출 삭제 데이터 처리","soft delete deleted_at filter","deleted customers listed"]}
+{"qid":"q011","rewrites":["staging DB pool size","staging 커넥션 풀 크기","connection pool staging"]}
+{"qid":"q012","rewrites":["파드당 DB 커넥션 수 운영","production connection pool per pod","DB pool size prod"]}
+{"qid":"q013","rewrites":["gureum 로그 보관 기간","gureum log retention","gureum log rotation days"]}
+{"qid":"q014","rewrites":["audit_log 보관 연수","audit_log retention years","감사 로그 보존 규정"]}
+{"qid":"q015","rewrites":["Lambda 로그 보관 기간 운영","Lambda CloudWatch log retention production"]}
+{"qid":"q016","rewrites":["transactional outbox","아웃박스 이벤트 발행 유실","event publish lost after commit"]}
+{"qid":"q017","rewrites":["DELETE 쿼리 제안 전 확인","DELETE query preview SELECT count","삭제 쿼리 영향 행 수 먼저"]}
+{"qid":"q018","rewrites":["설치 프로그램 로그 위치","installer log path","setup log directory"]}
+{"qid":"q019","rewrites":["업데이터 로그 앱 데이터 폴더","updater log location app data","uninstall 업데이트 로그 삭제"]}
+{"qid":"q020","rewrites":["Windows 빌드 kill 링커 파일 잠금","linker survives job object","process tree kill file locked"]}
+{"qid":"q021","rewrites":["Linux runner kill 컴파일러 계속 실행","process group kill orphan compiler","PR_SET_PDEATHSIG"]}
+{"qid":"q022","rewrites":["flaky test retry","불안정 테스트 재시도","간헐 실패 테스트"]}
+{"qid":"q023","rewrites":["터미널 리사이즈 화면 밀림","terminal resize rendering bug","SIGWINCH redraw"]}
+{"qid":"q024","rewrites":["저장소 열기 공간 부족 디스크 여유","no space left large repository disk free","inotify watch limit ENOSPC"]}
+{"qid":"q025","rewrites":["Windows 빌드 job timeout 분","windows build job timeout-minutes"]}
+{"qid":"q026","rewrites":["feature store 파티션 키","피처 스토어 partition by date"]}
+{"qid":"q027","rewrites":["라벨 테이블 파티션 날짜 지연 도착","label table partition late arriving","label event date partition"]}
+{"qid":"q028","rewrites":["AUC 비정상 높음 누수","data leakage AUC too high","label leakage"]}
+{"qid":"q029","rewrites":["일간 수요 예측 입력 일수","demand forecast lookback window days","forecasting input history"]}
+{"qid":"q030","rewrites":["영수증 프린터 한글 인코딩","receipt printer Korean CP949","ESC/POS Hangul EUC-KR"]}
+{"qid":"q031","rewrites":["prod DB 백업 보관 일수","production backup retention PITR","point-in-time recovery window"]}
+{"qid":"q032","rewrites":["모달 닫기 배경 스크롤 잠금","modal scroll lock not released","body overflow hidden"]}
+{"qid":"q033","rewrites":["한글 엔터 두 번 전송","IME composition enter isComposing","Korean input double submit"]}
+{"qid":"q034","rewrites":["매출 리포트 새벽 거래 전날","sales report timezone UTC KST","business day cutoff"]}
+{"qid":"q035","rewrites":["champion 모델 승급 기준","champion promotion criteria","model promotion threshold challenger"]}
+{"qid":"q036","rewrites":["time-ordered UUID public id","UUIDv7","공개 ID UUID 선택 이유"]}
+{"qid":"q037","rewrites":["refund sent twice workers","환불 중복 처리 워커","idempotent refund lock SKIP LOCKED"]}
+{"qid":"q038","rewrites":["Argo CD manual sync production","Argo CD 운영 수동 동기화"]}
+{"qid":"q039","rewrites":["liveness probe killing pods traffic spike","트래픽 급증 파드 재시작 probe","readiness liveness health check"]}
+{"qid":"q040","rewrites":["package manager JavaScript pnpm npm","패키지 매니저 JS 프로젝트"]}
+{"qid":"q041","rewrites":["date format docs","문서 날짜 형식","ISO 8601 date"]}
+{"qid":"q042","rewrites":["ledger API partner rate limit","원장 API 파트너 요청 제한"]}
+{"qid":"q043","rewrites":["gateway rate limit per tenant requests per second","게이트웨이 테넌트 초당 요청 제한","throttling"]}
+{"qid":"q044","rewrites":["customers exceeding quota","rate limit per instance multiplied","할당량 초과 요청 제한 버그"]}
+{"qid":"q045","rewrites":["brindle primary statement_timeout","brindle primary 쿼리 타임아웃"]}
+{"qid":"q046","rewrites":["brindle replica statement_timeout analytics","brindle 분석 쿼리 타임아웃"]}
+{"qid":"q047","rewrites":["terraform import existing resource","수동 생성 리소스 Terraform 가져오기"]}
+{"qid":"q048","rewrites":["admin console cookie SameSite Strict","관리자 콘솔 쿠키 설정"]}
+{"qid":"q049","rewrites":["SameSite Lax customer site cookie","고객 사이트 쿠키 Lax Strict 이유"]}
+{"qid":"q050","rewrites":["Redis password rotation zero downtime","Redis 비밀번호 교체 무중단","Redis ACL multiple passwords"]}
+{"qid":"q051","rewrites":["rotate production deploy key","운영 배포 키 교체 절차"]}
+{"qid":"q052","rewrites":["staging token rotation","staging 토큰 교체","swap staging secret"]}
+{"qid":"q053","rewrites":["artifact upload retry count","아티팩트 업로드 재시도 횟수"]}
+{"qid":"q054","rewrites":["download retry backoff schedule","다운로드 재시도 간격 백오프"]}
+{"qid":"q055","rewrites":["Windows desktop client linker lld","link.exe lld-link","윈도우 링커 선택"]}
+{"qid":"q056","rewrites":["Ctrl+C Windows child processes not stopping","console control handler job object","Ctrl+C 워커 종료"]}
+{"qid":"q057","rewrites":["uninstall foxglove user profiles","foxglove 제거 프로필 삭제","foxglove uninstaller data"]}
+{"qid":"q058","rewrites":["pipefail download failure pipeline green","파이프라인 성공 다운로드 실패","curl exit code masked"]}
+{"qid":"q059","rewrites":["C++ indentation style","C++ 들여쓰기","clang-format indent"]}
+{"qid":"q060","rewrites":["emoji table alignment width","이모지 표 정렬 깨짐","unicode display width"]}
+{"qid":"q061","rewrites":["app won't start after power loss","전원 차단 후 앱 실행 실패 파일 손상","corrupted config atomic write fsync"]}
+{"qid":"q062","rewrites":["nightly job runs twice DST","cron daylight saving duplicate","야간 작업 두 번 실행"]}
+{"qid":"q063","rewrites":["transcode message visibility timeout","트랜스코드 메시지 가시성 타임아웃"]}
+{"qid":"q064","rewrites":["item features Redis TTL","아이템 피처 Redis 보관 기간"]}
+{"qid":"q065","rewrites":["events.audit topic retention","events.audit 토픽 보관 기간","Kafka retention.ms replay"]}
+{"qid":"q066","rewrites":["forecaster quantile prediction","수요 예측 분위수 품절","pinball loss"]}
+{"qid":"q067","rewrites":["card terminal payment timeout","카드 단말기 결제 타임아웃"]}
+{"qid":"q068","rewrites":["kitchen printer line width","주방 프린터 한 줄 글자 수","ticket printer columns"]}
+{"qid":"q069","rewrites":["Argo CD rollback broken deploy","Argo CD 롤백","git revert deploy"]}
+{"qid":"q070","rewrites":["force push own branch after rebase","리베이스 후 강제 푸시","force-with-lease"]}
+{"qid":"q071","rewrites":["관리자 export 메모리 초과","admin export OOM streaming","내보내기 메모리 사고"]}
+{"qid":"q072","rewrites":["웹훅 replay attack timestamp 서명","webhook replay protection signature","재전송 공격 nonce"]}
+{"qid":"q073","rewrites":["새 rate limit 즉시 차단 안 함","rate limit shadow mode","log-only rollout limit"]}
+{"qid":"q074","rewrites":["장애 후 로그 비용 3배","log cost spike debug level","로깅 비용 급증 원인"]}
+{"qid":"q075","rewrites":["Python 가상환경 패키지 설치 도구","python venv uv pip"]}
+{"qid":"q076","rewrites":["결제 웹훅 순서 뒤바뀜","out-of-order webhook payment","웹훅 이벤트 순서 상태 전이"]}
+{"qid":"q077","rewrites":["접근성 검사 머지 전","accessibility check axe","a11y UI review"]}
+{"qid":"q078","rewrites":["비밀번호 재설정 링크 유출","password reset link leak","reset token Referer"]}
+{"qid":"q079","rewrites":["관리자 권한 회수 후 접속 유지","revoked admin still has access","session role cache invalidation"]}
+{"qid":"q080","rewrites":["권한 체크 중앙화","authorization centralized policy","permission check single place"]}
+{"qid":"q081","rewrites":["카드 번호 저장 범위","card number storage PCI","PAN last four digits"]}
+{"qid":"q082","rewrites":["원장 데이터 정정 UPDATE","ledger correction reversal entry","append-only ledger"]}
+{"qid":"q083","rewrites":["웹훅 URL 내부망 SSRF","SSRF webhook subscription","private IP block callback URL"]}
+{"qid":"q084","rewrites":["설정값 누락 기본값 fallback","missing config default fail fast","필수 설정 없으면 에러"]}
+{"qid":"q085","rewrites":["fablehook 통합 테스트 SQLite","fablehook integration test database","fablehook Postgres testcontainers"]}
+{"qid":"q086","rewrites":["프로덕션 쓰기 명령 전 절차","production write command confirmation","운영 변경 전 승인"]}
+{"qid":"q087","rewrites":["시간 동기화 소요 시간 음수","negative duration monotonic clock","NTP elapsed time"]}
+{"qid":"q088","rewrites":["NTFS 파일 이름 대소문자 변경","case-only rename Windows git mv","core.ignorecase"]}
+{"qid":"q089","rewrites":["플러그인 크래시 본체 격리","plugin process isolation","플러그인 별도 프로세스"]}
+{"qid":"q090","rewrites":["GUI 패닉 로그 남기기","panic hook log file GUI","windows_subsystem panic message"]}
+{"qid":"q091","rewrites":["PR 체크 통과 clean clone 빌드 실패","fresh clone build broken CI cache","untracked file gitignore build"]}
+{"qid":"q092","rewrites":["개발자 노트북 재빌드 느림","slow incremental rebuild","Defender exclusion build"]}
+{"qid":"q093","rewrites":["벤치마크 결과 편차 30%","benchmark variance noise","CPU frequency scaling benchmark"]}
+{"qid":"q094","rewrites":["서명 검증 실패 우회","signature license check bypass","검사 실패 우회 금지"]}
+{"qid":"q095","rewrites":["left join 고객 id .0","pandas merge int float NaN","customer_id dtype Int64"]}
+{"qid":"q096","rewrites":["Spark 태스크 하나 오래 실행","Spark data skew","skewed key salting"]}
+{"qid":"q097","rewrites":["개발 모드 분석 이벤트 두 번","StrictMode double useEffect analytics","이벤트 중복 전송 dev"]}
+{"qid":"q098","rewrites":["같은 영상 프레임 정확도 부풀림","video frame leakage train test split","group split by video"]}
+{"qid":"q099","rewrites":["배포 후 옛날 화면 캐시","stale index.html cache-control deploy","service worker cache old version"]}
+{"qid":"q100","rewrites":["비용 드는 작업 실행 승인","paid runs ask first","유료 작업 확인"]}
+{"qid":"q101","rewrites":["CORS preflight failure","OPTIONS request blocked","브라우저 호출 preflight 실패"]}
+{"qid":"q102","rewrites":["retry amplification layers","retry storm single layer","재시도 중첩 계층"]}
+{"qid":"q103","rewrites":["logged out after Redis failover","캐시 서버 failover 세션 유실 로그아웃","session eviction persistence"]}
+{"qid":"q104","rewrites":["code comment should explain why","코드 주석 작성 규칙"]}
+{"qid":"q105","rewrites":["PR description must include","PR 설명 작성 규칙"]}
+{"qid":"q106","rewrites":["add column lock queue inventory table","lock_timeout ALTER TABLE","inventory 컬럼 추가 락 대기"]}
+{"qid":"q107","rewrites":["backfill batches replica lag","백필 복제 지연","batched update throttle"]}
+{"qid":"q108","rewrites":["message size limit broker reject","메시지 최대 크기","max.message.bytes"]}
+{"qid":"q109","rewrites":["database restore drill frequency","백업 복원 훈련 주기"]}
+{"qid":"q110","rewrites":["design token update steps","디자인 토큰 업데이트 절차"]}
+{"qid":"q111","rewrites":["release signing certificate storage","릴리스 서명 인증서 보관 위치","code signing key HSM"]}
+{"qid":"q112","rewrites":["binary fails on older machines","glibc version CPU instruction illegal","구형 장비 실행 실패 static link"]}
+{"qid":"q113","rewrites":["reprocess failed refund messages DLQ","환불 실패 메시지 재처리","dead letter queue replay refund"]}
+{"qid":"q114","rewrites":["config format instead of YAML","설정 파일 형식 TOML YAML 선택"]}
+{"qid":"q115","rewrites":["graceful shutdown grace period force kill","종료 유예 시간 강제 종료"]}
+{"qid":"q116","rewrites":["CMake ignores compiler setting cache","CMakeCache compiler change ignored","CMake 컴파일러 설정 무시"]}
+{"qid":"q117","rewrites":["Android release build crash sign-in R8","ProGuard login crash","안드로이드 릴리스 로그인 크래시"]}
+{"qid":"q118","rewrites":["notification permission prompt timing","알림 권한 요청 시점"]}
+{"qid":"q119","rewrites":["Terraform count to for_each","for_each 전환 리소스 재생성","moved block state address"]}
+{"qid":"q120","rewrites":["API pod autoscaling CPU threshold","HPA CPU utilization","API 파드 스케일 아웃 기준"]}
+{"qid":"q121","rewrites":["billing_anchor_day","청구 기준일 컬럼"]}
+{"qid":"q122","rewrites":["client_max_body_size presigned 413","업로드 크기 제한 content-length-range"]}
+{"qid":"q123","rewrites":["pg_advisory_lock cron 안 돔","advisory lock cron replaced","pg_try_advisory_xact_lock"]}
+{"qid":"q124","rewrites":["--to-datetime offset reset","Kafka consumer group offset 되돌리기","reset-offsets stop consumers"]}
+{"qid":"q125","rewrites":["useCatalogQuery staleTime","카탈로그 쿼리 캐시 시간 600_000"]}
+{"qid":"q126","rewrites":["replay_refund_dlq.py","환불 DLQ 재처리 스크립트 옵션"]}
+{"qid":"q127","rewrites":["pelorus-events pipe ERROR_ACCESS_DENIED","pelorus named pipe read-only","pelorus-events 파이프 권한"]}
+{"qid":"q128","rewrites":["pelorus-ctl pipe timeout ms","pelorus-ctl 연결 타임아웃"]}
+{"qid":"q129","rewrites":["/VERYSILENT /SUPPRESSMSGBOXES","Inno Setup silent install message box"]}
+{"qid":"q130","rewrites":["C4819 warning flag","MSVC /utf-8 code page"]}
+{"qid":"q131","rewrites":["QUERN_TEST_ROOT","quern test root unset"]}
+{"qid":"q132","rewrites":["127.0.0.1:7491 metrics","port 7491 process"]}
+{"qid":"q133","rewrites":["build_training_set merge asof","학습 데이터 merge_asof 미래 값 누수","point-in-time join leakage"]}
+{"qid":"q134","rewrites":["business_day_cutoff","영업일 마감 시각 기본값"]}
+{"qid":"q135","rewrites":["Error acquiring the state lock force-unlock","Terraform state lock 해제"]}
+{"qid":"q136","rewrites":["process.env.NODE_DEBUG vite define","vite config NODE_DEBUG"]}
+{"qid":"q137","rewrites":["ENABLE_USER_SCRIPT_SANDBOXING NO","Xcode script sandboxing"]}
+{"qid":"q138","rewrites":["ERR_FRAME_TOO_LARGE","frame size limit large payload chunk","프레임 크기 초과 데이터 전송"]}
+{"qid":"q139","rewrites":["RequestTimeTooSkewed","S3 download clock skew","다운로드 실패 시계 오차"]}
+{"qid":"q140","rewrites":["torch.compile first inference slow","torch.compile warmup","첫 추론 지연"]}
+{"qid":"q141","rewrites":["QUERY_TOO_COMPLEX","query complexity depth limit"]}
+{"qid":"q142","rewrites":["X-Fablehook-Signature","fablehook webhook signature HMAC payload timestamp"]}
+{"qid":"q143","rewrites":["invalid_grant redirect mismatch","OAuth redirect_uri mismatch"]}
+{"qid":"q144","rewrites":["VITE_API_URL runtime override","VITE env build time","런타임 환경 변수 API URL"]}
+{"qid":"q145","rewrites":["authz/policy.py","permission check policy module","권한 검사 정책 파일"]}
+{"qid":"q146","rewrites":["MSYS_NO_PATHCONV","Git Bash path conversion slash argument"]}
+{"qid":"q147","rewrites":["unexpected argument '-5' clap","clap allow_negative_numbers","allow_hyphen_values"]}
+{"qid":"q148","rewrites":["KEY_WOW64_64KEY","registry 32-bit view Wow6432Node"]}
+{"qid":"q149","rewrites":["bench/guard.sh exit 125","git bisect skip 125"]}
+{"qid":"q150","rewrites":["116444736000000000 FILETIME","FILETIME Unix epoch conversion"]}
+{"qid":"q151","rewrites":["localhost:6062 debug/pprof build tag","pprof build flag","프로파일링 빌드 태그"]}
+{"qid":"q152","rewrites":["0xC0000135 GUI exits no window","STATUS_DLL_NOT_FOUND missing DLL"]}
+{"qid":"q153","rewrites":["next_cursor limit pagination","cursor 페이지네이션 limit 최대"]}
+{"qid":"q154","rewrites":["db.close versionchange","IndexedDB upgrade blocked"]}
+{"qid":"q155","rewrites":["proxy-read-timeout 300 upload ingress","업로드 인그레스 타임아웃"]}
+{"qid":"q156","rewrites":["Cannot use import statement outside a module Jest","Jest ESM transformIgnorePatterns"]}
+{"qid":"q157","rewrites":["ledger.replay --dry-run","원장 replay dry run 조건"]}
+{"qid":"q158","rewrites":["maximum_bytes_billed","BigQuery query cost limit"]}
+{"qid":"q159","rewrites":["STATUS_DLL_NOT_FOUND clean VM","static CRT crt-static","vcruntime140 missing"]}
+{"qid":"q160","rewrites":["ApproximateNumberOfMessages zero","SQS queue drain before","큐 비우기 전환 전"]}
+{"qid":"q161","rewrites":["Kafka replication factor","토픽 복제 계수"]}
+{"qid":"q162","rewrites":["API 문서 사이트 호스팅","API docs hosting"]}
+{"qid":"q163","rewrites":["관리자 2FA 방식","admin two-factor authentication TOTP WebAuthn","관리자 다중 인증"]}
+{"qid":"q164","rewrites":["gRPC default deadline","gRPC 호출 타임아웃 기본값"]}
+{"qid":"q165","rewrites":["SMS 인증 발송 업체","SMS verification provider"]}
+{"qid":"q166","rewrites":["환불 신청 기간 일수","refund window days"]}
+{"qid":"q167","rewrites":["PR 머지 승인자 수","required approvals pull request"]}
+{"qid":"q168","rewrites":["JVM heap dump 경로","HeapDumpPath OutOfMemoryError"]}
+{"qid":"q169","rewrites":["Prometheus 메트릭 보관 기간","Prometheus retention"]}
+{"qid":"q170","rewrites":["썸네일 해상도 규격","thumbnail image size"]}
+{"qid":"q171","rewrites":["운영 Redis 클러스터 노드 수","production Redis cluster nodes shards"]}
+{"qid":"q172","rewrites":["검색 자동완성 debounce","autocomplete debounce ms"]}
+{"qid":"q173","rewrites":["온콜 로테이션 주기","on-call rotation weeks"]}
+{"qid":"q174","rewrites":["이메일 HTML 템플릿 도구","email template MJML"]}
+{"qid":"q175","rewrites":["모바일 지문 로그인","biometric login fingerprint","생체 인증 앱"]}
+{"qid":"q176","rewrites":["Windows 서비스 실행 계정","Windows service account LocalService"]}
+{"qid":"q177","rewrites":["번역 문자열 파일 폴더","i18n locales directory"]}
+{"qid":"q178","rewrites":["MongoDB 샤드 키","MongoDB shard key"]}
+{"qid":"q179","rewrites":["부하 테스트 동시 접속자 목표","load test target concurrent users"]}
+{"qid":"q180","rewrites":["데이터 웨어하우스 권한 신청 담당자","data warehouse access request"]}
+{"qid":"q181","rewrites":["CDN provider static assets","정적 파일 CDN"]}
+{"qid":"q182","rewrites":["password reset link expiry","비밀번호 재설정 링크 유효 시간","reset token TTL"]}
+{"qid":"q183","rewrites":["load testing tool","부하 테스트 도구 k6 Locust"]}
+{"qid":"q184","rewrites":["GDPR erasure request deadline","삭제 요청 처리 기한"]}
+{"qid":"q185","rewrites":["VACUUM FULL schedule","VACUUM FULL 예약 작업"]}
+{"qid":"q186","rewrites":["training jobs Python version","학습 작업 파이썬 버전"]}
+{"qid":"q187","rewrites":["SMTP client timeout","메일 발송 타임아웃"]}
+{"qid":"q188","rewrites":["Electron renderer memory leak","Electron 렌더러 메모리 누수"]}
+{"qid":"q189","rewrites":["Jaeger trace retention days","Jaeger 트레이스 보관 기간"]}
+{"qid":"q190","rewrites":["database schema change approval","DB 스키마 변경 승인자"]}
+{"qid":"q191","rewrites":["Kafka producer compression codec","프로듀서 압축 compression.type"]}
+{"qid":"q192","rewrites":["branch protection rules main","main 브랜치 보호 규칙"]}
+{"qid":"q193","rewrites":["third-party license notice Windows installer","라이선스 고지 파일 설치 프로그램","THIRD_PARTY_NOTICES"]}
+{"qid":"q194","rewrites":["training GPU model rent","학습용 GPU 임대"]}
+{"qid":"q195","rewrites":["email attachment size limit","알림 메일 첨부 파일 최대 크기"]}
+{"qid":"q196","rewrites":["database disk usage alert threshold","DB 디스크 사용률 알림 임계값"]}
+{"qid":"q197","rewrites":["seed demo data","데모 데이터 시드 영업 시연"]}
+{"qid":"q198","rewrites":["production Kubernetes version","운영 쿠버네티스 버전"]}
+{"qid":"q199","rewrites":["pre-commit secret scanner","gitleaks pre-commit","시크릿 스캔 훅"]}
+{"qid":"q200","rewrites":["uploaded video retention","고객 업로드 영상 보관 기간"]}

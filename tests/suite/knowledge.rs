@@ -6,10 +6,18 @@ use crate::common;
 
 use common::harness::*;
 use common::*;
+use membaton::anchor::{self, Cite};
+use membaton::core::Core;
+use membaton::hook::HookRequest;
+use membaton::mcp::memory_recall_call;
+use membaton::policy::{Intent, ItemInput, Origin, Trust};
+use membaton::scope::Host;
+use membaton::settings::Settings;
 use membaton::{policy, proc};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const D: i64 = policy::DAY;
@@ -537,10 +545,141 @@ fn a_refused_recall_or_handoff_edit_echoes_nothing_it_was_sent() {
         ("memory_recall", json!({"query": "q", "kinds": [canary]})),
         ("memory_recall", json!({"query": "q", canary: 1})),
         ("memory_recall", json!({"query": "q", "limit": canary})),
+        ("memory_recall", json!({"query": "q", "also": canary})),
+        ("memory_recall", json!({"query": "q", "also": [{canary: 1}]})),
+        ("memory_recall", json!({"query": "q", "also": [canary, canary, canary, canary]})),
         ("handoff_edit", json!({canary: 1})),
         ("handoff_edit", json!({"goal": {canary: 1}})),
     ] {
         let (err, text) = b.raw(&cx, tool, args.clone());
         assert!(err && !text.contains(canary), "{tool} {args}: {text}");
     }
+}
+
+fn recall(b: &Bed, w: &Who, args: Value) -> Value {
+    b.call(w, "memory_recall", args)
+}
+
+#[test]
+fn several_wordings_are_joined_with_the_newer_first_on_a_tie_and_more_tells_what_is_left() {
+    let b = Bed::new("k-also");
+    let cx = b.codex("cx");
+    let add = |title: &str| id(&b.write(&cx, item("fact", title, "x")));
+    let (old, new) = (add("kestrel"), add("osprey"));
+    // one first rank each: equal sums and equal best ranks, so the newer comes first
+    let found = recall(&b, &cx, json!({"query": "kestrel", "also": ["osprey"]}));
+    assert_eq!(ids(&found), [new, old], "{found}");
+    assert!(found[1].get("more").is_none(), "{found}");
+    // each wording adds its share: the older one, found by two of three, leads
+    assert_eq!(ids(&recall(&b, &cx, json!({"query": "kestrel", "also": ["osprey", "kestrel"]}))), [old, new]);
+    // the joined list is longer than the limit
+    let found = recall(&b, &cx, json!({"query": "kestrel", "also": ["osprey"], "limit": 1}));
+    assert_eq!((ids(&found), found[0]["more"].as_bool()), (vec![new], Some(true)), "{found}");
+    // a wording's eleventh result, when the joined list is no longer than the limit
+    let mut last = 0;
+    for i in 0..10 {
+        last = add(&format!("heron {i}"));
+    }
+    let args = json!({"query": "heron", "also": ["absentword"], "limit": 10});
+    let found = recall(&b, &cx, args.clone());
+    assert_eq!((ids(&found).len(), found[9].get("more")), (10, None), "{found}");
+    last = add("heron 10").max(last);
+    let found = recall(&b, &cx, args);
+    assert_eq!((ids(&found).len(), found[9]["more"].as_bool()), (10, Some(true)), "{found}");
+    // without a query the wordings are not searched: the newest are listed
+    assert_eq!(ids(&recall(&b, &cx, json!({"also": ["kestrel"], "limit": 1}))), [last]);
+    let (err, text) = b.raw(&cx, "memory_recall", json!({"query": "q", "also": ["a", "b", "c", "d"]}));
+    assert!(err && text == "also takes at most 3 wordings", "{text}");
+}
+
+#[test]
+fn a_single_identifier_ignores_the_other_wordings_and_search_words_are_never_shown() {
+    let b = Bed::new("k-also-id");
+    let cx = b.codex("cx");
+    let exact = id(&b.write(&cx, item("fact", "getUserName", "reads the name")));
+    let worded = id(&b.write(&cx, with(item("fact", "walrus", "x"), json!({"words": "quokkaword"}))));
+    assert_eq!(ids(&recall(&b, &cx, json!({"query": "getUserName", "also": ["walrus"]}))), [exact]);
+    assert_eq!(recall(&b, &cx, json!({"query": "getUserNames", "also": ["walrus"]})), json!([]), "a miss stays a miss");
+    // an identifier among the other wordings brings no near match either
+    assert_eq!(ids(&recall(&b, &cx, json!({"query": "walrus", "also": ["getUserNames"]}))), [worded]);
+    let found = recall(&b, &cx, json!({"query": "absentword", "also": ["quokkaword"]}));
+    assert_eq!(ids(&found), [worded], "{found}");
+    for answer in [found, b.get(&cx, worded)] {
+        assert!(!answer.to_string().contains("quokkaword"), "{answer}");
+    }
+}
+
+#[test]
+fn recall_labels_each_item_and_a_conflict_or_drift_shows() {
+    let b = Bed::new("k-labels");
+    let cx = b.codex("cx");
+    b.tracked("src/a.rs", b"alpha\nbravo\n");
+    let held = id(&b.write(&cx, anchored("src/a.rs", 1, 2)));
+    let topic = |body: &str| with(item("fact", "gannet port", body), json!({"topic_key": "port"}));
+    let rule = id(&b.write(&cx, quoted(topic("4100"))));
+    let beside = id(&b.write(&cx, topic("4200")));
+    let plain = id(&b.write(&cx, item("fact", "gannet plain", "y")));
+    let label = |args: Value, of: i64| {
+        let found = recall(&b, &cx, args);
+        let e = found.as_array().unwrap().iter().find(|e| e["id"] == json!(of)).unwrap_or_else(|| panic!("{of} not in {found}")).clone();
+        (e["verification"].as_str().unwrap_or("none").to_string(), e["conflicts_with"].as_i64())
+    };
+    let gannet = json!({"query": "gannet"});
+    // a confirmed item stays as it is; only the one stored beside it is in conflict
+    assert_eq!(label(gannet.clone(), rule), ("confirmed".into(), None));
+    assert_eq!(label(gannet.clone(), beside), ("conflicted".into(), Some(rule)));
+    assert_eq!(label(gannet, plain), ("unverified".into(), None));
+    let merged = id(&b.write(&cx, quoted(topic("4300"))));
+    assert_eq!(label(json!({"query": "gannet"}), merged), ("confirmed".into(), None));
+    // the cited lines are looked for in the reading worktree at each read, with or without a query
+    for args in [json!({"query": "anchor", "also": ["lines"]}), json!({})] {
+        std::fs::write(b.repo.join("src/a.rs"), "alpha\nchanged\n").unwrap();
+        assert_eq!(label(args.clone(), held), ("drifted".into(), None), "{args}");
+        std::fs::write(b.repo.join("src/a.rs"), "new\nalpha\nbravo\n").unwrap();
+        assert_eq!(label(args.clone(), held), ("anchored".into(), None), "{args}");
+    }
+}
+
+#[test]
+fn a_page_is_searched_once_and_read_again_by_id_after_its_anchors_are_checked() {
+    let t = TempDir::new("k-reread");
+    let repo = t.path().join("repo");
+    new_repo(&repo);
+    std::fs::write(repo.join("a.txt"), "alpha\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    let home = t.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let core = Core::open(&home, "t".repeat(64), Settings::default(), loaded_git("git"), t.path().join("user")).unwrap();
+    let start = HookRequest { host: "codex".into(), event: "session-start".into(), session_id: "S".into(), cwd: repo.to_string_lossy().into_owned(), source: Some("startup".into()), ..Default::default() };
+    core.hook_at(Host::Codex, &start, policy::wall_ms());
+    let ses = core.bind(None, Some("S")).unwrap();
+    let cites = [Cite { path: "a.txt".into(), line: 1, lines: 1 }];
+    let anchors = anchor::read(&loaded_git("git"), &repo, &cites, None).unwrap();
+    let state = gs("main", Some('a'));
+    let add = |title: &str| {
+        let o = Origin { project_id: &ses.project_id, worktree_id: &ses.worktree_id, host: "codex", session_id: Some("S"), trust: Trust::Agent, git: &state, daemon_token: None, language: None };
+        let d = ItemInput { kind: Some("fact"), id: None, topic_key: None, title, body: "b", words: None, cites: &cites, anchors: &anchors, evidence: None, expected_revision: None, event_id: None };
+        let intent = Intent { standing: None, expected_state: None, proof: None, observed: None };
+        written(policy::write_item(&mut core.conn(), &o, &d, &intent, &core.settings, policy::wall_ms()).unwrap()).0
+    };
+    let (kept, replaced, expired, late) = (add("tern kept"), add("tern replaced"), add("tern expired"), add("tern late"));
+    core.conn().execute("UPDATE memory SET expires_ms = 1 WHERE id = ?1", [late]).unwrap();
+    let recall = || {
+        let args = serde_json::from_value(json!({"query": "tern"})).unwrap();
+        serde_json::from_str::<Value>(&memory_recall_call(&core, &ses, args).unwrap()).unwrap()
+    };
+    assert_eq!(ids(&recall()), [expired, replaced, kept]);
+    // between the search and the answer: one row is superseded, one expires and one that the search did not find comes to life
+    let db = home.join("membaton.db");
+    core.summarizer.set_test_probe(Arc::new(move |what: &str| {
+        if what == "recall-check" {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute("UPDATE memory SET state = 'superseded' WHERE id = ?1", [replaced]).unwrap();
+            c.execute("UPDATE memory SET expires_ms = 1 WHERE id = ?1", [expired]).unwrap();
+            c.execute("UPDATE memory SET expires_ms = ?2 WHERE id = ?1", [late, policy::wall_ms() + D]).unwrap();
+        }
+    }));
+    let found = recall();
+    assert_eq!(ids(&found), [kept], "{found}");
+    assert_eq!(found[0]["verification"], json!("anchored"), "{found}");
 }

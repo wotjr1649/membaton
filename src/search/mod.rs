@@ -6,6 +6,7 @@ pub mod bigram;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 use rusqlite::Connection;
+use std::collections::HashMap;
 
 /// Plain filter parameters; scope identification and the clock rule live elsewhere.
 pub struct Params<'a> {
@@ -123,8 +124,12 @@ fn collect(conn: &Connection, sql: &str, p: &Params, f: &Filter, more: &[(&str, 
     let limit = p.limit as i64;
     args.push((":limit", &limit));
     args.extend_from_slice(more);
-    st.query_map(args.as_slice(), |r| Ok(Hit { id: r.get(0)?, seq: r.get(1)?, title: r.get(2)?, kind: r.get(3)?, body: r.get(4)? }))?
-        .collect()
+    st.query_map(args.as_slice(), hit)?.collect()
+}
+
+/// A row of [`COLS`].
+fn hit(r: &rusqlite::Row) -> rusqlite::Result<Hit> {
+    Ok(Hit { id: r.get(0)?, seq: r.get(1)?, title: r.get(2)?, kind: r.get(3)?, body: r.get(4)? })
 }
 
 pub fn search(conn: &Connection, query: &str, p: &Params) -> rusqlite::Result<Vec<Hit>> {
@@ -137,10 +142,39 @@ pub fn search_with(conn: &Connection, query: &str, p: &Params, f: &Filter) -> ru
     ranked(conn, query, p, f, false)
 }
 
-/// `search_with` for `memory_recall` (U185): a query that is one clear code identifier returns only the rows that hold it as a whole token (the
-/// same SQL exactness as the ranking, so a checkpoint's plain fields count), empty on a miss; any other query is `search_with`.
-pub fn recall(conn: &Connection, query: &str, p: &Params, f: &Filter) -> rusqlite::Result<Vec<Hit>> {
-    ranked(conn, query, p, f, bigram::single_identifier(query).is_some())
+/// How many results of each wording are joined, and the constant of the reciprocal rank fusion.
+const JOINED: usize = 10;
+const RRF_K: f64 = 60.0;
+
+/// The search of `memory_recall`: `query` and the further wordings `also` of the same question, at most `p.limit` rows and whether more
+/// are left. Each wording is searched alone; the first [`JOINED`] of each are joined by the sum of 1 / (60 + rank), ties by the best rank,
+/// then the newer. A wording that is one clear code identifier (U185) finds only the rows that hold it as a whole token (the same SQL
+/// exactness as the ranking, so a checkpoint's plain fields count), and a `query` that is one ignores `also`.
+pub fn recall(conn: &Connection, query: &str, also: &[String], p: &Params, f: &Filter) -> rusqlite::Result<(Vec<Hit>, bool)> {
+    let exact = |q: &str| bigram::single_identifier(q).is_some();
+    let also = if exact(query) { &[] } else { also };
+    // one row past those joined tells that a wording has more
+    let each = Params { limit: JOINED + 1, ..*p };
+    let mut found: HashMap<i64, (Vec<usize>, Hit)> = HashMap::new();
+    let mut more = false;
+    for q in std::iter::once(query).chain(also.iter().map(String::as_str)) {
+        let hits = ranked(conn, q, &each, f, exact(q))?;
+        more |= hits.len() > JOINED;
+        for (i, h) in hits.into_iter().take(JOINED).enumerate() {
+            found.entry(h.id).or_insert_with(|| (Vec::new(), h)).0.push(i + 1);
+        }
+    }
+    let mut joined: Vec<(f64, usize, Hit)> = found
+        .into_values()
+        .map(|(mut ranks, h)| {
+            // the same ranks in any order of the wordings must give the same sum, bit for bit
+            ranks.sort_unstable();
+            (ranks.iter().map(|&r| 1.0 / (RRF_K + r as f64)).sum(), ranks[0], h)
+        })
+        .collect();
+    joined.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.seq.cmp(&a.2.seq)));
+    more |= joined.len() > p.limit;
+    Ok((joined.into_iter().take(p.limit).map(|(_, _, h)| h).collect(), more))
 }
 
 fn ranked(conn: &Connection, query: &str, p: &Params, f: &Filter, exact_only: bool) -> rusqlite::Result<Vec<Hit>> {
@@ -165,6 +199,18 @@ fn ranked(conn: &Connection, query: &str, p: &Params, f: &Filter, exact_only: bo
         (true, Some(or)) => run_fts(conn, &or, p, f, &r),
         _ => Ok(hits),
     }
+}
+
+/// The rows of a page read again by id, for an answer composed after the connection was released: those still live in the project, in the
+/// order given.
+pub fn reread(conn: &Connection, ids: &[i64], p: &Params) -> rusqlite::Result<Vec<Hit>> {
+    let mut st = conn.prepare_cached(&format!("SELECT {COLS} FROM memory m WHERE m.id = :id AND {OUTER}"))?;
+    let mut hits = Vec::with_capacity(ids.len());
+    for id in ids {
+        let mut rows = st.query_map(rusqlite::named_params! {":id": id, ":project": p.project_id, ":now": p.now_ms}, hit)?;
+        hits.extend(rows.next().transpose()?);
+    }
+    Ok(hits)
 }
 
 /// `memory_recall` without a query: the live rows that pass the filters, newest (largest seq) first.

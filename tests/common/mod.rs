@@ -625,6 +625,7 @@ pub fn commit(dir: &Path, name: &str) {
 
 /// For a time-specific fixture of the earlier UTC assertions: the zone this thread detects is unreadable, so dates and times are
 /// UTC with their label and the daily accounting is UTC (explicit, not the PC's zone). Local-time tests use `tests/suite/localtime.rs`.
+#[cfg(debug_assertions)]
 pub fn utc_labels() -> membaton::localtime::TestZone {
     membaton::localtime::set_test_zone(membaton::localtime::Zone::Unavailable)
 }

@@ -22,6 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
@@ -99,13 +100,16 @@ pub enum ScopeArg {
 #[serde(deny_unknown_fields)]
 pub struct RecallArgs {
     pub query: Option<String>,
+    /// Rephrased, in English and user's language
+    #[schemars(length(max = 3))]
+    pub also: Option<Vec<String>>,
     pub kinds: Option<Vec<KindArg>>,
-    /// Default project
+    #[schemars(extend("default" = "project"))]
     pub scope: Option<ScopeArg>,
-    /// Default 5
-    #[schemars(range(min = 1, max = 10))]
+    #[schemars(range(min = 1, max = 10), extend("default" = 5))]
     pub limit: Option<u32>,
-    /// UTC YYYY-MM-DD[THH:MM:SSZ]
+    /// UTC
+    #[schemars(regex(pattern = r"^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\dZ)?$"))]
     pub since: Option<String>,
 }
 
@@ -165,10 +169,10 @@ pub struct UpsertArgs {
     /// 240 shown
     #[schemars(length(max = 2000))]
     pub body: String,
-    /// Search terms
+    /// Synonyms, in English and user's language
     #[schemars(length(max = 160))]
     pub words: Option<String>,
-    /// Proof lines
+    /// Proving file lines
     #[schemars(length(max = 5))]
     pub anchors: Option<Vec<AnchorArg>>,
     /// Needs state: standing, promotion
@@ -201,20 +205,23 @@ pub struct AnchorArg {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddArgs {
-    /// Uncommitted ≤5/400
+    /// Uncommitted
     #[serde(default)]
+    #[schemars(length(max = Section::Changed.limit().0), inner(length(max = Section::Changed.limit().1)))]
     pub changed: Vec<String>,
-    /// User decisions ≤6/600
+    /// User decisions
     #[serde(default)]
+    #[schemars(length(max = Section::Agreed.limit().0), inner(length(max = Section::Agreed.limit().1)))]
     pub agreed: Vec<String>,
-    /// Failed ≤4/300
+    /// Failed
     #[serde(default)]
+    #[schemars(length(max = Section::Tried.limit().0), inner(length(max = Section::Tried.limit().1)))]
     pub tried: Vec<String>,
-    /// ≤4/240
     #[serde(default)]
+    #[schemars(length(max = Section::Open.limit().0), inner(length(max = Section::Open.limit().1)))]
     pub open: Vec<String>,
-    /// ≤4/300
     #[serde(default)]
+    #[schemars(length(max = Section::Next.limit().0), inner(length(max = Section::Next.limit().1)))]
     pub next: Vec<String>,
 }
 
@@ -474,6 +481,98 @@ pub fn handoff_edit_call(core: &Core, ses: &Session, a: HandoffArgs) -> ToolOut 
     Ok(json!({"applied": applied, "revision": revision, "document": text}).to_string())
 }
 
+/// The most further wordings of one recall.
+const MAX_ALSO: usize = 3;
+
+/// `memory_recall` of a bound call (a function of its own, so that the search evaluation recalls through it).
+#[doc(hidden)]
+pub fn memory_recall_call(core: &Core, ses: &Session, a: RecallArgs) -> ToolOut {
+    let limit = a.limit.unwrap_or(5);
+    if !(1..=10).contains(&limit) {
+        return Err("limit must be from 1 to 10".into());
+    }
+    let limit = limit as usize;
+    let also = a.also.unwrap_or_default();
+    if also.len() > MAX_ALSO {
+        return Err(format!("also takes at most {MAX_ALSO} wordings"));
+    }
+    let since_ms = match a.since.as_deref() {
+        None => None,
+        Some(s) => Some(parse_since(s).ok_or("since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC)")?),
+    };
+    let kinds: Vec<&str> = a.kinds.iter().flatten().map(|k| match k {
+        KindArg::Decision => "decision",
+        KindArg::Fact => "fact",
+        KindArg::Lesson => "lesson",
+        KindArg::Reference => "reference",
+        KindArg::Preference => "preference",
+        KindArg::Checkpoint => "checkpoint",
+    }).collect();
+    let worktree = matches!(a.scope, Some(ScopeArg::Worktree)).then_some(ses.worktree_id.as_str());
+    let f = Filter { kinds: &kinds, worktree_id: worktree, since_ms };
+    let query = a.query.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let labels = |conn: &rusqlite::Connection, hits: &[Hit], now: i64| {
+        // what each item's label needs; a checkpoint has none
+        hits.iter().map(|h| (h.kind != "checkpoint").then(|| policy::item_meta(conn, h.id, now)).transpose()).collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
+    };
+    let mut conn = live(core, ses)?;
+    let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+    let mut p = Params { project_id: &ses.project_id, now_ms: now, limit };
+    let (mut hits, more) = match query {
+        Some(q) => search::recall(&conn, q, &also, &p, &f).map_err(db_err)?,
+        None => {
+            // one row past the limit tells whether more exist, so nothing is counted and that row is never shown
+            p.limit += 1;
+            let mut hits = search::list(&conn, &p, &f).map_err(db_err)?;
+            let more = hits.len() > limit;
+            hits.truncate(limit);
+            (hits, more)
+        }
+    };
+    let mut meta = labels(&conn, &hits, now)?;
+    // the anchors of the anchored items are checked without the connection, all within one budget; the page's rows are then read again by id,
+    // and a result is used only for a row still served (a row's anchors never change)
+    let cited: Vec<(i64, Vec<anchor::Anchor>)> = hits
+        .iter()
+        .zip(&meta)
+        .filter_map(|(h, m)| m.as_ref().filter(|m| m.label(&[]) == "anchored" && !m.anchors.is_empty()).map(|m| (h.id, m.anchors.clone())))
+        .collect();
+    let mut holds: HashMap<i64, Vec<Option<bool>>> = HashMap::new();
+    if !cited.is_empty() {
+        let root = crate::scope::worktree_path(&conn, &ses.worktree_id).map_err(db_err)?;
+        drop(conn);
+        core.summarizer.probe("recall-check");
+        let all: Vec<_> = cited.iter().flat_map(|(_, a)| a.iter().cloned()).collect();
+        let mut checked = anchor::check(root.as_deref().map(Path::new), &all).into_iter();
+        holds = cited.iter().map(|(id, a)| (*id, checked.by_ref().take(a.len()).collect())).collect();
+        conn = live(core, ses)?;
+        p.now_ms = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
+        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        hits = search::reread(&conn, &ids, &p).map_err(db_err)?;
+        meta = labels(&conn, &hits, p.now_ms)?;
+    }
+    // U186: a single identifier query shows its match in the preview
+    let id = query.and_then(search::bigram::single_identifier);
+    let mut items: Vec<Value> = hits
+        .iter()
+        .zip(meta)
+        .map(|(h, m)| {
+            let mut v = json!({"id": h.id, "kind": h.kind, "title": h.title, "preview": preview(h, id.as_deref())});
+            if let Some(m) = m {
+                v["verification"] = json!(m.label(holds.get(&h.id).map_or(&[], Vec::as_slice)));
+                if let Some(o) = m.conflicts_with {
+                    v["conflicts_with"] = json!(o);
+                }
+            }
+            v
+        })
+        .collect();
+    if let (true, Some(last)) = (more, items.last_mut()) {
+        last["more"] = json!(true);
+    }
+    Ok(Value::Array(items).to_string())
+}
+
 /// Checks the user's quote against the bound session's own transcript, with no database held: the binding is read under a short
 /// lock, the file after it. A failure is logged as its fixed code only; a database error is an error, not a failed quote.
 fn quote_proof(core: &Core, ses: &Session, quote: &str) -> Result<Proof, String> {
@@ -541,52 +640,10 @@ fn with_pair(words: &str, current_revision: i64, current_state: &str) -> String 
 #[tool_router]
 impl Mcp {
     #[tool(
-        description = "Search live memory (Korean+English; AND then OR) or list newest. Exact ids/paths/numbers, short tech terms"
+        description = "Search live memory or list newest. Exact ids/paths/numbers, short tech terms"
     )]
     async fn memory_recall(&self, Parameters(Strict(a)): Parameters<Strict<RecallArgs>>, ctx: RequestContext<RoleServer>) -> CallToolResult {
-        self.run("memory_recall", ctx, move |core, ses| {
-            let limit = a.limit.unwrap_or(5);
-            if !(1..=10).contains(&limit) {
-                return Err("limit must be from 1 to 10".into());
-            }
-            let since_ms = match a.since.as_deref() {
-                None => None,
-                Some(s) => Some(parse_since(s).ok_or("since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC)")?),
-            };
-            let kinds: Vec<&str> = a.kinds.iter().flatten().map(|k| match k {
-                KindArg::Decision => "decision",
-                KindArg::Fact => "fact",
-                KindArg::Lesson => "lesson",
-                KindArg::Reference => "reference",
-                KindArg::Preference => "preference",
-                KindArg::Checkpoint => "checkpoint",
-            }).collect();
-            let worktree = matches!(a.scope, Some(ScopeArg::Worktree)).then_some(ses.worktree_id.as_str());
-            let f = Filter { kinds: &kinds, worktree_id: worktree, since_ms };
-            let conn = live(core, ses)?;
-            let now = policy::clock(&conn, policy::wall_ms()).map_err(db_err)?.now;
-            // one eligible row past the limit tells whether more exist, so nothing is counted and the extra row is never shown
-            let limit = limit as usize;
-            let p = Params { project_id: &ses.project_id, now_ms: now, limit: limit + 1 };
-            let mut hits = match a.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-                Some(q) => search::recall(&conn, q, &p, &f),
-                None => search::list(&conn, &p, &f),
-            }
-            .map_err(db_err)?;
-            let more = hits.len() > limit;
-            hits.truncate(limit);
-            // U186: a single identifier query shows its match in the preview
-            let id = a.query.as_deref().and_then(search::bigram::single_identifier);
-            let mut items: Vec<Value> = hits
-                .iter()
-                .map(|h| json!({"id": h.id, "kind": h.kind, "title": h.title, "preview": preview(h, id.as_deref())}))
-                .collect();
-            if let (true, Some(last)) = (more, items.last_mut()) {
-                last["more"] = json!(true);
-            }
-            Ok(Value::Array(items).to_string())
-        })
-        .await
+        self.run("memory_recall", ctx, move |core, ses| memory_recall_call(core, ses, a)).await
     }
 
     #[tool(description = "Body, evidence, sources")]
@@ -597,7 +654,7 @@ impl Mcp {
                 let Some((r, src, view)) = policy::get_view(conn, &ses.project_id, a.id, w, &core.settings).map_err(db_err)? else {
                     return Err(format!("not found: {}", a.id));
                 };
-                let meta = (r.kind != "checkpoint").then(|| policy::item_meta(conn, &r, policy::clock(conn, w)?.now)).transpose().map_err(db_err)?;
+                let meta = (r.kind != "checkpoint").then(|| policy::item_meta(conn, r.id, policy::clock(conn, w)?.now)).transpose().map_err(db_err)?;
                 Ok((r, src, view, meta))
             };
             let mut conn = live(core, ses)?;

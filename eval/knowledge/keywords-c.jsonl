@@ -1,0 +1,160 @@
+{"id":"c001","keywords":"feature store partitioning, date, small files, slow scan, clustering, 파티셔닝, 데이터 레이아웃"}
+{"id":"c002","keywords":"저장 포맷, 적재 영역, 계좌번호 손실, 앞자리 0 사라짐, 타입 추론, 스키마, file format"}
+{"id":"c003","keywords":"label table, ingestion date, late arriving data, partition rewrite, 지연 도착, 증분 적재"}
+{"id":"c004","keywords":"정수가 실수로 변환, 결측치, 타입 변환, 조인, 고객 번호 소수점, dtype"}
+{"id":"c005","keywords":"data leakage, lookahead bias, 데이터 누수, 미래 정보, suspicious score, temporal join"}
+{"id":"c006","keywords":"야간 배치 일정, 스케줄, cron, 은행 명세 파일 도착, 재시도, 새벽 작업, schedule"}
+{"id":"c007","keywords":"random seed, reproducibility, 재현성, config, 난수 고정, forecasting"}
+{"id":"c008","keywords":"금액 저장 방식, 부동소수점 오차, 정수 단위, 통화, 반올림, currency, rounding"}
+{"id":"c009","keywords":"hang, freeze, multiprocessing, 교착 상태, worker process, 학습 멈춤, database connection"}
+{"id":"c010","keywords":"실패한 파티션 재처리, 백필, 재실행 절차, 사전 점검, backfill, rerun"}
+{"id":"c011","keywords":"model promotion, retraining, deployment criteria, 모델 교체, 배포 기준, challenger"}
+{"id":"c012","keywords":"데이터 쏠림, 스파크 작업 지연, 비회원 주문, 마지막 태스크, data skew, straggler"}
+{"id":"c013","keywords":"hyperparameter tuning, search, pruning, GPU 점유, 최적화, sweep"}
+{"id":"c014","keywords":"온라인 피처 만료 시간, 캐시 보존, 결측 대체, 사용자 특성, fallback, expiry"}
+{"id":"c015","keywords":"weekly demand model, history window, seasonality, holiday effect, 입력 기간, 학습 데이터 길이"}
+{"id":"c016","keywords":"상품 피처 만료, 캐시 보존 기간, 일주일, 결측 알림, expiry, retention"}
+{"id":"c017","keywords":"daily model, history window, training time, accuracy, 입력 기간, 과거 데이터 길이"}
+{"id":"c018","keywords":"데이터 품질 검증, 배포 차단, 결측치 장애, 게시 게이트, validation gate"}
+{"id":"c019","keywords":"missing DAG, parse timeout, silent failure, top-level code, 스케줄러, orchestration"}
+{"id":"c020","keywords":"컨슈머 지연, 리밸런싱 반복, 처리 시간 초과, 카프카, poll, rebalance loop"}
+{"id":"c021","keywords":"commit message convention, language, imperative, git, 작성 규칙, 커밋 스타일"}
+{"id":"c022","keywords":"이벤트 토픽 보존 기간, 데이터 유실, 재적재, 카프카, retention period, replay"}
+{"id":"c023","keywords":"refactoring, behavior change, separate commits, rename, code review, 커밋 분할"}
+{"id":"c024","keywords":"감사 로그 보존 기간, 1년, 카프카 토픽, 법무 요구, 이력 재생, compliance"}
+{"id":"c025","keywords":"new dependency, library, approval, package, license, 라이브러리 추가, 외부 패키지"}
+{"id":"c026","keywords":"스키마 호환성, 하위 호환, 필드 추가 삭제, 기본값, 스키마 레지스트리, evolution"}
+{"id":"c027","keywords":"testing, integration test, real database, docker, fake, 통합 테스트, 도커"}
+{"id":"c028","keywords":"스타일링 방식, 초기 렌더 지연, 테마, 저사양 노트북, styling, performance"}
+{"id":"c029","keywords":"response style, answer format, concise, recommendation, options, 답변 방식, 요약"}
+{"id":"c030","keywords":"분석 이벤트 중복 전송, 두 번 호출, 개발 모드, useEffect, duplicate request"}
+{"id":"c031","keywords":"CLI, long flags, shell commands, readability, documentation, 명령어 옵션"}
+{"id":"c032","keywords":"하이드레이션 오류, 서버 렌더링 불일치, 시간대, 날짜 표시, SSR, timezone"}
+{"id":"c033","keywords":"build error, production bundle, environment variable, shim, 빌드 전용 오류, bundler"}
+{"id":"c034","keywords":"지원 브라우저, 테스트 범위, 파이어폭스 제외, E2E 시간, cross-browser"}
+{"id":"c035","keywords":"server state, UI state, state management, stale data, cache, 상태 관리, 동기화"}
+{"id":"c036","keywords":"불안정한 E2E 테스트, 간헐적 실패, 디버깅 절차, 대기 시간, intermittent failure"}
+{"id":"c037","keywords":"order list, cache freshness, refetch on focus, react query, 캐시 갱신 주기"}
+{"id":"c038","keywords":"API 설계 방식 선택, 타입 생성, 클라이언트 두 개, 스펙 문서, Swagger, endpoint"}
+{"id":"c039","keywords":"product catalog, cache freshness, refetch, payload size, react query, 캐시 갱신 주기"}
+{"id":"c040","keywords":"액세스 토큰 만료 시간, 인증, 자동 갱신, 로그아웃, 세션, authentication"}
+{"id":"c041","keywords":"modal, scroll lock, reference counting, overlapping dialogs, 팝업, 화면 스크롤 안 됨"}
+{"id":"c042","keywords":"리프레시 토큰 유효 기간, 쿠키 만료, 토큰 회전, 로그인 유지, session"}
+{"id":"c043","keywords":"design tokens, theme update, generated files, visual regression, 테마 수정 절차"}
+{"id":"c044","keywords":"서버 오류가 CORS 에러로 보임, 교차 출처, 미들웨어, 로그 확인, cross-origin"}
+{"id":"c045","keywords":"mobile storage, startup time, synchronous, key-value, migration, 앱 시작 지연, MMKV"}
+{"id":"c046","keywords":"입력 시 화면 버벅임, 리렌더링, 목록 성능, 메모이제이션, 프레임 저하, lag"}
+{"id":"c047","keywords":"obfuscation, ProGuard, release-only crash, JSON parsing, 난독화, 안드로이드 로그인 오류"}
+{"id":"c048","keywords":"무선 업데이트, 앱 크래시, 네이티브 변경, 번들 호환성, 핫픽스 배포, OTA"}
+{"id":"c049","keywords":"Xcode build failure, CocoaPods, script sandboxing, permission denied, 아카이브 오류"}
+{"id":"c050","keywords":"딥링크, 커스텀 스킴, 유니버설 링크, 디버그 빌드, 시뮬레이터 테스트, app links"}
+{"id":"c051","keywords":"minimum OS version, supported devices, minSdk, deployment target, 호환 버전, 구형 태블릿"}
+{"id":"c052","keywords":"크래시 리포트 해석, 심볼화, 스택 트레이스, 주소 변환, 장애 분석, symbols"}
+{"id":"c053","keywords":"version bump, app store release, build number, git tag, 출시 절차, 릴리스"}
+{"id":"c054","keywords":"골든 테스트, 스냅샷 이미지 불일치, 폰트 렌더링, 도커, 빌드 서버 실패, pixel diff"}
+{"id":"c055","keywords":"push notification, permission prompt, opt-in rate, onboarding, 알림 동의, 허용률"}
+{"id":"c056","keywords":"플러터 상태 관리, 라이브러리 선택, 컴파일 오류 검출, 테스트 모킹, state management"}
+{"id":"c057","keywords":"receipt printer, Korean text garbled, encoding, mojibake, 인코딩, 글자 깨짐"}
+{"id":"c058","keywords":"카드 단말기 타임아웃, 결제 대기 시간, 자동 취소, 고령 고객, payment terminal"}
+{"id":"c059","keywords":"offline payment queue, persistence, retry, idempotency key, network outage, 결제 유실"}
+{"id":"c060","keywords":"QR 결제 상태 조회, 시간 초과, 폴링 주기, 이중 결제 방지, 결제 취소"}
+{"id":"c061","keywords":"Terraform state, environment isolation, remote backend, workspaces, 상태 파일, 환경 분리"}
+{"id":"c062","keywords":"프로바이더 버전 고정, 잠금 파일, 업그레이드, 태그 변경, 대량 diff, version pinning"}
+{"id":"c063","keywords":"state lock error, stale lock, force unlock, canceled pipeline, 잠금 해제, 테라폼"}
+{"id":"c064","keywords":"보안 그룹 규칙 반복 변경, 테라폼 드리프트, 인라인 규칙 충돌, 방화벽, drift"}
+{"id":"c065","keywords":"staging database, backup retention, deletion protection, cost saving, 스테이징 백업"}
+{"id":"c066","keywords":"개발 환경 NAT 게이트웨이 공유, 비용 절감, 가용 영역 장애, 외부 통신, single AZ"}
+{"id":"c067","keywords":"production database, backup retention, point-in-time recovery, 운영 백업, 감사"}
+{"id":"c068","keywords":"비밀 값 관리, 비밀번호 커밋 방지, 파라미터 스토어, 상태 암호화, secret management"}
+{"id":"c069","keywords":"refactor resources, address change, moved block, recreation, 테라폼, 리소스 이동"}
+{"id":"c070","keywords":"수동 생성 리소스 가져오기, 테라폼 임포트, 코드 생성, 기존 인프라 편입, adopt"}
+{"id":"c071","keywords":"infrastructure review, plan output, destroy approval, apply, 인프라 변경 승인"}
+{"id":"c072","keywords":"파드 강제 종료, 느린 기동, 모델 로딩, 헬스 체크, 시작 프로브, health check"}
+{"id":"c073","keywords":"Kubernetes deployment tool, manifests, templating, overlays, 쿠버네티스, 배포 방식"}
+{"id":"c074","keywords":"운영 배포 수동 동기화, 자동 배포 사고, 검토 후 반영, GitOps, manual approval"}
+{"id":"c075","keywords":"out of memory, Java memory, container limit, restart loop, 메모리 부족, 재시작 반복"}
+{"id":"c076","keywords":"업로드 타임아웃, 게이트웨이 시간 초과, 대용량 동영상, 인그레스, nginx, gateway timeout"}
+{"id":"c077","keywords":"autoscaling, HPA, replicas, CPU threshold, lunch peak, 수평 확장, 파드 개수"}
+{"id":"c078","keywords":"배포 롤백, 되돌리기, 장애 긴급 대응, 이전 버전 복구, 이미지 태그, revert"}
+{"id":"c079","keywords":"queue length autoscaling, scale to zero, KEDA, message backlog, 큐 기반 오토스케일"}
+{"id":"c080","keywords":"실험 추적, 모델 실험 관리, 데이터 버전, 재현성, 커밋 해시, experiment tracking"}
+{"id":"c081","keywords":"deduplication, idempotent merge, exactly once, data pipeline, 중복 적재, 증분 모델"}
+{"id":"c082","keywords":"검증 데이터 누출, 영상 프레임 중복, 그룹 분할, 교차 검증, 정확도 과대평가, data leak"}
+{"id":"c083","keywords":"monthly revenue mismatch, time zone conversion, UTC offset, date truncation, 시간대 매출 오류"}
+{"id":"c084","keywords":"추론 배치 대기 시간, 모델 서빙, 지연 목표, 마이크로배치, dynamic batching, latency"}
+{"id":"c085","keywords":"dbt backfill, full refresh cost, monthly chunks, 과거 데이터 재적재, 구간 분할 실행"}
+{"id":"c086","keywords":"오프라인 추론 배치 크기, GPU 메모리 부족, 야간 스코어링, OOM, bulk scoring"}
+{"id":"c087","keywords":"destructive query, dry run, row count, safety, 삭제 쿼리 안전, 트랜잭션, 데이터 삭제 전 확인"}
+{"id":"c088","keywords":"모델 변환, 내보내기, 동적 축, 출력 오차 검증, conversion, inference format"}
+{"id":"c089","keywords":"code comments, why not what, comment style, 코드 설명 작성 규칙, documentation in code"}
+{"id":"c090","keywords":"공휴일 특성 누락, 달력 테이블 만료, 조인 결과 없음, 전부 0, calendar feature"}
+{"id":"c091","keywords":"collaborative editing, real-time sync, offline, conflict resolution, 동시 편집, 협업 편집기"}
+{"id":"c092","keywords":"손실 함수 선택, 분위수 회귀, 품절 비용, 재고, 수요 예측, pinball loss"}
+{"id":"c093","keywords":"Korean input, duplicate submit, composition event, keyboard, 한글 조합 중 중복 전송"}
+{"id":"c094","keywords":"도커 빌드 실패, 누락된 의존성, 모노레포, 호이스팅, phantom dependency"}
+{"id":"c095","keywords":"attachment upload limit, max file size, request body, 413, 파일 크기 제한"}
+{"id":"c096","keywords":"브랜치 전략, 짧은 수명 브랜치, 병합 충돌, 기능 플래그, git workflow"}
+{"id":"c097","keywords":"vector index, similarity search, recall vs latency tuning, 벡터 검색, ANN"}
+{"id":"c098","keywords":"CI 서버 사양, 러너 메모리, 테스트 워커 수, 스왑, build machine, parallelism"}
+{"id":"c099","keywords":"NaN loss, half precision, numerical instability, mixed precision training, 학습 발산, AMP"}
+{"id":"c100","keywords":"릴리스 절차, 버전 태그, 변경 로그, 패키지 배포, publish"}
+{"id":"c101","keywords":"GPU server, network filesystem, slow checkpoint save, local scratch disk, 저장 경로"}
+{"id":"c102","keywords":"비용 발생 작업 승인, 유료 API, 클라우드 자원, 예상 요금, spending confirmation"}
+{"id":"c103","keywords":"out of memory, OOM, gradient accumulation, smaller batch, GPU VRAM"}
+{"id":"c104","keywords":"작은 변경, 범위 제한, 불필요한 리포맷 금지, 코드 정리, scope discipline"}
+{"id":"c105","keywords":"shared validation schema, form rules, frontend backend consistency, zod, 입력값 검사"}
+{"id":"c106","keywords":"파이썬 가상환경, 패키지 설치, 시스템 pip 금지, virtualenv, dependency manager"}
+{"id":"c107","keywords":"Safari date parsing, Invalid Date, timestamp format, browser compatibility, iOS 날짜 오류"}
+{"id":"c108","keywords":"패키지 매니저, 자바스크립트, 잠금 파일, npm, yarn"}
+{"id":"c109","keywords":"bundle size budget, code splitting, initial load, 번들 크기 제한, 지연 로딩"}
+{"id":"c110","keywords":"날짜 표기 형식, ISO 8601, 시간대 표시, 문서 작성 규칙, date format"}
+{"id":"c111","keywords":"UX writing, tone of voice, microcopy, error message, 말투, 높임말"}
+{"id":"c112","keywords":"검증 증거, 실행 결과 인용, 완료 보고, 테스트 확인, verification, proof"}
+{"id":"c113","keywords":"CI cache miss, cache key, lockfile hash, restore keys, 빌드 캐시 적중 실패"}
+{"id":"c114","keywords":"들여쓰기 설정, 탭 간격, 줄바꿈 형식, indentation, 코드 스타일"}
+{"id":"c115","keywords":"monorepo tooling, task caching, outputs declaration, 모노레포, 빌드 시스템"}
+{"id":"c116","keywords":"강제 푸시 금지, 깃, 히스토리 재작성, 허락 후 실행, git safety"}
+{"id":"c117","keywords":"local dev ports, port conflict, frontend backend, 포트 번호, 개발 서버"}
+{"id":"c118","keywords":"커넥션 풀 고갈, 데이터베이스 연결 초과, 부하 장애, too many connections, DB 엔진 재사용"}
+{"id":"c119","keywords":"schema migration, zero downtime, column rename, dual write, 무중단 마이그레이션"}
+{"id":"c120","keywords":"쿼리 시간 제한, 타임아웃, 긴 조회, 작업 큐, long running query"}
+{"id":"c121","keywords":"index creation, table lock, blocked writes, incident, 인덱스 생성 잠금, Postgres"}
+{"id":"c122","keywords":"리포트 쿼리 제한 시간, 분석 계정, 읽기 복제본, analytics, long query"}
+{"id":"c123","keywords":"소프트 삭제, 논리 삭제, 복구, 보존 작업, hard delete, data removal"}
+{"id":"c124","keywords":"DNS 지연, 이름 해석, 쿠버네티스, ndots, resolv.conf, slow requests"}
+{"id":"c125","keywords":"서비스 워커 캐싱 전략, 배포 후 옛 화면, PWA, stale page, 오프라인"}
+{"id":"c126","keywords":"브라우저 DB 버전 업그레이드 멈춤, 열린 탭, 차단, schema upgrade hang, IndexedDB 잠김"}
+{"id":"c127","keywords":"자동 저장 지연 시간, 디바운스, 탭 숨김, 데이터 손실 방지, debounce"}
+{"id":"c128","keywords":"접근성 검사, 키보드 탐색, 포커스 이동, 모달, a11y, 병합 전 확인"}
+{"id":"c129","keywords":"trash retention, deleted documents, restore, permanent purge, 삭제 복구 기간"}
+{"id":"c130","keywords":"API 주소 설정, 빌드 시점 환경 변수, 스테이징 서버, endpoint config, base URL 변경"}
+{"id":"c131","keywords":"version history, snapshot retention, pruning, 리비전, 이력 압축"}
+{"id":"c132","keywords":"DVC 데이터 받기 실패, 원격 저장소 설정, 버킷 이름 변경, remote storage, data pull error"}
+{"id":"c133","keywords":"dev serverless logs, retention, cost, 람다 로그 보존 기간, CloudWatch 비용"}
+{"id":"c134","keywords":"커서 튐, 공동 편집, 선택 영역 유지, collaborative editing, caret position"}
+{"id":"c135","keywords":"production serverless logs, retention, archive, 람다 로그 보존, 결제 분쟁 대비"}
+{"id":"c136","keywords":"영수증 용지 폭, 줄바꿈, 글자 수, 한글 폭, thermal printer, 키오스크"}
+{"id":"c137","keywords":"slow first inference, recompilation, dynamic shapes, warmup, 추론 지연"}
+{"id":"c138","keywords":"주방 프린터 용지 폭, 주문서, 옵션 강조, ticket width, thermal printer"}
+{"id":"c139","keywords":"throttling, request quota, too many requests, 요청 속도 제한, API 호출 한도"}
+{"id":"c140","keywords":"오케스트레이션 도구 교체, 워크플로, 의존성 가시화, 스케줄러, pipeline scheduler"}
+{"id":"c141","keywords":"login throttling, brute force, rate limiting, security, 로그인 시도 횟수 제한"}
+{"id":"c142","keywords":"피처 스토어 재구축, 백필, 스트리밍 중지, 오프셋, 검증, disaster recovery"}
+{"id":"c143","keywords":"TLS certificate expiry, renewal failure, HTTPS, 인증서 갱신 실패, ACME"}
+{"id":"c144","keywords":"마이그레이션 자동 생성 누락, 열거형 값 추가, 수동 SQL, schema diff, enum rename"}
+{"id":"c145","keywords":"end of day closing, business date, late night sales, missing orders, 일 마감 정산"}
+{"id":"c146","keywords":"브랜치 이름 규칙, 명명, 티켓 번호, git naming convention, 브랜치 접두어"}
+{"id":"c147","keywords":"logging, traceability, request ID, debugging context, PII, 로그 작성 규칙"}
+{"id":"c148","keywords":"할 일 주석, 이슈 링크, 기술 부채, 병합 전 정리, technical debt"}
+{"id":"c149","keywords":"progress updates, status report, long running task, 진행 상황 알림, interim report"}
+{"id":"c150","keywords":"ESM 모듈 파싱 오류, 테스트 러너 교체, 임포트 구문 에러, CommonJS, Vitest 전환"}
+{"id":"c151","keywords":"exchange rate, historical values, currency conversion, snapshot, 환산 금액 변동"}
+{"id":"c152","keywords":"쿼리 스캔 용량 제한, 비용 상한, 파티션 필터 누락, BigQuery, cost guard"}
+{"id":"c153","keywords":"duplicate rows, composite key, uniqueness test, granularity, 복합 키, 데이터 검증"}
+{"id":"c154","keywords":"네임스페이스 분리, 환경별 구성, 권한 관리, 네트워크 정책, RBAC"}
+{"id":"c155","keywords":"slow query investigation, query plan, performance, statistics, 느린 쿼리 분석"}
+{"id":"c156","keywords":"lazy load, hero image, largest contentful paint, web vitals, 페이지 로딩 속도"}
+{"id":"c157","keywords":"keyboard covers input, React Native, mobile layout, 안드로이드 키보드 여백, 화면 레이아웃"}
+{"id":"c158","keywords":"forecast delivery deadline, SLA, fallback, ordering, 마감 시각, 적재 지연 대응"}
+{"id":"c159","keywords":"linter, formatter, config conflict, code style tool, 린트, 포맷터 설정"}
+{"id":"c160","keywords":"small files problem, slow reads, compaction, micro-batch, 파일 병합, 성능 저하"}

@@ -1,0 +1,160 @@
+{"id":"a001","keywords":"식별자 순번 추측 노출 채번 primary-key enumeration IDOR"}
+{"id":"a002","keywords":"금액 통화 소수 정밀도 부동소수점 decimal 반올림오차 화폐타입"}
+{"id":"a003","keywords":"메모리부족 OOM 전체조회 대량 내보내기 스트리밍 batch pagination"}
+{"id":"a004","keywords":"캐시 메모리정책 축출 만료삭제 eviction-policy LRU 세션유실 data-loss"}
+{"id":"a005","keywords":"환불 중복지급 경쟁상태 행잠금 race-condition double-refund concurrency"}
+{"id":"a006","keywords":"썸네일 큐 가시성타임아웃 재전달 SQS redelivery ack"}
+{"id":"a007","keywords":"product-detail caching 만료시간 expiry invalidation 가격갱신"}
+{"id":"a008","keywords":"쿠버네티스 헬스체크 재시작 과부하 kubernetes healthcheck thread-starvation"}
+{"id":"a009","keywords":"그라파나 대시보드 기본 시간범위 새로고침 time-range panel"}
+{"id":"a010","keywords":"장애조치 연결폭주 재접속 지터 thundering-herd reconnect jitter"}
+{"id":"a011","keywords":"audit-log retention compliance 아카이브 archival 백업 export"}
+{"id":"a012","keywords":"웹훅 서명 재전송공격 replay-attack signing authenticity 검증"}
+{"id":"a013","keywords":"연결풀러 트랜잭션모드 임시테이블 알림 connection-pooler NOTIFY"}
+{"id":"a014","keywords":"billing date subscription 정기결제 month-end drift 청구주기 날짜계산"}
+{"id":"a015","keywords":"할당량 제한 도입 관찰모드 dry-run shadow-mode quota rollout"}
+{"id":"a016","keywords":"의존성 라이브러리 추가 표준라이브러리 third-party package 선호"}
+{"id":"a017","keywords":"로그레벨 비용 청구서 폭증 log-ingestion billing verbose"}
+{"id":"a018","keywords":"마이그레이션 자동실행 배포 동시실행 race schema startup CI/CD"}
+{"id":"a019","keywords":"email notification retry 상한 duplicate-mail 중복발송"}
+{"id":"a020","keywords":"스케줄러 리더선출 크론 중복실행 leader-election distributed-lock"}
+{"id":"a021","keywords":"세션토큰 불투명 폐기 로그아웃 authentication revoke stateful"}
+{"id":"a022","keywords":"preflight OPTIONS authentication browser 교차출처 401 미들웨어순서"}
+{"id":"a023","keywords":"서킷브레이커 third-party delivery-tracking 타임아웃 thread-exhaustion 장애전파"}
+{"id":"a024","keywords":"slow list-endpoint ORM 성능 query-count latency 지연 lazy-loading"}
+{"id":"a025","keywords":"지수백오프 재시도 동기화 랜덤지연 webhook-retry thundering-herd"}
+{"id":"a026","keywords":"파티셔닝 보존기간 테이블팽창 삭제성능 vacuum partitioning purge"}
+{"id":"a027","keywords":"테스트데이터베이스 벤치마크 성능측정 in-memory benchmark ramdisk"}
+{"id":"a028","keywords":"요청제한 속도제한 초당 테넌트 throttling quota too-many-requests"}
+{"id":"a029","keywords":"local-dev environment 개발환경 컨테이너 mailhog 메일확인"}
+{"id":"a030","keywords":"단위테스트 네트워크차단 목 가짜서버 mocking socket external-call"}
+{"id":"a031","keywords":"liveness readiness probe 쿠버네티스 헬스체크 restart-loop endpoint"}
+{"id":"a032","keywords":"비밀번호 재설정 링크 토큰유출 리퍼러 security leak"}
+{"id":"a033","keywords":"server-sent-events realtime progress 실시간 진행률 push streaming"}
+{"id":"a034","keywords":"kafka 카프카 파티션수 컨슈머 확장 throughput scaling parallelism"}
+{"id":"a035","keywords":"페이지네이션 중복 keyset pagination feed duplicate-items"}
+{"id":"a036","keywords":"migration rollback reversible 마이그레이션 되돌리기 검증 precommit"}
+{"id":"a037","keywords":"connection-pool size 커넥션풀 최대연결 운영 sizing"}
+{"id":"a038","keywords":"영상 트랜스코딩 큐 가시성타임아웃 하트비트 중복처리 encoding SQS"}
+{"id":"a039","keywords":"kafka 카프카 payload-limit 페이로드 메시지크기 producer record-size"}
+{"id":"a040","keywords":"쿼리 깊이제한 복잡도 중첩 query-complexity DoS 방어"}
+{"id":"a041","keywords":"테이블 실수삭제 복구 시점복원 PITR backup recovery DROP"}
+{"id":"a042","keywords":"클러스터 전환 이전 논리복제 cutover migration failover 절차"}
+{"id":"a043","keywords":"외래키 인덱스 누락 삭제지연 slow-delete FK missing-index"}
+{"id":"a044","keywords":"structured-logging logfmt 로그형식 observability 검색성 stdout-JSON"}
+{"id":"a045","keywords":"performance benchmark latency 벤치마크 수치근거 before-after 보고방식"}
+{"id":"a046","keywords":"장시간 트랜잭션 잠금대기 DDL lock-queue idle-session blocking"}
+{"id":"a047","keywords":"알람 오탐 분모0 division-by-zero Prometheus false-positive NaN"}
+{"id":"a048","keywords":"authentication crypto hashing library 암호화 직접작성 security"}
+{"id":"a049","keywords":"JVM DNS-caching failover stale-IP 접속실패 재해석 connection-lifetime"}
+{"id":"a050","keywords":"token expiry TTL refresh 토큰수명 만료시간 인증 mobile-auth"}
+{"id":"a051","keywords":"gRPC error-handling 에러코드 오류형식 error-model convention"}
+{"id":"a052","keywords":"읽기복제본 쿼리제한시간 분석쿼리 취소 query-cancel timeout export"}
+{"id":"a053","keywords":"객체스토리지 목록 페이지 S3 ListObjects pagination 누락"}
+{"id":"a054","keywords":"분산추적 큐 컨텍스트전파 tracing context-propagation OpenTelemetry"}
+{"id":"a055","keywords":"멱등성 결제중복 double-charge duplicate-payment retry 중복승인"}
+{"id":"a056","keywords":"upload size-limit 업로드제한 첨부 request-entity-too-large nginx S3"}
+{"id":"a057","keywords":"데드레터큐 실패메시지 재시도횟수 경보 DLQ redrive max-receive"}
+{"id":"a058","keywords":"웹훅 순서뒤바뀜 환불 이벤트순서 out-of-order payment-events"}
+{"id":"a059","keywords":"정수 오버플로 기본키 int32 bigint overflow ID고갈"}
+{"id":"a060","keywords":"async report export 비동기 타임아웃 polling background-job 엑셀다운로드"}
+{"id":"a061","keywords":"thundering-herd dogpile 캐시만료 동시요청 request-coalescing hot-key"}
+{"id":"a062","keywords":"시계오차 서명링크 다운로드실패 clock-skew NTP S3 presigned-URL"}
+{"id":"a063","keywords":"피처스토어 캐시 예열 기동시간 warmup startup-time cold-boot"}
+{"id":"a064","keywords":"feature-toggle config-service 기능플래그 저장위치 polling 설정"}
+{"id":"a065","keywords":"search-engine Elasticsearch fulltext 전문검색 trigram 도입검토"}
+{"id":"a066","keywords":"soft-delete archiving 논리삭제 탈퇴회원 data-exposure 주문보관"}
+{"id":"a067","keywords":"중복청구 메시지 재전달 유니크제약 double-charge idempotency ack"}
+{"id":"a068","keywords":"반올림 통화 1센트 불일치 rounding banker half-up mismatch"}
+{"id":"a069","keywords":"카프카 오프셋 리셋 replay reprocessing consumer-group rewind 런북"}
+{"id":"a070","keywords":"redis persistence AOF failover logout 세션유실 data-loss"}
+{"id":"a071","keywords":"settlement cron schedule 정산시간 일마감 nightly-job timezone"}
+{"id":"a072","keywords":"에러코드 오류응답 기계판독 error-contract API response stable"}
+{"id":"a073","keywords":"인덱스 제안 실행계획 EXPLAIN ANALYZE before-after 행수"}
+{"id":"a074","keywords":"password hashing 암호저장 bcrypt-migration rehash KDF security"}
+{"id":"a075","keywords":"rollback deployment kubernetes 롤백 incident 500에러 helm undo"}
+{"id":"a076","keywords":"파트너 요청제한 속도제한 mTLS 인증서 throttling QPS"}
+{"id":"a077","keywords":"정산 대사 불일치 결제대행 원장 reconciliation mismatch report"}
+{"id":"a078","keywords":"DB 비밀번호 교체 무중단 password-rotation credential role secret"}
+{"id":"a079","keywords":"cache-purge redis 캐시삭제 bulk-delete KEYS blocking 런북"}
+{"id":"a080","keywords":"관리자 쿠키 세션만료 idle-timeout CSRF cookie admin"}
+{"id":"a081","keywords":"error-format RFC9457 오류응답 public-API problem-details 표준"}
+{"id":"a082","keywords":"search-cache 캐시제거 적중률 cache-hit-rate composite-index"}
+{"id":"a083","keywords":"retry-storm amplification 재시도증폭 cascading-failure 연쇄장애 계층"}
+{"id":"a084","keywords":"connection-exhaustion 커넥션 고갈 troubleshooting runbook postgres"}
+{"id":"a085","keywords":"alerting on-call 호출 SLO symptom-based paging 당직"}
+{"id":"a086","keywords":"JSON field-naming casing 필드명 명명규칙 직렬화 convention"}
+{"id":"a087","keywords":"pull-request description 되돌리기 revert PR설명 preference"}
+{"id":"a088","keywords":"create-index concurrently write-block 쓰기중단 table-lock downtime"}
+{"id":"a089","keywords":"column-rename expand-contract zero-downtime 무중단 스키마변경 dual-write"}
+{"id":"a090","keywords":"메모리누수 워커 강제종료 memory-leak OOM-killer LRU image"}
+{"id":"a091","keywords":"불안정 테스트 병렬실행 가짜시계 flaky-test mock-time isolation"}
+{"id":"a092","keywords":"staging connection-pool 스테이징 커넥션풀 shared-database sizing"}
+{"id":"a093","keywords":"로그인 무한리다이렉트 프록시 HTTPS 쿠키 reverse-proxy TLS"}
+{"id":"a094","keywords":"페이지네이션 최대개수 커서 page-size limit-cap truncation"}
+{"id":"a095","keywords":"알람 음소거 점검 유지보수 Alertmanager mute maintenance-window"}
+{"id":"a096","keywords":"리다이렉트 URI 불일치 소셜로그인 callback SSO trailing-slash"}
+{"id":"a097","keywords":"테스트카드 결제실패 거절 보류 sandbox decline pending"}
+{"id":"a098","keywords":"레디스 비밀번호 교체 무중단 password-rotation credential zero-downtime"}
+{"id":"a099","keywords":"log-retention 로그삭제 보존정책 storage-cost 과거조회"}
+{"id":"a100","keywords":"웹훅 타임아웃 구독자 응답시간 ack delivery-timeout async"}
+{"id":"a101","keywords":"내보내기 파일 삭제 보존기간 lifecycle data-export download-expiry"}
+{"id":"a102","keywords":"throttling quota 요청제한 too-many-requests per-key API-gateway"}
+{"id":"a103","keywords":"통합테스트 실제DB 컨테이너 integration-test testcontainers SQLite"}
+{"id":"a104","keywords":"로그잘림 긴줄 검색안됨 log-truncation collector stacktrace"}
+{"id":"a105","keywords":"커밋메시지 작성규칙 본문 제목길이 commit-message git convention"}
+{"id":"a106","keywords":"payment-provider sandbox 점검시간 flaky test-failure 결제대행 503"}
+{"id":"a107","keywords":"lock-timeout DDL blocking 잠금대기열 add-column 마이그레이션"}
+{"id":"a108","keywords":"transactional-outbox 이벤트유실 메시지발행 dual-write reliability"}
+{"id":"a109","keywords":"autovacuum bloat 팽창 long-transaction 청소지연 설정"}
+{"id":"a110","keywords":"disaster-recovery restore-drill 백업복원 훈련 PITR backup-verification"}
+{"id":"a111","keywords":"큐 비우기 스키마변경 배포순서 drain payload-format rollout"}
+{"id":"a112","keywords":"replication-lag read-after-write 복제지연 stale-read 읽기분산"}
+{"id":"a113","keywords":"cardinality 카디널리티 메트릭라벨 시계열폭증 high-cardinality memory"}
+{"id":"a114","keywords":"권고잠금 잠금누수 lock-leak scheduled-job skipped 크론중단 postgres"}
+{"id":"a115","keywords":"timezone-bug 시간대 UTC KST settlement-missing date-boundary"}
+{"id":"a116","keywords":"LB keep-alive 타임아웃 bad-gateway 간헐오류 upstream"}
+{"id":"a117","keywords":"권한검사 인가 RBAC access-control policy 접근통제 deny-by-default"}
+{"id":"a118","keywords":"backfill batching 복제지연 대량업데이트 chunked-update 데이터채우기"}
+{"id":"a119","keywords":"refresh-token rotation 갱신토큰 reuse-detection 탈취 session-revoke"}
+{"id":"a120","keywords":"raw-SQL query-builder 쿼리작성 방식 preference 리포트"}
+{"id":"a121","keywords":"SLO availability 에러버짓 가용성 downtime 배포동결 uptime"}
+{"id":"a122","keywords":"money integer cents 화폐 부동소수점 floating-point 정산오차"}
+{"id":"a123","keywords":"얇은 핸들러 서비스계층 컨트롤러 controller business-logic layering"}
+{"id":"a124","keywords":"카드번호 저장금지 토큰화 PCI-DSS tokenization 결제보안"}
+{"id":"a125","keywords":"account-lockout brute-force 계정잠금 무차별대입 login-attempts throttle"}
+{"id":"a126","keywords":"속도제한 파드별 분산카운터 rate-limiter distributed 토큰버킷 할당량초과"}
+{"id":"a127","keywords":"TODO-comment issue-tracker 주석규칙 ticket code-style"}
+{"id":"a128","keywords":"지연 급증 조사 프로파일링 latency troubleshooting runbook GC"}
+{"id":"a129","keywords":"큐 메시지크기 파일전달 업로드 claim-check payload-limit S3"}
+{"id":"a130","keywords":"number-precision 정밀도손실 BigInt safe-integer snowflake 문자열직렬화"}
+{"id":"a131","keywords":"category-tree caching 만료시간 expiry 무효화 메뉴"}
+{"id":"a132","keywords":"키교체 무중단 key-rotation signing-key overlap grace-period"}
+{"id":"a133","keywords":"복제 상태점검 지연 슬롯 WAL누적 replication-lag slot monitoring"}
+{"id":"a134","keywords":"원장 수정불가 역분개 감사 immutable ledger reversal audit"}
+{"id":"a135","keywords":"권한캐시 역할삭제 관리자 접근유지 stale-permission revocation JWT"}
+{"id":"a136","keywords":"presigned-upload S3 직접업로드 memory-spike direct-upload 서명URL"}
+{"id":"a137","keywords":"flaky-test 불안정테스트 ordering nondeterministic CI실패 정렬"}
+{"id":"a138","keywords":"샘플링 분산추적 tracing OpenTelemetry missing-trace 누락"}
+{"id":"a139","keywords":"음수캐싱 캐시관통 쿠폰 negative-cache cache-penetration brute-force"}
+{"id":"a140","keywords":"작은 PR 코드리뷰 분리 pull-request review-size refactoring"}
+{"id":"a141","keywords":"운영환경 확인요청 승인 쓰기명령 production confirmation permission"}
+{"id":"a142","keywords":"미사용 인덱스 삭제 점검 unused-index drop statistics 복제본"}
+{"id":"a143","keywords":"유니코드 정규화 중복계정 이메일 duplicate-account NFC lookalike"}
+{"id":"a144","keywords":"webhook signature-mismatch HMAC troubleshooting 서명불일치 디버깅"}
+{"id":"a145","keywords":"세션쿠키 SameSite 소셜로그인 리다이렉트 CSRF cookie OAuth"}
+{"id":"a146","keywords":"clock-drift 시간동기화 토큰검증 unauthorized time-sync NTP"}
+{"id":"a147","keywords":"필수필드 추가 하위호환 backward-compatibility breaking-change API"}
+{"id":"a148","keywords":"dead-letter-queue refund 재처리 reprocessing replay-script 중복환불"}
+{"id":"a149","keywords":"캐시키 버전 역직렬화 배포 cache-versioning deserialization 호환"}
+{"id":"a150","keywords":"설정누락 기동실패 기본값 fail-fast config env-var default"}
+{"id":"a151","keywords":"slow-query troubleshooting 쿼리튜닝 postgres 성능분석 runbook"}
+{"id":"a152","keywords":"월말 리포트 구체화뷰 스냅샷 materialized-view reporting 결제느림"}
+{"id":"a153","keywords":"서버측요청위조 내부망 웹훅 메타데이터 security URL-validation"}
+{"id":"a154","keywords":"쿼리 타임아웃 쿼리취소 주DB query-timeout postgres migration"}
+{"id":"a155","keywords":"무중단배포 bad-gateway 요청끊김 connection-draining rolling-update"}
+{"id":"a156","keywords":"마이그레이션 재실행 멱등 부분적용 partial-failure idempotent DDL"}
+{"id":"a157","keywords":"API deprecation sunset 지원종료 버전종료 migration-notice"}
+{"id":"a158","keywords":"dead-letter 메시지막힘 consumer-stuck deserialization 무한재시도 kafka"}
+{"id":"a159","keywords":"송장 청구서 보존 객체잠금 invoice retention compliance S3 WORM"}
+{"id":"a160","keywords":"payment-webhook retry-limit 지수백오프 DLQ 재전송 merchant 가맹점"}

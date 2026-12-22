@@ -1,0 +1,200 @@
+{"qid":"q001","class":"natural_same","lang":"ko","text":"Redis 캐시 인스턴스에 세션 데이터 같이 넣어도 돼?","gold":["a004"]}
+{"qid":"q002","class":"natural_same","lang":"ko","text":"상품 가격 바꾸면 상세 페이지 캐시는 언제 갱신돼?","gold":["a007"]}
+{"qid":"q003","class":"natural_same","lang":"ko","text":"31일 가입자 청구일이 자꾸 당겨지던 거 어떻게 고쳤지?","gold":["a014"]}
+{"qid":"q004","class":"natural_same","lang":"ko","text":"배포 때 파드마다 마이그레이션이 동시에 돌던 문제, 지금은 어떻게 해?","gold":["a018"]}
+{"qid":"q005","class":"natural_same","lang":"ko","text":"알림 메일은 몇 번까지 다시 보내기로 했어?","gold":["a019"]}
+{"qid":"q006","class":"natural_same","lang":"ko","text":"주문 컨슈머를 늘려도 처리량이 안 오르는 이유","gold":["a034"]}
+{"qid":"q007","class":"natural_same","lang":"ko","text":"모바일에서 타임아웃 후 재요청해서 이중 결제되던 거 어떻게 막았지?","gold":["a055"]}
+{"qid":"q008","class":"natural_same","lang":"ko","text":"인기 상품 캐시 만료될 때 DB가 뻗던 문제","gold":["a061"]}
+{"qid":"q009","class":"natural_same","lang":"ko","text":"커밋 제목이랑 본문은 각각 어떤 언어로 써 달라고 했지?","gold":["c021"]}
+{"qid":"q010","class":"natural_same","lang":"ko","text":"탈퇴 고객이 목록에 노출된 뒤로 삭제 데이터 처리 방식","gold":["a066"]}
+{"qid":"q011","class":"natural_same","lang":"ko","text":"staging 환경 DB 풀 크기는 몇으로 잡아?","gold":["a092"]}
+{"qid":"q012","class":"natural_same","lang":"ko","text":"운영에서 파드 하나당 DB 연결 몇 개까지 써?","gold":["a037"]}
+{"qid":"q013","class":"natural_same","lang":"ko","text":"gureum 앱 로그는 며칠 지나면 지워져?","gold":["a099"]}
+{"qid":"q014","class":"natural_same","lang":"ko","text":"규정 때문에 audit_log는 몇 년 남겨야 해?","gold":["a011"]}
+{"qid":"q015","class":"natural_same","lang":"ko","text":"운영 Lambda 로그는 며칠 보관해?","gold":["c135"]}
+{"qid":"q016","class":"natural_same","lang":"ko","text":"커밋은 됐는데 이벤트 발행이 유실되는 걸 막으려고 쓴 구조","gold":["a108"]}
+{"qid":"q017","class":"natural_same","lang":"ko","text":"DELETE 쿼리 제안하기 전에 뭘 먼저 보여 줘야 해?","gold":["c087"]}
+{"qid":"q018","class":"natural_same","lang":"ko","text":"설치 프로그램 로그는 어디에 남기기로 했어?","gold":["b001"]}
+{"qid":"q019","class":"natural_same","lang":"ko","text":"업데이터 로그를 앱 데이터 폴더에 두면 안 되는 이유","gold":["b002"]}
+{"qid":"q020","class":"natural_same","lang":"ko","text":"윈도우에서 빌드 죽였는데 링커가 살아남아 결과 파일이 잠기던 거","gold":["b006"]}
+{"qid":"q021","class":"natural_same","lang":"ko","text":"리눅스에서 러너가 죽였는데도 컴파일러가 계속 돌던 문제","gold":["b005","b135"]}
+{"qid":"q022","class":"natural_same","lang":"ko","text":"테스트가 가끔 실패하는데 재시도 붙여도 돼?","gold":["b064"]}
+{"qid":"q023","class":"natural_same","lang":"ko","text":"터미널 창 크기 바꾸면 화면이 밀리던 버그 원인","gold":["b030"]}
+{"qid":"q024","class":"natural_same","lang":"ko","text":"디스크는 남아 있는데 큰 저장소 열면 공간 부족이라던 거","gold":["b041"]}
+{"qid":"q025","class":"natural_same","lang":"ko","text":"windows 빌드 job 타임아웃 몇 분으로 늘렸지?","gold":["b015"]}
+{"qid":"q026","class":"natural_same","lang":"ko","text":"피처 스토어 파티션 기준은 뭘로 정했어?","gold":["c001"]}
+{"qid":"q027","class":"natural_same","lang":"ko","text":"라벨이 늦게 도착해서 라벨 테이블은 어떤 날짜로 나눴더라","gold":["c003"]}
+{"qid":"q028","class":"natural_same","lang":"ko","text":"AUC가 말도 안 되게 높게 나왔던 이유","gold":["c005"]}
+{"qid":"q029","class":"natural_same","lang":"ko","text":"일간 수요 예측은 과거 며칠치를 입력으로 써?","gold":["c017"]}
+{"qid":"q030","class":"natural_same","lang":"ko","text":"영수증 프린터에 한글 제대로 찍으려면 뭘 해야 했지","gold":["c057"]}
+{"qid":"q031","class":"natural_same","lang":"ko","text":"prod DB 백업은 며칠 동안 복구 가능해?","gold":["c067"]}
+{"qid":"q032","class":"natural_same","lang":"ko","text":"모달 닫아도 배경 스크롤이 안 풀리던 버그","gold":["c041"]}
+{"qid":"q033","class":"natural_same","lang":"ko","text":"한글 치다가 엔터 누르면 두 번 전송되던 거","gold":["c093"]}
+{"qid":"q034","class":"natural_same","lang":"ko","text":"매출 리포트에서 새벽 거래가 전날로 잡힌 원인","gold":["c083"]}
+{"qid":"q035","class":"natural_same","lang":"ko","text":"새 모델을 champion으로 올리는 기준이 뭐였지?","gold":["c011"]}
+{"qid":"q036","class":"natural_same","lang":"en","text":"why did we pick time-ordered UUIDs for public ids?","gold":["a001"]}
+{"qid":"q037","class":"natural_same","lang":"en","text":"two workers sent the same refund twice, how was that fixed?","gold":["a005"]}
+{"qid":"q038","class":"natural_same","lang":"en","text":"why is production sync in Argo CD manual?","gold":["c074"]}
+{"qid":"q039","class":"natural_same","lang":"en","text":"healthy pods were getting killed during traffic spikes","gold":["a008"]}
+{"qid":"q040","class":"natural_same","lang":"en","text":"which package manager should I use for a new JS project?","gold":["c108"]}
+{"qid":"q041","class":"natural_same","lang":"en","text":"what format should dates in the docs be written in?","gold":["c110"]}
+{"qid":"q042","class":"natural_same","lang":"en","text":"what's the request limit for partners on the ledger API?","gold":["a076"]}
+{"qid":"q043","class":"natural_same","lang":"en","text":"public gateway throttling: how many requests per second does a tenant get?","gold":["a028"]}
+{"qid":"q044","class":"natural_same","lang":"en","text":"why were customers getting far more than their advertised quota?","gold":["a126"]}
+{"qid":"q045","class":"natural_same","lang":"en","text":"timeout on the brindle primary for app queries","gold":["a154"]}
+{"qid":"q046","class":"natural_same","lang":"en","text":"statement timeout for analytics on the brindle replica?","gold":["a052"]}
+{"qid":"q047","class":"natural_same","lang":"en","text":"bringing a hand-made cloud resource under Terraform","gold":["c070"]}
+{"qid":"q048","class":"natural_same","lang":"en","text":"the admin console cookie setting, and why so strict?","gold":["a080"]}
+{"qid":"q049","class":"natural_same","lang":"en","text":"why is the customer site using Lax cookies instead of Strict?","gold":["a145"]}
+{"qid":"q050","class":"natural_same","lang":"en","text":"how do we change the Redis password without any downtime?","gold":["a098"]}
+{"qid":"q051","class":"natural_same","lang":"en","text":"steps for rotating the production deploy key","gold":["b092"]}
+{"qid":"q052","class":"natural_same","lang":"en","text":"how do I swap out the staging token safely?","gold":["b091"]}
+{"qid":"q053","class":"natural_same","lang":"en","text":"how many times does the artifact upload retry?","gold":["b081"]}
+{"qid":"q054","class":"natural_same","lang":"en","text":"download retries gave up quickly, what's the schedule there?","gold":["b082"]}
+{"qid":"q055","class":"natural_same","lang":"en","text":"which linker does the Windows desktop client use, and why not lld?","gold":["b084"]}
+{"qid":"q056","class":"natural_same","lang":"en","text":"Ctrl+C on Windows wasn't stopping the spawned workers","gold":["b085"]}
+{"qid":"q057","class":"natural_same","lang":"en","text":"does uninstalling foxglove delete people's profiles?","gold":["b094"]}
+{"qid":"q058","class":"natural_same","lang":"en","text":"pipeline stayed green even though the download command failed","gold":["b130"]}
+{"qid":"q059","class":"natural_same","lang":"en","text":"how should I indent the C++ code here?","gold":["b088"]}
+{"qid":"q060","class":"natural_same","lang":"en","text":"what did we do about emoji breaking table alignment?","gold":["b124"]}
+{"qid":"q061","class":"natural_same","lang":"en","text":"app refused to start after the machine lost power","gold":["b095"]}
+{"qid":"q062","class":"natural_same","lang":"en","text":"nightly jobs firing twice in autumn","gold":["b160"]}
+{"qid":"q063","class":"natural_same","lang":"en","text":"how long do transcode messages stay hidden from other workers?","gold":["a038"]}
+{"qid":"q064","class":"natural_same","lang":"en","text":"how long are items' features kept in Redis?","gold":["c016"]}
+{"qid":"q065","class":"natural_same","lang":"en","text":"how far back can we replay the events.audit topic?","gold":["c024"]}
+{"qid":"q066","class":"natural_same","lang":"en","text":"running out of stock hurts more than leftovers, so what is the forecaster predicting?","gold":["c092"]}
+{"qid":"q067","class":"natural_same","lang":"en","text":"what's the timeout when a customer pays at the card terminal?","gold":["c058"]}
+{"qid":"q068","class":"natural_same","lang":"en","text":"kitchen ticket printer line width","gold":["c138"]}
+{"qid":"q069","class":"natural_same","lang":"en","text":"rolling back a broken deploy under Argo CD","gold":["c078"]}
+{"qid":"q070","class":"natural_same","lang":"en","text":"should I force push my own branch after a rebase?","gold":["c116"]}
+{"qid":"q071","class":"natural_cross","lang":"ko","text":"관리자 내보내기가 메모리를 다 먹었던 사고는 어떻게 고쳤어?","gold":["a003"]}
+{"qid":"q072","class":"natural_cross","lang":"ko","text":"웹훅 받는 쪽에서 재전송 공격을 어떻게 걸러낼 수 있게 했지?","gold":["a012"]}
+{"qid":"q073","class":"natural_cross","lang":"ko","text":"새 사용량 제한을 도입할 때 바로 차단하지 않기로 한 방식","gold":["a015"]}
+{"qid":"q074","class":"natural_cross","lang":"ko","text":"장애 끝나고 로그 비용이 세 배로 뛰었던 원인","gold":["a017"]}
+{"qid":"q075","class":"natural_cross","lang":"ko","text":"파이썬 가상환경이랑 패키지 설치는 뭘로 하라고 했지?","gold":["c106"]}
+{"qid":"q076","class":"natural_cross","lang":"ko","text":"결제사 웹훅이 순서 뒤바뀌어 오면 어떻게 처리해?","gold":["a058"]}
+{"qid":"q077","class":"natural_cross","lang":"ko","text":"화면 고친 거 머지하기 전에 접근성은 어떻게 확인해?","gold":["c128"]}
+{"qid":"q078","class":"natural_cross","lang":"ko","text":"비밀번호 재설정 링크가 외부로 새어 나갔던 건","gold":["a032"]}
+{"qid":"q079","class":"natural_cross","lang":"ko","text":"권한 뺏긴 관리자가 한동안 계속 접속됐던 문제","gold":["a135"]}
+{"qid":"q080","class":"natural_cross","lang":"ko","text":"권한 체크가 흩어져 있다가 뚫린 뒤로 어디에 모았더라?","gold":["a117"]}
+{"qid":"q081","class":"natural_cross","lang":"ko","text":"카드 번호는 우리 DB에 어디까지 저장해도 돼?","gold":["a124"]}
+{"qid":"q082","class":"natural_cross","lang":"ko","text":"원장 데이터 잘못 들어갔을 때 UPDATE로 고쳐도 되나?","gold":["a134"]}
+{"qid":"q083","class":"natural_cross","lang":"ko","text":"웹훅 구독 URL로 내부망 주소를 호출하게 되는 취약점 대응","gold":["a153"]}
+{"qid":"q084","class":"natural_cross","lang":"ko","text":"설정값 빠졌을 때 기본값으로 넘어가도 괜찮아?","gold":["a150"]}
+{"qid":"q085","class":"natural_cross","lang":"ko","text":"fablehook 통합 테스트는 SQLite로 대신해도 돼?","gold":["a103"]}
+{"qid":"q086","class":"natural_cross","lang":"ko","text":"프로덕션에 쓰기 명령 날리기 전에 어떻게 해야 하지?","gold":["a141"]}
+{"qid":"q087","class":"natural_cross","lang":"ko","text":"시간 동기화 뒤에 작업 소요 시간이 음수로 찍히던 거","gold":["b152"]}
+{"qid":"q088","class":"natural_cross","lang":"ko","text":"NTFS에서 파일 이름 대소문자만 바꾸면 반영이 안 되던 거","gold":["b155"]}
+{"qid":"q089","class":"natural_cross","lang":"ko","text":"플러그인이 죽어도 본체가 안 죽게 만든 구조","gold":["b112"]}
+{"qid":"q090","class":"natural_cross","lang":"ko","text":"GUI 앱이 패닉 메시지 없이 사라질 때 어떻게 남기기로 했어?","gold":["b145"]}
+{"qid":"q091","class":"natural_cross","lang":"ko","text":"PR 체크는 통과했는데 새로 클론하면 빌드가 깨졌던 원인","gold":["b127"]}
+{"qid":"q092","class":"natural_cross","lang":"ko","text":"개발자 노트북에서 재빌드가 유독 느렸던 건 뭘로 해결했지?","gold":["b141"]}
+{"qid":"q093","class":"natural_cross","lang":"ko","text":"벤치마크 결과가 돌릴 때마다 30% 들쭉날쭉했던 이유","gold":["b148"]}
+{"qid":"q094","class":"natural_cross","lang":"ko","text":"서명이나 라이선스 검사가 실패하면 우회해도 돼?","gold":["b146"]}
+{"qid":"q095","class":"natural_cross","lang":"ko","text":"left join 했더니 고객 id 뒤에 .0이 붙던 문제","gold":["c004"]}
+{"qid":"q096","class":"natural_cross","lang":"ko","text":"Spark 태스크 하나만 한 시간 넘게 돌던 원인","gold":["c012"]}
+{"qid":"q097","class":"natural_cross","lang":"ko","text":"개발 모드에서 분석 이벤트가 두 번씩 찍히던 이유","gold":["c030"]}
+{"qid":"q098","class":"natural_cross","lang":"ko","text":"한 영상에서 나온 프레임 때문에 정확도가 부풀려진 일","gold":["c082"]}
+{"qid":"q099","class":"natural_cross","lang":"ko","text":"배포해도 사용자가 옛날 화면을 계속 보던 캐시 문제","gold":["c125"]}
+{"qid":"q100","class":"natural_cross","lang":"ko","text":"돈 드는 작업은 그냥 실행해도 돼?","gold":["c102"]}
+{"qid":"q101","class":"natural_cross","lang":"en","text":"why did browser calls fail only because of the preflight request?","gold":["a022"]}
+{"qid":"q102","class":"natural_cross","lang":"en","text":"how do we stop retries from multiplying across service layers?","gold":["a083"]}
+{"qid":"q103","class":"natural_cross","lang":"en","text":"everyone got logged out after the cache server failed over","gold":["a070"]}
+{"qid":"q104","class":"natural_cross","lang":"en","text":"what should a code comment explain, according to the user?","gold":["c089"]}
+{"qid":"q105","class":"natural_cross","lang":"en","text":"what must go into a PR description according to the user?","gold":["a087"]}
+{"qid":"q106","class":"natural_cross","lang":"en","text":"adding a column made every other query queue up on the inventory table","gold":["a107"]}
+{"qid":"q107","class":"natural_cross","lang":"en","text":"how did we backfill millions of rows without the replica falling behind?","gold":["a118"]}
+{"qid":"q108","class":"natural_cross","lang":"en","text":"what size can queue messages be before the broker rejects them?","gold":["a039"]}
+{"qid":"q109","class":"natural_cross","lang":"en","text":"how often do we practise restoring the database from backups?","gold":["a110"]}
+{"qid":"q110","class":"natural_cross","lang":"en","text":"steps for updating the design tokens","gold":["c043"]}
+{"qid":"q111","class":"natural_cross","lang":"en","text":"where are release signing certificates allowed to live?","gold":["b054"]}
+{"qid":"q112","class":"natural_cross","lang":"en","text":"why did the built binary refuse to run on the older field machines?","gold":["b025","b024"]}
+{"qid":"q113","class":"natural_cross","lang":"en","text":"how do we reprocess only the failed refund messages?","gold":["a148"]}
+{"qid":"q114","class":"natural_cross","lang":"en","text":"which config format did we choose over YAML, and why?","gold":["b057"]}
+{"qid":"q115","class":"natural_cross","lang":"en","text":"how long is the grace period before a force kill on shutdown?","gold":["b068"]}
+{"qid":"q116","class":"natural_cross","lang":"en","text":"why does the new compiler setting get ignored by CMake?","gold":["b052"]}
+{"qid":"q117","class":"natural_cross","lang":"en","text":"why did release Android builds crash at sign-in?","gold":["c047"]}
+{"qid":"q118","class":"natural_cross","lang":"en","text":"when should the app ask for notification permission?","gold":["c055"]}
+{"qid":"q119","class":"natural_cross","lang":"en","text":"what broke when we switched count to for_each in Terraform?","gold":["c069"]}
+{"qid":"q120","class":"natural_cross","lang":"en","text":"what is the CPU threshold that scales out the API pods?","gold":["c077"]}
+{"qid":"q121","class":"identifier","lang":"ko","text":"billing_anchor_day 컬럼은 왜 생긴 거야?","gold":["a014"]}
+{"qid":"q122","class":"identifier","lang":"ko","text":"client_max_body_size랑 presigned 정책 안 맞추면 413 난다던 그 제한값","gold":["a056"]}
+{"qid":"q123","class":"identifier","lang":"ko","text":"pg_advisory_lock 때문에 cron이 안 돌던 거 뭘로 바꿨지?","gold":["a114"]}
+{"qid":"q124","class":"identifier","lang":"ko","text":"--to-datetime으로 offset 되돌릴 때 먼저 해야 하는 게 뭐였어?","gold":["a069"]}
+{"qid":"q125","class":"identifier","lang":"ko","text":"useCatalogQuery의 staleTime이 600_000인 이유","gold":["c039"]}
+{"qid":"q126","class":"identifier","lang":"ko","text":"scripts/replay_refund_dlq.py 돌릴 때 옵션이랑 주의점","gold":["a148"]}
+{"qid":"q127","class":"identifier","lang":"ko","text":"\\\\.\\pipe\\pelorus-events 에 명령 쓰면 왜 ERROR_ACCESS_DENIED가 떠?","gold":["b004"]}
+{"qid":"q128","class":"identifier","lang":"ko","text":"pelorus-ctl 파이프 접속 타임아웃 몇 ms야?","gold":["b003"]}
+{"qid":"q129","class":"identifier","lang":"ko","text":"/VERYSILENT /SUPPRESSMSGBOXES 왜 같이 넘겨야 했지?","gold":["b023"]}
+{"qid":"q130","class":"identifier","lang":"ko","text":"C4819 warning 없애려면 무슨 flag 줘야 해?","gold":["b019"]}
+{"qid":"q131","class":"identifier","lang":"ko","text":"QUERN_TEST_ROOT 안 잡혀 있으면 어떻게 돼?","gold":["b062"]}
+{"qid":"q132","class":"identifier","lang":"ko","text":"127.0.0.1:7491/metrics 는 어느 쪽 프로세스 거야?","gold":["b010"]}
+{"qid":"q133","class":"identifier","lang":"ko","text":"asof 없이 merge해서 build_training_set에 섞였던 게 뭐였지?","gold":["c005"]}
+{"qid":"q134","class":"identifier","lang":"ko","text":"business_day_cutoff 기본값이 몇 시야?","gold":["c145"]}
+{"qid":"q135","class":"identifier","lang":"ko","text":"Error acquiring the state lock 나오면 force-unlock 바로 해도 돼?","gold":["c063"]}
+{"qid":"q136","class":"identifier","lang":"ko","text":"process.env.NODE_DEBUG 때문에 vite 설정에 뭘 넣었더라","gold":["c033"]}
+{"qid":"q137","class":"identifier","lang":"ko","text":"ENABLE_USER_SCRIPT_SANDBOXING을 NO로 바꾼 이유","gold":["c049"]}
+{"qid":"q138","class":"identifier","lang":"ko","text":"ERR_FRAME_TOO_LARGE 뜨는 큰 데이터는 어떻게 넘겨?","gold":["b114"]}
+{"qid":"q139","class":"identifier","lang":"ko","text":"RequestTimeTooSkewed 다운로드 실패 원인","gold":["a062"]}
+{"qid":"q140","class":"identifier","lang":"ko","text":"torch.compile 붙였더니 첫 추론이 40초 걸리던 거 해결법","gold":["c137"]}
+{"qid":"q141","class":"identifier","lang":"en","text":"what does QUERY_TOO_COMPLEX mean and what are the limits?","gold":["a040"]}
+{"qid":"q142","class":"identifier","lang":"en","text":"what exactly gets signed in X-Fablehook-Signature?","gold":["a012"]}
+{"qid":"q143","class":"identifier","lang":"en","text":"we got \"invalid_grant: redirect mismatch\", what's the cause?","gold":["a096"]}
+{"qid":"q144","class":"identifier","lang":"en","text":"can VITE_API_URL be overridden at runtime?","gold":["c130"]}
+{"qid":"q145","class":"identifier","lang":"en","text":"where does authz/policy.py fit in the permission checks?","gold":["a117"]}
+{"qid":"q146","class":"identifier","lang":"en","text":"MSYS_NO_PATHCONV=1, when do I need it?","gold":["b106"]}
+{"qid":"q147","class":"identifier","lang":"en","text":"\"unexpected argument '-5' found\" from clap","gold":["b098"]}
+{"qid":"q148","class":"identifier","lang":"en","text":"why did we add KEY_WOW64_64KEY?","gold":["b115"]}
+{"qid":"q149","class":"identifier","lang":"en","text":"exit status 125 in bench/guard.sh, what is it for?","gold":["b147"]}
+{"qid":"q150","class":"identifier","lang":"en","text":"what value do I subtract for FILETIME, 116444736000000000?","gold":["b153"]}
+{"qid":"q151","class":"identifier","lang":"en","text":"localhost:6062/debug/pprof isn't responding, what do I need to build with?","gold":["b134"]}
+{"qid":"q152","class":"identifier","lang":"en","text":"exit code 0xC0000135 when the GUI dies without a window","gold":["b036"]}
+{"qid":"q153","class":"identifier","lang":"en","text":"if I pass limit=500 do I still need to follow next_cursor?","gold":["a094"]}
+{"qid":"q154","class":"identifier","lang":"en","text":"why do we call db.close() on the versionchange event?","gold":["c126"]}
+{"qid":"q155","class":"identifier","lang":"en","text":"why is proxy-read-timeout set to 300 on the upload ingress?","gold":["c076"]}
+{"qid":"q156","class":"identifier","lang":"en","text":"\"SyntaxError: Cannot use import statement outside a module\" in the Jest run","gold":["c150"]}
+{"qid":"q157","class":"identifier","lang":"en","text":"ledger.replay --dry-run: when is it safe to drop the flag?","gold":["c010"]}
+{"qid":"q158","class":"identifier","lang":"en","text":"what is maximum_bytes_billed protecting us from?","gold":["c152"]}
+{"qid":"q159","class":"identifier","lang":"en","text":"STATUS_DLL_NOT_FOUND on a clean VM, how did we get rid of it?","gold":["b036"]}
+{"qid":"q160","class":"identifier","lang":"en","text":"ApproximateNumberOfMessages has to hit zero before what?","gold":["a111"]}
+{"qid":"q161","class":"none","lang":"ko","text":"Kafka 토픽 replication factor는 몇으로 하기로 했지?","gold":[]}
+{"qid":"q162","class":"none","lang":"ko","text":"API 문서 사이트는 어디에 호스팅하기로 했어?","gold":[]}
+{"qid":"q163","class":"none","lang":"ko","text":"관리자 계정 2단계 인증은 어떤 방식으로 정했지?","gold":[]}
+{"qid":"q164","class":"none","lang":"ko","text":"gRPC 호출 기본 deadline은 몇 초야?","gold":[]}
+{"qid":"q165","class":"none","lang":"ko","text":"SMS 인증 발송 업체는 어디로 골랐어?","gold":[]}
+{"qid":"q166","class":"none","lang":"ko","text":"환불 신청은 결제 후 며칠까지 받아?","gold":[]}
+{"qid":"q167","class":"none","lang":"ko","text":"PR 머지하려면 승인자가 몇 명 필요해?","gold":[]}
+{"qid":"q168","class":"none","lang":"ko","text":"JVM heap dump는 어디에 떨어지게 해 놨지?","gold":[]}
+{"qid":"q169","class":"none","lang":"ko","text":"Prometheus 메트릭 데이터는 얼마나 보관해?","gold":[]}
+{"qid":"q170","class":"none","lang":"ko","text":"썸네일 이미지 해상도 규격이 어떻게 돼?","gold":[]}
+{"qid":"q171","class":"none","lang":"ko","text":"운영 Redis 클러스터 노드는 몇 대야?","gold":[]}
+{"qid":"q172","class":"none","lang":"ko","text":"검색창 자동완성 요청은 몇 ms debounce 해?","gold":[]}
+{"qid":"q173","class":"none","lang":"ko","text":"온콜 당번은 몇 주 주기로 돌아?","gold":[]}
+{"qid":"q174","class":"none","lang":"ko","text":"이메일 HTML 템플릿은 어떤 도구로 만들기로 했어?","gold":[]}
+{"qid":"q175","class":"none","lang":"ko","text":"모바일 앱에 지문 로그인 넣기로 했었나?","gold":[]}
+{"qid":"q176","class":"none","lang":"ko","text":"Windows 서비스로 등록할 때 어떤 계정으로 실행해?","gold":[]}
+{"qid":"q177","class":"none","lang":"ko","text":"번역 문자열 파일은 어느 폴더에 두지?","gold":[]}
+{"qid":"q178","class":"none","lang":"ko","text":"MongoDB 샤드 키를 뭘로 잡았더라","gold":[]}
+{"qid":"q179","class":"none","lang":"ko","text":"부하 테스트 목표 동시 접속자 수","gold":[]}
+{"qid":"q180","class":"none","lang":"ko","text":"데이터 웨어하우스 권한 신청은 누구한테 해? |","gold":[]}
+{"qid":"q181","class":"none","lang":"en","text":"which CDN provider serves our static assets?","gold":[]}
+{"qid":"q182","class":"none","lang":"en","text":"how long does a password reset link stay valid?","gold":[]}
+{"qid":"q183","class":"none","lang":"en","text":"what load testing tool did we settle on?","gold":[]}
+{"qid":"q184","class":"none","lang":"en","text":"what's our deadline for answering a GDPR erasure request?","gold":[]}
+{"qid":"q185","class":"none","lang":"en","text":"when does the scheduled VACUUM FULL job run?","gold":[]}
+{"qid":"q186","class":"none","lang":"en","text":"which Python version do the training jobs require?","gold":[]}
+{"qid":"q187","class":"none","lang":"en","text":"what timeout does the SMTP client use when sending mail?","gold":[]}
+{"qid":"q188","class":"none","lang":"en","text":"how did we fix the memory leak in the Electron renderer?","gold":[]}
+{"qid":"q189","class":"none","lang":"en","text":"how many days of Jaeger traces are retained?","gold":[]}
+{"qid":"q190","class":"none","lang":"en","text":"who has to approve a database schema change?","gold":[]}
+{"qid":"q191","class":"none","lang":"en","text":"what compression codec do Kafka producers use?","gold":[]}
+{"qid":"q192","class":"none","lang":"en","text":"which branch protection rules are enabled on main?","gold":[]}
+{"qid":"q193","class":"none","lang":"en","text":"where is the third-party license notice file for the Windows installer?","gold":[]}
+{"qid":"q194","class":"none","lang":"en","text":"which GPU model do we rent for training?","gold":[]}
+{"qid":"q195","class":"none","lang":"en","text":"maximum attachment size on outgoing notification emails","gold":[]}
+{"qid":"q196","class":"none","lang":"en","text":"disk usage alert threshold for the database hosts","gold":[]}
+{"qid":"q197","class":"none","lang":"en","text":"how do I seed demo data for a sales walkthrough?","gold":[]}
+{"qid":"q198","class":"none","lang":"en","text":"which Kubernetes version is production running?","gold":[]}
+{"qid":"q199","class":"none","lang":"en","text":"what secret scanner runs as a pre-commit hook?","gold":[]}
+{"qid":"q200","class":"none","lang":"en","text":"how long do we keep customers' uploaded videos? |","gold":[]}

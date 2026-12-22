@@ -595,16 +595,17 @@ impl ItemMeta {
     }
 }
 
-/// [`ItemMeta`] of the row `r` at `now`.
-pub fn item_meta(conn: &Connection, r: &Row, now: i64) -> rusqlite::Result<ItemMeta> {
-    let (verification, other): (String, Option<i64>) = conn.query_row("SELECT verification, conflict_id FROM memory WHERE id = ?1", [r.id], |x| Ok((x.get(0)?, x.get(1)?)))?;
-    let conflicts_with = match other.filter(|_| r.state == "active") {
+/// [`ItemMeta`] of the item `id` at `now`.
+pub fn item_meta(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<ItemMeta> {
+    let (verification, other, state): (String, Option<i64>, String) =
+        conn.query_row("SELECT verification, conflict_id, state FROM memory WHERE id = ?1", [id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?;
+    let conflicts_with = match other.filter(|_| state == "active") {
         Some(o) => conn.query_row("SELECT id FROM memory WHERE id = ?1 AND state = 'active' AND expires_ms > ?2", params![o, now], |x| x.get(0)).optional()?,
         None => None,
     };
     let anchors = conn
         .prepare_cached("SELECT path, lines, sha, first_sha FROM item_anchor WHERE memory_id = ?1 ORDER BY n")?
-        .query_map([r.id], |x| Ok(Anchor { path: x.get(0)?, lines: x.get(1)?, sha: x.get(2)?, first_sha: x.get(3)? }))?
+        .query_map([id], |x| Ok(Anchor { path: x.get(0)?, lines: x.get(1)?, sha: x.get(2)?, first_sha: x.get(3)? }))?
         .collect::<Result<_, _>>()?;
     Ok(ItemMeta { verification, conflicts_with, anchors })
 }

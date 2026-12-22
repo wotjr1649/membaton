@@ -543,7 +543,7 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     let desc = |n: &str| tool(n)["description"].as_str().unwrap().to_string();
     let doc = |n: &str, k: &str| tool(n)["inputSchema"]["properties"][k]["description"].as_str().unwrap_or_default().to_string();
     for (n, words) in [
-        ("memory_recall", &["live memory", "Korean+English; AND then OR", "list newest", "Exact ids/paths/numbers", "short tech terms"][..]),
+        ("memory_recall", &["live memory", "list newest", "Exact ids/paths/numbers", "short tech terms"][..]),
         ("memory_get", &["Body, evidence, sources"]),
         ("decision_upsert", &["Any item kind", "one current per topic_key", "id replaces one", "Never copy repo content; cite path."]),
         ("handoff_edit", &["Worktree handoff beyond repo", "no args reads"]),
@@ -574,17 +574,25 @@ fn schemas_name_no_scope_and_the_description_budget_holds() {
     assert_eq!(doc("memory_forget", "user_quote"), "Quote, revision, state: retire, forget standing chain");
     assert_eq!(doc("memory_forget", "confirm"), "Plan token");
     assert_eq!(prop("decision_upsert", "event_id")["pattern"], json!("^[A-Za-z0-9._:-]{1,64}$"));
-    assert_eq!(doc("memory_recall", "limit"), "Default 5");
+    assert_eq!((doc("memory_recall", "limit").as_str(), &prop("memory_recall", "limit")["default"]), ("", &json!(5)));
     assert_eq!((&prop("memory_recall", "limit")["minimum"], &prop("memory_recall", "limit")["maximum"]), (&json!(1), &json!(10)));
-    assert_eq!(doc("memory_recall", "scope"), "Default project");
-    assert_eq!(doc("memory_recall", "since"), "UTC YYYY-MM-DD[THH:MM:SSZ]");
-    // the document's limits are the store's: each section's description names its items and characters, the goal its length
+    assert_eq!((doc("memory_recall", "scope").as_str(), &prop("memory_recall", "scope")["default"]), ("", &json!("project")));
+    // an agent sees the schema only: the texts that ask for both languages
+    assert_eq!(doc("memory_recall", "also"), "Rephrased, in English and user's language");
+    assert_eq!(doc("decision_upsert", "words"), "Synonyms, in English and user's language");
+    assert_eq!(doc("decision_upsert", "anchors"), "Proving file lines");
+    // the form of `since` is the schema's, the zone the text's
+    assert_eq!(doc("memory_recall", "since"), "UTC");
+    assert_eq!(prop("memory_recall", "since")["pattern"], json!(r"^\d{4}-\d\d-\d\d(T\d\d:\d\d:\d\dZ)?$"));
+    assert_eq!(prop("memory_recall", "also")["maxItems"], json!(3));
+    // the document's limits are the store's: each section's schema carries its items and an item's characters, the goal its length
     let schema = tool("handoff_edit")["inputSchema"].to_string();
+    let sections = tool("handoff_edit")["inputSchema"]["$defs"]["AddArgs"]["properties"].clone();
     use membaton::handoff::Section;
     for (s, label) in [(Section::Changed, "Uncommitted"), (Section::Agreed, "User decisions"), (Section::Tried, "Failed"), (Section::Open, ""), (Section::Next, "")] {
         let (items, chars) = s.limit();
-        let want = if label.is_empty() { format!("≤{items}/{chars}") } else { format!("{label} ≤{items}/{chars}") };
-        assert!(schema.contains(&format!("\"{want}\"")), "{want} in {schema}");
+        let p = &sections[s.name()];
+        assert_eq!((p["description"].as_str().unwrap_or_default(), &p["maxItems"], &p["items"]["maxLength"]), (label, &json!(items), &json!(chars)), "{} in {schema}", s.name());
     }
     assert_eq!(prop("handoff_edit", "goal")["maxLength"], json!(membaton::handoff::GOAL_CHARS));
     for gone in ["source_ids", "why", "verified"] {
