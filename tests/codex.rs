@@ -31,7 +31,7 @@ fn instr() -> String {
 
 const MIN: i64 = 60_000;
 const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
-const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","add":{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"conflicts":[]}"#;
+const ANSWER: &str = r#"{"skip":false,"goal":"fake goal","goal_done":false,"add":{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]},"remove":[],"conflicts":[]}"#;
 
 /// `target/debug/examples/fake_codex.exe`, next to the `membaton` executable cargo built for the tests.
 fn fake_exe() -> PathBuf {
@@ -1296,13 +1296,13 @@ fn p6r_the_admin_endpoint_and_the_cli_never_return_or_print_a_rejected_sample_an
     let post = |b: &str| env.raw("POST", "/admin/summarizer/test", &[("Authorization", &auth), ("Content-Type", "application/json")], b.as_bytes());
     // an answer in the shape of the document edit (0028): the removal ids are integers by the schema check itself
     let answer = |conflicts: &str, extra: &str, remove: &str| {
-        format!(r#"{{"skip":false,"goal":"g","add":{{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"conflicts":{conflicts}{extra}}}"#)
+        format!(r#"{{"skip":false,"goal":"g","goal_done":false,"add":{{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"conflicts":{conflicts}{extra}}}"#)
     };
     let script = |text: &str| std::fs::write(exe.with_file_name("fake_codex.json"), json!({"answer": text}).to_string()).unwrap();
     let rejected = [
         answer(&format!(r#"{{"id":1,"quote":"{M}"}}"#), "", "[]"),
         answer("[]", &format!(r#","extra":"{M}""#), "[]"),
-        format!(r#"{{"skip":false,"goal":"g","conflicts":[{{"id":1,"quote":"{M} and the rest is cl"#),
+        format!(r#"{{"skip":false,"goal":"g","goal_done":false,"conflicts":[{{"id":1,"quote":"{M} and the rest is cl"#),
         format!(r#"{},"conflicts":[]}}"#, answer(&format!(r#"[{{"id":1,"quote":"{M}"}}]"#), "", "[]").trim_end_matches('}')),
         format!("the user wrote {M} here"),
         format!(r#"[false,"g",{{"changed":["c"],"agreed":[],"tried":[],"open":[],"next":[]}},[1],[{{"id":1,"quote":"{M}"}}]]"#),

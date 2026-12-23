@@ -34,7 +34,7 @@ const TITLE: &str = "Use Redis for the cache";
 const SUMMARY_ITEMS: i64 = 6;
 
 /// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
-/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
+/// handoff document (skip, goal, goal_done, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
 /// (why becomes one agreed item, verified the tried items) and leaves any other text as it is, so a malformed script stays malformed.
 /// (Copied from digest.rs: the test modules share no helper of their own.)
 fn reshape(text: &str) -> String {
@@ -47,6 +47,7 @@ fn reshape(text: &str) -> String {
     let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
     o.remove("decisions");
     o.insert("add".into(), add);
+    o.insert("goal_done".into(), json!(false));
     o.insert("remove".into(), json!([]));
     Value::Object(o).to_string()
 }
@@ -668,7 +669,7 @@ impl Backend for Gate {
 }
 
 fn answered() -> Reply {
-    let text = json!({"skip": false, "goal": "g", "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string();
+    let text = json!({"skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 
@@ -711,8 +712,8 @@ fn a_summary_committed_before_the_switch_leaves_the_document_with_the_switch_and
     let lab = Lab::new();
     let (t, a, b) = (lab.t, lab.tp("a"), lab.tp("b"));
     // one scripted answer per session, in the new schema: A sets the goal and adds two items, B only adds one
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "goal of A", "add": {"changed": ["changed by A"], "agreed": [], "tried": [], "open": ["open by A"], "next": []}, "remove": [], "conflicts": []}).to_string()));
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": ["next by B"]}, "remove": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "goal of A", "goal_done": false, "add": {"changed": ["changed by A"], "agreed": [], "tried": [], "open": ["open by A"], "next": []}, "remove": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": ["next by B"]}, "remove": [], "conflicts": []}).to_string()));
     append(&a, &[xu("WORKA early")]);
     append(&b, &[xu("WORKB early")]);
     lab.pending(Host::Codex, "A", &a, t);

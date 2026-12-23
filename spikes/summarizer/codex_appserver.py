@@ -18,8 +18,8 @@ EMPTY_HOOKS = {k: [] for k in ["PreToolUse", "PermissionRequest", "PostToolUse",
                                "SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop"]}
 STR_LIST = {"type": "array", "items": {"type": "string"}}
 # The summarizer's output as src/summarizer/mod.rs `schema()` sends it (0028: edits of the worktree's handoff document), as the common JSON Schema subset.
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["skip", "goal", "add", "remove", "conflicts"],
-          "properties": {"skip": {"type": "boolean"}, "goal": {"type": "string"},
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["skip", "goal", "goal_done", "add", "remove", "conflicts"],
+          "properties": {"skip": {"type": "boolean"}, "goal": {"type": "string"}, "goal_done": {"type": "boolean"},
                          "add": {"type": "object", "additionalProperties": False, "required": ["changed", "agreed", "tried", "open", "next"],
                                  "properties": {k: STR_LIST for k in ["changed", "agreed", "tried", "open", "next"]}},
                          "remove": {"type": "array", "items": {"type": "integer"}},

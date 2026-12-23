@@ -76,7 +76,7 @@ fn the_shared_fixture_is_judged_on_the_stored_form() {
             let list = |k: &str| f.get(k).cloned().unwrap_or(json!([]));
             let why = f.get("why").and_then(Value::as_str).filter(|w| !w.is_empty()).map_or(json!([]), |w| json!([w]));
             let a = json!({
-                "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")),
+                "skip": false, "goal": f.get("goal").cloned().unwrap_or(json!("")), "goal_done": false,
                 "add": {"changed": list("changed"), "agreed": why, "tried": list("verified"), "open": list("open"), "next": list("next")},
                 "remove": [], "conflicts": []
             });

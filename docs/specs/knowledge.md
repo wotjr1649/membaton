@@ -104,7 +104,7 @@ Until T4 the handoff document stays, with the changes the owner placed at T1 and
 
 - **T1, renewal.** The goal and each entry expire 30 days after their own last edit. Editing one renews no other. An expired one is hidden, does not count toward its section's limits, is deleted by prune `retention.grace` later, and never makes the document say that nothing is open, also not once deleted; `retention apply` recomputes each.
 - **T1, copies.** An entry records the item it restates when its writer names the item or the texts are equal. Forgetting, retiring or correcting the item removes the entry in the same transaction; a new revision with the same text takes it over. An entry whose item is `conflicted`, or `drifted` in that worktree, is left out of injection as the item is. The copy warning of [storage](storage.md#handoff-documents) stays for entries without such a record.
-- **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one.
+- **T2, corrections.** The summarizer records the item each entry restates, and an edit that brings a new value removes the entry holding the old one. Built of it: a goal [ends](summarizer-runs.md#goal-end), and the summarizer's [instruction](summarizer-runs.md#input) asks to remove the entry a new value replaces.
 
 From T4 the document a session starts with is rendered from the worktree's `work` items and the project's standing items, so it holds no second copy, within the budgets of [injection](injection.md). It never states that work is finished because a section is empty. Whether `work` needs a named task boundary is decided there, on evaluation E10.
 

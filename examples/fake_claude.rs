@@ -53,7 +53,7 @@ fn main() {
     if script["write_cred"] == true {
         std::fs::write(&cred, "a separate login").unwrap();
     }
-    let answer = json!({"skip": false, "goal": "fake goal", "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []});
+    let answer = json!({"skip": false, "goal": "fake goal", "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []});
     let ok = json!({"type": "result", "subtype": "success", "is_error": false, "structured_output": answer,
         "usage": {"input_tokens": 2, "cache_creation_input_tokens": 1764, "cache_read_input_tokens": 0, "output_tokens": 737}});
     let out = match (script["print"].as_str(), script.get("result")) {

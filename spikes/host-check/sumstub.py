@@ -11,7 +11,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         calls[0] += 1
-        answer = {"skip": False, "goal": f"H11 synthetic handoff {calls[0]}",
+        answer = {"skip": False, "goal": f"H11 synthetic handoff {calls[0]}", "goal_done": False,
                   "add": {"changed": ["synthetic change"], "agreed": [], "tried": [], "open": [], "next": ["synthetic next step"]},
                   "remove": [], "conflicts": []}
         body = json.dumps({"type": "message", "content": [{"type": "text", "text": json.dumps(answer)}], "stop_reason": "end_turn",

@@ -67,11 +67,15 @@
       "type": "array"
     },
     "goal": {
-      "description": "The work of this worktree; empty keeps the document's goal.",
+      "description": "The work the turns are on; empty keeps it unless goal_done.",
       "type": "string"
     },
+    "goal_done": {
+      "description": "Ends the document's goal.",
+      "type": "boolean"
+    },
     "remove": {
-      "description": "Ids of document items to remove: done, committed, wrong or abandoned; empty when none.",
+      "description": "Ids of document items to remove: done, committed, wrong or abandoned, answered by the user, or replaced by an added item's new value; empty when none.",
       "items": {
         "type": "integer"
       },
@@ -84,6 +88,7 @@
   "required": [
     "skip",
     "goal",
+    "goal_done",
     "add",
     "remove",
     "conflicts"

@@ -31,7 +31,7 @@ fn real_git() -> Git {
 }
 
 /// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
-/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
+/// handoff document (skip, goal, goal_done, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
 /// (why becomes one agreed item, verified the tried items) and leaves any other text as it is, so a malformed script stays malformed.
 fn reshape(text: &str) -> String {
     let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
@@ -43,6 +43,7 @@ fn reshape(text: &str) -> String {
     let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
     o.remove("decisions");
     o.insert("add".into(), add);
+    o.insert("goal_done".into(), json!(false));
     o.insert("remove".into(), json!([]));
     Value::Object(o).to_string()
 }

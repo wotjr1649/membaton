@@ -1141,9 +1141,12 @@ pub(super) fn run(core: &Core, s: &SummarizerSettings, list: &[String], c: &Call
                         }
                     }
                 }
+                let blank = applied.goal.trim().is_empty();
                 let (mut answer, loss) = fit(&checked(applied));
                 let bad = violating(core, &answer);
                 let left_out = bad.first().map(|&script| (script, leave_out(core, &mut answer, &bad)));
+                // only beside a goal the model left blank, or the one the input showed: a goal the checks emptied keeps the document's (0039 spec 1.1)
+                answer.goal_done &= blank || handoff::stored(&answer.goal, Some(&core.token)) == shown.goal;
                 let refs = refs_of(core, p, &answer, &listed, &turns.sent);
                 let write = Write { answer, loss, event_id: eid.clone(), shown: shown.clone(), left_out, refs };
                 Fin { write: Some(write), fin_row, stop, limit, hint: corr_hint, void, ..consumed(rows) }
@@ -1413,7 +1416,7 @@ fn document_input(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Option<(
     let now = policy::clock(&conn, w)?.now;
     let state = handoff::load(&conn, &p.project_id, &p.stop_worktree)?.map(|d| (d.base_rev, d.revision, !d.live(now)));
     let Some(doc) = doc.filter(|d| !d.is_empty()) else {
-        return Ok(Some(("Handoff document:\n(empty)".into(), Shown { state, ids: vec![] })));
+        return Ok(Some(("Handoff document:\n(empty)".into(), Shown { state, goal: String::new(), ids: vec![] })));
     };
     let mut out = vec!["Handoff document:".to_string(), format!("Goal: {}", if doc.goal.is_empty() { "(none)".into() } else { clean(core, &doc.goal) })];
     for s in Section::ALL {
@@ -1424,7 +1427,7 @@ fn document_input(core: &Core, p: &Pending, w: i64) -> rusqlite::Result<Option<(
         out.extend(items.iter().map(|i| format!("- [{}] {}", i.id, clean(core, &i.text))));
     }
     let ids = doc.items.iter().map(|i| i.id).collect();
-    Ok(Some((out.join("\n"), Shown { state, ids })))
+    Ok(Some((out.join("\n"), Shown { state, goal: doc.goal, ids })))
 }
 
 /// Whether the document is still the one the input showed, read inside the outcome transaction (0028 spec 3): the authors' states can be
@@ -1506,7 +1509,8 @@ fn apply_edit(core: &Core, tx: &Connection, p: &Pending, wr: &Write, w: i64) -> 
         }
         add.extend(list[start..].iter().filter(|(id, ..)| id.is_none()).map(|(_, _, t)| (s, t.clone())));
     }
-    let goal = (!a.goal.trim().is_empty()).then_some(a.goal.as_str());
+    // the empty goal is the summarizer's end of one ([`handoff::Edit::goal`])
+    let goal = if a.goal_done { Some("") } else { (!a.goal.trim().is_empty()).then_some(a.goal.as_str()) };
     let e = handoff::Edit { goal, add: add.iter().map(|(s, t)| (*s, t.as_str())).collect(), remove, event_id: Some(&wr.event_id) };
     let who = handoff::Who { actor: handoff::Actor::Summarizer, host: h, session: Some(sid) };
     let keep = i64::try_from(core.settings.retention_checkpoint.as_millis()).unwrap_or(i64::MAX / 4);

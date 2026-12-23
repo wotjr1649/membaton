@@ -277,6 +277,56 @@ fn revisions_and_item_ids_are_never_reused_after_a_clear_or_a_deletion() {
 }
 
 #[test]
+fn the_summarizers_empty_goal_ends_the_goal_in_one_revision_and_an_agents_changes_nothing() {
+    let end = |key: &'static str| Edit { goal: Some(""), event_id: Some(key), ..Edit::default() };
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..add(Section::Open, "x") }, T0));
+    // an agent's empty goal changes nothing, alone or beside an entry, which it adds
+    assert_eq!(put(&mut d.conn, &A, Edit { goal: Some(""), ..Edit::default() }, T0 + 1).outcome, Outcome::Unchanged);
+    applied(&put(&mut d.conn, &A, Edit { goal: Some(""), ..add(Section::Open, "y") }, T0 + 2));
+    let before = doc(&d.conn);
+    assert_eq!((before.goal.as_str(), texts(&d.conn, Section::Open)), ("Ship", vec!["x".to_string(), "y".to_string()]));
+    let r = applied(&put(&mut d.conn, &SUM, end("sum-1"), T0 + D));
+    let now = doc(&d.conn);
+    assert_eq!((now.goal.as_str(), now.goal_by.as_ref(), now.goal_expires_ms, now.revision), ("", None, None, r));
+    assert_eq!((&now.items, now.base_rev, now.expires_ms), (&before.items, before.base_rev, T0 + 2 + MONTH), "no entry touched or renewed");
+    assert_eq!(n(&d.conn, &format!("SELECT removed * 100 + goal_changed * 10 + cleared FROM handoff_rev WHERE worktree_id='w' AND revision={r}")), 10);
+    // the end is part of the event's payload
+    assert_eq!(put(&mut d.conn, &SUM, end("sum-1"), T0 + D).outcome, Outcome::Replayed);
+    assert_eq!(put(&mut d.conn, &SUM, Edit { event_id: Some("sum-1"), ..Edit::default() }, T0 + D).outcome, Outcome::Conflict);
+    applied(&put(&mut d.conn, &SUM, Edit { event_id: Some("sum-2"), ..add(Section::Tried, "z") }, T0 + D));
+    assert_eq!(put(&mut d.conn, &SUM, Edit { goal: Some(""), event_id: Some("sum-2"), ..add(Section::Tried, "z") }, T0 + D).outcome, Outcome::Conflict);
+}
+
+#[test]
+fn an_end_needs_a_live_goal_never_restarts_an_expired_document_and_can_leave_it_empty() {
+    let end = |key: &'static str| Edit { goal: Some(""), event_id: Some(key), ..Edit::default() };
+    // a goal that lapsed beside a live entry
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..add(Section::Open, "x") }, T0));
+    d.conn.execute("UPDATE handoff SET goal_expires_ms=?1", [T0 + 1]).unwrap();
+    let before = doc(&d.conn);
+    assert_eq!(put(&mut d.conn, &SUM, end("sum-1"), T0 + D).outcome, Outcome::Unchanged);
+    assert_eq!(doc(&d.conn), before);
+    // an expired document: alone the end restarts nothing; with an entry the document starts again, without a goal
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..add(Section::Open, "x") }, T0));
+    let late = T0 + 31 * D;
+    walk(&d.conn, late);
+    let before = doc(&d.conn);
+    assert_eq!(put(&mut d.conn, &SUM, end("sum-1"), late).outcome, Outcome::Unchanged);
+    assert_eq!(doc(&d.conn), before);
+    applied(&put(&mut d.conn, &SUM, Edit { goal: Some(""), ..add(Section::Changed, "fresh") }, late));
+    assert_eq!((doc(&d.conn).goal.as_str(), texts(&d.conn, Section::Open), texts(&d.conn, Section::Changed)), ("", vec![], vec!["fresh".to_string()]));
+    // nothing left: an empty document, live for the retention from this edit
+    let mut d = db();
+    applied(&put(&mut d.conn, &A, Edit { goal: Some("Ship"), ..Edit::default() }, T0));
+    applied(&put(&mut d.conn, &SUM, end("sum-1"), T0 + D));
+    let now = doc(&d.conn);
+    assert!(now.is_empty() && now.expires_ms == T0 + D + MONTH, "{now:?}");
+}
+
+#[test]
 fn an_edit_to_an_expired_document_starts_from_nothing() {
     let mut d = db();
     applied(&put(&mut d.conn, &A, Edit { goal: Some("Old goal"), ..add(Section::Open, "old open") }, T0));

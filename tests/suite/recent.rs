@@ -832,7 +832,7 @@ mod sched {
     const DTOKEN: &str = "5f1c0e9a7b3d2c4e6f8a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4";
 
     /// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer reads
-    /// the edit of the handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts such an answer into the new
+    /// the edit of the handoff document (skip, goal, goal_done, add{changed, agreed, tried, open, next}, remove, conflicts). This puts such an answer into the new
     /// shape (why becomes one agreed item, verified the tried items). Copied from session_off.rs: the test modules share no helper of their own.
     fn reshape(text: &str) -> String {
         let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(text) else { return text.to_string() };
@@ -844,6 +844,7 @@ mod sched {
         let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
         o.remove("decisions");
         o.insert("add".into(), add);
+        o.insert("goal_done".into(), json!(false));
         o.insert("remove".into(), json!([]));
         Value::Object(o).to_string()
     }

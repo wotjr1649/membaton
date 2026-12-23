@@ -53,7 +53,7 @@ def schema_ok(obj):
     if not isinstance(obj, dict) or set(obj) != set(SCHEMA["required"]):
         return False
     add = obj["add"]
-    return (isinstance(obj["skip"], bool) and isinstance(obj["goal"], str)
+    return (isinstance(obj["skip"], bool) and isinstance(obj["goal"], str) and isinstance(obj["goal_done"], bool)
             and isinstance(add, dict) and set(add) == set(SCHEMA["properties"]["add"]["required"]) and all(strs(v) for v in add.values())
             and ints(obj["remove"])
             and isinstance(obj["conflicts"], list)
@@ -75,7 +75,7 @@ def _self_check():
     m = re.search(r'"required": \[("skip"[^\]]*)\]', src)
     product = re.findall(r'"(\w+)"', m.group(1))
     sections = re.findall(r'"(\w+)"', re.search(r'"required": \[("changed"[^\]]*)\]', src).group(1))
-    edit = {"skip": False, "goal": "g", "add": {k: [] for k in sections}, "remove": [3], "conflicts": [{"id": 1, "quote": "q"}]}
+    edit = {"skip": False, "goal": "g", "goal_done": False, "add": {k: [] for k in sections}, "remove": [3], "conflicts": [{"id": 1, "quote": "q"}]}
     old = {"skip": False, "goal": "g", "changed": [], "why": "", "verified": [], "open": [], "next": []}
     checks = [("required fields equal the product's", SCHEMA["required"] == product), ("sections equal the product's", list(SCHEMA["properties"]["add"]["required"]) == sections),
               ("a document edit is accepted", schema_ok(edit)), ("the retired checkpoint form is refused", not schema_ok(old)),

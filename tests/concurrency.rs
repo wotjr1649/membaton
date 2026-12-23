@@ -775,7 +775,7 @@ use membaton::settings::{Cap, Settings};
 use std::sync::Arc;
 
 /// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
-/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one (why
+/// handoff document (skip, goal, goal_done, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one (why
 /// becomes one agreed item, verified the tried items) and leaves any other text as it is (the same adapter as tests/suite/digest.rs).
 #[cfg(debug_assertions)]
 fn reshape(text: &str) -> String {
@@ -788,6 +788,7 @@ fn reshape(text: &str) -> String {
     let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
     o.remove("decisions");
     o.insert("add".into(), add);
+    o.insert("goal_done".into(), json!(false));
     o.insert("remove".into(), json!([]));
     Value::Object(o).to_string()
 }

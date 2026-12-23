@@ -387,7 +387,7 @@ pub fn reread(conn: &Connection, home: &Path, d: &mut Document, w: i64) -> rusql
 
 // ---- edits ----
 
-/// What the caller asks for; `remove` first, then `goal` (empty keeps it), then `add` in order.
+/// What the caller asks for; `remove` first, then `goal` (empty keeps it; the summarizer's `Some("")` ends it), then `add` in order.
 #[derive(Debug, Clone, Default)]
 pub struct Edit<'a> {
     pub goal: Option<&'a str>,
@@ -480,6 +480,7 @@ struct Change {
     restart: bool,
     remove: Vec<i64>,
     goal: Option<(String, Author)>,
+    end_goal: bool,
     add: Vec<(Section, String, Author)>,
 }
 
@@ -511,6 +512,10 @@ fn apply(conn: &Connection, (project, worktree): (&str, &str), who: &Who, ch: &C
             "UPDATE handoff SET goal=?2, goal_host=?3, goal_session=?4, goal_ms=?5, goal_source=?6, goal_expires_ms=?7 WHERE worktree_id=?1",
             params![worktree, text, by.host, by.session, by.at_ms, by.source, expires],
         )?;
+        f.goal_changed = true;
+    }
+    if ch.end_goal {
+        conn.execute("UPDATE handoff SET goal='', goal_host=NULL, goal_session=NULL, goal_ms=NULL, goal_source=NULL, goal_expires_ms=NULL WHERE worktree_id=?1", [worktree])?;
         f.goal_changed = true;
     }
     for (section, text, by) in &ch.add {
@@ -579,6 +584,8 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
         (!t.trim().is_empty()).then(|| red(&t, c.token))
     };
     let goal = e.goal.and_then(|g| piece("goal", GOAL_CHARS, g));
+    // the summarizer alone ends a goal; an agent's empty goal changes nothing (0039 spec 1)
+    let end = who.actor == Actor::Summarizer && e.goal == Some("");
     // the item an agent's entry names (0034 spec 7); the goal records none
     let add: Vec<(Section, String, Option<i64>)> = e
         .add
@@ -601,7 +608,8 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     remove.dedup();
     // a named item joins the digest only when given, so an earlier edit replays as before
     let said: Vec<serde_json::Value> = add.iter().map(|(s, t, id)| id.map_or_else(|| json!([s.name(), t]), |id| json!([s.name(), t, id]))).collect();
-    let payload = sha256_hex(json!(["handoff", goal, said, remove]).to_string().as_bytes());
+    // an end is an empty goal in the digest, distinct from none
+    let payload = sha256_hex(json!(["handoff", if end { Some("") } else { goal.as_deref() }, said, remove]).to_string().as_bytes());
     let key = e.event_id.map(policy::event_key);
 
     let now = policy::clock(tx, w)?.now;
@@ -612,7 +620,7 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     }
     let done = |tx: &Connection, outcome: Outcome| -> rusqlite::Result<Edited> { Ok(Edited { outcome, doc: get(tx, project, worktree, now)? }) };
     let content = goal.is_some() || !add.is_empty() || !remove.is_empty();
-    if !content && key.is_none() {
+    if !content && !end && key.is_none() {
         return done(tx, Outcome::Unchanged);
     }
     if let Some(k) = &key
@@ -660,6 +668,8 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     doc.items = live;
     doc.retain_live(now);
     let new_goal = goal.filter(|g| *g != doc.goal);
+    // an end is no `content`: alone it never restarts an expired document
+    let ends = end && !expired && !doc.goal.is_empty();
     let mut added: Vec<(Section, String, Author)> = Vec::new();
     // live entries the edit repeats with the name of their item: the record is kept, nothing else is written
     let mut names: Vec<(i64, i64)> = Vec::new();
@@ -693,14 +703,14 @@ pub fn edit_in(tx: &Connection, project: &str, worktree: &str, who: &Who, e: &Ed
     for (entry, source) in names {
         tx.execute("UPDATE handoff_item SET source_memory_id = ?2 WHERE id = ?1", [entry, source])?;
     }
-    let changed = wipes || !removing.is_empty() || new_goal.is_some() || !added.is_empty();
+    let changed = wipes || !removing.is_empty() || new_goal.is_some() || ends || !added.is_empty();
     if !changed {
         if let Some(k) = &key {
             tx.execute("INSERT INTO handoff_event(worktree_id, key, payload_sha, revision, at_ms) VALUES (?1, ?2, ?3, NULL, ?4)", params![worktree, k, payload, now])?;
         }
         return done(tx, Outcome::Unchanged);
     }
-    let ch = Change { restart: expired && content, remove: removing, goal: new_goal.map(|g| (g, at.clone())), add: added };
+    let ch = Change { restart: expired && content, remove: removing, goal: new_goal.map(|g| (g, at.clone())), end_goal: ends, add: added };
     let revision = apply(tx, (project, worktree), who, &ch, now, c.retention_ms, key.as_deref().map(|k| (k, payload.as_str())))?;
     done(tx, Outcome::Applied { revision })
 }

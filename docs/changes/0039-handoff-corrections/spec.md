@@ -14,9 +14,9 @@ Rulings: [U245](../../specs/decisions.md#u245), [U251](../../specs/decisions.md#
 
 The summarizer's instruction and the descriptions in its schema change in these points and no other:
 
-- **goal** names the work the turns are on. It stays empty while they continue the document's goal. When they work toward something else (another change, task or investigation), it names that work, also when both serve the same project. An aside inside the goal's work leaves the goal as it is.
+- **goal** names the work the turns are on. It stays empty while they continue the document's goal. When they work toward something else (another change, task or investigation), it names that work, also when both serve the same project. An aside, such as a question answered in passing, leaves the goal as it is and does not end it.
 - **goal_done** is true only when the turns or the git facts show that the goal's work is finished or abandoned and the turns start nothing new. `goal` is then empty. A finished step, commit or test inside the goal's work does not end it.
-- **remove** takes an id when the turns or the git facts show its item done, committed, decided, wrong or abandoned, or when an added item gives its new value. A changed value is one removal and one addition, never two values side by side. A question the user has answered is no longer open. Every other item stays, word for word.
+- **remove** takes an id only when the turns or the git facts show its item done, committed, wrong or abandoned, when the user has answered its question, or when an added item gives its new value. Its answer goes to `agreed` when it is a lasting choice. A changed value is one removal and one addition, never two values side by side, and the added item keeps, word for word, every other part of the old one that still applies. Every other item stays, word for word; an agreed item outlives the goal and its commits.
 - **skip** is true only when there is nothing to add, nothing to remove and no goal to set or end.
 - A `User:` entry that begins with `Question:` holds a question of the agent and the user's answer to it.
 
@@ -56,6 +56,7 @@ The schema's descriptions say the same as the instruction: `goal` "empty keeps i
   - Each case file names before the run the ids that must go, those that must stay, the goal outcome (kept word for word, ended, or a new goal with a named word; where the work ends and other work starts, only the new goal passes), and one word each of the old value, the new value and the unchanged part. A script judges the document after the edit. A call without a valid answer counts as a miss.
   - Marks on the new prompt: at most 3 of the 35 correction runs miss, that is, leave what must go, lack the new value or the unchanged part, or have another goal outcome; at most 1 of all 50 runs loses or rewords an entry that must stay, or sets or ends a goal that goes on. The old prompt's numbers are reported beside them.
   - It runs only with the owner's approval, asked with its calls and tokens. The decision that approves it records these marks as the paid part of E4. Without it, status says that it did not run.
+  - A run that misses a mark is recorded as a miss in status. The prompt may then be corrected against its cases, and only a further approved run on ten new cases of the same kinds, fixed before it, with the same marks, can meet them.
 
 ## 6. Contracts
 

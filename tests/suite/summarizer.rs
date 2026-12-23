@@ -32,7 +32,7 @@ fn real_git() -> PathBuf {
 }
 
 /// The in-process fake still scripts its answers in the retired checkpoint shape (changed, why, verified, open, next); the summarizer now reads the edit of the
-/// handoff document (skip, goal, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
+/// handoff document (skip, goal, goal_done, add{changed, agreed, tried, open, next}, remove, conflicts). This puts a scripted answer of the old shape into the new one
 /// (why becomes one agreed item, verified the tried items) and leaves any other text as it is, so a malformed script stays malformed.
 /// (Copied from digest.rs: the test modules share no helper of their own.)
 fn reshape(text: &str) -> String {
@@ -45,6 +45,7 @@ fn reshape(text: &str) -> String {
     let add = json!({"changed": take(&mut o, "changed"), "agreed": why.map_or_else(Vec::new, |w| vec![w]), "tried": take(&mut o, "verified"), "open": take(&mut o, "open"), "next": take(&mut o, "next")});
     o.remove("decisions");
     o.insert("add".into(), add);
+    o.insert("goal_done".into(), json!(false));
     o.insert("remove".into(), json!([]));
     Value::Object(o).to_string()
 }
@@ -1809,9 +1810,14 @@ fn the_instruction_is_sent_the_input_shows_the_document_and_the_sample_is_unchan
         "A stop order for the current turn only",
         "Do not write what can be derived from the repository",
         "A passing check is not written",
-        "remove an id only when the turns or the git facts show its item done, committed, wrong or abandoned; keep every other item",
+        "remove an id only when the turns or the git facts show its item done, committed, wrong or abandoned, when the user has answered its question, or when an added item gives its new value",
+        "the added item keeps, word for word, every other part of the old one that still applies",
+        "an agreed item outlives the goal and its commits",
+        "goal names the work the turns are on",
+        "goal_done is true only when",
+        "A User: entry that begins with Question:",
         "goal 120 characters; changed up to 5 items, 400 characters in all; agreed up to 6 items, 600 characters in all;",
-        "Answer with skip: true when nothing of this kind exists.",
+        "Answer with skip: true only when there is nothing to add, nothing to remove and no goal to set or end.",
     ] {
         assert!(i.contains(part), "{part}");
     }
@@ -1934,13 +1940,13 @@ fn a_later_run_keeps_the_agreed_items_of_the_earlier_one_and_another_session_edi
     let lab = Lab::new(json!({"backends": ["anthropic"]}));
     let t = lab.t;
     let ta = pend(&lab, "A", "one", t);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "the work", "add": {"changed": [], "agreed": ["use tabs, never spaces"], "tried": [], "open": [], "next": []}, "remove": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "the work", "goal_done": false, "add": {"changed": [], "agreed": ["use tabs, never spaces"], "tried": [], "open": [], "next": []}, "remove": [], "conflicts": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert_eq!(lab.texts(Section::Agreed), ["use tabs, never spaces"]);
     // A's next run adds an item of another section and says nothing of the agreed one: it stays, with the author it had
     append(&ta, &[xu("two")]);
     lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "add": {"changed": [], "agreed": [], "tried": [], "open": ["run the tests"], "next": []}, "remove": [], "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": [], "agreed": [], "tried": [], "open": ["run the tests"], "next": []}, "remove": [], "conflicts": []}).to_string()));
     lab.check(t + 13 * MIN);
     assert_eq!((lab.texts(Section::Agreed), lab.texts(Section::Open), lab.goal().as_str()), (vec!["use tabs, never spaces".to_string()], vec!["run the tests".to_string()], "the work"));
     // B, another session of the worktree, is shown the document with the agreed item and its id, and its own run edits the same document
@@ -1952,6 +1958,133 @@ fn a_later_run_keeps_the_agreed_items_of_the_earlier_one_and_another_session_edi
     assert!(input.starts_with("Handoff document:\nGoal: the work\n") && input.contains(&format!("- [{id}] use tabs, never spaces\n")), "{input}");
     assert_eq!(lab.document().unwrap().section(Section::Agreed).next().unwrap().by.session.as_deref(), Some("A"));
     assert_eq!(lab.outcomes(), ["written"; 3]);
+}
+
+/// A document edit with a goal, `goal_done`, agreed items to add and ids to remove.
+fn edit_answer(goal: &str, done: bool, agreed: &[&str], remove: &[i64]) -> Step {
+    Step::Answer(json!({"skip": false, "goal": goal, "goal_done": done, "add": {"changed": [], "agreed": agreed, "tried": [], "open": [], "next": []}, "remove": remove, "conflicts": []}).to_string())
+}
+
+fn prompt_output(lab: &Lab, host: Host, sid: &str, w: i64) -> String {
+    let tp = lab.transcript(sid);
+    lab.hook(host, "prompt", sid, Some(&tp), w).output
+}
+
+#[test]
+fn a_goal_ends_only_with_goal_done_beside_a_blank_goal_or_the_same_one() {
+    for (done, goal, want) in [
+        (true, "", ""),
+        (true, "  ", ""),
+        (true, "seed goal", ""),
+        (true, "seed\ngoal", ""),
+        (true, "next goal", "next goal"),
+        (false, "", "seed goal"),
+        (false, "seed goal", "seed goal"),
+        // blank only after the path check, and only after the language rule
+        (true, "src/ghost.rs", "seed goal"),
+        (true, JP, "seed goal"),
+    ] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[(Section::Next, "seeded step")], &[], t);
+        let before = lab.document().unwrap();
+        pend(&lab, "A", "one", t + 1000);
+        lab.fake.push(edit_answer(goal, done, &[], &[]));
+        if goal == JP {
+            // the one corrective call, answered the same
+            lab.fake.push(edit_answer(goal, done, &[], &[]));
+        }
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.outcomes().last().map(String::as_str), Some("written"), "{done} {goal:?}");
+        let d = lab.document().unwrap();
+        assert_eq!(d.goal, want, "{done} {goal:?}");
+        assert_eq!(d.items, before.items, "{done} {goal:?}: the other entries and their expiries");
+        let last: (i64, String, bool, bool, bool) = lab
+            .core
+            .conn()
+            .query_row("SELECT count(*) OVER (), actor, removed, goal_changed, cleared FROM handoff_rev ORDER BY revision DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap();
+        if want == "seed goal" {
+            assert_eq!((d.revision, last.0), (before.revision, 1), "{done} {goal:?}: nothing changed");
+        } else {
+            assert_eq!(last, (2, "summarizer".to_string(), false, true, false), "{done} {goal:?}: one revision");
+            assert_eq!(d.goal_by.is_none() && d.goal_expires_ms.is_none(), want.is_empty(), "{done} {goal:?}");
+        }
+    }
+}
+
+#[test]
+fn a_skip_or_a_document_without_a_live_goal_ends_nothing() {
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[], &[], t);
+    let ta = pend(&lab, "A", "one", t + 1000);
+    lab.fake.push(Step::Answer(json!({"skip": true, "goal": "", "goal_done": true, "add": {"changed": [], "agreed": [], "tried": [], "open": [], "next": []}, "remove": [], "conflicts": []}).to_string()));
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.outcomes(), lab.goal().as_str(), lab.edits()), (vec!["skip".to_string()], "seed goal", 0));
+    // an expired document: an end alone does not restart it
+    lab.sql("UPDATE handoff SET expires_ms=1");
+    let before = lab.document().unwrap();
+    append(&ta, &[xu("two")]);
+    lab.stop(Host::Codex, "A", &ta, t + 7 * MIN);
+    lab.fake.push(edit_answer("", true, &[], &[]));
+    lab.check(t + 13 * MIN);
+    assert_eq!(lab.outcomes(), ["skip", "written"]);
+    assert_eq!(lab.document().unwrap(), before);
+}
+
+#[test]
+fn an_ended_goal_is_in_no_start_or_delta_and_an_emptied_document_is_cleared_for_another_session_only() {
+    for with_item in [false, true] {
+        let lab = Lab::new(json!({"backends": ["anthropic"]}));
+        let t = lab.t;
+        let items: &[(Section, &str)] = if with_item { &[(Section::Next, "seeded step")] } else { &[] };
+        lab.agent_edit(Host::Claude, "agent", Some("seed goal"), items, &[], t);
+        let start = |sid: &str, w: i64| lab.hook(Host::Claude, "session-start", sid, Some(&lab.transcript(sid)), w).output;
+        assert!(start("B", t + 1).contains("Goal: seed goal"));
+        pend(&lab, "A", "one", t + 1000);
+        lab.fake.push(edit_answer("", true, &[], &[]));
+        lab.check(t + 6 * MIN);
+        assert_eq!(lab.goal(), "");
+        let other = prompt_output(&lab, Host::Claude, "B", t + 7 * MIN);
+        let own = prompt_output(&lab, Host::Codex, "A", t + 7 * MIN);
+        assert!(!other.contains("Goal:") && !own.contains("Goal:") && !own.contains(membaton::inject::CLEARED_LINE), "{with_item}: {other} / {own}");
+        assert_eq!(other.contains(membaton::inject::CLEARED_LINE), !with_item, "{with_item}: {other}");
+        assert_eq!(other.contains("seeded step"), with_item, "{with_item}: {other}");
+        let next = start("C", t + 8 * MIN);
+        assert!(!next.contains("Goal:") && !next.contains("seed goal"), "{with_item}: {next}");
+        assert_eq!(next.contains("seeded step"), with_item, "{with_item}: {next}");
+    }
+}
+
+/// E4, the part of the summarizer's edit: a stub proposes the correction, so this shows that it is applied, not that a model proposes it.
+#[test]
+fn e4_after_the_summarizers_next_edit_a_corrected_value_is_in_no_entry_start_or_delta() {
+    let cases = [
+        ("Reports are written as fixedwidth tables.", "Reports are written as csv tables.", "fixedwidth"),
+        ("The export option is --dumpall.", "The export option is --snapshot.", "--dumpall"),
+        ("Amounts are in won. Rows sort by quantity.", "Amounts are in won. Rows sort by total.", "by quantity"),
+    ];
+    let lab = Lab::new(json!({"backends": ["anthropic"]}));
+    let t = lab.t;
+    let mut add: Vec<(Section, &str)> = cases.iter().map(|c| (Section::Agreed, c.0)).collect();
+    add.push((Section::Tried, "an untouched entry"));
+    lab.agent_edit(Host::Claude, "agent", None, &add, &[], t);
+    let ids: Vec<i64> = lab.document().unwrap().section(Section::Agreed).map(|i| i.id).collect();
+    let start = |sid: &str, w: i64| lab.hook(Host::Claude, "session-start", sid, Some(&lab.transcript(sid)), w).output;
+    let running = start("B", t + 1);
+    assert!(cases.iter().all(|c| running.contains(c.2)), "{running}");
+    pend(&lab, "A", "change the format, the option and the order", t + 1000);
+    let new: Vec<&str> = cases.iter().map(|c| c.1).collect();
+    lab.fake.push(edit_answer("", false, &new, &ids));
+    lab.check(t + 6 * MIN);
+    assert_eq!((lab.texts(Section::Agreed), lab.texts(Section::Tried)), (new.iter().map(|s| s.to_string()).collect(), vec!["an untouched entry".to_string()]));
+    for text in [prompt_output(&lab, Host::Claude, "B", t + 7 * MIN), start("C", t + 8 * MIN)] {
+        for (_, new, gone) in cases {
+            assert!(text.contains(new) && !text.contains(gone), "{gone}: {text}");
+        }
+        assert!(text.contains("an untouched entry"), "{text}");
+    }
 }
 
 #[test]
@@ -1973,7 +2106,7 @@ fn a_run_after_an_agents_add_keeps_both_and_a_remove_naming_the_new_id_is_ignore
     let guesses: Vec<i64> = (seeded + 1..seeded + 21).collect();
     let mut remove = vec![seeded];
     remove.extend(&guesses);
-    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "add": {"changed": ["c"], "agreed": [], "tried": [], "open": [], "next": []}, "remove": remove, "conflicts": []}).to_string()));
+    lab.fake.push(Step::Answer(json!({"skip": false, "goal": "", "goal_done": false, "add": {"changed": ["c"], "agreed": [], "tried": [], "open": [], "next": []}, "remove": remove, "conflicts": []}).to_string()));
     lab.check(t + 6 * MIN);
     assert!(guesses.contains(&*new_id.lock().unwrap()), "the new id is among the ids the summary names: {} in {guesses:?}", new_id.lock().unwrap());
     assert_eq!(lab.outcomes(), ["written"]);
@@ -1985,7 +2118,7 @@ fn a_run_after_an_agents_add_keeps_both_and_a_remove_naming_the_new_id_is_ignore
 
 #[test]
 fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result_stale_and_the_next_input_is_rebuilt() {
-    for case in ["removal", "goal change", "expiry", "deletion"] {
+    for case in ["removal", "goal change", "goal ended", "expiry", "deletion"] {
         let lab = Lab::new(json!({"backends": ["anthropic"]}));
         let t = lab.t;
         lab.agent_edit(Host::Claude, "agent", Some("seed goal"), &[(Section::Next, "seeded step")], &[], t);
@@ -1998,6 +2131,13 @@ fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result
             }
             "goal change" => {
                 agent_edit_in(&core, &project, &wt, Host::Claude, "agent", Some("agent goal"), &[], &[], t + 2000);
+            }
+            // another session's summary ends the goal
+            "goal ended" => {
+                let who = handoff::Who { actor: handoff::Actor::Summarizer, host: "codex", session: Some("other") };
+                let end = handoff::Edit { goal: Some(""), event_id: Some("sum-other"), ..Default::default() };
+                let ctx = handoff::Ctx { token: None, language: None, retention_ms: D };
+                handoff::edit(&mut core.conn(), &project, &wt, &who, &end, &ctx, t + 2000).unwrap();
             }
             "expiry" => {
                 core.conn().execute("UPDATE handoff SET expires_ms=1", []).unwrap();
@@ -2022,6 +2162,7 @@ fn a_removal_a_goal_change_an_expiry_or_a_deletion_during_a_run_makes_its_result
         match case {
             "removal" => assert!(input.contains("Goal: seed goal") && !input.contains("seeded step"), "{case}: {input}"),
             "goal change" => assert!(input.contains("Goal: agent goal") && input.contains("seeded step"), "{case}: {input}"),
+            "goal ended" => assert!(input.contains("Goal: (none)") && input.contains("seeded step"), "{case}: {input}"),
             _ => assert!(input.starts_with("Handoff document:\n(empty)\n"), "{case}: {input}"),
         }
         assert_eq!((lab.goal().as_str(), lab.texts(Section::Changed)), ("summary goal", vec!["c".to_string()]), "{case}");
@@ -3530,7 +3671,7 @@ fn gate(lab: &Lab, b: &str) -> (Arc<Gate>, std::sync::mpsc::Receiver<()>, std::s
 }
 
 fn answered() -> Reply {
-    let text = json!({"skip": false, "goal": "g", "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string();
+    let text = json!({"skip": false, "goal": "g", "goal_done": false, "add": {"changed": ["c"], "agreed": ["w"], "tried": ["v"], "open": ["o"], "next": ["n"]}, "remove": [], "conflicts": []}).to_string();
     Reply { result: Ok(backend::Answer { text, in_tokens: Some(1), out_tokens: Some(1) }), reached: true }
 }
 
@@ -6030,7 +6171,7 @@ fn p6_every_backend_gets_one_schema_that_is_the_common_subset() {
     let s = summarizer::schema();
     walk(&s, "$");
     // the document edit: the retired "decisions" list is gone, the removal ids and the conflicts are required arrays
-    assert_eq!(s["required"], json!(["skip", "goal", "add", "remove", "conflicts"]));
+    assert_eq!(s["required"], json!(["skip", "goal", "goal_done", "add", "remove", "conflicts"]));
     assert!(s["properties"].get("decisions").is_none(), "no decisions property any more");
     for k in ["remove", "conflicts"] {
         assert_eq!(s["properties"][k]["type"], json!("array"), "{k} is a required array");
@@ -6334,7 +6475,7 @@ fn p6_every_maintained_stub_answers_with_the_current_key_set() {
     let mut required: Vec<String> = schema["required"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
     required.sort();
     // the document edit's key set; the retired "decisions" (and the checkpoint's own fields) must not come back in any stub
-    assert_eq!(required, ["add", "conflicts", "goal", "remove", "skip"]);
+    assert_eq!(required, ["add", "conflicts", "goal", "goal_done", "remove", "skip"]);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rs in ["examples/fake_codex.rs", "tests/backends.rs", "tests/codex.rs"] {
         let text = std::fs::read_to_string(root.join(rs)).unwrap();
@@ -6361,7 +6502,7 @@ fn p6_every_maintained_stub_answers_with_the_current_key_set() {
 
 /// An answer of the document edit: `remove` is the list of item ids the model gives, `conflicts` its references, `extra` more JSON after them.
 fn p6r_answer(conflicts: &str, extra: &str, remove: &str) -> String {
-    format!(r#"{{"skip":false,"goal":"g","add":{{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"conflicts":{conflicts}{extra}}}"#)
+    format!(r#"{{"skip":false,"goal":"g","goal_done":false,"add":{{"changed":["c"],"agreed":["w"],"tried":["v"],"open":["o"],"next":["n"]}},"remove":{remove},"conflicts":{conflicts}{extra}}}"#)
 }
 
 /// SYNTHETIC rejected answers, each one carrying the inert marker where a conflict's words would be.
@@ -9006,7 +9147,7 @@ fn a_legacy_checkpoint_is_never_in_the_summarizer_input_the_document_it_edits_or
 /// The summarizer's edit after A's turn: the order in `agreed`, five changed items to reduce, no decision anywhere.
 fn order_edit() -> Step {
     let changed: Vec<String> = (0..5).map(|i| format!("changed file number {i} of the exporter work, with a few words more")).collect();
-    Step::Answer(json!({"skip": false, "goal": "the export", "add": {"changed": changed, "agreed": [ORDER], "tried": ["CRLF line endings failed the LF-only test"], "open": [], "next": []}, "remove": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"skip": false, "goal": "the export", "goal_done": false, "add": {"changed": changed, "agreed": [ORDER], "tried": ["CRLF line endings failed the LF-only test"], "open": [], "next": []}, "remove": [], "conflicts": []}).to_string())
 }
 
 const ORDER: &str = "export in descending order of total_cents";
@@ -9258,7 +9399,7 @@ fn lf_answer() -> Step {
     for (s, t) in LF_ITEMS {
         add[s.name()] = json!([t]);
     }
-    Step::Answer(json!({"skip": false, "goal": LF_GOAL, "add": add, "remove": [], "conflicts": []}).to_string())
+    Step::Answer(json!({"skip": false, "goal": LF_GOAL, "goal_done": false, "add": add, "remove": [], "conflicts": []}).to_string())
 }
 
 /// What both paths store: each line feed is a space.
