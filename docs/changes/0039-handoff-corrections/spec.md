@@ -50,13 +50,7 @@ The schema's descriptions say the same as the instruction: `goal` "empty keeps i
 
 - `cargo test`, `cargo clippy --all-targets`; the load tests; the breakaway tests and host-check c8 for both hosts, since `src/hookcli.rs` and the plugin's hooks change ([process](../../specs/process.md#checks)).
 - One live check on Claude Code with the debug build, a test home and only its hooks: a question answered by a choice and one by own text give rows in order (counts, states and synthetic text only).
-- **The prompt itself, *paid*.** A script can show that a proposed correction is applied, not that a real model proposes it. Ten synthetic cases, five runs each with the old and the new prompt, on the first backend and model of the owner's settings, 100 calls:
-  - Seven need a correction: the goal's work ends and nothing starts; it ends and other work starts; the goal is an earlier, finished change; a changed value; a rule of two parts of which one changes; an answered question; a turn that only finishes work.
-  - Three must stay: the work goes on, with a side question in it; a step of it is committed and more follows; nothing to change.
-  - Each case file names before the run the ids that must go, those that must stay, the goal outcome (kept word for word, ended, or a new goal with a named word; where the work ends and other work starts, only the new goal passes), and one word each of the old value, the new value and the unchanged part. A script judges the document after the edit. A call without a valid answer counts as a miss.
-  - Marks on the new prompt: at most 3 of the 35 correction runs miss, that is, leave what must go, lack the new value or the unchanged part, or have another goal outcome; at most 1 of all 50 runs loses or rewords an entry that must stay, or sets or ends a goal that goes on. The old prompt's numbers are reported beside them.
-  - It runs only with the owner's approval, asked with its calls and tokens. The decision that approves it records these marks as the paid part of E4. Without it, status says that it did not run.
-  - A run that misses a mark is recorded as a miss in status. The prompt may then be corrected against its cases, and only a further approved run on ten new cases of the same kinds, fixed before it, with the same marks, can meet them.
+- **The prompt itself, *paid*.** The cases and marks are those of [E4's paid part](../../specs/evaluation.md#scenarios). The first run asks the old prompt too and reports its numbers beside the new one's, 100 calls. It runs only with the owner's approval, asked with its calls and tokens; without it, status says that it did not run.
 
 ## 6. Contracts
 

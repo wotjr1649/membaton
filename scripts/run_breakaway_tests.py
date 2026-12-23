@@ -3,9 +3,9 @@
 Cargo runs test processes in its own job, which refuses breakaway, so the tests that start a daemon through `ensure` are
 #[ignore]d (U24). This script builds the test binaries in target/breakaway and runs each binary's ignored tests itself (the merged
 integration binary tests/suite/main.rs in one pass, its child-mode tests return at once without their environment),
-except the load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored) and the Korean search
-measurement (tests/korean_eval.rs: cargo test --release --test korean_eval -- --ignored). Run it from a shell whose job
-allows breakaway (CREATE_BREAKAWAY_FROM_JOB):
+except the load tests (tests/concurrency.rs: cargo test --test concurrency -- --ignored) and the measurements that need
+a release build (tests/korean_eval.rs, knowledge_eval.rs and quote_reach.rs: cargo test --release --test <name> --
+--ignored). Run it from a shell whose job allows breakaway (CREATE_BREAKAWAY_FROM_JOB):
     python -I scripts/run_breakaway_tests.py
 One run at a time (target/breakaway.lock); TEMP and TMP name a new run folder, so this run's test homes lie there. Each
 binary runs in a kill-on-close job that allows breakaway, assigned before the binary runs. While it runs, the identity
@@ -400,13 +400,13 @@ def run_one(exe, limit, tracker, results):
 
 
 def is_test_binary(m):
-    """Whether a cargo message names a test binary whose ignored tests this script runs (not the load or Korean measurement binaries)."""
+    """Whether a cargo message names a test binary whose ignored tests this script runs (not the load or release measurement binaries)."""
     return bool(m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable")
-                and m["target"]["name"] not in ("concurrency", "korean_eval"))
+                and m["target"]["name"] not in ("concurrency", "korean_eval", "knowledge_eval", "quote_reach"))
 
 
 def build():
-    """The test binaries (none of the load or Korean measurement tests), or None when the build failed."""
+    """The test binaries (none of the load or release measurement tests), or None when the build failed."""
     out = subprocess.run(["cargo", "test", "--no-run", "--message-format=json"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
     if out.returncode:
         sys.stderr.write(out.stderr)

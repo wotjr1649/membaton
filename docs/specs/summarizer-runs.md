@@ -28,6 +28,7 @@ A separate model edits the worktree's [handoff document](storage.md#handoff-docu
   - A declined question sends nothing. Codex sends none.
   - An answer under an identity that no row or mark has is not captured: that of a message Claude took up after an answer, of a prompt that was never captured, or one whose mark is gone.
   - An answer closes the row before it, so a run may take the prompt before the turn's end and the rest later.
+  - A typed message whose hook registered before an answer arrived, but whose capture comes after it, counts as overtaken and opens no row.
   - With an answer row a turn has several rows, so the limits of messages that share an identity hold for it too, the Stop of a prompt that was never captured included.
 
 ### Paths and closure
